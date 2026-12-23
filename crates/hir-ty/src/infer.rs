@@ -2126,6 +2126,31 @@ impl InferOwnerResult {
         }
     }
 
+    /// Callee ranges in this body whose call resolved to a user method, paired with that
+    /// method's declaring module.
+    pub fn user_call_modules(
+        &self,
+        source_map: &hir_def::BodySourceMap,
+    ) -> FxHashMap<hir_def::LocalRange, hir_def::ModuleId> {
+        let mut out = FxHashMap::default();
+        for binding in self.call_arg_bindings() {
+            let Some(range) = source_map.expr_range(binding.call_expr) else {
+                continue;
+            };
+            if let Some(module) =
+                binding.candidate.candidates.as_slice().iter().find_map(|sig| match sig.id {
+                    crate::call_resolution::CandidateId::User { method, .. } => {
+                        Some(hir_def::MethodId::from(method).module)
+                    }
+                    _ => None,
+                })
+            {
+                out.insert(range, module);
+            }
+        }
+        out
+    }
+
     pub fn uncompiled_stmts(&self) -> &[StmtId] {
         match self {
             InferOwnerResult::Method(r) => &r.uncompiled_stmts,
@@ -10668,6 +10693,14 @@ pub(crate) fn argument_passing_of(
     let (binding, position) = bindings.iter().find_map(|binding| {
         binding.args.iter().position(|a| *a == arg).map(|position| (binding, position))
     })?;
+    argument_passing_in_binding_for_db(db, binding, position)
+}
+
+pub(crate) fn argument_passing_in_binding_for_db(
+    db: &dyn HirDatabase,
+    binding: &CallArgBinding,
+    position: usize,
+) -> Option<bsl_platform::ParamPassing> {
     argument_passing_in_binding(binding, position, |method, pos| {
         user_param_passing(db, method, pos)
     })

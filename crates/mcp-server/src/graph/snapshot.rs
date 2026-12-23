@@ -1989,6 +1989,8 @@ impl GraphState {
         if relevant.iter().any(|e| {
             e.kind == ChangeKind::SubtreeRemoved
                 || entry_is_config_file(e)
+                || self.is_workspace_config_path(&e.raw)
+                || self.is_workspace_config_path(&e.canonical)
                 || bsl_metadata::source_layout::is_configuration_descriptor_path(&e.raw)
                 || bsl_metadata::source_layout::is_configuration_descriptor_path(&e.canonical)
         }) {

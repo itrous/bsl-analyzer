@@ -51,11 +51,75 @@ impl InspectionIdentity {
         Self::read_xml(xml, kind, true)
     }
 
+    /// Extract an inline `<forms>` or `<templates>` descriptor from an EDT owner `.mdo`.
+    /// When `expected_owner` is `Some((kind, name))`, rejects an `.mdo` whose root kind or
+    /// declared `<name>` disagrees with the owner directory.
+    /// Returns `Ok(None)` when the owner `.mdo` does not declare `item_name`.
+    pub fn from_edt_owner_xml(
+        xml: &str,
+        kind: &str,
+        item_name: &str,
+        extension_form: bool,
+        expected_owner: Option<(&str, &str)>,
+    ) -> crate::Result<Option<Self>> {
+        EdtOwnerInlineIndex::parse(xml).lookup(kind, item_name, extension_form, expected_owner)
+    }
+
+    fn from_edt_node(node: roxmltree::Node<'_, '_>, kind: &str, extension_form: bool) -> Self {
+        use crate::xml_parser::helpers::{
+            edt_child_text, edt_find_child, parse_edt_extension_ownership,
+        };
+        let (mut object_belonging, extends) = parse_edt_extension_ownership(node);
+        if extension_form
+            && object_belonging == crate::ObjectBelonging::Own
+            && (node.attribute("extendedConfigurationObject").is_some()
+                || edt_find_child(node, "extendedConfigurationObject").is_some())
+        {
+            object_belonging = crate::ObjectBelonging::Unknown;
+        }
+        let form_type = match edt_find_child(node, "formType") {
+            Some(ft) => ft.text().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned),
+            None if matches!(kind, "Form" | "CommonForm")
+                && object_belonging == crate::ObjectBelonging::Own =>
+            {
+                Some("Managed".into())
+            }
+            None => None,
+        };
+        let template_type = match edt_find_child(node, "templateType") {
+            Some(tt) => tt.text().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned),
+            None if matches!(kind, "Template" | "CommonTemplate")
+                && object_belonging == crate::ObjectBelonging::Own =>
+            {
+                Some("SpreadsheetDocument".into())
+            }
+            None => None,
+        };
+        Self {
+            uuid: node.attribute("uuid").and_then(|s| s.parse().ok()).unwrap_or_default(),
+            name: edt_child_text(node, "name").map(str::trim).unwrap_or_default().into(),
+            object_belonging,
+            extends,
+            form_type,
+            template_type,
+        }
+    }
+
     fn read_xml(xml: &str, kind: &str, extension_form: bool) -> crate::Result<Self> {
-        use crate::xml_parser::helpers::{child_text, find_child, parse_extension_ownership};
+        use crate::xml_parser::helpers::{
+            child_text, find_child, is_edt_mdclass_root, parse_extension_ownership,
+        };
         let document = roxmltree::Document::parse(xml.trim_start_matches('\u{feff}'))
             .map_err(|e| crate::MetadataError::InvalidFormat(e.to_string()))?;
         let root = document.root_element();
+        if is_edt_mdclass_root(root) {
+            if root.tag_name().name() != kind {
+                return Err(crate::MetadataError::InvalidFormat(format!(
+                    "Expected {kind} descriptor"
+                )));
+            }
+            return Ok(Self::from_edt_node(root, kind, extension_form));
+        }
         if root.tag_name().name() != "MetaDataObject"
             || root.tag_name().namespace() != Some("http://v8.1c.ru/8.3/MDClasses")
         {
@@ -97,12 +161,218 @@ impl InspectionIdentity {
     }
 }
 
-fn is_common_forms_dir(name: &str) -> bool {
-    name.eq_ignore_ascii_case("CommonForms") || stdx::case::eq_ignore_case(name, "ОбщиеФормы")
+/// Extract inline `<forms>` or `<templates>` names declared inside an EDT owner `.mdo`,
+/// distinguishing parse/root/owner-mismatch errors from a genuinely empty list.
+pub fn edt_owner_inline_names_checked(
+    xml: &str,
+    kind: &str,
+    expected_owner: Option<(&str, &str)>,
+) -> crate::Result<Vec<String>> {
+    EdtOwnerInlineIndex::parse(xml).names_checked(kind, expected_owner)
 }
 
-fn is_common_templates_dir(name: &str) -> bool {
-    name.eq_ignore_ascii_case("CommonTemplates") || stdx::case::eq_ignore_case(name, "ОбщиеМакеты")
+/// Pre-parsed inline `<forms>` and `<templates>` declarations of one EDT owner `.mdo`,
+/// designed for Salsa memoization so per-form/template queries parse the owner `.mdo` once
+/// per revision instead of once per child file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EdtOwnerInlineIndex {
+    valid: bool,
+    owner_kind: Option<String>,
+    owner_name: Option<String>,
+    forms: rustc_hash::FxHashMap<String, Option<(InspectionIdentity, bool, bool)>>,
+    templates: rustc_hash::FxHashMap<String, Option<(InspectionIdentity, bool, bool)>>,
+    form_names: Vec<String>,
+    template_names: Vec<String>,
+    forms_invalid: bool,
+    templates_invalid: bool,
+}
+
+impl EdtOwnerInlineIndex {
+    pub fn parse(xml: &str) -> Self {
+        use crate::xml_parser::helpers::{edt_child_text, edt_find_child, is_edt_mdclass_root};
+        let Ok(document) = roxmltree::Document::parse(xml.trim_start_matches('\u{feff}')) else {
+            return Self::default();
+        };
+        let root = document.root_element();
+        if !is_edt_mdclass_root(root) {
+            return Self::default();
+        }
+        let owner_kind = Some(root.tag_name().name().to_owned());
+        let owner_name = edt_child_text(root, "name").map(str::trim).map(str::to_owned);
+        let mut forms: rustc_hash::FxHashMap<String, Option<(InspectionIdentity, bool, bool)>> =
+            rustc_hash::FxHashMap::default();
+        let mut templates: rustc_hash::FxHashMap<String, Option<(InspectionIdentity, bool, bool)>> =
+            rustc_hash::FxHashMap::default();
+        let mut form_names = Vec::new();
+        let mut template_names = Vec::new();
+        let mut forms_invalid = false;
+        let mut templates_invalid = false;
+
+        for child in
+            root.children().filter(|n| n.is_element() && n.tag_name().namespace().is_none())
+        {
+            let (kind, map, names, invalid) = match child.tag_name().name() {
+                "forms" => ("Form", &mut forms, &mut form_names, &mut forms_invalid),
+                "templates" => {
+                    ("Template", &mut templates, &mut template_names, &mut templates_invalid)
+                }
+                _ => continue,
+            };
+            let Some(name) =
+                edt_child_text(child, "name").map(str::trim).filter(|name| !name.is_empty())
+            else {
+                *invalid = true;
+                continue;
+            };
+            let key = stdx::case::fold_lower_per_char(name);
+            let has_ext_ref = child.attribute("extendedConfigurationObject").is_some()
+                || edt_find_child(child, "extendedConfigurationObject").is_some();
+            let has_explicit_type = match kind {
+                "Form" => edt_find_child(child, "formType").is_some(),
+                _ => edt_find_child(child, "templateType").is_some(),
+            };
+            let id = InspectionIdentity::from_edt_node(child, kind, false);
+            match map.entry(key) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(Some((id, has_ext_ref, has_explicit_type)));
+                    names.push(name.to_owned());
+                }
+                std::collections::hash_map::Entry::Occupied(mut slot) => {
+                    slot.insert(None);
+                    *invalid = true;
+                }
+            }
+        }
+
+        Self {
+            valid: true,
+            owner_kind,
+            owner_name,
+            forms,
+            templates,
+            form_names,
+            template_names,
+            forms_invalid,
+            templates_invalid,
+        }
+    }
+
+    fn check_owner(&self, expected_owner: Option<(&str, &str)>) -> crate::Result<()> {
+        if !self.valid {
+            return Err(crate::MetadataError::InvalidFormat(
+                "Expected EDT metadata owner descriptor".into(),
+            ));
+        }
+        if let Some((owner_kind, owner_name)) = expected_owner {
+            let kind_ok =
+                self.owner_kind.as_deref().is_some_and(|k| k.eq_ignore_ascii_case(owner_kind));
+            let name_ok = self
+                .owner_name
+                .as_deref()
+                .is_some_and(|n| stdx::case::eq_ignore_case(n, owner_name));
+            if !kind_ok || !name_ok {
+                return Err(crate::MetadataError::InvalidFormat(format!(
+                    "Owner descriptor mismatch: expected {owner_kind}.{owner_name}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Look up one inline `<forms>` or `<templates>` declaration in O(1), preserving the exact
+    /// error/absence/extension semantics of [`InspectionIdentity::from_edt_owner_xml`].
+    pub fn lookup(
+        &self,
+        kind: &str,
+        item_name: &str,
+        extension_form: bool,
+        expected_owner: Option<(&str, &str)>,
+    ) -> crate::Result<Option<InspectionIdentity>> {
+        self.check_owner(expected_owner)?;
+        let map = match kind {
+            "Form" => &self.forms,
+            "Template" => &self.templates,
+            _ => {
+                return Err(crate::MetadataError::InvalidFormat(format!(
+                    "Expected Form or Template descriptor, got {kind}"
+                )));
+            }
+        };
+        let key = stdx::case::fold_lower_per_char(item_name);
+        match map.get(&key) {
+            None => Ok(None),
+            Some(None) => Err(crate::MetadataError::InvalidFormat(format!(
+                "Ambiguous inline {kind} declaration: {item_name}"
+            ))),
+            Some(Some((id, has_ext_ref, has_explicit_type))) => {
+                let mut id = id.clone();
+                if extension_form
+                    && *has_ext_ref
+                    && id.object_belonging == crate::ObjectBelonging::Own
+                {
+                    id.object_belonging = crate::ObjectBelonging::Unknown;
+                    if !*has_explicit_type {
+                        id.form_type = None;
+                        id.template_type = None;
+                    }
+                }
+                Ok(Some(id))
+            }
+        }
+    }
+
+    /// Return all inline names for `kind` (`"Form"` / `"Template"`), or an error if the owner
+    /// descriptor is invalid, mismatched, or contains unnamed/duplicate inline entries.
+    pub fn names_checked(
+        &self,
+        kind: &str,
+        expected_owner: Option<(&str, &str)>,
+    ) -> crate::Result<Vec<String>> {
+        self.check_owner(expected_owner)?;
+        let (names, invalid) = match kind {
+            "Form" => (&self.form_names, self.forms_invalid),
+            "Template" => (&self.template_names, self.templates_invalid),
+            _ => {
+                return Err(crate::MetadataError::InvalidFormat(format!(
+                    "Expected Form or Template kind, got {kind}"
+                )));
+            }
+        };
+        if invalid {
+            return Err(crate::MetadataError::InvalidFormat(format!(
+                "Invalid or duplicate inline {kind} declaration"
+            )));
+        }
+        Ok(names.clone())
+    }
+
+    pub fn estimated_heap_size(&self) -> usize {
+        let entry_bytes = |map: &rustc_hash::FxHashMap<
+            String,
+            Option<(InspectionIdentity, bool, bool)>,
+        >|
+         -> usize {
+            stdx::heap::map_table_bytes::<String, Option<(InspectionIdentity, bool, bool)>>(
+                map.len(),
+            ) + map
+                .iter()
+                .map(|(k, v)| {
+                    k.capacity()
+                        + v.as_ref().map_or(0, |(id, _, _)| {
+                            id.name.capacity()
+                                + id.form_type.as_ref().map_or(0, String::capacity)
+                                + id.template_type.as_ref().map_or(0, String::capacity)
+                        })
+                })
+                .sum::<usize>()
+        };
+        self.owner_kind.as_ref().map_or(0, String::capacity)
+            + self.owner_name.as_ref().map_or(0, String::capacity)
+            + entry_bytes(&self.forms)
+            + entry_bytes(&self.templates)
+            + self.form_names.iter().map(String::capacity).sum::<usize>()
+            + self.template_names.iter().map(String::capacity).sum::<usize>()
+    }
 }
 
 fn is_forms_container_dir(name: &str) -> bool {
@@ -127,11 +397,11 @@ pub fn discover(root: &Path, tree: &dyn DirTree) -> Vec<PathBuf> {
             continue;
         };
         let dir_path = root.join(&dir_os);
-        if is_common_forms_dir(dir_name) {
+        if crate::source_layout::is_common_forms_container(dir_name) {
             if tree.kind_of(&dir_path) == Some(EntryKind::Dir) {
                 collect_container_dir(&dir_path, true, true, tree, &mut result);
             }
-        } else if is_common_templates_dir(dir_name) {
+        } else if crate::source_layout::is_common_templates_container(dir_name) {
             if tree.kind_of(&dir_path) == Some(EntryKind::Dir) {
                 collect_container_dir(&dir_path, false, true, tree, &mut result);
             }
@@ -227,43 +497,53 @@ fn collect_container_dir(
         {
             result.push(entry.path);
         } else if entry.kind == EntryKind::Dir {
-            if form {
-                let form_names = tree.child_names(&entry.path);
-                if is_common {
-                    if let Some(stem) = entry.path.file_name().and_then(|n| n.to_str()) {
-                        if let Some(mdo) = bsl_conventions::find_child_stem_exact_in(
-                            tree,
-                            &entry.path,
-                            stem,
-                            bsl_conventions::MDO_EXTENSION,
-                        ) {
-                            if tree.kind_of(&mdo) == Some(EntryKind::File) {
-                                result.push(mdo);
-                            }
-                        }
-                    }
-                }
-                for file in [
-                    ConventionalName::FormForm,
-                    ConventionalName::FormOform,
-                    ConventionalName::FormJson,
-                ] {
-                    if let Some(path) = bsl_conventions::find_stored_child_ci_with_names(
-                        tree,
+            let entry_names = tree.child_names(&entry.path);
+            if is_common {
+                if let Some(stem) = entry.path.file_name().and_then(|n| n.to_str()) {
+                    let mdo = bsl_conventions::find_listed_child_stem_exact(
                         &entry.path,
-                        file.canonical(),
-                        &form_names,
-                    ) {
-                        if tree.kind_of(&path) == Some(EntryKind::File) {
-                            result.push(path);
+                        entry_names.iter().map(std::ffi::OsString::as_os_str),
+                        stem,
+                        bsl_conventions::MDO_EXTENSION,
+                    )
+                    .or_else(|| {
+                        let exact =
+                            entry.path.join(format!("{stem}.{}", bsl_conventions::MDO_EXTENSION));
+                        (tree.kind_of(&exact) == Some(EntryKind::File)).then_some(exact)
+                    });
+                    if let Some(mdo) = mdo {
+                        if tree.kind_of(&mdo) == Some(EntryKind::File) {
+                            result.push(mdo);
                         }
                     }
                 }
             }
-            let Some(ext) = bsl_conventions::find_stored_child_ci_in(
+            let edt_files: &[ConventionalName] = if form {
+                &[
+                    ConventionalName::FormForm,
+                    ConventionalName::FormOform,
+                    ConventionalName::FormJson,
+                ]
+            } else {
+                &[ConventionalName::TemplateDcs, ConventionalName::TemplateMxlx]
+            };
+            for file in edt_files {
+                if let Some(path) = bsl_conventions::find_stored_child_ci_with_names(
+                    tree,
+                    &entry.path,
+                    file.canonical(),
+                    &entry_names,
+                ) {
+                    if tree.kind_of(&path) == Some(EntryKind::File) {
+                        result.push(path);
+                    }
+                }
+            }
+            let Some(ext) = bsl_conventions::find_stored_child_ci_with_names(
                 tree,
                 &entry.path,
                 ConventionalName::Ext.canonical(),
+                &entry_names,
             ) else {
                 continue;
             };
@@ -311,9 +591,15 @@ fn collect_container_dir(
 pub fn is_input(root: &Path, path: &Path) -> bool {
     let Ok(relative) = path.strip_prefix(root) else { return false };
     let parts: Vec<_> = relative.iter().filter_map(|p| p.to_str()).collect();
-    let (is_common_forms, tail) = match parts.as_slice() {
-        [collection, tail @ ..] if is_common_forms_dir(collection) => (true, tail),
-        [collection, tail @ ..] if is_common_templates_dir(collection) => (false, tail),
+    let (is_common, is_forms, tail) = match parts.as_slice() {
+        [collection, tail @ ..] if crate::source_layout::is_common_forms_container(collection) => {
+            (true, true, tail)
+        }
+        [collection, tail @ ..]
+            if crate::source_layout::is_common_templates_container(collection) =>
+        {
+            (true, false, tail)
+        }
         [collection, _, rest @ ..] if is_owner_collection_dir(collection) => {
             let mut cur = rest;
             while let [nested_col, _, after @ ..] = cur {
@@ -324,11 +610,9 @@ pub fn is_input(root: &Path, path: &Path) -> bool {
                 }
             }
             match cur {
-                [container, tail @ ..]
-                    if is_forms_container_dir(container)
-                        || is_templates_container_dir(container) =>
-                {
-                    (false, tail)
+                [container, tail @ ..] if is_forms_container_dir(container) => (false, true, tail),
+                [container, tail @ ..] if is_templates_container_dir(container) => {
+                    (false, false, tail)
                 }
                 _ => return false,
             }
@@ -340,33 +624,41 @@ pub fn is_input(root: &Path, path: &Path) -> bool {
             .extension()
             .is_some_and(|e| e.to_string_lossy().eq_ignore_ascii_case(XML_EXTENSION)),
         [name, file] => {
-            if is_common_forms
+            if is_common
                 && Path::new(file).file_stem().and_then(|s| s.to_str()) == Some(*name)
                 && bsl_conventions::has_extension(Path::new(file), bsl_conventions::MDO_EXTENSION)
             {
                 return true;
             }
-            [
-                ConventionalName::FormForm.canonical(),
-                ConventionalName::FormOform.canonical(),
-                ConventionalName::FormJson.canonical(),
-            ]
-            .iter()
-            .any(|name| file.eq_ignore_ascii_case(name))
+            let edt_files: &[&str] = if is_forms {
+                &[
+                    ConventionalName::FormForm.canonical(),
+                    ConventionalName::FormOform.canonical(),
+                    ConventionalName::FormJson.canonical(),
+                ]
+            } else {
+                &[
+                    ConventionalName::TemplateDcs.canonical(),
+                    ConventionalName::TemplateMxlx.canonical(),
+                ]
+            };
+            edt_files.iter().any(|candidate| file.eq_ignore_ascii_case(candidate))
         }
         [_, ext, file] => {
-            ext.eq_ignore_ascii_case(ConventionalName::Ext.canonical())
-                && [
-                    ConventionalName::FormXml.canonical(),
-                    ConventionalName::FormBin.canonical(),
+            let ext_files: &[&str] = if is_forms {
+                &[ConventionalName::FormXml.canonical(), ConventionalName::FormBin.canonical()]
+            } else {
+                &[
                     ConventionalName::TemplateXml.canonical(),
                     ConventionalName::TemplateBin.canonical(),
                 ]
-                .iter()
-                .any(|name| file.eq_ignore_ascii_case(name))
+            };
+            ext.eq_ignore_ascii_case(ConventionalName::Ext.canonical())
+                && ext_files.iter().any(|candidate| file.eq_ignore_ascii_case(candidate))
         }
         [_, ext, form, file] => {
-            ext.eq_ignore_ascii_case(ConventionalName::Ext.canonical())
+            is_forms
+                && ext.eq_ignore_ascii_case(ConventionalName::Ext.canonical())
                 && form.eq_ignore_ascii_case(ConventionalName::Form.canonical())
                 && file.eq_ignore_ascii_case(ConventionalName::FormJson.canonical())
         }
@@ -614,5 +906,101 @@ mod tests {
         assert!(is_input(root, &dim_form));
         assert!(found.contains(&root.join("CommonForms/F/F.mdo")));
         assert!(!found.contains(&root.join("CommonForms/F/F.MDO")));
+    }
+
+    #[test]
+    fn edt_templates_and_identities_match_discover_and_is_input() {
+        let root = Path::new("/edt");
+        let files = [
+            root.join("CommonTemplates/Print/Print.mdo"),
+            root.join("CommonTemplates/Print/Template.mxlx"),
+            root.join("Reports/Sales/Templates/Main/Template.dcs"),
+            root.join("Catalogs/Items/Templates/Label/Template.mxlx"),
+        ];
+        let tree = bsl_conventions::PathSetTree::from_files(files.clone());
+        let found = discover(root, &tree);
+        for file in &files {
+            assert!(found.contains(file), "missing {}", file.display());
+            assert!(is_input(root, file), "not input {}", file.display());
+        }
+        assert!(!is_input(root, &root.join("CommonTemplates/Print/Form.form")));
+        assert!(!is_input(root, &root.join("CommonForms/Dialog/Template.dcs")));
+
+        let common_form = InspectionIdentity::from_xml(
+            r#"<mdclass:CommonForm xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="10000000-0000-0000-0000-000000000001"><name>Dialog</name></mdclass:CommonForm>"#,
+            "CommonForm",
+        )
+        .unwrap();
+        assert_eq!(common_form.form_type.as_deref(), Some("Managed"));
+
+        let common_template = InspectionIdentity::from_xml(
+            r#"<mdclass:CommonTemplate xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="10000000-0000-0000-0000-000000000002"><name>Print</name></mdclass:CommonTemplate>"#,
+            "CommonTemplate",
+        )
+        .unwrap();
+        assert_eq!(common_template.template_type.as_deref(), Some("SpreadsheetDocument"));
+
+        let owner_xml = r#"<mdclass:Catalog xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="10000000-0000-0000-0000-000000000010">
+            <name>Orders</name>
+            <forms uuid="10000000-0000-0000-0000-000000000011"><name>Dialog</name></forms>
+            <forms uuid="10000000-0000-0000-0000-000000000012"><name>OldDialog</name><formType>Ordinary</formType></forms>
+            <templates uuid="10000000-0000-0000-0000-000000000013"><name>Main</name><templateType>DataCompositionSchema</templateType></templates>
+        </mdclass:Catalog>"#;
+        assert_eq!(
+            edt_owner_inline_names_checked(owner_xml, "Form", Some(("Catalog", "Orders"))).unwrap(),
+            ["Dialog", "OldDialog"]
+        );
+        assert_eq!(
+            edt_owner_inline_names_checked(owner_xml, "Template", Some(("Catalog", "Orders")))
+                .unwrap(),
+            ["Main"]
+        );
+        let form = InspectionIdentity::from_edt_owner_xml(
+            owner_xml,
+            "Form",
+            "Dialog",
+            false,
+            Some(("Catalog", "Orders")),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(form.form_type.as_deref(), Some("Managed"));
+        let ord = InspectionIdentity::from_edt_owner_xml(
+            owner_xml,
+            "Form",
+            "OldDialog",
+            false,
+            Some(("Catalog", "Orders")),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(ord.form_type.as_deref(), Some("Ordinary"));
+        assert!(InspectionIdentity::from_edt_owner_xml(
+            owner_xml,
+            "Form",
+            "Missing",
+            false,
+            Some(("Catalog", "Orders")),
+        )
+        .unwrap()
+        .is_none());
+        assert!(InspectionIdentity::from_edt_owner_xml(
+            owner_xml,
+            "Form",
+            "Dialog",
+            false,
+            Some(("Document", "Other")),
+        )
+        .is_err());
+        let tmpl = InspectionIdentity::from_edt_owner_xml(
+            owner_xml,
+            "Template",
+            "Main",
+            false,
+            Some(("Catalog", "Orders")),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(tmpl.template_type.as_deref(), Some("DataCompositionSchema"));
     }
 }

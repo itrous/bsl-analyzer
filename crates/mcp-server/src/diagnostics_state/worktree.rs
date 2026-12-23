@@ -98,7 +98,7 @@ impl DiagnosticsState {
                 DiskFileState::Readable { .. } => {
                     by_path.insert(key, file.file_id);
                 }
-                DiskFileState::Unreadable => {
+                DiskFileState::Unreadable | DiskFileState::ProtectedBinary => {
                     holes.insert(key, HoleOrigin::Admitted);
                 }
                 DiskFileState::Deleted => {}

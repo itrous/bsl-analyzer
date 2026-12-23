@@ -247,6 +247,7 @@ mod tests {
             db.set_file_source_root(module, BSL_SOURCE_ROOT);
             db.set_file_text(module, "");
             let header = FileId(2);
+            let stray_edt_form = FileId(3);
             let mut metadata = FileSet::new();
             metadata.insert(
                 header,
@@ -255,9 +256,17 @@ mod tests {
                         .join(bsl_conventions::ConventionalName::ConfigurationXml.canonical()),
                 ),
             );
+            metadata
+                .insert(stray_edt_form, VfsPath::new(header_root.join("CommonForms/F/Form.form")));
             db.set_source_root(METADATA_SOURCE_ROOT, SourceRoot::new_metadata(metadata));
             db.set_file_source_root(header, METADATA_SOURCE_ROOT);
             db.set_file_text(header, "<MetaDataObject><Configuration uuid='00000000-0000-0000-0000-000000000001'><Properties><Name>Owner</Name><CompatibilityMode>Version8_2_16</CompatibilityMode><DefaultRunMode>OrdinaryApplication</DefaultRunMode></Properties></Configuration></MetaDataObject>");
+            db.set_file_source_root(stray_edt_form, METADATA_SOURCE_ROOT);
+            db.set_file_text(stray_edt_form, "<f:Form xmlns:f='http://g5.1c.ru/v8/dt/form'/>");
+            assert!(
+                !db.is_active_metadata_xml_file(stray_edt_form),
+                "stray EDT Form.form inside Designer external owner must be inactive for {header_root:?}"
+            );
             let context = db.file_compilation_context(module).unwrap();
             assert_eq!(
                 context.origin,

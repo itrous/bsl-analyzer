@@ -289,7 +289,7 @@ fn collect_attached_items(
 /// elements one parent. Any other value that does not fit in `u32` is not an id:
 /// truncating it would reuse another element's id and attach children to the
 /// wrong parent.
-fn parse_form_item_id(raw: &str) -> Option<u32> {
+pub(super) fn parse_form_item_id(raw: &str) -> Option<u32> {
     if let Ok(id) = raw.parse::<u32>() {
         return (id != u32::MAX).then_some(id);
     }
@@ -639,14 +639,31 @@ fn edt_item_kind(node: roxmltree::Node<'_, '_>) -> Option<FormElementKind> {
     }
 }
 
-fn parse_edt_data_path(node: roxmltree::Node<'_, '_>) -> Option<String> {
+pub(super) fn parse_edt_data_path(node: roxmltree::Node<'_, '_>) -> Option<String> {
     let segments: Vec<&str> = node
         .children()
-        .filter(|n| n.is_element() && n.tag_name().name() == "segments")
+        .filter(|n| {
+            n.is_element()
+                && n.tag_name().namespace().is_none()
+                && n.tag_name().name() == "segments"
+        })
         .filter_map(|n| n.text().map(str::trim))
         .filter(|s| !s.is_empty())
         .collect();
-    (!segments.is_empty()).then(|| segments.join("."))
+    if segments.is_empty() {
+        return None;
+    }
+    let joined = segments.join(".");
+    let is_irresolvable = node
+        .attributes()
+        .find(|a| a.name() == "type" && a.namespace().is_some())
+        .or_else(|| node.attributes().find(|a| a.name() == "type"))
+        .is_some_and(|a| a.value().rsplit(':').next() == Some("IrresolvableDataPath"));
+    if is_irresolvable && !joined.starts_with('~') {
+        Some(format!("~{joined}"))
+    } else {
+        Some(joined)
+    }
 }
 
 fn push_edt_item(
@@ -2469,5 +2486,22 @@ mod tests {
         let empty_name_bsl = empty_name.join("Module.bsl");
         std::fs::write(&empty_name_bsl, "").unwrap();
         assert_eq!(parse_form_from_bsl_path(&empty_name_bsl).unwrap().name(), "F");
+
+        // 7. EDT IrresolvableDataPath preserves the Designer `~` broken-path marker.
+        let broken = parse_form_xml(
+            r#"<form:Form xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:form="http://g5.1c.ru/v8/dt/form">
+  <items xsi:type="form:FormField">
+    <name>Поле</name>
+    <id>1</id>
+    <dataPath xsi:type="form:IrresolvableDataPath">
+      <segments>Объект.УдаленныйРеквизит</segments>
+    </dataPath>
+  </items>
+</form:Form>"#,
+        )
+        .unwrap();
+        let wrong: Vec<_> = broken.elements_with_wrong_data_path().collect();
+        assert_eq!(wrong.len(), 1);
+        assert_eq!(wrong[0].data_path.as_deref(), Some("~Объект.УдаленныйРеквизит"));
     }
 }

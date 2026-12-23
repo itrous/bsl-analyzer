@@ -171,7 +171,7 @@ enum DesignerHeadScan {
     NeedMore,
 }
 
-fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+pub(crate) fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
@@ -1030,6 +1030,781 @@ pub fn rebase_module_path_for_format(rel: &Path, target_format: SourceFormat) ->
     rel.to_path_buf()
 }
 
+/// A candidate descriptor file for form/template inspection.
+/// When `inline_item` is `Some`, the descriptor lives inline inside an EDT owner `.mdo`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InspectionDescriptorSource {
+    pub relative: String,
+    pub inline_item: Option<String>,
+}
+
+/// If `container` is an object's `Forms` or `Templates` container (e.g. `Catalogs/Orders/Forms`),
+/// returns the EDT owner `.mdo` relative path and the inline item kind (`"Form"` or `"Template"`).
+pub fn owner_mdo_relative_for_container(container: &str) -> Option<(String, &'static str)> {
+    let (owner_dir, leaf) = container.rsplit_once('/')?;
+    let kind = if leaf.eq_ignore_ascii_case(ConventionalName::Forms.canonical())
+        || stdx::case::eq_ignore_case(leaf, "Формы")
+    {
+        "Form"
+    } else if leaf.eq_ignore_ascii_case("Templates") || stdx::case::eq_ignore_case(leaf, "Макеты")
+    {
+        "Template"
+    } else {
+        return None;
+    };
+    let owner_name = owner_dir.rsplit('/').next().filter(|s| !s.is_empty())?;
+    Some((format!("{owner_dir}/{owner_name}.{}", bsl_conventions::MDO_EXTENSION), kind))
+}
+
+/// If `container` is an object's `Forms` or `Templates` container (e.g. `Catalogs/Orders/Forms`
+/// or `Справочники/Заказы/Формы`), returns the expected EDT owner `(kind_english, object_name)`.
+pub fn owner_kind_and_name_for_container(container: &str) -> Option<(&'static str, &str)> {
+    let (owner_dir, _) = container.rsplit_once('/')?;
+    let (collection_path, owner_name) = owner_dir.rsplit_once('/')?;
+    if owner_name.is_empty() {
+        return None;
+    }
+    let collection = collection_path.rsplit('/').next()?;
+    let kind = if let Some(mdo) = crate::module_path::collection_directory(collection) {
+        mdo.english_name()
+    } else if let Some(en) = english_collection_for_alias(collection) {
+        match en {
+            "DocumentJournals" => "DocumentJournal",
+            "FilterCriteria" => "FilterCriterion",
+            "SettingsStorages" => "SettingsStorage",
+            "ExternalDataProcessors" => "ExternalDataProcessor",
+            "ExternalReports" => "ExternalReport",
+            _ => return None,
+        }
+    } else if collection.eq_ignore_ascii_case("Tables")
+        || stdx::case::eq_ignore_case(collection, "Таблицы")
+    {
+        "Table"
+    } else if collection.eq_ignore_ascii_case("Cubes")
+        || stdx::case::eq_ignore_case(collection, "Кубы")
+    {
+        "Cube"
+    } else if collection.eq_ignore_ascii_case("DimensionTables")
+        || stdx::case::eq_ignore_case(collection, "ТаблицыИзмерений")
+    {
+        "DimensionTable"
+    } else {
+        return None;
+    };
+    Some((kind, owner_name))
+}
+
+/// Format-consistent paths for one form inspection layout (Designer or EDT).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormInspectionPaths {
+    pub descriptor: InspectionDescriptorSource,
+    pub managed: String,
+    pub sidecar: String,
+    pub binary: String,
+    base_prefix: String,
+    sidecar_is_nested_under_ext: bool,
+}
+
+impl FormInspectionPaths {
+    /// Relative path beneath the descriptor's exact physical base directory
+    /// (`<desc>.with_extension("")` for Designer `.xml`, `<desc>.parent()` for EDT `.mdo`).
+    /// When `declared_name` is supplied for an inline EDT declaration, substitutes the
+    /// declared case into the item directory segment so exact-case lookup prefers the
+    /// declared directory over a case-variant leftover.
+    pub fn relative_to_descriptor_dir_for(
+        &self,
+        path: &str,
+        declared_name: Option<&str>,
+    ) -> Option<String> {
+        let tail = path.strip_prefix(&self.base_prefix)?;
+        if self.descriptor.inline_item.is_some() {
+            if let Some(declared) = declared_name.filter(|s| !s.is_empty()) {
+                return Some(replace_inline_dir_segment(tail, declared));
+            }
+        }
+        Some(tail.to_owned())
+    }
+
+    /// Exact physical directory and file name for the ordinary form binary paired with
+    /// an already-resolved `sidecar_path` (`Ext/Form/Form.json` -> `Ext/Form.bin`,
+    /// `Form.json` -> `Form.oform`).
+    pub fn binary_dir_and_name_from_sidecar(
+        &self,
+        sidecar_path: &Path,
+    ) -> Option<(PathBuf, &'static str)> {
+        let parent = sidecar_path.parent()?;
+        if self.sidecar_is_nested_under_ext {
+            Some((parent.parent()?.to_path_buf(), ConventionalName::FormBin.canonical()))
+        } else {
+            Some((parent.to_path_buf(), ConventionalName::FormOform.canonical()))
+        }
+    }
+}
+
+/// Format-consistent paths for one template inspection layout (Designer or EDT).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TemplateInspectionPaths {
+    pub descriptor: InspectionDescriptorSource,
+    dcs: String,
+    mxlx: String,
+    designer_content: Option<String>,
+    base_prefix: String,
+}
+
+impl TemplateInspectionPaths {
+    /// Return the content file path matching the declared `template_type`.
+    /// Designer uses `Ext/Template.xml` for both DCS and SpreadsheetDocument;
+    /// EDT strictly selects `Template.dcs` for DCS and `Template.mxlx` for SpreadsheetDocument.
+    pub fn content_for_type(&self, template_type: Option<&str>) -> Option<&str> {
+        if let Some(designer) = self.designer_content.as_deref() {
+            return matches!(template_type, Some("DataCompositionSchema" | "SpreadsheetDocument"))
+                .then_some(designer);
+        }
+        match template_type {
+            Some("DataCompositionSchema") => Some(&self.dcs),
+            Some("SpreadsheetDocument") => Some(&self.mxlx),
+            _ => None,
+        }
+    }
+
+    /// Relative path beneath the descriptor's exact physical base directory,
+    /// substituting `declared_name` into the inline item directory segment when present.
+    pub fn relative_to_descriptor_dir_for(
+        &self,
+        path: &str,
+        declared_name: Option<&str>,
+    ) -> Option<String> {
+        let tail = path.strip_prefix(&self.base_prefix)?;
+        if self.descriptor.inline_item.is_some() {
+            if let Some(declared) = declared_name.filter(|s| !s.is_empty()) {
+                return Some(replace_inline_dir_segment(tail, declared));
+            }
+        }
+        Some(tail.to_owned())
+    }
+}
+
+/// Format-consistent paths for one role inspection layout (Designer or EDT).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoleInspectionPaths {
+    pub descriptor: String,
+    pub rights: String,
+    base_prefix: String,
+}
+
+impl RoleInspectionPaths {
+    /// Relative path beneath the descriptor's exact physical base directory.
+    pub fn relative_to_descriptor_dir<'a>(&self, path: &'a str) -> Option<&'a str> {
+        path.strip_prefix(&self.base_prefix)
+    }
+}
+
+fn replace_inline_dir_segment(tail: &str, declared_name: &str) -> String {
+    let mut parts = tail.splitn(3, '/');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(leaf), Some(_), Some(rest)) => format!("{leaf}/{declared_name}/{rest}"),
+        _ => tail.to_owned(),
+    }
+}
+
+/// Whether `format` is EDT (keeps format enum matching inside `bsl-metadata`).
+pub fn is_edt_format(format: SourceFormat) -> bool {
+    format == SourceFormat::Edt
+}
+
+/// Exact physical base directory corresponding to a resolved descriptor file path:
+/// `path.with_extension("")` for Designer `.xml`, `path.parent()` for EDT `.mdo`.
+pub fn descriptor_base_dir(descriptor_path: &Path) -> Option<PathBuf> {
+    if bsl_conventions::has_extension(descriptor_path, bsl_conventions::XML_EXTENSION) {
+        Some(descriptor_path.with_extension(""))
+    } else {
+        descriptor_path.parent().map(Path::to_path_buf)
+    }
+}
+
+pub fn is_common_forms_container(container: &str) -> bool {
+    crate::module_path::is_common_forms_dir(container)
+}
+
+pub fn is_common_templates_container(container: &str) -> bool {
+    container.eq_ignore_ascii_case("CommonTemplates")
+        || stdx::case::eq_ignore_case(container, "ОбщиеМакеты")
+}
+
+/// Probe a root's active storage format using a caller-supplied existence check.
+/// Returns `None` when neither `Configuration.xml` nor `Configuration/Configuration.mdo` is present.
+pub fn active_root_format_with_probe(
+    root: &Path,
+    mut exists: impl FnMut(&Path, &[SegmentMatch]) -> bool,
+) -> Option<SourceFormat> {
+    header_candidates_with_format(root)
+        .into_iter()
+        .find_map(|(fmt, cand, modes)| exists(&cand, modes).then_some(fmt))
+}
+
+/// Whether a descriptor file extension (`.xml` vs `.mdo`) belongs to `active_format`.
+/// Markerless roots (`None`) admit both formats.
+pub fn inspection_accepts_descriptor(active_format: Option<SourceFormat>, is_xml: bool) -> bool {
+    match active_format {
+        Some(SourceFormat::Designer) => is_xml,
+        Some(SourceFormat::Edt) => !is_xml,
+        None => true,
+    }
+}
+
+/// Whether `path` points to an EDT project manifest (`DT-INF/PROJECT.PMF`, case-insensitive).
+pub fn is_edt_project_manifest_path(path: &Path) -> bool {
+    let Some(file) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let Some(parent) = path.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()) else {
+        return false;
+    };
+    conventional_of(file) == Some(ConventionalName::ProjectPmf)
+        && conventional_of(parent) == Some(ConventionalName::DtInf)
+}
+
+/// Read the `Base-Project` header from an EDT project's `DT-INF/PROJECT.PMF`,
+/// respecting `tree` (e.g. `ScopedFs` exclusions) and rejecting path-traversal values.
+pub fn read_edt_project_base_project_in(project_dir: &Path, tree: &dyn DirTree) -> Option<String> {
+    use std::io::Read as _;
+    const PMF_CAP: u64 = 64 * 1024;
+
+    let dt_inf =
+        bsl_conventions::find_child_ci_in(tree, project_dir, ConventionalName::DtInf.canonical())?;
+    if tree.kind_of(&dt_inf) != Some(bsl_conventions::EntryKind::Dir) {
+        return None;
+    }
+    let pmf_path =
+        bsl_conventions::find_child_ci_in(tree, &dt_inf, ConventionalName::ProjectPmf.canonical())?;
+    if tree.kind_of(&pmf_path) != Some(bsl_conventions::EntryKind::File) {
+        return None;
+    }
+    let file = stdx::read_gate::open(&pmf_path).ok()?;
+    let mut buf = Vec::new();
+    file.take(PMF_CAP.saturating_add(1)).read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > PMF_CAP {
+        return None;
+    }
+    let text = std::str::from_utf8(&buf).ok()?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut found: Option<String> = None;
+    for raw_line in text.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if let Some(rest) = line.strip_prefix(' ') {
+            if let Some(acc) = found.as_mut() {
+                acc.push_str(rest);
+            }
+            continue;
+        }
+        if found.is_some() {
+            break;
+        }
+        if let Some((key, value)) = line.split_once(':') {
+            if key.trim().eq_ignore_ascii_case("Base-Project") {
+                found = Some(value.trim_start().to_owned());
+            }
+        }
+    }
+    let name = found?.trim().to_owned();
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
+        return None;
+    }
+    Some(name)
+}
+
+/// Whether a metadata source file belongs to `active_format` for read-only XML reference scanning.
+/// Prevents inactive leftover EDT files in a Designer root (or Designer `.xml` files in an EDT root)
+/// and EDT historical `BaseForm/` snapshots from producing ghost reference hits. Markerless roots
+/// (`None`) admit both formats.
+pub fn is_active_metadata_xml_file(path: &Path, active_format: Option<SourceFormat>) -> bool {
+    if crate::module_path::is_edt_base_form_path(path) {
+        return false;
+    }
+    let Some(format) = active_format else {
+        return true;
+    };
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return true;
+    };
+    match format {
+        SourceFormat::Designer => !is_edt_metadata_extension(ext),
+        SourceFormat::Edt => !ext.eq_ignore_ascii_case(bsl_conventions::XML_EXTENSION),
+    }
+}
+
+/// Candidate localized relative paths for an inspection container
+/// (English canonical spelling first, then Russian equivalent when applicable).
+pub fn inspection_container_aliases(container: &str) -> Vec<String> {
+    if is_common_forms_container(container) {
+        return vec!["CommonForms".into(), "ОбщиеФормы".into()];
+    }
+    if is_common_templates_container(container) {
+        return vec!["CommonTemplates".into(), "ОбщиеМакеты".into()];
+    }
+    if container.eq_ignore_ascii_case("Roles") || stdx::case::eq_ignore_case(container, "Роли")
+    {
+        return vec!["Roles".into(), "Роли".into()];
+    }
+    let Some((owner_dir, leaf)) = container.rsplit_once('/') else {
+        return vec![container.to_string()];
+    };
+    let leaves: &[&str] = if leaf.eq_ignore_ascii_case(ConventionalName::Forms.canonical())
+        || stdx::case::eq_ignore_case(leaf, "Формы")
+    {
+        &[ConventionalName::Forms.canonical(), "Формы"]
+    } else if leaf.eq_ignore_ascii_case("Templates") || stdx::case::eq_ignore_case(leaf, "Макеты")
+    {
+        &["Templates", "Макеты"]
+    } else {
+        return vec![container.to_string()];
+    };
+    let mut collections = Vec::new();
+    let owner_parts = owner_dir.split_once('/');
+    if let Some((col, rest)) = owner_parts {
+        collections.push((col.to_string(), rest.to_string()));
+        let canonical_en = english_collection_for_alias(col);
+        if let Some(en) = canonical_en {
+            if !en.eq_ignore_ascii_case(col) {
+                collections.push((en.to_string(), rest.to_string()));
+            }
+        }
+        for &ru in russian_collection_aliases(canonical_en.unwrap_or(col)) {
+            if !stdx::case::eq_ignore_case(ru, col) {
+                collections.push((ru.to_string(), rest.to_string()));
+            }
+        }
+    } else {
+        return vec![container.to_string()];
+    }
+    let mut out = Vec::new();
+    for (col, rest) in collections {
+        for &l in leaves {
+            let candidate = format!("{col}/{rest}/{l}");
+            if !out.contains(&candidate) {
+                out.push(candidate);
+            }
+        }
+    }
+    out
+}
+
+const COLLECTION_ALIASES: &[(&str, &[&str])] = &[
+    ("Catalogs", &["Справочники"]),
+    ("Documents", &["Документы"]),
+    ("DocumentJournals", &["ЖурналыДокументов"]),
+    ("Constants", &["Константы"]),
+    ("Enums", &["Перечисления"]),
+    ("BusinessProcesses", &["БизнесПроцессы"]),
+    ("Tasks", &["Задачи"]),
+    ("ExchangePlans", &["ПланыОбмена"]),
+    ("ChartsOfAccounts", &["ПланыСчетов"]),
+    ("ChartsOfCharacteristicTypes", &["ПланыВидовХарактеристик"]),
+    (
+        "ChartsOfCalculationTypes",
+        &["ПланыВидовРасчета", "ПланыВидовРасчёта", "ПланыВидовРасче\u{0308}та"],
+    ),
+    ("DataProcessors", &["Обработки"]),
+    ("Reports", &["Отчеты", "Отчёты", "Отче\u{0308}ты"]),
+    ("ExternalDataProcessors", &["ВнешниеОбработки"]),
+    ("ExternalReports", &["ВнешниеОтчеты", "ВнешниеОтчёты", "ВнешниеОтче\u{0308}ты"]),
+    ("InformationRegisters", &["РегистрыСведений", "РегистрыСведении\u{0306}"]),
+    ("AccumulationRegisters", &["РегистрыНакопления"]),
+    ("CalculationRegisters", &["РегистрыРасчета", "РегистрыРасчёта", "РегистрыРасче\u{0308}та"]),
+    ("AccountingRegisters", &["РегистрыБухгалтерии"]),
+    ("ExternalDataSources", &["ВнешниеИсточникиДанных"]),
+    ("FilterCriteria", &["КритерииОтбора"]),
+    ("SettingsStorages", &["ХранилищаНастроек"]),
+];
+
+/// Whether `root` is an EDT configuration root that may have sibling EDT projects
+/// linked via `DT-INF/PROJECT.PMF` (`Base-Project`).
+pub fn supports_edt_sibling_projects_in(root: &Path, tree: &dyn DirTree) -> bool {
+    configuration_descriptor_in(root, tree).is_some_and(|desc| desc.format == SourceFormat::Edt)
+}
+
+/// 1C V8 compound container magic (`0x7FFFFFFF` LE + block size `0x00000200` LE).
+/// EDT exports password-protected modules under `.bsl` filenames with this binary header
+/// (the same payload Designer stores in `Module.bin`).
+pub const V8_CONTAINER_MAGIC: [u8; 8] = [0xFF, 0xFF, 0xFF, 0x7F, 0x00, 0x02, 0x00, 0x00];
+
+/// Whether `bytes` begins with the 1C V8 protected-module binary container magic.
+pub fn is_protected_module_bytes(bytes: &[u8]) -> bool {
+    bytes.starts_with(&V8_CONTAINER_MAGIC)
+}
+
+/// Whether `path` on disk is a password-protected binary module (V8 container header).
+pub fn is_protected_module_file(path: &Path) -> bool {
+    use std::io::Read as _;
+    let Ok(mut file) = stdx::read_gate::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 8];
+    file.read_exact(&mut header).is_ok() && is_protected_module_bytes(&header)
+}
+
+/// Candidate `ManagerModule.bsl` paths for `mdo_type` / `mdo_name` under `root`.
+///
+/// When `root` carries an active configuration descriptor (`Configuration.xml` or
+/// `Configuration/Configuration.mdo`), emits only that active format's layout so a
+/// leftover file from the inactive format can never be picked or preferred. Falls back
+/// to both layouts only when `root` has no descriptor on disk.
+pub fn manager_module_candidates(
+    root: &Path,
+    mdo_type: crate::MdoType,
+    mdo_name: &str,
+) -> Vec<(PathBuf, &'static [SegmentMatch])> {
+    manager_module_candidates_in(root, mdo_type, mdo_name, &bsl_conventions::RealFs)
+}
+
+/// One collection-bound candidate for an object's ManagerModule alongside the
+/// exact descriptor path that must own it in that same collection directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagerModuleCandidate {
+    pub module_path: PathBuf,
+    pub module_modes: &'static [SegmentMatch],
+    pub descriptor_path: PathBuf,
+    pub descriptor_modes: &'static [SegmentMatch],
+}
+
+/// [`manager_module_candidates_for_header`] with each candidate paired to the
+/// descriptor path in the same collection directory, so a stray manager body in
+/// an alias collection without a descriptor cannot shadow an object declared elsewhere.
+pub fn manager_module_candidates_with_descriptors_for_header(
+    root: &Path,
+    mdo_type: crate::MdoType,
+    mdo_name: &str,
+    snapshot_header: Option<&Path>,
+    snapshot_is_authoritative: bool,
+) -> Vec<ManagerModuleCandidate> {
+    let active_format = match snapshot_header {
+        Some(header) => {
+            if bsl_conventions::has_extension(header, bsl_conventions::MDO_EXTENSION) {
+                Some(SourceFormat::Edt)
+            } else {
+                Some(SourceFormat::Designer)
+            }
+        }
+        None if snapshot_is_authoritative => None,
+        None => configuration_descriptor_in(root, &bsl_conventions::RealFs).map(|d| d.format),
+    };
+    manager_module_candidates_with_descriptors_for_format(root, mdo_type, mdo_name, active_format)
+}
+
+/// [`manager_module_candidates`] constrained to the format of an already-resolved
+/// snapshot header path (e.g. from `METADATA_SOURCE_ROOT`), avoiding live disk probes
+/// when an analyzed snapshot is active. When `snapshot_header` is `None`:
+/// - if `snapshot_is_authoritative` is `true` (an analyzed metadata snapshot is populated
+///   without a configuration header), returns both layout candidates without touching live
+///   disk so unpublished on-disk headers cannot leak into the snapshot;
+/// - otherwise falls back to [`manager_module_candidates`].
+pub fn manager_module_candidates_for_header(
+    root: &Path,
+    mdo_type: crate::MdoType,
+    mdo_name: &str,
+    snapshot_header: Option<&Path>,
+    snapshot_is_authoritative: bool,
+) -> Vec<(PathBuf, &'static [SegmentMatch])> {
+    manager_module_candidates_with_descriptors_for_header(
+        root,
+        mdo_type,
+        mdo_name,
+        snapshot_header,
+        snapshot_is_authoritative,
+    )
+    .into_iter()
+    .map(|cand| (cand.module_path, cand.module_modes))
+    .collect()
+}
+
+/// [`manager_module_candidates`] over an arbitrary [`DirTree`].
+pub fn manager_module_candidates_in(
+    root: &Path,
+    mdo_type: crate::MdoType,
+    mdo_name: &str,
+    tree: &dyn DirTree,
+) -> Vec<(PathBuf, &'static [SegmentMatch])> {
+    let active_format = configuration_descriptor_in(root, tree).map(|d| d.format);
+    manager_module_candidates_with_descriptors_for_format(root, mdo_type, mdo_name, active_format)
+        .into_iter()
+        .map(|cand| (cand.module_path, cand.module_modes))
+        .collect()
+}
+
+fn manager_module_candidates_with_descriptors_for_format(
+    root: &Path,
+    mdo_type: crate::MdoType,
+    mdo_name: &str,
+    active_format: Option<SourceFormat>,
+) -> Vec<ManagerModuleCandidate> {
+    use SegmentMatch as M;
+    let en = match mdo_type {
+        crate::MdoType::Document => "Documents",
+        crate::MdoType::Catalog => "Catalogs",
+        crate::MdoType::InformationRegister => "InformationRegisters",
+        crate::MdoType::AccumulationRegister => "AccumulationRegisters",
+        crate::MdoType::AccountingRegister => "AccountingRegisters",
+        crate::MdoType::CalculationRegister => "CalculationRegisters",
+        crate::MdoType::ChartOfCharacteristicTypes => "ChartsOfCharacteristicTypes",
+        crate::MdoType::ChartOfAccounts => "ChartsOfAccounts",
+        crate::MdoType::ChartOfCalculationTypes => "ChartsOfCalculationTypes",
+        crate::MdoType::BusinessProcess => "BusinessProcesses",
+        crate::MdoType::Task => "Tasks",
+        _ => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    let collections = std::iter::once(en).chain(russian_collection_aliases(en).iter().copied());
+    for col in collections {
+        if active_format != Some(SourceFormat::Edt) {
+            out.push(ManagerModuleCandidate {
+                module_path: root
+                    .join(col)
+                    .join(mdo_name)
+                    .join(ConventionalName::Ext.canonical())
+                    .join(ConventionalName::ManagerModule.canonical()),
+                module_modes: &[M::Ci, M::Exact, M::Ci, M::Ci][..],
+                descriptor_path: root
+                    .join(col)
+                    .join(format!("{mdo_name}.{}", bsl_conventions::XML_EXTENSION)),
+                descriptor_modes: &[M::Ci, M::StemExactExtCi][..],
+            });
+        }
+        if active_format != Some(SourceFormat::Designer) {
+            out.push(ManagerModuleCandidate {
+                module_path: root
+                    .join(col)
+                    .join(mdo_name)
+                    .join(ConventionalName::ManagerModule.canonical()),
+                module_modes: &[M::Ci, M::Exact, M::Ci][..],
+                descriptor_path: root
+                    .join(col)
+                    .join(mdo_name)
+                    .join(format!("{mdo_name}.{}", bsl_conventions::MDO_EXTENSION)),
+                descriptor_modes: &[M::Ci, M::Exact, M::StemExactExtCi][..],
+            });
+        }
+    }
+    out
+}
+
+pub(crate) fn english_collection_for_alias(segment: &str) -> Option<&'static str> {
+    COLLECTION_ALIASES.iter().find_map(|&(en, ru_list)| {
+        (en.eq_ignore_ascii_case(segment)
+            || ru_list.iter().any(|&ru| stdx::case::eq_ignore_case(ru, segment)))
+        .then_some(en)
+    })
+}
+
+pub(crate) fn russian_collection_aliases(english: &str) -> &'static [&'static str] {
+    COLLECTION_ALIASES
+        .iter()
+        .find_map(|&(en, ru_list)| en.eq_ignore_ascii_case(english).then_some(ru_list))
+        .unwrap_or(&[])
+}
+
+/// Format-consistent form inspection layouts for `container`/`name`, filtered to
+/// `active_format` when the root carries a configuration descriptor (`Some(...)`).
+/// Descriptor, managed content, ordinary sidecar, and binary fingerprint always belong
+/// to the same layout so mixed-format leftovers never cross-pollinate.
+pub fn form_inspection_layouts_for_format(
+    container: &str,
+    name: &str,
+    active_format: Option<SourceFormat>,
+) -> Vec<FormInspectionPaths> {
+    let directory = format!("{container}/{name}");
+    let mut out = Vec::new();
+    if active_format != Some(SourceFormat::Edt) {
+        out.push(FormInspectionPaths {
+            descriptor: InspectionDescriptorSource {
+                relative: format!("{directory}.{}", bsl_conventions::XML_EXTENSION),
+                inline_item: None,
+            },
+            managed: format!(
+                "{directory}/{}/{}",
+                ConventionalName::Ext.canonical(),
+                ConventionalName::FormXml.canonical()
+            ),
+            sidecar: format!(
+                "{directory}/{}/{}/{}",
+                ConventionalName::Ext.canonical(),
+                ConventionalName::Form.canonical(),
+                ConventionalName::FormJson.canonical()
+            ),
+            binary: format!(
+                "{directory}/{}/{}",
+                ConventionalName::Ext.canonical(),
+                ConventionalName::FormBin.canonical()
+            ),
+            base_prefix: format!("{directory}/"),
+            sidecar_is_nested_under_ext: true,
+        });
+    }
+    if active_format != Some(SourceFormat::Designer) {
+        let edt_descriptor = if is_common_forms_container(container) {
+            Some((
+                InspectionDescriptorSource {
+                    relative: format!("{directory}/{name}.{}", bsl_conventions::MDO_EXTENSION),
+                    inline_item: None,
+                },
+                format!("{directory}/"),
+            ))
+        } else {
+            owner_mdo_relative_for_container(container).and_then(|(owner_mdo, _)| {
+                let owner_dir = owner_mdo.rsplit_once('/')?.0;
+                Some((
+                    InspectionDescriptorSource {
+                        relative: owner_mdo.clone(),
+                        inline_item: Some(name.to_string()),
+                    },
+                    format!("{owner_dir}/"),
+                ))
+            })
+        };
+        if let Some((descriptor, base_prefix)) = edt_descriptor {
+            out.push(FormInspectionPaths {
+                descriptor,
+                managed: format!("{directory}/{}", ConventionalName::FormForm.canonical()),
+                sidecar: format!("{directory}/{}", ConventionalName::FormJson.canonical()),
+                binary: format!("{directory}/{}", ConventionalName::FormOform.canonical()),
+                base_prefix,
+                sidecar_is_nested_under_ext: false,
+            });
+        }
+    }
+    out
+}
+
+/// Format-consistent template inspection layouts for `container`/`name`, filtered to
+/// `active_format` when the root carries a configuration descriptor (`Some(...)`).
+pub fn template_inspection_layouts_for_format(
+    container: &str,
+    name: &str,
+    active_format: Option<SourceFormat>,
+) -> Vec<TemplateInspectionPaths> {
+    let directory = format!("{container}/{name}");
+    let mut out = Vec::new();
+    if active_format != Some(SourceFormat::Edt) {
+        out.push(TemplateInspectionPaths {
+            descriptor: InspectionDescriptorSource {
+                relative: format!("{directory}.{}", bsl_conventions::XML_EXTENSION),
+                inline_item: None,
+            },
+            dcs: String::new(),
+            mxlx: String::new(),
+            designer_content: Some(format!(
+                "{directory}/{}/{}",
+                ConventionalName::Ext.canonical(),
+                ConventionalName::TemplateXml.canonical()
+            )),
+            base_prefix: format!("{directory}/"),
+        });
+    }
+    if active_format != Some(SourceFormat::Designer) {
+        let edt_descriptor = if is_common_templates_container(container) {
+            Some((
+                InspectionDescriptorSource {
+                    relative: format!("{directory}/{name}.{}", bsl_conventions::MDO_EXTENSION),
+                    inline_item: None,
+                },
+                format!("{directory}/"),
+            ))
+        } else {
+            owner_mdo_relative_for_container(container).and_then(|(owner_mdo, _)| {
+                let owner_dir = owner_mdo.rsplit_once('/')?.0;
+                Some((
+                    InspectionDescriptorSource {
+                        relative: owner_mdo.clone(),
+                        inline_item: Some(name.to_string()),
+                    },
+                    format!("{owner_dir}/"),
+                ))
+            })
+        };
+        if let Some((descriptor, base_prefix)) = edt_descriptor {
+            out.push(TemplateInspectionPaths {
+                descriptor,
+                dcs: format!("{directory}/{}", ConventionalName::TemplateDcs.canonical()),
+                mxlx: format!("{directory}/{}", ConventionalName::TemplateMxlx.canonical()),
+                designer_content: None,
+                base_prefix,
+            });
+        }
+    }
+    out
+}
+
+/// Format-consistent role inspection layouts for role `name` in `roles_dir` (`"Roles"` or `"Роли"`),
+/// filtered to `active_format` when the root carries a configuration descriptor (`Some(...)`).
+pub fn role_inspection_layouts_for_format(
+    roles_dir: &str,
+    name: &str,
+    active_format: Option<SourceFormat>,
+) -> Vec<RoleInspectionPaths> {
+    let mut out = Vec::new();
+    let base_prefix = format!("{roles_dir}/{name}/");
+    if active_format != Some(SourceFormat::Edt) {
+        out.push(RoleInspectionPaths {
+            descriptor: format!("{roles_dir}/{name}.{}", bsl_conventions::XML_EXTENSION),
+            rights: format!(
+                "{roles_dir}/{name}/{}/{}",
+                ConventionalName::Ext.canonical(),
+                ConventionalName::RightsXml.canonical()
+            ),
+            base_prefix: base_prefix.clone(),
+        });
+    }
+    if active_format != Some(SourceFormat::Designer) {
+        out.push(RoleInspectionPaths {
+            descriptor: format!("{roles_dir}/{name}/{name}.{}", bsl_conventions::MDO_EXTENSION),
+            rights: format!("{roles_dir}/{name}/{}", ConventionalName::RightsRights.canonical()),
+            base_prefix,
+        });
+    }
+    out
+}
+
+/// Given a managed form content path (`.../Ext/Form.xml` or `.../Form.form`),
+/// returns `(sibling_module_path, form_directory_depth_up)` where `form_directory`
+/// is `parent().parent()` for Designer (`Ext/Form.xml`) and `parent()` for EDT (`Form.form`).
+pub fn form_content_module_and_dir(path: &Path) -> Option<(PathBuf, PathBuf)> {
+    if crate::module_path::is_edt_base_form_path(path) {
+        return None;
+    }
+    let file_name = path.file_name()?.to_str()?;
+    let parent = path.parent()?;
+    match conventional_of(file_name)? {
+        ConventionalName::FormXml => {
+            let form_dir = parent.parent()?;
+            let module = parent
+                .join(ConventionalName::Form.canonical())
+                .join(ConventionalName::Module.canonical());
+            Some((module, form_dir.to_path_buf()))
+        }
+        ConventionalName::FormForm => {
+            let module = parent.join(ConventionalName::Module.canonical());
+            Some((module, parent.to_path_buf()))
+        }
+        _ => None,
+    }
+}
+
+/// Given a form module path (`.../Ext/Form/Module.bsl` or EDT `.../Forms/<F>/Module.bsl` /
+/// `.../CommonForms/<F>/Module.bsl`), returns its sibling managed form dialog path
+/// (`.../Ext/Form.xml` or `.../Form.form`).
+pub fn managed_form_dialog_path_for_module(module: &Path) -> Option<PathBuf> {
+    let normalized = module.to_string_lossy().replace('\\', "/");
+    match crate::module_path::parse_form_module_path(&normalized)? {
+        crate::module_path::FormModulePath::Common { is_edt: true, .. }
+        | crate::module_path::FormModulePath::Object { is_edt: true, .. } => {
+            Some(module.parent()?.join(ConventionalName::FormForm.canonical()))
+        }
+        crate::module_path::FormModulePath::Common { is_edt: false, .. }
+        | crate::module_path::FormModulePath::Object { is_edt: false, .. } => {
+            Some(module.parent()?.parent()?.join(ConventionalName::FormXml.canonical()))
+        }
+    }
+}
+
 /// Whether `path` belongs to the nearest root in `roots` that is marked colliding
 /// and lies at a canonical EDT body position beneath that root.
 pub fn is_colliding_edt_body_in_roots(roots: &[(PathBuf, bool)], path: &Path) -> bool {
@@ -1440,5 +2215,112 @@ mod tests {
 
         // BSL case-insensitivity matches declared Cyrillic casing.
         assert_eq!(find_descriptor_name_byte_range(bom_edt, "админ"), Some((j, j + "Админ".len())));
+
+        // External and nested EDS collections return their EDT MdClass owner kind.
+        assert_eq!(
+            owner_kind_and_name_for_container("ExternalDataProcessors/EPF/Forms"),
+            Some(("ExternalDataProcessor", "EPF"))
+        );
+        assert_eq!(
+            owner_kind_and_name_for_container("ExternalReports/RPT/Templates"),
+            Some(("ExternalReport", "RPT"))
+        );
+        assert_eq!(
+            owner_kind_and_name_for_container("ExternalDataSources/Db/Tables/T1/Forms"),
+            Some(("Table", "T1"))
+        );
+        assert_eq!(
+            owner_kind_and_name_for_container(
+                "ExternalDataSources/Db/Cubes/C1/DimensionTables/D1/Forms"
+            ),
+            Some(("DimensionTable", "D1"))
+        );
+
+        // EDT BaseForm snapshots are excluded from form content & active metadata XML,
+        // while a legitimate form named BaseForm remains active.
+        for historical in [
+            "Catalogs/Orders/Forms/ItemForm/BaseForm/Form.form",
+            "Catalogs/Orders/Формы/ФормаЭлемента/BaseForm/Form.form",
+            "CommonForms/Shared/BaseForm/Form.form",
+            "CommonForms/BaseForm/BaseForm/Form.form",
+        ] {
+            let p = Path::new(historical);
+            assert!(crate::module_path::is_edt_base_form_path(p), "{historical}");
+            assert!(form_content_module_and_dir(p).is_none(), "{historical}");
+            assert!(!is_active_metadata_xml_file(p, Some(SourceFormat::Edt)), "{historical}");
+        }
+        for legitimate in [
+            "Catalogs/Orders/Forms/BaseForm/Form.form",
+            "CommonForms/BaseForm/Form.form",
+            "Catalogs/Forms/Forms/BaseForm/Form.form",
+            "Catalogs/Формы/Формы/BaseForm/Form.form",
+            "Catalogs/CommonForms/Forms/BaseForm/Form.form",
+        ] {
+            let p = Path::new(legitimate);
+            assert!(!crate::module_path::is_edt_base_form_path(p), "{legitimate}");
+            assert!(form_content_module_and_dir(p).is_some(), "{legitimate}");
+            assert!(is_active_metadata_xml_file(p, Some(SourceFormat::Edt)), "{legitimate}");
+        }
+
+        // DT-INF/PROJECT.PMF Base-Project parsing (BOM, CRLF, continuation, traversal guard).
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let proj = dir.path().join("ext_a");
+        std::fs::create_dir_all(proj.join("dt-inf")).unwrap();
+        std::fs::write(
+            proj.join("dt-inf/project.pmf"),
+            "\u{feff}Manifest-Version: 1.0\r\nBase-Project: ERP \r\n CF\r\nRuntime-Version: 8.3.27\r\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read_edt_project_base_project_in(&proj, &bsl_conventions::RealFs).as_deref(),
+            Some("ERP CF")
+        );
+        // Continuation line of another header must not be misread as Base-Project.
+        std::fs::write(
+            proj.join("dt-inf/project.pmf"),
+            "Manifest-Version: 1.0\r\nDescription: example\r\n Base-Project: erp_cf\r\n",
+        )
+        .unwrap();
+        assert_eq!(read_edt_project_base_project_in(&proj, &bsl_conventions::RealFs), None);
+        std::fs::write(proj.join("dt-inf/project.pmf"), "Base-Project: ../escape\n").unwrap();
+        assert_eq!(read_edt_project_base_project_in(&proj, &bsl_conventions::RealFs), None);
+
+        // EDT protected binary BSL detection (V8 container header) + manager module candidates.
+        let bin_bsl = dir.path().join("Protected.bsl");
+        let mut payload = V8_CONTAINER_MAGIC.to_vec();
+        payload.extend_from_slice(&[0x01, 0x00, 0x00, 0x00]);
+        std::fs::write(&bin_bsl, &payload).unwrap();
+        assert!(is_protected_module_file(&bin_bsl));
+        let text_bsl = dir.path().join("Normal.bsl");
+        std::fs::write(&text_bsl, "Процедура Тест() КонецПроцедуры").unwrap();
+        assert!(!is_protected_module_file(&text_bsl));
+
+        let mgr = manager_module_candidates(Path::new("/cf"), crate::MdoType::Document, "Заказ");
+        assert!(mgr
+            .iter()
+            .any(|(p, _)| p == Path::new("/cf/Documents/Заказ/Ext/ManagerModule.bsl")));
+        assert!(mgr.iter().any(|(p, _)| p == Path::new("/cf/Documents/Заказ/ManagerModule.bsl")));
+        assert!(mgr.iter().any(|(p, _)| p == Path::new("/cf/Документы/Заказ/ManagerModule.bsl")));
+
+        // Full EDT configuration load flags binary CommonModule `.bsl` as protected (parity with Module.bin).
+        let edt_root = dir.path().join("edt_prot");
+        std::fs::create_dir_all(edt_root.join("Configuration")).unwrap();
+        std::fs::write(
+            edt_root.join("Configuration/Configuration.mdo"),
+            r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>P</name></mdclass:Configuration>"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(edt_root.join("CommonModules/Секрет")).unwrap();
+        std::fs::write(
+            edt_root.join("CommonModules/Секрет/Секрет.mdo"),
+            r#"<mdclass:CommonModule xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000099"><name>Секрет</name><server>true</server></mdclass:CommonModule>"#,
+        )
+        .unwrap();
+        std::fs::write(edt_root.join("CommonModules/Секрет/Module.bsl"), &payload).unwrap();
+        let loaded = crate::load_from_directory(&edt_root).unwrap();
+        let cm = loaded.find_common_module("Секрет").expect("common module loaded");
+        use crate::traits::Module;
+        assert!(cm.is_protected());
+        assert!(cm.uri().is_none());
     }
 }

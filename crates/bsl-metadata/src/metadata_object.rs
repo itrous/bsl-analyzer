@@ -542,6 +542,55 @@ pub(crate) fn object_standard_template(mdo_type: MdoType) -> Option<MdoTemplateK
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct StandardAttrProps {
+    #[serde(default)]
+    pub(crate) code_is_numeric: Option<bool>,
+    #[serde(default)]
+    pub(crate) code_length: Option<u32>,
+    #[serde(default)]
+    pub(crate) number_is_numeric: Option<bool>,
+    #[serde(default)]
+    pub(crate) number_length: Option<u32>,
+    #[serde(default)]
+    pub(crate) hierarchical: Option<bool>,
+    #[serde(default)]
+    pub(crate) hierarchy_folders_and_items: Option<bool>,
+    #[serde(default)]
+    pub(crate) check_unique: Option<bool>,
+    #[serde(default)]
+    pub(crate) code_series: Option<crate::enums::CodeSeries>,
+}
+
+impl StandardAttrProps {
+    fn apply_overlay(&mut self, overlay: &Self) {
+        if overlay.code_is_numeric.is_some() {
+            self.code_is_numeric = overlay.code_is_numeric;
+        }
+        if overlay.code_length.is_some() {
+            self.code_length = overlay.code_length;
+        }
+        if overlay.number_is_numeric.is_some() {
+            self.number_is_numeric = overlay.number_is_numeric;
+        }
+        if overlay.number_length.is_some() {
+            self.number_length = overlay.number_length;
+        }
+        if overlay.hierarchical.is_some() {
+            self.hierarchical = overlay.hierarchical;
+        }
+        if overlay.hierarchy_folders_and_items.is_some() {
+            self.hierarchy_folders_and_items = overlay.hierarchy_folders_and_items;
+        }
+        if overlay.check_unique.is_some() {
+            self.check_unique = overlay.check_unique;
+        }
+        if overlay.code_series.is_some() {
+            self.code_series = overlay.code_series;
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetadataObject {
     pub mdo_type: MdoType,
@@ -609,6 +658,15 @@ pub struct MetadataObject {
     /// could not be interpreted. This blocks inheriting an older absence proof.
     #[serde(default)]
     pub unknown_conditional_standard_attributes: Vec<String>,
+    /// Effective standard-attribute scalar properties tracked across extension overlays
+    /// so partial overrides (e.g. `codeType` without `codeLength` or vice versa) re-derive
+    /// the combined standard attribute type accurately.
+    #[serde(default)]
+    pub(crate) standard_props: StandardAttrProps,
+    /// Names of adopted attributes whose EDT declaration omitted `<type>` (and had no
+    /// active `<typeExtension>`), so overlaying them preserves the base attribute's type.
+    #[serde(default)]
+    pub(crate) inherited_type_attributes: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -805,7 +863,7 @@ pub fn is_document_standard_attribute_name(name: &str) -> bool {
     })
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AttributeType {
     String {
         length: Option<u32>,
@@ -991,6 +1049,8 @@ impl MetadataObject {
             common_attributes_open: false,
             known_absent_standard_attributes: Vec::new(),
             unknown_conditional_standard_attributes: Vec::new(),
+            standard_props: StandardAttrProps::default(),
+            inherited_type_attributes: Vec::new(),
         }
     }
 
@@ -1025,6 +1085,8 @@ impl MetadataObject {
             common_attributes_open: false,
             known_absent_standard_attributes: Vec::new(),
             unknown_conditional_standard_attributes: Vec::new(),
+            standard_props: StandardAttrProps::default(),
+            inherited_type_attributes: Vec::new(),
         }
     }
 
@@ -1056,9 +1118,23 @@ impl MetadataObject {
         }
 
         for attr in &overlay.attributes {
+            let mut attr = attr.clone();
+            if overlay
+                .inherited_type_attributes
+                .iter()
+                .any(|name| stdx::case::eq_ignore_case(name, &attr.name))
+            {
+                if let Some(existing) = self
+                    .attributes
+                    .iter()
+                    .find(|existing| stdx::case::eq_ignore_case(&existing.name, &attr.name))
+                {
+                    attr.attr_type = existing.attr_type.clone();
+                }
+            }
             self.attributes
                 .retain(|existing| !stdx::case::eq_ignore_case(&existing.name, &attr.name));
-            self.attributes.push(attr.clone());
+            self.attributes.push(attr);
         }
 
         for tabular_section in &overlay.tabular_sections {
@@ -1112,6 +1188,12 @@ impl MetadataObject {
         if overlay.max_ext_dimension_count.is_some() {
             self.max_ext_dimension_count = overlay.max_ext_dimension_count;
         }
+        if let Some(code_series) = overlay.standard_props.code_series {
+            self.code_series = code_series;
+        }
+        if let Some(check_unique) = overlay.standard_props.check_unique {
+            self.check_unique = check_unique;
+        }
 
         for name in &overlay.unknown_conditional_standard_attributes {
             self.known_absent_standard_attributes
@@ -1141,6 +1223,136 @@ impl MetadataObject {
                 .retain(|name| !stdx::case::eq_ignore_case(name, &attribute.name));
             self.unknown_conditional_standard_attributes
                 .retain(|name| !stdx::case::eq_ignore_case(name, &attribute.name));
+        }
+
+        // Resetting `DependenceOnCalculationTypes` to `DontUse` removes both
+        // `ПериодДействияБазовый` and the three derived dependency tabular sections.
+        if self.mdo_type == MdoType::ChartOfCalculationTypes
+            && overlay
+                .known_absent_standard_attributes
+                .iter()
+                .any(|name| stdx::case::eq_ignore_case(name, "ПериодДействияБазовый"))
+        {
+            self.tabular_sections.retain(|ts| {
+                !matches!(
+                    ts.name_en(),
+                    Some(
+                        "BaseCalculationTypes"
+                            | "LeadingCalculationTypes"
+                            | "DisplacingCalculationTypes"
+                    )
+                ) && !stdx::case::eq_ignore_case(ts.name(), "БазовыеВидыРасчета")
+                    && !stdx::case::eq_ignore_case(ts.name(), "ВедущиеВидыРасчета")
+                    && !stdx::case::eq_ignore_case(ts.name(), "ВытесняющиеВидыРасчета")
+            });
+        }
+
+        // Reconcile composite standard attributes (`Код`, `Номер`, `ЭтоГруппа`) from the
+        // merged scalar properties so partial extension overrides (e.g. `codeType` without
+        // `codeLength`, or `codeLength` without `codeType`) derive the exact combined type.
+        self.standard_props.apply_overlay(&overlay.standard_props);
+        if matches!(
+            self.mdo_type,
+            MdoType::Catalog
+                | MdoType::ChartOfCalculationTypes
+                | MdoType::ChartOfAccounts
+                | MdoType::ChartOfCharacteristicTypes
+                | MdoType::ExchangePlan
+        ) && (overlay.standard_props.code_is_numeric.is_some()
+            || overlay.standard_props.code_length.is_some())
+        {
+            if let Some(len) = self.standard_props.code_length.filter(|&l| l > 0) {
+                let code_type =
+                    if matches!(self.mdo_type, MdoType::Catalog | MdoType::ChartOfCalculationTypes)
+                        && self.standard_props.code_is_numeric == Some(true)
+                    {
+                        AttributeType::Number { precision: len.min(u8::MAX as u32) as u8, scale: 0 }
+                    } else {
+                        AttributeType::String { length: Some(len) }
+                    };
+                if let Some(attr) =
+                    self.attributes.iter_mut().find(|a| stdx::case::eq_ignore_case(&a.name, "Код"))
+                {
+                    attr.attr_type = code_type;
+                } else if !self
+                    .known_absent_standard_attributes
+                    .iter()
+                    .any(|n| stdx::case::eq_ignore_case(n, "Код"))
+                {
+                    self.attributes.push(Attribute {
+                        name: "Код".to_string(),
+                        name_en: Some("Code".to_string()),
+                        attr_type: code_type,
+                    });
+                }
+            }
+        }
+        if matches!(self.mdo_type, MdoType::Document | MdoType::BusinessProcess | MdoType::Task)
+            && (overlay.standard_props.number_is_numeric.is_some()
+                || overlay.standard_props.number_length.is_some())
+        {
+            if let Some(len) = self.standard_props.number_length.filter(|&l| l > 0) {
+                let num_type = if self.standard_props.number_is_numeric == Some(true) {
+                    AttributeType::Number { precision: len.min(u8::MAX as u32) as u8, scale: 0 }
+                } else {
+                    AttributeType::String { length: Some(len) }
+                };
+                if let Some(attr) = self
+                    .attributes
+                    .iter_mut()
+                    .find(|a| stdx::case::eq_ignore_case(&a.name, "Номер"))
+                {
+                    attr.attr_type = num_type;
+                } else if !self
+                    .known_absent_standard_attributes
+                    .iter()
+                    .any(|n| stdx::case::eq_ignore_case(n, "Номер"))
+                {
+                    self.attributes.push(Attribute {
+                        name: "Номер".to_string(),
+                        name_en: Some("Number".to_string()),
+                        attr_type: num_type,
+                    });
+                }
+            }
+        }
+        // For Adopted overlays (which inherit omitted properties from base), re-derive
+        // `ЭтоГруппа` from the merged `hierarchical` + `hierarchyType` pair (both proven
+        // present and proven absent).
+        if self.mdo_type == MdoType::Catalog
+            && overlay.object_belonging == crate::ObjectBelonging::Adopted
+            && (overlay.standard_props.hierarchical.is_some()
+                || overlay.standard_props.hierarchy_folders_and_items.is_some())
+        {
+            if self.standard_props.hierarchical == Some(true)
+                && self.standard_props.hierarchy_folders_and_items == Some(true)
+            {
+                self.known_absent_standard_attributes
+                    .retain(|n| !stdx::case::eq_ignore_case(n, "ЭтоГруппа"));
+                self.unknown_conditional_standard_attributes
+                    .retain(|n| !stdx::case::eq_ignore_case(n, "ЭтоГруппа"));
+                if !self.attributes.iter().any(|a| stdx::case::eq_ignore_case(&a.name, "ЭтоГруппа"))
+                {
+                    self.attributes.push(Attribute {
+                        name: "ЭтоГруппа".to_string(),
+                        name_en: Some("IsFolder".to_string()),
+                        attr_type: AttributeType::Boolean,
+                    });
+                }
+            } else if self.standard_props.hierarchical == Some(false)
+                || self.standard_props.hierarchy_folders_and_items == Some(false)
+            {
+                self.attributes.retain(|a| !stdx::case::eq_ignore_case(&a.name, "ЭтоГруппа"));
+                self.unknown_conditional_standard_attributes
+                    .retain(|n| !stdx::case::eq_ignore_case(n, "ЭтоГруппа"));
+                if !self
+                    .known_absent_standard_attributes
+                    .iter()
+                    .any(|n| stdx::case::eq_ignore_case(n, "ЭтоГруппа"))
+                {
+                    self.known_absent_standard_attributes.push("ЭтоГруппа".to_string());
+                }
+            }
         }
 
         crate::common_attribute::merge_common_attribute_fields(
@@ -1381,6 +1593,8 @@ impl MetadataObject {
                     .iter()
                     .map(String::capacity)
                     .sum::<usize>();
+        bytes += stdx::heap::vec_bytes::<String>(self.inherited_type_attributes.len())
+            + self.inherited_type_attributes.iter().map(String::capacity).sum::<usize>();
         bytes += stdx::heap::vec_bytes::<crate::common_attribute::CommonAttributeField>(
             self.common_attributes.len(),
         ) + self

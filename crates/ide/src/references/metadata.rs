@@ -584,4 +584,365 @@ mod tests {
         assert!(may_reference("<DataPath>Alias.Field</DataPath>", &names, true, false));
         assert!(!may_reference("<query>SELECT C FROM Catalog.Customers AS C</query><DataPath>Alias.Field</DataPath><Title>A &amp; B</Title>", &names, true, true));
     }
+
+    #[test]
+    fn edt_read_only_references_find_mdo_form_and_cmi_while_rename_stays_blocked() {
+        let temp = stdx::test_temp::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        let cfg_mdo_path = root.join("Configuration/Configuration.mdo");
+        std::fs::create_dir_all(cfg_mdo_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &cfg_mdo_path,
+            r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="30000000-0000-0000-0000-000000000001"><name>Demo</name><catalogs>Catalog.Partners</catalogs></mdclass:Configuration>"#,
+        )
+        .unwrap();
+
+        let partners_mdo = r#"<mdclass:Catalog xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="30000000-0000-0000-0000-000000000010">
+            <name>Partners</name>
+            <attributes uuid="30000000-0000-0000-0000-000000000011">
+                <name>Caption</name>
+                <type><types>String</types></type>
+            </attributes>
+            <forms uuid="30000000-0000-0000-0000-000000000012"><name>Card</name></forms>
+        </mdclass:Catalog>"#;
+        let form_form = r#"<form:Form xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:form="http://g5.1c.ru/v8/dt/form">
+            <items xsi:type="form:FormField">
+                <name>CaptionField</name><id>1</id>
+                <dataPath><segments>Object.Caption</segments></dataPath>
+            </items>
+            <attributes>
+                <name>Object</name>
+                <valueType><types>CatalogObject.Partners</types></valueType>
+            </attributes>
+        </form:Form>"#;
+        let cmi = r#"<cmi:CommandInterface xmlns:cmi="http://g5.1c.ru/v8/dt/cmi">
+            <commandsVisibility>
+                <visibilityFragments>
+                    <command>Catalog.Partners.StandardCommand.OpenList</command>
+                    <visible><for><value>true</value><role>Role.Admin</role></for></visible>
+                </visibilityFragments>
+            </commandsVisibility>
+        </cmi:CommandInterface>"#;
+        let common_attr_mdo = r#"<mdclass:CommonAttribute xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="30000000-0000-0000-0000-000000000020">
+            <name>SharedPartner</name>
+            <type><types>CatalogRef.Partners</types></type>
+        </mdclass:CommonAttribute>"#;
+        let role_mdo = r#"<mdclass:Role xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="30000000-0000-0000-0000-000000000099"><name>Admin</name></mdclass:Role>"#;
+        let stray_designer_form = "<Form xmlns='http://v8.1c.ru/8.3/xcf/logform'><ChildItems><InputField name='Old' id='1'><DataPath>Object.Caption</DataPath></InputField></ChildItems><Attributes/></Form>";
+        let journal_form = "<f:Form xmlns:f='http://g5.1c.ru/v8/dt/form' xmlns:xsi='http://www.w3.org/2001/XMLSchema-instance'><attributes><name>P</name><valueType><types>CatalogRef.Partners</types></valueType></attributes><items xsi:type='f:FormField'><name>Field</name><id>1</id><dataPath><segments>P.Caption</segments></dataPath></items></f:Form>";
+        // Identical UUID copied into an unrelated file (`Other.mdo`) must still be rejected.
+        let spoofed_mdo = "<m:Catalog xmlns:m='http://g5.1c.ru/v8/dt/metadata/mdclass' uuid='30000000-0000-0000-0000-000000000010'><name>Partners</name></m:Catalog>";
+
+        let mut db = RootDatabaseImpl::new();
+        db.set_all_config_paths(vec![(None, root.clone())], None);
+        db.use_prepared_metadata_inputs();
+        let partners_fid = FileId::from_raw(300);
+        let form_fid = FileId::from_raw(301);
+        let cmi_fid = FileId::from_raw(302);
+        let common_attr_fid = FileId::from_raw(303);
+        let role_fid = FileId::from_raw(304);
+        let stray_designer_fid = FileId::from_raw(305);
+        let journal_form_fid = FileId::from_raw(306);
+        let spoofed_fid = FileId::from_raw(308);
+        db.set_metadata_listing(
+            &root.to_string_lossy(),
+            ide_db::metadata::MetadataListingData {
+                entries: vec![
+                    ide_db::metadata::MdoEntry {
+                        kind: bsl_metadata::MdoType::Catalog,
+                        name: "Partners".into(),
+                        main: partners_fid,
+                        predefined: None,
+                    },
+                    ide_db::metadata::MdoEntry {
+                        kind: bsl_metadata::MdoType::Catalog,
+                        name: "Other".into(),
+                        main: spoofed_fid,
+                        predefined: None,
+                    },
+                ],
+                roles: vec![ide_db::metadata::RoleEntry {
+                    name: "Admin".into(),
+                    main: role_fid,
+                    rights: None,
+                }],
+                ..ide_db::metadata::MetadataListingData::default()
+            },
+        );
+        let mut files = vfs::file_set::FileSet::new();
+        for (fid, rel, text) in [
+            (partners_fid, "Catalogs/Partners/Partners.mdo", partners_mdo),
+            (form_fid, "Catalogs/Partners/Forms/Card/Form.form", form_form),
+            (cmi_fid, "Configuration/CommandInterface.cmi", cmi),
+            (common_attr_fid, "CommonAttributes/SharedPartner/SharedPartner.mdo", common_attr_mdo),
+            (role_fid, "Roles/Admin/Admin.mdo", role_mdo),
+            (stray_designer_fid, "Catalogs/Partners/Forms/Card/Ext/Form.xml", stray_designer_form),
+            (journal_form_fid, "DocumentJournals/J/Forms/F/Form.form", journal_form),
+            (spoofed_fid, "Catalogs/Other/Other.mdo", spoofed_mdo),
+        ] {
+            files.insert(fid, vfs::VfsPath::new(root.join(rel)));
+            db.set_file_source_root(fid, METADATA_SOURCE_ROOT);
+            db.set_file_text(fid, text);
+        }
+        db.set_source_root(METADATA_SOURCE_ROOT, ide_db::base_db::SourceRoot::new_metadata(files));
+
+        let req = |file_id| ReferencesRequest {
+            anchor: crate::ReferenceAnchor::Position { file_id, line: 0, column: 0 },
+            anchor_files: None,
+            area: crate::ReferenceArea { files: None },
+            kinds: None,
+            include_declaration: true,
+            max_files: 100,
+        };
+        let offset = TextSize::from(partners_mdo.find("Partners").unwrap() as u32);
+        let refs = at(&db, partners_fid, offset, &req(partners_fid)).unwrap();
+        let hit_files: std::collections::BTreeSet<FileId> =
+            refs.hits.iter().map(|h| h.file_id).collect();
+        assert!(hit_files.contains(&partners_fid), "expected declaration hit in .mdo");
+        assert!(hit_files.contains(&form_fid), "expected type hit in Form.form");
+        assert!(hit_files.contains(&cmi_fid), "expected command hit in CommandInterface.cmi");
+        assert!(
+            hit_files.contains(&common_attr_fid),
+            "expected type hit in non-MdoType CommonAttribute.mdo"
+        );
+        assert!(
+            hit_files.contains(&journal_form_fid),
+            "expected type hit in DocumentJournal Form.form"
+        );
+        assert!(
+            !hit_files.contains(&spoofed_fid),
+            "mismatched UUID declaration in Other.mdo must not match Partners"
+        );
+
+        // Cursor on direct CatalogRef.Partners inside journal_form resolves even when dataPath fails.
+        let journal_target = crate::metadata_rename::metadata_target_at(
+            &db,
+            journal_form_fid,
+            TextSize::from(journal_form.find("Partners").unwrap() as u32),
+        )
+        .unwrap();
+        assert_eq!(journal_target.identity.declaration_file, partners_fid);
+
+        let role_target = crate::metadata_rename::metadata_target_at(
+            &db,
+            cmi_fid,
+            TextSize::from(cmi.find("Admin").unwrap() as u32),
+        )
+        .unwrap();
+        assert_eq!(role_target.identity.declaration_file, role_fid);
+
+        // by_name resolves Role.Admin across CommandInterface.cmi.
+        let by_name_role = by_name(&db, "Role.Admin", &req(role_fid)).unwrap();
+        assert!(by_name_role.hits.iter().any(|h| h.file_id == cmi_fid));
+
+        let attr_offset = TextSize::from(partners_mdo.find("Caption").unwrap() as u32);
+        let attr_refs = at(&db, partners_fid, attr_offset, &req(partners_fid)).unwrap();
+        assert!(
+            attr_refs.hits.iter().any(|h| h.file_id == form_fid),
+            "expected Form.form dataPath hit for Caption"
+        );
+        assert!(
+            !attr_refs.hits.iter().any(|h| h.file_id == stray_designer_fid),
+            "stray Ext/Form.xml must not borrow Form.form attributes"
+        );
+
+        assert_eq!(
+            crate::metadata_rename::metadata_rename_preview_at(
+                &db,
+                partners_fid,
+                offset,
+                "Clients",
+                100,
+            ),
+            Err(MetadataPreviewError::UnsupportedEdtRename)
+        );
+
+        // Removing inline <forms> from Partners.mdo excludes leftover Forms/Card/Form.form.
+        let partners_without_form: String =
+            partners_mdo.lines().filter(|l| !l.contains("<forms")).collect::<Vec<_>>().join("\n");
+        db.set_file_text(partners_fid, &partners_without_form);
+        let refs_after_delete = at(&db, partners_fid, offset, &req(partners_fid)).unwrap();
+        assert!(
+            !refs_after_delete.hits.iter().any(|h| h.file_id == form_fid),
+            "leftover Form.form after inline form removal must not produce reference hits"
+        );
+    }
+
+    #[test]
+    fn edt_addressing_attribute_matches_between_at_and_by_name() {
+        let mut db = RootDatabaseImpl::new();
+        let root = std::path::PathBuf::from("/edt-task");
+        db.set_all_config_paths(vec![(None, root.clone())], None);
+        db.use_prepared_metadata_inputs();
+        let task_fid = FileId::from_raw(10);
+        let task_mdo = r#"<m:Task xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="10000000-0000-0000-0000-000000000020"><name>Work</name><addressingAttributes uuid="10000000-0000-0000-0000-000000000021"><name>Координатор</name><type><types>String</types></type></addressingAttributes></m:Task>"#;
+        let mut meta = vfs::file_set::FileSet::new();
+        meta.insert(task_fid, vfs::VfsPath::new(root.join("Tasks/Work/Work.mdo")));
+        db.set_source_root(METADATA_SOURCE_ROOT, ide_db::base_db::SourceRoot::new_metadata(meta));
+        db.set_file_source_root(task_fid, METADATA_SOURCE_ROOT);
+        db.set_file_text(task_fid, task_mdo);
+        db.set_source_root(
+            BSL_SOURCE_ROOT,
+            ide_db::base_db::SourceRoot::new_local(vfs::file_set::FileSet::new()),
+        );
+        db.set_metadata_listing(
+            &root.to_string_lossy(),
+            ide_db::metadata::MetadataListingData {
+                entries: vec![ide_db::metadata::MdoEntry {
+                    kind: bsl_metadata::MdoType::Task,
+                    name: "Work".into(),
+                    main: task_fid,
+                    predefined: None,
+                }],
+                ..ide_db::metadata::MetadataListingData::default()
+            },
+        );
+        let req = ReferencesRequest {
+            anchor: crate::ReferenceAnchor::Position { file_id: task_fid, line: 0, column: 0 },
+            anchor_files: None,
+            area: crate::ReferenceArea { files: None },
+            kinds: None,
+            include_declaration: true,
+            max_files: 100,
+        };
+        let by_name_res = by_name(&db, "Task.Work.Координатор", &req).unwrap();
+        let at_res =
+            at(&db, task_fid, TextSize::from(task_mdo.find("Координатор").unwrap() as u32), &req)
+                .unwrap();
+        assert!(by_name_res.hits.iter().any(|h| h.file_id == task_fid));
+        assert!(at_res.hits.iter().any(|h| h.file_id == task_fid));
+    }
+
+    #[test]
+    fn edt_nested_child_subsystem_respects_parent_branch() {
+        let mut db = RootDatabaseImpl::new();
+        let root = std::path::PathBuf::from("/edt-sub");
+        db.set_all_config_paths(vec![(None, root.clone())], None);
+        db.use_prepared_metadata_inputs();
+        let a_fid = FileId::from_raw(1);
+        let b_fid = FileId::from_raw(2);
+        let x_fid = FileId::from_raw(3);
+        let a_xml = "<m:Subsystem xmlns:m='http://g5.1c.ru/v8/dt/metadata/mdclass' uuid='10000000-0000-0000-0000-000000000001'><name>A</name><subsystems>X</subsystems></m:Subsystem>";
+        let b_xml = "<m:Subsystem xmlns:m='http://g5.1c.ru/v8/dt/metadata/mdclass' uuid='10000000-0000-0000-0000-000000000002'><name>B</name><subsystems>X</subsystems></m:Subsystem>";
+        let x_xml = "<m:Subsystem xmlns:m='http://g5.1c.ru/v8/dt/metadata/mdclass' uuid='10000000-0000-0000-0000-000000000003'><name>X</name></m:Subsystem>";
+        let mut meta = vfs::file_set::FileSet::new();
+        for (fid, rel, text) in [
+            (a_fid, "Subsystems/A/A.mdo", a_xml),
+            (b_fid, "Subsystems/B/B.mdo", b_xml),
+            (x_fid, "Subsystems/B/Subsystems/X/X.mdo", x_xml),
+        ] {
+            meta.insert(fid, vfs::VfsPath::new(root.join(rel)));
+            db.set_file_source_root(fid, METADATA_SOURCE_ROOT);
+            db.set_file_text(fid, text);
+        }
+        db.set_source_root(METADATA_SOURCE_ROOT, ide_db::base_db::SourceRoot::new_metadata(meta));
+        db.set_source_root(
+            BSL_SOURCE_ROOT,
+            ide_db::base_db::SourceRoot::new_local(vfs::file_set::FileSet::new()),
+        );
+        db.set_metadata_listing(
+            &root.to_string_lossy(),
+            ide_db::metadata::MetadataListingData {
+                subsystems: vec![
+                    ide_db::metadata::SubsystemEntry { name: "A".into(), main: a_fid },
+                    ide_db::metadata::SubsystemEntry { name: "B".into(), main: b_fid },
+                    ide_db::metadata::SubsystemEntry { name: "X".into(), main: x_fid },
+                ],
+                ..ide_db::metadata::MetadataListingData::default()
+            },
+        );
+        // X is only under B, so cursor on X in A.mdo must not resolve to B/Subsystems/X.
+        assert!(crate::metadata_rename::metadata_target_at(
+            &db,
+            a_fid,
+            TextSize::from(a_xml.find('X').unwrap() as u32),
+        )
+        .is_err());
+        let b_target = crate::metadata_rename::metadata_target_at(
+            &db,
+            b_fid,
+            TextSize::from(b_xml.find('X').unwrap() as u32),
+        )
+        .unwrap();
+        assert_eq!(b_target.identity.declaration_file, x_fid);
+
+        // Depth-3 Top -> Middle -> Leaf short <subsystems>Leaf</subsystems> survives prefilter.
+        let top_fid = FileId::from_raw(11);
+        let mid_fid = FileId::from_raw(12);
+        let leaf_fid = FileId::from_raw(13);
+        let top_xml = "<m:Subsystem xmlns:m='http://g5.1c.ru/v8/dt/metadata/mdclass' uuid='20000000-0000-0000-0000-000000000001'><name>Top</name><subsystems>Middle</subsystems></m:Subsystem>";
+        let mid_xml = "<m:Subsystem xmlns:m='http://g5.1c.ru/v8/dt/metadata/mdclass' uuid='20000000-0000-0000-0000-000000000002'><name>Middle</name><subsystems>Leaf</subsystems></m:Subsystem>";
+        let leaf_xml = "<m:Subsystem xmlns:m='http://g5.1c.ru/v8/dt/metadata/mdclass' uuid='20000000-0000-0000-0000-000000000003'><name>Leaf</name></m:Subsystem>";
+        let mut meta2 = vfs::file_set::FileSet::new();
+        for (fid, rel, text) in [
+            (top_fid, "Subsystems/Top/Top.mdo", top_xml),
+            (mid_fid, "Subsystems/Top/Subsystems/Middle/Middle.mdo", mid_xml),
+            (leaf_fid, "Subsystems/Top/Subsystems/Middle/Subsystems/Leaf/Leaf.mdo", leaf_xml),
+        ] {
+            meta2.insert(fid, vfs::VfsPath::new(root.join(rel)));
+            db.set_file_source_root(fid, METADATA_SOURCE_ROOT);
+            db.set_file_text(fid, text);
+        }
+        db.set_source_root(METADATA_SOURCE_ROOT, ide_db::base_db::SourceRoot::new_metadata(meta2));
+        db.set_metadata_listing(
+            &root.to_string_lossy(),
+            ide_db::metadata::MetadataListingData {
+                subsystems: vec![
+                    ide_db::metadata::SubsystemEntry { name: "Top".into(), main: top_fid },
+                    ide_db::metadata::SubsystemEntry { name: "Middle".into(), main: mid_fid },
+                    ide_db::metadata::SubsystemEntry { name: "Leaf".into(), main: leaf_fid },
+                ],
+                ..ide_db::metadata::MetadataListingData::default()
+            },
+        );
+        let req = ReferencesRequest {
+            anchor: crate::ReferenceAnchor::Position { file_id: mid_fid, line: 0, column: 0 },
+            anchor_files: None,
+            area: crate::ReferenceArea { files: None },
+            kinds: None,
+            include_declaration: false,
+            max_files: 100,
+        };
+        let deep_refs =
+            by_name(&db, "Subsystem.Top.Subsystem.Middle.Subsystem.Leaf", &req).unwrap();
+        assert!(deep_refs.hits.iter().any(|h| h.file_id == mid_fid));
+
+        // Canonicalized root differs from configured root: nested subsystem hierarchy stays intact
+        // and does not flatten Leaf to top-level.
+        let symlink_root = std::path::PathBuf::from("/virtual/edt-symlink");
+        let mut snap = ide_db::metadata::WorkspaceConfigsSnapshot::from_paths(vec![(
+            None,
+            symlink_root.clone(),
+        )]);
+        snap.canonical_paths[0] = root.clone();
+        db.set_workspace_configs_snapshot(snap);
+        db.set_metadata_listing(
+            &symlink_root.to_string_lossy(),
+            ide_db::metadata::MetadataListingData {
+                subsystems: vec![
+                    ide_db::metadata::SubsystemEntry { name: "Top".into(), main: top_fid },
+                    ide_db::metadata::SubsystemEntry { name: "Middle".into(), main: mid_fid },
+                    ide_db::metadata::SubsystemEntry { name: "Leaf".into(), main: leaf_fid },
+                ],
+                ..ide_db::metadata::MetadataListingData::default()
+            },
+        );
+        let canon_target = crate::metadata_rename::metadata_target_at(
+            &db,
+            mid_fid,
+            TextSize::from(mid_xml.find("Leaf").unwrap() as u32),
+        )
+        .unwrap();
+        assert_eq!(canon_target.identity.declaration_file, leaf_fid);
+        let top_leaf = hir::metadata_symbol::MetadataSymbolPath {
+            owner_kind: bsl_metadata::MdoType::Subsystem,
+            owner_name: hir::Name::new("Leaf"),
+            members: Vec::new(),
+        };
+        assert!(hir::metadata_symbol::MetadataIdentityResolver::metadata_identity(
+            &db, mid_fid, &top_leaf
+        )
+        .is_err());
+        assert!(by_name(&db, "Subsystem.Leaf", &req).unwrap().hits.is_empty());
+    }
 }

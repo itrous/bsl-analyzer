@@ -18,6 +18,7 @@ const JOURNAL_CAPACITY: usize = 64;
 pub enum DiskFileState {
     Readable { revision: u64 },
     Unreadable,
+    ProtectedBinary,
     Deleted,
 }
 
@@ -468,7 +469,9 @@ impl WorkspaceBackend {
                 let file_state = db.try_file_revision_input(file_id).map_or(
                     DiskFileState::Unreadable,
                     |revision| {
-                        if revision.unreadable(db) {
+                        if revision.protected(db) {
+                            DiskFileState::ProtectedBinary
+                        } else if revision.unreadable(db) {
                             DiskFileState::Unreadable
                         } else {
                             DiskFileState::Readable { revision: revision.revision(db) }
@@ -493,7 +496,9 @@ impl WorkspaceBackend {
                 let file_state = db.try_file_revision_input(file_id).map_or(
                     DiskFileState::Unreadable,
                     |revision| {
-                        if revision.unreadable(db) {
+                        if revision.protected(db) {
+                            DiskFileState::ProtectedBinary
+                        } else if revision.unreadable(db) {
                             DiskFileState::Unreadable
                         } else {
                             DiskFileState::Readable { revision: revision.revision(db) }
@@ -553,7 +558,9 @@ impl WorkspaceSnapshot {
                     file_id,
                     path: path.clone(),
                     root_id: id,
-                    state: if revision.unreadable(db) {
+                    state: if revision.protected(db) {
+                        DiskFileState::ProtectedBinary
+                    } else if revision.unreadable(db) {
                         DiskFileState::Unreadable
                     } else {
                         DiskFileState::Readable { revision: revision.revision(db) }
@@ -1053,6 +1060,7 @@ pub(crate) fn source_for_state(state: DiskFileState) -> BatchTextSource {
     match state {
         DiskFileState::Readable { revision } => BatchTextSource::DiskRevision(revision),
         DiskFileState::Unreadable => BatchTextSource::Unreadable,
+        DiskFileState::ProtectedBinary => BatchTextSource::ProtectedBinary,
         DiskFileState::Deleted => BatchTextSource::Deleted,
     }
 }

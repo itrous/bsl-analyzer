@@ -27,6 +27,7 @@ pub struct BodyContext<'a> {
     decl: OnceLock<Option<Arc<MethodDecl>>>,
     line_index: OnceLock<Arc<line_index::LineIndex>>,
     platform_global_calls: OnceLock<rustc_hash::FxHashSet<hir::ExprId>>,
+    user_call_modules: OnceLock<rustc_hash::FxHashMap<LocalRange, ModuleId>>,
     replacement_applicabilities:
         RefCell<rustc_hash::FxHashMap<String, hir::ReplacementApplicability>>,
 }
@@ -57,6 +58,7 @@ impl<'a> BodyContext<'a> {
             decl: OnceLock::new(),
             line_index: OnceLock::new(),
             platform_global_calls: OnceLock::new(),
+            user_call_modules: OnceLock::new(),
             replacement_applicabilities: RefCell::new(Default::default()),
         }
     }
@@ -201,6 +203,12 @@ impl<'a> BodyContext<'a> {
         self.platform_global_calls.get_or_init(|| {
             self.analysis.provider().unshadowed_platform_global_calls(self.file_id, self.owner)
         })
+    }
+
+    /// Callee ranges in this body resolved by inference to a user method, paired with that
+    /// method's declaring module.
+    pub fn user_call_modules(&self) -> &rustc_hash::FxHashMap<LocalRange, ModuleId> {
+        self.user_call_modules.get_or_init(|| self.infer().user_call_modules(self.source_map()))
     }
 
     /// Proven value transfers keyed by the whole call expression in this body.

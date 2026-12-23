@@ -243,6 +243,99 @@ fn runtime_hbk_8_5_4_corpus_loads_cleanly_with_shipped_overlays() {
     assert!(!removed.is_removed_in(Some("8.3.27")));
 }
 
+/// Writable properties the help of an installed platform marks «Только чтение»
+/// while the built-in facts carry them right. The overlay is applied to both
+/// corpora, so these entries correct nothing here and are still needed there.
+const READONLY_MARKS_WRONG_IN_THE_HELP_ONLY: &[(&str, &str)] = &[
+    ("FormButton", "СочетаниеКлавиш"),
+    ("FormTable", "АвтоОтметкаНезаполненного"),
+    ("ColorChooseDialog", "Цвет"),
+    ("PlannerItem", "ЗначенияИзмерений"),
+    ("ConfigurationExtension", "ЗащитаОтОпасныхДействий"),
+    ("ConfigurationExtension", "ИспользоватьОсновныеРолиДляВсехПользователей"),
+];
+
+/// Methods that return `Число` and whose help page names no result, again with
+/// the built-in facts right.
+const RESULTS_MISSING_IN_THE_HELP_ONLY: &[(&str, &str)] = &[
+    ("ClientApplicationWindows", "Количество"),
+    ("QuerySchemaOperators", "Индекс"),
+    ("DataSourceDescriptionColumns", "Индекс"),
+    ("ConditionalAppearance", "Индекс"),
+    ("AdditionalIndexes", "Количество"),
+];
+
+/// The one record of `section` that describes `type_name.name`.
+fn the_record<'a>(
+    corpus: &'a mut Value,
+    section: &str,
+    type_name: &str,
+    name: &str,
+) -> &'a mut serde_json::Map<String, Value> {
+    let mut found = corpus[section]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .filter(|record| record["type_name"] == type_name && record["name"] == name);
+    let record = found.next().unwrap_or_else(|| panic!("{type_name}.{name} is in {section}"));
+    assert!(found.next().is_none(), "{type_name}.{name} is one record of {section}");
+    record.as_object_mut().unwrap()
+}
+
+/// With `source = "auto"` an installed platform's own help is served instead of
+/// the built-in facts, and it still has the defects the EDT model does not have.
+/// They are put back here, as they read in the help of 8.3.27.2214: without the
+/// entries every user with a platform installed gets false reports on these
+/// members, while a run on the built-in facts stays clean.
+#[test]
+fn the_shipped_corrections_reach_the_help_of_an_installed_platform() {
+    use bsl_platform::{PlatformHelpOrigin, PlatformSnapshot};
+
+    let mut corpus: Value = serde_json::from_str(FACTS).expect("bundled facts JSON");
+    for (type_name, name) in READONLY_MARKS_WRONG_IN_THE_HELP_ONLY {
+        let previous = the_record(&mut corpus, "properties", type_name, name)
+            .insert("is_readonly".to_owned(), Value::Bool(true));
+        assert_ne!(previous, Some(Value::Bool(true)), "{type_name}.{name} is right in the facts");
+    }
+    for (type_name, name) in RESULTS_MISSING_IN_THE_HELP_ONLY {
+        let previous = the_record(&mut corpus, "methods", type_name, name).remove("return_type");
+        assert_eq!(
+            previous,
+            Some(Value::from("Число")),
+            "{type_name}.{name} is right in the facts"
+        );
+    }
+    // Control: the same mark on a property no entry names has to survive.
+    the_record(&mut corpus, "properties", "ConfigurationExtension", "БезопасныйРежим")
+        .insert("is_readonly".to_owned(), Value::Bool(true));
+
+    let snapshot = PlatformSnapshot::from_corpus_json(&serde_json::to_vec(&corpus).unwrap())
+        .expect("the corpus must decode with the shipped overlays");
+    let data = PlatformData::from_help(PlatformHelp::loaded(
+        PlatformHelpRequest::ExternalPath("hbk-8.3.27.json".into()),
+        snapshot,
+        PlatformHelpOrigin {
+            source: PlatformHelpSourceKind::External,
+            location: Some("hbk-8.3.27.json".into()),
+            platform_version: Some("8.3.27.2214".into()),
+            digest: None,
+        },
+    ));
+
+    for (type_name, name) in READONLY_MARKS_WRONG_IN_THE_HELP_ONLY {
+        assert!(!data.get_property(type_name, name).unwrap().is_readonly, "{type_name}.{name}");
+    }
+    for (type_name, name) in RESULTS_MISSING_IN_THE_HELP_ONLY {
+        assert_eq!(
+            data.get_method(type_name, name).unwrap().return_type.as_deref(),
+            Some("Число"),
+            "{type_name}.{name}"
+        );
+    }
+    assert!(data.get_property("ConfigurationExtension", "БезопасныйРежим").unwrap().is_readonly);
+    assert_eq!(data.get_method("UserWorkFavorites", "Количество").unwrap().return_type, None);
+}
+
 #[test]
 fn the_built_in_facts_serve_signatures_without_texts() {
     let help = PlatformHelp::without_io(&PlatformHelpRequest::Bundled).unwrap();
@@ -545,7 +638,7 @@ fn the_curated_overlays_reach_the_built_in_facts() {
     assert_eq!(data.get_type_properties("ValueTable").len(), 2);
     assert!(data.get_method("ТаблицаЗначений", "Прочитать").is_none());
 
-    // Methods whose extracted record carries `Число` in EDT (previously missing in HBK).
+    // Methods whose record carries `Число` in the EDT model and no result in the help.
     for (id, english, russian, method) in [
         (932, "ClientApplicationWindows", "ОкнаКлиентскогоПриложения", "Количество"),
         (5491, "QuerySchemaOperators", "ОператорыСхемыЗапроса", "Индекс"),
@@ -1121,9 +1214,10 @@ fn the_form_extension_families_of_the_corpus_are_pinned() {
 /// whose extracted flag it changes: a correction of an absent property is skipped
 /// at load time (older corpora lack newer properties), so a misspelt or stale entry
 /// would otherwise go unnoticed, and an entry restating the extracted flag would
-/// correct nothing.
+/// correct nothing - unless it is there for the help of an installed platform, which
+/// [`READONLY_MARKS_WRONG_IN_THE_HELP_ONLY`] says by name.
 #[test]
-fn every_readonly_correction_changes_a_built_in_property() {
+fn every_readonly_correction_changes_a_built_in_property_or_is_listed_for_the_help() {
     let overlays: Value =
         serde_json::from_str(include_str!("../data/platform_overlays.json")).unwrap();
     let facts: Value = serde_json::from_str(FACTS).unwrap();
@@ -1154,10 +1248,11 @@ fn every_readonly_correction_changes_a_built_in_property() {
             })
             .collect();
         assert_eq!(extracted.len(), 1, "{type_name}.{property_name}: one extracted property");
+        let help_only = READONLY_MARKS_WRONG_IN_THE_HELP_ONLY.contains(&(type_name, property_name));
         assert_eq!(
             extracted[0]["is_readonly"].as_bool().unwrap_or(false),
-            !corrected,
-            "{type_name}.{property_name}: the extracted flag is the one the entry corrects"
+            if help_only { corrected } else { !corrected },
+            "{type_name}.{property_name}: the entry corrects the built-in flag, or is listed as needed by the help only"
         );
         for name in [&extracted[0]["name"], &extracted[0]["english_name"]] {
             let name = name.as_str().unwrap();

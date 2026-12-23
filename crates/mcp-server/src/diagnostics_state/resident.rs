@@ -88,7 +88,7 @@ fn retire_registration(
 /// indistinguishable from one that never left — and the short path would leave it
 /// with an id no `path_for_file` can resolve. Every step is idempotent, so paying the
 /// whole sequence costs nothing but is safe on the case that cannot be detected.
-pub(super) type HoleRetry = (Vec<(String, Option<u64>)>, Vec<String>, bool);
+pub(super) type HoleRetry = (Vec<(String, Option<u64>)>, Vec<String>, Vec<(String, u64)>, bool);
 
 pub(super) fn retry_resident_holes(
     resident: &mut DiagnosticsResident,
@@ -120,6 +120,8 @@ pub(super) fn retry_resident_holes(
 
     enum HoleProbe {
         Healed { key: String, text: String, fp: u64 },
+        AdmitProtected { key: String, fp: u64 },
+        Reclassified { key: String, protected: bool, fp: u64 },
         Vanished { key: String, origin: HoleOrigin },
     }
     // Preflight every read without waiting for a pause: a pause beginning between the
@@ -135,11 +137,35 @@ pub(super) fn retry_resident_holes(
                 if origin == HoleOrigin::Pending && !config_is_current {
                     continue;
                 }
-                let Ok(text) = String::from_utf8(bytes) else { continue };
-                let fp = crate::graph::scan::fingerprint_of_bytes(text.as_bytes());
-                probes.push(HoleProbe::Healed { key, text, fp });
+                match String::from_utf8(bytes) {
+                    Ok(text) => {
+                        let fp = crate::graph::scan::fingerprint_of_bytes(text.as_bytes());
+                        probes.push(HoleProbe::Healed { key, text, fp });
+                    }
+                    Err(utf8_err) => {
+                        let raw = utf8_err.as_bytes();
+                        let protected = bsl_metadata::source_layout::is_protected_module_bytes(raw);
+                        let fp = crate::graph::scan::fingerprint_of_bytes(raw);
+                        if origin == HoleOrigin::Pending {
+                            if protected {
+                                probes.push(HoleProbe::AdmitProtected { key, fp });
+                            }
+                        } else if let Some(fid) = resident
+                            .vfs
+                            .with_write(|vfs| vfs.file_id(&VfsPath::new(PathBuf::from(&key))))
+                        {
+                            if base_db::SourceDatabase::file_is_protected(
+                                resident.db.database(),
+                                fid,
+                            ) != protected
+                            {
+                                probes.push(HoleProbe::Reclassified { key, protected, fp });
+                            }
+                        }
+                    }
+                }
             }
-            Ok(None) => return (Vec::new(), Vec::new(), false),
+            Ok(None) => return (Vec::new(), Vec::new(), Vec::new(), false),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 probes.push(HoleProbe::Vanished { key, origin });
             }
@@ -147,6 +173,7 @@ pub(super) fn retry_resident_holes(
         }
     }
 
+    let mut reclassified = Vec::new();
     let effects = {
         let vfs = &resident.vfs;
         let db = &mut resident.db;
@@ -177,6 +204,33 @@ pub(super) fn retry_resident_holes(
                         source: Some(BatchTextSource::DiskOwned(text)),
                     });
                 }
+                HoleProbe::AdmitProtected { key, fp } => {
+                    let vfs_path = VfsPath::new(PathBuf::from(&key));
+                    let file_id = vfs.with_write(|vfs| vfs.alloc_file_id(vfs_path.clone()));
+                    by_path.remove(&key);
+                    holes.insert(key.clone(), HoleOrigin::Admitted);
+                    reclassified.push((key, fp));
+                    return Some(SourceBatchChange::Upsert {
+                        file_id,
+                        path: vfs_path,
+                        source: Some(BatchTextSource::ProtectedBinary),
+                    });
+                }
+                HoleProbe::Reclassified { key, protected, fp } => {
+                    let vfs_path = VfsPath::new(PathBuf::from(&key));
+                    if let Some(file_id) = vfs.with_write(|vfs| vfs.file_id(&vfs_path)) {
+                        reclassified.push((key, fp));
+                        return Some(SourceBatchChange::Upsert {
+                            file_id,
+                            path: vfs_path,
+                            source: Some(if protected {
+                                BatchTextSource::ProtectedBinary
+                            } else {
+                                BatchTextSource::Unreadable
+                            }),
+                        });
+                    }
+                }
             }
         });
         apply_source_batch(db.database_mut(), crate::graph::input::GRAPH_SOURCE_ROOT, changes)
@@ -191,6 +245,7 @@ pub(super) fn retry_resident_holes(
         .iter()
         .map(|(key, _)| key)
         .chain(&vanished)
+        .chain(reclassified.iter().map(|(key, _)| key))
         .map(PathBuf::from)
         .filter(|p| project_model::is_substrate_listed_body_path(p))
         .collect();
@@ -201,9 +256,10 @@ pub(super) fn retry_resident_holes(
     let mut paths = effects.affected_paths;
     paths.extend(healed.iter().map(|(key, _)| PathBuf::from(key)));
     paths.extend(vanished.iter().map(PathBuf::from));
+    paths.extend(reclassified.iter().map(|(key, _)| PathBuf::from(key)));
     resident.db.publish_change(effects.changed_file_ids, paths, false);
 
-    (healed, vanished, metadata_refreshed)
+    (healed, vanished, reclassified, metadata_refreshed)
 }
 
 /// Whether a hole's path was already admitted into the resident that owns it.
@@ -1778,18 +1834,6 @@ fn batch_needs_rebuild(
     })
 }
 
-fn read_disk_text_unless_paused_aliased(
-    canonical: &Path,
-    walked: &Path,
-) -> std::io::Result<Option<String>> {
-    match stdx::read_gate::read_unless_paused_aliased(canonical, walked)? {
-        Some(bytes) => String::from_utf8(bytes)
-            .map(Some)
-            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error)),
-        None => Ok(None),
-    }
-}
-
 /// Outcome of reconciling one drift batch into the resident.
 #[derive(Debug, PartialEq)]
 pub(super) enum ApplyResidentOutcome {
@@ -1803,10 +1847,11 @@ pub(super) enum ApplyResidentOutcome {
 
 enum PreparedFile {
     Add { path: String, revision: u64 },
+    AddProtected { path: String },
     AddHole { path: String },
     Remove { path: String },
     Modify { path: String, file_id: FileId, revision: u64 },
-    ModifyUnreadable { path: String, file_id: FileId },
+    ModifyUnreadable { path: String, file_id: FileId, protected: bool },
 }
 
 /// Apply drifted XML metadata + modified BSL bodies to the resident under an
@@ -1894,17 +1939,31 @@ pub(super) fn apply_resident_changes(
         let walked = all_aliases.get(path).map(PathBuf::as_path).unwrap_or(Path::new(path));
         // Read BEFORE interning: a pending unreadable path has no FileId or FileSet entry, and
         // its next attempt still passes the admission gate.
-        match read_disk_text_unless_paused_aliased(Path::new(path), walked) {
-            Ok(Some(text)) => {
-                let applied = crate::graph::scan::fingerprint_of_bytes(text.as_bytes());
-                if fp_of(path) != Some(applied) {
-                    read_past_scan.push((path.clone(), Some(applied)));
+        match stdx::read_gate::read_unless_paused_aliased(Path::new(path), walked) {
+            Ok(Some(bytes)) => match String::from_utf8(bytes) {
+                Ok(text) => {
+                    let applied = crate::graph::scan::fingerprint_of_bytes(text.as_bytes());
+                    if fp_of(path) != Some(applied) {
+                        read_past_scan.push((path.clone(), Some(applied)));
+                    }
+                    prepared.push(PreparedFile::Add {
+                        path: path.clone(),
+                        revision: base_db::content_revision(&text),
+                    });
                 }
-                prepared.push(PreparedFile::Add {
-                    path: path.clone(),
-                    revision: base_db::content_revision(&text),
-                });
-            }
+                Err(utf8_err) => {
+                    let raw = utf8_err.as_bytes();
+                    let applied = crate::graph::scan::fingerprint_of_bytes(raw);
+                    if fp_of(path) != Some(applied) {
+                        read_past_scan.push((path.clone(), Some(applied)));
+                    }
+                    if bsl_metadata::source_layout::is_protected_module_bytes(raw) {
+                        prepared.push(PreparedFile::AddProtected { path: path.clone() });
+                    } else {
+                        prepared.push(PreparedFile::AddHole { path: path.clone() });
+                    }
+                }
+            },
             Ok(None) => return ApplyResidentOutcome::Deferred,
             Err(_) => prepared.push(PreparedFile::AddHole { path: path.clone() }),
         }
@@ -1917,27 +1976,124 @@ pub(super) fn apply_resident_changes(
         if stats.get(path).copied() == Some(fp) {
             continue;
         }
-        let Some(&file_id) = resident.by_path.get(path) else {
-            // `batch_needs_rebuild` admitted only bodies this batch or the resident holds, so
-            // a body missing from `by_path` is a hole.
-            assert!(resident.holes.contains_key(path), "batch preflight admitted an unknown path");
-            continue;
-        };
         let walked = all_aliases.get(path).map(PathBuf::as_path).unwrap_or(Path::new(path));
-        match read_disk_text_unless_paused_aliased(Path::new(path), walked) {
-            Ok(Some(text)) => {
-                let applied = crate::graph::scan::fingerprint_of_bytes(text.as_bytes());
-                if applied != fp {
-                    read_past_scan.push((path.clone(), Some(applied)));
+        if let Some(&file_id) = resident.by_path.get(path) {
+            match stdx::read_gate::read_unless_paused_aliased(Path::new(path), walked) {
+                Ok(Some(bytes)) => match String::from_utf8(bytes) {
+                    Ok(text) => {
+                        let applied = crate::graph::scan::fingerprint_of_bytes(text.as_bytes());
+                        if applied != fp {
+                            read_past_scan.push((path.clone(), Some(applied)));
+                        }
+                        prepared.push(PreparedFile::Modify {
+                            path: path.clone(),
+                            file_id,
+                            revision: base_db::content_revision(&text),
+                        });
+                    }
+                    Err(utf8_err) => {
+                        let raw = utf8_err.as_bytes();
+                        let applied = crate::graph::scan::fingerprint_of_bytes(raw);
+                        if applied != fp {
+                            read_past_scan.push((path.clone(), Some(applied)));
+                        }
+                        let protected = bsl_metadata::source_layout::is_protected_module_bytes(raw);
+                        prepared.push(PreparedFile::ModifyUnreadable {
+                            path: path.clone(),
+                            file_id,
+                            protected,
+                        });
+                    }
+                },
+                Ok(None) => return ApplyResidentOutcome::Deferred,
+                Err(_) => {
+                    prepared.push(PreparedFile::ModifyUnreadable {
+                        path: path.clone(),
+                        file_id,
+                        protected: false,
+                    });
                 }
-                prepared.push(PreparedFile::Modify {
-                    path: path.clone(),
-                    file_id,
-                    revision: base_db::content_revision(&text),
-                });
             }
-            Ok(None) => return ApplyResidentOutcome::Deferred,
-            Err(_) => prepared.push(PreparedFile::ModifyUnreadable { path: path.clone(), file_id }),
+            continue;
+        }
+        // `batch_needs_rebuild` admitted only bodies this batch or the resident holds, so
+        // a body missing from `by_path` is a hole. Respect `HoleOrigin`: only `Admitted`
+        // holes reuse their VFS FileId; `Pending` holes must be freshly admitted on heal
+        // or V8 protection without trusting any stale pre-delete VFS entry.
+        let origin = *resident.holes.get(path).expect("batch preflight admitted an unknown path");
+        match origin {
+            HoleOrigin::Admitted => {
+                let Some(file_id) =
+                    resident.vfs.with_write(|vfs| vfs.file_id(&VfsPath::new(PathBuf::from(path))))
+                else {
+                    continue;
+                };
+                match stdx::read_gate::read_unless_paused_aliased(Path::new(path), walked) {
+                    Ok(Some(bytes)) => match String::from_utf8(bytes) {
+                        Ok(text) => {
+                            let applied = crate::graph::scan::fingerprint_of_bytes(text.as_bytes());
+                            if applied != fp {
+                                read_past_scan.push((path.clone(), Some(applied)));
+                            }
+                            prepared.push(PreparedFile::Modify {
+                                path: path.clone(),
+                                file_id,
+                                revision: base_db::content_revision(&text),
+                            });
+                        }
+                        Err(utf8_err) => {
+                            let raw = utf8_err.as_bytes();
+                            let applied = crate::graph::scan::fingerprint_of_bytes(raw);
+                            if applied != fp {
+                                read_past_scan.push((path.clone(), Some(applied)));
+                            }
+                            let protected =
+                                bsl_metadata::source_layout::is_protected_module_bytes(raw);
+                            prepared.push(PreparedFile::ModifyUnreadable {
+                                path: path.clone(),
+                                file_id,
+                                protected,
+                            });
+                        }
+                    },
+                    Ok(None) => return ApplyResidentOutcome::Deferred,
+                    Err(_) => {
+                        prepared.push(PreparedFile::ModifyUnreadable {
+                            path: path.clone(),
+                            file_id,
+                            protected: false,
+                        });
+                    }
+                }
+            }
+            HoleOrigin::Pending => {
+                match stdx::read_gate::read_unless_paused_aliased(Path::new(path), walked) {
+                    Ok(Some(bytes)) => match String::from_utf8(bytes) {
+                        Ok(text) => {
+                            let applied = crate::graph::scan::fingerprint_of_bytes(text.as_bytes());
+                            if applied != fp {
+                                read_past_scan.push((path.clone(), Some(applied)));
+                            }
+                            prepared.push(PreparedFile::Add {
+                                path: path.clone(),
+                                revision: base_db::content_revision(&text),
+                            });
+                        }
+                        Err(utf8_err) => {
+                            let raw = utf8_err.as_bytes();
+                            let applied = crate::graph::scan::fingerprint_of_bytes(raw);
+                            if applied != fp {
+                                read_past_scan.push((path.clone(), Some(applied)));
+                            }
+                            if bsl_metadata::source_layout::is_protected_module_bytes(raw) {
+                                prepared.push(PreparedFile::AddProtected { path: path.clone() });
+                            }
+                        }
+                    },
+                    Ok(None) => return ApplyResidentOutcome::Deferred,
+                    Err(_) => {}
+                }
+            }
         }
     }
     // The reads above can take time; a pause that began after the last one must still
@@ -1970,11 +2126,32 @@ pub(super) fn apply_resident_changes(
                     // cannot displace another id.
                     let file_id = vfs.with_write(|vfs| vfs.alloc_file_id(vfs_path.clone()));
                     by_path.insert(path.clone(), file_id);
-                    holes.remove(path.as_str());
+                    if holes.remove(path.as_str()).is_some() {
+                        moved = true;
+                        changed_membership_paths.push(PathBuf::from(&path));
+                    }
                     source_changes.push(SourceBatchChange::Upsert {
                         file_id,
                         path: vfs_path,
                         source: Some(BatchTextSource::DiskRevision(revision)),
+                    });
+                }
+                PreparedFile::AddProtected { path } => {
+                    let vfs_path = VfsPath::new(path.clone());
+                    let file_id = vfs.with_write(|vfs| vfs.alloc_file_id(vfs_path.clone()));
+                    by_path.remove(&path);
+                    let newly_admitted = !matches!(
+                        holes.insert(path.clone(), HoleOrigin::Admitted),
+                        Some(HoleOrigin::Admitted)
+                    );
+                    moved |= newly_admitted;
+                    if newly_admitted {
+                        changed_membership_paths.push(PathBuf::from(&path));
+                    }
+                    source_changes.push(SourceBatchChange::Upsert {
+                        file_id,
+                        path: vfs_path,
+                        source: Some(BatchTextSource::ProtectedBinary),
                     });
                 }
                 PreparedFile::AddHole { path } => {
@@ -2006,13 +2183,17 @@ pub(super) fn apply_resident_changes(
                     }
                 }
                 PreparedFile::Modify { path, file_id, revision } => {
+                    if holes.remove(&path).is_some() {
+                        by_path.insert(path.clone(), file_id);
+                        changed_membership_paths.push(PathBuf::from(&path));
+                    }
                     source_changes.push(SourceBatchChange::Upsert {
                         file_id,
                         path: VfsPath::new(PathBuf::from(path)),
                         source: Some(BatchTextSource::DiskRevision(revision)),
                     });
                 }
-                PreparedFile::ModifyUnreadable { path, file_id } => {
+                PreparedFile::ModifyUnreadable { path, file_id, protected } => {
                     // Keep the FileSet registration but mark the body unreadable; this
                     // preserves the admitted module identity during retries.
                     by_path.remove(&path);
@@ -2021,7 +2202,11 @@ pub(super) fn apply_resident_changes(
                     source_changes.push(SourceBatchChange::Upsert {
                         file_id,
                         path: VfsPath::new(PathBuf::from(path)),
-                        source: Some(BatchTextSource::Unreadable),
+                        source: Some(if protected {
+                            BatchTextSource::ProtectedBinary
+                        } else {
+                            BatchTextSource::Unreadable
+                        }),
                     });
                 }
             }
@@ -2046,6 +2231,7 @@ pub(super) fn apply_resident_changes(
         .iter()
         .chain(removed_bsl)
         .map(PathBuf::from)
+        .chain(changed_membership_paths.iter().cloned())
         .filter(|p| project_model::is_substrate_listed_body_path(p))
         .filter(|p| config_roots.iter().any(|(_, root)| p.starts_with(root)))
         .filter(|p| changed_source_paths.contains(p))

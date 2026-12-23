@@ -107,6 +107,7 @@ pub struct RootDatabaseImpl {
     files: Files,
     disk_file_opener: Option<Arc<dyn base_db::DiskFileOpener>>,
     frozen_file_content: Arc<OnceLock<Arc<base_db::FrozenFileContentSnapshot>>>,
+    pub(crate) frozen_metadata_dir_index: Option<Arc<OnceLock<Arc<metadata::SnapshotDirIndex>>>>,
 
     /// Per-config-root revision inputs, keyed by the canonical root path. Shared
     /// across cloned database handles (snapshots) so every handle reads and bumps
@@ -182,6 +183,7 @@ pub struct ReferenceSnapshot<'a> {
     roots: Vec<(base_db::SourceRootId, base_db::SourceRoot)>,
     content: Arc<base_db::FrozenFileContentSnapshot>,
     cache: Arc<GraphConfigCache>,
+    metadata_dir_index: Arc<OnceLock<Arc<metadata::SnapshotDirIndex>>>,
 }
 
 impl ReferenceSnapshot<'_> {
@@ -220,6 +222,7 @@ impl ReferenceSnapshot<'_> {
             RootDatabaseImpl::new_inner_with_parent(false, Some(source.cancellation_token()));
         db.disk_file_opener.clone_from(&source.disk_file_opener);
         db.set_frozen_file_content(Arc::clone(&self.content));
+        db.frozen_metadata_dir_index = Some(Arc::clone(&self.metadata_dir_index));
         db.set_graph_config_cache(Arc::clone(&self.cache));
         for (root_id, root) in &self.roots {
             db.set_source_root(*root_id, root.clone());
@@ -286,6 +289,7 @@ impl Clone for RootDatabaseImpl {
             files: self.files.clone(),
             disk_file_opener: self.disk_file_opener.clone(),
             frozen_file_content: Arc::clone(&self.frozen_file_content),
+            frozen_metadata_dir_index: self.frozen_metadata_dir_index.clone(),
             config_revisions: Arc::clone(&self.config_revisions),
             metadata_listings: Arc::clone(&self.metadata_listings),
             metadata_listings_present: Arc::clone(&self.metadata_listings_present),
@@ -316,6 +320,7 @@ impl RootDatabaseImpl {
             let mut revisions = FxHashMap::default();
             let mut texts = FxHashMap::default();
             let mut unreadable = Vec::new();
+            let mut protected = Vec::new();
             for (_, root) in &roots {
                 for file_id in root.iter() {
                     self.unwind_if_revision_cancelled();
@@ -336,15 +341,25 @@ impl RootDatabaseImpl {
                     if self.file_is_unread(file_id) {
                         unreadable.push(file_id);
                     }
+                    if self.file_is_protected(file_id) {
+                        protected.push(file_id);
+                    }
                 }
             }
             let aliases =
                 frozen.map(base_db::FrozenFileContentSnapshot::disk_aliases).unwrap_or_default();
             base_db::FrozenFileContentSnapshot::new(Arc::new(revisions), Arc::new(texts))
                 .with_unreadable_files(unreadable)
+                .with_protected_files(protected)
                 .with_disk_aliases(aliases)
         };
-        ReferenceSnapshot { source: self, roots, content: Arc::new(content), cache: Arc::default() }
+        ReferenceSnapshot {
+            source: self,
+            roots,
+            content: Arc::new(content),
+            cache: Arc::default(),
+            metadata_dir_index: Arc::new(OnceLock::new()),
+        }
     }
 
     pub fn new() -> Self {
@@ -444,6 +459,7 @@ impl RootDatabaseImpl {
             files: Files::new(),
             disk_file_opener: None,
             frozen_file_content: Arc::new(OnceLock::new()),
+            frozen_metadata_dir_index: None,
             config_revisions: Arc::new(DashMap::default()),
             metadata_listings: Arc::new(DashMap::default()),
             metadata_listings_present: Arc::new(AtomicBool::new(false)),
@@ -889,7 +905,7 @@ impl RootDatabaseImpl {
     /// matching rule used by both reads and bumps, so their revision keys always
     /// agree). Reading the workspace config paths records a dependency, so a
     /// workspace reload invalidates every config-dependent query.
-    fn longest_config_root_for_path(&self, path: &Path) -> Option<PathBuf> {
+    pub fn longest_config_root_for_path(&self, path: &Path) -> Option<PathBuf> {
         self.workspace_configs_snapshot()
             .prepared_roots()
             .into_iter()
@@ -1726,17 +1742,21 @@ impl RootDatabaseImpl {
             return self.merged_visible_configuration(file_id)?.resolve_defined_type(name);
         }
 
-        let resolve_in = |listing: Option<metadata::MetadataListingInput>| {
-            listing.and_then(|l| metadata::resolve_defined_type(self, l, name.to_string()))
-        };
-        // Replacement semantics: own extension first, then dependencies from the
-        // closest to the base, the base last.
-        chain_listings
-            .into_iter()
-            .rev()
-            .find_map(resolve_in)
-            .or_else(|| resolve_in(main_listing))
-            .map(|underlying| (*underlying).clone())
+        // Overlay semantics matching `DefinedType::apply_extension_overlay`: any layer with
+        // an explicit type (including an explicit empty `<Type/>` / `<type/>`) replaces the
+        // base, while an adopted overlay with no declared type preserves the inherited type.
+        let mut resolved: Option<bsl_metadata::AttributeType> = None;
+        for listing in main_listing.into_iter().chain(chain_listings.into_iter().flatten()) {
+            let Some((underlying, has_explicit_type)) =
+                metadata::resolve_defined_type_entry(self, listing, name.to_string())
+            else {
+                continue;
+            };
+            if has_explicit_type || resolved.is_none() {
+                resolved = Some((*underlying).clone());
+            }
+        }
+        resolved
     }
 
     /// The common-module counterpart of [`resolve_metadata_object_for_file`]:
@@ -2708,13 +2728,15 @@ impl RootDatabaseImpl {
         roots: Vec<String>,
         name: &str,
     ) -> Option<bsl_metadata::AttributeType> {
-        let mut found = None;
+        let mut found: Option<bsl_metadata::AttributeType> = None;
         for root in roots {
             let Some(listing) = self.metadata_listing(&root) else { continue };
-            if let Some(underlying) =
-                metadata::resolve_defined_type(self, listing, name.to_string())
+            if let Some((underlying, has_explicit_type)) =
+                metadata::resolve_defined_type_entry(self, listing, name.to_string())
             {
-                found = Some((*underlying).clone());
+                if has_explicit_type || found.is_none() {
+                    found = Some((*underlying).clone());
+                }
             }
         }
         found
@@ -2870,7 +2892,86 @@ impl RootDatabaseImpl {
             tracing::warn!(%root, "prepared metadata listing missing; returning empty configuration");
             return Arc::new(bsl_metadata::Configuration::new("Configuration"));
         }
-        metadata::load_configuration_for_inspection(self, path_input)
+        let config = metadata::load_configuration_for_inspection(self, path_input);
+        self.reconcile_common_module_protection(root, path_input, config)
+    }
+
+    fn reconcile_common_module_protection(
+        &self,
+        root: &Path,
+        path_input: metadata::ConfigurationPathInput<'_>,
+        config: Arc<bsl_metadata::Configuration>,
+    ) -> Arc<bsl_metadata::Configuration> {
+        let root_str = path_input.path(self);
+        let Some(listing) = self.metadata_listing(root_str) else {
+            return config;
+        };
+        // Reconcile CommonModule protection and URI indexes with Salsa's live
+        // BSL_SOURCE_ROOT state (O(1) per module via cached `common_module_index`).
+        // Modules without any `.bsl` body FileId (e.g. Designer `Ext/Module.bin`)
+        // return `None` so the disk loader's protection status is preserved.
+        let index = metadata::common_module_index(self, listing);
+        let live_body_state = |name: &str| -> Option<(FileId, bool)> {
+            let body_id =
+                index.lookup_module_file(name).or_else(|| index.lookup_unread_module_file(name))?;
+            Some((body_id, self.file_is_protected(body_id)))
+        };
+        let needs_patch = config.common_modules().iter().any(|cm| {
+            use bsl_metadata::traits::{MdObject, Module};
+            live_body_state(cm.name()).is_some_and(|(_, live)| cm.is_protected() != live)
+        });
+        if !needs_patch {
+            return config;
+        }
+        let root_canonical = std::fs::canonicalize(root).ok();
+        let rel_to_root = |path: &Path| -> Option<String> {
+            let rel = path
+                .strip_prefix(root)
+                .ok()
+                .or_else(|| root_canonical.as_deref().and_then(|c| path.strip_prefix(c).ok()))?;
+            Some(rel.to_string_lossy().replace('\\', "/"))
+        };
+        let logical_body_uri = |name: &str, body_id: FileId| -> Option<String> {
+            // Prefer the logical path derived from the enrolled CommonModule metadata
+            // descriptor (matching the disk loader's URI even when the body file is a
+            // symlink registered by its canonical target), falling back to `body_id`.
+            let from_descriptor = index.lookup(name).and_then(|main_id| {
+                let meta_root = self.try_source_root_input(base_db::METADATA_SOURCE_ROOT)?;
+                let main_path = meta_root.root(self).file_set().path_for_file(&main_id)?.as_path();
+                let logical_body =
+                    if bsl_conventions::has_extension(main_path, bsl_conventions::MDO_EXTENSION) {
+                        main_path
+                            .parent()?
+                            .join(bsl_conventions::ConventionalName::Module.canonical())
+                    } else {
+                        main_path
+                            .with_extension("")
+                            .join(bsl_conventions::ConventionalName::Ext.canonical())
+                            .join(bsl_conventions::ConventionalName::Module.canonical())
+                    };
+                rel_to_root(&logical_body)
+            });
+            from_descriptor.or_else(|| {
+                let path = vfs_helpers::get_file_path(self, body_id)?;
+                rel_to_root(&path)
+            })
+        };
+        let mut patched = (*config).clone();
+        let count = patched.common_modules().len();
+        for idx in 0..count {
+            use bsl_metadata::traits::{MdObject, Module};
+            let (name, was_protected) = {
+                let cm = &patched.common_modules()[idx];
+                (cm.name().to_owned(), cm.is_protected())
+            };
+            if let Some((body_id, live)) = live_body_state(&name) {
+                if was_protected != live {
+                    let next_uri = if live { None } else { logical_body_uri(&name, body_id) };
+                    patched.set_common_module_protection(idx, live, next_uri);
+                }
+            }
+        }
+        Arc::new(patched)
     }
 
     /// Resolve the common module that owns the `Ext/Module.bsl` whose id is
@@ -3069,22 +3170,87 @@ impl RootDatabaseImpl {
             };
             let source_root = self.file_source_root_input(file_id).source_root_id(self);
             let source_root = self.source_root_input(source_root);
-            use bsl_conventions::{ConventionalName as Conv, SegmentMatch as M};
-            for root in [configured, canonical] {
-                let candidate = root
-                    .join(&object.name)
-                    .join(Conv::Ext.canonical())
-                    .join(Conv::ObjectModule.canonical())
-                    .to_string_lossy()
-                    .into_owned();
-                if let Some(file) = base_db::resolve_vfs_path_ci_query(
-                    self,
-                    source_root,
-                    candidate,
-                    &[M::Exact, M::Ci, M::Ci],
-                ) {
-                    bodies.push(file, self.file_is_unread(file));
-                    break;
+            // When the metadata substrate is bootstrapped, derive the body path strictly
+            // from the enrolled external descriptor so (a) non-ASCII Russian collection
+            // casing on disk (`внешниеобработки`) matches verbatim and (b) a leftover
+            // Designer `Name/Ext/ObjectModule.bsl` cannot hijack an active EDT `.mdo` root.
+            let enrolled_main = self
+                .metadata_listing(&configured.to_string_lossy())
+                .or_else(|| self.metadata_listing(&canonical.to_string_lossy()))
+                .and_then(|listing| {
+                    let main_id =
+                        metadata::config_index(self, listing).lookup(mdo_type, &object.name)?.main;
+                    let meta_root = self.try_source_root_input(base_db::METADATA_SOURCE_ROOT)?;
+                    meta_root
+                        .root(self)
+                        .file_set()
+                        .path_for_file(&main_id)
+                        .map(|p| p.as_path().to_path_buf())
+                });
+            let main_path = enrolled_main.or_else(|| {
+                let scoped = bsl_metadata::ScopedFs::new(&snapshot.source_exclusions);
+                bsl_metadata::external_object::external_object_xml(&configured, &scoped).or_else(
+                    || bsl_metadata::external_object::external_object_xml(&canonical, &scoped),
+                )
+            });
+            if let Some(main_path) = main_path {
+                if let Some((candidate_path, modes)) =
+                    bsl_metadata::external_object::external_object_module_path_from_descriptor(
+                        &main_path,
+                    )
+                {
+                    let mut attempts = vec![candidate_path.clone()];
+                    if let Ok(rel) = candidate_path.strip_prefix(&configured) {
+                        attempts.push(canonical.join(rel));
+                    } else if let Ok(rel) = candidate_path.strip_prefix(&canonical) {
+                        attempts.push(configured.join(rel));
+                    }
+                    // Resolve symlinked object/collection directories below the root
+                    // (e.g. `src/ExternalReports/T -> src/physical/T`) where metadata is
+                    // keyed by the logical path and BSL bodies by their canonical path.
+                    for (canon_target, logical_alias) in self.metadata_symlink_aliases().iter() {
+                        if let Ok(rel) = candidate_path.strip_prefix(logical_alias) {
+                            attempts.push(canon_target.join(rel));
+                        }
+                    }
+                    if !self.metadata_snapshot_only() {
+                        if let Ok(canon_cand) = std::fs::canonicalize(&candidate_path) {
+                            attempts.push(canon_cand);
+                        } else if let (Some(parent), Some(file_name)) =
+                            (candidate_path.parent(), candidate_path.file_name())
+                        {
+                            if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+                                attempts.push(canon_parent.join(file_name));
+                            }
+                        }
+                    }
+                    for attempt in attempts {
+                        let candidate = attempt.to_string_lossy().into_owned();
+                        if let Some(file) =
+                            base_db::resolve_vfs_path_ci_query(self, source_root, candidate, modes)
+                        {
+                            bodies.push(file, self.file_is_unread(file));
+                            break;
+                        }
+                    }
+                }
+                return Some(bodies);
+            }
+            'roots: for root in [configured, canonical] {
+                for (candidate_path, modes) in
+                    bsl_metadata::external_object::external_object_module_candidates(
+                        &root,
+                        kind,
+                        &object.name,
+                    )
+                {
+                    let candidate = candidate_path.to_string_lossy().into_owned();
+                    if let Some(file) =
+                        base_db::resolve_vfs_path_ci_query(self, source_root, candidate, modes)
+                    {
+                        bodies.push(file, self.file_is_unread(file));
+                        break 'roots;
+                    }
                 }
             }
             return Some(bodies);
@@ -3156,10 +3322,10 @@ impl RootDatabaseImpl {
                 let readable = index.lookup_module_file(name);
                 let unread = index.lookup_unread_module_file(name);
                 if let Some(fid) = readable {
-                    out.push(fid, false);
+                    out.push(fid, self.file_is_unread(fid));
                 }
                 if let Some(fid) = unread {
-                    out.push(fid, true);
+                    out.push(fid, self.file_is_unread(fid));
                 }
                 if index.lookup(name).is_some() && readable.is_none() && unread.is_none() {
                     out.mark_missing_expected_body();
@@ -3610,8 +3776,17 @@ impl SourceDatabase for RootDatabaseImpl {
         files.set_file_unreadable(self, file_id);
     }
 
+    fn set_file_protected(&mut self, file_id: FileId) {
+        let files = self.files.clone();
+        files.set_file_protected(self, file_id);
+    }
+
     fn file_is_unread(&self, file_id: FileId) -> bool {
         self.files.file_is_unread(self, file_id)
+    }
+
+    fn file_is_protected(&self, file_id: FileId) -> bool {
+        self.files.file_is_protected(self, file_id)
     }
 
     fn parse_snapshot(&self, file_id: FileId) -> Option<base_db::ParseSnapshot> {
@@ -4771,7 +4946,9 @@ impl metadata::MetadataDb for RootDatabaseImpl {
         }
 
         let Some(cache) = &self.graph_config_cache else {
-            return metadata::load_configuration(self, path_input);
+            let config = metadata::load_configuration(self, path_input);
+            let root = PathBuf::from(path_input.path(self));
+            return self.reconcile_common_module_protection(&root, path_input, config);
         };
         let key = PathBuf::from(path_input.path(self));
         if let Some(config) = cache.get(&key) {

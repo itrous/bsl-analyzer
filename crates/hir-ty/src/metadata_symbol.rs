@@ -114,6 +114,12 @@ pub fn metadata_reference_names(
             names.push(Name::new(english));
         }
     };
+    if path.owner_kind == MdoType::Subsystem {
+        if let Some(leaf) = path.members.last() {
+            add(&leaf.name, None);
+        }
+        return names;
+    }
     if let Some(object) =
         resolver.resolve_metadata_object(path.owner_kind, path.owner_name.as_str())
     {

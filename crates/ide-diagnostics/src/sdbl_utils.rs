@@ -70,6 +70,267 @@ pub fn sdbl_dialect_attested(query_text: &str) -> bool {
     false
 }
 
+fn has_cyrillic(text: &str) -> bool {
+    text.chars().any(|ch| matches!(ch, 'А'..='я' | 'Ё' | 'ё'))
+}
+
+fn is_query_table_root_word(word: &str) -> bool {
+    let tokens = tokenize_sdbl(word);
+    tokens.len() == 1 && is_query_table_root(tokens[0].kind)
+}
+
+fn is_non_ident_sdbl_word(word: &str) -> bool {
+    let tokens = tokenize_sdbl(word);
+    tokens.len() == 1 && tokens[0].kind != SdblTokenKind::Ident
+}
+
+fn foreign_region_ranges(query_text: &str) -> Vec<TextRange> {
+    let tokens = tokenize_sdbl(query_text);
+    let mut ranges = Vec::new();
+    let mut region: Option<(ForeignRegion, usize)> = None;
+    let mut offset = 0usize;
+    let mut index = 0usize;
+    while let Some(token) = tokens.get(index) {
+        let next = tokens.get(index + 1);
+        let tok_start = offset;
+        let tok_len = token.text.len();
+        if let Some((open, start)) = region {
+            if open.closes_at(token, next) {
+                let mut end = tok_start + tok_len;
+                let step = open.closer_len();
+                for extra in 1..step {
+                    if let Some(t) = tokens.get(index + extra) {
+                        end += t.text.len();
+                    }
+                }
+                ranges
+                    .push(TextRange::new(TextSize::from(start as u32), TextSize::from(end as u32)));
+                region = None;
+                offset = end;
+                index += step;
+                continue;
+            }
+            offset += tok_len;
+            index += 1;
+            continue;
+        }
+        if let Some(opened) = ForeignRegion::opens_at(token, next) {
+            let step = opened.opener_len();
+            let mut end = tok_start + tok_len;
+            for extra in 1..step {
+                if let Some(t) = tokens.get(index + extra) {
+                    end += t.text.len();
+                }
+            }
+            region = Some((opened, tok_start));
+            offset = end;
+            index += step;
+            continue;
+        }
+        offset += tok_len;
+        index += 1;
+    }
+    if let Some((_, start)) = region {
+        ranges.push(TextRange::new(TextSize::from(start as u32), TextSize::from(offset as u32)));
+    }
+    ranges
+}
+
+fn token_in_foreign_region(tok: &syntax::SyntaxToken, foreign: &[TextRange]) -> bool {
+    if foreign.is_empty() {
+        return false;
+    }
+    let range = tok.text_range();
+    let idx = foreign.partition_point(|r| r.end() <= range.start());
+    foreign.get(idx).is_some_and(|r| r.start() < range.end())
+}
+
+fn starts_with_mdo_dot(node: &SyntaxNode, foreign: &[TextRange]) -> bool {
+    let mut non_trivia = node
+        .descendants_with_tokens()
+        .filter_map(|el| el.into_token())
+        .filter(|tok| !tok.kind().is_trivia() && !token_in_foreign_region(tok, foreign));
+    let Some(first) = non_trivia.next() else { return false };
+    let Some(second) = non_trivia.next() else { return false };
+    second.kind() == SyntaxKind::DOT && is_query_table_root_word(first.text())
+}
+
+/// Whether a parsed SDBL syntax tree contains a genuine 1C query-language construct outside
+/// foreign-SQL regions (`'...'`, `--...`, `/*...*/`, `[...]`, `` `...` ``): a Cyrillic
+/// keyword/builtin/type outside column/alias positions, or a metadata table root in a
+/// table/type/value/`FOR UPDATE`/`REFS` position.
+///
+/// Every positive witness checked here is a non-foreign token that `sdbl_dialect_attested` also
+/// accepts, so two unrelated spans (e.g. a `Task.` column alias plus a `--` comment containing
+/// Cyrillic `и`) can never combine to produce a false attestation.
+pub(crate) fn sdbl_ast_attested(root: &SyntaxNode, query_text: &str) -> bool {
+    let foreign = foreign_region_ranges(query_text);
+    let is_code_tok = |tok: &syntax::SyntaxToken| {
+        !tok.kind().is_trivia() && !token_in_foreign_region(tok, &foreign)
+    };
+    let is_cyrillic_sdbl_kw =
+        |tok: &syntax::SyntaxToken| has_cyrillic(tok.text()) && is_non_ident_sdbl_word(tok.text());
+
+    for node in root.descendants() {
+        match node.kind() {
+            SyntaxKind::SDBL_TABLE_REF => {
+                if starts_with_mdo_dot(&node, &foreign) {
+                    return true;
+                }
+            }
+            SyntaxKind::SDBL_TYPE => {
+                if starts_with_mdo_dot(&node, &foreign)
+                    || node
+                        .children_with_tokens()
+                        .filter_map(|el| el.into_token())
+                        .any(|tok| is_code_tok(&tok) && is_cyrillic_sdbl_kw(&tok))
+                {
+                    return true;
+                }
+            }
+            SyntaxKind::SDBL_FOR_UPDATE => {
+                let tokens: Vec<_> = node
+                    .children_with_tokens()
+                    .filter_map(|el| el.into_token())
+                    .filter(is_code_tok)
+                    .collect();
+                if tokens.iter().take(2).any(is_cyrillic_sdbl_kw)
+                    || tokens.windows(2).any(|pair| {
+                        pair[1].kind() == SyntaxKind::DOT
+                            && is_query_table_root_word(pair[0].text())
+                    })
+                {
+                    return true;
+                }
+            }
+            SyntaxKind::SDBL_REFS_EXPR => {
+                // Valid SDBL `ССЫЛКА` / `REFS` always names a metadata table `<Mdo>.<Name>`,
+                // whereas foreign SQL `SELECT Id Ссылка, Name` recovers an implicit alias into a
+                // bare `SDBL_REFS_EXPR` without a table root.
+                let tokens: Vec<_> = node
+                    .children_with_tokens()
+                    .filter_map(|el| el.into_token())
+                    .filter(is_code_tok)
+                    .collect();
+                if tokens.windows(2).any(|pair| {
+                    pair[1].kind() == SyntaxKind::DOT && is_query_table_root_word(pair[0].text())
+                }) {
+                    return true;
+                }
+            }
+            SyntaxKind::SDBL_FUNCTION_CALL => {
+                let first_tok =
+                    node.children_with_tokens().filter_map(|el| el.into_token()).find(is_code_tok);
+                if let Some(tok) = first_tok {
+                    if is_cyrillic_sdbl_kw(&tok) {
+                        return true;
+                    }
+                    if (tok.text().eq_ignore_ascii_case("VALUE")
+                        || tok.text().eq_ignore_ascii_case("TYPE"))
+                        && node
+                            .children()
+                            .next()
+                            .is_some_and(|arg| starts_with_mdo_dot(&arg, &foreign))
+                    {
+                        return true;
+                    }
+                }
+            }
+            SyntaxKind::SDBL_ALIAS => {
+                let mut non_trivia = node
+                    .children_with_tokens()
+                    .filter_map(|el| el.into_token())
+                    .filter(is_code_tok);
+                if let (Some(first), Some(_)) = (non_trivia.next(), non_trivia.next()) {
+                    if stdx::case::eq_ignore_case(first.text(), "как") {
+                        return true;
+                    }
+                }
+            }
+            SyntaxKind::SDBL_TOP_CLAUSE => {
+                // `SELECT Первые, Name FROM ...` parses `Первые` into `SDBL_TOP_CLAUSE` with a
+                // missing `DECIMAL` / `ERROR` recovery; only a real `ПЕРВЫЕ <N>` attests SDBL.
+                let has_decimal = node
+                    .children_with_tokens()
+                    .filter_map(|el| el.into_token())
+                    .any(|tok| is_code_tok(&tok) && tok.kind() == SyntaxKind::DECIMAL);
+                let has_error = node.children().any(|child| {
+                    matches!(child.kind(), SyntaxKind::ERROR | SyntaxKind::SDBL_ERROR)
+                });
+                if has_decimal
+                    && !has_error
+                    && node
+                        .children_with_tokens()
+                        .filter_map(|el| el.into_token())
+                        .any(|tok| is_code_tok(&tok) && is_cyrillic_sdbl_kw(&tok))
+                {
+                    return true;
+                }
+            }
+            SyntaxKind::SDBL_LIMITATIONS => {
+                // `SELECT Различные, Name FROM ...` or `SELECT Разрешенные, Name FROM ...`
+                // consumes the first column name as a limitation before `,`, leaving `ERROR` or
+                // `COMMA` at the start of `SDBL_FIELD_LIST`; require a real leading field.
+                let valid_following_fields = node.parent().is_some_and(|parent| {
+                    parent.children().find(|c| c.kind() == SyntaxKind::SDBL_FIELD_LIST).is_some_and(
+                        |fields| {
+                            fields
+                                .children_with_tokens()
+                                .find(|el| !el.kind().is_trivia())
+                                .is_some_and(|first| {
+                                    matches!(
+                                        first.kind(),
+                                        SyntaxKind::SDBL_SELECTED_FIELD
+                                            | SyntaxKind::SDBL_ASTERISK_FIELD
+                                    )
+                                })
+                        },
+                    )
+                });
+                if valid_following_fields
+                    && node
+                        .children_with_tokens()
+                        .filter_map(|el| el.into_token())
+                        .any(|tok| is_code_tok(&tok) && is_cyrillic_sdbl_kw(&tok))
+                {
+                    return true;
+                }
+            }
+            SyntaxKind::SDBL_CASE_EXPR => {
+                if node.children().any(|child| child.kind() == SyntaxKind::SDBL_WHEN_CLAUSE)
+                    && node
+                        .children_with_tokens()
+                        .filter_map(|el| el.into_token())
+                        .any(|tok| is_code_tok(&tok) && is_cyrillic_sdbl_kw(&tok))
+                {
+                    return true;
+                }
+            }
+            SyntaxKind::SDBL_COLUMN_REF
+            | SyntaxKind::SDBL_ASTERISK_FIELD
+            | SyntaxKind::SDBL_PARAMETER
+            | SyntaxKind::SDBL_PAREN_EXPR
+            | SyntaxKind::SDBL_INLINE_TABLE_FIELDS
+            | SyntaxKind::SDBL_TEMP_TABLE_NAME
+            | SyntaxKind::SDBL_LITERAL
+            | SyntaxKind::SDBL_MULTI_STRING
+            | SyntaxKind::SDBL_MISSING_ARG
+            | SyntaxKind::SDBL_ERROR
+            | SyntaxKind::ERROR => {}
+            _ => {
+                if node
+                    .children_with_tokens()
+                    .filter_map(|el| el.into_token())
+                    .any(|tok| is_code_tok(&tok) && is_cyrillic_sdbl_kw(&tok))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// A stretch of foreign syntax whose words are data: SDBL has no such form, so its lexer
 /// emits the delimiters as operators or `Error` tokens and the content as plain tokens.
 #[derive(Clone, Copy)]
@@ -168,14 +429,14 @@ pub fn dispatch_simple(
 }
 
 /// Join query packages to source positions by identity: a query without an AST has no package.
-pub(crate) fn sdbl_query_pairs<'a>(
+pub(crate) fn sdbl_query_entries<'a>(
     packages: &'a [(hir::SdblExprId, std::sync::Arc<sdbl_hir::SdblPackage>)],
     queries: &'a [(hir::SdblExprId, syntax::SdblQueryInfo)],
-) -> impl Iterator<Item = (&'a sdbl_hir::SdblPackage, &'a syntax::SdblQueryInfo)> {
+) -> impl Iterator<Item = (hir::SdblExprId, &'a sdbl_hir::SdblPackage, &'a syntax::SdblQueryInfo)> {
     let queries_by_id: rustc_hash::FxHashMap<_, _> =
         queries.iter().map(|(id, query)| (*id, query)).collect();
     packages.iter().filter_map(move |(id, package)| {
-        queries_by_id.get(id).map(|query| (package.as_ref(), *query))
+        queries_by_id.get(id).map(|query| (*id, package.as_ref(), *query))
     })
 }
 
@@ -208,19 +469,6 @@ pub(crate) fn verdict_depends_on_names(diag: &sdbl_hir::SdblDiagnostic) -> bool 
     )
 }
 
-/// Whether the module rewrites the text of this query from itself before it runs, so that the
-/// literal is a template and not the final text.
-pub(crate) fn is_rewritten_text(
-    ctx: &DiagnosticsContext,
-    query_info: &syntax::SdblQueryInfo,
-) -> bool {
-    crate::handlers::query_to_missing_metadata::is_rewritten_from_itself(
-        &ctx.parse().syntax_node(),
-        query_info.bsl_literal_range,
-        &query_info.query_text,
-    )
-}
-
 /// Whether `diag` cannot be trusted because `query_info` is a dynamic concatenation fragment:
 /// - `UnionFieldCountMismatch` needs the complete select lists of every union part;
 /// - `QueryToMissingMetadata` and `UnknownPredefinedValue` whose span reaches the very end of the
@@ -243,6 +491,163 @@ pub(crate) fn suppressed_by_incomplete_fragment(
     }
 }
 
+/// Per-file lazy cache shared across SDBL packages of one module: memoizes
+/// `query_literal_flow_facts` once per enclosing body (`None` means the CFG solver stopped early
+/// due to budget/convergence limits).
+#[derive(Default)]
+pub(crate) struct SdblFileCache {
+    flow_facts: rustc_hash::FxHashMap<
+        hir::DefWithBodyId,
+        Option<std::sync::Arc<rustc_hash::FxHashMap<hir::ExprId, hir::QueryLiteralFlowFacts>>>,
+    >,
+}
+
+impl SdblFileCache {
+    /// Returns `Some(facts)` when the owner's CFG flow analysis converged, or `None` when the
+    /// solver hit its work/iteration budget and could not prove whether the template escaped.
+    fn flow_fact(
+        &mut self,
+        ctx: &DiagnosticsContext,
+        sdbl_id: hir::SdblExprId,
+    ) -> Option<hir::QueryLiteralFlowFacts> {
+        let per_owner = self
+            .flow_facts
+            .entry(sdbl_id.owner)
+            .or_insert_with(|| ctx.query_literal_flow_facts(sdbl_id.owner));
+        per_owner.as_ref().map(|map| map.get(&sdbl_id.expr_id).cloned().unwrap_or_default())
+    }
+}
+
+/// Per-query lazy cache shared across diagnostics of one SDBL package so dialect attestation,
+/// CFG flow facts, and rewrite checks run at most once per query literal.
+#[derive(Default)]
+pub(crate) struct SdblQueryCache {
+    dialect_attested: Option<bool>,
+    flow_fact: Option<Option<hir::QueryLiteralFlowFacts>>,
+    rewritten: Option<bool>,
+}
+
+impl SdblQueryCache {
+    pub(crate) fn is_rewritten(
+        &mut self,
+        ctx: &DiagnosticsContext,
+        query_info: &syntax::SdblQueryInfo,
+    ) -> bool {
+        *self.rewritten.get_or_insert_with(|| {
+            crate::handlers::query_to_missing_metadata::is_rewritten_from_itself(
+                &ctx.parse().syntax_node(),
+                query_info.bsl_literal_range,
+                &query_info.query_text,
+            )
+        })
+    }
+
+    fn flow_fact(
+        &mut self,
+        ctx: &DiagnosticsContext,
+        sdbl_id: hir::SdblExprId,
+        file_cache: &mut SdblFileCache,
+    ) -> Option<&hir::QueryLiteralFlowFacts> {
+        self.flow_fact.get_or_insert_with(|| file_cache.flow_fact(ctx, sdbl_id)).as_ref()
+    }
+
+    fn is_dialect_attested(&mut self, query_info: &syntax::SdblQueryInfo) -> bool {
+        *self.dialect_attested.get_or_insert_with(|| {
+            sdbl_dialect_attested(&query_info.query_text)
+                && query_info
+                    .syntax_node()
+                    .is_some_and(|ast| sdbl_ast_attested(&ast, &query_info.query_text))
+        })
+    }
+}
+
+/// Rule-specific suppression for diagnostics shared by multiple handlers.
+/// `LikeUsage` feeds both `UsingLikeInQuery` (presence of `LIKE`) and `IncorrectUseLikeInQuery`
+/// (pattern shape); only the latter's `Computed` branch depends on the embedded literal being
+/// attested as SDBL and neither incomplete nor a template rewritten before execution.
+pub(crate) fn suppressed_for_rule(
+    code: DiagnosticCode,
+    diag: &sdbl_hir::SdblDiagnostic,
+    sdbl_id: hir::SdblExprId,
+    query_info: &syntax::SdblQueryInfo,
+    ctx: &DiagnosticsContext,
+    cache: &mut SdblQueryCache,
+    file_cache: &mut SdblFileCache,
+) -> bool {
+    if code != DiagnosticCode::IncorrectUseLikeInQuery {
+        return false;
+    }
+    let sdbl_hir::SdblDiagnostic::LikeUsage { range, kind: sdbl_hir::LikeUsageKind::Computed } =
+        diag
+    else {
+        return false;
+    };
+    if query_info.incomplete {
+        return true;
+    }
+    let Some(flow) = cache.flow_fact(ctx, sdbl_id, file_cache) else {
+        return true;
+    };
+    let attested_query_object =
+        flow.is_like_range_attested(u32::from(range.start()), u32::from(range.end()));
+    let rewritten = flow.is_like_range_rewritten(u32::from(range.start()), u32::from(range.end()));
+    let attested = cache.is_dialect_attested(query_info) || attested_query_object;
+    !attested || rewritten
+}
+
+/// Returns `true` when any candidate `Computed` `LIKE` diagnostic (whose mapped BSL range matches
+/// `include_range`, when provided) had its `query_literal_flow_facts` analysis stop (`None`) due
+/// to the solver's budget/iteration limit.
+pub(crate) fn query_text_flow_incomplete(
+    ctx: &DiagnosticsContext,
+    mut include_range: Option<&mut dyn FnMut(syntax::TextRange) -> bool>,
+) -> bool {
+    if ctx.is_disabled_with_metadata(DiagnosticCode::IncorrectUseLikeInQuery) {
+        return false;
+    }
+    let sdbl_hirs = ctx.sdbl_hir_in_file();
+    let sdbl_queries = ctx.all_sdbl_in_file();
+    let mut bsl_source: Option<std::sync::Arc<String>> = None;
+    let mut line_starts: Option<Vec<usize>> = None;
+    let mut file_cache = SdblFileCache::default();
+    for (sdbl_id, sdbl_package, query_info) in sdbl_query_entries(&sdbl_hirs, &sdbl_queries) {
+        if query_info.incomplete {
+            continue;
+        }
+        let computed_ranges: Vec<syntax::TextRange> = sdbl_package
+            .all_diagnostics()
+            .filter_map(|diag| {
+                let sdbl_hir::SdblDiagnostic::LikeUsage {
+                    range,
+                    kind: sdbl_hir::LikeUsageKind::Computed,
+                } = diag
+                else {
+                    return None;
+                };
+                Some(*range)
+            })
+            .collect();
+        if computed_ranges.is_empty() {
+            continue;
+        }
+        let has_included_computed_like = match include_range.as_deref_mut() {
+            None => true,
+            Some(filter) => {
+                let src = bsl_source.get_or_insert_with(|| ctx.file_text());
+                let starts = line_starts.get_or_insert_with(|| build_line_index_shared(src));
+                let mapper = SdblPositionMapper::from_query_info(query_info, src, starts);
+                computed_ranges
+                    .into_iter()
+                    .any(|range| filter(mapper.map_range(range, &query_info.query_text)))
+            }
+        };
+        if has_included_computed_like && file_cache.flow_fact(ctx, sdbl_id).is_none() {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn collect_sdbl_via_dispatch(
     ctx: &DiagnosticsContext,
     code: DiagnosticCode,
@@ -258,18 +663,28 @@ pub fn collect_sdbl_via_dispatch(
     let line_starts = build_line_index_shared(&bsl_source);
 
     let mut diagnostics = Vec::new();
+    let mut file_cache = SdblFileCache::default();
 
-    for (sdbl_package, query_info) in sdbl_query_pairs(&sdbl_hirs, &sdbl_queries) {
+    for (sdbl_id, sdbl_package, query_info) in sdbl_query_entries(&sdbl_hirs, &sdbl_queries) {
         let mapper = SdblPositionMapper::from_query_info(query_info, &bsl_source, &line_starts);
-        let mut rewritten: Option<bool> = None;
+        let mut cache = SdblQueryCache::default();
 
         for hir_diag in sdbl_package.all_diagnostics() {
             if suppressed_by_incomplete_fragment(hir_diag, query_info) {
                 continue;
             }
-            if verdict_depends_on_names(hir_diag)
-                && *rewritten.get_or_insert_with(|| is_rewritten_text(ctx, query_info))
-            {
+            if verdict_depends_on_names(hir_diag) && cache.is_rewritten(ctx, query_info) {
+                continue;
+            }
+            if suppressed_for_rule(
+                code,
+                hir_diag,
+                sdbl_id,
+                query_info,
+                ctx,
+                &mut cache,
+                &mut file_cache,
+            ) {
                 continue;
             }
             dispatch_fn(ctx.config, hir_diag, &mapper, &query_info.query_text, &mut diagnostics);
@@ -300,7 +715,7 @@ pub struct EmbeddedMapper<'a> {
     bsl_literal_line: u32,
     bsl_literal_col: u32,
 
-    line_starts: Vec<usize>,
+    line_starts: std::borrow::Cow<'a, [usize]>,
 
     quote_corrections: Vec<(usize, usize)>,
 
@@ -319,7 +734,7 @@ impl<'a> SdblPositionMapper<'a> {
         let (bsl_literal_line, bsl_literal_col) =
             byte_offset_to_line_col(bsl_source, u32::from(bsl_literal_range.start()));
 
-        let line_starts = build_line_index(bsl_source);
+        let line_starts = std::borrow::Cow::Owned(build_line_index(bsl_source));
 
         Self::Embedded(EmbeddedMapper {
             bsl_source,
@@ -343,7 +758,7 @@ impl<'a> SdblPositionMapper<'a> {
             u32::from(bsl_literal_range.start()),
         );
 
-        let line_starts = line_starts.to_vec();
+        let line_starts = std::borrow::Cow::Borrowed(line_starts);
 
         Self::Embedded(EmbeddedMapper {
             bsl_source,
@@ -680,7 +1095,7 @@ pub(crate) fn for_each_executed_query(
 
 #[cfg(test)]
 mod dialect_tests {
-    use super::{sdbl_dialect_attested, sdbl_query_pairs};
+    use super::{sdbl_dialect_attested, sdbl_query_entries};
 
     #[test]
     fn query_packages_keep_their_positions_when_a_query_has_no_ast() {
@@ -703,8 +1118,8 @@ mod dialect_tests {
             (id(2), info(100u32, "second", Some(parse))),
         ];
         let packages = vec![(id(2), package.clone()), (id(1), package)];
-        let positions: Vec<_> = sdbl_query_pairs(&packages, &queries)
-            .map(|(_, query)| {
+        let positions: Vec<_> = sdbl_query_entries(&packages, &queries)
+            .map(|(_, _, query)| {
                 (query.query_text.as_str(), u32::from(query.bsl_literal_range.start()))
             })
             .collect();
@@ -789,6 +1204,82 @@ mod dialect_tests {
         assert!(sdbl_dialect_attested("SELECT /* note */ Shelf ИЗ Кадры"));
         assert!(sdbl_dialect_attested("SELECT [Shelf] FROM Catalog.Library"));
         assert!(sdbl_dialect_attested("SELECT Сумма - -1 КАК Остаток"));
+    }
+
+    #[test]
+    fn ast_attestation_rejects_foreign_sql_aliases_and_cyrillic_columns() {
+        let ast_attested = |sql: &str| {
+            let parse = parser::parse_sdbl_with_shared_cache(sql);
+            sdbl_dialect_attested(sql) && super::sdbl_ast_attested(&parse.syntax_node(), sql)
+        };
+        assert!(!ast_attested(
+            "SELECT Task.Name FROM Tasks AS Task WHERE Task.Name LIKE UPPER(Task.Pattern)"
+        ));
+        assert!(!ast_attested(
+            "SELECT Задача.Name FROM Tasks AS Задача WHERE Задача.Name LIKE UPPER(Задача.Pattern)"
+        ));
+        assert!(!ast_attested(
+            "SELECT Задача.* FROM Tasks AS Задача WHERE Задача.Name LIKE UPPER(Задача.Pattern)"
+        ));
+        assert!(!ast_attested(
+            "SELECT Name FROM Employees WHERE Истина = 1 AND Name LIKE UPPER(Pattern)"
+        ));
+        assert!(!ast_attested("SELECT A, Task.Name FROM Tasks AS Task"));
+        assert!(!ast_attested(
+            "SELECT E.Дата FROM Employees AS E WHERE E.Name LIKE UPPER(E.Pattern)"
+        ));
+        assert!(!ast_attested(
+            "SELECT Начало, Конец, Общие, Иерархия, Все, Первые, Выбор FROM Events"
+        ));
+        assert!(!ast_attested(
+            "SELECT Name FROM Employees WHERE Name LIKE UPPER(Pattern) AND Есть = 1"
+        ));
+        assert!(!ast_attested(
+            "SELECT Name FROM Employees WHERE Name LIKE UPPER(Pattern) ORDER BY Общие"
+        ));
+        assert!(!ast_attested("SELECT E.Id AS Конец, E.Id AS Дата FROM Employees AS E"));
+        assert!(!ast_attested(
+            "SELECT Id Ссылка, Name FROM Employees WHERE Name LIKE UPPER(Pattern)"
+        ));
+        for sql in [
+            "SELECT Первые, Name FROM Employees WHERE Name LIKE UPPER(Pattern)",
+            "SELECT Различные, Name FROM Employees WHERE Name LIKE UPPER(Pattern)",
+            "SELECT Разрешенные, Name FROM Employees WHERE Name LIKE UPPER(Pattern)",
+        ] {
+            assert!(!ast_attested(sql), "must not attest `{sql}`");
+        }
+        assert!(ast_attested(
+            "SELECT ПЕРВЫЕ 10 Name FROM Employees WHERE Name LIKE UPPER(Pattern)"
+        ));
+        assert!(ast_attested(
+            "SELECT РАЗЛИЧНЫЕ Name FROM Employees WHERE Name LIKE UPPER(Pattern)"
+        ));
+        assert!(ast_attested(
+            "SELECT РАЗРЕШЕННЫЕ Name FROM Employees WHERE Name LIKE UPPER(Pattern)"
+        ));
+        assert!(ast_attested("SELECT A FROM T WHERE A ССЫЛКА Справочник.Книги"));
+        assert!(ast_attested(
+            "SELECT A FROM T WHERE A ССЫЛКА Catalog.Books AND Name LIKE UPPER(Pattern)"
+        ));
+        assert!(!ast_attested(
+            "SELECT Task.Name FROM Tasks AS Task WHERE Task.Name LIKE UPPER(Task.Pattern) -- код и имя"
+        ));
+        assert!(!ast_attested(
+            "SELECT Task.Name FROM Tasks AS Task WHERE (Task.Flags & Флаг) = 1 AND Task.Name LIKE UPPER(Task.Pattern)"
+        ));
+        assert!(ast_attested("SELECT A FROM T WHERE A REFS Catalog.Library"));
+        assert!(ast_attested("SELECT A.X FROM Temp AS A, Catalog.Library AS B"));
+        assert!(ast_attested("SELECT CAST(&Ref AS Catalog.Partners).Name FROM Temp"));
+        assert!(ast_attested("SELECT VALUE(Enum.Status.Open) AS Status"));
+        assert!(ast_attested("SELECT TYPE(Catalog.Goods) FROM T"));
+        assert!(ast_attested("SELECT A FROM T FOR UPDATE Catalog.Goods"));
+        assert!(ast_attested("SELECT СУММА(E.Amount) FROM Employees AS E"));
+        assert!(ast_attested("SELECT ТИП(Справочник.Книги) FROM T"));
+        assert!(ast_attested("SELECT Shelf ShelfCode FROM Library ORDER BY Shelf ИЕРАРХИЯ"));
+        assert!(ast_attested(
+            "SELECT Shelf ShelfCode FROM Library WHERE CAST(Shelf AS СТРОКА(10)) LIKE UPPER(&Mask)"
+        ));
+        assert!(ast_attested("SELECT CAST(Shelf AS ДАТА) FROM Library"));
     }
 
     #[test]

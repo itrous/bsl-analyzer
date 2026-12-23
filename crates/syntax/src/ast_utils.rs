@@ -470,6 +470,17 @@ pub fn significant_tokens(node: &SyntaxNode) -> impl Iterator<Item = SyntaxToken
         .filter(|token| !token.kind().is_trivia())
 }
 
+/// Диапазон узла от первого до последнего значимого (не тривиального) токена.
+pub fn tight_text_range(node: &SyntaxNode) -> crate::TextRange {
+    let mut tokens = significant_tokens(node);
+    let Some(first) = tokens.next() else {
+        return node.text_range();
+    };
+    let start = first.text_range().start();
+    let end = tokens.last().map_or_else(|| first.text_range().end(), |t| t.text_range().end());
+    crate::TextRange::new(start, end)
+}
+
 /// Два узла состоят из одних и тех же значимых токенов, то есть различаются
 /// только тривией.
 pub fn same_significant_tokens(left: &SyntaxNode, right: &SyntaxNode) -> bool {

@@ -105,9 +105,19 @@ pub fn read_disk_text_unless_paused_aliased(
     stdx::read_gate::read_to_string_unless_paused_aliased(canonical, walked)
 }
 
+/// Read raw disk bytes from `canonical` while honouring a pause covering `walked` too.
+pub fn read_disk_bytes_aliased(canonical: &Path, walked: &Path) -> std::io::Result<Vec<u8>> {
+    stdx::read_gate::read_aliased(canonical, walked)
+}
+
+/// Read raw disk bytes from `path` through the pause gate.
+pub fn read_disk_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
+    read_disk_bytes_aliased(path, path)
+}
+
 /// [`read_disk_text`] against `canonical` while honouring a pause covering `walked` too.
 pub fn read_disk_text_aliased(canonical: &Path, walked: &Path) -> std::io::Result<String> {
-    let bytes = stdx::read_gate::read_aliased(canonical, walked)?;
+    let bytes = read_disk_bytes_aliased(canonical, walked)?;
     String::from_utf8(bytes)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
 }

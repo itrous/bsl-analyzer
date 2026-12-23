@@ -61,7 +61,6 @@ crates/hir-ty/src/platform_type_name.rs	xml	1	вне-класса: тег име
 crates/hir-ty/src/subtype.rs	CommonModule	1	вне-класса: имя типа в решётке подтипов
 crates/hir/src/definition.rs	Module	1	вне-класса: отображаемое имя вида определения
 crates/ide-db/src/metadata.rs	CommonModule	1	вне-класса: метка вида модуля в диагностическом логе
-crates/ide-diagnostics/src/handlers/missed_required_parameter.rs	{}/{}/Ext/ManagerModule.bsl	1	конструкция: кандидат разрешается регистронезависимо
 crates/ide-diagnostics/src/handlers/redundant_access_to_object.rs	checkFormModule	1	вне-класса: имя параметра диагностики
 crates/ide-diagnostics/src/handlers/redundant_access_to_object.rs	checkObjectModule	1	вне-класса: имя параметра диагностики
 crates/ide-diagnostics/src/handlers/redundant_access_to_object.rs	checkRecordSetModule	1	вне-класса: имя параметра диагностики
@@ -104,10 +103,16 @@ crates/mcp-server/src/tools/diagnostics/snippet.rs	module	3	вне-класса:
 crates/mcp-server/src/tools/symbol_info.rs	module	2	вне-класса: вид символа
 crates/mcp-server/src/worktree/graph.rs	module	1	вне-класса: поле объекта top_modules в ответе symbol_info
 crates/platform-help/src/installed.rs	bin	1	вне-класса: подкаталог установки платформы с архивами справки
-crates/bsl-metadata/src/rename_xml.rs	Form	1	вне-класса: XML QName корневого элемента управляемой формы
+crates/bsl-metadata/src/inspection_sources.rs	Form	5	вне-класса: вид XML-дескриптора формы, не путь контейнера
+crates/bsl-metadata/src/inspection_sources.rs	forms	1	вне-класса: имя XML-тега EDT, XML регистрозависим
+crates/bsl-metadata/src/rename_xml.rs	Form	2	вне-класса: XML QName корневого элемента управляемой формы
+crates/bsl-metadata/src/rename_xml.rs	baseForm	2	вне-класса: имя XML-элемента исторической формы EDT, не имя файла
+crates/bsl-metadata/src/rename_xml.rs	commands	1	вне-класса: имя XML-тега EDT CommandInterface.cmi, XML регистрозависим
+crates/bsl-metadata/src/source_layout.rs	Form	1	вне-класса: вид XML-дескриптора формы, не путь контейнера
 crates/bsl-metadata/src/rename_xml/properties.rs	CommonModule	2	вне-класса: вид XML декларации метаданных в контракте свойств, не имя файла
 crates/bsl-metadata/src/rename_xml/properties.rs	Form	10	вне-класса: вид декларации метаданных и цель XML reference contract
 crates/epf-carrier/src/lib.rs	AdmittedModule	1	вне-класса: имя Rust-типа в debug_struct, не имя файла
+crates/ide-db/src/metadata/inspection.rs	Form	1	вне-класса: вид XML-дескриптора формы, не путь контейнера
 crates/ide-db/src/metadata_symbol/form_composition.rs	Form	1	вне-класса: вид XML descriptor, не путь контейнера формы
 crates/ide/src/metadata_rename_plan/build/xml_paths.rs	ExternalConnectionModule	1	вне-класса: имя внутренней записи ConfigDumpInfo, не имя файла
 crates/ide/src/metadata_rename_plan/build/xml_paths.rs	Form	3	вне-класса: вид XML декларации и имя внутренней записи ConfigDumpInfo
@@ -124,7 +129,8 @@ crates/bsl-metadata/src/form.rs	SHA-256 сайдкара не подтвержд
 crates/bsl-metadata/src/form.rs	SHA-256 сайдкара не подтверждён содержимым Form.oform	1	вне-класса: текст диагностической причины несовпадения fingerprint для EDT, не построение пути
 crates/bsl-metadata/src/xml_parser/form_inspection.rs	Commands	2	вне-класса: XML QName секции команд управляемой формы
 crates/bsl-metadata/src/xml_parser/form_inspection.rs	Form	1	вне-класса: XML QName корня управляемой формы
-crates/bsl-metadata/src/xml_parser/form_inspection.rs	form	3	вне-класса: поле JSON ordinary sidecar и семантический владелец form bindings
+crates/bsl-metadata/src/xml_parser/form_inspection.rs	baseForm	2	вне-класса: имя XML-элемента исторической формы EDT, не имя файла
+crates/bsl-metadata/src/xml_parser/form_inspection.rs	form	4	вне-класса: поле JSON ordinary sidecar и семантический владелец form bindings
 crates/bsl-platform/src/types.rs	Form	1	вне-класса: английское каноническое имя платформенного типа «Форма»
 crates/bsl-check-executor/src/native_check/source.rs	.Form	1	вне-класса: суффикс имени формы в проверке executor
 crates/bsl-metadata/src/rename_xml.rs	BaseForm	1	вне-класса: имя XML-элемента исторической формы, не имя файла
