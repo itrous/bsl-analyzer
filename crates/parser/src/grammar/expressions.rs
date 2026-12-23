@@ -539,7 +539,7 @@ pub(super) fn inline_directives(p: &mut Parser) {
     while at_inline_directive(p) {
         p.check_iteration_limit();
         if p.at(T![PreIf]) {
-            super::torn_preprocessor_if(p);
+            super::torn_preprocessor_if(p, true);
         } else if p.at_torn_if_end() {
             super::torn_preprocessor_if_end(p);
         } else if p.at(T![PreDelete]) {

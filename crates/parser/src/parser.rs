@@ -9,7 +9,7 @@ pub mod token_set;
 mod torn_if;
 
 use crate::event::{Event, NodeKind};
-use crate::parser::block_words::{block_word, is_name_after, Block, BlockWord};
+use crate::parser::block_words::{block_word, Block, BlockWord};
 use crate::parser::input::{Input, Sig};
 
 const MAX_ITERATIONS: usize = 1_000_000;
@@ -75,8 +75,9 @@ pub struct Parser<'a> {
     conditionals: std::cell::OnceCell<Vec<torn_if::Conditional>>,
     closers_ahead: std::cell::OnceCell<Vec<Option<bool>>>,
     /// The torn conditional groups whose branch is being read: where the
-    /// branch ends and where the group closes.
-    open_torn_ifs: Vec<(usize, usize)>,
+    /// branch ends, where the group closes, and whether skipping the group
+    /// (when it has no `#Иначе`) leaves an enclosing expression unterminated.
+    open_torn_ifs: Vec<(usize, usize, bool)>,
     /// Where the statement being read began, and how the postfix chain begun
     /// there ended: its last position, whether it ended in a call, and whether
     /// `=` followed it.
@@ -466,7 +467,7 @@ impl<'a> Parser<'a> {
     /// Whether the directive here ends the branch being read of a torn group.
     pub(crate) fn at_torn_if_end(&self) -> bool {
         matches!(self.current(), Some(T![PreElsIf] | T![PreElse] | T![PreEndIf]))
-            && self.open_torn_ifs.iter().any(|&(end, _)| end == self.pos)
+            && self.open_torn_ifs.iter().any(|&(end, _, _)| end == self.pos)
     }
 
     /// The group whose `#Если` stands here.
@@ -478,17 +479,24 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Starts reading the branch of a torn group: it ends at `end`, and the
-    /// group closes at `close`.
-    pub(crate) fn open_torn_if(&mut self, end: usize, close: usize) {
-        self.open_torn_ifs.push((end, close));
+    /// Starts reading the branch of a torn group: it ends at `end`, the group
+    /// closes at `close`, and `skip_leaves_unterminated` records whether a
+    /// path that skips the group leaves an outer expression open.
+    pub(crate) fn open_torn_if(
+        &mut self,
+        end: usize,
+        close: usize,
+        skip_leaves_unterminated: bool,
+    ) {
+        self.open_torn_ifs.push((end, close, skip_leaves_unterminated));
     }
 
     /// Stops reading the branch that ends here and returns where its group
-    /// closes.
-    pub(crate) fn close_torn_if(&mut self) -> Option<usize> {
-        let index = self.open_torn_ifs.iter().position(|&(end, _)| end == self.pos)?;
-        Some(self.open_torn_ifs.remove(index).1)
+    /// closes and whether skipping the group leaves an outer expression open.
+    pub(crate) fn close_torn_if(&mut self) -> Option<(usize, bool)> {
+        let index = self.open_torn_ifs.iter().position(|&(end, _, _)| end == self.pos)?;
+        let (_, close, skip_leaves_unterminated) = self.open_torn_ifs.remove(index);
+        Some((close, skip_leaves_unterminated))
     }
 
     /// Where a look-ahead resumes past the torn-group part starting `n`
@@ -517,9 +525,10 @@ impl<'a> Parser<'a> {
             T![PreElsIf] | T![PreElse] | T![PreEndIf] => self
                 .open_torn_ifs
                 .iter()
-                .chain(pending.iter())
-                .find(|&&(end, _)| end == at)
-                .map(|&(_, close)| close + 1 - self.pos),
+                .map(|&(end, close, _)| (end, close))
+                .chain(pending.iter().copied())
+                .find(|&(end, _)| end == at)
+                .map(|(_, close)| close + 1 - self.pos),
             _ => None,
         }
     }
@@ -828,7 +837,12 @@ impl<'a> Parser<'a> {
         let mut depth = 1usize;
         let mut n = 1usize;
         let mut empty = true;
+        let mut torn = Vec::new();
         while let Some(kind) = self.nth(n) {
+            if let Some(resume) = self.torn_if_skip(n, &mut torn) {
+                n = resume;
+                continue;
+            }
             match kind {
                 T![PreDelete] => {
                     while !matches!(self.nth(n + 1), Some(T![PreEndDelete]) | None) {
@@ -837,9 +851,14 @@ impl<'a> Parser<'a> {
                     n += 2;
                     continue;
                 }
+                T![PreInsert] | T![PreEndInsert] => {
+                    n += 1;
+                    continue;
+                }
                 T![Semicolon] => return false,
                 T![KwRaise] | T![KwEndProcedure] | T![KwEndFunction]
-                    if !is_name_after(self.nth(n - 1)) =>
+                    if !(self.nth(n - 1) == Some(T![Dot])
+                        && !self.input.a_line_break_precedes(self.pos + n)) =>
                 {
                     return false;
                 }
@@ -854,11 +873,26 @@ impl<'a> Parser<'a> {
                             return false;
                         }
                         let mut next = n + 1;
-                        while self.nth(next) == Some(T![PreDelete]) {
-                            while !matches!(self.nth(next + 1), Some(T![PreEndDelete]) | None) {
-                                next += 1;
+                        loop {
+                            if let Some(resume) = self.torn_if_skip(next, &mut torn) {
+                                next = resume;
+                                continue;
                             }
-                            next += 2;
+                            match self.nth(next) {
+                                Some(T![PreDelete]) => {
+                                    while !matches!(
+                                        self.nth(next + 1),
+                                        Some(T![PreEndDelete]) | None
+                                    ) {
+                                        next += 1;
+                                    }
+                                    next += 2;
+                                }
+                                Some(T![PreInsert] | T![PreEndInsert]) => {
+                                    next += 1;
+                                }
+                                _ => break,
+                            }
                         }
                         return matches!(
                             self.nth(next),

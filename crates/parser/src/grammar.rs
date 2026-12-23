@@ -188,7 +188,7 @@ pub(super) fn preprocessor_end_region(p: &mut Parser) {
 
 pub(super) fn preprocessor_if(p: &mut Parser) {
     if p.at_torn_if_statement() {
-        torn_preprocessor_if(p);
+        torn_preprocessor_if(p, false);
         return;
     }
 
@@ -270,11 +270,12 @@ pub(super) fn preprocessor_if(p: &mut Parser) {
 /// text this variant does not compile, as a removal is. The part opened here
 /// ends at the directive closing the branch, taken by
 /// [`torn_preprocessor_if_end`] wherever the parse stands then.
-pub(super) fn torn_preprocessor_if(p: &mut Parser) {
+pub(super) fn torn_preprocessor_if(p: &mut Parser, in_expr: bool) {
     let Some(group) = p.torn_if_here() else {
         return;
     };
     let incoming_unterminated = p.unterminated_expr();
+    let skip_leaves_unterminated = (in_expr || incoming_unterminated) && !group.has_else;
     let m = p.start();
     p.bump();
 
@@ -284,7 +285,7 @@ pub(super) fn torn_preprocessor_if(p: &mut Parser) {
     match group.active {
         Some((start, end)) => {
             p.bump_removed_until(start);
-            p.open_torn_if(end, group.close);
+            p.open_torn_if(end, group.close, skip_leaves_unterminated);
         }
         None => p.bump_removed_until(group.close + 1),
     }
@@ -298,11 +299,14 @@ pub(super) fn torn_preprocessor_if(p: &mut Parser) {
 /// The directive ending the branch read of a torn group, together with the
 /// branches after it and the `#КонецЕсли`. See [`torn_preprocessor_if`].
 pub(super) fn torn_preprocessor_if_end(p: &mut Parser) {
-    let Some(close) = p.close_torn_if() else {
+    let Some((close, skip_leaves_unterminated)) = p.close_torn_if() else {
         return;
     };
     let m = p.start();
     p.bump_removed_until(close + 1);
+    if skip_leaves_unterminated {
+        p.set_unterminated_expr(true);
+    }
     if p.unterminated_expr() {
         p.mark_torn_tail_pos();
     }
