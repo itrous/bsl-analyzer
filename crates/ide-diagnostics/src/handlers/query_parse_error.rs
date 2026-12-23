@@ -549,4 +549,39 @@ mod tests {
 "#;
         check_diagnostics_snapshot_for(code, DiagnosticCode::QueryParseError, expect![[r#""#]]);
     }
+
+    #[test]
+    fn a_search_for_the_drop_keyword_is_not_a_broken_query() {
+        let code = r#"
+Процедура Тест(ТекстЗапроса)
+    Позиция = СтрНайти(ТекстЗапроса, "УНИЧТОЖИТЬ");
+    Запрос.Текст = "УНИЧТОЖИТЬ ВТ_Заезды ВТ_Выезды";
+КонецПроцедуры
+"#;
+        check_diagnostics_snapshot_for(
+            code,
+            DiagnosticCode::QueryParseError,
+            expect![[r#"
+            QueryParseError @ 4:42..4:51
+              message: Не разобран остаток текста запроса
+              severity: Warning"#]],
+        );
+    }
+
+    #[test]
+    fn a_field_name_holding_a_keyword_does_not_hide_the_error() {
+        let code = r#"
+Процедура Тест()
+    Запрос.Текст = "ВЫБРАТЬ Организация, ИЗ Справочник.Договоры";
+КонецПроцедуры
+"#;
+        check_diagnostics_snapshot_for(
+            code,
+            DiagnosticCode::QueryParseError,
+            expect![[r#"
+                QueryParseError @ 3:42..3:42
+                  message: Пропущен элемент списка
+                  severity: Warning"#]],
+        );
+    }
 }
