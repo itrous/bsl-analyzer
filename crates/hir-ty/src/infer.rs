@@ -2126,6 +2126,31 @@ impl InferOwnerResult {
         }
     }
 
+    /// Callee ranges in this body whose call resolved to a user method, paired with that
+    /// method's declaring module.
+    pub fn user_call_modules(
+        &self,
+        source_map: &hir_def::BodySourceMap,
+    ) -> FxHashMap<hir_def::LocalRange, hir_def::ModuleId> {
+        let mut out = FxHashMap::default();
+        for binding in self.call_arg_bindings() {
+            let Some(range) = source_map.expr_range(binding.call_expr) else {
+                continue;
+            };
+            if let Some(module) =
+                binding.candidate.candidates.as_slice().iter().find_map(|sig| match sig.id {
+                    crate::call_resolution::CandidateId::User { method, .. } => {
+                        Some(hir_def::MethodId::from(method).module)
+                    }
+                    _ => None,
+                })
+            {
+                out.insert(range, module);
+            }
+        }
+        out
+    }
+
     pub fn uncompiled_stmts(&self) -> &[StmtId] {
         match self {
             InferOwnerResult::Method(r) => &r.uncompiled_stmts,

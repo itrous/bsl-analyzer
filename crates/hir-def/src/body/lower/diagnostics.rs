@@ -394,6 +394,16 @@ pub(crate) fn is_global_rollback_transaction_call(node: &SyntaxNode) -> bool {
 pub(crate) fn check_rollback_transaction_in_try(try_stmt: &SyntaxNode) -> Vec<SyntaxNode> {
     let mut violations = Vec::new();
 
+    // The body of an outer `Попытка` is searched to its full depth, so every rollback of a
+    // nested one is reported there already.
+    let in_outer_try_body = try_stmt.ancestors().skip(1).any(|node| {
+        node.kind() == SyntaxKind::STMT_LIST
+            && node.parent().is_some_and(|parent| parent.kind() == SyntaxKind::TRY_STMT)
+    });
+    if in_outer_try_body {
+        return violations;
+    }
+
     let try_body = try_stmt.children().find(|n| n.kind() == SyntaxKind::STMT_LIST);
     let except_clause = try_stmt.children().find(|n| n.kind() == SyntaxKind::EXCEPT_CLAUSE);
 
@@ -410,24 +420,8 @@ pub(crate) fn check_rollback_transaction_in_try(try_stmt: &SyntaxNode) -> Vec<Sy
 
         if let Some(body) = except_body {
             let stmts: Vec<_> = body.children().filter(is_executable_stmt).collect();
-            let first_global_call_idx = stmts.iter().position(|s| {
-                s.kind() == SyntaxKind::CALL_STMT
-                    && !s.descendants().any(|n| n.kind() == SyntaxKind::FIELD_EXPR)
-            });
-
-            for node in except.descendants() {
-                if is_global_rollback_transaction_call(&node) {
-                    let rollback_idx =
-                        stmts.iter().position(|s| s.text_range() == node.text_range());
-                    if let Some(idx) = rollback_idx {
-                        if let Some(first_idx) = first_global_call_idx {
-                            if idx != first_idx {
-                                violations.push(node);
-                            }
-                        }
-                    }
-                }
-            }
+            violations
+                .extend(stmts.into_iter().skip(1).filter(is_global_rollback_transaction_call));
         }
     }
 
@@ -485,11 +479,15 @@ fn is_global_async_call(node: &SyntaxNode) -> bool {
     is_async_method(&name)
 }
 
-fn get_call_method_name(node: &SyntaxNode) -> Option<String> {
+pub(crate) fn get_call_method_ident(node: &SyntaxNode) -> Option<(String, TextRange)> {
     node.descendants_with_tokens()
         .filter_map(|el| el.into_token())
         .find(|t| t.kind() == SyntaxKind::IDENT)
-        .map(|t| t.text().to_string())
+        .map(|t| (t.text().to_string(), t.text_range()))
+}
+
+fn get_call_method_name(node: &SyntaxNode) -> Option<String> {
+    get_call_method_ident(node).map(|(name, _)| name)
 }
 
 fn has_code_after_async(stmt: &SyntaxNode) -> bool {
