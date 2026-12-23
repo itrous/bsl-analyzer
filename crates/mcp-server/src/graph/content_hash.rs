@@ -208,7 +208,9 @@ impl Memory {
             return;
         }
         for (path, observation) in observations {
-            if self.direct_reads.get(&path).is_some_and(|read| *read != Some(observation.hash)) {
+            if self.in_flight.iter().any(|entry| entry.path == path)
+                || self.direct_reads.get(&path).is_some_and(|read| *read != Some(observation.hash))
+            {
                 continue;
             }
             self.observations.entry(path).or_insert(observation);
@@ -623,5 +625,33 @@ mod tests {
         let got = content_of(&path, &path, same_stat);
         assert!(got.read);
         assert_eq!(got.hash, fresh.hash);
+    }
+
+    #[test]
+    fn seed_does_not_populate_a_path_with_an_in_flight_walk() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let roots = [dir.path().canonicalize().unwrap()];
+        let path = roots[0].join("Module.bsl");
+        let same_stat = stat(2, 1);
+        let new = Some(*blake3::hash(b"bb").as_bytes());
+
+        std::fs::write(&path, "aa").unwrap();
+        content_of_inner(&path, &path, stat(2, 2), || {
+            std::fs::write(&path, "bb").unwrap();
+            assert_eq!(content_of(&path, &path, same_stat).hash, new);
+            retain_listed(&roots, &HashSet::new());
+            seed([(
+                path.clone(),
+                Observation {
+                    stat: same_stat,
+                    hash: *blake3::hash(b"aa").as_bytes(),
+                    observed_at_ns: 10_000_000_000,
+                    text_revision: None,
+                },
+            )]);
+        });
+
+        let got = content_of(&path, &path, same_stat);
+        assert_eq!((got.read, got.hash), (true, new));
     }
 }
