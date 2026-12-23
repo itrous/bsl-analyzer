@@ -282,6 +282,67 @@ fn test_short_strings_ignored() {
     assert_eq!(result.body.sdbl_exprs.len(), 0);
 }
 
+fn collected_query_texts(value: &str) -> Vec<String> {
+    let method = parse_method(&format!("Процедура Тест()\n    Текст = {value};\nКонецПроцедуры\n"));
+    let body = lower_method(&method, false).body;
+    body.sdbl_exprs.iter().map(|(_, _, query)| query.query_text.clone()).collect()
+}
+
+#[test]
+fn a_name_holding_a_keyword_does_not_hide_the_query() {
+    for text in [
+        "ВЫБРАТЬ Реализация.Номер ИЗ Документ.Реализация",
+        "ВЫБРАТЬ Организация ИЗ Справочник.Договоры",
+        "выбрать Организация из Справочник.Договоры",
+        "SELECT FromDate FROM Catalog.Contracts",
+    ] {
+        assert_eq!(collected_query_texts(&format!("\"{text}\"")), [text]);
+    }
+}
+
+#[test]
+fn a_keyword_only_inside_names_does_not_make_a_query() {
+    for text in ["Выбрать организацию", "ВЫБРАТЬ Реализация.Организация", "Select FromDate"]
+    {
+        assert!(collected_query_texts(&format!("\"{text}\"")).is_empty(), "{text}");
+    }
+}
+
+#[test]
+fn a_bare_drop_keyword_is_not_a_query() {
+    for text in [
+        "УНИЧТОЖИТЬ",
+        "Уничтожить ",
+        "УНИЧТОЖИТЬ;",
+        "DROP",
+        "drop // ВТ",
+        "УНИЧТОЖИТЬ // ВТ; конец",
+        "DROP // ВТ; ещё",
+        "УНИЧТОЖИТЬ; // ВТ; конец",
+    ] {
+        assert!(collected_query_texts(&format!("\"{text}\"")).is_empty(), "{text}");
+    }
+}
+
+#[test]
+fn a_drop_query_keeps_its_table_name() {
+    for text in [
+        "УНИЧТОЖИТЬ ВТ",
+        "drop TT;",
+        "УНИЧТОЖИТЬ &Таблица",
+        "УНИЧТОЖИТЬ; ВЫБРАТЬ 1",
+        "УНИЧТОЖИТЬ (ВТ)",
+        "УНИЧТОЖИТЬ , ВТ",
+    ] {
+        assert_eq!(collected_query_texts(&format!("\"{text}\"")), [text]);
+    }
+    assert_eq!(collected_query_texts(r#""УНИЧТОЖИТЬ" + " ВТ""#), ["УНИЧТОЖИТЬ ВТ"]);
+    assert_eq!(
+        collected_query_texts("\"УНИЧТОЖИТЬ // ВТ; конец\n|ВТ\""),
+        ["УНИЧТОЖИТЬ // ВТ; конец\nВТ"]
+    );
+}
+
 #[test]
 fn test_multiple_queries_in_method() {
     let method = parse_method(

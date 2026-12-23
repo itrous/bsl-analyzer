@@ -5,11 +5,13 @@ pub(crate) fn looks_like_sdbl(s: &str) -> bool {
         return false;
     }
 
-    let first_word = first_significant_word(s);
+    let (first_word, rest) = split_first_significant_word(s);
     let upper_first = first_word.to_uppercase();
 
     match upper_first.as_str() {
-        "DROP" | "УНИЧТОЖИТЬ" => true,
+        // Code that edits query texts searches for the bare keyword; alone it is a search
+        // string or a piece of a query, not a query.
+        "DROP" | "УНИЧТОЖИТЬ" => has_content_after_drop(rest),
         "SELECT" | "ВЫБРАТЬ" => has_sdbl_keyword(s),
         _ => false,
     }
@@ -39,50 +41,61 @@ fn has_sdbl_keyword(s: &str) -> bool {
         "ПОМЕСТИТЬ",
     ];
 
-    for kw in KEYWORDS {
-        if let Some(pos) = upper.find(kw) {
-            let before_ok = pos == 0 || is_word_boundary(upper.as_bytes()[pos - 1]);
+    // A name may hold a keyword (`ИЗ` in `Организация`), so one match inside a word
+    // does not settle the question for the matches after it.
+    KEYWORDS.iter().any(|kw| {
+        upper.match_indices(kw).any(|(pos, _)| {
+            let bytes = upper.as_bytes();
             let after_pos = pos + kw.len();
-            let after_ok =
-                after_pos >= upper.len() || is_word_boundary(upper.as_bytes()[after_pos]);
-            if before_ok && after_ok {
-                return true;
-            }
-        }
-    }
-    false
+            (pos == 0 || is_word_boundary(bytes[pos - 1]))
+                && (after_pos == bytes.len() || is_word_boundary(bytes[after_pos]))
+        })
+    })
 }
 
 fn is_word_boundary(b: u8) -> bool {
     b.is_ascii_whitespace() || matches!(b, b',' | b';' | b'(' | b')' | b'.')
 }
 
-fn first_significant_word(s: &str) -> &str {
-    let mut remaining = s;
-
+/// Skips leading whitespace and SDBL `//` line comments.
+fn skip_sdbl_trivia(mut remaining: &str) -> &str {
     loop {
         remaining = remaining.trim_start();
-
-        if remaining.is_empty() {
-            return "";
-        }
-
         if remaining.starts_with("//") {
             match remaining.find('\n') {
-                Some(pos) => {
-                    remaining = &remaining[pos + 1..];
-                    continue;
-                }
+                Some(pos) => remaining = &remaining[pos + 1..],
                 None => return "",
             }
+        } else {
+            return remaining;
         }
-
-        let word_end = remaining
-            .find(|c: char| c.is_whitespace() || c == '(' || c == ',' || c == ';')
-            .unwrap_or(remaining.len());
-
-        return &remaining[..word_end];
     }
+}
+
+/// Whether anything besides whitespace, `//` comments and `;` batch separators follows
+/// `DROP` / `УНИЧТОЖИТЬ`.
+fn has_content_after_drop(mut remaining: &str) -> bool {
+    loop {
+        remaining = skip_sdbl_trivia(remaining);
+        match remaining.strip_prefix(';') {
+            Some(after) => remaining = after,
+            None => return !remaining.is_empty(),
+        }
+    }
+}
+
+/// The first word outside comments and the text after it.
+fn split_first_significant_word(s: &str) -> (&str, &str) {
+    let remaining = skip_sdbl_trivia(s);
+    if remaining.is_empty() {
+        return ("", "");
+    }
+
+    let word_end = remaining
+        .find(|c: char| c.is_whitespace() || c == '(' || c == ',' || c == ';')
+        .unwrap_or(remaining.len());
+
+    remaining.split_at(word_end)
 }
 
 pub(crate) fn extract_string_content(node: &SyntaxNode) -> Option<String> {
