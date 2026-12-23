@@ -1121,6 +1121,11 @@ struct Scope {
     /// directly in them. Not roots: the hub's own concern, and the only question asked
     /// of them is whether one IS a given file's parent.
     config_dirs: Vec<Spellings>,
+    /// Parent directories (inside the workspace) whose immediate child EDT projects
+    /// may carry `DT-INF/PROJECT.PMF` (including projects created/moved in after boot).
+    /// Kept separate from `config_dirs` so a stray `bsl-analyzer.toml` inside a sibling
+    /// `DT-INF/` is never mistaken for the workspace's own config.
+    sibling_parents: Vec<Spellings>,
 }
 
 /// Watch targets whose relative paths have been resolved against the current
@@ -1240,17 +1245,55 @@ impl Scope {
         let targets = targets.as_slice();
         let scan_roots: Vec<PathBuf> =
             targets.iter().filter(|t| t.recursive).map(|t| t.path.clone()).collect();
+        let mut config_dirs: Vec<Spellings> = Vec::new();
+        for t in targets.iter().filter(|t| !t.recursive) {
+            let t_canon = std::fs::canonicalize(&t.path).unwrap_or_else(|_| t.path.clone());
+            let is_descendant_aux = config_dirs.iter().any(|cfg| {
+                !cfg.is(&t.path)
+                    && !cfg.is(&t_canon)
+                    && (cfg.covers(&t.path) || cfg.covers(&t_canon))
+            });
+            if !is_descendant_aux {
+                config_dirs.push(Spellings::of(&t.path));
+            }
+        }
+        let mut sibling_parent_paths: Vec<PathBuf> = Vec::new();
+        for root in &scan_roots {
+            let proj_dir = if root
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("src"))
+            {
+                root.parent().unwrap_or(root)
+            } else {
+                root
+            };
+            let Some(parent) = proj_dir.parent() else { continue };
+            let parent_canon =
+                std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+            let within_workspace =
+                config_dirs.iter().any(|cfg| cfg.covers(parent) || cfg.covers(&parent_canon));
+            if within_workspace && !sibling_parent_paths.iter().any(|p| p == parent) {
+                sibling_parent_paths.push(parent.to_path_buf());
+            }
+        }
+        for cfg in &config_dirs {
+            for rel in ["src/cfe", "cfe", "Расширения"] {
+                let prio = cfg.declared().join(rel);
+                if prio.is_dir() && !sibling_parent_paths.iter().any(|p| p == &prio) {
+                    sibling_parent_paths.push(prio);
+                }
+            }
+        }
+        let sibling_parents = sibling_parent_paths.iter().map(|p| Spellings::of(p)).collect();
         Self {
             // Rebuilt here rather than carried over, because this runs on every re-arm
             // and the roots are what changed: a root declared under the cache after the
             // hub came up is carved back out of it, instead of being dropped in silence
             // for the rest of the process.
             paths: PathScope::with_exclusions(&scan_roots, excluded, user_excluded),
-            config_dirs: targets
-                .iter()
-                .filter(|t| !t.recursive)
-                .map(|t| Spellings::of(&t.path))
-                .collect(),
+            config_dirs,
+            sibling_parents,
         }
     }
 
@@ -1282,6 +1325,38 @@ impl Scope {
     /// the topology just as much as an edited one, and a predicate gated on "the
     /// file exists" would drop the removal.
     fn is_project_config(&self, path: &Path) -> bool {
+        let Some(parent) = path.parent() else { return false };
+        if bsl_metadata::source_layout::is_edt_project_manifest_path(path) {
+            let sibling_parent = parent.parent().and_then(Path::parent);
+            return sibling_parent
+                .is_some_and(|sp| self.sibling_parents.iter().any(|dir| dir.is(sp)));
+        }
+        if bsl_metadata::source_layout::is_configuration_descriptor_path(path) {
+            // `<sibling_parent>/<sibling>/[src/]Configuration/Configuration.mdo` or
+            // `<sibling_parent>/<sibling>/[src/]Configuration.xml`.
+            let owner_root = if parent.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                bsl_conventions::conventional_of(n)
+                    == Some(bsl_conventions::ConventionalName::Configuration)
+            }) {
+                parent.parent()
+            } else {
+                Some(parent)
+            };
+            let sibling_dir = owner_root.and_then(|r| {
+                if r.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case("src"))
+                {
+                    r.parent()
+                } else {
+                    Some(r)
+                }
+            });
+            let sibling_parent = sibling_dir.and_then(Path::parent);
+            if sibling_parent.is_some_and(|sp| self.sibling_parents.iter().any(|dir| dir.is(sp))) {
+                return true;
+            }
+        }
         let named_like_a_config = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -1289,7 +1364,6 @@ impl Scope {
         if !named_like_a_config {
             return false;
         }
-        let Some(parent) = path.parent() else { return false };
         self.config_dirs.iter().any(|dir| dir.is(parent))
     }
 }
@@ -1468,7 +1542,12 @@ impl HubInner {
     /// never re-entered from inside a notify callback. The accumulator mutex is
     /// never held across filesystem I/O: every path is stat'd (and new subtrees
     /// walked) before the lock is taken.
+    #[cfg(test)]
     fn ingest_event(&self, res: Result<Event, notify::Error>) -> Vec<PathBuf> {
+        self.ingest_event_targets(res).into_iter().filter(|t| t.recursive).map(|t| t.path).collect()
+    }
+
+    fn ingest_event_targets(&self, res: Result<Event, notify::Error>) -> Vec<WatchTarget> {
         let Ok(_disk_read) = self.disk_gate.try_read() else {
             self.defer_disk_classification();
             return Vec::new();
@@ -1516,8 +1595,210 @@ impl HubInner {
         for path in event.paths.iter().filter(|path| scope.is_excluded(path)) {
             self.note_excluded(path);
         }
-        let paths: Vec<PathBuf> =
+        let mut paths: Vec<PathBuf> =
             event.paths.iter().filter(|path| scope.may_record(path)).cloned().collect();
+        let mut rewatch: Vec<WatchTarget> = Vec::new();
+        // Sibling EDT directories and their `DT-INF`/`src`/`Configuration` subdirectories
+        // created or moved after hub startup: probe immediate marker files (no recursive walk)
+        // AND request incidental non-recursive watches so stepwise creation (`mkdir ext` →
+        // `mkdir DT-INF` → `write PROJECT.PMF`) is delivered by the live OS watcher.
+        let may_have_dir_appeared = matches!(
+            event.kind,
+            EventKind::Create(_) | EventKind::Modify(notify::event::ModifyKind::Name(_))
+        );
+        if may_have_dir_appeared {
+            let push_marker = |candidate: PathBuf, paths: &mut Vec<PathBuf>| {
+                if candidate.is_file()
+                    && scope.may_record(&candidate)
+                    && !paths.contains(&candidate)
+                {
+                    paths.push(candidate);
+                }
+            };
+            let push_nr = |dir: PathBuf, rewatch: &mut Vec<WatchTarget>| {
+                if dir.is_dir()
+                    && !scope.is_excluded(&dir)
+                    && !scope.may_walk(&dir)
+                    && !rewatch.iter().any(|t| t.path == dir)
+                {
+                    rewatch.push(WatchTarget { path: dir, recursive: false });
+                }
+            };
+            let is_sibling_parent = |p: &Path| scope.sibling_parents.iter().any(|sp| sp.is(p));
+            for path in &event.paths {
+                if scope.is_excluded(path) || !path.is_dir() {
+                    continue;
+                }
+                let Some(parent) = path.parent() else { continue };
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if is_sibling_parent(parent) {
+                    let is_service = name.is_empty()
+                        || name.as_bytes().first() == Some(&b'.')
+                        || matches!(name, "target" | "node_modules" | "build");
+                    let dt_inf = bsl_conventions::find_child_ci_in(
+                        &bsl_conventions::RealFs,
+                        path,
+                        bsl_conventions::ConventionalName::DtInf.canonical(),
+                    );
+                    if is_service && dt_inf.is_none() {
+                        continue;
+                    }
+                    push_nr(path.clone(), &mut rewatch);
+                    if let Some(dt) = dt_inf {
+                        push_nr(dt.clone(), &mut rewatch);
+                        if let Some(pmf) = bsl_conventions::find_child_ci_in(
+                            &bsl_conventions::RealFs,
+                            &dt,
+                            bsl_conventions::ConventionalName::ProjectPmf.canonical(),
+                        ) {
+                            push_marker(pmf, &mut paths);
+                        }
+                    }
+                    let src =
+                        bsl_conventions::find_child_ci_in(&bsl_conventions::RealFs, path, "src");
+                    if let Some(ref s) = src {
+                        push_nr(s.clone(), &mut rewatch);
+                    }
+                    for base in [Some(path.clone()), src].into_iter().flatten() {
+                        if let Some(xml) = bsl_conventions::find_child_ci_in(
+                            &bsl_conventions::RealFs,
+                            &base,
+                            bsl_conventions::ConventionalName::ConfigurationXml.canonical(),
+                        ) {
+                            push_marker(xml, &mut paths);
+                        }
+                        if let Some(cfg) = bsl_conventions::find_child_ci_in(
+                            &bsl_conventions::RealFs,
+                            &base,
+                            bsl_conventions::ConventionalName::Configuration.canonical(),
+                        ) {
+                            push_nr(cfg.clone(), &mut rewatch);
+                            if let Some(mdo) = bsl_conventions::find_child_ci_in(
+                                &bsl_conventions::RealFs,
+                                &cfg,
+                                bsl_conventions::ConventionalName::ConfigurationMdo.canonical(),
+                            ) {
+                                push_marker(mdo, &mut paths);
+                            }
+                        }
+                    }
+                } else if parent.parent().is_some_and(is_sibling_parent) {
+                    // Direct child of a sibling directory: `DT-INF`, `Configuration`, or `src`.
+                    if bsl_conventions::conventional_of(name)
+                        == Some(bsl_conventions::ConventionalName::DtInf)
+                    {
+                        push_nr(path.clone(), &mut rewatch);
+                        if let Some(pmf) = bsl_conventions::find_child_ci_in(
+                            &bsl_conventions::RealFs,
+                            path,
+                            bsl_conventions::ConventionalName::ProjectPmf.canonical(),
+                        ) {
+                            push_marker(pmf, &mut paths);
+                        }
+                    } else if bsl_conventions::conventional_of(name)
+                        == Some(bsl_conventions::ConventionalName::Configuration)
+                    {
+                        push_nr(path.clone(), &mut rewatch);
+                        if let Some(mdo) = bsl_conventions::find_child_ci_in(
+                            &bsl_conventions::RealFs,
+                            path,
+                            bsl_conventions::ConventionalName::ConfigurationMdo.canonical(),
+                        ) {
+                            push_marker(mdo, &mut paths);
+                        }
+                    } else if name.eq_ignore_ascii_case("src") {
+                        push_nr(path.clone(), &mut rewatch);
+                        if let Some(xml) = bsl_conventions::find_child_ci_in(
+                            &bsl_conventions::RealFs,
+                            path,
+                            bsl_conventions::ConventionalName::ConfigurationXml.canonical(),
+                        ) {
+                            push_marker(xml, &mut paths);
+                        }
+                        if let Some(cfg) = bsl_conventions::find_child_ci_in(
+                            &bsl_conventions::RealFs,
+                            path,
+                            bsl_conventions::ConventionalName::Configuration.canonical(),
+                        ) {
+                            push_nr(cfg.clone(), &mut rewatch);
+                            if let Some(mdo) = bsl_conventions::find_child_ci_in(
+                                &bsl_conventions::RealFs,
+                                &cfg,
+                                bsl_conventions::ConventionalName::ConfigurationMdo.canonical(),
+                            ) {
+                                push_marker(mdo, &mut paths);
+                            }
+                        }
+                    }
+                } else if bsl_conventions::conventional_of(name)
+                    == Some(bsl_conventions::ConventionalName::Configuration)
+                    && parent
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case("src"))
+                    && parent.parent().and_then(Path::parent).is_some_and(is_sibling_parent)
+                {
+                    push_nr(path.clone(), &mut rewatch);
+                    if let Some(mdo) = bsl_conventions::find_child_ci_in(
+                        &bsl_conventions::RealFs,
+                        path,
+                        bsl_conventions::ConventionalName::ConfigurationMdo.canonical(),
+                    ) {
+                        push_marker(mdo, &mut paths);
+                    }
+                }
+            }
+        }
+        // Creating or removing a priority extension directory (`cfe`, `Расширения`,
+        // `src/cfe`) under a workspace config dir switches extension auto-discovery priority
+        // even when the directory is empty or named in `[source].exclude`; also arm `<ws>/src`
+        // non-recursively when it appears and check whether a moved-in `src` already holds `cfe/`.
+        let is_config_dir = |p: &Path| scope.config_dirs.iter().any(|cfg| cfg.is(p));
+        let mut priority_dir_changed = false;
+        if matches!(
+            event.kind,
+            EventKind::Create(_)
+                | EventKind::Remove(_)
+                | EventKind::Modify(notify::event::ModifyKind::Name(_))
+        ) {
+            for path in &event.paths {
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+                if (matches!(name, "cfe" | "Расширения")
+                    && path.parent().is_some_and(is_config_dir))
+                    || (name == "cfe"
+                        && path.parent().is_some_and(|p| {
+                            p.file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|n| n.eq_ignore_ascii_case("src"))
+                                && p.parent().is_some_and(is_config_dir)
+                        }))
+                {
+                    priority_dir_changed = true;
+                } else if name.eq_ignore_ascii_case("src")
+                    && path.parent().is_some_and(is_config_dir)
+                {
+                    if path.join("cfe").is_dir() {
+                        priority_dir_changed = true;
+                    }
+                    if may_have_dir_appeared
+                        && path.is_dir()
+                        && !scope.is_excluded(path)
+                        && !scope.may_walk(path)
+                        && !rewatch.iter().any(|t| t.path == *path)
+                    {
+                        rewatch.push(WatchTarget { path: path.clone(), recursive: false });
+                    }
+                }
+            }
+        }
+        let rescan_moved_generation = if priority_dir_changed {
+            let mut acc = self.lock_acc();
+            let before = acc.generation;
+            acc.enter_rescan(false, DegradeReason::Rearmed);
+            rescan_moved_generation || acc.generation != before
+        } else {
+            rescan_moved_generation
+        };
         if !event.paths.is_empty() && paths.is_empty() {
             // Nothing was recorded, so there is nothing for a sink to drain. Waking
             // one anyway is not merely wasteful: a sink that writes into the watched
@@ -1532,10 +1813,9 @@ impl HubInner {
             if rescan_moved_generation {
                 self.notify();
             }
-            return Vec::new();
+            return rewatch;
         }
 
-        let mut rewatch: Vec<PathBuf> = Vec::new();
         match event.kind {
             EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_) => {
                 let mut records: Vec<(PathBuf, PathBuf, ChangeKind)> = Vec::new();
@@ -1565,7 +1845,7 @@ impl HubInner {
                     if may_have_appeared && scope.may_walk(path) {
                         if let Ok(meta) = std::fs::metadata(path) {
                             if meta.is_dir() {
-                                rewatch.push(path.clone());
+                                rewatch.push(WatchTarget::recursive(path.clone()));
                                 collect_subtree_within(
                                     path,
                                     &mut records,
@@ -1596,6 +1876,145 @@ impl HubInner {
 
         self.notify();
         rewatch
+    }
+
+    /// Re-probe an incidental non-recursive EDT sibling directory AFTER its OS watch has
+    /// been armed, closing the TOCTOU window where `PROJECT.PMF` or `Configuration.mdo`
+    /// (or a child `DT-INF`/`src`/`Configuration` dir) was created between `ingest_event`
+    /// and `watcher.arm`. Bounded strictly by EDT directory position (and rejects symlink
+    /// cycles pointing back to `dir`) so repeated nested `src`/`Configuration` links never blow up.
+    fn reprobe_edt_sibling_dir(&self, dir: &Path) -> Vec<WatchTarget> {
+        let scope = self.scope();
+        if scope.is_excluded(dir) || !dir.is_dir() {
+            return Vec::new();
+        }
+        let dir_canon = std::fs::canonicalize(dir).ok();
+        let mut found_files: Vec<PathBuf> = Vec::new();
+        let mut child_dirs: Vec<WatchTarget> = Vec::new();
+        let mut push_file = |p: PathBuf| {
+            if p.is_file() && scope.may_record(&p) && !found_files.contains(&p) {
+                found_files.push(p);
+            }
+        };
+        let mut push_dir = |d: PathBuf| {
+            if !d.is_dir()
+                || scope.is_excluded(&d)
+                || scope.may_walk(&d)
+                || child_dirs.iter().any(|t| t.path == d)
+            {
+                return;
+            }
+            if dir_canon
+                .as_ref()
+                .is_some_and(|dc| std::fs::canonicalize(&d).ok().as_ref() == Some(dc))
+            {
+                return;
+            }
+            child_dirs.push(WatchTarget { path: d, recursive: false });
+        };
+        let is_sibling_parent = |p: &Path| scope.sibling_parents.iter().any(|sp| sp.is(p));
+        let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let parent = dir.parent();
+        if parent.is_some_and(is_sibling_parent) {
+            // Level 1: `<sibling_parent>/<sibling>`
+            if let Some(xml) = bsl_conventions::find_child_ci_in(
+                &bsl_conventions::RealFs,
+                dir,
+                bsl_conventions::ConventionalName::ConfigurationXml.canonical(),
+            ) {
+                push_file(xml);
+            }
+            for sub in [
+                bsl_conventions::ConventionalName::DtInf.canonical(),
+                bsl_conventions::ConventionalName::Configuration.canonical(),
+                "src",
+            ] {
+                if let Some(child) =
+                    bsl_conventions::find_child_ci_in(&bsl_conventions::RealFs, dir, sub)
+                {
+                    push_dir(child);
+                }
+            }
+        } else if parent.and_then(Path::parent).is_some_and(is_sibling_parent) {
+            // Level 2: `<sibling_parent>/<sibling>/{DT-INF,Configuration,src}`
+            if bsl_conventions::conventional_of(name)
+                == Some(bsl_conventions::ConventionalName::DtInf)
+            {
+                if let Some(pmf) = bsl_conventions::find_child_ci_in(
+                    &bsl_conventions::RealFs,
+                    dir,
+                    bsl_conventions::ConventionalName::ProjectPmf.canonical(),
+                ) {
+                    push_file(pmf);
+                }
+            } else if bsl_conventions::conventional_of(name)
+                == Some(bsl_conventions::ConventionalName::Configuration)
+            {
+                if let Some(mdo) = bsl_conventions::find_child_ci_in(
+                    &bsl_conventions::RealFs,
+                    dir,
+                    bsl_conventions::ConventionalName::ConfigurationMdo.canonical(),
+                ) {
+                    push_file(mdo);
+                }
+            } else if name.eq_ignore_ascii_case("src") {
+                if let Some(xml) = bsl_conventions::find_child_ci_in(
+                    &bsl_conventions::RealFs,
+                    dir,
+                    bsl_conventions::ConventionalName::ConfigurationXml.canonical(),
+                ) {
+                    push_file(xml);
+                }
+                if let Some(cfg) = bsl_conventions::find_child_ci_in(
+                    &bsl_conventions::RealFs,
+                    dir,
+                    bsl_conventions::ConventionalName::Configuration.canonical(),
+                ) {
+                    push_dir(cfg);
+                }
+            }
+        } else if bsl_conventions::conventional_of(name)
+            == Some(bsl_conventions::ConventionalName::Configuration)
+            && parent
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("src"))
+            && parent.and_then(Path::parent).and_then(Path::parent).is_some_and(is_sibling_parent)
+        {
+            // Level 3: `<sibling_parent>/<sibling>/src/Configuration`
+            if let Some(mdo) = bsl_conventions::find_child_ci_in(
+                &bsl_conventions::RealFs,
+                dir,
+                bsl_conventions::ConventionalName::ConfigurationMdo.canonical(),
+            ) {
+                push_file(mdo);
+            }
+        }
+        // If `<workspace_root>/src` just appeared and already carries `cfe/`, signal rescan
+        // after arming so no creation race between `mkdir src` and `mkdir src/cfe` is lost.
+        if name.eq_ignore_ascii_case("src")
+            && parent.is_some_and(|p| scope.config_dirs.iter().any(|cfg| cfg.is(p)))
+            && dir.join("cfe").is_dir()
+        {
+            self.lock_acc().enter_rescan(false, DegradeReason::Rearmed);
+            self.notify();
+        }
+        if !found_files.is_empty() {
+            let mut records = Vec::new();
+            for path in found_files {
+                if let Some((canonical, kind)) = classify_path(&path) {
+                    records.push((canonical, path, kind));
+                }
+            }
+            if !records.is_empty() {
+                let mut acc = self.lock_acc();
+                for (canonical, raw, kind) in records {
+                    acc.record(canonical, raw, kind);
+                }
+            }
+            self.notify();
+        }
+        child_dirs
     }
 
     /// If the notify callback reported a dropped-event overflow, fold it into the
@@ -3460,10 +3879,29 @@ use arming::ArmedTarget;
 /// creation/edit/atomic-replace is event-delivered even in a nested layout
 /// where the workspace root is NOT a scan root. A non-recursive root already
 /// covered by a recursive scan root is deduplicated at arm time.
+#[cfg(test)]
 pub(crate) fn watch_targets_for(workspace_root: &Path, scan_roots: &[PathBuf]) -> Vec<WatchTarget> {
+    let auto_discover =
+        crate::project::at(workspace_root).map_or(true, |p| p.auto_discovers_extensions());
+    watch_targets_for_scoped(workspace_root, scan_roots, &ExcludedPaths::default(), auto_discover)
+}
+
+pub(crate) fn watch_targets_for_scoped(
+    workspace_root: &Path,
+    scan_roots: &[PathBuf],
+    exclusions: &ExcludedPaths,
+    auto_discover_extensions: bool,
+) -> Vec<WatchTarget> {
     let mut targets: Vec<WatchTarget> =
         scan_roots.iter().cloned().map(WatchTarget::recursive).collect();
     targets.push(WatchTarget { path: workspace_root.to_path_buf(), recursive: false });
+    if auto_discover_extensions {
+        for dt_inf in
+            project_model::edt_sibling_manifest_dirs_scoped(workspace_root, scan_roots, exclusions)
+        {
+            targets.push(WatchTarget { path: dt_inf, recursive: false });
+        }
+    }
     targets
 }
 
@@ -3868,6 +4306,7 @@ const VERIFY_SLICE: u64 = 256 * 1024;
 #[derive(Default)]
 struct Poller {
     files: HashMap<PathBuf, PolledFile>,
+    priority_dirs: std::collections::HashSet<PathBuf>,
     hashes: HashMap<PathBuf, blake3::Hash>,
     verify_next: usize,
     /// A file whose reading a tick's budget cut short, resumed where it stopped.
@@ -3906,6 +4345,7 @@ struct PartialRead {
 #[derive(Default)]
 struct Walked {
     files: HashMap<PathBuf, PolledFile>,
+    priority_dirs: std::collections::HashSet<PathBuf>,
     unreadable: Vec<PathBuf>,
 }
 
@@ -3926,6 +4366,9 @@ impl Poller {
                     scope.paths.exclusions(),
                 );
             } else {
+                if scope.is_excluded(&target.path) {
+                    continue;
+                }
                 match std::fs::read_dir(&target.path) {
                     Ok(entries) => {
                         for entry in entries.flatten() {
@@ -3936,6 +4379,104 @@ impl Poller {
                                     path,
                                     ChangeKind::MaybeChanged,
                                 ));
+                            } else if path.is_dir() && !scope.is_excluded(&path) {
+                                // In polling fallback, `declared` stays static; probe newly
+                                // created `DT-INF/PROJECT.PMF`, `Configuration/Configuration.mdo`,
+                                // and `src/Configuration/{Configuration.mdo,Configuration.xml}`
+                                // inside immediate sibling subdirectories without recursive walks.
+                                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                                let push_polled = |p: PathBuf,
+                                                   found: &mut Vec<(
+                                    PathBuf,
+                                    PathBuf,
+                                    ChangeKind,
+                                )>| {
+                                    if p.is_file() {
+                                        found.push((
+                                            resolve_as_far_as_it_goes(&p),
+                                            p,
+                                            ChangeKind::MaybeChanged,
+                                        ));
+                                    }
+                                };
+                                let probe_root_descriptors = |dir: &Path,
+                                                              found: &mut Vec<(
+                                    PathBuf,
+                                    PathBuf,
+                                    ChangeKind,
+                                )>| {
+                                    if let Some(xml) = bsl_conventions::find_child_ci_in(
+                                        &bsl_conventions::RealFs,
+                                        dir,
+                                        bsl_conventions::ConventionalName::ConfigurationXml
+                                            .canonical(),
+                                    ) {
+                                        push_polled(xml, found);
+                                    }
+                                    if let Some(cfg) = bsl_conventions::find_child_ci_in(
+                                        &bsl_conventions::RealFs,
+                                        dir,
+                                        bsl_conventions::ConventionalName::Configuration
+                                            .canonical(),
+                                    ) {
+                                        if let Some(mdo) = bsl_conventions::find_child_ci_in(
+                                            &bsl_conventions::RealFs,
+                                            &cfg,
+                                            bsl_conventions::ConventionalName::ConfigurationMdo
+                                                .canonical(),
+                                        ) {
+                                            push_polled(mdo, found);
+                                        }
+                                    }
+                                };
+                                if bsl_conventions::conventional_of(name)
+                                    == Some(bsl_conventions::ConventionalName::DtInf)
+                                {
+                                    if let Some(pmf) = bsl_conventions::find_child_ci_in(
+                                        &bsl_conventions::RealFs,
+                                        &path,
+                                        bsl_conventions::ConventionalName::ProjectPmf.canonical(),
+                                    ) {
+                                        push_polled(pmf, &mut found);
+                                    }
+                                } else if bsl_conventions::conventional_of(name)
+                                    == Some(bsl_conventions::ConventionalName::Configuration)
+                                {
+                                    if let Some(mdo) = bsl_conventions::find_child_ci_in(
+                                        &bsl_conventions::RealFs,
+                                        &path,
+                                        bsl_conventions::ConventionalName::ConfigurationMdo
+                                            .canonical(),
+                                    ) {
+                                        push_polled(mdo, &mut found);
+                                    }
+                                } else if name.eq_ignore_ascii_case("src") {
+                                    probe_root_descriptors(&path, &mut found);
+                                } else if scope.sibling_parents.iter().any(|sp| sp.is(&target.path))
+                                {
+                                    if let Some(dt_inf) = bsl_conventions::find_child_ci_in(
+                                        &bsl_conventions::RealFs,
+                                        &path,
+                                        bsl_conventions::ConventionalName::DtInf.canonical(),
+                                    ) {
+                                        if let Some(pmf) = bsl_conventions::find_child_ci_in(
+                                            &bsl_conventions::RealFs,
+                                            &dt_inf,
+                                            bsl_conventions::ConventionalName::ProjectPmf
+                                                .canonical(),
+                                        ) {
+                                            push_polled(pmf, &mut found);
+                                        }
+                                    }
+                                    probe_root_descriptors(&path, &mut found);
+                                    if let Some(src) = bsl_conventions::find_child_ci_in(
+                                        &bsl_conventions::RealFs,
+                                        &path,
+                                        "src",
+                                    ) {
+                                        probe_root_descriptors(&src, &mut found);
+                                    }
+                                }
                             }
                         }
                     }
@@ -3957,7 +4498,16 @@ impl Poller {
                 Err(_) => {}
             }
         }
-        Walked { files, unreadable }
+        let mut priority_dirs = std::collections::HashSet::new();
+        for cfg_dir in &scope.config_dirs {
+            for rel in ["cfe", "Расширения", "src/cfe"] {
+                let candidate = cfg_dir.declared().join(rel);
+                if candidate.is_dir() {
+                    priority_dirs.insert(resolve_as_far_as_it_goes(&candidate));
+                }
+            }
+        }
+        Walked { files, priority_dirs, unreadable }
     }
 
     /// One poll: what moved since the last one, by stat and then by content within `budget`
@@ -3980,7 +4530,7 @@ impl Poller {
         budget: u64,
         map_only: bool,
     ) -> Vec<(PathBuf, PathBuf, ChangeKind)> {
-        let Walked { files: mut now, unreadable } = now;
+        let Walked { files: mut now, priority_dirs: now_priority_dirs, unreadable } = now;
         // A file under a path the walk could not look into is not gone: it keeps its last
         // stamp until the walk can see it again.
         for (key, old) in &self.files {
@@ -3990,6 +4540,9 @@ impl Poller {
         }
         let mut records = Vec::new();
         if !map_only {
+            for dir in now_priority_dirs.symmetric_difference(&self.priority_dirs) {
+                records.push((dir.clone(), dir.clone(), ChangeKind::SubtreeRemoved));
+            }
             for (key, file) in &now {
                 if self.files.get(key).is_none_or(|old| old.stamp != file.stamp) {
                     records.push((key.clone(), file.raw.clone(), ChangeKind::MaybeChanged));
@@ -4001,6 +4554,7 @@ impl Poller {
                 }
             }
         }
+        self.priority_dirs = now_priority_dirs;
         self.hashes.retain(|key, _| now.contains_key(key));
         self.unpictured.retain(|key| now.contains_key(key));
         self.partial.retain(|key, _| now.contains_key(key));
@@ -4923,12 +5477,15 @@ fn run_hub_thread(
                     inner.defer_disk_classification();
                     continue;
                 };
-                for dir in inner.ingest_event(res) {
+                let mut pending_targets: std::collections::VecDeque<WatchTarget> =
+                    inner.ingest_event_targets(res).into();
+                while let Some(target) = pending_targets.pop_front() {
                     // Placed first, so the directory is resolved ONCE and by the one rule:
                     // three decisions turn on where it lies, and they must not answer
                     // differently.
-                    let candidate =
-                        ArmedTarget::arming(WatchTarget::recursive(dir), ArmOrigin::Incidental);
+                    let mode = target.mode();
+                    let is_recursive = target.recursive;
+                    let candidate = ArmedTarget::arming(target, ArmOrigin::Incidental);
                     let dir = candidate.target().path.clone();
 
                     // A spelling the DECLARATION holds is the declaration's to re-point,
@@ -4980,13 +5537,17 @@ fn run_hub_thread(
 
                     // A recursive record over a directory armed narrowly does not cover a
                     // newcomer placed right in it: the backend watch there is non-recursive.
-                    let covered = an_armed_recursive_watch_reaches(&armed, candidate.resolved())
-                        && !watcher.is_in_narrowed(&dir);
+                    let covered = if is_recursive {
+                        an_armed_recursive_watch_reaches(&armed, candidate.resolved())
+                            && !watcher.is_in_narrowed(&dir)
+                    } else {
+                        an_arm_already_recorded_covers(&armed, &candidate)
+                    };
                     if !watch_is_additive_and_needed(covered) {
                         continue;
                     }
                     let recorded = an_arm_already_recorded_covers(&armed, &candidate);
-                    match watcher.arm(&dir, RecursiveMode::Recursive) {
+                    match watcher.arm(&dir, mode) {
                         Ok(()) => {
                             // A replacement is a window on EVERY backend — the old
                             // registration is gone and the new one starts from now — so the
@@ -4999,6 +5560,11 @@ fn run_hub_thread(
                             }
                             if replacing {
                                 restore_watches_beneath(&inner, &mut watcher, &mut armed, &dir);
+                            }
+                            if !is_recursive {
+                                for follow in inner.reprobe_edt_sibling_dir(&dir) {
+                                    pending_targets.push_back(follow);
+                                }
                             }
                         }
                         Err(error) => {
@@ -12620,5 +13186,357 @@ mod tests {
 
         // Same path, both modes: the recursive registration wins.
         assert_eq!(kept_paths(vec![nr(&parent), r(&parent)]), vec![(parent.clone(), true)]);
+    }
+
+    #[test]
+    fn watch_targets_and_scope_record_edt_sibling_project_manifest_changes() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("erp_cf/src/Configuration")).unwrap();
+        std::fs::write(
+            root.join("erp_cf/src/Configuration/Configuration.mdo"),
+            r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>ERP</name></mdclass:Configuration>"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("erp_cfe_patch/DT-INF")).unwrap();
+        std::fs::create_dir_all(root.join("erp_cfe_patch/src/Configuration")).unwrap();
+        let pmf = root.join("erp_cfe_patch/DT-INF/PROJECT.PMF");
+        std::fs::write(&pmf, "Base-Project: erp_cf\n").unwrap();
+        std::fs::write(
+            root.join("erp_cfe_patch/src/Configuration/Configuration.mdo"),
+            r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>Fix</name><objectBelonging>Adopted</objectBelonging></mdclass:Configuration>"#,
+        )
+        .unwrap();
+
+        let p = project_model::Project::new(root).unwrap();
+        assert_eq!(p.extension_paths().len(), 1);
+        let hub = WorkspaceChangeHub::start_targets(watch_targets_for(root, &p.source_roots()));
+        let cursor = hub.subscribe();
+        std::fs::write(&pmf, "Base-Project: other\n").unwrap();
+        hub.ingest_for_test(change_event(EventKind::Modify(ModifyKind::Any), pmf));
+        let drained = hub.drain(cursor);
+        assert!(
+            !drained.entries.is_empty(),
+            "modifying sibling DT-INF/PROJECT.PMF must emit a change entry for MCP consumers"
+        );
+        assert!(project_model::Project::new(root).unwrap().extension_paths().is_empty());
+
+        // A stray bsl-analyzer.toml inside sibling DT-INF/ must NOT be recorded as workspace config.
+        let nested_cfg = root.join("erp_cfe_patch/DT-INF/bsl-analyzer.toml");
+        std::fs::write(&nested_cfg, "").unwrap();
+        hub.ingest_for_test(change_event(EventKind::Modify(ModifyKind::Any), nested_cfg));
+        assert!(
+            hub.drain(cursor).entries.is_empty(),
+            "sibling DT-INF/ must only accept PROJECT.PMF, not workspace config names"
+        );
+
+        // Creating DT-INF/PROJECT.PMF inside a sibling that lacked DT-INF at hub startup is recorded.
+        let dir2 = stdx::test_temp::tempdir().unwrap();
+        let root2 = dir2.path();
+        std::fs::create_dir_all(root2.join("erp_cf/src/Configuration")).unwrap();
+        std::fs::write(
+            root2.join("erp_cf/src/Configuration/Configuration.mdo"),
+            r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>ERP</name></mdclass:Configuration>"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(root2.join("erp_cfe_new/src/Configuration")).unwrap();
+        std::fs::write(
+            root2.join("erp_cfe_new/src/Configuration/Configuration.mdo"),
+            r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>New</name><objectBelonging>Adopted</objectBelonging></mdclass:Configuration>"#,
+        )
+        .unwrap();
+        std::fs::write(root2.join("bsl-analyzer.toml"), "[source]\nroot = \"erp_cf\"\n").unwrap();
+        let p2 = project_model::Project::new(root2).unwrap();
+        let hub2 = WorkspaceChangeHub::start_targets(watch_targets_for(root2, &p2.source_roots()));
+        assert!(hub2.wait_until_watching(), "hub2 must arm cleanly on existing sibling dirs");
+        let cursor2 = hub2.subscribe();
+        std::fs::create_dir_all(root2.join("erp_cfe_new/DT-INF")).unwrap();
+        let pmf2 = root2.join("erp_cfe_new/DT-INF/PROJECT.PMF");
+        std::fs::write(&pmf2, "Base-Project: erp_cf\n").unwrap();
+        let mut saw_pmf2 = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            let drained = hub2.drain(cursor2);
+            if !drained.entries.is_empty() || drained.rescan_required {
+                saw_pmf2 = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(
+            saw_pmf2,
+            "creating DT-INF/PROJECT.PMF in an existing sibling must arrive through the real OS watcher"
+        );
+        assert_eq!(project_model::Project::new(root2).unwrap().extension_paths().len(), 1);
+
+        // A brand-new sibling EDT project moved into the workspace after hub startup triggers
+        // a recorded change when the OS delivers only the top-level Create(Folder) event.
+        let staging = stdx::test_temp::tempdir().unwrap();
+        let staged_brand_new = staging.path().join("brand_new_ext");
+        std::fs::create_dir_all(staged_brand_new.join("DT-INF")).unwrap();
+        std::fs::create_dir_all(staged_brand_new.join("src/Configuration")).unwrap();
+        std::fs::write(staged_brand_new.join("DT-INF/PROJECT.PMF"), "Base-Project: erp_cf\n")
+            .unwrap();
+        std::fs::write(
+            staged_brand_new.join("src/Configuration/Configuration.mdo"),
+            r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>BrandNew</name><objectBelonging>Adopted</objectBelonging></mdclass:Configuration>"#,
+        )
+        .unwrap();
+        let cursor_brand_new = hub2.subscribe();
+        let brand_new_dest = root2.join("brand_new_ext");
+        std::fs::rename(&staged_brand_new, &brand_new_dest).unwrap();
+        hub2.ingest_for_test(change_event(
+            EventKind::Create(notify::event::CreateKind::Folder),
+            brand_new_dest,
+        ));
+        let drained_brand_new = hub2.drain(cursor_brand_new);
+        assert!(
+            !drained_brand_new.entries.is_empty() || drained_brand_new.rescan_required,
+            "moving a brand-new sibling EDT project into workspace must record a hub change"
+        );
+        assert_eq!(project_model::Project::new(root2).unwrap().extension_paths().len(), 2);
+
+        // Polling fallback also discovers a newly created sibling DT-INF/PROJECT.PMF
+        // without needing the target list to be re-declared first.
+        let dir3 = stdx::test_temp::tempdir().unwrap();
+        let root3 = dir3.path();
+        std::fs::create_dir_all(root3.join("erp_cf/src/Configuration")).unwrap();
+        std::fs::write(
+            root3.join("erp_cf/src/Configuration/Configuration.mdo"),
+            r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>ERP</name></mdclass:Configuration>"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(root3.join("erp_cfe_new/src/Configuration")).unwrap();
+        std::fs::write(
+            root3.join("erp_cfe_new/src/Configuration/Configuration.mdo"),
+            r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>New</name><objectBelonging>Adopted</objectBelonging></mdclass:Configuration>"#,
+        )
+        .unwrap();
+        std::fs::write(root3.join("bsl-analyzer.toml"), "[source]\nroot = \"erp_cf\"\n").unwrap();
+        let p3 = project_model::Project::new(root3).unwrap();
+        let t3 = ResolvedTargets::here(watch_targets_for(root3, &p3.source_roots()));
+        let s3 = Scope::from_targets_for_test(&t3);
+        let mut poller = Poller::default();
+        poller.poll(t3.as_slice(), &s3, u64::MAX, true);
+        std::fs::create_dir_all(root3.join("erp_cfe_new/DT-INF")).unwrap();
+        let pmf3 = root3.join("erp_cfe_new/DT-INF/PROJECT.PMF");
+        std::fs::write(&pmf3, "Base-Project: erp_cf\n").unwrap();
+        let polled = poller.poll(t3.as_slice(), &s3, u64::MAX, false);
+        assert!(
+            polled.iter().any(|(_, raw, _)| raw == &pmf3),
+            "polling fallback must detect newly created DT-INF/PROJECT.PMF: {polled:?}"
+        );
+
+        // Reverse order in polling fallback: PMF exists first, then `src/Configuration/Configuration.mdo` appears.
+        let dir3b = stdx::test_temp::tempdir().unwrap();
+        let root3b = dir3b.path();
+        std::fs::create_dir_all(root3b.join("erp_cf/src/Configuration")).unwrap();
+        std::fs::write(
+            root3b.join("erp_cf/src/Configuration/Configuration.mdo"),
+            r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>ERP</name></mdclass:Configuration>"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(root3b.join("erp_cfe_new/DT-INF")).unwrap();
+        std::fs::write(root3b.join("erp_cfe_new/DT-INF/PROJECT.PMF"), "Base-Project: erp_cf\n")
+            .unwrap();
+        std::fs::write(root3b.join("bsl-analyzer.toml"), "[source]\nroot = \"erp_cf\"\n").unwrap();
+        let p3b = project_model::Project::new(root3b).unwrap();
+        let t3b = ResolvedTargets::here(watch_targets_for(root3b, &p3b.source_roots()));
+        let s3b = Scope::from_targets_for_test(&t3b);
+        let mut poller3b = Poller::default();
+        poller3b.poll(t3b.as_slice(), &s3b, u64::MAX, true);
+        let new_mdo = root3b.join("erp_cfe_new/src/Configuration/Configuration.mdo");
+        std::fs::create_dir_all(new_mdo.parent().unwrap()).unwrap();
+        std::fs::write(
+            &new_mdo,
+            r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>New</name><objectBelonging>Adopted</objectBelonging></mdclass:Configuration>"#,
+        )
+        .unwrap();
+        let polled3b = poller3b.poll(t3b.as_slice(), &s3b, u64::MAX, false);
+        assert!(
+            polled3b.iter().any(|(_, raw, _)| raw == &new_mdo),
+            "polling fallback must detect new src/Configuration/Configuration.mdo in sibling: {polled3b:?}"
+        );
+
+        // Creating an empty priority `cfe/` dir in workspace triggers rescan_required in MCP hub
+        // AND is detected by polling fallback.
+        let t_prio = ResolvedTargets::here(watch_targets_for(root, &p.source_roots()));
+        let s_prio = Scope::from_targets_for_test(&t_prio);
+        let mut poller_prio = Poller::default();
+        poller_prio.poll(t_prio.as_slice(), &s_prio, u64::MAX, true);
+        let cursor_cfe = hub.subscribe();
+        let cfe_dir = root.join("cfe");
+        std::fs::create_dir(&cfe_dir).unwrap();
+        assert!(
+            !poller_prio.poll(t_prio.as_slice(), &s_prio, u64::MAX, false).is_empty(),
+            "polling fallback must report creation of empty priority cfe/ dir"
+        );
+        hub.ingest_for_test(change_event(
+            EventKind::Create(notify::event::CreateKind::Folder),
+            cfe_dir,
+        ));
+        assert!(
+            hub.drain(cursor_cfe).rescan_required,
+            "creating priority cfe/ dir must signal rescan_required to MCP consumers"
+        );
+
+        // Nested EDT search parent (`root = "projects/erp_cf"`) with existing `root/src`:
+        // `watch_targets_for` watches `root/src` so `mkdir root/src/cfe` signals rescan_required.
+        let dir5 = stdx::test_temp::tempdir().unwrap();
+        let root5 = dir5.path();
+        std::fs::create_dir_all(root5.join("projects/erp_cf/src/Configuration")).unwrap();
+        std::fs::write(
+            root5.join("projects/erp_cf/src/Configuration/Configuration.mdo"),
+            r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>ERP</name></mdclass:Configuration>"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(root5.join("projects/erp_cfe_patch/DT-INF")).unwrap();
+        std::fs::create_dir_all(root5.join("projects/erp_cfe_patch/src/Configuration")).unwrap();
+        std::fs::write(
+            root5.join("projects/erp_cfe_patch/DT-INF/PROJECT.PMF"),
+            "Base-Project: erp_cf\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root5.join("projects/erp_cfe_patch/src/Configuration/Configuration.mdo"),
+            r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>Fix</name><objectBelonging>Adopted</objectBelonging></mdclass:Configuration>"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(root5.join("src")).unwrap();
+        std::fs::write(root5.join("bsl-analyzer.toml"), "[source]\nroot = \"projects/erp_cf\"\n")
+            .unwrap();
+        let p5 = project_model::Project::new(root5).unwrap();
+        let t5 = watch_targets_for(root5, &p5.source_roots());
+        assert!(
+            t5.iter().any(|w| w.path == root5.join("src")),
+            "existing workspace src/ must be watched when base is nested under projects/"
+        );
+        let hub5 = WorkspaceChangeHub::start_targets(t5);
+        assert!(hub5.wait_until_watching());
+        let cursor5 = hub5.subscribe();
+        std::fs::create_dir(root5.join("src/cfe")).unwrap();
+        let mut saw_src_cfe5 = false;
+        let deadline5 = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline5 {
+            let drained = hub5.drain(cursor5);
+            if !drained.entries.is_empty() || drained.rescan_required {
+                saw_src_cfe5 = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(saw_src_cfe5, "creating root/src/cfe must trigger rescan in nested-project hub");
+
+        // TOCTOU race: writing PROJECT.PMF right before/during watcher.arm on newly created
+        // DT-INF must still be captured by post-arm reprobe.
+        let dir4 = stdx::test_temp::tempdir().unwrap();
+        let root4 = dir4.path();
+        std::fs::create_dir_all(root4.join("erp_cf/src/Configuration")).unwrap();
+        std::fs::write(
+            root4.join("erp_cf/src/Configuration/Configuration.mdo"),
+            r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>ERP</name></mdclass:Configuration>"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(root4.join("erp_cfe_new/src/Configuration")).unwrap();
+        std::fs::write(
+            root4.join("erp_cfe_new/src/Configuration/Configuration.mdo"),
+            r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>New</name><objectBelonging>Adopted</objectBelonging></mdclass:Configuration>"#,
+        )
+        .unwrap();
+        std::fs::write(root4.join("bsl-analyzer.toml"), "[source]\nroot = \"erp_cf\"\n").unwrap();
+        let p4 = project_model::Project::new(root4).unwrap();
+        let dt_target = root4.join("erp_cfe_new/DT-INF");
+        let raced = Arc::new(AtomicBool::new(false));
+        let dt_for_seam = dt_target.clone();
+        let raced_for_seam = Arc::clone(&raced);
+        let hub4 = WorkspaceChangeHub::start_seamed(
+            watch_targets_for(root4, &p4.source_roots()),
+            DEFAULT_CAPACITY,
+            Duration::from_secs(3600),
+            false,
+            None,
+            Some(Arc::new(WatchSeams {
+                refuses: Box::new(move |path| {
+                    if path == dt_for_seam && !raced_for_seam.swap(true, Ordering::SeqCst) {
+                        std::fs::write(path.join("PROJECT.PMF"), "Base-Project: erp_cf\n").unwrap();
+                    }
+                    false
+                }),
+                disarmed: Box::new(|_| {}),
+            })),
+            Vec::new(),
+            PollConfig::PRODUCTION,
+            BlindPollSeam::default(),
+        );
+        assert!(hub4.wait_until_watching());
+        let cursor4 = hub4.subscribe();
+        let _ = hub4.drain(cursor4);
+        std::fs::create_dir(&dt_target).unwrap();
+        let mut saw_raced = false;
+        let deadline4 = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline4 {
+            let drained = hub4.drain(cursor4);
+            if !drained.entries.is_empty() || drained.rescan_required {
+                saw_raced = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(
+            saw_raced,
+            "post-arm reprobe must capture PROJECT.PMF written during watcher.arm of DT-INF"
+        );
+
+        // Adding the first extension into an existing empty priority `cfe/` dir is detected
+        // by polling fallback even when base is nested (`projects/erp_cf`).
+        let dir6 = stdx::test_temp::tempdir().unwrap();
+        let root6 = dir6.path();
+        std::fs::create_dir_all(root6.join("projects/erp_cf/src/Configuration")).unwrap();
+        std::fs::write(
+            root6.join("projects/erp_cf/src/Configuration/Configuration.mdo"),
+            r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>ERP</name></mdclass:Configuration>"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(root6.join("cfe")).unwrap();
+        std::fs::write(root6.join("bsl-analyzer.toml"), "[source]\nroot = \"projects/erp_cf\"\n")
+            .unwrap();
+        let p6 = project_model::Project::new(root6).unwrap();
+        let t6 = ResolvedTargets::here(watch_targets_for(root6, &p6.source_roots()));
+        let s6 = Scope::from_targets_for_test(&t6);
+        let mut poller6 = Poller::default();
+        poller6.poll(t6.as_slice(), &s6, u64::MAX, true);
+        let new_cfe_xml = root6.join("cfe/New/Configuration.xml");
+        std::fs::create_dir_all(new_cfe_xml.parent().unwrap()).unwrap();
+        std::fs::write(
+            &new_cfe_xml,
+            "<MetaDataObject><Configuration><Properties><Name>New</Name><ConfigurationExtensionPurpose>AddOn</ConfigurationExtensionPurpose></Properties></Configuration></MetaDataObject>",
+        )
+        .unwrap();
+        assert_eq!(project_model::Project::new(root6).unwrap().extension_paths().len(), 1);
+        let polled6 = poller6.poll(t6.as_slice(), &s6, u64::MAX, false);
+        assert!(
+            polled6.iter().any(|(_, raw, _)| raw == &new_cfe_xml),
+            "polling fallback must detect first extension added inside empty cfe/: {polled6:?}"
+        );
+
+        // Symlink cycle inside a sibling directory (`src -> .`, `Configuration -> .`) must
+        // never cause unbounded reprobe expansion.
+        #[cfg(unix)]
+        {
+            let cyc_dir = root2.join("cyc_sibling");
+            std::fs::create_dir_all(&cyc_dir).unwrap();
+            std::os::unix::fs::symlink(".", cyc_dir.join("src")).unwrap();
+            std::os::unix::fs::symlink(".", cyc_dir.join("Configuration")).unwrap();
+            let mut q = vec![cyc_dir];
+            for _ in 0..5 {
+                q = q
+                    .into_iter()
+                    .flat_map(|p| {
+                        hub2.inner.reprobe_edt_sibling_dir(&p).into_iter().map(|t| t.path)
+                    })
+                    .collect();
+            }
+            assert!(q.is_empty(), "reprobe_edt_sibling_dir must terminate on self-symlink cycles");
+        }
     }
 }

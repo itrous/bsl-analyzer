@@ -1737,17 +1737,21 @@ impl RootDatabaseImpl {
             return self.merged_visible_configuration(file_id)?.resolve_defined_type(name);
         }
 
-        let resolve_in = |listing: Option<metadata::MetadataListingInput>| {
-            listing.and_then(|l| metadata::resolve_defined_type(self, l, name.to_string()))
-        };
-        // Replacement semantics: own extension first, then dependencies from the
-        // closest to the base, the base last.
-        chain_listings
-            .into_iter()
-            .rev()
-            .find_map(resolve_in)
-            .or_else(|| resolve_in(main_listing))
-            .map(|underlying| (*underlying).clone())
+        // Overlay semantics matching `DefinedType::apply_extension_overlay`: any layer with
+        // an explicit type (including an explicit empty `<Type/>` / `<type/>`) replaces the
+        // base, while an adopted overlay with no declared type preserves the inherited type.
+        let mut resolved: Option<bsl_metadata::AttributeType> = None;
+        for listing in main_listing.into_iter().chain(chain_listings.into_iter().flatten()) {
+            let Some((underlying, has_explicit_type)) =
+                metadata::resolve_defined_type_entry(self, listing, name.to_string())
+            else {
+                continue;
+            };
+            if has_explicit_type || resolved.is_none() {
+                resolved = Some((*underlying).clone());
+            }
+        }
+        resolved
     }
 
     /// The common-module counterpart of [`resolve_metadata_object_for_file`]:
@@ -2719,13 +2723,15 @@ impl RootDatabaseImpl {
         roots: Vec<String>,
         name: &str,
     ) -> Option<bsl_metadata::AttributeType> {
-        let mut found = None;
+        let mut found: Option<bsl_metadata::AttributeType> = None;
         for root in roots {
             let Some(listing) = self.metadata_listing(&root) else { continue };
-            if let Some(underlying) =
-                metadata::resolve_defined_type(self, listing, name.to_string())
+            if let Some((underlying, has_explicit_type)) =
+                metadata::resolve_defined_type_entry(self, listing, name.to_string())
             {
-                found = Some((*underlying).clone());
+                if has_explicit_type || found.is_none() {
+                    found = Some((*underlying).clone());
+                }
             }
         }
         found

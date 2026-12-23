@@ -1456,13 +1456,25 @@ fn process_watch_only(state: &mut GlobalState, files: Vec<paths::AbsPathBuf>) ->
         .as_ref()
         .map(|project| project.semantic_dependency_roots())
         .unwrap_or_default();
+    let workspace_root = state.workspace_root.clone();
+    let is_priority_ext_dir = |path: &std::path::Path| {
+        workspace_root.as_deref().is_some_and(|root| {
+            path == root.join("cfe")
+                || path == root.join("src/cfe")
+                || path == root.join("Расширения")
+        })
+    };
     let files: Vec<_> = files
         .into_iter()
-        .filter(|path| !state.is_source_excluded(path.as_ref(), &mut resolved))
+        .filter(|path| {
+            is_priority_ext_dir(path.as_ref())
+                || !state.is_source_excluded(path.as_ref(), &mut resolved)
+        })
         .filter(|path| {
             let path: &std::path::Path = path.as_ref();
             project_model::is_metadata_path(path)
                 || bsl_metadata::source_layout::is_vendor_support_path(path)
+                || is_priority_ext_dir(path)
                 || (project_model::is_bsl_source_path(path)
                     && dependency_roots.iter().any(|root| path.starts_with(root)))
                 || baseline_paths.iter().any(|baseline| baseline == path)
@@ -1510,6 +1522,8 @@ fn process_watch_only(state: &mut GlobalState, files: Vec<paths::AbsPathBuf>) ->
             if changed.iter().any(|path| {
                 bsl_metadata::source_layout::is_configuration_descriptor_path(path)
                     || bsl_metadata::source_layout::is_vendor_support_path(path)
+                    || bsl_metadata::source_layout::is_edt_project_manifest_path(path)
+                    || is_priority_ext_dir(path)
             }) {
                 if state.config_reload_paused() {
                     // Any paused project root could block descriptor reads or

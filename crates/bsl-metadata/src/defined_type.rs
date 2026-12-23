@@ -2,11 +2,20 @@ use crate::metadata_object::AttributeType;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DefinedType {
     uuid: Uuid,
     name: String,
     underlying_type: AttributeType,
+    /// `false` only for an Adopted extension overlay that omitted `<type>` (and had no
+    /// active `<typeExtension>`), so overlaying it preserves the base type while an
+    /// explicit empty `<Type/>` / `<type/>` (`has_explicit_type: true`, `Unknown`) wins.
+    #[serde(default = "default_true")]
+    has_explicit_type: bool,
 }
 
 impl DefinedType {
@@ -26,13 +35,18 @@ impl DefinedType {
         &self.underlying_type
     }
 
-    /// Overlay an extension's refinement of this defined type onto the base. A
-    /// defined type holds a single underlying type, so — like the scalar fields in
-    /// [`MetadataObject::apply_extension_overlay`](crate::MetadataObject::apply_extension_overlay)
-    /// — the extension's underlying type wins. Keeps the whole-config merge and the
-    /// per-MDO path on one rule.
+    pub fn has_explicit_type(&self) -> bool {
+        self.has_explicit_type
+    }
+
+    /// Overlay an extension's refinement of this defined type onto the base. An explicit
+    /// type (including an explicit empty `<Type/>`) replaces the base wholesale; an
+    /// adopted overlay with no declared type preserves the inherited base type.
     pub fn apply_extension_overlay(&mut self, overlay: &DefinedType) {
-        self.underlying_type = overlay.underlying_type.clone();
+        if overlay.has_explicit_type {
+            self.underlying_type = overlay.underlying_type.clone();
+            self.has_explicit_type = true;
+        }
     }
 
     /// Heap bytes owned by this defined type, memoised by `ide-db`'s
@@ -49,6 +63,7 @@ pub struct DefinedTypeBuilder {
     uuid: Option<Uuid>,
     name: Option<String>,
     underlying_type: Option<AttributeType>,
+    has_explicit_type: Option<bool>,
 }
 
 impl DefinedTypeBuilder {
@@ -67,11 +82,17 @@ impl DefinedTypeBuilder {
         self
     }
 
+    pub fn has_explicit_type(mut self, has_explicit_type: bool) -> Self {
+        self.has_explicit_type = Some(has_explicit_type);
+        self
+    }
+
     pub fn build(self) -> DefinedType {
         DefinedType {
             uuid: self.uuid.expect("uuid is required"),
             name: self.name.expect("name is required"),
             underlying_type: self.underlying_type.expect("underlying_type is required"),
+            has_explicit_type: self.has_explicit_type.unwrap_or(true),
         }
     }
 }

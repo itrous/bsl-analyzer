@@ -61,6 +61,22 @@ pub(crate) fn edt_child_text<'a>(node: roxmltree::Node<'a, 'a>, tag: &str) -> Op
     edt_find_child(node, tag).and_then(|n| n.text())
 }
 
+/// Read an EDT child element's trimmed non-empty text, or return `default` ONLY when the
+/// element is absent (`None`) and `use_default` is true. An explicitly present empty tag
+/// (e.g. `<codeType/>`) yields `None` so it never substitutes an EMF default.
+pub(crate) fn edt_child_text_or_default(
+    node: roxmltree::Node<'_, '_>,
+    tag: &str,
+    use_default: bool,
+    default: &str,
+) -> Option<String> {
+    match edt_find_child(node, tag) {
+        Some(child) => child.text().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned),
+        None if use_default => Some(default.to_owned()),
+        None => None,
+    }
+}
+
 pub(crate) fn parse_object_belonging(props: roxmltree::Node<'_, '_>) -> ObjectBelonging {
     match find_child(props, "ObjectBelonging") {
         None => ObjectBelonging::Own,
@@ -117,6 +133,21 @@ pub(crate) fn is_edt_form_root(root: roxmltree::Node<'_, '_>) -> bool {
     root.tag_name().namespace() == Some(EDT_FORM_NS) && root.tag_name().name() == "Form"
 }
 
+pub(crate) fn edt_extension_node<'a>(
+    root: roxmltree::Node<'a, 'a>,
+) -> Option<roxmltree::Node<'a, 'a>> {
+    edt_find_child(root, "extension")
+}
+
+/// Whether an EDT `<extension xsi:type="mdclassExtension:...">` element marks `tag`
+/// with an active `MdPropertyState` (`Checked`, `Extended`, or `Notify`).
+/// Used to apply EMF default values on omitted properties of `Adopted` EDT objects
+/// while leaving `None` / absent properties unstated for base inheritance.
+pub(crate) fn edt_extension_prop_active(ext: Option<roxmltree::Node<'_, '_>>, tag: &str) -> bool {
+    ext.and_then(|node| edt_child_text(node, tag))
+        .is_some_and(|state| matches!(state.trim(), "Checked" | "Extended" | "Notify"))
+}
+
 pub(crate) fn parse_edt_extension_ownership(
     root: roxmltree::Node<'_, '_>,
 ) -> (ObjectBelonging, Option<Uuid>) {
@@ -128,13 +159,16 @@ pub(crate) fn parse_edt_extension_ownership(
             _ => ObjectBelonging::Unknown,
         },
     };
-    let extends = edt_child_text(root, "extendedConfigurationObject").and_then(|raw| {
-        Uuid::parse_str(raw.trim())
-            .inspect_err(|err| {
-                tracing::warn!(uuid_raw = %raw, %err, "ignored malformed extendedConfigurationObject");
-            })
-            .ok()
-    });
+    let extends = root
+        .attribute("extendedConfigurationObject")
+        .or_else(|| edt_child_text(root, "extendedConfigurationObject"))
+        .and_then(|raw| {
+            Uuid::parse_str(raw.trim())
+                .inspect_err(|err| {
+                    tracing::warn!(uuid_raw = %raw, %err, "ignored malformed extendedConfigurationObject");
+                })
+                .ok()
+        });
     (belonging, extends)
 }
 

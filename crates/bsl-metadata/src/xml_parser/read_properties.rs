@@ -7,7 +7,7 @@ use crate::read_properties::{
 };
 
 use super::helpers::{child_text, child_u32, find_child};
-use super::type_parser::{parse_edt_type_description, parse_type_xml};
+use super::type_parser::parse_type_xml;
 
 pub(crate) fn parse_edt_localized_with_completeness(
     node: roxmltree::Node<'_, '_>,
@@ -34,25 +34,82 @@ pub(crate) fn parse_edt_localized_with_completeness(
 }
 
 pub(crate) fn parse_edt_read_properties(root: roxmltree::Node<'_, '_>) -> ObjectReadProperties {
+    use super::helpers::{
+        edt_child_text, edt_child_text_or_default, edt_extension_node, edt_extension_prop_active,
+        edt_find_child, parse_edt_extension_ownership,
+    };
+    use super::type_parser::parse_edt_effective_type;
+
+    let (belonging, _) = parse_edt_extension_ownership(root);
+    let is_own = belonging == crate::ObjectBelonging::Own;
+    let ext = edt_extension_node(root);
+    let prop_active = |tag: &str| is_own || edt_extension_prop_active(ext, tag);
+    let kind = root.tag_name().name();
+
     let (synonym, synonym_complete) = parse_edt_localized_with_completeness(root);
+    let hierarchical_node = edt_find_child(root, "hierarchical");
+    let hierarchical = match hierarchical_node.and_then(|n| n.text()).map(str::trim) {
+        Some("true" | "1") => Some(true),
+        Some("false" | "0") => Some(false),
+        None if hierarchical_node.is_none()
+            && prop_active("hierarchical")
+            && matches!(kind, "Catalog" | "ChartOfCharacteristicTypes" | "ChartOfAccounts") =>
+        {
+            Some(false)
+        }
+        _ => None,
+    };
+    let hierarchy_type = edt_child_text_or_default(
+        root,
+        "hierarchyType",
+        prop_active("hierarchyType") && kind == "Catalog",
+        "HierarchyFoldersAndItems",
+    );
+    let code_type = edt_child_text_or_default(
+        root,
+        "codeType",
+        prop_active("codeType") && matches!(kind, "Catalog" | "ChartOfCalculationTypes"),
+        "Number",
+    );
+    let code_length_node = edt_find_child(root, "codeLength");
+    let code_length =
+        code_length_node.and_then(|n| n.text()).and_then(|s| s.trim().parse().ok()).or_else(|| {
+            (code_length_node.is_none()
+                && prop_active("codeLength")
+                && matches!(
+                    kind,
+                    "Catalog"
+                        | "ChartOfAccounts"
+                        | "ChartOfCharacteristicTypes"
+                        | "ChartOfCalculationTypes"
+                        | "ExchangePlan"
+                ))
+            .then_some(0)
+        });
+    let periodicity = edt_child_text_or_default(
+        root,
+        "informationRegisterPeriodicity",
+        prop_active("informationRegisterPeriodicity") && kind == "InformationRegister",
+        "Nonperiodical",
+    );
+    let write_mode = edt_child_text_or_default(
+        root,
+        "writeMode",
+        prop_active("writeMode") && kind == "InformationRegister",
+        "Independent",
+    );
     let mut result = ObjectReadProperties {
         synonym,
         synonym_complete,
-        hierarchical: match child_text(root, "hierarchical") {
-            Some("true" | "1") => Some(true),
-            Some("false" | "0") => Some(false),
-            _ => None,
-        },
-        hierarchy_type: child_text(root, "hierarchyType").map(str::to_owned),
-        code_type: child_text(root, "codeType").map(str::to_owned),
-        code_length: child_u32(root, "codeLength"),
-        code_allowed_length: child_text(root, "codeAllowedLength").map(str::to_owned),
-        periodicity: child_text(root, "informationRegisterPeriodicity").map(str::to_owned),
-        write_mode: child_text(root, "writeMode").map(str::to_owned),
-        characteristic_value_type: (root.tag_name().name() == "ChartOfCharacteristicTypes")
-            .then(|| {
-                find_child(root, "type").and_then(|node| parse_edt_type_description(node).ok())
-            })
+        hierarchical,
+        hierarchy_type,
+        code_type,
+        code_length,
+        code_allowed_length: edt_child_text(root, "codeAllowedLength").map(str::to_owned),
+        periodicity,
+        write_mode,
+        characteristic_value_type: (kind == "ChartOfCharacteristicTypes")
+            .then(|| parse_edt_effective_type(root, "type", "typeExtension").ok().flatten())
             .flatten(),
         ..ObjectReadProperties::default()
     };
