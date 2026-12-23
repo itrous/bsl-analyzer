@@ -1886,7 +1886,10 @@ mod tests {
             mine.clone(),
             super::super::bootstrap::DEFAULT_EMBEDDING_PUBLISH_RETRY_BUDGET,
         );
-        assert!(wait_for(5_000, || mine.is_superseded()));
+        // The lease reads as superseded while the pass is still inside the hook, before it has
+        // written its verdict; the driver is disarmed only once that verdict is settled.
+        assert!(wait_for(5_000, || retry.is_disarmed()), "the driver settles terminally");
+        assert!(mine.is_superseded(), "the takeover is observed");
         assert!(matches!(*runtime.lock().unwrap(), SemanticRuntimeStatus::Failed(_)));
         assert!(newer.lock().unwrap().is_some());
         retry.stop();
