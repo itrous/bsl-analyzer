@@ -1,4 +1,4 @@
-use super::{routed_inference_context, HirDatabase, InferenceContext};
+use super::{routed_inference_context, HirDatabase, ImplicitSelfSurface, InferenceContext};
 use bsl_platform::{PlatformData, PlatformVersion};
 use hir_def::execution_env::{self, EnvFlags};
 use hir_def::resolver::{QualifiedMethodError, Resolution};
@@ -15,8 +15,10 @@ pub enum ReplacementApplicability {
 }
 
 /// Judge a hypothetical replacement through the active body's ordinary name cascade.
-/// Missing ownership or environment facts withhold the recommendation; providers
-/// without a file context retain the existing project-default platform checks.
+/// Missing ownership or environment facts withhold the recommendation; an unread object
+/// module of an ordinary form's owner withholds a bare global replacement even without
+/// a file context; otherwise providers without a file context retain the existing
+/// project-default platform checks.
 pub fn replacement_applicability<'db>(
     db: &'db dyn HirDatabase,
     file: FileId,
@@ -56,6 +58,15 @@ impl InferenceContext<'_> {
         if self.is_call_name_shadowed(&member) || self.bare_receiver_shadows_global_call(&member, 0)
         {
             return ReplacementApplicability::Unavailable;
+        }
+        if matches!(
+            self.implicit_self_surface(),
+            ImplicitSelfSurface::OrdinaryForm { owner, .. }
+                if self
+                    .get_resolver()
+                    .object_module_has_unread_body(self.db, owner.0, &owner.1)
+        ) {
+            return ReplacementApplicability::Unknown;
         }
         if file_context.is_some()
             && (!self.db.workspace_load_complete()
