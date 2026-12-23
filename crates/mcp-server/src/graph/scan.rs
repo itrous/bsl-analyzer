@@ -120,8 +120,15 @@ pub(crate) fn ordinary_sidecar_is_stale(path: &Path, sidecar_mtime_ns: u128) -> 
     bsl_metadata::xml_parser::ordinary_sidecar_is_stale_at(path, sidecar_mtime_ns)
 }
 
-pub(crate) fn fingerprint_of_bytes(bytes: &[u8]) -> u64 {
-    digest_fingerprint(blake3::hash(bytes).as_bytes())
+/// The drift fingerprint of `bytes`, just read from `canonical`.
+pub(crate) fn fingerprint_of_read(canonical: &Path, bytes: &[u8]) -> u64 {
+    digest_fingerprint(&hash_of_read(canonical, bytes))
+}
+
+fn hash_of_read(canonical: &Path, bytes: &[u8]) -> [u8; 32] {
+    let hash = *blake3::hash(bytes).as_bytes();
+    super::content_hash::forget_if_outdated(canonical, &hash);
+    hash
 }
 
 fn digest_fingerprint(hash: &[u8; 32]) -> u64 {
@@ -158,7 +165,7 @@ pub(crate) fn file_fingerprint_aliased(canonical: &Path, walked: &Path) -> Optio
             len: meta.len(),
             content_hash: stdx::read_gate::read_aliased(canonical, walked)
                 .ok()
-                .map(|bytes| *blake3::hash(&bytes).as_bytes()),
+                .map(|bytes| hash_of_read(canonical, &bytes)),
             stat: super::content_hash::StatIdentity::of(&meta),
             observed_at_ns: None,
             text_revision: None,

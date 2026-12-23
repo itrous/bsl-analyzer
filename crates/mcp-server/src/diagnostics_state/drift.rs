@@ -3475,6 +3475,8 @@ mod tests {
         let module = module_path(root, "Сервер");
         // Exactly two bytes either way, so only the CONTENT differs.
         fs::write(&module, UNREADABLE).unwrap();
+        // Old enough for the walk to trust its remembered hash of these bytes.
+        restore_mtime(&module, mtime_of(&module) - Duration::from_secs(60));
 
         let mut state = DiagnosticsState::for_workspace(root.to_path_buf());
         state.drift_interval = Duration::from_millis(0);

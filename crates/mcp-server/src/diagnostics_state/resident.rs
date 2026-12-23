@@ -136,7 +136,7 @@ pub(super) fn retry_resident_holes(
                     continue;
                 }
                 let Ok(text) = String::from_utf8(bytes) else { continue };
-                let fp = crate::graph::scan::fingerprint_of_bytes(text.as_bytes());
+                let fp = crate::graph::scan::fingerprint_of_read(path, text.as_bytes());
                 probes.push(HoleProbe::Healed { key, text, fp });
             }
             Ok(None) => return (Vec::new(), Vec::new(), false),
@@ -1896,7 +1896,8 @@ pub(super) fn apply_resident_changes(
         // its next attempt still passes the admission gate.
         match read_disk_text_unless_paused_aliased(Path::new(path), walked) {
             Ok(Some(text)) => {
-                let applied = crate::graph::scan::fingerprint_of_bytes(text.as_bytes());
+                let applied =
+                    crate::graph::scan::fingerprint_of_read(Path::new(path), text.as_bytes());
                 if fp_of(path) != Some(applied) {
                     read_past_scan.push((path.clone(), Some(applied)));
                 }
@@ -1926,7 +1927,8 @@ pub(super) fn apply_resident_changes(
         let walked = all_aliases.get(path).map(PathBuf::as_path).unwrap_or(Path::new(path));
         match read_disk_text_unless_paused_aliased(Path::new(path), walked) {
             Ok(Some(text)) => {
-                let applied = crate::graph::scan::fingerprint_of_bytes(text.as_bytes());
+                let applied =
+                    crate::graph::scan::fingerprint_of_read(Path::new(path), text.as_bytes());
                 if applied != fp {
                     read_past_scan.push((path.clone(), Some(applied)));
                 }
