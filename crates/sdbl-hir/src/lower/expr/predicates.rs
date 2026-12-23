@@ -452,6 +452,24 @@ impl LoweringContext<'_> {
             crate::source_map::TokenCategory::SpecialKeyword,
         );
 
+        let mut target_tokens = syntax::ast_utils::direct_name_tokens(node)
+            .skip_while(|token| {
+                !stdx::case::eq_ignore_case(token.text(), "REFS")
+                    && !stdx::case::eq_ignore_case(token.text(), "ССЫЛКА")
+            })
+            .skip(1);
+        if let (Some(kind_token), Some(object_token), None) =
+            (target_tokens.next(), target_tokens.next(), target_tokens.next())
+        {
+            if let Ok(mdo_type) = kind_token.text().parse::<bsl_metadata::MdoType>() {
+                self.record_expression_metadata_object_ref(
+                    mdo_type,
+                    object_token.text(),
+                    object_token.text_range(),
+                );
+            }
+        }
+
         ExprHir::BinaryOp {
             lhs: Box::new(expr),
             op: crate::hir::BinaryOp::Eq,
