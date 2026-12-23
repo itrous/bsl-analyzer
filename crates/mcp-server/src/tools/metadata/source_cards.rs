@@ -466,6 +466,75 @@ pub(super) fn scheduled_job_response(job: &bsl_metadata::ScheduledJob) -> CallTo
     )
 }
 
+pub(super) fn common_module_response(
+    composed: &bsl_metadata::ComposedCommonModule,
+    roots: &[String],
+) -> CallToolResult {
+    let module = &composed.module;
+    let flags = module.declared_flags();
+    let mut text = format!(
+        "# {}.{}\n\n",
+        MdoType::CommonModule.russian_name(),
+        escape_markdown(module.name())
+    );
+    let mut object = json!({"name":module.name(),"mdo_type":MdoType::CommonModule,"extended_configuration_object":module.extends_uuid()});
+    let mut reasons = Vec::new();
+    if composed.resolution_incomplete {
+        reasons.push(json!({"code":"source_resolution_incomplete","path":"/source_roots"}));
+    }
+    if composed.unresolved_adoption {
+        reasons.push(
+            json!({"code":"unresolved_adoption","path":"/object/extended_configuration_object"}),
+        );
+    }
+    let mut property = |field: &str, title: &str, value: Value| {
+        let shown = match &value {
+            Value::Null => {
+                reasons
+                    .push(json!({"code":"property_unavailable","path":format!("/object/{field}")}));
+                "unknown".to_owned()
+            }
+            Value::String(name) => name.clone(),
+            other => other.to_string(),
+        };
+        let _ = writeln!(text, "- {title}: {shown}");
+        object[field] = value;
+    };
+    for (field, title, value) in [
+        ("server", "Server", flags.server),
+        ("server_call", "ServerCall", flags.server_call),
+        (
+            "client_managed_application",
+            "ClientManagedApplication",
+            flags.client_managed_application,
+        ),
+        (
+            "client_ordinary_application",
+            "ClientOrdinaryApplication",
+            flags.client_ordinary_application,
+        ),
+        ("external_connection", "ExternalConnection", flags.external_connection),
+        ("global", "Global", flags.global),
+        ("privileged", "Privileged", flags.privileged),
+    ] {
+        property(field, title, json!(value));
+    }
+    let reuse = module.return_values_reuse();
+    property(
+        "return_values_reuse",
+        "ReturnValuesReuse",
+        if reuse == bsl_metadata::ReturnValueReuse::Unknown { Value::Null } else { json!(reuse) },
+    );
+    if composed.resolution_incomplete {
+        text.push_str("\nЭффективный объект не подтверждён (partial); показаны известные свойства выбранных источников.\n");
+    }
+    let mut result = source_card(text, object, reasons);
+    if let Some(body) = result.structured_content.as_mut() {
+        body["source_roots"] = json!(roots);
+    }
+    result
+}
+
 pub(super) fn subsystem_response(subsystem: &bsl_metadata::Subsystem) -> CallToolResult {
     let mut reasons = Vec::new();
     if subsystem.resolution_incomplete {
@@ -992,6 +1061,9 @@ mod tests {
 
 #[cfg(test)]
 mod characteristic_type_tests;
+
+#[cfg(test)]
+mod common_module_tests;
 
 #[cfg(test)]
 mod subsystem_contract_tests;

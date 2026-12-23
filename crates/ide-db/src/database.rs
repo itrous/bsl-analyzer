@@ -264,13 +264,32 @@ fn salsa_events_enabled_by_env() -> bool {
 fn overlay_common_modules(
     modules: impl Iterator<Item = Option<Arc<bsl_metadata::CommonModule>>>,
 ) -> Option<Arc<bsl_metadata::CommonModule>> {
-    modules.flatten().reduce(|base, overlay| {
-        if !overlay.adopts(&base) {
-            return overlay;
-        }
-        let mut merged = Arc::unwrap_or_clone(base);
-        merged.apply_extension_overlay(&overlay);
-        Arc::new(merged)
+    compose_common_modules(modules).map(|composed| composed.module)
+}
+
+/// [`overlay_common_modules`] for a consumer that also reports whether the result is
+/// proven to be the effective module.
+fn compose_common_modules(
+    modules: impl Iterator<Item = Option<Arc<bsl_metadata::CommonModule>>>,
+) -> Option<bsl_metadata::ComposedCommonModule> {
+    use bsl_metadata::traits::MdObject;
+
+    modules.flatten().fold(None, |composed: Option<bsl_metadata::ComposedCommonModule>, overlay| {
+        Some(match composed {
+            Some(mut base) if overlay.adopts(&base.module) => {
+                Arc::make_mut(&mut base.module).apply_extension_overlay(&overlay);
+                base
+            }
+            unrelated => {
+                let unresolved_adoption =
+                    overlay.object_belonging() == bsl_metadata::ObjectBelonging::Adopted;
+                bsl_metadata::ComposedCommonModule {
+                    module: overlay,
+                    resolution_incomplete: unrelated.is_some() || unresolved_adoption,
+                    unresolved_adoption,
+                }
+            }
+        })
     })
 }
 
@@ -2740,6 +2759,25 @@ impl RootDatabaseImpl {
             }
         }
         found
+    }
+
+    /// The common-module counterpart of [`Self::resolve_metadata_object_across_roots`],
+    /// for a consumer with no file anchor: the base module overlaid by every extension,
+    /// with the composition rule of [`Self::resolve_common_module_for_file`]. The second
+    /// value lists the roots that declare the name.
+    pub fn resolve_common_module_across_roots(
+        &self,
+        name: &str,
+    ) -> Option<(bsl_metadata::ComposedCommonModule, Vec<String>)> {
+        let mut origins = Vec::new();
+        let composed =
+            compose_common_modules(self.designer_config_roots().into_iter().map(|root| {
+                let listing = self.metadata_listing(&root)?;
+                let module = metadata::resolve_common_module(self, listing, name.to_string())?;
+                origins.push(root);
+                Some(module)
+            }))?;
+        Some((composed, origins))
     }
 
     /// Resolve an event subscription by name across base + every extension. Event
