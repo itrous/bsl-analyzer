@@ -153,6 +153,33 @@
       ],
       "evidence_source": "platform_data.json: DatabaseTablespaceContent.Find (id 5882), parameter «Объект»: param_type «ОбъектМетаданных: ТаблицаИзмерения, ОбъектМетаданных: ВнешнийИсточникДанных, ОбъектМетаданных: Поле, ОбъектМетаданных: Таблица, ОбъектМетаданных: HTTPСервис»; its description lists further kinds (…, ОбъектМетаданных: Функция, ОбъектМетаданных: ШаблонURLHTTPСервиса, ОбъектМетаданных: ОпределяемыйТип, ОбъектМетаданных: Бот, …) and ends cut mid-list",
       "rationale": "The extract keeps only the first five entries of a parameter's type list. Here the help lists every metadata-object kind (the parameter description repeats the list up to its own cut), so the five kinds that survive read as a narrowing the platform does not make, and a description of any other kind — the usual `Метаданные.НайтиПоТипу(...)` or `Ссылка.Метаданные()` argument — is reported as a type mismatch. `ОбъектМетаданных: *` restores the whole family as the extracted types name it; types that are not metadata objects keep their place."
+    },
+    {
+      "canonical_type": "ValueTreeColumnCollection",
+      "russian_name": "Удалить",
+      "english_name": "Delete",
+      "parameter_index": 0,
+      "replacement_type_list": [
+        "Число",
+        "КолонкаДереваЗначений",
+        "Строка"
+      ],
+      "evidence_source": "The platform help of 8.5.1.1529 lists «Число, КолонкаДереваЗначений, Строка» for the parameter «Индекс»; the help of 8.3.24 and 8.3.27 omits the string. Run on 8.3.24.1528 and 8.3.27.2214: deleting a column of a ValueTree by its name removes the column.",
+      "rationale": "The columns of a value tree are deleted by name the same way as those of a value table, whose method already lists the string. Without it `Tree.Columns.Delete(\"Name\")` is reported as a type mismatch."
+    },
+    {
+      "canonical_type": "DataReader",
+      "russian_name": "КопироватьВ",
+      "english_name": "CopyTo",
+      "parameter_index": 0,
+      "replacement_type_list": [
+        "ЗаписьДанных",
+        "Поток",
+        "ПотокВПамяти",
+        "ФайловыйПоток"
+      ],
+      "evidence_source": "The platform help of 8.3.24, 8.3.27 and 8.5.1 lists «ЗаписьДанных, Поток, ПотокВПамяти, ФайловыйПоток» for the parameter «Поток». Run on 8.3.24.1528 and 8.3.27.2214: CopyTo copies into a MemoryStream.",
+      "rationale": "The built-in facts keep only the writer, so copying into a stream, the case the parameter is named after, is reported as a type mismatch."
     }
   ],
   "global_function_parameter_overrides": [
