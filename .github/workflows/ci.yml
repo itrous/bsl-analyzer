@@ -847,6 +847,7 @@ jobs:
             broker::daemon::shared_tests::
             broker::daemon::idle_boundary_tests::
             broker::proxy::windows_lifetime_tests::
+            broker::proxy::windows_spawn::
             stale_lease_on_an_absent_volume_is_kept
           )
           run_tests -p mcp-server --lib -- "${mcp_server_filters[@]}"
