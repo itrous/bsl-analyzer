@@ -138,4 +138,12 @@ mod value_manager_calls;
 mod value_manager_module;
 mod workspace_symbol_parity;
 
+mod bare_root_ownership;
+mod diagnostics_object_attribute_call;
+mod infer_receiver_over_global;
+mod infer_three_level;
+#[cfg(unix)]
+mod name_lookup_no_io;
+mod read_only_property_writable_members;
 mod reported_platform_type_contracts;
+mod xdto_factory_create_result;

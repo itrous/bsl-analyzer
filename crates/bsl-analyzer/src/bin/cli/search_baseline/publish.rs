@@ -427,12 +427,23 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    struct RestoreMode(std::path::PathBuf, u32);
+
+    #[cfg(unix)]
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(self.1));
+        }
+    }
+
     /// A tree with one readable module and one subtree the walk cannot enter.
     /// Returns `None` where permissions cannot hide anything — under an effective UID 0 a
     /// mode of 000 is not a barrier, and a stand that cannot build its own precondition must
     /// say so rather than pass.
     #[cfg(unix)]
-    fn tree_with_a_closed_subtree(dir: &Path) -> Option<std::path::PathBuf> {
+    fn tree_with_a_closed_subtree(dir: &Path) -> Option<(std::path::PathBuf, RestoreMode)> {
         use std::os::unix::fs::PermissionsExt;
 
         let root = dir.join("configuration");
@@ -440,17 +451,19 @@ mod tests {
         let closed = root.join("CommonModules/Закрытый");
         write(&closed.join("Ext/Module.bsl"), &module("Закрытый"));
         std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let guard = RestoreMode(closed.clone(), 0o755);
         if std::fs::read_dir(&closed).is_ok() {
-            std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o755)).unwrap();
             return None;
         }
-        Some(root)
+        Some((root, guard))
     }
 
     /// The same tree, with the closed subtree inside an EXTENSION instead of the
     /// configuration. Returns `None` under the same precondition as its sibling.
     #[cfg(unix)]
-    fn tree_with_a_closed_subtree_in_an_extension(dir: &Path) -> Option<std::path::PathBuf> {
+    fn tree_with_a_closed_subtree_in_an_extension(
+        dir: &Path,
+    ) -> Option<(std::path::PathBuf, RestoreMode)> {
         use std::os::unix::fs::PermissionsExt;
 
         let root = dir.join("project");
@@ -462,15 +475,15 @@ mod tests {
         let closed = root.join("src/cfe/Расширение/CommonModules/Закрытый");
         write(&closed.join("Ext/Module.bsl"), &module("Закрытый"));
         std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let guard = RestoreMode(closed.clone(), 0o755);
         if std::fs::read_dir(&closed).is_ok() {
-            std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o755)).unwrap();
             return None;
         }
         write(
             &root.join("bsl-analyzer.toml"),
             "[source]\nroot = \"src/cf\"\nextensions = [{ name = \"Расширение\", path = \"src/cfe/Расширение\", scope = \"InfoBase\" }]\n",
         );
-        Some(root)
+        Some((root, guard))
     }
 
     /// Completeness has to answer for the WHOLE published universe, not for the configuration
@@ -480,7 +493,9 @@ mod tests {
     #[test]
     fn a_place_the_walk_could_not_read_inside_an_extension_is_not_published_either() {
         let dir = stdx::test_temp::tempdir().unwrap();
-        let Some(root) = tree_with_a_closed_subtree_in_an_extension(dir.path()) else { return };
+        let Some((root, _guard)) = tree_with_a_closed_subtree_in_an_extension(dir.path()) else {
+            return;
+        };
 
         let corpus = documents::build_workspace_code(&project_at(&root)).unwrap();
 
@@ -495,7 +510,7 @@ mod tests {
     #[test]
     fn a_tree_that_could_not_be_read_whole_is_not_published() {
         let dir = stdx::test_temp::tempdir().unwrap();
-        let Some(root) = tree_with_a_closed_subtree(dir.path()) else { return };
+        let Some((root, _guard)) = tree_with_a_closed_subtree(dir.path()) else { return };
 
         let corpus = documents::build_workspace_code(&project_at(&root)).unwrap();
 
@@ -530,7 +545,7 @@ mod tests {
     #[test]
     fn an_incomplete_walk_is_refused_while_its_corpus_is_not_empty() {
         let dir = stdx::test_temp::tempdir().unwrap();
-        let Some(root) = tree_with_a_closed_subtree(dir.path()) else { return };
+        let Some((root, _guard)) = tree_with_a_closed_subtree(dir.path()) else { return };
 
         let corpus = documents::build_workspace_code(&project_at(&root)).unwrap();
 
@@ -555,7 +570,7 @@ mod tests {
     #[test]
     fn the_publisher_refuses_before_it_reaches_the_database() {
         let dir = stdx::test_temp::tempdir().unwrap();
-        let Some(root) = tree_with_a_closed_subtree(dir.path()) else { return };
+        let Some((root, _guard)) = tree_with_a_closed_subtree(dir.path()) else { return };
         std::fs::write(
             root.join("bsl-analyzer.toml"),
             "[search.baseline.postgres]\n\
@@ -868,6 +883,7 @@ mod tests {
         let closed = root.join("CommonModules/Закрытый/Ext/Module.bsl");
         write(&closed, &module("Закрытый"));
         std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let _guard = RestoreMode(closed.clone(), 0o644);
         if std::fs::read_to_string(&closed).is_ok() {
             return;
         }
