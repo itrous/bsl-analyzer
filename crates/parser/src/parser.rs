@@ -9,7 +9,7 @@ pub mod token_set;
 mod torn_if;
 
 use crate::event::{Event, NodeKind};
-use crate::parser::block_words::{block_word, Block, BlockWord};
+use crate::parser::block_words::{block_word, is_name_after, Block, BlockWord};
 use crate::parser::input::{Input, Sig};
 
 const MAX_ITERATIONS: usize = 1_000_000;
@@ -81,9 +81,6 @@ pub struct Parser<'a> {
     /// there ended: its last position, whether it ended in a call, and whether
     /// `=` followed it.
     statement_chain: Option<(usize, Option<StatementChain>)>,
-    /// Significant-token position immediately after `#Если … Тогда`,
-    /// `#ИначеЕсли … Тогда`, `#Иначе` or `#КонецЕсли`.
-    preproc_if_instruction_end: Option<usize>,
     /// Whether the immediately preceding live statement ended in an expression
     /// (or `Возврат`) without `;`, so a following preprocessor boundary may
     /// have torn that expression.
@@ -117,7 +114,6 @@ impl<'a> Parser<'a> {
             closers_ahead: std::cell::OnceCell::new(),
             open_torn_ifs: Vec::new(),
             statement_chain: None,
-            preproc_if_instruction_end: None,
             unterminated_expr: false,
             torn_tail_pos: None,
         }
@@ -822,16 +818,79 @@ impl<'a> Parser<'a> {
         self.statement_chain.take().and_then(|(_, end)| end)
     }
 
-    /// Помечает текущую позицию как точку сразу после инструкции `#Если`,
-    /// `#ИначеЕсли`, `#Иначе` или `#КонецЕсли`.
-    pub(crate) fn mark_preproc_if_instruction_end(&mut self) {
-        self.preproc_if_instruction_end = Some(self.pos);
-    }
-
-    /// Сразу перед текущим токеном кончается инструкция `#Если`, `#ИначеЕсли`,
-    /// `#Иначе` или `#КонецЕсли`.
-    pub(crate) fn after_preproc_if_instruction(&self) -> bool {
-        self.preproc_if_instruction_end == Some(self.pos)
+    /// Whether the `(` at the cursor starts a parenthesised expression followed
+    /// by an expression continuation (e.g. `ВызватьИсключение (А) + Б;`) rather
+    /// than a call-argument list (`ВызватьИсключение("текст", Категория);`).
+    pub(crate) fn paren_continues_as_expression(&self) -> bool {
+        if !self.at(T![LParen]) {
+            return false;
+        }
+        let mut depth = 1usize;
+        let mut n = 1usize;
+        let mut empty = true;
+        while let Some(kind) = self.nth(n) {
+            match kind {
+                T![PreDelete] => {
+                    while !matches!(self.nth(n + 1), Some(T![PreEndDelete]) | None) {
+                        n += 1;
+                    }
+                    n += 2;
+                    continue;
+                }
+                T![Semicolon] => return false,
+                T![KwRaise] | T![KwEndProcedure] | T![KwEndFunction]
+                    if !is_name_after(self.nth(n - 1)) =>
+                {
+                    return false;
+                }
+                T![LParen] => {
+                    empty = false;
+                    depth += 1;
+                }
+                T![RParen] => {
+                    depth -= 1;
+                    if depth == 0 {
+                        if empty {
+                            return false;
+                        }
+                        let mut next = n + 1;
+                        while self.nth(next) == Some(T![PreDelete]) {
+                            while !matches!(self.nth(next + 1), Some(T![PreEndDelete]) | None) {
+                                next += 1;
+                            }
+                            next += 2;
+                        }
+                        return matches!(
+                            self.nth(next),
+                            Some(
+                                T![KwOr]
+                                    | T![KwAnd]
+                                    | T![Eq]
+                                    | T![Neq]
+                                    | T![Lt]
+                                    | T![Le]
+                                    | T![Gt]
+                                    | T![Ge]
+                                    | T![Plus]
+                                    | T![Minus]
+                                    | T![Star]
+                                    | T![Slash]
+                                    | T![Percent]
+                                    | T![Dot]
+                                    | T![LBracket]
+                                    | T![LParen]
+                            )
+                        );
+                    }
+                }
+                T![Comma] if depth == 1 => return false,
+                _ => {
+                    empty = false;
+                }
+            }
+            n += 1;
+        }
+        false
     }
 
     /// Фиксирует, оставил ли только что разобранный оператор незавершённое

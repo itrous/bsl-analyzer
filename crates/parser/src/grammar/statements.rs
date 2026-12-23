@@ -63,17 +63,18 @@ pub fn statement(p: &mut Parser) -> bool {
         Some(T![PreElsIf]) if p.at_crossed_preproc_if_directive() => {
             p.bump();
             p.within_boundary(at_then, super::preproc_expression);
-            if p.expect(T![KwThen]) {
-                p.mark_preproc_if_instruction_end();
+            if p.expect(T![KwThen]) && p.unterminated_expr() {
+                p.mark_torn_tail_pos();
             }
         }
         Some(T![PreElse]) if p.at_crossed_preproc_if_directive() => {
             p.bump();
-            p.mark_preproc_if_instruction_end();
+            if p.unterminated_expr() {
+                p.mark_torn_tail_pos();
+            }
         }
         Some(T![PreEndIf]) if p.at_crossed_preproc_if_directive() => {
             p.bump_crossed_preproc_if_end();
-            p.mark_preproc_if_instruction_end();
             if p.unterminated_expr() {
                 p.mark_torn_tail_pos();
             }
@@ -100,11 +101,9 @@ pub fn statement(p: &mut Parser) -> bool {
                 // takes `Новый Т();` as a statement is not decided here.
                 let is_await_or_new = p.at(T![KwAwait]) || p.at(T![KwNew]);
                 // The platform applies `#Если`, `#Вставка` and `#Удаление` to the
-                // text, so a sign right after a `#Если` directive, or an expression
-                // tail after an extension block or an unterminated `#Если` branch,
-                // continues an expression the directive tore apart.
-                let continues_torn_expression =
-                    p.at_torn_tail() || (is_sign && p.after_preproc_if_instruction());
+                // text, so an expression tail after an extension block or an
+                // unterminated `#Если` branch continues the torn expression.
+                let continues_torn_expression = p.at_torn_tail();
                 p.watch_statement_chain();
                 expressions::expression(p);
                 let chain = p.take_statement_chain();
@@ -377,7 +376,7 @@ fn raise_stmt(p: &mut Parser) {
     let m = p.start();
     p.bump();
 
-    if p.at(T![LParen]) {
+    if p.at(T![LParen]) && !p.paren_continues_as_expression() {
         parse_raise_call_args(p);
     } else if !at_end_of_statement(p) {
         expressions::expression(p);

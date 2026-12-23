@@ -94,7 +94,6 @@ fn annotated_item(p: &mut Parser) {
         _ => {
             outer.abandon(p);
             p.error_unexpected();
-            p.set_unterminated_expr(false);
         }
     }
 }
@@ -113,7 +112,10 @@ pub fn source_file(p: &mut Parser) {
             Some(T![KwAsync]) => match p.nth(1) {
                 Some(T![KwProcedure]) => items::procedure_def(p),
                 Some(T![KwFunction]) => items::function_def(p),
-                _ => p.error_unexpected(),
+                _ => {
+                    p.error_unexpected();
+                    p.set_unterminated_expr(false);
+                }
             },
             Some(T![KwProcedure]) => items::procedure_def(p),
             Some(T![KwFunction]) => items::function_def(p),
@@ -200,11 +202,8 @@ pub(super) fn preprocessor_if(p: &mut Parser) {
     p.within_boundary(at_preproc_closer, |p| {
         p.within_boundary(at_then, preproc_expression);
 
-        if p.expect(T![KwThen]) {
-            p.mark_preproc_if_instruction_end();
-            if incoming_unterminated {
-                p.mark_torn_tail_pos();
-            }
+        if p.expect(T![KwThen]) && incoming_unterminated {
+            p.mark_torn_tail_pos();
         }
 
         p.set_unterminated_expr(incoming_unterminated);
@@ -218,11 +217,8 @@ pub(super) fn preprocessor_if(p: &mut Parser) {
 
             p.within_boundary(at_then, preproc_expression);
 
-            if p.expect(T![KwThen]) {
-                p.mark_preproc_if_instruction_end();
-                if incoming_unterminated {
-                    p.mark_torn_tail_pos();
-                }
+            if p.expect(T![KwThen]) && incoming_unterminated {
+                p.mark_torn_tail_pos();
             }
 
             p.set_unterminated_expr(incoming_unterminated);
@@ -236,7 +232,6 @@ pub(super) fn preprocessor_if(p: &mut Parser) {
             has_else = true;
             let else_m = p.start();
             p.bump();
-            p.mark_preproc_if_instruction_end();
             if incoming_unterminated {
                 p.mark_torn_tail_pos();
             }
@@ -255,11 +250,8 @@ pub(super) fn preprocessor_if(p: &mut Parser) {
     let crossed = !p.at_end() && !p.at_preproc_if_directive() && p.at_enclosing_boundary();
     let out_unterminated = any_unterminated || (incoming_unterminated && !has_else);
     p.set_unterminated_expr(out_unterminated);
-    if p.expect(T![PreEndIf]) {
-        p.mark_preproc_if_instruction_end();
-        if out_unterminated {
-            p.mark_torn_tail_pos();
-        }
+    if p.expect(T![PreEndIf]) && out_unterminated {
+        p.mark_torn_tail_pos();
     }
     if crossed {
         p.cross_preproc_if();
@@ -297,7 +289,6 @@ pub(super) fn torn_preprocessor_if(p: &mut Parser) {
         None => p.bump_removed_until(group.close + 1),
     }
 
-    p.mark_preproc_if_instruction_end();
     if incoming_unterminated {
         p.mark_torn_tail_pos();
     }
@@ -312,7 +303,6 @@ pub(super) fn torn_preprocessor_if_end(p: &mut Parser) {
     };
     let m = p.start();
     p.bump_removed_until(close + 1);
-    p.mark_preproc_if_instruction_end();
     if p.unterminated_expr() {
         p.mark_torn_tail_pos();
     }
