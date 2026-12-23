@@ -12238,9 +12238,10 @@ extensions = [
 
 #[cfg(test)]
 mod form_twin_tests {
+    use super::super::scan::workspace_fingerprint;
     use super::super::state::lock_recover;
     use super::super::test_support::{
-        sample_workspace, wait_ready, write, write_extension_workspace,
+        sample_workspace, seed_cache, wait_ready, write, write_extension_workspace,
     };
     use super::super::GraphState;
     use super::PublishAttemptOutcome;
@@ -12583,40 +12584,85 @@ mod form_twin_tests {
         assert!(full_projection(&cold).0.iter().any(|row| row.contains("ПолеКПП")));
     }
 
-    /// A common module is defined by its body when there is one and by its XML otherwise. The
-    /// object keeps up with a body that is removed or comes back.
-    #[test]
-    fn a_common_module_node_follows_its_body() {
-        let dir = stdx::test_temp::tempdir().unwrap();
-        let root = dir.path();
-        let body = "CommonModules/Сервер/Ext/Module.bsl";
-        sample_workspace(root);
+    const SERVER_BODY: &str = "CommonModules/Сервер/Ext/Module.bsl";
+
+    /// A subsystem holds the common module's object in the graph whether or not it is called.
+    fn write_subsystem_over_the_server_module(root: &Path) {
         write(
             root,
             "Subsystems/Продажи.xml",
             r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><Subsystem uuid="00000000-0000-0000-0000-000000000025"><Properties><Name>Продажи</Name><Content><xr:Item xsi:type="xr:MDObjectRef">CommonModule.Сервер</xr:Item></Content></Properties><ChildObjects/></Subsystem></MetaDataObject>"#,
         );
+    }
+
+    /// The file the graph on disk names as the definition of the common module.
+    fn server_module_defined_by(root: &Path) -> String {
+        Connection::open(crate::cache::graph_db_path(root))
+            .unwrap()
+            .query_row(
+                "SELECT file_path FROM nodes WHERE id = 'mdo/CommonModule/Сервер'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    /// A common module is defined by its body when there is one and by its XML otherwise. The
+    /// object keeps up with a body that is removed or comes back, and a body an extension adds
+    /// does not take the object over from the base configuration.
+    #[test]
+    fn a_common_module_node_follows_its_body() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        write_extension_workspace(root, false);
+        write_subsystem_over_the_server_module(root);
+        let xml = std::fs::read_to_string(root.join("CommonModules/Сервер.xml")).unwrap();
+        write(root, "ext/a/CommonModules/Сервер.xml", &xml);
         let graph = started_graph(root);
-        let defined_by = || -> String {
-            rusqlite::Connection::open(crate::cache::graph_db_path(root))
-                .unwrap()
-                .query_row(
-                    "SELECT file_path FROM nodes WHERE id = 'mdo/CommonModule/Сервер'",
-                    [],
-                    |row| row.get(0),
-                )
-                .unwrap()
-        };
-        assert_eq!(defined_by(), body);
+        assert_eq!(server_module_defined_by(root), SERVER_BODY);
 
-        let text = std::fs::read_to_string(root.join(body)).unwrap();
-        std::fs::remove_file(root.join(body)).unwrap();
+        let text = std::fs::read_to_string(root.join(SERVER_BODY)).unwrap();
+        std::fs::remove_file(root.join(SERVER_BODY)).unwrap();
         assert_reload_matches_cold_build(&graph, root);
-        assert_eq!(defined_by(), "CommonModules/Сервер.xml");
+        assert_eq!(server_module_defined_by(root), "CommonModules/Сервер.xml");
 
-        write(root, body, &text);
+        write(root, SERVER_BODY, &text);
         assert_reload_matches_cold_build(&graph, root);
-        assert_eq!(defined_by(), body);
+        assert_eq!(server_module_defined_by(root), SERVER_BODY);
+
+        std::fs::remove_file(root.join(SERVER_BODY)).unwrap();
+        write(
+            root,
+            "ext/a/CommonModules/Сервер/Ext/Module.bsl",
+            "Процедура Дополнить() Экспорт\nКонецПроцедуры",
+        );
+        assert_reload_matches_cold_build(&graph, root);
+        assert_eq!(server_module_defined_by(root), "CommonModules/Сервер.xml");
+    }
+
+    /// A version-29 graph could keep a common module on the file that defined it before its
+    /// body appeared. The sources match its fingerprint, so only the format sends it to a
+    /// rebuild.
+    #[test]
+    fn a_version_29_graph_with_a_misplaced_common_module_is_rebuilt() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        sample_workspace(root);
+        write_subsystem_over_the_server_module(root);
+        seed_cache(root, workspace_fingerprint(root));
+        Connection::open(crate::cache::graph_db_path(root))
+            .unwrap()
+            .execute_batch(
+                "UPDATE nodes SET file_path = 'CommonModules/Сервер.xml'
+                 WHERE id = 'mdo/CommonModule/Сервер';
+                 UPDATE meta SET value = '29' WHERE key = 'schema_version';",
+            )
+            .unwrap();
+        assert_eq!(server_module_defined_by(root), "CommonModules/Сервер.xml");
+
+        let _graph = started_graph(root);
+
+        assert_eq!(server_module_defined_by(root), SERVER_BODY);
     }
 
     #[test]
