@@ -6566,10 +6566,13 @@ impl<'db> InferenceContext<'db> {
     }
 
     /// Whether a value of `ty` cannot answer `field`: an empty value, or a metadata object whose
-    /// field set is closed and lacks it.
+    /// field set is closed and lacks it. Every alternative of a union must be such a value.
     fn value_certainly_lacks_field(&self, ty: TypeId, field: &hir_def::Name) -> bool {
         match self.db.lookup_type(ty) {
             TypeKind::Undefined | TypeKind::Null => true,
+            TypeKind::Union(arms) => {
+                arms.iter().all(|arm| self.value_certainly_lacks_field(*arm, field))
+            }
             TypeKind::MetadataRef(_) | TypeKind::ThisObject { .. } => {
                 let obj_resolver =
                     crate::object_resolver::DbObjectResolver::new(self.db, self.context_file_id);
@@ -7870,6 +7873,7 @@ impl<'db> InferenceContext<'db> {
 
             Expr::Field { base, field } => {
                 let base_ty = self.infer_expr(ExprId::from_idx(*base));
+                let base_ty = data_object_or_empty(self.db, base_ty).unwrap_or(base_ty);
 
                 let resolver = self.get_resolver();
                 let obj_resolver =
@@ -9116,6 +9120,10 @@ impl<'db> InferenceContext<'db> {
                 // would drop detail the check never spoke of (a query result's columns).
                 receiver_ty = self.confirmed_by_type_check(receiver_ty, checked).unwrap_or(checked);
                 self.expr_types.insert(base_id, receiver_ty);
+            }
+
+            if let Some(value) = data_object_or_empty(self.db, receiver_ty) {
+                receiver_ty = value;
             }
 
             if !self.is_unknown(receiver_ty) {
@@ -11089,6 +11097,38 @@ fn is_missing_method_name_diagnostic(diag: &InferenceDiagnostic) -> bool {
             ..
         } if method_name.is_missing()
     )
+}
+
+/// The reference or the object of a type that is that value or an empty one, as
+/// `Ссылка.ПолучитьОбъект()` and `Документы.<Имя>.НайтиПоНомеру()` return.
+///
+/// An empty value has no members, so a member access through such a type reads the other one.
+fn data_object_or_empty(db: &dyn TypeKernelDb, ty: TypeId) -> Option<TypeId> {
+    use hir_def::ty::MetadataKind;
+    let TypeKind::Union(arms) = db.lookup_type(ty) else {
+        return None;
+    };
+    let mut present = arms
+        .iter()
+        .copied()
+        .filter(|arm| !matches!(db.lookup_type(*arm), TypeKind::Undefined | TypeKind::Null));
+    let value = present.next()?;
+    let TypeKind::MetadataRef(facet) = db.lookup_type(value) else {
+        return None;
+    };
+    let is_data_object = facet.kind.ref_mdo_type().is_some()
+        || matches!(
+            facet.kind,
+            MetadataKind::CatalogObject
+                | MetadataKind::DocumentObject
+                | MetadataKind::TaskObject
+                | MetadataKind::BusinessProcessObject
+                | MetadataKind::ExchangePlanObject
+                | MetadataKind::ChartOfAccountsObject
+                | MetadataKind::ChartOfCharacteristicTypesObject
+                | MetadataKind::ChartOfCalculationTypesObject
+        );
+    (is_data_object && present.next().is_none()).then_some(value)
 }
 
 fn receiver_display_name(db: &dyn TypeKernelDb, receiver_ty: TypeId) -> Option<hir_def::Name> {
