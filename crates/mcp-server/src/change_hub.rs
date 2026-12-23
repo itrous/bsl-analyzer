@@ -3881,7 +3881,9 @@ use arming::ArmedTarget;
 /// covered by a recursive scan root is deduplicated at arm time.
 #[cfg(test)]
 pub(crate) fn watch_targets_for(workspace_root: &Path, scan_roots: &[PathBuf]) -> Vec<WatchTarget> {
-    watch_targets_for_scoped(workspace_root, scan_roots, &ExcludedPaths::default(), true)
+    let auto_discover =
+        crate::project::at(workspace_root).map_or(true, |p| p.auto_discovers_extensions());
+    watch_targets_for_scoped(workspace_root, scan_roots, &ExcludedPaths::default(), auto_discover)
 }
 
 pub(crate) fn watch_targets_for_scoped(
