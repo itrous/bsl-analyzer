@@ -1000,9 +1000,9 @@ fn load_configuration_from_disk<'db>(
     // root spelling in `Subsystem::source_roots`. Align them so whole-config and per-kind
     // lookups agree when configured and canonical spellings differ (e.g. Windows `\\?\` or
     // symlinked workspaces).
-    if configured_path != path {
-        let canonical_root = path.to_string_lossy();
-        let configured_root = configured_path.to_string_lossy();
+    let canonical_root = path.to_string_lossy();
+    let configured_root = configured_path.to_string_lossy();
+    if configured_root != canonical_root {
         for subsystem in config.subsystems_mut() {
             for root in &mut subsystem.source_roots {
                 if *root == canonical_root {
@@ -4533,24 +4533,26 @@ mod tests {
     fn load_configuration_records_configured_root_spelling_in_subsystem_source_roots() {
         let dir = stdx::test_temp::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("sub")).unwrap();
-        let configured = dir.path().join("sub/../cf");
-        std::fs::create_dir_all(configured.join("Subsystems")).unwrap();
-        std::fs::write(configured.join("Configuration.xml"), "<Configuration/>").unwrap();
+        let cf = dir.path().join("cf");
+        std::fs::create_dir_all(cf.join("Subsystems")).unwrap();
+        std::fs::write(cf.join("Configuration.xml"), "<Configuration/>").unwrap();
         std::fs::write(
-            configured.join("Subsystems/Sales.xml"),
+            cf.join("Subsystems/Sales.xml"),
             r#"<MetaDataObject><Subsystem uuid="00000000-0000-0000-0000-000000000094"><Properties><Name>Sales</Name><Content/></Properties></Subsystem></MetaDataObject>"#,
         )
         .unwrap();
 
-        let db = TestDatabase::default();
-        let _configs = WorkspaceConfigsInput::new(
-            &db,
-            Arc::new(WorkspaceConfigsSnapshot::from_paths(vec![(None, configured.clone())])),
-        );
-        let input = intern_configuration_path(&db, &configured.to_string_lossy(), 0);
-        let config = db.load_configuration(input);
-        let sales = config.subsystems().iter().find(|s| s.name() == "Sales").unwrap();
-        assert_eq!(sales.source_roots, vec![configured.to_string_lossy().into_owned()]);
+        for configured in [dir.path().join("sub/../cf"), dir.path().join("./cf")] {
+            let db = TestDatabase::default();
+            let _configs = WorkspaceConfigsInput::new(
+                &db,
+                Arc::new(WorkspaceConfigsSnapshot::from_paths(vec![(None, configured.clone())])),
+            );
+            let input = intern_configuration_path(&db, &configured.to_string_lossy(), 0);
+            let config = db.load_configuration(input);
+            let sales = config.subsystems().iter().find(|s| s.name() == "Sales").unwrap();
+            assert_eq!(sales.source_roots, vec![configured.to_string_lossy().into_owned()]);
+        }
     }
 
     #[test]
