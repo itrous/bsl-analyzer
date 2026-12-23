@@ -41,8 +41,8 @@ fn relevant_event_path(path: &Path) -> bool {
 /// actually reachable from the pinned replacement descriptors.
 fn watch(control: &Arc<Control>, charge: &mut pool::Reservation) -> io::Result<RecommendedWatcher> {
     let sink = control.clone();
-    let mut watcher =
-        notify::recommended_watcher(move |event: notify::Result<notify::Event>| match event {
+    let mut watcher = RecommendedWatcher::new(
+        move |event: notify::Result<notify::Event>| match event {
             Ok(event) if event.need_rescan() || event.paths.is_empty() => sink.rescan(),
             Ok(event) if matches!(event.kind, EventKind::Access(_)) => {}
             Ok(event) => {
@@ -53,8 +53,10 @@ fn watch(control: &Arc<Control>, charge: &mut pool::Reservation) -> io::Result<R
                 }
             }
             Err(_) => sink.rescan(),
-        })
-        .map_err(io::Error::other)?;
+        },
+        crate::change_hub::watcher_config(),
+    )
+    .map_err(io::Error::other)?;
     let mut bytes = 0usize;
     for root in &control.view.replacements {
         let exclusions = control.view.project.source_exclusions();

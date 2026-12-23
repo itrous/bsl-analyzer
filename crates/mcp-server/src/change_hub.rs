@@ -21,7 +21,8 @@
 //! a shared verdict somebody else's silence would spoil.
 
 use notify::{
-    Config as NotifyConfig, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher,
+    Config as NotifyConfig, Event, EventKind, EventKindMask, RecommendedWatcher, RecursiveMode,
+    Watcher,
 };
 use project_model::{ExcludedPaths, PathScope, Spellings};
 use std::collections::HashMap;
@@ -5342,6 +5343,13 @@ fn poll_once(inner: &HubInner, poller: &mut Poller, declared: &[WatchTarget]) {
     inner.note_poll(poller);
 }
 
+/// The events a workspace watcher asks for. The default set also reports every file and
+/// directory being opened on Linux, so reading the workspace, the watcher's own walk
+/// included, would fill the queue with events nobody uses.
+pub(crate) fn watcher_config() -> NotifyConfig {
+    NotifyConfig::default().with_event_kinds(EventKindMask::CORE | EventKindMask::ACCESS_CLOSE)
+}
+
 /// Arm the watch over every target and pump events (and control messages) until
 /// shutdown. Runs on its own thread so `start` returns without blocking on the
 /// initial (potentially huge) directory walks.
@@ -5367,7 +5375,7 @@ fn run_hub_thread(
                 callback_inner.channel_overflow.store(true, Ordering::Relaxed);
             }
         },
-        NotifyConfig::default(),
+        watcher_config(),
     );
 
     let mut watcher = match watcher {

@@ -12,7 +12,7 @@ use std::{
 use crossbeam_channel::{
     bounded, select, unbounded, Receiver, RecvTimeoutError, Sender, TrySendError,
 };
-use notify::{Config, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{Config, EventKind, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
 use paths::{AbsPath, AbsPathBuf, Utf8PathBuf};
 use rustc_hash::{FxHashMap, FxHashSet};
 use stdx::read_gate::{self, Wait};
@@ -193,6 +193,12 @@ enum EventPathAction {
     /// likely a removed directory whose subtree must be expanded by the consumer
     /// (the loader cannot enumerate children that no longer exist on disk).
     DeleteSubtree,
+}
+
+/// The events the loader asks for. The default set also reports every file and directory
+/// being opened on Linux, so loading a workspace would report itself.
+fn watcher_config() -> Config {
+    Config::default().with_event_kinds(EventKindMask::CORE | EventKindMask::ACCESS_CLOSE)
 }
 
 impl NotifyActor {
@@ -395,7 +401,7 @@ impl NotifyActor {
                                 move |event| {
                                     _ = watcher_sender.send(event);
                                 },
-                                Config::default(),
+                                watcher_config(),
                             ));
                             self.watcher = watcher.map(|it| {
                                 let state =
@@ -3278,7 +3284,7 @@ mod tests {
             move |event| {
                 _ = watcher_sender.send(event);
             },
-            Config::default(),
+            watcher_config(),
         )
         .expect("watcher");
         let state = WatchState { watcher, registered: FxHashMap::default() };
