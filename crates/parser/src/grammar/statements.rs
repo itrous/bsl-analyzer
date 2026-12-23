@@ -397,6 +397,7 @@ fn paren_continues_as_expression(p: &Parser) -> bool {
     let mut depth = 1usize;
     let mut n = 1usize;
     let mut empty = true;
+    let mut after_dot = false;
     let mut open = p.open_inline_inserts();
     let mut torn = Vec::new();
     while let Some(next_n) = p.skip_inline_directives_at(n, &mut open, &mut torn) {
@@ -407,7 +408,7 @@ fn paren_continues_as_expression(p: &Parser) -> bool {
         match kind {
             T![Semicolon] | T![KwRaise] => return false,
             T![KwProcedure] | T![KwFunction] | T![KwEndProcedure] | T![KwEndFunction]
-                if p.nth(n - 1) != Some(T![Dot]) =>
+                if !after_dot =>
             {
                 return false;
             }
@@ -435,6 +436,7 @@ fn paren_continues_as_expression(p: &Parser) -> bool {
                 empty = false;
             }
         }
+        after_dot = kind == T![Dot];
         n += 1;
     }
     false

@@ -386,6 +386,12 @@ fn calls_and_await_stay_statements() {
     );
     let torn_raise = "Процедура П(Категория)\n\tВызватьИсключение (\n\t#Если Не Клиент Тогда\n\t\t\"А\") + \"Б\";\n\t#Иначе\n\t\t\"А\", Категория);\n\t#КонецЕсли\nКонецПроцедуры";
     assert!(messages(torn_raise, true).is_empty(), "{:?}", messages(torn_raise, true));
+    let directive_before_kw_member = "Процедура П(А)\n\tВызватьИсключение (А.\n\t#Если Клиент Тогда\n\t\tФункция\n\t#Иначе\n\t\tИмя\n\t#КонецЕсли\n\t) + \"Б\";\n\tВызватьИсключение (А.#Удаление Б #КонецУдаления Функция) + \"В\";\nКонецПроцедуры";
+    assert!(
+        messages(directive_before_kw_member, true).is_empty(),
+        "{:?}",
+        messages(directive_before_kw_member, true)
+    );
 }
 
 // --- BSL: a block closer is not a recovery's to take ---------------------
