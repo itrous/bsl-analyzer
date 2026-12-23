@@ -273,7 +273,11 @@ fn ordinary_form_main_object_attribute_shadows_bare_manager_ref() {
     let mut db = RootDatabaseImpl::new();
     db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
     db.set_file_source_root(file_id, SourceRootId(0));
-    db.set_file_text(file_id, "Процедура Тест()\n    Х = Документы.Контрагент;\nКонецПроцедуры\n");
+    db.set_file_text(
+        file_id,
+        "Процедура Тест()\n    Х = Документы.Контрагент;\nКонецПроцедуры\n\
+         Процедура АнглИмя()\n    У = Documents.Документ1;\nКонецПроцедуры\n",
+    );
     db.set_all_config_paths(vec![(None, root.to_path_buf())], None);
     assert!(db.module_metadata(ModuleId::new(file_id)).is_ordinary_form_module());
     let resolved = db
@@ -289,6 +293,11 @@ fn ordinary_form_main_object_attribute_shadows_bare_manager_ref() {
     assert!(
         analysis.graph_context_for_method(file_id, "Тест").unwrap().reads.is_empty(),
         "ordinary form main-object attribute must shadow bare manager ref in graph_context"
+    );
+    assert_eq!(
+        analysis.graph_context_for_method(file_id, "АнглИмя").unwrap().reads,
+        ["Документ.Документ1"],
+        "Russian attribute Документы without name_en must not shadow English Documents"
     );
     let params = ide::NeighborsParams {
         id: "mdo/Document/Контрагент",

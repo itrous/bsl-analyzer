@@ -756,16 +756,17 @@ pub fn module_call_summary_query<'db>(
     ))
 }
 
-/// Manager collections shadowed by the typed main attribute's owner object or register
-/// on an ordinary form (`FormType::Ordinary`), resolved lazily via `ConfigsDatabase`.
+/// Manager-collection names (exact normalized spellings) shadowed by the typed main
+/// attribute's owner object or register on an ordinary form (`FormType::Ordinary`),
+/// resolved lazily via `ConfigsDatabase`.
 ///
-/// Ordinary forms expose their main object/register members as bare names, while
-/// `ModuleMetadata.mdo` is intentionally empty for `FormModule`; resolving the owner
-/// here keeps both `resolved_module_summary_query` and `resolve_summary_via_index` aligned.
+/// Ordinary forms expose their main object/register visible fields as bare names (without
+/// `independent_separators`, which belong only to the object's own module), while
+/// `ModuleMetadata.mdo` is intentionally empty for `FormModule`.
 pub(crate) fn ordinary_form_main_manager_shadows(
     db: &dyn crate::configs::ConfigsDatabase,
     module_id: ModuleId,
-) -> FxHashSet<crate::body::ManagerType> {
+) -> FxHashSet<intern::NormName> {
     let mut shadows = FxHashSet::default();
     let meta = db.module_metadata(module_id);
     if meta.module_type != bsl_metadata::ModuleType::FormModule {
@@ -778,8 +779,8 @@ pub(crate) fn ordinary_form_main_manager_shadows(
         return shadows;
     };
     let record = |name: &str| {
-        if let Some(mt) = crate::body::ManagerType::from_name(name) {
-            shadows.insert(mt);
+        if crate::body::ManagerType::from_name(name).is_some() {
+            shadows.insert(intern::NormName::intern(name));
         }
     };
     match &main_attr.attr_type {
@@ -787,7 +788,7 @@ pub(crate) fn ordinary_form_main_manager_shadows(
             if crate::ty::MetadataKind::object_kind_for(*mdo_type).is_some() =>
         {
             if let Some(mdo) = db.resolve_metadata_object(module_id.file_id, *mdo_type, name) {
-                crate::call_graph::for_each_mdo_member_name(&mdo, record);
+                crate::call_graph::for_each_mdo_member_name(&mdo, false, record);
             }
         }
         bsl_metadata::AttributeType::Ref { mdo_type, name }
@@ -840,7 +841,7 @@ pub fn resolved_module_summary_query<'db>(
 
     let summary = db.module_call_summary(module_id);
     let resolver = crate::resolver::Resolver::with_workspace_scope(module_id);
-    let mut ordinary_shadows: Option<FxHashSet<crate::body::ManagerType>> = None;
+    let mut ordinary_shadows: Option<FxHashSet<intern::NormName>> = None;
 
     let mut edges = Vec::with_capacity(summary.call_edges.len());
     for edge in &summary.call_edges {
@@ -878,6 +879,7 @@ pub fn resolved_module_summary_query<'db>(
                 manager_type,
                 object_name,
                 method_name: Some(method_name),
+                ..
             } => match resolver.resolve_manager_method(db, *manager_type, object_name, method_name)
             {
                 // A user manager-module method on a fully-literal `Коллекция.Объект.Метод()`
@@ -905,10 +907,17 @@ pub fn resolved_module_summary_query<'db>(
             },
             // A bare `Справочники.X` reference (no method) touches the object, unless
             // shadowed by the typed main attribute's owner on an ordinary form.
-            CallTarget::ManagerAccess { manager_type, object_name, method_name: None } => {
+            CallTarget::ManagerAccess {
+                manager_type,
+                object_name,
+                method_name: None,
+                collection_name,
+            } => {
                 let shadows = ordinary_shadows
                     .get_or_insert_with(|| ordinary_form_main_manager_shadows(db, module_id));
-                if shadows.contains(manager_type) && !is_no_context_caller(&summary, edge.caller) {
+                if collection_name.is_some_and(|name| shadows.contains(&name))
+                    && !is_no_context_caller(&summary, edge.caller)
+                {
                     continue;
                 }
                 (

@@ -448,7 +448,7 @@ pub fn resolve_summary_via_index(
     use crate::call_graph::CallTarget;
 
     let resolver = Resolver::with_workspace_scope(module);
-    let mut ordinary_shadows: Option<FxHashSet<crate::body::ManagerType>> = None;
+    let mut ordinary_shadows: Option<FxHashSet<intern::NormName>> = None;
 
     let mut edges = Vec::with_capacity(summary.call_edges.len());
     for edge in &summary.call_edges {
@@ -504,6 +504,7 @@ pub fn resolve_summary_via_index(
                 manager_type,
                 object_name,
                 method_name: Some(method_name),
+                ..
             } => {
                 let to_mdo = || ResolvedTarget::Mdo {
                     mdo_type: manager_type.to_mdo_type(),
@@ -554,11 +555,16 @@ pub fn resolve_summary_via_index(
                     ),
                 }
             }
-            CallTarget::ManagerAccess { manager_type, object_name, method_name: None } => {
+            CallTarget::ManagerAccess {
+                manager_type,
+                object_name,
+                method_name: None,
+                collection_name,
+            } => {
                 let shadows = ordinary_shadows.get_or_insert_with(|| {
                     crate::queries::ordinary_form_main_manager_shadows(db, module)
                 });
-                if shadows.contains(manager_type)
+                if collection_name.is_some_and(|name| shadows.contains(&name))
                     && !crate::queries::is_no_context_caller(summary, edge.caller)
                 {
                     continue;
@@ -954,6 +960,7 @@ pub fn extract_unresolved_refs(
                 manager_type,
                 object_name,
                 method_name: Some(method_name),
+                ..
             } => {
                 if let Ok(candidates) = resolver
                     .locate_manager_module(db, *manager_type, object_name)

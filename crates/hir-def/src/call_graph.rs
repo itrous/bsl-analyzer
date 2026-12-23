@@ -441,6 +441,9 @@ pub enum CallTarget {
         manager_type: ManagerType,
         object_name: Name,
         method_name: Option<Name>,
+        /// Normalized collection root spelling for bare references (`method_name: None`),
+        /// kept so ordinary-form owner shadowing matches the exact name written in source.
+        collection_name: Option<NormName>,
     },
     ThisObjectMethod {
         method_name: Name,
@@ -982,7 +985,19 @@ pub(crate) fn extract_call_summary_with_cancellation(
     let (module_manager_scopes, form_manager_scopes) =
         merge_implicit_manager_shadows(module_var_scopes, &methods, module_bodies, module_metadata);
     let no_context_methods: FxHashSet<MethodKey> = if form_manager_scopes.is_some() {
-        methods.iter().filter(|m| m.dispatch.no_context).map(|m| m.local_id).collect()
+        item_tree
+            .methods()
+            .filter(|m| {
+                m.annotations().iter().any(|ann| {
+                    matches!(
+                        ann.kind,
+                        crate::item_tree::AnnotationKind::AtServerNoContext
+                            | crate::item_tree::AnnotationKind::AtClientAtServerNoContext
+                    )
+                })
+            })
+            .map(|m| m.key())
+            .collect()
     } else {
         FxHashSet::default()
     };
@@ -2917,6 +2932,7 @@ fn extract_set_action_reg(
 
 pub(crate) fn for_each_mdo_member_name(
     mdo: &bsl_metadata::MetadataObject,
+    include_independent_separators: bool,
     mut record: impl FnMut(&str),
 ) {
     for attr in &mdo.attributes {
@@ -2934,8 +2950,10 @@ pub(crate) fn for_each_mdo_member_name(
     for ca in &mdo.common_attributes {
         record(&ca.name);
     }
-    for sep in &mdo.independent_separators {
-        record(&sep.name);
+    if include_independent_separators {
+        for sep in &mdo.independent_separators {
+            record(&sep.name);
+        }
     }
 }
 
@@ -2943,13 +2961,21 @@ pub(crate) fn for_each_register_member_name(
     register: &bsl_metadata::Register,
     mut record: impl FnMut(&str),
 ) {
+    // Non-balance dimensions and resources of a correspondence accounting register are
+    // projected only as `<Name>Дт`/`<Name>Кт` (`Dr`/`Cr`), never under the bare name.
+    let split_sides = register.mdo_type() == bsl_metadata::MdoType::AccountingRegister
+        && register.correspondence() == Some(true);
     for dim in register.dimensions() {
-        record(dim.name());
+        if !(split_sides && dim.balance() == Some(false)) {
+            record(dim.name());
+        }
     }
     for res in register.resources() {
-        record(res.name());
-        if let Some(en) = res.name_en().filter(|s| !s.is_empty()) {
-            record(en);
+        if !(split_sides && res.balance() == Some(false)) {
+            record(res.name());
+            if let Some(en) = res.name_en().filter(|s| !s.is_empty()) {
+                record(en);
+            }
         }
     }
     for attr in register.attributes() {
@@ -3009,7 +3035,7 @@ fn merge_implicit_manager_shadows<'a>(
         }
         bsl_metadata::ModuleType::ObjectModule => {
             if let Some(mdo) = &meta.mdo {
-                for_each_mdo_member_name(mdo, |name| record(name, EnvScope::all()));
+                for_each_mdo_member_name(mdo, true, |name| record(name, EnvScope::all()));
             }
         }
         bsl_metadata::ModuleType::ValueManagerModule => {
@@ -3083,7 +3109,7 @@ fn collect_bare_manager_refs(
         refs.iter().map(|&(expr_id, collection, ..)| (expr_id, collection)),
     );
 
-    for (expr_id, _, manager_type, object_name) in refs {
+    for (expr_id, collection, manager_type, object_name) in refs {
         if shadowed.contains(&expr_id) {
             continue;
         }
@@ -3093,6 +3119,7 @@ fn collect_bare_manager_refs(
                 manager_type,
                 object_name: object_name.clone(),
                 method_name: None,
+                collection_name: Some(NormName::intern(collection.as_str())),
             },
             kind: EdgeKind::ManagerAccess,
             range: source_map.expr_range(expr_id).unwrap_or(TextRange::empty(0.into())),
@@ -3161,6 +3188,7 @@ fn field_callee_to_edge(
                             manager_type,
                             object_name: inner_field.clone(),
                             method_name: Some(field.clone()),
+                            collection_name: None,
                         }
                     } else {
                         CallTarget::Unresolved
@@ -3284,6 +3312,7 @@ mod tests {
                         manager_type: ManagerType::Catalogs,
                         object_name: Name::new("Контрагенты"),
                         method_name: Some(Name::new("НайтиПоИНН")),
+                        collection_name: None,
                     },
                     EdgeKind::DirectQualifiedModule,
                     30,
@@ -3301,6 +3330,7 @@ mod tests {
                         manager_type: ManagerType::Catalogs,
                         object_name: Name::new("Контрагенты"),
                         method_name: None,
+                        collection_name: None,
                     },
                     EdgeKind::DirectQualifiedModule,
                     50,
@@ -3401,6 +3431,7 @@ mod tests {
                         manager_type: ManagerType::Catalogs,
                         object_name: Name::new("Контрагенты"),
                         method_name: Some(Name::new("НайтиПоИНН")),
+                        collection_name: None,
                     },
                     EdgeKind::DirectQualifiedModule,
                     0,
@@ -5254,6 +5285,7 @@ EndProcedure
                 manager_type: ManagerType::Documents,
                 object_name,
                 method_name: Some(method),
+                ..
             } if object_name.as_str() == "ПриходнаяНакладная"
                 && method.as_str() == "СоздатьЭлемент"
         ));
@@ -5277,7 +5309,12 @@ EndProcedure
             let found = summary.call_edges.iter().any(|e| {
                 matches!(
                     &e.target,
-                    CallTarget::ManagerAccess { manager_type: got, object_name, method_name: Some(method) }
+                    CallTarget::ManagerAccess {
+                        manager_type: got,
+                        object_name,
+                        method_name: Some(method),
+                        ..
+                    }
                         if *got == manager_type
                             && object_name.as_str() == "Объект1"
                             && method.as_str() == "Метод"
@@ -5339,6 +5376,7 @@ EndProcedure
                 manager_type: ManagerType::Catalogs,
                 object_name: Name::new("Склады"),
                 method_name: None,
+                collection_name: Some(NormName::intern("Справочники")),
             }
         );
         assert_eq!(summary.call_edges.last().unwrap().caller, CallerId::ModuleCode);
@@ -5578,8 +5616,10 @@ EndProcedure
             "object attribute must NOT shadow bare manager ref in ManagerModule"
         );
 
-        // No-context form methods cannot see form attributes, so the global manager link stays.
+        // No-context form methods cannot see form attributes, even when preceded by
+        // an extension interception annotation, so the global manager link stays.
         let no_ctx_code = "\
+&После(\"Базовый\")
 &НаСервереБезКонтекста
 Процедура БезКонтекста()
     Х = Перечисления.ВидыТочекМаршрута.Действие;
@@ -5658,6 +5698,36 @@ EndProcedure
                 .iter()
                 .any(|e| matches!(&e.target, CallTarget::ManagerAccess { method_name: None, .. })),
             "register dimension in RecordSetModule must shadow bare manager ref"
+        );
+
+        // AccountingRegister with correspondence: non-balance dimensions only exist as Дт/Кт,
+        // so the bare collection name is NOT shadowed.
+        let acc_reg = bsl_metadata::Register::builder()
+            .name("Хозрасчетный")
+            .mdo_type(bsl_metadata::MdoType::AccountingRegister)
+            .correspondence(Some(true))
+            .dimensions(vec![bsl_metadata::Dimension::builder()
+                .name("Документы")
+                .balance(Some(false))
+                .build()])
+            .build();
+        let acc_meta = crate::ModuleMetadata {
+            register: Some(std::sync::Arc::new(acc_reg)),
+            ..crate::ModuleMetadata::unknown(bsl_metadata::ModuleType::RecordSetModule)
+        };
+        let acc_summary = extract_call_summary_with_cancellation(
+            &val_tree,
+            &val_bodies,
+            &[],
+            Some(&acc_meta),
+            &mut || {},
+        );
+        assert!(
+            acc_summary
+                .call_edges
+                .iter()
+                .any(|e| matches!(&e.target, CallTarget::ManagerAccess { method_name: None, .. })),
+            "non-balance dimension of correspondence AccountingRegister must not shadow bare manager ref"
         );
     }
 
