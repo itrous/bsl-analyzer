@@ -495,7 +495,8 @@ impl Analysis {
             reads.push(format!("{}.{}.{}", ty.russian_name(), obj, attr));
         }
         reads.sort();
-        reads.dedup();
+        let mut seen_reads = FxHashSet::default();
+        reads.retain(|r| seen_reads.insert(r.fold_lower()));
 
         Some(GraphContext {
             dispatch: dispatch_labels(facts.dispatch),
@@ -4497,6 +4498,57 @@ mod tests {
     fn graph_context_is_none_for_unresolved_method() {
         let a = client_server_workspace();
         assert!(a.graph_context_for_method(FileId(1), "НетТакого").is_none());
+    }
+
+    #[test]
+    fn bare_manager_reference_links_to_mdo_node() {
+        let a = workspace(&[(
+            "/src/CommonModules/Приоритеты/Ext/Module.bsl",
+            "Функция Обычный() Экспорт\n\
+             Если Истина Тогда Возврат Перечисления.Приоритеты.Обычный; КонецЕсли;\n\
+             Возврат Перечисления.Приоритеты.Низкий;\n\
+             КонецФункции",
+        )]);
+        let params = NeighborsParams {
+            id: "mdo/Enum/Приоритеты",
+            dir: Direction::In,
+            depth: 1,
+            max_nodes: 50,
+            detail: GraphDetail::Names,
+            provenance_filter: Vec::new(),
+            edge_kind_filter: Vec::new(),
+            call_sites: false,
+            max_call_sites: 0,
+        };
+        let res = a.graph_neighbors(ROOT, None, &params).unwrap();
+        let edges: Vec<_> =
+            res.edges.iter().map(|e| (e.from.as_deref(), e.kind, e.provenance)).collect();
+        assert_eq!(
+            edges,
+            [(Some("method/common/Приоритеты/Обычный"), "manager_access", "inferred")]
+        );
+    }
+
+    #[test]
+    fn graph_context_ignores_missing_manager_field_and_dedups_case_variants() {
+        let a = workspace(&[(
+            "/src/CommonModules/Тест/Ext/Module.bsl",
+            "Процедура П()\n\
+             Х = Справочники.;\n\
+             КонецПроцедуры\n\
+             Процедура ДвеФормы()\n\
+             Х = Справочники.Склады.НайтиПоКоду(\"1\");\n\
+             М = Справочники.склады;\n\
+             КонецПроцедуры",
+        )]);
+        assert!(
+            a.graph_context_for_method(FileId(0), "П").unwrap().reads.is_empty(),
+            "trailing dot must not fabricate a `<missing>` metadata read"
+        );
+        assert_eq!(
+            a.graph_context_for_method(FileId(0), "ДвеФормы").unwrap().reads,
+            ["Справочник.Склады"]
+        );
     }
 
     #[test]

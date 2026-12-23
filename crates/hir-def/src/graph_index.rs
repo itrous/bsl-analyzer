@@ -448,6 +448,7 @@ pub fn resolve_summary_via_index(
     use crate::call_graph::CallTarget;
 
     let resolver = Resolver::with_workspace_scope(module);
+    let mut ordinary_shadows: Option<FxHashSet<intern::NormName>> = None;
 
     let mut edges = Vec::with_capacity(summary.call_edges.len());
     for edge in &summary.call_edges {
@@ -503,6 +504,7 @@ pub fn resolve_summary_via_index(
                 manager_type,
                 object_name,
                 method_name: Some(method_name),
+                ..
             } => {
                 let to_mdo = || ResolvedTarget::Mdo {
                     mdo_type: manager_type.to_mdo_type(),
@@ -553,14 +555,27 @@ pub fn resolve_summary_via_index(
                     ),
                 }
             }
-            CallTarget::ManagerAccess { manager_type, object_name, method_name: None } => (
-                ResolvedTarget::Mdo {
-                    mdo_type: manager_type.to_mdo_type(),
-                    object_name: object_name.clone(),
-                },
-                EdgeProvenance::Inferred,
-                EdgeKind::ManagerAccess,
-            ),
+            CallTarget::ManagerAccess {
+                manager_type,
+                object_name,
+                method_name: None,
+                collection_name,
+            } => {
+                let shadows = ordinary_shadows.get_or_insert_with(|| {
+                    crate::queries::ordinary_form_main_manager_shadows(db, module)
+                });
+                if collection_name.is_some_and(|name| shadows.contains(&name)) {
+                    continue;
+                }
+                (
+                    ResolvedTarget::Mdo {
+                        mdo_type: manager_type.to_mdo_type(),
+                        object_name: object_name.clone(),
+                    },
+                    EdgeProvenance::Inferred,
+                    EdgeKind::ManagerAccess,
+                )
+            }
             // A `Движения.<Регистр>` movement touch: resolve the register name to its
             // metadata type from config, identical to the Salsa fold so the graphs match.
             CallTarget::RegisterMovement { register_name } => {
@@ -943,6 +958,7 @@ pub fn extract_unresolved_refs(
                 manager_type,
                 object_name,
                 method_name: Some(method_name),
+                ..
             } => {
                 if let Ok(candidates) = resolver
                     .locate_manager_module(db, *manager_type, object_name)
