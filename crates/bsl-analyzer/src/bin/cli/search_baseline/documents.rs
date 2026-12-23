@@ -644,6 +644,13 @@ mod tests {
         let closed = nested.join("CommonModules/Закрытый");
         write(&closed.join("Ext/Module.bsl"), &module("Закрытый"));
         std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+        struct RestoreMode(std::path::PathBuf);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        let _restore = RestoreMode(closed.clone());
         if std::fs::read_dir(&closed).is_ok() {
             return;
         }
