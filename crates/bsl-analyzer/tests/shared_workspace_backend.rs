@@ -565,7 +565,12 @@ fn kill_exact_test_daemon(pid: u32) {
 /// Stops every daemon the isolated runtime's log names. One that has already exited makes the
 /// termination fail, and that is the state this wants.
 fn stop_isolated_daemons(runtime: &Path) {
-    let mut pids = backend_markers(runtime)
+    // Runs on drop: a panic here would abort a test that is already failing.
+    let markers = read_backend_markers(runtime).unwrap_or_else(|error| {
+        eprintln!("daemons may outlive the test, their log is unreadable: {error}");
+        Vec::new()
+    });
+    let mut pids = markers
         .iter()
         .filter_map(|line| trace_field(line, "daemon_pid")?.parse::<u32>().ok())
         .collect::<Vec<_>>();
@@ -629,11 +634,22 @@ fn assert_location_file(location: &Value, expected: &Path, message: &str) {
     assert_eq!(actual, expected.canonicalize().unwrap(), "{message}");
 }
 
+/// The backend markers logged so far; none before the daemon creates its log.
+#[track_caller]
 fn backend_markers(runtime: &Path) -> Vec<String> {
-    let Ok(log) = std::fs::read_to_string(runtime.join("shared-daemon.log")) else {
-        return Vec::new();
-    };
-    log.lines()
+    match read_backend_markers(runtime) {
+        Ok(markers) => markers,
+        Err(error) => panic!("read the daemon log: {error}"),
+    }
+}
+
+fn read_backend_markers(runtime: &Path) -> std::io::Result<Vec<String>> {
+    let log = read_live_daemon_log(&runtime.join("shared-daemon.log"))?;
+    // A read can catch the last line half-written: only finished lines count.
+    let finished = log.iter().rposition(|byte| *byte == b'\n').map_or(0, |last| last + 1);
+    let log = String::from_utf8_lossy(&log[..finished]);
+    Ok(log
+        .lines()
         .filter(|line| {
             line.contains("owner_init_start")
                 || line.contains("owner_init_complete")
@@ -644,7 +660,64 @@ fn backend_markers(runtime: &Path) -> Vec<String> {
                 || line.contains("session_attached")
         })
         .map(str::to_owned)
-        .collect()
+        .collect())
+}
+
+/// The Windows log writer locks the whole file for every write, and a read that lands in that
+/// window fails: such a log is busy, not empty, so it is read again. The reader must not take
+/// the lock itself, because the writer drops a line it cannot lock the file for.
+fn read_live_daemon_log(path: &Path) -> std::io::Result<Vec<u8>> {
+    let bound = std::time::Instant::now() + test_utils::wait::hang_guard(Duration::from_secs(10));
+    loop {
+        match std::fs::read(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) if is_busy_log_error(&error) && std::time::Instant::now() < bound => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Windows `ERROR_SHARING_VIOLATION` and `ERROR_LOCK_VIOLATION`.
+fn is_busy_log_error(error: &std::io::Error) -> bool {
+    cfg!(windows) && matches!(error.raw_os_error(), Some(32 | 33))
+}
+
+#[test]
+fn backend_markers_skip_a_half_written_line_and_a_missing_log() {
+    // The scenarios that hold this lock point TMPDIR at their own runtime.
+    let _environment = PROTOCOL_ENV_LOCK.blocking_lock();
+    let runtime = stdx::test_temp::tempdir().expect("disposable runtime");
+    assert!(backend_markers(runtime.path()).is_empty());
+
+    let mut log = b"event=\"owner_init_start\" owner_epoch=1\nsession_attached ".to_vec();
+    // The first byte of a two-byte character.
+    log.push("Я".as_bytes()[0]);
+    std::fs::write(runtime.path().join("shared-daemon.log"), log).unwrap();
+    assert_eq!(backend_markers(runtime.path()), ["event=\"owner_init_start\" owner_epoch=1"]);
+}
+
+#[cfg(windows)]
+#[test]
+fn backend_markers_wait_out_the_log_writer_lock() {
+    // The scenarios that hold this lock point TMPDIR at their own runtime.
+    let _environment = PROTOCOL_ENV_LOCK.blocking_lock();
+    let runtime = stdx::test_temp::tempdir().expect("disposable runtime");
+    let path = runtime.path().join("shared-daemon.log");
+    std::fs::write(&path, "event=\"owner_init_start\" owner_epoch=1\n").unwrap();
+    // The lock the daemon's log writer takes for each line.
+    let writer = std::fs::File::options().read(true).write(true).open(&path).unwrap();
+    writer.try_lock().unwrap();
+    let busy = std::fs::read(&path).expect_err("a locked log cannot be read");
+    assert!(is_busy_log_error(&busy), "{busy:?}");
+
+    let markers = std::thread::scope(|scope| {
+        let reader = scope.spawn(|| backend_markers(runtime.path()));
+        writer.unlock().unwrap();
+        reader.join().unwrap()
+    });
+    assert_eq!(owner_starts(&markers), 1);
 }
 
 #[test]

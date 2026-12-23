@@ -588,6 +588,29 @@ impl Configuration {
         &self.common_modules
     }
 
+    /// Update a common module's protection status and optional root-relative URI while
+    /// keeping `uri_to_module` and `uri_lower_to_common_module` consistent.
+    pub fn set_common_module_protection(
+        &mut self,
+        index: usize,
+        protected: bool,
+        uri: Option<String>,
+    ) {
+        let Some(cm) = self.common_modules.get_mut(index) else {
+            return;
+        };
+        cm.set_protected(protected);
+        cm.set_uri(uri);
+        self.uri_to_module.clear();
+        self.uri_lower_to_common_module.clear();
+        for (idx, module) in self.common_modules.iter().enumerate() {
+            if let Some(u) = module.uri() {
+                self.uri_to_module.insert(u.to_string(), idx);
+                self.uri_lower_to_common_module.entry(u.fold_lower()).or_insert(idx);
+            }
+        }
+    }
+
     pub fn find_common_module(&self, name: &str) -> Option<&CommonModule> {
         self.name_to_common_module
             .get(&NormName::intern(name))

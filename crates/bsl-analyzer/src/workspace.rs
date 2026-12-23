@@ -20,7 +20,9 @@ pub(crate) struct RootLayoutSignature {
     roots: Vec<(PathBuf, Option<bsl_metadata::SourceFormat>, bool, Option<bool>)>,
     rediscovered_config: Option<PathBuf>,
     rediscovered_extensions: Vec<PathBuf>,
+    rediscovered_externals: Vec<(PathBuf, bsl_metadata::ExternalObjectKind)>,
     priority_ext_dirs: [bool; 3],
+    priority_external_dirs: [bool; 4],
     sibling_search_parent: Option<PathBuf>,
     sibling_descriptors: Vec<PathBuf>,
 }
@@ -45,6 +47,13 @@ fn raw_explicit_extension_roots(project: &Project) -> Vec<PathBuf> {
         .collect()
 }
 
+fn raw_explicit_external_roots(project: &Project) -> Vec<PathBuf> {
+    let Some(externals) = project.config.externals.as_deref() else {
+        return Vec::new();
+    };
+    externals.iter().map(|decl| project.root.join(&decl.path)).collect()
+}
+
 fn compute_root_layout_signature(
     workspace_root: Option<&Path>,
     project: &Project,
@@ -66,21 +75,26 @@ fn compute_root_layout_signature(
             roots.push(ws.to_path_buf());
         }
     }
-    for raw_path in raw_explicit_extension_roots(project) {
+    for raw_path in raw_explicit_extension_roots(project)
+        .into_iter()
+        .chain(raw_explicit_external_roots(project))
+    {
         if !roots.iter().any(|r| r == &raw_path) {
             roots.push(raw_path);
         }
     }
-    let (rediscovered_config, rediscovered_extensions) = match project.rediscover_topology() {
-        Some((cfg, exts)) => (cfg, exts),
-        None => {
-            let mut exts: Vec<PathBuf> =
-                project.extension_paths().iter().map(|(_, p)| p.clone()).collect();
-            exts.sort();
-            exts.dedup();
-            (project.configuration_path().map(Path::to_path_buf), exts)
-        }
-    };
+    let (rediscovered_config, rediscovered_extensions, rediscovered_externals) =
+        match project.rediscover_topology() {
+            Some((cfg, exts, externals)) => (cfg, exts, externals),
+            None => {
+                let mut exts: Vec<PathBuf> =
+                    project.extension_paths().iter().map(|(_, p)| p.clone()).collect();
+                exts.sort();
+                exts.dedup();
+                let externals = project.external_roots_with_kind();
+                (project.configuration_path().map(Path::to_path_buf), exts, externals)
+            }
+        };
     if let Some(ref discovered) = rediscovered_config {
         if !roots.iter().any(|r| r == discovered) {
             roots.push(discovered.clone());
@@ -125,13 +139,21 @@ fn compute_root_layout_signature(
         project.root.join("cfe").is_dir(),
         project.root.join("Расширения").is_dir(),
     ];
+    let priority_external_dirs = [
+        project.root.join("src/epf").is_dir(),
+        project.root.join("epf").is_dir(),
+        project.root.join("src/erf").is_dir(),
+        project.root.join("erf").is_dir(),
+    ];
     let sibling_search_parent = project.rediscover_edt_sibling_search_parent();
     let sibling_descriptors = project.edt_sibling_descriptor_watch_paths();
     RootLayoutSignature {
         roots,
         rediscovered_config,
         rediscovered_extensions,
+        rediscovered_externals,
         priority_ext_dirs,
+        priority_external_dirs,
         sibling_search_parent,
         sibling_descriptors,
     }
@@ -480,15 +502,21 @@ impl GlobalState {
         // (`src/cfe`, `cfe`, `Расширения`) non-recursively when not already covered by
         // `source_roots`, so creating/removing priority dirs AND adding new extensions
         // inside an empty or existing priority dir both deliver live events.
-        if project.config.extensions.is_none() {
+        if project.config.extensions.is_none() || project.config.externals.is_none() {
             if let Some(ws) = self.workspace_root.as_deref() {
-                for dir in [
-                    ws.to_path_buf(),
-                    ws.join("src"),
-                    ws.join("src/cfe"),
-                    ws.join("cfe"),
-                    ws.join("Расширения"),
-                ] {
+                let mut watch_dirs = vec![ws.to_path_buf(), ws.join("src")];
+                if project.config.extensions.is_none() {
+                    watch_dirs.extend([ws.join("src/cfe"), ws.join("cfe"), ws.join("Расширения")]);
+                }
+                if project.config.externals.is_none() {
+                    watch_dirs.extend([
+                        ws.join("src/epf"),
+                        ws.join("epf"),
+                        ws.join("src/erf"),
+                        ws.join("erf"),
+                    ]);
+                }
+                for dir in watch_dirs {
                     if dir.is_dir()
                         && !source_roots.iter().any(|r| dir.starts_with(r))
                         && !self.source_exclusions.is_excluded_resolved(&dir)
@@ -498,6 +526,17 @@ impl GlobalState {
                                 sibling_parent_dirs.push(abs);
                             }
                         }
+                    }
+                }
+            }
+        }
+        for dir in project.edt_external_watch_dirs() {
+            if !source_roots.iter().any(|r| dir.starts_with(r))
+                && !self.source_exclusions.is_excluded_resolved(&dir)
+            {
+                if let Some(abs) = try_abs_utf8(dir) {
+                    if !sibling_parent_dirs.contains(&abs) {
+                        sibling_parent_dirs.push(abs);
                     }
                 }
             }
@@ -559,6 +598,7 @@ impl GlobalState {
         let src_normalized_parents: Vec<PathBuf> = project
             .extension_paths()
             .iter()
+            .chain(project.external_paths().iter())
             .filter_map(|(_, ext_path)| {
                 let is_src = ext_path
                     .file_name()
@@ -594,6 +634,7 @@ impl GlobalState {
         }
         for candidate_raw in std::iter::once(raw_root)
             .chain(raw_explicit_extension_roots(project))
+            .chain(raw_explicit_external_roots(project))
             .chain(src_normalized_parents)
             .chain(priority_container_children)
         {
@@ -638,6 +679,7 @@ impl GlobalState {
         }
         paths_out.extend(project.edt_sibling_manifest_watch_paths());
         paths_out.extend(project.edt_sibling_descriptor_watch_paths());
+        paths_out.extend(project.external_container_descriptor_watch_paths());
         paths_out.retain(|path| {
             !source_roots.iter().any(|r| path.starts_with(r))
                 && !self.source_exclusions.is_excluded_resolved(path)
@@ -892,6 +934,11 @@ impl GlobalState {
         if !suppress_metadata_bump && !changed_listed_bodies.is_empty() {
             let paths: Vec<_> =
                 changed_listed_bodies.iter().map(|(_, path)| path.clone()).collect();
+            // A CommonModule body appearing/disappearing can flip its EDT binary
+            // `is_protected()` state in the disk-loaded configuration cache.
+            self.analysis_host
+                .raw_database_mut()
+                .bump_config_for_paths(paths.iter().map(PathBuf::as_path));
             if self.project_roots_paused() {
                 self.pending_paused_metadata_substrate.extend(paths);
             } else {
@@ -1119,7 +1166,7 @@ impl GlobalState {
             );
         }
 
-        let mut descendants: Vec<VfsPath> = Vec::new();
+        let mut descendants: Vec<(FileId, VfsPath)> = Vec::new();
         {
             let db = self.analysis_host.raw_database();
             let source_root = db.source_root_input(SourceRootId(0)).root(db);
@@ -1130,19 +1177,35 @@ impl GlobalState {
                 }
                 let Some(vfs_path) = file_set.path_for_file(&file_id) else { continue };
                 if removed.iter().any(|dir| vfs_path.as_path().starts_with(dir)) {
-                    descendants.push(vfs_path.clone());
+                    descendants.push((file_id, vfs_path.clone()));
                 }
             }
         }
 
+        let mut direct_removals: Vec<ide_host_core::SourceBatchChange> = Vec::new();
         if !descendants.is_empty() {
             let mut vfs = self.vfs.write();
-            for vfs_path in &descendants {
-                vfs.set_file_contents(vfs_path.clone(), None);
+            for (file_id, vfs_path) in &descendants {
+                if vfs.exists(*file_id) {
+                    vfs.set_file_contents(vfs_path.clone(), None);
+                } else {
+                    // Files registered directly in Salsa without VFS text (e.g.
+                    // `ProtectedBinary` or `Unreadable` bodies) never emit a VFS
+                    // `Change::Delete` on `set_file_contents(None)`: remove them directly.
+                    direct_removals
+                        .push(ide_host_core::SourceBatchChange::Remove { file_id: *file_id });
+                }
             }
         }
 
         self.analysis_host.request_cancellation();
+        if !direct_removals.is_empty() {
+            ide_host_core::apply_source_batch(
+                self.analysis_host.raw_database_mut(),
+                SourceRootId(0),
+                direct_removals,
+            );
+        }
         self.analysis_host
             .raw_database_mut()
             .bump_config_for_paths(removed.iter().map(|p| p.as_ref()));
@@ -1271,7 +1334,8 @@ impl GlobalState {
             project.extension_paths().iter().map(|(_, p)| p.clone()).collect();
         loaded.sort();
         loaded.dedup();
-        live.rediscovered_extensions != loaded
+        let loaded_externals = project.external_roots_with_kind();
+        live.rediscovered_extensions != loaded || live.rediscovered_externals != loaded_externals
     }
 
     /// Take every BSL file the exclusions now cover out of the VFS and the source root,
@@ -1289,10 +1353,12 @@ impl GlobalState {
         let mut resolved = stdx::path_exclusion::ResolvedDirs::default();
         let client_named = self.client_named_excluded_paths();
         let (excluded, watch_only): (Vec<VfsEntry>, Vec<VfsEntry>) = {
+            use base_db::SourceDatabase as _;
             let vfs = self.vfs.read();
+            let db = self.analysis_host.raw_database();
             (0..vfs.num_file_ids())
                 .map(FileId)
-                .filter(|&file_id| vfs.exists(file_id))
+                .filter(|&file_id| vfs.exists(file_id) || db.file_is_unread(file_id))
                 .map(|file_id| (file_id, vfs.file_path(file_id).clone()))
                 .filter(|(_, path)| {
                     (self.is_source_excluded(path.as_path(), &mut resolved)
@@ -1330,13 +1396,30 @@ impl GlobalState {
                 token.cancel();
             }
         }
+        let mut direct_removals: Vec<ide_host_core::SourceBatchChange> = Vec::new();
+        let mut vfs_changed = false;
         {
             let mut vfs = self.vfs.write();
-            for (_, path) in excluded {
-                vfs.set_file_contents(path, None);
+            for (file_id, path) in excluded {
+                if vfs.exists(file_id) {
+                    vfs.set_file_contents(path, None);
+                    vfs_changed = true;
+                } else {
+                    direct_removals.push(ide_host_core::SourceBatchChange::Remove { file_id });
+                }
             }
         }
-        self.process_changes(!self.vfs_done);
+        if !direct_removals.is_empty() {
+            self.analysis_host.request_cancellation();
+            ide_host_core::apply_source_batch(
+                self.analysis_host.raw_database_mut(),
+                base_db::BSL_SOURCE_ROOT,
+                direct_removals,
+            );
+        }
+        if vfs_changed {
+            self.process_changes(!self.vfs_done);
+        }
     }
 
     /// Put open documents the exclusions no longer cover back into analysis, with
@@ -1439,12 +1522,29 @@ impl GlobalState {
         }
 
         if !stale_bsl.is_empty() {
-            let mut vfs = self.vfs.write();
-            for (_, path) in stale_bsl {
-                vfs.set_file_contents(path, None);
+            let mut direct_removals: Vec<ide_host_core::SourceBatchChange> = Vec::new();
+            let mut vfs_changed = false;
+            {
+                let mut vfs = self.vfs.write();
+                for (file_id, path) in stale_bsl {
+                    if vfs.exists(file_id) {
+                        vfs.set_file_contents(path, None);
+                        vfs_changed = true;
+                    } else {
+                        direct_removals.push(ide_host_core::SourceBatchChange::Remove { file_id });
+                    }
+                }
             }
-            drop(vfs);
-            self.process_changes(!self.vfs_done);
+            if !direct_removals.is_empty() {
+                ide_host_core::apply_source_batch(
+                    self.analysis_host.raw_database_mut(),
+                    SourceRootId(0),
+                    direct_removals,
+                );
+            }
+            if vfs_changed {
+                self.process_changes(!self.vfs_done);
+            }
         }
     }
 
@@ -1570,7 +1670,7 @@ impl GlobalState {
 
         for file_id_raw in 0..vfs.num_file_ids() {
             let file_id = vfs::FileId(file_id_raw);
-            if !vfs.exists(file_id) {
+            if !vfs.exists(file_id) && !self.analysis_host.raw_database().file_is_unread(file_id) {
                 continue;
             }
             let path = vfs.file_path(file_id);
@@ -3568,5 +3668,931 @@ mod compatibility_mode_tests {
             saw_nested_pmf,
             "moving a sibling EDT project into nested projects/ search parent must emit WatchOnly"
         );
+    }
+
+    #[test]
+    fn root_layout_signature_and_watches_track_sibling_edt_external_with_explicit_empty_extensions()
+    {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("erp_cf/src/Configuration")).unwrap();
+        std::fs::write(
+            root.join("erp_cf/src/Configuration/Configuration.mdo"),
+            r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>ERP</name></mdclass:Configuration>"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("my_epf/DT-INF")).unwrap();
+        let pmf = root.join("my_epf/DT-INF/PROJECT.PMF");
+        std::fs::write(&pmf, "Base-Project: erp_cf\n").unwrap();
+        let epf_dir = root.join("my_epf/src/ExternalDataProcessors/Tool");
+        std::fs::create_dir_all(&epf_dir).unwrap();
+        std::fs::write(
+            epf_dir.join("Tool.mdo"),
+            r#"<mdclass:ExternalDataProcessor xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="1"><name>Tool</name></mdclass:ExternalDataProcessor>"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("bsl-analyzer.toml"),
+            "[source]\nroot = \"erp_cf\"\nextensions = []\n",
+        )
+        .unwrap();
+
+        let p = Project::new(root).unwrap();
+        assert_eq!(p.external_paths().len(), 1);
+        assert!(
+            p.edt_sibling_manifest_watch_paths().contains(&pmf),
+            "sibling EDT external PMF must be watched even when extensions = []: {:?}",
+            p.edt_sibling_manifest_watch_paths()
+        );
+        let sig_before = compute_root_layout_signature(Some(root), &p);
+        std::fs::write(&pmf, "Base-Project: other_cf\n").unwrap();
+        let sig_after = compute_root_layout_signature(Some(root), &p);
+        assert_ne!(
+            sig_before, sig_after,
+            "repointing sibling EDT external Base-Project must change RootLayoutSignature"
+        );
+
+        // Adopting a stale snapshot whose sibling external already drifted on disk must
+        // still report `root_layout_signature_changed() == true`.
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut adopted = GlobalState::new(tx);
+        adopted.init_empty_source_root();
+        adopted.adopt_shared_project(root.to_path_buf(), p.clone());
+        assert!(Project::new(root).unwrap().external_paths().is_empty());
+        assert!(
+            adopted.root_layout_signature_changed(),
+            "adopt_shared_project must detect external_paths drift against live topology"
+        );
+
+        // Incomplete sibling EDT external (PMF + object dir, missing `Tool.mdo`):
+        // its candidate descriptor path must be watched so writing `Tool.mdo` later is observed.
+        std::fs::write(&pmf, "Base-Project: erp_cf\n").unwrap();
+        let tool_mdo = epf_dir.join("Tool.mdo");
+        std::fs::remove_file(&tool_mdo).unwrap();
+        let (tx2, _rx2) = crossbeam_channel::unbounded();
+        let mut incomplete = GlobalState::new(tx2);
+        incomplete.init_empty_source_root();
+        incomplete.set_workspace_root(root.to_path_buf()).unwrap();
+        assert!(incomplete.project.as_ref().unwrap().external_paths().is_empty());
+        assert!(
+            incomplete
+                .watch_only_files()
+                .iter()
+                .any(|watch| AsRef::<Path>::as_ref(watch) == tool_mdo.as_path()),
+            "incomplete sibling EDT external must watch candidate Tool.mdo: {:?}",
+            incomplete.watch_only_files()
+        );
+        // Writing `Tool.mdo` and delivering it through `process_watch_only` must reload
+        // the project and pick up the newly valid sibling EDT external.
+        std::fs::write(
+            &tool_mdo,
+            r#"<mdclass:ExternalDataProcessor xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="1"><name>Tool</name></mdclass:ExternalDataProcessor>"#,
+        )
+        .unwrap();
+        incomplete.vfs_done = true;
+        crate::server::process_watch_only(
+            &mut incomplete,
+            vec![try_abs_utf8(tool_mdo.clone()).unwrap()],
+        )
+        .unwrap();
+        assert_eq!(
+            incomplete.project.as_ref().unwrap().external_paths().len(),
+            1,
+            "delivering Tool.mdo WatchOnly must reload and include the sibling EDT external"
+        );
+
+        // Explicit declared external normalized into `src/` must track its raw parent above
+        // `src/` so a newly added `Configuration.xml` flips RootLayoutSignature and is watched.
+        let exp_dir = stdx::test_temp::tempdir().unwrap();
+        let exp_root = exp_dir.path();
+        std::fs::create_dir_all(exp_root.join("erp_cf/src/Configuration")).unwrap();
+        std::fs::write(
+            exp_root.join("erp_cf/src/Configuration/Configuration.mdo"),
+            r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>ERP</name></mdclass:Configuration>"#,
+        )
+        .unwrap();
+        let exp_obj = exp_root.join("my_epf/src/ExternalDataProcessors/Tool");
+        std::fs::create_dir_all(&exp_obj).unwrap();
+        std::fs::write(
+            exp_obj.join("Tool.mdo"),
+            r#"<mdclass:ExternalDataProcessor xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="1"><name>Tool</name></mdclass:ExternalDataProcessor>"#,
+        )
+        .unwrap();
+        std::fs::write(
+            exp_root.join("bsl-analyzer.toml"),
+            "[source]\nroot = \"erp_cf\"\nexternals = [{ name = \"E\", path = \"my_epf\" }]\n",
+        )
+        .unwrap();
+        let exp_proj = Project::new(exp_root).unwrap();
+        let exp_before = compute_root_layout_signature(Some(exp_root), &exp_proj);
+        std::fs::write(exp_root.join("my_epf/Configuration.xml"), "<Configuration/>").unwrap();
+        let exp_after = compute_root_layout_signature(Some(exp_root), &exp_proj);
+        assert_ne!(
+            exp_before, exp_after,
+            "adding Configuration.xml above normalized external src/ must flip RootLayoutSignature"
+        );
+
+        // Changing external object kind at the SAME resolved path (`ExternalDataProcessor` ->
+        // `ExternalReport` under `src/epf/P/src`) must flip `root_layout_signature_changed()`.
+        let kind_dir = stdx::test_temp::tempdir().unwrap();
+        let kind_root = kind_dir.path();
+        std::fs::create_dir_all(kind_root.join("cf")).unwrap();
+        std::fs::write(kind_root.join("cf/Configuration.xml"), "<Configuration/>").unwrap();
+        std::fs::write(
+            kind_root.join("bsl-analyzer.toml"),
+            "[source]\nroot = \"cf\"\nextensions = []\n",
+        )
+        .unwrap();
+        let epf_tool = kind_root.join("src/epf/P/src/ExternalDataProcessors/Tool");
+        std::fs::create_dir_all(&epf_tool).unwrap();
+        std::fs::write(
+            epf_tool.join("Tool.mdo"),
+            r#"<m:ExternalDataProcessor xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000001"><name>Tool</name></m:ExternalDataProcessor>"#,
+        )
+        .unwrap();
+        let (tx_k, _rx_k) = crossbeam_channel::unbounded();
+        let mut st_k = GlobalState::new(tx_k);
+        st_k.init_empty_source_root();
+        st_k.set_workspace_root(kind_root.to_path_buf()).unwrap();
+        // Adding a competing Designer `Old.xml` directly inside `src/epf/P/src` makes
+        // fresh `Project::new` reject `P` as ambiguous; WatchOnly for `Old.xml` must reload.
+        let old_xml = kind_root.join("src/epf/P/src/Old.xml");
+        std::fs::write(
+            &old_xml,
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20"><ExternalDataProcessor uuid="00000000-0000-0000-0000-000000000001"><Properties><Name>Old</Name></Properties></ExternalDataProcessor></MetaDataObject>"#,
+        )
+        .unwrap();
+        st_k.bootstrap_metadata_substrate();
+        st_k.vfs_done = true;
+        crate::server::process_watch_only(&mut st_k, vec![try_abs_utf8(old_xml.clone()).unwrap()])
+            .unwrap();
+        assert_eq!(
+            st_k.project.as_ref().unwrap().external_paths().len(),
+            0,
+            "adding competing Old.xml under normalized EDT external src/ must drop P on reload"
+        );
+        // Removing competing `Old.xml` and delivering WatchOnly must restore `P` live.
+        std::fs::remove_file(&old_xml).unwrap();
+        st_k.vfs_done = true;
+        crate::server::process_watch_only(&mut st_k, vec![try_abs_utf8(old_xml.clone()).unwrap()])
+            .unwrap();
+        assert_eq!(
+            st_k.project.as_ref().unwrap().external_paths().len(),
+            1,
+            "removing competing Old.xml must restore EDT external P live"
+        );
+        let erf_tool = kind_root.join("src/epf/P/src/ExternalReports/Tool");
+        std::fs::create_dir_all(&erf_tool).unwrap();
+        std::fs::write(
+            erf_tool.join("Tool.mdo"),
+            r#"<m:ExternalReport xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000001"><name>Tool</name></m:ExternalReport>"#,
+        )
+        .unwrap();
+        std::fs::remove_dir_all(kind_root.join("src/epf/P/src/ExternalDataProcessors")).unwrap();
+        assert!(
+            st_k.root_layout_signature_changed(),
+            "changing ExternalDataProcessor -> ExternalReport at the same root path must flip signature"
+        );
+
+        // Creating a brand-new `Tool/` object directory + `Tool.mdo` inside an initially
+        // empty `my_epf/src/ExternalDataProcessors` AFTER startup must emit WatchOnly live.
+        let live_dir = stdx::test_temp::tempdir().unwrap();
+        let live_root = live_dir.path();
+        std::fs::create_dir_all(live_root.join("erp_cf/src/Configuration")).unwrap();
+        std::fs::write(
+            live_root.join("erp_cf/src/Configuration/Configuration.mdo"),
+            r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>ERP</name></mdclass:Configuration>"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(live_root.join("my_epf/DT-INF")).unwrap();
+        std::fs::write(live_root.join("my_epf/DT-INF/PROJECT.PMF"), "Base-Project: erp_cf\n")
+            .unwrap();
+        std::fs::create_dir_all(live_root.join("my_epf/src/ExternalDataProcessors")).unwrap();
+        std::fs::write(
+            live_root.join("bsl-analyzer.toml"),
+            "[source]\nroot = \"erp_cf\"\nextensions = []\n",
+        )
+        .unwrap();
+        let (tx_l, _rx_l) = crossbeam_channel::unbounded();
+        let mut st_l = GlobalState::new(tx_l);
+        st_l.init_empty_source_root();
+        st_l.set_workspace_root(live_root.to_path_buf()).unwrap();
+        let deadline_l = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline_l {
+            let Ok(msg) = st_l.loader_receiver.recv_timeout(std::time::Duration::from_millis(200))
+            else {
+                continue;
+            };
+            if matches!(
+                msg,
+                vfs::loader::Message::Progress {
+                    n_done: vfs::loader::LoadingProgress::Finished,
+                    ..
+                }
+            ) {
+                break;
+            }
+        }
+        while st_l.loader_receiver.try_recv().is_ok() {}
+        let new_tool_dir = live_root.join("my_epf/src/ExternalDataProcessors/Tool");
+        std::fs::create_dir_all(&new_tool_dir).unwrap();
+        let new_tool_mdo = new_tool_dir.join("Tool.mdo");
+        std::fs::write(
+            &new_tool_mdo,
+            r#"<mdclass:ExternalDataProcessor xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="1"><name>Tool</name></mdclass:ExternalDataProcessor>"#,
+        )
+        .unwrap();
+        let mut saw_tool_mdo = false;
+        let deadline_l2 = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline_l2 {
+            let Ok(msg) = st_l.loader_receiver.recv_timeout(std::time::Duration::from_millis(200))
+            else {
+                continue;
+            };
+            if let vfs::loader::Message::WatchOnly { files } = msg {
+                if files.iter().any(|p| AsRef::<Path>::as_ref(p) == new_tool_mdo.as_path()) {
+                    saw_tool_mdo = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            saw_tool_mdo,
+            "creating Tool/Tool.mdo inside initially empty ExternalDataProcessors after start must emit WatchOnly"
+        );
+
+        let wait_finished = |st: &mut GlobalState| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while std::time::Instant::now() < deadline {
+                let Ok(msg) =
+                    st.loader_receiver.recv_timeout(std::time::Duration::from_millis(200))
+                else {
+                    continue;
+                };
+                if matches!(
+                    msg,
+                    vfs::loader::Message::Progress {
+                        n_done: vfs::loader::LoadingProgress::Finished,
+                        ..
+                    }
+                ) {
+                    break;
+                }
+            }
+            while st.loader_receiver.try_recv().is_ok() {}
+        };
+        let wait_watch_only = |st: &mut GlobalState, target: &Path| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while std::time::Instant::now() < deadline {
+                let Ok(msg) =
+                    st.loader_receiver.recv_timeout(std::time::Duration::from_millis(200))
+                else {
+                    continue;
+                };
+                if let vfs::loader::Message::WatchOnly { files } = msg {
+                    if files.iter().any(|p| AsRef::<Path>::as_ref(p) == target) {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+
+        // 1. Late creation of `src/` + decomposed-ё collection `ВнешниеОтче\u{0308}ты/Новый/Новый.mdo`.
+        let late_dir = stdx::test_temp::tempdir().unwrap();
+        let late_root = late_dir.path();
+        std::fs::create_dir_all(late_root.join("erp_cf/src/Configuration")).unwrap();
+        std::fs::write(
+            late_root.join("erp_cf/src/Configuration/Configuration.mdo"),
+            r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>ERP</name></mdclass:Configuration>"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(late_root.join("my_epf/DT-INF")).unwrap();
+        std::fs::write(late_root.join("my_epf/DT-INF/PROJECT.PMF"), "Base-Project: erp_cf\n")
+            .unwrap();
+        std::fs::write(
+            late_root.join("bsl-analyzer.toml"),
+            "[source]\nroot = \"erp_cf\"\nextensions = []\n",
+        )
+        .unwrap();
+        let (tx_late, _rx_late) = crossbeam_channel::unbounded();
+        let mut st_late = GlobalState::new(tx_late);
+        st_late.init_empty_source_root();
+        st_late.set_workspace_root(late_root.to_path_buf()).unwrap();
+        wait_finished(&mut st_late);
+        let late_obj = late_root.join("my_epf/src/ВнешниеОтче\u{0308}ты/Новый");
+        std::fs::create_dir_all(&late_obj).unwrap();
+        let late_mdo = late_obj.join("Новый.mdo");
+        std::fs::write(
+            &late_mdo,
+            r#"<mdclass:ExternalReport xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="1"><name>Новый</name></mdclass:ExternalReport>"#,
+        )
+        .unwrap();
+        assert!(
+            wait_watch_only(&mut st_late, &late_mdo),
+            "late creation of src/ + decomposed-ё collection must emit WatchOnly for Новый.mdo"
+        );
+
+        // 2. Creating `epf/` AFTER startup and moving a pre-built EDT external project `P` into it.
+        let mv_dir = stdx::test_temp::tempdir().unwrap();
+        let mv_root = mv_dir.path();
+        std::fs::create_dir_all(mv_root.join("cf")).unwrap();
+        std::fs::write(mv_root.join("cf/Configuration.xml"), "<Configuration/>").unwrap();
+        std::fs::write(
+            mv_root.join("bsl-analyzer.toml"),
+            "[source]\nroot = \"cf\"\nextensions = []\n",
+        )
+        .unwrap();
+        let (tx_mv, _rx_mv) = crossbeam_channel::unbounded();
+        let mut st_mv = GlobalState::new(tx_mv);
+        st_mv.init_empty_source_root();
+        st_mv.set_workspace_root(mv_root.to_path_buf()).unwrap();
+        wait_finished(&mut st_mv);
+        std::fs::create_dir_all(mv_root.join("epf")).unwrap();
+        let stage_dir = stdx::test_temp::tempdir().unwrap();
+        let staged_p = stage_dir.path().join("P");
+        std::fs::create_dir_all(staged_p.join("src/ExternalDataProcessors/Tool")).unwrap();
+        std::fs::write(
+            staged_p.join("src/ExternalDataProcessors/Tool/Tool.mdo"),
+            r#"<mdclass:ExternalDataProcessor xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="1"><name>Tool</name></mdclass:ExternalDataProcessor>"#,
+        )
+        .unwrap();
+        let dest_p = mv_root.join("epf/P");
+        std::fs::rename(&staged_p, &dest_p).unwrap();
+        let moved_mdo = dest_p.join("src/ExternalDataProcessors/Tool/Tool.mdo");
+        assert!(
+            wait_watch_only(&mut st_mv, &moved_mdo),
+            "creating epf/ after start and moving pre-built EDT external P into it must emit WatchOnly for Tool.mdo"
+        );
+
+        // 3. Sibling extension project literally named `ExternalReports` with `DT-INF/PROJECT.PMF`.
+        let sib_dir = stdx::test_temp::tempdir().unwrap();
+        let sib_root = sib_dir.path();
+        std::fs::create_dir_all(sib_root.join("erp_cf/src/Configuration")).unwrap();
+        std::fs::write(
+            sib_root.join("erp_cf/src/Configuration/Configuration.mdo"),
+            r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>ERP</name></mdclass:Configuration>"#,
+        )
+        .unwrap();
+        std::fs::write(sib_root.join("bsl-analyzer.toml"), "[source]\nroot = \"erp_cf\"\n")
+            .unwrap();
+        let (tx_sib, _rx_sib) = crossbeam_channel::unbounded();
+        let mut st_sib = GlobalState::new(tx_sib);
+        st_sib.init_empty_source_root();
+        st_sib.set_workspace_root(sib_root.to_path_buf()).unwrap();
+        wait_finished(&mut st_sib);
+        let stage_ext_dir = stdx::test_temp::tempdir().unwrap();
+        let staged_ext = stage_ext_dir.path().join("ExternalReports");
+        std::fs::create_dir_all(staged_ext.join("DT-INF")).unwrap();
+        std::fs::create_dir_all(staged_ext.join("src/Configuration")).unwrap();
+        std::fs::write(staged_ext.join("DT-INF/PROJECT.PMF"), "Base-Project: erp_cf\n").unwrap();
+        std::fs::write(
+            staged_ext.join("src/Configuration/Configuration.mdo"),
+            r#"<m:Configuration xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>Patch</name><objectBelonging>Adopted</objectBelonging><configurationExtensionPurpose>Patch</configurationExtensionPurpose></m:Configuration>"#,
+        )
+        .unwrap();
+        let dest_ext = sib_root.join("ExternalReports");
+        std::fs::rename(&staged_ext, &dest_ext).unwrap();
+        let ext_pmf = dest_ext.join("DT-INF/PROJECT.PMF");
+        assert!(
+            wait_watch_only(&mut st_sib, &ext_pmf),
+            "sibling extension literally named ExternalReports must still emit WatchOnly for PROJECT.PMF"
+        );
+
+        // 4. Standalone LSP invalidates cached disk config when a protected EDT CommonModule
+        //    becomes open readable text via `handle_vfs_msg`, marks workspace batch dirty on
+        //    protected->corrupt flips, restores ProtectedBinary on didClose, and removes
+        //    non-VFS ProtectedBinary entries on directory removal.
+        let lsp_dir = stdx::test_temp::tempdir().unwrap();
+        let lsp_root = lsp_dir.path();
+        std::fs::write(
+            lsp_root.join("bsl-analyzer.toml"),
+            "[features]\nworkspaceDiagnostics = \"all\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(lsp_root.join("Configuration")).unwrap();
+        std::fs::write(
+            lsp_root.join("Configuration/Configuration.mdo"),
+            r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>P</name></mdclass:Configuration>"#,
+        )
+        .unwrap();
+        let cm_dir = lsp_root.join("CommonModules/Секрет");
+        std::fs::create_dir_all(&cm_dir).unwrap();
+        std::fs::write(
+            cm_dir.join("Секрет.mdo"),
+            r#"<mdclass:CommonModule xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000099"><name>Секрет</name><server>true</server></mdclass:CommonModule>"#,
+        )
+        .unwrap();
+        let body_path = cm_dir.join("Module.bsl");
+        let mut payload = bsl_metadata::source_layout::V8_CONTAINER_MAGIC.to_vec();
+        payload.extend_from_slice(&[0x01, 0x00, 0x00, 0x00]);
+        std::fs::write(&body_path, &payload).unwrap();
+        let abs_body = try_abs_utf8(body_path.clone()).unwrap();
+        let (tx_lsp, _rx_lsp) = crossbeam_channel::unbounded();
+        let mut st_lsp = GlobalState::new(tx_lsp);
+        st_lsp.init_empty_source_root();
+        st_lsp.set_workspace_root(lsp_root.to_path_buf()).unwrap();
+        crate::server::handle_vfs_msg(
+            &mut st_lsp,
+            vec![(abs_body.clone(), Some(payload.clone()))],
+            false,
+        )
+        .unwrap();
+        assert!(
+            st_lsp.skipped_bsl.is_empty() && st_lsp.degraded_files_count == 0,
+            "password-protected V8 .bsl must not be recorded as degraded/skipped in LSP"
+        );
+        st_lsp.init_source_root();
+        st_lsp.analysis_host.raw_database_mut().set_workspace_load_complete(true);
+        st_lsp.bootstrap_metadata_substrate();
+        st_lsp.vfs_done = true;
+        use bsl_metadata::traits::Module;
+        let body_fid = st_lsp.vfs.read().file_id(&VfsPath::new(body_path.clone())).unwrap();
+        {
+            let cfg_closed = st_lsp.analysis_host.raw_database().configuration_for_root(lsp_root);
+            assert!(cfg_closed.find_common_module("Секрет").unwrap().is_protected());
+            assert!(
+                cfg_closed.find_module_by_uri("CommonModules/Секрет/Module.bsl").is_none(),
+                "re-protected CommonModule must clear find_module_by_uri index"
+            );
+            // Standalone dispatch freezes VFS + unread database BSL so pull `workspace/diagnostic`
+            // includes the protected module and can emit an empty clearing report for its URI.
+            let frozen = crate::frozen_context::FrozenFilePaths::freeze(&st_lsp.vfs.read())
+                .with_unread_database_bsl(st_lsp.analysis_host.raw_database());
+            assert!(
+                frozen.path_for_file_id(body_fid).is_some(),
+                "standalone FrozenFilePaths must retain ProtectedBinary BSL files for pull workspace/diagnostic"
+            );
+        }
+        assert!(
+            st_lsp
+                .analysis_host
+                .raw_database()
+                .resolve_common_module_for_file(body_fid, "Секрет")
+                .unwrap()
+                .is_protected(),
+            "per-module resolve_common_module_for_file must agree with configuration_for_root in LSP"
+        );
+        // Opening an editor overlay over the V8-protected disk file must clear `is_protected()`
+        // in BOTH `resolve_common_module_for_file` and `configuration_for_root` (even without saving).
+        let open_body_uri = lsp_types::Url::from_file_path(&body_path).unwrap();
+        crate::handlers::handle_did_open(
+            &mut st_lsp,
+            lsp_types::DidOpenTextDocumentParams {
+                text_document: lsp_types::TextDocumentItem {
+                    uri: open_body_uri.clone(),
+                    language_id: "bsl".to_string(),
+                    version: 1,
+                    text: "Процедура Открыто() Экспорт КонецПроцедуры\n".to_string(),
+                },
+            },
+        )
+        .unwrap();
+        assert!(!st_lsp
+            .analysis_host
+            .raw_database()
+            .resolve_common_module_for_file(body_fid, "Секрет")
+            .unwrap()
+            .is_protected());
+        {
+            let cfg_open = st_lsp.analysis_host.raw_database().configuration_for_root(lsp_root);
+            let cm = cfg_open.find_common_module("Секрет").unwrap();
+            assert!(
+                !cm.is_protected(),
+                "configuration_for_root must respect open editor overlay over V8-protected disk body"
+            );
+            assert_eq!(
+                cm.uri(),
+                Some("CommonModules/Секрет/Module.bsl"),
+                "unprotected overlay must restore CommonModule URI"
+            );
+            assert!(
+                cfg_open.find_module_by_uri("CommonModules/Секрет/Module.bsl").is_some(),
+                "unprotected overlay must restore find_module_by_uri index"
+            );
+        }
+        // Also open another document (`SessionModule.bsl`) so we verify `didClose` over V8
+        // reschedules diagnostics for remaining open documents.
+        let session_path = lsp_root.join("Configuration/SessionModule.bsl");
+        std::fs::write(&session_path, "// session\n").unwrap();
+        let session_uri = lsp_types::Url::from_file_path(&session_path).unwrap();
+        crate::handlers::handle_did_open(
+            &mut st_lsp,
+            lsp_types::DidOpenTextDocumentParams {
+                text_document: lsp_types::TextDocumentItem {
+                    uri: session_uri.clone(),
+                    language_id: "bsl".to_string(),
+                    version: 1,
+                    text: "// session\n".to_string(),
+                },
+            },
+        )
+        .unwrap();
+        let session_gen_before = st_lsp.diagnostics_generation.get(&session_uri).copied();
+        // While `Секрет/Module.bsl` has an open readable editor overlay over V8 bytes on disk,
+        // `SessionModule` diagnostics must NOT report `ProtectedModule` for `Секрет`.
+        {
+            let sid = st_lsp.vfs.read().file_id(&VfsPath::new(session_path.clone())).unwrap();
+            assert!(
+                !st_lsp
+                    .analysis_host
+                    .analysis()
+                    .diagnostics(sid, &ide::DiagnosticsConfig::all_enabled())
+                    .iter()
+                    .any(|d| d.code == ide::DiagnosticCode::ProtectedModule
+                        && d.message.contains("Секрет")),
+                "SessionModule diagnostics must not report ProtectedModule while readable overlay is open"
+            );
+        }
+        crate::handlers::handle_did_close(
+            &mut st_lsp,
+            lsp_types::DidCloseTextDocumentParams {
+                text_document: lsp_types::TextDocumentIdentifier { uri: open_body_uri },
+            },
+        )
+        .unwrap();
+        assert_ne!(
+            st_lsp.diagnostics_generation.get(&session_uri).copied(),
+            session_gen_before,
+            "didClose over V8-protected disk bytes must reschedule diagnostics for other open documents"
+        );
+        {
+            let cfg_closed = st_lsp.analysis_host.raw_database().configuration_for_root(lsp_root);
+            assert!(cfg_closed.find_common_module("Секрет").unwrap().is_protected());
+            assert!(
+                cfg_closed.find_module_by_uri("CommonModules/Секрет/Module.bsl").is_none(),
+                "re-protected CommonModule must clear find_module_by_uri index"
+            );
+            // Standalone dispatch freezes VFS + unread database BSL so pull `workspace/diagnostic`
+            // includes the protected module and can emit an empty clearing report for its URI.
+            let frozen = crate::frozen_context::FrozenFilePaths::freeze(&st_lsp.vfs.read())
+                .with_unread_database_bsl(st_lsp.analysis_host.raw_database());
+            assert!(
+                frozen.path_for_file_id(body_fid).is_some(),
+                "standalone FrozenFilePaths must retain ProtectedBinary BSL files for pull workspace/diagnostic"
+            );
+        }
+        // Replacing V8 binary with corrupt `[0xff]` must clear protection AND re-arm
+        // workspace batch diagnostics in standalone LSP.
+        st_lsp.workspace_batch_dirty = false;
+        std::fs::write(&body_path, [0xff]).unwrap();
+        crate::server::handle_vfs_msg(
+            &mut st_lsp,
+            vec![(abs_body.clone(), Some(vec![0xff]))],
+            true,
+        )
+        .unwrap();
+        assert!(
+            st_lsp.workspace_batch_dirty,
+            "protected->corrupt transition must re-arm workspace batch diagnostics"
+        );
+        assert!(
+            !st_lsp
+                .analysis_host
+                .raw_database()
+                .configuration_for_root(lsp_root)
+                .find_common_module("Секрет")
+                .unwrap()
+                .is_protected(),
+            "replacing V8 binary with corrupt 0xFF in LSP must clear is_protected()"
+        );
+        // Back to V8, then open readable text.
+        std::fs::write(&body_path, &payload).unwrap();
+        crate::server::handle_vfs_msg(
+            &mut st_lsp,
+            vec![(abs_body.clone(), Some(payload.clone()))],
+            true,
+        )
+        .unwrap();
+        {
+            let cfg_closed = st_lsp.analysis_host.raw_database().configuration_for_root(lsp_root);
+            assert!(cfg_closed.find_common_module("Секрет").unwrap().is_protected());
+            assert!(
+                cfg_closed.find_module_by_uri("CommonModules/Секрет/Module.bsl").is_none(),
+                "re-protected CommonModule must clear find_module_by_uri index"
+            );
+            // Standalone dispatch freezes VFS + unread database BSL so pull `workspace/diagnostic`
+            // includes the protected module and can emit an empty clearing report for its URI.
+            let frozen = crate::frozen_context::FrozenFilePaths::freeze(&st_lsp.vfs.read())
+                .with_unread_database_bsl(st_lsp.analysis_host.raw_database());
+            assert!(
+                frozen.path_for_file_id(body_fid).is_some(),
+                "standalone FrozenFilePaths must retain ProtectedBinary BSL files for pull workspace/diagnostic"
+            );
+        }
+        std::fs::write(&body_path, "").unwrap();
+        crate::server::handle_vfs_msg(&mut st_lsp, vec![(abs_body.clone(), Some(vec![]))], true)
+            .unwrap();
+        assert!(
+            !st_lsp
+                .analysis_host
+                .raw_database()
+                .configuration_for_root(lsp_root)
+                .find_common_module("Секрет")
+                .unwrap()
+                .is_protected(),
+            "standalone LSP must invalidate disk config cache when protected CommonModule becomes readable"
+        );
+        // Opening the readable module, encrypting it on disk to V8, and closing the editor
+        // must restore `ProtectedBinary` instead of leaving stale readable overlay text.
+        let body_uri = lsp_types::Url::from_file_path(&body_path).unwrap();
+        crate::handlers::handle_did_open(
+            &mut st_lsp,
+            lsp_types::DidOpenTextDocumentParams {
+                text_document: lsp_types::TextDocumentItem {
+                    uri: body_uri.clone(),
+                    language_id: "bsl".to_string(),
+                    version: 1,
+                    text: "Процедура П() КонецПроцедуры\n".to_string(),
+                },
+            },
+        )
+        .unwrap();
+        std::fs::write(&body_path, &payload).unwrap();
+        crate::server::handle_vfs_msg(
+            &mut st_lsp,
+            vec![(abs_body.clone(), Some(payload.clone()))],
+            true,
+        )
+        .unwrap();
+        crate::handlers::handle_did_close(
+            &mut st_lsp,
+            lsp_types::DidCloseTextDocumentParams {
+                text_document: lsp_types::TextDocumentIdentifier { uri: body_uri },
+            },
+        )
+        .unwrap();
+        {
+            use base_db::SourceDatabase as _;
+            let db = st_lsp.analysis_host.raw_database();
+            assert!(
+                db.file_is_protected(body_fid),
+                "didClose over V8-protected disk bytes must restore ProtectedBinary"
+            );
+            assert_eq!(
+                db.try_file_text(body_fid).map(|t| t.text(db).as_str()),
+                Some(""),
+                "didClose over V8-protected disk bytes must clear stale readable overlay text"
+            );
+        }
+        // Removing the directory containing a non-VFS `ProtectedBinary` file must evict it
+        // from `BSL_SOURCE_ROOT`.
+        std::fs::remove_dir_all(&cm_dir).unwrap();
+        st_lsp.remove_directories(&[try_abs_utf8(cm_dir).unwrap()]);
+        st_lsp.init_source_root();
+        {
+            use base_db::SourceDatabase as _;
+            let db = st_lsp.analysis_host.raw_database();
+            assert!(
+                db.source_root_input(base_db::BSL_SOURCE_ROOT)
+                    .root(db)
+                    .file_set()
+                    .path_for_file(&body_fid)
+                    .is_none(),
+                "remove_directories must evict non-VFS ProtectedBinary files from BSL_SOURCE_ROOT"
+            );
+        }
+
+        // 5. Creating a competing `.xml` directly inside a watched EDT external root (`epf/P`)
+        //    must emit WatchOnly so LSP reloads.
+        let xml_dir = stdx::test_temp::tempdir().unwrap();
+        let xml_root = xml_dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(xml_root.join("cf")).unwrap();
+        std::fs::write(xml_root.join("cf/Configuration.xml"), "<Configuration/>").unwrap();
+        std::fs::create_dir_all(xml_root.join("src/epf/P/ExternalDataProcessors/Tool")).unwrap();
+        std::fs::write(
+            xml_root.join("src/epf/P/ExternalDataProcessors/Tool/Tool.mdo"),
+            r#"<mdclass:ExternalDataProcessor xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="1"><name>Tool</name></mdclass:ExternalDataProcessor>"#,
+        )
+        .unwrap();
+        std::fs::write(
+            xml_root.join("bsl-analyzer.toml"),
+            "[source]\nroot = \"cf\"\nextensions = []\n",
+        )
+        .unwrap();
+        let (tx_x, _rx_x) = crossbeam_channel::unbounded();
+        let mut st_x = GlobalState::new(tx_x);
+        st_x.init_empty_source_root();
+        st_x.set_workspace_root(xml_root.clone()).unwrap();
+        wait_finished(&mut st_x);
+        let competing_xml = xml_root.join("src/epf/P/Old.xml");
+        std::fs::write(&competing_xml, "<project/>").unwrap();
+        assert!(
+            wait_watch_only(&mut st_x, &competing_xml),
+            "creating competing .xml inside watched external root must emit WatchOnly"
+        );
+
+        // 5b. Creating a higher-priority Designer `Old.xml` directly inside a declared
+        //     external root (`P`) that was normalized to `P/src` must also emit WatchOnly.
+        let exp_dir2 = stdx::test_temp::tempdir().unwrap();
+        let exp_root2 = exp_dir2.path().canonicalize().unwrap();
+        std::fs::create_dir_all(exp_root2.join("cf")).unwrap();
+        std::fs::write(exp_root2.join("cf/Configuration.xml"), "<Configuration/>").unwrap();
+        std::fs::create_dir_all(exp_root2.join("my_epf/src/ExternalReports/T")).unwrap();
+        std::fs::write(
+            exp_root2.join("my_epf/src/ExternalReports/T/T.mdo"),
+            r#"<mdclass:ExternalReport xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="1"><name>T</name></mdclass:ExternalReport>"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(exp_root2.join("my_epf/Old")).unwrap();
+        std::fs::create_dir_all(exp_root2.join("my_epf/ExternalReports/U")).unwrap();
+        std::fs::write(
+            exp_root2.join("bsl-analyzer.toml"),
+            "[source]\nroot = \"cf\"\nextensions = []\nexternals = [{ name = \"E\", path = \"my_epf\" }]\n",
+        )
+        .unwrap();
+        let (tx_e2, _rx_e2) = crossbeam_channel::unbounded();
+        let mut st_e2 = GlobalState::new(tx_e2);
+        st_e2.init_empty_source_root();
+        st_e2.set_workspace_root(exp_root2.clone()).unwrap();
+        wait_finished(&mut st_e2);
+        let u_mdo = exp_root2.join("my_epf/ExternalReports/U/U.mdo");
+        std::fs::write(
+            &u_mdo,
+            r#"<m:ExternalReport xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>U</name></m:ExternalReport>"#,
+        )
+        .unwrap();
+        assert!(
+            wait_watch_only(&mut st_e2, &u_mdo),
+            "creating direct U.mdo above src/ in declared external must emit WatchOnly"
+        );
+        let exp_old_xml = exp_root2.join("my_epf/Old.xml");
+        std::fs::write(
+            &exp_old_xml,
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><ExternalDataProcessor uuid="1"><Properties><Name>Old</Name></Properties></ExternalDataProcessor></MetaDataObject>"#,
+        )
+        .unwrap();
+        assert!(
+            wait_watch_only(&mut st_e2, &exp_old_xml),
+            "creating Old.xml in raw declared external dir normalized to src/ must emit WatchOnly"
+        );
+
+        // 5c. Staged Designer external export: `epf/P/Tool.xml` exists at start without
+        //     `epf/P/Tool/`; creating `epf/P/Tool/Ext` later emits WatchOnly for `Tool.xml`.
+        let staged_des_dir = stdx::test_temp::tempdir().unwrap();
+        let staged_des_root = staged_des_dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(staged_des_root.join("cf")).unwrap();
+        std::fs::write(staged_des_root.join("cf/Configuration.xml"), "<Configuration/>").unwrap();
+        std::fs::write(
+            staged_des_root.join("bsl-analyzer.toml"),
+            "[source]\nroot = \"cf\"\nextensions = []\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(staged_des_root.join("epf/P")).unwrap();
+        let staged_tool_xml = staged_des_root.join("epf/P/Tool.xml");
+        std::fs::write(
+            &staged_tool_xml,
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><ExternalDataProcessor uuid="1"><Properties><Name>Tool</Name></Properties></ExternalDataProcessor></MetaDataObject>"#,
+        )
+        .unwrap();
+        let (tx_sd, _rx_sd) = crossbeam_channel::unbounded();
+        let mut st_sd = GlobalState::new(tx_sd);
+        st_sd.init_empty_source_root();
+        st_sd.set_workspace_root(staged_des_root.clone()).unwrap();
+        wait_finished(&mut st_sd);
+        std::fs::create_dir_all(staged_des_root.join("epf/P/Tool/Ext")).unwrap();
+        assert_eq!(Project::new(&staged_des_root).unwrap().external_paths().len(), 1);
+        assert!(
+            wait_watch_only(&mut st_sd, &staged_tool_xml),
+            "creating epf/P/Tool/ beside existing Tool.xml must emit WatchOnly for Tool.xml"
+        );
+
+        // 6. Excluding a directory containing a ProtectedBinary module, deleting it on disk,
+        //    and removing the exclusion must NOT resurrect the deleted file in BSL_SOURCE_ROOT.
+        let ex_dir = stdx::test_temp::tempdir().unwrap();
+        let ex_root = ex_dir.path();
+        std::fs::write(ex_root.join("Configuration.xml"), "<Configuration/>").unwrap();
+        std::fs::create_dir_all(ex_root.join("D")).unwrap();
+        let ex_mod = ex_root.join("D/M.bsl");
+        let mut ex_payload = bsl_metadata::source_layout::V8_CONTAINER_MAGIC.to_vec();
+        ex_payload.extend_from_slice(&[0x01, 0x00, 0x00, 0x00]);
+        std::fs::write(&ex_mod, &ex_payload).unwrap();
+        let (tx_ex, _rx_ex) = crossbeam_channel::unbounded();
+        let mut st_ex = GlobalState::new(tx_ex);
+        st_ex.init_empty_source_root();
+        st_ex.set_workspace_root(ex_root.to_path_buf()).unwrap();
+        let abs_ex_mod = try_abs_utf8(ex_mod.clone()).unwrap();
+        crate::server::handle_vfs_msg(&mut st_ex, vec![(abs_ex_mod, Some(ex_payload))], false)
+            .unwrap();
+        st_ex.init_source_root();
+        st_ex.vfs_done = true;
+        let ex_fid = st_ex.vfs.read().file_id(&VfsPath::new(ex_mod.clone())).unwrap();
+        std::fs::write(ex_root.join("bsl-analyzer.toml"), "[source]\nexclude = [\"D\"]\n").unwrap();
+        assert!(st_ex.reload_project_config());
+        std::fs::remove_file(&ex_mod).unwrap();
+        std::fs::write(ex_root.join("bsl-analyzer.toml"), "").unwrap();
+        assert!(st_ex.reload_project_config());
+        st_ex.init_source_root();
+        {
+            use base_db::SourceDatabase as _;
+            let db = st_ex.analysis_host.raw_database();
+            assert!(
+                !db.file_is_protected(ex_fid),
+                "excluding a ProtectedBinary module must clear its protected flag"
+            );
+            assert!(
+                db.source_root_input(base_db::BSL_SOURCE_ROOT)
+                    .root(db)
+                    .file_set()
+                    .path_for_file(&ex_fid)
+                    .is_none(),
+                "deleted ProtectedBinary module must not return to BSL_SOURCE_ROOT after unexcluding"
+            );
+        }
+
+        // 6b. ProtectedBinary -> non-V8 corrupt UTF-8 (`Unreadable`) must remain in
+        //     `BSL_SOURCE_ROOT` across subsequent `init_source_root()` rebuilds so pull
+        //     `workspace/diagnostic` continues clearing stale diagnostics for its URI.
+        {
+            let un_dir = stdx::test_temp::tempdir().unwrap();
+            let un_root = un_dir.path();
+            let body_path = un_root.join("Module.bsl");
+            let mut payload = bsl_metadata::source_layout::V8_CONTAINER_MAGIC.to_vec();
+            payload.extend_from_slice(&[1, 0, 0, 0]);
+            std::fs::write(&body_path, &payload).unwrap();
+            let abs_body = try_abs_utf8(body_path.clone()).unwrap();
+            let (tx_u, _rx_u) = crossbeam_channel::unbounded();
+            let mut st_u = GlobalState::new(tx_u);
+            st_u.init_empty_source_root();
+            st_u.set_workspace_root(un_root.to_path_buf()).unwrap();
+            crate::server::handle_vfs_msg(
+                &mut st_u,
+                vec![(abs_body.clone(), Some(payload))],
+                false,
+            )
+            .unwrap();
+            st_u.init_source_root();
+            st_u.bootstrap_metadata_substrate();
+            st_u.vfs_done = true;
+            let fid = st_u.vfs.read().file_id(&VfsPath::new(body_path.clone())).unwrap();
+            crate::server::handle_vfs_msg(&mut st_u, vec![(abs_body, Some(vec![0xff]))], true)
+                .unwrap();
+            st_u.init_source_root();
+            use base_db::SourceDatabase as _;
+            let db = st_u.analysis_host.raw_database();
+            assert!(db.file_is_unread(fid));
+            assert!(!db.file_is_protected(fid));
+            assert!(
+                db.source_root_input(base_db::BSL_SOURCE_ROOT)
+                    .root(db)
+                    .file_set()
+                    .path_for_file(&fid)
+                    .is_some(),
+                "non-VFS Unreadable entry must survive init_source_root rebuild"
+            );
+        }
+
+        // 7. Retargeting a symlink from a free V8-protected file to a colliding EDT body
+        //    must evict the non-VFS ProtectedBinary FileId from BSL_SOURCE_ROOT.
+        #[cfg(unix)]
+        {
+            let col_dir = stdx::test_temp::tempdir().unwrap();
+            let col_root = col_dir.path();
+            std::fs::write(col_root.join("Configuration.xml"), "<Configuration/>").unwrap();
+            std::fs::create_dir_all(col_root.join("Configuration")).unwrap();
+            std::fs::write(
+                col_root.join("Configuration/Configuration.mdo"),
+                "<mdclass:Configuration/>",
+            )
+            .unwrap();
+            let free = col_root.join("free.bsl");
+            let mut v8 = bsl_metadata::source_layout::V8_CONTAINER_MAGIC.to_vec();
+            v8.extend_from_slice(&[0x01, 0x00, 0x00, 0x00]);
+            std::fs::write(&free, &v8).unwrap();
+            std::fs::create_dir_all(col_root.join("CommonModules/M")).unwrap();
+            let edt_col = col_root.join("CommonModules/M/Module.bsl");
+            std::fs::write(&edt_col, "//edt").unwrap();
+            let alias = col_root.join("alias.bsl");
+            std::os::unix::fs::symlink(&free, &alias).unwrap();
+            let abs_alias = try_abs_utf8(alias.clone()).unwrap();
+            let (tx_c, _rx_c) = crossbeam_channel::unbounded();
+            let mut st_c = GlobalState::new(tx_c);
+            st_c.init_empty_source_root();
+            st_c.set_workspace_root(col_root.to_path_buf()).unwrap();
+            crate::server::handle_vfs_msg(&mut st_c, vec![(abs_alias.clone(), Some(v8))], false)
+                .unwrap();
+            st_c.init_source_root();
+            st_c.bootstrap_metadata_substrate();
+            st_c.vfs_done = true;
+            let alias_fid = st_c.vfs.read().file_id(&VfsPath::new(alias.clone())).unwrap();
+            std::fs::remove_file(&alias).unwrap();
+            std::os::unix::fs::symlink(&edt_col, &alias).unwrap();
+            crate::server::handle_vfs_msg(
+                &mut st_c,
+                vec![(abs_alias, Some(b"//edt".to_vec()))],
+                true,
+            )
+            .unwrap();
+            use base_db::SourceDatabase as _;
+            let db = st_c.analysis_host.raw_database();
+            assert!(
+                db.source_root_input(base_db::BSL_SOURCE_ROOT)
+                    .root(db)
+                    .file_set()
+                    .path_for_file(&alias_fid)
+                    .is_none(),
+                "retargeted ProtectedBinary symlink becoming colliding EDT must leave BSL_SOURCE_ROOT"
+            );
+        }
     }
 }

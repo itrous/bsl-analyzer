@@ -120,6 +120,11 @@ pub(crate) fn ordinary_sidecar_is_stale(path: &Path, sidecar_mtime_ns: u128) -> 
     bsl_metadata::xml_parser::ordinary_sidecar_is_stale_at(path, sidecar_mtime_ns)
 }
 
+#[cfg(test)]
+pub(crate) fn fingerprint_of_bytes(bytes: &[u8]) -> u64 {
+    digest_fingerprint(blake3::hash(bytes).as_bytes())
+}
+
 /// The drift fingerprint of `bytes`, just read from `canonical`.
 pub(crate) fn fingerprint_of_read(canonical: &Path, bytes: &[u8]) -> u64 {
     digest_fingerprint(&hash_of_read(canonical, bytes))

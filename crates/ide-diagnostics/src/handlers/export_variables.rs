@@ -68,6 +68,20 @@ mod tests {
     }
 
     #[test]
+    fn exported_form_variable_is_an_instance_property() {
+        let code = "&НаКлиенте\nПерем ОбработчикПослеФормированияНаКлиенте Экспорт;";
+        for (path, expected) in [
+            ("Reports/Продажи/Forms/ФормаОтчета/Ext/Form/Module.bsl", 0),
+            ("Reports/Продажи/Ext/ObjectModule.bsl", 1),
+            ("CommonModules/ОтчетыКлиент/Ext/Module.bsl", 1),
+        ] {
+            let diagnostics = check_hir_diagnostic_with_fixtures(&format!("//- /{path}\n{code}\n"));
+            let reports = diagnostics.iter().filter(|d| d.code == DiagnosticCode::ExportVariables);
+            assert_eq!(reports.count(), expected, "{path}");
+        }
+    }
+
+    #[test]
     fn test_inside_procedure() {
         let code = r#"
 Процедура Тест()

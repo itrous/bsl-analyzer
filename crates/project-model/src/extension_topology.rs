@@ -328,26 +328,27 @@ impl fmt::Display for TopologyError {
             }
             TopologyError::ExternalIsAConfiguration { name, path } => write!(
                 f,
-                "external '{name}': {} carries Configuration.xml, so it is a configuration \
-                 or an extension; declare it under [source].root or [source].extensions",
+                "external '{name}': {} carries a configuration descriptor (Configuration.xml or \
+                 Configuration/Configuration.mdo), so it is a configuration or an extension; \
+                 declare it under [source].root or [source].extensions",
                 path.display()
             ),
             TopologyError::ExternalNoObjectXml { name, path } => write!(
                 f,
-                "external '{name}': no <Name>.xml of an external data processor or report \
-                 directly under {}",
+                "external '{name}': no external data processor or report descriptor (<Name>.xml \
+                 or [src/]ExternalDataProcessors|ExternalReports/<Name>/<Name>.mdo) under {}",
                 path.display()
             ),
             TopologyError::ExternalAmbiguousObjectXml { name, path } => write!(
                 f,
-                "external '{name}': several object .xml files directly under {}; an \
+                "external '{name}': several object descriptors (.xml/.mdo) under {}; an \
                  external root holds exactly one export",
                 path.display()
             ),
             TopologyError::ExternalObjectElementMissing { name, path } => write!(
                 f,
-                "external '{name}': the object XML under {} carries no element inside \
-                 MetaDataObject; the export stopped before its object",
+                "external '{name}': the object descriptor under {} carries no recognizable \
+                 metadata root element (MetaDataObject or EDT mdclass)",
                 path.display()
             ),
             TopologyError::ExternalNotAnExternalObject { name, path, tag } => write!(

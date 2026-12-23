@@ -172,6 +172,16 @@ pub(super) fn refresh(
                 match base_db::read_disk_revision_with(|| reader.open(&path)) {
                     Ok((revision, _)) => DiskFileState::Readable { revision },
                     Err(error) if error.kind() == io::ErrorKind::NotFound => DiskFileState::Deleted,
+                    Err(error)
+                        if error.kind() == io::ErrorKind::InvalidData
+                            && reader.open(&path).ok().is_some_and(|mut f| {
+                                let mut h = [0u8; 8];
+                                std::io::Read::read_exact(&mut f, &mut h).is_ok()
+                                    && bsl_metadata::source_layout::is_protected_module_bytes(&h)
+                            }) =>
+                    {
+                        DiskFileState::ProtectedBinary
+                    }
                     Err(_) => DiskFileState::Unreadable,
                 }
             };

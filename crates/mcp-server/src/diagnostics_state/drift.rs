@@ -340,7 +340,7 @@ impl DiagnosticsState {
         enum DiskState {
             Readable(String, u64),
             Deleted,
-            Unreadable(Option<u64>),
+            Unreadable { fp: Option<u64>, protected: bool },
         }
         let disk = match stdx::read_gate::read_unless_paused_aliased(&path, &walked) {
             Ok(Some(bytes)) => match base_db::decode_disk_bytes(&bytes) {
@@ -349,16 +349,20 @@ impl DiagnosticsState {
                     let fp = u64::from_le_bytes(hash.as_bytes()[..8].try_into().unwrap());
                     DiskState::Readable(text, fp)
                 }
-                None => DiskState::Unreadable(Some(fingerprint_bytes(&bytes))),
+                None => DiskState::Unreadable {
+                    fp: Some(fingerprint_bytes(&bytes)),
+                    protected: bsl_metadata::source_layout::is_protected_module_bytes(&bytes),
+                },
             },
             Ok(None) => return WorkspaceRead::Busy,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => DiskState::Deleted,
             // Keep the drift baseline aligned with the regular stat path even when the
             // bytes cannot be opened. `file_fingerprint` uses the same unreadable marker
             // derived from (mtime, length) as a workspace scan.
-            Err(_) => {
-                DiskState::Unreadable(crate::graph::scan::file_fingerprint_aliased(&path, &walked))
-            }
+            Err(_) => DiskState::Unreadable {
+                fp: crate::graph::scan::file_fingerprint_aliased(&path, &walked),
+                protected: false,
+            },
         };
 
         // A source-config edit changes the meaning of membership even before its reload is
@@ -430,7 +434,7 @@ impl DiagnosticsState {
             let baseline_changed = match &disk {
                 DiskState::Readable(_, fp) => old_fp != Some(*fp) || was_admitted_hole,
                 DiskState::Deleted => true,
-                DiskState::Unreadable(fp) => {
+                DiskState::Unreadable { fp, .. } => {
                     !was_admitted_hole || fp.is_some_and(|fp| old_fp != Some(fp))
                 }
             };
@@ -465,7 +469,7 @@ impl DiagnosticsState {
                     stats.remove(&key);
                     SourceBatchChange::Remove { file_id }
                 }
-                DiskState::Unreadable(fp) => {
+                DiskState::Unreadable { fp, protected } => {
                     by_path.remove(&key);
                     holes.insert(key.clone(), super::resident::HoleOrigin::Admitted);
                     if let Some(fp) = fp {
@@ -474,7 +478,11 @@ impl DiagnosticsState {
                     SourceBatchChange::Upsert {
                         file_id,
                         path: vfs::VfsPath::new(path.clone()),
-                        source: Some(BatchTextSource::Unreadable),
+                        source: Some(if protected {
+                            BatchTextSource::ProtectedBinary
+                        } else {
+                            BatchTextSource::Unreadable
+                        }),
                     }
                 }
             };
@@ -792,12 +800,15 @@ impl DiagnosticsState {
             if only.is_none() {
                 *lock_recover(&self.last_hole_retry) = Some(Instant::now());
             }
-            let (healed, vanished, metadata_refreshed) =
+            let (healed, vanished, reclassified, metadata_refreshed) =
                 super::resident::retry_resident_holes(resident, config_is_current, only);
-            if healed.is_empty() && vanished.is_empty() {
+            if healed.is_empty() && vanished.is_empty() && reclassified.is_empty() {
                 // Read and found nothing changed: an attempt all the same, and the pacing it
                 // earns is the whole point — an unreadable file is the steady state.
                 return true;
+            }
+            for (key, fp) in &reclassified {
+                stats.insert(key.clone(), *fp);
             }
             // Healing changed the bytes this file serves, so its baseline entry moves
             // with it — to the fingerprint taken BEFORE the read, the one describing
@@ -1157,9 +1168,18 @@ impl DiagnosticsState {
                 && !source_exclusions.is_excluded_resolved(&entry.canonical)
                 && !source_exclusions.is_excluded_resolved(&entry.raw)
         });
+        let is_external_root_direct_xml = |p: &Path| {
+            resident_project
+                .as_ref()
+                .is_some_and(|project| project.is_external_root_competing_xml(p))
+        };
         let descriptor_touched = entries.iter().any(|entry| {
             (bsl_metadata::source_layout::is_configuration_descriptor_path(&entry.canonical)
-                || bsl_metadata::source_layout::is_configuration_descriptor_path(&entry.raw))
+                || bsl_metadata::source_layout::is_configuration_descriptor_path(&entry.raw)
+                || bsl_metadata::external_object::is_edt_external_descriptor_path(&entry.canonical)
+                || bsl_metadata::external_object::is_edt_external_descriptor_path(&entry.raw)
+                || is_external_root_direct_xml(&entry.canonical)
+                || is_external_root_direct_xml(&entry.raw))
                 && !source_exclusions.is_excluded_resolved(&entry.canonical)
                 && !source_exclusions.is_excluded_resolved(&entry.raw)
         });
@@ -1169,9 +1189,14 @@ impl DiagnosticsState {
                     project.extension_paths().iter().map(|(_, p)| p.clone()).collect();
                 loaded_exts.sort();
                 loaded_exts.dedup();
-                project.rediscover_topology().is_some_and(|(live_cfg, live_exts)| {
-                    live_cfg.as_deref() != project.configuration_path() || live_exts != loaded_exts
-                })
+                let loaded_externals = project.external_roots_with_kind();
+                project.rediscover_topology().is_some_and(
+                    |(live_cfg, live_exts, live_externals)| {
+                        live_cfg.as_deref() != project.configuration_path()
+                            || live_exts != loaded_exts
+                            || live_externals != loaded_externals
+                    },
+                )
             });
         if sibling_manifest_changed || descriptor_topology_changed {
             self.kick_full_reload();
@@ -7285,6 +7310,283 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(2),
             "notify_changed_path during read_gate pause must not block on disk I/O (took {elapsed:?})"
+        );
+
+        // Incremental saved-path refresh turning a readable EDT CommonModule body into
+        // a V8 protected binary must publish `DiskFileState::ProtectedBinary`, not `Unreadable`.
+        let v8_dir = stdx::test_temp::tempdir().unwrap();
+        let v8_root = v8_dir.path();
+        fs::create_dir_all(v8_root.join("Configuration")).unwrap();
+        fs::write(
+            v8_root.join("Configuration/Configuration.mdo"),
+            r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>P</name></mdclass:Configuration>"#,
+        )
+        .unwrap();
+        let cm_dir = v8_root.join("CommonModules/Секрет");
+        fs::create_dir_all(&cm_dir).unwrap();
+        fs::write(
+            cm_dir.join("Секрет.mdo"),
+            r#"<mdclass:CommonModule xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000099"><name>Секрет</name><server>true</server></mdclass:CommonModule>"#,
+        )
+        .unwrap();
+        let body_path = cm_dir.join("Module.bsl");
+        fs::write(&body_path, "").unwrap();
+        let state_v8 = DiagnosticsState::for_workspace(v8_root.to_path_buf());
+        state_v8.ensure_loading();
+        wait_ready(&state_v8);
+        fs::write(&body_path, bsl_metadata::source_layout::V8_CONTAINER_MAGIC).unwrap();
+        let crate::workspace_handle::WorkspaceRead::Ready(snap) =
+            state_v8.refresh_saved_path(&body_path)
+        else {
+            panic!("refresh_saved_path must publish snapshot for protected EDT module");
+        };
+        assert_eq!(
+            snap.catalog
+                .iter()
+                .find(|f| f.path == body_path.canonicalize().unwrap())
+                .unwrap()
+                .state,
+            ide_host_core::DiskFileState::ProtectedBinary
+        );
+        // Transitioning an ALREADY-UNREADABLE protected file to corrupt `[0xff]` via ordinary
+        // drift (`apply_drained_resident`) must reclassify it to `DiskFileState::Unreadable`.
+        fs::write(&body_path, [0xff]).unwrap();
+        let canonical_body = body_path.canonicalize().unwrap();
+        let key = canonical_body.to_string_lossy().into_owned();
+        let fp = crate::graph::scan::fingerprint_of_bytes(&[0xff]);
+        state_v8.apply_drained_resident(
+            &[],
+            &[],
+            std::slice::from_ref(&key),
+            &[],
+            &[],
+            &HashMap::from([(key.clone(), fp)]),
+            &HashMap::new(),
+        );
+        assert_eq!(
+            lock_inner(&state_v8.inner)
+                .resident
+                .as_ref()
+                .unwrap()
+                .db
+                .snapshot()
+                .catalog
+                .iter()
+                .find(|f| f.path == canonical_body)
+                .unwrap()
+                .state,
+            ide_host_core::DiskFileState::Unreadable,
+            "apply_drained_resident must reclassify ProtectedBinary -> Unreadable on admitted hole"
+        );
+        // Back to ProtectedBinary via `retry_holes_in` must publish a matching generation.
+        fs::write(&body_path, bsl_metadata::source_layout::V8_CONTAINER_MAGIC).unwrap();
+        assert!(state_v8.retry_holes_in(Some(&key)));
+        assert_eq!(
+            state_v8.workspace_generation().unwrap(),
+            state_v8.workspace_snapshot().unwrap().generation,
+            "retry_holes_in reclassification must publish matching workspace_generation"
+        );
+        // Binary bytes written between scan (`fp(b"//ok")`) and apply must record the applied
+        // binary fingerprint in `read_past_scan`, so a subsequent write back to `//ok` heals.
+        let ok_fp = crate::graph::scan::fingerprint_of_bytes(b"//ok");
+        fs::write(&body_path, bsl_metadata::source_layout::V8_CONTAINER_MAGIC).unwrap();
+        state_v8.apply_drained_resident(
+            &[],
+            &[],
+            std::slice::from_ref(&key),
+            &[],
+            &[],
+            &HashMap::from([(key.clone(), ok_fp)]),
+            &HashMap::new(),
+        );
+        fs::write(&body_path, "//ok").unwrap();
+        state_v8.apply_drained_resident(
+            &[],
+            &[],
+            std::slice::from_ref(&key),
+            &[],
+            &[],
+            &HashMap::from([(key.clone(), ok_fp)]),
+            &HashMap::new(),
+        );
+        assert!(
+            matches!(
+                lock_inner(&state_v8.inner)
+                    .resident
+                    .as_ref()
+                    .unwrap()
+                    .db
+                    .snapshot()
+                    .catalog
+                    .iter()
+                    .find(|f| f.path == canonical_body)
+                    .unwrap()
+                    .state,
+                ide_host_core::DiskFileState::Readable { .. }
+            ),
+            "read_past_scan for binary bytes must let subsequent heal with original scan fp apply"
+        );
+        // Healing a protected body back to readable text via `apply_drained_resident` must
+        // rebuild the listing reverse index so `common_module_for_file_id` resolves again.
+        let body_id = state_v8
+            .workspace_snapshot()
+            .unwrap()
+            .catalog
+            .iter()
+            .find(|f| f.path == canonical_body)
+            .unwrap()
+            .file_id;
+        fs::write(&body_path, "//ok").unwrap();
+        let ok_fp = crate::graph::scan::fingerprint_of_bytes(b"//ok");
+        state_v8.apply_drained_resident(
+            &[],
+            &[],
+            std::slice::from_ref(&key),
+            &[],
+            &[],
+            &HashMap::from([(key.clone(), ok_fp)]),
+            &HashMap::new(),
+        );
+        assert!(
+            lock_inner(&state_v8.inner)
+                .resident
+                .as_ref()
+                .unwrap()
+                .db
+                .common_module_for_file_id(body_id)
+                .is_some(),
+            "healing a hole via apply_drained_resident must refresh common_module_for_file_id"
+        );
+
+        // Pending hole `[0xff]` overwritten with V8 magic gets admitted as `ProtectedBinary`.
+        let pend_dir = stdx::test_temp::tempdir().unwrap();
+        let pend_root = pend_dir.path();
+        fs::create_dir_all(pend_root.join("Configuration")).unwrap();
+        fs::write(
+            pend_root.join("Configuration/Configuration.mdo"),
+            r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>P</name></mdclass:Configuration>"#,
+        )
+        .unwrap();
+        let pend_cm = pend_root.join("CommonModules/Секрет");
+        fs::create_dir_all(&pend_cm).unwrap();
+        fs::write(
+            pend_cm.join("Секрет.mdo"),
+            r#"<mdclass:CommonModule xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000099"><name>Секрет</name><server>true</server></mdclass:CommonModule>"#,
+        )
+        .unwrap();
+        let state_pend = DiagnosticsState::for_workspace(pend_root.to_path_buf());
+        state_pend.ensure_loading();
+        wait_ready(&state_pend);
+        let pend_body = pend_cm.join("Module.bsl");
+        fs::write(&pend_body, [0xff]).unwrap();
+        let pend_canon = pend_body.canonicalize().unwrap();
+        let pend_key = pend_canon.to_string_lossy().into_owned();
+        state_pend.apply_drained_resident(
+            &[],
+            std::slice::from_ref(&pend_key),
+            &[],
+            &[],
+            &[],
+            &HashMap::from([(pend_key.clone(), crate::graph::scan::fingerprint_of_bytes(&[0xff]))]),
+            &HashMap::new(),
+        );
+        fs::write(&pend_body, bsl_metadata::source_layout::V8_CONTAINER_MAGIC).unwrap();
+        state_pend.apply_drained_resident(
+            &[],
+            &[],
+            std::slice::from_ref(&pend_key),
+            &[],
+            &[],
+            &HashMap::from([(
+                pend_key.clone(),
+                crate::graph::scan::fingerprint_of_bytes(
+                    &bsl_metadata::source_layout::V8_CONTAINER_MAGIC,
+                ),
+            )]),
+            &HashMap::new(),
+        );
+        assert_eq!(
+            state_pend
+                .workspace_snapshot()
+                .unwrap()
+                .catalog
+                .iter()
+                .find(|f| f.path == pend_canon)
+                .expect("pending hole transitioning to V8 must be admitted")
+                .state,
+            ide_host_core::DiskFileState::ProtectedBinary
+        );
+        {
+            use bsl_metadata::traits::Module;
+            let inner = lock_inner(&state_pend.inner);
+            let db = &inner.resident.as_ref().unwrap().db;
+            let id = db.snapshot().catalog.iter().find(|f| f.path == pend_canon).unwrap().file_id;
+            assert!(
+                db.resolve_common_module_for_file(id, "Секрет").unwrap().is_protected(),
+                "Pending -> ProtectedBinary transition must refresh CommonModule body binding"
+            );
+        }
+
+        // Pending hole `[0xff]` healed directly to readable BSL text via `apply_drained_resident`
+        // must refresh metadata listing so `common_module_for_file_id` resolves the owner.
+        let heal_dir = stdx::test_temp::tempdir().unwrap();
+        let heal_root = heal_dir.path();
+        fs::create_dir_all(heal_root.join("Configuration")).unwrap();
+        fs::write(
+            heal_root.join("Configuration/Configuration.mdo"),
+            r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>P</name></mdclass:Configuration>"#,
+        )
+        .unwrap();
+        let heal_cm = heal_root.join("CommonModules/Секрет");
+        fs::create_dir_all(&heal_cm).unwrap();
+        fs::write(
+            heal_cm.join("Секрет.mdo"),
+            r#"<mdclass:CommonModule xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000099"><name>Секрет</name><server>true</server></mdclass:CommonModule>"#,
+        )
+        .unwrap();
+        let state_heal = DiagnosticsState::for_workspace(heal_root.to_path_buf());
+        state_heal.ensure_loading();
+        wait_ready(&state_heal);
+        let heal_body = heal_cm.join("Module.bsl");
+        fs::write(&heal_body, [0xff]).unwrap();
+        let heal_canon = heal_body.canonicalize().unwrap();
+        let heal_key = heal_canon.to_string_lossy().into_owned();
+        state_heal.apply_drained_resident(
+            &[],
+            std::slice::from_ref(&heal_key),
+            &[],
+            &[],
+            &[],
+            &HashMap::from([(heal_key.clone(), crate::graph::scan::fingerprint_of_bytes(&[0xff]))]),
+            &HashMap::new(),
+        );
+        fs::write(&heal_body, "//ok").unwrap();
+        state_heal.apply_drained_resident(
+            &[],
+            &[],
+            std::slice::from_ref(&heal_key),
+            &[],
+            &[],
+            &HashMap::from([(heal_key.clone(), crate::graph::scan::fingerprint_of_bytes(b"//ok"))]),
+            &HashMap::new(),
+        );
+        let heal_fid = state_heal
+            .workspace_snapshot()
+            .unwrap()
+            .catalog
+            .iter()
+            .find(|f| f.path == heal_canon)
+            .unwrap()
+            .file_id;
+        assert!(
+            lock_inner(&state_heal.inner)
+                .resident
+                .as_ref()
+                .unwrap()
+                .db
+                .common_module_for_file_id(heal_fid)
+                .is_some(),
+            "healing Pending hole to readable BSL via apply_drained_resident must refresh common_module_for_file_id"
         );
     }
 }

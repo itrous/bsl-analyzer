@@ -56,9 +56,27 @@ fn the_external_object_scan_waits_out_a_pause() {
     .unwrap();
     std::fs::create_dir(dir.path().join("Report")).unwrap();
     let root = dir.path().to_path_buf();
-    let object =
-        pair(dir.path(), move || crate::classify_external_root(&root).ok().map(|(_, name)| name));
+    let object = pair(dir.path(), move || {
+        crate::classify_external_root(&root, &bsl_conventions::RealFs).ok().map(|(_, _, name)| name)
+    });
     assert_eq!(object.as_deref(), Some("Report"));
+}
+
+#[test]
+fn the_edt_external_object_scan_waits_out_a_pause() {
+    let dir = stdx::test_temp::tempdir().unwrap();
+    let obj_dir = dir.path().join("src/ExternalDataProcessors/Tool");
+    std::fs::create_dir_all(&obj_dir).unwrap();
+    std::fs::write(
+        obj_dir.join("Tool.mdo"),
+        r#"<mdclass:ExternalDataProcessor xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000002"><name>Tool</name></mdclass:ExternalDataProcessor>"#,
+    )
+    .unwrap();
+    let root = dir.path().to_path_buf();
+    let object = pair(dir.path(), move || {
+        crate::classify_external_root(&root, &bsl_conventions::RealFs).ok().map(|(_, _, name)| name)
+    });
+    assert_eq!(object.as_deref(), Some("Tool"));
 }
 
 #[test]
