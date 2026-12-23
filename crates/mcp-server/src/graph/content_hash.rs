@@ -111,39 +111,96 @@ const MAX_DIRECT_READS: usize = 4096;
 
 #[derive(Default)]
 struct Memory {
-    /// Monotonic counter bumped on every direct read so an in-flight `content_of` never publishes
-    /// an observation captured before that read, even if `retain_listed` ran in between.
-    direct_read_epoch: u64,
+    next_in_flight_id: u64,
     observations: HashMap<PathBuf, Observation>,
-    /// Latest hash observed by a direct read for paths not yet backed by a matching observation.
-    /// Kept apart from `observations` so `retain_listed` from an older or narrower walk cannot
-    /// clear it and let `seed` reinstate a disproved hash.
-    direct_reads: HashMap<PathBuf, [u8; 32]>,
+    /// Active `content_of` reads. Kept separate from `observations` so `retain_listed` cannot erase
+    /// invalidation of a concurrent read, and scoped per path so unrelated reads never interfere.
+    in_flight: Vec<InFlight>,
+    /// Latest hash known to this process for paths observed by a direct read (or `None` when a
+    /// racing conflict or read error disproved any cached hash). Kept apart from `observations` so
+    /// `retain_listed` from an older or narrower walk cannot clear it and let `seed` reinstate a
+    /// disproved hash. Capped at `MAX_DIRECT_READS`; on overflow, `seed_blocked` refuses further
+    /// SQLite seeding conservatively.
+    direct_reads: HashMap<PathBuf, Option<[u8; 32]>>,
     seed_blocked: bool,
 }
 
+struct InFlight {
+    id: u64,
+    path: PathBuf,
+    superseded: bool,
+}
+
+struct InFlightGuard {
+    id: u64,
+    active: bool,
+}
+
+impl InFlightGuard {
+    fn finish(mut self, memory: &mut Memory) -> bool {
+        self.active = false;
+        memory.take_in_flight(self.id)
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if self.active {
+            super::state::lock_recover(memory()).take_in_flight(self.id);
+        }
+    }
+}
+
 impl Memory {
+    fn start_in_flight(&mut self, canonical: &Path) -> InFlightGuard {
+        self.next_in_flight_id += 1;
+        let id = self.next_in_flight_id;
+        self.in_flight.push(InFlight { id, path: canonical.to_path_buf(), superseded: false });
+        InFlightGuard { id, active: true }
+    }
+
+    fn take_in_flight(&mut self, id: u64) -> bool {
+        let Some(pos) = self.in_flight.iter().position(|entry| entry.id == id) else {
+            return false;
+        };
+        self.in_flight.swap_remove(pos).superseded
+    }
+
+    fn supersede_in_flight(&mut self, canonical: &Path) {
+        for entry in &mut self.in_flight {
+            if entry.path == canonical {
+                entry.superseded = true;
+            }
+        }
+    }
+
+    fn record_seed_guard(
+        &mut self,
+        canonical: &Path,
+        hash: Option<[u8; 32]>,
+        max_direct_reads: usize,
+    ) {
+        if self.seed_blocked {
+            return;
+        }
+        if let Some(existing) = self.direct_reads.get_mut(canonical) {
+            *existing = hash;
+        } else if self.direct_reads.len() < max_direct_reads {
+            self.direct_reads.insert(canonical.to_path_buf(), hash);
+        } else {
+            self.direct_reads.clear();
+            self.seed_blocked = true;
+        }
+    }
+
     fn record_direct_read(&mut self, canonical: &Path, read: [u8; 32], max_direct_reads: usize) {
-        self.direct_read_epoch += 1;
+        self.supersede_in_flight(canonical);
         let same_remembered =
             self.observations.get(canonical).is_some_and(|observation| observation.hash == read);
         if !same_remembered {
             self.observations.remove(canonical);
         }
-        if self.seed_blocked {
-            return;
-        }
-        if same_remembered && !self.direct_reads.contains_key(canonical) {
-            return;
-        }
-        if let Some(existing) = self.direct_reads.get_mut(canonical) {
-            *existing = read;
-        } else if self.direct_reads.len() < max_direct_reads {
-            self.direct_reads.insert(canonical.to_path_buf(), read);
-        } else {
-            self.direct_reads.clear();
-            self.seed_blocked = true;
-        }
+        self.record_seed_guard(canonical, Some(read), max_direct_reads);
     }
 
     fn seed(&mut self, observations: impl IntoIterator<Item = (PathBuf, Observation)>) {
@@ -151,7 +208,7 @@ impl Memory {
             return;
         }
         for (path, observation) in observations {
-            if self.direct_reads.get(&path).is_some_and(|read| *read != observation.hash) {
+            if self.direct_reads.get(&path).is_some_and(|read| *read != Some(observation.hash)) {
                 continue;
             }
             self.observations.entry(path).or_insert(observation);
@@ -180,8 +237,8 @@ fn content_of_inner(
     stat: StatIdentity,
     before_publish: impl FnOnce(),
 ) -> ContentRead {
-    let epoch_before = {
-        let memory = super::state::lock_recover(memory());
+    let guard = {
+        let mut memory = super::state::lock_recover(memory());
         if let Some(observation) =
             memory.observations.get(canonical).filter(|observation| observation.trusted_for(&stat))
         {
@@ -192,7 +249,7 @@ fn content_of_inner(
                 read: false,
             };
         }
-        memory.direct_read_epoch
+        memory.start_in_flight(canonical)
     };
     // Taken before the read: a write landing during the read then falls inside the racy window
     // of this observation instead of after it.
@@ -209,13 +266,15 @@ fn content_of_inner(
                 );
             before_publish();
             let mut memory = super::state::lock_recover(memory());
-            if memory.direct_read_epoch == epoch_before {
+            let superseded = guard.finish(&mut memory);
+            if !superseded {
+                memory.supersede_in_flight(canonical);
                 memory.observations.insert(
                     canonical.to_path_buf(),
                     Observation { stat, hash, observed_at_ns, text_revision },
                 );
                 if let Some(slot) = memory.direct_reads.get_mut(canonical) {
-                    *slot = hash;
+                    *slot = Some(hash);
                 }
             } else if memory
                 .observations
@@ -223,6 +282,7 @@ fn content_of_inner(
                 .is_some_and(|observation| observation.hash != hash)
             {
                 memory.observations.remove(canonical);
+                memory.record_seed_guard(canonical, None, MAX_DIRECT_READS);
             }
             ContentRead {
                 hash: Some(hash),
@@ -233,7 +293,13 @@ fn content_of_inner(
         }
         Err(_) => {
             before_publish();
-            super::state::lock_recover(memory()).observations.remove(canonical);
+            let mut memory = super::state::lock_recover(memory());
+            let _ = guard.finish(&mut memory);
+            memory.supersede_in_flight(canonical);
+            memory.observations.remove(canonical);
+            if let Some(slot) = memory.direct_reads.get_mut(canonical) {
+                *slot = None;
+            }
             ContentRead { hash: None, observed_at_ns: None, text_revision: None, read: true }
         }
     }
@@ -244,9 +310,9 @@ fn content_of_inner(
 /// modification time leaves the remembered hash trusted, so every later walk would answer
 /// with the old bytes and disagree with that read for good.
 ///
-/// The read also advances the direct-read epoch and records the observed hash separately from
-/// `observations`, so neither a later [`seed`] from SQLite nor an in-flight [`content_of`] can
-/// reinstate an older hash even if [`retain_listed`] runs in between.
+/// The read also supersedes any in-flight [`content_of`] for `canonical` and records the observed
+/// hash separately from `observations`, so neither a later [`seed`] from SQLite nor a racing walk
+/// can reinstate an older hash even if [`retain_listed`] runs in between.
 pub(crate) fn forget_if_outdated(canonical: &Path, read: &[u8; 32]) {
     super::state::lock_recover(memory()).record_direct_read(canonical, *read, MAX_DIRECT_READS);
 }
@@ -439,5 +505,89 @@ mod tests {
             },
         )]);
         assert!(!mem.observations.contains_key(&a), "seeding stays blocked after overflow");
+    }
+
+    #[test]
+    fn a_matching_direct_read_still_blocks_a_stale_seed_after_retain_listed() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let roots = [dir.path().canonicalize().unwrap()];
+        let earlier = project_model::SourceSet::scan(&roots);
+        let path = roots[0].join("Module.bsl");
+        let same_stat = stat(2, 1);
+
+        std::fs::write(&path, "bb").unwrap();
+        let fresh = content_of(&path, &path, same_stat);
+        super::super::scan::file_fingerprint(&path).unwrap();
+        super::super::universe::file_stats_with_content_errors(&earlier, &roots);
+
+        seed([(
+            path.clone(),
+            Observation {
+                stat: same_stat,
+                hash: *blake3::hash(b"aa").as_bytes(),
+                observed_at_ns: 10_000_000_000,
+                text_revision: None,
+            },
+        )]);
+
+        let got = content_of(&path, &path, same_stat);
+        assert_eq!((got.read, got.hash), (true, fresh.hash));
+    }
+
+    #[test]
+    fn a_direct_read_of_another_path_does_not_discard_an_in_flight_walk() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let a = dir.path().join("A.bsl");
+        let b = dir.path().join("B.bsl");
+        let same_stat = stat(2, 1);
+
+        std::fs::write(&a, "bb").unwrap();
+        std::fs::write(&b, "cc").unwrap();
+        let fresh = content_of_inner(&a, &a, same_stat, || {
+            super::super::scan::file_fingerprint(&b).unwrap();
+        });
+
+        seed([(
+            a.clone(),
+            Observation {
+                stat: same_stat,
+                hash: *blake3::hash(b"aa").as_bytes(),
+                observed_at_ns: 10_000_000_000,
+                text_revision: None,
+            },
+        )]);
+
+        let got = content_of(&a, &a, same_stat);
+        assert!(!got.read, "an unrelated direct read must not prevent caching A");
+        assert_eq!(got.hash, fresh.hash);
+    }
+
+    #[test]
+    fn overlapping_walks_of_the_same_path_do_not_leave_an_older_hash_cached() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let path = dir.path().join("Module.bsl");
+        let same_stat = stat(2, 1);
+
+        std::fs::write(&path, "aa").unwrap();
+        content_of_inner(&path, &path, same_stat, || {
+            std::fs::write(&path, "bb").unwrap();
+            assert_eq!(
+                content_of(&path, &path, same_stat).hash,
+                Some(*blake3::hash(b"bb").as_bytes()),
+            );
+        });
+
+        seed([(
+            path.clone(),
+            Observation {
+                stat: same_stat,
+                hash: *blake3::hash(b"aa").as_bytes(),
+                observed_at_ns: 10_000_000_000,
+                text_revision: None,
+            },
+        )]);
+
+        let got = content_of(&path, &path, same_stat);
+        assert_eq!(got.hash, Some(*blake3::hash(b"bb").as_bytes()));
     }
 }
