@@ -1747,7 +1747,7 @@ fn remove_double_percent(s: &str) -> String {
     result
 }
 
-fn parse_placeholder(bytes: &[u8], pos: usize) -> Option<(usize, usize)> {
+pub fn parse_placeholder(bytes: &[u8], pos: usize) -> Option<(usize, usize)> {
     if pos >= bytes.len() || bytes[pos] != b'%' {
         return None;
     }

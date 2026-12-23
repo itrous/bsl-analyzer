@@ -2452,6 +2452,59 @@ mod tests {
     }
 
     #[test]
+    fn metadata_preview_allows_computed_like_pattern() {
+        let source = "Процедура Тест()\n Q = Новый Запрос(\"SELECT P.Caption FROM Catalog.Partners AS P WHERE P.Caption LIKE &Mask + \"\"%\"\"\");\nКонецПроцедуры\n";
+        let db = database(source, "", "<ObjectBelonging>Own</ObjectBelonging>", "");
+        let preview = metadata_rename_preview(&db, BASE, &target(), "Heading", 32).unwrap();
+        assert!(
+            !preview.issues.iter().any(|i| i.kind == MetadataPreviewIssueKind::InvalidQuery),
+            "{preview:#?}"
+        );
+        assert_eq!(preview.edits.len(), 2, "{preview:#?}");
+        let where_caption = TextSize::from(source.rfind("P.Caption").unwrap() as u32 + 2);
+        assert_eq!(metadata_target_at(&db, BASE, where_caption).unwrap().path, target());
+    }
+
+    #[test]
+    fn metadata_preview_keeps_working_with_compact_modulo_in_where() {
+        let source = "Процедура Тест()\n Q = Новый Запрос(\"SELECT P.Caption FROM Catalog.Partners AS P WHERE 1%2 = 0\");\nКонецПроцедуры\n";
+        let db = database(source, "", "<ObjectBelonging>Own</ObjectBelonging>", "");
+        let preview = metadata_rename_preview(&db, BASE, &target(), "Heading", 32).unwrap();
+        assert!(
+            !preview.issues.iter().any(|i| i.kind == MetadataPreviewIssueKind::IncompleteQuery),
+            "{preview:#?}"
+        );
+        assert_eq!(preview.edits.len(), 1, "{preview:#?}");
+        let caption = TextSize::from(source.find("P.Caption").unwrap() as u32 + 2);
+        assert_eq!(metadata_target_at(&db, BASE, caption).unwrap().path, target());
+    }
+
+    #[test]
+    fn metadata_rename_plan_keeps_blocking_field_like_patterns() {
+        for source in [
+            "Процедура Тест()\n Q = Новый Запрос(\"SELECT P.Caption AS Stable FROM Catalog.Partners AS P WHERE P.Caption LIKE (P.Ref).Caption\");\nКонецПроцедуры\n",
+            "Процедура Тест()\n Q = Новый Запрос(\"SELECT P.Caption AS Stable FROM Catalog.Partners AS P WHERE CAST(&Ref AS Catalog.Partners).Caption LIKE P.Caption\");\nКонецПроцедуры\n",
+        ] {
+            let db = database(source, "", "<ObjectBelonging>Own</ObjectBelonging>", "");
+            let preview = metadata_rename_preview(&db, BASE, &target(), "Heading", 64).unwrap();
+            assert!(
+                preview.issues.iter().any(|i| i.kind == MetadataPreviewIssueKind::InvalidQuery),
+                "{preview:#?}"
+            );
+            let plan = crate::metadata_rename_plan::prepare_metadata_rename_plan(
+                &db,
+                BASE,
+                &target(),
+                "Heading",
+                &plan_snapshot(&db),
+                64,
+            )
+            .unwrap();
+            assert!(!plan.can_apply(), "{plan:#?}");
+        }
+    }
+
+    #[test]
     fn metadata_preview_attests_the_query_constructor_but_not_sql_display_text() {
         let source="Процедура Тест()\n Q = Новый Запрос(\"SELECT P.Caption FROM Catalog.Partners AS P\");\n Сообщение = \"SELECT P.Caption FROM Catalog.Partners AS P\";\nКонецПроцедуры\n";
         let db = database(source, "", "<ObjectBelonging>Own</ObjectBelonging>", "");

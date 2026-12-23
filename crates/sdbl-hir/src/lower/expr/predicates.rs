@@ -4,10 +4,65 @@ use crate::types::SdblType;
 
 use crate::lower::context::LoweringContext;
 
-/// The pattern has to be a literal or a parameter; anything the query computes is not portable.
-/// A missing pattern is a syntax error, not a computed one.
-fn is_portable_like_pattern(pattern: &ExprHir) -> bool {
-    matches!(pattern, ExprHir::Literal { .. } | ExprHir::Parameter { .. } | ExprHir::Missing { .. })
+fn is_column_ref_pattern(expr: &ExprHir) -> bool {
+    match expr {
+        ExprHir::ColumnRef { .. } => true,
+        ExprHir::UnaryOp { expr: inner, .. } => is_column_ref_pattern(inner),
+        _ => false,
+    }
+}
+
+/// The pattern has to be a string literal or a parameter; anything the query computes is not
+/// portable. A missing pattern is a syntax error, not a computed one.
+///
+/// Parenthesized dereferences (`(&Ref).Field`) drop the member path during lowering, so they are
+/// rejected on the syntax node. Date literals (`'20240101'`) lower into `LiteralValue::String`, so
+/// string literals are verified against the syntax tokens as well.
+fn is_portable_like_pattern(pattern_node: Option<&syntax::SyntaxNode>, pattern: &ExprHir) -> bool {
+    if matches!(pattern, ExprHir::Missing { .. }) {
+        return true;
+    }
+    let Some(node) = pattern_node else {
+        return false;
+    };
+    let kind_allowed = match pattern {
+        ExprHir::Literal {
+            value: crate::hir::LiteralValue::String(_),
+            ty: SdblType::String { .. },
+            ..
+        } => is_string_literal_syntax(node),
+        ExprHir::Parameter { .. } => true,
+        _ => false,
+    };
+    kind_allowed && !contains_paren_deref(node)
+}
+
+fn contains_paren_deref(node: &syntax::SyntaxNode) -> bool {
+    node.descendants().any(|n| {
+        n.kind() == syntax::SyntaxKind::SDBL_PAREN_EXPR
+            && syntax::ast_utils::direct_name_tokens(&n).next().is_some()
+    })
+}
+
+fn is_string_literal_syntax(node: &syntax::SyntaxNode) -> bool {
+    let mut current = node.clone();
+    while !matches!(
+        current.kind(),
+        syntax::SyntaxKind::SDBL_LITERAL | syntax::SyntaxKind::SDBL_MULTI_STRING
+    ) {
+        let Some(child) = current.children().next() else {
+            return false;
+        };
+        current = child;
+    }
+    match current.kind() {
+        syntax::SyntaxKind::SDBL_MULTI_STRING => true,
+        syntax::SyntaxKind::SDBL_LITERAL => current
+            .children_with_tokens()
+            .filter_map(|el| el.into_token())
+            .any(|t| t.kind() == syntax::SyntaxKind::STRING),
+        _ => false,
+    }
 }
 
 impl LoweringContext<'_> {
@@ -361,29 +416,14 @@ impl LoweringContext<'_> {
             );
         }
 
-        let tight_range = {
-            let start = node.text_range().start();
-            let end = node
-                .descendants_with_tokens()
-                .filter_map(|el| el.into_token())
-                .filter(|t| {
-                    !matches!(
-                        t.kind(),
-                        syntax::SyntaxKind::WHITESPACE
-                            | syntax::SyntaxKind::NEWLINE
-                            | syntax::SyntaxKind::COMMENT
-                    )
-                })
-                .last()
-                .map(|t| t.text_range().end())
-                .unwrap_or_else(|| node.text_range().end());
-            syntax::TextRange::new(start, end)
-        };
+        let tight_range = syntax::ast_utils::tight_text_range(node);
 
-        let kind = if is_portable_like_pattern(&pattern) {
+        let kind = if is_column_ref_pattern(&pattern) {
+            crate::diagnostics::LikeUsageKind::Incorrect
+        } else if is_portable_like_pattern(pattern_child.as_ref(), &pattern) {
             crate::diagnostics::LikeUsageKind::Allowed
         } else {
-            crate::diagnostics::LikeUsageKind::Incorrect
+            crate::diagnostics::LikeUsageKind::Computed
         };
         self.diagnostics
             .push(crate::diagnostics::SdblDiagnostic::LikeUsage { range: tight_range, kind });

@@ -10654,6 +10654,14 @@ pub(crate) fn argument_passing_of(
     let (binding, position) = bindings.iter().find_map(|binding| {
         binding.args.iter().position(|a| *a == arg).map(|position| (binding, position))
     })?;
+    argument_passing_in_binding_for_db(db, binding, position)
+}
+
+pub(crate) fn argument_passing_in_binding_for_db(
+    db: &dyn HirDatabase,
+    binding: &CallArgBinding,
+    position: usize,
+) -> Option<bsl_platform::ParamPassing> {
     argument_passing_in_binding(binding, position, |method, pos| {
         user_param_passing(db, method, pos)
     })

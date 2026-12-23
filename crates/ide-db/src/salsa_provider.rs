@@ -625,6 +625,21 @@ impl AnalysisProvider for SalsaProvider<'_> {
         hir::executed_query_texts(self.db, method_id).into()
     }
 
+    fn query_literal_flow_facts(
+        &self,
+        file_id: FileId,
+        owner: DefWithBodyId,
+    ) -> Option<Arc<rustc_hash::FxHashMap<hir::ExprId, hir::QueryLiteralFlowFacts>>> {
+        if let Some(eid) = self.effective_for(file_id) {
+            crate::queries::query_literal_flow_facts_effective_query(self.db, eid, owner)
+        } else if let Some(wid) = self.weaving_for(file_id) {
+            crate::queries::query_literal_flow_facts_weaving_query(self.db, wid, owner)
+        } else {
+            let input = FileIdInput::new(self.db, file_id);
+            crate::queries::query_literal_flow_facts_standalone_query(self.db, input, owner)
+        }
+    }
+
     fn arg_diagnostics_of(
         &self,
         file_id: FileId,
