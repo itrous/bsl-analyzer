@@ -81,6 +81,12 @@ pub struct Parser<'a> {
     /// there ended: its last position, whether it ended in a call, and whether
     /// `=` followed it.
     statement_chain: Option<(usize, Option<StatementChain>)>,
+    /// Significant-token position immediately after `#Если … Тогда`,
+    /// `#ИначеЕсли … Тогда`, `#Иначе` or `#КонецЕсли`.
+    preproc_if_instruction_end: Option<usize>,
+    /// Significant-token position where an expression torn by an extension
+    /// block or an unterminated `#Если` branch may continue.
+    torn_tail_pos: Option<usize>,
 }
 
 impl<'a> Parser<'a> {
@@ -107,6 +113,8 @@ impl<'a> Parser<'a> {
             closers_ahead: std::cell::OnceCell::new(),
             open_torn_ifs: Vec::new(),
             statement_chain: None,
+            preproc_if_instruction_end: None,
+            torn_tail_pos: None,
         }
     }
 
@@ -809,45 +817,69 @@ impl<'a> Parser<'a> {
         self.statement_chain.take().and_then(|(_, end)| end)
     }
 
-    /// Прочитан ли последним токен `kind`.
-    pub(crate) fn after(&self, kind: Sig) -> bool {
-        self.pos.checked_sub(1).and_then(|prev| self.input.kind(prev)) == Some(kind)
-    }
-
-    /// Сразу перед текущим токеном кончается блок `#Вставка` или `#Удаление`.
-    pub(crate) fn after_extension_block(&self) -> bool {
-        self.after(T![PreEndInsert]) || self.after(T![PreEndDelete])
+    /// Помечает текущую позицию как точку сразу после инструкции `#Если`,
+    /// `#ИначеЕсли`, `#Иначе` или `#КонецЕсли`.
+    pub(crate) fn mark_preproc_if_instruction_end(&mut self) {
+        self.preproc_if_instruction_end = Some(self.pos);
     }
 
     /// Сразу перед текущим токеном кончается инструкция `#Если`, `#ИначеЕсли`,
     /// `#Иначе` или `#КонецЕсли`.
     pub(crate) fn after_preproc_if_instruction(&self) -> bool {
-        let Some(prev) = self.pos.checked_sub(1) else {
-            return false;
-        };
-        match self.input.kind(prev) {
-            Some(T![PreElse] | T![PreEndIf]) => true,
-            // `Тогда` closes a directive only on the directive's own line.
-            Some(T![KwThen]) => {
-                let mut line_start = prev;
-                while line_start > 0 && !self.input.a_line_break_precedes(line_start) {
-                    line_start -= 1;
-                }
-                matches!(self.input.kind(line_start), Some(T![PreIf] | T![PreElsIf]))
-            }
-            _ => false,
-        }
+        self.preproc_if_instruction_end == Some(self.pos)
     }
 
-    /// После последней ошибки не прочитано ни одного токена: продолжение уже названо ею.
-    pub(crate) fn nothing_read_since_error(&self) -> bool {
-        self.events
-            .iter()
-            .rev()
-            .find(|event| {
-                matches!(event, Event::Token { .. } | Event::Error(_) | Event::ErrorWithSpan { .. })
-            })
-            .is_some_and(|event| !matches!(event, Event::Token { .. }))
+    /// Помечает текущую позицию как возможное продолжение выражения,
+    /// разорванного блоком расширения или незавершённой веткой `#Если`.
+    pub(crate) fn mark_torn_tail_pos(&mut self) {
+        self.torn_tail_pos = Some(self.pos);
+    }
+
+    /// Сразу перед текущим токеном кончается блок `#Вставка`/`#Удаление`
+    /// либо незавершённый блок `#Если`, или продолжается его хвост.
+    pub(crate) fn after_torn_block(&self) -> bool {
+        matches!(self.prev_significant(), Some(T![PreEndInsert] | T![PreEndDelete]))
+            || self.torn_tail_pos == Some(self.pos)
+    }
+
+    /// Кончилась ли ветка `#Если`, начатая на `start`, без разделителя или
+    /// закрывателя конструкции — так, что выражение может продолжиться после
+    /// `#КонецЕсли`.
+    pub(crate) fn branch_left_unterminated(&self, start: usize) -> bool {
+        self.pos > start
+            && (self.torn_tail_pos == Some(self.pos)
+                || !matches!(
+                    self.prev_significant(),
+                    Some(
+                        T![Semicolon]
+                            | T![Colon]
+                            | T![KwBreak]
+                            | T![KwContinue]
+                            | T![KwEndIf]
+                            | T![KwEndDo]
+                            | T![KwEndTry]
+                            | T![KwEndProcedure]
+                            | T![KwEndFunction]
+                            | T![PreEndIf]
+                            | T![PreEndRegion]
+                            | T![PreRegion]
+                    )
+                ))
+    }
+
+    /// После последней ошибки не прочитано ни одного токена:
+    /// - после ошибки восстановления (`Event::Error`, например `?, 1, 2)`) текущий
+    ///   фрагмент остаётся хвостом сломанной конструкции;
+    /// - после целого отклонённого оператора (`Event::ErrorWithSpan`, как `А.Б`)
+    ///   его продолжает только знак операции (`+`/`-`), но не отдельный оператор (`2;`).
+    pub(crate) fn continues_reported_statement(&self, is_sign: bool) -> bool {
+        match self.events.iter().rev().find(|event| {
+            matches!(event, Event::Token { .. } | Event::Error(_) | Event::ErrorWithSpan { .. })
+        }) {
+            Some(Event::Error(_)) => true,
+            Some(Event::ErrorWithSpan { .. }) => is_sign,
+            _ => false,
+        }
     }
 
     pub(crate) fn has_error_since(&self, checkpoint: usize) -> bool {

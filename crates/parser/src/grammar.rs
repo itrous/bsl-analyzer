@@ -184,12 +184,17 @@ pub(super) fn preprocessor_if(p: &mut Parser) {
     p.bump();
     p.enter_preproc_if();
 
+    let mut any_unterminated = false;
     p.within_boundary(at_preproc_closer, |p| {
         p.within_boundary(at_then, preproc_expression);
 
-        p.expect(T![KwThen]);
+        if p.expect(T![KwThen]) {
+            p.mark_preproc_if_instruction_end();
+        }
 
+        let start = p.token_pos();
         preproc_content(p);
+        any_unterminated |= p.branch_left_unterminated(start);
 
         while p.at(T![PreElsIf]) {
             p.check_iteration_limit();
@@ -198,9 +203,13 @@ pub(super) fn preprocessor_if(p: &mut Parser) {
 
             p.within_boundary(at_then, preproc_expression);
 
-            p.expect(T![KwThen]);
+            if p.expect(T![KwThen]) {
+                p.mark_preproc_if_instruction_end();
+            }
 
+            let start = p.token_pos();
             preproc_content(p);
+            any_unterminated |= p.branch_left_unterminated(start);
 
             elsif_m.complete(p, NodeKind::PreElsIfClause);
         }
@@ -208,8 +217,11 @@ pub(super) fn preprocessor_if(p: &mut Parser) {
         if p.at(T![PreElse]) {
             let else_m = p.start();
             p.bump();
+            p.mark_preproc_if_instruction_end();
 
+            let start = p.token_pos();
             preproc_content(p);
+            any_unterminated |= p.branch_left_unterminated(start);
 
             else_m.complete(p, NodeKind::PreElseClause);
         }
@@ -219,7 +231,12 @@ pub(super) fn preprocessor_if(p: &mut Parser) {
     // Content that stopped at a statement closer (an `ИначеЕсли` of the `Если`
     // around the block) left the block open: its own directives follow.
     let crossed = !p.at_end() && !p.at_preproc_if_directive() && p.at_enclosing_boundary();
-    p.expect(T![PreEndIf]);
+    if p.expect(T![PreEndIf]) {
+        p.mark_preproc_if_instruction_end();
+        if any_unterminated {
+            p.mark_torn_tail_pos();
+        }
+    }
     if crossed {
         p.cross_preproc_if();
     }
@@ -255,6 +272,7 @@ pub(super) fn torn_preprocessor_if(p: &mut Parser) {
         None => p.bump_removed_until(group.close + 1),
     }
 
+    p.mark_preproc_if_instruction_end();
     m.complete(p, NodeKind::PreTornIfPart);
 }
 
@@ -266,6 +284,7 @@ pub(super) fn torn_preprocessor_if_end(p: &mut Parser) {
     };
     let m = p.start();
     p.bump_removed_until(close + 1);
+    p.mark_preproc_if_instruction_end();
     m.complete(p, NodeKind::PreTornIfPart);
 }
 

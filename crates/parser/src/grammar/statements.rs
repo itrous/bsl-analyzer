@@ -60,11 +60,17 @@ pub fn statement(p: &mut Parser) -> bool {
         Some(T![PreElsIf]) if p.at_crossed_preproc_if_directive() => {
             p.bump();
             p.within_boundary(at_then, super::preproc_expression);
-            p.expect(T![KwThen]);
+            if p.expect(T![KwThen]) {
+                p.mark_preproc_if_instruction_end();
+            }
         }
-        Some(T![PreElse]) if p.at_crossed_preproc_if_directive() => p.bump(),
+        Some(T![PreElse]) if p.at_crossed_preproc_if_directive() => {
+            p.bump();
+            p.mark_preproc_if_instruction_end();
+        }
         Some(T![PreEndIf]) if p.at_crossed_preproc_if_directive() => {
-            p.bump_crossed_preproc_if_end()
+            p.bump_crossed_preproc_if_end();
+            p.mark_preproc_if_instruction_end();
         }
         Some(T![PreDelete]) => super::preprocessor_delete(p),
         Some(T![PreInsert]) => super::preprocessor_insert(p),
@@ -76,16 +82,17 @@ pub fn statement(p: &mut Parser) -> bool {
             if p.current().is_some() {
                 let m = p.start();
                 let errors = p.error_checkpoint();
-                let continues_reported = p.nothing_read_since_error();
+                let is_sign = p.at(T![Plus]) || p.at(T![Minus]);
+                let continues_reported = p.continues_reported_statement(is_sign);
                 // A bare constructor keeps its old reading: whether the platform
                 // takes `Новый Т();` as a statement is not decided here.
                 let is_await_or_new = p.at(T![KwAwait]) || p.at(T![KwNew]);
-                // The platform applies `#Если` to the text, so a sign that opens a
-                // line right after a directive continues an expression the
-                // directive tore apart. So does whatever follows a block of
-                // `#Вставка` or `#Удаление`: what the block ends in is not read here.
-                let continues_torn_expression = p.after_extension_block()
-                    || ((p.at(T![Plus]) || p.at(T![Minus])) && p.after_preproc_if_instruction());
+                // The platform applies `#Если`, `#Вставка` and `#Удаление` to the
+                // text, so a sign right after a `#Если` directive, or an expression
+                // tail after an extension block or an unterminated `#Если` branch,
+                // continues an expression the directive tore apart.
+                let continues_torn_expression =
+                    p.after_torn_block() || (is_sign && p.after_preproc_if_instruction());
                 p.watch_statement_chain();
                 expressions::expression(p);
                 let chain = p.take_statement_chain();
@@ -495,20 +502,28 @@ fn remove_handler_stmt(p: &mut Parser) {
 
 fn assignment_or_call(p: &mut Parser) -> bool {
     let m = p.start();
-    let after_extension_block = p.after_extension_block();
+    let errors = p.error_checkpoint();
+    let after_torn_block = p.after_torn_block();
 
     let is_valid_stmt = expressions::postfix_expression_for_assignment(p)
         // The rest of an expression begun inside the block, see `statement`.
-        || (after_extension_block && p.after(T![RBracket]));
+        || (after_torn_block && p.prev_significant() == Some(T![RBracket]));
 
     if p.eat(T![Eq]) {
         expressions::expression(p);
         m.complete(p, NodeKind::AssignStmt);
         p.eat(T![Semicolon]);
         false
-    } else if is_valid_stmt {
+    } else if is_valid_stmt || p.has_error_since(errors) {
         m.complete(p, NodeKind::CallStmt);
-        p.eat(T![Semicolon]);
+        let ate_semicolon = p.eat(T![Semicolon]);
+        if after_torn_block
+            && is_valid_stmt
+            && !ate_semicolon
+            && (p.at(T![Plus]) || p.at(T![Minus]))
+        {
+            p.mark_torn_tail_pos();
+        }
         false
     } else {
         p.error_custom_at_marker(m, "ожидался вызов или присваивание");
