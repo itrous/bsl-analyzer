@@ -1712,8 +1712,8 @@ pub fn object_from_db(
     }
 
     if mdo_type == MdoType::CommonModule {
-        if let Some(module) = db.resolve_common_module_across_roots(object_name) {
-            return Ok(source_cards::common_module_response(&module));
+        if let Some((composed, roots)) = db.resolve_common_module_across_roots(object_name) {
+            return Ok(source_cards::common_module_response(&composed, &roots));
         }
     }
 

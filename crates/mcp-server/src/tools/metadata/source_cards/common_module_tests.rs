@@ -8,62 +8,36 @@ impl ide_host_core::VfsWrite for TestVfs {
     }
 }
 
-const ADOPTS_SHARED: &str = "<ObjectBelonging>Adopted</ObjectBelonging><ExtendedConfigurationObject>00000000-0000-0000-0000-000000000011</ExtendedConfigurationObject>";
+const ROOTS: [&str; 3] = ["base", "extension", "second"];
 
 fn xml(kind: &str, name: &str, id: u32, properties: &str) -> String {
     format!("<MetaDataObject xmlns='http://v8.1c.ru/8.3/MDClasses'><{kind} uuid='00000000-0000-0000-0000-{id:012}'><Properties><Name>{name}</Name>{properties}</Properties></{kind}></MetaDataObject>")
+}
+
+fn adopts(id: u32) -> String {
+    format!("<ObjectBelonging>Adopted</ObjectBelonging><ExtendedConfigurationObject>00000000-0000-0000-0000-{id:012}</ExtendedConfigurationObject>")
 }
 
 fn flags(server: bool, server_call: bool, reuse: &str) -> String {
     format!("<Global>false</Global><ClientManagedApplication>false</ClientManagedApplication><Server>{server}</Server><ExternalConnection>true</ExternalConnection><ClientOrdinaryApplication>true</ClientOrdinaryApplication><ServerCall>{server_call}</ServerCall><Privileged>false</Privileged><ReturnValuesReuse>{reuse}</ReturnValuesReuse>")
 }
 
-fn resident() -> (ide::RootDatabaseImpl, tempfile::TempDir) {
+/// A base with two extensions; `files` are `(root, path, body)`.
+fn workspace(files: &[(&str, &str, String)]) -> (ide::RootDatabaseImpl, tempfile::TempDir) {
     let directory = stdx::test_temp::tempdir().unwrap();
-    let base = directory.path().join("base");
-    let extension = directory.path().join("extension");
-    for (root, path, body) in [
-        (&base, "Configuration.xml", xml("Configuration", "Base", 1, "")),
-        (&extension, "Configuration.xml", xml("Configuration", "Extension", 2, "")),
-        (
-            &base,
-            "CommonModules/Общий.xml",
-            xml("CommonModule", "Общий", 11, &flags(true, false, "DuringSession")),
-        ),
-        (
-            &extension,
-            "CommonModules/Общий.xml",
-            xml(
-                "CommonModule",
-                "Общий",
-                21,
-                &format!("{ADOPTS_SHARED}<ServerCall>true</ServerCall>"),
-            ),
-        ),
-        (
-            &extension,
-            "CommonModules/Свой.xml",
-            xml("CommonModule", "Свой", 22, &flags(true, true, "DontUse")),
-        ),
-        (
-            &base,
-            "CommonModules/Неполный.xml",
-            xml("CommonModule", "Неполный", 12, "<Server>true</Server>"),
-        ),
-        (
-            &base,
-            "DefinedTypes/Сумма.xml",
-            xml("DefinedType", "Сумма", 13, "<Type><Type>boolean</Type></Type>"),
-        ),
-        (&base, "ExternalDataSources/Склад.xml", xml("ExternalDataSource", "Склад", 14, "")),
-        (&base, "ExternalDataSources/Склад/Tables/Остатки.xml", xml("Table", "Остатки", 15, "")),
-    ] {
-        let file = root.join(path);
+    for (root, path, body) in files {
+        let file = directory.path().join(root).join(path);
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(file, body).unwrap();
     }
     let mut db = ide::RootDatabaseImpl::new();
-    db.set_all_config_paths(vec![(None, base), (Some("Extension".into()), extension)], None);
+    db.set_all_config_paths(
+        ROOTS
+            .iter()
+            .map(|root| ((*root != "base").then(|| root.to_string()), directory.path().join(root)))
+            .collect(),
+        None,
+    );
     let vfs = TestVfs(std::cell::RefCell::new(vfs::Vfs::default()));
     ide_host_core::bootstrap_metadata_substrate(&mut db, &vfs);
     let source = db.source_root_input(METADATA_SOURCE_ROOT).root(&db);
@@ -75,6 +49,53 @@ fn resident() -> (ide::RootDatabaseImpl, tempfile::TempDir) {
         db.set_file_text(id, &std::fs::read_to_string(path).unwrap());
     }
     (db, directory)
+}
+
+fn designer(files: &[(&str, &str, String)]) -> (ide::RootDatabaseImpl, tempfile::TempDir) {
+    let mut all = files.to_vec();
+    all.extend(ROOTS.map(|root| (root, "Configuration.xml", xml("Configuration", root, 1, ""))));
+    workspace(&all)
+}
+
+fn resident() -> (ide::RootDatabaseImpl, tempfile::TempDir) {
+    designer(&[
+        (
+            "base",
+            "CommonModules/Общий.xml",
+            xml("CommonModule", "Общий", 11, &flags(true, false, "DuringSession")),
+        ),
+        (
+            "extension",
+            "CommonModules/Общий.xml",
+            xml(
+                "CommonModule",
+                "Общий",
+                21,
+                &format!("{}<ServerCall>true</ServerCall>", adopts(11)),
+            ),
+        ),
+        (
+            "extension",
+            "CommonModules/Свой.xml",
+            xml("CommonModule", "Свой", 22, &flags(true, true, "DontUse")),
+        ),
+        (
+            "base",
+            "CommonModules/Неполный.xml",
+            xml("CommonModule", "Неполный", 12, "<Server>true</Server>"),
+        ),
+        (
+            "base",
+            "DefinedTypes/Сумма.xml",
+            xml("DefinedType", "Сумма", 13, "<Type><Type>boolean</Type></Type>"),
+        ),
+        ("base", "ExternalDataSources/Склад.xml", xml("ExternalDataSource", "Склад", 14, "")),
+        ("base", "ExternalDataSources/Склад/Tables/Остатки.xml", xml("Table", "Остатки", 15, "")),
+    ])
+}
+
+fn roots_of(directory: &tempfile::TempDir, names: &[&str]) -> Value {
+    json!(names.iter().map(|name| directory.path().join(name)).collect::<Vec<_>>())
 }
 
 fn text(response: &CallToolResult) -> &str {
@@ -106,6 +127,7 @@ fn common_module_card_reports_every_flag_and_the_reuse_mode() {
             json!({
                 "name": "Свой",
                 "mdo_type": "CommonModule",
+                "extended_configuration_object": null,
                 "server": true,
                 "server_call": true,
                 "client_managed_application": false,
@@ -121,13 +143,179 @@ fn common_module_card_reports_every_flag_and_the_reuse_mode() {
 }
 
 #[test]
+fn common_module_card_maps_each_property_to_its_own_flag() {
+    let properties = [
+        ("Server", "server"),
+        ("ServerCall", "server_call"),
+        ("ClientManagedApplication", "client_managed_application"),
+        ("ClientOrdinaryApplication", "client_ordinary_application"),
+        ("ExternalConnection", "external_connection"),
+        ("Global", "global"),
+        ("Privileged", "privileged"),
+    ];
+    for (enabled, _) in properties {
+        let declared =
+            properties.map(|(tag, _)| format!("<{tag}>{}</{tag}>", tag == enabled)).concat();
+        let (db, _files) = designer(&[(
+            "base",
+            "CommonModules/Общий.xml",
+            xml("CommonModule", "Общий", 11, &declared),
+        )]);
+        let card = object_from_db(&db, "ОбщийМодуль", "Общий").unwrap();
+        for (tag, field) in properties {
+            let line = format!("- {tag}: {}\n", tag == enabled);
+            assert!(text(&card).contains(&line), "{enabled}: {}", text(&card));
+            assert_eq!(
+                card.structured_content.as_ref().unwrap()["object"][field],
+                tag == enabled,
+                "{field} with only {enabled} set"
+            );
+        }
+    }
+}
+
+#[test]
 fn common_module_card_composes_the_base_with_an_adopting_extension() {
-    let (db, _files) = resident();
+    let (db, files) = resident();
     let body = object_from_db(&db, "ОбщийМодуль", "Общий").unwrap().structured_content.unwrap();
     assert_eq!(body["object"]["server_call"], true, "the extension overrides the flag");
     assert_eq!(body["object"]["server"], true, "an omitted flag is inherited");
     assert_eq!(body["object"]["return_values_reuse"], "DuringSession");
-    assert_eq!(body["completeness"]["status"], "complete");
+    assert_eq!(
+        body["object"]["extended_configuration_object"],
+        "00000000-0000-0000-0000-000000000011"
+    );
+    assert_eq!(body["completeness"], json!({"status": "complete", "reasons": []}));
+    assert_eq!(body["source_roots"], roots_of(&files, &["base", "extension"]));
+}
+
+#[test]
+fn common_module_card_claims_completeness_only_for_a_proven_composition() {
+    let own = String::new;
+    let conflict = json!({"code": "source_resolution_incomplete", "path": "/source_roots"});
+    let adoption = json!({
+        "code": "unresolved_adoption",
+        "path": "/object/extended_configuration_object",
+    });
+    // Every module declares all the properties, so nothing but the composition can make
+    // the card partial. The modules get the ids 11, 12, 13 in the order listed.
+    for (case, modules, reasons) in [
+        (
+            "base and extension namesakes",
+            vec![("base", own()), ("extension", own())],
+            vec![&conflict],
+        ),
+        (
+            "namesakes of two extensions",
+            vec![("extension", own()), ("second", own())],
+            vec![&conflict],
+        ),
+        (
+            "adoption without the base module",
+            vec![("extension", adopts(99))],
+            vec![&conflict, &adoption],
+        ),
+        (
+            "adoption of another module",
+            vec![("base", own()), ("extension", adopts(99))],
+            vec![&conflict, &adoption],
+        ),
+        (
+            "a later adoption does not hide the namesakes",
+            vec![("base", own()), ("extension", own()), ("second", adopts(12))],
+            vec![&conflict],
+        ),
+        (
+            "a later adoption does not prove an unresolved one",
+            vec![("base", own()), ("extension", adopts(99)), ("second", adopts(99))],
+            vec![&conflict, &adoption],
+        ),
+        (
+            "both extensions adopt the base module",
+            vec![("base", own()), ("extension", adopts(11)), ("second", adopts(11))],
+            vec![],
+        ),
+        (
+            "an extension adopts a module of another extension",
+            vec![("extension", own()), ("second", adopts(11))],
+            vec![],
+        ),
+    ] {
+        let files = modules
+            .iter()
+            .zip(11..)
+            .map(|((root, ownership), id)| {
+                let properties = format!("{ownership}{}", flags(true, false, "DontUse"));
+                (*root, "CommonModules/Общий.xml", xml("CommonModule", "Общий", id, &properties))
+            })
+            .collect::<Vec<_>>();
+        let (db, directory) = designer(&files);
+        for (kind, name) in [("ОбщийМодуль", "Общий"), ("CommonModule", "ОБЩИЙ")]
+        {
+            let card = object_from_db(&db, kind, name).unwrap();
+            assert_eq!(text(&card).contains("(partial)"), !reasons.is_empty(), "{case}");
+            let body = card.structured_content.unwrap();
+            let status = if reasons.is_empty() { "complete" } else { "partial" };
+            assert_eq!(
+                body["completeness"],
+                json!({"status": status, "reasons": reasons}),
+                "{case}"
+            );
+            let declaring = modules.iter().map(|(root, _)| *root).collect::<Vec<_>>();
+            assert_eq!(body["source_roots"], roots_of(&directory, &declaring), "{case}");
+        }
+    }
+}
+
+#[test]
+fn common_module_card_resolves_an_edt_adoption_recorded_as_a_root_attribute() {
+    let mdo = |kind: &str, name: &str, id: u32, attributes: &str, body: &str| {
+        format!("<mdclass:{kind} xmlns:mdclass='http://g5.1c.ru/v8/dt/metadata/mdclass' uuid='00000000-0000-0000-0000-{id:012}' {attributes}><name>{name}</name>{body}</mdclass:{kind}>")
+    };
+    for (target, status) in [(11, "complete"), (99, "partial")] {
+        let mut files = Vec::from(ROOTS.map(|root| {
+            (root, "Configuration/Configuration.mdo", mdo("Configuration", root, 1, "", ""))
+        }));
+        files.push((
+            "base",
+            "CommonModules/Общий/Общий.mdo",
+            mdo(
+                "CommonModule",
+                "Общий",
+                11,
+                "",
+                "<server>true</server><privileged>true</privileged>",
+            ),
+        ));
+        files.push((
+            "extension",
+            "CommonModules/Общий/Общий.mdo",
+            mdo(
+                "CommonModule",
+                "Общий",
+                21,
+                &format!("extendedConfigurationObject='00000000-0000-0000-0000-{target:012}'"),
+                "<objectBelonging>Adopted</objectBelonging><extension><serverCall>Checked</serverCall><privileged>Checked</privileged></extension><serverCall>true</serverCall>",
+            ),
+        ));
+        let (db, _directory) = workspace(&files);
+        let body = object_from_db(&db, "ОбщийМодуль", "Общий").unwrap().structured_content.unwrap();
+        assert_eq!(body["completeness"]["status"], status, "{body:#}");
+        assert_eq!(body["object"]["server_call"], true);
+        assert_eq!(body["object"]["privileged"], false, "a checked omitted flag is the default");
+        let reasons = body["completeness"]["reasons"].as_array().unwrap();
+        assert_eq!(
+            reasons.iter().any(|reason| reason["code"] == "unresolved_adoption"),
+            target == 99,
+            "{body:#}"
+        );
+        if target == 11 {
+            assert_eq!(body["object"]["server"], true, "an unstated flag is inherited");
+            assert_eq!(body["object"]["return_values_reuse"], "DontUse");
+        } else {
+            assert_eq!(body["object"]["server"], Value::Null, "the base is not mixed in");
+        }
+    }
 }
 
 #[test]

@@ -466,15 +466,27 @@ pub(super) fn scheduled_job_response(job: &bsl_metadata::ScheduledJob) -> CallTo
     )
 }
 
-pub(super) fn common_module_response(module: &bsl_metadata::CommonModule) -> CallToolResult {
+pub(super) fn common_module_response(
+    composed: &bsl_metadata::ComposedCommonModule,
+    roots: &[String],
+) -> CallToolResult {
+    let module = &composed.module;
     let flags = module.declared_flags();
     let mut text = format!(
         "# {}.{}\n\n",
         MdoType::CommonModule.russian_name(),
         escape_markdown(module.name())
     );
-    let mut object = json!({"name":module.name(),"mdo_type":MdoType::CommonModule});
+    let mut object = json!({"name":module.name(),"mdo_type":MdoType::CommonModule,"extended_configuration_object":module.extends_uuid()});
     let mut reasons = Vec::new();
+    if composed.resolution_incomplete {
+        reasons.push(json!({"code":"source_resolution_incomplete","path":"/source_roots"}));
+    }
+    if composed.unresolved_adoption {
+        reasons.push(
+            json!({"code":"unresolved_adoption","path":"/object/extended_configuration_object"}),
+        );
+    }
     let mut property = |field: &str, title: &str, value: Value| {
         let shown = match &value {
             Value::Null => {
@@ -513,7 +525,14 @@ pub(super) fn common_module_response(module: &bsl_metadata::CommonModule) -> Cal
         "ReturnValuesReuse",
         if reuse == bsl_metadata::ReturnValueReuse::Unknown { Value::Null } else { json!(reuse) },
     );
-    source_card(text, object, reasons)
+    if composed.resolution_incomplete {
+        text.push_str("\nЭффективный объект не подтверждён (partial); показаны известные свойства выбранных источников.\n");
+    }
+    let mut result = source_card(text, object, reasons);
+    if let Some(body) = result.structured_content.as_mut() {
+        body["source_roots"] = json!(roots);
+    }
+    result
 }
 
 pub(super) fn subsystem_response(subsystem: &bsl_metadata::Subsystem) -> CallToolResult {

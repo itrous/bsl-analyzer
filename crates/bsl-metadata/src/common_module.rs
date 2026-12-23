@@ -2,6 +2,7 @@ use crate::enums::{ModuleType, ObjectBelonging, ReturnValueReuse};
 use crate::traits::{MdObject, Module};
 use serde::{Deserialize, Serialize};
 use std::any::Any;
+use std::sync::Arc;
 use uuid::Uuid;
 
 /// A common module.
@@ -73,6 +74,18 @@ pub struct DeclaredModuleFlags {
     pub external_connection: Option<bool>,
     pub global: Option<bool>,
     pub privileged: Option<bool>,
+}
+
+/// A common module composed from its same-named declarations across configuration roots.
+#[derive(Debug, Clone)]
+pub struct ComposedCommonModule {
+    pub module: Arc<CommonModule>,
+    /// The declarations did not all compose into `module`: a namesake was left out, or an
+    /// adopted copy did not meet the module it extends. A later adoption does not clear it.
+    pub resolution_incomplete: bool,
+    /// `module` is an adopted copy without the module it extends. Not derivable from
+    /// `module`: a proven overlay result is `Adopted` as well.
+    pub unresolved_adoption: bool,
 }
 
 impl CommonModule {
