@@ -1231,7 +1231,7 @@ jobs:
             done
             return "$missing"
           }
-          run_tests -p project-model -- partitioned_baseline_path_security
+          run_tests -p project-model -- partitioned_baseline_path_security edt_sibling_watch_paths_preserve_on_disk_casing edt_externals_support_declared_container_sibling_and_standalone_layouts
           run_tests -p ide -- selective_loader_rejects_unsafe_enabled_paths_and_links
       - name: Shared workspace host
         shell: bash

@@ -639,13 +639,14 @@ impl GlobalState {
             .chain(priority_container_children)
         {
             if !source_roots.iter().any(|r| candidate_raw.starts_with(r)) {
-                let src_dir = bsl_conventions::find_child_ci_in(&scoped, &candidate_raw, "src")
-                    .unwrap_or_else(|| candidate_raw.join("src"));
+                let src_dir =
+                    bsl_conventions::find_stored_child_ci_in(&scoped, &candidate_raw, "src")
+                        .unwrap_or_else(|| candidate_raw.join("src"));
                 for probe_root in [candidate_raw, src_dir] {
                     if source_roots.iter().any(|r| probe_root.starts_with(r)) {
                         continue;
                     }
-                    let direct_xml = bsl_conventions::find_child_ci_in(
+                    let direct_xml = bsl_conventions::find_stored_child_ci_in(
                         &scoped,
                         &probe_root,
                         bsl_conventions::ConventionalName::ConfigurationXml.canonical(),
@@ -655,7 +656,7 @@ impl GlobalState {
                             .join(bsl_conventions::ConventionalName::ConfigurationXml.canonical())
                     });
                     paths_out.push(direct_xml);
-                    let cfg_dir = bsl_conventions::find_child_ci_in(
+                    let cfg_dir = bsl_conventions::find_stored_child_ci_in(
                         &scoped,
                         &probe_root,
                         bsl_conventions::ConventionalName::Configuration.canonical(),
@@ -664,7 +665,7 @@ impl GlobalState {
                         probe_root
                             .join(bsl_conventions::ConventionalName::Configuration.canonical())
                     });
-                    let direct_mdo = bsl_conventions::find_child_ci_in(
+                    let direct_mdo = bsl_conventions::find_stored_child_ci_in(
                         &scoped,
                         &cfg_dir,
                         bsl_conventions::ConventionalName::ConfigurationMdo.canonical(),

@@ -720,7 +720,7 @@ impl Project {
             if cand_canonical == base_canonical || !cand_canonical.starts_with(&root_canonical) {
                 continue;
             }
-            let existing_dt_inf = bsl_conventions::find_child_ci_in(
+            let existing_dt_inf = bsl_conventions::find_stored_child_ci_in(
                 &scoped,
                 &candidate,
                 bsl_conventions::ConventionalName::DtInf.canonical(),
@@ -743,7 +743,7 @@ impl Project {
                     candidate.join(bsl_conventions::ConventionalName::DtInf.canonical())
                 }
             };
-            let pmf = bsl_conventions::find_child_ci_in(
+            let pmf = bsl_conventions::find_stored_child_ci_in(
                 &scoped,
                 &dt_inf,
                 bsl_conventions::ConventionalName::ProjectPmf.canonical(),
@@ -802,7 +802,7 @@ impl Project {
             if !stdx::case::eq_ignore_case(&declared_base, &base_project_name) {
                 continue;
             }
-            let src_dir = bsl_conventions::find_child_ci_in(&scoped, &candidate, "src")
+            let src_dir = bsl_conventions::find_stored_child_ci_in(&scoped, &candidate, "src")
                 .unwrap_or_else(|| candidate.join("src"));
             let mut root_candidates = vec![candidate.clone()];
             let src_within_root =
@@ -811,7 +811,7 @@ impl Project {
                 root_candidates.push(src_dir);
             }
             for root_candidate in root_candidates {
-                let direct_xml = bsl_conventions::find_child_ci_in(
+                let direct_xml = bsl_conventions::find_stored_child_ci_in(
                     &scoped,
                     &root_candidate,
                     bsl_conventions::ConventionalName::ConfigurationXml.canonical(),
@@ -827,7 +827,7 @@ impl Project {
                 {
                     descriptors.push(direct_xml);
                 }
-                let cfg_dir = bsl_conventions::find_child_ci_in(
+                let cfg_dir = bsl_conventions::find_stored_child_ci_in(
                     &scoped,
                     &root_candidate,
                     bsl_conventions::ConventionalName::Configuration.canonical(),
@@ -842,7 +842,7 @@ impl Project {
                 {
                     continue;
                 }
-                let mdo = bsl_conventions::find_child_ci_in(
+                let mdo = bsl_conventions::find_stored_child_ci_in(
                     &scoped,
                     &cfg_dir,
                     bsl_conventions::ConventionalName::ConfigurationMdo.canonical(),
@@ -884,7 +884,7 @@ impl Project {
         let collect_for_project = |candidate: &Path,
                                    boundary_canonical: &Path,
                                    out: &mut Vec<PathBuf>| {
-            let src_dir = bsl_conventions::find_child_ci_in(&scoped, candidate, "src")
+            let src_dir = bsl_conventions::find_stored_child_ci_in(&scoped, candidate, "src")
                 .unwrap_or_else(|| candidate.join("src"));
             let mut root_candidates = vec![candidate.to_path_buf()];
             if src_dir.is_dir()
@@ -1018,7 +1018,7 @@ impl Project {
                 let Ok(cand_canonical) = std::fs::canonicalize(&candidate) else {
                     continue;
                 };
-                let src_dir = bsl_conventions::find_child_ci_in(&scoped, &candidate, "src")
+                let src_dir = bsl_conventions::find_stored_child_ci_in(&scoped, &candidate, "src")
                     .unwrap_or_else(|| candidate.join("src"));
                 let mut root_candidates = vec![candidate];
                 if std::fs::canonicalize(&src_dir).map_or(true, |c| c.starts_with(&cand_canonical))
@@ -1060,7 +1060,7 @@ impl Project {
                 {
                     continue;
                 }
-                let src_dir = bsl_conventions::find_child_ci_in(&scoped, &candidate, "src")
+                let src_dir = bsl_conventions::find_stored_child_ci_in(&scoped, &candidate, "src")
                     .unwrap_or_else(|| candidate.join("src"));
                 let mut root_candidates = vec![candidate];
                 if std::fs::canonicalize(&src_dir).map_or(true, |c| c.starts_with(&root_canonical))
@@ -1079,7 +1079,7 @@ impl Project {
             }
         }
         if !self.base_config_is_workspace_root() {
-            let src_dir = bsl_conventions::find_child_ci_in(&scoped, &self.root, "src")
+            let src_dir = bsl_conventions::find_stored_child_ci_in(&scoped, &self.root, "src")
                 .unwrap_or_else(|| self.root.join("src"));
             let mut root_candidates = vec![self.root.clone()];
             if std::fs::canonicalize(&src_dir).map_or(true, |c| c.starts_with(&root_canonical)) {
@@ -3107,13 +3107,13 @@ fn collect_edt_external_descriptor_watch_paths(
             out.push(entry.path);
         }
     }
-    if let Some(cfg_dir) = bsl_conventions::find_child_ci_in(
+    if let Some(cfg_dir) = bsl_conventions::find_stored_child_ci_in(
         scoped,
         root_candidate,
         bsl_conventions::ConventionalName::Configuration.canonical(),
     ) {
         if std::fs::canonicalize(&cfg_dir).is_ok_and(|c| c.starts_with(root_canonical)) {
-            if let Some(cfg_mdo) = bsl_conventions::find_child_ci_in(
+            if let Some(cfg_mdo) = bsl_conventions::find_stored_child_ci_in(
                 scoped,
                 &cfg_dir,
                 bsl_conventions::ConventionalName::ConfigurationMdo.canonical(),
@@ -4005,7 +4005,7 @@ pub fn unnormalized_src_watch_dirs_scoped(
             continue;
         }
         push_unique(proj_dir.to_path_buf());
-        if let Some(cfg_dir) = bsl_conventions::find_child_ci_in(
+        if let Some(cfg_dir) = bsl_conventions::find_stored_child_ci_in(
             &scoped,
             proj_dir,
             bsl_conventions::ConventionalName::Configuration.canonical(),
@@ -4132,7 +4132,7 @@ pub fn edt_sibling_manifest_dirs_scoped(
             if is_service_dir {
                 continue;
             }
-            let dt_inf = bsl_conventions::find_child_ci_in(
+            let dt_inf = bsl_conventions::find_stored_child_ci_in(
                 &scoped,
                 &candidate,
                 bsl_conventions::ConventionalName::DtInf.canonical(),
@@ -4149,8 +4149,8 @@ pub fn edt_sibling_manifest_dirs_scoped(
             if let Some(dt_inf_dir) = dt_inf {
                 dirs.push(dt_inf_dir);
             }
-            let src_dir =
-                bsl_conventions::find_child_ci_in(&scoped, &candidate, "src").filter(|d| {
+            let src_dir = bsl_conventions::find_stored_child_ci_in(&scoped, &candidate, "src")
+                .filter(|d| {
                     d.is_dir()
                         && !covered_by_scan(d)
                         && !exclusions.is_excluded_resolved(d)
@@ -4160,7 +4160,7 @@ pub fn edt_sibling_manifest_dirs_scoped(
                 dirs.push(s.clone());
             }
             for base in [Some(candidate), src_dir].into_iter().flatten() {
-                if let Some(cfg_dir) = bsl_conventions::find_child_ci_in(
+                if let Some(cfg_dir) = bsl_conventions::find_stored_child_ci_in(
                     &scoped,
                     &base,
                     bsl_conventions::ConventionalName::Configuration.canonical(),
@@ -11562,6 +11562,17 @@ externals = [
             "existing lowercase configuration.mdo must keep its on-disk casing: {descriptor_watches:?}"
         );
 
+        let no_exclusions = stdx::path_exclusion::ExcludedPaths::new(Vec::<PathBuf>::new());
+        let all_dirs = crate::edt_sibling_manifest_dirs_scoped(
+            root,
+            &[root.join("erp_cf/src")],
+            &no_exclusions,
+        );
+        assert!(
+            all_dirs.contains(&root.join("ext_a/dt-inf")),
+            "a watched directory must keep its on-disk casing: {all_dirs:?}"
+        );
+
         // Excluded subdirectories (`ext_b/DT-INF`, `ext_b/src`) must never appear in scoped watch targets.
         let excl = stdx::path_exclusion::ExcludedPaths::new([
             root.join("ext_b/DT-INF"),
@@ -11895,6 +11906,10 @@ externals = [
         .unwrap();
         assert!(sa_up_proj.external_paths().is_empty());
         assert!(sa_up_proj.external_container_descriptor_watch_paths().contains(&sa_up_old));
+        assert!(
+            sa_up_proj.edt_external_watch_dirs().contains(&sa_up_root.join("SRC")),
+            "a watched external src directory must keep its on-disk casing"
+        );
         std::fs::remove_file(&sa_up_old).unwrap();
         assert!(
             sa_up_proj.is_external_root_competing_xml(&sa_up_old),
