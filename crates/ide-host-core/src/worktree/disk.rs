@@ -1,12 +1,36 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 
-use bsl_conventions::PathSetTree;
+use bsl_conventions::{DirTree, EntryKind, PathSetTree, TreeEntry};
 use ide_db::metadata::RootKind;
 use project_model::{file_role, FileRole};
 
 use super::*;
 use crate::metadata::is_ordinary_binary;
+
+struct ScopedPathSetTree<'a> {
+    inner: PathSetTree,
+    root: &'a project_model::WorktreeReplacement,
+    exclusions: &'a project_model::ExcludedPaths,
+}
+
+impl DirTree for ScopedPathSetTree<'_> {
+    fn kind_of(&self, path: &Path) -> Option<EntryKind> {
+        self.inner.kind_of(path)
+    }
+
+    fn entries(&self, dir: &Path) -> Vec<TreeEntry> {
+        self.inner.entries(dir)
+    }
+
+    fn child_names(&self, dir: &Path) -> Vec<std::ffi::OsString> {
+        self.inner.child_names(dir)
+    }
+
+    fn is_excluded(&self, path: &Path) -> bool {
+        !self.root.permits_path(path, self.exclusions).unwrap_or(false)
+    }
+}
 
 pub(super) fn refresh(
     backend: &mut WorkspaceBackend,
@@ -255,7 +279,17 @@ pub(super) fn refresh(
         let xml_changes = apply_batch(backend, METADATA_SOURCE_ROOT, xml, cancelled)?;
         let xml_changed = !xml_changes.changed_file_ids.is_empty();
         effects.merge(xml_changes);
-        if !metadata_paths.is_empty() || prefixes.contains(&root.canonical) {
+        let touches_common_modules = prefixes.iter().any(|p| {
+            p.strip_prefix(&root.canonical).is_ok_and(|rel| {
+                rel.components()
+                    .next()
+                    .is_some_and(|c| c.as_os_str().eq_ignore_ascii_case("CommonModules"))
+            })
+        });
+        if !metadata_paths.is_empty()
+            || prefixes.contains(&root.canonical)
+            || touches_common_modules
+        {
             let db = backend.database_mut();
             let mut paths: Vec<_> = logical_bodies.keys().cloned().collect();
             for id in [BSL_SOURCE_ROOT, METADATA_SOURCE_ROOT] {
@@ -270,7 +304,11 @@ pub(super) fn refresh(
                 }
             }
             paths.extend(binaries.iter().filter(|p| p.starts_with(&root.canonical)).cloned());
-            let tree = PathSetTree::from_files(paths);
+            let tree = ScopedPathSetTree {
+                inner: PathSetTree::from_files(paths),
+                root,
+                exclusions: view.project.source_exclusions(),
+            };
             let structure_changed = crate::metadata::refresh_metadata_roots(
                 db,
                 &catalog,
