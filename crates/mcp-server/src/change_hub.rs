@@ -13499,12 +13499,20 @@ mod tests {
         assert!(project_model::Project::new(root).unwrap().extension_paths().is_empty());
 
         // A stray bsl-analyzer.toml inside sibling DT-INF/ must NOT be recorded as workspace config.
+        // Filter by path so a delayed native watcher event for the PROJECT.PMF write above cannot
+        // make this check fail spuriously.
         let nested_cfg = root.join("erp_cfe_patch/DT-INF/bsl-analyzer.toml");
         std::fs::write(&nested_cfg, "").unwrap();
-        hub.ingest_for_test(change_event(EventKind::Modify(ModifyKind::Any), nested_cfg));
+        let nested_canon = nested_cfg.canonicalize().unwrap();
+        hub.ingest_for_test(change_event(EventKind::Modify(ModifyKind::Any), nested_cfg.clone()));
+        let nested_drained = hub.drain(cursor);
         assert!(
-            hub.drain(cursor).entries.is_empty(),
-            "sibling DT-INF/ must only accept PROJECT.PMF, not workspace config names"
+            !nested_drained
+                .entries
+                .iter()
+                .any(|e| e.raw == nested_cfg || e.canonical == nested_canon),
+            "sibling DT-INF/ must only accept PROJECT.PMF, not workspace config names: {:?}",
+            nested_drained.entries
         );
 
         // Creating DT-INF/PROJECT.PMF inside a sibling that lacked DT-INF at hub startup is recorded.
@@ -14019,6 +14027,10 @@ mod tests {
         assert!(
             s10.may_record(&root10.join("../P").join("Old.xml")),
             "Scope::may_record must accept Old.xml in declared ../P outside workspace root"
+        );
+        assert!(
+            s10.may_record(&ext_outside.canonicalize().unwrap().join("Old.xml")),
+            "Scope::may_record must accept Old.xml under canonical spelling of ../P"
         );
     }
 }

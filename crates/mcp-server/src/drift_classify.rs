@@ -478,7 +478,8 @@ mod tests {
         use std::time::{Duration, UNIX_EPOCH};
 
         let tmp = stdx::test_temp::tempdir().unwrap();
-        let d = tmp.path().canonicalize().unwrap().join("CommonForms/F");
+        let root = tmp.path().canonicalize().unwrap();
+        let d = root.join("CommonForms/F");
         std::fs::create_dir_all(&d).unwrap();
         let b = d.join("Form.oform");
         let j = d.join("FORM.JSON");
@@ -540,7 +541,7 @@ mod tests {
         // Symlinked Form.json companion must match its canonical key in `base`.
         #[cfg(unix)]
         {
-            let target_dir = tmp.path().join("z/CommonForms/F");
+            let target_dir = root.join("z/CommonForms/F");
             std::fs::create_dir_all(&target_dir).unwrap();
             let target = target_dir.join("Form.json");
             std::fs::write(&target, r#"{"schema":2,"form":{"boundHandlers":["H"]}}"#).unwrap();

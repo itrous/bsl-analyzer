@@ -142,7 +142,7 @@ exclude = ["old/private", "old/CommonModules/M"]
 #[test]
 fn worktree_refresh_updates_common_module_when_bodyless_dir_symlink_toggles_exclusion() {
     let stand = fixture();
-    let root = stand.dir.path().join("new");
+    let root = canonical_root(&stand.dir).join("new");
     let dir_link = root.join("CommonModules/M");
     write(
         &dir_link.with_extension("xml"),
