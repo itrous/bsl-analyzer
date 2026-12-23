@@ -150,7 +150,8 @@ pub fn text_comparison_facts(
     let normalized = normalized_flow(flow.body(), infer.owner());
     let flow = normalized.as_ref().unwrap_or(flow);
     let torn_methods = infer.text_flow().torn_methods(db);
-    let compilations = infer.text_flow().compilations(flow.body(), infer.owner());
+    let compilations =
+        infer.text_flow().compilations(flow.body(), infer.owner(), infer.implicit_locals());
     let enclosing = flow.body().build_enclosing_stmt_index();
     // A direct call needs no dataflow unless control can jump past it.
     let has_exits = flow.body().stmts_iter().any(|(_, stmt)| {
@@ -180,14 +181,7 @@ pub fn text_comparison_facts(
         walk.text_infer = Some(infer);
         walk.enclosing = Some(&enclosing);
         walk.compilation = Some(&compilation);
-        walk.local_names.extend(
-            infer.text_flow().local_writes.iter().chain(&compilation.declared_writes).filter_map(
-                |&id| {
-                    let Expr::Path(name) = walk.body.expr(id) else { return None };
-                    Some(NormName::intern(name.as_str()))
-                },
-            ),
-        );
+        walk.locality_compilation = Some(&compilation);
         walk.by_callee = walk.bindings.iter().map(|b| (b.call_expr, b)).collect();
         let mut facts = FxHashMap::default();
         for &operand in operands {
@@ -271,7 +265,7 @@ fn normalized_flow(body: &Body, owner: DefWithBodyId) -> Option<BodyFlow> {
 // A forward jump binds to the first label during graph construction, before
 // the solver sees any preprocessor edges. Keep the arena coordinates but
 // omit excluded alternatives from the builder's traversal in such bodies.
-fn compiled_labels(
+pub(crate) fn compiled_labels(
     body: &Body,
     owner: DefWithBodyId,
     excluded: &FxHashSet<StmtId>,
@@ -364,27 +358,29 @@ fn selected_global_signature(binding: &CandidateCallBinding) -> Option<(u32, &Ca
 
 // Use resolution's actual-to-formal mapping. A bounded or unbounded
 // variadic tail can cover many positions with one passing direction.
-fn platform_passing(
+fn platform_passing_for(
     binding: &CandidateCallBinding,
+    candidate: CandidateId,
     position: usize,
 ) -> Option<bsl_platform::ParamPassing> {
     use crate::call_resolution::{ArgumentParameter, CandidateApplicability, CandidateEvaluation};
-    let signature = selected_signature(binding)?;
     if !matches!(
-        signature.id,
+        candidate,
         CandidateId::Platform { .. }
             | CandidateId::Builtin { callable: BuiltinCallableId::PlatformGlobal(_), .. }
     ) {
         return None;
     }
-    let fact = binding.resolution.candidates.iter().find(|f| f.id == signature.id)?;
+    let signature =
+        binding.candidates.as_slice().iter().find(|signature| signature.id == candidate)?;
+    let fact = binding.resolution.candidates.iter().find(|f| f.id == candidate)?;
     let CandidateEvaluation::ArityCompatible { applicability, .. } = &fact.evaluation else {
         return None;
     };
     let arguments = match applicability {
         CandidateApplicability::Applicable { arguments }
-        | CandidateApplicability::Indeterminate { arguments } => arguments,
-        CandidateApplicability::Incompatible { .. } => return None,
+        | CandidateApplicability::Indeterminate { arguments }
+        | CandidateApplicability::Incompatible { arguments } => arguments,
     };
     let ArgumentParameter::Declared { index, .. } = arguments.get(position)?.parameter else {
         return None;
@@ -410,8 +406,9 @@ pub struct ValueOriginWalk<'a> {
     globals: Option<&'a FxHashSet<ExprId>>,
     torn_methods: Option<&'a FxHashSet<NormName>>,
     text_infer: Option<&'a InferOwnerResult>,
-    local_names: FxHashSet<NormName>,
     compilation: Option<&'a crate::infer::TextCompilation>,
+    locality_compilation: Option<&'a crate::infer::TextCompilation>,
+    fallback_local_names: Option<FxHashSet<NormName>>,
     stmt_reads: Option<StatementReadIndex>,
     enclosing: Option<&'a [Option<StmtId>]>,
     by_callee: FxHashMap<ExprId, &'a CallArgBinding>,
@@ -439,8 +436,9 @@ impl<'a> ValueOriginWalk<'a> {
             globals: None,
             torn_methods: None,
             text_infer: None,
-            local_names: FxHashSet::default(),
             compilation: None,
+            locality_compilation: None,
+            fallback_local_names: None,
             stmt_reads: None,
             enclosing: None,
             by_callee: FxHashMap::default(),
@@ -614,34 +612,29 @@ impl<'a> ValueOriginWalk<'a> {
             .is_some_and(|ty| matches!(self.db.lookup_type(*ty), TypeKind::TypeDescriptor))
     }
 
-    /// Whether the name is a local of this body, as type inference decides it: a binding
-    /// this body declares, or an implicit local inference admitted. "There is an assignment
-    /// to this name somewhere in the body" is a different question with a different answer:
-    /// a module variable assigned in one branch has such an assignment and is still not a
-    /// local, and a read on a path that does not pass that assignment is not a value this
-    /// body wrote.
-    fn is_local(&self, key: &str) -> bool {
-        if self.text_infer.is_some() {
-            return self.local_names.contains(&NormName::intern(key));
-        }
-        self.implicit_locals.contains_key(key)
-            || self
-                .body
-                .bindings_iter()
-                .any(|(_, binding)| binding.name.as_str().fold_lower() == key)
-    }
-
     fn walk_name(&mut self, expr: ExprId, name: &str, depth: u32) -> Proof {
         // A missing arm can hide a write, but the remaining graph can still
         // rule out direct comparisons behind an unconditional exit.
         if self.compilation.is_some() && self.body.has_torn_conditionals() {
             return Proof::OPAQUE;
         }
-        let key = name.fold_lower();
         // A module variable or a global is not a value this body wrote: stating "every value
         // here is a type name's text" about it is false for want of any such write, which is
-        // a proven negative, not an unseen set.
-        if !self.is_local(&key) {
+        // a proven negative, not an unseen set. Locality is inference's own answer, not a
+        // copy of its criterion.
+        let local = match (self.text_infer, self.locality_compilation) {
+            (Some(infer), Some(compilation)) => infer.owns_local_name(compilation, name),
+            _ => {
+                if self.fallback_local_names.is_none() {
+                    self.fallback_local_names =
+                        Some(crate::infer::unscoped_local_names(self.body, self.implicit_locals));
+                }
+                self.fallback_local_names
+                    .as_ref()
+                    .is_some_and(|names| names.contains(&NormName::intern(name)))
+            }
+        };
+        if !local {
             return Proof::OTHER;
         }
         let Some(reaching) = self.reaching() else {
@@ -692,10 +685,18 @@ impl<'a> ValueOriginWalk<'a> {
     }
 
     fn owns_assignment(&self, target: ExprId) -> bool {
-        self.text_infer.is_none_or(|infer| {
-            infer.text_flow().local_writes.contains(&target)
-                || self.compilation.is_some_and(|c| c.declared_writes.contains(&target))
-        })
+        match self.text_infer {
+            Some(infer) => {
+                infer.text_flow().local_writes.contains(&target)
+                    || self
+                        .compilation
+                        .is_some_and(|compilation| compilation.declared_writes.contains(&target))
+            }
+            None => match self.body.expr(target) {
+                Expr::Path(name) => !crate::infer::is_non_val_param(self.body, name.as_str()),
+                _ => false,
+            },
+        }
     }
 
     fn read_definitions(
@@ -795,17 +796,55 @@ impl<'a> ValueOriginWalk<'a> {
     }
 
     fn argument_direction(&self, binding: &CallArgBinding, position: usize) -> Rebinding {
+        use crate::call_resolution::{
+            CallRejection, CallSelection, CandidateDisposition, CandidateRejection,
+        };
+
         if self.torn_callee(binding.call_expr) || self.shadowed_by_value(binding) {
             return Rebinding::Unattested;
         }
+        if let Some(candidate) = binding.candidate.resolution.selection.sole_candidate() {
+            return self.candidate_argument_direction(binding, candidate, position);
+        }
+        if binding.candidate.resolution.selection != CallSelection::Rejected(CallRejection::Type) {
+            return Rebinding::Unattested;
+        }
+        let mut consensus: Option<Rebinding> = None;
+        for fact in binding.candidate.resolution.candidates.iter() {
+            if !matches!(
+                fact.disposition,
+                CandidateDisposition::Rejected(CandidateRejection::TypeIncompatible { .. })
+            ) {
+                continue;
+            }
+            let direction = self.candidate_argument_direction(binding, fact.id, position);
+            match consensus {
+                None => consensus = Some(direction),
+                Some(previous) if previous == direction => {}
+                Some(_) => return Rebinding::Unattested,
+            }
+        }
+        consensus.unwrap_or(Rebinding::Unattested)
+    }
+
+    fn candidate_argument_direction(
+        &self,
+        binding: &CallArgBinding,
+        candidate: CandidateId,
+        position: usize,
+    ) -> Rebinding {
         if let (Some(infer), Some(compilation)) = (self.text_infer, self.compilation) {
             let flow = infer.text_flow();
-            if let Some(CandidateId::User { method, .. }) =
-                binding.candidate.resolution.selection.sole_candidate()
-            {
+            if let CandidateId::User { method, .. } = candidate {
                 return flow.user_passing(self.db, compilation, method.into(), position);
             }
-            if selected_global_signature(&binding.candidate).is_some() {
+            if matches!(
+                candidate,
+                CandidateId::Builtin {
+                    callable: BuiltinCallableId::PlatformGlobal(_),
+                    signature_ordinal: 0,
+                }
+            ) {
                 if let Expr::Path(name) = self.body.expr(binding.call_expr) {
                     if let Some(direction) =
                         flow.proceed_passing(self.db, compilation, name, position)
@@ -815,18 +854,24 @@ impl<'a> ValueOriginWalk<'a> {
                 }
             }
         }
-        crate::possible_writes::argument_rebinding(platform_passing(&binding.candidate, position))
+        crate::possible_writes::argument_rebinding(platform_passing_for(
+            &binding.candidate,
+            candidate,
+            position,
+        ))
     }
 
     fn shadowed_by_value(&self, binding: &CallArgBinding) -> bool {
         let Some(globals) = self.globals else { return false };
-        !globals.contains(&binding.call_expr)
-            && selected_signature(&binding.candidate).is_some_and(|s| {
-                matches!(
-                    s.id,
-                    CandidateId::Builtin { callable: BuiltinCallableId::PlatformGlobal(_), .. }
-                )
-            })
+        if globals.contains(&binding.call_expr) {
+            return false;
+        }
+        binding.candidate.candidates.as_slice().iter().any(|signature| {
+            matches!(
+                signature.id,
+                CandidateId::Builtin { callable: BuiltinCallableId::PlatformGlobal(_), .. }
+            )
+        })
     }
 
     /// The executable definitions: a write the walk cannot read is one of them, and a value that
@@ -853,10 +898,10 @@ impl<'a> ValueOriginWalk<'a> {
                 for (position, &arg) in binding.args.iter().enumerate() {
                     if matches!(self.body.expr(arg), Expr::Path(_)) {
                         let direction = self.argument_direction(binding, position);
-                        if let Some(base) = receiver {
-                            if direction == Rebinding::Cannot {
-                                deferred.push((base, arg));
-                            }
+                        if let Some(base) = receiver
+                            .filter(|_| matches!(direction, Rebinding::Cannot | Rebinding::Certain))
+                        {
+                            deferred.push((base, arg, direction));
                         } else {
                             self.argument_directions.insert(arg, direction);
                         }
@@ -891,12 +936,12 @@ impl<'a> ValueOriginWalk<'a> {
                 let Some(current) = &solved else { break };
                 let mut memo = FxHashMap::default();
                 let pending = deferred.len();
-                deferred.retain(|&(base, arg)| {
+                deferred.retain(|&(base, arg, direction)| {
                     let Some(&ty) = self.expr_types.get(&base) else { return true };
                     if !self.receiver_matches(current, base, ty, 0, &mut memo) {
                         return true;
                     }
-                    self.argument_directions.insert(arg, Rebinding::Cannot);
+                    self.argument_directions.insert(arg, direction);
                     false
                 });
                 if pending == deferred.len() {
@@ -930,15 +975,8 @@ pub fn value_origin_of(
             let method = MethodId { module: ModuleId::new(file_id), local_id };
             let input = MethodIdInput::new(db, method);
             let flow = BodyFlow::for_method(db, input, db.method_body_ref(input));
-            let infer = db.infer_method_ref(input);
-            ValueOriginWalk::new(
-                db,
-                &flow,
-                &infer.call_arg_bindings,
-                &infer.expr_types,
-                &infer.implicit_locals,
-            )
-            .value_origin_on_every_path(expr)
+            let infer = InferOwnerResult::Method(db.infer_method_ref(input).clone());
+            value_origin_within_compilations(db, &flow, &infer, expr)
         }
         DefWithBodyId::ModuleCode => {
             let module_bodies = db.module_bodies_ref(ModuleId::new(file_id));
@@ -946,17 +984,77 @@ pub fn value_origin_of(
                 return ValueOrigin::Unproven(Unproven::OpaqueDefinition);
             };
             let flow = BodyFlow::for_module_code(db, file_id, body);
-            let infer = db.infer_module_code_ref(file_id);
-            ValueOriginWalk::new(
-                db,
-                &flow,
-                &infer.call_arg_bindings,
-                &infer.expr_types,
-                &infer.implicit_locals,
-            )
-            .value_origin_on_every_path(expr)
+            let infer = InferOwnerResult::ModuleCode(db.infer_module_code_ref(file_id).clone());
+            value_origin_within_compilations(db, &flow, &infer, expr)
         }
     }
+}
+
+/// Every environment this body can compile for contributes one walk; an expression whose
+/// compilation cannot reach the read is neutral, and the remaining origins meet.
+fn value_origin_within_compilations(
+    db: &dyn HirDatabase,
+    flow: &BodyFlow,
+    infer: &InferOwnerResult,
+    expr: ExprId,
+) -> ValueOrigin {
+    let normalized = normalized_flow(flow.body(), infer.owner());
+    let flow = normalized.as_ref().unwrap_or(flow);
+    let compilations =
+        infer.text_flow().compilations(flow.body(), infer.owner(), infer.implicit_locals());
+    if compilations.is_empty() {
+        let locality = infer.text_flow().unscoped_compilation(flow.body(), infer.implicit_locals());
+        let mut walk = ValueOriginWalk::new(
+            db,
+            flow,
+            infer.call_arg_bindings(),
+            infer.expr_types(),
+            infer.implicit_locals(),
+        );
+        walk.text_infer = Some(infer);
+        walk.locality_compilation = Some(&locality);
+        return walk.value_origin_on_every_path(expr);
+    }
+    let enclosing = flow.body().build_enclosing_stmt_index();
+    let has_exits = flow.body().stmts_iter().any(|(_, stmt)| {
+        matches!(
+            stmt,
+            Stmt::Return { .. } | Stmt::Raise { .. } | Stmt::Goto(_) | Stmt::Continue | Stmt::Break
+        )
+    });
+    let torn_methods = infer.text_flow().torn_methods(db);
+    let mut agreed: Option<ValueOrigin> = None;
+    for compilation in compilations {
+        let active = !flow.body().is_torn_expression(expr)
+            && enclosing[expr.into_raw().into_u32() as usize]
+                .is_none_or(|stmt| !compilation.excluded.contains(&stmt));
+        if !active {
+            continue;
+        }
+        let label_flow = compiled_labels(flow.body(), infer.owner(), &compilation.excluded);
+        let flow = label_flow.as_ref().unwrap_or(flow);
+        let mut walk = ValueOriginWalk::new(
+            db,
+            flow,
+            infer.call_arg_bindings(),
+            infer.expr_types(),
+            infer.implicit_locals(),
+        );
+        walk.torn_methods = Some(&torn_methods);
+        walk.text_infer = Some(infer);
+        walk.enclosing = Some(&enclosing);
+        walk.compilation = Some(&compilation);
+        walk.locality_compilation = Some(&compilation);
+        let origin = walk.value_origin_on_every_path(expr);
+        if has_exits && walk.reaching().is_some_and(|reaching| reaching.proves_unreachable(expr)) {
+            continue;
+        }
+        agreed = Some(match agreed {
+            Some(earlier) => earlier.meet(origin),
+            None => origin,
+        });
+    }
+    agreed.unwrap_or(ValueOrigin::Unproven(Unproven::OpaqueDefinition))
 }
 
 #[cfg(test)]

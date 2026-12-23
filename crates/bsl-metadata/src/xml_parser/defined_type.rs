@@ -2,24 +2,26 @@ use crate::defined_type::DefinedType;
 use crate::error::{MetadataError, Result};
 
 use super::helpers::{
-    child_text, find_child, find_mdo_element, is_edt_mdclass_root, parse_uuid, parse_xml,
+    child_text, edt_child_text, find_child, find_mdo_element, is_edt_mdclass_root,
+    parse_edt_extension_ownership, parse_uuid, parse_xml,
 };
-use super::type_parser::{parse_edt_type_description, parse_type_xml};
+use super::type_parser::{parse_edt_effective_type, parse_type_xml};
 
 pub fn parse_defined_type_xml(xml: &str) -> Result<DefinedType> {
     let doc = parse_xml(xml)?;
     let root = doc.root_element();
     if is_edt_mdclass_root(root) {
         let uuid = parse_uuid(root.attribute("uuid").unwrap_or(""), "defined type")?;
-        let name = child_text(root, "name").unwrap_or("").to_string();
-        let underlying_type = match find_child(root, "type") {
-            Some(type_node) => parse_edt_type_description(type_node)?,
-            None => crate::metadata_object::AttributeType::Unknown,
-        };
+        let name = edt_child_text(root, "name").unwrap_or("").to_string();
+        let (belonging, _) = parse_edt_extension_ownership(root);
+        let parsed = parse_edt_effective_type(root, "type", "typeExtension")?;
+        let has_explicit_type = parsed.is_some() || belonging == crate::enums::ObjectBelonging::Own;
+        let underlying_type = parsed.unwrap_or(crate::metadata_object::AttributeType::Unknown);
         return Ok(DefinedType::builder()
             .uuid(uuid)
             .name(name)
             .underlying_type(underlying_type)
+            .has_explicit_type(has_explicit_type)
             .build());
     }
     let mdo = find_mdo_element(&doc)

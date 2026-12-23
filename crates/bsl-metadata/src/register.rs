@@ -255,6 +255,10 @@ impl Register {
     pub(crate) fn set_write_mode(&mut self, write_mode: Option<String>) {
         self.read_properties.write_mode = write_mode;
     }
+
+    pub(crate) fn set_periodicity_raw(&mut self, periodicity: Option<String>) {
+        self.read_properties.periodicity = periodicity;
+    }
     pub fn builder() -> RegisterBuilder {
         RegisterBuilder::default()
     }
@@ -409,15 +413,31 @@ impl Register {
         self.read_properties.apply_overlay(&overlay.read_properties);
         for dimension in &overlay.dimensions {
             let mut dimension = dimension.clone();
-            // An omitted Balance is "the XML did not say", not "this member is no longer
-            // balance". Replacing a known flag with None makes every spelling provisional.
-            if dimension.balance().is_none() {
-                if let Some(existing) = self
-                    .dimensions
-                    .iter()
-                    .find(|existing| stdx::case::eq_ignore_case(existing.name(), dimension.name()))
-                {
+            if let Some(existing) = self
+                .dimensions
+                .iter()
+                .find(|existing| stdx::case::eq_ignore_case(existing.name(), dimension.name()))
+            {
+                // Omitted Balance, Indexing, Master, DenyIncompleteValues, or unstated adopted
+                // type is "the XML did not say", not a reset; preserve the base value until the
+                // extension states one explicitly.
+                if dimension.balance().is_none() {
                     dimension.set_balance(existing.balance());
+                }
+                if dimension.indexing().is_empty() && !existing.indexing().is_empty() {
+                    dimension.set_indexing(existing.indexing().to_owned());
+                }
+                if dimension.explicit_master.is_none() {
+                    dimension.set_master(existing.is_master());
+                }
+                if dimension.explicit_deny_incomplete_values.is_none() {
+                    dimension.set_deny_incomplete_values(existing.is_deny_incomplete_values());
+                }
+                if dimension.attr_type().is_none() {
+                    if let Some(existing_type) = existing.attr_type() {
+                        dimension.set_attr_type(existing_type.clone());
+                        dimension.set_type_str(existing.type_str().to_owned());
+                    }
                 }
             }
             self.dimensions
@@ -426,13 +446,19 @@ impl Register {
         }
         for resource in &overlay.resources {
             let mut resource = resource.clone();
-            if resource.balance().is_none() {
-                if let Some(existing) = self
-                    .resources
-                    .iter()
-                    .find(|existing| stdx::case::eq_ignore_case(existing.name(), resource.name()))
-                {
+            if let Some(existing) = self
+                .resources
+                .iter()
+                .find(|existing| stdx::case::eq_ignore_case(existing.name(), resource.name()))
+            {
+                if resource.balance().is_none() {
                     resource.set_balance(existing.balance());
+                }
+                if resource.attr_type().is_none() {
+                    if let Some(existing_type) = existing.attr_type() {
+                        resource.set_attr_type(existing_type.clone());
+                        resource.set_type_str(existing.type_str().to_owned());
+                    }
                 }
             }
             self.resources
@@ -440,12 +466,75 @@ impl Register {
             self.resources.push(resource);
         }
         for attribute in &overlay.attributes {
+            let mut attribute = attribute.clone();
+            if attribute.attr_type().is_none() {
+                if let Some(existing) = self
+                    .attributes
+                    .iter()
+                    .find(|existing| stdx::case::eq_ignore_case(existing.name(), attribute.name()))
+                {
+                    if let Some(existing_type) = existing.attr_type() {
+                        attribute.set_attr_type(existing_type.clone());
+                        attribute.set_type_str(existing.type_str().to_owned());
+                    }
+                }
+            }
             self.attributes
                 .retain(|existing| !stdx::case::eq_ignore_case(existing.name(), attribute.name()));
-            self.attributes.push(attribute.clone());
+            self.attributes.push(attribute);
         }
-        if overlay.periodicity.is_some() {
+        let overlay_has_period =
+            overlay.attributes.iter().any(|attr| attr.name_en() == Some("Period"));
+        if overlay.periodicity.is_some()
+            || overlay_has_period
+            || overlay.read_properties.periodicity.is_some()
+        {
             self.periodicity = overlay.periodicity;
+        }
+        if self.mdo_type == MdoType::InformationRegister
+            && overlay.read_properties.write_mode.is_some()
+        {
+            self.recorder_subordinate =
+                self.read_properties.write_mode.as_deref() == Some("RecorderSubordinate");
+            self.attributes.retain(|attr| {
+                !matches!(attr.name_en(), Some("Recorder" | "LineNumber" | "Active"))
+            });
+            if self.recorder_subordinate {
+                let mut std_attrs = Vec::new();
+                crate::xml_parser::standard_attributes::add_register_common_attrs(
+                    &mut std_attrs,
+                    &self.name,
+                    MdoType::InformationRegister,
+                );
+                std_attrs.append(&mut self.attributes);
+                self.attributes = std_attrs;
+            }
+        }
+        if self.mdo_type == MdoType::InformationRegister
+            && (overlay.periodicity.is_some()
+                || overlay_has_period
+                || overlay.read_properties.periodicity.is_some())
+        {
+            self.attributes.retain(|attr| attr.name_en() != Some("Period"));
+            let periodicity_str = if overlay_has_period {
+                Some("Periodic")
+            } else {
+                self.read_properties.periodicity.as_deref().or_else(|| {
+                    self.periodicity.map(|p| match p {
+                        RegisterPeriodicity::Nonperiodical => "Nonperiodical",
+                        _ => "Periodic",
+                    })
+                })
+            };
+            let mut std_attrs = Vec::new();
+            crate::xml_parser::standard_attributes::add_register_period_attr(
+                &mut std_attrs,
+                &self.name,
+                MdoType::InformationRegister,
+                periodicity_str,
+            );
+            std_attrs.append(&mut self.attributes);
+            self.attributes = std_attrs;
         }
         if overlay.register_type.is_some() {
             self.register_type = overlay.register_type;

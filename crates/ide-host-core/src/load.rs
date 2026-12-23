@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use base_db::{content_revision, read_disk_text_aliased, SourceDatabase, SourceRoot};
+use base_db::{content_revision, SourceDatabase, SourceRoot};
 use ide::RootDatabaseImpl;
 use vfs::file_set::FileSet;
 use vfs::{FileId, VfsPath};
@@ -42,6 +42,10 @@ pub enum FileTextSource<'a> {
     /// has no API" from "nobody could read this module's API", and both arrive here
     /// as the same empty text.
     Unreadable,
+    /// A password-protected 1C V8 binary container (for example an EDT protected
+    /// `Module.bsl`): unreadable as UTF-8 source, plus the protected marker tracked
+    /// directly in Salsa so prepared metadata queries never re-open live disk.
+    ProtectedBinary,
 }
 
 /// Owned payload for one item in a source batch. LSP changes retain the VFS
@@ -60,6 +64,8 @@ pub enum BatchTextSource {
     Deleted,
     /// A present file whose bytes could not be read.
     Unreadable,
+    /// A present password-protected 1C V8 binary module (also unreadable).
+    ProtectedBinary,
 }
 
 /// One ordered file-universe or source-input mutation in a prepared batch.
@@ -124,9 +130,19 @@ pub(crate) fn apply_source_batch_cancellable(
         (source_root.file_set().clone(), source_root.detached().collect::<Vec<_>>())
     };
     let mut effects = SourceBatchEffects::default();
+    let mut protected_changed = false;
+    let flush_protected_bumps = |db: &mut RootDatabaseImpl, changed: bool| {
+        if changed {
+            // A physical `.bsl` body can be symlinked across config roots (including
+            // between two registered roots); protection flips are rare, so one global
+            // config-revision bump guarantees every owner invalidates its cached config.
+            db.bump_all_config_revisions();
+        }
+    };
 
     for change in changes {
         if cancelled() {
+            flush_protected_bumps(db, protected_changed);
             return None;
         }
         match change {
@@ -143,9 +159,16 @@ pub(crate) fn apply_source_batch_cancellable(
                     continue;
                 }
 
+                let prev_protected =
+                    db.try_file_revision_input(file_id).is_some_and(|rev| rev.protected(db));
+                let next_protected =
+                    source.as_ref().is_some_and(|s| matches!(s, BatchTextSource::ProtectedBinary));
                 db.set_file_source_root(file_id, source_root_id);
                 if let Some(source) = source {
                     apply_owned_source(db, file_id, source, disk_revision);
+                }
+                if is_bsl && prev_protected != next_protected {
+                    protected_changed = true;
                 }
                 if path_changed {
                     file_set.remove(file_id);
@@ -164,10 +187,15 @@ pub(crate) fn apply_source_batch_cancellable(
                 };
                 let is_bsl = project_model::is_bsl_source_path(path.as_path());
                 if is_bsl {
+                    let was_protected =
+                        db.try_file_revision_input(file_id).is_some_and(|rev| rev.protected(db));
                     let source = BatchTextSource::Deleted;
                     let (matches, disk_revision) = source_matches(db, file_id, &source);
                     if !matches {
                         apply_owned_source(db, file_id, source, disk_revision);
+                    }
+                    if was_protected {
+                        protected_changed = true;
                     }
                 }
                 file_set.remove(file_id);
@@ -179,6 +207,7 @@ pub(crate) fn apply_source_batch_cancellable(
         }
     }
 
+    flush_protected_bumps(db, protected_changed);
     if cancelled() {
         return None;
     }
@@ -210,8 +239,10 @@ fn source_matches(
     let Some(revision_input) = db.try_file_revision_input(file_id) else {
         return (false, disk_revision);
     };
-    let unreadable = matches!(source, BatchTextSource::Unreadable);
-    if revision_input.unreadable(db) != unreadable {
+    let unreadable =
+        matches!(source, BatchTextSource::Unreadable | BatchTextSource::ProtectedBinary);
+    let protected = matches!(source, BatchTextSource::ProtectedBinary);
+    if revision_input.unreadable(db) != unreadable || revision_input.protected(db) != protected {
         return (false, disk_revision);
     }
 
@@ -230,7 +261,9 @@ fn source_matches(
                 && revision_input.revision(db)
                     == disk_revision.expect("disk source has a precomputed revision")
         }
-        BatchTextSource::Deleted | BatchTextSource::Unreadable => {
+        BatchTextSource::Deleted
+        | BatchTextSource::Unreadable
+        | BatchTextSource::ProtectedBinary => {
             db.try_file_text_input(file_id).is_some_and(|input| input.text(db).is_empty())
                 && revision_input.revision(db) == content_revision("")
         }
@@ -258,6 +291,9 @@ fn apply_owned_source(
         BatchTextSource::Unreadable => {
             set_file_text_source(db, file_id, FileTextSource::Unreadable)
         }
+        BatchTextSource::ProtectedBinary => {
+            set_file_text_source(db, file_id, FileTextSource::ProtectedBinary)
+        }
     }
 }
 
@@ -275,6 +311,7 @@ pub fn set_file_text_source(
         }
         FileTextSource::Deleted => db.set_file_text(file_id, ""),
         FileTextSource::Unreadable => db.set_file_unreadable(file_id),
+        FileTextSource::ProtectedBinary => db.set_file_protected(file_id),
     }
 }
 
@@ -318,8 +355,32 @@ pub fn register_files_disk_backed_aliased(
     let mut unreadable = Vec::new();
     let changes = files.iter().map(|(file_id, path)| {
         let walked = aliases.get(path).map_or(path.as_path(), PathBuf::as_path);
-        let source = match read_disk_text_aliased(path, walked) {
-            Ok(text) => BatchTextSource::DiskOwned(text),
+        let source = match base_db::read_disk_bytes_aliased(path, walked) {
+            Ok(bytes) => match String::from_utf8(bytes) {
+                Ok(text) => BatchTextSource::DiskOwned(text),
+                Err(utf8_err) => {
+                    let protected =
+                        bsl_metadata::source_layout::is_protected_module_bytes(utf8_err.as_bytes());
+                    let error = std::io::Error::new(std::io::ErrorKind::InvalidData, utf8_err);
+                    if protected {
+                        tracing::debug!(
+                            path = %path.display(),
+                            "resident load: skipping password-protected binary BSL module"
+                        );
+                    } else {
+                        tracing::warn!(
+                            path = %path.display(),
+                            "resident load: read failed: {error}"
+                        );
+                    }
+                    unreadable.push((path.clone(), error));
+                    if protected {
+                        BatchTextSource::ProtectedBinary
+                    } else {
+                        BatchTextSource::Unreadable
+                    }
+                }
+            },
             Err(error) => {
                 tracing::warn!(path = %path.display(), "resident load: read failed: {error}");
                 unreadable.push((path.clone(), error));
@@ -641,5 +702,49 @@ mod tests {
         set_file_text_source(&mut db, FileId(0), FileTextSource::Unreadable);
         assert_eq!(&*read(&db), "");
         assert!(db.file_is_unread(FileId(0)));
+    }
+
+    #[test]
+    fn cancelled_source_batch_flushes_already_applied_protected_config_bump() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
+        let proj = project_model::Project::new(root).unwrap();
+        let mut db = RootDatabaseImpl::default();
+        db.set_workspace_configs_snapshot(
+            ide_db::metadata::WorkspaceConfigsSnapshot::from_project(&proj),
+        );
+        db.set_source_root(base_db::BSL_SOURCE_ROOT, SourceRoot::new_local(FileSet::new()));
+        let before = db.config_root_revision_for_path(root);
+
+        let f0 = root.join("CommonModules/Секрет/Ext/Module.bsl");
+        let f1 = root.join("CommonModules/Другой/Ext/Module.bsl");
+        let mut checks = 0usize;
+        let res = apply_source_batch_cancellable(
+            &mut db,
+            base_db::BSL_SOURCE_ROOT,
+            [
+                SourceBatchChange::Upsert {
+                    file_id: FileId(0),
+                    path: VfsPath::new(f0),
+                    source: Some(BatchTextSource::ProtectedBinary),
+                },
+                SourceBatchChange::Upsert {
+                    file_id: FileId(1),
+                    path: VfsPath::new(f1),
+                    source: Some(BatchTextSource::ProtectedBinary),
+                },
+            ],
+            || {
+                checks += 1;
+                checks > 1
+            },
+        );
+        assert!(res.is_none(), "second iteration must cancel the batch");
+        assert_eq!(
+            db.config_root_revision_for_path(root),
+            before + 1,
+            "protected status already written before cancellation must flush its config revision bump"
+        );
     }
 }

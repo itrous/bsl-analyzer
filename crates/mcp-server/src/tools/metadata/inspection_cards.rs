@@ -2457,5 +2457,108 @@ mod tests {
         assert!(!deleted_inline_db.is_active_metadata_xml_file(FileId::from_raw(102)));
         assert!(form_from_db(&deleted_inline_db, None, "Catalog", Some("Orders"), Some("Dialog"))
             .is_err());
+
+        // Mixed Designer ↔ EDT extension chains compose forms accurately in all 4 combinations,
+        // accept EDT `extendedConfigurationObject` XML attribute, and ignore `BaseForm/Form.form`.
+        let des_cfg = "<MetaDataObject><Configuration uuid='10000000-0000-0000-0000-000000000001'><Properties><Name>Base</Name></Properties></Configuration></MetaDataObject>";
+        let des_ext_cfg = "<MetaDataObject><Configuration uuid='10000000-0000-0000-0000-000000000002'><Properties><Name>Ext</Name><ConfigurationExtensionPurpose>Customization</ConfigurationExtensionPurpose></Properties></Configuration></MetaDataObject>";
+        let des_base_cat = "<MetaDataObject xmlns='http://v8.1c.ru/8.3/MDClasses'><Catalog uuid='10000000-0000-0000-0000-000000000040'><Properties><Name>Orders</Name></Properties></Catalog></MetaDataObject>";
+        let des_ext_cat = "<MetaDataObject xmlns='http://v8.1c.ru/8.3/MDClasses'><Catalog uuid='10000000-0000-0000-0000-000000000090'><Properties><Name>Orders</Name><ObjectBelonging>Adopted</ObjectBelonging><ExtendedConfigurationObject>10000000-0000-0000-0000-000000000040</ExtendedConfigurationObject></Properties></Catalog></MetaDataObject>";
+        let des_base_form_desc = "<MetaDataObject xmlns='http://v8.1c.ru/8.3/MDClasses'><Form uuid='10000000-0000-0000-0000-000000000041'><Properties><Name>Dialog</Name><FormType>Managed</FormType></Properties></Form></MetaDataObject>";
+        let des_base_form_xml = "<Form xmlns='http://v8.1c.ru/8.3/xcf/logform'><Attributes/><Parameters/><ChildItems><InputField name='BaseField' id='1'/></ChildItems><Events><Event name='OnOpen'>БазоваяОткрытие</Event></Events></Form>";
+        let des_ext_form_desc = "<MetaDataObject xmlns='http://v8.1c.ru/8.3/MDClasses'><Form uuid='10000000-0000-0000-0000-000000000091'><Properties><Name>Dialog</Name><ObjectBelonging>Adopted</ObjectBelonging><ExtendedConfigurationObject>10000000-0000-0000-0000-000000000041</ExtendedConfigurationObject></Properties></Form></MetaDataObject>";
+        let des_ext_form_xml = "<Form xmlns='http://v8.1c.ru/8.3/xcf/logform'><BaseForm/><Attributes/><Parameters/><ChildItems><InputField name='ExtField' id='2'/></ChildItems><Events><Event name='OnOpen' callType='After'>РасшОткрытие</Event></Events></Form>";
+        let edt_base_form_form = "<f:Form xmlns:f='http://g5.1c.ru/v8/dt/form' xmlns:xsi='http://www.w3.org/2001/XMLSchema-instance'><items xsi:type='f:FormField'><name>BaseField</name><id>1</id></items><handlers><event>OnOpen</event><name>БазоваяОткрытие</name></handlers></f:Form>";
+        let edt_ext_mdo_attr = "<mdclass:Catalog xmlns:mdclass='http://g5.1c.ru/v8/dt/metadata/mdclass' uuid='10000000-0000-0000-0000-000000000090' extendedConfigurationObject='10000000-0000-0000-0000-000000000040'><name>Orders</name><objectBelonging>Adopted</objectBelonging><forms uuid='10000000-0000-0000-0000-000000000091' extendedConfigurationObject='10000000-0000-0000-0000-000000000041'><name>Dialog</name><objectBelonging>Adopted</objectBelonging></forms></mdclass:Catalog>";
+        let edt_ext_form_form = "<f:Form xmlns:f='http://g5.1c.ru/v8/dt/form' xmlns:xsi='http://www.w3.org/2001/XMLSchema-instance'><baseForm/><items xsi:type='f:FormField'><name>ExtField</name><id>2</id></items><handlers><event>OnOpen</event><name>РасшОткрытие</name><callType>After</callType></handlers></f:Form>";
+        let edt_historical_base_form = "<f:Form xmlns:f='http://g5.1c.ru/v8/dt/form' xmlns:xsi='http://www.w3.org/2001/XMLSchema-instance'><items xsi:type='f:FormField'><name>GhostHistorical</name><id>99</id></items></f:Form>";
+
+        for (label, files) in [
+            (
+                "Designer+Designer",
+                vec![
+                    ("base/Configuration.xml", des_cfg),
+                    ("base/Catalogs/Orders.xml", des_base_cat),
+                    ("base/Catalogs/Orders/Forms/Dialog.xml", des_base_form_desc),
+                    ("base/Catalogs/Orders/Forms/Dialog/Ext/Form.xml", des_base_form_xml),
+                    ("ext/Configuration.xml", des_ext_cfg),
+                    ("ext/Catalogs/Orders.xml", des_ext_cat),
+                    ("ext/Catalogs/Orders/Forms/Dialog.xml", des_ext_form_desc),
+                    ("ext/Catalogs/Orders/Forms/Dialog/Ext/Form.xml", des_ext_form_xml),
+                ],
+            ),
+            (
+                "EDT+EDT",
+                vec![
+                    ("base/Configuration/Configuration.mdo", cfg_mdo),
+                    ("base/Catalogs/Orders/Orders.mdo", catalog_mdo),
+                    ("base/Catalogs/Orders/Forms/Dialog/Form.form", edt_base_form_form),
+                    ("ext/Configuration/Configuration.mdo", cfg_mdo),
+                    ("ext/Catalogs/Orders/Orders.mdo", edt_ext_mdo_attr),
+                    ("ext/Catalogs/Orders/Forms/Dialog/Form.form", edt_ext_form_form),
+                    (
+                        "ext/Catalogs/Orders/Forms/Dialog/BaseForm/Form.form",
+                        edt_historical_base_form,
+                    ),
+                ],
+            ),
+            (
+                "Designer+EDT",
+                vec![
+                    ("base/Configuration.xml", des_cfg),
+                    ("base/Catalogs/Orders.xml", des_base_cat),
+                    ("base/Catalogs/Orders/Forms/Dialog.xml", des_base_form_desc),
+                    ("base/Catalogs/Orders/Forms/Dialog/Ext/Form.xml", des_base_form_xml),
+                    ("ext/Configuration/Configuration.mdo", cfg_mdo),
+                    ("ext/Catalogs/Orders/Orders.mdo", edt_ext_mdo_attr),
+                    ("ext/Catalogs/Orders/Forms/Dialog/Form.form", edt_ext_form_form),
+                    (
+                        "ext/Catalogs/Orders/Forms/Dialog/BaseForm/Form.form",
+                        edt_historical_base_form,
+                    ),
+                ],
+            ),
+            (
+                "EDT+Designer",
+                vec![
+                    ("base/Configuration/Configuration.mdo", cfg_mdo),
+                    ("base/Catalogs/Orders/Orders.mdo", catalog_mdo),
+                    ("base/Catalogs/Orders/Forms/Dialog/Form.form", edt_base_form_form),
+                    ("ext/Configuration.xml", des_ext_cfg),
+                    ("ext/Catalogs/Orders.xml", des_ext_cat),
+                    ("ext/Catalogs/Orders/Forms/Dialog.xml", des_ext_form_desc),
+                    ("ext/Catalogs/Orders/Forms/Dialog/Ext/Form.xml", des_ext_form_xml),
+                ],
+            ),
+        ] {
+            let mixed_db = database(&files);
+            let card = form_from_db(
+                &mixed_db,
+                Some("Extension"),
+                "Catalog",
+                Some("Orders"),
+                Some("Dialog"),
+            )
+            .unwrap()
+            .structured_content
+            .unwrap();
+            assert_eq!(card["completeness"]["status"], "complete", "{label}");
+            assert_form_elements(&card, &["BaseField", "ExtField"]);
+            let procs: Vec<&str> = card["object"]["form"]["bindings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|b| b["procedure"].as_str())
+                .collect();
+            assert_eq!(procs, ["БазоваяОткрытие", "РасшОткрытие"], "{label}");
+            if let Some(hist_idx) =
+                files.iter().position(|(p, _)| p.ends_with("BaseForm/Form.form"))
+            {
+                assert!(
+                    !mixed_db.is_active_metadata_xml_file(FileId::from_raw(100 + hist_idx as u32)),
+                    "{label}: historical BaseForm/Form.form must be inactive"
+                );
+            }
+        }
     }
 }

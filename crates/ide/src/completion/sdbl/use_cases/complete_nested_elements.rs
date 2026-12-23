@@ -136,35 +136,14 @@ mod tests {
     fn make_test_provider() -> MockMetadataProvider {
         let mut config = Configuration::new("TestConfig");
 
-        let catalog = MetadataObject {
-            mdo_type: MdoType::Catalog,
-            name: "Номенклатура".to_string(),
-            name_en: Some("Items".to_string()),
-            read_properties: Default::default(),
-            attributes: vec![],
-            tabular_sections: vec![
-                TabularSection::new(Uuid::nil(), "Штрихкоды"),
-                TabularSection::new(Uuid::nil(), "Изображения"),
-            ],
-            children: vec![],
-            enum_values: vec![],
-            predefined_items: vec![],
-            predefined_unread: false,
-            predefined_read: false,
-            check_unique: false,
-            code_series: bsl_metadata::CodeSeries::default(),
-            constant_type: None,
-            register_records: vec![],
-            max_ext_dimension_count: None,
-            uuid: None,
-            object_belonging: bsl_metadata::ObjectBelonging::Own,
-            extended_configuration_object: None,
-            common_attributes: Vec::new(),
-            independent_separators: Vec::new(),
-            common_attributes_open: false,
-            known_absent_standard_attributes: Vec::new(),
-            unknown_conditional_standard_attributes: Vec::new(),
-        };
+        let mut catalog = MetadataObject::with_details(
+            MdoType::Catalog,
+            "Номенклатура",
+            Some("Items".to_string()),
+            vec![],
+        );
+        catalog.add_tabular_section(TabularSection::new(Uuid::nil(), "Штрихкоды"));
+        catalog.add_tabular_section(TabularSection::new(Uuid::nil(), "Изображения"));
         config.add_metadata_object(catalog);
 
         MockMetadataProvider { config: Arc::new(config) }

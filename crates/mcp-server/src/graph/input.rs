@@ -46,6 +46,8 @@ pub(crate) struct ProjectSnapshot {
     /// back onto the roots it left behind (github#184). See
     /// [`crate::change_hub::next_topology_epoch`].
     pub declaration_epoch: u64,
+    /// Whether extension auto-discovery is active (`extensions` not explicitly fixed in config).
+    pub auto_discover_extensions: bool,
     /// Whether these roots are a VALIDATED declaration or the restricted fallback below.
     ///
     /// A fallback declares nothing. It is what the loader does when it cannot read the
@@ -94,6 +96,7 @@ impl ProjectSnapshot {
                     excluded: excluded.to_vec(),
                     user_excluded: project_model::ExcludedPaths::default(),
                     declaration_epoch: crate::change_hub::next_topology_epoch(),
+                    auto_discover_extensions: false,
                     validated: false,
                 }
             }
@@ -127,6 +130,7 @@ impl ProjectSnapshot {
             excluded: excluded.to_vec(),
             user_excluded: project.source_exclusions().clone(),
             declaration_epoch: crate::change_hub::next_topology_epoch(),
+            auto_discover_extensions: project.auto_discovers_topology(),
             validated: true,
         }
     }

@@ -347,14 +347,29 @@ impl EdtOwnerInlineIndex {
     }
 
     pub fn estimated_heap_size(&self) -> usize {
+        let entry_bytes = |map: &rustc_hash::FxHashMap<
+            String,
+            Option<(InspectionIdentity, bool, bool)>,
+        >|
+         -> usize {
+            stdx::heap::map_table_bytes::<String, Option<(InspectionIdentity, bool, bool)>>(
+                map.len(),
+            ) + map
+                .iter()
+                .map(|(k, v)| {
+                    k.capacity()
+                        + v.as_ref().map_or(0, |(id, _, _)| {
+                            id.name.capacity()
+                                + id.form_type.as_ref().map_or(0, String::capacity)
+                                + id.template_type.as_ref().map_or(0, String::capacity)
+                        })
+                })
+                .sum::<usize>()
+        };
         self.owner_kind.as_ref().map_or(0, String::capacity)
             + self.owner_name.as_ref().map_or(0, String::capacity)
-            + stdx::heap::map_table_bytes::<String, Option<(InspectionIdentity, bool, bool)>>(
-                self.forms.len(),
-            )
-            + stdx::heap::map_table_bytes::<String, Option<(InspectionIdentity, bool, bool)>>(
-                self.templates.len(),
-            )
+            + entry_bytes(&self.forms)
+            + entry_bytes(&self.templates)
             + self.form_names.iter().map(String::capacity).sum::<usize>()
             + self.template_names.iter().map(String::capacity).sum::<usize>()
     }

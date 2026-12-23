@@ -146,3 +146,185 @@ fn standalone_route_without_base_is_reported_and_disabled_consumers_stay_lazy() 
     assert_eq!(disabled_result.completeness, DiagnosticsCompleteness::Complete);
     assert_eq!(disabled_completeness, DiagnosticsCompleteness::Complete);
 }
+
+#[test]
+fn cav_insertion_uses_effective_query_flow_for_incorrect_use_like_in_query() {
+    let config = DiagnosticsConfig {
+        only_enabled: Some(vec![DiagnosticCode::IncorrectUseLikeInQuery]),
+        ..DiagnosticsConfig::default()
+    };
+
+    let cav_attested = r#"&ИзменениеИКонтроль("Цель")
+Процедура Расш_Цель()
+#Вставка
+	Q = New Query;
+	Q.Text = "SELECT &Text LIKE &P + ""%"" AS Matched";
+	Q.Execute();
+#КонецВставки
+КонецПроцедуры
+"#;
+    let (_temp1, db1, _, file1) = extension_database(cav_attested);
+    let result1 = file_diagnostics_result(&db1, file1, &config);
+    assert_eq!(
+        result1
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == DiagnosticCode::IncorrectUseLikeInQuery)
+            .count(),
+        1,
+        "CAV #Вставка must attest Query receiver via effective body inference"
+    );
+
+    let cav_rewritten = r#"&ИзменениеИКонтроль("Цель")
+Процедура Расш_Цель()
+#Вставка
+	Q = New Query;
+	Q.Text = "SELECT &Text LIKE NULL AS Matched";
+	Q.Text = StrReplace(Q.Text, "NULL", "&Mask");
+	Q.Execute();
+#КонецВставки
+КонецПроцедуры
+"#;
+    let (_temp2, db2, _, file2) = extension_database(cav_rewritten);
+    let result2 = file_diagnostics_result(&db2, file2, &config);
+    assert_eq!(
+        result2
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == DiagnosticCode::IncorrectUseLikeInQuery)
+            .count(),
+        0,
+        "CAV #Вставка must suppress query templates rewritten before execution"
+    );
+}
+
+#[test]
+fn query_text_flow_dead_copies_converge_and_budget_stop_reports_incomplete() {
+    let cfg = DiagnosticsConfig {
+        only_enabled: Some(vec![DiagnosticCode::IncorrectUseLikeInQuery]),
+        ..Default::default()
+    };
+
+    // 1500 write-only dead copies stay O(live vars) and produce the finding cleanly.
+    let dead_copies: String = (0..1500).map(|i| format!("Копия{i} = Текст;\n")).collect();
+    let dead_src = format!(
+        "Функция Тест()\nТекст = \"ВЫБРАТЬ &Имя ПОДОБНО NULL КАК Совпало\";\n{dead_copies}Возврат Текст;\nКонецФункции\n"
+    );
+    let (_tmp1, mut db1, base1, _) = extension_database("");
+    db1.set_file_text(base1, &dead_src);
+    let r1 = file_diagnostics_result(&db1, base1, &cfg);
+    assert_eq!(r1.diagnostics.len(), 1);
+    assert_eq!(r1.completeness, DiagnosticsCompleteness::Complete);
+    assert_eq!(diagnostics_completeness(&db1, base1, &cfg), DiagnosticsCompleteness::Complete);
+
+    // 1500 live copies that are all read genuinely exceed the solver work budget and MUST NOT
+    // publish `DiagnosticsCompleteness::Complete` while dropping findings.
+    let live_copies: String = (0..1500).map(|i| format!("Копия{i} = Текст;\n")).collect();
+    let live_reads: String = (0..1500).map(|i| format!("Итог = Копия{i};\n")).collect();
+    let live_src = format!(
+        "Функция Тест()\nТекст = \"ВЫБРАТЬ &Имя ПОДОБНО NULL КАК Совпало\";\n{live_copies}{live_reads}Возврат Итог;\nКонецФункции\n"
+    );
+    let (_tmp2, mut db2, base2, _) = extension_database("");
+    db2.set_file_text(base2, &live_src);
+    let r2 = file_diagnostics_result(&db2, base2, &cfg);
+    assert_eq!(
+        r2.completeness,
+        DiagnosticsCompleteness::Incomplete {
+            reason: ide_diagnostics::DiagnosticsIncompleteReason::QueryTextFlow,
+        }
+    );
+    assert_eq!(diagnostics_completeness(&db2, base2, &cfg), r2.completeness);
+
+    // Disabling IncorrectUseLikeInQuery keeps completeness Complete without running query flow.
+    let disabled_cfg = DiagnosticsConfig {
+        disabled: vec![DiagnosticCode::IncorrectUseLikeInQuery],
+        ..Default::default()
+    };
+    assert_eq!(
+        diagnostics_completeness(&db2, base2, &disabled_cfg),
+        DiagnosticsCompleteness::Complete
+    );
+
+    // #5: Missing `&ИзменениеИКонтроль` target in base (`effective.is_none()`) preserves
+    // `IncorrectUseLikeInQuery` inside the unspliced method body.
+    let (_tmp3, db3, _, file3) = extension_database(
+        "&ИзменениеИКонтроль(\"НетТакойЦели\")\nПроцедура Расш_Тест()\nТ = \"ВЫБРАТЬ Т.Код ИЗ Справочник.Книги КАК Т ГДЕ Т.Код ПОДОБНО Т.Имя\";\n#Вставка\nА = 1;\n#КонецВставки\nКонецПроцедуры\n",
+    );
+    assert_eq!(file_diagnostics_result(&db3, file3, &cfg).diagnostics.len(), 1);
+
+    // #6: Effective completeness checks the mapped `LikeUsage` position, not the head literal of
+    // a multi-literal concatenation spliced across `Copied`/`Inserted`.
+    let writes: String = (0..1500).map(|i| format!("Копия{i} = Текст;\n")).collect();
+    let reads: String = (0..1500).map(|i| format!("Итог = Копия{i};\n")).collect();
+    let spliced_concat = format!(
+        "&ИзменениеИКонтроль(\"Цель\")\nПроцедура Расш_Цель()\nТекст = \"ВЫБРАТЬ 1 КАК Номер\"\n#Вставка\n + \", &Имя ПОДОБНО NULL КАК Совпало\"\n#КонецВставки\n;\n#Вставка\n{writes}{reads}Сообщить(Итог);\n#КонецВставки\nКонецПроцедуры\n"
+    );
+    let (_tmp4, db4, _, file4) = extension_database(&spliced_concat);
+    let r4 = file_diagnostics_result(&db4, file4, &cfg);
+    assert_eq!(
+        r4.completeness,
+        DiagnosticsCompleteness::Incomplete {
+            reason: ide_diagnostics::DiagnosticsIncompleteReason::QueryTextFlow,
+        }
+    );
+    assert_eq!(diagnostics_completeness(&db4, file4, &cfg), r4.completeness);
+
+    // #13: 1000 methods with computed LIKE stay linear in `diagnostics_completeness` (no
+    // per-query `line_starts` clone or unused file mapping on standalone files).
+    let (_tmp5, mut db5, file5, _) = extension_database("");
+    let many_methods: String = (0..1000)
+        .map(|i| {
+            format!(
+                "Функция Тест{i}()\nВозврат \"ВЫБРАТЬ &Имя ПОДОБНО NULL КАК Совпало\";\nКонецФункции\n"
+            )
+        })
+        .collect();
+    db5.set_file_text(file5, &many_methods);
+    assert_eq!(diagnostics_completeness(&db5, file5, &cfg), DiagnosticsCompleteness::Complete);
+}
+
+#[test]
+fn query_text_flow_scan_budget_stop_reports_incomplete() {
+    let cfg = DiagnosticsConfig {
+        only_enabled: Some(vec![DiagnosticCode::IncorrectUseLikeInQuery]),
+        ..Default::default()
+    };
+    let (_tmp6, mut db6, file6, _) = extension_database("");
+    // Put the > 64 KiB multiline comment inside the LIKE pattern expression itself so 260 distinct
+    // `СтрЗаменить` searches genuinely exceed the 16 MiB scan budget and report `Incomplete`.
+    let long_comment: String = format!("\n|// {}", "a".repeat(256)).repeat(260);
+    let steps: String =
+        (0..260).map(|i| format!("Т = СтрЗаменить(Т, \"XYZ{i}\", \"x\");\n")).collect();
+    db6.set_file_text(
+        file6,
+        &format!(
+            "Функция Тест()\nТ = \"ВЫБРАТЬ &Имя ПОДОБНО &Маска +{long_comment}\n|\"\"%\"\" КАК Совпало\";\n{steps}Возврат СтрЗаменить(Т, \"&Маска\", \"&ДругаяМаска\");\nКонецФункции\n",
+        ),
+    );
+    let r6 = file_diagnostics_result(&db6, file6, &cfg);
+    assert!(r6.diagnostics.is_empty(), "exhausted scan budget must suppress unproven finding");
+    assert_eq!(
+        r6.completeness,
+        DiagnosticsCompleteness::Incomplete {
+            reason: ide_diagnostics::DiagnosticsIncompleteReason::QueryTextFlow,
+        }
+    );
+
+    // `СтрШаблон` also meters the same 16 MiB scan budget on huge LIKE pattern slices.
+    let (_tmp7, mut db7, file7, _) = extension_database("");
+    let tmpl_steps: String = (0..260).map(|i| format!("К{i} = СтрШаблон(Т, \"x\");\n")).collect();
+    db7.set_file_text(
+        file7,
+        &format!(
+            "Функция Тест()\nТ = \"ВЫБРАТЬ &Имя ПОДОБНО &Маска +{long_comment}\n|\"\"%\"\" КАК Совпало\";\n{tmpl_steps}Возврат СтрЗаменить(Т, \"&Маска\", \"&ДругаяМаска\");\nКонецФункции\n",
+        ),
+    );
+    let r7 = file_diagnostics_result(&db7, file7, &cfg);
+    assert!(r7.diagnostics.is_empty(), "exhausted StrTemplate scan budget must suppress finding");
+    assert_eq!(
+        r7.completeness,
+        DiagnosticsCompleteness::Incomplete {
+            reason: ide_diagnostics::DiagnosticsIncompleteReason::QueryTextFlow,
+        }
+    );
+}

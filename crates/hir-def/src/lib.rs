@@ -43,6 +43,7 @@ use stdx::case::CaseExt;
 use base_db::SourceRootId;
 use vfs::FileId;
 
+pub use body::lower::parse_str_template_placeholder;
 pub use body::{
     lower_method, lower_module_code, Body, BodyDiagnostic, BodySourceMap, DeprecatedKind8312,
     ExistingBindingKind, ExternalRef, LowerResult, ManagerType, RedundantAccessKind,
@@ -721,6 +722,10 @@ impl ModuleBodies {
     /// that keeps a body alongside its own data without copying it.
     pub fn iter_body_arcs(&self) -> impl Iterator<Item = (MethodKey, &Arc<Body>)> {
         self.bodies.iter().map(|(key, e)| (*key, &e.lower.body))
+    }
+
+    pub fn body_arc(&self, key: MethodKey) -> Option<&Arc<Body>> {
+        self.bodies.get(&key).map(|e| &e.lower.body)
     }
 
     pub fn module_code_arc(&self) -> Option<&Arc<Body>> {

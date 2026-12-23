@@ -119,6 +119,7 @@ impl LoweringContext<'_> {
                 has_as_keyword: false,
                 has_parse_error: false,
                 raw_name: None,
+                raw_name_range: None,
                 ty: SdblType::Unknown,
                 is_asterisk: true,
                 asterisk_qualifier,
@@ -178,17 +179,20 @@ impl LoweringContext<'_> {
 
         let ty = expr.ty().clone();
 
-        let raw_name = field.expression().and_then(|expr_node| {
-            let mut last_ident = None;
-            for element in expr_node.descendants_with_tokens() {
-                if let Some(token) = element.as_token() {
-                    if token.kind().is_name_token() {
-                        last_ident = Some(token.text().to_string());
+        let (raw_name, raw_name_range) = field
+            .expression()
+            .and_then(|expr_node| {
+                let mut last_ident = None;
+                for element in expr_node.descendants_with_tokens() {
+                    if let Some(token) = element.as_token() {
+                        if token.kind().is_name_token() {
+                            last_ident = Some((Name::from(token.text()), token.text_range()));
+                        }
                     }
                 }
-            }
-            last_ident.map(|s| Name::from(s.as_str()))
-        });
+                last_ident
+            })
+            .map_or((None, None), |(name, range)| (Some(name), Some(range)));
 
         let has_parse_error = field
             .syntax()
@@ -203,6 +207,7 @@ impl LoweringContext<'_> {
             has_as_keyword,
             has_parse_error,
             raw_name,
+            raw_name_range,
             ty,
             is_asterisk: false,
             asterisk_qualifier: None,

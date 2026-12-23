@@ -1445,7 +1445,10 @@ fn flush_paused_watch_only(state: &mut GlobalState) -> Result<()> {
     Ok(())
 }
 
-fn process_watch_only(state: &mut GlobalState, files: Vec<paths::AbsPathBuf>) -> Result<()> {
+pub(crate) fn process_watch_only(
+    state: &mut GlobalState,
+    files: Vec<paths::AbsPathBuf>,
+) -> Result<()> {
     const VFS_WATCH_ONLY_BATCH: usize = 64;
     // A batch the loader produced under the previous configuration can still
     // arrive after a reload; the current exclusions decide.
@@ -1456,13 +1459,29 @@ fn process_watch_only(state: &mut GlobalState, files: Vec<paths::AbsPathBuf>) ->
         .as_ref()
         .map(|project| project.semantic_dependency_roots())
         .unwrap_or_default();
+    let workspace_root = state.workspace_root.clone();
+    let is_priority_ext_dir = |path: &std::path::Path| {
+        workspace_root.as_deref().is_some_and(|root| {
+            path == root.join("cfe")
+                || path == root.join("src/cfe")
+                || path == root.join("Расширения")
+                || path == root.join("epf")
+                || path == root.join("src/epf")
+                || path == root.join("erf")
+                || path == root.join("src/erf")
+        })
+    };
     let files: Vec<_> = files
         .into_iter()
-        .filter(|path| !state.is_source_excluded(path.as_ref(), &mut resolved))
+        .filter(|path| {
+            is_priority_ext_dir(path.as_ref())
+                || !state.is_source_excluded(path.as_ref(), &mut resolved)
+        })
         .filter(|path| {
             let path: &std::path::Path = path.as_ref();
             project_model::is_metadata_path(path)
                 || bsl_metadata::source_layout::is_vendor_support_path(path)
+                || is_priority_ext_dir(path)
                 || (project_model::is_bsl_source_path(path)
                     && dependency_roots.iter().any(|root| path.starts_with(root)))
                 || baseline_paths.iter().any(|baseline| baseline == path)
@@ -1507,9 +1526,19 @@ fn process_watch_only(state: &mut GlobalState, files: Vec<paths::AbsPathBuf>) ->
                 .analysis_host
                 .raw_database_mut()
                 .bump_config_for_paths(changed.iter().map(|p| p.as_path()));
+            let is_external_root_direct_xml = |path: &std::path::Path| {
+                state
+                    .project
+                    .as_ref()
+                    .is_some_and(|project| project.is_external_root_competing_xml(path))
+            };
             if changed.iter().any(|path| {
                 bsl_metadata::source_layout::is_configuration_descriptor_path(path)
                     || bsl_metadata::source_layout::is_vendor_support_path(path)
+                    || bsl_metadata::source_layout::is_edt_project_manifest_path(path)
+                    || bsl_metadata::external_object::is_edt_external_descriptor_path(path)
+                    || is_external_root_direct_xml(path)
+                    || is_priority_ext_dir(path)
             }) {
                 if state.config_reload_paused() {
                     // Any paused project root could block descriptor reads or
@@ -2863,7 +2892,7 @@ fn apply_workspace_batch_chunk(
     Ok(())
 }
 
-fn handle_vfs_msg(
+pub(crate) fn handle_vfs_msg(
     state: &mut GlobalState,
     files: Vec<(paths::AbsPathBuf, Option<Vec<u8>>)>,
     sync_to_salsa: bool,
@@ -2875,6 +2904,8 @@ fn handle_vfs_msg(
     let colliding_edt = state.colliding_edt_filter();
     let mut accepted = Vec::with_capacity(files.len());
     let mut evicted_colliding: Vec<(paths::AbsPathBuf, vfs::VfsPath)> = Vec::new();
+    let mut protected_updates: Vec<(vfs::VfsPath, Option<ide_host_core::BatchTextSource>)> =
+        Vec::new();
     let mut resolved = stdx::path_exclusion::ResolvedDirs::default();
     let mut had_bytes: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     for (path, contents) in files {
@@ -2911,10 +2942,53 @@ fn handle_vfs_msg(
             // If this path was previously admitted (e.g. a symlink alias that used
             // to point at a free BSL file and was retargeted to a colliding EDT body),
             // emit a removal so it leaves VFS and `BSL_SOURCE_ROOT` without marking
-            // it as an unreadable `skipped_bsl` file.
-            if state.vfs.read().file_id(&vfs_path).is_some() {
+            // it as an unreadable `skipped_bsl` file. Non-VFS `ProtectedBinary`/
+            // `Unreadable` entries must be removed directly via `protected_updates`.
+            let (in_vfs, unread_in_root) = {
+                use base_db::SourceDatabase as _;
+                let vfs = state.vfs.read();
+                match vfs.file_id(&vfs_path) {
+                    Some(fid) if vfs.exists(fid) => (true, false),
+                    Some(fid) => {
+                        let db = state.analysis_host.raw_database();
+                        let in_root = db.file_is_unread(fid)
+                            && db
+                                .source_root_input(base_db::BSL_SOURCE_ROOT)
+                                .root(db)
+                                .file_set()
+                                .path_for_file(&fid)
+                                .is_some();
+                        (false, in_root)
+                    }
+                    None => (false, false),
+                }
+            };
+            if in_vfs {
                 evicted_colliding.push((path, vfs_path));
+            } else if unread_in_root {
+                if state.skipped_bsl.remove(&path) {
+                    state.degraded_files_count = state.skipped_bsl.len();
+                }
+                protected_updates.push((vfs_path, None));
             }
+            continue;
+        }
+        if is_bsl
+            && contents
+                .as_deref()
+                .is_some_and(bsl_metadata::source_layout::is_protected_module_bytes)
+        {
+            // Password-protected 1C V8 binary module (e.g. EDT protected `Module.bsl`):
+            // not a degraded/unreadable text file. Drop any stale VFS text and register it
+            // directly in Salsa as `ProtectedBinary` after VFS drain.
+            if state.skipped_bsl.remove(&path) {
+                state.degraded_files_count = state.skipped_bsl.len();
+            }
+            if state.vfs.read().file_id(&vfs_path).is_some() {
+                evicted_colliding.push((path, vfs_path.clone()));
+            }
+            protected_updates
+                .push((vfs_path, Some(ide_host_core::BatchTextSource::ProtectedBinary)));
             continue;
         }
         accepted.push(((path, vfs_path, is_bsl), contents));
@@ -2941,6 +3015,31 @@ fn handle_vfs_msg(
             continue;
         }
         if is_bsl {
+            if contents_str.is_none() {
+                use base_db::SourceDatabase as _;
+                let (was_protected, was_unreadable_in_root) =
+                    state.vfs.read().file_id(&vfs_path).map_or((false, false), |fid| {
+                        let db = state.analysis_host.raw_database();
+                        let protected = db.file_is_protected(fid);
+                        let unreadable_in_root =
+                            db.try_file_revision_input(fid).is_some_and(|rev| rev.unreadable(db))
+                                && db
+                                    .source_root_input(base_db::BSL_SOURCE_ROOT)
+                                    .root(db)
+                                    .file_set()
+                                    .path_for_file(&fid)
+                                    .is_some();
+                        (protected, unreadable_in_root)
+                    });
+                if was_protected {
+                    let next = had_bytes
+                        .contains(decoded_path)
+                        .then_some(ide_host_core::BatchTextSource::Unreadable);
+                    protected_updates.push((vfs_path.clone(), next));
+                } else if was_unreadable_in_root && !had_bytes.contains(decoded_path) {
+                    protected_updates.push((vfs_path.clone(), None));
+                }
+            }
             let mutated = if contents_str.is_some() {
                 state.skipped_bsl.remove(&path)
             } else if state.skipped_bsl.insert(path.clone()) {
@@ -2967,6 +3066,49 @@ fn handle_vfs_msg(
         }
     }
 
+    let apply_protected_updates = |state: &mut GlobalState, refresh_substrate: bool| -> bool {
+        if protected_updates.is_empty() {
+            return false;
+        }
+        let mut changes = Vec::with_capacity(protected_updates.len());
+        let mut touched_paths = Vec::with_capacity(protected_updates.len());
+        {
+            let mut vfs = state.vfs.write();
+            for (vfs_path, source) in protected_updates {
+                touched_paths.push(vfs_path.as_path().to_path_buf());
+                match source {
+                    Some(source) => {
+                        let file_id = vfs.alloc_file_id(vfs_path.clone());
+                        changes.push(ide_host_core::SourceBatchChange::Upsert {
+                            file_id,
+                            path: vfs_path,
+                            source: Some(source),
+                        });
+                    }
+                    None => {
+                        if let Some(file_id) = vfs.file_id(&vfs_path) {
+                            changes.push(ide_host_core::SourceBatchChange::Remove { file_id });
+                        }
+                    }
+                }
+            }
+        }
+        let effects = ide_host_core::apply_source_batch(
+            state.analysis_host.raw_database_mut(),
+            base_db::BSL_SOURCE_ROOT,
+            changes,
+        );
+        let changed = effects.bsl_source_changed || effects.file_set_changed;
+        if refresh_substrate && changed {
+            if state.project_roots_paused() {
+                state.pending_paused_metadata_substrate.extend(touched_paths);
+            } else {
+                state.refresh_metadata_substrate(&touched_paths);
+            }
+        }
+        changed
+    };
+
     if !sync_to_salsa {
         // Sample the streaming high-water BEFORE draining: this batch's text was
         // just written to the VFS and prior batches have already drained, so the
@@ -2991,10 +3133,12 @@ fn handle_vfs_msg(
         // high-water at ~one chunk instead of the entire corpus held until a
         // single end-of-load flush.
         state.process_changes(true);
+        apply_protected_updates(state, false);
         return Ok(());
     }
 
     let outcome = state.process_changes(false);
+    let protected_changed = apply_protected_updates(state, true);
     // External (non-open) file changes — e.g. a `git pull` touching modules or
     // metadata — invalidate the Salsa cache but do not by themselves re-publish
     // diagnostics for documents the editor already has open. Reschedule those so
@@ -3009,7 +3153,7 @@ fn handle_vfs_msg(
         state.reset_workspace_batch();
     }
 
-    if outcome.config_file_changed || outcome.affects_open_documents {
+    if outcome.config_file_changed || outcome.affects_open_documents || protected_changed {
         tracing::info!(
             config_file_changed = outcome.config_file_changed,
             "external change: scheduling diagnostics refresh for all open documents"

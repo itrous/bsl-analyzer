@@ -204,6 +204,7 @@ impl LoweringContext<'_> {
                         owner_kind: *mdo_type,
                         owner_name: name.clone(),
                         members: Vec::new(),
+                        is_expression_object_ref: false,
                     },
                 );
             }
@@ -220,6 +221,7 @@ impl LoweringContext<'_> {
                                 kind: "TabularSection".into(),
                                 name: parts[2].to_string(),
                             }],
+                            is_expression_object_ref: false,
                         },
                     );
                 }
@@ -1943,7 +1945,7 @@ fn is_recorder_field(operand: &syntax::SyntaxNode) -> bool {
 
 /// Descends through the nodes the tree wraps every operand in — one per precedence level, and
 /// parentheses — while they hold a single child and no operator of their own.
-fn unwrap_operand(node: &syntax::SyntaxNode) -> syntax::SyntaxNode {
+pub(super) fn unwrap_operand(node: &syntax::SyntaxNode) -> syntax::SyntaxNode {
     use syntax::SyntaxKind;
 
     let mut node = node.clone();

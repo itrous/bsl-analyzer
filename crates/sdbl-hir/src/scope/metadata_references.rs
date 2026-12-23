@@ -140,6 +140,7 @@ impl Scope<'_> {
                     owner_kind,
                     owner_name: owner_name.clone(),
                     members,
+                    is_expression_object_ref: false,
                 });
             }
             if index + column_index + 1 == tokens.len() {

@@ -3660,16 +3660,15 @@ fn signal_verified_leaderless_members(
 }
 
 /// The parts of a `/proc/<pid>` entry that the scan reads at separate moments: its `stat` line,
-/// its owning directory, its working directory and its exit flag. The kernel finishes a dying
-/// process between those reads, so they go through this seam and a vanished entry is reported as
-/// gone; a test substitutes an entry whose reads fail the way the kernel reports a process that
-/// has just exited.
+/// its owning directory and its working directory. The kernel finishes a dying process between
+/// those reads, so they go through this seam and a vanished entry is reported as gone; a test
+/// substitutes an entry whose reads fail the way the kernel reports a process that has just
+/// exited.
 #[cfg(target_os = "linux")]
 trait ProcEntry {
     fn stat(&self, pid: u32) -> std::io::Result<String>;
     fn directory_uid(&self, pid: u32) -> std::io::Result<u32>;
     fn cwd(&self, pid: u32) -> std::io::Result<PathBuf>;
-    fn exiting(&self, pid: u32) -> std::io::Result<bool>;
 }
 
 /// `PF_EXITING` from `<linux/sched.h>`: the task is already running `do_exit`.
@@ -3694,24 +3693,15 @@ impl ProcEntry for RealProcEntry {
     fn cwd(&self, pid: u32) -> std::io::Result<PathBuf> {
         fs::canonicalize(format!("/proc/{pid}/cwd"))
     }
-
-    fn exiting(&self, pid: u32) -> std::io::Result<bool> {
-        let status = fs::read_to_string(format!("/proc/{pid}/status"))?;
-        status
-            .lines()
-            .find_map(|line| line.strip_prefix("Flags:"))
-            .and_then(|flags| u64::from_str_radix(flags.trim(), 16).ok())
-            .map(|flags| flags & PF_EXITING != 0)
-            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidData))
-    }
 }
 
-/// Whether a process whose working directory could not be read has already left the group. A live
-/// process whose working directory (or an ancestor of it) was deleted answers that read with
-/// `ENOENT` too, and so does a task inside `do_exit`: the kernel releases its working directory
-/// before it becomes a zombie, while `stat` still shows it running. Only a vanished, reaped,
-/// zombie, `PF_EXITING` or reused-pid task counts as gone; any other live one still has to be
-/// verified, and the caller refuses the recovery rather than passing it over.
+/// Whether a process whose working directory could not be read has already left the group. The
+/// error of that read does not tell: a live process whose working directory (or an ancestor of it)
+/// was deleted answers `ENOENT`, and so does a task inside `do_exit`, because the kernel releases
+/// its working directory before it becomes a zombie, while `stat` still shows it running; a task
+/// reaped during the read answers `EACCES` on kernels that check access before existence. Only a
+/// vanished, reaped, zombie, `PF_EXITING` or reused-pid task counts as gone; any other live one
+/// still has to be verified, and the caller refuses the recovery rather than passing it over.
 #[cfg(target_os = "linux")]
 fn departed_after_failed_cwd(
     proc_entry: &impl ProcEntry,
@@ -3724,11 +3714,9 @@ fn departed_after_failed_cwd(
             // A different start time belongs to another process: the snapshot's member is gone.
             Some((_, _, actual_start)) if actual_start != start_time => Ok(true),
             Some((b'Z', _, _)) => Ok(true),
-            Some(_) => match proc_entry.exiting(pid) {
-                Ok(exiting) => Ok(exiting),
-                Err(error) if super::process_gone(&error) => Ok(true),
-                Err(_) => Err(NativeProfileError::CleanupFailed),
-            },
+            Some(_) => proc_stat_flags(&stat)
+                .map(|flags| flags & PF_EXITING != 0)
+                .ok_or(NativeProfileError::CleanupFailed),
         },
         Err(error) if super::process_gone(&error) => Ok(true),
         Err(_) => Err(NativeProfileError::CleanupFailed),
@@ -3782,13 +3770,12 @@ fn leaderless_member(
     }
     let cwd = match proc_entry.cwd(pid) {
         Ok(cwd) => cwd,
-        Err(error) if super::process_gone(&error) => {
+        Err(_) => {
             if departed_after_failed_cwd(proc_entry, pid, member_start)? {
                 return Ok(LeaderlessMember::Departed);
             }
             return Err(NativeProfileError::CleanupFailed);
         }
-        Err(_) => return Err(NativeProfileError::CleanupFailed),
     };
     if !cwd.starts_with(owned_directory) {
         return Err(NativeProfileError::CleanupFailed);
@@ -3867,13 +3854,12 @@ fn leaderless_member_is_owned(
     }
     let cwd = match proc_entry.cwd(pid) {
         Ok(cwd) => cwd,
-        Err(error) if super::process_gone(&error) => {
+        Err(_) => {
             if departed_after_failed_cwd(proc_entry, pid, start_time)? {
                 return Ok(None);
             }
             return Err(NativeProfileError::CleanupFailed);
         }
-        Err(_) => return Err(NativeProfileError::CleanupFailed),
     };
     if !cwd.starts_with(owned_directory) {
         return Err(NativeProfileError::CleanupFailed);
@@ -3882,18 +3868,26 @@ fn leaderless_member_is_owned(
 }
 
 /// The state, process group and start time of a `/proc/<pid>/stat` entry, or `None` for a task
-/// that is already dead (`X`): while it is reaped the kernel reports its process group as `-1`,
-/// and a dead task neither belongs to a group that still runs nor can be signalled.
+/// that is already dead: one in state `X`, or one that the kernel detached from its process group
+/// and reports with group `-1`. The kernel samples the state before the group, so a task reaped
+/// between the two shows group `-1` next to the state it had just left (`Z`, or even `R`). A dead
+/// task neither belongs to a group that still runs nor can be signalled.
 #[cfg(target_os = "linux")]
 fn proc_scan_identity(stat: &str) -> Result<Option<(u8, u32, u64)>, NativeProfileError> {
-    let dead = stat
-        .rfind(')')
-        .and_then(|close| stat[close + 1..].split_whitespace().next())
-        .is_some_and(|state| state == "X");
-    if dead {
+    let mut fields = stat.rfind(')').map_or("", |close| &stat[close + 1..]).split_whitespace();
+    let (state, group) = (fields.next(), fields.nth(1));
+    if state == Some("X") || group == Some("-1") {
         return Ok(None);
     }
     parse_proc_state_identity(stat).map(Some).ok_or(NativeProfileError::CleanupFailed)
+}
+
+/// The kernel flags (`PF_*`) of a `/proc/<pid>/stat` entry. `stat` is the only file of the entry
+/// that carries them: `/proc/<pid>/status` has no such line.
+#[cfg(target_os = "linux")]
+fn proc_stat_flags(stat: &str) -> Option<u64> {
+    let close = stat.rfind(')')?;
+    stat[close + 1..].split_whitespace().nth(6)?.parse().ok()
 }
 
 #[cfg(target_os = "linux")]
@@ -5422,7 +5416,8 @@ mod tests {
     }
 
     /// Every process on the machine passes through a `/proc` scan, including one that has just
-    /// died: while it is reaped the kernel reports it in state `X` with process group `-1`.
+    /// died: while it is reaped the kernel reports it with process group `-1`, in state `X` or in
+    /// the state it had when the read began.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_proc_scan_passes_over_a_task_being_reaped() {
@@ -5432,6 +5427,10 @@ mod tests {
                     68553836 0 0 0 0 0 0 0 0 0 0 0 0 1 0 0 17 27 0 0 0 0 0 0\n";
 
         assert_eq!(proc_scan_identity(reaped), Ok(None));
+        for state in ["Z", "R", "S"] {
+            let detached = reaped.replacen(" X ", &format!(" {state} "), 1);
+            assert_eq!(proc_scan_identity(&detached), Ok(None), "{detached}");
+        }
         assert_eq!(proc_scan_identity(live), Ok(Some((b'S', 1416290, 68553836))));
         assert_eq!(
             proc_scan_identity("1416293 (true) S 1"),
@@ -5459,6 +5458,7 @@ mod tests {
             Foreign,
             NotFound,
             Gone,
+            Denied,
         }
 
         #[derive(Clone, Copy)]
@@ -5472,7 +5472,6 @@ mod tests {
             directory: DirectoryRead,
             cwd: CwdRead,
             restat: Restat,
-            exiting: bool,
             owned: PathBuf,
             foreign: PathBuf,
         }
@@ -5484,10 +5483,6 @@ mod tests {
                     Restat::NotFound => Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
                     Restat::Gone => Err(std::io::Error::from_raw_os_error(libc::ESRCH)),
                 }
-            }
-
-            fn exiting(&self, _pid: u32) -> std::io::Result<bool> {
-                Ok(self.exiting)
             }
 
             fn directory_uid(&self, _pid: u32) -> std::io::Result<u32> {
@@ -5506,6 +5501,7 @@ mod tests {
                     CwdRead::Foreign => Ok(self.foreign.clone()),
                     CwdRead::NotFound => Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
                     CwdRead::Gone => Err(std::io::Error::from_raw_os_error(libc::ESRCH)),
+                    CwdRead::Denied => Err(std::io::Error::from_raw_os_error(libc::EACCES)),
                 }
             }
         }
@@ -5515,29 +5511,20 @@ mod tests {
         let pid = 1416293;
         let pgid = 1416290;
         let start = 68553836;
-        let live = "1416293 (sleep) S 1 1416290 1416290 0 -1 4227084 60 0 0 0 0 0 0 0 20 0 1 \
+        let live = "1416293 (sleep) S 1 1416290 1416290 0 -1 4194304 60 0 0 0 0 0 0 0 20 0 1 \
                     0 68553836 0 0 0 0 0 0 0 0 0 0 0 0 1 0 0 17 27 0 0 0 0 0 0\n";
         let zombie = "1416293 (sleep) Z 1 1416290 1416290 0 -1 4227084 60 0 0 0 0 0 0 0 20 0 1 \
                       0 68553836 0 0 0 0 0 0 0 0 0 0 0 0 1 0 0 17 27 0 0 0 0 0 0\n";
         // A task inside `do_exit` has already released its working directory, but `stat` still
-        // shows it running: the exit flag is the only witness that it is leaving.
+        // shows it running: `PF_EXITING` among its flags is the only witness that it is leaving.
         let exiting = "1416293 (sleep) R 1 1416290 1416290 0 -1 4227084 60 0 0 0 0 0 0 0 20 0 1 \
                        0 68553836 0 0 0 0 0 0 0 0 0 0 0 0 1 0 0 17 27 0 0 0 0 0 0\n";
-        let reused = "1416293 (sleep) S 1 1416290 1416290 0 -1 4227084 60 0 0 0 0 0 0 0 20 0 1 \
+        let reused = "1416293 (sleep) S 1 1416290 1416290 0 -1 4194304 60 0 0 0 0 0 0 0 20 0 1 \
                       0 68553837 0 0 0 0 0 0 0 0 0 0 0 0 1 0 0 17 27 0 0 0 0 0 0\n";
         let probe = |directory, cwd, restat| ScriptedProcEntry {
             directory,
             cwd,
             restat,
-            exiting: false,
-            owned: owned.clone(),
-            foreign: foreign.clone(),
-        };
-        let probe_exiting = |directory, cwd, restat| ScriptedProcEntry {
-            directory,
-            cwd,
-            restat,
-            exiting: true,
             owned: owned.clone(),
             foreign: foreign.clone(),
         };
@@ -5567,7 +5554,7 @@ mod tests {
                 "a member reaped while its directory is read is gone, not a failure"
             );
         }
-        for gone in [CwdRead::NotFound, CwdRead::Gone] {
+        for gone in [CwdRead::NotFound, CwdRead::Gone, CwdRead::Denied] {
             assert_eq!(
                 leaderless_member(
                     &probe(DirectoryRead::Owned, gone, Restat::Gone),
@@ -5619,7 +5606,7 @@ mod tests {
         );
         assert_eq!(
             leaderless_member(
-                &probe_exiting(DirectoryRead::Owned, CwdRead::NotFound, Restat::Stat(exiting)),
+                &probe(DirectoryRead::Owned, CwdRead::NotFound, Restat::Stat(exiting)),
                 pid,
                 live,
                 pgid,
@@ -5698,7 +5685,7 @@ mod tests {
         );
         assert_eq!(
             leaderless_member_is_owned(
-                &probe_exiting(DirectoryRead::Owned, CwdRead::NotFound, Restat::Stat(exiting)),
+                &probe(DirectoryRead::Owned, CwdRead::NotFound, Restat::Stat(exiting)),
                 pid,
                 pgid,
                 start,
@@ -5718,5 +5705,46 @@ mod tests {
             Ok(None),
             "a reused pid with a different start time is not the snapshot's member"
         );
+    }
+
+    /// Reads real members while the kernel tears them down. A scripted entry only repeats what its
+    /// author believes about `/proc`; this one is the kernel's own. A single round may miss the
+    /// short window between the released working directory and the zombie, so there are many.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_member_read_while_the_kernel_tears_it_down_is_never_a_cleanup_failure() {
+        use std::os::unix::process::CommandExt;
+        use std::process::Command;
+
+        let directory = stdx::test_temp::tempdir().unwrap();
+        let owned = directory.path().canonicalize().unwrap();
+        for round in 0..200 {
+            let mut member = Command::new("/bin/sleep")
+                .arg("30")
+                .current_dir(&owned)
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            let pid = member.id();
+            let (_, start) = parse_proc_identity(&RealProcEntry.stat(pid).unwrap()).unwrap();
+            member.kill().unwrap();
+            let deadline = Instant::now() + super::super::tests::HANG_GUARD;
+            // The member stays unreaped until the loop ends, so its entry cannot vanish.
+            let last = loop {
+                let stat = RealProcEntry.stat(pid).unwrap();
+                match leaderless_member(&RealProcEntry, pid, &stat, pid, start, &owned) {
+                    Ok(LeaderlessMember::Live(_)) => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "round {round}: timed out waiting for killed group member to depart"
+                        );
+                        std::hint::spin_loop();
+                    }
+                    other => break other,
+                }
+            };
+            super::super::tests::wait_child(member, "killed group member exit").unwrap();
+            assert_eq!(last, Ok(LeaderlessMember::Departed), "round {round}");
+        }
     }
 }

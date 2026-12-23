@@ -1,4 +1,3 @@
-use crate::enums::CodeSeries;
 use crate::error::{MetadataError, Result};
 use crate::metadata_object::{Attribute, AttributeType, MdoType, MetadataObject};
 use crate::tabular_section::{TabularSection, TabularSectionAttribute};
@@ -7,8 +6,10 @@ use std::str::FromStr;
 use super::helpers::{
     child_text, child_u32, find_child, find_mdo_element, is_edt_mdclass_root, parse_uuid, parse_xml,
 };
-use super::standard_attributes::{add_standard_attributes_from_spec, MdoProperties};
-use super::type_parser::{parse_edt_type_description, parse_type_xml};
+use super::standard_attributes::{
+    add_standard_attributes_from_spec, parse_code_series, MdoProperties,
+};
+use super::type_parser::{parse_edt_effective_type, parse_type_xml};
 use crate::metadata_object::object_standard_template;
 use bsl_platform::ObjectView;
 
@@ -220,6 +221,7 @@ pub(crate) fn parse_metadata_object_xml_with_options(
     }
 
     let mut mdo = MetadataObject::new(mdo_type, properties.name.clone());
+    mdo.standard_props = properties.standard_props();
     if let Some(template) = object_standard_template(mdo_type) {
         mdo.known_absent_standard_attributes =
             properties.known_absent_conditional_attributes(mdo_type, template);
@@ -375,17 +377,6 @@ fn parse_register_records(props_node: roxmltree::Node<'_, '_>) -> Vec<(MdoType, 
         .collect()
 }
 
-fn parse_code_series(s: &str) -> CodeSeries {
-    match s {
-        "WholeCatalog" | "WholeCharacteristicKind" | "WholeChartOfAccounts" => {
-            CodeSeries::WholeCatalog
-        }
-        "WithinSubordination" => CodeSeries::WithinSubordination,
-        "WithinOwnerSubordination" | "WithinOwner" => CodeSeries::WithinOwnerSubordination,
-        _ => CodeSeries::Unknown,
-    }
-}
-
 fn parse_attribute_node(node: roxmltree::Node<'_, '_>) -> Result<Attribute> {
     let props = find_child(node, "Properties")
         .ok_or_else(|| MetadataError::InvalidFormat("Attribute missing Properties".to_string()))?;
@@ -511,18 +502,22 @@ fn parse_edt_metadata_object_node(
     }
 
     let mut ext_dimension_flags = Vec::new();
-    for child in root.children().filter(|n| n.is_element()) {
+    let mut inherited_type_attributes = Vec::new();
+    for child in root.children().filter(|n| n.is_element() && n.tag_name().namespace().is_none()) {
         match child.tag_name().name() {
             "attributes" | "addressingAttributes" | "dimensions" | "resources" => {
-                let name = child_text(child, "name").unwrap_or("").to_string();
-                let attr_type = match find_child(child, "type") {
-                    Some(t) => parse_edt_type_description(t)?,
-                    None => AttributeType::Unknown,
-                };
+                let name = super::helpers::edt_child_text(child, "name").unwrap_or("").to_string();
+                let parsed_type = parse_edt_effective_type(child, "type", "typeExtension")?;
+                if parsed_type.is_none()
+                    && properties.object_belonging == crate::enums::ObjectBelonging::Adopted
+                {
+                    inherited_type_attributes.push(name.clone());
+                }
+                let attr_type = parsed_type.unwrap_or(AttributeType::Unknown);
                 attributes.push(Attribute { name, name_en: None, attr_type });
             }
             "accountingFlags" => {
-                let name = child_text(child, "name").unwrap_or("").to_string();
+                let name = super::helpers::edt_child_text(child, "name").unwrap_or("").to_string();
                 attributes.push(Attribute {
                     name,
                     name_en: None,
@@ -530,7 +525,7 @@ fn parse_edt_metadata_object_node(
                 });
             }
             "extDimensionAccountingFlags" => {
-                let name = child_text(child, "name").unwrap_or("").to_string();
+                let name = super::helpers::edt_child_text(child, "name").unwrap_or("").to_string();
                 ext_dimension_flags.push(Attribute {
                     name,
                     name_en: None,
@@ -542,24 +537,30 @@ fn parse_edt_metadata_object_node(
                     .attribute("uuid")
                     .and_then(|s| parse_uuid(s, "tabular section").ok())
                     .unwrap_or_else(uuid::Uuid::nil);
-                let ts_name = child_text(child, "name").unwrap_or("").to_string();
+                let ts_name =
+                    super::helpers::edt_child_text(child, "name").unwrap_or("").to_string();
                 let mut ts = TabularSection::new(uuid, ts_name);
-                ts.set_use_mode(child_text(child, "use").map(str::to_owned));
+                ts.set_use_mode(super::helpers::edt_child_text(child, "use").map(str::to_owned));
                 let mut cols = Vec::new();
-                for col_node in child
-                    .children()
-                    .filter(|n| n.is_element() && n.tag_name().name() == "attributes")
-                {
+                for col_node in child.children().filter(|n| {
+                    n.is_element()
+                        && n.tag_name().namespace().is_none()
+                        && n.tag_name().name() == "attributes"
+                }) {
                     let col_uuid = col_node
                         .attribute("uuid")
                         .and_then(|s| parse_uuid(s, "tabular section attribute").ok())
                         .unwrap_or_else(uuid::Uuid::nil);
-                    let col_name = child_text(col_node, "name").unwrap_or("").to_string();
-                    let col_type = match find_child(col_node, "type") {
-                        Some(t) => parse_edt_type_description(t)?,
-                        None => AttributeType::Unknown,
-                    };
-                    cols.push(TabularSectionAttribute::new(col_uuid, col_name, col_type));
+                    let col_name =
+                        super::helpers::edt_child_text(col_node, "name").unwrap_or("").to_string();
+                    let parsed_type = parse_edt_effective_type(col_node, "type", "typeExtension")?;
+                    let has_explicit_type = parsed_type.is_some()
+                        || properties.object_belonging == crate::enums::ObjectBelonging::Own;
+                    let col_type = parsed_type.unwrap_or(AttributeType::Unknown);
+                    cols.push(
+                        TabularSectionAttribute::new(col_uuid, col_name, col_type)
+                            .with_explicit_type(has_explicit_type),
+                    );
                 }
                 ts.set_attributes(cols);
                 tabular_sections.push(ts);
@@ -603,6 +604,8 @@ fn parse_edt_metadata_object_node(
     }
 
     let mut mdo = MetadataObject::new(mdo_type, properties.name.clone());
+    mdo.standard_props = properties.standard_props();
+    mdo.inherited_type_attributes = inherited_type_attributes;
     if include_read_properties {
         mdo.read_properties = super::read_properties::parse_edt_read_properties(root);
     }
@@ -1191,5 +1194,165 @@ mod tests {
         assert_eq!(dup_ext_syn.read_properties.synonym_complete, Some(false));
         base_syn.apply_extension_overlay(&dup_ext_syn);
         assert_eq!(base_syn.read_properties.synonym_complete, Some(false));
+    }
+
+    #[test]
+    fn edt_partial_standard_attr_and_dependency_and_inactive_type_extension_overlays() {
+        // 1. Partial codeType=Checked (default Number) onto String(9) derives Number(9,0),
+        //    and reverse codeLength=12 onto String(9) preserves String(12); same for Document numberType.
+        let cat = |body: &str| {
+            parse_catalog_xml(&format!(
+                r#"<m:Catalog xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>C</name>{body}</m:Catalog>"#
+            ))
+            .unwrap()
+        };
+        let mut b = cat("<codeLength>9</codeLength><codeType>String</codeType>");
+        b.apply_extension_overlay(&cat(
+            "<objectBelonging>Adopted</objectBelonging><extension><codeType>Checked</codeType></extension>",
+        ));
+        assert_eq!(
+            b.find_attribute("Код").unwrap().attr_type,
+            AttributeType::Number { precision: 9, scale: 0 }
+        );
+        let mut b2 = cat("<codeLength>9</codeLength><codeType>String</codeType>");
+        b2.apply_extension_overlay(&cat(
+            "<objectBelonging>Adopted</objectBelonging><codeLength>12</codeLength>",
+        ));
+        assert_eq!(
+            b2.find_attribute("Код").unwrap().attr_type,
+            AttributeType::String { length: Some(12) }
+        );
+
+        let doc = |body: &str| {
+            parse_document_xml(&format!(
+                r#"<m:Document xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>D</name>{body}</m:Document>"#
+            ))
+            .unwrap()
+        };
+        let mut d = doc("<numberLength>11</numberLength><numberType>String</numberType>");
+        d.apply_extension_overlay(&doc(
+            "<objectBelonging>Adopted</objectBelonging><extension><numberType>Checked</numberType></extension>",
+        ));
+        assert_eq!(
+            d.find_attribute("Номер").unwrap().attr_type,
+            AttributeType::Number { precision: 11, scale: 0 }
+        );
+
+        // 2. ChartOfCalculationTypes Checked dependenceOnCalculationTypes (DontUse) removes
+        //    both ПериодДействияБазовый and the three dependency tabular sections.
+        let cct = |body: &str| {
+            parse_chart_of_calculation_types_xml(&format!(
+                r#"<m:ChartOfCalculationTypes xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>P</name>{body}</m:ChartOfCalculationTypes>"#
+            ))
+            .unwrap()
+        };
+        let mut p =
+            cct("<dependenceOnCalculationTypes>OnActionPeriod</dependenceOnCalculationTypes>");
+        assert!(p.find_attribute("ПериодДействияБазовый").is_some());
+        assert!(p.find_tabular_section("БазовыеВидыРасчета").is_some());
+        p.apply_extension_overlay(&cct(
+            "<objectBelonging>Adopted</objectBelonging><extension><dependenceOnCalculationTypes>Checked</dependenceOnCalculationTypes></extension>",
+        ));
+        assert!(p.find_attribute("ПериодДействияБазовый").is_none());
+        assert!(p.find_tabular_section("БазовыеВидыРасчета").is_none());
+        assert!(p.find_tabular_section("ВедущиеВидыРасчета").is_none());
+        assert!(p.find_tabular_section("ВытесняющиеВидыРасчета").is_none());
+
+        // 3. Adopted attribute & tabular section column with only inactive typeExtension (<state>None</state>)
+        //    preserve their inherited base types.
+        let mut m = cat(
+            r#"<attributes><name>Flag</name><type><types>Boolean</types></type></attributes>
+               <tabularSections><name>Rows</name><attributes><name>Col</name><type><types>Date</types></type></attributes></tabularSections>"#,
+        );
+        m.apply_extension_overlay(&cat(
+            r#"<objectBelonging>Adopted</objectBelonging>
+               <attributes><name>Flag</name><extension><typeExtension><types><state>None</state><type>String</type></types></typeExtension></extension></attributes>
+               <tabularSections><name>Rows</name><attributes><name>Col</name><extension><typeExtension><types><state>None</state><type>String</type></types></typeExtension></extension></attributes></tabularSections>"#,
+        ));
+        assert_eq!(m.find_attribute("Flag").unwrap().attr_type, AttributeType::Boolean);
+        assert_eq!(
+            m.find_tabular_section("Rows").unwrap().attributes()[0].attr_type(),
+            &AttributeType::Date
+        );
+
+        // 4. Adopted hierarchical catalog activating hierarchyType=Checked (HierarchyFoldersAndItems)
+        //    re-derives `ЭтоГруппа`, and active `codeSeries=Extended` resets `WithinSubordination` -> `WholeCatalog`.
+        let mut h =
+            cat("<hierarchical>true</hierarchical><hierarchyType>HierarchyOfItems</hierarchyType>");
+        h.apply_extension_overlay(&cat(
+            "<objectBelonging>Adopted</objectBelonging><extension><hierarchyType>Checked</hierarchyType></extension>",
+        ));
+        assert_eq!(h.read_properties.hierarchical, Some(true));
+        assert_eq!(h.read_properties.hierarchy_type.as_deref(), Some("HierarchyFoldersAndItems"));
+        assert!(h.find_attribute("ЭтоГруппа").is_some());
+
+        let mut cs = cat(
+            "<hierarchical>true</hierarchical><codeLength>9</codeLength><checkUnique>true</checkUnique><codeSeries>WithinSubordination</codeSeries>",
+        );
+        let cs_ext = cat(
+            "<objectBelonging>Adopted</objectBelonging><extension><codeSeries>Extended</codeSeries></extension>",
+        );
+        assert!(cs_ext.code_series.is_whole());
+        cs.apply_extension_overlay(&cs_ext);
+        assert!(cs.is_find_by_code_safe());
+
+        // 5. Adopted overlay omitting codeSeries preserves base WithinSubordination.
+        let mut cs_keep = cat(
+            "<hierarchical>true</hierarchical><codeLength>9</codeLength><checkUnique>true</checkUnique><codeSeries>WithinSubordination</codeSeries>",
+        );
+        assert!(!cs_keep.is_find_by_code_safe());
+        cs_keep.apply_extension_overlay(&cat("<objectBelonging>Adopted</objectBelonging>"));
+        assert!(!cs_keep.is_find_by_code_safe());
+
+        // 6. Explicitly present empty tags (<hierarchical/>, <codeType/>) never substitute EMF defaults.
+        assert_eq!(cat("<hierarchical/>").read_properties.hierarchical, None);
+        let mut h_base = cat("<hierarchical>true</hierarchical>");
+        h_base.apply_extension_overlay(&cat(
+            "<objectBelonging>Adopted</objectBelonging><extension><hierarchical>Checked</hierarchical></extension><hierarchical/>",
+        ));
+        assert_eq!(h_base.read_properties.hierarchical, Some(true));
+
+        let mut ct_base = cat("<codeLength>9</codeLength><codeType>String</codeType>");
+        ct_base.apply_extension_overlay(&cat(
+            "<objectBelonging>Adopted</objectBelonging><extension><codeType>Checked</codeType></extension><codeType/>",
+        ));
+        assert_eq!(
+            ct_base.find_attribute("Код").unwrap().attr_type,
+            AttributeType::String { length: Some(9) }
+        );
+
+        // 7. Foreign-namespace child elements are ignored and never overwrite base attributes.
+        let mut ns_base =
+            cat("<attributes><name>Flag</name><type><types>Boolean</types></type></attributes>");
+        ns_base.apply_extension_overlay(&cat(
+            r#"<objectBelonging>Adopted</objectBelonging><v:attributes xmlns:v="urn:vendor"><name>Flag</name><extension><typeExtension><types><state>Extended</state><type>String</type></types></typeExtension></extension></v:attributes>"#,
+        ));
+        assert_eq!(ns_base.find_attribute("Flag").unwrap().attr_type, AttributeType::Boolean);
+
+        // 8. Non-hierarchical catalog keeps proven absence of `ЭтоГруппа` after partial hierarchyType overlay.
+        let mut non_hier = cat("<hierarchical>false</hierarchical>");
+        assert!(non_hier.absent_conditional_standard_attribute("ЭтоГруппа"));
+        non_hier.apply_extension_overlay(&cat(
+            "<objectBelonging>Adopted</objectBelonging><extension><hierarchyType>Checked</hierarchyType></extension>",
+        ));
+        assert!(non_hier.absent_conditional_standard_attribute("ЭтоГруппа"));
+        assert!(!non_hier.unknown_conditional_standard_attribute("ЭтоГруппа"));
+
+        // 9. Unknown hierarchyType token never turns `ЭтоГруппа` into proven absence.
+        let mut unk_hier = cat("<hierarchical>true</hierarchical>");
+        unk_hier.apply_extension_overlay(&cat(
+            "<objectBelonging>Adopted</objectBelonging><hierarchyType>Unexpected</hierarchyType>",
+        ));
+        assert!(!unk_hier.absent_conditional_standard_attribute("ЭтоГруппа"));
+
+        // 10. Unknown codeType token never turns a numeric Code into String.
+        let mut unk_code = cat("<codeLength>9</codeLength>");
+        unk_code.apply_extension_overlay(&cat(
+            "<objectBelonging>Adopted</objectBelonging><codeType>Unexpected</codeType>",
+        ));
+        assert_eq!(
+            unk_code.find_attribute("Код").unwrap().attr_type,
+            AttributeType::Number { precision: 9, scale: 0 }
+        );
     }
 }

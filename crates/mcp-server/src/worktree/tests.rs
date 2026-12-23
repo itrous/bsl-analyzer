@@ -390,6 +390,14 @@ fn unreadable_request_retry_keeps_an_unchanged_publication() {
         drop(published);
         // Hold publication permits so periodic reconcile cannot publish before retry_unread runs.
         let busy = [pool.acquire(|| false).unwrap(), pool.acquire(|| false).unwrap()];
+        // Switching from Unreadable `[0xff]` to V8-protected binary is a classification change.
+        let mut v8_payload = bsl_metadata::source_layout::V8_CONTAINER_MAGIC.to_vec();
+        v8_payload.extend_from_slice(&[0x01, 0x00, 0x00, 0x00]);
+        fs::write(&link, &v8_payload).unwrap();
+        assert!(
+            view.retry_unread(path),
+            "retry_unread must notify when an Unreadable file becomes ProtectedBinary"
+        );
         fs::write(&link, "Procedure Fixed()\nEndProcedure\n").unwrap();
         assert!(view.retry_unread(path));
         drop(busy);

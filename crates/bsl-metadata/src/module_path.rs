@@ -125,6 +125,94 @@ pub enum FormModulePath<'a> {
     Object { collection: &'a str, object_name: &'a str, form_name: &'a str, is_edt: bool },
 }
 
+/// Whether `path` lies inside an EDT historical CFE form snapshot directory
+/// (`.../<Collection>/<Obj>/Forms/<Form>/BaseForm/...` or
+/// `.../CommonForms/<Form>/BaseForm/...`, including Russian `Формы`/`ОбщиеФормы`).
+/// Returns `false` for a legitimate form whose own name is `BaseForm` — including
+/// when its owning object happens to be named `Forms` or `CommonForms`
+/// (`.../Catalogs/Forms/Forms/BaseForm/Module.bsl`).
+pub fn is_edt_base_form_path(path: &std::path::Path) -> bool {
+    let normalized = path.to_string_lossy().replace('\\', "/");
+    let parts: Vec<&str> = normalized.split('/').collect();
+    let n = parts.len();
+    if n < 4 {
+        return false;
+    }
+    let is_owner_collection_at = |idx: usize| -> bool {
+        if is_known_collection_dir(parts[idx]) {
+            return true;
+        }
+        let lower = parts[idx].fold_lower();
+        if matches!(lower.as_str(), "tables" | "таблицы" | "cubes" | "кубы") {
+            return idx >= 2 && is_external_data_sources_dir(parts[idx - 2]);
+        }
+        if matches!(lower.as_str(), "dimensiontables" | "таблицыизмерений") {
+            return idx >= 4
+                && is_cubes_dir(parts[idx - 2])
+                && is_external_data_sources_dir(parts[idx - 4]);
+        }
+        false
+    };
+    // BaseForm is a snapshot directory directly inside `<FormName>/BaseForm/<file>`
+    // (or `<FormName>/BaseForm/Help/<lang>.html`). Anchor to the tail so ancestor
+    // checkout directories never hijack inner collections (Invariant 2).
+    //
+    // Mirroring Invariant 4 (right-anchored disambiguation for path-only callers without a
+    // root): when a tail is genuinely ambiguous between a legitimate object/common-module
+    // path (`Catalogs/Forms/Forms/BaseForm/Module.bsl`, `CommonModules/BaseForm/Module.bsl`)
+    // and a snapshot whose own form/owner name collides with `Forms` or a substrate-listed
+    // collection, the active module reading wins so `file_role` agrees with
+    // `parse_module_path` and `parse_form_module_path`.
+    let tail_candidates =
+        [n.checked_sub(2), (n >= 5 && parts[n - 2].eq_ignore_ascii_case("Help")).then_some(n - 3)];
+    tail_candidates.into_iter().flatten().any(|i| {
+        if i < 2 || conventional_of(parts[i]) != Some(Conv::BaseForm) {
+            return false;
+        }
+        // `<OwnerCollection>/<Obj>/Forms/BaseForm/<leaf>` is a legitimate form named
+        // `BaseForm` (including when `<Obj>` itself is `Forms` or `CommonForms`, even if an
+        // ancestor checkout directory above `<OwnerCollection>` is also named like a collection).
+        if is_forms_dir(parts[i - 1]) && i >= 3 && is_owner_collection_at(i - 3) {
+            return false;
+        }
+        if is_forms_dir(parts[i - 2]) {
+            return (i >= 4 && is_owner_collection_at(i - 4)) || i == 2;
+        }
+        if is_common_forms_dir(parts[i - 2]) {
+            // A root checkout directory named `CommonForms` holding an actual `CommonForms/BaseForm/...`
+            // form must keep the active form reading so `file_role` agrees with `parse_form_module_path`.
+            if is_common_forms_dir(parts[i - 1]) {
+                return false;
+            }
+            // Only actual EDT form snapshot files (`Help/*`, `Module.bsl`, `Form.form`,
+            // `Form.oform`, `Form.json`, `Form.bin`) belong in `BaseForm/`. Non-form module
+            // files (`CommandModule.bsl`, `ObjectModule.bsl`, etc.) or `Module.bsl` under
+            // substrate-listed collections (`CommonModules`, `HTTPServices`, `WebServices`,
+            // `IntegrationServices`) belong to active metadata objects named `BaseForm`.
+            let is_form_snapshot_leaf = (i + 3 == n && parts[n - 2].eq_ignore_ascii_case("Help"))
+                || (i + 2 == n
+                    && matches!(
+                        conventional_of(parts[n - 1]),
+                        Some(
+                            Conv::Module
+                                | Conv::FormForm
+                                | Conv::FormOform
+                                | Conv::FormJson
+                                | Conv::FormBin
+                        )
+                    ));
+            if !is_form_snapshot_leaf {
+                return false;
+            }
+            let is_substrate_module = i + 2 == n
+                && conventional_of(parts[n - 1]) == Some(Conv::Module)
+                && is_substrate_listed_dir(parts[i - 1]);
+            return !is_substrate_module;
+        }
+        false
+    })
+}
+
 /// Parse a normalized (`/`-separated) managed/ordinary form module path in either
 /// Designer (`…/Ext/Form/Module.bsl`) or EDT (`CommonForms/F/Module.bsl`,
 /// `<Collection>/<Obj>/Forms/F/Module.bsl`) layout.

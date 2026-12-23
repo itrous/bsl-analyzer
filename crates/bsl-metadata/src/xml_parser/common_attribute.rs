@@ -9,10 +9,11 @@ use crate::error::{MetadataError, Result};
 use crate::metadata_object::AttributeType;
 
 use super::helpers::{
-    child_text, find_child, find_mdo_element, is_edt_mdclass_root, parse_edt_extension_ownership,
+    child_text, edt_child_text, edt_extension_node, edt_extension_prop_active, edt_find_child,
+    find_child, find_mdo_element, is_edt_mdclass_root, parse_edt_extension_ownership,
     parse_object_belonging, parse_xml,
 };
-use super::type_parser::{parse_edt_type_description, parse_type_xml};
+use super::type_parser::{parse_edt_effective_type, parse_type_xml};
 use uuid::Uuid;
 
 pub fn parse_common_attribute_xml(xml: &str) -> Result<CommonAttribute> {
@@ -24,49 +25,54 @@ pub fn parse_common_attribute_xml(xml: &str) -> Result<CommonAttribute> {
                 "No CommonAttribute element found".to_string(),
             ));
         }
-        let name = child_text(root, "name").map(str::trim).unwrap_or("").to_string();
+        let name = edt_child_text(root, "name").map(str::trim).unwrap_or("").to_string();
         if name.is_empty() {
             return Err(MetadataError::InvalidFormat("CommonAttribute without a Name".to_string()));
         }
         let (object_belonging, extended_configuration_object) = parse_edt_extension_ownership(root);
         let is_own = object_belonging == crate::enums::ObjectBelonging::Own;
-        let type_node = find_child(root, "type");
-        let attr_type = match type_node {
-            Some(node) => parse_edt_type_description(node)?,
-            None => AttributeType::Unknown,
-        };
-        // Per `MdClass.xcore` EMF first-literal defaults on Own CommonAttribute:
+        let ext = edt_extension_node(root);
+        let effective_type = parse_edt_effective_type(root, "type", "typeExtension")?;
+        let attr_type_present = effective_type.is_some();
+        let attr_type = effective_type.unwrap_or(AttributeType::Unknown);
+        // Per `MdClass.xcore` EMF first-literal defaults on Own (or active-extension) CommonAttribute:
         // `autoUse=Use`, `dataSeparation=Separate`,
         // `configurationExtensionsSeparation=Separate`, `separatedDataUse=Independently`.
         // Explicitly present empty tags (e.g. `<dataSeparation/>`) stay unknown instead
         // of silently falling back to the omitted-property default.
-        let auto_use = match find_child(root, "autoUse") {
+        let prop_active = |tag: &str| is_own || edt_extension_prop_active(ext, tag);
+        let auto_use = match edt_find_child(root, "autoUse") {
             Some(node) => node.text().map(str::trim) == Some("Use"),
-            None => is_own,
+            None => prop_active("autoUse"),
         };
-        let data_separation_node = find_child(root, "dataSeparation");
-        let data_separation_present = data_separation_node.is_some() || is_own;
+        let data_separation_node = edt_find_child(root, "dataSeparation");
+        let data_separation_active = prop_active("dataSeparation");
+        let data_separation_present = data_separation_node.is_some() || data_separation_active;
         let data_separation = match data_separation_node {
             Some(node) => match node.text().map(str::trim) {
                 Some("Separate") => Some(true),
                 Some("DontUse") => Some(false),
                 _ => None,
             },
-            None if is_own => Some(true),
+            None if data_separation_active => Some(true),
             None => None,
         };
         let configuration_extensions_separation =
-            match find_child(root, "configurationExtensionsSeparation") {
+            match edt_find_child(root, "configurationExtensionsSeparation") {
                 Some(node) => match node.text().map(str::trim) {
                     Some("Separate") => Some(ConfigurationExtensionsSeparation::Separate),
                     Some("DontUse") => Some(ConfigurationExtensionsSeparation::DontUse),
                     _ => None,
                 },
-                None if is_own => Some(ConfigurationExtensionsSeparation::Separate),
+                None if prop_active("configurationExtensionsSeparation") => {
+                    Some(ConfigurationExtensionsSeparation::Separate)
+                }
                 None => None,
             };
-        let separated_data_use_node = find_child(root, "separatedDataUse");
-        let separated_data_use_present = separated_data_use_node.is_some() || is_own;
+        let separated_data_use_node = edt_find_child(root, "separatedDataUse");
+        let separated_data_use_active = prop_active("separatedDataUse");
+        let separated_data_use_present =
+            separated_data_use_node.is_some() || separated_data_use_active;
         let separated_data_use = match separated_data_use_node {
             Some(node) => match node.text().map(str::trim) {
                 Some("Independently") => Some(SeparatedDataUse::Independently),
@@ -75,15 +81,17 @@ pub fn parse_common_attribute_xml(xml: &str) -> Result<CommonAttribute> {
                 }
                 _ => None,
             },
-            None if is_own => Some(SeparatedDataUse::Independently),
+            None if separated_data_use_active => Some(SeparatedDataUse::Independently),
             None => None,
         };
         let mut content = FxHashMap::default();
         let mut unattributed_members = false;
-        for item in root.children().filter(|n| n.is_element() && n.tag_name().name() == "content") {
-            let reference = child_text(item, "metadata").map(str::trim).unwrap_or("");
+        for item in root.children().filter(|n| {
+            n.is_element() && n.tag_name().namespace().is_none() && n.tag_name().name() == "content"
+        }) {
+            let reference = edt_child_text(item, "metadata").map(str::trim).unwrap_or("");
             // In EDT `CommonAttributeContentItem`, `<use>` defaults to `Auto` when omitted.
-            let usage = match child_text(item, "use").map(str::trim) {
+            let usage = match edt_child_text(item, "use").map(str::trim) {
                 Some("Use") => Some(CommonAttributeUse::Use),
                 Some("DontUse") => Some(CommonAttributeUse::DontUse),
                 Some("Auto") | None => Some(CommonAttributeUse::Auto),
@@ -110,7 +118,7 @@ pub fn parse_common_attribute_xml(xml: &str) -> Result<CommonAttribute> {
             object_belonging,
             extended_configuration_object,
             attr_type,
-            attr_type_present: type_node.is_some(),
+            attr_type_present,
             auto_use,
             data_separation,
             data_separation_present,
