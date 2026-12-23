@@ -832,6 +832,7 @@ jobs:
           }
           mcp_server_filters=(
             workspace_cache_
+            drift_classify::tests::
             check_executor_windows_tests
             vector_lifecycle
             saved_path_refresh_
@@ -1081,6 +1082,7 @@ jobs:
             diagnostics_keep_wire_version_and_reject_results_from_before_an_edit
             diagnostics_cancelled_by_writer_requeue_only_current_open_version
             g1_origin_guard_
+            resolve_subsystem_for_file_matches_merged_visible_configuration
           )
           run_tests -p bsl-analyzer --test shared_workspace_backend
           run_tests -p bsl-analyzer --test shared_workspace_backpressure
@@ -1272,7 +1274,7 @@ jobs:
             done
             return "$missing"
           }
-          run_tests -p ide-host-core --lib -- workspace:: editor_view_builds_configuration_from_owner_inputs_and_refreshes_xml
+          run_tests -p ide-host-core --lib -- workspace:: worktree::tests:: editor_view_builds_configuration_from_owner_inputs_and_refreshes_xml
 
   windows-build:
     name: Windows build artifacts

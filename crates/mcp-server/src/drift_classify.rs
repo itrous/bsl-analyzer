@@ -478,7 +478,7 @@ mod tests {
         use std::time::{Duration, UNIX_EPOCH};
 
         let tmp = stdx::test_temp::tempdir().unwrap();
-        let d = tmp.path().join("CommonForms/F");
+        let d = tmp.path().canonicalize().unwrap().join("CommonForms/F");
         std::fs::create_dir_all(&d).unwrap();
         let b = d.join("Form.oform");
         let j = d.join("FORM.JSON");

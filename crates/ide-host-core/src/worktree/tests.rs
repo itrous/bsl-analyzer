@@ -8,6 +8,12 @@ struct Stand {
     project: WorktreeProject,
 }
 
+/// The spelling the host catalogs a root under. On Windows `canonicalize` answers
+/// a `\\?\` path, which never equals the one `tempdir` returned.
+fn canonical_root(dir: &tempfile::TempDir) -> PathBuf {
+    dir.path().canonicalize().unwrap()
+}
+
 fn write(path: &Path, contents: impl AsRef<[u8]>) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, contents).unwrap();
@@ -15,7 +21,7 @@ fn write(path: &Path, contents: impl AsRef<[u8]>) {
 
 fn fixture() -> Stand {
     let dir = stdx::test_temp::tempdir().unwrap();
-    let root = dir.path();
+    let root = &canonical_root(&dir);
     for config in ["base", "old", "new"] {
         write(
             &root.join(config).join("Configuration.xml"),
@@ -69,7 +75,7 @@ exclude = ["old/private"]
 fn role_mismatch_symlink_metadata_is_skipped() {
     use std::os::unix::fs::symlink;
     let stand = fixture();
-    let root = stand.dir.path().join("new");
+    let root = canonical_root(&stand.dir).join("new");
     write(&root.join("descriptor.txt"), "<Catalog/>");
     symlink("../descriptor.txt", root.join("Catalogs/Phantom.xml")).unwrap();
     let local = prepare(&stand);
@@ -81,7 +87,7 @@ fn role_mismatch_symlink_metadata_is_skipped() {
 #[test]
 fn cyclic_symlink_does_not_abort_worktree_prepare() {
     let stand = fixture();
-    let root = stand.dir.path().join("new");
+    let root = canonical_root(&stand.dir).join("new");
     std::os::unix::fs::symlink("Loop.bsl", root.join("Loop.bsl")).unwrap();
     let local = prepare(&stand);
     assert!(local.file_id(&root.join("body.bsl")).is_some());
@@ -90,7 +96,7 @@ fn cyclic_symlink_does_not_abort_worktree_prepare() {
 #[test]
 fn refresh_child_under_a_file_replacement_does_not_fail() {
     let stand = fixture();
-    let sub = stand.dir.path().join("new/sub");
+    let sub = canonical_root(&stand.dir).join("new/sub");
     write(&sub.join("A.bsl"), "Procedure A()\nEndProcedure");
     let mut backend = prepare(&stand);
     fs::remove_dir_all(&sub).unwrap();
@@ -103,19 +109,19 @@ fn refresh_child_under_a_file_replacement_does_not_fail() {
         || false,
     )
     .unwrap();
-    assert!(backend.file_id(&stand.dir.path().join("new/body.bsl")).is_some());
+    assert!(backend.file_id(&canonical_root(&stand.dir).join("new/body.bsl")).is_some());
 }
 
 #[cfg(unix)]
 #[test]
 fn excluded_dangling_link_does_not_abort_worktree_prepare() {
     let stand = fixture();
-    let path = stand.dir.path().join("new/private");
+    let path = canonical_root(&stand.dir).join("new/private");
     fs::remove_dir_all(&path).unwrap();
     std::os::unix::fs::symlink("missing", &path).unwrap();
     assert!(stand.project.project.is_source_excluded(&path));
     let local = prepare(&stand);
-    assert!(local.file_id(&stand.dir.path().join("new/body.bsl")).is_some());
+    assert!(local.file_id(&canonical_root(&stand.dir).join("new/body.bsl")).is_some());
 }
 
 fn prepare(stand: &Stand) -> WorkspaceBackend {
@@ -138,7 +144,7 @@ fn refresh(backend: &mut WorkspaceBackend, stand: &Stand, path: &Path) -> Publis
 #[test]
 fn worktree_replaces_whole_roots_and_metadata_without_rereading_the_owner() {
     let stand = fixture();
-    let root = stand.dir.path();
+    let root = &canonical_root(&stand.dir);
     let snapshot = stand.owner.snapshot();
     let shared = root.join("base/common.bsl");
     fs::remove_file(&shared).unwrap();
@@ -171,7 +177,7 @@ fn worktree_replaces_whole_roots_and_metadata_without_rereading_the_owner() {
 #[test]
 fn worktree_changes_preserve_unreadable_members_and_editor_close_restores_disk() {
     let stand = fixture();
-    let root = stand.dir.path();
+    let root = &canonical_root(&stand.dir);
     let mut local = prepare(&stand);
     let path = root.join("new/body.bsl");
     let id = local.file_id(&path).unwrap();
@@ -211,7 +217,7 @@ fn worktree_changes_preserve_unreadable_members_and_editor_close_restores_disk()
 #[test]
 fn worktree_replay_only_exposes_shared_versions_and_rejects_journal_gaps() {
     let mut stand = fixture();
-    let root = stand.dir.path();
+    let root = &canonical_root(&stand.dir);
     let mut local = prepare(&stand);
     let common = root.join("base/common.bsl");
     let old = root.join("old/body.bsl");
@@ -286,7 +292,7 @@ fn worktree_reservation_precedes_growth_and_cancelled_seeds_are_discarded() {
     )
     .is_err());
     let mut local = prepare(&stand);
-    let path = stand.dir.path().join("new/added.bsl");
+    let path = canonical_root(&stand.dir).join("new/added.bsl");
     write(&path, "new");
     let mut limit = None;
     let denied = WorktreeBackend::refresh(
@@ -309,7 +315,7 @@ fn worktree_reservation_precedes_growth_and_cancelled_seeds_are_discarded() {
 #[test]
 fn worktree_ordinary_form_fingerprints_and_reseed_follow_only_the_selected_root() {
     let stand = fixture();
-    let root = stand.dir.path();
+    let root = &canonical_root(&stand.dir);
     let bin = root.join("new/CommonForms/Local/Ext/Form.bin");
     write(&bin, "first");
     write(&root.join("old/CommonForms/Local/Ext/Form.bin"), "owner");
@@ -351,7 +357,7 @@ fn worktree_ordinary_form_fingerprints_and_reseed_follow_only_the_selected_root(
 #[test]
 fn worktree_lazy_reads_in_editor_and_reference_batches_keep_the_pinned_binding() {
     let stand = fixture();
-    let root = stand.dir.path();
+    let root = &canonical_root(&stand.dir);
     let local = prepare(&stand);
     let path = root.join("new/body.bsl");
     let id = local.file_id(&path).unwrap();
@@ -372,8 +378,8 @@ fn worktree_lazy_reads_in_editor_and_reference_batches_keep_the_pinned_binding()
 fn worktree_shared_lazy_read_cannot_follow_a_retargeted_file_outside_its_root() {
     let stand = fixture();
     let local = prepare(&stand);
-    let common = stand.dir.path().join("base/common.bsl");
-    let hidden = stand.dir.path().join("old/vanished.bsl");
+    let common = canonical_root(&stand.dir).join("base/common.bsl");
+    let hidden = canonical_root(&stand.dir).join("old/vanished.bsl");
     // Matching bytes would pass the ordinary revision guard.
     write(&hidden, "common");
     fs::remove_file(&common).unwrap();
@@ -387,7 +393,7 @@ fn worktree_shared_lazy_read_cannot_follow_a_retargeted_file_outside_its_root() 
 #[cfg(unix)]
 fn worktree_internal_directory_alias_keeps_one_body_and_tracks_physical_events() {
     let stand = fixture();
-    let root = stand.dir.path().join("new");
+    let root = canonical_root(&stand.dir).join("new");
     let actual = root.join("storage/Ext/Module.bsl");
     write(&actual, "initial");
     write(&root.join("CommonModules/Shared.xml"), "<CommonModule/>");
@@ -415,10 +421,13 @@ fn worktree_reseed_reuses_the_root_handle_pinned_before_the_first_snapshot() {
     let stand = fixture();
     let catalog = WorkspaceCatalog::new();
     let reader = WorktreeBackend::pin(&catalog, &stand.project).unwrap();
-    let path = stand.dir.path().join("new");
-    if let Err(error) = fs::rename(&path, stand.dir.path().join("previous")) {
+    let path = canonical_root(&stand.dir).join("new");
+    if let Err(error) = fs::rename(&path, canonical_root(&stand.dir).join("previous")) {
         // Windows may prevent renaming the directory for as long as it is pinned.
-        assert!(cfg!(windows) && error.kind() == io::ErrorKind::PermissionDenied, "{error}");
+        // The refusal is an access denial or a sharing violation (32).
+        let pinned =
+            error.kind() == io::ErrorKind::PermissionDenied || error.raw_os_error() == Some(32);
+        assert!(cfg!(windows) && pinned, "{error}");
         reader.validate_binding().unwrap();
         return;
     }
@@ -464,7 +473,7 @@ fn worktree_edt_form_oform_refresh_invalidates_ordinary_sidecar_and_keeps_snapsh
     // 1. Touching Form.oform (mtime only) under Russian `ОбщиеФормы` does NOT invalidate the
     //    existing snapshot BEFORE refresh, and DOES trigger refresh + Stale AFTER refresh.
     let s = fixture();
-    let r = s.dir.path().join("new");
+    let r = canonical_root(&s.dir).join("new");
     fs::remove_file(r.join("Configuration.xml")).unwrap();
     write(
         &r.join("Configuration/Configuration.mdo"),
@@ -509,7 +518,7 @@ fn worktree_edt_form_oform_refresh_invalidates_ordinary_sidecar_and_keeps_snapsh
     //    (even when Form.form did not exist at prepare time and appears later on disk),
     //    and must never hijack an archived duplicate under `archive/Catalogs/C`.
     let s2 = fixture();
-    let root = s2.dir.path().join("new");
+    let root = canonical_root(&s2.dir).join("new");
     fs::remove_file(root.join("Configuration.xml")).unwrap();
     write(
         &root.join("Configuration/Configuration.mdo"),
@@ -573,7 +582,7 @@ fn worktree_edt_form_oform_refresh_invalidates_ordinary_sidecar_and_keeps_snapsh
 
     // 3. Shared-base Designer object commands stay readable in a prepared worktree.
     let dir = stdx::test_temp::tempdir().unwrap();
-    let root3 = dir.path();
+    let root3 = &canonical_root(&dir);
     for config in ["base", "old", "new"] {
         write(
             &root3.join(config).join("Configuration.xml"),
@@ -626,7 +635,7 @@ fn worktree_edt_form_oform_refresh_invalidates_ordinary_sidecar_and_keeps_snapsh
     // 4. Adopted EDT form keeps base form attributes in a frozen worktree even after
     //    the base Form.form is deleted on disk without a refresh.
     let dir4 = stdx::test_temp::tempdir().unwrap();
-    let root4 = dir4.path();
+    let root4 = &canonical_root(&dir4);
     for config in ["base", "old", "new"] {
         write(
             &root4.join(config).join("Configuration/Configuration.mdo"),
@@ -695,7 +704,7 @@ fn worktree_edt_form_oform_refresh_invalidates_ordinary_sidecar_and_keeps_snapsh
     // 5. Catalog literally named `CommonModules` must not bypass worktree snapshot boundaries,
     //    and shared-base DocumentJournal EDT owner `.mdo` must preserve form UUIDs.
     let dir5 = stdx::test_temp::tempdir().unwrap();
-    let root5 = dir5.path();
+    let root5 = &canonical_root(&dir5);
     for config in ["base", "old", "new"] {
         write(
             &root5.join(config).join("Configuration/Configuration.mdo"),
@@ -766,7 +775,7 @@ fn worktree_edt_form_oform_refresh_invalidates_ordinary_sidecar_and_keeps_snapsh
     {
         use std::os::unix::fs::PermissionsExt;
         let s6 = fixture();
-        let r6 = s6.dir.path().join("new");
+        let r6 = canonical_root(&s6.dir).join("new");
         fs::remove_file(r6.join("Configuration.xml")).unwrap();
         write(
             &r6.join("Configuration/Configuration.mdo"),
@@ -798,7 +807,7 @@ fn worktree_edt_form_oform_refresh_invalidates_ordinary_sidecar_and_keeps_snapsh
     // 7. Localized Russian EDT owner dir (`Справочники/J/J.mdo`) preserves form UUID in
     //    shared-base worktree, and nested `archive/ОбщиеФормы/F/Form.oform` refreshes properly.
     let s7 = fixture();
-    let r7 = s7.dir.path().join("new");
+    let r7 = canonical_root(&s7.dir).join("new");
     fs::remove_file(r7.join("Configuration.xml")).unwrap();
     write(
         &r7.join("Configuration/Configuration.mdo"),
@@ -837,7 +846,7 @@ fn worktree_edt_form_oform_refresh_invalidates_ordinary_sidecar_and_keeps_snapsh
     .ordinary_dialog_known());
 
     let dir8 = stdx::test_temp::tempdir().unwrap();
-    let root8 = dir8.path();
+    let root8 = &canonical_root(&dir8);
     for config in ["base", "old", "new"] {
         write(
             &root8.join(config).join("Configuration/Configuration.mdo"),
@@ -894,7 +903,7 @@ fn worktree_edt_form_oform_refresh_invalidates_ordinary_sidecar_and_keeps_snapsh
 
     // 8. Localized Russian `ОбщиеКоманды` stays readable in shared-base worktree.
     let dir9 = stdx::test_temp::tempdir().unwrap();
-    let root9 = dir9.path();
+    let root9 = &canonical_root(&dir9);
     for config in ["base", "old", "new"] {
         write(
             &root9.join(config).join("Configuration.xml"),
