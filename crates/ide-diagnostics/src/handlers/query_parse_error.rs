@@ -555,14 +555,22 @@ mod tests {
         let code = r#"
 Процедура Тест(ТекстЗапроса)
     Позиция = СтрНайти(ТекстЗапроса, "УНИЧТОЖИТЬ");
+    Позиция2 = СтрНайти(ТекстЗапроса, "УНИЧТОЖИТЬ // ВТ; конец");
     Запрос.Текст = "УНИЧТОЖИТЬ ВТ_Заезды ВТ_Выезды";
+    Запрос2.Текст = "УНИЧТОЖИТЬ (ВТ)";
 КонецПроцедуры
 "#;
         check_diagnostics_snapshot_for(
             code,
             DiagnosticCode::QueryParseError,
             expect![[r#"
-            QueryParseError @ 4:42..4:51
+            QueryParseError @ 5:42..5:51
+              message: Не разобран остаток текста запроса
+              severity: Warning
+            QueryParseError @ 6:33..6:34
+              message: Ожидалось имя таблицы после 'УНИЧТОЖИТЬ' / 'DROP'
+              severity: Warning
+            QueryParseError @ 6:34..6:37
               message: Не разобран остаток текста запроса
               severity: Warning"#]],
         );

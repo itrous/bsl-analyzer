@@ -11,9 +11,7 @@ pub(crate) fn looks_like_sdbl(s: &str) -> bool {
     match upper_first.as_str() {
         // Code that edits query texts searches for the bare keyword; alone it is a search
         // string or a piece of a query, not a query.
-        "DROP" | "УНИЧТОЖИТЬ" => {
-            rest.split(';').any(|part| !split_first_significant_word(part).0.is_empty())
-        }
+        "DROP" | "УНИЧТОЖИТЬ" => has_content_after_drop(rest),
         "SELECT" | "ВЫБРАТЬ" => has_sdbl_keyword(s),
         _ => false,
     }
@@ -59,33 +57,45 @@ fn is_word_boundary(b: u8) -> bool {
     b.is_ascii_whitespace() || matches!(b, b',' | b';' | b'(' | b')' | b'.')
 }
 
-/// The first word outside comments and the text after it.
-fn split_first_significant_word(s: &str) -> (&str, &str) {
-    let mut remaining = s;
-
+/// Skips leading whitespace and SDBL `//` line comments.
+fn skip_sdbl_trivia(mut remaining: &str) -> &str {
     loop {
         remaining = remaining.trim_start();
-
-        if remaining.is_empty() {
-            return ("", "");
-        }
-
         if remaining.starts_with("//") {
             match remaining.find('\n') {
-                Some(pos) => {
-                    remaining = &remaining[pos + 1..];
-                    continue;
-                }
-                None => return ("", ""),
+                Some(pos) => remaining = &remaining[pos + 1..],
+                None => return "",
             }
+        } else {
+            return remaining;
         }
-
-        let word_end = remaining
-            .find(|c: char| c.is_whitespace() || c == '(' || c == ',' || c == ';')
-            .unwrap_or(remaining.len());
-
-        return remaining.split_at(word_end);
     }
+}
+
+/// Whether anything besides whitespace, `//` comments and `;` batch separators follows
+/// `DROP` / `УНИЧТОЖИТЬ`.
+fn has_content_after_drop(mut remaining: &str) -> bool {
+    loop {
+        remaining = skip_sdbl_trivia(remaining);
+        match remaining.strip_prefix(';') {
+            Some(after) => remaining = after,
+            None => return !remaining.is_empty(),
+        }
+    }
+}
+
+/// The first word outside comments and the text after it.
+fn split_first_significant_word(s: &str) -> (&str, &str) {
+    let remaining = skip_sdbl_trivia(s);
+    if remaining.is_empty() {
+        return ("", "");
+    }
+
+    let word_end = remaining
+        .find(|c: char| c.is_whitespace() || c == '(' || c == ',' || c == ';')
+        .unwrap_or(remaining.len());
+
+    remaining.split_at(word_end)
 }
 
 pub(crate) fn extract_string_content(node: &SyntaxNode) -> Option<String> {
