@@ -221,10 +221,41 @@ fn sweep_stale(temp: &Path, own_root: &Path, prefix: &str, now: SystemTime, max_
         }
         let Ok(modified) = entry.metadata().and_then(|meta| meta.modified()) else { continue };
         if now.duration_since(modified).is_ok_and(|age| age > max_age) {
-            let _ = std::fs::remove_dir_all(&path);
+            if let Err(err) = std::fs::remove_dir_all(&path) {
+                if err.kind() == ErrorKind::PermissionDenied {
+                    make_tree_removable(&path);
+                    let _ = std::fs::remove_dir_all(&path);
+                }
+            }
         }
     }
 }
+
+#[cfg(unix)]
+fn make_tree_removable(root: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(path) = stack.pop() {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            if meta.permissions().mode() & 0o700 != 0o700 {
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
+            }
+            if let Ok(entries) = std::fs::read_dir(&path) {
+                for entry in entries.flatten() {
+                    stack.push(entry.path());
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn make_tree_removable(_root: &Path) {}
 
 #[cfg(test)]
 mod tests {
@@ -403,6 +434,25 @@ mod tests {
         sweep_stale(&temp, &own, PREFIX, now + 2 * STALE_AFTER, STALE_AFTER);
         assert!(!sibling.exists(), "a sibling older than the limit goes");
         assert!(own.exists() && other.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sweep_removes_stale_sibling_with_unreadable_subdir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = unique_dir("sweep-locked");
+        let own = temp.join(format!("{PREFIX}own"));
+        let sibling = temp.join(format!("{PREFIX}sibling"));
+        let locked = sibling.join("locked");
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(locked.join("file.bsl"), "").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let now = SystemTime::now();
+        sweep_stale(&temp, &own, PREFIX, now + 2 * STALE_AFTER, STALE_AFTER);
+        assert!(!sibling.exists(), "a stale sibling with chmod 000 subdir must be cleaned");
     }
 
     // Roots outlive their process, so a later process can get the same pid and find the old root.
