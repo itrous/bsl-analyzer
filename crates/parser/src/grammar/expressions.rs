@@ -24,11 +24,18 @@ const CROSS_LINE_PROPERTY_NAME_TOKENS: TokenSet = TokenSet::new(&[
     T![KwNew],
 ]);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PostfixEnd {
+    Call,
+    Index,
+    Other,
+}
+
 pub fn expression(p: &mut Parser) {
     p.nested(or_expr);
 }
 
-pub fn postfix_expression_for_assignment(p: &mut Parser) -> bool {
+pub(super) fn postfix_expression_for_assignment(p: &mut Parser) -> PostfixEnd {
     postfix_expr_with_call_info(p)
 }
 
@@ -184,13 +191,14 @@ fn postfix_expr(p: &mut Parser) {
 /// placement under which `а.б[0].в` binds left to right as written.
 ///
 /// Provenance: `docs/legal/bsl-clean-room-slice-b3.md`, finding D10.
-fn postfix_expr_with_call_info(p: &mut Parser) -> bool {
+fn postfix_expr_with_call_info(p: &mut Parser) -> PostfixEnd {
+    let start = p.token_pos();
     let mut postfix_after_constructor = p.at(T![KwNew]);
     let Some(mut lhs) = primary_expr(p) else {
-        return false;
+        return PostfixEnd::Other;
     };
 
-    let mut is_valid_statement = false;
+    let mut end = PostfixEnd::Other;
 
     loop {
         p.check_iteration_limit();
@@ -231,7 +239,7 @@ fn postfix_expr_with_call_info(p: &mut Parser) -> bool {
                 if at_property_name && !is_orphaned_declaration {
                     p.bump();
                     lhs = m.complete(p, NodeKind::FieldExpr);
-                    is_valid_statement = false;
+                    end = PostfixEnd::Other;
                 } else {
                     p.error_custom_no_bump("ожидалось имя свойства после '.'");
                     m.complete(p, NodeKind::FieldExpr);
@@ -248,14 +256,14 @@ fn postfix_expr_with_call_info(p: &mut Parser) -> bool {
                 });
                 p.expect(T![RBracket]);
                 lhs = m.complete(p, NodeKind::IndexExpr);
-                is_valid_statement = true;
+                end = PostfixEnd::Index;
             }
             Some(T![LParen]) => {
                 let m = lhs.precede(p);
                 postfix_after_constructor = false;
                 arg_list(p);
                 lhs = m.complete(p, NodeKind::CallExpr);
-                is_valid_statement = true;
+                end = PostfixEnd::Call;
             }
             Some(
                 T![PreInsert]
@@ -270,7 +278,8 @@ fn postfix_expr_with_call_info(p: &mut Parser) -> bool {
         }
     }
 
-    is_valid_statement
+    p.note_chain_end(start, end == PostfixEnd::Call, p.at(T![Eq]));
+    end
 }
 
 fn primary_expr(p: &mut Parser) -> Option<CompletedMarker> {
@@ -410,26 +419,7 @@ fn new_expr(p: &mut Parser) -> CompletedMarker {
 /// one consumes it and loops; a rule giving up in front of one has to leave
 /// it for that loop.
 fn continues_the_surrounding_expression(p: &Parser) -> bool {
-    matches!(
-        p.current(),
-        Some(
-            T![KwOr]
-                | T![KwAnd]
-                | T![Eq]
-                | T![Neq]
-                | T![Lt]
-                | T![Le]
-                | T![Gt]
-                | T![Ge]
-                | T![Plus]
-                | T![Minus]
-                | T![Star]
-                | T![Slash]
-                | T![Percent]
-                | T![Dot]
-                | T![LBracket]
-        )
-    )
+    p.at_ts(EXPRESSION_BINARY_OR_MEMBER_OPS)
 }
 
 fn ternary_expr(p: &mut Parser) -> CompletedMarker {
@@ -530,7 +520,7 @@ pub(super) fn inline_directives(p: &mut Parser) {
     while at_inline_directive(p) {
         p.check_iteration_limit();
         if p.at(T![PreIf]) {
-            super::torn_preprocessor_if(p);
+            super::torn_preprocessor_if(p, true);
         } else if p.at_torn_if_end() {
             super::torn_preprocessor_if_end(p);
         } else if p.at(T![PreDelete]) {
@@ -599,46 +589,17 @@ fn continue_across_inline_directives(p: &mut Parser) -> bool {
 /// An unclosed removal gives no answer: nothing stands behind it, and the
 /// markers stay with the rule for statement boundaries.
 fn at_inline_directives_before(p: &Parser, continues: impl Fn(Sig) -> bool) -> bool {
-    let mut n = 0;
     let mut open = p.open_inline_inserts();
     let mut torn = Vec::new();
-    loop {
-        if let Some(resume) = p.torn_if_skip(n, &mut torn) {
-            n = resume;
-            continue;
-        }
-        match p.nth(n) {
-            Some(T![PreInsert]) => {
-                open += 1;
-                n += 1;
-            }
-            Some(T![PreEndInsert]) if open > 0 => {
-                open -= 1;
-                n += 1;
-            }
-            Some(T![PreDelete]) => loop {
-                n += 1;
-                match p.nth(n) {
-                    Some(T![PreEndDelete]) => {
-                        n += 1;
-                        break;
-                    }
-                    Some(_) => {}
-                    None => return false,
-                }
-            },
-            Some(next) if n > 0 => return continues(next),
-            _ => return false,
-        }
-    }
+    let Some(n) = p.skip_inline_directives_at(0, &mut open, &mut torn) else {
+        return false;
+    };
+    n > 0 && p.nth(n).is_some_and(continues)
 }
 
-/// Tokens that carry on an expression from after its operand and that no
-/// statement begins with: operators, postfix openers, the punctuation of an
-/// enclosing list or group, and the words ending a statement header. The words
-/// ending a block are not here: a statement ends in front of them, and a
-/// marker there stands between statements.
-const TORN_EXPRESSION_CONTINUATION: TokenSet = TokenSet::new(&[
+/// Binary operators and non-call postfix openers that carry on an expression
+/// without starting a call argument list.
+const EXPRESSION_BINARY_OR_MEMBER_OPS: TokenSet = TokenSet::new(&[
     T![KwOr],
     T![KwAnd],
     T![Eq],
@@ -654,14 +615,25 @@ const TORN_EXPRESSION_CONTINUATION: TokenSet = TokenSet::new(&[
     T![Percent],
     T![Dot],
     T![LBracket],
-    T![LParen],
+]);
+
+/// Operators and postfix openers that carry on an expression after an operand.
+pub(super) const EXPRESSION_CONTINUATION_OPS: TokenSet =
+    EXPRESSION_BINARY_OR_MEMBER_OPS.union(TokenSet::new(&[T![LParen]]));
+
+/// Tokens that carry on an expression from after its operand and that no
+/// statement begins with: operators, postfix openers, the punctuation of an
+/// enclosing list or group, and the words ending a statement header. The words
+/// ending a block are not here: a statement ends in front of them, and a
+/// marker there stands between statements.
+const TORN_EXPRESSION_CONTINUATION: TokenSet = EXPRESSION_CONTINUATION_OPS.union(TokenSet::new(&[
     T![RParen],
     T![RBracket],
     T![Comma],
     T![KwThen],
     T![KwDo],
     T![KwTo],
-]);
+]));
 
 /// A removed block inside an expression: kept whole and verbatim, and taken
 /// without group tracking because its brackets no longer exist in the module.

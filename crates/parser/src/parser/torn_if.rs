@@ -34,6 +34,9 @@ pub(crate) struct Conditional {
     /// the first token after its header to the directive that ends it. `None`
     /// when no condition holds and there is no `#Иначе`.
     pub(crate) active: Option<(usize, usize)>,
+    /// Whether the group has an `#Иначе` branch (so no environment skips the
+    /// whole group).
+    pub(crate) has_else: bool,
 }
 
 /// One branch: where its code starts and ends, and whether it is taken.
@@ -91,8 +94,9 @@ pub(crate) fn conditionals(kind: impl Fn(usize) -> Option<Sig>) -> Vec<Condition
             let whole = walk(&kind, branch.body, &mut blocks, &decided, &by_open, 0);
             whole && blocks.is_empty()
         });
+        let has_else = clauses.iter().any(|&at| kind(at) == Some(T![PreElse]));
         by_open.insert(start, decided.len());
-        decided.push(Conditional { open: start, close, balanced, active });
+        decided.push(Conditional { open: start, close, balanced, active, has_else });
     }
     decided.sort_unstable_by_key(|group| group.open);
     decided
