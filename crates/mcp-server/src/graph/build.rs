@@ -1372,11 +1372,12 @@ impl GraphState {
                 Ok(result) => result,
                 Err(error)
                     if error.reason == LoadFailureReason::TransientRefusal
-                        && self.observation() > coherence_cutoff =>
+                        && self.observation() > coherence_cutoff
+                        && incremental_coherence.is_some() =>
                 {
                     let coherence = incremental_coherence
                         .take()
-                        .unwrap_or(BuildCoherence { cursor: None, cutoff: coherence_cutoff });
+                        .expect("incremental coherence was checked above");
                     apply_patch_candidate(
                         self, &project, &pre, &patch, &meta, &db_path, &plan, coherence,
                     )?
@@ -2463,7 +2464,7 @@ fn build_candidate(
             Err(error) => {
                 if error.reason == LoadFailureReason::TransientRefusal && pending.resumable {
                     *lock_recover(&graph.pending_candidate) = Some(pending);
-                } else {
+                } else if !pending.resumable {
                     remove_candidate_files(candidate);
                 }
                 return Err(error);
@@ -2754,7 +2755,7 @@ fn resume_pending_full_candidate(
             let kept = error.reason == LoadFailureReason::TransientRefusal && pending.resumable;
             if kept {
                 *lock_recover(&graph.pending_candidate) = Some(pending);
-            } else {
+            } else if !pending.resumable {
                 remove_candidate_files(&pending.path);
             }
             emit_pending_resume_result(
@@ -3238,16 +3239,26 @@ fn apply_patch_candidate(
 ) -> Result<PatchApplication, LoadFailure> {
     let started = std::time::Instant::now();
     let deadline = started + INCREMENTAL_CANDIDATE_BUDGET;
+    let mut discarded = false;
     let result = apply_patch_candidate_inner(
-        graph, project, universe, patch, meta, db_path, plan, coherence, deadline,
+        graph,
+        project,
+        universe,
+        patch,
+        meta,
+        db_path,
+        plan,
+        coherence,
+        deadline,
+        &mut discarded,
     );
     let outcome = match &result {
         Ok(_) => "published",
         Err(failure) if failure.reason == LoadFailureReason::TransientRefusal => {
-            if lock_recover(&graph.pending_candidate).is_some() {
-                "candidate_pending"
-            } else {
+            if discarded {
                 "discarded"
+            } else {
+                "candidate_pending"
             }
         }
         Err(_) => "failed",
@@ -3286,6 +3297,7 @@ fn apply_patch_candidate_inner(
     plan: &PatchPlan,
     coherence: BuildCoherence,
     deadline: std::time::Instant,
+    discarded: &mut bool,
 ) -> Result<PatchApplication, LoadFailure> {
     use rusqlite::backup::{Backup, StepResult};
 
@@ -3354,8 +3366,7 @@ fn apply_patch_candidate_inner(
             let marker = std::fs::read_to_string(candidate_marker_path(&candidate))
                 .ok()
                 .and_then(|text| serde_json::from_str::<CandidateMarker>(&text).ok());
-            if !matches!(marker, Some(marker) if marker.format == crate::graph_db::SCHEMA_VERSION && marker.base.as_deref() == base)
-            {
+            if !matches!(marker, Some(marker) if marker.format <= crate::graph_db::SCHEMA_VERSION) {
                 return Err(LoadFailure::operation(format!(
                     "an unrelated graph replacement is at {}; it is neither used nor overwritten",
                     candidate.display()
@@ -3549,7 +3560,8 @@ fn apply_patch_candidate_inner(
                 Err(error) => {
                     if error.reason == LoadFailureReason::TransientRefusal && pending.resumable {
                         *lock_recover(&graph.pending_candidate) = Some(pending);
-                    } else {
+                    } else if !pending.resumable {
+                        *discarded = true;
                         remove_candidate_files(&candidate);
                     }
                     return Err(error);
@@ -3599,6 +3611,7 @@ fn apply_patch_candidate_inner(
                                 "workspace changed while the private graph candidate was prepared; catch-up remains pending",
                             ));
                         }
+                        *discarded = true;
                         remove_candidate_files(&candidate);
                         return Err(LoadFailure::refused(
                             "workspace changed while the private graph candidate was prepared; private candidate discarded",
@@ -6424,6 +6437,134 @@ mod tests {
     }
 
     #[test]
+    fn a_budget_straddled_patch_keeps_its_resumable_candidate_for_the_next_load() {
+        const SERVER: &str = "CommonModules/Сервер/Ext/Module.bsl";
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        sample_workspace(root);
+        let hub = crate::graph::test_support::manual_workspace_hub(root);
+        let hook_hub = hub.clone();
+        let hook_root = root.to_path_buf();
+        let graph = GraphState::for_workspace(root.to_path_buf())
+            .with_change_hub(hub.clone())
+            .with_patch_precommit_hook_for_test(Arc::new(move |_| {
+                write(
+                    &hook_root,
+                    SERVER,
+                    "&НаСервере\nФункция Считать() Экспорт\nВозврат 3;\nКонецФункции",
+                );
+                hook_hub.deliver_modified_for_test(&hook_root.join(SERVER));
+            }));
+        graph.ensure_loading();
+        wait_ready(&graph);
+        assert_eq!(graph.full_builds_started.load(Ordering::SeqCst), 1);
+
+        write(root, SERVER, "&НаСервере\nФункция Считать() Экспорт\nВозврат 2;\nКонецФункции");
+        hub.deliver_modified_for_test(&root.join(SERVER));
+        graph.inject_next_patch_budget_for_test();
+        graph.yield_next_catchup_step_for_test();
+        match graph.try_incremental_reload(root, 2, hub.seq()) {
+            PublishAttemptOutcome::Refused(failure) => {
+                assert_eq!(failure.reason, LoadFailureReason::TransientRefusal);
+            }
+            _ => panic!("the yielded catch-up must keep its private candidate pending"),
+        }
+        let candidate = graph.cache().unwrap().graph_candidate_path();
+        assert!(lock_recover(&graph.pending_candidate).is_some());
+        assert!(candidate.exists(), "a resumable private candidate must remain on disk");
+
+        graph.run_load(true);
+        assert_eq!(graph.full_builds_started.load(Ordering::SeqCst), 1);
+        assert_eq!(stored_revision(&graph_db_path(root)), 2);
+        hub.shutdown();
+    }
+
+    #[test]
+    fn a_stale_candidate_from_an_earlier_publication_is_replaced_by_a_private_patch() {
+        const SERVER: &str = "CommonModules/Сервер/Ext/Module.bsl";
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        sample_workspace(root);
+        let hub = crate::graph::test_support::manual_workspace_hub(root);
+        let graph = GraphState::for_workspace(root.to_path_buf()).with_change_hub(hub.clone());
+        graph.ensure_loading();
+        wait_ready(&graph);
+
+        let db = graph_db_path(root);
+        let candidate = graph.cache().unwrap().graph_candidate_path();
+        fs::copy(&db, &candidate).unwrap();
+        let format = crate::graph_db::SCHEMA_VERSION;
+        fs::write(
+            candidate_marker_path(&candidate),
+            format!(r#"{{"format":{format},"base":"earlier-publication","complete":false}}"#),
+        )
+        .unwrap();
+
+        write(root, SERVER, "&НаСервере\nФункция Считать() Экспорт\nВозврат 2;\nКонецФункции");
+        hub.deliver_modified_for_test(&root.join(SERVER));
+        graph.inject_next_patch_budget_for_test();
+        match graph.try_incremental_reload(root, 2, hub.seq()) {
+            PublishAttemptOutcome::Published => {}
+            PublishAttemptOutcome::Refused(error) => {
+                panic!(
+                    "private patch failed over stale candidate: {:?}: {}",
+                    error.reason, error.message
+                );
+            }
+            PublishAttemptOutcome::FallBack => {
+                panic!("private patch unexpectedly fell back to full build");
+            }
+        }
+        assert_eq!(stored_revision(&db), 2);
+        hub.shutdown();
+    }
+
+    #[test]
+    fn resume_keeps_a_newer_schema_candidate_intact_on_error() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        sample_workspace(root);
+        let hub = crate::graph::test_support::manual_workspace_hub(root);
+        let edit_once = std::sync::atomic::AtomicBool::new(false);
+        let hook_hub = hub.clone();
+        let hook_root = root.to_path_buf();
+        let graph = GraphState::for_workspace(root.to_path_buf()).with_change_hub(hub.clone());
+        graph.yield_next_catchup_step_for_test();
+        graph.set_build_candidate_hook_for_test(Arc::new(move |_| {
+            if edit_once.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let rel = "CommonModules/Сервер/Ext/Module.bsl";
+            write(
+                &hook_root,
+                rel,
+                "&НаСервере\nФункция Считать() Экспорт\nВозврат 7;\nКонецФункции",
+            );
+            hook_hub.deliver_modified_for_test(&hook_root.join(rel));
+        }));
+
+        assert!(build_and_publish_graph_file(root, 1, &graph, None).is_err());
+        let candidate = graph.cache().unwrap().graph_candidate_path();
+        Connection::open(&candidate)
+            .unwrap()
+            .execute(
+                "UPDATE meta SET value = ?1 WHERE key = 'schema_version'",
+                [(crate::graph_db::SCHEMA_VERSION + 1).to_string()],
+            )
+            .unwrap();
+        let before = fs::read(&candidate).unwrap();
+        let project =
+            crate::graph::ProjectSnapshot::load_excluding(root, &graph.cache_exclusions());
+        assert!(resume_pending_full_candidate(root, &graph, &project, 2, None).is_err());
+        assert_eq!(
+            fs::read(&candidate).unwrap(),
+            before,
+            "a newer-schema candidate must remain untouched when resume fails",
+        );
+        hub.shutdown();
+    }
+
+    #[test]
     fn a_full_catch_up_that_needs_a_full_build_drops_its_candidate() {
         const FORM: &str = "CommonForms/Форма/Ext/Form/Module.bsl";
         let dir = stdx::test_temp::tempdir().unwrap();
@@ -6722,6 +6863,7 @@ mod tests {
         let before_projection = graph_projection(&fixture.db);
         let full_builds = fixture.graph.full_builds_started.load(Ordering::SeqCst);
 
+        let mut discarded = false;
         let result = apply_patch_candidate_inner(
             &fixture.graph,
             &fixture.project,
@@ -6732,7 +6874,9 @@ mod tests {
             &fixture.plan,
             BuildCoherence { cursor: None, cutoff: fixture.graph.observation() },
             std::time::Instant::now() - std::time::Duration::from_millis(1),
+            &mut discarded,
         );
+        assert!(!discarded, "an expired backup keeps the candidate pending rather than discarded");
 
         let error = match result {
             Ok(_) => panic!("an expired deadline must refuse the private candidate"),
