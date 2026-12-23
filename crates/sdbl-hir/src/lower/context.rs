@@ -79,4 +79,27 @@ impl<'a> LoweringContext<'a> {
             }
         }
     }
+
+    pub(super) fn record_expression_metadata_object_ref(
+        &mut self,
+        mdo_type: bsl_metadata::MdoType,
+        object_name: &str,
+        range: text_size::TextRange,
+    ) {
+        if self.graph_only || mdo_type.is_register() {
+            return;
+        }
+        if let Some(resolver) = self.resolver {
+            if resolver.resolve_metadata_object(mdo_type, object_name).is_none() {
+                return;
+            }
+        }
+        self.source_map.record_metadata_reference(crate::metadata_reference::MetadataReference {
+            range,
+            owner_kind: mdo_type,
+            owner_name: object_name.to_string(),
+            members: Vec::new(),
+            is_expression_object_ref: true,
+        });
+    }
 }
