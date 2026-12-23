@@ -833,6 +833,7 @@ jobs:
           mcp_server_filters=(
             workspace_cache_
             drift_classify::tests::
+            watch_targets_and_scope_record_edt_sibling_project_manifest_changes
             check_executor_windows_tests
             vector_lifecycle
             saved_path_refresh_

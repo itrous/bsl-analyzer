@@ -14014,8 +14014,10 @@ mod tests {
             s10.may_record(&root10.join("my_epf/ExternalReports/U/U.mdo")),
             "Scope::may_record must accept U.mdo above my_epf/src"
         );
+        // The watcher reports a child under the spelling its directory was armed with, so
+        // the event path carries the declared `..` rather than the tidy `<tmp>/P`.
         assert!(
-            s10.may_record(&ext_outside.join("Old.xml")),
+            s10.may_record(&root10.join("../P").join("Old.xml")),
             "Scope::may_record must accept Old.xml in declared ../P outside workspace root"
         );
     }
