@@ -178,7 +178,6 @@ pub mod dataflow {
 }
 
 pub use hir_def::compute_execution_context;
-pub use hir_def::conditional_tree::lower_conditionals;
 pub use hir_def::method_slab::{
     method_slab_query, module_slab_layout_query, slab_of, LeadingContext, MethodSlab,
     RemainderBlock, Rules, SlabLayout, SlabSpan,

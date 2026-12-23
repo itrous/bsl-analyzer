@@ -2126,6 +2126,27 @@ impl InferOwnerResult {
         }
     }
 
+    /// Whether inference resolved the bare call at `call_range` to a user method declared in
+    /// `module`, respecting enclosing `#Если` branches and module compilation modes.
+    pub fn call_resolves_to_local_method(
+        &self,
+        source_map: &hir_def::BodySourceMap,
+        call_range: hir_def::LocalRange,
+        module: hir_def::ModuleId,
+    ) -> bool {
+        self.call_arg_bindings().iter().any(|binding| {
+            source_map.expr_range(binding.call_expr).is_some_and(|expr_range| {
+                expr_range.start() == call_range.start() && call_range.contains_range(expr_range)
+            }) && binding.candidate.candidates.as_slice().iter().any(|sig| {
+                matches!(
+                    sig.id,
+                    crate::call_resolution::CandidateId::User { method, .. }
+                        if hir_def::MethodId::from(method).module == module
+                )
+            })
+        })
+    }
+
     pub fn uncompiled_stmts(&self) -> &[StmtId] {
         match self {
             InferOwnerResult::Method(r) => &r.uncompiled_stmts,
@@ -3174,11 +3195,13 @@ impl<'db> InferenceContext<'db> {
     /// Whether `decl` is not dropped by a preprocessor contradiction and can compile in at least
     /// one `(env, server)` mode reachable by the current statement.
     fn is_method_reachable_here(&self, decl: &hir_def::module_interface::MethodDecl) -> bool {
-        decl.is_reachable_in(
-            self.possible_env,
-            self.possible_server_true,
-            self.possible_server_false,
-        )
+        !decl.preproc_contradiction
+            && !self.in_dead_mode
+            && (self.possible_env.is_empty()
+                || (decl.preproc_env | decl.preproc_undecided).intersects(self.possible_env))
+            && ((self.possible_server_true.is_empty() && self.possible_server_false.is_empty())
+                || decl.preproc_server_true.intersects(self.possible_server_true)
+                || decl.preproc_server_false.intersects(self.possible_server_false))
     }
 
     /// All declarations of `name` in this module (or its effective extension / weaving base)
