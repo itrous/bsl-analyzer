@@ -8,6 +8,7 @@ use crate::parser::Parser;
 
 fn annotated_item(p: &mut Parser) {
     let outer = p.start();
+    p.set_unterminated_expr(false);
 
     // An error inside an annotation must not take the word the
     // declaration begins with: that word is what the annotation was
@@ -111,7 +112,10 @@ pub fn source_file(p: &mut Parser) {
             Some(T![KwAsync]) => match p.nth(1) {
                 Some(T![KwProcedure]) => items::procedure_def(p),
                 Some(T![KwFunction]) => items::function_def(p),
-                _ => p.error_unexpected(),
+                _ => {
+                    p.error_unexpected();
+                    p.set_unterminated_expr(false);
+                }
             },
             Some(T![KwProcedure]) => items::procedure_def(p),
             Some(T![KwFunction]) => items::function_def(p),
@@ -156,6 +160,7 @@ pub fn source_file(p: &mut Parser) {
 /// `#КонецОбласти` is its own leaf node. Region nesting is reconstructed
 /// post-hoc by pairing start/end markers (see `hir-def::region_tree`).
 pub(super) fn preprocessor_region(p: &mut Parser) {
+    let was_torn = p.at_torn_tail();
     let m = p.start();
     p.bump();
     // The name sits on the directive's own line; reaching past the newline would
@@ -164,32 +169,46 @@ pub(super) fn preprocessor_region(p: &mut Parser) {
         p.bump();
     }
 
+    if was_torn {
+        p.mark_torn_tail_pos();
+    }
     m.complete(p, NodeKind::PreRegionDir);
 }
 
 /// `#КонецОбласти` is a flat folding marker. See [`preprocessor_region`].
 pub(super) fn preprocessor_end_region(p: &mut Parser) {
+    let was_torn = p.at_torn_tail();
     let m = p.start();
     p.bump();
+    if was_torn {
+        p.mark_torn_tail_pos();
+    }
     m.complete(p, NodeKind::PreRegionDir);
 }
 
 pub(super) fn preprocessor_if(p: &mut Parser) {
     if p.at_torn_if_statement() {
-        torn_preprocessor_if(p);
+        torn_preprocessor_if(p, false);
         return;
     }
 
+    let incoming_unterminated = p.unterminated_expr();
     let m = p.start();
     p.bump();
     p.enter_preproc_if();
 
+    let mut any_unterminated = false;
+    let mut has_else = false;
     p.within_boundary(at_preproc_closer, |p| {
         p.within_boundary(at_then, preproc_expression);
 
-        p.expect(T![KwThen]);
+        if p.expect(T![KwThen]) && incoming_unterminated {
+            p.mark_torn_tail_pos();
+        }
 
+        p.set_unterminated_expr(incoming_unterminated);
         preproc_content(p);
+        any_unterminated |= p.unterminated_expr();
 
         while p.at(T![PreElsIf]) {
             p.check_iteration_limit();
@@ -198,18 +217,28 @@ pub(super) fn preprocessor_if(p: &mut Parser) {
 
             p.within_boundary(at_then, preproc_expression);
 
-            p.expect(T![KwThen]);
+            if p.expect(T![KwThen]) && incoming_unterminated {
+                p.mark_torn_tail_pos();
+            }
 
+            p.set_unterminated_expr(incoming_unterminated);
             preproc_content(p);
+            any_unterminated |= p.unterminated_expr();
 
             elsif_m.complete(p, NodeKind::PreElsIfClause);
         }
 
         if p.at(T![PreElse]) {
+            has_else = true;
             let else_m = p.start();
             p.bump();
+            if incoming_unterminated {
+                p.mark_torn_tail_pos();
+            }
 
+            p.set_unterminated_expr(incoming_unterminated);
             preproc_content(p);
+            any_unterminated |= p.unterminated_expr();
 
             else_m.complete(p, NodeKind::PreElseClause);
         }
@@ -219,7 +248,11 @@ pub(super) fn preprocessor_if(p: &mut Parser) {
     // Content that stopped at a statement closer (an `ИначеЕсли` of the `Если`
     // around the block) left the block open: its own directives follow.
     let crossed = !p.at_end() && !p.at_preproc_if_directive() && p.at_enclosing_boundary();
-    p.expect(T![PreEndIf]);
+    let out_unterminated = any_unterminated || (incoming_unterminated && !has_else);
+    p.set_unterminated_expr(out_unterminated);
+    if p.expect(T![PreEndIf]) && out_unterminated {
+        p.mark_torn_tail_pos();
+    }
     if crossed {
         p.cross_preproc_if();
     }
@@ -237,10 +270,12 @@ pub(super) fn preprocessor_if(p: &mut Parser) {
 /// text this variant does not compile, as a removal is. The part opened here
 /// ends at the directive closing the branch, taken by
 /// [`torn_preprocessor_if_end`] wherever the parse stands then.
-pub(super) fn torn_preprocessor_if(p: &mut Parser) {
+pub(super) fn torn_preprocessor_if(p: &mut Parser, in_expr: bool) {
     let Some(group) = p.torn_if_here() else {
         return;
     };
+    let incoming_unterminated = p.unterminated_expr();
+    let skip_leaves_unterminated = (in_expr || incoming_unterminated) && !group.has_else;
     let m = p.start();
     p.bump();
 
@@ -250,22 +285,31 @@ pub(super) fn torn_preprocessor_if(p: &mut Parser) {
     match group.active {
         Some((start, end)) => {
             p.bump_removed_until(start);
-            p.open_torn_if(end, group.close);
+            p.open_torn_if(end, group.close, skip_leaves_unterminated);
         }
         None => p.bump_removed_until(group.close + 1),
     }
 
+    if incoming_unterminated {
+        p.mark_torn_tail_pos();
+    }
     m.complete(p, NodeKind::PreTornIfPart);
 }
 
 /// The directive ending the branch read of a torn group, together with the
 /// branches after it and the `#КонецЕсли`. See [`torn_preprocessor_if`].
 pub(super) fn torn_preprocessor_if_end(p: &mut Parser) {
-    let Some(close) = p.close_torn_if() else {
+    let Some((close, skip_leaves_unterminated)) = p.close_torn_if() else {
         return;
     };
     let m = p.start();
     p.bump_removed_until(close + 1);
+    if skip_leaves_unterminated {
+        p.set_unterminated_expr(true);
+    }
+    if p.unterminated_expr() {
+        p.mark_torn_tail_pos();
+    }
     m.complete(p, NodeKind::PreTornIfPart);
 }
 
@@ -365,7 +409,10 @@ fn preproc_content(p: &mut Parser) {
             Some(T![KwAsync]) => match p.nth(1) {
                 Some(T![KwProcedure]) => items::procedure_def(p),
                 Some(T![KwFunction]) => items::function_def(p),
-                _ => p.error_unexpected(),
+                _ => {
+                    p.error_unexpected();
+                    p.set_unterminated_expr(false);
+                }
             },
             Some(T![KwProcedure]) => items::procedure_def(p),
             Some(T![KwFunction]) => items::function_def(p),
@@ -466,6 +513,9 @@ pub(super) fn preprocessor_delete(p: &mut Parser) {
     }
 
     p.eat(T![PreEndDelete]);
+    if p.unterminated_expr() {
+        p.mark_torn_tail_pos();
+    }
     m.complete(p, NodeKind::PreDeleteDir);
 }
 
@@ -478,7 +528,13 @@ pub(super) fn preprocessor_insert(p: &mut Parser) {
         p.bump();
     }
 
-    p.eat(T![PreEndInsert]);
+    if p.eat(T![PreEndInsert]) {
+        // The body of `#Вставка` is kept verbatim without parsing, so it may
+        // leave an expression open across a following `#Если` boundary as well.
+        // shortcut: a completed `#Вставка` right before `#Если` suppresses non-call statement errors in that `#Если`; upgrade only if `#Вставка` bodies are parsed
+        p.set_unterminated_expr(true);
+        p.mark_torn_tail_pos();
+    }
     m.complete(p, NodeKind::PreInsertDir);
 }
 

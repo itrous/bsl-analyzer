@@ -20,6 +20,7 @@ pub fn statement(p: &mut Parser) -> bool {
             let m = p.start();
             p.bump();
             m.complete(p, NodeKind::EmptyStmt);
+            p.set_unterminated_expr(false);
         }
         Some(T![KwReturn]) => return_stmt(p),
         Some(T![KwIf]) => p.nested(if_stmt),
@@ -32,12 +33,14 @@ pub fn statement(p: &mut Parser) -> bool {
             p.bump();
             p.eat(T![Semicolon]);
             m.complete(p, NodeKind::BreakStmt);
+            p.set_unterminated_expr(false);
         }
         Some(T![KwContinue]) => {
             let m = p.start();
             p.bump();
             p.eat(T![Semicolon]);
             m.complete(p, NodeKind::ContinueStmt);
+            p.set_unterminated_expr(false);
         }
         Some(T![KwGoto]) => goto_stmt(p),
         Some(T![Tilde]) => label_stmt(p),
@@ -60,24 +63,71 @@ pub fn statement(p: &mut Parser) -> bool {
         Some(T![PreElsIf]) if p.at_crossed_preproc_if_directive() => {
             p.bump();
             p.within_boundary(at_then, super::preproc_expression);
-            p.expect(T![KwThen]);
+            if p.expect(T![KwThen]) && p.unterminated_expr() {
+                p.mark_torn_tail_pos();
+            }
         }
-        Some(T![PreElse]) if p.at_crossed_preproc_if_directive() => p.bump(),
+        Some(T![PreElse]) if p.at_crossed_preproc_if_directive() => {
+            p.bump();
+            if p.unterminated_expr() {
+                p.mark_torn_tail_pos();
+            }
+        }
         Some(T![PreEndIf]) if p.at_crossed_preproc_if_directive() => {
-            p.bump_crossed_preproc_if_end()
+            p.bump_crossed_preproc_if_end();
+            if p.unterminated_expr() {
+                p.mark_torn_tail_pos();
+            }
         }
         Some(T![PreDelete]) => super::preprocessor_delete(p),
         Some(T![PreInsert]) => super::preprocessor_insert(p),
         // The closer of an insertion that tore apart the statement before this
         // one, when the statement ended inside it — a literal whose closing
         // line was inserted takes its `;` along.
-        Some(T![PreEndInsert]) if p.inline_insert_open() => p.bump_inline_insert_marker(),
+        Some(T![PreEndInsert]) if p.inline_insert_open() => {
+            p.bump_inline_insert_marker();
+            if p.unterminated_expr() {
+                p.mark_torn_tail_pos();
+            }
+        }
         _ => {
             if p.current().is_some() {
                 let m = p.start();
+                let errors = p.error_checkpoint();
+                let is_sign = p.at(T![Plus]) || p.at(T![Minus]);
+                let continues_reported = p.continues_reported_statement(is_sign);
+                // A bare constructor keeps its old reading: whether the platform
+                // takes `Новый Т();` as a statement is not decided here.
+                let is_await_or_new = p.at(T![KwAwait]) || p.at(T![KwNew]);
+                // The platform applies `#Если`, `#Вставка` and `#Удаление` to the
+                // text, so an expression tail after an extension block or an
+                // unterminated `#Если` branch continues the torn expression.
+                let continues_torn_expression = p.at_torn_tail();
+                p.watch_statement_chain();
                 expressions::expression(p);
-                m.complete(p, NodeKind::CallStmt);
-                p.eat(T![Semicolon]);
+                let chain = p.take_statement_chain();
+                let is_call = chain.is_some_and(|c| c.ends_in_call && c.end == p.token_pos());
+                // An assignment target that is not a name is another owner's to judge,
+                // as it is for a name in `assignment_or_call`.
+                let is_assignment = chain.is_some_and(|c| c.before_eq);
+                let had_error = p.has_error_since(errors);
+                // A statement is a call or `Ждать`. What an earlier error already
+                // named, or one raised inside the expression, is not named twice.
+                if is_await_or_new
+                    || continues_torn_expression
+                    || is_call
+                    || is_assignment
+                    || continues_reported
+                    || had_error
+                {
+                    m.complete(p, NodeKind::CallStmt);
+                    let ate_semicolon = p.eat(T![Semicolon]);
+                    p.set_unterminated_expr(!ate_semicolon && !had_error);
+                } else {
+                    p.error_custom_at_marker(m, "ожидался вызов или присваивание");
+                    p.eat(T![Semicolon]);
+                    p.set_unterminated_expr(false);
+                }
             }
         }
     }
@@ -110,7 +160,8 @@ fn return_stmt(p: &mut Parser) {
         expressions::expression(p);
     }
 
-    p.eat(T![Semicolon]);
+    let ate_semicolon = p.eat(T![Semicolon]);
+    p.set_unterminated_expr(!ate_semicolon);
 
     m.complete(p, NodeKind::ReturnStmt);
 }
@@ -324,15 +375,71 @@ fn raise_stmt(p: &mut Parser) {
     let m = p.start();
     p.bump();
 
-    if p.at(T![LParen]) {
+    if p.at(T![LParen]) && !paren_continues_as_expression(p) {
         parse_raise_call_args(p);
     } else if !at_end_of_statement(p) {
         expressions::expression(p);
     }
 
-    p.eat(T![Semicolon]);
+    let ate_semicolon = p.eat(T![Semicolon]);
+    p.set_unterminated_expr(!ate_semicolon);
 
     m.complete(p, NodeKind::RaiseStmt);
+}
+
+/// Whether the `(` at the cursor starts a parenthesised expression followed
+/// by an expression continuation (e.g. `ВызватьИсключение (А) + Б;`) rather
+/// than a call-argument list (`ВызватьИсключение("текст", Категория);`).
+fn paren_continues_as_expression(p: &Parser) -> bool {
+    if !p.at(T![LParen]) {
+        return false;
+    }
+    let mut depth = 1usize;
+    let mut n = 1usize;
+    let mut empty = true;
+    let mut after_dot = false;
+    let mut open = p.open_inline_inserts();
+    let mut torn = Vec::new();
+    while let Some(next_n) = p.skip_inline_directives_at(n, &mut open, &mut torn) {
+        n = next_n;
+        let Some(kind) = p.nth(n) else {
+            return false;
+        };
+        match kind {
+            T![Semicolon] | T![KwRaise] => return false,
+            T![KwProcedure] | T![KwFunction] | T![KwEndProcedure] | T![KwEndFunction]
+                if !after_dot =>
+            {
+                return false;
+            }
+            T![LParen] => {
+                empty = false;
+                depth += 1;
+            }
+            T![RParen] => {
+                depth -= 1;
+                if depth == 0 {
+                    if empty {
+                        return false;
+                    }
+                    let Some(after) = p.skip_inline_directives_at(n + 1, &mut open, &mut torn)
+                    else {
+                        return false;
+                    };
+                    return p
+                        .nth(after)
+                        .is_some_and(|k| expressions::EXPRESSION_CONTINUATION_OPS.contains(k));
+                }
+            }
+            T![Comma] if depth == 1 => return false,
+            _ => {
+                empty = false;
+            }
+        }
+        after_dot = kind == T![Dot];
+        n += 1;
+    }
+    false
 }
 
 /// Whether nothing more of this statement can follow: its own separator, the
@@ -388,6 +495,7 @@ fn goto_stmt(p: &mut Parser) {
     }
 
     p.eat(T![Semicolon]);
+    p.set_unterminated_expr(false);
 
     m.complete(p, NodeKind::GotoStmt);
 }
@@ -407,6 +515,7 @@ fn label_stmt(p: &mut Parser) {
         p.expect(T![Ident]);
     }
     p.expect(T![Colon]);
+    p.set_unterminated_expr(false);
     m.complete(p, NodeKind::LabelStmt);
 }
 
@@ -425,7 +534,8 @@ fn execute_stmt(p: &mut Parser) {
 
     expressions::expression(p);
 
-    p.eat(T![Semicolon]);
+    let ate_semicolon = p.eat(T![Semicolon]);
+    p.set_unterminated_expr(!ate_semicolon);
 
     m.complete(p, NodeKind::ExecuteStmt);
 }
@@ -442,7 +552,8 @@ fn add_handler_stmt(p: &mut Parser) {
 
     expressions::expression(p);
 
-    p.eat(T![Semicolon]);
+    let ate_semicolon = p.eat(T![Semicolon]);
+    p.set_unterminated_expr(!ate_semicolon);
 
     m.complete(p, NodeKind::AddHandlerStmt);
 }
@@ -459,28 +570,40 @@ fn remove_handler_stmt(p: &mut Parser) {
 
     expressions::expression(p);
 
-    p.eat(T![Semicolon]);
+    let ate_semicolon = p.eat(T![Semicolon]);
+    p.set_unterminated_expr(!ate_semicolon);
 
     m.complete(p, NodeKind::RemoveHandlerStmt);
 }
 
 fn assignment_or_call(p: &mut Parser) -> bool {
     let m = p.start();
+    let errors = p.error_checkpoint();
+    let at_torn_tail = p.at_torn_tail();
 
-    let is_valid_stmt = expressions::postfix_expression_for_assignment(p);
+    let end = expressions::postfix_expression_for_assignment(p);
+    let is_valid_stmt = end == expressions::PostfixEnd::Call
+        // The rest of an expression begun inside the block, see `statement`.
+        || (at_torn_tail && end == expressions::PostfixEnd::Index);
 
     if p.eat(T![Eq]) {
         expressions::expression(p);
         m.complete(p, NodeKind::AssignStmt);
-        p.eat(T![Semicolon]);
+        let ate_semicolon = p.eat(T![Semicolon]);
+        p.set_unterminated_expr(!ate_semicolon);
         false
-    } else if is_valid_stmt {
+    } else if is_valid_stmt || p.has_error_since(errors) {
         m.complete(p, NodeKind::CallStmt);
-        p.eat(T![Semicolon]);
+        let ate_semicolon = p.eat(T![Semicolon]);
+        p.set_unterminated_expr(is_valid_stmt && !ate_semicolon);
+        if at_torn_tail && is_valid_stmt && !ate_semicolon && (p.at(T![Plus]) || p.at(T![Minus])) {
+            p.mark_torn_tail_pos();
+        }
         false
     } else {
         p.error_custom_at_marker(m, "ожидался вызов или присваивание");
         p.eat(T![Semicolon]);
+        p.set_unterminated_expr(false);
         true
     }
 }
@@ -501,6 +624,7 @@ fn assignment_or_call(p: &mut Parser) -> bool {
 fn stmt_list_of(p: &mut Parser, terminators: &[Sig], closers: &[Sig]) -> TokenSet {
     let m = p.start();
     let mut recovered_closer_typos = TokenSet::empty();
+    p.set_unterminated_expr(false);
 
     // The list ends at its own terminator and at every closer further out.
     // Rules inside refuse to consume an enclosing closer, so a list waiting
@@ -523,6 +647,7 @@ fn stmt_list_of(p: &mut Parser, terminators: &[Sig], closers: &[Sig]) -> TokenSe
         }
     }
 
+    p.set_unterminated_expr(false);
     m.complete(p, NodeKind::StmtList);
     recovered_closer_typos
 }

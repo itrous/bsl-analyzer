@@ -41,6 +41,14 @@ const MAX_CHAIN_DEPTH: u32 = 5_000;
 
 const TOO_DEEP_MESSAGE: &str = "слишком глубокая вложенность";
 
+/// How the postfix chain that began a statement ended.
+#[derive(Clone, Copy)]
+pub(crate) struct StatementChain {
+    pub(crate) end: usize,
+    pub(crate) ends_in_call: bool,
+    pub(crate) before_eq: bool,
+}
+
 pub struct Parser<'a> {
     input: Input<'a>,
     /// Позиция среди ЗНАЧИМЫХ токенов, а не среди лексем.
@@ -67,8 +75,20 @@ pub struct Parser<'a> {
     conditionals: std::cell::OnceCell<Vec<torn_if::Conditional>>,
     closers_ahead: std::cell::OnceCell<Vec<Option<bool>>>,
     /// The torn conditional groups whose branch is being read: where the
-    /// branch ends and where the group closes.
-    open_torn_ifs: Vec<(usize, usize)>,
+    /// branch ends, where the group closes, and whether skipping the group
+    /// (when it has no `#Иначе`) leaves an enclosing expression unterminated.
+    open_torn_ifs: Vec<(usize, usize, bool)>,
+    /// Where the statement being read began, and how the postfix chain begun
+    /// there ended: its last position, whether it ended in a call, and whether
+    /// `=` followed it.
+    statement_chain: Option<(usize, Option<StatementChain>)>,
+    /// Whether the immediately preceding live statement ended in an expression
+    /// (or `Возврат`) without `;`, so a following preprocessor boundary may
+    /// have torn that expression.
+    unterminated_expr: bool,
+    /// Significant-token position where an expression torn by an extension
+    /// block or an unterminated `#Если` directive may continue.
+    torn_tail_pos: Option<usize>,
 }
 
 impl<'a> Parser<'a> {
@@ -94,6 +114,9 @@ impl<'a> Parser<'a> {
             conditionals: std::cell::OnceCell::new(),
             closers_ahead: std::cell::OnceCell::new(),
             open_torn_ifs: Vec::new(),
+            statement_chain: None,
+            unterminated_expr: false,
+            torn_tail_pos: None,
         }
     }
 
@@ -444,7 +467,7 @@ impl<'a> Parser<'a> {
     /// Whether the directive here ends the branch being read of a torn group.
     pub(crate) fn at_torn_if_end(&self) -> bool {
         matches!(self.current(), Some(T![PreElsIf] | T![PreElse] | T![PreEndIf]))
-            && self.open_torn_ifs.iter().any(|&(end, _)| end == self.pos)
+            && self.open_torn_ifs.iter().any(|&(end, _, _)| end == self.pos)
     }
 
     /// The group whose `#Если` stands here.
@@ -456,17 +479,24 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Starts reading the branch of a torn group: it ends at `end`, and the
-    /// group closes at `close`.
-    pub(crate) fn open_torn_if(&mut self, end: usize, close: usize) {
-        self.open_torn_ifs.push((end, close));
+    /// Starts reading the branch of a torn group: it ends at `end`, the group
+    /// closes at `close`, and `skip_leaves_unterminated` records whether a
+    /// path that skips the group leaves an outer expression open.
+    pub(crate) fn open_torn_if(
+        &mut self,
+        end: usize,
+        close: usize,
+        skip_leaves_unterminated: bool,
+    ) {
+        self.open_torn_ifs.push((end, close, skip_leaves_unterminated));
     }
 
     /// Stops reading the branch that ends here and returns where its group
-    /// closes.
-    pub(crate) fn close_torn_if(&mut self) -> Option<usize> {
-        let index = self.open_torn_ifs.iter().position(|&(end, _)| end == self.pos)?;
-        Some(self.open_torn_ifs.remove(index).1)
+    /// closes and whether skipping the group leaves an outer expression open.
+    pub(crate) fn close_torn_if(&mut self) -> Option<(usize, bool)> {
+        let index = self.open_torn_ifs.iter().position(|&(end, _, _)| end == self.pos)?;
+        let (_, close, skip_leaves_unterminated) = self.open_torn_ifs.remove(index);
+        Some((close, skip_leaves_unterminated))
     }
 
     /// Where a look-ahead resumes past the torn-group part starting `n`
@@ -492,13 +522,58 @@ impl<'a> Parser<'a> {
                 };
                 Some(resume - self.pos)
             }
-            T![PreElsIf] | T![PreElse] | T![PreEndIf] => self
-                .open_torn_ifs
-                .iter()
-                .chain(pending.iter())
-                .find(|&&(end, _)| end == at)
-                .map(|&(_, close)| close + 1 - self.pos),
+            T![PreElsIf] | T![PreElse] | T![PreEndIf] => {
+                if let Some(index) = pending.iter().position(|&(end, _)| end == at) {
+                    let (_, close) = pending.remove(index);
+                    Some(close + 1 - self.pos)
+                } else {
+                    self.open_torn_ifs
+                        .iter()
+                        .find(|&&(end, _, _)| end == at)
+                        .map(|&(_, close, _)| close + 1 - self.pos)
+                }
+            }
             _ => None,
+        }
+    }
+
+    /// Skips a contiguous run of inline preprocessor/extension directives
+    /// starting `n` tokens ahead (`#Если` torn branches, `#Вставка`/`#КонецВставки`,
+    /// `#Удаление..#КонецУдаления`). Returns `None` if an unclosed `#Удаление`
+    /// reaches EOF.
+    pub(crate) fn skip_inline_directives_at(
+        &self,
+        mut n: usize,
+        open: &mut u32,
+        pending: &mut Vec<(usize, usize)>,
+    ) -> Option<usize> {
+        loop {
+            if let Some(resume) = self.torn_if_skip(n, pending) {
+                n = resume;
+                continue;
+            }
+            match self.nth(n) {
+                Some(T![PreInsert]) => {
+                    *open += 1;
+                    n += 1;
+                }
+                Some(T![PreEndInsert]) if *open > 0 => {
+                    *open -= 1;
+                    n += 1;
+                }
+                Some(T![PreDelete]) => loop {
+                    n += 1;
+                    match self.nth(n) {
+                        Some(T![PreEndDelete]) => {
+                            n += 1;
+                            break;
+                        }
+                        Some(_) => {}
+                        None => return None,
+                    }
+                },
+                _ => return Some(n),
+            }
         }
     }
 
@@ -776,6 +851,63 @@ impl<'a> Parser<'a> {
         self.events.len()
     }
 
+    /// Начинает следить за постфиксной цепочкой, которая начнётся здесь.
+    pub(crate) fn watch_statement_chain(&mut self) {
+        self.statement_chain = Some((self.pos, None));
+    }
+
+    /// Запоминает, чем кончилась цепочка, начатая на `start`, если за ней следят.
+    pub(crate) fn note_chain_end(&mut self, start: usize, ends_in_call: bool, before_eq: bool) {
+        let chain = StatementChain { end: self.pos, ends_in_call, before_eq };
+        if let Some((watched, end)) = &mut self.statement_chain {
+            if *watched == start {
+                *end = Some(chain);
+            }
+        }
+    }
+
+    /// Чем кончилась цепочка, за которой следили, и перестаёт за ней следить.
+    pub(crate) fn take_statement_chain(&mut self) -> Option<StatementChain> {
+        self.statement_chain.take().and_then(|(_, end)| end)
+    }
+
+    /// Фиксирует, оставил ли только что разобранный оператор незавершённое
+    /// выражение без `;`.
+    pub(crate) fn set_unterminated_expr(&mut self, value: bool) {
+        self.unterminated_expr = value;
+    }
+
+    /// Закончился ли предшествующий живой оператор незавершённым выражением без `;`.
+    pub(crate) fn unterminated_expr(&self) -> bool {
+        self.unterminated_expr
+    }
+
+    /// Помечает текущую позицию как возможное продолжение выражения,
+    /// разорванного блоком расширения или незавершённой веткой `#Если`.
+    pub(crate) fn mark_torn_tail_pos(&mut self) {
+        self.torn_tail_pos = Some(self.pos);
+    }
+
+    /// Находится ли парсер в точке продолжения разорванного директивой выражения.
+    pub(crate) fn at_torn_tail(&self) -> bool {
+        self.torn_tail_pos == Some(self.pos)
+    }
+
+    /// После последней ошибки не прочитано ни одного токена:
+    /// - после ошибки восстановления (`Event::Error`, например `?, 1, 2)`) текущий
+    ///   фрагмент остаётся хвостом сломанной конструкции;
+    /// - после целого отклонённого оператора (`Event::ErrorWithSpan`, как `А.Б`)
+    ///   его продолжает только знак операции (`+`/`-`), но не отдельный оператор (`2;`).
+    pub(crate) fn continues_reported_statement(&self, is_sign: bool) -> bool {
+        match self.events.iter().rev().find(|event| {
+            matches!(event, Event::Token { .. } | Event::Error(_) | Event::ErrorWithSpan { .. })
+        }) {
+            Some(Event::Error(_)) => true,
+            Some(Event::ErrorWithSpan { .. }) => is_sign,
+            _ => false,
+        }
+    }
+
     pub(crate) fn has_error_since(&self, checkpoint: usize) -> bool {
         self.events[checkpoint..]
             .iter()
@@ -964,6 +1096,7 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
+        self.unterminated_expr = false;
         self.error_custom_at_marker(m, TOO_DEEP_MESSAGE);
     }
 

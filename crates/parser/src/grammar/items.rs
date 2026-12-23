@@ -297,4 +297,5 @@ pub fn var_declaration_content(p: &mut Parser) {
     }
 
     p.eat(T![Semicolon]);
+    p.set_unterminated_expr(false);
 }
