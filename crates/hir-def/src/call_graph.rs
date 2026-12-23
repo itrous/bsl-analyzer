@@ -984,7 +984,9 @@ pub(crate) fn extract_call_summary_with_cancellation(
     let module_var_scopes = module_bodies.module_var_scopes();
     let (module_manager_scopes, form_manager_scopes) =
         merge_implicit_manager_shadows(module_var_scopes, &methods, module_bodies, module_metadata);
-    let no_context_methods: FxHashSet<MethodKey> = if form_manager_scopes.is_some() {
+    let is_form_module =
+        module_metadata.is_some_and(|m| m.module_type == bsl_metadata::ModuleType::FormModule);
+    let no_context_methods: FxHashSet<MethodKey> = if is_form_module {
         item_tree
             .methods()
             .filter(|m| {
@@ -1026,8 +1028,9 @@ pub(crate) fn extract_call_summary_with_cancellation(
             &mut binds_computed_callback,
             cancel,
         );
+        let no_context = no_context_methods.contains(&local_id);
         let manager_scopes = match &form_manager_scopes {
-            Some(form_scopes) if !no_context_methods.contains(&local_id) => form_scopes,
+            Some(form_scopes) if !no_context => form_scopes,
             _ => module_manager_scopes.as_ref(),
         };
         collect_bare_manager_refs(
@@ -1036,6 +1039,7 @@ pub(crate) fn extract_call_summary_with_cancellation(
             CallerId::Method(local_id),
             module_bodies.method_env_scope(local_id),
             manager_scopes,
+            no_context,
             &mut call_edges,
         );
     }
@@ -1070,6 +1074,7 @@ pub(crate) fn extract_call_summary_with_cancellation(
             CallerId::ModuleCode,
             crate::common_module_ref::EnvScope::all(),
             manager_scopes,
+            false,
             &mut call_edges,
         );
     }
@@ -3073,6 +3078,7 @@ fn collect_bare_manager_refs(
     caller: CallerId,
     method_env: crate::common_module_ref::EnvScope,
     module_var_scopes: &FxHashMap<NormName, crate::common_module_ref::EnvScope>,
+    no_context: bool,
     call_edges: &mut Vec<CallEdge>,
 ) {
     let mut refs = Vec::new();
@@ -3119,7 +3125,7 @@ fn collect_bare_manager_refs(
                 manager_type,
                 object_name: object_name.clone(),
                 method_name: None,
-                collection_name: Some(NormName::intern(collection.as_str())),
+                collection_name: (!no_context).then(|| NormName::intern(collection.as_str())),
             },
             kind: EdgeKind::ManagerAccess,
             range: source_map.expr_range(expr_id).unwrap_or(TextRange::empty(0.into())),

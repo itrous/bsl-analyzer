@@ -564,9 +564,7 @@ pub fn resolve_summary_via_index(
                 let shadows = ordinary_shadows.get_or_insert_with(|| {
                     crate::queries::ordinary_form_main_manager_shadows(db, module)
                 });
-                if collection_name.is_some_and(|name| shadows.contains(&name))
-                    && !crate::queries::is_no_context_caller(summary, edge.caller)
-                {
+                if collection_name.is_some_and(|name| shadows.contains(&name)) {
                     continue;
                 }
                 (

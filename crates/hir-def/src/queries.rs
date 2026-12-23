@@ -810,18 +810,6 @@ pub(crate) fn ordinary_form_main_manager_shadows(
     shadows
 }
 
-pub(crate) fn is_no_context_caller(
-    summary: &crate::call_graph::ModuleCallSummary,
-    caller: crate::call_graph::CallerId,
-) -> bool {
-    match caller {
-        crate::call_graph::CallerId::Method(local_id) => {
-            summary.methods.iter().any(|m| m.local_id == local_id && m.dispatch.no_context)
-        }
-        crate::call_graph::CallerId::ModuleCode => false,
-    }
-}
-
 #[salsa::tracked(
     lru = 256,
     heap_size = heap_estimate::resolved_module_summary_heap,
@@ -915,9 +903,7 @@ pub fn resolved_module_summary_query<'db>(
             } => {
                 let shadows = ordinary_shadows
                     .get_or_insert_with(|| ordinary_form_main_manager_shadows(db, module_id));
-                if collection_name.is_some_and(|name| shadows.contains(&name))
-                    && !is_no_context_caller(&summary, edge.caller)
-                {
+                if collection_name.is_some_and(|name| shadows.contains(&name)) {
                     continue;
                 }
                 (
