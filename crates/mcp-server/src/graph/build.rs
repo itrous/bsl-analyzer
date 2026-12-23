@@ -3102,6 +3102,9 @@ fn catch_up_straddled_candidate(
                 .caller_delta_plan(&refs, project.search_roots.as_ref())
                 .map_err(LoadFailure::operation)?
             else {
+                // Only a full build finds these callers. Resuming would plan the same delta
+                // and decline it again, and the graph would never publish.
+                pending.resumable = false;
                 return Ok(None);
             };
             reprojection.extend(callers);
@@ -6260,6 +6263,100 @@ mod tests {
         assert_eq!(graph_projection(&graph.graph_db_path().unwrap()), graph_projection(&cold));
         assert_eq!(graph.full_builds_started.load(Ordering::SeqCst), 1);
         hub.shutdown();
+    }
+
+    /// The callers of a form module are found only by a full build. A new exported method
+    /// landing there while a patch is prepared must not leave a candidate that no resume can
+    /// finish.
+    #[test]
+    fn a_patch_catch_up_that_needs_a_full_build_drops_its_candidate() {
+        const FORM: &str = "CommonForms/Форма/Ext/Form/Module.bsl";
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        sample_workspace(root);
+        write(root, FORM, "Процедура Первая() Экспорт\nКонецПроцедуры");
+        let hub = crate::graph::test_support::workspace_hub(root);
+        assert!(hub.wait_until_watching());
+        let hook_hub = hub.clone();
+        let hook_root = root.to_path_buf();
+        let graph = GraphState::for_workspace(root.to_path_buf())
+            .with_change_hub(hub.clone())
+            .with_patch_precommit_hook_for_test(Arc::new(move |graph| {
+                let before = graph.observation();
+                write(
+                    &hook_root,
+                    FORM,
+                    "Процедура Первая() Экспорт\nКонецПроцедуры\nПроцедура Вторая() Экспорт\nКонецПроцедуры",
+                );
+                crate::graph::test_support::wait_for_hub_seq_above(&hook_hub, before);
+            }));
+        graph.ensure_loading();
+        wait_ready(&graph);
+        let before = hub.seq();
+        write(
+            root,
+            "CommonModules/Сервер/Ext/Module.bsl",
+            "&НаСервере\nФункция Считать() Экспорт\nВозврат 2;\nКонецФункции",
+        );
+        crate::graph::test_support::wait_for_hub_seq_above(&hub, before);
+
+        match graph.try_incremental_reload(root, 2, hub.seq()) {
+            PublishAttemptOutcome::Refused(failure) => {
+                assert_eq!(failure.reason, LoadFailureReason::TransientRefusal);
+            }
+            _ => panic!("the patch straddled the form edit and cannot publish"),
+        }
+        assert_the_next_build_publishes(root, &graph);
+        hub.shutdown();
+    }
+
+    #[test]
+    fn a_full_catch_up_that_needs_a_full_build_drops_its_candidate() {
+        const FORM: &str = "CommonForms/Форма/Ext/Form/Module.bsl";
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        sample_workspace(root);
+        write(root, FORM, "Процедура Первая() Экспорт\nКонецПроцедуры");
+        let hub = crate::graph::test_support::workspace_hub(root);
+        assert!(hub.wait_until_watching());
+        let edit_once = std::sync::atomic::AtomicBool::new(false);
+        let hook_hub = hub.clone();
+        let hook_root = root.to_path_buf();
+        let graph = GraphState::for_workspace(root.to_path_buf()).with_change_hub(hub.clone());
+        graph.set_build_candidate_hook_for_test(Arc::new(move |graph| {
+            if edit_once.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let before = graph.observation();
+            write(
+                &hook_root,
+                FORM,
+                "Процедура Первая() Экспорт\nКонецПроцедуры\nПроцедура Вторая() Экспорт\nКонецПроцедуры",
+            );
+            crate::graph::test_support::wait_for_hub_seq_above(&hook_hub, before);
+        }));
+
+        let failure = match build_and_publish_graph_file(root, 1, &graph, None) {
+            Ok(_) => panic!("the build straddled the form edit and cannot publish"),
+            Err(failure) => failure,
+        };
+        assert_eq!(failure.reason, LoadFailureReason::TransientRefusal);
+        assert_the_next_build_publishes(root, &graph);
+        hub.shutdown();
+    }
+
+    #[track_caller]
+    fn assert_the_next_build_publishes(root: &Path, graph: &GraphState) {
+        assert!(
+            lock_recover(&graph.pending_candidate).is_none(),
+            "a candidate only a full build can replace was kept for resuming",
+        );
+        if let Err(failure) = build_and_publish_graph_file(root, 3, graph, None) {
+            panic!("the next build was refused: {:?}: {}", failure.reason, failure.message);
+        }
+        let cold = root.join("cold-after-dropped-candidate.db");
+        build_cold_graph(root, &cold);
+        assert_eq!(graph_projection(&graph.graph_db_path().unwrap()), graph_projection(&cold));
     }
 
     #[test]
