@@ -157,6 +157,17 @@ pub(crate) fn content_of(canonical: &Path, walked: &Path, stat: StatIdentity) ->
     }
 }
 
+/// Drop the remembered hash of `canonical` when a direct read of the file just found other
+/// bytes. Where a stat has no change time (Windows), a write that restores the size and the
+/// modification time leaves the remembered hash trusted, so every later walk would answer
+/// with the old bytes and disagree with that read for good.
+pub(crate) fn forget_if_outdated(canonical: &Path, read: &[u8; 32]) {
+    let mut memory = super::state::lock_recover(memory());
+    if memory.get(canonical).is_some_and(|observation| observation.hash != *read) {
+        memory.remove(canonical);
+    }
+}
+
 /// Forget remembered files under `roots` that a complete walk of those roots did not list.
 pub(crate) fn retain_listed(roots: &[PathBuf], listed: &HashSet<&Path>) {
     let roots: Vec<PathBuf> = roots
@@ -215,5 +226,27 @@ mod tests {
             !observed(mtime + window + 1).trusted_for(&stat(8, mtime)),
             "another size is another file",
         );
+    }
+
+    #[test]
+    fn a_direct_read_of_other_bytes_ends_the_trust_in_a_remembered_hash() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let path = dir.path().join("Module.bsl");
+        // No change time, as on Windows, and a write long before the walk.
+        let same_stat = stat(2, 1);
+        let walk = || content_of(&path, &path, same_stat);
+
+        std::fs::write(&path, "aa").unwrap();
+        let first = walk();
+        std::fs::write(&path, "bb").unwrap();
+        assert_eq!(walk().hash, first.hash, "control: the stat alone does not show the write");
+
+        super::super::scan::file_fingerprint(&path).unwrap();
+        let after = walk();
+        assert!(after.read, "the walk reads the file again");
+        assert_eq!(after.hash, Some(*blake3::hash(b"bb").as_bytes()));
+
+        super::super::scan::file_fingerprint(&path).unwrap();
+        assert!(!walk().read, "a read of the same bytes leaves the hash remembered");
     }
 }
