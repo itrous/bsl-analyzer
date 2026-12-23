@@ -1587,6 +1587,8 @@ pub(crate) struct BodyPatch {
     changed_paths: Vec<PathBuf>,
     metadata_node_prefixes: Vec<String>,
     clear_graph: bool,
+    /// The common modules whose body is in `changed_paths`, with the file that defines each now.
+    common_module_files: Vec<(String, String)>,
     xml_sig_hashes: FxHashMap<String, Option<u64>>,
     file_paths: FxHashMap<FileId, PathBuf>,
     unread: BTreeSet<PathBuf>,
@@ -1873,6 +1875,7 @@ pub(crate) fn compute_body_patch_with_metadata(
             changed_paths: Vec::new(),
             metadata_node_prefixes: Vec::new(),
             clear_graph: false,
+            common_module_files: Vec::new(),
             xml_sig_hashes: FxHashMap::default(),
             file_paths,
             unread: BTreeSet::new(),
@@ -2116,12 +2119,24 @@ pub(crate) fn compute_body_patch_with_metadata(
     all_changed_paths.extend(effective_changed_paths.iter().cloned());
     all_changed_paths.sort();
     all_changed_paths.dedup();
+    // A common module is defined by its body when there is one and by its XML otherwise, so
+    // adding or removing the body moves an object that no reprojected row names.
+    let common_module_files = all_changed_paths
+        .iter()
+        .filter_map(|path| {
+            let scope = ide::scope_for_path(&path.to_string_lossy())?;
+            let name = scope.strip_prefix("common/")?;
+            let key = ide::graph_index::mdo_files_key(bsl_metadata::MdoType::CommonModule, name);
+            Some((format!("mdo/CommonModule/{name}"), mdo_files.get(&key)?.clone()))
+        })
+        .collect();
     Ok(BodyPatch {
         rows,
         changed_modules,
         changed_paths: all_changed_paths,
         metadata_node_prefixes,
         clear_graph: all_modules.is_empty(),
+        common_module_files,
         xml_sig_hashes: xml_observations
             .iter()
             .map(|(path, hash)| (path.to_string_lossy().into_owned(), *hash))
@@ -2292,6 +2307,7 @@ fn write_body_patch(
         changed_paths,
         metadata_node_prefixes,
         clear_graph,
+        common_module_files,
         xml_sig_hashes,
         file_paths,
         unread,
@@ -2476,6 +2492,15 @@ fn write_body_patch(
              AND id NOT IN (SELECT from_id FROM edges)",
             [],
         )?;
+
+        for (id, file) in common_module_files {
+            let (file_root_id, file_path) =
+                durable_file_key(project.search_roots.as_ref(), Some(file));
+            tx.execute(
+                "UPDATE nodes SET file_root_id = ?2, file_path = ?3 WHERE id = ?1",
+                params![canonicalize_aux_id(&existing_mdo, id), file_root_id, file_path],
+            )?;
+        }
 
         // Old and new edge targets include removed endpoints, metadata/form edges, and
         // targets that survive through another caller.
