@@ -284,17 +284,24 @@ pub fn module_metadata_query<'db>(
 
         let _walked_alias =
             base_db::with_thread_path_aliases(walked_prefix_alias_for_file(db, &file_path));
-        let mut metadata = crate::metadata::build_module_metadata(&file_path, None);
+        let exclusions = crate::metadata::WorkspaceConfigsInput::try_get(db)
+            .map(|input| input.snapshot(db).source_exclusions.clone())
+            .unwrap_or_default();
+        let scoped = bsl_metadata::ScopedFs::new(&exclusions);
+        let fast_type = crate::metadata::get_module_type_from_uri(&file_path.to_string_lossy())
+            .unwrap_or(bsl_metadata::ModuleType::Unknown);
 
-        match metadata.module_type {
+        match fast_type {
             bsl_metadata::ModuleType::HTTPServiceModule => {
                 if let Some(http_service) = db.http_service_for_file_id(file_id) {
+                    let mut metadata = hir::ModuleMetadata::unknown(fast_type);
                     metadata.http_service = Some(http_service);
                     return Arc::new(metadata);
                 }
             }
             bsl_metadata::ModuleType::WebServiceModule => {
                 if let Some(web_service) = db.web_service_for_file_id(file_id) {
+                    let mut metadata = hir::ModuleMetadata::unknown(fast_type);
                     metadata.web_service = Some(web_service);
                     return Arc::new(metadata);
                 }
@@ -306,13 +313,18 @@ pub fn module_metadata_query<'db>(
         // than the free `load_configuration` query, so the build-scoped config cache is
         // consulted and the configuration is not reloaded per batch database. The LSP
         // database has no cache attached and falls through to the salsa query.
-        let configuration = if let Some(source) = db.source_module_metadata(file_id) {
-            metadata = source;
-            None
+        let (mut metadata, configuration) = if let Some(source) = db.source_module_metadata(file_id)
+        {
+            (source, None)
         } else {
             let configuration = db.get_configuration(file_id);
-            metadata = crate::metadata::build_module_metadata(&file_path, configuration.as_deref());
-            configuration
+            let metadata = crate::metadata::build_module_metadata_for_db(
+                db,
+                &file_path,
+                configuration.as_deref(),
+                &scoped,
+            );
+            (metadata, configuration)
         };
 
         // `get_configuration` selects the raw config root that owns this path. For a
@@ -334,6 +346,10 @@ pub fn module_metadata_query<'db>(
         if let (Some(config), Some((root, canonical, kind))) =
             (configuration.as_deref(), db.external_root_of_path(&file_path))
         {
+            let exclusions = crate::metadata::WorkspaceConfigsInput::try_get(db)
+                .map(|input| input.snapshot(db).source_exclusions.clone())
+                .unwrap_or_default();
+            let scoped = bsl_metadata::ScopedFs::new(&exclusions);
             crate::metadata::attach_external_owner(
                 &mut metadata,
                 &file_path,
@@ -341,6 +357,7 @@ pub fn module_metadata_query<'db>(
                 &canonical,
                 kind,
                 config,
+                &scoped,
             );
         }
 
@@ -408,8 +425,8 @@ fn borrowed_form_with_base_attributes(
     let base_file_path = crate::vfs_helpers::get_file_path(db, base_file)?;
     let base_form = base_metadata.form.as_deref()?;
     if base_form.form_type() != overlay.form_type()
-        || !form_dialog_exists(file_path, overlay)
-        || !form_dialog_exists(&base_file_path, base_form)
+        || !form_dialog_exists(db, file_path, overlay)
+        || !form_dialog_exists(db, &base_file_path, base_form)
     {
         return None;
     }
@@ -470,40 +487,53 @@ fn pair_base_module_path_for_db(
     ext_path: &std::path::Path,
 ) -> Option<std::path::PathBuf> {
     let base_root = roots.iter().find_map(|(label, p)| label.is_none().then_some(p))?;
+    let snapshot = crate::metadata::WorkspaceConfigsInput::try_get(db).map(|i| i.snapshot(db));
+    let mut base_candidates = vec![base_root.as_path()];
+    if let Some(snap) = snapshot.as_ref() {
+        if let Some(idx) = snap.paths.iter().position(|(l, p)| l.is_none() && p == base_root) {
+            if let Some(canon) = snap.canonical_paths.get(idx).filter(|c| c.as_path() != base_root)
+            {
+                base_candidates.push(canon.as_path());
+            }
+        }
+    }
     let base_format = db
         .try_source_root_input(base_db::METADATA_SOURCE_ROOT)
         .and_then(|meta_root| {
-            bsl_metadata::source_layout::header_candidates_with_format(base_root)
-                .into_iter()
-                .find_map(|(fmt, cand, modes)| {
-                    base_db::resolve_vfs_path_ci_query(
-                        db,
-                        meta_root,
-                        cand.to_string_lossy().into_owned(),
-                        modes,
-                    )
-                    .map(|_| fmt)
-                })
+            base_candidates.iter().find_map(|cand_root| {
+                bsl_metadata::source_layout::header_candidates_with_format(cand_root)
+                    .into_iter()
+                    .find_map(|(fmt, cand, modes)| {
+                        base_db::resolve_vfs_path_ci_query(
+                            db,
+                            meta_root,
+                            cand.to_string_lossy().into_owned(),
+                            modes,
+                        )
+                        .map(|_| fmt)
+                    })
+            })
         })
         .unwrap_or_else(|| {
-            let exclusions = crate::metadata::WorkspaceConfigsInput::try_get(db)
-                .map(|input| input.snapshot(db).source_exclusions.clone())
-                .unwrap_or_default();
+            let exclusions =
+                snapshot.as_ref().map(|s| s.source_exclusions.clone()).unwrap_or_default();
             let scoped = bsl_metadata::ScopedFs::new(&exclusions);
             bsl_metadata::source_layout::detect_root_format_in(base_root, &scoped)
         });
     hir::pair_base_module_path_for_format(roots, ext_path, base_format)
 }
 
-/// Whether the parsed form has a readable dialog under its own source format.
-fn form_dialog_exists(module_path: &std::path::Path, form: &bsl_metadata::Form) -> bool {
+/// Whether the parsed form has a readable dialog under its own source format,
+/// respecting `[source].exclude`.
+fn form_dialog_exists(
+    db: &dyn RootDatabase,
+    module_path: &std::path::Path,
+    form: &bsl_metadata::Form,
+) -> bool {
     if form.is_ordinary() {
         return form.ordinary_dialog_known();
     }
-    module_path.parent().and_then(std::path::Path::parent).is_some_and(|ext| {
-        bsl_conventions::find_child_ci(ext, bsl_conventions::ConventionalName::FormXml.canonical())
-            .is_some()
-    })
+    crate::metadata::managed_form_dialog_exists(db, module_path)
 }
 
 #[salsa::tracked(lru = 512, returns(clone))]
@@ -764,6 +794,163 @@ pub fn module_cyclomatic_query<'db>(
         methods.insert(decl.id.local_id, method_cyclomatic_query(db, method_id_input));
     }
     Arc::new(ModuleCyclomatic { methods })
+}
+
+fn sdbl_like_spans(query: &syntax::SdblQuery) -> Vec<hir::SdblLikeSpan> {
+    let Some(ast) = &query.query_ast else {
+        return Vec::new();
+    };
+    ast.syntax_node()
+        .descendants()
+        .filter(|n| n.kind() == syntax::SyntaxKind::SDBL_LIKE_EXPR)
+        .map(|node| {
+            let diag = syntax::ast_utils::tight_text_range(&node);
+            let like_kw = node
+                .children_with_tokens()
+                .filter_map(|el| el.into_token())
+                .find(|tok| {
+                    !tok.kind().is_trivia()
+                        && (tok.text().eq_ignore_ascii_case("LIKE")
+                            || stdx::case::eq_ignore_case(tok.text(), "подобно"))
+                })
+                .map(|tok| tok.text_range())
+                .unwrap_or(diag);
+            let mut children = node.children();
+            let _lhs = children.next();
+            let pattern = children
+                .next()
+                .map(|pat| syntax::ast_utils::tight_text_range(&pat))
+                .unwrap_or(like_kw);
+            hir::SdblLikeSpan {
+                diag_range: (u32::from(diag.start()), u32::from(diag.end())),
+                like_kw_range: (u32::from(like_kw.start()), u32::from(like_kw.end())),
+                pattern_range: (u32::from(pattern.start()), u32::from(pattern.end())),
+            }
+        })
+        .collect()
+}
+
+/// Memoised per-owner query-text flow facts so `file_diagnostics_result`, `apply_extension_merge`,
+/// and `diagnostics_completeness` share one CFG solve per owner per revision.
+///
+/// Reads query literals directly from `owner`'s `Body::sdbl_exprs()` instead of scanning the
+/// whole file's `all_sdbl`, keeping work O(owner literals) and independent of unrelated methods.
+fn compute_query_literal_flow_facts<'db>(
+    db: &'db dyn RootDatabase,
+    file_id: vfs::FileId,
+    owner: hir::DefWithBodyId,
+    effective: Option<hir::EffectiveModuleId<'db>>,
+    weaving: Option<hir::WeavingModuleId<'db>>,
+) -> Option<Arc<FxHashMap<hir::ExprId, hir::QueryLiteralFlowFacts>>> {
+    let body = if let Some(eid) = effective {
+        let bodies = hir::module_bodies_effective(db, eid);
+        match owner {
+            hir::DefWithBodyId::Method(local_id) => bodies.body_arc(local_id).cloned(),
+            hir::DefWithBodyId::ModuleCode => bodies.module_code_arc().cloned(),
+        }?
+    } else if weaving.is_some() {
+        let bodies = db.module_bodies(ModuleId::new(file_id));
+        match owner {
+            hir::DefWithBodyId::Method(local_id) => bodies.body_arc(local_id).cloned(),
+            hir::DefWithBodyId::ModuleCode => bodies.module_code_arc().cloned(),
+        }?
+    } else {
+        let bodies = db.module_bodies_ref(ModuleId::new(file_id));
+        match owner {
+            hir::DefWithBodyId::Method(local_id) => bodies.body_arc(local_id).cloned(),
+            hir::DefWithBodyId::ModuleCode => bodies.module_code_arc().cloned(),
+        }?
+    };
+
+    let lit_owned: Vec<(hir::ExprId, &str, Vec<hir::SdblLikeSpan>)> = body
+        .sdbl_exprs()
+        .map(|(expr_id, _, query)| (expr_id, query.query_text.as_str(), sdbl_like_spans(query)))
+        .collect();
+    if lit_owned.is_empty() {
+        return Some(Arc::new(FxHashMap::default()));
+    }
+    let literals: Vec<(hir::ExprId, &str, &[hir::SdblLikeSpan])> =
+        lit_owned.iter().map(|(id, text, spans)| (*id, *text, spans.as_slice())).collect();
+
+    let (flow, infer) = if let Some(eid) = effective {
+        let infer = hir::infer_effective_owner(db, eid, owner, &body);
+        let flow = hir::BodyFlow::detached(
+            Arc::clone(&body),
+            matches!(owner, hir::DefWithBodyId::Method(_)),
+        );
+        (flow, infer)
+    } else if let Some(wid) = weaving {
+        let infer = hir::infer_weaving_owner(db, wid, owner, &body);
+        let flow = hir::BodyFlow::detached(
+            Arc::clone(&body),
+            matches!(owner, hir::DefWithBodyId::Method(_)),
+        );
+        (flow, infer)
+    } else {
+        let infer = hir::infer_owner(db, file_id, owner);
+        let flow = match owner {
+            hir::DefWithBodyId::Method(local_id) => {
+                let method_id = hir::MethodId { module: ModuleId::new(file_id), local_id };
+                hir::BodyFlow::for_method(db, hir::MethodIdInput::new(db, method_id), &body)
+            }
+            hir::DefWithBodyId::ModuleCode => hir::BodyFlow::for_module_code(db, file_id, &body),
+        };
+        (flow, infer)
+    };
+
+    let symbols = match effective {
+        Some(eid) => hir::symbol_tree_effective(db, eid),
+        None => db.symbol_tree(ModuleId::new(file_id)),
+    };
+    let base_symbols = weaving.map(|wid| db.symbol_tree(ModuleId::new(wid.base_file(db))));
+
+    let mut referenced_module_vars: FxHashSet<String> = FxHashSet::default();
+    for (_, expr) in flow.body().exprs_iter() {
+        if let hir::Expr::Path(name) = expr {
+            let is_mod_var = symbols.find_variable(name).is_some()
+                || base_symbols.as_ref().is_some_and(|b| b.find_variable(name).is_some());
+            if is_mod_var {
+                referenced_module_vars.insert(stdx::case::fold_lower_per_char(name.as_str()));
+            }
+        }
+    }
+
+    hir::query_literal_flow_facts(
+        db,
+        &flow,
+        &infer,
+        matches!(owner, hir::DefWithBodyId::Method(_)),
+        &referenced_module_vars,
+        &literals,
+    )
+    .map(Arc::new)
+}
+
+#[salsa::tracked(lru = 512, returns(clone))]
+pub fn query_literal_flow_facts_standalone_query<'db>(
+    db: &'db dyn RootDatabase,
+    file_id_input: FileIdInput<'db>,
+    owner: hir::DefWithBodyId,
+) -> Option<Arc<FxHashMap<hir::ExprId, hir::QueryLiteralFlowFacts>>> {
+    compute_query_literal_flow_facts(db, file_id_input.file_id(db), owner, None, None)
+}
+
+#[salsa::tracked(lru = 512, returns(clone))]
+pub fn query_literal_flow_facts_weaving_query<'db>(
+    db: &'db dyn RootDatabase,
+    wid: hir::WeavingModuleId<'db>,
+    owner: hir::DefWithBodyId,
+) -> Option<Arc<FxHashMap<hir::ExprId, hir::QueryLiteralFlowFacts>>> {
+    compute_query_literal_flow_facts(db, wid.ext_file(db), owner, None, Some(wid))
+}
+
+#[salsa::tracked(lru = 512, returns(clone))]
+pub fn query_literal_flow_facts_effective_query<'db>(
+    db: &'db dyn RootDatabase,
+    eid: hir::EffectiveModuleId<'db>,
+    owner: hir::DefWithBodyId,
+) -> Option<Arc<FxHashMap<hir::ExprId, hir::QueryLiteralFlowFacts>>> {
+    compute_query_literal_flow_facts(db, eid.ext_file(db), owner, Some(eid), None)
 }
 
 /// Methods that call themselves, directly or through other methods of the
@@ -1047,5 +1234,65 @@ mod salsa_backtrace_tests {
     #[test]
     fn capture_outside_any_query_is_none() {
         assert!(salsa::Backtrace::capture().is_none());
+    }
+
+    #[test]
+    fn pair_base_module_path_supports_all_mixed_designer_edt_combinations_and_canonical_base() {
+        use base_db::SourceDatabase;
+        use std::path::PathBuf;
+        use vfs::file_set::FileSet;
+
+        let cases = [
+            (
+                "Designer+Designer",
+                "Configuration.xml",
+                "Catalogs/Orders/Forms/Dialog/Ext/Form/Module.bsl",
+                "Catalogs/Orders/Forms/Dialog/Ext/Form/Module.bsl",
+            ),
+            (
+                "EDT+EDT",
+                "Configuration/Configuration.mdo",
+                "Catalogs/Orders/Forms/Dialog/Module.bsl",
+                "Catalogs/Orders/Forms/Dialog/Module.bsl",
+            ),
+            (
+                "Designer+EDT",
+                "Configuration.xml",
+                "Catalogs/Orders/Forms/Dialog/Module.bsl",
+                "Catalogs/Orders/Forms/Dialog/Ext/Form/Module.bsl",
+            ),
+            (
+                "EDT+Designer",
+                "Configuration/Configuration.mdo",
+                "Catalogs/Orders/Forms/Dialog/Ext/Form/Module.bsl",
+                "Catalogs/Orders/Forms/Dialog/Module.bsl",
+            ),
+        ];
+        for (label, base_marker, ext_rel, expected_base_rel) in cases {
+            let mut db = RootDatabaseImpl::new();
+            let configured_base = PathBuf::from("/virtual/base-link");
+            let canonical_base = PathBuf::from("/real/base");
+            let ext_root = PathBuf::from("/real/ext");
+            let mut snap = crate::metadata::WorkspaceConfigsSnapshot::from_paths(vec![
+                (None, configured_base.clone()),
+                (Some("Ext".into()), ext_root.clone()),
+            ]);
+            snap.canonical_paths[0] = canonical_base.clone();
+            db.set_workspace_configs_snapshot(snap);
+
+            let mut meta = FileSet::new();
+            meta.insert(FileId(1), vfs::VfsPath::new(canonical_base.join(base_marker)));
+            db.set_file_source_root(FileId(1), base_db::METADATA_SOURCE_ROOT);
+            db.set_file_text(FileId(1), "");
+            db.set_source_root(
+                base_db::METADATA_SOURCE_ROOT,
+                base_db::SourceRoot::new_metadata(meta),
+            );
+
+            let roots =
+                vec![(None, configured_base.clone()), (Some("Ext".into()), ext_root.clone())];
+            let paired = pair_base_module_path_for_db(&db, &roots, &ext_root.join(ext_rel));
+            assert_eq!(paired, Some(configured_base.join(expected_base_rel)), "{label}");
+        }
     }
 }

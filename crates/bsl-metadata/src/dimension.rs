@@ -30,6 +30,12 @@ pub struct Dimension {
 
     #[serde(skip)]
     attr_type: Option<crate::metadata_object::AttributeType>,
+
+    #[serde(skip)]
+    pub(crate) explicit_deny_incomplete_values: Option<bool>,
+
+    #[serde(skip)]
+    pub(crate) explicit_master: Option<bool>,
 }
 
 impl Dimension {
@@ -49,12 +55,26 @@ impl Dimension {
         self.deny_incomplete_values
     }
 
+    pub fn set_deny_incomplete_values(&mut self, value: bool) {
+        self.deny_incomplete_values = value;
+        self.explicit_deny_incomplete_values = Some(value);
+    }
+
     pub fn is_master(&self) -> bool {
         self.master
     }
 
+    pub fn set_master(&mut self, value: bool) {
+        self.master = value;
+        self.explicit_master = Some(value);
+    }
+
     pub fn indexing(&self) -> &str {
         &self.indexing
+    }
+
+    pub fn set_indexing(&mut self, indexing: String) {
+        self.indexing = indexing;
     }
 
     pub fn balance(&self) -> Option<bool> {
@@ -100,6 +120,8 @@ pub struct DimensionBuilder {
     name: Option<String>,
     deny_incomplete_values: bool,
     master: bool,
+    explicit_deny_incomplete_values: Option<bool>,
+    explicit_master: Option<bool>,
     indexing: String,
     balance: Option<bool>,
 }
@@ -117,11 +139,13 @@ impl DimensionBuilder {
 
     pub fn deny_incomplete_values(mut self, value: bool) -> Self {
         self.deny_incomplete_values = value;
+        self.explicit_deny_incomplete_values = Some(value);
         self
     }
 
     pub fn master(mut self, value: bool) -> Self {
         self.master = value;
+        self.explicit_master = Some(value);
         self
     }
 
@@ -145,6 +169,8 @@ impl DimensionBuilder {
             balance: self.balance,
             type_str: String::new(),
             attr_type: None,
+            explicit_deny_incomplete_values: self.explicit_deny_incomplete_values,
+            explicit_master: self.explicit_master,
         }
     }
 }

@@ -35,7 +35,7 @@ pub fn find_child_ci(dir: &Path, conventional: &str) -> Option<PathBuf> {
 }
 
 /// [`find_child_ci`] against a given tree.
-fn find_child_ci_in(tree: &dyn DirTree, dir: &Path, conventional: &str) -> Option<PathBuf> {
+pub fn find_child_ci_in(tree: &dyn DirTree, dir: &Path, conventional: &str) -> Option<PathBuf> {
     let exact = dir.join(conventional);
     if tree.kind_of(&exact).is_some() {
         return Some(exact);

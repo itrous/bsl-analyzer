@@ -24,8 +24,9 @@ pub const METADATA_WATCHED_EXTENSIONS: &[&str] = &[
 ];
 
 /// Whether `path` is an ordinary form's dialog sidecar - `.../Ext/Form/Form.json`
-/// next to the module. The analyzer reads the form's controls, attributes and
-/// bindings from it, so a change is a metadata change of that form module.
+/// in Designer or `.../CommonForms/<F>/Form.json` / `.../<Coll>/<Obj>/Forms/<F>/Form.json`
+/// in EDT. The analyzer reads the form's controls, attributes and bindings from it,
+/// so a change is a metadata change of that form module.
 pub fn is_form_sidecar_path(path: &Path) -> bool {
     use bsl_conventions::{conventional_of, ConventionalName};
     let Some(file) = path.file_name().and_then(|n| n.to_str()) else {
@@ -37,8 +38,16 @@ pub fn is_form_sidecar_path(path: &Path) -> bool {
     let Some(form_dir) = path.parent() else { return false };
     let form_name = form_dir.file_name().and_then(|n| n.to_str());
     let ext_name = form_dir.parent().and_then(|d| d.file_name()).and_then(|n| n.to_str());
-    form_name.is_some_and(|n| conventional_of(n) == Some(ConventionalName::Form))
+    if form_name.is_some_and(|n| conventional_of(n) == Some(ConventionalName::Form))
         && ext_name.is_some_and(|n| conventional_of(n) == Some(ConventionalName::Ext))
+    {
+        return true;
+    }
+    let sibling_module = path
+        .with_file_name(ConventionalName::Module.canonical())
+        .to_string_lossy()
+        .replace('\\', "/");
+    bsl_metadata::module_path::parse_form_module_path(&sibling_module).is_some()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +58,9 @@ pub enum FileRole {
 }
 
 pub fn file_role(path: &Path) -> FileRole {
+    if bsl_metadata::module_path::is_edt_base_form_path(path) {
+        return FileRole::Ignored;
+    }
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return FileRole::Ignored;
     };
@@ -286,6 +298,8 @@ mod tests {
             "/ws/src/Configuration/Configuration.mdo",
             "/ws/src/Catalogs/Items/Forms/ItemForm/Form.form",
             "/ws/src/Catalogs/Items/Forms/OldForm/Form.oform",
+            "/ws/src/Catalogs/Items/Forms/OldForm/Form.json",
+            "/ws/src/CommonForms/Main/Form.json",
             "/ws/src/Roles/Admin/Rights.rights",
             "/ws/src/Configuration/Configuration.distr",
             "/ws/src/Configuration/CommandInterface.cmi",
@@ -299,5 +313,85 @@ mod tests {
         }
         assert!(is_common_module_body_path(Path::new("/ws/src/CommonModules/Tools/Module.bsl")));
         assert!(is_substrate_listed_body_path(Path::new("/ws/src/HTTPServices/Api/Module.bsl")));
+
+        // Historical EDT BaseForm snapshots are completely ignored, while a real form named BaseForm is kept.
+        for ignored in [
+            "/ws/src/Catalogs/Items/Forms/ItemForm/BaseForm/Form.form",
+            "/ws/src/Catalogs/Items/Forms/ItemForm/BaseForm/Module.bsl",
+            "/ws/src/Catalogs/Items/Forms/ItemForm/BaseForm/Form.oform",
+            "/ws/src/Catalogs/Items/Forms/ItemForm/BaseForm/Form.json",
+            "/ws/src/CommonForms/Main/BaseForm/Form.form",
+            "/ws/src/CommonForms/Main/BaseForm/Module.bsl",
+        ] {
+            assert_eq!(file_role(Path::new(ignored)), FileRole::Ignored, "{ignored}");
+        }
+        assert_eq!(
+            file_role(Path::new("/ws/src/Catalogs/Items/Forms/BaseForm/Form.form")),
+            FileRole::MetadataWatched
+        );
+        assert_eq!(
+            file_role(Path::new("/ws/src/CommonForms/BaseForm/Module.bsl")),
+            FileRole::Source
+        );
+        assert_eq!(
+            file_role(Path::new("/ws/src/Catalogs/Forms/Forms/BaseForm/Module.bsl")),
+            FileRole::Source
+        );
+        assert_eq!(
+            file_role(Path::new("/ws/src/Catalogs/Forms/Forms/BaseForm/Form.form")),
+            FileRole::MetadataWatched
+        );
+        assert_eq!(
+            file_role(Path::new("/ws/src/Catalogs/Forms/Forms/BaseForm/BaseForm/Module.bsl")),
+            FileRole::Ignored
+        );
+        // Ancestor checkout directories named like containers or collections never invert role.
+        assert_eq!(
+            file_role(Path::new("/ws/CommonForms/CommonModules/BaseForm/Module.bsl")),
+            FileRole::Source
+        );
+        assert_eq!(
+            file_role(Path::new("/ws/Documents/CommonForms/F/BaseForm/Module.bsl")),
+            FileRole::Ignored
+        );
+        assert!(bsl_metadata::module_path::is_edt_base_form_path(Path::new(
+            "/ws/Отчеты/CommonForms/Main/BaseForm/Form.form"
+        )));
+        assert_eq!(
+            file_role(Path::new("/ws/CommonForms/F/BaseForm/CommonModules/M/Module.bsl")),
+            FileRole::Source
+        );
+        // Forms whose own name matches a collection or `Forms` still ignore their BaseForm snapshots.
+        assert_eq!(
+            file_role(Path::new("/ws/src/Catalogs/Orders/Forms/Documents/BaseForm/Module.bsl")),
+            FileRole::Ignored
+        );
+        assert_eq!(
+            file_role(Path::new("/ws/src/Catalogs/Orders/Forms/Documents/BaseForm/Form.form")),
+            FileRole::Ignored
+        );
+        // CommonForms named like a non-substrate collection still ignore BaseForm snapshots,
+        // and ancestor collection dirs never turn `Catalogs/Forms/Forms/BaseForm/Module.bsl` into Ignored.
+        assert_eq!(
+            file_role(Path::new("/ws/src/CommonForms/Documents/BaseForm/Form.form")),
+            FileRole::Ignored
+        );
+        assert_eq!(
+            file_role(Path::new("/ws/CommonForms/Документы/BaseForm/Module.bsl")),
+            FileRole::Ignored
+        );
+        assert_eq!(
+            file_role(Path::new("/ws/Documents/Catalogs/Forms/Forms/BaseForm/Module.bsl")),
+            FileRole::Source
+        );
+        // Active non-form modules named `BaseForm` under a checkout dir named `CommonForms` stay Source.
+        assert_eq!(
+            file_role(Path::new("/ws/CommonForms/CommonCommands/BaseForm/CommandModule.bsl")),
+            FileRole::Source
+        );
+        assert_eq!(
+            file_role(Path::new("/ws/CommonForms/CommonForms/BaseForm/Module.bsl")),
+            FileRole::Source
+        );
     }
 }

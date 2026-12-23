@@ -20,9 +20,9 @@ pub mod test_support;
 mod tree;
 
 pub use probe::{
-    find_child_ci, find_child_stem_exact, find_child_stem_exact_in, find_listed_child_stem_exact,
-    find_stored_child_ci_in, find_stored_child_ci_with_names, resolve_chain_ci,
-    resolve_stored_chain_ci_in,
+    find_child_ci, find_child_ci_in, find_child_stem_exact, find_child_stem_exact_in,
+    find_listed_child_stem_exact, find_stored_child_ci_in, find_stored_child_ci_with_names,
+    resolve_chain_ci, resolve_stored_chain_ci_in,
 };
 pub use tree::{DirTree, EntryKind, PathSetTree, RealFs, TreeEntry};
 
@@ -80,6 +80,9 @@ pub enum ConventionalName {
     /// The vendor support map under the configuration's `Ext` (Designer) or `Configuration` (EDT).
     ParentConfigurationsBin,
     ConfigurationDistr,
+    /// EDT project metadata directory (`DT-INF`) and manifest (`PROJECT.PMF`).
+    DtInf,
+    ProjectPmf,
 }
 
 impl ConventionalName {
@@ -122,6 +125,8 @@ impl ConventionalName {
         ConventionalName::FormBin,
         ConventionalName::ParentConfigurationsBin,
         ConventionalName::ConfigurationDistr,
+        ConventionalName::DtInf,
+        ConventionalName::ProjectPmf,
     ];
 
     /// The canonical spelling the configurator writes. Constructing a path or
@@ -167,6 +172,8 @@ impl ConventionalName {
             ConventionalName::FormBin => "Form.bin",
             ConventionalName::ParentConfigurationsBin => "ParentConfigurations.bin",
             ConventionalName::ConfigurationDistr => "Configuration.distr",
+            ConventionalName::DtInf => "DT-INF",
+            ConventionalName::ProjectPmf => "PROJECT.PMF",
         }
     }
 
@@ -299,7 +306,9 @@ mod tests {
             Form.json
             Form.bin
             ParentConfigurations.bin
-            Configuration.distr"#]]
+            Configuration.distr
+            DT-INF
+            PROJECT.PMF"#]]
         .assert_eq(&listing);
     }
 

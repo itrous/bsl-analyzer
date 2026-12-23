@@ -1532,4 +1532,53 @@ mod vendor_support_tests {
         assert!(!vendor_support_requested(&section(serde_json::json!({"CommentedCode": false}))));
         assert!(!vendor_support_requested(&serde_json::Value::Null));
     }
+
+    #[test]
+    fn skip_supported_loads_from_edt_configuration_distr_and_root_mdo() {
+        const REMOVED_OBJECT: &str = "0f6a1c2e-0000-4000-8000-0000000000ee";
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let cfg = dir.path().join("Configuration");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::write(
+            cfg.join("Configuration.mdo"),
+            format!(
+                r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="{ROOT}"><name>App</name></mdclass:Configuration>"#
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            cfg.join("Configuration.distr"),
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<distributionSupport:DistributionSupport xmlns:distributionSupport="http://g5.1c.ru/v8/dt/distribution/model" version="6">
+  <parentConfigurationInfos id="0f6a1c2e-0000-4000-8000-0000000000a1" configName="App">
+    <items userId="{ROOT}" parentId="{ROOT}" userMode="ChangesAllowed"/>
+    <items userId="{VENDOR_DOCUMENT}" parentId="{VENDOR_DOCUMENT}"/>
+    <items userId="{REMOVED_OBJECT}" parentId="{REMOVED_OBJECT}" used="false"/>
+  </parentConfigurationInfos>
+</distributionSupport:DistributionSupport>"#
+            ),
+        )
+        .unwrap();
+        let loaded = VendorSupport::load(dir.path()).unwrap().unwrap();
+        let run_with = |meta| {
+            let diags = check_metadata_diagnostic_with_vendor_support(
+                meta,
+                CODE,
+                config(Some(true)),
+                Some(loaded.clone()),
+                check,
+            );
+            format_diags(CODE, &diags)
+        };
+        assert_eq!(
+            run_with(crate::test_utils::make_non_common_module_metadata(
+                ModuleType::ManagedApplicationModule,
+            )),
+            ""
+        );
+        assert_eq!(run_with(document(VENDOR_DOCUMENT, ModuleType::ObjectModule, None)), "");
+        assert_eq!(run_with(document(REMOVED_OBJECT, ModuleType::ObjectModule, None)), REPORTED);
+        assert_eq!(run_with(document(OWN_DOCUMENT, ModuleType::ObjectModule, None)), REPORTED);
+    }
 }

@@ -5,7 +5,7 @@ use super::helpers::{
     child_text, find_child, find_mdo_element, is_edt_mdclass_root, parse_edt_extension_ownership,
     parse_extension_ownership, parse_uuid, parse_xml,
 };
-use super::type_parser::{parse_edt_type_description, parse_type_xml};
+use super::type_parser::{parse_edt_effective_type, parse_type_xml};
 
 pub fn parse_constant_xml(xml: &str) -> Result<MetadataObject> {
     parse_constant_xml_with_options(xml, true)
@@ -35,8 +35,8 @@ pub(crate) fn parse_constant_xml_with_options(
         if let Some(uuid) = extends {
             mdo_obj.set_extends_uuid(uuid);
         }
-        if let Some(type_node) = find_child(root, "type") {
-            mdo_obj.set_constant_type(parse_edt_type_description(type_node)?);
+        if let Some(constant_type) = parse_edt_effective_type(root, "type", "typeExtension")? {
+            mdo_obj.set_constant_type(constant_type);
         }
         return Ok(mdo_obj);
     }

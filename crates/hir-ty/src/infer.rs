@@ -2126,6 +2126,31 @@ impl InferOwnerResult {
         }
     }
 
+    /// Callee ranges in this body whose call resolved to a user method, paired with that
+    /// method's declaring module.
+    pub fn user_call_modules(
+        &self,
+        source_map: &hir_def::BodySourceMap,
+    ) -> FxHashMap<hir_def::LocalRange, hir_def::ModuleId> {
+        let mut out = FxHashMap::default();
+        for binding in self.call_arg_bindings() {
+            let Some(range) = source_map.expr_range(binding.call_expr) else {
+                continue;
+            };
+            if let Some(module) =
+                binding.candidate.candidates.as_slice().iter().find_map(|sig| match sig.id {
+                    crate::call_resolution::CandidateId::User { method, .. } => {
+                        Some(hir_def::MethodId::from(method).module)
+                    }
+                    _ => None,
+                })
+            {
+                out.insert(range, module);
+            }
+        }
+        out
+    }
+
     pub fn uncompiled_stmts(&self) -> &[StmtId] {
         match self {
             InferOwnerResult::Method(r) => &r.uncompiled_stmts,
@@ -6894,6 +6919,7 @@ impl<'db> InferenceContext<'db> {
             let ty = referenced.param(index).unwrap_or(ty);
             if !crate::lower::doc_structure::is_doc_structure(self.db, ty)
                 && !crate::lower::doc_structure::is_doc_keyed_map(self.db, ty)
+                && !crate::lower::doc_structure::is_doc_query_result_selection(self.db, ty)
             {
                 continue;
             }
@@ -10238,16 +10264,29 @@ impl<'db> InferenceContext<'db> {
                     );
                 }
 
-                // `ОбщегоНазначения.ОбщийМодуль("Имя")` returns the named common module as a
-                // value. Its own inferred return is uninformative — `Unknown` from `Вычислить`,
+                // `ОбщегоНазначения.ОбщийМодуль("Имя")` (in English
+                // `Common.CommonModule("Name")` / `CommonUse.CommonModule("Name")`)
+                // returns the named common module as a value. Its own inferred return is
+                // uninformative — `Unknown` from `Вычислить`,
                 // or `Undefined` because the real БСП body has an `Иначе Модуль = Неопределено`
                 // arm that wins under flow-insensitive typing. Narrowing on either gives the
                 // receiver a `CommonModule` type for member resolution / hover / completion,
                 // without overriding a method that declares a genuinely useful return type.
                 let mut return_ty =
                     self.documented_return(resolution.method_id, resolution.return_type);
-                if (self.is_unknown(return_ty) || self.is_undefined(resolution.return_type))
-                    && method_name.as_str().fold_lower() == "общиймодуль"
+                let uninformative_return = self.is_unknown(return_ty)
+                    || (self.is_undefined(return_ty)
+                        && !method_resolution::has_explicit_documented_return(
+                            self.db,
+                            resolution.method_id,
+                        ));
+                if uninformative_return
+                    && !self.body.is_torn_expression(call_expr)
+                    && !args.iter().any(|&arg| self.body.is_torn_expression(arg))
+                    && hir_def::common_module_ref::is_common_module_accessor_call(
+                        module_name,
+                        method_name,
+                    )
                 {
                     if let Some(ty) = self.common_module_type_from_args(args) {
                         return_ty = ty;
@@ -10654,6 +10693,14 @@ pub(crate) fn argument_passing_of(
     let (binding, position) = bindings.iter().find_map(|binding| {
         binding.args.iter().position(|a| *a == arg).map(|position| (binding, position))
     })?;
+    argument_passing_in_binding_for_db(db, binding, position)
+}
+
+pub(crate) fn argument_passing_in_binding_for_db(
+    db: &dyn HirDatabase,
+    binding: &CallArgBinding,
+    position: usize,
+) -> Option<bsl_platform::ParamPassing> {
     argument_passing_in_binding(binding, position, |method, pos| {
         user_param_passing(db, method, pos)
     })

@@ -1145,6 +1145,8 @@ fn is_likely_type_name(s: &str) -> bool {
             | "array"
             | "соответствие"
             | "map"
+            | "выборкаизрезультатазапроса"
+            | "queryresultselection"
     )
 }
 

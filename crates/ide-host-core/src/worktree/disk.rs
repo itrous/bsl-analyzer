@@ -172,6 +172,16 @@ pub(super) fn refresh(
                 match base_db::read_disk_revision_with(|| reader.open(&path)) {
                     Ok((revision, _)) => DiskFileState::Readable { revision },
                     Err(error) if error.kind() == io::ErrorKind::NotFound => DiskFileState::Deleted,
+                    Err(error)
+                        if error.kind() == io::ErrorKind::InvalidData
+                            && reader.open(&path).ok().is_some_and(|mut f| {
+                                let mut h = [0u8; 8];
+                                std::io::Read::read_exact(&mut f, &mut h).is_ok()
+                                    && bsl_metadata::source_layout::is_protected_module_bytes(&h)
+                            }) =>
+                    {
+                        DiskFileState::ProtectedBinary
+                    }
                     Err(_) => DiskFileState::Unreadable,
                 }
             };
@@ -259,7 +269,7 @@ pub(super) fn refresh(
                     }
                 }
             }
-            paths.extend(binaries.into_iter().filter(|p| p.starts_with(&root.canonical)));
+            paths.extend(binaries.iter().filter(|p| p.starts_with(&root.canonical)).cloned());
             let tree = PathSetTree::from_files(paths);
             let structure_changed = crate::metadata::refresh_metadata_roots(
                 db,
@@ -268,6 +278,7 @@ pub(super) fn refresh(
                 &[(root.canonical.clone(), RootKind::Extension)],
                 &tree,
                 Some(&logical_bodies),
+                Some(&binaries),
             );
             if xml_changed || structure_changed {
                 effects.metadata = true;

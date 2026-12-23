@@ -56,11 +56,25 @@ pub fn load_vendor_support(
     diagnostics: &serde_json::Value,
     configuration_root: Option<&std::path::Path>,
 ) -> Option<std::sync::Arc<bsl_metadata::VendorSupport>> {
+    load_vendor_support_scoped(
+        diagnostics,
+        configuration_root,
+        &stdx::path_exclusion::ExcludedPaths::default(),
+    )
+}
+
+/// Same as [`load_vendor_support`], honouring `source.exclude_globs` via `exclusions`.
+pub fn load_vendor_support_scoped(
+    diagnostics: &serde_json::Value,
+    configuration_root: Option<&std::path::Path>,
+    exclusions: &stdx::path_exclusion::ExcludedPaths,
+) -> Option<std::sync::Arc<bsl_metadata::VendorSupport>> {
     if !handlers::commented_code::vendor_support_requested(diagnostics) {
         return None;
     }
     let root = configuration_root?;
-    match bsl_metadata::VendorSupport::load(root) {
+    let scoped = bsl_metadata::ScopedFs::new(exclusions);
+    match bsl_metadata::VendorSupport::load_in(root, &scoped) {
         Ok(Some(support)) => {
             tracing::info!(root = %root.display(), records = support.len(), "loaded vendor support map");
             Some(std::sync::Arc::new(support))
@@ -213,7 +227,7 @@ pub fn diagnostics_completeness(
     file_id: vfs::FileId,
     config: &DiagnosticsConfig,
 ) -> DiagnosticsCompleteness {
-    crate::result::notify_projection_completeness(config, || {
+    let notify = crate::result::notify_projection_completeness(config, || {
         let input = base_db::FileIdInput::new(db, file_id);
         let standalone_incomplete =
             hir::semantic_module_call_summary_query(db, input).notify_projection_incomplete;
@@ -224,7 +238,64 @@ pub fn diagnostics_completeness(
             hir::semantic_module_call_summary_weaving_query(db, wid).notify_projection_incomplete
         });
         standalone_incomplete || effective_incomplete || weaving_incomplete
-    })
+    });
+    if notify.incomplete_reason().is_some() {
+        return notify;
+    }
+    if config.is_disabled(DiagnosticCode::IncorrectUseLikeInQuery) {
+        return DiagnosticsCompleteness::Complete;
+    }
+    let config_path_input = ide_db::configuration_path_for_file(db, file_id);
+    let weaving = ide_db::weaving_target(db, file_id);
+    let effective = ide_db::effective_target(db, file_id)
+        .and_then(|eid| hir::effective_module_text(db, eid).map(|effmod| (eid, effmod)));
+    if weaving.is_none() && effective.is_none() {
+        let provider = ide_db::SalsaProvider::new(db, config_path_input);
+        let ctx = DiagnosticsContext::new(config, file_id, &provider);
+        if sdbl_utils::query_text_flow_incomplete(&ctx, None) {
+            return DiagnosticsCompleteness::Incomplete {
+                reason: DiagnosticsIncompleteReason::QueryTextFlow,
+            };
+        }
+        return DiagnosticsCompleteness::Complete;
+    }
+    let root = db.parse(file_id).syntax_node();
+    let cav_bodies = hir::cav_body_ranges(&root);
+    let spliced_cav_bodies: Vec<_> = match &effective {
+        Some((_, effmod)) => cav_bodies
+            .iter()
+            .copied()
+            .filter(|body_range| effmod.segments.iter().any(|s| body_range.contains_range(s.ext)))
+            .collect(),
+        None => Vec::new(),
+    };
+    if let Some(wid) = weaving {
+        let provider = ide_db::SalsaProvider::new(db, config_path_input).with_weaving(wid, file_id);
+        let ctx = DiagnosticsContext::new(config, file_id, &provider);
+        let mut outside_spliced = |range| !effective::range_inside_any(range, &spliced_cav_bodies);
+        if sdbl_utils::query_text_flow_incomplete(&ctx, Some(&mut outside_spliced)) {
+            return DiagnosticsCompleteness::Incomplete {
+                reason: DiagnosticsIncompleteReason::QueryTextFlow,
+            };
+        }
+    }
+    if let Some((eid, effmod)) = effective {
+        let provider =
+            ide_db::SalsaProvider::new(db, config_path_input).with_effective(eid, file_id);
+        let ctx = DiagnosticsContext::new(config, file_id, &provider);
+        let mut inside_inserted = |range| {
+            effmod
+                .segments
+                .iter()
+                .any(|s| s.origin == hir::Origin::Inserted && s.effective.contains_range(range))
+        };
+        if sdbl_utils::query_text_flow_incomplete(&ctx, Some(&mut inside_inserted)) {
+            return DiagnosticsCompleteness::Incomplete {
+                reason: DiagnosticsIncompleteReason::QueryTextFlow,
+            };
+        }
+    }
+    DiagnosticsCompleteness::Complete
 }
 
 /// Augment a file's already-computed standalone diagnostics with the configuration-extension
@@ -270,6 +341,14 @@ pub fn apply_extension_merge<'db>(
     // `&ИзменениеИКонтроль` method bodies: copied-base statements reference base siblings;
     // owned by the effective pass (remapped to `#Вставка`), so excluded from the weaving pass.
     let cav_bodies = hir::cav_body_ranges(&root);
+    let spliced_cav_bodies: Vec<_> = match &effective {
+        Some((_, effmod)) => cav_bodies
+            .iter()
+            .copied()
+            .filter(|body_range| effmod.segments.iter().any(|s| body_range.contains_range(s.ext)))
+            .collect(),
+        None => Vec::new(),
+    };
 
     // Strip the standalone BASE-SENSITIVE diagnostics by IDENTITY, recomputed on the same
     // provider the caller used. Removing by identity — not by `DiagnosticCode` — is essential:
@@ -286,7 +365,12 @@ pub fn apply_extension_merge<'db>(
         std_base_sensitive.extend(
             safe_collect("merge:standalone_sdbl", || collect_sdbl_hir_diagnostics(&std_ctx))
                 .into_iter()
-                .filter(|diagnostic| effective::range_inside_any(diagnostic.range, &cav_bodies)),
+                .filter(|diagnostic| {
+                    // Already collected by `collect_base_sensitive`; skip here to avoid
+                    // double-stripping it from `standalone`.
+                    diagnostic.code != DiagnosticCode::IncorrectUseLikeInQuery
+                        && effective::range_inside_any(diagnostic.range, &cav_bodies)
+                }),
         );
     }
     standalone.retain(|d| match std_base_sensitive.iter().position(|s| s == d) {
@@ -311,7 +395,13 @@ pub fn apply_extension_merge<'db>(
         let w_ctx = DiagnosticsContext::new(config, file_id, &w_provider);
         let mut w_base_sensitive =
             safe_collect("merge:weaving_base_sensitive", || collect_base_sensitive(&w_ctx));
-        w_base_sensitive.retain(|d| !effective::range_inside_any(d.range, &cav_bodies));
+        w_base_sensitive.retain(|d| {
+            if d.code == DiagnosticCode::IncorrectUseLikeInQuery {
+                !effective::range_inside_any(d.range, &spliced_cav_bodies)
+            } else {
+                !effective::range_inside_any(d.range, &cav_bodies)
+            }
+        });
         standalone.extend(w_base_sensitive);
 
         // Structural applicability check: every `&Вместо`/`&Перед`/`&После` interceptor must
@@ -346,9 +436,12 @@ pub fn apply_extension_merge<'db>(
         let eff_ctx = DiagnosticsContext::new(config, file_id, &eff_provider);
         let mut eff_base_sensitive =
             safe_collect("merge:effective_base_sensitive", || collect_base_sensitive(&eff_ctx));
-        eff_base_sensitive.extend(safe_collect("merge:effective_sdbl", || {
-            collect_sdbl_hir_diagnostics(&eff_ctx)
-        }));
+        eff_base_sensitive.extend(
+            safe_collect("merge:effective_sdbl", || collect_sdbl_hir_diagnostics(&eff_ctx))
+                .into_iter()
+                // Already collected by `collect_base_sensitive`; skip here to avoid duplicates.
+                .filter(|diagnostic| diagnostic.code != DiagnosticCode::IncorrectUseLikeInQuery),
+        );
         standalone.extend(effective::remap_inserted(eff_base_sensitive, &effmod.segments));
         // Already on the extension method's name, so not remapped.
         standalone.extend(safe_collect("merge:data_exchange_change_and_validate", || {
@@ -436,6 +529,7 @@ fn collect_base_sensitive(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
             handlers::type_name_compared_as_text::check_body,
         ));
     }
+    result.extend(handlers::incorrect_use_like_in_query::check(ctx));
     result
 }
 

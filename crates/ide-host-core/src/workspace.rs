@@ -18,6 +18,7 @@ const JOURNAL_CAPACITY: usize = 64;
 pub enum DiskFileState {
     Readable { revision: u64 },
     Unreadable,
+    ProtectedBinary,
     Deleted,
 }
 
@@ -54,6 +55,7 @@ pub struct WorkspaceSnapshot {
     pub catalog: Vec<CatalogFile>,
     pub metadata: Vec<(PathBuf, MetadataListingSnapshot)>,
     pub ordinary_form_fingerprints: Arc<Vec<ide_db::metadata::inspection::OrdinaryFormFingerprint>>,
+    pub metadata_symlink_aliases: Arc<Vec<ide_db::metadata::inspection::MetadataSymlinkAlias>>,
     /// Walked spellings of canonical disk paths, carried so an editor view gates reads
     /// reached through a symlink under a paused root too.
     pub disk_aliases: Vec<(PathBuf, PathBuf)>,
@@ -467,7 +469,9 @@ impl WorkspaceBackend {
                 let file_state = db.try_file_revision_input(file_id).map_or(
                     DiskFileState::Unreadable,
                     |revision| {
-                        if revision.unreadable(db) {
+                        if revision.protected(db) {
+                            DiskFileState::ProtectedBinary
+                        } else if revision.unreadable(db) {
                             DiskFileState::Unreadable
                         } else {
                             DiskFileState::Readable { revision: revision.revision(db) }
@@ -492,7 +496,9 @@ impl WorkspaceBackend {
                 let file_state = db.try_file_revision_input(file_id).map_or(
                     DiskFileState::Unreadable,
                     |revision| {
-                        if revision.unreadable(db) {
+                        if revision.protected(db) {
+                            DiskFileState::ProtectedBinary
+                        } else if revision.unreadable(db) {
                             DiskFileState::Unreadable
                         } else {
                             DiskFileState::Readable { revision: revision.revision(db) }
@@ -552,7 +558,9 @@ impl WorkspaceSnapshot {
                     file_id,
                     path: path.clone(),
                     root_id: id,
-                    state: if revision.unreadable(db) {
+                    state: if revision.protected(db) {
+                        DiskFileState::ProtectedBinary
+                    } else if revision.unreadable(db) {
                         DiskFileState::Unreadable
                     } else {
                         DiskFileState::Readable { revision: revision.revision(db) }
@@ -589,6 +597,7 @@ impl WorkspaceSnapshot {
             catalog,
             metadata,
             ordinary_form_fingerprints: db.ordinary_form_fingerprints(),
+            metadata_symlink_aliases: db.metadata_symlink_aliases(),
             disk_aliases: db.disk_aliases(),
         }
     }
@@ -905,6 +914,7 @@ impl EditorView {
             self.db.set_metadata_listing_snapshot(&root.to_string_lossy(), listing.clone());
         }
         self.db.set_ordinary_form_fingerprints(snapshot.ordinary_form_fingerprints.clone());
+        self.db.set_metadata_symlink_aliases(snapshot.metadata_symlink_aliases.clone());
         // The whole-configuration loader reads the flag: rewriting the same value with
         // every publication would send each configuration back to be parsed.
         if self.db.workspace_load_complete() != snapshot.metadata_ready {
@@ -1015,6 +1025,7 @@ impl EditorView {
             self.db.set_metadata_listing_snapshot(&root.to_string_lossy(), listing.clone());
         }
         self.db.set_ordinary_form_fingerprints(snapshot.ordinary_form_fingerprints.clone());
+        self.db.set_metadata_symlink_aliases(snapshot.metadata_symlink_aliases.clone());
         if cancelled() {
             return false;
         }
@@ -1049,6 +1060,7 @@ pub(crate) fn source_for_state(state: DiskFileState) -> BatchTextSource {
     match state {
         DiskFileState::Readable { revision } => BatchTextSource::DiskRevision(revision),
         DiskFileState::Unreadable => BatchTextSource::Unreadable,
+        DiskFileState::ProtectedBinary => BatchTextSource::ProtectedBinary,
         DiskFileState::Deleted => BatchTextSource::Deleted,
     }
 }

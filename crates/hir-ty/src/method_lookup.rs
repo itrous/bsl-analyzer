@@ -92,7 +92,7 @@ pub struct RefineCtx<'a> {
 }
 
 fn is_sdbl_chain_method(name: &str) -> bool {
-    ["Выполнить", "Execute", "Выбрать", "Choose", "ВыполнитьПакет", "ExecuteBatch"]
+    ["Выполнить", "Execute", "Выбрать", "Choose", "Select", "ВыполнитьПакет", "ExecuteBatch"]
         .iter()
         .any(|m| stdx::case::eq_ignore_case(name, m))
 }
@@ -281,6 +281,28 @@ fn projection_of_query_result_receiver_id(
     }
 }
 
+fn projection_of_select_receiver_id(
+    db: &dyn TypeKernelDb,
+    id: TypeId,
+) -> Option<Option<Arc<Projection>>> {
+    match db.lookup_type(id) {
+        TypeKind::QueryResult(facet) | TypeKind::QueryResultSelection(facet) => {
+            Some(facet.projection.clone())
+        }
+        TypeKind::PlatformObject(f)
+            if is_platform_name_str(&f.name, "РезультатЗапроса", "QueryResult")
+                || is_platform_name_str(
+                    &f.name,
+                    "ВыборкаИзРезультатаЗапроса",
+                    "QueryResultSelection",
+                ) =>
+        {
+            Some(None)
+        }
+        _ => None,
+    }
+}
+
 fn pick_chain_rewrite_id(
     db: &dyn TypeKernelDb,
     recv_id: TypeId,
@@ -297,8 +319,8 @@ fn pick_chain_rewrite_id(
                 db.query_result(projection, ProjectionSource::Unknown),
             ))
         }
-        "выбрать" | "choose" => {
-            let projection = projection_of_query_result_receiver_id(db, recv_id)?;
+        "выбрать" | "choose" | "select" => {
+            let projection = projection_of_select_receiver_id(db, recv_id)?;
             Some((
                 ChainTarget::PlatformObjectNamed {
                     ru: "ВыборкаИзРезультатаЗапроса",
@@ -1020,6 +1042,54 @@ mod tests {
             &db,
             platform_id(&db, "РезультатЗапроса"),
             "choose",
+            Some((
+                ChainTarget::PlatformObjectNamed {
+                    ru: "ВыборкаИзРезультатаЗапроса",
+                    en: "QueryResultSelection",
+                },
+                db.query_result_selection(None, ProjectionSource::Unknown),
+            )),
+        );
+        assert_pick_chain_rewrite_twin_matches_kernel(
+            &db,
+            db.query_result_selection(Some(projection.clone()), ProjectionSource::Unknown),
+            "Выбрать",
+            Some((
+                ChainTarget::PlatformObjectNamed {
+                    ru: "ВыборкаИзРезультатаЗапроса",
+                    en: "QueryResultSelection",
+                },
+                db.query_result_selection(Some(projection.clone()), ProjectionSource::Unknown),
+            )),
+        );
+        assert_pick_chain_rewrite_twin_matches_kernel(
+            &db,
+            db.query_result_selection(Some(projection.clone()), ProjectionSource::Unknown),
+            "Select",
+            Some((
+                ChainTarget::PlatformObjectNamed {
+                    ru: "ВыборкаИзРезультатаЗапроса",
+                    en: "QueryResultSelection",
+                },
+                db.query_result_selection(Some(projection.clone()), ProjectionSource::Unknown),
+            )),
+        );
+        assert_pick_chain_rewrite_twin_matches_kernel(
+            &db,
+            db.query_result_selection(None, ProjectionSource::Unknown),
+            "Выбрать",
+            Some((
+                ChainTarget::PlatformObjectNamed {
+                    ru: "ВыборкаИзРезультатаЗапроса",
+                    en: "QueryResultSelection",
+                },
+                db.query_result_selection(None, ProjectionSource::Unknown),
+            )),
+        );
+        assert_pick_chain_rewrite_twin_matches_kernel(
+            &db,
+            platform_id(&db, "ВыборкаИзРезультатаЗапроса"),
+            "Select",
             Some((
                 ChainTarget::PlatformObjectNamed {
                     ru: "ВыборкаИзРезультатаЗапроса",

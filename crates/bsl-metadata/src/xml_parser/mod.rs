@@ -18,10 +18,11 @@ pub(crate) mod read_properties;
 mod register;
 mod role;
 mod scheduled_job;
-mod standard_attributes;
+pub(crate) mod standard_attributes;
 mod subsystem;
 mod type_parser;
-pub(crate) use type_parser::parse_edt_type_description;
+pub(crate) use type_parser::parse_edt_effective_type;
+pub(crate) use type_parser::parse_edt_type_name;
 pub(crate) use type_parser::parse_type_xml as parse_type_description;
 pub(crate) use type_parser::parse_xml_type_token;
 mod web_service;
@@ -34,7 +35,11 @@ pub use catalog::{
     parse_external_data_processor_xml, parse_external_report_xml, parse_palette_color_xml,
     parse_queue_xml, parse_report_xml, parse_task_xml,
 };
-pub use command::{parse_command_from_bsl_path, parse_command_xml};
+pub use command::{
+    parse_command_from_bsl_path, parse_command_from_bsl_path_in,
+    parse_command_from_bsl_path_with_owner_in, parse_command_from_bsl_path_with_reader_in,
+    parse_command_xml,
+};
 pub use common_attribute::parse_common_attribute_xml;
 pub use common_module::parse_common_module_xml;
 pub use constant::parse_constant_xml;
@@ -43,8 +48,16 @@ pub use defined_type::parse_defined_type_xml;
 pub use enum_parser::parse_enum_xml;
 pub(crate) use enum_parser::parse_enum_xml_with_options;
 pub use event_subscription::parse_event_subscription_xml;
-pub use form::{parse_form_from_bsl_path, parse_form_xml};
-pub use form_sidecar::{parse_ordinary_form_sidecar, read_ordinary_form_sidecar, SidecarRejection};
+pub use form::{
+    parse_form_from_bsl_path, parse_form_from_bsl_path_in, parse_form_from_bsl_path_with_owner_in,
+    parse_form_from_bsl_path_with_reader_in, parse_form_xml,
+};
+pub use form_sidecar::{
+    find_ordinary_binary_companion_sidecar, find_ordinary_binary_companion_sidecar_in,
+    ordinary_binary_companion_sidecar, ordinary_sidecar_is_stale_at, parse_ordinary_form_sidecar,
+    read_ordinary_form_sidecar, SidecarRejection,
+};
+pub use helpers::{parse_edt_owner_children_xml, EdtOwnerChildren};
 pub use http_service::parse_http_service_xml;
 pub use integration_service::parse_integration_service_xml;
 pub use predefined_parser::parse_predefined_xml;
@@ -63,6 +76,10 @@ pub use web_service::parse_web_service_xml;
 /// from its file stem without building the object's fields and rich properties.
 pub fn declared_metadata_name(xml: &str) -> Option<String> {
     let doc = helpers::parse_xml(xml).ok()?;
+    let root = doc.root_element();
+    if helpers::is_edt_mdclass_root(root) {
+        return Some(helpers::child_text(root, "name").unwrap_or("").to_owned());
+    }
     let owner = helpers::find_mdo_element(&doc)?;
     let properties = helpers::find_child(owner, "Properties")?;
     Some(helpers::child_text(properties, "Name").unwrap_or("").to_owned())

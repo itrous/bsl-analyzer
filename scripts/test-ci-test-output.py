@@ -287,11 +287,80 @@ assert any(
     for package in metadata["packages"] for dependency in package["dependencies"]
 ), "no dev-dependency uses a test seam: the check above looked at nothing"
 
+# Every job restricts rust-cache saving to develop (and matrix jobs to one writer leg).
+# Only single-unification test jobs enable cache-on-failure, on the exact same predicate.
+RUST_CACHE_SAVE_IF = {
+    "lint": "${{ github.ref == 'refs/heads/develop' }}",
+    "check": "${{ github.ref == 'refs/heads/develop' && matrix.shard == 'unit-a' }}",
+    "corpus-contract": "${{ github.ref == 'refs/heads/develop' }}",
+    "windows-mcp-contract": "${{ github.ref == 'refs/heads/develop' }}",
+    "windows-mcp": "${{ github.ref == 'refs/heads/develop' }}",
+    "windows-analyzer": "${{ github.ref == 'refs/heads/develop' }}",
+    "windows-core": "${{ github.ref == 'refs/heads/develop' }}",
+    "windows-build": "${{ github.ref == 'refs/heads/develop' }}",
+    "partitioned-baseline-scale": "${{ github.ref == 'refs/heads/develop' && endsWith(matrix.shard, '-partitioned') }}",
+}
+CACHE_ON_FAILURE_JOBS = {"check", "windows-mcp", "windows-analyzer", "partitioned-baseline-scale"}
+assert set(jobs) == set(RUST_CACHE_SAVE_IF), f"update RUST_CACHE_SAVE_IF for {set(jobs) ^ set(RUST_CACHE_SAVE_IF)}"
+
+for name, body in jobs.items():
+    steps = re.findall(
+        r"^      - uses: Swatinem/rust-cache@v2\n((?:        [^\n]*\n|[ ]*(?:#[^\n]*)?\n)*)",
+        body,
+        re.MULTILINE,
+    )
+    assert len(steps) == 1, f"{name}: expected one Swatinem/rust-cache@v2 step, found {len(steps)}"
+    with_blocks = re.findall(
+        r"^        with:\n((?:          [^\n]*\n|[ ]*(?:#[^\n]*)?\n)*)",
+        steps[0],
+        re.MULTILINE,
+    )
+    assert len(with_blocks) == 1, f"{name}: expected one `with:` block on rust-cache, found {len(with_blocks)}"
+    inputs = dict(re.findall(r"^          ([a-z0-9-]+): (.+)$", with_blocks[0], re.MULTILINE))
+    expected_save = RUST_CACHE_SAVE_IF[name]
+    assert inputs.get("save-if") == expected_save, (
+        f"{name}: save-if ({inputs.get('save-if')!r}) must be {expected_save!r}"
+    )
+    expected_fail = expected_save if name in CACHE_ON_FAILURE_JOBS else None
+    assert inputs.get("cache-on-failure") == expected_fail, (
+        f"{name}: cache-on-failure ({inputs.get('cache-on-failure')!r}) must be {expected_fail!r}"
+    )
+
+release_shards = re.findall(
+    r"^\s+- shard: (\S+)\n\s+cache: (\S+)$", jobs["partitioned-baseline-scale"], re.MULTILINE
+)
+assert release_shards, "no shards in partitioned-baseline-scale"
+for cache in {c for _, c in release_shards}:
+    writers = [s for s, c in release_shards if c == cache and s.endswith("-partitioned")]
+    assert len(writers) == 1, f"partitioned-baseline-scale cache {cache!r} has writers {writers}"
+
+for name in ("windows-mcp", "windows-analyzer"):
+    match = re.search(
+        r"^      - name: [^\n]*clippy[^\n]*\n"
+        r"        id: clippy\n"
+        r"(?:        [^\n]+\n)+"
+        r"      - name: [^\n]+\n"
+        r"(?:        #[^\n]*\n)*"
+        r"        if: \$\{\{ success\(\) \|\| \(!cancelled\(\) && github\.ref == 'refs/heads/develop' && steps\.clippy\.outcome == 'failure'\) \}\}\n"
+        r"((?:        [^\n]*\n|[ ]*(?:#[^\n]*)?\n)*)",
+        jobs[name],
+        re.MULTILINE | re.IGNORECASE,
+    )
+    run_blocks = (
+        re.findall(r"^        run: \|\n((?:          [^\n]*\n|[ ]*\n)*)", match.group(1), re.MULTILINE)
+        if match
+        else []
+    )
+    assert len(run_blocks) == 1 and re.search(r"^\s+run_tests\s+", run_blocks[0], re.MULTILINE), (
+        f"{name}: first test step after clippy must call `run_tests` in `run:` even on develop clippy failure"
+    )
+
 
 print(
     f"PASS: {len(wrappers)} CI wrappers (run_nonempty success/empty/failure; run_tests filters, "
     "exactness, failures and streamed output; list_tests runnable names without running); "
     f"shared LSP step wraps its tests; {len(windows)} Windows jobs wrap every cargo test; "
     f"{len(legs)} check legs split the unit filters and {len(targets)} integration targets once; "
+    f"{len(RUST_CACHE_SAVE_IF)} rust-cache jobs guard develop ({len(CACHE_ON_FAILURE_JOBS)} with cache-on-failure); "
     "test seams only in dev-dependencies"
 )

@@ -683,11 +683,53 @@
       "rationale": "The help page of ОбластьЯчеекТабличногоДокумента.Значение omits the read-only mark the runtime enforces, so every `Обл.Значение = …` on a range is accepted silently by the analyzer although the assignment can never succeed — the value of a range belongs to the document that computed it. ReadOnlyPropertyAssignment has to answer for this property as it does for Запрос.Параметры."
     },
     {
+      "type": "FormButton",
+      "name": "СочетаниеКлавиш",
+      "is_readonly": false,
+      "evidence_source": "Run on platforms 8.3.17.1549 and 8.3.27.2214 (file infobase, compatibility mode 8.3.17 and none): `Кнопка.СочетаниеКлавиш = Новый СочетаниеКлавиш(Клавиша.F7)` (client and server, a button from the form description and one added by `Элементы.Добавить`) is accepted and the new value is read back; a control assignment to a read-only property in the same run fails with «Поле объекта недоступно для записи».",
+      "rationale": "shcntx_ru.hbk marks the property «Использование: Только чтение», so ReadOnlyPropertyAssignment reports a write the platform performs. The help itself says the shortcut runs the button's command; setting it at run time is the usual way to give a generated button a key."
+    },
+    {
+      "type": "FormTable",
+      "name": "АвтоОтметкаНезаполненного",
+      "is_readonly": false,
+      "evidence_source": "Run on platforms 8.3.17.1549 and 8.3.27.2214 (file infobase, compatibility mode 8.3.17 and none): `Элементы.Таблица.АвтоОтметкаНезаполненного = Истина` (client and server) is accepted and the new value is read back; a control assignment to a read-only property in the same run fails with «Поле объекта недоступно для записи».",
+      "rationale": "shcntx_ru.hbk marks the property «Использование: Только чтение», so ReadOnlyPropertyAssignment reports a write the platform performs. Forms toggle it by state, e.g. once a document is marked ready."
+    },
+    {
+      "type": "ColorChooseDialog",
+      "name": "Цвет",
+      "is_readonly": false,
+      "evidence_source": "Run on platforms 8.3.17.1549 and 8.3.27.2214 (file infobase, compatibility mode 8.3.17 and none): `Диалог.Цвет = WebЦвета.Красный` (thin client) is accepted and the new value is read back; a control assignment to a read-only property in the same run fails with «Поле объекта недоступно для записи».",
+      "rationale": "shcntx_ru.hbk marks the property «Использование: Только чтение», so ReadOnlyPropertyAssignment reports a write the platform performs. The help describes it as the colour set when the dialog opens, which only an assignment can do."
+    },
+    {
+      "type": "PlannerItem",
+      "name": "ЗначенияИзмерений",
+      "is_readonly": false,
+      "evidence_source": "Run on platforms 8.3.17.1549 and 8.3.27.2214 (file infobase, compatibility mode 8.3.17 and none): `Элемент.ЗначенияИзмерений = Новый ФиксированноеСоответствие(...)` on an item of `Планировщик.Элементы.Добавить` (client and server) is accepted and the new value is read back; a control assignment to a read-only property in the same run fails with «Поле объекта недоступно для записи».",
+      "rationale": "shcntx_ru.hbk marks the property «Использование: Только чтение», so ReadOnlyPropertyAssignment reports a write the platform performs. An item added to a planner gets its dimension values only through this assignment."
+    },
+    {
       "type": "TableBox",
       "name": "РежимВыделенияСтроки",
       "is_readonly": false,
       "evidence_source": "Run on platforms 8.3.17.1549 and 8.3.27.2214 (file infobase, compatibility mode 8.3.17 and none): `ТабличноеПоле.РежимВыделенияСтроки = РежимВыделенияСтрокиТабличногоПоля.Ячейка` (thick client, ordinary application; a form table box and one added by `ЭлементыФормы.Добавить`) is accepted and the new value is read back; a control assignment to a read-only property in the same run fails with «Поле объекта недоступно для записи».",
       "rationale": "shcntx_ru.hbk marks the property «Использование: Только чтение», so ReadOnlyPropertyAssignment reports a write the platform performs. Ordinary forms switch the selection mode of a table box at run time."
+    },
+    {
+      "type": "ConfigurationExtension",
+      "name": "ЗащитаОтОпасныхДействий",
+      "is_readonly": false,
+      "evidence_source": "Run on platforms 8.3.17.1549 and 8.3.27.2214 (file infobase, compatibility mode 8.3.17 and none): `Расширение.ЗащитаОтОпасныхДействий = Новый ОписаниеЗащитыОтОпасныхДействий` on `РасширенияКонфигурации.Создать()` (server) is accepted and the new value is read back; a control assignment to a read-only property in the same run fails with «Поле объекта недоступно для записи».",
+      "rationale": "shcntx_ru.hbk marks the property «Использование: Только чтение», so ReadOnlyPropertyAssignment reports a write the platform performs. An extension is configured before `Записать()`; a property that could not be set would make the documented object useless."
+    },
+    {
+      "type": "ConfigurationExtension",
+      "name": "ИспользоватьОсновныеРолиДляВсехПользователей",
+      "is_readonly": false,
+      "evidence_source": "Run on platforms 8.3.17.1549 and 8.3.27.2214 (file infobase, compatibility mode 8.3.17 and none): `Расширение.ИспользоватьОсновныеРолиДляВсехПользователей = Ложь` on `РасширенияКонфигурации.Создать()` (server) is accepted and the new value is read back; a control assignment to a read-only property in the same run fails with «Поле объекта недоступно для записи».",
+      "rationale": "shcntx_ru.hbk marks the property «Использование: Только чтение», so ReadOnlyPropertyAssignment reports a write the platform performs. Same as the other settings of a new extension; the control `Расширение.УникальныйИдентификатор = ...` is refused."
     },
     {
       "type": "DeliverableNotification",
@@ -707,6 +749,51 @@
       ],
       "evidence_source": "A runtime probe on platforms 8.3.17.1549 and 8.3.27.2214 (server code, a factory built from an XML schema with one complex and one simple type, and the global ФабрикаXDTO): `ТипЗнч(Ф.Создать(<ТипОбъектаXDTO>))` is «Объект XDTO» and equals `Тип(\"ОбъектXDTO\")`; `ТипЗнч(Ф.Создать(<ТипЗначенияXDTO>, \"x\"))` is «Значение XDTO»; `ФабрикаXDTO.Создать(ФабрикаXDTO.Тип(\"http://v8.1c.ru/8.1/data/core\", \"TypeDescription\"))` is «Объект XDTO». The extracted record (method id 2070) lists the variant «Создание объекта» with a `ТипОбъектаXDTO` parameter but carries `return_type: ЗначениеXDTO` for every variant.",
       "rationale": "With `ЗначениеXDTO` alone every object created by the factory is typed as a value, and a write to a property of the object that is spelled like a property of ЗначениеXDTO (`Объект.Значение = …`, `Объект.Value = …`) is reported as ReadOnlyPropertyAssignment although the platform accepts it. The call returns one of the two types depending on the kind of its `Тип` argument, so the result is their union; a write to `Значение` of a value that is known to be a ЗначениеXDTO (an element of `Список`, for instance) is still reported."
+    },
+    {
+      "type": "ClientApplicationWindows",
+      "name": "Количество",
+      "return_types": [
+        "Число"
+      ],
+      "evidence_source": "A runtime probe in the client context on platforms 8.3.27.2214 and 8.3.17.1549: ТипЗнч(ПолучитьОкна().Количество()) is Число on both, and the receiver prints as «Окна приложения». The record extracted from the help carries no return type at all.",
+      "rationale": "Without a result the window count is typed Неопределено, which is also the type of a value nothing is known about, so a numeric slot it flows into is reported: Лев(\"абвгде\", ПолучитьОкна().Количество()) produced «Несоответствие типов: ожидалось 'Число', получено 'Неопределено'» while the same shape over Новый Массив was clean. The receiver is reachable from the corpus through the global ПолучитьОкна."
+    },
+    {
+      "type": "QuerySchemaOperators",
+      "name": "Индекс",
+      "return_types": [
+        "Число"
+      ],
+      "evidence_source": "A runtime probe on the server on 8.3.27.2214 and 8.3.17.1549: Новый СхемаЗапроса, УстановитьТекстЗапроса(\"ВЫБРАТЬ 1 КАК П\"), Операторы = Схема.ПакетЗапросов[0].Операторы, then ТипЗнч(Операторы.Индекс(Операторы[0])) is Число on both. The record extracted from the help carries no return type.",
+      "rationale": "Unlike the other collection entries this one repairs no observed report: a probe through the analyzer leaves the receiver untyped, because ПакетЗапросовСхемыЗапроса.Получить answers with a union (ЗапросВыбораСхемыЗапроса, ЗапросУничтоженияТаблицыСхемыЗапроса) and only one of the two carries Операторы, so member resolution rightly declines to choose - with the step spelled [0] and with .Получить(0) alike. The entry is the platform fact itself, so that the hole does not surface the moment that receiver is typed."
+    },
+    {
+      "type": "DataSourceDescriptionColumns",
+      "name": "Индекс",
+      "return_types": [
+        "Число"
+      ],
+      "evidence_source": "A runtime probe on the server on 8.3.27.2214 and 8.3.17.1549: Описание = Новый ОписаниеИсточникаДанных(<ТаблицаЗначений with one column>), Колонки = Описание.Колонки, then ТипЗнч(Колонки.Индекс(Колонки[0])) is Число on both. The record extracted from the help carries no return type.",
+      "rationale": "The receiver is reachable from the corpus through DataSourceDescription.Колонки, so an index read out of it is typed Неопределено and every numeric slot it reaches is reported."
+    },
+    {
+      "type": "ConditionalAppearance",
+      "name": "Индекс",
+      "return_types": [
+        "Число"
+      ],
+      "evidence_source": "A runtime probe on the server on 8.3.27.2214 and 8.3.17.1549: Построитель = Новый ПостроительОтчета, Элемент = Построитель.УсловноеОформление.Добавить(\"Зонд\"), then ТипЗнч(Построитель.УсловноеОформление.Индекс(Элемент)) is Число on both. The record extracted from the help carries no return type.",
+      "rationale": "The receiver is reachable from the corpus through ReportBuilder.УсловноеОформление. The identically named property of a form and of a dynamic list is a different type (УсловноеОформлениеКомпоновкиДанных) and is not part of this correction."
+    },
+    {
+      "type": "AdditionalIndexes",
+      "name": "Количество",
+      "return_types": [
+        "Число"
+      ],
+      "evidence_source": "A runtime probe on the server: ТипЗнч(Метаданные.Справочники[0].ДополнительныеИндексы.Количество()) is Число on 8.3.27.2214. On 8.3.17.1549 the same probe answers «Поле объекта не обнаружено (ДополнительныеИндексы)» - the property does not exist in that release, so there is nothing to measure and nothing to type there. The record extracted from the help carries no return type.",
+      "rationale": "The receiver is reachable from the corpus through the ДополнительныеИндексы property of a catalog's and a document's metadata object, so the count is typed Неопределено and every numeric slot it reaches is reported."
     }
   ],
   "type_version_corrections": [

@@ -34,13 +34,16 @@ crates/bsl-metadata/src/enums.rs	ValueManagerModule	1	вне-класса: им�
 crates/bsl-metadata/src/enums.rs	WEBServiceModule	1	вне-класса: имя вида модуля в значениях XML
 crates/bsl-metadata/src/event_subscription.rs	CommonModule	1	вне-класса: значение в XML метаданных
 crates/bsl-metadata/src/form.rs	сайдкар Ext/Form/Form.json старше Ext/Form.bin	1	вне-класса: текст сообщения об ошибке
+crates/bsl-metadata/src/form.rs	сайдкар Form.json старше Form.oform	1	вне-класса: текст сообщения об ошибке для EDT
 crates/bsl-metadata/src/loader.rs	cannot read Predefined.xml	1	вне-класса: текст лога
 crates/bsl-metadata/src/metadata_object.rs	CommonModule	1	вне-класса: имя XML-тега
 crates/bsl-metadata/src/scheduled_job.rs	CommonModule	1	вне-класса: значение в XML метаданных
-crates/bsl-metadata/src/xml_parser/command.rs	{name}.xml	2	конструкция: кандидат разрешается регистронезависимо, fallback канонического написания
 crates/bsl-metadata/src/xml_parser/form.rs	Commands	1	вне-класса: имя XML-элемента, XML регистрозависим
 crates/bsl-metadata/src/xml_parser/form.rs	Form	4	вне-класса: имя XML-элемента, XML регистрозависим
-crates/bsl-metadata/src/xml_parser/form.rs	{}.xml	1	конструкция: fallback канонического написания
+crates/bsl-metadata/src/xml_parser/form.rs	baseForm	2	вне-класса: имя XML-элемента EDT, XML регистрозависим
+crates/bsl-metadata/src/xml_parser/helpers.rs	Form	1	вне-класса: имя XML-элемента EDT, XML регистрозависим
+crates/bsl-metadata/src/xml_parser/helpers.rs	commands	1	вне-класса: имя XML-элемента EDT, XML регистрозависим
+crates/bsl-metadata/src/xml_parser/helpers.rs	forms	1	вне-класса: имя XML-элемента EDT, XML регистрозависим
 crates/bsl-metadata/src/xml_parser/http_service.rs	HTTPServices/{}/Ext/Module.bsl	1	конструкция: канонический URI по умолчанию, загрузчик переписывает найденным
 crates/bsl-metadata/src/xml_parser/http_service.rs	HTTPServices/{}/Module.bsl	1	конструкция: канонический URI по умолчанию для EDT, загрузчик переписывает найденным
 crates/bsl-metadata/src/xml_parser/predefined_parser.rs	Failed to parse Predefined.xml	1	вне-класса: текст сообщения об ошибке
@@ -58,7 +61,6 @@ crates/hir-ty/src/platform_type_name.rs	xml	1	вне-класса: тег име
 crates/hir-ty/src/subtype.rs	CommonModule	1	вне-класса: имя типа в решётке подтипов
 crates/hir/src/definition.rs	Module	1	вне-класса: отображаемое имя вида определения
 crates/ide-db/src/metadata.rs	CommonModule	1	вне-класса: метка вида модуля в диагностическом логе
-crates/ide-diagnostics/src/handlers/missed_required_parameter.rs	{}/{}/Ext/ManagerModule.bsl	1	конструкция: кандидат разрешается регистронезависимо
 crates/ide-diagnostics/src/handlers/redundant_access_to_object.rs	checkFormModule	1	вне-класса: имя параметра диагностики
 crates/ide-diagnostics/src/handlers/redundant_access_to_object.rs	checkObjectModule	1	вне-класса: имя параметра диагностики
 crates/ide-diagnostics/src/handlers/redundant_access_to_object.rs	checkRecordSetModule	1	вне-класса: имя параметра диагностики
@@ -66,8 +68,6 @@ crates/ide-diagnostics/src/handlers/typo.rs	xml	1	вне-класса: слов�
 crates/ide-diagnostics/src/handlers/unused_local_method.rs	checkObjectModule	1	вне-класса: имя параметра диагностики
 crates/ide-diagnostics/src/runner.rs	ExecuteExternalCodeInCommonModule	1	вне-класса: код диагностики
 crates/ide-diagnostics/src/runner.rs	ProtectedModule	1	вне-класса: код диагностики
-crates/ide/src/goto_definition.rs	{name}.xml	1	конструкция: кандидат разрешается регистронезависимо
-crates/ide/src/goto_definition.rs	{}.xml	1	конструкция: кандидат разрешается регистронезависимо
 crates/ide/src/declarations.rs	form	2	вне-класса: метка вида карточки symbol_info и код словаря категорий
 crates/ide/src/name_lookup.rs	form	1	вне-класса: код словаря категорий
 crates/ide/src/name_lookup.rs	module	1	вне-класса: код словаря категорий
@@ -76,6 +76,7 @@ crates/bsl-analyzer/src/bench/discover.rs	form	2	вне-класса: метка
 crates/bsl-analyzer/src/bin/cli/contract.rs	commands	1	вне-класса: имя раздела контракта CLI
 crates/bsl-metadata/src/metadata_object.rs	commonmodule	1	вне-класса: двуязычное имя вида MDO
 crates/bsl-metadata/src/xml_parser/form.rs	form	2	вне-класса: метка контекста ошибки
+crates/hir-def/src/common_module_ref.rs	commonmodule	1	вне-класса: имя функции БСП «Общего назначения», не вид модуля
 crates/hir-def/src/graph_index.rs	form	1	вне-класса: вид узла графа
 crates/ide-db/src/metadata.rs	commands	1	вне-класса: свод коллекций фолдингом, уже регистронезависим
 crates/ide/src/graph.rs	form	2	вне-класса: вид узла графа
@@ -102,10 +103,16 @@ crates/mcp-server/src/tools/diagnostics/snippet.rs	module	3	вне-класса:
 crates/mcp-server/src/tools/symbol_info.rs	module	2	вне-класса: вид символа
 crates/mcp-server/src/worktree/graph.rs	module	1	вне-класса: поле объекта top_modules в ответе symbol_info
 crates/platform-help/src/installed.rs	bin	1	вне-класса: подкаталог установки платформы с архивами справки
-crates/bsl-metadata/src/rename_xml.rs	Form	1	вне-класса: XML QName корневого элемента управляемой формы
+crates/bsl-metadata/src/inspection_sources.rs	Form	5	вне-класса: вид XML-дескриптора формы, не путь контейнера
+crates/bsl-metadata/src/inspection_sources.rs	forms	1	вне-класса: имя XML-тега EDT, XML регистрозависим
+crates/bsl-metadata/src/rename_xml.rs	Form	2	вне-класса: XML QName корневого элемента управляемой формы
+crates/bsl-metadata/src/rename_xml.rs	baseForm	2	вне-класса: имя XML-элемента исторической формы EDT, не имя файла
+crates/bsl-metadata/src/rename_xml.rs	commands	1	вне-класса: имя XML-тега EDT CommandInterface.cmi, XML регистрозависим
+crates/bsl-metadata/src/source_layout.rs	Form	1	вне-класса: вид XML-дескриптора формы, не путь контейнера
 crates/bsl-metadata/src/rename_xml/properties.rs	CommonModule	2	вне-класса: вид XML декларации метаданных в контракте свойств, не имя файла
 crates/bsl-metadata/src/rename_xml/properties.rs	Form	10	вне-класса: вид декларации метаданных и цель XML reference contract
 crates/epf-carrier/src/lib.rs	AdmittedModule	1	вне-класса: имя Rust-типа в debug_struct, не имя файла
+crates/ide-db/src/metadata/inspection.rs	Form	1	вне-класса: вид XML-дескриптора формы, не путь контейнера
 crates/ide-db/src/metadata_symbol/form_composition.rs	Form	1	вне-класса: вид XML descriptor, не путь контейнера формы
 crates/ide/src/metadata_rename_plan/build/xml_paths.rs	ExternalConnectionModule	1	вне-класса: имя внутренней записи ConfigDumpInfo, не имя файла
 crates/ide/src/metadata_rename_plan/build/xml_paths.rs	Form	3	вне-класса: вид XML декларации и имя внутренней записи ConfigDumpInfo
@@ -119,9 +126,11 @@ crates/mcp-server/src/tools/metadata/inspection_cards.rs	form	2	вне-клас�
 crates/mcp-server/src/tools/metadata/inspection_cards.rs	forms	1	вне-класса: поле JSON результата списка source-форм
 crates/onec-client/src/epf_module.rs	ObjectModule	1	вне-класса: английский сегмент штатного кадра ошибки 1С, не имя файла
 crates/bsl-metadata/src/form.rs	SHA-256 сайдкара не подтверждён содержимым Ext/Form.bin	1	вне-класса: текст диагностической причины несовпадения fingerprint, не построение пути
+crates/bsl-metadata/src/form.rs	SHA-256 сайдкара не подтверждён содержимым Form.oform	1	вне-класса: текст диагностической причины несовпадения fingerprint для EDT, не построение пути
 crates/bsl-metadata/src/xml_parser/form_inspection.rs	Commands	2	вне-класса: XML QName секции команд управляемой формы
 crates/bsl-metadata/src/xml_parser/form_inspection.rs	Form	1	вне-класса: XML QName корня управляемой формы
-crates/bsl-metadata/src/xml_parser/form_inspection.rs	form	3	вне-класса: поле JSON ordinary sidecar и семантический владелец form bindings
+crates/bsl-metadata/src/xml_parser/form_inspection.rs	baseForm	2	вне-класса: имя XML-элемента исторической формы EDT, не имя файла
+crates/bsl-metadata/src/xml_parser/form_inspection.rs	form	4	вне-класса: поле JSON ordinary sidecar и семантический владелец form bindings
 crates/bsl-platform/src/types.rs	Form	1	вне-класса: английское каноническое имя платформенного типа «Форма»
 crates/bsl-check-executor/src/native_check/source.rs	.Form	1	вне-класса: суффикс имени формы в проверке executor
 crates/bsl-metadata/src/rename_xml.rs	BaseForm	1	вне-класса: имя XML-элемента исторической формы, не имя файла

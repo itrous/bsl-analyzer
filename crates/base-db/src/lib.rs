@@ -22,10 +22,11 @@ pub use input::{
 pub use locale::{Locale, UnknownLocale};
 pub use queries::{
     decode_disk_bytes, defer_reads_on_pause, defer_reads_on_pause_for, file_text_query,
-    file_text_unmemoized, method_regions_query, parse_query, read_disk_revision,
-    read_disk_revision_aliased, read_disk_revision_with, read_disk_text, read_disk_text_aliased,
-    read_disk_text_cancellable, read_disk_text_unless_paused_aliased, resolve_vfs_path_ci_query,
-    resolve_vfs_path_query, set_parse_lru_sweep_mode, DeferReadsOnPauseGuard,
+    file_text_unmemoized, method_regions_query, parse_query, read_disk_bytes,
+    read_disk_bytes_aliased, read_disk_revision, read_disk_revision_aliased,
+    read_disk_revision_with, read_disk_text, read_disk_text_aliased, read_disk_text_cancellable,
+    read_disk_text_unless_paused_aliased, resolve_vfs_path_ci_query, resolve_vfs_path_query,
+    set_parse_lru_sweep_mode, DeferReadsOnPauseGuard,
 };
 pub use scope::AnalysisScope;
 pub use stdx::read_gate::{with_thread_path_aliases, PathAliasGuard};
@@ -54,6 +55,7 @@ pub struct FrozenFileContentSnapshot {
     open_revisions: FxHashMap<FileId, u64>,
     open_texts: Arc<FxHashMap<FileId, Arc<str>>>,
     unreadable: Arc<FxHashSet<FileId>>,
+    protected: Arc<FxHashSet<FileId>>,
     disk_aliases: Arc<RwLock<FxHashMap<PathBuf, PathBuf>>>,
     drifted: Arc<AtomicBool>,
 }
@@ -71,9 +73,19 @@ impl FrozenFileContentSnapshot {
             open_revisions,
             open_texts,
             unreadable: Arc::default(),
+            protected: Arc::default(),
             disk_aliases: Arc::new(RwLock::new(FxHashMap::default())),
             drifted: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Whether this snapshot freezes any file revisions, overlays, or unreadable marks
+    /// (as opposed to an alias-only holder installed on a live `EditorView`).
+    pub fn has_frozen_entries(&self) -> bool {
+        !self.revisions.is_empty()
+            || !self.open_texts.is_empty()
+            || !self.unreadable.is_empty()
+            || !self.protected.is_empty()
     }
 
     /// Records the walked spelling of canonical disk paths covered by a paused root.
@@ -177,6 +189,12 @@ impl FrozenFileContentSnapshot {
         self
     }
 
+    /// Marks unreadable files whose captured bytes are a password-protected 1C V8 container.
+    pub fn with_protected_files(mut self, file_ids: impl IntoIterator<Item = FileId>) -> Self {
+        self.protected = Arc::new(file_ids.into_iter().collect());
+        self
+    }
+
     /// The revision captured for a file, including the empty input used for unreadable files.
     pub fn revision(&self, file_id: FileId) -> Option<u64> {
         self.open_revisions
@@ -188,7 +206,12 @@ impl FrozenFileContentSnapshot {
 
     /// Whether the captured source could not be read as UTF-8.
     pub fn is_unreadable(&self, file_id: FileId) -> bool {
-        self.unreadable.contains(&file_id)
+        self.unreadable.contains(&file_id) || self.protected.contains(&file_id)
+    }
+
+    /// Whether the captured unreadable source is a password-protected 1C V8 container.
+    pub fn is_protected(&self, file_id: FileId) -> bool {
+        self.protected.contains(&file_id)
     }
 
     /// Record that a file no longer matches this immutable source view.
@@ -257,9 +280,16 @@ pub trait SourceDatabase: salsa::Database {
     /// [`Files::set_file_unreadable`].
     fn set_file_unreadable(&mut self, file_id: FileId);
 
+    /// Register a password-protected 1C V8 binary module (also marked unreadable).
+    /// See [`Files::set_file_protected`].
+    fn set_file_protected(&mut self, file_id: FileId);
+
     /// Whether the file's empty text stands for ignorance rather than content. See
     /// [`Files::file_is_unread`] for what an unregistered file answers, and why.
     fn file_is_unread(&self, file_id: FileId) -> bool;
+
+    /// Whether the unreadable file is a password-protected 1C V8 binary container.
+    fn file_is_protected(&self, file_id: FileId) -> bool;
 
     /// The file's source text, as a version-keyed tracked query: returns the
     /// in-memory overlay when present, otherwise reads disk and verifies the
@@ -437,7 +467,7 @@ impl Files {
     }
 
     pub fn set_file_text(&self, db: &mut dyn SourceDatabase, file_id: FileId, text: &str) {
-        self.set_file_text_marked(db, file_id, text, salsa::Durability::LOW, false);
+        self.set_file_text_marked(db, file_id, text, salsa::Durability::LOW, false, false);
     }
 
     pub fn set_file_text_with_durability(
@@ -447,7 +477,7 @@ impl Files {
         text: &str,
         durability: salsa::Durability,
     ) {
-        self.set_file_text_marked(db, file_id, text, durability, false);
+        self.set_file_text_marked(db, file_id, text, durability, false, false);
     }
 
     /// Pin `text` as this file's resident overlay, recording whether the text stands
@@ -459,6 +489,7 @@ impl Files {
         text: &str,
         durability: salsa::Durability,
         unreadable: bool,
+        protected: bool,
     ) {
         use salsa::Setter;
 
@@ -486,6 +517,7 @@ impl Files {
             input::content_revision(text),
             durability,
             unreadable,
+            protected,
         );
     }
 
@@ -525,7 +557,7 @@ impl Files {
         self.file_texts.remove(&file_id);
         self.parse_snapshots.remove(&file_id);
         let durability = self.durability_for_file(db, file_id).unwrap_or(salsa::Durability::LOW);
-        self.set_file_revision_with_durability(db, file_id, revision, durability, false);
+        self.set_file_revision_with_durability(db, file_id, revision, durability, false, false);
     }
 
     /// The durability of a file's inputs, decided by its source root (see
@@ -554,6 +586,7 @@ impl Files {
         revision: u64,
         durability: salsa::Durability,
         unreadable: bool,
+        protected: bool,
     ) {
         use salsa::Setter;
 
@@ -568,10 +601,14 @@ impl Files {
                 if input.unreadable(db) != unreadable {
                     input.set_unreadable(db).with_durability(durability).to(unreadable);
                 }
+                if input.protected(db) != protected {
+                    input.set_protected(db).with_durability(durability).to(protected);
+                }
             }
             None => {
-                let input =
-                    FileRevisionInput::builder(revision, unreadable).durability(durability).new(db);
+                let input = FileRevisionInput::builder(revision, unreadable, protected)
+                    .durability(durability)
+                    .new(db);
                 let previous = self.file_revisions.insert(file_id, input);
                 debug_assert!(
                     previous.is_none(),
@@ -586,7 +623,13 @@ impl Files {
     /// mark that says the emptiness is ignorance, not content.
     pub fn set_file_unreadable(&self, db: &mut dyn SourceDatabase, file_id: FileId) {
         let durability = self.durability_for_file(db, file_id).unwrap_or(salsa::Durability::LOW);
-        self.set_file_text_marked(db, file_id, "", durability, true);
+        self.set_file_text_marked(db, file_id, "", durability, true, false);
+    }
+
+    /// Register a password-protected 1C V8 binary module (also marked unreadable).
+    pub fn set_file_protected(&self, db: &mut dyn SourceDatabase, file_id: FileId) {
+        let durability = self.durability_for_file(db, file_id).unwrap_or(salsa::Durability::LOW);
+        self.set_file_text_marked(db, file_id, "", durability, true, true);
     }
 
     /// Whether `file_id` is a file that exists but could not be read. A file with
@@ -602,6 +645,17 @@ impl Files {
             .map(|entry| entry.value().unreadable(db))
             .or_else(|| {
                 db.frozen_file_content_snapshot().map(|snapshot| snapshot.is_unreadable(file_id))
+            })
+            .unwrap_or(false)
+    }
+
+    /// Whether `file_id` is a password-protected 1C V8 binary container.
+    pub fn file_is_protected(&self, db: &dyn SourceDatabase, file_id: FileId) -> bool {
+        self.file_revisions
+            .get(&file_id)
+            .map(|entry| entry.value().protected(db))
+            .or_else(|| {
+                db.frozen_file_content_snapshot().map(|snapshot| snapshot.is_protected(file_id))
             })
             .unwrap_or(false)
     }
@@ -894,8 +948,17 @@ mod tests {
             files.set_file_unreadable(self, file_id);
         }
 
+        fn set_file_protected(&mut self, file_id: FileId) {
+            let files = self.files.clone();
+            files.set_file_protected(self, file_id);
+        }
+
         fn file_is_unread(&self, file_id: FileId) -> bool {
             self.files.file_is_unread(self, file_id)
+        }
+
+        fn file_is_protected(&self, file_id: FileId) -> bool {
+            self.files.file_is_protected(self, file_id)
         }
 
         fn parse_snapshot(&self, file_id: FileId) -> Option<ParseSnapshot> {

@@ -12,7 +12,7 @@ use super::helpers::{
 use super::standard_attributes::{
     add_accumulation_register_standard_attrs, add_information_register_standard_attrs,
 };
-use super::type_parser::{parse_edt_type_description, parse_type_xml};
+use super::type_parser::{parse_edt_effective_type, parse_type_xml};
 
 pub fn parse_information_register_xml(xml: &str) -> Result<Register> {
     parse_register_xml_with_options(xml, MdoType::InformationRegister, true)
@@ -40,31 +40,66 @@ pub(crate) fn parse_register_xml_with_options(
     let doc = parse_xml(xml)?;
     let root = doc.root_element();
     if is_edt_mdclass_root(root) {
+        use super::helpers::{
+            edt_child_text, edt_child_text_or_default, edt_extension_node,
+            edt_extension_prop_active, edt_find_child,
+        };
+
+        let edt_bool = |node: roxmltree::Node<'_, '_>, tag: &str| {
+            edt_child_text(node, tag).is_some_and(|s| s.eq_ignore_ascii_case("true"))
+        };
+        let edt_optional_bool = |node: roxmltree::Node<'_, '_>, tag: &str| {
+            edt_child_text(node, tag).and_then(|text| {
+                let trimmed = text.trim();
+                if trimmed.eq_ignore_ascii_case("true") {
+                    Some(true)
+                } else if trimmed.eq_ignore_ascii_case("false") {
+                    Some(false)
+                } else {
+                    None
+                }
+            })
+        };
+
         let uuid = parse_uuid(root.attribute("uuid").unwrap_or(""), "register")?;
-        let object_name = child_text(root, "name").unwrap_or("").to_string();
+        let object_name = edt_child_text(root, "name").unwrap_or("").to_string();
         let (belonging, target) = parse_edt_extension_ownership(root);
         let is_own = belonging == crate::enums::ObjectBelonging::Own;
-        let periodicity_str = child_text(root, "informationRegisterPeriodicity")
-            .map(str::to_owned)
-            .or_else(|| is_own.then(|| "Nonperiodical".to_string()));
-        let write_mode = child_text(root, "writeMode")
-            .map(str::to_owned)
-            .or_else(|| is_own.then(|| "Independent".to_string()));
+        let ext = edt_extension_node(root);
+        let prop_active = |tag: &str| is_own || edt_extension_prop_active(ext, tag);
+        let periodicity_str = edt_child_text_or_default(
+            root,
+            "informationRegisterPeriodicity",
+            prop_active("informationRegisterPeriodicity")
+                && mdo_type == MdoType::InformationRegister,
+            "Nonperiodical",
+        );
+        let write_mode = edt_child_text_or_default(
+            root,
+            "writeMode",
+            prop_active("writeMode") && mdo_type == MdoType::InformationRegister,
+            "Independent",
+        );
         let recorder_subordinate = mdo_type == MdoType::InformationRegister
             && write_mode.as_deref() == Some("RecorderSubordinate");
-        let enable_totals_slice_first = child_bool(root, "enableTotalsSliceFirst");
-        let enable_totals_slice_last = child_bool(root, "enableTotalsSliceLast");
-        let register_type_str = child_text(root, "registerType")
-            .map(str::to_owned)
-            .or_else(|| is_own.then(|| "Balance".to_string()));
+        let enable_totals_slice_first = edt_bool(root, "enableTotalsSliceFirst");
+        let enable_totals_slice_last = edt_bool(root, "enableTotalsSliceLast");
+        let register_type_str = edt_child_text_or_default(
+            root,
+            "registerType",
+            prop_active("registerType") && mdo_type == MdoType::AccumulationRegister,
+            "Balance",
+        );
         let (correspondence, chart_of_accounts) = if mdo_type == MdoType::AccountingRegister {
-            let coa = child_text(root, "chartOfAccounts").and_then(|raw| {
+            let coa = edt_child_text(root, "chartOfAccounts").and_then(|raw| {
                 let (prefix, name) = raw.trim().split_once('.')?;
                 (prefix == "ChartOfAccounts" && !name.is_empty()).then(|| name.to_string())
             });
-            let corr = find_child(root, "correspondence")
-                .map(|_| child_bool(root, "correspondence"))
-                .or_else(|| is_own.then_some(false));
+            let corr = match edt_find_child(root, "correspondence") {
+                Some(_) => edt_optional_bool(root, "correspondence"),
+                None if prop_active("correspondence") => Some(false),
+                None => None,
+            };
             (corr, coa)
         } else {
             (None, None)
@@ -83,27 +118,57 @@ pub(crate) fn parse_register_xml_with_options(
         } else if mdo_type == MdoType::AccumulationRegister {
             add_accumulation_register_standard_attrs(&mut attributes, &object_name);
         }
-        for child in root.children().filter(|n| n.is_element()) {
+        for child in
+            root.children().filter(|n| n.is_element() && n.tag_name().namespace().is_none())
+        {
             match child.tag_name().name() {
                 "dimensions" => {
                     let dim_uuid = child
                         .attribute("uuid")
                         .and_then(|s| parse_uuid(s, "dimension").ok())
                         .unwrap_or_else(uuid::Uuid::nil);
-                    let dim_name = child_text(child, "name").unwrap_or("").to_string();
-                    let balance = optional_bool(child, "balance").or_else(|| {
-                        (is_own && mdo_type == MdoType::AccountingRegister).then_some(false)
-                    });
+                    let dim_name = edt_child_text(child, "name").unwrap_or("").to_string();
+                    let (child_belonging, _) = parse_edt_extension_ownership(child);
+                    let child_own = child_belonging == crate::enums::ObjectBelonging::Own;
+                    let child_ext = edt_extension_node(child);
+                    let child_prop_active =
+                        |tag: &str| child_own || edt_extension_prop_active(child_ext, tag);
+                    let balance = match edt_find_child(child, "balance") {
+                        Some(_) => edt_optional_bool(child, "balance"),
+                        None if child_prop_active("balance")
+                            && mdo_type == MdoType::AccountingRegister =>
+                        {
+                            Some(false)
+                        }
+                        None => None,
+                    };
+                    let explicit_deny = match edt_find_child(child, "denyIncompleteValues") {
+                        Some(_) => edt_optional_bool(child, "denyIncompleteValues"),
+                        None if child_prop_active("denyIncompleteValues") => Some(false),
+                        None => None,
+                    };
+                    let explicit_master = match edt_find_child(child, "master") {
+                        Some(_) => edt_optional_bool(child, "master"),
+                        None if child_prop_active("master") => Some(false),
+                        None => None,
+                    };
                     let mut dim = Dimension::builder()
                         .uuid(dim_uuid)
                         .name(dim_name)
-                        .deny_incomplete_values(child_bool(child, "denyIncompleteValues"))
-                        .master(child_bool(child, "master"))
-                        .indexing(child_text(child, "indexing").unwrap_or("").to_string())
+                        .deny_incomplete_values(explicit_deny.unwrap_or(false))
+                        .master(explicit_master.unwrap_or(false))
+                        .indexing(match edt_find_child(child, "indexing") {
+                            Some(node) => node.text().map(str::trim).unwrap_or("").to_string(),
+                            None if child_prop_active("indexing") => "DontIndex".to_string(),
+                            None => String::new(),
+                        })
                         .balance(balance)
                         .build();
-                    if let Some(t) = find_child(child, "type") {
-                        let dim_type = parse_edt_type_description(t)?;
+                    dim.explicit_deny_incomplete_values = explicit_deny;
+                    dim.explicit_master = explicit_master;
+                    if let Some(dim_type) =
+                        parse_edt_effective_type(child, "type", "typeExtension")?
+                    {
                         dim.set_type_str(format!("{dim_type}"));
                         dim.set_attr_type(dim_type);
                     }
@@ -114,14 +179,23 @@ pub(crate) fn parse_register_xml_with_options(
                         .attribute("uuid")
                         .and_then(|s| parse_uuid(s, "resource").ok())
                         .unwrap_or_else(uuid::Uuid::nil);
-                    let res_name = child_text(child, "name").unwrap_or("").to_string();
-                    let balance = optional_bool(child, "balance").or_else(|| {
-                        (is_own && mdo_type == MdoType::AccountingRegister).then_some(false)
-                    });
+                    let res_name = edt_child_text(child, "name").unwrap_or("").to_string();
+                    let (child_belonging, _) = parse_edt_extension_ownership(child);
+                    let child_own = child_belonging == crate::enums::ObjectBelonging::Own;
+                    let child_balance_active = child_own
+                        || edt_extension_prop_active(edt_extension_node(child), "balance");
+                    let balance = match edt_find_child(child, "balance") {
+                        Some(_) => edt_optional_bool(child, "balance"),
+                        None if child_balance_active && mdo_type == MdoType::AccountingRegister => {
+                            Some(false)
+                        }
+                        None => None,
+                    };
                     let mut res = RegisterResource::new(res_uuid, res_name);
                     res.set_balance(balance);
-                    if let Some(t) = find_child(child, "type") {
-                        let res_type = parse_edt_type_description(t)?;
+                    if let Some(res_type) =
+                        parse_edt_effective_type(child, "type", "typeExtension")?
+                    {
                         res.set_type_str(format!("{res_type}"));
                         res.set_attr_type(res_type);
                     }
@@ -132,10 +206,11 @@ pub(crate) fn parse_register_xml_with_options(
                         .attribute("uuid")
                         .and_then(|s| parse_uuid(s, "register attribute").ok())
                         .unwrap_or_else(uuid::Uuid::nil);
-                    let attr_name = child_text(child, "name").unwrap_or("").to_string();
+                    let attr_name = edt_child_text(child, "name").unwrap_or("").to_string();
                     let mut attr = RegisterAttribute::new(attr_uuid, attr_name);
-                    if let Some(t) = find_child(child, "type") {
-                        let attr_type = parse_edt_type_description(t)?;
+                    if let Some(attr_type) =
+                        parse_edt_effective_type(child, "type", "typeExtension")?
+                    {
                         attr.set_type_str(format!("{attr_type}"));
                         attr.set_attr_type(attr_type);
                     }
@@ -164,9 +239,12 @@ pub(crate) fn parse_register_xml_with_options(
             .build();
         if include_read_properties {
             register.set_read_properties(super::read_properties::parse_edt_read_properties(root));
+            if mdo_type == MdoType::InformationRegister {
+                register.set_periodicity_raw(periodicity_str);
+            }
         }
-        // Keep `write_mode` (including EDT Own default `Independent`) consistent between
-        // full and semantic loads so `recorder_subordination()` always agrees.
+        // Keep `write_mode` consistent between full and semantic loads so
+        // `recorder_subordination()` and `apply_extension_overlay()` always agree.
         if mdo_type == MdoType::InformationRegister {
             register.set_write_mode(write_mode);
         }
@@ -271,8 +349,8 @@ pub(crate) fn parse_register_xml_with_options(
     if include_read_properties {
         register.set_read_properties(super::read_properties::parse_read_properties(mdo));
     } else if mdo_type == MdoType::InformationRegister {
-        // `recorder_subordination()` inspects `write_mode`; keep that single scalar
-        // without parsing the inspection-only member/choice/synonym property trees.
+        // `recorder_subordination()` inspects `write_mode`; keep that scalar without
+        // parsing the full inspection tree.
         register.set_write_mode(child_text(props, "WriteMode").map(str::to_owned));
     }
 
@@ -441,17 +519,219 @@ mod tests {
         assert!(!reg.dimensions()[0].type_str().is_empty());
         assert_eq!(reg.resources()[0].balance(), Some(true));
         assert!(!reg.resources()[0].type_str().is_empty());
+
+        let padded = xml.replace("<balance>true</balance>", "<balance> TRUE </balance>");
+        let padded_reg = parse_accounting_register_xml(&padded).unwrap();
+        assert_eq!(padded_reg.dimensions()[0].balance(), Some(true));
+        assert_eq!(padded_reg.resources()[0].balance(), Some(true));
+
+        // Adopted dimension/resource with Checked omitted <balance> resets base true -> false.
+        let parse_ar = |s: &str| {
+            parse_accounting_register_xml(&format!(
+                r#"<m:AccountingRegister xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="10000000-0000-0000-0000-000000000001"><name>R</name>{s}</m:AccountingRegister>"#
+            ))
+            .unwrap()
+        };
+        let mut ar_base = parse_ar(
+            "<correspondence>true</correspondence><dimensions><name>D</name><balance>true</balance></dimensions><resources><name>S</name><balance>true</balance></resources>",
+        );
+        ar_base.apply_extension_overlay(&parse_ar(
+            "<objectBelonging>Adopted</objectBelonging><dimensions><name>D</name><objectBelonging>Adopted</objectBelonging><extension><balance>Checked</balance></extension></dimensions><resources><name>S</name><objectBelonging>Adopted</objectBelonging><extension><balance>Checked</balance></extension></resources>",
+        ));
+        assert_eq!(ar_base.dimensions()[0].balance(), Some(false));
+        assert_eq!(ar_base.resources()[0].balance(), Some(false));
+
+        // Partial Adopted dimension preserves base indexing, master, and denyIncompleteValues.
+        let parse_acc = |body: &str| {
+            parse_accumulation_register_xml(&format!(
+                r#"<m:AccumulationRegister xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="10000000-0000-0000-0000-000000000001"><name>R</name>{body}</m:AccumulationRegister>"#
+            ))
+            .unwrap()
+        };
+        let mut acc = parse_acc(
+            "<dimensions><name>A</name></dimensions><dimensions><name>B</name><indexing>Index</indexing><master>true</master><denyIncompleteValues>true</denyIncompleteValues></dimensions>",
+        );
+        acc.apply_extension_overlay(&parse_acc(
+            "<objectBelonging>Adopted</objectBelonging><dimensions><name>B</name><objectBelonging>Adopted</objectBelonging></dimensions>",
+        ));
+        assert_eq!(acc.dimensions()[1].indexing(), "Index");
+        assert!(acc.dimensions()[1].is_master());
+        assert!(acc.dimensions()[1].is_deny_incomplete_values());
+
+        // Unsupported explicit periodicity in Adopted overlay clears base periodicity to None.
+        let parse_ir = |body: &str| {
+            parse_information_register_xml(&format!(
+                r#"<m:InformationRegister xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="10000000-0000-0000-0000-000000000001"><name>IR</name>{body}</m:InformationRegister>"#
+            ))
+            .unwrap()
+        };
+        let mut ir =
+            parse_ir("<informationRegisterPeriodicity>Day</informationRegisterPeriodicity>");
+        ir.apply_extension_overlay(&parse_ir(
+            "<objectBelonging>Adopted</objectBelonging><informationRegisterPeriodicity>Year</informationRegisterPeriodicity>",
+        ));
+        assert_eq!(ir.read_properties().periodicity.as_deref(), Some("Year"));
+        assert_eq!(ir.periodicity(), None);
+
+        // Semantic load (`include_read_properties = false`) agrees on unsupported periodicity.
+        let parse_ir_sem = |body: &str| {
+            parse_register_xml_with_options(
+                &format!(
+                    r#"<m:InformationRegister xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="10000000-0000-0000-0000-000000000001"><name>IR</name>{body}</m:InformationRegister>"#
+                ),
+                MdoType::InformationRegister,
+                false,
+            )
+            .unwrap()
+        };
+        let mut ir_sem =
+            parse_ir_sem("<informationRegisterPeriodicity>Day</informationRegisterPeriodicity>");
+        ir_sem.apply_extension_overlay(&parse_ir_sem(
+            "<objectBelonging>Adopted</objectBelonging><informationRegisterPeriodicity>Year</informationRegisterPeriodicity>",
+        ));
+        assert_eq!(ir_sem.periodicity(), None);
+
+        // Designer Adopted dimension explicit Master/DenyIncompleteValues override base values.
+        let parse_designer = |v: bool, owner: &str| {
+            parse_information_register_xml(&format!(
+                r#"<MetaDataObject><InformationRegister uuid="10000000-0000-0000-0000-000000000001"><Properties><Name>R</Name><ObjectBelonging>{owner}</ObjectBelonging></Properties><ChildObjects><Dimension uuid="10000000-0000-0000-0000-000000000002"><Properties><Name>D</Name><Master>{v}</Master><DenyIncompleteValues>{v}</DenyIncompleteValues></Properties></Dimension></ChildObjects></InformationRegister></MetaDataObject>"#
+            ))
+            .unwrap()
+        };
+        let mut des_base = parse_designer(false, "Own");
+        des_base.apply_extension_overlay(&parse_designer(true, "Adopted"));
+        assert_eq!(
+            (
+                des_base.dimensions()[0].is_master(),
+                des_base.dimensions()[0].is_deny_incomplete_values()
+            ),
+            (true, true)
+        );
     }
 
     #[test]
     fn edt_information_register_default_write_mode_matches_in_full_and_semantic_loads() {
         let xml = r#"<mdclass:InformationRegister xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000010">
             <name>КурсыВалют</name>
+            <dimensions uuid="00000000-0000-0000-0000-000000000011">
+                <name>Валюта</name>
+                <type><types>CatalogRef.Валюты</types></type>
+            </dimensions>
         </mdclass:InformationRegister>"#;
         let full = parse_information_register_xml(xml).unwrap();
         let semantic =
             parse_register_xml_with_options(xml, MdoType::InformationRegister, false).unwrap();
         assert_eq!(full.recorder_subordination(), Some(false));
         assert_eq!(semantic.recorder_subordination(), Some(false));
+        assert_eq!(full.periodicity(), Some(RegisterPeriodicity::Nonperiodical));
+        assert_eq!(full.dimensions()[0].indexing(), "DontIndex");
+
+        // Adopted EDT overlay with Checked periodicity & writeMode (omitted EMF defaults)
+        // resets base Day/RecorderSubordinate to Nonperiodical/Independent + clears virtual tables
+        // and standard attrs, while an inactive typeExtension preserves inherited member types.
+        let parse_ir = |body: &str| {
+            parse_information_register_xml(&format!(
+                r#"<m:InformationRegister xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="10000000-0000-0000-0000-000000000001"><name>R</name>{body}</m:InformationRegister>"#
+            ))
+            .unwrap()
+        };
+        let mut base = parse_ir(
+            r#"<informationRegisterPeriodicity>Day</informationRegisterPeriodicity>
+               <writeMode>RecorderSubordinate</writeMode>
+               <dimensions uuid="10000000-0000-0000-0000-000000000002"><name>D</name><type><types>Boolean</types></type></dimensions>
+               <resources uuid="10000000-0000-0000-0000-000000000003"><name>V</name><type><types>String</types></type></resources>
+               <attributes uuid="10000000-0000-0000-0000-000000000004"><name>A</name><type><types>Date</types></type></attributes>"#,
+        );
+        let overlay = parse_ir(
+            r#"<objectBelonging>Adopted</objectBelonging>
+               <extension>
+                 <informationRegisterPeriodicity>Checked</informationRegisterPeriodicity>
+                 <writeMode>Checked</writeMode>
+               </extension>
+               <dimensions uuid="10000000-0000-0000-0000-000000000002"><name>D</name><extension><typeExtension><types><state>None</state><type>String</type></types></typeExtension></extension></dimensions>
+               <resources uuid="10000000-0000-0000-0000-000000000003"><name>V</name><extension><typeExtension><types><state>None</state><type>Boolean</type></types></typeExtension></extension></resources>
+               <attributes uuid="10000000-0000-0000-0000-000000000004"><name>A</name><extension><typeExtension><types><state>None</state><type>Boolean</type></types></typeExtension></extension></attributes>"#,
+        );
+        base.apply_extension_overlay(&overlay);
+        assert_eq!(base.periodicity(), Some(RegisterPeriodicity::Nonperiodical));
+        assert_eq!(base.recorder_subordination(), Some(false));
+        assert!(!base.is_recorder_subordinate());
+        assert!(base.virtual_tables().is_empty());
+        assert!(!base
+            .attributes()
+            .iter()
+            .any(|a| a.name() == "Период" || a.name() == "Регистратор"));
+        assert_eq!(base.dimensions()[0].attr_type(), Some(&crate::AttributeType::Boolean));
+        assert_eq!(
+            base.resources()[0].attr_type(),
+            Some(&crate::AttributeType::String { length: None })
+        );
+        assert_eq!(base.attributes()[0].attr_type(), Some(&crate::AttributeType::Date));
+
+        // Foreign-namespace element never overrides active EDT periodicity in semantic model.
+        let ns_reg = parse_ir(
+            r#"<objectBelonging>Adopted</objectBelonging>
+               <extension><informationRegisterPeriodicity>Checked</informationRegisterPeriodicity></extension>
+               <v:informationRegisterPeriodicity xmlns:v="urn:vendor">Day</v:informationRegisterPeriodicity>"#,
+        );
+        assert_eq!(ns_reg.read_properties().periodicity.as_deref(), Some("Nonperiodical"));
+        assert_eq!(ns_reg.periodicity(), Some(RegisterPeriodicity::Nonperiodical));
+
+        // Changing only writeMode preserves `Период` for periodicities outside RegisterPeriodicity (Year).
+        let mut year_reg = parse_ir(
+            "<informationRegisterPeriodicity>Year</informationRegisterPeriodicity><writeMode>RecorderSubordinate</writeMode>",
+        );
+        assert!(year_reg.attributes().iter().any(|a| a.name() == "Период"));
+        year_reg.apply_extension_overlay(&parse_ir(
+            "<objectBelonging>Adopted</objectBelonging><extension><writeMode>Checked</writeMode></extension>",
+        ));
+        assert!(year_reg.attributes().iter().any(|a| a.name() == "Период"));
+        assert!(!year_reg.attributes().iter().any(|a| a.name() == "Регистратор"));
+    }
+
+    #[test]
+    fn edt_all_four_register_kinds_match_designer_semantics() {
+        let info_edt = r#"<mdclass:InformationRegister xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000021">
+            <name>Цены</name>
+            <informationRegisterPeriodicity>Day</informationRegisterPeriodicity>
+            <writeMode>RecorderSubordinate</writeMode>
+            <enableTotalsSliceLast>true</enableTotalsSliceLast>
+            <dimensions uuid="00000000-0000-0000-0000-000000000022">
+                <name>Номенклатура</name>
+                <type><types>CatalogRef.Номенклатура</types></type>
+                <indexing>Index</indexing>
+            </dimensions>
+            <resources uuid="00000000-0000-0000-0000-000000000023">
+                <name>Цена</name>
+                <type><types>Number</types><numberQualifiers><precision>15</precision><scale>2</scale></numberQualifiers></type>
+            </resources>
+        </mdclass:InformationRegister>"#;
+        let info = parse_information_register_xml(info_edt).unwrap();
+        assert_eq!(info.periodicity(), Some(RegisterPeriodicity::Day));
+        assert!(info.is_recorder_subordinate());
+        assert!(info.enable_totals_slice_last());
+        assert!(!info.enable_totals_slice_first());
+        assert_eq!(info.dimensions()[0].indexing(), "Index");
+        assert!(info.attributes().iter().any(|a| a.name() == "Период"));
+        assert!(info.attributes().iter().any(|a| a.name() == "Регистратор"));
+
+        let accum_edt = r#"<mdclass:AccumulationRegister xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000024">
+            <name>Остатки</name>
+            <dimensions uuid="00000000-0000-0000-0000-000000000025"><name>Склад</name><type><types>CatalogRef.Склады</types></type></dimensions>
+            <resources uuid="00000000-0000-0000-0000-000000000026"><name>Количество</name><type><types>Number</types><numberQualifiers><precision>10</precision></numberQualifiers></type></resources>
+        </mdclass:AccumulationRegister>"#;
+        let accum = parse_accumulation_register_xml(accum_edt).unwrap();
+        assert_eq!(accum.register_type(), Some(AccumulationRegisterType::Balance));
+        assert!(accum.attributes().iter().any(|a| a.name() == "Регистратор"));
+
+        let calc_edt = r#"<mdclass:CalculationRegister xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000027">
+            <name>Начисления</name>
+            <dimensions uuid="00000000-0000-0000-0000-000000000028"><name>Сотрудник</name><type><types>CatalogRef.Сотрудники</types></type></dimensions>
+            <resources uuid="00000000-0000-0000-0000-000000000029"><name>Результат</name><type><types>Number</types><numberQualifiers><precision>15</precision><scale>2</scale></numberQualifiers></type></resources>
+        </mdclass:CalculationRegister>"#;
+        let calc = parse_calculation_register_xml(calc_edt).unwrap();
+        assert_eq!(calc.mdo_type(), MdoType::CalculationRegister);
+        assert_eq!(calc.dimensions().len(), 1);
+        assert_eq!(calc.resources().len(), 1);
     }
 }

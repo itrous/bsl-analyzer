@@ -1925,13 +1925,23 @@ pub fn handle_workspace_diagnostic(
     let mut collected = Vec::new();
     let mut done = 0usize;
     for chunk in file_ids.chunks(CHUNK) {
-        let computed = if dirty_ids.is_empty() {
-            ctx.analysis.workspace_diagnostics(chunk, scoped_config.clone())
+        // Unreadable / password-protected files stay in the pull report with empty diagnostics
+        // so clients clear stale diagnostics when a previously readable file becomes unread or
+        // V8-protected, without analyzing their empty placeholder text.
+        let (unread_chunk, readable_chunk): (Vec<vfs::FileId>, Vec<vfs::FileId>) = {
+            use base_db::SourceDatabase as _;
+            let db = ctx.analysis.database();
+            chunk.iter().copied().partition(|&file_id| db.file_is_unread(file_id))
+        };
+        let computed = if readable_chunk.is_empty() {
+            Vec::new()
+        } else if dirty_ids.is_empty() {
+            ctx.analysis.workspace_diagnostics(&readable_chunk, scoped_config.clone())
         } else {
             // Dirty buffers analyze without the scope (their disk hunks are
             // stale); everything else keeps the filtered config.
             let (dirty, clean): (Vec<vfs::FileId>, Vec<vfs::FileId>) =
-                chunk.iter().copied().partition(|file_id| dirty_ids.contains(file_id));
+                readable_chunk.iter().copied().partition(|file_id| dirty_ids.contains(file_id));
             let mut computed = ctx.analysis.workspace_diagnostics(&clean, scoped_config.clone());
             let mut unscoped = ctx.diagnostics_config.clone();
             unscoped.scope = None;
@@ -1943,7 +1953,7 @@ pub fn handle_workspace_diagnostic(
         {
             require_complete_diagnostics(result)?;
         }
-        let chunk_items: Vec<_> = computed
+        let mut chunk_items: Vec<_> = computed
             .into_iter()
             .filter_map(|(file_id, result)| {
                 // Each file is projected through the scope it was computed under: a dirty
@@ -1958,6 +1968,11 @@ pub fn handle_workspace_diagnostic(
                 )
             })
             .collect();
+        for file_id in unread_chunk {
+            if let Some(item) = workspace_report_item(ctx, file_id, Vec::new(), &previous, None) {
+                chunk_items.push(item);
+            }
+        }
         done += chunk.len();
         #[cfg(test)]
         let emitted_items = chunk_items.len();

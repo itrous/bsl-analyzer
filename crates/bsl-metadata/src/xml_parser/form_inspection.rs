@@ -6,9 +6,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::{inspection_sources::BinaryFingerprint, AttributeType, Form, MetadataError};
 
+use super::form::{parse_edt_data_path, parse_form_item_id};
 use super::form_sidecar::BOUND_HANDLER_EVENT;
-use super::helpers::{child_text, find_child};
-use super::type_parser::parse_type_xml;
+use super::helpers::{
+    child_text, edt_child_text, edt_find_child, find_child, is_edt_form_root, is_edt_mdclass_root,
+};
+use super::type_parser::{parse_edt_type_description, parse_type_xml};
 
 /// A declared XML property, preserving namespaces and attributes of choice values.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -100,6 +103,71 @@ impl ChoiceProperties {
                 .map(|name| (name.to_string(), origin.to_string()))
                 .collect(),
         }
+    }
+
+    pub(crate) fn from_edt_node(node: roxmltree::Node<'_, '_>, origin: &str) -> Self {
+        let ext_info = edt_find_child(node, "extInfo");
+        let collect_repeated = |tag: &str, canonical: &str| -> Option<PropertyValue> {
+            let mut items: Vec<PropertyValue> = node
+                .children()
+                .filter(|n| {
+                    n.is_element()
+                        && n.tag_name().namespace().is_none()
+                        && n.tag_name().name() == tag
+                })
+                .map(PropertyValue::from_node)
+                .collect();
+            if let Some(ext) = ext_info {
+                items.extend(
+                    ext.children()
+                        .filter(|n| {
+                            n.is_element()
+                                && n.tag_name().namespace().is_none()
+                                && n.tag_name().name() == tag
+                        })
+                        .map(PropertyValue::from_node),
+                );
+            }
+            if items.is_empty() {
+                return None;
+            }
+            // A single empty `<choiceParameterLinks/>` represents an explicitly cleared list.
+            let children = if items.len() == 1
+                && items[0].children.is_empty()
+                && items[0].attributes.is_empty()
+                && items[0].text.as_deref().is_none_or(|t| t.trim().is_empty())
+            {
+                Vec::new()
+            } else {
+                items
+            };
+            Some(PropertyValue {
+                namespace: None,
+                name: canonical.to_string(),
+                attributes: BTreeMap::new(),
+                text: None,
+                children,
+            })
+        };
+        let choice_parameters = collect_repeated("choiceParameters", "ChoiceParameters");
+        let choice_parameter_links =
+            collect_repeated("choiceParameterLinks", "ChoiceParameterLinks");
+        let fill_checking = edt_child_text(node, "fillChecking")
+            .or_else(|| ext_info.and_then(|e| edt_child_text(e, "fillChecking")))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let mut property_origins = BTreeMap::new();
+        if choice_parameters.is_some() {
+            property_origins.insert("ChoiceParameters".into(), origin.to_string());
+        }
+        if choice_parameter_links.is_some() {
+            property_origins.insert("ChoiceParameterLinks".into(), origin.to_string());
+        }
+        if fill_checking.is_some() {
+            property_origins.insert("FillChecking".into(), origin.to_string());
+        }
+        Self { choice_parameters, choice_parameter_links, fill_checking, property_origins }
     }
 
     pub(crate) fn apply_overlay(&mut self, overlay: &Self) {
@@ -260,11 +328,14 @@ impl FormInspection {
     }
 }
 
-/// Read a managed Designer form without treating a historical snapshot as current.
+/// Read a managed Designer or EDT form without treating a historical snapshot as current.
 pub fn parse_managed_form_inspection(xml: &str, origin: &str) -> crate::Result<FormInspection> {
     let document = roxmltree::Document::parse(xml.trim_start_matches('\u{feff}'))
         .map_err(|e| MetadataError::InvalidFormat(format!("Invalid form XML: {e}")))?;
     let root = document.root_element();
+    if is_edt_form_root(root) {
+        return Ok(parse_edt_managed_form_inspection(root, origin));
+    }
     if root.tag_name().name() != "Form"
         || root.tag_name().namespace() != Some("http://v8.1c.ru/8.3/xcf/logform")
     {
@@ -388,8 +459,13 @@ pub fn parse_prepared_ordinary_form_inspection(
     }
     let form = super::form_sidecar::parse_ordinary_form_sidecar(json, name)
         .map_err(|error| error.to_string())?;
-    inspect_ordinary_form(form, &source, fingerprint.map(|value| value.sha256.as_str()), origin)
-        .map_err(|error| error.to_string())
+    inspect_ordinary_form(
+        form,
+        &source,
+        fingerprint.and_then(|value| (!value.sha256.is_empty()).then_some(value.sha256.as_str())),
+        origin,
+    )
+    .map_err(|error| error.to_string())
 }
 
 fn inspect_ordinary_form(
@@ -596,6 +672,11 @@ pub fn parse_metadata_choice_properties(
     let document = roxmltree::Document::parse(xml.trim_start_matches('\u{feff}'))
         .map_err(|e| MetadataError::InvalidFormat(e.to_string()))?;
     let root = document.root_element();
+    if is_edt_mdclass_root(root) {
+        let mut result = Vec::new();
+        collect_edt_metadata_choice_properties(root, &[], origin, &mut result);
+        return Ok(result);
+    }
     if root.tag_name().name() != "MetaDataObject"
         || root.tag_name().namespace() != Some("http://v8.1c.ru/8.3/MDClasses")
     {
@@ -697,6 +778,352 @@ fn collect_bindings(
             call_type: event.attribute("callType").map(str::to_owned),
             origin: origin.into(),
         });
+    }
+}
+
+const EDT_ATTACHED_ITEM_KINDS: &[(&str, &str)] = &[
+    ("autoCommandBar", "AutoCommandBar"),
+    ("topCommandBar", "TopCommandBar"),
+    ("bottomCommandBar", "BottomCommandBar"),
+    ("fABCommandBar", "FABCommandBar"),
+    ("contextMenu", "ContextMenu"),
+    ("extendedTooltip", "ExtendedTooltip"),
+    ("searchStringAddition", "SearchStringAddition"),
+    ("viewStatusAddition", "ViewStatusAddition"),
+    ("searchControlAddition", "SearchControlAddition"),
+    ("rowActionsPanel", "RowActionsPanel"),
+    ("selectedItemsActionsPanel", "SelectedItemsActionsPanel"),
+];
+
+fn edt_attached_kind_name(tag: &str) -> Option<&'static str> {
+    EDT_ATTACHED_ITEM_KINDS.iter().find_map(|(t, k)| (*t == tag).then_some(*k))
+}
+
+fn edt_item_kind_name(node: roxmltree::Node<'_, '_>) -> Option<String> {
+    let xsi_type = node
+        .attributes()
+        .find(|a| a.name() == "type" && a.namespace().is_some())
+        .or_else(|| node.attributes().find(|a| a.name() == "type"))
+        .map(|a| a.value())?;
+    let short = xsi_type.rsplit_once(':').map_or(xsi_type, |(_, s)| s);
+    let kind = match short {
+        "Table" => "Table".to_string(),
+        "Button" => "Button".to_string(),
+        "FormField" => edt_child_text(node, "type")
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "None")
+            .unwrap_or("InputField")
+            .to_string(),
+        "FormGroup" => edt_child_text(node, "type")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("ButtonGroup")
+            .to_string(),
+        "Decoration" => match edt_child_text(node, "type").map(str::trim) {
+            Some("Label") => "LabelDecoration".to_string(),
+            Some("Picture") | None => "PictureDecoration".to_string(),
+            Some(other) if !other.is_empty() => other.to_string(),
+            Some(_) => "Decoration".to_string(),
+        },
+        "Addition" => edt_child_text(node, "type")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("SearchStringAddition")
+            .to_string(),
+        other if !other.is_empty() => other.to_string(),
+        _ => return None,
+    };
+    Some(kind)
+}
+
+fn collect_edt_bindings(
+    node: roxmltree::Node<'_, '_>,
+    kind: &str,
+    owner: Option<&str>,
+    origin: &str,
+    result: &mut Vec<FormBinding>,
+    incomplete_reasons: &mut Vec<String>,
+) {
+    let mut push_handlers = |parent: roxmltree::Node<'_, '_>, result: &mut Vec<FormBinding>| {
+        for handler in parent.children().filter(|n| {
+            n.is_element()
+                && n.tag_name().namespace().is_none()
+                && n.tag_name().name() == "handlers"
+        }) {
+            let procedure = edt_child_text(handler, "name").map(str::trim).unwrap_or_default();
+            let event = edt_child_text(handler, "event").map(str::trim).unwrap_or_default();
+            if procedure.is_empty() || event.is_empty() {
+                push_unique_reason(incomplete_reasons, "form_binding_malformed");
+                continue;
+            }
+            result.push(FormBinding {
+                owner_kind: kind.into(),
+                owner: owner.map(str::to_owned),
+                event: event.into(),
+                procedure: procedure.into(),
+                call_type: edt_child_text(handler, "callType")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                origin: origin.into(),
+            });
+        }
+    };
+    push_handlers(node, result);
+    if kind == "element" {
+        if let Some(ext_info) = edt_find_child(node, "extInfo") {
+            push_handlers(ext_info, result);
+        }
+    }
+}
+
+fn collect_edt_inspected_items(
+    owner: roxmltree::Node<'_, '_>,
+    parent_id: Option<u32>,
+    origin: &str,
+    elements: &mut Vec<InspectedElement>,
+    bindings: &mut Vec<FormBinding>,
+    incomplete_reasons: &mut Vec<String>,
+) {
+    for child in owner.children().filter(|n| n.is_element() && n.tag_name().namespace().is_none()) {
+        let tag = child.tag_name().name();
+        if tag == "baseForm" {
+            continue;
+        }
+        let kind = if let Some(attached) = edt_attached_kind_name(tag) {
+            Some(attached.to_string())
+        } else if matches!(tag, "items" | "columns") {
+            edt_item_kind_name(child)
+        } else {
+            None
+        };
+        let Some(kind) = kind else {
+            if matches!(tag, "items" | "columns") {
+                push_unique_reason(incomplete_reasons, "form_element_malformed");
+            }
+            continue;
+        };
+        let Some(name) = edt_child_text(child, "name").map(str::trim).filter(|s| !s.is_empty())
+        else {
+            push_unique_reason(incomplete_reasons, "form_element_malformed");
+            continue;
+        };
+        let Some(id) = edt_child_text(child, "id").map(str::trim).and_then(parse_form_item_id)
+        else {
+            push_unique_reason(incomplete_reasons, "form_element_malformed");
+            continue;
+        };
+        let data_path = edt_find_child(child, "dataPath")
+            .or_else(|| edt_find_child(child, "datapath"))
+            .and_then(parse_edt_data_path);
+        collect_edt_bindings(child, "element", Some(name), origin, bindings, incomplete_reasons);
+        elements.push(InspectedElement {
+            name: name.to_string(),
+            id,
+            kind,
+            parent_id,
+            data_path_origin: data_path.as_ref().map(|_| origin.into()),
+            data_path,
+            page: None,
+            source_identity: None,
+            data_path_coverage: None,
+            properties: ChoiceProperties::from_edt_node(child, origin),
+            origin: origin.to_string(),
+        });
+        collect_edt_inspected_items(
+            child,
+            Some(id),
+            origin,
+            elements,
+            bindings,
+            incomplete_reasons,
+        );
+    }
+}
+
+fn collect_edt_attribute(
+    node: roxmltree::Node<'_, '_>,
+    parent: &[String],
+    origin: &str,
+    result: &mut Vec<InspectedAttribute>,
+    incomplete_reasons: &mut Vec<String>,
+) {
+    let Some(name) = edt_child_text(node, "name").map(str::trim).filter(|s| !s.is_empty()) else {
+        push_unique_reason(incomplete_reasons, "form_attribute_malformed");
+        return;
+    };
+    let mut path = parent.to_vec();
+    path.push(name.to_string());
+    let value_type = edt_find_child(node, "valueType");
+    result.push(InspectedAttribute {
+        path: path.clone(),
+        attr_type: value_type.and_then(|n| parse_edt_type_description(n).ok()),
+        type_origin: value_type.map(|_| origin.into()),
+        properties: ChoiceProperties::from_edt_node(node, origin),
+        origin: origin.into(),
+    });
+    for child in node.children().filter(|n| n.is_element() && n.tag_name().namespace().is_none()) {
+        match child.tag_name().name() {
+            "columns" => collect_edt_attribute(child, &path, origin, result, incomplete_reasons),
+            "additionalColumns" => {
+                let Some(table) = edt_find_child(child, "tablePath")
+                    .and_then(parse_edt_data_path)
+                    .filter(|t| !t.is_empty())
+                else {
+                    push_unique_reason(incomplete_reasons, "form_attribute_malformed");
+                    continue;
+                };
+                let mut target = path.clone();
+                target.push(table);
+                for column in child.children().filter(|n| {
+                    n.is_element()
+                        && n.tag_name().namespace().is_none()
+                        && n.tag_name().name() == "columns"
+                }) {
+                    collect_edt_attribute(column, &target, origin, result, incomplete_reasons);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn push_unique_reason(reasons: &mut Vec<String>, code: &str) {
+    if !reasons.iter().any(|existing| existing == code) {
+        reasons.push(code.to_string());
+    }
+}
+
+fn parse_edt_managed_form_inspection(
+    root: roxmltree::Node<'_, '_>,
+    origin: &str,
+) -> FormInspection {
+    let mut incomplete_reasons = Vec::new();
+    let mut bindings = Vec::new();
+    collect_edt_bindings(root, "form", None, origin, &mut bindings, &mut incomplete_reasons);
+
+    let mut elements = Vec::new();
+    collect_edt_inspected_items(
+        root,
+        None,
+        origin,
+        &mut elements,
+        &mut bindings,
+        &mut incomplete_reasons,
+    );
+
+    for cmd in root.children().filter(|n| {
+        n.is_element()
+            && n.tag_name().namespace().is_none()
+            && n.tag_name().name() == "formCommands"
+    }) {
+        let owner =
+            edt_child_text(cmd, "name").map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+        if let Some(action) = edt_find_child(cmd, "action") {
+            for h in action.children().filter(|n| {
+                n.is_element()
+                    && n.tag_name().namespace().is_none()
+                    && matches!(n.tag_name().name(), "handler" | "handlers")
+            }) {
+                let procedure = edt_child_text(h, "name").map(str::trim).unwrap_or_default();
+                if procedure.is_empty() {
+                    push_unique_reason(&mut incomplete_reasons, "form_binding_malformed");
+                    continue;
+                }
+                bindings.push(FormBinding {
+                    owner_kind: "command".into(),
+                    owner: owner.clone(),
+                    event: "Action".into(),
+                    procedure: procedure.into(),
+                    call_type: edt_child_text(h, "callType")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                    origin: origin.into(),
+                });
+            }
+        }
+    }
+
+    let mut parameters = Vec::new();
+    for node in root.children().filter(|n| {
+        n.is_element() && n.tag_name().namespace().is_none() && n.tag_name().name() == "parameters"
+    }) {
+        let Some(name) = edt_child_text(node, "name").map(str::trim).filter(|s| !s.is_empty())
+        else {
+            push_unique_reason(&mut incomplete_reasons, "form_parameter_malformed");
+            continue;
+        };
+        let value_type = edt_find_child(node, "valueType");
+        parameters.push(FormParameter {
+            name: name.into(),
+            attr_type: value_type.and_then(|n| parse_edt_type_description(n).ok()),
+            type_origin: value_type.map(|_| origin.into()),
+            key_parameter: edt_child_text(node, "keyParameter").and_then(|s| match s.trim() {
+                "true" => Some(true),
+                "false" => Some(false),
+                _ => None,
+            }),
+            origin: origin.into(),
+        });
+    }
+
+    let mut attributes = Vec::new();
+    for node in root.children().filter(|n| {
+        n.is_element() && n.tag_name().namespace().is_none() && n.tag_name().name() == "attributes"
+    }) {
+        collect_edt_attribute(node, &[], origin, &mut attributes, &mut incomplete_reasons);
+    }
+
+    FormInspection {
+        form_type: "Managed".into(),
+        elements,
+        bindings,
+        parameters: Some(parameters),
+        attributes: Some(attributes),
+        pages: None,
+        producer: None,
+        freshness: "versioned_source".into(),
+        has_base_snapshot: edt_find_child(root, "baseForm").is_some(),
+        origins: vec![origin.into()],
+        incomplete_reasons,
+    }
+}
+
+fn collect_edt_metadata_choice_properties(
+    node: roxmltree::Node<'_, '_>,
+    parent: &[String],
+    origin: &str,
+    result: &mut Vec<InspectedAttribute>,
+) {
+    for child in node.children().filter(|n| n.is_element() && n.tag_name().namespace().is_none()) {
+        let canonical = match child.tag_name().name() {
+            "attributes" => Some(("Attribute", true)),
+            "dimensions" => Some(("Dimension", true)),
+            "resources" => Some(("Resource", true)),
+            "accountingFlags" => Some(("AccountingFlag", true)),
+            "extDimensionAccountingFlags" => Some(("ExtDimensionAccountingFlag", true)),
+            "tabularSections" => Some(("TabularSection", false)),
+            _ => None,
+        };
+        let Some((kind, emit)) = canonical else { continue };
+        let Some(name) = edt_child_text(child, "name").map(str::trim).filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let mut path = parent.to_vec();
+        path.extend([kind.to_string(), name.to_string()]);
+        if emit {
+            let type_node = edt_find_child(child, "type");
+            result.push(InspectedAttribute {
+                path: path.clone(),
+                attr_type: type_node.and_then(|n| parse_edt_type_description(n).ok()),
+                type_origin: type_node.map(|_| origin.into()),
+                properties: ChoiceProperties::from_edt_node(child, origin),
+                origin: origin.into(),
+            });
+        }
+        collect_edt_metadata_choice_properties(child, &path, origin, result);
     }
 }
 
@@ -1017,5 +1444,197 @@ mod tests {
         base.apply_overlay(&overlay);
         assert!(base.incomplete_reasons.iter().any(|r| r == "inherited_parameters_unread"));
         assert!(base.incomplete_reasons.iter().any(|r| r == "inherited_attributes_unread"));
+    }
+
+    #[test]
+    fn edt_managed_form_inspection_keeps_items_bindings_parameters_attributes_and_choice_props() {
+        let edt_form = r#"<form:Form xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+            xmlns:core="http://g5.1c.ru/v8/dt/mcore" xmlns:form="http://g5.1c.ru/v8/dt/form">
+          <items xsi:type="form:Table">
+            <name>Rows</name><id>1</id>
+            <autoCommandBar>
+              <name>RowsBar</name><id>2</id>
+              <items xsi:type="form:FormGroup">
+                <name>Actions</name><id>3</id>
+                <items xsi:type="form:Button"><name>Refresh</name><id>4</id></items>
+              </items>
+            </autoCommandBar>
+            <items xsi:type="form:FormField">
+              <name>Partner</name><id>5</id>
+              <dataPath><segments>Object.Partner</segments></dataPath>
+              <type>InputField</type>
+              <fillChecking>ShowError</fillChecking>
+              <handlers><event>OnChange</event><name>PartnerOnChange</name></handlers>
+              <extInfo xsi:type="form:InputFieldExtInfo">
+                <handlers><event>TextEditEnd</event><name>PartnerTextEditEnd</name><callType>After</callType></handlers>
+                <choiceParameters>
+                  <name>Filter.Kind</name>
+                  <value xsi:type="core:ReferenceValue"><value>Enum.Kinds.EnumValue.Primary</value></value>
+                </choiceParameters>
+                <choiceParameterLinks/>
+              </extInfo>
+            </items>
+          </items>
+          <handlers><event>OnOpen</event><name>OnOpenExt</name><callType>After</callType></handlers>
+          <attributes>
+            <name>Kind</name>
+            <valueType><types>String</types><stringQualifiers><length>10</length></stringQualifiers></valueType>
+            <columns><name>Col</name><valueType><types>Boolean</types></valueType></columns>
+            <additionalColumns>
+              <tablePath><segments>Object.Rows</segments></tablePath>
+              <columns><name>Extra</name><valueType><types>Number</types></valueType></columns>
+            </additionalColumns>
+          </attributes>
+          <formCommands>
+            <name>Refresh</name>
+            <action xsi:type="form:FormExtensionCommandHandlerContainer">
+              <handlers><name>DoRefresh</name><callType>Before</callType></handlers>
+            </action>
+          </formCommands>
+          <parameters>
+            <name>Kind</name>
+            <valueType><types>EnumRef.Kinds</types></valueType>
+            <keyParameter>true</keyParameter>
+          </parameters>
+          <baseForm>
+            <handlers><event>OnOpen</event><name>Historical</name></handlers>
+          </baseForm>
+        </form:Form>"#;
+        let form = parse_managed_form_inspection(edt_form, "extension").unwrap();
+        assert_eq!(form.form_type, "Managed");
+        assert!(form.has_base_snapshot);
+        assert_eq!(
+            form.elements
+                .iter()
+                .map(|e| (e.name.as_str(), e.kind.as_str(), e.parent_id))
+                .collect::<Vec<_>>(),
+            [
+                ("Rows", "Table", None),
+                ("RowsBar", "AutoCommandBar", Some(1)),
+                ("Actions", "ButtonGroup", Some(2)),
+                ("Refresh", "Button", Some(3)),
+                ("Partner", "InputField", Some(1)),
+            ]
+        );
+        assert_eq!(form.elements[4].data_path.as_deref(), Some("Object.Partner"));
+        assert_eq!(form.elements[4].properties.fill_checking.as_deref(), Some("ShowError"));
+        assert_eq!(
+            form.elements[4].properties.choice_parameters.as_ref().unwrap().children.len(),
+            1
+        );
+        assert!(form.elements[4]
+            .properties
+            .choice_parameter_links
+            .as_ref()
+            .unwrap()
+            .children
+            .is_empty());
+        assert!(form.bindings.iter().all(|b| b.procedure != "Historical"));
+        assert_eq!(form.bindings.len(), 4);
+        assert_eq!(form.bindings[0].call_type.as_deref(), Some("After"));
+        assert_eq!(form.bindings[2].procedure, "PartnerTextEditEnd");
+        assert_eq!(form.bindings[2].call_type.as_deref(), Some("After"));
+        assert_eq!(form.bindings[3].owner_kind, "command");
+        assert_eq!(form.bindings[3].procedure, "DoRefresh");
+        assert_eq!(form.bindings[3].call_type.as_deref(), Some("Before"));
+        let params = form.parameters.as_ref().unwrap();
+        assert_eq!(params.len(), 1);
+        assert_eq!(params[0].key_parameter, Some(true));
+        assert_eq!(
+            params[0].attr_type,
+            Some(AttributeType::Ref { mdo_type: crate::MdoType::Enum, name: "Kinds".into() })
+        );
+        let attrs = form.attributes.as_ref().unwrap();
+        assert_eq!(
+            attrs.iter().map(|a| a.path.clone()).collect::<Vec<_>>(),
+            vec![
+                vec!["Kind".to_string()],
+                vec!["Kind".to_string(), "Col".to_string()],
+                vec!["Kind".to_string(), "Object.Rows".to_string(), "Extra".to_string()],
+            ]
+        );
+
+        let mdo_fields = parse_metadata_choice_properties(
+            r#"<mdclass:Catalog xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass">
+                <attributes>
+                    <name>Required</name>
+                    <type><types>CatalogRef.Partners</types></type>
+                    <choiceParameters/>
+                    <fillChecking>ShowError</fillChecking>
+                </attributes>
+            </mdclass:Catalog>"#,
+            "metadata",
+        )
+        .unwrap();
+        assert_eq!(mdo_fields.len(), 1);
+        assert_eq!(mdo_fields[0].path, ["Attribute", "Required"]);
+        assert_eq!(mdo_fields[0].properties.fill_checking.as_deref(), Some("ShowError"));
+        assert!(mdo_fields[0].properties.choice_parameters.as_ref().unwrap().children.is_empty());
+
+        // Catalog read_properties carries EDT member choice properties end-to-end.
+        let catalog = crate::xml_parser::parse_catalog_xml(
+            r#"<mdclass:Catalog xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass">
+                <name>C</name>
+                <attributes>
+                    <name>Required</name>
+                    <type><types>String</types></type>
+                    <choiceParameters/>
+                    <fillChecking>ShowError</fillChecking>
+                </attributes>
+            </mdclass:Catalog>"#,
+        )
+        .unwrap();
+        let choice = &catalog.read_properties.members[0].choice;
+        assert_eq!(choice.fill_checking.as_deref(), Some("ShowError"));
+        assert!(choice.choice_parameters.is_some());
+
+        // Empty <fillChecking/> overlay does not attribute base FillChecking to extension.
+        let parse = |v: &str, o: &str| {
+            parse_managed_form_inspection(
+                &format!(
+                    "<f:Form xmlns:f='http://g5.1c.ru/v8/dt/form'><attributes><name>A</name>{v}</attributes></f:Form>"
+                ),
+                o,
+            )
+            .unwrap()
+        };
+        let mut base_form = parse("<fillChecking>ShowError</fillChecking>", "base");
+        base_form.apply_overlay(&parse("<fillChecking/>", "ext"));
+        let p = &base_form.attributes.as_ref().unwrap()[0].properties;
+        assert_eq!(p.fill_checking.as_deref(), Some("ShowError"));
+        assert_eq!(p.property_origins.get("FillChecking").map(String::as_str), Some("base"));
+
+        // EDT FormField without <type> defaults to InputField (matching Designer).
+        let default_field = parse_managed_form_inspection(
+            "<form:Form xmlns:form='http://g5.1c.ru/v8/dt/form' xmlns:xsi='http://www.w3.org/2001/XMLSchema-instance'><items xsi:type='form:FormField'><name>Поле</name><id>1</id></items></form:Form>",
+            "o",
+        )
+        .unwrap();
+        assert_eq!(default_field.elements[0].kind, "InputField");
+
+        // EDT additionalColumns without <tablePath> marks form_attribute_malformed without empty segments.
+        let malformed_add = parse_managed_form_inspection(
+            "<form:Form xmlns:form='http://g5.1c.ru/v8/dt/form'><attributes><name>A</name><valueType><types>ValueTable</types></valueType><additionalColumns><columns><name>C</name><valueType><types>String</types></valueType></columns></additionalColumns></attributes></form:Form>",
+            "o",
+        )
+        .unwrap();
+        assert!(malformed_add.incomplete_reasons.iter().any(|r| r == "form_attribute_malformed"));
+        assert!(malformed_add
+            .attributes
+            .as_ref()
+            .unwrap()
+            .iter()
+            .all(|a| !a.path.iter().any(String::is_empty)));
+
+        // Foreign namespace elements in EDT Form.form are ignored.
+        let foreign_ns = parse_managed_form_inspection(
+            "<f:Form xmlns:f='http://g5.1c.ru/v8/dt/form' xmlns:v='urn:vendor'><v:handlers><v:event>OnOpen</v:event><v:name>Ghost</v:name></v:handlers><handlers><event>OnOpen</event><name>Real</name></handlers></f:Form>",
+            "base",
+        )
+        .unwrap();
+        assert_eq!(
+            foreign_ns.bindings.iter().map(|b| b.procedure.as_str()).collect::<Vec<_>>(),
+            ["Real"]
+        );
     }
 }

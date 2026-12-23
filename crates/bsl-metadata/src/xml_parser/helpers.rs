@@ -48,6 +48,35 @@ pub(crate) fn child_text<'a>(node: roxmltree::Node<'a, 'a>, tag: &str) -> Option
     find_child(node, tag).and_then(|n| n.text())
 }
 
+pub(crate) fn edt_find_child<'a>(
+    node: roxmltree::Node<'a, 'a>,
+    tag: &str,
+) -> Option<roxmltree::Node<'a, 'a>> {
+    node.children().find(|n| {
+        n.is_element() && n.tag_name().namespace().is_none() && n.tag_name().name() == tag
+    })
+}
+
+pub(crate) fn edt_child_text<'a>(node: roxmltree::Node<'a, 'a>, tag: &str) -> Option<&'a str> {
+    edt_find_child(node, tag).and_then(|n| n.text())
+}
+
+/// Read an EDT child element's trimmed non-empty text, or return `default` ONLY when the
+/// element is absent (`None`) and `use_default` is true. An explicitly present empty tag
+/// (e.g. `<codeType/>`) yields `None` so it never substitutes an EMF default.
+pub(crate) fn edt_child_text_or_default(
+    node: roxmltree::Node<'_, '_>,
+    tag: &str,
+    use_default: bool,
+    default: &str,
+) -> Option<String> {
+    match edt_find_child(node, tag) {
+        Some(child) => child.text().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned),
+        None if use_default => Some(default.to_owned()),
+        None => None,
+    }
+}
+
 pub(crate) fn parse_object_belonging(props: roxmltree::Node<'_, '_>) -> ObjectBelonging {
     match find_child(props, "ObjectBelonging") {
         None => ObjectBelonging::Own,
@@ -94,15 +123,35 @@ pub(crate) fn find_mdo_element<'a>(
 
 pub(crate) const EDT_MDCLASS_NS: &str = "http://g5.1c.ru/v8/dt/metadata/mdclass";
 pub(crate) const EDT_MDCLASS_EXT_NS: &str = "http://g5.1c.ru/v8/dt/metadata/mdclass/extension";
+pub(crate) const EDT_FORM_NS: &str = "http://g5.1c.ru/v8/dt/form";
 
 pub(crate) fn is_edt_mdclass_root(root: roxmltree::Node<'_, '_>) -> bool {
     matches!(root.tag_name().namespace(), Some(EDT_MDCLASS_NS | EDT_MDCLASS_EXT_NS))
 }
 
+pub(crate) fn is_edt_form_root(root: roxmltree::Node<'_, '_>) -> bool {
+    root.tag_name().namespace() == Some(EDT_FORM_NS) && root.tag_name().name() == "Form"
+}
+
+pub(crate) fn edt_extension_node<'a>(
+    root: roxmltree::Node<'a, 'a>,
+) -> Option<roxmltree::Node<'a, 'a>> {
+    edt_find_child(root, "extension")
+}
+
+/// Whether an EDT `<extension xsi:type="mdclassExtension:...">` element marks `tag`
+/// with an active `MdPropertyState` (`Checked`, `Extended`, or `Notify`).
+/// Used to apply EMF default values on omitted properties of `Adopted` EDT objects
+/// while leaving `None` / absent properties unstated for base inheritance.
+pub(crate) fn edt_extension_prop_active(ext: Option<roxmltree::Node<'_, '_>>, tag: &str) -> bool {
+    ext.and_then(|node| edt_child_text(node, tag))
+        .is_some_and(|state| matches!(state.trim(), "Checked" | "Extended" | "Notify"))
+}
+
 pub(crate) fn parse_edt_extension_ownership(
     root: roxmltree::Node<'_, '_>,
 ) -> (ObjectBelonging, Option<Uuid>) {
-    let belonging = match find_child(root, "objectBelonging") {
+    let belonging = match edt_find_child(root, "objectBelonging") {
         None => ObjectBelonging::Own,
         Some(node) => match node.text().map(str::trim) {
             Some("Native" | "Own") => ObjectBelonging::Own,
@@ -110,19 +159,106 @@ pub(crate) fn parse_edt_extension_ownership(
             _ => ObjectBelonging::Unknown,
         },
     };
-    let extends = child_text(root, "extendedConfigurationObject").and_then(|raw| {
-        Uuid::parse_str(raw.trim())
-            .inspect_err(|err| {
-                tracing::warn!(uuid_raw = %raw, %err, "ignored malformed extendedConfigurationObject");
-            })
-            .ok()
-    });
+    let extends = root
+        .attribute("extendedConfigurationObject")
+        .or_else(|| edt_child_text(root, "extendedConfigurationObject"))
+        .and_then(|raw| {
+            Uuid::parse_str(raw.trim())
+                .inspect_err(|err| {
+                    tracing::warn!(uuid_raw = %raw, %err, "ignored malformed extendedConfigurationObject");
+                })
+                .ok()
+        });
     (belonging, extends)
 }
 
 pub(crate) fn parse_xml(xml: &str) -> Result<roxmltree::Document<'_>> {
+    let xml = xml.strip_prefix('\u{feff}').unwrap_or(xml);
     roxmltree::Document::parse(xml)
         .map_err(|e| MetadataError::InvalidFormat(format!("XML parse error: {}", e)))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EdtInlineFormEntry {
+    pub name: String,
+    pub form_type: crate::enums::FormType,
+    pub uuid: Uuid,
+}
+
+/// Pre-parsed inline `<forms>` and `<commands>` declarations of an EDT owner `.mdo`.
+///
+/// Keyed by folded lowercase name for O(1) lookup and meant to be memoised per
+/// Salsa revision of the owner file (never cached in global mutable state).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EdtOwnerChildren {
+    pub(crate) forms: rustc_hash::FxHashMap<String, EdtInlineFormEntry>,
+    pub(crate) commands: rustc_hash::FxHashMap<String, (String, Uuid)>,
+}
+
+impl EdtOwnerChildren {
+    pub(crate) fn find_form(&self, name: &str) -> Option<&EdtInlineFormEntry> {
+        self.forms.get(&stdx::case::CaseExt::fold_lower(name))
+    }
+
+    pub(crate) fn find_command(&self, name: &str) -> Option<(&str, Uuid)> {
+        self.commands
+            .get(&stdx::case::CaseExt::fold_lower(name))
+            .map(|(resolved, uuid)| (resolved.as_str(), *uuid))
+    }
+
+    pub fn estimated_heap_size(&self) -> usize {
+        stdx::heap::map_table_bytes::<String, EdtInlineFormEntry>(self.forms.len())
+            + self.forms.iter().map(|(k, v)| k.capacity() + v.name.capacity()).sum::<usize>()
+            + stdx::heap::map_table_bytes::<String, (String, Uuid)>(self.commands.len())
+            + self.commands.iter().map(|(k, (v, _))| k.capacity() + v.capacity()).sum::<usize>()
+    }
+}
+
+/// Extract inline `<forms>` and `<commands>` declarations from an EDT owner `.mdo`
+/// XML text without touching the filesystem.
+pub fn parse_edt_owner_children_xml(
+    xml: &str,
+) -> std::result::Result<EdtOwnerChildren, MetadataError> {
+    let doc = parse_xml(xml)?;
+    let root = doc.root_element();
+    if !is_edt_mdclass_root(root) {
+        return Err(MetadataError::InvalidFormat("Expected EDT mdclass root".to_string()));
+    }
+
+    let mut forms = rustc_hash::FxHashMap::default();
+    let mut commands = rustc_hash::FxHashMap::default();
+    for child in root.children().filter(|n| n.is_element()) {
+        match child.tag_name().name() {
+            "forms" => {
+                let Some(name) = child_text(child, "name").map(str::trim).filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let form_type = child_text(child, "formType")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(crate::enums::FormType::from_name)
+                    .unwrap_or(crate::enums::FormType::Managed);
+                forms.entry(stdx::case::CaseExt::fold_lower(name)).or_insert(EdtInlineFormEntry {
+                    name: name.to_string(),
+                    form_type,
+                    uuid: mdo_uuid(child),
+                });
+            }
+            "commands" => {
+                let Some(name) = child_text(child, "name").map(str::trim).filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                commands
+                    .entry(stdx::case::CaseExt::fold_lower(name))
+                    .or_insert((name.to_string(), mdo_uuid(child)));
+            }
+            _ => {}
+        }
+    }
+
+    Ok(EdtOwnerChildren { forms, commands })
 }
 
 #[cfg(test)]

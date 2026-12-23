@@ -46,7 +46,7 @@ pub fn from_metadata(
         return Vec::new();
     }
 
-    let Some(rejection) = form.ordinary_dialog_rejection() else {
+    let Some(reason) = form.ordinary_dialog_rejection_reason_ru() else {
         return Vec::new();
     };
 
@@ -54,9 +54,9 @@ pub fn from_metadata(
         "Диалог обычной формы не прочитан ({reason}): привязки обработчиков диалога неизвестны, \
          поэтому поиск неиспользуемых локальных методов и неиспользуемых параметров \
          в этом модуле отключён. \
-         Обновите Ext/Form/Form.json тем инструментом, который его создаёт, - \
+         Обновите {sidecar} тем инструментом, который его создаёт, - \
          описание файла в docs/configuration/ordinary-form-sidecar.md",
-        reason = rejection.reason_ru()
+        sidecar = form.ordinary_sidecar_display_path()
     );
 
     vec![Diagnostic {

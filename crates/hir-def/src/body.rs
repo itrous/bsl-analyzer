@@ -29,6 +29,10 @@ pub struct Body {
     /// Lowering dropped or could not place some syntax of the body.
     pub(crate) lowering_incomplete: bool,
     pub(crate) torn_exprs: Option<Box<[bool]>>,
+    /// Sorted list of lowered expression indices that were wrapped in `Await` (`Ждать`).
+    pub(crate) await_exprs: Option<Box<[ExprIdx]>>,
+    /// Sorted list of `Stmt::Raise` indices whose syntax had extra children omitted by lowering.
+    pub(crate) opaque_raises: Option<Box<[StmtIdx]>>,
 }
 
 impl Default for Body {
@@ -49,6 +53,8 @@ impl Body {
             recovered_exprs: FxHashSet::default(),
             lowering_incomplete: false,
             torn_exprs: None,
+            await_exprs: None,
+            opaque_raises: None,
         }
     }
 
@@ -178,6 +184,17 @@ impl Body {
     /// Whether the statement or header evaluating this expression is split.
     pub fn is_torn_expression(&self, id: ExprId) -> bool {
         self.torn_exprs.as_ref().is_some_and(|mask| mask[id.into_raw().into_u32() as usize])
+    }
+
+    /// Whether this lowered expression was wrapped in an `Await` (`Ждать`) operator.
+    pub fn is_await_expression(&self, id: ExprIdx) -> bool {
+        self.await_exprs.as_ref().is_some_and(|exprs| exprs.binary_search(&id).is_ok())
+    }
+
+    /// Whether this `Stmt::Raise` had additional syntax children omitted by lowering
+    /// (such as arguments 2..N of `Raise(msg, category, ...)`).
+    pub(crate) fn has_omitted_raise_args(&self, id: StmtIdx) -> bool {
+        self.opaque_raises.as_ref().is_some_and(|stmts| stmts.binary_search(&id).is_ok())
     }
 
     pub fn params(&self) -> impl Iterator<Item = BindingId> + '_ {
@@ -520,6 +537,8 @@ pub(crate) fn body_heap(body: &Body) -> usize {
     bytes += vec_bytes::<(ExprIdx, LocalRange, syntax::SdblQuery)>(body.sdbl_exprs.len());
     bytes += map_table_bytes::<ExprIdx, ()>(body.recovered_exprs.len());
     bytes += body.torn_exprs.as_ref().map_or(0, |mask| mask.len());
+    bytes += body.await_exprs.as_ref().map_or(0, |exprs| vec_bytes::<ExprIdx>(exprs.len()));
+    bytes += body.opaque_raises.as_ref().map_or(0, |stmts| vec_bytes::<StmtIdx>(stmts.len()));
 
     for binding in body.bindings.values() {
         bytes += name_bytes(&binding.name);
@@ -911,6 +930,8 @@ pub enum BodyDiagnostic<R = TextRange> {
     },
 
     WrongUseOfRollbackTransactionMethod {
+        method_name: String,
+        callee_range: R,
         range: R,
     },
 
@@ -1163,9 +1184,15 @@ impl<R> BodyDiagnostic<R> {
             BodyDiagnostic::WrongUseFunctionProceedWithCall { range } => {
                 BodyDiagnostic::WrongUseFunctionProceedWithCall { range: f(range) }
             }
-            BodyDiagnostic::WrongUseOfRollbackTransactionMethod { range } => {
-                BodyDiagnostic::WrongUseOfRollbackTransactionMethod { range: f(range) }
-            }
+            BodyDiagnostic::WrongUseOfRollbackTransactionMethod {
+                method_name,
+                callee_range,
+                range,
+            } => BodyDiagnostic::WrongUseOfRollbackTransactionMethod {
+                method_name,
+                callee_range: f(callee_range),
+                range: f(range),
+            },
             BodyDiagnostic::DeprecatedMethodCall { callee, module, range } => {
                 BodyDiagnostic::DeprecatedMethodCall { callee, module, range: f(range) }
             }
@@ -1470,7 +1497,7 @@ impl<R: Copy> BodyDiagnostic<R> {
             BodyDiagnostic::UsingSynchronousCalls { range, .. } => *range,
             BodyDiagnostic::UsingThisForm { range } => *range,
             BodyDiagnostic::WrongUseFunctionProceedWithCall { range } => *range,
-            BodyDiagnostic::WrongUseOfRollbackTransactionMethod { range } => *range,
+            BodyDiagnostic::WrongUseOfRollbackTransactionMethod { range, .. } => *range,
             BodyDiagnostic::DeprecatedMethodCall { range, .. } => *range,
             BodyDiagnostic::ThisObjectAssign { range } => *range,
             BodyDiagnostic::TryNumber { range } => *range,

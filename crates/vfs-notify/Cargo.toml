@@ -18,6 +18,7 @@ notify.workspace = true
 rustc-hash.workspace = true
 
 stdx.workspace = true
+bsl-conventions.workspace = true
 vfs.workspace = true
 paths.workspace = true
 

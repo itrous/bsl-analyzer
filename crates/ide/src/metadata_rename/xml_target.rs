@@ -49,16 +49,66 @@ pub(crate) fn metadata_uses_in_xml(
     if db.file_is_unread(file_id) {
         return Err(MetadataPreviewError::Identity(MetadataIdentityError::UnreadSource));
     }
+    if !db.is_active_metadata_xml_file(file_id) {
+        return Ok(MetadataXmlUses {
+            uses: Vec::new(),
+            declarations: Vec::new(),
+            incomplete: false,
+        });
+    }
     let text = db.file_text(file_id);
     let source = MetadataXmlSource::decode(text.as_bytes())
         .map_err(|_| MetadataPreviewError::Identity(MetadataIdentityError::UnreadSource))?;
     let mut facts = source.inspect(None);
     let declarations =
         facts.declarations.iter().map(|declaration| declaration.name.range.clone()).collect();
+    let mut form_bindings_incomplete = false;
     if facts.form_bindings_required {
-        let attributes =
-            db.metadata_rename_form_attributes(file_id).map_err(MetadataPreviewError::Identity)?;
-        facts = source.inspect(Some(&attributes));
+        match db.metadata_rename_form_attributes(file_id) {
+            Ok(attributes) => facts = source.inspect(Some(&attributes)),
+            Err(err) => {
+                let cursor_hits_direct = offset.is_some_and(|_| {
+                    facts.declarations.iter().any(|d| contains(&d.name, offset))
+                        || facts.references.iter().any(|r| match &r.anchor {
+                            XmlReferenceAnchor::Metadata { name, .. } => {
+                                contains(name, offset)
+                                    || r.members.iter().any(|m| contains(m, offset))
+                            }
+                            XmlReferenceAnchor::ChildSubsystem { name } => contains(name, offset),
+                            XmlReferenceAnchor::FormValue(_) => false,
+                        })
+                        || property_references(&facts).iter().any(|r| match &r.anchor {
+                            XmlReferenceAnchor::Metadata { name, .. } => {
+                                contains(name, offset)
+                                    || r.members.iter().any(|m| contains(m, offset))
+                            }
+                            XmlReferenceAnchor::ChildSubsystem { name } => contains(name, offset),
+                            XmlReferenceAnchor::FormValue(_) => false,
+                        })
+                        || facts.queries.iter().any(|q| {
+                            q.original_range(0..q.text.len()).is_some_and(|range| {
+                                let off = usize::from(offset.unwrap());
+                                range.start <= off && off <= range.end
+                            })
+                        })
+                });
+                let has_direct_refs = !facts.queries.is_empty()
+                    || !facts.declarations.is_empty()
+                    || !facts.property_references.is_empty()
+                    || facts.references.iter().any(|r| {
+                        matches!(
+                            r.anchor,
+                            XmlReferenceAnchor::Metadata { .. }
+                                | XmlReferenceAnchor::ChildSubsystem { .. }
+                        )
+                    });
+                if (offset.is_some() && !cursor_hits_direct) || !has_direct_refs {
+                    return Err(MetadataPreviewError::Identity(err));
+                }
+                form_bindings_incomplete = true;
+                facts.references.retain(|r| !matches!(r.anchor, XmlReferenceAnchor::FormValue(_)));
+            }
+        }
     }
     let mut candidates = Vec::new();
     for declaration in &facts.declarations {
@@ -68,20 +118,59 @@ pub(crate) fn metadata_uses_in_xml(
         let Some(owner) = declaration.declaration.path.first() else {
             continue;
         };
-        let kind = owner.kind.parse().map_err(|_| {
-            MetadataPreviewError::Identity(MetadataIdentityError::MissingDeclaration)
-        })?;
-        push_path(
-            db,
-            file_id,
-            &declaration.name,
+        let Ok(kind) = owner.kind.parse() else {
+            if offset.is_some() {
+                return Err(MetadataPreviewError::Identity(
+                    MetadataIdentityError::MissingDeclaration,
+                ));
+            }
+            continue;
+        };
+        let path = if kind == bsl_metadata::MdoType::Subsystem
+            && declaration.declaration.path.len() == 1
+        {
+            if let Some(chain) = db.subsystem_path_for_file(file_id).filter(|chain| {
+                chain.last().is_some_and(|leaf| stdx::case::eq_ignore_case(leaf, &owner.name))
+            }) {
+                MetadataSymbolPath {
+                    owner_kind: kind,
+                    owner_name: hir::Name::new(&chain[0]),
+                    members: chain[1..]
+                        .iter()
+                        .map(|seg| DeclarationSegment {
+                            kind: "Subsystem".into(),
+                            name: seg.clone(),
+                        })
+                        .collect(),
+                }
+            } else {
+                MetadataSymbolPath {
+                    owner_kind: kind,
+                    owner_name: hir::Name::new(&owner.name),
+                    members: Vec::new(),
+                }
+            }
+        } else {
             MetadataSymbolPath {
                 owner_kind: kind,
                 owner_name: hir::Name::new(&owner.name),
                 members: declaration.declaration.path[1..].to_vec(),
-            },
-            &mut candidates,
-        )?;
+            }
+        };
+        let start = u32::try_from(declaration.name.range.start)
+            .map_err(|_| MetadataPreviewError::Identity(MetadataIdentityError::UnreadSource))?;
+        let end = u32::try_from(declaration.name.range.end)
+            .map_err(|_| MetadataPreviewError::Identity(MetadataIdentityError::UnreadSource))?;
+        // A declaration hit must correspond to a `(file_id, uuid)` that actually participated
+        // in the proven declaration/adoption chain, rejecting copied files with matching UUIDs.
+        let target = match db.metadata_identity_with_proven(file_id, &path) {
+            Ok((identity, proven)) if proven.contains(&(file_id, declaration.declaration.uuid)) => {
+                Ok(MetadataUse { identity, path, range: TextRange::new(start.into(), end.into()) })
+            }
+            Ok(_) => Err(MetadataPreviewError::Identity(MetadataIdentityError::MissingDeclaration)),
+            Err(err) => Err(MetadataPreviewError::Identity(err)),
+        };
+        candidates.push(target);
     }
     let properties = property_references(&facts);
     for reference in facts.references.iter().chain(&properties) {
@@ -101,6 +190,29 @@ pub(crate) fn metadata_uses_in_xml(
                         .push(DeclarationSegment { kind: kind.clone(), name: member.text.clone() });
                     if contains(member, offset) {
                         push_path(db, file_id, member, path.clone(), &mut candidates)?;
+                    }
+                }
+            }
+            XmlReferenceAnchor::ChildSubsystem { name } => {
+                if contains(name, offset) {
+                    if let Some(mut chain) = db.subsystem_path_for_file(file_id) {
+                        chain.push(name.text.clone());
+                        let path = MetadataSymbolPath {
+                            owner_kind: bsl_metadata::MdoType::Subsystem,
+                            owner_name: hir::Name::new(&chain[0]),
+                            members: chain[1..]
+                                .iter()
+                                .map(|seg| DeclarationSegment {
+                                    kind: "Subsystem".into(),
+                                    name: seg.clone(),
+                                })
+                                .collect(),
+                        };
+                        push_path(db, file_id, name, path, &mut candidates)?;
+                    } else if offset.is_some() {
+                        candidates.push(Err(MetadataPreviewError::Identity(
+                            MetadataIdentityError::MissingDeclaration,
+                        )));
                     }
                 }
             }
@@ -194,7 +306,7 @@ pub(crate) fn metadata_uses_in_xml(
             )?;
         }
     }
-    let mut incomplete = !facts.problems.is_empty();
+    let mut incomplete = !facts.problems.is_empty() || form_bindings_incomplete;
     let mut uses = Vec::new();
     for candidate in candidates {
         match candidate {

@@ -43,6 +43,7 @@ use stdx::case::CaseExt;
 use base_db::SourceRootId;
 use vfs::FileId;
 
+pub use body::lower::parse_str_template_placeholder;
 pub use body::{
     lower_method, lower_module_code, Body, BodyDiagnostic, BodySourceMap, DeprecatedKind8312,
     ExistingBindingKind, ExternalRef, LowerResult, ManagerType, RedundantAccessKind,
@@ -560,6 +561,10 @@ pub struct ModuleBodies {
     all_diagnostics: Vec<(DefWithBodyId, BodyDiagnostic)>,
     diagnostic_spans: rustc_hash::FxHashMap<DefWithBodyId, (usize, usize)>,
     module_vars: Vec<ModuleVarDecl>,
+    /// Union of enclosing `#Если` scopes per `NormName` of module-level `Перем`.
+    module_var_scopes: rustc_hash::FxHashMap<intern::NormName, crate::common_module_ref::EnvScope>,
+    /// Enclosing module-level `#Если` scope for methods wrapped in a file-level directive.
+    method_env_scopes: rustc_hash::FxHashMap<MethodOffset, crate::common_module_ref::EnvScope>,
     module_code: Option<Arc<body::LowerResult>>,
 }
 
@@ -570,6 +575,8 @@ impl ModuleBodies {
             all_diagnostics: Vec::new(),
             diagnostic_spans: rustc_hash::FxHashMap::default(),
             module_vars: Vec::new(),
+            module_var_scopes: rustc_hash::FxHashMap::default(),
+            method_env_scopes: rustc_hash::FxHashMap::default(),
             module_code: None,
         }
     }
@@ -603,7 +610,7 @@ impl ModuleBodies {
     ) -> Self {
         use syntax::SyntaxKind;
 
-        let module_vars = collect_module_vars_of_root(root);
+        let module_items = collect_module_vars_and_method_scopes(root);
         let method_nodes = root
             .descendants()
             .filter(|node| {
@@ -625,13 +632,13 @@ impl ModuleBodies {
             (item.key(), Arc::new(lower), base)
         });
         let module_code = Arc::new(body::lower_module_code(root, line_index));
-        Self::assemble(methods, module_vars, Some(module_code))
+        Self::assemble(methods, module_items, Some(module_code))
     }
 
     /// Fold the per-body lowerings into the file view, lifting diagnostics once.
     fn assemble(
         methods: impl Iterator<Item = (MethodKey, Arc<body::LowerResult>, MethodOffset)>,
-        module_vars: Vec<ModuleVarDecl>,
+        module_items: ModuleItemScopes,
         module_code: Option<Arc<body::LowerResult>>,
     ) -> Self {
         let mut result = ModuleBodies::new();
@@ -647,11 +654,13 @@ impl ModuleBodies {
 
         {
             let mut seen_names: rustc_hash::FxHashSet<String> = rustc_hash::FxHashSet::default();
-            result.module_vars = module_vars;
+            result.module_vars = module_items.vars;
             result.module_vars.retain(|var| {
                 let key = var.name.fold_lower();
                 seen_names.insert(key)
             });
+            result.module_var_scopes = module_items.var_scopes;
+            result.method_env_scopes = module_items.method_scopes;
         }
 
         if let Some(module_code) = module_code {
@@ -715,6 +724,10 @@ impl ModuleBodies {
         self.bodies.iter().map(|(key, e)| (*key, &e.lower.body))
     }
 
+    pub fn body_arc(&self, key: MethodKey) -> Option<&Arc<Body>> {
+        self.bodies.get(&key).map(|e| &e.lower.body)
+    }
+
     pub fn module_code_arc(&self) -> Option<&Arc<Body>> {
         self.module_code.as_ref().map(|r| &r.body)
     }
@@ -742,6 +755,19 @@ impl ModuleBodies {
         &self.module_vars
     }
 
+    pub(crate) fn module_var_scopes(
+        &self,
+    ) -> &rustc_hash::FxHashMap<intern::NormName, crate::common_module_ref::EnvScope> {
+        &self.module_var_scopes
+    }
+
+    pub(crate) fn method_env_scope(&self, key: MethodKey) -> crate::common_module_ref::EnvScope {
+        self.bodies
+            .get(&key)
+            .and_then(|entry| self.method_env_scopes.get(&entry.base).copied())
+            .unwrap_or(crate::common_module_ref::EnvScope::all())
+    }
+
     /// Approximate live heap bytes for Salsa's `memory_usage` report. The
     /// per-body lowerings are shared with their own memos and counted here
     /// again, so the file view reports what it keeps alive, not what it owns.
@@ -760,6 +786,12 @@ impl ModuleBodies {
         for var in &self.module_vars {
             bytes += var.name.capacity();
         }
+        bytes += map_table_bytes::<intern::NormName, crate::common_module_ref::EnvScope>(
+            self.module_var_scopes.len(),
+        );
+        bytes += map_table_bytes::<MethodOffset, crate::common_module_ref::EnvScope>(
+            self.method_env_scopes.len(),
+        );
         if let Some(module_code) = &self.module_code {
             bytes += crate::body::lower_result_heap(&Some(Arc::clone(module_code)));
         }
@@ -846,31 +878,95 @@ pub fn lower_module_bodies(db: &dyn DefDatabase, module_id: ModuleId) -> ModuleB
     });
 
     let parse = db.parse_ref(file_id);
-    let module_vars = collect_module_vars_of_root(&parse.syntax_node());
+    let module_items = collect_module_vars_and_method_scopes(&parse.syntax_node());
     let module_code =
         crate::queries::module_code_lower_query(db, base_db::FileIdInput::new(db, file_id));
 
-    ModuleBodies::assemble(methods, module_vars, Some(Arc::clone(module_code)))
+    ModuleBodies::assemble(methods, module_items, Some(Arc::clone(module_code)))
 }
 
-fn is_inside_method(node: &syntax::SyntaxNode) -> bool {
-    use syntax::SyntaxKind;
-    node.ancestors()
-        .any(|n| matches!(n.kind(), SyntaxKind::PROCEDURE_DEF | SyntaxKind::FUNCTION_DEF))
+struct ModuleItemScopes {
+    vars: Vec<ModuleVarDecl>,
+    var_scopes: rustc_hash::FxHashMap<intern::NormName, crate::common_module_ref::EnvScope>,
+    method_scopes: rustc_hash::FxHashMap<MethodOffset, crate::common_module_ref::EnvScope>,
 }
 
-/// Every module-level `Перем` of the file, in source order. A declaration
-/// under a module-level `#Если` is a descendant of the directive node, not a
-/// child of the root, so the walk is over descendants — the same walk the item
-/// tree lowers by. Both builders of `ModuleBodies` use this one.
-fn collect_module_vars_of_root(root: &syntax::SyntaxNode) -> Vec<ModuleVarDecl> {
-    let mut vars = Vec::new();
-    for node in root.descendants().filter(|n| n.kind() == syntax::SyntaxKind::VAR_DEF) {
-        if !is_inside_method(&node) {
-            collect_module_vars(&node, &mut vars);
-        }
+/// Every module-level `Перем` of the file in source order, together with the enclosing
+/// `#Если` environment scope of each `Перем` and of any method wrapped in a module-level
+/// `#Если`. Both builders of `ModuleBodies` share this walk.
+fn collect_module_vars_and_method_scopes(root: &syntax::SyntaxNode) -> ModuleItemScopes {
+    let mut out = ModuleItemScopes {
+        vars: Vec::new(),
+        var_scopes: rustc_hash::FxHashMap::default(),
+        method_scopes: rustc_hash::FxHashMap::default(),
+    };
+    walk_module_children(root, crate::common_module_ref::EnvScope::all(), &mut out);
+    out
+}
+
+fn record_module_var_scope(
+    var_scopes: &mut rustc_hash::FxHashMap<intern::NormName, crate::common_module_ref::EnvScope>,
+    key: intern::NormName,
+    scope: crate::common_module_ref::EnvScope,
+) {
+    var_scopes.entry(key).and_modify(|existing| *existing = existing.union(scope)).or_insert(scope);
+}
+
+fn walk_module_children(
+    node: &syntax::SyntaxNode,
+    scope: crate::common_module_ref::EnvScope,
+    out: &mut ModuleItemScopes,
+) {
+    for child in node.children() {
+        walk_module_item(&child, scope, out);
     }
-    vars
+}
+
+fn walk_module_item(
+    node: &syntax::SyntaxNode,
+    scope: crate::common_module_ref::EnvScope,
+    out: &mut ModuleItemScopes,
+) {
+    use syntax::SyntaxKind;
+
+    match node.kind() {
+        SyntaxKind::PROCEDURE_DEF | SyntaxKind::FUNCTION_DEF => {
+            if scope != crate::common_module_ref::EnvScope::all() {
+                out.method_scopes.insert(MethodOffset::new(node.text_range().start()), scope);
+            }
+        }
+        SyntaxKind::VAR_DEF => {
+            let start = out.vars.len();
+            collect_module_vars(node, &mut out.vars);
+            for var in &out.vars[start..] {
+                record_module_var_scope(
+                    &mut out.var_scopes,
+                    intern::NormName::intern(&var.name),
+                    scope,
+                );
+            }
+        }
+        SyntaxKind::PRE_IF_DIR => {
+            let mut rem = scope;
+            let cond = crate::body::lower::preproc::parse_header_condition(node);
+            let then_scope = rem.take_branch(&cond);
+            for sub in node.children() {
+                match sub.kind() {
+                    SyntaxKind::PRE_EXPR => {}
+                    SyntaxKind::PRE_ELSIF_CLAUSE => {
+                        let elsif_cond = crate::body::lower::preproc::parse_header_condition(&sub);
+                        let elsif_scope = rem.take_branch(&elsif_cond);
+                        walk_module_children(&sub, elsif_scope, out);
+                    }
+                    SyntaxKind::PRE_ELSE_CLAUSE => {
+                        walk_module_children(&sub, rem, out);
+                    }
+                    _ => walk_module_item(&sub, then_scope, out),
+                }
+            }
+        }
+        _ => walk_module_children(node, scope, out),
+    }
 }
 
 fn collect_module_vars(var_def: &syntax::SyntaxNode, vars: &mut Vec<ModuleVarDecl>) {

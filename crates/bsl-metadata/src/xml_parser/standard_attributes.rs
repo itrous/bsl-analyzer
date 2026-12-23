@@ -25,6 +25,7 @@ pub(crate) struct MdoProperties {
     pub owners: Vec<String>,
     pub periodicity: Option<String>,
     pub check_unique: bool,
+    explicit_check_unique: Option<bool>,
     pub code_series: Option<String>,
     pub dependence_on_calculation_types: Option<String>,
     explicit_hierarchical: Option<bool>,
@@ -65,6 +66,16 @@ impl MdoProperties {
         let hierarchical = child_bool(props_node, "Hierarchical");
         let hierarchy_type_explicitly_supplied = find_child(props_node, "HierarchyType").is_some();
         let hierarchy_type = child_text(props_node, "HierarchyType").map(str::to_owned);
+        let check_unique_raw = child_text(props_node, "CheckUnique");
+        let explicit_check_unique = check_unique_raw.and_then(|value| {
+            if value.eq_ignore_ascii_case("true") {
+                Some(true)
+            } else if value.eq_ignore_ascii_case("false") {
+                Some(false)
+            } else {
+                None
+            }
+        });
         let check_unique = child_bool(props_node, "CheckUnique");
         let periodicity =
             child_text(props_node, "InformationRegisterPeriodicity").map(|s| s.to_string());
@@ -104,6 +115,7 @@ impl MdoProperties {
             owners,
             periodicity,
             check_unique,
+            explicit_check_unique,
             code_series,
             dependence_on_calculation_types,
             explicit_hierarchical,
@@ -120,75 +132,148 @@ impl MdoProperties {
     }
 
     /// Construct [`MdoProperties`] directly from an EDT `<mdclass:*>` root element,
-    /// applying EDT 2026.2.2 EMF defaults for omitted fields on `Own` objects.
+    /// applying EDT 2026.2.2 EMF defaults for omitted fields on `Own` (or active-extension) objects.
     pub(crate) fn from_edt_node(root: roxmltree::Node<'_, '_>, mdo_type: MdoType) -> Self {
-        let name = child_text(root, "name").unwrap_or("").to_string();
+        use super::helpers::{
+            edt_child_text, edt_child_text_or_default, edt_extension_node,
+            edt_extension_prop_active, edt_find_child,
+        };
+
+        let name = edt_child_text(root, "name").unwrap_or("").to_string();
         let (object_belonging, extended_configuration_object) = parse_edt_extension_ownership(root);
         let is_own = object_belonging == ObjectBelonging::Own;
+        let ext = edt_extension_node(root);
+        let prop_active = |tag: &str| is_own || edt_extension_prop_active(ext, tag);
 
-        let code_length_explicitly_supplied = find_child(root, "codeLength").is_some();
-        let code_length = child_u32(root, "codeLength")
-            .or_else(|| (is_own && !code_length_explicitly_supplied).then_some(0));
-        let code_type = child_text(root, "codeType")
-            .map(str::to_owned)
-            .or_else(|| is_own.then(|| "Number".to_string()));
+        let code_length_node = edt_find_child(root, "codeLength");
+        let code_length_explicitly_supplied =
+            code_length_node.is_some() || edt_extension_prop_active(ext, "codeLength");
+        let code_length = code_length_node
+            .and_then(|n| n.text())
+            .and_then(|s| s.trim().parse().ok())
+            .or_else(|| (code_length_node.is_none() && prop_active("codeLength")).then_some(0));
+        // In EDT `MdClass.xcore`, `CatalogCodeType` / `ChartOfCalculationTypesCodeType` have
+        // enum literal 0 = `Number`, so EDT omits `<codeType>` for numeric codes and spells
+        // `String` explicitly. `ChartOfAccounts`, `ChartOfCharacteristicTypes`, and
+        // `ExchangePlan` have no `codeType` property and always use string codes.
+        let code_type = edt_child_text_or_default(
+            root,
+            "codeType",
+            prop_active("codeType")
+                && matches!(mdo_type, MdoType::Catalog | MdoType::ChartOfCalculationTypes),
+            "Number",
+        );
 
-        let number_length_explicitly_supplied = find_child(root, "numberLength").is_some();
-        let number_length = child_u32(root, "numberLength")
-            .or_else(|| (is_own && !number_length_explicitly_supplied).then_some(0));
-        let number_type = child_text(root, "numberType")
-            .map(str::to_owned)
-            .or_else(|| is_own.then(|| "Number".to_string()));
+        let number_length_node = edt_find_child(root, "numberLength");
+        let number_length_explicitly_supplied =
+            number_length_node.is_some() || edt_extension_prop_active(ext, "numberLength");
+        let number_length = number_length_node
+            .and_then(|n| n.text())
+            .and_then(|s| s.trim().parse().ok())
+            .or_else(|| (number_length_node.is_none() && prop_active("numberLength")).then_some(0));
+        // In EDT `MdClass.xcore`, `DocumentNumberType` / `BusinessProcessNumberType` /
+        // `TaskNumberType` have enum literal 0 = `Number`, so omitted `<numberType>` is numeric.
+        let number_type = edt_child_text_or_default(
+            root,
+            "numberType",
+            prop_active("numberType")
+                && matches!(mdo_type, MdoType::Document | MdoType::BusinessProcess | MdoType::Task),
+            "Number",
+        );
 
-        let description_length_explicitly_supplied =
-            find_child(root, "descriptionLength").is_some();
-        let description_length = child_u32(root, "descriptionLength")
-            .or_else(|| (is_own && !description_length_explicitly_supplied).then_some(0));
+        let description_length_node = edt_find_child(root, "descriptionLength");
+        let description_length_explicitly_supplied = description_length_node.is_some()
+            || edt_extension_prop_active(ext, "descriptionLength");
+        let description_length = description_length_node
+            .and_then(|n| n.text())
+            .and_then(|s| s.trim().parse().ok())
+            .or_else(|| {
+                (description_length_node.is_none() && prop_active("descriptionLength")).then_some(0)
+            });
 
-        let hierarchical_explicitly_supplied = find_child(root, "hierarchical").is_some();
-        let explicit_hierarchical = child_text(root, "hierarchical").and_then(|value| {
-            if value.eq_ignore_ascii_case("true") {
+        let hierarchical_node = edt_find_child(root, "hierarchical");
+        let hierarchical_explicitly_supplied =
+            hierarchical_node.is_some() || edt_extension_prop_active(ext, "hierarchical");
+        let explicit_hierarchical = hierarchical_node.and_then(|n| n.text()).and_then(|value| {
+            let trimmed = value.trim();
+            if trimmed.eq_ignore_ascii_case("true") {
                 Some(true)
-            } else if value.eq_ignore_ascii_case("false") {
+            } else if trimmed.eq_ignore_ascii_case("false") {
                 Some(false)
             } else {
                 None
             }
         });
         let hierarchical = explicit_hierarchical.unwrap_or(false);
-        let explicit_hierarchical = explicit_hierarchical
-            .or_else(|| (is_own && !hierarchical_explicitly_supplied).then_some(false));
-
-        let hierarchy_type_explicitly_supplied = find_child(root, "hierarchyType").is_some();
-        // EMF default for `Catalog.hierarchyType` is `HierarchyFoldersAndItems`.
-        let hierarchy_type = child_text(root, "hierarchyType")
-            .map(str::to_owned)
-            .or_else(|| is_own.then(|| "HierarchyFoldersAndItems".to_string()));
-
-        let check_unique = child_bool(root, "checkUnique");
-        let periodicity = child_text(root, "informationRegisterPeriodicity")
-            .map(str::to_owned)
-            .or_else(|| is_own.then(|| "Nonperiodical".to_string()));
-        let code_series = child_text(root, "codeSeries").map(str::to_owned).or_else(|| {
-            is_own.then(|| match mdo_type {
-                MdoType::ChartOfAccounts => "WholeChartOfAccounts".to_string(),
-                MdoType::ChartOfCharacteristicTypes => "WholeCharacteristicKind".to_string(),
-                _ => "WholeCatalog".to_string(),
-            })
+        let explicit_hierarchical = explicit_hierarchical.or_else(|| {
+            (hierarchical_node.is_none() && prop_active("hierarchical")).then_some(false)
         });
-        let dependence_on_calculation_types = child_text(root, "dependenceOnCalculationTypes")
-            .map(str::to_owned)
-            .or_else(|| is_own.then(|| "DontUse".to_string()));
+
+        let hierarchy_type_node = edt_find_child(root, "hierarchyType");
+        let hierarchy_type_explicitly_supplied =
+            hierarchy_type_node.is_some() || edt_extension_prop_active(ext, "hierarchyType");
+        // EMF default for `Catalog.hierarchyType` is `HierarchyFoldersAndItems`.
+        let hierarchy_type = edt_child_text_or_default(
+            root,
+            "hierarchyType",
+            prop_active("hierarchyType"),
+            "HierarchyFoldersAndItems",
+        );
+
+        let check_unique_node = edt_find_child(root, "checkUnique");
+        let explicit_check_unique = check_unique_node
+            .and_then(|n| n.text())
+            .and_then(|s| {
+                let t = s.trim();
+                if t.eq_ignore_ascii_case("true") {
+                    Some(true)
+                } else if t.eq_ignore_ascii_case("false") {
+                    Some(false)
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                (check_unique_node.is_none() && prop_active("checkUnique")).then_some(false)
+            });
+        let check_unique = explicit_check_unique.unwrap_or(false);
+        let periodicity = edt_child_text_or_default(
+            root,
+            "informationRegisterPeriodicity",
+            prop_active("informationRegisterPeriodicity"),
+            "Nonperiodical",
+        );
+        let default_code_series = match mdo_type {
+            MdoType::ChartOfAccounts => "WholeChartOfAccounts",
+            MdoType::ChartOfCharacteristicTypes => "WholeCharacteristicKind",
+            _ => "WholeCatalog",
+        };
+        let code_series = edt_child_text_or_default(
+            root,
+            "codeSeries",
+            prop_active("codeSeries"),
+            default_code_series,
+        );
+        let dependence_on_calculation_types = edt_child_text_or_default(
+            root,
+            "dependenceOnCalculationTypes",
+            prop_active("dependenceOnCalculationTypes"),
+            "DontUse",
+        );
 
         let owners: Vec<String> = root
             .children()
-            .filter(|n| n.is_element() && n.tag_name().name() == "owners")
+            .filter(|n| {
+                n.is_element()
+                    && n.tag_name().namespace().is_none()
+                    && n.tag_name().name() == "owners"
+            })
             .filter_map(|n| n.text().map(str::trim))
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .collect();
         let owners_explicitly_supplied = !owners.is_empty();
-        let owners_explicitly_empty = is_own && owners.is_empty();
+        let owners_explicitly_empty = prop_active("owners") && owners.is_empty();
 
         MdoProperties {
             name,
@@ -202,6 +287,7 @@ impl MdoProperties {
             owners,
             periodicity,
             check_unique,
+            explicit_check_unique,
             code_series,
             dependence_on_calculation_types,
             explicit_hierarchical,
@@ -214,6 +300,30 @@ impl MdoProperties {
             owners_explicitly_empty,
             object_belonging,
             extended_configuration_object,
+        }
+    }
+
+    /// Project scalar standard-attribute properties onto [`StandardAttrProps`] so
+    /// `MetadataObject::apply_extension_overlay` can re-derive composite standard fields.
+    pub(crate) fn standard_props(&self) -> crate::metadata_object::StandardAttrProps {
+        let parse_is_numeric = |t: &str| match t {
+            "Number" => Some(true),
+            "String" => Some(false),
+            _ => None,
+        };
+        crate::metadata_object::StandardAttrProps {
+            code_is_numeric: self.code_type.as_deref().and_then(parse_is_numeric),
+            code_length: self.code_length,
+            number_is_numeric: self.number_type.as_deref().and_then(parse_is_numeric),
+            number_length: self.number_length,
+            hierarchical: self.explicit_hierarchical,
+            hierarchy_folders_and_items: self.hierarchy_type.as_deref().and_then(|t| match t {
+                "HierarchyFoldersAndItems" => Some(true),
+                "HierarchyOfItems" | "HierarchyOfItemsOnly" => Some(false),
+                _ => None,
+            }),
+            check_unique: self.explicit_check_unique,
+            code_series: self.code_series.as_deref().map(parse_code_series),
         }
     }
 
@@ -302,6 +412,19 @@ impl MdoProperties {
                 refuted.then(|| spec.kind.russian_name().to_string())
             })
             .collect()
+    }
+}
+
+pub(crate) fn parse_code_series(s: &str) -> crate::enums::CodeSeries {
+    match s {
+        "WholeCatalog" | "WholeCharacteristicKind" | "WholeChartOfAccounts" => {
+            crate::enums::CodeSeries::WholeCatalog
+        }
+        "WithinSubordination" => crate::enums::CodeSeries::WithinSubordination,
+        "WithinOwnerSubordination" | "WithinOwner" => {
+            crate::enums::CodeSeries::WithinOwnerSubordination
+        }
+        _ => crate::enums::CodeSeries::Unknown,
     }
 }
 

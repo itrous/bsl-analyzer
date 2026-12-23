@@ -1,4 +1,3 @@
-use crate::enums::CodeSeries;
 use crate::error::{MetadataError, Result};
 use crate::metadata_object::{Attribute, AttributeType, MdoType, MetadataObject};
 use crate::tabular_section::{TabularSection, TabularSectionAttribute};
@@ -7,8 +6,10 @@ use std::str::FromStr;
 use super::helpers::{
     child_text, child_u32, find_child, find_mdo_element, is_edt_mdclass_root, parse_uuid, parse_xml,
 };
-use super::standard_attributes::{add_standard_attributes_from_spec, MdoProperties};
-use super::type_parser::{parse_edt_type_description, parse_type_xml};
+use super::standard_attributes::{
+    add_standard_attributes_from_spec, parse_code_series, MdoProperties,
+};
+use super::type_parser::{parse_edt_effective_type, parse_type_xml};
 use crate::metadata_object::object_standard_template;
 use bsl_platform::ObjectView;
 
@@ -220,6 +221,7 @@ pub(crate) fn parse_metadata_object_xml_with_options(
     }
 
     let mut mdo = MetadataObject::new(mdo_type, properties.name.clone());
+    mdo.standard_props = properties.standard_props();
     if let Some(template) = object_standard_template(mdo_type) {
         mdo.known_absent_standard_attributes =
             properties.known_absent_conditional_attributes(mdo_type, template);
@@ -375,17 +377,6 @@ fn parse_register_records(props_node: roxmltree::Node<'_, '_>) -> Vec<(MdoType, 
         .collect()
 }
 
-fn parse_code_series(s: &str) -> CodeSeries {
-    match s {
-        "WholeCatalog" | "WholeCharacteristicKind" | "WholeChartOfAccounts" => {
-            CodeSeries::WholeCatalog
-        }
-        "WithinSubordination" => CodeSeries::WithinSubordination,
-        "WithinOwnerSubordination" | "WithinOwner" => CodeSeries::WithinOwnerSubordination,
-        _ => CodeSeries::Unknown,
-    }
-}
-
 fn parse_attribute_node(node: roxmltree::Node<'_, '_>) -> Result<Attribute> {
     let props = find_child(node, "Properties")
         .ok_or_else(|| MetadataError::InvalidFormat("Attribute missing Properties".to_string()))?;
@@ -511,18 +502,22 @@ fn parse_edt_metadata_object_node(
     }
 
     let mut ext_dimension_flags = Vec::new();
-    for child in root.children().filter(|n| n.is_element()) {
+    let mut inherited_type_attributes = Vec::new();
+    for child in root.children().filter(|n| n.is_element() && n.tag_name().namespace().is_none()) {
         match child.tag_name().name() {
-            "attributes" | "addressingAttributes" => {
-                let name = child_text(child, "name").unwrap_or("").to_string();
-                let attr_type = match find_child(child, "type") {
-                    Some(t) => parse_edt_type_description(t)?,
-                    None => AttributeType::Unknown,
-                };
+            "attributes" | "addressingAttributes" | "dimensions" | "resources" => {
+                let name = super::helpers::edt_child_text(child, "name").unwrap_or("").to_string();
+                let parsed_type = parse_edt_effective_type(child, "type", "typeExtension")?;
+                if parsed_type.is_none()
+                    && properties.object_belonging == crate::enums::ObjectBelonging::Adopted
+                {
+                    inherited_type_attributes.push(name.clone());
+                }
+                let attr_type = parsed_type.unwrap_or(AttributeType::Unknown);
                 attributes.push(Attribute { name, name_en: None, attr_type });
             }
             "accountingFlags" => {
-                let name = child_text(child, "name").unwrap_or("").to_string();
+                let name = super::helpers::edt_child_text(child, "name").unwrap_or("").to_string();
                 attributes.push(Attribute {
                     name,
                     name_en: None,
@@ -530,7 +525,7 @@ fn parse_edt_metadata_object_node(
                 });
             }
             "extDimensionAccountingFlags" => {
-                let name = child_text(child, "name").unwrap_or("").to_string();
+                let name = super::helpers::edt_child_text(child, "name").unwrap_or("").to_string();
                 ext_dimension_flags.push(Attribute {
                     name,
                     name_en: None,
@@ -542,24 +537,30 @@ fn parse_edt_metadata_object_node(
                     .attribute("uuid")
                     .and_then(|s| parse_uuid(s, "tabular section").ok())
                     .unwrap_or_else(uuid::Uuid::nil);
-                let ts_name = child_text(child, "name").unwrap_or("").to_string();
+                let ts_name =
+                    super::helpers::edt_child_text(child, "name").unwrap_or("").to_string();
                 let mut ts = TabularSection::new(uuid, ts_name);
-                ts.set_use_mode(child_text(child, "use").map(str::to_owned));
+                ts.set_use_mode(super::helpers::edt_child_text(child, "use").map(str::to_owned));
                 let mut cols = Vec::new();
-                for col_node in child
-                    .children()
-                    .filter(|n| n.is_element() && n.tag_name().name() == "attributes")
-                {
+                for col_node in child.children().filter(|n| {
+                    n.is_element()
+                        && n.tag_name().namespace().is_none()
+                        && n.tag_name().name() == "attributes"
+                }) {
                     let col_uuid = col_node
                         .attribute("uuid")
                         .and_then(|s| parse_uuid(s, "tabular section attribute").ok())
                         .unwrap_or_else(uuid::Uuid::nil);
-                    let col_name = child_text(col_node, "name").unwrap_or("").to_string();
-                    let col_type = match find_child(col_node, "type") {
-                        Some(t) => parse_edt_type_description(t)?,
-                        None => AttributeType::Unknown,
-                    };
-                    cols.push(TabularSectionAttribute::new(col_uuid, col_name, col_type));
+                    let col_name =
+                        super::helpers::edt_child_text(col_node, "name").unwrap_or("").to_string();
+                    let parsed_type = parse_edt_effective_type(col_node, "type", "typeExtension")?;
+                    let has_explicit_type = parsed_type.is_some()
+                        || properties.object_belonging == crate::enums::ObjectBelonging::Own;
+                    let col_type = parsed_type.unwrap_or(AttributeType::Unknown);
+                    cols.push(
+                        TabularSectionAttribute::new(col_uuid, col_name, col_type)
+                            .with_explicit_type(has_explicit_type),
+                    );
                 }
                 ts.set_attributes(cols);
                 tabular_sections.push(ts);
@@ -603,6 +604,8 @@ fn parse_edt_metadata_object_node(
     }
 
     let mut mdo = MetadataObject::new(mdo_type, properties.name.clone());
+    mdo.standard_props = properties.standard_props();
+    mdo.inherited_type_attributes = inherited_type_attributes;
     if include_read_properties {
         mdo.read_properties = super::read_properties::parse_edt_read_properties(root);
     }
@@ -643,6 +646,32 @@ fn parse_edt_metadata_object_node(
                 (properties.object_belonging == crate::ObjectBelonging::Own).then_some(0)
             }),
         );
+    }
+    if let Some(predefined_node) = find_child(root, "predefined") {
+        match super::predefined_parser::parse_edt_predefined_node(predefined_node) {
+            Some(items) => {
+                mdo.predefined_items = items;
+                if mdo_type == MdoType::ChartOfAccounts {
+                    match crate::source_content::parse_edt_predefined_accounts(predefined_node) {
+                        Some(accounts) => {
+                            mdo.predefined_read = true;
+                            if include_read_properties {
+                                mdo.read_properties.predefined_accounts = Some(accounts);
+                            }
+                        }
+                        None => mdo.predefined_unread = true,
+                    }
+                } else {
+                    mdo.predefined_read = true;
+                }
+            }
+            None => mdo.predefined_unread = true,
+        }
+    }
+    if include_read_properties && mdo_type == MdoType::ExchangePlan {
+        let content = crate::source_content::parse_edt_exchange_plan_content(root);
+        mdo.read_properties.exchange_plan_content_complete = content.is_some();
+        mdo.read_properties.exchange_plan_content = content;
     }
     for attr in attributes {
         mdo.add_attribute(attr);
@@ -964,5 +993,366 @@ mod tests {
 </MetaDataObject>"#;
         let mdo = parse_catalog_xml(xml).unwrap();
         assert_eq!(mdo.uuid(), None);
+    }
+
+    #[test]
+    fn edt_inline_predefined_exchange_plan_content_queue_dimensions_and_code_types() {
+        // 1. Catalog with BOM, omitted codeType (EMF default Number), and nested inline <predefined>
+        let cat_xml = "\u{feff}<mdclass:Catalog xmlns:mdclass=\"http://g5.1c.ru/v8/dt/metadata/mdclass\" uuid=\"00000000-0000-0000-0000-000000000001\">
+            <name>Товары</name>
+            <codeLength>9</codeLength>
+            <predefined>
+                <items id=\"11111111-1111-1111-1111-111111111111\">
+                    <name>ГруппаУслуги</name>
+                    <isFolder>true</isFolder>
+                    <content id=\"22222222-2222-2222-2222-222222222222\">
+                        <name>Доставка</name>
+                    </content>
+                </items>
+            </predefined>
+        </mdclass:Catalog>";
+        let cat = parse_catalog_xml(cat_xml).unwrap();
+        assert_eq!(
+            cat.find_attribute("Код").unwrap().attr_type,
+            AttributeType::Number { precision: 9, scale: 0 }
+        );
+        assert!(cat.predefined_set_known());
+        assert_eq!(cat.predefined_items.len(), 2);
+        assert!(cat.find_predefined_item("Доставка").is_some());
+
+        // 2. ChartOfAccounts keeps String code (no codeType in MdClass.xcore) and parses predefined accounts
+        let coa_xml = r#"<mdclass:ChartOfAccounts xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000002">
+            <name>Хозрасчетный</name>
+            <codeLength>8</codeLength>
+            <predefined>
+                <items id="33333333-3333-3333-3333-333333333333">
+                    <name>Основной</name>
+                    <code>01</code>
+                    <childItems id="44444444-4444-4444-4444-444444444444">
+                        <name>Субсчет</name>
+                        <code>01.01</code>
+                    </childItems>
+                </items>
+            </predefined>
+        </mdclass:ChartOfAccounts>"#;
+        let coa = parse_chart_of_accounts_xml(coa_xml).unwrap();
+        assert_eq!(
+            coa.find_attribute("Код").unwrap().attr_type,
+            AttributeType::String { length: Some(8) }
+        );
+        assert_eq!(coa.predefined_items.len(), 2);
+        assert_eq!(coa.read_properties.predefined_accounts.as_ref().unwrap().len(), 2);
+
+        // 3. ExchangePlan inline <content> + String code
+        let ep_xml = r#"<mdclass:ExchangePlan xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000003">
+            <name>Обмен</name>
+            <codeLength>10</codeLength>
+            <content>
+                <mdObject>Catalog.Товары</mdObject>
+                <autoRecord>Allow</autoRecord>
+            </content>
+        </mdclass:ExchangePlan>"#;
+        let ep = parse_exchange_plan_xml(ep_xml).unwrap();
+        assert_eq!(
+            ep.find_attribute("Код").unwrap().attr_type,
+            AttributeType::String { length: Some(10) }
+        );
+        let items = ep.read_properties.exchange_plan_content.as_ref().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].metadata, "Catalog.Товары");
+        assert_eq!(items[0].auto_record.as_deref(), Some("Allow"));
+
+        // 4. Queue <dimensions>
+        let q_xml = r#"<mdclass:Queue xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000004">
+            <name>ОчередьСобытий</name>
+            <dimensions uuid="55555555-5555-5555-5555-555555555555">
+                <name>Источник</name>
+                <type><types>String</types><stringQualifiers><length>50</length></stringQualifiers></type>
+            </dimensions>
+        </mdclass:Queue>"#;
+        let q = parse_queue_xml(q_xml).unwrap();
+        assert!(q.find_attribute("Источник").is_some());
+
+        // 5. Malformed ExchangePlan content is NOT marked complete
+        let bad_ep = parse_exchange_plan_xml(
+            r#"<mdclass:ExchangePlan xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000005"><name>Обмен</name><content><autoRecord>Allow</autoRecord></content></mdclass:ExchangePlan>"#,
+        )
+        .unwrap();
+        assert!(!bad_ep.read_properties.exchange_plan_content_complete);
+        assert!(bad_ep.read_properties.exchange_plan_content.is_none());
+
+        // 6. Adopted ChartOfAccounts preserves extensionState AND does not overwrite base
+        //    predefined item UUID with AdoptedCheck anchor UUID on overlay merge.
+        let adopted_coa = parse_chart_of_accounts_xml(
+            r#"<m:ChartOfAccounts xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass/extension"><name>Accounts</name><objectBelonging>Adopted</objectBelonging><predefined><items id="check"><name>Cash</name><extensionState>AdoptedCheck</extensionState><childItems id="own"><name>CashDesk</name><code>50.01</code></childItems></items></predefined></m:ChartOfAccounts>"#,
+        )
+        .unwrap();
+        let mut base_coa = parse_chart_of_accounts_xml(
+            r#"<m:ChartOfAccounts xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>Accounts</name><predefined><items id="base"><name>Cash</name><code>50</code></items></predefined></m:ChartOfAccounts>"#,
+        )
+        .unwrap();
+        base_coa.apply_extension_overlay(&adopted_coa);
+        assert_eq!(base_coa.find_predefined_item("Cash").unwrap().uuid, "base");
+        assert_eq!(base_coa.find_predefined_item("CashDesk").unwrap().uuid, "own");
+        assert_eq!(base_coa.read_properties.predefined_accounts.as_ref().unwrap()[0].uuid, "base");
+        let accts = adopted_coa.read_properties.predefined_accounts.unwrap();
+        assert_eq!(accts[0].extension_state.as_deref(), Some("AdoptedCheck"));
+        assert_eq!(accts[1].parent.as_deref(), Some("check"));
+
+        // 7. Malformed ChartOfAccounts predefined item yields identical predefined_set_known()
+        //    in both full and semantic parse modes.
+        let malformed_coa = r#"<m:ChartOfAccounts xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>A</name><predefined><items id="1"><code>50</code></items></predefined></m:ChartOfAccounts>"#;
+        let full =
+            crate::parse_metadata_object_from_texts(MdoType::ChartOfAccounts, malformed_coa, None)
+                .unwrap();
+        let semantic = crate::parse_metadata_object_from_texts_semantic(
+            MdoType::ChartOfAccounts,
+            malformed_coa,
+            None,
+        )
+        .unwrap();
+        assert!(!full.predefined_set_known());
+        assert!(!semantic.predefined_set_known());
+
+        // 7b. Semantic mode omits inspection-only `read_properties.predefined_accounts` in
+        //     both Designer and EDT, while full mode enforces `AdoptedCheck` anchors identically.
+        let empty_base = r#"<m:ChartOfAccounts xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>A</name><predefined/></m:ChartOfAccounts>"#;
+        let check_ext = r#"<m:ChartOfAccounts xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass/extension"><name>A</name><objectBelonging>Adopted</objectBelonging><predefined><items id="check"><name>Cash</name><extensionState>AdoptedCheck</extensionState></items></predefined></m:ChartOfAccounts>"#;
+        let designer_sem = crate::parse_metadata_object_from_texts_semantic(
+            MdoType::ChartOfAccounts,
+            "<MetaDataObject><ChartOfAccounts><Properties><Name>A</Name></Properties></ChartOfAccounts></MetaDataObject>",
+            Some("<PredefinedData><Item id='base'><Name>Cash</Name><Code>50</Code></Item></PredefinedData>"),
+        )
+        .unwrap();
+        assert!(designer_sem.read_properties.predefined_accounts.is_none());
+        let edt_sem = crate::parse_metadata_object_from_texts_semantic(
+            MdoType::ChartOfAccounts,
+            r#"<m:ChartOfAccounts xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>A</name><predefined><items id="base"><name>Cash</name><code>50</code></items></predefined></m:ChartOfAccounts>"#,
+            None,
+        )
+        .unwrap();
+        assert!(edt_sem.read_properties.predefined_accounts.is_none());
+
+        let mut a =
+            crate::parse_metadata_object_from_texts(MdoType::ChartOfAccounts, empty_base, None)
+                .unwrap();
+        let check_full =
+            crate::parse_metadata_object_from_texts(MdoType::ChartOfAccounts, check_ext, None)
+                .unwrap();
+        a.apply_extension_overlay(&check_full);
+        assert!(!a.predefined_set_known());
+
+        let mut mixed = crate::parse_metadata_object_from_texts(
+            MdoType::ChartOfAccounts,
+            "<MetaDataObject><ChartOfAccounts><Properties><Name>A</Name></Properties></ChartOfAccounts></MetaDataObject>",
+            Some("<PredefinedData><Item id='base'><Name>Cash</Name><Code>50</Code></Item></PredefinedData>"),
+        )
+        .unwrap();
+        mixed.apply_extension_overlay(&check_full);
+        assert!(mixed.predefined_set_known());
+
+        // 8. Member with a missing-key <synonym> marks synonym_complete = Some(false).
+        let partial_syn = parse_catalog_xml(
+            r#"<m:Catalog xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>C</name><attributes><name>A</name><synonym><key>ru</key><value>Код</value></synonym><synonym><value>Code</value></synonym></attributes></m:Catalog>"#,
+        )
+        .unwrap();
+        assert_eq!(partial_syn.read_properties.members[0].synonym_complete, Some(false));
+
+        // 9. Catalog with a nameless <predefined><items> node marks predefined_set_known() false,
+        //    ChartOfAccounts missing id agrees in full & semantic modes, and incomplete overlay
+        //    synonym keeps synonym_complete == Some(false) on merge.
+        let malformed_cat = parse_catalog_xml(
+            r#"<m:Catalog xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>C</name><predefined><items id="1"><code>01</code></items></predefined></m:Catalog>"#,
+        )
+        .unwrap();
+        assert!(!malformed_cat.predefined_set_known());
+
+        let no_id_coa = r#"<m:ChartOfAccounts xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>A</name><predefined><items><name>Cash</name></items></predefined></m:ChartOfAccounts>"#;
+        assert!(!crate::parse_metadata_object_from_texts(
+            MdoType::ChartOfAccounts,
+            no_id_coa,
+            None
+        )
+        .unwrap()
+        .predefined_set_known());
+        assert!(!crate::parse_metadata_object_from_texts_semantic(
+            MdoType::ChartOfAccounts,
+            no_id_coa,
+            None,
+        )
+        .unwrap()
+        .predefined_set_known());
+
+        let mut base_syn = parse_catalog_xml(
+            r#"<m:Catalog xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>C</name><synonym><key>ru</key><value>База</value></synonym></m:Catalog>"#,
+        )
+        .unwrap();
+        let dup_ext_syn = parse_catalog_xml(
+            r#"<m:Catalog xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass/extension"><name>C</name><objectBelonging>Adopted</objectBelonging><synonym><key>ru</key><value>X</value></synonym><synonym><key>ru</key><value>Y</value></synonym></m:Catalog>"#,
+        )
+        .unwrap();
+        assert_eq!(dup_ext_syn.read_properties.synonym_complete, Some(false));
+        base_syn.apply_extension_overlay(&dup_ext_syn);
+        assert_eq!(base_syn.read_properties.synonym_complete, Some(false));
+    }
+
+    #[test]
+    fn edt_partial_standard_attr_and_dependency_and_inactive_type_extension_overlays() {
+        // 1. Partial codeType=Checked (default Number) onto String(9) derives Number(9,0),
+        //    and reverse codeLength=12 onto String(9) preserves String(12); same for Document numberType.
+        let cat = |body: &str| {
+            parse_catalog_xml(&format!(
+                r#"<m:Catalog xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>C</name>{body}</m:Catalog>"#
+            ))
+            .unwrap()
+        };
+        let mut b = cat("<codeLength>9</codeLength><codeType>String</codeType>");
+        b.apply_extension_overlay(&cat(
+            "<objectBelonging>Adopted</objectBelonging><extension><codeType>Checked</codeType></extension>",
+        ));
+        assert_eq!(
+            b.find_attribute("Код").unwrap().attr_type,
+            AttributeType::Number { precision: 9, scale: 0 }
+        );
+        let mut b2 = cat("<codeLength>9</codeLength><codeType>String</codeType>");
+        b2.apply_extension_overlay(&cat(
+            "<objectBelonging>Adopted</objectBelonging><codeLength>12</codeLength>",
+        ));
+        assert_eq!(
+            b2.find_attribute("Код").unwrap().attr_type,
+            AttributeType::String { length: Some(12) }
+        );
+
+        let doc = |body: &str| {
+            parse_document_xml(&format!(
+                r#"<m:Document xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>D</name>{body}</m:Document>"#
+            ))
+            .unwrap()
+        };
+        let mut d = doc("<numberLength>11</numberLength><numberType>String</numberType>");
+        d.apply_extension_overlay(&doc(
+            "<objectBelonging>Adopted</objectBelonging><extension><numberType>Checked</numberType></extension>",
+        ));
+        assert_eq!(
+            d.find_attribute("Номер").unwrap().attr_type,
+            AttributeType::Number { precision: 11, scale: 0 }
+        );
+
+        // 2. ChartOfCalculationTypes Checked dependenceOnCalculationTypes (DontUse) removes
+        //    both ПериодДействияБазовый and the three dependency tabular sections.
+        let cct = |body: &str| {
+            parse_chart_of_calculation_types_xml(&format!(
+                r#"<m:ChartOfCalculationTypes xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>P</name>{body}</m:ChartOfCalculationTypes>"#
+            ))
+            .unwrap()
+        };
+        let mut p =
+            cct("<dependenceOnCalculationTypes>OnActionPeriod</dependenceOnCalculationTypes>");
+        assert!(p.find_attribute("ПериодДействияБазовый").is_some());
+        assert!(p.find_tabular_section("БазовыеВидыРасчета").is_some());
+        p.apply_extension_overlay(&cct(
+            "<objectBelonging>Adopted</objectBelonging><extension><dependenceOnCalculationTypes>Checked</dependenceOnCalculationTypes></extension>",
+        ));
+        assert!(p.find_attribute("ПериодДействияБазовый").is_none());
+        assert!(p.find_tabular_section("БазовыеВидыРасчета").is_none());
+        assert!(p.find_tabular_section("ВедущиеВидыРасчета").is_none());
+        assert!(p.find_tabular_section("ВытесняющиеВидыРасчета").is_none());
+
+        // 3. Adopted attribute & tabular section column with only inactive typeExtension (<state>None</state>)
+        //    preserve their inherited base types.
+        let mut m = cat(
+            r#"<attributes><name>Flag</name><type><types>Boolean</types></type></attributes>
+               <tabularSections><name>Rows</name><attributes><name>Col</name><type><types>Date</types></type></attributes></tabularSections>"#,
+        );
+        m.apply_extension_overlay(&cat(
+            r#"<objectBelonging>Adopted</objectBelonging>
+               <attributes><name>Flag</name><extension><typeExtension><types><state>None</state><type>String</type></types></typeExtension></extension></attributes>
+               <tabularSections><name>Rows</name><attributes><name>Col</name><extension><typeExtension><types><state>None</state><type>String</type></types></typeExtension></extension></attributes></tabularSections>"#,
+        ));
+        assert_eq!(m.find_attribute("Flag").unwrap().attr_type, AttributeType::Boolean);
+        assert_eq!(
+            m.find_tabular_section("Rows").unwrap().attributes()[0].attr_type(),
+            &AttributeType::Date
+        );
+
+        // 4. Adopted hierarchical catalog activating hierarchyType=Checked (HierarchyFoldersAndItems)
+        //    re-derives `ЭтоГруппа`, and active `codeSeries=Extended` resets `WithinSubordination` -> `WholeCatalog`.
+        let mut h =
+            cat("<hierarchical>true</hierarchical><hierarchyType>HierarchyOfItems</hierarchyType>");
+        h.apply_extension_overlay(&cat(
+            "<objectBelonging>Adopted</objectBelonging><extension><hierarchyType>Checked</hierarchyType></extension>",
+        ));
+        assert_eq!(h.read_properties.hierarchical, Some(true));
+        assert_eq!(h.read_properties.hierarchy_type.as_deref(), Some("HierarchyFoldersAndItems"));
+        assert!(h.find_attribute("ЭтоГруппа").is_some());
+
+        let mut cs = cat(
+            "<hierarchical>true</hierarchical><codeLength>9</codeLength><checkUnique>true</checkUnique><codeSeries>WithinSubordination</codeSeries>",
+        );
+        let cs_ext = cat(
+            "<objectBelonging>Adopted</objectBelonging><extension><codeSeries>Extended</codeSeries></extension>",
+        );
+        assert!(cs_ext.code_series.is_whole());
+        cs.apply_extension_overlay(&cs_ext);
+        assert!(cs.is_find_by_code_safe());
+
+        // 5. Adopted overlay omitting codeSeries preserves base WithinSubordination.
+        let mut cs_keep = cat(
+            "<hierarchical>true</hierarchical><codeLength>9</codeLength><checkUnique>true</checkUnique><codeSeries>WithinSubordination</codeSeries>",
+        );
+        assert!(!cs_keep.is_find_by_code_safe());
+        cs_keep.apply_extension_overlay(&cat("<objectBelonging>Adopted</objectBelonging>"));
+        assert!(!cs_keep.is_find_by_code_safe());
+
+        // 6. Explicitly present empty tags (<hierarchical/>, <codeType/>) never substitute EMF defaults.
+        assert_eq!(cat("<hierarchical/>").read_properties.hierarchical, None);
+        let mut h_base = cat("<hierarchical>true</hierarchical>");
+        h_base.apply_extension_overlay(&cat(
+            "<objectBelonging>Adopted</objectBelonging><extension><hierarchical>Checked</hierarchical></extension><hierarchical/>",
+        ));
+        assert_eq!(h_base.read_properties.hierarchical, Some(true));
+
+        let mut ct_base = cat("<codeLength>9</codeLength><codeType>String</codeType>");
+        ct_base.apply_extension_overlay(&cat(
+            "<objectBelonging>Adopted</objectBelonging><extension><codeType>Checked</codeType></extension><codeType/>",
+        ));
+        assert_eq!(
+            ct_base.find_attribute("Код").unwrap().attr_type,
+            AttributeType::String { length: Some(9) }
+        );
+
+        // 7. Foreign-namespace child elements are ignored and never overwrite base attributes.
+        let mut ns_base =
+            cat("<attributes><name>Flag</name><type><types>Boolean</types></type></attributes>");
+        ns_base.apply_extension_overlay(&cat(
+            r#"<objectBelonging>Adopted</objectBelonging><v:attributes xmlns:v="urn:vendor"><name>Flag</name><extension><typeExtension><types><state>Extended</state><type>String</type></types></typeExtension></extension></v:attributes>"#,
+        ));
+        assert_eq!(ns_base.find_attribute("Flag").unwrap().attr_type, AttributeType::Boolean);
+
+        // 8. Non-hierarchical catalog keeps proven absence of `ЭтоГруппа` after partial hierarchyType overlay.
+        let mut non_hier = cat("<hierarchical>false</hierarchical>");
+        assert!(non_hier.absent_conditional_standard_attribute("ЭтоГруппа"));
+        non_hier.apply_extension_overlay(&cat(
+            "<objectBelonging>Adopted</objectBelonging><extension><hierarchyType>Checked</hierarchyType></extension>",
+        ));
+        assert!(non_hier.absent_conditional_standard_attribute("ЭтоГруппа"));
+        assert!(!non_hier.unknown_conditional_standard_attribute("ЭтоГруппа"));
+
+        // 9. Unknown hierarchyType token never turns `ЭтоГруппа` into proven absence.
+        let mut unk_hier = cat("<hierarchical>true</hierarchical>");
+        unk_hier.apply_extension_overlay(&cat(
+            "<objectBelonging>Adopted</objectBelonging><hierarchyType>Unexpected</hierarchyType>",
+        ));
+        assert!(!unk_hier.absent_conditional_standard_attribute("ЭтоГруппа"));
+
+        // 10. Unknown codeType token never turns a numeric Code into String.
+        let mut unk_code = cat("<codeLength>9</codeLength>");
+        unk_code.apply_extension_overlay(&cat(
+            "<objectBelonging>Adopted</objectBelonging><codeType>Unexpected</codeType>",
+        ));
+        assert_eq!(
+            unk_code.find_attribute("Код").unwrap().attr_type,
+            AttributeType::Number { precision: 9, scale: 0 }
+        );
     }
 }

@@ -57,7 +57,9 @@ pub(crate) fn lower_preproc_if(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Opti
 /// header — not the `PRE_EXPR` node — is authoritative: after parser error
 /// recovery `PRE_EXPR` may cover only a valid prefix of a malformed
 /// condition, which must lower to `Unknown`, not to the prefix.
-fn parse_header_condition(node: &SyntaxNode) -> crate::preproc_condition::PreprocCondition {
+pub(crate) fn parse_header_condition(
+    node: &SyntaxNode,
+) -> crate::preproc_condition::PreprocCondition {
     let text = node.text().to_string();
     let header = text.lines().next().unwrap_or("");
     crate::preproc_condition::PreprocCondition::parse_directive_header(header)

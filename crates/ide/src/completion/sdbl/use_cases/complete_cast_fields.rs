@@ -142,12 +142,11 @@ mod tests {
 
     fn make_test_scope_with_document() -> Scope<'static> {
         let mut config = Configuration::new("TestConfig");
-        let document = bsl_metadata::MetadataObject {
-            mdo_type: MdoType::Document,
-            name: "НачислениеИСписаниеБонусныхБаллов".to_string(),
-            name_en: Some("BonusPointsAccrualAndWriteOff".to_string()),
-            read_properties: Default::default(),
-            attributes: vec![
+        let document = bsl_metadata::MetadataObject::with_details(
+            MdoType::Document,
+            "НачислениеИСписаниеБонусныхБаллов",
+            Some("BonusPointsAccrualAndWriteOff".to_string()),
+            vec![
                 bsl_metadata::Attribute {
                     name: "ПричинаНачисленияИСписанияБонусныхБаллов".to_string(),
                     name_en: Some("BonusPointsAccrualAndWriteOffReason".to_string()),
@@ -165,26 +164,7 @@ mod tests {
                     },
                 },
             ],
-            tabular_sections: vec![],
-            children: vec![],
-            enum_values: vec![],
-            predefined_items: vec![],
-            predefined_unread: false,
-            predefined_read: false,
-            check_unique: false,
-            code_series: bsl_metadata::CodeSeries::default(),
-            constant_type: None,
-            register_records: vec![],
-            max_ext_dimension_count: None,
-            uuid: None,
-            object_belonging: bsl_metadata::ObjectBelonging::Own,
-            extended_configuration_object: None,
-            common_attributes: Vec::new(),
-            independent_separators: Vec::new(),
-            common_attributes_open: false,
-            known_absent_standard_attributes: Vec::new(),
-            unknown_conditional_standard_attributes: Vec::new(),
-        };
+        );
         config.add_metadata_object(document);
 
         let metadata_arc = Arc::new(config);

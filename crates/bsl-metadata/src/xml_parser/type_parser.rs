@@ -127,60 +127,47 @@ pub(crate) fn parse_xml_type_token(node: roxmltree::Node<'_, '_>) -> Result<Attr
 }
 
 /// Parse an EDT `mcore:TypeDescription` element (`<type>` / `<valueType>` /
+fn extract_edt_type_qualifiers(type_node: roxmltree::Node<'_, '_>) -> TypeQualifiers {
+    use super::helpers::{edt_child_text, edt_find_child};
+
+    let string_length = edt_find_child(type_node, "stringQualifiers")
+        .map(|sq| edt_child_text(sq, "length").and_then(|s| s.trim().parse().ok()).unwrap_or(0));
+
+    let (number_digits, number_fraction_digits) = edt_find_child(type_node, "numberQualifiers")
+        .map(|nq| {
+            let digits = edt_child_text(nq, "precision").and_then(|s| s.trim().parse().ok());
+            let frac = edt_child_text(nq, "scale").and_then(|s| s.trim().parse().ok()).or(Some(0));
+            (digits, frac)
+        })
+        .unwrap_or((None, None));
+
+    // In `core:DateQualifiers` (`Mcore.xcore`), `dateFractions` enum literal 0 is
+    // `DateTime`, so EDT emits `<dateQualifiers/>` for DateTime and spells
+    // `<dateFractions>Date</dateFractions>` for pure Date. When `<dateQualifiers>`
+    // itself is absent, match Designer's `xs:dateTime`-without-qualifiers default (`Date`).
+    let date_fractions = edt_find_child(type_node, "dateQualifiers").map(|dq| {
+        edt_child_text(dq, "dateFractions")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|| "DateTime".to_string())
+    });
+
+    TypeQualifiers { string_length, number_digits, number_fraction_digits, date_fractions }
+}
+
+/// Parse an EDT `mcore:TypeDescription` element (`<type>` / `<valueType>` /
 /// `<commandParameterType>`): unprefixed `<types>` tokens plus optional
 /// `<stringQualifiers>`, `<numberQualifiers>`, `<dateQualifiers>`.
 pub(crate) fn parse_edt_type_description(
     type_node: roxmltree::Node<'_, '_>,
 ) -> Result<AttributeType> {
-    let string_length = type_node
-        .children()
-        .find(|n| n.is_element() && n.tag_name().name() == "stringQualifiers")
-        .map(|sq| {
-            sq.children()
-                .find(|n| n.is_element() && n.tag_name().name() == "length")
-                .and_then(|n| n.text())
-                .and_then(|s| s.trim().parse().ok())
-                .unwrap_or(0)
-        });
-
-    let (number_digits, number_fraction_digits) = type_node
-        .children()
-        .find(|n| n.is_element() && n.tag_name().name() == "numberQualifiers")
-        .map(|nq| {
-            let digits = nq
-                .children()
-                .find(|n| n.is_element() && n.tag_name().name() == "precision")
-                .and_then(|n| n.text())
-                .and_then(|s| s.trim().parse().ok());
-            let frac = nq
-                .children()
-                .find(|n| n.is_element() && n.tag_name().name() == "scale")
-                .and_then(|n| n.text())
-                .and_then(|s| s.trim().parse().ok())
-                .or(Some(0));
-            (digits, frac)
-        })
-        .unwrap_or((None, None));
-
-    // In `core:DateQualifiers`, `dateFractions` defaults to `DateTime` when omitted.
-    let date_fractions = type_node
-        .children()
-        .find(|n| n.is_element() && n.tag_name().name() == "dateQualifiers")
-        .and_then(|dq| {
-            dq.children()
-                .find(|n| n.is_element() && n.tag_name().name() == "dateFractions")
-                .and_then(|n| n.text())
-                .map(|s| s.trim().to_string())
-        })
-        .or_else(|| Some("DateTime".to_string()));
-
-    let qualifiers =
-        TypeQualifiers { string_length, number_digits, number_fraction_digits, date_fractions };
+    let qualifiers = extract_edt_type_qualifiers(type_node);
 
     let mut all_types = Vec::new();
     for token in type_node
         .children()
-        .filter(|n| n.is_element() && n.tag_name().name() == "types")
+        .filter(|n| {
+            n.is_element() && n.tag_name().namespace().is_none() && n.tag_name().name() == "types"
+        })
         .filter_map(|n| n.text().map(str::trim))
         .filter(|s| !s.is_empty())
     {
@@ -192,6 +179,107 @@ pub(crate) fn parse_edt_type_description(
         1 => Ok(all_types.into_iter().next().unwrap()),
         _ => Ok(AttributeType::Composite { types: all_types }),
     }
+}
+
+/// Parse an EDT `mdclassExtension:TypeDescriptionExtension` (`<typeExtension>` /
+/// `<commandParameterTypeExtension>`): repeated `<types>` entries with `<state>`
+/// (`Checked` / `Extended` / `Notify`; explicit `None` is inactive) and `<type>`.
+pub(crate) fn parse_edt_type_extension(
+    type_ext_node: roxmltree::Node<'_, '_>,
+) -> Result<AttributeType> {
+    use super::helpers::edt_child_text;
+    use rustc_hash::FxHashSet;
+
+    let qualifiers = extract_edt_type_qualifiers(type_ext_node);
+    let mut all_types = Vec::new();
+    let mut seen = FxHashSet::default();
+    for entry in type_ext_node.children().filter(|n| {
+        n.is_element() && n.tag_name().namespace().is_none() && n.tag_name().name() == "types"
+    }) {
+        let active = edt_child_text(entry, "state")
+            .is_some_and(|s| matches!(s.trim(), "Checked" | "Extended" | "Notify"));
+        if !active {
+            continue;
+        }
+        let Some(token) = edt_child_text(entry, "type").map(str::trim).filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let parsed = parse_edt_type_token(token, &qualifiers)?;
+        if seen.insert(parsed.clone()) {
+            all_types.push(parsed);
+        }
+    }
+    match all_types.len() {
+        0 => Ok(AttributeType::Unknown),
+        1 => Ok(all_types.into_iter().next().unwrap()),
+        _ => Ok(AttributeType::Composite { types: all_types }),
+    }
+}
+
+/// Parse an EDT owner's effective type from `<type_tag>` and/or
+/// `<extension><ext_type_tag>` (`MdClassExtension.typeExtension` /
+/// `commandParameterTypeExtension`), merging both without duplicates.
+pub(crate) fn parse_edt_effective_type(
+    owner: roxmltree::Node<'_, '_>,
+    type_tag: &str,
+    ext_type_tag: &str,
+) -> Result<Option<AttributeType>> {
+    use super::helpers::{edt_extension_node, edt_find_child};
+    use rustc_hash::FxHashSet;
+
+    let base_node = edt_find_child(owner, type_tag);
+    let ext_node = edt_extension_node(owner).and_then(|ext| edt_find_child(ext, ext_type_tag));
+    match (base_node, ext_node) {
+        (None, None) => Ok(None),
+        // Fast path for normal `<type>` without `<typeExtension>`: single linear pass.
+        (Some(node), None) => Ok(Some(parse_edt_type_description(node)?)),
+        (None, Some(node)) => {
+            let ext_ty = parse_edt_type_extension(node)?;
+            // An inactive `<typeExtension>` (only `<state>None</state>`) without an explicit
+            // `<type>` leaves the type unstated so base inheritance is preserved.
+            Ok((ext_ty != AttributeType::Unknown).then_some(ext_ty))
+        }
+        (Some(base), Some(ext)) => {
+            let mut types = Vec::new();
+            let mut seen = FxHashSet::default();
+            let mut push_attr_type = |ty: AttributeType| match ty {
+                AttributeType::Unknown => {}
+                AttributeType::Composite { types: inner } => {
+                    for item in inner {
+                        if seen.insert(item.clone()) {
+                            types.push(item);
+                        }
+                    }
+                }
+                other => {
+                    if seen.insert(other.clone()) {
+                        types.push(other);
+                    }
+                }
+            };
+            push_attr_type(parse_edt_type_description(base)?);
+            push_attr_type(parse_edt_type_extension(ext)?);
+            Ok(Some(match types.len() {
+                0 => AttributeType::Unknown,
+                1 => types.into_iter().next().unwrap(),
+                _ => AttributeType::Composite { types },
+            }))
+        }
+    }
+}
+
+/// Parse a single EDT `<types>` token (e.g. `CatalogRef.Partners`, `String`) without qualifiers.
+pub(crate) fn parse_edt_type_name(token: &str) -> Result<AttributeType> {
+    parse_edt_type_token(
+        token,
+        &TypeQualifiers {
+            string_length: None,
+            number_digits: None,
+            number_fraction_digits: None,
+            date_fractions: None,
+        },
+    )
 }
 
 fn parse_edt_type_token(token: &str, qualifiers: &TypeQualifiers) -> Result<AttributeType> {
@@ -706,5 +794,34 @@ mod tests {
                 name: "Виды".to_string(),
             },
         );
+    }
+
+    #[test]
+    fn edt_large_composite_types_and_type_extensions_parse_in_linear_time() {
+        let n = 1500usize;
+        let entries: String =
+            (0..n).map(|i| format!("<types>CatalogRef.C{i:04}</types>")).collect();
+        let xml = format!(
+            r#"<m:DefinedType xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="10000000-0000-0000-0000-000000000001"><name>T</name><type>{entries}</type></m:DefinedType>"#
+        );
+        let dt = crate::xml_parser::parse_defined_type_xml(&xml).unwrap();
+        match dt.underlying_type() {
+            AttributeType::Composite { types } => assert_eq!(types.len(), n),
+            other => panic!("expected Composite of {n}, got {other:?}"),
+        }
+
+        let ext_entries: String = (0..n)
+            .map(|i| {
+                format!("<types><state>Extended</state><type>CatalogRef.C{i:04}</type></types>")
+            })
+            .collect();
+        let ext_xml = format!(
+            r#"<m:DefinedType xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="10000000-0000-0000-0000-000000000002"><name>T</name><type>{entries}</type><extension><typeExtension>{ext_entries}<types><state>Extended</state><type>DocumentRef.D1</type></types></typeExtension></extension></m:DefinedType>"#
+        );
+        let merged = crate::xml_parser::parse_defined_type_xml(&ext_xml).unwrap();
+        match merged.underlying_type() {
+            AttributeType::Composite { types } => assert_eq!(types.len(), n + 1),
+            other => panic!("expected deduplicated Composite of {}, got {other:?}", n + 1),
+        }
     }
 }

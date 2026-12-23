@@ -6,17 +6,24 @@ use crate::form::{
 };
 use crate::metadata_object::AttributeType;
 
-use super::form_sidecar::{read_ordinary_form_sidecar, SidecarRejection};
-use super::helpers::parse_uuid;
-use super::type_parser::parse_type_xml;
+use super::form_sidecar::{read_ordinary_form_sidecar_in, SidecarRejection};
+use super::helpers::{
+    child_bool, child_text, find_child, is_edt_form_root, is_edt_mdclass_root, mdo_uuid,
+    parse_uuid, parse_xml,
+};
+use super::type_parser::{parse_edt_type_description, parse_type_xml};
 
 pub fn parse_form_xml(xml: &str) -> Result<Form> {
     let _span = tracing::debug_span!("parse_form_xml").entered();
 
+    let xml = xml.strip_prefix('\u{feff}').unwrap_or(xml);
     let doc = roxmltree::Document::parse(xml)
         .map_err(|e| MetadataError::InvalidFormat(format!("Invalid form XML: {}", e)))?;
 
     let root = doc.root_element();
+    if is_edt_form_root(root) {
+        return Ok(parse_edt_form_root(root));
+    }
 
     let form_node = if root.tag_name().name() == "Form" {
         root
@@ -282,7 +289,7 @@ fn collect_attached_items(
 /// elements one parent. Any other value that does not fit in `u32` is not an id:
 /// truncating it would reuse another element's id and attach children to the
 /// wrong parent.
-fn parse_form_item_id(raw: &str) -> Option<u32> {
+pub(super) fn parse_form_item_id(raw: &str) -> Option<u32> {
     if let Ok(id) = raw.parse::<u32>() {
         return (id != u32::MAX).then_some(id);
     }
@@ -341,18 +348,49 @@ fn collect_child_items(
 }
 
 pub fn parse_form_from_bsl_path(bsl_path: &std::path::Path) -> Result<Form> {
+    parse_form_from_bsl_path_with_owner_in(bsl_path, None, &bsl_conventions::RealFs)
+}
+
+pub fn parse_form_from_bsl_path_in(
+    bsl_path: &std::path::Path,
+    tree: &dyn bsl_conventions::DirTree,
+) -> Result<Form> {
+    parse_form_from_bsl_path_with_owner_in(bsl_path, None, tree)
+}
+
+pub fn parse_form_from_bsl_path_with_owner_in(
+    bsl_path: &std::path::Path,
+    owner: Option<&super::helpers::EdtOwnerChildren>,
+    tree: &dyn bsl_conventions::DirTree,
+) -> Result<Form> {
+    parse_form_from_bsl_path_with_reader_in(
+        bsl_path,
+        owner,
+        tree,
+        &mut |p| stdx::read_gate::read_to_string(p),
+        None,
+    )
+}
+
+#[allow(clippy::type_complexity)]
+pub fn parse_form_from_bsl_path_with_reader_in(
+    bsl_path: &std::path::Path,
+    owner: Option<&super::helpers::EdtOwnerChildren>,
+    tree: &dyn bsl_conventions::DirTree,
+    read_text: &mut dyn FnMut(&std::path::Path) -> std::io::Result<String>,
+    binary_fp: Option<
+        &dyn Fn(&std::path::Path) -> Option<Option<crate::inspection_sources::BinaryFingerprint>>,
+    >,
+) -> Result<Form> {
     let normalized = bsl_path.to_string_lossy().replace('\\', "/");
-    if matches!(
-        crate::module_path::parse_form_module_path(&normalized),
-        Some(
-            crate::module_path::FormModulePath::Common { is_edt: true, .. }
-                | crate::module_path::FormModulePath::Object { is_edt: true, .. }
-        )
-    ) {
-        return Err(crate::error::MetadataError::InvalidFormat(format!(
-            "EDT form dialog parser not yet implemented for {}",
-            bsl_path.display()
-        )));
+    if let Some(
+        parsed @ (crate::module_path::FormModulePath::Common { is_edt: true, .. }
+        | crate::module_path::FormModulePath::Object { is_edt: true, .. }),
+    ) = crate::module_path::parse_form_module_path(&normalized)
+    {
+        return parse_edt_form_from_bsl_path_in(
+            bsl_path, parsed, owner, tree, read_text, binary_fp,
+        );
     }
 
     let mut forms_dir = bsl_path.to_path_buf();
@@ -379,38 +417,39 @@ pub fn parse_form_from_bsl_path(bsl_path: &std::path::Path) -> Result<Form> {
             ))
         })?;
 
-    let ext_form_xml_path = bsl_path
-        .parent()
-        .and_then(|p| p.parent())
-        .map(|p| {
-            bsl_conventions::find_child_ci(
-                p,
-                bsl_conventions::ConventionalName::FormXml.canonical(),
-            )
-            .unwrap_or_else(|| p.join(bsl_conventions::ConventionalName::FormXml.canonical()))
-        })
-        .ok_or_else(|| {
-            crate::error::MetadataError::InvalidFormat(format!(
-                "Cannot build Ext/Form.xml path from: {}",
-                bsl_path.display()
-            ))
-        })?;
+    let ext_dir = bsl_path.parent().and_then(|p| p.parent()).ok_or_else(|| {
+        crate::error::MetadataError::InvalidFormat(format!(
+            "Cannot build Ext/Form.xml path from: {}",
+            bsl_path.display()
+        ))
+    })?;
+    let ext_form_xml_path = bsl_conventions::find_child_ci_in(
+        tree,
+        ext_dir,
+        bsl_conventions::ConventionalName::FormXml.canonical(),
+    );
 
-    let metadata_xml_path = bsl_conventions::find_child_stem_exact(
+    let metadata_xml_path = bsl_conventions::find_child_stem_exact_in(
+        tree,
         &forms_dir,
         form_name,
         bsl_conventions::XML_EXTENSION,
-    )
-    .unwrap_or_else(|| forms_dir.join(format!("{}.xml", form_name)));
+    );
 
-    let metadata_xml = stdx::read_gate::read_to_string(&metadata_xml_path);
-    let descriptor_absent =
-        matches!(&metadata_xml, Err(error) if error.kind() == std::io::ErrorKind::NotFound);
-    let metadata = metadata_xml.ok().and_then(|xml| parse_form_metadata_xml(&xml).ok());
+    let metadata_xml = metadata_xml_path.as_deref().map(&mut *read_text);
+    let descriptor_absent = match &metadata_xml {
+        None => true,
+        Some(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => true,
+        _ => false,
+    };
+    let metadata = metadata_xml
+        .and_then(std::result::Result::ok)
+        .and_then(|xml| parse_form_metadata_xml(&xml).ok());
 
     let descriptor_ordinary = metadata.as_ref().is_some_and(|m| m.form_type == FormType::Ordinary);
-    let mut form = match stdx::read_gate::read_to_string(&ext_form_xml_path) {
-        Ok(ext_form_xml) if !descriptor_ordinary => parse_form_xml(&ext_form_xml)?,
+    let xml_read = ext_form_xml_path.as_deref().map(&mut *read_text);
+    let mut form = match xml_read {
+        Some(Ok(ext_form_xml)) if !descriptor_ordinary => parse_form_xml(&ext_form_xml)?,
         // An ORDINARY descriptor wins over a leftover managed `Ext/Form.xml`:
         // the ordinary form keeps its dialog in the binary
         // `Ext/Form.bin`. A tool that reads it may describe the dialog in
@@ -421,35 +460,48 @@ pub fn parse_form_from_bsl_path(bsl_path: &std::path::Path) -> Result<Form> {
             let may_be_ordinary = descriptor_absent || descriptor_ordinary;
             let mut rejection_reason: Option<OrdinaryDialogRejection> = None;
             let sidecar_path = bsl_path.parent().filter(|_| may_be_ordinary).and_then(|dir| {
-                bsl_conventions::find_child_ci(
+                bsl_conventions::find_child_ci_in(
+                    tree,
                     dir,
                     bsl_conventions::ConventionalName::FormJson.canonical(),
                 )
             });
-            let sidecar = sidecar_path.and_then(|sidecar_path| {
-                match read_ordinary_form_sidecar(&sidecar_path, form_name) {
-                    Ok(form) => Some(form),
-                    Err(rejection) => {
-                        tracing::warn!(
-                            path = %sidecar_path.display(),
-                            %rejection,
-                            "ordinary form sidecar ignored"
-                        );
-                        rejection_reason = Some(match rejection {
-                            SidecarRejection::Unreadable(_) => OrdinaryDialogRejection::Unreadable,
-                            SidecarRejection::Malformed(_) => OrdinaryDialogRejection::Malformed,
-                            SidecarRejection::InvalidSchema(_) => {
-                                OrdinaryDialogRejection::InvalidSchema
-                            }
-                            SidecarRejection::Stale => OrdinaryDialogRejection::Stale,
-                            SidecarRejection::Fingerprint(_) => {
-                                OrdinaryDialogRejection::Fingerprint
-                            }
-                        });
-                        None
+            let sidecar =
+                sidecar_path.and_then(|sidecar_path| {
+                    match read_ordinary_form_sidecar_in(
+                        &sidecar_path,
+                        form_name,
+                        false,
+                        tree,
+                        read_text,
+                        binary_fp,
+                    ) {
+                        Ok(form) => Some(form),
+                        Err(rejection) => {
+                            tracing::warn!(
+                                path = %sidecar_path.display(),
+                                %rejection,
+                                "ordinary form sidecar ignored"
+                            );
+                            rejection_reason = Some(match rejection {
+                                SidecarRejection::Unreadable(_) => {
+                                    OrdinaryDialogRejection::Unreadable
+                                }
+                                SidecarRejection::Malformed(_) => {
+                                    OrdinaryDialogRejection::Malformed
+                                }
+                                SidecarRejection::InvalidSchema(_) => {
+                                    OrdinaryDialogRejection::InvalidSchema
+                                }
+                                SidecarRejection::Stale => OrdinaryDialogRejection::Stale,
+                                SidecarRejection::Fingerprint(_) => {
+                                    OrdinaryDialogRejection::Fingerprint
+                                }
+                            });
+                            None
+                        }
                     }
-                }
-            });
+                });
             match sidecar {
                 Some(form) => form,
                 None if descriptor_ordinary => {
@@ -459,9 +511,9 @@ pub fn parse_form_from_bsl_path(bsl_path: &std::path::Path) -> Result<Form> {
                 }
                 None => {
                     return Err(crate::error::MetadataError::InvalidFormat(format!(
-                        "Cannot read form XML at {}: {}",
-                        ext_form_xml_path.display(),
-                        xml_read.err().map_or_else(
+                        "Cannot read form XML in {}: {}",
+                        ext_dir.display(),
+                        xml_read.and_then(std::result::Result::err).map_or_else(
                             || "ordinary dialog unavailable".to_string(),
                             |error| error.to_string(),
                         )
@@ -534,6 +586,433 @@ fn parse_form_metadata_xml(xml: &str) -> Result<FormMetadataInfo> {
         .to_string();
 
     Ok(FormMetadataInfo { name, form_type, uuid })
+}
+
+const EDT_ATTACHED_ITEM_TAGS: &[(&str, FormElementKind)] = &[
+    ("autoCommandBar", FormElementKind::CommandBar),
+    ("topCommandBar", FormElementKind::CommandBar),
+    ("bottomCommandBar", FormElementKind::CommandBar),
+    ("fABCommandBar", FormElementKind::CommandBar),
+    ("contextMenu", FormElementKind::Group),
+    ("extendedTooltip", FormElementKind::Decoration),
+    ("searchStringAddition", FormElementKind::Addition),
+    ("viewStatusAddition", FormElementKind::Addition),
+    ("searchControlAddition", FormElementKind::Addition),
+    ("rowActionsPanel", FormElementKind::CommandBar),
+    ("selectedItemsActionsPanel", FormElementKind::CommandBar),
+];
+
+fn edt_attached_kind(tag: &str) -> Option<FormElementKind> {
+    EDT_ATTACHED_ITEM_TAGS.iter().find_map(|(t, k)| (*t == tag).then_some(*k))
+}
+
+fn edt_item_kind(node: roxmltree::Node<'_, '_>) -> Option<FormElementKind> {
+    let xsi_type = node
+        .attributes()
+        .find(|a| a.name() == "type" && a.namespace().is_some())
+        .or_else(|| node.attributes().find(|a| a.name() == "type"))
+        .map(|a| a.value())?;
+    let short = xsi_type.rsplit_once(':').map_or(xsi_type, |(_, s)| s);
+    match short {
+        "Table" => Some(FormElementKind::Table),
+        "FormField" => Some(FormElementKind::Field),
+        "Button" => Some(FormElementKind::Button),
+        "Decoration" => Some(FormElementKind::Decoration),
+        "Addition" => Some(FormElementKind::Addition),
+        "FormGroup" => {
+            // In `Form.xcore`, `ManagedFormGroupType` literal 0 is `ButtonGroup`.
+            let group_type = child_text(node, "type").map(str::trim).unwrap_or("ButtonGroup");
+            Some(match group_type {
+                "UsualGroup" => FormElementKind::UsualGroup,
+                "Pages" => FormElementKind::Pages,
+                "Page" => FormElementKind::Page,
+                "CommandBar"
+                | "AutoCommandBar"
+                | "RowActionsPanel"
+                | "SelectedItemsActionsPanel" => FormElementKind::CommandBar,
+                "ButtonGroup" => FormElementKind::ButtonGroup,
+                "Popup" | "ColumnGroup" | "ContextMenu" => FormElementKind::Group,
+                _ => FormElementKind::Group,
+            })
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn parse_edt_data_path(node: roxmltree::Node<'_, '_>) -> Option<String> {
+    let segments: Vec<&str> = node
+        .children()
+        .filter(|n| {
+            n.is_element()
+                && n.tag_name().namespace().is_none()
+                && n.tag_name().name() == "segments"
+        })
+        .filter_map(|n| n.text().map(str::trim))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if segments.is_empty() {
+        return None;
+    }
+    let joined = segments.join(".");
+    let is_irresolvable = node
+        .attributes()
+        .find(|a| a.name() == "type" && a.namespace().is_some())
+        .or_else(|| node.attributes().find(|a| a.name() == "type"))
+        .is_some_and(|a| a.value().rsplit(':').next() == Some("IrresolvableDataPath"));
+    if is_irresolvable && !joined.starts_with('~') {
+        Some(format!("~{joined}"))
+    } else {
+        Some(joined)
+    }
+}
+
+fn push_edt_item(
+    node: roxmltree::Node<'_, '_>,
+    kind: FormElementKind,
+    elements: &mut Vec<FormElement>,
+    parent_id: Option<u32>,
+) {
+    let name = match child_text(node, "name").map(str::trim) {
+        Some(n) if !n.is_empty() => n.to_string(),
+        _ => return,
+    };
+    let id = match child_text(node, "id").map(str::trim).and_then(parse_form_item_id) {
+        Some(id) => id,
+        None => return,
+    };
+    let data_path = find_child(node, "dataPath")
+        .or_else(|| find_child(node, "datapath"))
+        .and_then(parse_edt_data_path);
+    elements.push(FormElement::with_kind(name, id, data_path, kind, parent_id));
+
+    collect_edt_children(node, elements, Some(id));
+}
+
+fn collect_edt_children(
+    owner: roxmltree::Node<'_, '_>,
+    elements: &mut Vec<FormElement>,
+    parent_id: Option<u32>,
+) {
+    for child in owner.children().filter(|n| n.is_element()) {
+        let tag = child.tag_name().name();
+        if let Some(kind) = edt_attached_kind(tag) {
+            push_edt_item(child, kind, elements, parent_id);
+        } else if matches!(tag, "items" | "columns") {
+            if let Some(kind) = edt_item_kind(child) {
+                push_edt_item(child, kind, elements, parent_id);
+            }
+        }
+    }
+}
+
+fn collect_edt_events_recursive(
+    node: roxmltree::Node<'_, '_>,
+    handlers: &mut Vec<FormEventHandler>,
+) {
+    for child in node.children().filter(|n| n.is_element()) {
+        match child.tag_name().name() {
+            "formCommands" | "baseForm" => {}
+            "handlers" => {
+                if let Some(handler_name) =
+                    child_text(child, "name").map(str::trim).filter(|s| !s.is_empty())
+                {
+                    let event_type =
+                        child_text(child, "event").map(str::trim).unwrap_or("").to_string();
+                    handlers.push(FormEventHandler {
+                        event_type,
+                        handler_name: handler_name.to_string(),
+                    });
+                }
+            }
+            _ => collect_edt_events_recursive(child, handlers),
+        }
+    }
+}
+
+fn parse_edt_form_attribute_column(node: roxmltree::Node<'_, '_>) -> Option<FormAttributeColumn> {
+    let name = child_text(node, "name").map(str::trim).filter(|s| !s.is_empty())?.to_string();
+    let attr_type = find_child(node, "valueType")
+        .and_then(|t| parse_edt_type_description(t).ok())
+        .unwrap_or(AttributeType::Unknown);
+    Some(FormAttributeColumn { name, attr_type })
+}
+
+fn parse_edt_form_attribute(node: roxmltree::Node<'_, '_>) -> Option<FormAttribute> {
+    let name = child_text(node, "name").map(str::trim).filter(|s| !s.is_empty())?.to_string();
+    let attr_type = find_child(node, "valueType")
+        .and_then(|t| parse_edt_type_description(t).ok())
+        .unwrap_or(AttributeType::Unknown);
+    let is_main = child_bool(node, "main");
+    let columns = node
+        .children()
+        .filter(|n| n.is_element() && n.tag_name().name() == "columns")
+        .filter_map(parse_edt_form_attribute_column)
+        .collect();
+    let additional_columns = node
+        .children()
+        .filter(|n| n.is_element() && n.tag_name().name() == "additionalColumns")
+        .filter_map(|add| {
+            let table = find_child(add, "tablePath").and_then(parse_edt_data_path)?;
+            let cols = add
+                .children()
+                .filter(|n| n.is_element() && n.tag_name().name() == "columns")
+                .filter_map(parse_edt_form_attribute_column)
+                .collect();
+            Some(FormAdditionalColumns { table, columns: cols })
+        })
+        .collect();
+    Some(FormAttribute { name, attr_type, is_main, columns, additional_columns })
+}
+
+fn parse_edt_form_root(root: roxmltree::Node<'_, '_>) -> Form {
+    let mut elements = Vec::new();
+    collect_edt_children(root, &mut elements, None);
+
+    let mut event_handlers = Vec::new();
+    collect_edt_events_recursive(root, &mut event_handlers);
+
+    let mut command_handlers = Vec::new();
+    for cmd in root.children().filter(|n| n.is_element() && n.tag_name().name() == "formCommands") {
+        if let Some(action) = find_child(cmd, "action") {
+            for h in action
+                .children()
+                .filter(|n| n.is_element() && matches!(n.tag_name().name(), "handler" | "handlers"))
+            {
+                if let Some(name) = child_text(h, "name").map(str::trim).filter(|s| !s.is_empty()) {
+                    command_handlers.push(name.to_string());
+                }
+            }
+        }
+    }
+
+    let attributes: Vec<FormAttribute> = root
+        .children()
+        .filter(|n| n.is_element() && n.tag_name().name() == "attributes")
+        .filter_map(parse_edt_form_attribute)
+        .collect();
+
+    let mut form = Form::with_handlers(
+        String::new(),
+        FormType::Managed,
+        uuid::Uuid::nil(),
+        elements,
+        event_handlers,
+        command_handlers,
+    );
+    form.attributes = attributes;
+    form.has_base_form = find_child(root, "baseForm").is_some();
+    form.edt_layout = true;
+    form
+}
+
+fn parse_edt_common_form_descriptor(xml: &str) -> Option<FormMetadataInfo> {
+    let doc = parse_xml(xml).ok()?;
+    let root = doc.root_element();
+    if !is_edt_mdclass_root(root) || root.tag_name().name() != "CommonForm" {
+        return None;
+    }
+    let name = child_text(root, "name").map(str::trim).unwrap_or("").to_string();
+    let form_type = child_text(root, "formType")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(FormType::from_name)
+        .unwrap_or(FormType::Managed);
+    Some(FormMetadataInfo { name, form_type, uuid: mdo_uuid(root) })
+}
+
+#[allow(clippy::type_complexity)]
+fn parse_edt_form_from_bsl_path_in(
+    bsl_path: &std::path::Path,
+    parsed: crate::module_path::FormModulePath<'_>,
+    owner: Option<&super::helpers::EdtOwnerChildren>,
+    tree: &dyn bsl_conventions::DirTree,
+    read_text: &mut dyn FnMut(&std::path::Path) -> std::io::Result<String>,
+    binary_fp: Option<
+        &dyn Fn(&std::path::Path) -> Option<Option<crate::inspection_sources::BinaryFingerprint>>,
+    >,
+) -> Result<Form> {
+    let form_dir = bsl_path.parent().ok_or_else(|| {
+        MetadataError::InvalidFormat(format!(
+            "Invalid EDT form module path: {}",
+            bsl_path.display()
+        ))
+    })?;
+    let form_name = match parsed {
+        crate::module_path::FormModulePath::Common { form_name, .. }
+        | crate::module_path::FormModulePath::Object { form_name, .. } => form_name,
+    };
+
+    let (metadata, descriptor_absent) = match parsed {
+        crate::module_path::FormModulePath::Common { .. } => {
+            let mdo_path = bsl_conventions::find_child_stem_exact_in(
+                tree,
+                form_dir,
+                form_name,
+                bsl_conventions::MDO_EXTENSION,
+            );
+            match mdo_path.as_deref().map(&mut *read_text) {
+                None => (None, true),
+                Some(Err(err)) if err.kind() == std::io::ErrorKind::NotFound => (None, true),
+                Some(res) => {
+                    (res.ok().and_then(|xml| parse_edt_common_form_descriptor(&xml)), false)
+                }
+            }
+        }
+        crate::module_path::FormModulePath::Object { object_name, .. } => {
+            if let Some(children) = owner {
+                let found = children.find_form(form_name).map(|f| FormMetadataInfo {
+                    name: f.name.clone(),
+                    form_type: f.form_type,
+                    uuid: f.uuid,
+                });
+                (found, false)
+            } else {
+                let owner_mdo = form_dir
+                    .parent()
+                    .and_then(|forms_dir| forms_dir.parent())
+                    .and_then(|obj_dir| {
+                        bsl_conventions::find_child_stem_exact_in(
+                            tree,
+                            obj_dir,
+                            object_name,
+                            bsl_conventions::MDO_EXTENSION,
+                        )
+                    });
+                match owner_mdo {
+                    None => (None, true),
+                    Some(mdo_path) => match read_text(&mdo_path)
+                        .ok()
+                        .and_then(|xml| super::helpers::parse_edt_owner_children_xml(&xml).ok())
+                    {
+                        Some(children) => {
+                            let found = children.find_form(form_name).map(|f| FormMetadataInfo {
+                                name: f.name.clone(),
+                                form_type: f.form_type,
+                                uuid: f.uuid,
+                            });
+                            (found, false)
+                        }
+                        None => (None, false),
+                    },
+                }
+            }
+        }
+    };
+
+    let form_form_path = bsl_conventions::find_child_ci_in(
+        tree,
+        form_dir,
+        bsl_conventions::ConventionalName::FormForm.canonical(),
+    );
+
+    // In EDT `MdClass.xcore`, `FormType` defaults to `Managed` when `<formType>` is omitted,
+    // so any present descriptor without `<formType>Ordinary</formType>` is a Managed form.
+    let descriptor_ordinary = metadata.as_ref().is_some_and(|m| m.form_type == FormType::Ordinary);
+    let xml_read = form_form_path.as_deref().map(&mut *read_text);
+    let (mut form, preserve_ordinary) = match xml_read {
+        Some(Ok(form_xml)) if !descriptor_ordinary => (parse_form_xml(&form_xml)?, false),
+        xml_read => {
+            // Probe `Form.oform` lazily only when a managed `Form.form` did not satisfy the load,
+            // avoiding extra directory listings on every managed form in large snapshots.
+            let has_oform = bsl_conventions::find_child_ci_in(
+                tree,
+                form_dir,
+                bsl_conventions::ConventionalName::FormOform.canonical(),
+            )
+            .is_some_and(|p| tree.kind_of(&p) == Some(bsl_conventions::EntryKind::File));
+            // When the owner/form descriptor file exists but does not declare an Ordinary form
+            // (whether explicitly Managed, default Managed, unreadable, or omitting this form),
+            // do not degrade to Ordinary via a leftover `Form.oform`/`Form.json`.
+            let may_be_ordinary = descriptor_ordinary || descriptor_absent;
+            let mut rejection_reason: Option<OrdinaryDialogRejection> = None;
+            let sidecar_path = may_be_ordinary
+                .then(|| {
+                    bsl_conventions::find_child_ci_in(
+                        tree,
+                        form_dir,
+                        bsl_conventions::ConventionalName::FormJson.canonical(),
+                    )
+                })
+                .flatten();
+            let sidecar =
+                sidecar_path.and_then(|sidecar_path| {
+                    match read_ordinary_form_sidecar_in(
+                        &sidecar_path,
+                        form_name,
+                        true,
+                        tree,
+                        read_text,
+                        binary_fp,
+                    ) {
+                        Ok(mut form) => {
+                            form.edt_layout = true;
+                            Some(form)
+                        }
+                        Err(rejection) => {
+                            tracing::warn!(
+                                path = %sidecar_path.display(),
+                                %rejection,
+                                "ordinary form sidecar ignored"
+                            );
+                            rejection_reason = Some(match rejection {
+                                SidecarRejection::Unreadable(_) => {
+                                    OrdinaryDialogRejection::Unreadable
+                                }
+                                SidecarRejection::Malformed(_) => {
+                                    OrdinaryDialogRejection::Malformed
+                                }
+                                SidecarRejection::InvalidSchema(_) => {
+                                    OrdinaryDialogRejection::InvalidSchema
+                                }
+                                SidecarRejection::Stale => OrdinaryDialogRejection::Stale,
+                                SidecarRejection::Fingerprint(_) => {
+                                    OrdinaryDialogRejection::Fingerprint
+                                }
+                            });
+                            None
+                        }
+                    }
+                });
+            match sidecar {
+                Some(form) => {
+                    let keep_ordinary = has_oform && form.is_ordinary();
+                    (form, keep_ordinary)
+                }
+                None if descriptor_ordinary || (descriptor_absent && has_oform) => {
+                    let mut form = Form::ordinary_without_dialog(form_name);
+                    form.ordinary_dialog_rejection = rejection_reason;
+                    form.edt_layout = true;
+                    (form, has_oform)
+                }
+                None => {
+                    return Err(MetadataError::InvalidFormat(format!(
+                        "Cannot read EDT form XML in {}: {}",
+                        form_dir.display(),
+                        xml_read.and_then(std::result::Result::err).map_or_else(
+                            || "ordinary dialog unavailable".to_string(),
+                            |error| error.to_string(),
+                        )
+                    )));
+                }
+            }
+        }
+    };
+    form.edt_layout = true;
+
+    if let Some(metadata) = metadata {
+        if !metadata.name.is_empty() {
+            form.name = metadata.name;
+        }
+        if !preserve_ordinary {
+            form.form_type = metadata.form_type;
+        }
+        form.uuid = metadata.uuid;
+    }
+    if form.name.is_empty() {
+        form.name = form_name.to_string();
+    }
+
+    Ok(form)
 }
 
 #[cfg(test)]
@@ -1677,5 +2156,352 @@ mod tests {
         let table_sel_btn = form.find_element("КнопкаТаблицы").expect("Table panel nested button");
         assert_eq!(table_sel_btn.kind, FormElementKind::Button);
         assert_eq!(table_sel_btn.parent_id, Some(5));
+    }
+
+    #[test]
+    fn edt_form_xml_parses_items_companions_handlers_commands_attributes_and_bom() {
+        let xml = "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+<form:Form xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:form=\"http://g5.1c.ru/v8/dt/form\">
+  <autoCommandBar>
+    <name>ФормаКоманднаяПанель</name>
+    <id>-1</id>
+    <items xsi:type=\"form:Button\">
+      <name>КнопкаЗаписать</name>
+      <id>10</id>
+    </items>
+  </autoCommandBar>
+  <items xsi:type=\"form:FormGroup\">
+    <name>ГруппаШапка</name>
+    <id>1</id>
+    <type>UsualGroup</type>
+    <items xsi:type=\"form:FormField\">
+      <name>ПолеКод</name>
+      <id>2</id>
+      <dataPath xsi:type=\"form:DataPath\">
+        <segments>Объект</segments>
+        <segments>Code</segments>
+      </dataPath>
+      <handlers>
+        <event>OnChange</event>
+        <name>ПолеКодПриИзменении</name>
+      </handlers>
+      <extendedTooltip>
+        <name>ПолеКодРасширеннаяПодсказка</name>
+        <id>3</id>
+      </extendedTooltip>
+      <contextMenu>
+        <name>ПолеКодКонтекстноеМеню</name>
+        <id>4</id>
+      </contextMenu>
+    </items>
+    <items xsi:type=\"form:FormGroup\">
+      <name>ГруппаКнопокПоУмолчанию</name>
+      <id>5</id>
+    </items>
+  </items>
+  <items xsi:type=\"form:Table\">
+    <name>Товары</name>
+    <id>20</id>
+    <dataPath xsi:type=\"form:DataPath\">
+      <segments>Объект.Товары</segments>
+    </dataPath>
+    <searchStringAddition>
+      <name>ТоварыСтрокаПоиска</name>
+      <id>21</id>
+    </searchStringAddition>
+  </items>
+  <handlers>
+    <event>OnCreateAtServer</event>
+    <name>ПриСозданииНаСервере</name>
+  </handlers>
+  <attributes>
+    <name>Объект</name>
+    <id>1</id>
+    <valueType>
+      <types>CatalogObject.Номенклатура</types>
+    </valueType>
+    <main>true</main>
+    <additionalColumns>
+      <tablePath xsi:type=\"form:DataPath\">
+        <segments>Объект.Товары</segments>
+      </tablePath>
+      <columns>
+        <name>ДопСумма</name>
+        <valueType>
+          <types>Number</types>
+          <numberQualifiers><precision>15</precision><scale>2</scale></numberQualifiers>
+        </valueType>
+      </columns>
+    </additionalColumns>
+  </attributes>
+  <attributes>
+    <name>ВременнаяТаблица</name>
+    <id>2</id>
+    <valueType><types>ValueTable</types></valueType>
+    <columns>
+      <name>Ключ</name>
+      <valueType><types>String</types><stringQualifiers><length>20</length></stringQualifiers></valueType>
+    </columns>
+  </attributes>
+  <formCommands>
+    <name>ВыполнитьРасчет</name>
+    <id>1</id>
+    <action xsi:type=\"form:FormCommandHandlerContainer\">
+      <handler>
+        <name>ВыполнитьРасчетОбработчик</name>
+      </handler>
+    </action>
+  </formCommands>
+  <formCommands>
+    <name>РасширеннаяКоманда</name>
+    <id>2</id>
+    <action xsi:type=\"form:FormExtensionCommandHandlerContainer\">
+      <handlers>
+        <name>Расшир_КомандаПосле</name>
+        <callType>After</callType>
+      </handlers>
+    </action>
+  </formCommands>
+</form:Form>";
+
+        let form = parse_form_xml(xml).unwrap();
+        assert_eq!(form.form_type(), FormType::Managed);
+        assert_eq!(form.find_element("ФормаКоманднаяПанель").unwrap().id, u32::MAX);
+        assert_eq!(form.find_element("КнопкаЗаписать").unwrap().parent_id, Some(u32::MAX));
+        assert_eq!(form.find_element("ГруппаШапка").unwrap().kind, FormElementKind::UsualGroup);
+        assert_eq!(
+            form.find_element("ГруппаКнопокПоУмолчанию").unwrap().kind,
+            FormElementKind::ButtonGroup
+        );
+        let field = form.find_element("ПолеКод").unwrap();
+        assert_eq!(field.data_path.as_deref(), Some("Объект.Code"));
+        assert_eq!(field.parent_id, Some(1));
+        assert_eq!(
+            form.find_element("ПолеКодРасширеннаяПодсказка").unwrap().kind,
+            FormElementKind::Decoration
+        );
+        assert_eq!(
+            form.find_element("ПолеКодКонтекстноеМеню").unwrap().kind,
+            FormElementKind::Group
+        );
+        assert_eq!(
+            form.find_element("ТоварыСтрокаПоиска").unwrap().kind,
+            FormElementKind::Addition
+        );
+
+        assert!(form.is_handler("ПриСозданииНаСервере"));
+        assert!(form.is_handler("ПолеКодПриИзменении"));
+        assert!(form.is_handler("ВыполнитьРасчетОбработчик"));
+        assert!(form.is_handler("Расшир_КомандаПосле"));
+        assert_eq!(form.command_handlers().len(), 2);
+
+        let obj_attr = form.attributes().iter().find(|a| a.name == "Объект").unwrap();
+        assert!(obj_attr.is_main);
+        assert_eq!(obj_attr.additional_columns.len(), 1);
+        assert_eq!(obj_attr.additional_columns[0].table, "Объект.Товары");
+        assert_eq!(obj_attr.additional_columns[0].columns[0].name, "ДопСумма");
+
+        let vt_attr = form.attributes().iter().find(|a| a.name == "ВременнаяТаблица").unwrap();
+        assert_eq!(vt_attr.columns.len(), 1);
+        assert_eq!(vt_attr.columns[0].name, "Ключ");
+    }
+
+    #[test]
+    fn edt_form_from_bsl_path_reads_managed_common_and_ordinary_forms() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+
+        // 1. Object managed form + inline <forms uuid="...">
+        let cat_dir = root.join("Catalogs/Товары");
+        let obj_form_dir = cat_dir.join("Forms/ФормаЭлемента");
+        std::fs::create_dir_all(&obj_form_dir).unwrap();
+        std::fs::write(
+            cat_dir.join("Товары.mdo"),
+            r#"<mdclass:Catalog xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="11111111-1111-1111-1111-111111111111">
+  <name>Товары</name>
+  <forms uuid="22222222-2222-2222-2222-222222222222"><name>ФормаЭлемента</name></forms>
+  <forms uuid="33333333-3333-3333-3333-333333333333"><name>ОбычнаяФорма</name><formType>Ordinary</formType></forms>
+</mdclass:Catalog>"#,
+        )
+        .unwrap();
+        std::fs::write(
+            obj_form_dir.join("Form.form"),
+            r#"<form:Form xmlns:form="http://g5.1c.ru/v8/dt/form"><handlers><event>OnOpen</event><name>ПриОткрытии</name></handlers></form:Form>"#,
+        )
+        .unwrap();
+        let obj_mod = obj_form_dir.join("Module.bsl");
+        std::fs::write(&obj_mod, "").unwrap();
+        let form = parse_form_from_bsl_path(&obj_mod).unwrap();
+        assert_eq!(form.name(), "ФормаЭлемента");
+        assert_eq!(form.uuid().to_string(), "22222222-2222-2222-2222-222222222222");
+        assert_eq!(form.form_type(), FormType::Managed);
+        assert!(form.is_handler("ПриОткрытии"));
+
+        // 2. Ordinary form via Form.oform + inline descriptor
+        let ord_dir = cat_dir.join("Forms/ОбычнаяФорма");
+        std::fs::create_dir_all(&ord_dir).unwrap();
+        std::fs::write(ord_dir.join("Form.oform"), b"\x01\x02binary-oform").unwrap();
+        let ord_mod = ord_dir.join("Module.bsl");
+        std::fs::write(&ord_mod, "").unwrap();
+        let ord_form = parse_form_from_bsl_path(&ord_mod).unwrap();
+        assert_eq!(ord_form.name(), "ОбычнаяФорма");
+        assert_eq!(ord_form.form_type(), FormType::Ordinary);
+        assert_eq!(ord_form.uuid().to_string(), "33333333-3333-3333-3333-333333333333");
+        assert!(!ord_form.ordinary_dialog_known());
+
+        // 3. Common form
+        let cf_dir = root.join("CommonForms/Вопрос");
+        std::fs::create_dir_all(&cf_dir).unwrap();
+        std::fs::write(
+            cf_dir.join("Вопрос.mdo"),
+            r#"<mdclass:CommonForm xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="44444444-4444-4444-4444-444444444444"><name>Вопрос</name></mdclass:CommonForm>"#,
+        )
+        .unwrap();
+        std::fs::write(
+            cf_dir.join("Form.form"),
+            r#"<form:Form xmlns:form="http://g5.1c.ru/v8/dt/form"><handlers><event>OnCreateAtServer</event><name>ПриСоздании</name></handlers></form:Form>"#,
+        )
+        .unwrap();
+        let cf_mod = cf_dir.join("Module.bsl");
+        std::fs::write(&cf_mod, "").unwrap();
+        let common_form = parse_form_from_bsl_path(&cf_mod).unwrap();
+        assert_eq!(common_form.name(), "Вопрос");
+        assert_eq!(common_form.uuid().to_string(), "44444444-4444-4444-4444-444444444444");
+        assert!(common_form.is_handler("ПриСоздании"));
+    }
+
+    #[test]
+    fn edt_form_skips_base_form_events_and_respects_explicit_managed_and_owner_cache() {
+        // 1. Historical <baseForm> handlers must not leak into current handlers,
+        //    and table `<columns xsi:type="form:FormField">` are collected as form elements.
+        let f = parse_form_xml(
+            r#"<form:Form xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:form="http://g5.1c.ru/v8/dt/form"><items xsi:type="form:Table"><name>Товары</name><id>1</id><columns xsi:type="form:FormField"><name>Цена</name><id>2</id></columns></items><baseForm><handlers><event>OnOpen</event><name>Historical</name></handlers></baseForm></form:Form>"#,
+        )
+        .unwrap();
+        assert!(f.has_base_form());
+        assert!(!f.is_handler("Historical"));
+        assert_eq!(
+            f.find_element("Цена").map(|e| (e.kind, e.parent_id)),
+            Some((FormElementKind::Field, Some(1)))
+        );
+
+        // 2. Both explicit <formType>Managed</formType> AND omitted <formType> (EDT default
+        //    Managed) must not degrade to Ordinary on leftover Form.oform when Form.form is absent.
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let cat_dir = dir.path().join("Catalogs/C");
+        let forms_xml: String = (0..25)
+            .map(|i| {
+                format!(
+                    r#"<forms uuid="00000000-0000-0000-0000-{i:012}"><name>F{i}</name></forms>"#
+                )
+            })
+            .collect();
+        std::fs::create_dir_all(&cat_dir).unwrap();
+        let mdo_path = cat_dir.join("C.mdo");
+        std::fs::write(
+            &mdo_path,
+            format!(
+                r#"<mdclass:Catalog xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>C</name>{forms_xml}<forms><name>ExplicitManaged</name><formType>Managed</formType></forms><forms><name>DefaultManaged</name></forms></mdclass:Catalog>"#
+            ),
+        )
+        .unwrap();
+        for form_name in ["ExplicitManaged", "DefaultManaged"] {
+            let fdir = cat_dir.join("Forms").join(form_name);
+            std::fs::create_dir_all(&fdir).unwrap();
+            std::fs::write(fdir.join("Form.oform"), b"leftover").unwrap();
+            let bsl = fdir.join("Module.bsl");
+            std::fs::write(&bsl, "").unwrap();
+            assert!(
+                parse_form_from_bsl_path(&bsl).is_err(),
+                "{form_name} must not degrade to Ordinary"
+            );
+        }
+
+        // 3. Pre-parsed owner children resolve all 25 forms in O(1) without touching C.mdo on disk
+        let owner_xml = std::fs::read_to_string(&mdo_path).unwrap();
+        let owner_children =
+            super::super::helpers::parse_edt_owner_children_xml(&owner_xml).unwrap();
+        std::fs::remove_file(&mdo_path).unwrap();
+        for i in 0..25 {
+            let fdir = cat_dir.join(format!("Forms/F{i}"));
+            std::fs::create_dir_all(&fdir).unwrap();
+            std::fs::write(
+                fdir.join("Form.form"),
+                r#"<form:Form xmlns:form="http://g5.1c.ru/v8/dt/form"/>"#,
+            )
+            .unwrap();
+            let bsl = fdir.join("Module.bsl");
+            std::fs::write(&bsl, "").unwrap();
+            let parsed = parse_form_from_bsl_path_with_owner_in(
+                &bsl,
+                Some(&owner_children),
+                &bsl_conventions::RealFs,
+            )
+            .unwrap();
+            assert_eq!(parsed.name(), format!("F{i}"));
+            assert_eq!(parsed.uuid().to_string(), format!("00000000-0000-0000-0000-{i:012}"));
+        }
+
+        // 4. An existing but unreadable owner `.mdo` must NOT degrade to Ordinary via leftover
+        //    Form.oform / Form.json when Form.form is absent.
+        std::fs::write(&mdo_path, [0xff]).unwrap();
+        let unreadable_dir = cat_dir.join("Forms/UnreadableOwner");
+        std::fs::create_dir_all(&unreadable_dir).unwrap();
+        std::fs::write(unreadable_dir.join("Form.oform"), b"bin").unwrap();
+        std::fs::write(
+            unreadable_dir.join("Form.json"),
+            r#"{"schema":2,"form":{"boundHandlers":["H"]}}"#,
+        )
+        .unwrap();
+        let unreadable_bsl = unreadable_dir.join("Module.bsl");
+        std::fs::write(&unreadable_bsl, "").unwrap();
+        assert!(
+            parse_form_from_bsl_path(&unreadable_bsl).is_err(),
+            "unreadable owner descriptor must not degrade to Ordinary"
+        );
+
+        // 5. A directory named `Form.oform` must NOT be mistaken for an ordinary binary dialog.
+        let dir_oform = dir.path().join("CommonForms/DirOform");
+        std::fs::create_dir_all(dir_oform.join("Form.oform")).unwrap();
+        let dir_oform_bsl = dir_oform.join("Module.bsl");
+        std::fs::write(&dir_oform_bsl, "").unwrap();
+        assert!(
+            parse_form_from_bsl_path(&dir_oform_bsl).is_err(),
+            "directory named Form.oform must not pass as an ordinary binary"
+        );
+
+        // 6. CommonForm descriptor without <name> keeps directory name "F" instead of "".
+        let empty_name = dir.path().join("CommonForms/F");
+        std::fs::create_dir_all(&empty_name).unwrap();
+        std::fs::write(
+            empty_name.join("F.mdo"),
+            r#"<mdclass:CommonForm xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="44444444-4444-4444-4444-444444444444"/>"#,
+        )
+        .unwrap();
+        std::fs::write(
+            empty_name.join("Form.form"),
+            r#"<form:Form xmlns:form="http://g5.1c.ru/v8/dt/form"/>"#,
+        )
+        .unwrap();
+        let empty_name_bsl = empty_name.join("Module.bsl");
+        std::fs::write(&empty_name_bsl, "").unwrap();
+        assert_eq!(parse_form_from_bsl_path(&empty_name_bsl).unwrap().name(), "F");
+
+        // 7. EDT IrresolvableDataPath preserves the Designer `~` broken-path marker.
+        let broken = parse_form_xml(
+            r#"<form:Form xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:form="http://g5.1c.ru/v8/dt/form">
+  <items xsi:type="form:FormField">
+    <name>Поле</name>
+    <id>1</id>
+    <dataPath xsi:type="form:IrresolvableDataPath">
+      <segments>Объект.УдаленныйРеквизит</segments>
+    </dataPath>
+  </items>
+</form:Form>"#,
+        )
+        .unwrap();
+        let wrong: Vec<_> = broken.elements_with_wrong_data_path().collect();
+        assert_eq!(wrong.len(), 1);
+        assert_eq!(wrong[0].data_path.as_deref(), Some("~Объект.УдаленныйРеквизит"));
     }
 }
