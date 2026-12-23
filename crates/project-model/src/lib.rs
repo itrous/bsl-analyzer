@@ -4569,9 +4569,11 @@ impl ProjectConfig {
             );
             Ok(config)
         } else {
+            // `toml` skips a byte order mark by itself, `serde_json` refuses it.
+            let content = content.strip_prefix('\u{feff}').unwrap_or(&content);
             // A JSON config is read as `ProjectConfig` itself, which ignores unknown
             // keys: `extends` there would be dropped without a trace.
-            if serde_json::from_str::<serde_json::Value>(&content)
+            if serde_json::from_str::<serde_json::Value>(content)
                 .is_ok_and(|value| value.get(EXTENDS_KEY).is_some())
             {
                 return Err(err(format!(
@@ -4580,7 +4582,7 @@ impl ProjectConfig {
                 )));
             }
             let mut config: ProjectConfig =
-                serde_json::from_str(&content).map_err(|e| err(e.to_string()))?;
+                serde_json::from_str(content).map_err(|e| err(e.to_string()))?;
             config.config_file_path = Some(path.to_path_buf());
             config.validate_configuration_source()?;
             Ok(config)
@@ -9680,6 +9682,22 @@ include = ["main", "extension:Sales"]
             .unwrap();
         let config = ProjectConfig::load(dir.path()).unwrap().unwrap();
         assert_eq!(config.configuration_root.as_deref(), Some("from-json"));
+    }
+
+    #[test]
+    fn a_config_with_a_byte_order_mark_loads() {
+        for (name, text) in [
+            ("bsl-analyzer.toml", "[source]\nroot = \"src\"\n"),
+            (".bsl-analyzer.json", r#"{"configurationRoot": "src"}"#),
+            (".bsl-language-server.json", r#"{"configurationRoot": "src"}"#),
+        ] {
+            let dir = stdx::test_temp::tempdir().unwrap();
+            fs::write(dir.path().join(name), format!("\u{feff}{text}")).unwrap();
+
+            let config = ProjectConfig::load(dir.path()).unwrap().expect(name);
+
+            assert_eq!(config.configuration_root.as_deref(), Some("src"), "{name}");
+        }
     }
 
     #[test]
