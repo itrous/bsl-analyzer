@@ -283,23 +283,35 @@ fn compose_common_modules(
     let mut resolution_incomplete = false;
 
     for (root_idx, root_modules) in roots.into_iter().enumerate() {
-        if root_modules.len() > 1 {
+        let colliding_root = root_modules.len() > 1;
+        if colliding_root {
             resolution_incomplete = true;
         }
         for overlay in root_modules {
-            if let Some(idx) =
-                active.filter(|&i| chains[i].2 < root_idx && overlay.adopts(&chains[i].0))
-            {
-                Arc::make_mut(&mut chains[idx].0).apply_extension_overlay(&overlay);
-                chains[idx].2 = root_idx;
-            } else if let Some(idx) = chains
-                .iter()
-                .rposition(|(m, _, owner_root)| *owner_root < root_idx && overlay.adopts(m))
-            {
-                Arc::make_mut(&mut chains[idx].0).apply_extension_overlay(&overlay);
-                chains[idx].2 = root_idx;
-                resolution_incomplete = true;
-                active = Some(idx);
+            let matched = active
+                .filter(|&i| chains[i].2 < root_idx && overlay.adopts(&chains[i].0))
+                .or_else(|| {
+                    chains
+                        .iter()
+                        .rposition(|(m, _, owner_root)| *owner_root < root_idx && overlay.adopts(m))
+                });
+            if let Some(idx) = matched {
+                if active != Some(idx) {
+                    resolution_incomplete = true;
+                }
+                if colliding_root {
+                    // Keep prior-root chains intact so another colliding candidate in this
+                    // same root can still inherit from the same earlier base.
+                    let mut merged = Arc::unwrap_or_clone(Arc::clone(&chains[idx].0));
+                    merged.apply_extension_overlay(&overlay);
+                    let unresolved = chains[idx].1;
+                    active = Some(chains.len());
+                    chains.push((Arc::new(merged), unresolved, root_idx));
+                } else {
+                    Arc::make_mut(&mut chains[idx].0).apply_extension_overlay(&overlay);
+                    chains[idx].2 = root_idx;
+                    active = Some(idx);
+                }
             } else {
                 let unresolved = overlay.object_belonging() == ObjectBelonging::Adopted;
                 if !chains.is_empty() || overlay.object_belonging() != ObjectBelonging::Own {

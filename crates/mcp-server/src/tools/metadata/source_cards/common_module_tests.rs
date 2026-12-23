@@ -601,4 +601,19 @@ fn common_module_card_marks_same_root_case_collision_partial() {
     assert!(!composed.unresolved_adoption);
     assert_eq!(composed.module.declared_flags().server, Some(true));
     assert_eq!(composed.module.declared_flags().server_call, Some(true));
+
+    // Multiple colliding adoptions in the same root each inherit from the prior root's base.
+    let (db, _dir) = designer(&[
+        (
+            "base",
+            "CommonModules/M.xml",
+            xml("CommonModule", "M", 11, &flags(true, false, "DontUse")),
+        ),
+        ("extension", "CommonModules/M.xml", xml("CommonModule", "M", 21, &adopts(11))),
+        ("extension", "CommonModules/m.xml", xml("CommonModule", "m", 22, &adopts(11))),
+    ]);
+    let (composed, _) = db.resolve_common_module_across_roots("M").unwrap();
+    assert!(composed.resolution_incomplete);
+    assert!(!composed.unresolved_adoption);
+    assert_eq!(composed.module.declared_flags().server, Some(true));
 }
