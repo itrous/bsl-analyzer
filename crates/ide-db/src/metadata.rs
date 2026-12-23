@@ -1,3 +1,4 @@
+use base_db::SourceDatabase as _;
 use bsl_metadata::Configuration;
 use intern::NormName;
 use rustc_hash::FxHashMap;
@@ -1460,8 +1461,10 @@ fn active_root_format_in_metadata_source(
         .unwrap_or(bsl_metadata::SourceFormat::Designer)
 }
 
+/// `name` comes from a request rather than from a stored path, so its letter case is free,
+/// as in the name indexes the other kinds are looked up in.
 pub fn resolve_read_object_in_root(
-    db: &dyn base_db::SourceDatabase,
+    db: &crate::RootDatabaseImpl,
     root: &str,
     kind: bsl_metadata::read_object::ReadObjectKind,
     name: &str,
@@ -1472,18 +1475,9 @@ pub fn resolve_read_object_in_root(
     let source = db.try_source_root_input(base_db::METADATA_SOURCE_ROOT)?;
     let root_path = Path::new(root);
     let active_format = active_root_format_in_metadata_source(db, source, root_path);
-    let (candidate_path, modes) = bsl_metadata::source_layout::read_object_candidate(
-        root_path,
-        active_format,
-        kind.collection(),
-        name,
-    );
-    let main = base_db::resolve_vfs_path_ci_query(
-        db,
-        source,
-        candidate_path.to_string_lossy().into_owned(),
-        modes,
-    )?;
+    let descriptor =
+        bsl_metadata::source_layout::read_object_candidate(active_format, kind.collection(), name);
+    let main = db.inspection_file_id(root_path, &descriptor)?;
     parse_read_object_query(db, ReadObjectFile::new(db, kind, main))
 }
 
@@ -2813,8 +2807,10 @@ pub fn parse_subsystem_query(
     Some(Arc::new(subsystem))
 }
 
+/// `name` is `Parent.Subsystem.Child` for a nested subsystem; the letter case of every part
+/// is free, as in [`resolve_read_object_in_root`].
 pub fn resolve_subsystem_in_root(
-    db: &dyn base_db::SourceDatabase,
+    db: &crate::RootDatabaseImpl,
     root: &str,
     name: &str,
 ) -> Option<Arc<bsl_metadata::Subsystem>> {
@@ -2829,14 +2825,8 @@ pub fn resolve_subsystem_in_root(
     let root_path = Path::new(root);
     let active_format = active_root_format_in_metadata_source(db, source, root_path);
     let names: Vec<&str> = parts.iter().step_by(2).copied().collect();
-    let (candidate_path, modes) =
-        bsl_metadata::source_layout::subsystem_candidate(root_path, active_format, &names)?;
-    let main = base_db::resolve_vfs_path_ci_query(
-        db,
-        source,
-        candidate_path.to_string_lossy().into_owned(),
-        &modes,
-    )?;
+    let descriptor = bsl_metadata::source_layout::subsystem_candidate(active_format, &names)?;
+    let main = db.inspection_file_id(root_path, &descriptor)?;
     parse_subsystem_query(db, SubsystemFile::new(db, main))
 }
 

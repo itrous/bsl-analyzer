@@ -1067,3 +1067,6 @@ mod common_module_tests;
 
 #[cfg(test)]
 mod subsystem_contract_tests;
+
+#[cfg(test)]
+mod unicode_name_case_tests;
