@@ -2040,6 +2040,7 @@ pub fn discover_common_module_structure(
     let dir = collection_dir(tree, root, "CommonModules");
     let mut out: Vec<DiscoveredCommonModule> = collection_items(format, tree, &dir)
         .into_iter()
+        .filter(|(name, _)| !tree.is_excluded(&dir.join(name)))
         .map(|(name, main)| {
             let module_file = probe_module_body(format, tree, &dir.join(&name));
             DiscoveredCommonModule { name, main, module_file }

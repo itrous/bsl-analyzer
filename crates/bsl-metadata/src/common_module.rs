@@ -2,6 +2,7 @@ use crate::enums::{ModuleType, ObjectBelonging, ReturnValueReuse};
 use crate::traits::{MdObject, Module};
 use serde::{Deserialize, Serialize};
 use std::any::Any;
+use std::sync::Arc;
 use uuid::Uuid;
 
 /// A common module.
@@ -62,6 +63,31 @@ pub struct CommonModule {
     return_values_reuse: Option<ReturnValueReuse>,
 }
 
+/// The flags of a common module as its source declares them: `None` is a property the
+/// source leaves undeclared, which an adopted module inherits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeclaredModuleFlags {
+    pub server: Option<bool>,
+    pub server_call: Option<bool>,
+    pub client_managed_application: Option<bool>,
+    pub client_ordinary_application: Option<bool>,
+    pub external_connection: Option<bool>,
+    pub global: Option<bool>,
+    pub privileged: Option<bool>,
+}
+
+/// A common module composed from its same-named declarations across configuration roots.
+#[derive(Debug, Clone)]
+pub struct ComposedCommonModule {
+    pub module: Arc<CommonModule>,
+    /// The declarations did not all compose into `module`: a namesake was left out, or an
+    /// adopted copy did not meet the module it extends. A later adoption does not clear it.
+    pub resolution_incomplete: bool,
+    /// `module` is an adopted copy without the module it extends. Not derivable from
+    /// `module`: a proven overlay result is `Adopted` as well.
+    pub unresolved_adoption: bool,
+}
+
 impl CommonModule {
     pub fn builder() -> CommonModuleBuilder {
         CommonModuleBuilder::default()
@@ -85,8 +111,23 @@ impl CommonModule {
             _ => &base.uuid,
         };
         self.object_belonging == ObjectBelonging::Adopted
+            && !base_origin.is_nil()
             && stdx::case::eq_ignore_case(&self.name, &base.name)
             && Some(base_origin) == self.extends_uuid()
+    }
+
+    /// The flags without the defaults the `is_*` getters apply, for a consumer that
+    /// has to tell "declared false" from "not declared".
+    pub fn declared_flags(&self) -> DeclaredModuleFlags {
+        DeclaredModuleFlags {
+            server: self.server,
+            server_call: self.server_call,
+            client_managed_application: self.client_managed_application,
+            client_ordinary_application: self.client_ordinary_application,
+            external_connection: self.external_connection,
+            global: self.global,
+            privileged: self.privileged,
+        }
     }
 
     pub fn is_server(&self) -> bool {
