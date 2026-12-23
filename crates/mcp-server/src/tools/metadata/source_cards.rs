@@ -92,6 +92,9 @@ pub(super) fn append_read_properties(
             properties.write_mode.as_deref().unwrap_or("unknown")
         );
     }
+    if kind == MdoType::Document {
+        let _ = writeln!(out, "- Posting: {}", properties.posting.as_deref().unwrap_or("unknown"));
+    }
     if kind == MdoType::ChartOfCharacteristicTypes {
         let _ = writeln!(
             out,
@@ -188,6 +191,9 @@ pub(super) fn properties_reasons(properties: &ObjectReadProperties, kind: MdoTyp
         if properties.write_mode.is_none() {
             missing("write_mode");
         }
+    }
+    if kind == MdoType::Document && properties.posting.is_none() {
+        missing("posting");
     }
     if kind == MdoType::ChartOfCharacteristicTypes && properties.characteristic_value_type.is_none()
     {
@@ -843,6 +849,42 @@ mod tests {
             assert_eq!(props["code_allowed_length"], "Variable");
             assert_eq!(body["completeness"]["status"], "partial");
         }
+    }
+
+    #[test]
+    fn document_card_reports_posting_and_other_cards_do_not_mention_it() {
+        let xml = |kind: &str, posting: &str| {
+            format!(
+                r#"<MetaDataObject><{kind} uuid="00000000-0000-0000-0000-000000000001"><Properties><Name>Sample</Name><Synonym/>{posting}</Properties></{kind}></MetaDataObject>"#
+            )
+        };
+        let missing = json!({
+            "code": "property_unavailable",
+            "path": "/object/read_properties/posting",
+        });
+        for (posting, expected) in [
+            ("<Posting>Allow</Posting>", Some("Allow")),
+            ("<Posting>Deny</Posting>", Some("Deny")),
+            ("", None),
+        ] {
+            let object =
+                bsl_metadata::xml_parser::parse_document_xml(&xml("Document", posting)).unwrap();
+            let response = source_metadata_object_response(&object).unwrap();
+            let text = &response.content[0].as_text().unwrap().text;
+            assert!(
+                text.contains(&format!("- Posting: {}\n", expected.unwrap_or("unknown"))),
+                "{text}"
+            );
+            let body = response.structured_content.unwrap();
+            let properties = &body["object"]["read_properties"];
+            assert_eq!(properties.get("posting").and_then(Value::as_str), expected);
+            let reasons = body["completeness"]["reasons"].as_array().unwrap();
+            assert_eq!(reasons.contains(&missing), expected.is_none(), "{reasons:?}");
+        }
+
+        let catalog = bsl_metadata::xml_parser::parse_catalog_xml(&xml("Catalog", "")).unwrap();
+        let response = source_metadata_object_response(&catalog).unwrap();
+        assert!(!serde_json::to_string(&response).unwrap().to_lowercase().contains("posting"));
     }
 
     #[test]
