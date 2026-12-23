@@ -349,10 +349,16 @@ fn a_kind_the_tree_lists_without_a_card_is_refused_by_kind_not_by_name() {
     let (db, _files) = resident();
     let (config, extensions) = configs_from_db(&db);
     for (kind, spellings, name) in [
-        ("ОпределяемыйТип", ["ОпределяемыйТип", "definedtype", "DefinedTypes"], "Сумма"),
+        ("ОпределяемыйТип", ["ОпределяемыйТип", "definedtype", "DefinedTypes"].as_slice(), "Сумма"),
         (
             "ВнешнийИсточникДанных",
-            ["ВнешнийИсточникДанных", "ExternalDataSource", "externaldatasource"],
+            [
+                "ВнешнийИсточникДанных",
+                "ExternalDataSource",
+                "externaldatasource",
+                "ExternalDataSources",
+            ]
+            .as_slice(),
             "Склад",
         ),
     ] {
@@ -384,4 +390,184 @@ fn every_advertised_card_kind_is_accepted_by_the_object_action() {
     }
     let unique = kinds.iter().collect::<std::collections::BTreeSet<_>>();
     assert_eq!(unique.len(), kinds.len(), "{kinds:?}");
+}
+
+#[test]
+fn common_module_card_excludes_extension_module_when_its_directory_is_excluded() {
+    let directory = stdx::test_temp::tempdir().unwrap();
+    let files = [
+        ("base", "Configuration.xml", xml("Configuration", "base", 1, "")),
+        ("extension", "Configuration.xml", xml("Configuration", "extension", 1, "")),
+        (
+            "base",
+            "CommonModules/Общий.xml",
+            xml("CommonModule", "Общий", 11, &flags(true, false, "DuringSession")),
+        ),
+        (
+            "extension",
+            "CommonModules/Общий.xml",
+            xml(
+                "CommonModule",
+                "Общий",
+                21,
+                &format!("{}<ServerCall>true</ServerCall>", adopts(11)),
+            ),
+        ),
+    ];
+    for (root, path, body) in files {
+        let file = directory.path().join(root).join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, body).unwrap();
+    }
+    let mut db = ide::RootDatabaseImpl::new();
+    db.set_all_config_paths(
+        vec![
+            (None, directory.path().join("base")),
+            (Some("extension".to_string()), directory.path().join("extension")),
+        ],
+        None,
+    );
+    let mut snapshot = db.workspace_configs_snapshot().as_ref().clone();
+    snapshot.source_exclusions =
+        project_model::ExcludedPaths::new([directory.path().join("extension/CommonModules/Общий")]);
+    db.set_workspace_configs_snapshot(snapshot);
+    let vfs = TestVfs(std::cell::RefCell::new(vfs::Vfs::default()));
+    ide_host_core::bootstrap_metadata_substrate(&mut db, &vfs);
+    let source = db.source_root_input(METADATA_SOURCE_ROOT).root(&db);
+    let loaded = source
+        .iter()
+        .map(|id| (id, source.file_set().path_for_file(&id).unwrap().as_path().to_path_buf()))
+        .collect::<Vec<_>>();
+    for (id, path) in loaded {
+        db.set_file_text(id, &std::fs::read_to_string(path).unwrap());
+    }
+
+    let body = object_from_db(&db, "CommonModule", "Общий").unwrap().structured_content.unwrap();
+    assert_eq!(body["source_roots"], roots_of(&directory, &["base"]));
+    assert_eq!(body["object"]["server_call"], false);
+    assert_eq!(body["completeness"], json!({"status": "complete", "reasons": []}));
+}
+
+#[test]
+fn common_module_card_handles_boolean_values_and_composition_edge_cases() {
+    // Numeric and empty boolean elements are parsed truthfully rather than coerced to false.
+    let props = flags(true, false, "DontUse")
+        .replace("<Server>true</Server>", "<Server>1</Server>")
+        .replace("<Privileged>false</Privileged>", "<Privileged/>");
+    let (db, _dir) =
+        designer(&[("base", "CommonModules/M.xml", xml("CommonModule", "M", 11, &props))]);
+    let body = object_from_db(&db, "CommonModule", "M").unwrap().structured_content.unwrap();
+    assert_eq!(body["object"]["server"], true);
+    assert_eq!(body["object"]["privileged"], Value::Null);
+    assert_eq!(body["completeness"]["status"], "partial");
+
+    // A nil UUID never proves adoption.
+    let (db, _dir) = designer(&[
+        (
+            "base",
+            "CommonModules/M.xml",
+            xml("CommonModule", "M", 0, &flags(true, false, "DontUse")),
+        ),
+        (
+            "extension",
+            "CommonModules/M.xml",
+            xml("CommonModule", "M", 21, &format!("{}<ServerCall>true</ServerCall>", adopts(0))),
+        ),
+    ]);
+    let body = object_from_db(&db, "CommonModule", "M").unwrap().structured_content.unwrap();
+    assert_eq!(body["object"]["server"], Value::Null);
+    assert_eq!(body["completeness"]["status"], "partial");
+    assert!(body["completeness"]["reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["code"] == "unresolved_adoption"));
+
+    // Unknown ObjectBelonging is never treated as a proven own module.
+    let (db, _dir) = designer(&[(
+        "extension",
+        "CommonModules/M.xml",
+        xml(
+            "CommonModule",
+            "M",
+            21,
+            &format!("<ObjectBelonging/>{}", flags(true, false, "DontUse")),
+        ),
+    )]);
+    let body = object_from_db(&db, "CommonModule", "M").unwrap().structured_content.unwrap();
+    assert_eq!(body["completeness"]["status"], "partial");
+
+    // An unparseable namesake in another root prevents claiming completeness.
+    let broken =
+        xml("CommonModule", "M", 21, &format!("{}<ServerCall>true</ServerCall>", adopts(11)))
+            .replace("00000000-0000-0000-0000-000000000021", "invalid");
+    let (db, _dir) = designer(&[
+        (
+            "base",
+            "CommonModules/M.xml",
+            xml("CommonModule", "M", 11, &flags(true, false, "DontUse")),
+        ),
+        ("extension", "CommonModules/M.xml", broken),
+    ]);
+    let body = object_from_db(&db, "CommonModule", "M").unwrap().structured_content.unwrap();
+    assert_eq!(body["completeness"]["status"], "partial");
+
+    // An adoption whose target was displaced by an intervening namesake still inherits from its base.
+    let (db, _dir) = designer(&[
+        (
+            "base",
+            "CommonModules/Общий.xml",
+            xml("CommonModule", "Общий", 11, &flags(true, false, "DuringSession")),
+        ),
+        (
+            "extension",
+            "CommonModules/Общий.xml",
+            xml("CommonModule", "Общий", 12, &flags(false, false, "DontUse")),
+        ),
+        (
+            "second",
+            "CommonModules/Общий.xml",
+            xml(
+                "CommonModule",
+                "Общий",
+                22,
+                &format!("{}<ServerCall>true</ServerCall>", adopts(11)),
+            ),
+        ),
+    ]);
+    let body = object_from_db(&db, "ОбщийМодуль", "Общий").unwrap().structured_content.unwrap();
+    assert_eq!(body["object"]["server"], true);
+    assert_eq!(body["object"]["server_call"], true);
+    assert_eq!(body["object"]["return_values_reuse"], "DuringSession");
+    assert_eq!(
+        body["completeness"]["reasons"],
+        json!([{"code": "source_resolution_incomplete", "path": "/source_roots"}])
+    );
+
+    // A file whose XML <Name> diverges from its stem is not returned as a card for the stem.
+    let (db, _dir) = designer(&[(
+        "base",
+        "CommonModules/Old.xml",
+        xml("CommonModule", "New", 11, &flags(true, false, "DontUse")),
+    )]);
+    assert!(object_from_db(&db, "CommonModule", "Old").is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn common_module_card_marks_same_root_case_collision_partial() {
+    let (db, _dir) = designer(&[
+        (
+            "base",
+            "CommonModules/M.xml",
+            xml("CommonModule", "M", 11, &flags(true, false, "DontUse")),
+        ),
+        (
+            "base",
+            "CommonModules/m.xml",
+            xml("CommonModule", "m", 12, &flags(false, false, "DontUse")),
+        ),
+    ]);
+    let body = object_from_db(&db, "CommonModule", "M").unwrap().structured_content.unwrap();
+    assert_eq!(body["completeness"]["status"], "partial");
 }

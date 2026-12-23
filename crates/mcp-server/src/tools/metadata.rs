@@ -371,6 +371,9 @@ fn kind_without_card(object_type: &str) -> Option<&'static str> {
     if is_defined_type(object_type) {
         return Some("ОпределяемыйТип");
     }
+    if object_type.eq_ignore_ascii_case("externaldatasources") {
+        return Some(MdoType::ExternalDataSource.russian_name());
+    }
     parse_source_mdo_type(object_type)
         .ok()
         .filter(|kind| *kind == MdoType::ExternalDataSource)
@@ -1712,9 +1715,15 @@ pub fn object_from_db(
     }
 
     if mdo_type == MdoType::CommonModule {
-        if let Some((composed, roots)) = db.resolve_common_module_across_roots(object_name) {
-            return Ok(source_cards::common_module_response(&composed, &roots));
-        }
+        return db
+            .resolve_common_module_across_roots(object_name)
+            .map(|(composed, roots)| source_cards::common_module_response(&composed, &roots))
+            .ok_or_else(|| {
+                McpError::invalid_params(
+                    format!("Объект ОбщийМодуль.{object_name} не найден в конфигурации"),
+                    None,
+                )
+            });
     }
 
     if let Some(obj) = db.resolve_metadata_object_across_roots(mdo_type, object_name) {

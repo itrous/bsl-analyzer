@@ -111,6 +111,7 @@ impl CommonModule {
             _ => &base.uuid,
         };
         self.object_belonging == ObjectBelonging::Adopted
+            && !base_origin.is_nil()
             && stdx::case::eq_ignore_case(&self.name, &base.name)
             && Some(base_origin) == self.extends_uuid()
     }

@@ -273,24 +273,35 @@ fn compose_common_modules(
     modules: impl Iterator<Item = Option<Arc<bsl_metadata::CommonModule>>>,
 ) -> Option<bsl_metadata::ComposedCommonModule> {
     use bsl_metadata::traits::MdObject;
+    use bsl_metadata::ObjectBelonging;
 
-    modules.flatten().fold(None, |composed: Option<bsl_metadata::ComposedCommonModule>, overlay| {
-        Some(match composed {
-            Some(mut base) if overlay.adopts(&base.module) => {
-                Arc::make_mut(&mut base.module).apply_extension_overlay(&overlay);
-                base
+    // Distinct identity chains seen so far: `(effective_module, unresolved_adoption)`.
+    // Keeping earlier chains preserves an adoption target displaced by an intervening
+    // unrelated namesake in another extension while still marking the result incomplete.
+    let mut chains: Vec<(Arc<bsl_metadata::CommonModule>, bool)> = Vec::new();
+    let mut active: Option<usize> = None;
+    let mut resolution_incomplete = false;
+
+    for overlay in modules.flatten() {
+        if let Some(idx) = active.filter(|&i| overlay.adopts(&chains[i].0)) {
+            Arc::make_mut(&mut chains[idx].0).apply_extension_overlay(&overlay);
+        } else if let Some(idx) = chains.iter().rposition(|(m, _)| overlay.adopts(m)) {
+            Arc::make_mut(&mut chains[idx].0).apply_extension_overlay(&overlay);
+            resolution_incomplete = true;
+            active = Some(idx);
+        } else {
+            let unresolved = overlay.object_belonging() == ObjectBelonging::Adopted;
+            if !chains.is_empty() || overlay.object_belonging() != ObjectBelonging::Own {
+                resolution_incomplete = true;
             }
-            unrelated => {
-                let unresolved_adoption =
-                    overlay.object_belonging() == bsl_metadata::ObjectBelonging::Adopted;
-                bsl_metadata::ComposedCommonModule {
-                    module: overlay,
-                    resolution_incomplete: unrelated.is_some() || unresolved_adoption,
-                    unresolved_adoption,
-                }
-            }
-        })
-    })
+            active = Some(chains.len());
+            chains.push((overlay, unresolved));
+        }
+    }
+
+    let idx = active?;
+    let (module, unresolved_adoption) = chains.swap_remove(idx);
+    Some(bsl_metadata::ComposedCommonModule { module, resolution_incomplete, unresolved_adoption })
 }
 
 impl Default for RootDatabaseImpl {
@@ -2769,14 +2780,45 @@ impl RootDatabaseImpl {
         &self,
         name: &str,
     ) -> Option<(bsl_metadata::ComposedCommonModule, Vec<String>)> {
+        use bsl_metadata::traits::MdObject;
+
         let mut origins = Vec::new();
-        let composed =
-            compose_common_modules(self.designer_config_roots().into_iter().map(|root| {
-                let listing = self.metadata_listing(&root)?;
-                let module = metadata::resolve_common_module(self, listing, name.to_string())?;
+        let mut modules = Vec::new();
+        let mut had_incomplete_source = false;
+
+        for root in self.designer_config_roots() {
+            let Some(listing) = self.metadata_listing(&root) else { continue };
+            let mut root_matched = false;
+            let mut root_candidates = 0usize;
+            for entry in listing.common_modules(self).iter() {
+                if !stdx::case::eq_ignore_case(&entry.name, name) {
+                    continue;
+                }
+                root_matched = true;
+                root_candidates += 1;
+                let file = metadata::CommonModuleFile::new(self, entry.main);
+                let Some(module) = metadata::parse_common_module_query(self, file) else {
+                    had_incomplete_source = true;
+                    continue;
+                };
+                if !stdx::case::eq_ignore_case(module.name(), name) {
+                    had_incomplete_source = true;
+                    continue;
+                }
+                modules.push(Some(module));
+            }
+            if root_matched {
                 origins.push(root);
-                Some(module)
-            }))?;
+            }
+            if root_candidates > 1 {
+                had_incomplete_source = true;
+            }
+        }
+
+        let mut composed = compose_common_modules(modules.into_iter())?;
+        if had_incomplete_source {
+            composed.resolution_incomplete = true;
+        }
         Some((composed, origins))
     }
 

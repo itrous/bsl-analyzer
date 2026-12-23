@@ -71,6 +71,10 @@ fn child_excluded(
 }
 
 impl DirTree for ScopedFs<'_> {
+    fn is_excluded(&self, path: &Path) -> bool {
+        ScopedFs::is_excluded(self, path)
+    }
+
     fn kind_of(&self, path: &Path) -> Option<EntryKind> {
         if self.is_excluded(path) {
             return None;

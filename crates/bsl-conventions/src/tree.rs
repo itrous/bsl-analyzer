@@ -57,6 +57,11 @@ pub trait DirTree {
             .filter_map(|entry| entry.path.file_name().map(OsString::from))
             .collect()
     }
+
+    /// Whether `path` is excluded from the tree's scope.
+    fn is_excluded(&self, _path: &Path) -> bool {
+        false
+    }
 }
 
 /// The real filesystem.

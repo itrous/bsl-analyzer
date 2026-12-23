@@ -4,10 +4,18 @@ use crate::error::{MetadataError, Result};
 use crate::traits::MdObject;
 
 use super::helpers::{
-    child_bool, child_text, edt_child_text, edt_extension_node, edt_extension_prop_active,
-    edt_find_child, find_child, find_mdo_element, is_edt_mdclass_root,
-    parse_edt_extension_ownership, parse_extension_ownership, parse_uuid, parse_xml,
+    child_text, edt_child_text, edt_extension_node, edt_extension_prop_active, edt_find_child,
+    find_child, find_mdo_element, is_edt_mdclass_root, parse_edt_extension_ownership,
+    parse_extension_ownership, parse_uuid, parse_xml,
 };
+
+fn parse_bool_node(node: roxmltree::Node<'_, '_>) -> Option<bool> {
+    match node.text().map(str::trim) {
+        Some(s) if s.eq_ignore_ascii_case("true") || s == "1" => Some(true),
+        Some(s) if s.eq_ignore_ascii_case("false") || s == "0" => Some(false),
+        _ => None,
+    }
+}
 
 pub fn parse_common_module_xml(xml: &str) -> Result<CommonModule> {
     let _span = tracing::debug_span!("parse_common_module_xml").entered();
@@ -20,10 +28,10 @@ pub fn parse_common_module_xml(xml: &str) -> Result<CommonModule> {
         let (object_belonging, extended_configuration_object) = parse_edt_extension_ownership(root);
         let is_own = object_belonging == crate::enums::ObjectBelonging::Own;
         let ext = edt_extension_node(root);
-        let bool_prop = |tag| {
-            edt_find_child(root, tag)
-                .map(|n| n.text().is_some_and(|s| s.trim().eq_ignore_ascii_case("true")))
-                .or_else(|| (is_own || edt_extension_prop_active(ext, tag)).then_some(false))
+        let bool_prop = |tag| match edt_find_child(root, tag) {
+            Some(node) => parse_bool_node(node),
+            None if is_own || edt_extension_prop_active(ext, tag) => Some(false),
+            None => None,
         };
         let mut builder = CommonModule::builder()
             .uuid(uuid)
@@ -72,9 +80,9 @@ pub fn parse_common_module_xml(xml: &str) -> Result<CommonModule> {
     let name = child_text(props, "Name").unwrap_or("").to_string();
     let (object_belonging, extended_configuration_object) = parse_extension_ownership(props);
 
-    // A setter is called only for a present element: an absent one stays unset
-    // so a borrowed module inherits it from the base configuration.
-    let bool_prop = |tag| find_child(props, tag).map(|_| child_bool(props, tag));
+    // A setter is called only for a present element with a recognised boolean: an absent
+    // or unparseable one stays unset so borrowed modules inherit and cards report unknown.
+    let bool_prop = |tag| find_child(props, tag).and_then(parse_bool_node);
     let mut builder = CommonModule::builder()
         .uuid(uuid)
         .name(name)
