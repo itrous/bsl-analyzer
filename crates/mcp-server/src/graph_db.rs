@@ -23,7 +23,7 @@ use anyhow::Context;
 use ide::graph_index::{EdgeRow, NodeRow};
 use ide::{GraphBuildSummary, GraphBuildTicker, MethodCallDigest, ModuleId, RootDatabaseImpl};
 use rusqlite::{params, Connection, OptionalExtension};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use stdx::batch::BatchBudget;
 use vfs::FileId;
@@ -1593,8 +1593,8 @@ pub(crate) struct BodyPatch {
     changed_paths: Vec<PathBuf>,
     metadata_node_prefixes: Vec<String>,
     clear_graph: bool,
-    /// The common modules whose body is in `changed_paths`, with the file that defines each now.
-    common_module_files: Vec<(String, String)>,
+    /// The common modules whose body is in `changed_paths`, with the scanned file key that defines each now.
+    common_module_files: Vec<(String, bsl_search::FileKey)>,
     xml_sig_hashes: FxHashMap<String, Option<u64>>,
     file_paths: FxHashMap<FileId, PathBuf>,
     unread: BTreeSet<PathBuf>,
@@ -2126,16 +2126,47 @@ pub(crate) fn compute_body_patch_with_metadata(
     all_changed_paths.sort();
     all_changed_paths.dedup();
     // A common module is defined by its body when there is one and by its XML otherwise, so
-    // adding or removing the body moves an object that no reprojected row names.
-    let common_module_files = all_changed_paths
-        .iter()
-        .filter_map(|path| {
-            let scope = ide::scope_for_path(&path.to_string_lossy())?;
-            let name = scope.strip_prefix("common/")?;
-            let key = ide::graph_index::mdo_files_key(bsl_metadata::MdoType::CommonModule, name);
-            Some((format!("mdo/CommonModule/{name}"), mdo_files.get(&key)?.clone()))
-        })
-        .collect();
+    // adding or removing the body moves an object that no reprojected row names. Resolve the
+    // durable key from the frozen scan snapshot so SQL writes never re-canonicalize live disk.
+    let common_module_files = {
+        let candidates: Vec<(String, String)> = all_changed_paths
+            .iter()
+            .filter_map(|path| {
+                let scope = ide::scope_for_path(&path.to_string_lossy())?;
+                let name = scope.strip_prefix("common/")?;
+                let key =
+                    ide::graph_index::mdo_files_key(bsl_metadata::MdoType::CommonModule, name);
+                Some((format!("mdo/CommonModule/{name}"), mdo_files.get(&key)?.clone()))
+            })
+            .collect();
+        if candidates.is_empty() {
+            Vec::new()
+        } else {
+            let roots = project.search_roots.as_ref().expect("validated roots");
+            let needed: FxHashSet<&str> =
+                candidates.iter().map(|(_, file)| file.as_str()).collect();
+            let mut keys: FxHashMap<String, bsl_search::FileKey> = FxHashMap::default();
+            for stat in &universe.stats {
+                let encoded = stat.path.replace('\\', "/");
+                if needed.contains(encoded.as_str()) {
+                    if let Some(key) = stat.key(roots) {
+                        keys.insert(encoded, key);
+                    }
+                }
+            }
+            candidates
+                .into_iter()
+                .map(|(id, file)| {
+                    let file_key = keys.get(&file).cloned().ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "incremental graph node source is outside registered workspace roots: {file}"
+                        )
+                    })?;
+                    Ok((id, file_key))
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?
+        }
+    };
     Ok(BodyPatch {
         rows,
         changed_modules,
@@ -2426,7 +2457,7 @@ fn write_body_patch(
                     WHERE (edges.to_id = p.prefix OR substr(edges.to_id, 1, length(p.prefix) + 1) = p.prefix || '/')
                       AND (
                         NOT EXISTS (SELECT 1 FROM metadata_current_nodes n WHERE n.id = edges.to_id)
-                        OR edges.kind IN ('contains','query_ref','manager_access','manager_creates','data_binding')
+                        OR edges.kind IN ('contains','query_ref','manager_access','manager_creates','data_binding','subsystem_membership','role_reference','register_records')
                       )
                  )",
                 [],
@@ -2440,7 +2471,7 @@ fn write_body_patch(
                     WHERE (edges.to_id = p.prefix OR substr(edges.to_id, 1, length(p.prefix) + 1) = p.prefix || '/')
                       AND (
                         NOT EXISTS (SELECT 1 FROM metadata_current_nodes n WHERE n.id = edges.to_id)
-                        OR edges.kind IN ('contains','query_ref','manager_access','manager_creates','data_binding')
+                        OR edges.kind IN ('contains','query_ref','manager_access','manager_creates','data_binding','subsystem_membership','role_reference','register_records')
                       )
                  )",
                 [],
@@ -2499,12 +2530,10 @@ fn write_body_patch(
             [],
         )?;
 
-        for (id, file) in common_module_files {
-            let (file_root_id, file_path) =
-                durable_file_key(project.search_roots.as_ref(), Some(file));
+        for (id, file_key) in common_module_files {
             tx.execute(
                 "UPDATE nodes SET file_root_id = ?2, file_path = ?3 WHERE id = ?1",
-                params![canonicalize_aux_id(&existing_mdo, id), file_root_id, file_path],
+                params![canonicalize_aux_id(&existing_mdo, id), file_key.root_id, file_key.path],
             )?;
         }
 
