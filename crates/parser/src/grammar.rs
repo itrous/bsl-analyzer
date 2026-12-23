@@ -504,7 +504,6 @@ fn preproc_logical_operand(p: &mut Parser) {
 }
 
 pub(super) fn preprocessor_delete(p: &mut Parser) {
-    let was_torn = p.at_torn_tail();
     let m = p.start();
     p.bump();
 
@@ -514,7 +513,7 @@ pub(super) fn preprocessor_delete(p: &mut Parser) {
     }
 
     p.eat(T![PreEndDelete]);
-    if was_torn || p.unterminated_expr() {
+    if p.unterminated_expr() {
         p.mark_torn_tail_pos();
     }
     m.complete(p, NodeKind::PreDeleteDir);

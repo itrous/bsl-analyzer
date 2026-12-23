@@ -85,9 +85,8 @@ pub fn statement(p: &mut Parser) -> bool {
         // one, when the statement ended inside it — a literal whose closing
         // line was inserted takes its `;` along.
         Some(T![PreEndInsert]) if p.inline_insert_open() => {
-            let was_torn = p.at_torn_tail();
             p.bump_inline_insert_marker();
-            if was_torn || p.unterminated_expr() {
+            if p.unterminated_expr() {
                 p.mark_torn_tail_pos();
             }
         }
@@ -376,7 +375,7 @@ fn raise_stmt(p: &mut Parser) {
     let m = p.start();
     p.bump();
 
-    if p.at(T![LParen]) && !p.paren_continues_as_expression() {
+    if p.at(T![LParen]) && !paren_continues_as_expression(p) {
         parse_raise_call_args(p);
     } else if !at_end_of_statement(p) {
         expressions::expression(p);
@@ -386,6 +385,59 @@ fn raise_stmt(p: &mut Parser) {
     p.set_unterminated_expr(!ate_semicolon);
 
     m.complete(p, NodeKind::RaiseStmt);
+}
+
+/// Whether the `(` at the cursor starts a parenthesised expression followed
+/// by an expression continuation (e.g. `ВызватьИсключение (А) + Б;`) rather
+/// than a call-argument list (`ВызватьИсключение("текст", Категория);`).
+fn paren_continues_as_expression(p: &Parser) -> bool {
+    if !p.at(T![LParen]) {
+        return false;
+    }
+    let mut depth = 1usize;
+    let mut n = 1usize;
+    let mut empty = true;
+    let mut open = p.open_inline_inserts();
+    let mut torn = Vec::new();
+    while let Some(next_n) = p.skip_inline_directives_at(n, &mut open, &mut torn) {
+        n = next_n;
+        let Some(kind) = p.nth(n) else {
+            return false;
+        };
+        match kind {
+            T![Semicolon] | T![KwRaise] => return false,
+            T![KwProcedure] | T![KwFunction] | T![KwEndProcedure] | T![KwEndFunction]
+                if p.nth(n - 1) != Some(T![Dot]) =>
+            {
+                return false;
+            }
+            T![LParen] => {
+                empty = false;
+                depth += 1;
+            }
+            T![RParen] => {
+                depth -= 1;
+                if depth == 0 {
+                    if empty {
+                        return false;
+                    }
+                    let Some(after) = p.skip_inline_directives_at(n + 1, &mut open, &mut torn)
+                    else {
+                        return false;
+                    };
+                    return p
+                        .nth(after)
+                        .is_some_and(|k| expressions::EXPRESSION_CONTINUATION_OPS.contains(k));
+                }
+            }
+            T![Comma] if depth == 1 => return false,
+            _ => {
+                empty = false;
+            }
+        }
+        n += 1;
+    }
+    false
 }
 
 /// Whether nothing more of this statement can follow: its own separator, the

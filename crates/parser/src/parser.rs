@@ -537,6 +537,46 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Skips a contiguous run of inline preprocessor/extension directives
+    /// starting `n` tokens ahead (`#Если` torn branches, `#Вставка`/`#КонецВставки`,
+    /// `#Удаление..#КонецУдаления`). Returns `None` if an unclosed `#Удаление`
+    /// reaches EOF.
+    pub(crate) fn skip_inline_directives_at(
+        &self,
+        mut n: usize,
+        open: &mut u32,
+        pending: &mut Vec<(usize, usize)>,
+    ) -> Option<usize> {
+        loop {
+            if let Some(resume) = self.torn_if_skip(n, pending) {
+                n = resume;
+                continue;
+            }
+            match self.nth(n) {
+                Some(T![PreInsert]) => {
+                    *open += 1;
+                    n += 1;
+                }
+                Some(T![PreEndInsert]) if *open > 0 => {
+                    *open -= 1;
+                    n += 1;
+                }
+                Some(T![PreDelete]) => loop {
+                    n += 1;
+                    match self.nth(n) {
+                        Some(T![PreEndDelete]) => {
+                            n += 1;
+                            break;
+                        }
+                        Some(_) => {}
+                        None => return None,
+                    }
+                },
+                _ => return Some(n),
+            }
+        }
+    }
+
     /// Consumes, as text not compiled in the variant read, every token before
     /// the one at `next`.
     pub(crate) fn bump_removed_until(&mut self, next: usize) {
@@ -817,8 +857,8 @@ impl<'a> Parser<'a> {
     }
 
     /// Запоминает, чем кончилась цепочка, начатая на `start`, если за ней следят.
-    pub(crate) fn note_chain_end(&mut self, start: usize, ends_in_call: bool) {
-        let chain = StatementChain { end: self.pos, ends_in_call, before_eq: self.at(T![Eq]) };
+    pub(crate) fn note_chain_end(&mut self, start: usize, ends_in_call: bool, before_eq: bool) {
+        let chain = StatementChain { end: self.pos, ends_in_call, before_eq };
         if let Some((watched, end)) = &mut self.statement_chain {
             if *watched == start {
                 *end = Some(chain);
@@ -829,106 +869,6 @@ impl<'a> Parser<'a> {
     /// Чем кончилась цепочка, за которой следили, и перестаёт за ней следить.
     pub(crate) fn take_statement_chain(&mut self) -> Option<StatementChain> {
         self.statement_chain.take().and_then(|(_, end)| end)
-    }
-
-    /// Whether the `(` at the cursor starts a parenthesised expression followed
-    /// by an expression continuation (e.g. `ВызватьИсключение (А) + Б;`) rather
-    /// than a call-argument list (`ВызватьИсключение("текст", Категория);`).
-    pub(crate) fn paren_continues_as_expression(&self) -> bool {
-        if !self.at(T![LParen]) {
-            return false;
-        }
-        let mut depth = 1usize;
-        let mut n = 1usize;
-        let mut empty = true;
-        let mut torn = Vec::new();
-        while let Some(kind) = self.nth(n) {
-            if let Some(resume) = self.torn_if_skip(n, &mut torn) {
-                n = resume;
-                continue;
-            }
-            match kind {
-                T![PreDelete] => {
-                    while !matches!(self.nth(n + 1), Some(T![PreEndDelete]) | None) {
-                        n += 1;
-                    }
-                    n += 2;
-                    continue;
-                }
-                T![PreInsert] | T![PreEndInsert] => {
-                    n += 1;
-                    continue;
-                }
-                T![Semicolon] | T![KwRaise] => return false,
-                T![KwEndProcedure] | T![KwEndFunction]
-                    if !(self.nth(n - 1) == Some(T![Dot])
-                        && !self.input.a_line_break_precedes(self.pos + n)) =>
-                {
-                    return false;
-                }
-                T![LParen] => {
-                    empty = false;
-                    depth += 1;
-                }
-                T![RParen] => {
-                    depth -= 1;
-                    if depth == 0 {
-                        if empty {
-                            return false;
-                        }
-                        let mut next = n + 1;
-                        loop {
-                            if let Some(resume) = self.torn_if_skip(next, &mut torn) {
-                                next = resume;
-                                continue;
-                            }
-                            match self.nth(next) {
-                                Some(T![PreDelete]) => {
-                                    while !matches!(
-                                        self.nth(next + 1),
-                                        Some(T![PreEndDelete]) | None
-                                    ) {
-                                        next += 1;
-                                    }
-                                    next += 2;
-                                }
-                                Some(T![PreInsert] | T![PreEndInsert]) => {
-                                    next += 1;
-                                }
-                                _ => break,
-                            }
-                        }
-                        return matches!(
-                            self.nth(next),
-                            Some(
-                                T![KwOr]
-                                    | T![KwAnd]
-                                    | T![Eq]
-                                    | T![Neq]
-                                    | T![Lt]
-                                    | T![Le]
-                                    | T![Gt]
-                                    | T![Ge]
-                                    | T![Plus]
-                                    | T![Minus]
-                                    | T![Star]
-                                    | T![Slash]
-                                    | T![Percent]
-                                    | T![Dot]
-                                    | T![LBracket]
-                                    | T![LParen]
-                            )
-                        );
-                    }
-                }
-                T![Comma] if depth == 1 => return false,
-                _ => {
-                    empty = false;
-                }
-            }
-            n += 1;
-        }
-        false
     }
 
     /// Фиксирует, оставил ли только что разобранный оператор незавершённое
