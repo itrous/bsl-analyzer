@@ -108,7 +108,10 @@ use crate::graph::input::{db_for_files_in_snapshot, GraphBatchSnapshot};
 // 30: a reference to a metadata object through its manager without a method call
 // (`Справочники.X` kept in a variable, `Перечисления.X.Значение`) is a `manager_access` edge.
 // Version-29 graphs lack those edges for unchanged sources, so they must be rebuilt before serving.
-pub(crate) const SCHEMA_VERSION: u32 = 30;
+// 31: an incremental patch left a common module's row on the file that defined it before its
+// `Module.bsl` appeared or went. A version-30 graph can hold such a row while every source
+// fingerprint matches, so it must be rebuilt before serving.
+pub(crate) const SCHEMA_VERSION: u32 = 31;
 
 /// One file's persisted identity in the `files` table: its complete content hash,
 /// a compact projection retained for the existing drift API, and (for `.bsl`) its
@@ -1547,9 +1550,11 @@ fn insert_node_row(
     row: &NodeRow,
     id: &str,
     roots: Option<&bsl_search::WorkspaceRoots>,
+    aliases: &FxHashMap<String, bsl_search::FileKey>,
 ) -> anyhow::Result<()> {
     let dispatch = if row.dispatch.is_empty() { None } else { Some(row.dispatch.join(",")) };
-    let (file_root_id, file_path) = durable_file_key(roots, row.file.as_deref());
+    let (file_root_id, file_path) =
+        durable_file_key_with_aliases(roots, row.file.as_deref(), aliases);
     if row.file.is_some() && roots.is_some() && (file_root_id.is_none() || file_path.is_none()) {
         anyhow::bail!(
             "incremental graph node source is outside registered workspace roots: {}",
@@ -1590,6 +1595,8 @@ pub(crate) struct BodyPatch {
     changed_paths: Vec<PathBuf>,
     metadata_node_prefixes: Vec<String>,
     clear_graph: bool,
+    /// The common modules whose body is in `changed_paths`, with the file that defines each now.
+    common_module_files: Vec<(String, String)>,
     xml_sig_hashes: FxHashMap<String, Option<u64>>,
     file_paths: FxHashMap<FileId, PathBuf>,
     unread: BTreeSet<PathBuf>,
@@ -1876,6 +1883,7 @@ pub(crate) fn compute_body_patch_with_metadata(
             changed_paths: Vec::new(),
             metadata_node_prefixes: Vec::new(),
             clear_graph: false,
+            common_module_files: Vec::new(),
             xml_sig_hashes: FxHashMap::default(),
             file_paths,
             unread: BTreeSet::new(),
@@ -2119,12 +2127,24 @@ pub(crate) fn compute_body_patch_with_metadata(
     all_changed_paths.extend(effective_changed_paths.iter().cloned());
     all_changed_paths.sort();
     all_changed_paths.dedup();
+    // A common module is defined by its body when there is one and by its XML otherwise, so
+    // adding or removing the body moves an object that no reprojected row names.
+    let common_module_files = all_changed_paths
+        .iter()
+        .filter_map(|path| {
+            let scope = ide::scope_for_path(&path.to_string_lossy())?;
+            let name = scope.strip_prefix("common/")?;
+            let key = ide::graph_index::mdo_files_key(bsl_metadata::MdoType::CommonModule, name);
+            Some((format!("mdo/CommonModule/{name}"), mdo_files.get(&key)?.clone()))
+        })
+        .collect();
     Ok(BodyPatch {
         rows,
         changed_modules,
         changed_paths: all_changed_paths,
         metadata_node_prefixes,
         clear_graph: all_modules.is_empty(),
+        common_module_files,
         xml_sig_hashes: xml_observations
             .iter()
             .map(|(path, hash)| (path.to_string_lossy().into_owned(), *hash))
@@ -2295,6 +2315,7 @@ fn write_body_patch(
         changed_paths,
         metadata_node_prefixes,
         clear_graph,
+        common_module_files,
         xml_sig_hashes,
         file_paths,
         unread,
@@ -2302,6 +2323,11 @@ fn write_body_patch(
     } = patch;
     let stat_by_path: FxHashMap<String, &crate::graph::scan::FileStat> =
         universe.stats.iter().map(|s| (s.path.clone(), s)).collect();
+    let file_key_aliases = project
+        .search_roots
+        .as_ref()
+        .and_then(|roots| universe.file_key_aliases(roots))
+        .unwrap_or_default();
 
     let changed_path_strings: Vec<String> =
         changed_paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
@@ -2407,7 +2433,7 @@ fn write_body_patch(
                     WHERE (edges.to_id = p.prefix OR substr(edges.to_id, 1, length(p.prefix) + 1) = p.prefix || '/')
                       AND (
                         NOT EXISTS (SELECT 1 FROM metadata_current_nodes n WHERE n.id = edges.to_id)
-                        OR edges.kind IN ('contains','query_ref','manager_access','manager_creates','data_binding')
+                        OR edges.kind IN ('contains','query_ref','manager_access','manager_creates','data_binding','subsystem_membership','role_reference','register_records')
                       )
                  )",
                 [],
@@ -2421,7 +2447,7 @@ fn write_body_patch(
                     WHERE (edges.to_id = p.prefix OR substr(edges.to_id, 1, length(p.prefix) + 1) = p.prefix || '/')
                       AND (
                         NOT EXISTS (SELECT 1 FROM metadata_current_nodes n WHERE n.id = edges.to_id)
-                        OR edges.kind IN ('contains','query_ref','manager_access','manager_creates','data_binding')
+                        OR edges.kind IN ('contains','query_ref','manager_access','manager_creates','data_binding','subsystem_membership','role_reference','register_records')
                       )
                  )",
                 [],
@@ -2440,9 +2466,21 @@ fn write_body_patch(
             match row.kind {
                 "mdo" | "attribute" => {
                     let id = canonicalize_aux_id(&existing_mdo, &row.id);
-                    insert_node_row(tx, row, &id, project.search_roots.as_ref())?;
+                    insert_node_row(
+                        tx,
+                        row,
+                        &id,
+                        project.search_roots.as_ref(),
+                        &file_key_aliases,
+                    )?;
                 }
-                _ => insert_node_row(tx, row, &row.id, project.search_roots.as_ref())?,
+                _ => insert_node_row(
+                    tx,
+                    row,
+                    &row.id,
+                    project.search_roots.as_ref(),
+                    &file_key_aliases,
+                )?,
             }
         }
         // Re-insert the edges, canonicalising aux `to_id`s the same way.
@@ -2479,6 +2517,18 @@ fn write_body_patch(
              AND id NOT IN (SELECT from_id FROM edges)",
             [],
         )?;
+
+        for (id, file) in common_module_files {
+            let (file_root_id, file_path) = durable_file_key_with_aliases(
+                project.search_roots.as_ref(),
+                Some(file),
+                &file_key_aliases,
+            );
+            tx.execute(
+                "UPDATE nodes SET file_root_id = ?2, file_path = ?3 WHERE id = ?1",
+                params![canonicalize_aux_id(&existing_mdo, id), file_root_id, file_path],
+            )?;
+        }
 
         // Old and new edge targets include removed endpoints, metadata/form edges, and
         // targets that survive through another caller.
