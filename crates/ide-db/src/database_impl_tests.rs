@@ -4410,6 +4410,7 @@ fn workspace_call_graph_via_index_matches_salsa_fold() {
              Справочники.Контрагенты.НетТакого();\n\
              Справочники.Номенклатура.СоздатьЭлемент();\n\
              Справочники.Номенклатура.НайтиПоКоду();\n\
+             Вид = Перечисления.ВидыНоменклатуры.Товар;\n\
              Оп1 = Новый ОписаниеОповещения(\"ЛокальныйОбработчик\", ЭтотОбъект);\n\
              Оп2 = Новый ОписаниеОповещения(\"Считать\", Сервер);\n\
              Оп3 = Новый ОписаниеОповещения(\"Приватная\", Сервер);\n\
@@ -4502,6 +4503,11 @@ fn workspace_call_graph_via_index_matches_salsa_fold() {
         has(&|e| e.kind == EdgeKind::ManagerAccess
             && matches!(e.target, ResolvedTarget::Mdo { .. })),
         "platform find / absent manager method → Mdo + ManagerAccess"
+    );
+    assert!(
+        has(&|e| e.kind == EdgeKind::ManagerAccess
+            && matches!(&e.target, ResolvedTarget::Mdo { mdo_type, .. } if *mdo_type == MdoType::Enum)),
+        "enum value read without a call → Mdo + ManagerAccess"
     );
     // String-dispatched callbacks: assert their exact destinations so a missing
     // ЭтотОбъект pair cannot be hidden by another same-module callback.
