@@ -21,7 +21,6 @@ mod query_validate;
 mod read_gate_rule;
 mod references;
 mod selective_diagnostics_baseline;
-mod source_set_override;
 #[cfg(unix)]
 mod superseded_daemon_lifecycle;
 mod symbol_info;

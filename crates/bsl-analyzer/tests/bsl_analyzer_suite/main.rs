@@ -26,6 +26,7 @@ mod jemalloc_conf_cli;
 mod log_file_cli;
 mod lsp_code_action_assists;
 mod lsp_diagnostic_tags;
+#[cfg(target_os = "linux")]
 mod lsp_harness_teardown;
 mod lsp_live_vfs_g1;
 mod lsp_semantic_tokens_refresh;
