@@ -628,21 +628,21 @@ impl LoweringContext<'_> {
         }
     }
 
-    fn resolve_cast_target(&self, node: &syntax::SyntaxNode) -> SdblType {
+    fn resolve_cast_target(&mut self, node: &syntax::SyntaxNode) -> SdblType {
         let Some(type_node) = node.children().find(|c| c.kind() == syntax::SyntaxKind::SDBL_TYPE)
         else {
             return SdblType::Unknown;
         };
 
-        let mut name_parts: Vec<String> = Vec::new();
+        let mut name_parts: Vec<(TextRange, String)> = Vec::new();
         let mut decimals: Vec<u32> = Vec::new();
         let mut in_parens = false;
 
         for child in type_node.children_with_tokens() {
             let Some(token) = child.into_token() else { continue };
             match token.kind() {
-                syntax::SyntaxKind::IDENT if !in_parens => {
-                    name_parts.push(token.text().to_string());
+                kind if kind.is_name_token() && !in_parens => {
+                    name_parts.push((token.text_range(), token.text().to_string()));
                 }
                 syntax::SyntaxKind::L_PAREN => in_parens = true,
                 syntax::SyntaxKind::R_PAREN => in_parens = false,
@@ -660,12 +660,14 @@ impl LoweringContext<'_> {
         }
 
         if name_parts.len() == 1 {
-            return classify_primitive_cast_target(&name_parts[0], &decimals);
+            return classify_primitive_cast_target(&name_parts[0].1, &decimals);
         }
 
         if name_parts.len() == 2 {
-            if let Ok(mdo_type) = name_parts[0].parse::<bsl_metadata::MdoType>() {
-                return SdblType::reference(mdo_type, &name_parts[1]);
+            if let Ok(mdo_type) = name_parts[0].1.parse::<bsl_metadata::MdoType>() {
+                let (object_range, object_name) = &name_parts[1];
+                self.record_expression_metadata_object_ref(mdo_type, object_name, *object_range);
+                return SdblType::reference(mdo_type, object_name);
             }
         }
 
@@ -730,6 +732,11 @@ impl LoweringContext<'_> {
                     crate::source_map::TokenInfo::new(*range, syntax::SyntaxKind::IDENT, text),
                     crate::source_map::TokenCategory::TableName,
                 );
+                if ident_ranges.len() == 3
+                    && plain_value_column_ref(node).as_ref() == Some(&col_ref)
+                {
+                    self.record_expression_metadata_object_ref(mdo_type, text, *range);
+                }
             }
 
             if let Some((range, text)) = ident_ranges.get(2) {
@@ -877,6 +884,33 @@ fn classify_primitive_cast_target(name: &str, decimals: &[u32]) -> SdblType {
         "БУЛЕВО" | "BOOLEAN" => SdblType::Boolean,
         _ => SdblType::Unknown,
     }
+}
+
+/// Returns the argument `SDBL_COLUMN_REF` of `VALUE(...)`/`ЗНАЧЕНИЕ(...)` only when the
+/// entire argument (modulo enclosing parentheses) is that plain dotted path.
+fn plain_value_column_ref(call: &syntax::SyntaxNode) -> Option<syntax::SyntaxNode> {
+    use syntax::SyntaxKind;
+
+    let mut inside_parens = false;
+    for child in call.children_with_tokens() {
+        let Some(token) = child.into_token() else { continue };
+        match token.kind() {
+            SyntaxKind::L_PAREN if !inside_parens => inside_parens = true,
+            SyntaxKind::R_PAREN if inside_parens => break,
+            kind if inside_parens && !kind.is_trivia() => return None,
+            _ => {}
+        }
+    }
+
+    let mut children = call.children();
+    let arg = children.next()?;
+    if children.next().is_some() {
+        return None;
+    }
+
+    let unwrapped = crate::lower::from_clause::unwrap_operand(&arg);
+    (unwrapped.kind() == SyntaxKind::SDBL_COLUMN_REF && unwrapped.children().next().is_none())
+        .then_some(unwrapped)
 }
 
 /// Диапазон составного имени — от первого имени до последнего.
