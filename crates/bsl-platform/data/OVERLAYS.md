@@ -31,7 +31,9 @@ remains an unchanged extract of the 1C platform help archives.
 ```
 
 `min_version` and `max_version` are optional inclusive bounds for the target
-method's documented minimum platform version. Loading rejects malformed
+method's documented minimum platform version. An override whose type the corpus
+does not have is skipped: the help of an older platform lacks what was added
+later. Loading rejects malformed
 entries, missing or ambiguous RU/EN targets, duplicate parameter overrides,
 out-of-range parameter indices, invalid bounds, and duplicate type-list
 members. Applying an override changes only the selected parameter type list;
