@@ -7,6 +7,8 @@ Exported module variables expose mutable state outside the module and make it ha
 
 Because of that, such variables often lead to fragile code and hard-to-reproduce bugs. In most cases it is better to use method parameters, dedicated API methods, form attributes, or `AdditionalProperties`.
 
+The rule skips form modules because their exported variables are properties of individual form instances.
+
 ## Examples
 <!-- В данном разделе приводятся примеры, на которые диагностика срабатывает, а также можно привести пример, как можно исправить ситуацию -->
 
