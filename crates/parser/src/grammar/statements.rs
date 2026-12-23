@@ -20,6 +20,7 @@ pub fn statement(p: &mut Parser) -> bool {
             let m = p.start();
             p.bump();
             m.complete(p, NodeKind::EmptyStmt);
+            p.set_unterminated_expr(false);
         }
         Some(T![KwReturn]) => return_stmt(p),
         Some(T![KwIf]) => p.nested(if_stmt),
@@ -32,12 +33,14 @@ pub fn statement(p: &mut Parser) -> bool {
             p.bump();
             p.eat(T![Semicolon]);
             m.complete(p, NodeKind::BreakStmt);
+            p.set_unterminated_expr(false);
         }
         Some(T![KwContinue]) => {
             let m = p.start();
             p.bump();
             p.eat(T![Semicolon]);
             m.complete(p, NodeKind::ContinueStmt);
+            p.set_unterminated_expr(false);
         }
         Some(T![KwGoto]) => goto_stmt(p),
         Some(T![Tilde]) => label_stmt(p),
@@ -71,13 +74,22 @@ pub fn statement(p: &mut Parser) -> bool {
         Some(T![PreEndIf]) if p.at_crossed_preproc_if_directive() => {
             p.bump_crossed_preproc_if_end();
             p.mark_preproc_if_instruction_end();
+            if p.unterminated_expr() {
+                p.mark_torn_tail_pos();
+            }
         }
         Some(T![PreDelete]) => super::preprocessor_delete(p),
         Some(T![PreInsert]) => super::preprocessor_insert(p),
         // The closer of an insertion that tore apart the statement before this
         // one, when the statement ended inside it — a literal whose closing
         // line was inserted takes its `;` along.
-        Some(T![PreEndInsert]) if p.inline_insert_open() => p.bump_inline_insert_marker(),
+        Some(T![PreEndInsert]) if p.inline_insert_open() => {
+            let was_torn = p.at_torn_tail();
+            p.bump_inline_insert_marker();
+            if was_torn || p.unterminated_expr() {
+                p.mark_torn_tail_pos();
+            }
+        }
         _ => {
             if p.current().is_some() {
                 let m = p.start();
@@ -92,7 +104,7 @@ pub fn statement(p: &mut Parser) -> bool {
                 // tail after an extension block or an unterminated `#Если` branch,
                 // continues an expression the directive tore apart.
                 let continues_torn_expression =
-                    p.after_torn_block() || (is_sign && p.after_preproc_if_instruction());
+                    p.at_torn_tail() || (is_sign && p.after_preproc_if_instruction());
                 p.watch_statement_chain();
                 expressions::expression(p);
                 let chain = p.take_statement_chain();
@@ -100,6 +112,7 @@ pub fn statement(p: &mut Parser) -> bool {
                 // An assignment target that is not a name is another owner's to judge,
                 // as it is for a name in `assignment_or_call`.
                 let is_assignment = chain.is_some_and(|c| c.before_eq);
+                let had_error = p.has_error_since(errors);
                 // A statement is a call or `Ждать`. What an earlier error already
                 // named, or one raised inside the expression, is not named twice.
                 if is_await_or_new
@@ -107,13 +120,16 @@ pub fn statement(p: &mut Parser) -> bool {
                     || is_call
                     || is_assignment
                     || continues_reported
-                    || p.has_error_since(errors)
+                    || had_error
                 {
                     m.complete(p, NodeKind::CallStmt);
+                    let ate_semicolon = p.eat(T![Semicolon]);
+                    p.set_unterminated_expr(!ate_semicolon && !had_error);
                 } else {
                     p.error_custom_at_marker(m, "ожидался вызов или присваивание");
+                    p.eat(T![Semicolon]);
+                    p.set_unterminated_expr(false);
                 }
-                p.eat(T![Semicolon]);
             }
         }
     }
@@ -146,7 +162,8 @@ fn return_stmt(p: &mut Parser) {
         expressions::expression(p);
     }
 
-    p.eat(T![Semicolon]);
+    let ate_semicolon = p.eat(T![Semicolon]);
+    p.set_unterminated_expr(!ate_semicolon);
 
     m.complete(p, NodeKind::ReturnStmt);
 }
@@ -366,7 +383,8 @@ fn raise_stmt(p: &mut Parser) {
         expressions::expression(p);
     }
 
-    p.eat(T![Semicolon]);
+    let ate_semicolon = p.eat(T![Semicolon]);
+    p.set_unterminated_expr(!ate_semicolon);
 
     m.complete(p, NodeKind::RaiseStmt);
 }
@@ -424,6 +442,7 @@ fn goto_stmt(p: &mut Parser) {
     }
 
     p.eat(T![Semicolon]);
+    p.set_unterminated_expr(false);
 
     m.complete(p, NodeKind::GotoStmt);
 }
@@ -443,6 +462,7 @@ fn label_stmt(p: &mut Parser) {
         p.expect(T![Ident]);
     }
     p.expect(T![Colon]);
+    p.set_unterminated_expr(false);
     m.complete(p, NodeKind::LabelStmt);
 }
 
@@ -461,7 +481,8 @@ fn execute_stmt(p: &mut Parser) {
 
     expressions::expression(p);
 
-    p.eat(T![Semicolon]);
+    let ate_semicolon = p.eat(T![Semicolon]);
+    p.set_unterminated_expr(!ate_semicolon);
 
     m.complete(p, NodeKind::ExecuteStmt);
 }
@@ -478,7 +499,8 @@ fn add_handler_stmt(p: &mut Parser) {
 
     expressions::expression(p);
 
-    p.eat(T![Semicolon]);
+    let ate_semicolon = p.eat(T![Semicolon]);
+    p.set_unterminated_expr(!ate_semicolon);
 
     m.complete(p, NodeKind::AddHandlerStmt);
 }
@@ -495,7 +517,8 @@ fn remove_handler_stmt(p: &mut Parser) {
 
     expressions::expression(p);
 
-    p.eat(T![Semicolon]);
+    let ate_semicolon = p.eat(T![Semicolon]);
+    p.set_unterminated_expr(!ate_semicolon);
 
     m.complete(p, NodeKind::RemoveHandlerStmt);
 }
@@ -503,31 +526,30 @@ fn remove_handler_stmt(p: &mut Parser) {
 fn assignment_or_call(p: &mut Parser) -> bool {
     let m = p.start();
     let errors = p.error_checkpoint();
-    let after_torn_block = p.after_torn_block();
+    let at_torn_tail = p.at_torn_tail();
 
     let is_valid_stmt = expressions::postfix_expression_for_assignment(p)
         // The rest of an expression begun inside the block, see `statement`.
-        || (after_torn_block && p.prev_significant() == Some(T![RBracket]));
+        || (at_torn_tail && p.prev_significant() == Some(T![RBracket]));
 
     if p.eat(T![Eq]) {
         expressions::expression(p);
         m.complete(p, NodeKind::AssignStmt);
-        p.eat(T![Semicolon]);
+        let ate_semicolon = p.eat(T![Semicolon]);
+        p.set_unterminated_expr(!ate_semicolon);
         false
     } else if is_valid_stmt || p.has_error_since(errors) {
         m.complete(p, NodeKind::CallStmt);
         let ate_semicolon = p.eat(T![Semicolon]);
-        if after_torn_block
-            && is_valid_stmt
-            && !ate_semicolon
-            && (p.at(T![Plus]) || p.at(T![Minus]))
-        {
+        p.set_unterminated_expr(is_valid_stmt && !ate_semicolon);
+        if at_torn_tail && is_valid_stmt && !ate_semicolon && (p.at(T![Plus]) || p.at(T![Minus])) {
             p.mark_torn_tail_pos();
         }
         false
     } else {
         p.error_custom_at_marker(m, "ожидался вызов или присваивание");
         p.eat(T![Semicolon]);
+        p.set_unterminated_expr(false);
         true
     }
 }
@@ -548,6 +570,7 @@ fn assignment_or_call(p: &mut Parser) -> bool {
 fn stmt_list_of(p: &mut Parser, terminators: &[Sig], closers: &[Sig]) -> TokenSet {
     let m = p.start();
     let mut recovered_closer_typos = TokenSet::empty();
+    p.set_unterminated_expr(false);
 
     // The list ends at its own terminator and at every closer further out.
     // Rules inside refuse to consume an enclosing closer, so a list waiting
@@ -570,6 +593,7 @@ fn stmt_list_of(p: &mut Parser, terminators: &[Sig], closers: &[Sig]) -> TokenSe
         }
     }
 
+    p.set_unterminated_expr(false);
     m.complete(p, NodeKind::StmtList);
     recovered_closer_typos
 }

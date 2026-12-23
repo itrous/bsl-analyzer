@@ -9,7 +9,7 @@ pub mod token_set;
 mod torn_if;
 
 use crate::event::{Event, NodeKind};
-use crate::parser::block_words::{block_word, is_name_after, Block, BlockWord};
+use crate::parser::block_words::{block_word, Block, BlockWord};
 use crate::parser::input::{Input, Sig};
 
 const MAX_ITERATIONS: usize = 1_000_000;
@@ -84,8 +84,12 @@ pub struct Parser<'a> {
     /// Significant-token position immediately after `#Если … Тогда`,
     /// `#ИначеЕсли … Тогда`, `#Иначе` or `#КонецЕсли`.
     preproc_if_instruction_end: Option<usize>,
+    /// Whether the immediately preceding live statement ended in an expression
+    /// (or `Возврат`) without `;`, so a following preprocessor boundary may
+    /// have torn that expression.
+    unterminated_expr: bool,
     /// Significant-token position where an expression torn by an extension
-    /// block or an unterminated `#Если` branch may continue.
+    /// block or an unterminated `#Если` directive may continue.
     torn_tail_pos: Option<usize>,
 }
 
@@ -114,6 +118,7 @@ impl<'a> Parser<'a> {
             open_torn_ifs: Vec::new(),
             statement_chain: None,
             preproc_if_instruction_end: None,
+            unterminated_expr: false,
             torn_tail_pos: None,
         }
     }
@@ -829,48 +834,26 @@ impl<'a> Parser<'a> {
         self.preproc_if_instruction_end == Some(self.pos)
     }
 
+    /// Фиксирует, оставил ли только что разобранный оператор незавершённое
+    /// выражение без `;`.
+    pub(crate) fn set_unterminated_expr(&mut self, value: bool) {
+        self.unterminated_expr = value;
+    }
+
+    /// Закончился ли предшествующий живой оператор незавершённым выражением без `;`.
+    pub(crate) fn unterminated_expr(&self) -> bool {
+        self.unterminated_expr
+    }
+
     /// Помечает текущую позицию как возможное продолжение выражения,
     /// разорванного блоком расширения или незавершённой веткой `#Если`.
     pub(crate) fn mark_torn_tail_pos(&mut self) {
         self.torn_tail_pos = Some(self.pos);
     }
 
-    /// Сразу перед текущим токеном кончается блок `#Вставка`/`#Удаление`
-    /// либо незавершённый блок `#Если`, или продолжается его хвост.
-    pub(crate) fn after_torn_block(&self) -> bool {
-        matches!(self.prev_significant(), Some(T![PreEndInsert] | T![PreEndDelete]))
-            || self.torn_tail_pos == Some(self.pos)
-    }
-
-    /// Оставил ли последний прочитанный оператор незавершённое выражение,
-    /// которое может продолжиться за границей директивы препроцессора.
-    pub(crate) fn statement_left_unterminated(&self) -> bool {
-        if self.torn_tail_pos == Some(self.pos) {
-            return true;
-        }
-        let Some(prev_pos) = self.pos.checked_sub(1) else {
-            return false;
-        };
-        let Some(prev) = self.input.kind(prev_pos) else {
-            return false;
-        };
-        if matches!(
-            prev,
-            T![Semicolon]
-                | T![Colon]
-                | T![PreEndIf]
-                | T![PreEndRegion]
-                | T![PreRegion]
-                | T![PreEndDelete]
-        ) {
-            return false;
-        }
-        let before_prev = prev_pos.checked_sub(1).and_then(|i| self.input.kind(i));
-        if is_name_after(before_prev) {
-            return true;
-        }
-        !matches!(prev, T![KwBreak] | T![KwContinue] | T![KwThen] | T![KwDo])
-            && block_word(prev, before_prev).is_none()
+    /// Находится ли парсер в точке продолжения разорванного директивой выражения.
+    pub(crate) fn at_torn_tail(&self) -> bool {
+        self.torn_tail_pos == Some(self.pos)
     }
 
     /// После последней ошибки не прочитано ни одного токена:
@@ -1076,6 +1059,7 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
+        self.unterminated_expr = false;
         self.error_custom_at_marker(m, TOO_DEEP_MESSAGE);
     }
 
