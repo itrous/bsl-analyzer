@@ -105,24 +105,57 @@ pub(crate) struct ContentRead {
     pub(crate) read: bool,
 }
 
+/// Upper bound on distinct paths tracked for direct-read invalidation so transient paths outside
+/// scanned roots (such as ephemeral symlink targets) cannot grow process memory without bound.
+const MAX_DIRECT_READS: usize = 4096;
+
 #[derive(Default)]
 struct Memory {
-    next_generation: u64,
-    entries: HashMap<PathBuf, Entry>,
-}
-
-#[derive(Clone, Copy)]
-struct Entry {
-    /// Non-zero when written or invalidated by this process; `0` for observations seeded from
-    /// SQLite so an in-process read still wins over a concurrent seed.
-    generation: u64,
-    observation: Option<Observation>,
+    /// Monotonic counter bumped on every direct read so an in-flight `content_of` never publishes
+    /// an observation captured before that read, even if `retain_listed` ran in between.
+    direct_read_epoch: u64,
+    observations: HashMap<PathBuf, Observation>,
+    /// Latest hash observed by a direct read for paths not yet backed by a matching observation.
+    /// Kept apart from `observations` so `retain_listed` from an older or narrower walk cannot
+    /// clear it and let `seed` reinstate a disproved hash.
+    direct_reads: HashMap<PathBuf, [u8; 32]>,
+    seed_blocked: bool,
 }
 
 impl Memory {
-    fn next_generation(&mut self) -> u64 {
-        self.next_generation += 1;
-        self.next_generation
+    fn record_direct_read(&mut self, canonical: &Path, read: [u8; 32], max_direct_reads: usize) {
+        self.direct_read_epoch += 1;
+        let same_remembered =
+            self.observations.get(canonical).is_some_and(|observation| observation.hash == read);
+        if !same_remembered {
+            self.observations.remove(canonical);
+        }
+        if self.seed_blocked {
+            return;
+        }
+        if same_remembered && !self.direct_reads.contains_key(canonical) {
+            return;
+        }
+        if let Some(existing) = self.direct_reads.get_mut(canonical) {
+            *existing = read;
+        } else if self.direct_reads.len() < max_direct_reads {
+            self.direct_reads.insert(canonical.to_path_buf(), read);
+        } else {
+            self.direct_reads.clear();
+            self.seed_blocked = true;
+        }
+    }
+
+    fn seed(&mut self, observations: impl IntoIterator<Item = (PathBuf, Observation)>) {
+        if self.seed_blocked {
+            return;
+        }
+        for (path, observation) in observations {
+            if self.direct_reads.get(&path).is_some_and(|read| *read != observation.hash) {
+                continue;
+            }
+            self.observations.entry(path).or_insert(observation);
+        }
     }
 }
 
@@ -147,24 +180,19 @@ fn content_of_inner(
     stat: StatIdentity,
     before_publish: impl FnOnce(),
 ) -> ContentRead {
-    let before_gen = {
+    let epoch_before = {
         let memory = super::state::lock_recover(memory());
-        match memory.entries.get(canonical) {
-            Some(entry) => {
-                if let Some(observation) =
-                    entry.observation.filter(|observation| observation.trusted_for(&stat))
-                {
-                    return ContentRead {
-                        hash: Some(observation.hash),
-                        observed_at_ns: Some(observation.observed_at_ns),
-                        text_revision: observation.text_revision,
-                        read: false,
-                    };
-                }
-                entry.generation
-            }
-            None => 0,
+        if let Some(observation) =
+            memory.observations.get(canonical).filter(|observation| observation.trusted_for(&stat))
+        {
+            return ContentRead {
+                hash: Some(observation.hash),
+                observed_at_ns: Some(observation.observed_at_ns),
+                text_revision: observation.text_revision,
+                read: false,
+            };
         }
+        memory.direct_read_epoch
     };
     // Taken before the read: a write landing during the read then falls inside the racy window
     // of this observation instead of after it.
@@ -181,32 +209,20 @@ fn content_of_inner(
                 );
             before_publish();
             let mut memory = super::state::lock_recover(memory());
-            let current_gen = memory.entries.get(canonical).map_or(0, |entry| entry.generation);
-            if current_gen == before_gen {
-                let generation = memory.next_generation();
-                memory.entries.insert(
+            if memory.direct_read_epoch == epoch_before {
+                memory.observations.insert(
                     canonical.to_path_buf(),
-                    Entry {
-                        generation,
-                        observation: Some(Observation {
-                            stat,
-                            hash,
-                            observed_at_ns,
-                            text_revision,
-                        }),
-                    },
+                    Observation { stat, hash, observed_at_ns, text_revision },
                 );
+                if let Some(slot) = memory.direct_reads.get_mut(canonical) {
+                    *slot = hash;
+                }
             } else if memory
-                .entries
+                .observations
                 .get(canonical)
-                .and_then(|entry| entry.observation)
                 .is_some_and(|observation| observation.hash != hash)
             {
-                let generation = memory.next_generation();
-                if let Some(entry) = memory.entries.get_mut(canonical) {
-                    entry.generation = generation;
-                    entry.observation = None;
-                }
+                memory.observations.remove(canonical);
             }
             ContentRead {
                 hash: Some(hash),
@@ -217,9 +233,7 @@ fn content_of_inner(
         }
         Err(_) => {
             before_publish();
-            let mut memory = super::state::lock_recover(memory());
-            let generation = memory.next_generation();
-            memory.entries.insert(canonical.to_path_buf(), Entry { generation, observation: None });
+            super::state::lock_recover(memory()).observations.remove(canonical);
             ContentRead { hash: None, observed_at_ns: None, text_revision: None, read: true }
         }
     }
@@ -230,23 +244,11 @@ fn content_of_inner(
 /// modification time leaves the remembered hash trusted, so every later walk would answer
 /// with the old bytes and disagree with that read for good.
 ///
-/// The entry stays occupied with a bumped generation rather than being removed, so neither a
-/// later [`seed`] from SQLite nor an in-flight [`content_of`] that started before this read can
-/// publish an older hash over it.
+/// The read also advances the direct-read epoch and records the observed hash separately from
+/// `observations`, so neither a later [`seed`] from SQLite nor an in-flight [`content_of`] can
+/// reinstate an older hash even if [`retain_listed`] runs in between.
 pub(crate) fn forget_if_outdated(canonical: &Path, read: &[u8; 32]) {
-    let mut memory = super::state::lock_recover(memory());
-    let generation = memory.next_generation();
-    match memory.entries.get_mut(canonical) {
-        Some(entry) => {
-            entry.generation = generation;
-            if entry.observation.is_some_and(|observation| observation.hash != *read) {
-                entry.observation = None;
-            }
-        }
-        None => {
-            memory.entries.insert(canonical.to_path_buf(), Entry { generation, observation: None });
-        }
-    }
+    super::state::lock_recover(memory()).record_direct_read(canonical, *read, MAX_DIRECT_READS);
 }
 
 /// Forget remembered files under `roots` that a complete walk of those roots did not list.
@@ -255,7 +257,7 @@ pub(crate) fn retain_listed(roots: &[PathBuf], listed: &HashSet<&Path>) {
         .iter()
         .map(|root| std::fs::canonicalize(root).unwrap_or_else(|_| root.clone()))
         .collect();
-    super::state::lock_recover(memory()).entries.retain(|path, _| {
+    super::state::lock_recover(memory()).observations.retain(|path, _| {
         listed.contains(path.as_path()) || !roots.iter().any(|root| path.starts_with(root))
     });
 }
@@ -263,29 +265,22 @@ pub(crate) fn retain_listed(roots: &[PathBuf], listed: &HashSet<&Path>) {
 /// Remember observations persisted by an earlier process. An observation already held is
 /// kept: it was taken by this process and is at least as recent.
 pub(crate) fn seed(observations: impl IntoIterator<Item = (PathBuf, Observation)>) {
-    let mut memory = super::state::lock_recover(memory());
-    for (path, observation) in observations {
-        memory
-            .entries
-            .entry(path)
-            .or_insert(Entry { generation: 0, observation: Some(observation) });
-    }
+    super::state::lock_recover(memory()).seed(observations);
 }
 
 /// Whether a hash is remembered for `canonical`.
 #[cfg(test)]
 pub(crate) fn remembers(canonical: &Path) -> bool {
-    super::state::lock_recover(memory())
-        .entries
-        .get(canonical)
-        .is_some_and(|entry| entry.observation.is_some())
+    super::state::lock_recover(memory()).observations.contains_key(canonical)
 }
 
 /// Forget everything remembered under `root`, as a restarted process would.
 #[cfg(test)]
 pub(crate) fn forget_under(root: &Path) {
     let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    super::state::lock_recover(memory()).entries.retain(|path, _| !path.starts_with(&root));
+    let mut memory = super::state::lock_recover(memory());
+    memory.observations.retain(|path, _| !path.starts_with(&root));
+    memory.direct_reads.retain(|path, _| !path.starts_with(&root));
 }
 
 #[cfg(test)]
@@ -384,5 +379,65 @@ mod tests {
         let after = content_of(&path, &path, same_stat);
         assert!(after.read, "a walk interleaved with a later direct read must not stay cached");
         assert_eq!(after.hash, first.hash);
+    }
+
+    #[test]
+    fn retain_listed_from_an_earlier_walk_does_not_undo_direct_read_invalidation() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let roots = [dir.path().canonicalize().unwrap()];
+        let earlier = project_model::SourceSet::scan(&roots);
+        let path = roots[0].join("Module.bsl");
+        let same_stat = stat(2, 1);
+
+        std::fs::write(&path, "aa").unwrap();
+        let old = *blake3::hash(b"aa").as_bytes();
+        content_of_inner(&path, &path, same_stat, || {
+            std::fs::write(&path, "bb").unwrap();
+            super::super::scan::file_fingerprint(&path).unwrap();
+            super::super::universe::file_stats_with_content_errors(&earlier, &roots);
+        });
+
+        seed([(
+            path.clone(),
+            Observation {
+                stat: same_stat,
+                hash: old,
+                observed_at_ns: 10_000_000_000,
+                text_revision: None,
+            },
+        )]);
+
+        let got = content_of(&path, &path, same_stat);
+        assert!(got.read, "neither the stale walk nor seed may reinstate the contradicted hash");
+        assert_eq!(got.hash, Some(*blake3::hash(b"bb").as_bytes()));
+    }
+
+    #[test]
+    fn direct_read_tracking_stays_bounded_and_blocks_seeding_on_overflow() {
+        let mut mem = Memory::default();
+        let a = PathBuf::from("/tmp/a.bsl");
+        let b = PathBuf::from("/tmp/b.bsl");
+        let c = PathBuf::from("/tmp/c.bsl");
+        let h1 = *blake3::hash(b"11").as_bytes();
+        let h2 = *blake3::hash(b"22").as_bytes();
+
+        mem.record_direct_read(&a, h1, 2);
+        mem.record_direct_read(&b, h1, 2);
+        assert_eq!(mem.direct_reads.len(), 2);
+
+        mem.record_direct_read(&c, h1, 2);
+        assert!(mem.direct_reads.is_empty(), "overflow clears the bounded map");
+        assert!(mem.seed_blocked);
+
+        mem.seed([(
+            a.clone(),
+            Observation {
+                stat: stat(2, 1),
+                hash: h2,
+                observed_at_ns: 10_000_000_000,
+                text_revision: None,
+            },
+        )]);
+        assert!(!mem.observations.contains_key(&a), "seeding stays blocked after overflow");
     }
 }
