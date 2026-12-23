@@ -180,21 +180,24 @@ pub(super) fn preprocessor_if(p: &mut Parser) {
         return;
     }
 
+    let incoming_torn = p.after_torn_block();
     let m = p.start();
     p.bump();
     p.enter_preproc_if();
 
     let mut any_unterminated = false;
+    let mut has_else = false;
     p.within_boundary(at_preproc_closer, |p| {
         p.within_boundary(at_then, preproc_expression);
 
         if p.expect(T![KwThen]) {
             p.mark_preproc_if_instruction_end();
+            if incoming_torn {
+                p.mark_torn_tail_pos();
+            }
         }
 
-        let start = p.token_pos();
-        preproc_content(p);
-        any_unterminated |= p.branch_left_unterminated(start);
+        any_unterminated |= preproc_content(p, incoming_torn);
 
         while p.at(T![PreElsIf]) {
             p.check_iteration_limit();
@@ -205,23 +208,26 @@ pub(super) fn preprocessor_if(p: &mut Parser) {
 
             if p.expect(T![KwThen]) {
                 p.mark_preproc_if_instruction_end();
+                if incoming_torn {
+                    p.mark_torn_tail_pos();
+                }
             }
 
-            let start = p.token_pos();
-            preproc_content(p);
-            any_unterminated |= p.branch_left_unterminated(start);
+            any_unterminated |= preproc_content(p, incoming_torn);
 
             elsif_m.complete(p, NodeKind::PreElsIfClause);
         }
 
         if p.at(T![PreElse]) {
+            has_else = true;
             let else_m = p.start();
             p.bump();
             p.mark_preproc_if_instruction_end();
+            if incoming_torn {
+                p.mark_torn_tail_pos();
+            }
 
-            let start = p.token_pos();
-            preproc_content(p);
-            any_unterminated |= p.branch_left_unterminated(start);
+            any_unterminated |= preproc_content(p, incoming_torn);
 
             else_m.complete(p, NodeKind::PreElseClause);
         }
@@ -233,7 +239,7 @@ pub(super) fn preprocessor_if(p: &mut Parser) {
     let crossed = !p.at_end() && !p.at_preproc_if_directive() && p.at_enclosing_boundary();
     if p.expect(T![PreEndIf]) {
         p.mark_preproc_if_instruction_end();
-        if any_unterminated {
+        if any_unterminated || (incoming_torn && !has_else) {
             p.mark_torn_tail_pos();
         }
     }
@@ -258,6 +264,7 @@ pub(super) fn torn_preprocessor_if(p: &mut Parser) {
     let Some(group) = p.torn_if_here() else {
         return;
     };
+    let incoming_torn = p.after_torn_block();
     let m = p.start();
     p.bump();
 
@@ -273,6 +280,9 @@ pub(super) fn torn_preprocessor_if(p: &mut Parser) {
     }
 
     p.mark_preproc_if_instruction_end();
+    if incoming_torn {
+        p.mark_torn_tail_pos();
+    }
     m.complete(p, NodeKind::PreTornIfPart);
 }
 
@@ -282,9 +292,13 @@ pub(super) fn torn_preprocessor_if_end(p: &mut Parser) {
     let Some(close) = p.close_torn_if() else {
         return;
     };
+    let unterminated = p.statement_left_unterminated();
     let m = p.start();
     p.bump_removed_until(close + 1);
     p.mark_preproc_if_instruction_end();
+    if unterminated {
+        p.mark_torn_tail_pos();
+    }
     m.complete(p, NodeKind::PreTornIfPart);
 }
 
@@ -373,7 +387,8 @@ fn at_preproc_closer(p: &Parser) -> bool {
 /// closers of whatever encloses it as well as at its own — rules inside it
 /// will not consume an enclosing closer, so a region waiting only for
 /// `#КонецЕсли` would wait for a token nothing reaches.
-fn preproc_content(p: &mut Parser) {
+fn preproc_content(p: &mut Parser, incoming_torn: bool) -> bool {
+    let mut unterminated = incoming_torn;
     while !p.at_end() && !at_preproc_closer(p) && !p.at_enclosing_boundary() {
         p.check_iteration_limit();
         if p.at_end() || at_preproc_closer(p) || p.at_enclosing_boundary() {
@@ -381,25 +396,47 @@ fn preproc_content(p: &mut Parser) {
         }
 
         match p.current() {
-            Some(T![KwAsync]) => match p.nth(1) {
-                Some(T![KwProcedure]) => items::procedure_def(p),
-                Some(T![KwFunction]) => items::function_def(p),
-                _ => p.error_unexpected(),
-            },
-            Some(T![KwProcedure]) => items::procedure_def(p),
-            Some(T![KwFunction]) => items::function_def(p),
-            Some(T![KwVar]) => items::var_declaration(p),
+            Some(T![KwAsync]) => {
+                match p.nth(1) {
+                    Some(T![KwProcedure]) => items::procedure_def(p),
+                    Some(T![KwFunction]) => items::function_def(p),
+                    _ => p.error_unexpected(),
+                }
+                unterminated = false;
+            }
+            Some(T![KwProcedure]) => {
+                items::procedure_def(p);
+                unterminated = false;
+            }
+            Some(T![KwFunction]) => {
+                items::function_def(p);
+                unterminated = false;
+            }
+            Some(T![KwVar]) => {
+                items::var_declaration(p);
+                unterminated = false;
+            }
             Some(T![PreRegion]) => preprocessor_region(p),
             Some(T![PreEndRegion]) => preprocessor_end_region(p),
-            Some(T![PreIf]) => p.nested(preprocessor_if),
+            Some(T![PreIf]) => {
+                if unterminated {
+                    p.mark_torn_tail_pos();
+                }
+                p.nested(preprocessor_if);
+                unterminated = p.after_torn_block();
+            }
             Some(T![PreDelete]) => preprocessor_delete(p),
-            Some(T![PreInsert]) => preprocessor_insert(p),
+            Some(T![PreInsert]) => {
+                preprocessor_insert(p);
+                unterminated = true;
+            }
             Some(T![AnnAtClient])
             | Some(T![AnnAtServer])
             | Some(T![AnnAtServerNoContext])
             | Some(T![AnnAtClientAtServer])
             | Some(T![AnnAtClientAtServerNoContext]) => {
                 annotated_item(p);
+                unterminated = false;
             }
             Some(T![AnnBefore])
             | Some(T![AnnAfter])
@@ -410,12 +447,15 @@ fn preproc_content(p: &mut Parser) {
             | Some(T![AnnOnMethodExtensionErrorDontWarn])
             | Some(T![AnnCustom]) => {
                 annotated_item(p);
+                unterminated = false;
             }
             _ => {
                 statements::statement(p);
+                unterminated = p.statement_left_unterminated();
             }
         }
     }
+    unterminated
 }
 
 fn preproc_expression(p: &mut Parser) {

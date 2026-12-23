@@ -9,7 +9,7 @@ pub mod token_set;
 mod torn_if;
 
 use crate::event::{Event, NodeKind};
-use crate::parser::block_words::{block_word, Block, BlockWord};
+use crate::parser::block_words::{block_word, is_name_after, Block, BlockWord};
 use crate::parser::input::{Input, Sig};
 
 const MAX_ITERATIONS: usize = 1_000_000;
@@ -842,29 +842,35 @@ impl<'a> Parser<'a> {
             || self.torn_tail_pos == Some(self.pos)
     }
 
-    /// Кончилась ли ветка `#Если`, начатая на `start`, без разделителя или
-    /// закрывателя конструкции — так, что выражение может продолжиться после
-    /// `#КонецЕсли`.
-    pub(crate) fn branch_left_unterminated(&self, start: usize) -> bool {
-        self.pos > start
-            && (self.torn_tail_pos == Some(self.pos)
-                || !matches!(
-                    self.prev_significant(),
-                    Some(
-                        T![Semicolon]
-                            | T![Colon]
-                            | T![KwBreak]
-                            | T![KwContinue]
-                            | T![KwEndIf]
-                            | T![KwEndDo]
-                            | T![KwEndTry]
-                            | T![KwEndProcedure]
-                            | T![KwEndFunction]
-                            | T![PreEndIf]
-                            | T![PreEndRegion]
-                            | T![PreRegion]
-                    )
-                ))
+    /// Оставил ли последний прочитанный оператор незавершённое выражение,
+    /// которое может продолжиться за границей директивы препроцессора.
+    pub(crate) fn statement_left_unterminated(&self) -> bool {
+        if self.torn_tail_pos == Some(self.pos) {
+            return true;
+        }
+        let Some(prev_pos) = self.pos.checked_sub(1) else {
+            return false;
+        };
+        let Some(prev) = self.input.kind(prev_pos) else {
+            return false;
+        };
+        if matches!(
+            prev,
+            T![Semicolon]
+                | T![Colon]
+                | T![PreEndIf]
+                | T![PreEndRegion]
+                | T![PreRegion]
+                | T![PreEndDelete]
+        ) {
+            return false;
+        }
+        let before_prev = prev_pos.checked_sub(1).and_then(|i| self.input.kind(i));
+        if is_name_after(before_prev) {
+            return true;
+        }
+        !matches!(prev, T![KwBreak] | T![KwContinue] | T![KwThen] | T![KwDo])
+            && block_word(prev, before_prev).is_none()
     }
 
     /// После последней ошибки не прочитано ни одного токена:
