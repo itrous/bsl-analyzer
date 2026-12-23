@@ -41,6 +41,14 @@ const MAX_CHAIN_DEPTH: u32 = 5_000;
 
 const TOO_DEEP_MESSAGE: &str = "слишком глубокая вложенность";
 
+/// How the postfix chain that began a statement ended.
+#[derive(Clone, Copy)]
+pub(crate) struct StatementChain {
+    pub(crate) end: usize,
+    pub(crate) ends_in_call: bool,
+    pub(crate) before_eq: bool,
+}
+
 pub struct Parser<'a> {
     input: Input<'a>,
     /// Позиция среди ЗНАЧИМЫХ токенов, а не среди лексем.
@@ -69,6 +77,10 @@ pub struct Parser<'a> {
     /// The torn conditional groups whose branch is being read: where the
     /// branch ends and where the group closes.
     open_torn_ifs: Vec<(usize, usize)>,
+    /// Where the statement being read began, and how the postfix chain begun
+    /// there ended: its last position, whether it ended in a call, and whether
+    /// `=` followed it.
+    statement_chain: Option<(usize, Option<StatementChain>)>,
 }
 
 impl<'a> Parser<'a> {
@@ -94,6 +106,7 @@ impl<'a> Parser<'a> {
             conditionals: std::cell::OnceCell::new(),
             closers_ahead: std::cell::OnceCell::new(),
             open_torn_ifs: Vec::new(),
+            statement_chain: None,
         }
     }
 
@@ -774,6 +787,67 @@ impl<'a> Parser<'a> {
 
     pub(crate) fn error_checkpoint(&self) -> usize {
         self.events.len()
+    }
+
+    /// Начинает следить за постфиксной цепочкой, которая начнётся здесь.
+    pub(crate) fn watch_statement_chain(&mut self) {
+        self.statement_chain = Some((self.pos, None));
+    }
+
+    /// Запоминает, чем кончилась цепочка, начатая на `start`, если за ней следят.
+    pub(crate) fn note_chain_end(&mut self, start: usize, ends_in_call: bool) {
+        let chain = StatementChain { end: self.pos, ends_in_call, before_eq: self.at(T![Eq]) };
+        if let Some((watched, end)) = &mut self.statement_chain {
+            if *watched == start {
+                *end = Some(chain);
+            }
+        }
+    }
+
+    /// Чем кончилась цепочка, за которой следили, и перестаёт за ней следить.
+    pub(crate) fn take_statement_chain(&mut self) -> Option<StatementChain> {
+        self.statement_chain.take().and_then(|(_, end)| end)
+    }
+
+    /// Прочитан ли последним токен `kind`.
+    pub(crate) fn after(&self, kind: Sig) -> bool {
+        self.pos.checked_sub(1).and_then(|prev| self.input.kind(prev)) == Some(kind)
+    }
+
+    /// Сразу перед текущим токеном кончается блок `#Вставка` или `#Удаление`.
+    pub(crate) fn after_extension_block(&self) -> bool {
+        self.after(T![PreEndInsert]) || self.after(T![PreEndDelete])
+    }
+
+    /// Сразу перед текущим токеном кончается инструкция `#Если`, `#ИначеЕсли`,
+    /// `#Иначе` или `#КонецЕсли`.
+    pub(crate) fn after_preproc_if_instruction(&self) -> bool {
+        let Some(prev) = self.pos.checked_sub(1) else {
+            return false;
+        };
+        match self.input.kind(prev) {
+            Some(T![PreElse] | T![PreEndIf]) => true,
+            // `Тогда` closes a directive only on the directive's own line.
+            Some(T![KwThen]) => {
+                let mut line_start = prev;
+                while line_start > 0 && !self.input.a_line_break_precedes(line_start) {
+                    line_start -= 1;
+                }
+                matches!(self.input.kind(line_start), Some(T![PreIf] | T![PreElsIf]))
+            }
+            _ => false,
+        }
+    }
+
+    /// После последней ошибки не прочитано ни одного токена: продолжение уже названо ею.
+    pub(crate) fn nothing_read_since_error(&self) -> bool {
+        self.events
+            .iter()
+            .rev()
+            .find(|event| {
+                matches!(event, Event::Token { .. } | Event::Error(_) | Event::ErrorWithSpan { .. })
+            })
+            .is_some_and(|event| !matches!(event, Event::Token { .. }))
     }
 
     pub(crate) fn has_error_since(&self, checkpoint: usize) -> bool {

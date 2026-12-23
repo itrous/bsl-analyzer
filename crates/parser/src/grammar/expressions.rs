@@ -185,6 +185,7 @@ fn postfix_expr(p: &mut Parser) {
 ///
 /// Provenance: `docs/legal/bsl-clean-room-slice-b3.md`, finding D10.
 fn postfix_expr_with_call_info(p: &mut Parser) -> bool {
+    let start = p.token_pos();
     let mut postfix_after_constructor = p.at(T![KwNew]);
     let Some(mut lhs) = primary_expr(p) else {
         return false;
@@ -248,7 +249,7 @@ fn postfix_expr_with_call_info(p: &mut Parser) -> bool {
                 });
                 p.expect(T![RBracket]);
                 lhs = m.complete(p, NodeKind::IndexExpr);
-                is_valid_statement = true;
+                is_valid_statement = false;
             }
             Some(T![LParen]) => {
                 let m = lhs.precede(p);
@@ -270,6 +271,7 @@ fn postfix_expr_with_call_info(p: &mut Parser) -> bool {
         }
     }
 
+    p.note_chain_end(start, is_valid_statement);
     is_valid_statement
 }
 
