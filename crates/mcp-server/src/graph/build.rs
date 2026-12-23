@@ -12238,9 +12238,10 @@ extensions = [
 
 #[cfg(test)]
 mod form_twin_tests {
+    use super::super::scan::workspace_fingerprint;
     use super::super::state::lock_recover;
     use super::super::test_support::{
-        sample_workspace, wait_ready, write, write_extension_workspace,
+        sample_workspace, seed_cache, wait_ready, write, write_extension_workspace,
     };
     use super::super::GraphState;
     use super::PublishAttemptOutcome;
@@ -12322,6 +12323,37 @@ mod form_twin_tests {
                 8,
             ),
         )
+    }
+
+    /// Starts a graph over `root` and waits until its first build is served.
+    fn started_graph(root: &Path) -> GraphState {
+        let graph = GraphState::for_workspace_with_cache(
+            root.to_path_buf(),
+            crate::cache::WorkspaceCacheLayout::for_workspace(root),
+        );
+        graph.ensure_loading();
+        wait_ready(&graph);
+        wait_for_build_to_settle(&graph);
+        graph
+    }
+
+    /// Reloads `graph` over the edited tree and compares the rows it then serves with a cold
+    /// build. A reload that falls back is right by construction: its caller rebuilds everything.
+    /// A refused one is not, the graph keeps serving the rows from before the edit.
+    fn assert_reload_matches_cold_build(graph: &GraphState, root: &Path) {
+        match graph.try_incremental_reload(root, 2, 0) {
+            PublishAttemptOutcome::Published => {}
+            PublishAttemptOutcome::FallBack => return,
+            PublishAttemptOutcome::Refused(failure) => {
+                panic!("the reload was refused: {failure:?}")
+            }
+        }
+        let cold = root.join("cold.db");
+        build(root, &cold);
+        let served = full_projection(&crate::cache::graph_db_path(root));
+        let expected = full_projection(&cold);
+        assert_eq!(served.0, expected.0, "nodes match a cold build");
+        assert_eq!(served.1, expected.1, "edges match a cold build");
     }
 
     fn write_catalog_attribute(root: &Path, name: &str, attribute: &str) {
@@ -12550,6 +12582,256 @@ mod form_twin_tests {
         compare_projection("local form replacement keeps the neighboring owner and graph edges");
         assert!(full_projection(&cold).0.iter().any(|row| row.contains("mdo/Catalog/Контрагенты")));
         assert!(full_projection(&cold).0.iter().any(|row| row.contains("ПолеКПП")));
+    }
+
+    const SERVER_BODY: &str = "CommonModules/Сервер/Ext/Module.bsl";
+
+    /// A subsystem holds the common module's object in the graph whether or not it is called.
+    fn write_subsystem_over_the_server_module(root: &Path) {
+        write(
+            root,
+            "Subsystems/Продажи.xml",
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><Subsystem uuid="00000000-0000-0000-0000-000000000025"><Properties><Name>Продажи</Name><Content><xr:Item xsi:type="xr:MDObjectRef">CommonModule.Сервер</xr:Item></Content></Properties><ChildObjects/></Subsystem></MetaDataObject>"#,
+        );
+    }
+
+    /// The file the graph on disk names as the definition of the common module.
+    fn server_module_defined_by(root: &Path) -> String {
+        Connection::open(crate::cache::graph_db_path(root))
+            .unwrap()
+            .query_row(
+                "SELECT file_path FROM nodes WHERE id = 'mdo/CommonModule/Сервер'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    /// A common module is defined by its body when there is one and by its XML otherwise. The
+    /// object keeps up with a body that is removed or comes back, and a body an extension adds
+    /// does not take the object over from the base configuration.
+    #[test]
+    fn a_common_module_node_follows_its_body() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        write_extension_workspace(root, false);
+        write_subsystem_over_the_server_module(root);
+        let xml = std::fs::read_to_string(root.join("CommonModules/Сервер.xml")).unwrap();
+        write(root, "ext/a/CommonModules/Сервер.xml", &xml);
+        let graph = started_graph(root);
+        assert_eq!(server_module_defined_by(root), SERVER_BODY);
+
+        let text = std::fs::read_to_string(root.join(SERVER_BODY)).unwrap();
+        std::fs::remove_file(root.join(SERVER_BODY)).unwrap();
+        assert_reload_matches_cold_build(&graph, root);
+        assert_eq!(server_module_defined_by(root), "CommonModules/Сервер.xml");
+
+        write(root, SERVER_BODY, &text);
+        assert_reload_matches_cold_build(&graph, root);
+        assert_eq!(server_module_defined_by(root), SERVER_BODY);
+
+        std::fs::remove_file(root.join(SERVER_BODY)).unwrap();
+        write(
+            root,
+            "ext/a/CommonModules/Сервер/Ext/Module.bsl",
+            "Процедура Дополнить() Экспорт\nКонецПроцедуры",
+        );
+        assert_reload_matches_cold_build(&graph, root);
+        assert_eq!(server_module_defined_by(root), "CommonModules/Сервер.xml");
+    }
+
+    /// A version-30 graph could keep a common module on the file that defined it before its
+    /// body appeared. The sources match its fingerprint, so only the format sends it to a
+    /// rebuild.
+    #[test]
+    fn a_version_30_graph_with_a_misplaced_common_module_is_rebuilt() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        sample_workspace(root);
+        write_subsystem_over_the_server_module(root);
+        seed_cache(root, workspace_fingerprint(root));
+        Connection::open(crate::cache::graph_db_path(root))
+            .unwrap()
+            .execute_batch(
+                "UPDATE nodes SET file_path = 'CommonModules/Сервер.xml'
+                 WHERE id = 'mdo/CommonModule/Сервер';
+                 UPDATE meta SET value = '30' WHERE key = 'schema_version';",
+            )
+            .unwrap();
+        assert_eq!(server_module_defined_by(root), "CommonModules/Сервер.xml");
+
+        let _graph = started_graph(root);
+
+        assert_eq!(server_module_defined_by(root), SERVER_BODY);
+    }
+
+    /// After a common module moves onto its XML descriptor, editing that descriptor takes the
+    /// local metadata delta path and must not duplicate incoming structural edges such as
+    /// `subsystem_membership`.
+    #[test]
+    fn editing_common_module_xml_after_body_removal_does_not_duplicate_incoming_edges() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        sample_workspace(root);
+        write_subsystem_over_the_server_module(root);
+        let graph = started_graph(root);
+
+        std::fs::remove_file(root.join(SERVER_BODY)).unwrap();
+        assert!(matches!(
+            graph.try_incremental_reload(root, 2, 0),
+            PublishAttemptOutcome::Published
+        ));
+        assert_eq!(server_module_defined_by(root), "CommonModules/Сервер.xml");
+
+        let xml_rel = "CommonModules/Сервер.xml";
+        let xml = std::fs::read_to_string(root.join(xml_rel)).unwrap();
+        write(root, xml_rel, &xml.replace("<Privileged>false", "<Privileged>true"));
+        assert!(matches!(
+            graph.try_incremental_reload(root, 3, 0),
+            PublishAttemptOutcome::Published
+        ));
+
+        let cold = root.join("cold.db");
+        build(root, &cold);
+        let served = full_projection(&crate::cache::graph_db_path(root));
+        let expected = full_projection(&cold);
+        assert_eq!(served.0, expected.0, "nodes match a cold build");
+        assert_eq!(served.1, expected.1, "edges match a cold build");
+
+        let db = Connection::open(crate::cache::graph_db_path(root)).unwrap();
+        let edge_count: i64 = db
+            .query_row(
+                "SELECT count(*) FROM edges WHERE kind = 'subsystem_membership' AND to_id = 'mdo/CommonModule/Сервер'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let degree: i64 = db
+            .query_row(
+                "SELECT degree FROM in_degree WHERE id = 'mdo/CommonModule/Сервер'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(edge_count, 1);
+        assert_eq!(degree, 1);
+    }
+
+    /// Common-module file keys come from the frozen scan snapshot rather than re-canonicalizing
+    /// live disk during SQL write, so a transient symlink swap before commit cannot point the
+    /// base node at another module's body.
+    #[cfg(unix)]
+    #[test]
+    fn common_module_file_update_uses_scanned_snapshot_key() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        write_extension_workspace(root, false);
+        write_subsystem_over_the_server_module(root);
+        let xml = std::fs::read_to_string(root.join("CommonModules/Сервер.xml")).unwrap();
+        write(root, "ext/a/CommonModules/Сервер.xml", &xml);
+        let ext_body_rel = "ext/a/CommonModules/Сервер/Ext/Module.bsl";
+        write(root, ext_body_rel, "// old\n");
+
+        let db = crate::cache::graph_db_path(root);
+        build(root, &db);
+        write(root, ext_body_rel, "// new\n");
+
+        let cache = crate::cache::WorkspaceCacheLayout::for_workspace(root);
+        let project = crate::graph::ProjectSnapshot::load_excluding(root, &cache.exclusions(root));
+        let universe = crate::graph::universe::ScannedUniverse::scan_project(&project);
+        let meta = crate::graph_db::GraphMeta {
+            revision: 2,
+            fingerprint: crate::graph_db::GraphFp::default(),
+            files: universe.files.len(),
+            built_at: "test".to_owned(),
+            publication_id: "patch-2".to_owned(),
+        };
+        let patch = crate::graph_db::compute_body_patch(
+            &project,
+            &universe,
+            &db,
+            &[root.join(ext_body_rel).canonicalize().unwrap()],
+            GRAPH_BUILD_BATCH,
+        )
+        .unwrap();
+
+        let base = root.join(SERVER_BODY);
+        let saved = root.join("saved-server-body.bsl");
+        std::fs::rename(&base, &saved).unwrap();
+        std::os::unix::fs::symlink(root.join("CommonModules/Клиент/Ext/Module.bsl"), &base)
+            .unwrap();
+        let tx = crate::graph_db::begin_body_patch(
+            &db,
+            &project,
+            &universe,
+            &patch,
+            &meta,
+            false,
+            std::time::Duration::MAX,
+        )
+        .unwrap();
+        std::fs::remove_file(&base).unwrap();
+        std::fs::rename(saved, base).unwrap();
+        tx.commit().unwrap();
+
+        assert_eq!(server_module_defined_by(root), SERVER_BODY);
+
+        // The same snapshot-key guarantee holds when reprojecting the XML descriptor after the
+        // body is removed and the descriptor is transiently retargeted during SQL write.
+        std::fs::remove_file(root.join(SERVER_BODY)).unwrap();
+        let graph = started_graph(root);
+        let xml_rel = "CommonModules/Сервер.xml";
+        let xml_text = std::fs::read_to_string(root.join(xml_rel)).unwrap();
+        write(root, xml_rel, &xml_text.replace("<Privileged>false", "<Privileged>true"));
+        drop(graph);
+
+        let project = crate::graph::ProjectSnapshot::load_excluding(root, &cache.exclusions(root));
+        let universe = crate::graph::universe::ScannedUniverse::scan_project(&project);
+        let xml_abs = root.join(xml_rel).canonicalize().unwrap();
+        let xml_paths = std::slice::from_ref(&xml_abs);
+        let (owners, forms) =
+            crate::graph_db::local_metadata_delta(&project, &universe, &db, xml_paths)
+                .unwrap()
+                .unwrap();
+        let xml_hash = crate::graph::scan::xml_semantic_hash_file(&xml_abs)
+            .map(|h| u64::from_le_bytes(h[..8].try_into().unwrap()));
+        let xml_patch = crate::graph_db::compute_body_patch_with_metadata(
+            &project,
+            &universe,
+            &db,
+            &[],
+            xml_paths,
+            &owners,
+            &forms,
+            &[(xml_abs.clone(), xml_hash)],
+            GRAPH_BUILD_BATCH,
+        )
+        .unwrap();
+        let saved_xml = root.join("saved-server-xml.xml");
+        std::fs::rename(&xml_abs, &saved_xml).unwrap();
+        std::os::unix::fs::symlink(root.join("CommonModules/Клиент.xml"), &xml_abs).unwrap();
+        let xml_meta = crate::graph_db::GraphMeta {
+            revision: 3,
+            fingerprint: crate::graph_db::GraphFp::default(),
+            files: universe.files.len(),
+            built_at: "test".to_owned(),
+            publication_id: "patch-3".to_owned(),
+        };
+        let xml_tx = crate::graph_db::begin_body_patch(
+            &db,
+            &project,
+            &universe,
+            &xml_patch,
+            &xml_meta,
+            false,
+            std::time::Duration::MAX,
+        )
+        .unwrap();
+        std::fs::remove_file(&xml_abs).unwrap();
+        std::fs::rename(saved_xml, &xml_abs).unwrap();
+        xml_tx.commit().unwrap();
+
+        assert_eq!(server_module_defined_by(root), xml_rel);
     }
 
     #[test]
