@@ -276,13 +276,19 @@ fn content_of_inner(
                 if let Some(slot) = memory.direct_reads.get_mut(canonical) {
                     *slot = Some(hash);
                 }
-            } else if memory
-                .observations
-                .get(canonical)
-                .is_some_and(|observation| observation.hash != hash)
-            {
-                memory.observations.remove(canonical);
-                memory.record_seed_guard(canonical, None, MAX_DIRECT_READS);
+            } else {
+                let contradicted = memory
+                    .observations
+                    .get(canonical)
+                    .is_some_and(|observation| observation.hash != hash);
+                if contradicted {
+                    memory.observations.remove(canonical);
+                    memory.record_seed_guard(canonical, None, MAX_DIRECT_READS);
+                } else if !memory.observations.contains_key(canonical)
+                    && !memory.direct_reads.contains_key(canonical)
+                {
+                    memory.record_seed_guard(canonical, None, MAX_DIRECT_READS);
+                }
             }
             ContentRead {
                 hash: Some(hash),
@@ -589,5 +595,33 @@ mod tests {
 
         let got = content_of(&path, &path, same_stat);
         assert_eq!(got.hash, Some(*blake3::hash(b"bb").as_bytes()));
+    }
+
+    #[test]
+    fn overlapping_walks_cleared_by_retain_listed_still_block_stale_seed() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let roots = [dir.path().canonicalize().unwrap()];
+        let path = roots[0].join("Module.bsl");
+        let same_stat = stat(2, 1);
+
+        std::fs::write(&path, "bb").unwrap();
+        let fresh = content_of_inner(&path, &path, same_stat, || {
+            assert!(content_of(&path, &path, same_stat).read);
+            retain_listed(&roots, &HashSet::new());
+        });
+
+        seed([(
+            path.clone(),
+            Observation {
+                stat: same_stat,
+                hash: *blake3::hash(b"aa").as_bytes(),
+                observed_at_ns: 10_000_000_000,
+                text_revision: None,
+            },
+        )]);
+
+        let got = content_of(&path, &path, same_stat);
+        assert!(got.read);
+        assert_eq!(got.hash, fresh.hash);
     }
 }
