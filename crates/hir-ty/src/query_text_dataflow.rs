@@ -600,7 +600,8 @@ pub fn query_literal_flow_facts(
         }
     }
 
-    let mut compilations = infer.text_flow().compilations(body, infer.owner());
+    let mut compilations =
+        infer.text_flow().compilations(body, infer.owner(), infer.implicit_locals());
     if compilations.is_empty() {
         compilations.push(crate::infer::TextCompilation::default());
     }
