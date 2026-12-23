@@ -756,6 +756,71 @@ pub fn module_call_summary_query<'db>(
     ))
 }
 
+/// Manager collections shadowed by the typed main attribute's owner object or register
+/// on an ordinary form (`FormType::Ordinary`), resolved lazily via `ConfigsDatabase`.
+///
+/// Ordinary forms expose their main object/register members as bare names, while
+/// `ModuleMetadata.mdo` is intentionally empty for `FormModule`; resolving the owner
+/// here keeps both `resolved_module_summary_query` and `resolve_summary_via_index` aligned.
+pub(crate) fn ordinary_form_main_manager_shadows(
+    db: &dyn crate::configs::ConfigsDatabase,
+    module_id: ModuleId,
+) -> FxHashSet<crate::body::ManagerType> {
+    let mut shadows = FxHashSet::default();
+    let meta = db.module_metadata(module_id);
+    if meta.module_type != bsl_metadata::ModuleType::FormModule {
+        return shadows;
+    }
+    let Some(form) = meta.form.as_deref().filter(|form| form.is_ordinary()) else {
+        return shadows;
+    };
+    let Some(main_attr) = form.main_attribute() else {
+        return shadows;
+    };
+    let record = |name: &str| {
+        if let Some(mt) = crate::body::ManagerType::from_name(name) {
+            shadows.insert(mt);
+        }
+    };
+    match &main_attr.attr_type {
+        bsl_metadata::AttributeType::Ref { mdo_type, name }
+            if crate::ty::MetadataKind::object_kind_for(*mdo_type).is_some() =>
+        {
+            if let Some(mdo) = db.resolve_metadata_object(module_id.file_id, *mdo_type, name) {
+                crate::call_graph::for_each_mdo_member_name(&mdo, record);
+            }
+        }
+        bsl_metadata::AttributeType::Ref { mdo_type, name }
+            if crate::ty::MetadataKind::record_set_kind_for(*mdo_type).is_some() =>
+        {
+            if let Some(reg) = db.resolve_register(module_id.file_id, *mdo_type, name) {
+                crate::call_graph::for_each_register_member_name(&reg, record);
+            }
+        }
+        bsl_metadata::AttributeType::InformationRegisterRecordManager { name } => {
+            if let Some(reg) =
+                db.resolve_register(module_id.file_id, MdoType::InformationRegister, name)
+            {
+                crate::call_graph::for_each_register_member_name(&reg, record);
+            }
+        }
+        _ => {}
+    }
+    shadows
+}
+
+pub(crate) fn is_no_context_caller(
+    summary: &crate::call_graph::ModuleCallSummary,
+    caller: crate::call_graph::CallerId,
+) -> bool {
+    match caller {
+        crate::call_graph::CallerId::Method(local_id) => {
+            summary.methods.iter().any(|m| m.local_id == local_id && m.dispatch.no_context)
+        }
+        crate::call_graph::CallerId::ModuleCode => false,
+    }
+}
+
 #[salsa::tracked(
     lru = 256,
     heap_size = heap_estimate::resolved_module_summary_heap,
@@ -775,6 +840,7 @@ pub fn resolved_module_summary_query<'db>(
 
     let summary = db.module_call_summary(module_id);
     let resolver = crate::resolver::Resolver::with_workspace_scope(module_id);
+    let mut ordinary_shadows: Option<FxHashSet<crate::body::ManagerType>> = None;
 
     let mut edges = Vec::with_capacity(summary.call_edges.len());
     for edge in &summary.call_edges {
@@ -837,15 +903,23 @@ pub fn resolved_module_summary_query<'db>(
                     manager_edge_kind(*manager_type, method_name.as_str()),
                 ),
             },
-            // A bare `Справочники.X` reference (no method) touches the object.
-            CallTarget::ManagerAccess { manager_type, object_name, method_name: None } => (
-                ResolvedTarget::Mdo {
-                    mdo_type: manager_type.to_mdo_type(),
-                    object_name: object_name.clone(),
-                },
-                EdgeProvenance::Inferred,
-                EdgeKind::ManagerAccess,
-            ),
+            // A bare `Справочники.X` reference (no method) touches the object, unless
+            // shadowed by the typed main attribute's owner on an ordinary form.
+            CallTarget::ManagerAccess { manager_type, object_name, method_name: None } => {
+                let shadows = ordinary_shadows
+                    .get_or_insert_with(|| ordinary_form_main_manager_shadows(db, module_id));
+                if shadows.contains(manager_type) && !is_no_context_caller(&summary, edge.caller) {
+                    continue;
+                }
+                (
+                    ResolvedTarget::Mdo {
+                        mdo_type: manager_type.to_mdo_type(),
+                        object_name: object_name.clone(),
+                    },
+                    EdgeProvenance::Inferred,
+                    EdgeKind::ManagerAccess,
+                )
+            }
             // A `Движения.<Регистр>` movement touch: resolve the register name to its
             // metadata type from config. The edge is about the register object it touches.
             CallTarget::RegisterMovement { register_name } => {

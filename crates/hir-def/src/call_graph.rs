@@ -979,8 +979,13 @@ pub(crate) fn extract_call_summary_with_cancellation(
     let mut binds_computed_callback = false;
 
     let module_var_scopes = module_bodies.module_var_scopes();
-    let manager_module_scopes =
+    let (module_manager_scopes, form_manager_scopes) =
         merge_implicit_manager_shadows(module_var_scopes, &methods, module_bodies, module_metadata);
+    let no_context_methods: FxHashSet<MethodKey> = if form_manager_scopes.is_some() {
+        methods.iter().filter(|m| m.dispatch.no_context).map(|m| m.local_id).collect()
+    } else {
+        FxHashSet::default()
+    };
 
     // Bodies come in item order, which is deterministic.
     for (local_id, lower_result) in module_bodies.iter_lower_results() {
@@ -1006,12 +1011,16 @@ pub(crate) fn extract_call_summary_with_cancellation(
             &mut binds_computed_callback,
             cancel,
         );
+        let manager_scopes = match &form_manager_scopes {
+            Some(form_scopes) if !no_context_methods.contains(&local_id) => form_scopes,
+            _ => module_manager_scopes.as_ref(),
+        };
         collect_bare_manager_refs(
             lower_result.body(),
             lower_result.source_map(),
             CallerId::Method(local_id),
             module_bodies.method_env_scope(local_id),
-            &manager_module_scopes,
+            manager_scopes,
             &mut call_edges,
         );
     }
@@ -1039,12 +1048,13 @@ pub(crate) fn extract_call_summary_with_cancellation(
             &mut binds_computed_callback,
             cancel,
         );
+        let manager_scopes = form_manager_scopes.as_ref().unwrap_or(module_manager_scopes.as_ref());
         collect_bare_manager_refs(
             module_code.body(),
             module_code.source_map(),
             CallerId::ModuleCode,
             crate::common_module_ref::EnvScope::all(),
-            &manager_module_scopes,
+            manager_scopes,
             &mut call_edges,
         );
     }
@@ -2905,77 +2915,121 @@ fn extract_set_action_reg(
     Some(SetActionReg { caller, handler_name: Name::new(&handler_name), range })
 }
 
+pub(crate) fn for_each_mdo_member_name(
+    mdo: &bsl_metadata::MetadataObject,
+    mut record: impl FnMut(&str),
+) {
+    for attr in &mdo.attributes {
+        record(&attr.name);
+        if let Some(en) = attr.name_en.as_deref().filter(|s| !s.is_empty()) {
+            record(en);
+        }
+    }
+    for ts in &mdo.tabular_sections {
+        record(ts.name());
+        if let Some(en) = ts.name_en().filter(|s| !s.is_empty()) {
+            record(en);
+        }
+    }
+    for ca in &mdo.common_attributes {
+        record(&ca.name);
+    }
+    for sep in &mdo.independent_separators {
+        record(&sep.name);
+    }
+}
+
+pub(crate) fn for_each_register_member_name(
+    register: &bsl_metadata::Register,
+    mut record: impl FnMut(&str),
+) {
+    for dim in register.dimensions() {
+        record(dim.name());
+    }
+    for res in register.resources() {
+        record(res.name());
+        if let Some(en) = res.name_en().filter(|s| !s.is_empty()) {
+            record(en);
+        }
+    }
+    for attr in register.attributes() {
+        record(attr.name());
+        if let Some(en) = attr.name_en().filter(|s| !s.is_empty()) {
+            record(en);
+        }
+    }
+    for ca in register.common_attributes() {
+        record(&ca.name);
+    }
+}
+
+type VarScopeMap = FxHashMap<NormName, crate::common_module_ref::EnvScope>;
+
 /// Module-level variable scopes extended with manager-collection names owned by the
-/// module's own surface (local methods in their `#Если` scope, form attributes, or
-/// implicit object/value-manager members). Borrows `module_var_scopes` with zero
-/// allocation in the common case where no member shares a manager-collection name.
+/// module's own surface (local methods in their `#Если` scope, and implicit members of
+/// `ObjectModule`, `ValueManagerModule`, `RecordSetModule`). For a `FormModule`, returns
+/// a separate second map carrying `form.attributes` so methods annotated `*БезКонтекста`
+/// (which have no form context) use only the first map.
+///
+/// Borrows `module_var_scopes` with zero allocation when no member shares a collection name.
 fn merge_implicit_manager_shadows<'a>(
-    module_var_scopes: &'a FxHashMap<NormName, crate::common_module_ref::EnvScope>,
+    module_var_scopes: &'a VarScopeMap,
     local_methods: &[MethodSummary],
     module_bodies: &ModuleBodies,
     module_metadata: Option<&crate::ModuleMetadata>,
-) -> std::borrow::Cow<'a, FxHashMap<NormName, crate::common_module_ref::EnvScope>> {
+) -> (std::borrow::Cow<'a, VarScopeMap>, Option<VarScopeMap>) {
     use crate::common_module_ref::EnvScope;
 
-    let mut merged = std::borrow::Cow::Borrowed(module_var_scopes);
+    let mut module_scopes = std::borrow::Cow::Borrowed(module_var_scopes);
+    let record_into = |map: &mut FxHashMap<NormName, EnvScope>, name: &str, env: EnvScope| {
+        map.entry(NormName::intern(name)).and_modify(|e| *e = e.union(env)).or_insert(env);
+    };
     let mut record = |name: &str, env: EnvScope| {
         if ManagerType::from_name(name).is_some() {
-            merged
-                .to_mut()
-                .entry(NormName::intern(name))
-                .and_modify(|e| *e = e.union(env))
-                .or_insert(env);
+            record_into(module_scopes.to_mut(), name, env);
         }
     };
     for method in local_methods {
         record(method.name.as_str(), module_bodies.method_env_scope(method.local_id));
     }
     let Some(meta) = module_metadata else {
-        return merged;
+        return (module_scopes, None);
     };
-    let record_mdo = |mdo: &bsl_metadata::MetadataObject,
-                      record: &mut dyn FnMut(&str, EnvScope)| {
-        for attr in &mdo.attributes {
-            record(&attr.name, EnvScope::all());
-        }
-        for ts in &mdo.tabular_sections {
-            record(ts.name(), EnvScope::all());
-        }
-        for ca in &mdo.common_attributes {
-            record(&ca.name, EnvScope::all());
-        }
-        for sep in &mdo.independent_separators {
-            record(&sep.name, EnvScope::all());
-        }
-    };
+    let mut form_scopes: Option<FxHashMap<NormName, EnvScope>> = None;
     match meta.module_type {
         bsl_metadata::ModuleType::FormModule => {
             if let Some(form) = &meta.form {
                 for attr in &form.attributes {
-                    record(&attr.name, EnvScope::all());
-                }
-                if form.is_ordinary() {
-                    if let Some(mdo) = &meta.mdo {
-                        record_mdo(mdo, &mut record);
+                    if ManagerType::from_name(&attr.name).is_some() {
+                        let map = form_scopes.get_or_insert_with(|| module_scopes.as_ref().clone());
+                        record_into(map, &attr.name, EnvScope::all());
                     }
                 }
             }
         }
         bsl_metadata::ModuleType::ObjectModule => {
             if let Some(mdo) = &meta.mdo {
-                record_mdo(mdo, &mut record);
+                for_each_mdo_member_name(mdo, |name| record(name, EnvScope::all()));
             }
         }
         bsl_metadata::ModuleType::ValueManagerModule => {
             if let Some(mdo) = &meta.mdo {
+                for ca in &mdo.common_attributes {
+                    record(&ca.name, EnvScope::all());
+                }
                 for sep in &mdo.independent_separators {
                     record(&sep.name, EnvScope::all());
                 }
             }
         }
+        bsl_metadata::ModuleType::RecordSetModule => {
+            if let Some(register) = &meta.register {
+                for_each_register_member_name(register, |name| record(name, EnvScope::all()));
+            }
+        }
         _ => {}
     }
-    merged
+    (module_scopes, form_scopes)
 }
 
 /// References to a metadata object through its manager that call no manager method:
@@ -5522,6 +5576,88 @@ EndProcedure
                 .iter()
                 .any(|e| matches!(&e.target, CallTarget::ManagerAccess { method_name: None, .. })),
             "object attribute must NOT shadow bare manager ref in ManagerModule"
+        );
+
+        // No-context form methods cannot see form attributes, so the global manager link stays.
+        let no_ctx_code = "\
+&НаСервереБезКонтекста
+Процедура БезКонтекста()
+    Х = Перечисления.ВидыТочекМаршрута.Действие;
+КонецПроцедуры
+
+&НаКлиентеНаСервереБезКонтекста
+Процедура КлиентСерверБезКонтекста()
+    Х = Перечисления.ВидыТочекМаршрута.Действие;
+КонецПроцедуры
+";
+        let no_ctx_parse = parser::parse(no_ctx_code);
+        let no_ctx_summary = extract_call_summary_with_cancellation(
+            &ItemTree::from_parse(&no_ctx_parse),
+            &ModuleBodies::from_parse(&no_ctx_parse),
+            &[],
+            Some(&form_meta),
+            &mut || {},
+        );
+        let no_ctx_count = no_ctx_summary
+            .call_edges
+            .iter()
+            .filter(|e| matches!(&e.target, CallTarget::ManagerAccess { method_name: None, .. }))
+            .count();
+        assert_eq!(no_ctx_count, 2, "no-context form methods must keep global manager links");
+
+        // Constant ValueManagerModule: common_attributes (visible separators) shadow globals.
+        let val_code = "Процедура Тест()\n    Х = Документы.Код;\nКонецПроцедуры\n";
+        let val_parse = parser::parse(val_code);
+        let val_tree = ItemTree::from_parse(&val_parse);
+        let val_bodies = ModuleBodies::from_parse(&val_parse);
+        let mut const_mdo = bsl_metadata::MetadataObject::new(bsl_metadata::MdoType::Constant, "К");
+        const_mdo.common_attributes.push(bsl_metadata::common_attribute::CommonAttributeField {
+            name: "Документы".into(),
+            attr_type: bsl_metadata::AttributeType::Unknown,
+            separator: true,
+        });
+        let val_meta = crate::ModuleMetadata {
+            mdo: Some(std::sync::Arc::new(const_mdo)),
+            ..crate::ModuleMetadata::unknown(bsl_metadata::ModuleType::ValueManagerModule)
+        };
+        let val_summary = extract_call_summary_with_cancellation(
+            &val_tree,
+            &val_bodies,
+            &[],
+            Some(&val_meta),
+            &mut || {},
+        );
+        assert!(
+            !val_summary
+                .call_edges
+                .iter()
+                .any(|e| matches!(&e.target, CallTarget::ManagerAccess { method_name: None, .. })),
+            "visible separator in ValueManagerModule must shadow bare manager ref"
+        );
+
+        // RecordSetModule: register dimensions/attributes/resources/common_attributes shadow globals.
+        let reg = bsl_metadata::Register::builder()
+            .name("Регистр1")
+            .mdo_type(bsl_metadata::MdoType::InformationRegister)
+            .dimensions(vec![bsl_metadata::Dimension::builder().name("Документы").build()])
+            .build();
+        let reg_meta = crate::ModuleMetadata {
+            register: Some(std::sync::Arc::new(reg)),
+            ..crate::ModuleMetadata::unknown(bsl_metadata::ModuleType::RecordSetModule)
+        };
+        let reg_summary = extract_call_summary_with_cancellation(
+            &val_tree,
+            &val_bodies,
+            &[],
+            Some(&reg_meta),
+            &mut || {},
+        );
+        assert!(
+            !reg_summary
+                .call_edges
+                .iter()
+                .any(|e| matches!(&e.target, CallTarget::ManagerAccess { method_name: None, .. })),
+            "register dimension in RecordSetModule must shadow bare manager ref"
         );
     }
 
