@@ -809,6 +809,16 @@ impl<'a> Parser<'a> {
         self.statement_chain.take().and_then(|(_, end)| end)
     }
 
+    /// Прочитан ли последним токен `kind`.
+    pub(crate) fn after(&self, kind: Sig) -> bool {
+        self.pos.checked_sub(1).and_then(|prev| self.input.kind(prev)) == Some(kind)
+    }
+
+    /// Сразу перед текущим токеном кончается блок `#Вставка` или `#Удаление`.
+    pub(crate) fn after_extension_block(&self) -> bool {
+        self.after(T![PreEndInsert]) || self.after(T![PreEndDelete])
+    }
+
     /// Сразу перед текущим токеном кончается инструкция `#Если`, `#ИначеЕсли`,
     /// `#Иначе` или `#КонецЕсли`.
     pub(crate) fn after_preproc_if_instruction(&self) -> bool {

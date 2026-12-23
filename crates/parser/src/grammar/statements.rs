@@ -82,9 +82,10 @@ pub fn statement(p: &mut Parser) -> bool {
                 let is_await_or_new = p.at(T![KwAwait]) || p.at(T![KwNew]);
                 // The platform applies `#Если` to the text, so a sign that opens a
                 // line right after a directive continues an expression the
-                // directive tore apart.
-                let continues_torn_expression =
-                    (p.at(T![Plus]) || p.at(T![Minus])) && p.after_preproc_if_instruction();
+                // directive tore apart. So does whatever follows a block of
+                // `#Вставка` or `#Удаление`: what the block ends in is not read here.
+                let continues_torn_expression = p.after_extension_block()
+                    || ((p.at(T![Plus]) || p.at(T![Minus])) && p.after_preproc_if_instruction());
                 p.watch_statement_chain();
                 expressions::expression(p);
                 let chain = p.take_statement_chain();
@@ -494,8 +495,11 @@ fn remove_handler_stmt(p: &mut Parser) {
 
 fn assignment_or_call(p: &mut Parser) -> bool {
     let m = p.start();
+    let after_extension_block = p.after_extension_block();
 
-    let is_valid_stmt = expressions::postfix_expression_for_assignment(p);
+    let is_valid_stmt = expressions::postfix_expression_for_assignment(p)
+        // The rest of an expression begun inside the block, see `statement`.
+        || (after_extension_block && p.after(T![RBracket]));
 
     if p.eat(T![Eq]) {
         expressions::expression(p);

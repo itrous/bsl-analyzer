@@ -253,7 +253,8 @@ fn an_expression_that_is_not_a_call_is_not_a_statement() {
         parse.syntax_node().descendants().filter(|n| n.kind() == SyntaxKind::RETURN_STMT).count();
     assert_eq!(return_stmts, 1, "следующий оператор потерян");
 
-    for statement in ["1 + А;", "\"стр\";", "Истина;", "(А);", "-А;", "?(А, Б, 1);", "А[1];"]
+    for statement in
+        ["1 + А;", "\"стр\";", "Истина;", "(А);", "-А;", "?(А, Б, 1);", "А[1];", "(А).Б() + 1;"]
     {
         let input = format!("Процедура П()\n\t{statement}\n\tА = 1;\nКонецПроцедуры");
         assert_eq!(messages(&input, true), ["Ожидался вызов или присваивание"], "{statement}");
@@ -274,6 +275,7 @@ fn a_sign_after_a_preprocessor_instruction_continues_the_expression() {
     for input in [
         "Процедура П(Б, Г, Е)\n\t#Если Клиент Тогда\n\t\tА = Б\n\t#Иначе\n\t\tА = Г\n\t#КонецЕсли\n\t+ Е;\nКонецПроцедуры",
         "Процедура П()\n\tСтрока = \"А\";\n\t#Если Сервер Тогда\n\t- 1;\n\t#КонецЕсли\nКонецПроцедуры",
+        "Процедура П()\n\tСтрока = \"А\";\n\t#Если Сервер Тогда\n\t- 1;\n\t#ИначеЕсли Клиент Тогда\n\t- 2;\n\t#Иначе\n\t- 3;\n\t#КонецЕсли\nКонецПроцедуры",
     ] {
         assert!(messages(input, true).is_empty(), "{input}: {:?}", messages(input, true));
     }
@@ -287,6 +289,42 @@ fn a_sign_after_a_preprocessor_instruction_continues_the_expression() {
     }
 }
 
+/// Платформа применяет `#Вставка` и `#Удаление` к тексту, и хвост выражения,
+/// начатого во вставке, стоит после закрывающего маркера. Это собираемый код:
+/// ошибка была бы ложной, каким бы блоком цепочка ни кончалась.
+#[test]
+fn the_tail_after_an_extension_block_continues_the_expression() {
+    for [insert, end_insert, delete, end_delete] in [
+        ["#Вставка", "#КонецВставки", "#Удаление", "#КонецУдаления"],
+        ["#Insert", "#EndInsert", "#Delete", "#EndDelete"],
+    ] {
+        for (head, tail) in [
+            ("Текст = \"новое\"", "+ Символы.ПС;"),
+            ("Число = Б", "- 1;"),
+            ("Текст = \"новое\"", "\"хвост\";"),
+            ("Текст = Метод", "(А);"),
+            ("Текст = Префикс +", "Части[0];"),
+        ] {
+            let inserted = format!("\t{insert}\n\t{head}\n\t{end_insert}\n");
+            let deleted = format!("\t{delete}\n\tТекст = \"старое\";\n\t{end_delete}\n");
+            for blocks in
+                [inserted.clone(), format!("{deleted}{inserted}"), format!("{inserted}{deleted}")]
+            {
+                let input = format!("Функция Ф()\n{blocks}\t{tail}\nКонецФункции");
+                assert!(messages(&input, true).is_empty(), "{input}: {:?}", messages(&input, true));
+            }
+        }
+
+        // Прощается только то, что стоит сразу за блоком, и не одинокое имя.
+        for tail in ["А = 1;\n\t+ \"б\";", "А = 1;\n\tЧасти[0];", "Опечатка;"] {
+            let input = format!(
+                "Процедура П()\n\t{insert}\n\tБ = 1;\n\t{end_insert}\n\t{tail}\nКонецПроцедуры"
+            );
+            assert_eq!(messages(&input, true), ["Ожидался вызов или присваивание"], "{input}");
+        }
+    }
+}
+
 /// Хвост выражения, начало которого уже названо ошибкой, второй ошибки не даёт.
 #[test]
 fn the_tail_of_a_reported_statement_is_not_reported_again() {
@@ -294,10 +332,11 @@ fn the_tail_of_a_reported_statement_is_not_reported_again() {
     assert_eq!(messages(input, true), ["Ожидался вызов или присваивание"]);
 }
 
-/// Вызов, `Ждать` и конструктор остаются операторами, как и раньше.
+/// Вызов, `Ждать`, конструктор и присваивание с целью в скобках остаются
+/// операторами, как и раньше.
 #[test]
 fn calls_and_await_stay_statements() {
-    let input = "Асинх Процедура П()\n\tА();\n\tА.Б();\n\tА[1].Б();\n\tЖдать А();\n\tЖдать Обещание;\n\tНовый ОписаниеОповещения(\"Ф\", ЭтотОбъект);\nКонецПроцедуры";
+    let input = "Асинх Процедура П()\n\tА();\n\tА.Б();\n\tА[1].Б();\n\tЖдать А();\n\tЖдать Обещание;\n\tНовый ОписаниеОповещения(\"Ф\", ЭтотОбъект);\n\t(А) = 1;\nКонецПроцедуры";
     assert!(messages(input, true).is_empty(), "{:?}", messages(input, true));
 }
 
