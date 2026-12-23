@@ -76,6 +76,24 @@ pub struct MethodDecl {
     pub return_type_ref: Option<TypeRef>,
 }
 
+impl MethodDecl {
+    /// Whether this declaration is not dropped by a preprocessor contradiction and can compile in
+    /// at least one `(env, server)` mode reachable by a caller with the given masks.
+    pub fn is_reachable_in(
+        &self,
+        possible_env: EnvFlags,
+        possible_server_true: EnvFlags,
+        possible_server_false: EnvFlags,
+    ) -> bool {
+        !self.preproc_contradiction
+            && (possible_env.is_empty()
+                || (self.preproc_env | self.preproc_undecided).intersects(possible_env))
+            && ((possible_server_true.is_empty() && possible_server_false.is_empty())
+                || self.preproc_server_true.intersects(possible_server_true)
+                || self.preproc_server_false.intersects(possible_server_false))
+    }
+}
+
 /// A module variable as its readers see it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VariableDecl {

@@ -3174,12 +3174,11 @@ impl<'db> InferenceContext<'db> {
     /// Whether `decl` is not dropped by a preprocessor contradiction and can compile in at least
     /// one `(env, server)` mode reachable by the current statement.
     fn is_method_reachable_here(&self, decl: &hir_def::module_interface::MethodDecl) -> bool {
-        !decl.preproc_contradiction
-            && (self.possible_env.is_empty()
-                || (decl.preproc_env | decl.preproc_undecided).intersects(self.possible_env))
-            && ((self.possible_server_true.is_empty() && self.possible_server_false.is_empty())
-                || decl.preproc_server_true.intersects(self.possible_server_true)
-                || decl.preproc_server_false.intersects(self.possible_server_false))
+        decl.is_reachable_in(
+            self.possible_env,
+            self.possible_server_true,
+            self.possible_server_false,
+        )
     }
 
     /// All declarations of `name` in this module (or its effective extension / weaving base)
