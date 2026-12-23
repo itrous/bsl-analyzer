@@ -2126,25 +2126,29 @@ impl InferOwnerResult {
         }
     }
 
-    /// Whether inference resolved the bare call at `call_range` to a user method declared in
-    /// `module`, respecting enclosing `#Если` branches and module compilation modes.
-    pub fn call_resolves_to_local_method(
+    /// Callee ranges in this body whose call resolved to a user method, paired with that
+    /// method's declaring module.
+    pub fn user_call_modules(
         &self,
         source_map: &hir_def::BodySourceMap,
-        call_range: hir_def::LocalRange,
-        module: hir_def::ModuleId,
-    ) -> bool {
-        self.call_arg_bindings().iter().any(|binding| {
-            source_map.expr_range(binding.call_expr).is_some_and(|expr_range| {
-                expr_range.start() == call_range.start() && call_range.contains_range(expr_range)
-            }) && binding.candidate.candidates.as_slice().iter().any(|sig| {
-                matches!(
-                    sig.id,
-                    crate::call_resolution::CandidateId::User { method, .. }
-                        if hir_def::MethodId::from(method).module == module
-                )
-            })
-        })
+    ) -> FxHashMap<hir_def::LocalRange, hir_def::ModuleId> {
+        let mut out = FxHashMap::default();
+        for binding in self.call_arg_bindings() {
+            let Some(range) = source_map.expr_range(binding.call_expr) else {
+                continue;
+            };
+            if let Some(module) =
+                binding.candidate.candidates.as_slice().iter().find_map(|sig| match sig.id {
+                    crate::call_resolution::CandidateId::User { method, .. } => {
+                        Some(hir_def::MethodId::from(method).module)
+                    }
+                    _ => None,
+                })
+            {
+                out.insert(range, module);
+            }
+        }
+        out
     }
 
     pub fn uncompiled_stmts(&self) -> &[StmtId] {
@@ -3196,7 +3200,6 @@ impl<'db> InferenceContext<'db> {
     /// one `(env, server)` mode reachable by the current statement.
     fn is_method_reachable_here(&self, decl: &hir_def::module_interface::MethodDecl) -> bool {
         !decl.preproc_contradiction
-            && !self.in_dead_mode
             && (self.possible_env.is_empty()
                 || (decl.preproc_env | decl.preproc_undecided).intersects(self.possible_env))
             && ((self.possible_server_true.is_empty() && self.possible_server_false.is_empty())

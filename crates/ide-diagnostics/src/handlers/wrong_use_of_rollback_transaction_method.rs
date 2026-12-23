@@ -25,10 +25,14 @@ pub fn from_hir(
     ctx: &BodyContext,
 ) -> Option<Diagnostic<LocalRange>> {
     // A module's own method with this name hides the platform one when it compiles at the call.
-    if ctx.interface_method_named(&Name::new(method_name)).is_some()
-        && ctx.infer().call_resolves_to_local_method(ctx.source_map(), range, ctx.module_id())
-    {
-        return None;
+    if let Some(first) = ctx.interface_method_named(&Name::new(method_name)) {
+        if first_ident_range_in(ctx.root(), range).is_some_and(|callee_range| {
+            ctx.user_call_modules().get(&callee_range).is_some_and(|&target_module| {
+                target_module == ctx.module_id() || target_module == first.id.module
+            })
+        }) {
+            return None;
+        }
     }
 
     crate::simple_hir_diagnostic(
@@ -37,6 +41,15 @@ pub fn from_hir(
         range,
         ctx,
     )
+}
+
+fn first_ident_range_in(root: &syntax::SyntaxNode, range: LocalRange) -> Option<LocalRange> {
+    let span = range.in_root();
+    let first = root.token_at_offset(span.start()).right_biased()?;
+    std::iter::successors(Some(first), |token| token.next_token())
+        .take_while(|token| token.text_range().start() < span.end())
+        .find(|token| token.kind() == syntax::SyntaxKind::IDENT)
+        .map(|token| LocalRange::of_detached_node(token.text_range()))
 }
 
 #[cfg(test)]
@@ -366,7 +379,54 @@ mod tests {
     }
 
     #[test]
-    fn test_rollback_in_contradictory_branch_is_not_hidden_by_other_branch_procedure() {
+    fn test_await_own_procedure_is_silent() {
+        check_diagnostics_snapshot_for(
+            r#"Асинх Функция ОтменитьТранзакцию()
+    Возврат Истина;
+КонецФункции
+
+Асинх Процедура Тест()
+    Попытка
+        Действие();
+    Исключение
+        Текст = ОписаниеОшибки();
+        Ждать ОтменитьТранзакцию();
+    КонецПопытки;
+КонецПроцедуры"#,
+            DiagnosticCode::WrongUseOfRollbackTransactionMethod,
+            expect![[r#""#]],
+        );
+    }
+
+    #[test]
+    fn test_own_procedure_visible_in_mobile_app_server_branch() {
+        let src = r#"Процедура ОтменитьТранзакцию(Соединение)
+    Соединение.ОтменитьТранзакцию();
+КонецПроцедуры
+
+#Если МобильноеПриложениеСервер Тогда
+Процедура Тест(Соединение)
+    Попытка
+        Действие();
+    Исключение
+        Текст = ОписаниеОшибки();
+        ОтменитьТранзакцию(Соединение);
+    КонецПопытки;
+КонецПроцедуры
+#КонецЕсли"#;
+        let diags = check_hir_diagnostic(src);
+        assert!(
+            !diags.iter().any(|d| matches!(
+                d.code,
+                DiagnosticCode::WrongUseOfRollbackTransactionMethod
+                    | DiagnosticCode::MismatchedArgCount
+            )),
+            "{diags:?}"
+        );
+    }
+
+    #[test]
+    fn test_unconditional_own_procedure_visible_in_dead_nested_branch() {
         check_diagnostics_snapshot_for(
             r#"#Если Сервер Тогда
 Процедура Тест()
@@ -379,16 +439,36 @@ mod tests {
         КонецПопытки;
     #КонецЕсли
 КонецПроцедуры
-#Иначе
-Процедура ОтменитьТранзакцию(Соединение)
-    Соединение.ОтменитьТранзакцию();
-КонецПроцедуры
-#КонецЕсли"#,
+#КонецЕсли
+
+Процедура ОтменитьТранзакцию()
+КонецПроцедуры"#,
             DiagnosticCode::WrongUseOfRollbackTransactionMethod,
-            expect![[r#"
-                WrongUseOfRollbackTransactionMethod @ 8:13..8:34
-                  message: Вызов 'ОтменитьТранзакцию'/'RollbackTransaction' должен находиться в блоке обработки исключений первым оператором
-                  severity: Critical"#]],
+            expect![[r#""#]],
+        );
+    }
+
+    #[test]
+    fn test_effective_extension_base_procedure_hides_rollback() {
+        let mut b = test_fixture::CfeFixtureBuilder::new("");
+        b.add_base_module(
+            "Сервер",
+            "Процедура ОтменитьТранзакцию()\nКонецПроцедуры\n\nПроцедура Цель() Экспорт\nКонецПроцедуры\n",
+        );
+        b.add_extension("Расш", "");
+        let ext = "&ИзменениеИКонтроль(\"Цель\")\nПроцедура Расш_Цель()\n#Вставка\n\tПопытка\n\t\tДействие();\n\tИсключение\n\t\tТекст = ОписаниеОшибки();\n\t\tОтменитьТранзакцию();\n\tКонецПопытки;\n#КонецВставки\nКонецПроцедуры\n";
+        let diags = check_cfe_at_with_db(
+            "CommonModules/Сервер/Ext/Module.bsl",
+            ext,
+            b.build(),
+            &[],
+            crate::DiagnosticsConfig::default(),
+            |_| {},
+            |db, ctx| crate::file_diagnostics(db, ctx.file_id, ctx.config),
+        );
+        assert!(
+            diags.iter().all(|d| d.code != DiagnosticCode::WrongUseOfRollbackTransactionMethod),
+            "{diags:?}"
         );
     }
 
