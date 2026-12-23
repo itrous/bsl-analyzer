@@ -1249,8 +1249,9 @@ impl Scope {
         for t in targets.iter().filter(|t| !t.recursive) {
             let t_canon = std::fs::canonicalize(&t.path).unwrap_or_else(|_| t.path.clone());
             let is_descendant_aux = config_dirs.iter().any(|cfg| {
-                (t.path != cfg.declared() && t.path.starts_with(cfg.declared()))
-                    || (t_canon != cfg.canonical() && t_canon.starts_with(cfg.canonical()))
+                !cfg.is(&t.path)
+                    && !cfg.is(&t_canon)
+                    && (cfg.covers(&t.path) || cfg.covers(&t_canon))
             });
             if !is_descendant_aux {
                 config_dirs.push(Spellings::of(&t.path));
@@ -1270,9 +1271,8 @@ impl Scope {
             let Some(parent) = proj_dir.parent() else { continue };
             let parent_canon =
                 std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
-            let within_workspace = config_dirs.iter().any(|cfg| {
-                parent.starts_with(cfg.declared()) || parent_canon.starts_with(cfg.canonical())
-            });
+            let within_workspace =
+                config_dirs.iter().any(|cfg| cfg.covers(parent) || cfg.covers(&parent_canon));
             if within_workspace && !sibling_parent_paths.iter().any(|p| p == parent) {
                 sibling_parent_paths.push(parent.to_path_buf());
             }
@@ -1633,7 +1633,7 @@ impl HubInner {
                 let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
                 if is_sibling_parent(parent) {
                     let is_service = name.is_empty()
-                        || name.starts_with('.')
+                        || name.as_bytes().first() == Some(&b'.')
                         || matches!(name, "target" | "node_modules" | "build");
                     let dt_inf = bsl_conventions::find_child_ci_in(
                         &bsl_conventions::RealFs,
@@ -3881,21 +3881,24 @@ use arming::ArmedTarget;
 /// covered by a recursive scan root is deduplicated at arm time.
 #[cfg(test)]
 pub(crate) fn watch_targets_for(workspace_root: &Path, scan_roots: &[PathBuf]) -> Vec<WatchTarget> {
-    watch_targets_for_scoped(workspace_root, scan_roots, &ExcludedPaths::default())
+    watch_targets_for_scoped(workspace_root, scan_roots, &ExcludedPaths::default(), true)
 }
 
 pub(crate) fn watch_targets_for_scoped(
     workspace_root: &Path,
     scan_roots: &[PathBuf],
     exclusions: &ExcludedPaths,
+    auto_discover_extensions: bool,
 ) -> Vec<WatchTarget> {
     let mut targets: Vec<WatchTarget> =
         scan_roots.iter().cloned().map(WatchTarget::recursive).collect();
     targets.push(WatchTarget { path: workspace_root.to_path_buf(), recursive: false });
-    for dt_inf in
-        project_model::edt_sibling_manifest_dirs_scoped(workspace_root, scan_roots, exclusions)
-    {
-        targets.push(WatchTarget { path: dt_inf, recursive: false });
+    if auto_discover_extensions {
+        for dt_inf in
+            project_model::edt_sibling_manifest_dirs_scoped(workspace_root, scan_roots, exclusions)
+        {
+            targets.push(WatchTarget { path: dt_inf, recursive: false });
+        }
     }
     targets
 }

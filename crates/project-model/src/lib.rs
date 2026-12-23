@@ -818,6 +818,11 @@ impl Project {
         descriptors
     }
 
+    /// Whether extension auto-discovery is active (`extensions` not explicitly fixed in config).
+    pub fn auto_discovers_extensions(&self) -> bool {
+        self.config.extensions.is_none()
+    }
+
     /// Cached parent directory searched for sibling EDT projects (computed at project load
     /// time with zero disk I/O, safe to call under locks and read-gate pauses).
     pub fn edt_sibling_search_parent(&self) -> Option<&Path> {

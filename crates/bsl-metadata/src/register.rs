@@ -483,7 +483,12 @@ impl Register {
                 .retain(|existing| !stdx::case::eq_ignore_case(existing.name(), attribute.name()));
             self.attributes.push(attribute);
         }
-        if overlay.periodicity.is_some() || overlay.read_properties.periodicity.is_some() {
+        let overlay_has_period =
+            overlay.attributes.iter().any(|attr| attr.name_en() == Some("Period"));
+        if overlay.periodicity.is_some()
+            || overlay_has_period
+            || overlay.read_properties.periodicity.is_some()
+        {
             self.periodicity = overlay.periodicity;
         }
         if self.mdo_type == MdoType::InformationRegister
@@ -506,15 +511,21 @@ impl Register {
             }
         }
         if self.mdo_type == MdoType::InformationRegister
-            && (overlay.periodicity.is_some() || overlay.read_properties.periodicity.is_some())
+            && (overlay.periodicity.is_some()
+                || overlay_has_period
+                || overlay.read_properties.periodicity.is_some())
         {
             self.attributes.retain(|attr| attr.name_en() != Some("Period"));
-            let periodicity_str = self.read_properties.periodicity.as_deref().or_else(|| {
-                self.periodicity.map(|p| match p {
-                    RegisterPeriodicity::Nonperiodical => "Nonperiodical",
-                    _ => "Periodic",
+            let periodicity_str = if overlay_has_period {
+                Some("Periodic")
+            } else {
+                self.read_properties.periodicity.as_deref().or_else(|| {
+                    self.periodicity.map(|p| match p {
+                        RegisterPeriodicity::Nonperiodical => "Nonperiodical",
+                        _ => "Periodic",
+                    })
                 })
-            });
+            };
             let mut std_attrs = Vec::new();
             crate::xml_parser::standard_attributes::add_register_period_attr(
                 &mut std_attrs,

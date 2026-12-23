@@ -239,12 +239,14 @@ pub(crate) fn parse_register_xml_with_options(
             .build();
         if include_read_properties {
             register.set_read_properties(super::read_properties::parse_edt_read_properties(root));
+            if mdo_type == MdoType::InformationRegister {
+                register.set_periodicity_raw(periodicity_str);
+            }
         }
-        // Keep `write_mode` and `periodicity` consistent between full and semantic loads
-        // so `recorder_subordination()` and `apply_extension_overlay()` always agree.
+        // Keep `write_mode` consistent between full and semantic loads so
+        // `recorder_subordination()` and `apply_extension_overlay()` always agree.
         if mdo_type == MdoType::InformationRegister {
             register.set_write_mode(write_mode);
-            register.set_periodicity_raw(periodicity_str);
         }
         return Ok(register);
     }
@@ -347,10 +349,9 @@ pub(crate) fn parse_register_xml_with_options(
     if include_read_properties {
         register.set_read_properties(super::read_properties::parse_read_properties(mdo));
     } else if mdo_type == MdoType::InformationRegister {
-        // `recorder_subordination()` and `apply_extension_overlay()` inspect `write_mode`
-        // and `periodicity`; keep those scalars without parsing the full inspection tree.
+        // `recorder_subordination()` inspects `write_mode`; keep that scalar without
+        // parsing the full inspection tree.
         register.set_write_mode(child_text(props, "WriteMode").map(str::to_owned));
-        register.set_periodicity_raw(periodicity_str);
     }
 
     tracing::debug!(

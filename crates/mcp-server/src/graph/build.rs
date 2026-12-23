@@ -362,6 +362,7 @@ impl GraphState {
                     roots
                 },
                 &live.user_excluded,
+                live.auto_discover_extensions,
             ),
             &live.user_excluded,
             declaration_epoch,
