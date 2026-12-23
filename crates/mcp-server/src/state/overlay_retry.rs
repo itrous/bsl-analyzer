@@ -537,6 +537,13 @@ impl OverlayRetry {
             },
             other => other,
         };
+        if self.lease.is_superseded() {
+            self.set_runtime_status(SemanticRuntimeStatus::Failed(
+                "workspace cache ownership was superseded; reconnect to use the new daemon"
+                    .to_owned(),
+            ));
+            return;
+        }
         self.set_runtime_status(status);
     }
 
@@ -624,7 +631,12 @@ impl OverlayRetry {
         {
             hook();
         }
-        if engine_present {
+        if engine_present && self.lease.is_superseded() {
+            self.set_runtime_status(SemanticRuntimeStatus::Failed(
+                "workspace cache ownership was superseded; reconnect to use the new daemon"
+                    .to_owned(),
+            ));
+        } else if engine_present {
             match &outcome {
                 super::WorkspaceSearchApply::Applied(
                     OverlayWarmupState::NoLocalDiffs | OverlayWarmupState::Synced { .. },
@@ -1878,7 +1890,7 @@ mod tests {
             assert!(!mine_in_hook.owns_caches_now());
         }));
         let runtime = Arc::new(Mutex::new(SemanticRuntimeStatus::Disabled));
-        let retry = OverlayRetry::spawn(
+        let retry = OverlayRetry::new(
             crate::state::shared_engine(Some(engine)),
             super::super::OwnerStop::default(),
             Arc::new(Mutex::new(OverlayWarmupState::Pending)),
@@ -1886,10 +1898,20 @@ mod tests {
             mine.clone(),
             super::super::bootstrap::DEFAULT_EMBEDDING_PUBLISH_RETRY_BUDGET,
         );
-        assert!(wait_for(5_000, || mine.is_superseded()));
-        assert!(matches!(*runtime.lock().unwrap(), SemanticRuntimeStatus::Failed(_)));
+        let outcome = retry.run_pass();
+        assert!(mine.is_superseded(), "the takeover is observed");
         assert!(newer.lock().unwrap().is_some());
-        retry.stop();
+        assert!(
+            matches!(*runtime.lock().unwrap(), SemanticRuntimeStatus::Failed(_)),
+            "a taken-over pass must never publish Ready before disarm, got {:?}",
+            *runtime.lock().unwrap()
+        );
+        {
+            let mut state = retry.state.lock().unwrap();
+            retry.settle_outcome(&mut state, outcome, 0);
+        }
+        assert!(retry.is_disarmed(), "the driver settles terminally");
+        assert!(matches!(*runtime.lock().unwrap(), SemanticRuntimeStatus::Failed(_)));
     }
 
     /// Phase C runs under the REAL fence: with the lease taken over between the phases, the
