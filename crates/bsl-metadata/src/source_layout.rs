@@ -1252,10 +1252,75 @@ pub fn inspection_accepts_descriptor(active_format: Option<SourceFormat>, is_xml
     }
 }
 
+/// Whether `path` points to an EDT project manifest (`DT-INF/PROJECT.PMF`, case-insensitive).
+pub fn is_edt_project_manifest_path(path: &Path) -> bool {
+    let Some(file) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let Some(parent) = path.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()) else {
+        return false;
+    };
+    conventional_of(file) == Some(ConventionalName::ProjectPmf)
+        && conventional_of(parent) == Some(ConventionalName::DtInf)
+}
+
+/// Read the `Base-Project` header from an EDT project's `DT-INF/PROJECT.PMF`,
+/// respecting `tree` (e.g. `ScopedFs` exclusions) and rejecting path-traversal values.
+pub fn read_edt_project_base_project_in(project_dir: &Path, tree: &dyn DirTree) -> Option<String> {
+    use std::io::Read as _;
+    const PMF_CAP: u64 = 64 * 1024;
+
+    let dt_inf =
+        bsl_conventions::find_child_ci_in(tree, project_dir, ConventionalName::DtInf.canonical())?;
+    if tree.kind_of(&dt_inf) != Some(bsl_conventions::EntryKind::Dir) {
+        return None;
+    }
+    let pmf_path =
+        bsl_conventions::find_child_ci_in(tree, &dt_inf, ConventionalName::ProjectPmf.canonical())?;
+    if tree.kind_of(&pmf_path) != Some(bsl_conventions::EntryKind::File) {
+        return None;
+    }
+    let file = stdx::read_gate::open(&pmf_path).ok()?;
+    let mut buf = Vec::new();
+    file.take(PMF_CAP.saturating_add(1)).read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > PMF_CAP {
+        return None;
+    }
+    let text = std::str::from_utf8(&buf).ok()?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut found: Option<String> = None;
+    for raw_line in text.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if let Some(rest) = line.strip_prefix(' ') {
+            if let Some(acc) = found.as_mut() {
+                acc.push_str(rest);
+            }
+            continue;
+        }
+        if found.is_some() {
+            break;
+        }
+        if let Some((key, value)) = line.split_once(':') {
+            if key.trim().eq_ignore_ascii_case("Base-Project") {
+                found = Some(value.trim_start().to_owned());
+            }
+        }
+    }
+    let name = found?.trim().to_owned();
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
+        return None;
+    }
+    Some(name)
+}
+
 /// Whether a metadata source file belongs to `active_format` for read-only XML reference scanning.
 /// Prevents inactive leftover EDT files in a Designer root (or Designer `.xml` files in an EDT root)
-/// from producing ghost reference hits. Markerless roots (`None`) admit both formats.
+/// and EDT historical `BaseForm/` snapshots from producing ghost reference hits. Markerless roots
+/// (`None`) admit both formats.
 pub fn is_active_metadata_xml_file(path: &Path, active_format: Option<SourceFormat>) -> bool {
+    if crate::module_path::is_edt_base_form_path(path) {
+        return false;
+    }
     let Some(format) = active_format else {
         return true;
     };
@@ -1532,6 +1597,9 @@ pub fn role_inspection_layouts_for_format(
 /// returns `(sibling_module_path, form_directory_depth_up)` where `form_directory`
 /// is `parent().parent()` for Designer (`Ext/Form.xml`) and `parent()` for EDT (`Form.form`).
 pub fn form_content_module_and_dir(path: &Path) -> Option<(PathBuf, PathBuf)> {
+    if crate::module_path::is_edt_base_form_path(path) {
+        return None;
+    }
     let file_name = path.file_name()?.to_str()?;
     let parent = path.parent()?;
     match conventional_of(file_name)? {
@@ -1997,5 +2065,54 @@ mod tests {
             ),
             Some(("DimensionTable", "D1"))
         );
+
+        // EDT BaseForm snapshots are excluded from form content & active metadata XML,
+        // while a legitimate form named BaseForm remains active.
+        for historical in [
+            "Catalogs/Orders/Forms/ItemForm/BaseForm/Form.form",
+            "Catalogs/Orders/Формы/ФормаЭлемента/BaseForm/Form.form",
+            "CommonForms/Shared/BaseForm/Form.form",
+            "CommonForms/BaseForm/BaseForm/Form.form",
+        ] {
+            let p = Path::new(historical);
+            assert!(crate::module_path::is_edt_base_form_path(p), "{historical}");
+            assert!(form_content_module_and_dir(p).is_none(), "{historical}");
+            assert!(!is_active_metadata_xml_file(p, Some(SourceFormat::Edt)), "{historical}");
+        }
+        for legitimate in [
+            "Catalogs/Orders/Forms/BaseForm/Form.form",
+            "CommonForms/BaseForm/Form.form",
+            "Catalogs/Forms/Forms/BaseForm/Form.form",
+            "Catalogs/Формы/Формы/BaseForm/Form.form",
+            "Catalogs/CommonForms/Forms/BaseForm/Form.form",
+        ] {
+            let p = Path::new(legitimate);
+            assert!(!crate::module_path::is_edt_base_form_path(p), "{legitimate}");
+            assert!(form_content_module_and_dir(p).is_some(), "{legitimate}");
+            assert!(is_active_metadata_xml_file(p, Some(SourceFormat::Edt)), "{legitimate}");
+        }
+
+        // DT-INF/PROJECT.PMF Base-Project parsing (BOM, CRLF, continuation, traversal guard).
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let proj = dir.path().join("ext_a");
+        std::fs::create_dir_all(proj.join("dt-inf")).unwrap();
+        std::fs::write(
+            proj.join("dt-inf/project.pmf"),
+            "\u{feff}Manifest-Version: 1.0\r\nBase-Project: ERP \r\n CF\r\nRuntime-Version: 8.3.27\r\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read_edt_project_base_project_in(&proj, &bsl_conventions::RealFs).as_deref(),
+            Some("ERP CF")
+        );
+        // Continuation line of another header must not be misread as Base-Project.
+        std::fs::write(
+            proj.join("dt-inf/project.pmf"),
+            "Manifest-Version: 1.0\r\nDescription: example\r\n Base-Project: erp_cf\r\n",
+        )
+        .unwrap();
+        assert_eq!(read_edt_project_base_project_in(&proj, &bsl_conventions::RealFs), None);
+        std::fs::write(proj.join("dt-inf/project.pmf"), "Base-Project: ../escape\n").unwrap();
+        assert_eq!(read_edt_project_base_project_in(&proj, &bsl_conventions::RealFs), None);
     }
 }

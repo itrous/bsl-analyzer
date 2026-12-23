@@ -4,7 +4,8 @@ use crate::error::{MetadataError, Result};
 use crate::traits::MdObject;
 
 use super::helpers::{
-    child_bool, child_text, find_child, find_mdo_element, is_edt_mdclass_root,
+    child_bool, child_text, edt_child_text, edt_extension_node, edt_extension_prop_active,
+    edt_find_child, find_child, find_mdo_element, is_edt_mdclass_root,
     parse_edt_extension_ownership, parse_extension_ownership, parse_uuid, parse_xml,
 };
 
@@ -15,11 +16,14 @@ pub fn parse_common_module_xml(xml: &str) -> Result<CommonModule> {
     let root = doc.root_element();
     if is_edt_mdclass_root(root) {
         let uuid = parse_uuid(root.attribute("uuid").unwrap_or(""), "common module")?;
-        let name = child_text(root, "name").unwrap_or("").to_string();
+        let name = edt_child_text(root, "name").unwrap_or("").to_string();
         let (object_belonging, extended_configuration_object) = parse_edt_extension_ownership(root);
         let is_own = object_belonging == crate::enums::ObjectBelonging::Own;
+        let ext = edt_extension_node(root);
         let bool_prop = |tag| {
-            find_child(root, tag).map(|_| child_bool(root, tag)).or_else(|| is_own.then_some(false))
+            edt_find_child(root, tag)
+                .map(|n| n.text().is_some_and(|s| s.trim().eq_ignore_ascii_case("true")))
+                .or_else(|| (is_own || edt_extension_prop_active(ext, tag)).then_some(false))
         };
         let mut builder = CommonModule::builder()
             .uuid(uuid)
@@ -47,10 +51,10 @@ pub fn parse_common_module_xml(xml: &str) -> Result<CommonModule> {
         if let Some(v) = bool_prop("privileged") {
             builder = builder.privileged(v);
         }
-        if let Some(node) = find_child(root, "returnValuesReuse") {
+        if let Some(node) = edt_find_child(root, "returnValuesReuse") {
             builder =
                 builder.return_values_reuse(ReturnValueReuse::from_name(node.text().unwrap_or("")));
-        } else if is_own {
+        } else if is_own || edt_extension_prop_active(ext, "returnValuesReuse") {
             builder = builder.return_values_reuse(ReturnValueReuse::DontUse);
         }
         return Ok(builder.build());
@@ -289,5 +293,40 @@ mod tests {
             assert!(false_base.is_privileged());
             assert_ne!(false_base.return_values_reuse(), ReturnValueReuse::DontUse);
         }
+    }
+
+    #[test]
+    fn edt_adopted_common_module_honors_extension_property_states() {
+        let xml = r#"<mdclass:CommonModule xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" xmlns:mdclassExtension="http://g5.1c.ru/v8/dt/metadata/mdclass/extension" uuid="69cd73c1-d421-4c23-8c49-b722a19fda6a" extendedConfigurationObject="0a5fcadf-3bc6-4c24-8465-82cb362d82d5">
+            <name>ОбщийМодуль1</name>
+            <objectBelonging>Adopted</objectBelonging>
+            <extension xsi:type="mdclassExtension:CommonModuleExtension">
+                <extendedConfigurationObject>Checked</extendedConfigurationObject>
+                <module>Extended</module>
+                <global>Checked</global>
+                <server>Checked</server>
+                <returnValuesReuse>Checked</returnValuesReuse>
+            </extension>
+            <server>true</server>
+        </mdclass:CommonModule>"#;
+        let parsed = parse_common_module_xml(xml).unwrap();
+        assert_eq!(
+            parsed.extends_uuid().map(ToString::to_string).as_deref(),
+            Some("0a5fcadf-3bc6-4c24-8465-82cb362d82d5")
+        );
+        // `global` and `returnValuesReuse` are Checked with omitted tags -> EMF defaults (false / DontUse)
+        // override base; `privileged` is absent in <extension> -> stays inherited from base!
+        let mut base = CommonModule::builder()
+            .name("ОбщийМодуль1")
+            .server(false)
+            .global(true)
+            .privileged(true)
+            .return_values_reuse(ReturnValueReuse::DuringSession)
+            .build();
+        base.apply_extension_overlay(&parsed);
+        assert!(base.is_server());
+        assert!(!base.is_global(), "Checked omitted <global> means false");
+        assert!(base.is_privileged(), "unstated privileged inherits base true");
+        assert_eq!(base.return_values_reuse(), ReturnValueReuse::DontUse);
     }
 }

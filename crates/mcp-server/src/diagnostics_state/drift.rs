@@ -74,7 +74,22 @@ impl DiagnosticsState {
                 .semantic_dependency_roots()
                 .iter()
                 .any(|root| path.starts_with(root) || canonical.starts_with(root));
-        let project_input = path
+        let is_workspace_sibling_manifest = |p: &Path| {
+            if !bsl_metadata::source_layout::is_edt_project_manifest_path(p) {
+                return false;
+            }
+            let Some(allowed) = project.edt_sibling_search_parent() else {
+                return false;
+            };
+            let Some(sibling_parent) = p.parent().and_then(Path::parent).and_then(Path::parent)
+            else {
+                return false;
+            };
+            let canonical_sp = crate::change_hub::resolve_as_far_as_it_goes(sibling_parent);
+            allowed == sibling_parent
+                || crate::change_hub::resolve_as_far_as_it_goes(allowed) == canonical_sp
+        };
+        let project_input = (path
             .file_name()
             .and_then(|name| name.to_str())
             .is_some_and(project_model::is_project_input_file_name)
@@ -86,7 +101,10 @@ impl DiagnosticsState {
                             || crate::change_hub::resolve_as_far_as_it_goes(dir)
                                 == canonical.parent().unwrap_or(Path::new(""))
                     })
-            });
+            }))
+            || ((is_workspace_sibling_manifest(path) || is_workspace_sibling_manifest(canonical))
+                && !project.is_source_excluded(path)
+                && !project.is_source_excluded(canonical));
         project_input
             || (!frozen
                 && in_source_root
@@ -1100,20 +1118,65 @@ impl DiagnosticsState {
             self.kick_full_reload();
             return true;
         }
-        let (baseline, source_roots, source_exclusions) = {
+        let (baseline, source_roots, source_exclusions, resident_project) = {
             let inner = lock_inner(&self.inner);
-            let (roots, exclusions) = inner
+            let (roots, exclusions, project) = inner
                 .resident
                 .as_ref()
                 .map(|resident| {
                     (
                         resident.project().source_roots(),
                         resident.project().source_exclusions().clone(),
+                        Some(resident.project().clone()),
                     )
                 })
                 .unwrap_or_default();
-            (inner.stats.clone(), roots, exclusions)
+            (inner.stats.clone(), roots, exclusions, project)
         };
+        let allowed_manifest_parent = resident_project
+            .as_ref()
+            .and_then(|p| p.edt_sibling_search_parent().map(Path::to_path_buf));
+        let is_workspace_sibling_manifest = |p: &Path| {
+            let Some(allowed) = allowed_manifest_parent.as_deref() else {
+                return false;
+            };
+            if !bsl_metadata::source_layout::is_edt_project_manifest_path(p) {
+                return false;
+            }
+            let Some(sibling_parent) = p.parent().and_then(Path::parent).and_then(Path::parent)
+            else {
+                return false;
+            };
+            let canonical_sp = crate::change_hub::resolve_as_far_as_it_goes(sibling_parent);
+            allowed == sibling_parent
+                || crate::change_hub::resolve_as_far_as_it_goes(allowed) == canonical_sp
+        };
+        let sibling_manifest_changed = entries.iter().any(|entry| {
+            (is_workspace_sibling_manifest(&entry.canonical)
+                || is_workspace_sibling_manifest(&entry.raw))
+                && !source_exclusions.is_excluded_resolved(&entry.canonical)
+                && !source_exclusions.is_excluded_resolved(&entry.raw)
+        });
+        let descriptor_touched = entries.iter().any(|entry| {
+            (bsl_metadata::source_layout::is_configuration_descriptor_path(&entry.canonical)
+                || bsl_metadata::source_layout::is_configuration_descriptor_path(&entry.raw))
+                && !source_exclusions.is_excluded_resolved(&entry.canonical)
+                && !source_exclusions.is_excluded_resolved(&entry.raw)
+        });
+        let descriptor_topology_changed = descriptor_touched
+            && resident_project.as_ref().is_some_and(|project| {
+                let mut loaded_exts: Vec<PathBuf> =
+                    project.extension_paths().iter().map(|(_, p)| p.clone()).collect();
+                loaded_exts.sort();
+                loaded_exts.dedup();
+                project.rediscover_topology().is_some_and(|(live_cfg, live_exts)| {
+                    live_cfg.as_deref() != project.configuration_path() || live_exts != loaded_exts
+                })
+            });
+        if sibling_manifest_changed || descriptor_topology_changed {
+            self.kick_full_reload();
+            return true;
+        }
         // The analyzer config files fingerprinted by `config_files_fingerprint` — canonicalised
         // to match the drained key spelling. Only a file at THIS exact location is config
         // drift; an identically-named file elsewhere in the tree is not (parity with the
@@ -7075,5 +7138,151 @@ mod tests {
         };
         stdx::read_gate::unregister(root);
         assert!(!freshness.stale);
+    }
+
+    #[test]
+    fn edt_sibling_project_manifest_change_triggers_diagnostics_topology_reload() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("erp_cf/src/Configuration")).unwrap();
+        std::fs::write(
+            root.join("erp_cf/src/Configuration/Configuration.mdo"),
+            r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>ERP</name></mdclass:Configuration>"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("erp_cfe_patch/DT-INF")).unwrap();
+        std::fs::create_dir_all(root.join("erp_cfe_patch/src/Configuration")).unwrap();
+        let pmf = root.join("erp_cfe_patch/DT-INF/PROJECT.PMF");
+        std::fs::write(&pmf, "Base-Project: erp_cf\n").unwrap();
+        std::fs::write(
+            root.join("erp_cfe_patch/src/Configuration/Configuration.mdo"),
+            r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>Fix</name><objectBelonging>Adopted</objectBelonging></mdclass:Configuration>"#,
+        )
+        .unwrap();
+
+        let proj = project_model::Project::new(root).unwrap();
+        assert_eq!(proj.extension_paths().len(), 1);
+        let hub = crate::change_hub::WorkspaceChangeHub::start_targets(
+            crate::change_hub::watch_targets_for(root, &proj.source_roots()),
+        );
+        let state = DiagnosticsState::for_workspace(root.to_path_buf()).with_change_hub(hub);
+        state.ensure_loading();
+        wait_ready(&state);
+        assert_eq!(state.workspace_project().unwrap().extension_paths().len(), 1);
+
+        std::fs::write(&pmf, "Base-Project: other\n").unwrap();
+        assert!(state.apply_drained_entries(&[crate::change_hub::ChangeEntry {
+            canonical: pmf.canonicalize().unwrap(),
+            raw: pmf.clone(),
+            kind: crate::change_hub::ChangeKind::MaybeChanged,
+            seq: 1,
+        }]));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if state.workspace_project().is_ok_and(|project| project.extension_paths().is_empty()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(
+            state.workspace_project().unwrap().extension_paths().len(),
+            0,
+            "editing sibling PROJECT.PMF must reload diagnostics with updated extension topology"
+        );
+
+        // An external PROJECT.PMF outside the workspace must NOT be admitted as project input.
+        let outside_dir = stdx::test_temp::tempdir().unwrap();
+        let outside_pmf = outside_dir.path().join("other/DT-INF/PROJECT.PMF");
+        std::fs::create_dir_all(outside_pmf.parent().unwrap()).unwrap();
+        std::fs::write(&outside_pmf, "Base-Project: erp_cf\n").unwrap();
+        let outside_canon = std::fs::canonicalize(&outside_pmf).unwrap();
+        assert!(
+            !state.changed_path_admitted(root, &outside_pmf, &outside_canon, false),
+            "out-of-workspace PROJECT.PMF must not be admitted as project input"
+        );
+
+        // Editing an already-loaded extension's Configuration.mdo to drop objectBelonging=Adopted
+        // changes auto-discovered topology and must reload the resident without touching PMF.
+        std::fs::write(root.join("bsl-analyzer.toml"), "[source]\nroot = \"erp_cf\"\n").unwrap();
+        std::fs::write(&pmf, "Base-Project: erp_cf\n").unwrap();
+        let state2 = DiagnosticsState::for_workspace(root.to_path_buf());
+        state2.ensure_loading();
+        wait_ready(&state2);
+        assert_eq!(state2.workspace_project().unwrap().extension_paths().len(), 1);
+        let ext_mdo = root.join("erp_cfe_patch/src/Configuration/Configuration.mdo");
+        std::fs::write(
+            &ext_mdo,
+            r#"<m:Configuration xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>Fix</name></m:Configuration>"#,
+        )
+        .unwrap();
+        assert!(state2.apply_drained_entries(&[crate::change_hub::ChangeEntry {
+            canonical: ext_mdo.canonicalize().unwrap(),
+            raw: ext_mdo.clone(),
+            kind: crate::change_hub::ChangeKind::MaybeChanged,
+            seq: 1,
+        }]));
+        let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline2 {
+            if state2.workspace_project().is_ok_and(|p| p.extension_paths().is_empty()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(
+            state2.workspace_project().unwrap().extension_paths().len(),
+            0,
+            "dropping Adopted from an active sibling Configuration.mdo must trigger full reload"
+        );
+
+        // When base is nested (`projects/erp_cf`), an unrelated root-level `other/DT-INF/PROJECT.PMF`
+        // is NOT admitted as a sibling manifest for this project.
+        let nested_dir = stdx::test_temp::tempdir().unwrap();
+        let nroot = nested_dir.path();
+        std::fs::create_dir_all(nroot.join("projects/erp_cf/src/Configuration")).unwrap();
+        std::fs::write(
+            nroot.join("projects/erp_cf/src/Configuration/Configuration.mdo"),
+            r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>ERP</name></mdclass:Configuration>"#,
+        )
+        .unwrap();
+        let other_pmf = nroot.join("other/DT-INF/PROJECT.PMF");
+        std::fs::create_dir_all(other_pmf.parent().unwrap()).unwrap();
+        std::fs::write(&other_pmf, "Base-Project: erp_cf\n").unwrap();
+        std::fs::write(nroot.join("bsl-analyzer.toml"), "[source]\nroot = \"projects/erp_cf\"\n")
+            .unwrap();
+        let state3 = DiagnosticsState::for_workspace(nroot.to_path_buf());
+        state3.ensure_loading();
+        wait_ready(&state3);
+        let other_canon = std::fs::canonicalize(&other_pmf).unwrap();
+        assert!(
+            !state3.changed_path_admitted(nroot, &other_pmf, &other_canon, false),
+            "root-level PROJECT.PMF outside nested projects/ search parent must not be admitted"
+        );
+
+        // notify_changed_path during read_gate::pause on an anonymous workspace (no base config)
+        // must NOT block on rediscover_configuration_path under lock_inner.
+        let pause_dir = stdx::test_temp::tempdir().unwrap();
+        let proot = pause_dir.path();
+        let bsl_file = proot.join("A.bsl");
+        std::fs::write(&bsl_file, "Процедура Т() КонецПроцедуры").unwrap();
+        let state_p = DiagnosticsState::for_workspace(proot.to_path_buf());
+        state_p.ensure_loading();
+        wait_ready(&state_p);
+        stdx::read_gate::register(proot);
+        stdx::read_gate::pause(proot, Duration::from_secs(5)).unwrap();
+        std::fs::create_dir_all(proot.join("Configuration")).unwrap();
+        std::fs::write(
+            proot.join("Configuration/Configuration.mdo"),
+            r#"<m:Configuration xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>C</name></m:Configuration>"#,
+        )
+        .unwrap();
+        let started = std::time::Instant::now();
+        state_p.notify_changed_path(&bsl_file);
+        let elapsed = started.elapsed();
+        stdx::read_gate::resume(proot).unwrap();
+        stdx::read_gate::unregister(proot);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "notify_changed_path during read_gate pause must not block on disk I/O (took {elapsed:?})"
+        );
     }
 }

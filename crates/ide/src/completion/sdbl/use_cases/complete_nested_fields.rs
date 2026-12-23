@@ -94,12 +94,11 @@ mod tests {
 
     fn make_test_scope_with_metadata() -> Scope<'static> {
         let mut config = bsl_metadata::Configuration::new("TestConfig");
-        let catalog = bsl_metadata::MetadataObject {
-            mdo_type: bsl_metadata::MdoType::Catalog,
-            name: "Валюты".to_string(),
-            name_en: Some("Currencies".to_string()),
-            read_properties: Default::default(),
-            attributes: vec![
+        let catalog = bsl_metadata::MetadataObject::with_details(
+            bsl_metadata::MdoType::Catalog,
+            "Валюты",
+            Some("Currencies".to_string()),
+            vec![
                 bsl_metadata::Attribute {
                     name: "Ссылка".to_string(),
                     name_en: Some("Ref".to_string()),
@@ -127,26 +126,7 @@ mod tests {
                     attr_type: bsl_metadata::AttributeType::String { length: Some(10) },
                 },
             ],
-            tabular_sections: vec![],
-            children: vec![],
-            enum_values: vec![],
-            predefined_items: vec![],
-            predefined_unread: false,
-            predefined_read: false,
-            check_unique: false,
-            code_series: bsl_metadata::CodeSeries::default(),
-            constant_type: None,
-            register_records: vec![],
-            max_ext_dimension_count: None,
-            uuid: None,
-            object_belonging: bsl_metadata::ObjectBelonging::Own,
-            extended_configuration_object: None,
-            common_attributes: Vec::new(),
-            independent_separators: Vec::new(),
-            common_attributes_open: false,
-            known_absent_standard_attributes: Vec::new(),
-            unknown_conditional_standard_attributes: Vec::new(),
-        };
+        );
         config.add_metadata_object(catalog);
 
         let metadata_arc = Arc::new(config);

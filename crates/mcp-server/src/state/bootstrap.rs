@@ -1000,11 +1000,8 @@ impl SharedState {
         // refuse, one target over.
         let mut watch_roots = project.source_roots();
         watch_roots.extend(project.semantic_dependency_roots());
-        let watched: Vec<PathBuf> =
-            crate::change_hub::watch_targets_for(&project.root, &watch_roots)
-                .into_iter()
-                .map(|target| target.path)
-                .collect();
+        let mut watched = watch_roots.clone();
+        watched.push(project.root.clone());
         let placement_exclusions = cache.placement_exclusions(&project.root);
         if let Some((hole, root)) =
             project_model::PathScope::new(&watched, &placement_exclusions).hole_covering_a_root()
@@ -1092,7 +1089,11 @@ impl SharedState {
         // The user's `[source].exclude` is kept apart from that list: it follows the
         // project on every re-declaration, and nothing declared inside it is carved out.
         let change_hub = WorkspaceChangeHub::start_targets_scoped(
-            crate::change_hub::watch_targets_for(&project.root, &watch_roots),
+            crate::change_hub::watch_targets_for_scoped(
+                &project.root,
+                &watch_roots,
+                project.source_exclusions(),
+            ),
             source_exclusions.clone(),
             project.source_exclusions().clone(),
         );
@@ -1406,11 +1407,41 @@ impl SharedState {
                     let batch = hub.drain(cursor);
                     let project_input_changed = batch.rescan_required
                         || batch.entries.iter().any(|entry| {
-                            entry
-                                .canonical
-                                .file_name()
-                                .and_then(|name| name.to_str())
-                                .is_some_and(project_model::is_project_input_file_name)
+                            let is_cfg = |p: &Path| {
+                                p.file_name()
+                                    .and_then(|n| n.to_str())
+                                    .is_some_and(project_model::is_project_input_file_name)
+                            };
+                            if is_cfg(&entry.canonical)
+                                || is_cfg(&entry.raw)
+                                || bsl_metadata::source_layout::is_configuration_descriptor_path(
+                                    &entry.canonical,
+                                )
+                                || bsl_metadata::source_layout::is_configuration_descriptor_path(
+                                    &entry.raw,
+                                )
+                            {
+                                return true;
+                            }
+                            if !bsl_metadata::source_layout::is_edt_project_manifest_path(
+                                &entry.canonical,
+                            ) && !bsl_metadata::source_layout::is_edt_project_manifest_path(
+                                &entry.raw,
+                            ) {
+                                return false;
+                            }
+                            let sibling_parent = crate::project::at(&root)
+                                .ok()
+                                .and_then(|p| p.edt_sibling_search_parent().map(Path::to_path_buf));
+                            project_model::is_workspace_project_input_path(
+                                &root,
+                                sibling_parent.as_deref(),
+                                &entry.canonical,
+                            ) || project_model::is_workspace_project_input_path(
+                                &root,
+                                sibling_parent.as_deref(),
+                                &entry.raw,
+                            )
                         });
                     if project_input_changed {
                         let still_same_scope = crate::project::at(&root)
@@ -1854,11 +1885,8 @@ impl SharedState {
         }
         let mut watch_roots = project.source_roots();
         watch_roots.extend(project.semantic_dependency_roots());
-        let watched: Vec<PathBuf> =
-            crate::change_hub::watch_targets_for(&project.root, &watch_roots)
-                .into_iter()
-                .map(|target| target.path)
-                .collect();
+        let mut watched = watch_roots.clone();
+        watched.push(project.root.clone());
         if let Some((hole, scan_root)) =
             project_model::PathScope::new(&watched, &placement_exclusions).hole_covering_a_root()
         {

@@ -482,25 +482,36 @@ fn pair_base_module_path_for_db(
     ext_path: &std::path::Path,
 ) -> Option<std::path::PathBuf> {
     let base_root = roots.iter().find_map(|(label, p)| label.is_none().then_some(p))?;
+    let snapshot = crate::metadata::WorkspaceConfigsInput::try_get(db).map(|i| i.snapshot(db));
+    let mut base_candidates = vec![base_root.as_path()];
+    if let Some(snap) = snapshot.as_ref() {
+        if let Some(idx) = snap.paths.iter().position(|(l, p)| l.is_none() && p == base_root) {
+            if let Some(canon) = snap.canonical_paths.get(idx).filter(|c| c.as_path() != base_root)
+            {
+                base_candidates.push(canon.as_path());
+            }
+        }
+    }
     let base_format = db
         .try_source_root_input(base_db::METADATA_SOURCE_ROOT)
         .and_then(|meta_root| {
-            bsl_metadata::source_layout::header_candidates_with_format(base_root)
-                .into_iter()
-                .find_map(|(fmt, cand, modes)| {
-                    base_db::resolve_vfs_path_ci_query(
-                        db,
-                        meta_root,
-                        cand.to_string_lossy().into_owned(),
-                        modes,
-                    )
-                    .map(|_| fmt)
-                })
+            base_candidates.iter().find_map(|cand_root| {
+                bsl_metadata::source_layout::header_candidates_with_format(cand_root)
+                    .into_iter()
+                    .find_map(|(fmt, cand, modes)| {
+                        base_db::resolve_vfs_path_ci_query(
+                            db,
+                            meta_root,
+                            cand.to_string_lossy().into_owned(),
+                            modes,
+                        )
+                        .map(|_| fmt)
+                    })
+            })
         })
         .unwrap_or_else(|| {
-            let exclusions = crate::metadata::WorkspaceConfigsInput::try_get(db)
-                .map(|input| input.snapshot(db).source_exclusions.clone())
-                .unwrap_or_default();
+            let exclusions =
+                snapshot.as_ref().map(|s| s.source_exclusions.clone()).unwrap_or_default();
             let scoped = bsl_metadata::ScopedFs::new(&exclusions);
             bsl_metadata::source_layout::detect_root_format_in(base_root, &scoped)
         });
@@ -1061,5 +1072,65 @@ mod salsa_backtrace_tests {
     #[test]
     fn capture_outside_any_query_is_none() {
         assert!(salsa::Backtrace::capture().is_none());
+    }
+
+    #[test]
+    fn pair_base_module_path_supports_all_mixed_designer_edt_combinations_and_canonical_base() {
+        use base_db::SourceDatabase;
+        use std::path::PathBuf;
+        use vfs::file_set::FileSet;
+
+        let cases = [
+            (
+                "Designer+Designer",
+                "Configuration.xml",
+                "Catalogs/Orders/Forms/Dialog/Ext/Form/Module.bsl",
+                "Catalogs/Orders/Forms/Dialog/Ext/Form/Module.bsl",
+            ),
+            (
+                "EDT+EDT",
+                "Configuration/Configuration.mdo",
+                "Catalogs/Orders/Forms/Dialog/Module.bsl",
+                "Catalogs/Orders/Forms/Dialog/Module.bsl",
+            ),
+            (
+                "Designer+EDT",
+                "Configuration.xml",
+                "Catalogs/Orders/Forms/Dialog/Module.bsl",
+                "Catalogs/Orders/Forms/Dialog/Ext/Form/Module.bsl",
+            ),
+            (
+                "EDT+Designer",
+                "Configuration/Configuration.mdo",
+                "Catalogs/Orders/Forms/Dialog/Ext/Form/Module.bsl",
+                "Catalogs/Orders/Forms/Dialog/Module.bsl",
+            ),
+        ];
+        for (label, base_marker, ext_rel, expected_base_rel) in cases {
+            let mut db = RootDatabaseImpl::new();
+            let configured_base = PathBuf::from("/virtual/base-link");
+            let canonical_base = PathBuf::from("/real/base");
+            let ext_root = PathBuf::from("/real/ext");
+            let mut snap = crate::metadata::WorkspaceConfigsSnapshot::from_paths(vec![
+                (None, configured_base.clone()),
+                (Some("Ext".into()), ext_root.clone()),
+            ]);
+            snap.canonical_paths[0] = canonical_base.clone();
+            db.set_workspace_configs_snapshot(snap);
+
+            let mut meta = FileSet::new();
+            meta.insert(FileId(1), vfs::VfsPath::new(canonical_base.join(base_marker)));
+            db.set_file_source_root(FileId(1), base_db::METADATA_SOURCE_ROOT);
+            db.set_file_text(FileId(1), "");
+            db.set_source_root(
+                base_db::METADATA_SOURCE_ROOT,
+                base_db::SourceRoot::new_metadata(meta),
+            );
+
+            let roots =
+                vec![(None, configured_base.clone()), (Some("Ext".into()), ext_root.clone())];
+            let paired = pair_base_module_path_for_db(&db, &roots, &ext_root.join(ext_rel));
+            assert_eq!(paired, Some(configured_base.join(expected_base_rel)), "{label}");
+        }
     }
 }

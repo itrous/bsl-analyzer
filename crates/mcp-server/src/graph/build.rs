@@ -354,11 +354,15 @@ impl GraphState {
         // The exclusions travel with the roots: the same roots under a new `[source].exclude`
         // are a different coverage, and the live project is the one to be followed.
         if !hub.ensure_scope(
-            &crate::change_hub::watch_targets_for(root, &{
-                let mut roots = scan_roots.to_vec();
-                roots.extend(live.semantic_dependency_roots());
-                roots
-            }),
+            &crate::change_hub::watch_targets_for_scoped(
+                root,
+                &{
+                    let mut roots = scan_roots.to_vec();
+                    roots.extend(live.semantic_dependency_roots());
+                    roots
+                },
+                &live.user_excluded,
+            ),
             &live.user_excluded,
             declaration_epoch,
         ) {

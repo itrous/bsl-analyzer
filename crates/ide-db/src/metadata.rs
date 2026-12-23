@@ -325,6 +325,12 @@ pub(crate) mod heap_estimate {
         v.as_ref().map_or(0, |t| t.estimated_heap_size())
     }
 
+    pub(crate) fn defined_type_entry_projection_heap(
+        v: &Option<(Arc<bsl_metadata::AttributeType>, bool)>,
+    ) -> usize {
+        v.as_ref().map_or(0, |(t, _)| t.estimated_heap_size())
+    }
+
     /// Heap of a `HashMap<String, V>` name index: the table plus each key's owned
     /// string bytes.
     fn string_key_map_heap<V>(map: &std::collections::HashMap<String, V>) -> usize {
@@ -2008,15 +2014,24 @@ pub fn defined_type_index(
 }
 
 /// Resolve a single defined type's underlying type within one config root, at
-/// per-defined-type Salsa granularity. The defined-type counterpart of
-/// [`resolve_metadata_object`]; extension overlay across roots is composed by
-/// callers (an extension replaces the underlying type wholesale).
+/// per-defined-type Salsa granularity.
 #[salsa::tracked(heap_size = heap_estimate::defined_type_projection_heap, returns(clone))]
 pub fn resolve_defined_type(
     db: &dyn base_db::SourceDatabase,
     listing: MetadataListingInput,
     name: String,
 ) -> Option<Arc<bsl_metadata::AttributeType>> {
+    resolve_defined_type_entry(db, listing, name).map(|(ty, _)| ty)
+}
+
+/// Resolve a single defined type's underlying type and whether that layer explicitly
+/// declared a type (`false` only for adopted overlays that omitted `<type>`).
+#[salsa::tracked(heap_size = heap_estimate::defined_type_entry_projection_heap, returns(clone))]
+pub(crate) fn resolve_defined_type_entry(
+    db: &dyn base_db::SourceDatabase,
+    listing: MetadataListingInput,
+    name: String,
+) -> Option<(Arc<bsl_metadata::AttributeType>, bool)> {
     let _span = tracing::info_span!("resolve_defined_type").entered();
 
     let index = defined_type_index(db, listing);
@@ -2024,7 +2039,7 @@ pub fn resolve_defined_type(
     let file = DefinedTypeFile::new(db, main);
     let defined_type = parse_defined_type_query(db, file)?;
     warn_on_stem_name_divergence("DefinedType", &name, defined_type.name());
-    Some(Arc::new(defined_type.underlying_type().clone()))
+    Some((Arc::new(defined_type.underlying_type().clone()), defined_type.has_explicit_type()))
 }
 
 /// The main XML file of a single common module, interned so

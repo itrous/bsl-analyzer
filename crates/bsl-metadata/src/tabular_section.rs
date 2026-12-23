@@ -20,6 +20,10 @@ pub struct TabularSection {
     use_mode: Option<String>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TabularSectionAttribute {
     uuid: Uuid,
@@ -27,6 +31,8 @@ pub struct TabularSectionAttribute {
     #[serde(default)]
     name_en: Option<String>,
     attr_type: crate::AttributeType,
+    #[serde(default = "default_true")]
+    has_explicit_type: bool,
 }
 
 impl TabularSection {
@@ -97,7 +103,14 @@ impl TabularSection {
                 .iter_mut()
                 .find(|existing| stdx::case::eq_ignore_case(&existing.name, &attr.name))
             {
-                Some(existing) => *existing = attr.clone(),
+                Some(existing) => {
+                    let mut merged = attr.clone();
+                    if !merged.has_explicit_type {
+                        merged.attr_type = existing.attr_type.clone();
+                        merged.has_explicit_type = existing.has_explicit_type;
+                    }
+                    *existing = merged;
+                }
                 None => attributes.push(attr.clone()),
             }
         }
@@ -122,7 +135,12 @@ impl TabularSection {
 
 impl TabularSectionAttribute {
     pub fn new(uuid: Uuid, name: impl Into<String>, attr_type: crate::AttributeType) -> Self {
-        Self { uuid, name: name.into(), name_en: None, attr_type }
+        Self { uuid, name: name.into(), name_en: None, attr_type, has_explicit_type: true }
+    }
+
+    pub(crate) fn with_explicit_type(mut self, has_explicit_type: bool) -> Self {
+        self.has_explicit_type = has_explicit_type;
+        self
     }
 
     pub fn uuid(&self) -> &Uuid {
