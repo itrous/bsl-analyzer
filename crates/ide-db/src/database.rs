@@ -264,14 +264,68 @@ fn salsa_events_enabled_by_env() -> bool {
 fn overlay_common_modules(
     modules: impl Iterator<Item = Option<Arc<bsl_metadata::CommonModule>>>,
 ) -> Option<Arc<bsl_metadata::CommonModule>> {
-    modules.flatten().reduce(|base, overlay| {
-        if !overlay.adopts(&base) {
-            return overlay;
+    compose_common_modules(modules.flatten().map(|m| vec![m])).map(|composed| composed.module)
+}
+
+/// [`overlay_common_modules`] for a consumer that also reports whether the result is
+/// proven to be the effective module. Candidates from the same root never adopt one
+/// another, while a later root can still adopt a distinct identity from an earlier
+/// colliding root.
+fn compose_common_modules(
+    roots: impl IntoIterator<Item = Vec<Arc<bsl_metadata::CommonModule>>>,
+) -> Option<bsl_metadata::ComposedCommonModule> {
+    use bsl_metadata::traits::MdObject;
+    use bsl_metadata::ObjectBelonging;
+
+    // Distinct identity chains: `(effective_module, unresolved_adoption, owner_root_idx)`.
+    let mut chains: Vec<(Arc<bsl_metadata::CommonModule>, bool, usize)> = Vec::new();
+    let mut active: Option<usize> = None;
+    let mut resolution_incomplete = false;
+
+    for (root_idx, root_modules) in roots.into_iter().enumerate() {
+        let colliding_root = root_modules.len() > 1;
+        if colliding_root {
+            resolution_incomplete = true;
         }
-        let mut merged = Arc::unwrap_or_clone(base);
-        merged.apply_extension_overlay(&overlay);
-        Arc::new(merged)
-    })
+        for overlay in root_modules {
+            let matched = active
+                .filter(|&i| chains[i].2 < root_idx && overlay.adopts(&chains[i].0))
+                .or_else(|| {
+                    chains
+                        .iter()
+                        .rposition(|(m, _, owner_root)| *owner_root < root_idx && overlay.adopts(m))
+                });
+            if let Some(idx) = matched {
+                if active != Some(idx) {
+                    resolution_incomplete = true;
+                }
+                if colliding_root {
+                    // Keep prior-root chains intact so another colliding candidate in this
+                    // same root can still inherit from the same earlier base.
+                    let mut merged = Arc::unwrap_or_clone(Arc::clone(&chains[idx].0));
+                    merged.apply_extension_overlay(&overlay);
+                    let unresolved = chains[idx].1;
+                    active = Some(chains.len());
+                    chains.push((Arc::new(merged), unresolved, root_idx));
+                } else {
+                    Arc::make_mut(&mut chains[idx].0).apply_extension_overlay(&overlay);
+                    chains[idx].2 = root_idx;
+                    active = Some(idx);
+                }
+            } else {
+                let unresolved = overlay.object_belonging() == ObjectBelonging::Adopted;
+                if !chains.is_empty() || overlay.object_belonging() != ObjectBelonging::Own {
+                    resolution_incomplete = true;
+                }
+                active = Some(chains.len());
+                chains.push((overlay, unresolved, root_idx));
+            }
+        }
+    }
+
+    let idx = active?;
+    let (module, unresolved_adoption, _) = chains.swap_remove(idx);
+    Some(bsl_metadata::ComposedCommonModule { module, resolution_incomplete, unresolved_adoption })
 }
 
 impl Default for RootDatabaseImpl {
@@ -2740,6 +2794,60 @@ impl RootDatabaseImpl {
             }
         }
         found
+    }
+
+    /// The common-module counterpart of [`Self::resolve_metadata_object_across_roots`],
+    /// for a consumer with no file anchor: the base module overlaid by every extension,
+    /// with the composition rule of [`Self::resolve_common_module_for_file`]. The second
+    /// value lists the roots that declare the name.
+    pub fn resolve_common_module_across_roots(
+        &self,
+        name: &str,
+    ) -> Option<(bsl_metadata::ComposedCommonModule, Vec<String>)> {
+        use bsl_metadata::traits::MdObject;
+
+        let mut origins = Vec::new();
+        let mut by_root = Vec::new();
+        let mut had_incomplete_source = false;
+
+        for root in self.designer_config_roots() {
+            let Some(listing) = self.metadata_listing(&root) else { continue };
+            let mut root_matched = false;
+            let mut root_candidates = 0usize;
+            let mut root_modules = Vec::new();
+            for entry in listing.common_modules(self).iter() {
+                if !stdx::case::eq_ignore_case(&entry.name, name) {
+                    continue;
+                }
+                root_matched = true;
+                root_candidates += 1;
+                let file = metadata::CommonModuleFile::new(self, entry.main);
+                let Some(module) = metadata::parse_common_module_query(self, file) else {
+                    had_incomplete_source = true;
+                    continue;
+                };
+                if !stdx::case::eq_ignore_case(module.name(), name) {
+                    had_incomplete_source = true;
+                    continue;
+                }
+                root_modules.push(module);
+            }
+            if root_matched {
+                origins.push(root);
+            }
+            if root_candidates > 1 {
+                had_incomplete_source = true;
+            }
+            if !root_modules.is_empty() {
+                by_root.push(root_modules);
+            }
+        }
+
+        let mut composed = compose_common_modules(by_root)?;
+        if had_incomplete_source {
+            composed.resolution_incomplete = true;
+        }
+        Some((composed, origins))
     }
 
     /// Resolve an event subscription by name across base + every extension. Event
