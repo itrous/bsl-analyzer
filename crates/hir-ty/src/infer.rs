@@ -6677,15 +6677,25 @@ impl<'db> InferenceContext<'db> {
                 let use_stmt = self.enclosing_stmt_of(expr)?;
                 let reaching = match walk.own_defs.clone() {
                     Some(defs) => {
-                        use hir_def::body::events::EvalPoint;
-                        let point =
-                            defs.events().point_of(expr).unwrap_or(EvalPoint::Stmt(use_stmt));
-                        let mut found = match point {
-                            EvalPoint::Header(header) => {
-                                defs.defs_for_var_at_header(name.as_str(), header)?
-                            }
-                            EvalPoint::Stmt(_) => {
-                                defs.defs_for_var_at_stmt(name.as_str(), use_stmt)?
+                        let mut found = if walk.weigh_possible_writes {
+                            crate::possible_writes::defs_reaching_read(
+                                &self.body,
+                                &defs,
+                                name.as_str(),
+                                expr,
+                                use_stmt,
+                            )?
+                        } else {
+                            use hir_def::body::events::EvalPoint;
+                            let point =
+                                defs.events().point_of(expr).unwrap_or(EvalPoint::Stmt(use_stmt));
+                            match point {
+                                EvalPoint::Header(header) => {
+                                    defs.defs_for_var_at_header(name.as_str(), header)?
+                                }
+                                EvalPoint::Stmt(_) => {
+                                    defs.defs_for_var_at_stmt(name.as_str(), use_stmt)?
+                                }
                             }
                         };
                         // A path that never assigns the local gives no value of its own: what
@@ -6696,15 +6706,6 @@ impl<'db> InferenceContext<'db> {
                             });
                         }
                         if walk.weigh_possible_writes {
-                            found.extend(
-                                defs.possible_writes_at(point, name.as_str()).into_iter().filter(
-                                    |def| {
-                                        crate::possible_writes::may_write_before(
-                                            &self.body, &defs, def, expr,
-                                        )
-                                    },
-                                ),
-                            );
                             // A possible write can lead back to this read through the callee's
                             // receiver. A cycle supplies no proof that the write is harmless.
                             walk.active.push(expr);

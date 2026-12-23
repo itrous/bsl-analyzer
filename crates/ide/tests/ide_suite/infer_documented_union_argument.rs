@@ -455,6 +455,44 @@ fn a_documented_value_a_callee_may_rewrite_is_still_rejected() {
 }
 
 #[test]
+fn a_documented_value_a_callee_may_rewrite_after_the_call_keeps_the_union() {
+    let cases: [(&str, String); 2] = [
+        (
+            "a documented local passed by reference after the call",
+            with_doc_fn(
+                r#"Процедура Тест()
+    Пар = ПервыйОбщийМодуль.ПараметрыОткрытия();
+    ОткрытьФорму("Справочник.Справочник1.ФормаЭлемента", Пар);
+    Испортить(Пар);
+КонецПроцедуры
+
+Процедура Испортить(П)
+    П = 42;
+КонецПроцедуры
+"#,
+            ),
+        ),
+        (
+            "a documented local after `Выполнить`",
+            with_doc_fn(
+                r#"Процедура Тест(Код)
+    Пар = ПервыйОбщийМодуль.ПараметрыОткрытия();
+    ОткрытьФорму("Справочник.Справочник1.ФормаЭлемента", Пар);
+    Выполнить(Код);
+КонецПроцедуры
+"#,
+            ),
+        ),
+    ];
+    for (case, fixture) in cases {
+        let (db, file_id) = setup(&fixture);
+        let ty = argument_ty(&db, file_id, 1);
+        assert!(is_union_of_structure_and_undefined(&db, ty), "{case}: got {}", render(&db, ty));
+        assert_eq!(mismatches(&db, file_id), Vec::new(), "{case}");
+    }
+}
+
+#[test]
 fn a_documented_union_return_of_the_same_module_fits_a_slot_of_one_member() {
     let (db, file_id) = setup(
         r#"

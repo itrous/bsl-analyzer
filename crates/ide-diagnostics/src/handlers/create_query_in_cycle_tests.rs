@@ -188,6 +188,8 @@ fn create_query_in_cycle_i09_same_point_order() {
     assert_eq!(count(&neighbour), 0, "{neighbour}");
     let condition = point(&format!("Если Сбросить(З) = 0 И {run} = 0 Тогда\n\t\tКонецЕсли;"));
     assert_eq!(count(&condition), 0, "{condition}");
+    let condition_after = point(&format!("Если {run} = 0 И Сбросить(З) = 0 Тогда\n\t\tКонецЕсли;"));
+    assert_eq!(count(&condition_after), 1, "{condition_after}");
     // The calls of one point are taken as unordered, so a neighbour written after the read
     // counts too.
     let neighbour_after = point(&format!("Р = {run} + Сбросить(З);"));
