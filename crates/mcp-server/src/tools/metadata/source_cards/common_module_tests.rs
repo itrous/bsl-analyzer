@@ -461,6 +461,23 @@ fn common_module_card_handles_boolean_values_and_composition_edge_cases() {
     assert_eq!(body["object"]["privileged"], Value::Null);
     assert_eq!(body["completeness"]["status"], "partial");
 
+    // An unparseable flag in an adopting extension overrides the base to unknown rather than inheriting.
+    let (db, _dir) = designer(&[
+        (
+            "base",
+            "CommonModules/M.xml",
+            xml("CommonModule", "M", 11, &flags(true, false, "DontUse")),
+        ),
+        (
+            "extension",
+            "CommonModules/M.xml",
+            xml("CommonModule", "M", 21, &format!("{}<ServerCall/>", adopts(11))),
+        ),
+    ]);
+    let body = object_from_db(&db, "CommonModule", "M").unwrap().structured_content.unwrap();
+    assert_eq!(body["object"]["server_call"], Value::Null);
+    assert_eq!(body["completeness"]["status"], "partial");
+
     // A nil UUID never proves adoption.
     let (db, _dir) = designer(&[
         (
@@ -570,4 +587,22 @@ fn common_module_card_marks_same_root_case_collision_partial() {
     ]);
     let body = object_from_db(&db, "CommonModule", "M").unwrap().structured_content.unwrap();
     assert_eq!(body["completeness"]["status"], "partial");
+
+    // Same-root case collisions are never composed as extension layers.
+    let (db, _dir) = designer(&[
+        (
+            "extension",
+            "CommonModules/M.xml",
+            xml("CommonModule", "M", 11, &flags(true, false, "DontUse")),
+        ),
+        (
+            "extension",
+            "CommonModules/m.xml",
+            xml("CommonModule", "m", 21, &format!("{}<ServerCall>true</ServerCall>", adopts(11))),
+        ),
+    ]);
+    let (composed, _) = db.resolve_common_module_across_roots("m").unwrap();
+    assert!(composed.resolution_incomplete);
+    assert!(composed.unresolved_adoption);
+    assert_eq!(composed.module.declared_flags().server, None);
 }

@@ -88,6 +88,51 @@ fn cyclic_symlink_does_not_abort_worktree_prepare() {
 }
 
 #[test]
+fn excluded_common_module_directory_is_omitted_in_worktree_extension() {
+    let dir = stdx::test_temp::tempdir().unwrap();
+    let root = dir.path();
+    for config in ["base", "old", "new"] {
+        write(
+            &root.join(config).join("Configuration.xml"),
+            r#"<MetaDataObject><Configuration uuid="00000000-0000-0000-0000-000000000001"><Properties><Name>Sample</Name></Properties></Configuration></MetaDataObject>"#,
+        );
+    }
+    write(
+        &root.join("bsl-analyzer.toml"),
+        r#"
+[source]
+root = "base"
+extensions = [{name="Extra",path="old"}]
+exclude = ["old/private", "old/CommonModules/M"]
+"#,
+    );
+    write(&root.join("new/CommonModules/M/Ext/Module.bsl"), "// body");
+    write(
+        &root.join("new/CommonModules/M.xml"),
+        "<MetaDataObject><CommonModule uuid='00000000-0000-0000-0000-000000000011'><Properties><Name>M</Name><Server>true</Server></Properties></CommonModule></MetaDataObject>",
+    );
+    let base = project_model::Project::new(root).unwrap();
+    let view = base.with_worktree_extensions(&[("Extra".into(), "new".into())]).unwrap();
+    let mut backend = WorkspaceBackend::new(AnalysisHost::default());
+    backend.database_mut().set_workspace_configs_snapshot(
+        WorkspaceConfigsSnapshot::from_project(&base).canonicalized(),
+    );
+    let catalog = backend.catalog();
+    backend.apply_source_batch(Vec::new(), |db, _| {
+        crate::bootstrap_metadata_substrate(db, &catalog);
+        true
+    });
+    backend.database_mut().set_workspace_load_complete(true);
+    let stand = Stand { dir, owner: backend, project: view };
+    assert!(stand
+        .project
+        .project
+        .is_source_excluded(&stand.dir.path().join("new/CommonModules/M")));
+    let local = prepare(&stand);
+    assert!(local.database().resolve_common_module_across_roots("M").is_none());
+}
+
+#[test]
 fn refresh_child_under_a_file_replacement_does_not_fail() {
     let stand = fixture();
     let sub = stand.dir.path().join("new/sub");

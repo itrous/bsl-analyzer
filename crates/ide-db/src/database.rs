@@ -2790,6 +2790,7 @@ impl RootDatabaseImpl {
             let Some(listing) = self.metadata_listing(&root) else { continue };
             let mut root_matched = false;
             let mut root_candidates = 0usize;
+            let mut root_last = None;
             for entry in listing.common_modules(self).iter() {
                 if !stdx::case::eq_ignore_case(&entry.name, name) {
                     continue;
@@ -2805,13 +2806,16 @@ impl RootDatabaseImpl {
                     had_incomplete_source = true;
                     continue;
                 }
-                modules.push(Some(module));
+                root_last = Some(module);
             }
             if root_matched {
                 origins.push(root);
             }
             if root_candidates > 1 {
                 had_incomplete_source = true;
+            }
+            if let Some(module) = root_last {
+                modules.push(Some(module));
             }
         }
 
