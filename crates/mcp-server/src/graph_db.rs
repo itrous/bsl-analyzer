@@ -105,7 +105,10 @@ use crate::graph::input::{db_for_files_in_snapshot, GraphBatchSnapshot};
 // (`Common[Use][Client].CommonModule`) and enforces owner shadowing, single-argument arity,
 // and preprocessor branch scoping, so version-28 graphs can carry stale call edges when
 // sources match.
-pub(crate) const SCHEMA_VERSION: u32 = 29;
+// 30: a reference to a metadata object through its manager without a method call
+// (`Справочники.X` kept in a variable, `Перечисления.X.Значение`) is a `manager_access` edge.
+// Version-29 graphs lack those edges for unchanged sources, so they must be rebuilt before serving.
+pub(crate) const SCHEMA_VERSION: u32 = 30;
 
 /// One file's persisted identity in the `files` table: its complete content hash,
 /// a compact projection retained for the existing drift API, and (for `.bsl`) its

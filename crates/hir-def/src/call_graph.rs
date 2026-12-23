@@ -1002,6 +1002,14 @@ pub(crate) fn extract_call_summary_with_cancellation(
             &mut binds_computed_callback,
             cancel,
         );
+        collect_bare_manager_refs(
+            lower_result.body(),
+            lower_result.source_map(),
+            CallerId::Method(local_id),
+            module_bodies.method_env_scope(local_id),
+            module_var_scopes,
+            &mut call_edges,
+        );
     }
 
     if let Some(module_code) = module_bodies.module_code_result() {
@@ -1026,6 +1034,14 @@ pub(crate) fn extract_call_summary_with_cancellation(
             &mut notify_projection_incomplete,
             &mut binds_computed_callback,
             cancel,
+        );
+        collect_bare_manager_refs(
+            module_code.body(),
+            module_code.source_map(),
+            CallerId::ModuleCode,
+            crate::common_module_ref::EnvScope::all(),
+            module_var_scopes,
+            &mut call_edges,
         );
     }
 
@@ -2883,6 +2899,70 @@ fn extract_set_action_reg(
 ) -> Option<SetActionReg> {
     let handler_name = extract_string_literal(body, *args.get(1)?)?;
     Some(SetActionReg { caller, handler_name: Name::new(&handler_name), range })
+}
+
+/// References to a metadata object through its manager that call no manager method:
+/// `Менеджер = Справочники.X`, `Перечисления.X.Значение`.
+///
+/// A called chain is skipped: `Справочники.X.Метод()` already has its edge from
+/// [`field_callee_to_edge`], and in `Справочники.ТипВсеСсылки()` the segment after the
+/// collection is a method, not an object. So is a collection name the module or the body
+/// binds itself: `Документы.Основание` on a parameter reads that value's own property.
+/// A binding in a `#Если` branch that never compiles together with the reference is not such.
+fn collect_bare_manager_refs(
+    body: &Body,
+    source_map: crate::body::SourceMapAt<'_>,
+    caller: CallerId,
+    method_env: crate::common_module_ref::EnvScope,
+    module_var_scopes: &FxHashMap<NormName, crate::common_module_ref::EnvScope>,
+    call_edges: &mut Vec<CallEdge>,
+) {
+    let mut refs = Vec::new();
+    for (expr_id, expr) in body.exprs_iter() {
+        let Expr::Field { base, field } = expr else { continue };
+        let Expr::Path(collection) = body.expr_idx(*base) else { continue };
+        if let Some(manager_type) = ManagerType::from_name(collection.as_str()) {
+            refs.push((expr_id, collection, manager_type, field));
+        }
+    }
+    if refs.is_empty() {
+        return;
+    }
+
+    let mut called = FxHashSet::default();
+    for (_, expr) in body.exprs_iter() {
+        let Expr::Call { callee, .. } = expr else { continue };
+        called.insert(*callee);
+        if let Expr::Field { base, .. } = body.expr_idx(*callee) {
+            called.insert(*base);
+        }
+    }
+    refs.retain(|(expr_id, ..)| !called.contains(&expr_id.to_idx()));
+    if refs.is_empty() {
+        return;
+    }
+    let shadowed = crate::common_module_ref::shadowed_reads(
+        body,
+        method_env,
+        module_var_scopes,
+        refs.iter().map(|&(expr_id, collection, ..)| (expr_id, collection)),
+    );
+
+    for (expr_id, _, manager_type, object_name) in refs {
+        if shadowed.contains(&expr_id) {
+            continue;
+        }
+        call_edges.push(CallEdge {
+            caller,
+            target: CallTarget::ManagerAccess {
+                manager_type,
+                object_name: object_name.clone(),
+                method_name: None,
+            },
+            kind: EdgeKind::ManagerAccess,
+            range: source_map.expr_range(expr_id).unwrap_or(TextRange::empty(0.into())),
+        });
+    }
 }
 
 fn field_callee_to_edge(
@@ -5073,6 +5153,188 @@ EndProcedure
                 "{mdo:?} ({plural}): no ManagerAccess edge, got {:?}",
                 summary.call_edges
             );
+        }
+    }
+
+    /// Text of every reference to a manager's object that calls no manager method.
+    fn bare_manager_refs(code: &str) -> Vec<&str> {
+        parse_and_extract(code)
+            .call_edges
+            .iter()
+            .filter(|e| {
+                e.kind == EdgeKind::ManagerAccess
+                    && matches!(&e.target, CallTarget::ManagerAccess { method_name: None, .. })
+            })
+            .map(|e| &code[e.range])
+            .collect()
+    }
+
+    #[test]
+    fn bare_manager_reference_yields_an_access_edge() {
+        let code = r#"
+Функция МенеджерСклада() Экспорт
+    Менеджер = Справочники.Склады;
+    Возврат Менеджер;
+КонецФункции
+
+Функция ОбычныйПриоритет() Экспорт
+    Возврат Перечисления.Приоритеты.Обычный;
+КонецФункции
+
+Функция ПриоритетТекстом() Экспорт
+    Возврат Enums.Priorities.Normal.Metadata().Name;
+КонецФункции
+
+Приоритет = Перечисления.Приоритеты.Высокий;
+"#;
+        assert_eq!(
+            bare_manager_refs(code),
+            [
+                "Справочники.Склады",
+                "Перечисления.Приоритеты",
+                "Enums.Priorities",
+                "Перечисления.Приоритеты",
+            ]
+        );
+
+        let summary = parse_and_extract(code);
+        assert_eq!(
+            summary.call_edges[0].target,
+            CallTarget::ManagerAccess {
+                manager_type: ManagerType::Catalogs,
+                object_name: Name::new("Склады"),
+                method_name: None,
+            }
+        );
+        assert_eq!(summary.call_edges.last().unwrap().caller, CallerId::ModuleCode);
+    }
+
+    #[test]
+    fn called_manager_method_yields_no_second_access_edge() {
+        let code = r#"
+Процедура Тест()
+    Склад = Справочники.Склады.НайтиПоКоду("1").Родитель;
+    Типы = Справочники.ТипВсеСсылки();
+КонецПроцедуры
+"#;
+        assert!(bare_manager_refs(code).is_empty());
+        let manager_edges = parse_and_extract(code)
+            .call_edges
+            .iter()
+            .filter(|e| matches!(&e.target, CallTarget::ManagerAccess { .. }))
+            .count();
+        assert_eq!(manager_edges, 1);
+    }
+
+    #[test]
+    fn shadowed_or_nested_collection_name_yields_no_access_edge() {
+        let code = r#"
+Перем ОТЧЕТЫ;
+
+Процедура Тест(документы)
+    Перем задачи;
+    Константы = Новый Структура("Ставка", 1);
+    А = Документы.Основание;
+    Б = Задачи.Первая;
+    В = Константы.Ставка;
+    Для Каждого Обработки Из Документы Цикл
+        Г = Обработки.Имя;
+    КонецЦикла;
+    Д = Отчеты.Сводный;
+    Е = Метаданные.Справочники.Склады;
+    Ж = Параметры.Справочники.Склады;
+    ПланыОбмена[0] = 1;
+    И = ПланыОбмена.Филиалы;
+КонецПроцедуры
+
+К = Отчеты.Сводный;
+"#;
+        assert_eq!(bare_manager_refs(code), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn shadow_in_disjoint_preproc_branch_keeps_the_access_edge() {
+        for code in [
+            // Sibling branches of one directive.
+            "Процедура Тест()\n\
+             #Если Клиент Тогда\n\
+                 Документы = Новый Массив;\n\
+             #Иначе\n\
+                 М = Документы.Заказ;\n\
+             #КонецЕсли\n\
+             КонецПроцедуры\n",
+            "Процедура Тест()\n\
+             #Если Клиент Тогда\n\
+                 Для Каждого Документы Из Список Цикл\n\
+                 КонецЦикла;\n\
+             #ИначеЕсли Сервер Тогда\n\
+                 Если Документы.Заказ = Неопределено Тогда\n\
+                 КонецЕсли;\n\
+             #КонецЕсли\n\
+             КонецПроцедуры\n",
+            // A condition outside the modelled environments still separates its own branches.
+            "Procedure Test()\n\
+             #If Windows Then\n\
+                 Документы = New Array;\n\
+             #Else\n\
+                 M = Документы.Заказ;\n\
+             #EndIf\n\
+             EndProcedure\n",
+            // A module variable against a branch, a whole method and module code.
+            "#Если ТонкийКлиент Тогда\n\
+             Перем Документы;\n\
+             #КонецЕсли\n\
+             Процедура Тест()\n\
+             #Если Сервер Тогда\n\
+                 М = Документы.Заказ;\n\
+             #КонецЕсли\n\
+             КонецПроцедуры\n",
+            "#Если ТонкийКлиент Тогда\n\
+             Перем Документы;\n\
+             #КонецЕсли\n\
+             #Если Сервер Тогда\n\
+             Процедура Тест()\n\
+                 М = Документы.Заказ;\n\
+             КонецПроцедуры\n\
+             #КонецЕсли\n",
+            "#Если ТонкийКлиент Тогда\n\
+             Перем Документы;\n\
+             #КонецЕсли\n\
+             #Если Сервер Тогда\n\
+             М = Документы.Заказ;\n\
+             #КонецЕсли\n",
+        ] {
+            assert_eq!(bare_manager_refs(code), ["Документы.Заказ"], "for:\n{code}");
+        }
+    }
+
+    #[test]
+    fn shadow_in_overlapping_preproc_branch_yields_no_access_edge() {
+        for code in [
+            // Outside the directive the name is the variable in some environments.
+            "Процедура Тест()\n\
+             #Если Клиент Тогда\n\
+                 Документы = Новый Массив;\n\
+             #КонецЕсли\n\
+                 М = Документы.Заказ;\n\
+             КонецПроцедуры\n",
+            // The file-mode thick client compiles `Клиент` and `Сервер` code together.
+            "Процедура Тест()\n\
+             #Если Клиент Тогда\n\
+                 Документы = Новый Массив;\n\
+             #КонецЕсли\n\
+             #Если Сервер Тогда\n\
+                 М = Документы.Заказ;\n\
+             #КонецЕсли\n\
+             КонецПроцедуры\n",
+            "#Если ТонкийКлиент Тогда\n\
+             Перем Документы;\n\
+             #КонецЕсли\n\
+             Процедура Тест()\n\
+                 М = Документы.Заказ;\n\
+             КонецПроцедуры\n",
+        ] {
+            assert!(bare_manager_refs(code).is_empty(), "for:\n{code}");
         }
     }
 

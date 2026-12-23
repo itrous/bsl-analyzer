@@ -4500,6 +4500,35 @@ mod tests {
     }
 
     #[test]
+    fn bare_manager_reference_links_to_mdo_node() {
+        let a = workspace(&[(
+            "/src/CommonModules/Приоритеты/Ext/Module.bsl",
+            "Функция Обычный() Экспорт\n\
+             Если Истина Тогда Возврат Перечисления.Приоритеты.Обычный; КонецЕсли;\n\
+             Возврат Перечисления.Приоритеты.Низкий;\n\
+             КонецФункции",
+        )]);
+        let params = NeighborsParams {
+            id: "mdo/Enum/Приоритеты",
+            dir: Direction::In,
+            depth: 1,
+            max_nodes: 50,
+            detail: GraphDetail::Names,
+            provenance_filter: Vec::new(),
+            edge_kind_filter: Vec::new(),
+            call_sites: false,
+            max_call_sites: 0,
+        };
+        let res = a.graph_neighbors(ROOT, None, &params).unwrap();
+        let edges: Vec<_> =
+            res.edges.iter().map(|e| (e.from.as_deref(), e.kind, e.provenance)).collect();
+        assert_eq!(
+            edges,
+            [(Some("method/common/Приоритеты/Обычный"), "manager_access", "inferred")]
+        );
+    }
+
+    #[test]
     fn graph_context_reads_dedup_manager_touched_metadata() {
         // Two manager touches of the same object (create + access) collapse to one
         // `Reads` entry, in Russian spelling.
