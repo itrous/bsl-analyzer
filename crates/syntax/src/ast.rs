@@ -1405,9 +1405,23 @@ impl SdblDataSource {
         self.0.children().find_map(SdblAlias::cast)
     }
 
+    /// The joins of this source in the order written, the optional ones of
+    /// `{ЛЕВОЕ СОЕДИНЕНИЕ …}` included.
     pub fn join_clauses(&self) -> impl Iterator<Item = SdblJoinClause> + '_ {
-        self.0.children().filter_map(SdblJoinClause::cast)
+        joins_written_in(&self.0)
     }
+}
+
+/// An optional join may hold another one after its condition, so the blocks are read to any
+/// depth. The parser bounds that depth.
+fn joins_written_in(node: &SyntaxNode) -> Box<dyn Iterator<Item = SdblJoinClause>> {
+    Box::new(node.children().flat_map(|child| {
+        if child.kind() == SyntaxKind::SDBL_QUERY_EXTENSION {
+            joins_written_in(&child)
+        } else {
+            Box::new(SdblJoinClause::cast(child).into_iter())
+        }
+    }))
 }
 
 #[derive(Debug, Clone)]
