@@ -343,17 +343,16 @@ impl DiagnosticsState {
             Unreadable { fp: Option<u64>, protected: bool },
         }
         let disk = match stdx::read_gate::read_unless_paused_aliased(&path, &walked) {
-            Ok(Some(bytes)) => match base_db::decode_disk_bytes(&bytes) {
-                Some(text) => {
-                    let hash = blake3::hash(&bytes);
-                    let fp = u64::from_le_bytes(hash.as_bytes()[..8].try_into().unwrap());
-                    DiskState::Readable(text, fp)
+            Ok(Some(bytes)) => {
+                let fp = crate::graph::scan::fingerprint_of_read(&path, &bytes);
+                match base_db::decode_disk_bytes(&bytes) {
+                    Some(text) => DiskState::Readable(text, fp),
+                    None => DiskState::Unreadable {
+                        fp: Some(fp),
+                        protected: bsl_metadata::source_layout::is_protected_module_bytes(&bytes),
+                    },
                 }
-                None => DiskState::Unreadable {
-                    fp: Some(fingerprint_bytes(&bytes)),
-                    protected: bsl_metadata::source_layout::is_protected_module_bytes(&bytes),
-                },
-            },
+            }
             Ok(None) => return WorkspaceRead::Busy,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => DiskState::Deleted,
             // Keep the drift baseline aligned with the regular stat path even when the
@@ -2192,11 +2191,6 @@ impl DiagnosticsState {
             verdict,
         })
     }
-}
-
-fn fingerprint_bytes(bytes: &[u8]) -> u64 {
-    let hash = blake3::hash(bytes);
-    u64::from_le_bytes(hash.as_bytes()[..8].try_into().expect("BLAKE3 digest has eight bytes"))
 }
 
 /// What a tick's drains handed over, in the two shapes the hub can name it: exact paths,

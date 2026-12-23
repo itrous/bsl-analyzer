@@ -130,7 +130,7 @@ pub(crate) fn fingerprint_of_read(canonical: &Path, bytes: &[u8]) -> u64 {
     digest_fingerprint(&hash_of_read(canonical, bytes))
 }
 
-fn hash_of_read(canonical: &Path, bytes: &[u8]) -> [u8; 32] {
+pub(crate) fn hash_of_read(canonical: &Path, bytes: &[u8]) -> [u8; 32] {
     let hash = *blake3::hash(bytes).as_bytes();
     super::content_hash::forget_if_outdated(canonical, &hash);
     hash

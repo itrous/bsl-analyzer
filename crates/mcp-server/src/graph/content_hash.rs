@@ -105,8 +105,29 @@ pub(crate) struct ContentRead {
     pub(crate) read: bool,
 }
 
-fn memory() -> &'static Mutex<HashMap<PathBuf, Observation>> {
-    static MEMORY: OnceLock<Mutex<HashMap<PathBuf, Observation>>> = OnceLock::new();
+#[derive(Default)]
+struct Memory {
+    next_generation: u64,
+    entries: HashMap<PathBuf, Entry>,
+}
+
+#[derive(Clone, Copy)]
+struct Entry {
+    /// Non-zero when written or invalidated by this process; `0` for observations seeded from
+    /// SQLite so an in-process read still wins over a concurrent seed.
+    generation: u64,
+    observation: Option<Observation>,
+}
+
+impl Memory {
+    fn next_generation(&mut self) -> u64 {
+        self.next_generation += 1;
+        self.next_generation
+    }
+}
+
+fn memory() -> &'static Mutex<Memory> {
+    static MEMORY: OnceLock<Mutex<Memory>> = OnceLock::new();
     MEMORY.get_or_init(Default::default)
 }
 
@@ -117,15 +138,34 @@ fn now_ns() -> u128 {
 /// The content hash of `canonical`, whose current stat identity is `stat`: remembered when the
 /// identity has not moved since the hash was taken, read otherwise.
 pub(crate) fn content_of(canonical: &Path, walked: &Path, stat: StatIdentity) -> ContentRead {
-    let remembered = super::state::lock_recover(memory()).get(canonical).copied();
-    if let Some(observation) = remembered.filter(|observation| observation.trusted_for(&stat)) {
-        return ContentRead {
-            hash: Some(observation.hash),
-            observed_at_ns: Some(observation.observed_at_ns),
-            text_revision: observation.text_revision,
-            read: false,
-        };
-    }
+    content_of_inner(canonical, walked, stat, || {})
+}
+
+fn content_of_inner(
+    canonical: &Path,
+    walked: &Path,
+    stat: StatIdentity,
+    before_publish: impl FnOnce(),
+) -> ContentRead {
+    let before_gen = {
+        let memory = super::state::lock_recover(memory());
+        match memory.entries.get(canonical) {
+            Some(entry) => {
+                if let Some(observation) =
+                    entry.observation.filter(|observation| observation.trusted_for(&stat))
+                {
+                    return ContentRead {
+                        hash: Some(observation.hash),
+                        observed_at_ns: Some(observation.observed_at_ns),
+                        text_revision: observation.text_revision,
+                        read: false,
+                    };
+                }
+                entry.generation
+            }
+            None => 0,
+        }
+    };
     // Taken before the read: a write landing during the read then falls inside the racy window
     // of this observation instead of after it.
     let observed_at_ns = now_ns();
@@ -139,10 +179,35 @@ pub(crate) fn content_of(canonical: &Path, walked: &Path, stat: StatIdentity) ->
                         Err(_) => TextRevision::InvalidUtf8,
                     },
                 );
-            super::state::lock_recover(memory()).insert(
-                canonical.to_path_buf(),
-                Observation { stat, hash, observed_at_ns, text_revision },
-            );
+            before_publish();
+            let mut memory = super::state::lock_recover(memory());
+            let current_gen = memory.entries.get(canonical).map_or(0, |entry| entry.generation);
+            if current_gen == before_gen {
+                let generation = memory.next_generation();
+                memory.entries.insert(
+                    canonical.to_path_buf(),
+                    Entry {
+                        generation,
+                        observation: Some(Observation {
+                            stat,
+                            hash,
+                            observed_at_ns,
+                            text_revision,
+                        }),
+                    },
+                );
+            } else if memory
+                .entries
+                .get(canonical)
+                .and_then(|entry| entry.observation)
+                .is_some_and(|observation| observation.hash != hash)
+            {
+                let generation = memory.next_generation();
+                if let Some(entry) = memory.entries.get_mut(canonical) {
+                    entry.generation = generation;
+                    entry.observation = None;
+                }
+            }
             ContentRead {
                 hash: Some(hash),
                 observed_at_ns: Some(observed_at_ns),
@@ -151,7 +216,10 @@ pub(crate) fn content_of(canonical: &Path, walked: &Path, stat: StatIdentity) ->
             }
         }
         Err(_) => {
-            super::state::lock_recover(memory()).remove(canonical);
+            before_publish();
+            let mut memory = super::state::lock_recover(memory());
+            let generation = memory.next_generation();
+            memory.entries.insert(canonical.to_path_buf(), Entry { generation, observation: None });
             ContentRead { hash: None, observed_at_ns: None, text_revision: None, read: true }
         }
     }
@@ -161,10 +229,23 @@ pub(crate) fn content_of(canonical: &Path, walked: &Path, stat: StatIdentity) ->
 /// bytes. Where a stat has no change time (Windows), a write that restores the size and the
 /// modification time leaves the remembered hash trusted, so every later walk would answer
 /// with the old bytes and disagree with that read for good.
+///
+/// The entry stays occupied with a bumped generation rather than being removed, so neither a
+/// later [`seed`] from SQLite nor an in-flight [`content_of`] that started before this read can
+/// publish an older hash over it.
 pub(crate) fn forget_if_outdated(canonical: &Path, read: &[u8; 32]) {
     let mut memory = super::state::lock_recover(memory());
-    if memory.get(canonical).is_some_and(|observation| observation.hash != *read) {
-        memory.remove(canonical);
+    let generation = memory.next_generation();
+    match memory.entries.get_mut(canonical) {
+        Some(entry) => {
+            entry.generation = generation;
+            if entry.observation.is_some_and(|observation| observation.hash != *read) {
+                entry.observation = None;
+            }
+        }
+        None => {
+            memory.entries.insert(canonical.to_path_buf(), Entry { generation, observation: None });
+        }
     }
 }
 
@@ -174,7 +255,7 @@ pub(crate) fn retain_listed(roots: &[PathBuf], listed: &HashSet<&Path>) {
         .iter()
         .map(|root| std::fs::canonicalize(root).unwrap_or_else(|_| root.clone()))
         .collect();
-    super::state::lock_recover(memory()).retain(|path, _| {
+    super::state::lock_recover(memory()).entries.retain(|path, _| {
         listed.contains(path.as_path()) || !roots.iter().any(|root| path.starts_with(root))
     });
 }
@@ -184,21 +265,27 @@ pub(crate) fn retain_listed(roots: &[PathBuf], listed: &HashSet<&Path>) {
 pub(crate) fn seed(observations: impl IntoIterator<Item = (PathBuf, Observation)>) {
     let mut memory = super::state::lock_recover(memory());
     for (path, observation) in observations {
-        memory.entry(path).or_insert(observation);
+        memory
+            .entries
+            .entry(path)
+            .or_insert(Entry { generation: 0, observation: Some(observation) });
     }
 }
 
 /// Whether a hash is remembered for `canonical`.
 #[cfg(test)]
 pub(crate) fn remembers(canonical: &Path) -> bool {
-    super::state::lock_recover(memory()).contains_key(canonical)
+    super::state::lock_recover(memory())
+        .entries
+        .get(canonical)
+        .is_some_and(|entry| entry.observation.is_some())
 }
 
 /// Forget everything remembered under `root`, as a restarted process would.
 #[cfg(test)]
 pub(crate) fn forget_under(root: &Path) {
     let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    super::state::lock_recover(memory()).retain(|path, _| !path.starts_with(&root));
+    super::state::lock_recover(memory()).entries.retain(|path, _| !path.starts_with(&root));
 }
 
 #[cfg(test)]
@@ -248,5 +335,54 @@ mod tests {
 
         super::super::scan::file_fingerprint(&path).unwrap();
         assert!(!walk().read, "a read of the same bytes leaves the hash remembered");
+    }
+
+    #[test]
+    fn a_seeded_observation_does_not_restore_a_contradicted_hash() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let path = dir.path().join("Module.bsl");
+
+        std::fs::write(&path, "aa").unwrap();
+        let old = content_of(&path, &path, stat(2, 2)).hash.unwrap();
+
+        std::fs::write(&path, "bb").unwrap();
+        super::super::scan::file_fingerprint(&path).unwrap();
+
+        seed([(
+            path.clone(),
+            Observation {
+                stat: stat(2, 1),
+                hash: old,
+                observed_at_ns: 10_000_000_000,
+                text_revision: None,
+            },
+        )]);
+
+        let got = content_of(&path, &path, stat(2, 1));
+        assert!(got.read, "the walk must not trust a seeded hash after a contradicting read");
+        assert_eq!(got.hash, Some(*blake3::hash(b"bb").as_bytes()));
+    }
+
+    #[test]
+    fn an_in_flight_walk_does_not_publish_past_a_later_direct_read() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let path = dir.path().join("Module.bsl");
+        let same_stat = stat(2, 1);
+
+        std::fs::write(&path, "aa").unwrap();
+        let first = content_of(&path, &path, same_stat);
+
+        std::fs::write(&path, "bb").unwrap();
+        super::super::scan::file_fingerprint(&path).unwrap();
+
+        let in_flight = content_of_inner(&path, &path, same_stat, || {
+            std::fs::write(&path, "aa").unwrap();
+            super::super::scan::file_fingerprint(&path).unwrap();
+        });
+        assert_eq!(in_flight.hash, Some(*blake3::hash(b"bb").as_bytes()));
+
+        let after = content_of(&path, &path, same_stat);
+        assert!(after.read, "a walk interleaved with a later direct read must not stay cached");
+        assert_eq!(after.hash, first.hash);
     }
 }
