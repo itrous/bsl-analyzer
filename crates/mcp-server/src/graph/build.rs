@@ -2464,8 +2464,6 @@ fn build_candidate(
             Err(error) => {
                 if error.reason == LoadFailureReason::TransientRefusal && pending.resumable {
                     *lock_recover(&graph.pending_candidate) = Some(pending);
-                } else if !pending.resumable {
-                    remove_candidate_files(candidate);
                 }
                 return Err(error);
             }
@@ -2735,7 +2733,6 @@ fn resume_pending_full_candidate(
                 emit_pending_resume_result(started, "candidate_pending");
                 Err(LoadFailure::refused("pending graph candidate did not prove a complete scan"))
             } else {
-                remove_candidate_files(&pending.path);
                 emit_pending_resume_result(started, "discarded");
                 Ok(None)
             }
@@ -2746,24 +2743,18 @@ fn resume_pending_full_candidate(
                 emit_pending_resume_result(started, "candidate_pending");
                 Err(LoadFailure::refused("pending graph candidate catch-up remains incomplete"))
             } else {
-                remove_candidate_files(&pending.path);
                 emit_pending_resume_result(started, "discarded");
                 Ok(None)
             }
         }
         Err(error) => {
-            let kept = error.reason == LoadFailureReason::TransientRefusal && pending.resumable;
-            if kept {
+            if error.reason == LoadFailureReason::TransientRefusal && pending.resumable {
                 *lock_recover(&graph.pending_candidate) = Some(pending);
-            } else if !pending.resumable {
-                remove_candidate_files(&pending.path);
             }
             emit_pending_resume_result(
                 started,
-                if kept {
+                if error.reason == LoadFailureReason::TransientRefusal {
                     "candidate_pending"
-                } else if error.reason == LoadFailureReason::TransientRefusal {
-                    "discarded"
                 } else {
                     "failed"
                 },
@@ -3560,9 +3551,6 @@ fn apply_patch_candidate_inner(
                 Err(error) => {
                     if error.reason == LoadFailureReason::TransientRefusal && pending.resumable {
                         *lock_recover(&graph.pending_candidate) = Some(pending);
-                    } else if !pending.resumable {
-                        *discarded = true;
-                        remove_candidate_files(&candidate);
                     }
                     return Err(error);
                 }
@@ -6555,11 +6543,12 @@ mod tests {
         let before = fs::read(&candidate).unwrap();
         let project =
             crate::graph::ProjectSnapshot::load_excluding(root, &graph.cache_exclusions());
-        assert!(resume_pending_full_candidate(root, &graph, &project, 2, None).is_err());
+        hub.degrade_external();
+        assert!(resume_pending_full_candidate(root, &graph, &project, 2, None).unwrap().is_none());
         assert_eq!(
             fs::read(&candidate).unwrap(),
             before,
-            "a newer-schema candidate must remain untouched when resume fails",
+            "a newer-schema candidate must remain untouched when resume declines early",
         );
         hub.shutdown();
     }
