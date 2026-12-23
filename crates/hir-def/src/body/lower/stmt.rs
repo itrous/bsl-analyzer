@@ -15,7 +15,7 @@ use cfg_types::IdConversion;
 use super::control_flow::is_statement_node;
 use super::diagnostics::{
     check_commit_transaction_in_try, check_duplicated_code_blocks,
-    check_rollback_transaction_in_try, extend_range_with_semicolon, get_call_method_name,
+    check_rollback_transaction_in_try, extend_range_with_semicolon, get_call_method_ident,
     is_global_begin_transaction_call, is_global_commit_transaction_call,
     is_global_rollback_transaction_call, is_inside_try_body,
 };
@@ -956,9 +956,13 @@ fn lower_for_each_stmt(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Option<Stmt>
 }
 
 fn emit_wrong_rollback(ctx: &mut LoweringCtx, call: &SyntaxNode) {
-    let Some(method_name) = get_call_method_name(call) else { return };
+    let Some((method_name, callee_range)) = get_call_method_ident(call) else { return };
     let range = extend_range_with_semicolon(call, call.text_range());
-    ctx.emit(BodyDiagnostic::WrongUseOfRollbackTransactionMethod { method_name, range });
+    ctx.emit(BodyDiagnostic::WrongUseOfRollbackTransactionMethod {
+        method_name,
+        callee_range,
+        range,
+    });
 }
 
 fn lower_try_stmt(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Option<Stmt> {

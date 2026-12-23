@@ -479,11 +479,15 @@ fn is_global_async_call(node: &SyntaxNode) -> bool {
     is_async_method(&name)
 }
 
-pub(crate) fn get_call_method_name(node: &SyntaxNode) -> Option<String> {
+pub(crate) fn get_call_method_ident(node: &SyntaxNode) -> Option<(String, TextRange)> {
     node.descendants_with_tokens()
         .filter_map(|el| el.into_token())
         .find(|t| t.kind() == SyntaxKind::IDENT)
-        .map(|t| t.text().to_string())
+        .map(|t| (t.text().to_string(), t.text_range()))
+}
+
+fn get_call_method_name(node: &SyntaxNode) -> Option<String> {
+    get_call_method_ident(node).map(|(name, _)| name)
 }
 
 fn has_code_after_async(stmt: &SyntaxNode) -> bool {

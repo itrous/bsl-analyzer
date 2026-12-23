@@ -931,6 +931,7 @@ pub enum BodyDiagnostic<R = TextRange> {
 
     WrongUseOfRollbackTransactionMethod {
         method_name: String,
+        callee_range: R,
         range: R,
     },
 
@@ -1183,9 +1184,15 @@ impl<R> BodyDiagnostic<R> {
             BodyDiagnostic::WrongUseFunctionProceedWithCall { range } => {
                 BodyDiagnostic::WrongUseFunctionProceedWithCall { range: f(range) }
             }
-            BodyDiagnostic::WrongUseOfRollbackTransactionMethod { method_name, range } => {
-                BodyDiagnostic::WrongUseOfRollbackTransactionMethod { method_name, range: f(range) }
-            }
+            BodyDiagnostic::WrongUseOfRollbackTransactionMethod {
+                method_name,
+                callee_range,
+                range,
+            } => BodyDiagnostic::WrongUseOfRollbackTransactionMethod {
+                method_name,
+                callee_range: f(callee_range),
+                range: f(range),
+            },
             BodyDiagnostic::DeprecatedMethodCall { callee, module, range } => {
                 BodyDiagnostic::DeprecatedMethodCall { callee, module, range: f(range) }
             }
