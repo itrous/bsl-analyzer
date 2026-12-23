@@ -16,6 +16,7 @@
 
 use std::path::Path;
 
+use base_db::{SourceDatabase, METADATA_SOURCE_ROOT};
 use bsl_search::WorkspaceRoots;
 use ide::{
     BodySource, FileIdSet, ReferenceAnchor, ReferenceArea, ReferenceHit, ReferenceKind,
@@ -420,6 +421,17 @@ fn select(
     }
     let prefix = path_prefix.map(|prefix| prefix.replace('\\', "/").trim_matches('/').to_string());
 
+    let admits = |key: bsl_search::FileKey| {
+        root_id.is_none_or(|wanted| key.root_id == wanted)
+            && prefix.as_deref().is_none_or(|prefix| {
+                prefix.is_empty()
+                    || key
+                        .path
+                        .replace('\\', "/")
+                        .strip_prefix(prefix)
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            })
+    };
     let mut files = FileIdSet::default();
     for (path, file_id) in resident.files() {
         // Nothing in this loop is a salsa query, so the request's token is observed
@@ -433,20 +445,30 @@ fn select(
         // the one the resident holds, so the attribution is the same and the
         // declared-spelling fallback still catches a path canonicalisation could
         // not resolve.
-        let Some(key) = roots.root_of(path, path) else { continue };
-        if root_id.is_some_and(|wanted| key.root_id != wanted) {
-            continue;
+        if roots.root_of(path, path).is_some_and(admits) {
+            files.insert(file_id);
         }
-        if let Some(prefix) = &prefix {
-            let key_path = key.path.replace('\\', "/");
-            let under = key_path == *prefix
-                || key_path.starts_with(&format!("{prefix}/"))
-                || prefix.is_empty();
-            if !under {
-                continue;
+    }
+    // The resident's own table holds modules only, while metadata is also referenced from XML.
+    if let Some(metadata) = db.try_source_root_input(METADATA_SOURCE_ROOT) {
+        let metadata = metadata.root(db);
+        let links = db.metadata_symlink_aliases();
+        for file_id in metadata.iter() {
+            salsa::Database::unwind_if_revision_cancelled(db);
+            let Some(path) = metadata.file_set().path_for_file(&file_id) else { continue };
+            let path = path.as_path();
+            // A module path above is resolved whole; this one is resolved up to its root and
+            // keeps every linked folder below it. A hit is published under the resolved
+            // address, so under such a folder, and only there, the disk is asked.
+            let key = if links.iter().any(|(_, link)| path.starts_with(link)) {
+                roots.key_of_path(path)
+            } else {
+                roots.root_of(path, path)
+            };
+            if key.is_some_and(admits) {
+                files.insert(file_id);
             }
         }
-        files.insert(file_id);
     }
 
     Ok(Selection {
@@ -1756,6 +1778,44 @@ mod tests {
         match out {
             ResidentOutcome::Ready(unwound, _) => {
                 assert!(unwound, "the area filter walked on with the request cancelled");
+            }
+            _ => panic!("expected Ready outcome"),
+        }
+    }
+
+    /// The metadata half of the same walk. The workspace holds no module, so the module loop
+    /// never runs and the unwind can only come from the second one.
+    #[test]
+    fn the_area_filter_observes_a_cancelled_request_among_metadata() {
+        use crate::diagnostics_state::{test_support, DiagnosticsState, ResidentOutcome};
+        use std::panic::AssertUnwindSafe;
+
+        let dir = stdx::test_temp::tempdir().unwrap();
+        test_support::write(dir.path(), "bsl-analyzer.toml", "[source]\nroot = \".\"\n");
+        test_support::write(dir.path(), "Configuration.xml", "<Configuration/>");
+        test_support::write(
+            dir.path(),
+            "Catalogs/Товары.xml",
+            "<MetaDataObject><Catalog uuid=\"00000000-0000-0000-0000-000000000001\"><Properties><Name>Товары</Name></Properties></Catalog></MetaDataObject>",
+        );
+        let state = DiagnosticsState::for_workspace(dir.path().to_path_buf());
+        state.ensure_loading();
+        test_support::wait_ready(&state);
+
+        let out = state.read(|resident, _| {
+            assert_eq!(resident.files().count(), 0, "a module would hide the second loop");
+            let db = resident.db().clone();
+            let selected = select(resident, &db, None, Some("Catalogs")).unwrap().files.len();
+            salsa::Database::cancellation_token(&db).cancel();
+            let caught = salsa::Cancelled::catch(AssertUnwindSafe(|| {
+                select(resident, &db, None, Some("")).map(|s| s.files.len())
+            }));
+            (selected, matches!(caught, Err(salsa::Cancelled::Local)))
+        });
+        match out {
+            ResidentOutcome::Ready((selected, unwound), _) => {
+                assert_eq!(selected, 1, "control: the loop has a file to walk");
+                assert!(unwound, "the metadata walk went on with the request cancelled");
             }
             _ => panic!("expected Ready outcome"),
         }

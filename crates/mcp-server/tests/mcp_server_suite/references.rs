@@ -505,6 +505,204 @@ async fn a_truncated_walk_declares_that_its_total_is_a_floor() {
     client.cancel().await.ok();
 }
 
+/// A catalog referenced from XML and from one module of the configuration, and from XML alone
+/// in the extension.
+fn stage_metadata_references(base: &Path, extension: &Path) {
+    let write = |root: &Path, relative: &str, body: &str| {
+        let path = root.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    };
+    let object = |kind: &str, name: &str, id: u32, properties: &str| {
+        format!(
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:cfg="http://v8.1c.ru/8.1/data/enterprise/current-config"><{kind} uuid="00000000-0000-4000-8000-{id:012}"><Properties><Name>{name}</Name>{properties}</Properties></{kind}></MetaDataObject>"#
+        )
+    };
+    let goods = "<Type><v8:Type>cfg:CatalogRef.Товары</v8:Type></Type>";
+    write(base, "Configuration.xml", &object("Configuration", "База", 1, ""));
+    write(base, "Catalogs/Товары.xml", &object("Catalog", "Товары", 2, ""));
+    write(base, "Constants/ОсновнойТовар.xml", &object("Constant", "ОсновнойТовар", 3, goods));
+    write(
+        base,
+        "CommonModules/Проба.xml",
+        &object("CommonModule", "Проба", 4, "<Server>true</Server>"),
+    );
+    write_module(
+        base,
+        "Проба",
+        "Процедура Тест() Экспорт\n    Ссылка = Справочники.Товары.ПустаяСсылка();\n    Проба.Тест();\nКонецПроцедуры\n",
+    );
+    write(extension, "Configuration.xml", &object("Configuration", "Расширение", 11, ""));
+    write(extension, "Constants/ТоварРасш.xml", &object("Constant", "ТоварРасш", 12, goods));
+}
+
+fn places_of(answer: &Value) -> Vec<(String, String, u64)> {
+    let mut places = answer["references"]
+        .as_array()
+        .expect("the list")
+        .iter()
+        .map(|entry| {
+            let location = &entry["location"];
+            (
+                location["root_id"].as_str().expect("a root").to_owned(),
+                location["path"].as_str().expect("a path").to_owned(),
+                location["range"]["start_line"].as_u64().expect("a line"),
+            )
+        })
+        .collect::<Vec<_>>();
+    places.sort();
+    places
+}
+
+const GOODS: &str = "Справочник.Товары";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_area_naming_the_only_root_keeps_the_references_in_xml() {
+    let ws = stdx::test_temp::tempdir().unwrap();
+    let unused = stdx::test_temp::tempdir().unwrap();
+    stage_metadata_references(ws.path(), unused.path());
+    let client = client_with_references(ws.path()).await;
+
+    let wide = references(&client, &[("symbol", GOODS.into())]).await;
+    let paths = places_of(&wide).into_iter().map(|(_, path, _)| path).collect::<Vec<_>>();
+    assert_eq!(
+        paths,
+        [
+            "Catalogs/Товары.xml",
+            "CommonModules/Проба/Ext/Module.bsl",
+            "Constants/ОсновнойТовар.xml"
+        ],
+        "{wide}"
+    );
+    let mut rooted =
+        references(&client, &[("symbol", GOODS.into()), ("area_root_id", "".into())]).await;
+    assert!(rooted.as_object_mut().unwrap().remove("area").is_some());
+    assert_eq!(rooted, wide, "the only root is the whole workspace");
+
+    for (prefix, path) in [
+        ("Constants", "Constants/ОсновнойТовар.xml"),
+        ("Catalogs/", "Catalogs/Товары.xml"),
+        ("CommonModules", "CommonModules/Проба/Ext/Module.bsl"),
+    ] {
+        let answer =
+            references(&client, &[("symbol", GOODS.into()), ("area_path_prefix", prefix.into())])
+                .await;
+        let found = places_of(&answer).into_iter().map(|(_, path, _)| path).collect::<Vec<_>>();
+        assert_eq!(found, [path], "{answer}");
+    }
+    for prefix in ["Const", "Constants/Основной"] {
+        let answer =
+            references(&client, &[("symbol", GOODS.into()), ("area_path_prefix", prefix.into())])
+                .await;
+        assert_eq!(answer["total"], 0, "a part of a name is not a directory: {answer}");
+        assert_eq!(answer["area"]["files_in_area"], 0, "{answer}");
+    }
+    client.cancel().await.ok();
+}
+
+/// Every root answers with its own XML, however the extension's folder is spelled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_area_gives_each_root_its_own_xml() {
+    for (linked, declared) in [(false, "cfe"), (false, "cf/../cfe"), (true, "cf/ext")] {
+        if linked && cfg!(not(unix)) {
+            continue;
+        }
+        let ws = stdx::test_temp::tempdir().unwrap();
+        let base = ws.path().join("cf");
+        let extension = ws.path().join("cfe");
+        stage_metadata_references(&base, &extension);
+        #[cfg(unix)]
+        if linked {
+            std::os::unix::fs::symlink(&extension, ws.path().join(declared)).unwrap();
+        }
+        std::fs::write(
+            ws.path().join("bsl-analyzer.toml"),
+            format!("[source]\nroot = \"cf\"\nextensions = [{{ name = \"Расш\", path = \"{declared}\", scope = \"InfoBase\" }}]\n"),
+        )
+        .unwrap();
+        let client = client_with_references(ws.path()).await;
+
+        let wide = places_of(&references(&client, &[("symbol", GOODS.into())]).await);
+        let extension = wide
+            .iter()
+            .find(|(root, ..)| !root.is_empty())
+            .unwrap_or_else(|| panic!("{declared}: {wide:?}"))
+            .0
+            .clone();
+        for root in ["", extension.as_str()] {
+            let narrowed =
+                references(&client, &[("symbol", GOODS.into()), ("area_root_id", root.into())])
+                    .await;
+            let own = wide.iter().filter(|place| place.0 == root).cloned().collect::<Vec<_>>();
+            assert_eq!(places_of(&narrowed), own, "{declared} root={root:?}");
+        }
+        let anchored = references(
+            &client,
+            &[("symbol", GOODS.into()), ("anchor_root_id", extension.as_str().into())],
+        )
+        .await;
+        assert_eq!(places_of(&anchored), wide, "an extension without modules still anchors");
+        client.cancel().await.ok();
+    }
+}
+
+/// The filter speaks about the address a hit is published under. A folder of metadata reached
+/// through a link is published under the folder it leads to, as a module there would be.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_area_reads_a_linked_folder_the_way_its_hits_are_published() {
+    let ws = stdx::test_temp::tempdir().unwrap();
+    let unused = stdx::test_temp::tempdir().unwrap();
+    stage_metadata_references(ws.path(), unused.path());
+    std::fs::create_dir(ws.path().join("Shared")).unwrap();
+    std::fs::rename(ws.path().join("Constants"), ws.path().join("Shared/Constants")).unwrap();
+    std::os::unix::fs::symlink(ws.path().join("Shared/Constants"), ws.path().join("Constants"))
+        .unwrap();
+    let client = client_with_references(ws.path()).await;
+
+    let published = "Shared/Constants/ОсновнойТовар.xml";
+    let wide = references(&client, &[("symbol", GOODS.into())]).await;
+    assert!(places_of(&wide).iter().any(|(_, path, _)| path == published), "{wide}");
+    for (prefix, expected) in [("Shared", vec![published]), ("Constants", vec![])] {
+        let answer =
+            references(&client, &[("symbol", GOODS.into()), ("area_path_prefix", prefix.into())])
+                .await;
+        let found = places_of(&answer).into_iter().map(|(_, path, _)| path).collect::<Vec<_>>();
+        assert_eq!(found, expected, "{prefix}: {answer}");
+    }
+    client.cancel().await.ok();
+}
+
+/// A code symbol is never referenced from XML, so XML in its area changes nothing but the
+/// number of files the area names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn xml_in_the_area_does_not_reach_a_code_symbol() {
+    let ws = stdx::test_temp::tempdir().unwrap();
+    let unused = stdx::test_temp::tempdir().unwrap();
+    stage_metadata_references(ws.path(), unused.path());
+    let client = client_with_references(ws.path()).await;
+    let symbol = ("symbol", Value::from("Проба.Тест"));
+
+    // One file is all the walk may take, and it must stay the module.
+    let wide = references(&client, &[symbol.clone(), ("max_files", 1.into())]).await;
+    assert_eq!((&wide["total"], &wide["files_scanned"]), (&json!(2), &json!(1)), "{wide}");
+    let mut narrowed = references(
+        &client,
+        &[
+            symbol.clone(),
+            ("max_files", 1.into()),
+            ("area_root_id", "".into()),
+            ("anchor_root_id", "".into()),
+        ],
+    )
+    .await;
+    narrowed.as_object_mut().unwrap().remove("area");
+    assert_eq!(narrowed, wide);
+    let xml_only = references(&client, &[symbol, ("area_path_prefix", "Constants".into())]).await;
+    assert_eq!((&xml_only["outcome"], &xml_only["total"]), (&json!("resolved"), &json!(0)));
+    client.cancel().await.ok();
+}
+
 fn reason_codes(answer: &Value) -> Vec<String> {
     answer["freshness"]["completeness"]["reasons"]
         .as_array()
