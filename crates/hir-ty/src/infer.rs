@@ -1615,10 +1615,70 @@ pub(crate) struct TextCompilation {
     pub(crate) choices: FxHashMap<hir_def::LocalRange, bool>,
     pub(crate) excluded: FxHashSet<StmtId>,
     pub(crate) declared_writes: FxHashSet<ExprId>,
+    base_local_names: Arc<FxHashSet<NormName>>,
+    declared_local_names: FxHashSet<NormName>,
 }
 
 fn torn_method_names(db: &dyn HirDatabase, file: FileId) -> &FxHashSet<NormName> {
     hir_def::module_interface::torn_method_names_query(db, base_db::FileIdInput::new(db, file))
+}
+
+fn local_write_names(body: &Body, writes: &FxHashSet<ExprId>) -> FxHashSet<NormName> {
+    writes
+        .iter()
+        .filter_map(|&id| match body.expr(id) {
+            Expr::Path(name) => Some(NormName::intern(name.as_str())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn non_val_param_names(body: &Body) -> FxHashSet<NormName> {
+    body.params()
+        .filter_map(|id| {
+            let binding = body.binding(id);
+            (!binding.is_val).then(|| NormName::intern(binding.name.as_str()))
+        })
+        .collect()
+}
+
+pub(crate) fn is_non_val_param(body: &Body, name: &str) -> bool {
+    let target = NormName::intern(name);
+    body.params().any(|id| {
+        let binding = body.binding(id);
+        !binding.is_val && NormName::intern(binding.name.as_str()) == target
+    })
+}
+
+fn implicit_local_names(
+    body: &Body,
+    locals: &FxHashMap<String, ImplicitLocalInfo>,
+    non_val_params: &FxHashSet<NormName>,
+) -> FxHashSet<NormName> {
+    let mut names = FxHashSet::default();
+    for info in locals.values() {
+        names.insert(NormName::intern(info.name.as_str()));
+        for assignment in &info.assignments {
+            if let Expr::Path(name) = body.expr(assignment.target) {
+                names.insert(NormName::intern(name.as_str()));
+            }
+        }
+    }
+    names.retain(|name| !non_val_params.contains(name));
+    names
+}
+
+pub(crate) fn unscoped_local_names(
+    body: &Body,
+    locals: &FxHashMap<String, ImplicitLocalInfo>,
+) -> FxHashSet<NormName> {
+    let non_val_params = non_val_param_names(body);
+    let mut names = implicit_local_names(body, locals, &non_val_params);
+    names.extend(body.bindings_iter().filter_map(|(_, binding)| {
+        let name = NormName::intern(binding.name.as_str());
+        (!non_val_params.contains(&name)).then_some(name)
+    }));
+    names
 }
 
 impl TextFlow {
@@ -1633,13 +1693,24 @@ impl TextFlow {
 
     // Decisions in separate directives are correlated by the environment.
     // Share a solve between environments that select the same paths.
-    pub(crate) fn compilations(&self, body: &Body, owner: DefWithBodyId) -> Vec<TextCompilation> {
+    pub(crate) fn compilations(
+        &self,
+        body: &Body,
+        owner: DefWithBodyId,
+        implicit_locals: &FxHashMap<String, ImplicitLocalInfo>,
+    ) -> Vec<TextCompilation> {
         if self.environments.is_some_and(|env| env.iter().all(|e| e.is_empty())) {
             return Vec::new();
         }
+        let non_val_params = non_val_param_names(body);
+        let mut base = local_write_names(body, &self.local_writes);
+        base.extend(implicit_local_names(body, implicit_locals, &non_val_params));
+        base.retain(|name| !non_val_params.contains(name));
+        let base_local_names = Arc::new(base);
         if !body.stmts_iter().any(|(_, stmt)| matches!(stmt, Stmt::PreprocIf(_))) {
             return vec![TextCompilation {
                 environments: self.environments.unwrap_or_default(),
+                base_local_names,
                 ..Default::default()
             }];
         }
@@ -1702,11 +1773,32 @@ impl TextFlow {
                     }
                 }
             }
+            let mut declared_local_names = local_write_names(body, &declared_writes);
+            declared_local_names.retain(|name| !non_val_params.contains(name));
             let mut environments = ModeMasks::default();
             environments[mode] = env;
-            result.push(TextCompilation { environments, choices, excluded, declared_writes });
+            result.push(TextCompilation {
+                environments,
+                choices,
+                excluded,
+                declared_writes,
+                base_local_names: Arc::clone(&base_local_names),
+                declared_local_names,
+            });
         }
         result
+    }
+
+    pub(crate) fn unscoped_compilation(
+        &self,
+        body: &Body,
+        implicit_locals: &FxHashMap<String, ImplicitLocalInfo>,
+    ) -> TextCompilation {
+        let non_val_params = non_val_param_names(body);
+        let mut base = unscoped_local_names(body, implicit_locals);
+        base.extend(local_write_names(body, &self.local_writes));
+        base.retain(|name| !non_val_params.contains(name));
+        TextCompilation { base_local_names: Arc::new(base), ..Default::default() }
     }
 
     // A user candidate identifies one declaration, not necessarily the one
@@ -1743,7 +1835,10 @@ impl TextFlow {
             EnvFlags::EMPTY
         };
         let mut copies = ModeMasks::default();
+        let mut possible_copies = ModeMasks::default();
+        let mut definite_writers = ModeMasks::default();
         let mut possible_writers = ModeMasks::default();
+        let mut missing_variants = ModeMasks::default();
         // Namesakes have contiguous ordinals. Reading those keys through the
         // first miss also observes a newly added variant without depending
         // on the whole interface of the target module.
@@ -1767,16 +1862,37 @@ impl TextFlow {
                 )
                 .unwrap_or(possible)
             };
-            for (mode, copy) in copies.iter_mut().enumerate() {
-                if variant.params.get(position).is_some_and(|param| param.is_val) {
-                    *copy = *copy | (variant.preproc_modes.definite[mode] & target);
-                } else {
-                    possible_writers[mode] =
-                        possible_writers[mode] | (variant.preproc_modes.possible[mode] & target);
+            for mode in 0..2 {
+                match variant.params.get(position) {
+                    Some(param) if param.is_val => {
+                        copies[mode] =
+                            copies[mode] | (variant.preproc_modes.definite[mode] & target);
+                        possible_copies[mode] =
+                            possible_copies[mode] | (variant.preproc_modes.possible[mode] & target);
+                    }
+                    Some(_) => {
+                        definite_writers[mode] = definite_writers[mode]
+                            | (variant.preproc_modes.definite[mode] & target);
+                        possible_writers[mode] = possible_writers[mode]
+                            | (variant.preproc_modes.possible[mode] & target);
+                    }
+                    None => {
+                        missing_variants[mode] = missing_variants[mode]
+                            | (variant.preproc_modes.possible[mode] & target);
+                        possible_writers[mode] = possible_writers[mode]
+                            | (variant.preproc_modes.possible[mode] & target);
+                    }
                 }
             }
         }
         if self.environments.is_none() {
+            let writes = definite_writers.iter().any(|env| !env.is_empty());
+            let copies_possible = possible_copies.iter().any(|env| !env.is_empty());
+            let has_missing = missing_variants.iter().any(|env| !env.is_empty());
+            if writes && !copies_possible && !has_missing && copies.iter().all(|env| env.is_empty())
+            {
+                return Rebinding::Certain;
+            }
             return if possible_writers.iter().all(|env| env.is_empty())
                 && copies.iter().any(|env| !env.is_empty())
             {
@@ -1784,6 +1900,33 @@ impl TextFlow {
             } else {
                 Rebinding::Unattested
             };
+        }
+        let mut certain = true;
+        let mut saw_caller = false;
+        for (mode, caller) in compilation.environments.into_iter().enumerate() {
+            if caller.is_empty() {
+                continue;
+            }
+            saw_caller = true;
+            if caller.intersects(possible_copies[mode]) || caller.intersects(missing_variants[mode])
+            {
+                certain = false;
+                continue;
+            }
+            let missing = caller.without(definite_writers[mode]);
+            if missing.is_empty() {
+                continue;
+            }
+            if !remote_callers.contains(missing)
+                || !definite_writers[mode].contains(EnvFlags::SERVER)
+                || possible_copies[mode].intersects(EnvFlags::SERVER)
+                || missing_variants[mode].intersects(EnvFlags::SERVER)
+            {
+                certain = false;
+            }
+        }
+        if saw_caller && certain {
+            return Rebinding::Certain;
         }
         // A caller lacking a local implementation may reach the server,
         // never an unrelated client or external connection implementation.
@@ -2103,6 +2246,15 @@ impl InferOwnerResult {
             InferOwnerResult::Method(r) => &r.implicit_locals,
             InferOwnerResult::ModuleCode(r) => &r.implicit_locals,
         }
+    }
+
+    /// Whether `name` is a local this body owns in `compilation`, by inference's own
+    /// criterion: an implicit local admitted by `assignment_can_declare_implicit_local`,
+    /// or a write inference attributed to a local of this body.
+    pub(crate) fn owns_local_name(&self, compilation: &TextCompilation, name: &str) -> bool {
+        let target = NormName::intern(name);
+        compilation.base_local_names.contains(&target)
+            || compilation.declared_local_names.contains(&target)
     }
 
     pub fn binding_types(&self) -> &FxHashMap<BindingId, TypeId> {

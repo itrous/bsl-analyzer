@@ -610,6 +610,7 @@ fn query_references(
         let container_identity =
             db.metadata_identity(result.target.declaration_file, &container_path);
         let mut references = Vec::new();
+        let mut changed_references = Vec::new();
         let mut containers = Vec::new();
         for reference in package.source_map.metadata_references() {
             let path = MetadataSymbolPath {
@@ -620,8 +621,16 @@ fn query_references(
             if let Ok(identity) = db.metadata_identity(file_id, &path) {
                 if identity == result.target {
                     references.push(reference.range);
+                    if !query_reference_range(text, query, reference.range)
+                        .and_then(|source_range| ranged_text(text, source_range))
+                        .is_some_and(|old| stdx::case::eq_ignore_case(old, new_name))
+                    {
+                        changed_references.push(reference.range);
+                    }
                 }
-                if container_identity.as_ref().is_ok_and(|container| container == &identity) {
+                if !reference.is_expression_object_ref
+                    && container_identity.as_ref().is_ok_and(|container| container == &identity)
+                {
                     containers.push(reference.range);
                 }
             }
@@ -637,6 +646,7 @@ fn query_references(
         let policy = query_output::metadata_query_output_policy(
             package,
             &references,
+            &changed_references,
             &containers,
             result.path.members.is_empty(),
         );
@@ -1126,6 +1136,177 @@ mod tests {
         assert_eq!(preview.edits.len(), 1, "{preview:#?}");
         assert_eq!(preview.edits[0].old_text, "Partners");
         assert_eq!(preview.edits[0].new_text, "Buyers");
+    }
+
+    #[test]
+    fn metadata_query_references_and_rename_cover_cast_value_and_refs() {
+        let source = "\
+Функция ЧерезСсылка() Экспорт
+\tЗапрос = Новый Запрос(\"ВЫБРАТЬ C.Ссылка КАК Ссылка ИЗ Справочник.Customers КАК C ГДЕ C.Ссылка ССЫЛКА Справочник.Partners\");
+\tВозврат Запрос.Выполнить();
+КонецФункции
+
+Функция ЧерезВыразить() Экспорт
+\tЗапрос = Новый Запрос(\"ВЫБРАТЬ C.Ссылка КАК Ссылка ИЗ Справочник.Customers КАК C ГДЕ C.Ссылка = ВЫРАЗИТЬ(C.Ссылка КАК Справочник.Partners)\");
+\tВозврат Запрос.Выполнить();
+КонецФункции
+
+Функция ЧерезЗначение() Экспорт
+\tЗапрос = Новый Запрос(\"ВЫБРАТЬ C.Ссылка КАК Ссылка ИЗ Справочник.Customers КАК C ГДЕ C.Ссылка = ЗНАЧЕНИЕ(Справочник.Partners.ПустаяСсылка)\");
+\tВозврат Запрос.Выполнить();
+КонецФункции
+
+Функция ЧерезИз() Экспорт
+\tЗапрос = Новый Запрос(\"ВЫБРАТЬ Т.Ссылка КАК Ссылка ИЗ Справочник.Partners КАК Т\");
+\tВозврат Запрос.Выполнить();
+КонецФункции
+";
+        let db = database(source, "", "<ObjectBelonging>Own</ObjectBelonging>", "");
+        let mut object_path = target();
+        object_path.members.clear();
+        let identity = db.metadata_identity(BASE, &object_path).unwrap();
+
+        let request = crate::ReferencesRequest {
+            anchor: crate::ReferenceAnchor::Name("Справочник.Partners".into()),
+            anchor_files: Some([BASE].into_iter().collect()),
+            area: crate::ReferenceArea::default(),
+            kinds: None,
+            include_declaration: false,
+            max_files: 500,
+        };
+        let refs = crate::find_references_by_name(&db, &request, &[]);
+        let bsl_hits = refs.hits.iter().filter(|hit| hit.file_id == BASE).collect::<Vec<_>>();
+        assert_eq!(bsl_hits.len(), 4, "{refs:#?}");
+        for hit in &bsl_hits {
+            let slice = &source[usize::from(hit.range.start())..usize::from(hit.range.end())];
+            assert_eq!(slice, "Partners");
+            assert_eq!(
+                metadata_target_at(&db, BASE, hit.range.start()).unwrap().identity,
+                identity
+            );
+        }
+
+        let preview = metadata_rename_preview(&db, BASE, &object_path, "Buyers", 32).unwrap();
+        assert_eq!(preview.edits.len(), 4, "{preview:#?}");
+        assert!(preview
+            .edits
+            .iter()
+            .all(|edit| edit.old_text == "Partners" && edit.new_text == "Buyers"));
+        assert!(
+            !preview
+                .issues
+                .iter()
+                .any(|issue| issue.kind == MetadataPreviewIssueKind::QueryOutputContract),
+            "{preview:#?}"
+        );
+    }
+
+    #[test]
+    fn metadata_query_expression_object_ref_does_not_flag_unrelated_wildcard_output_contract() {
+        let source = "\
+Процедура Тест()
+\tQ = Новый Запрос(\"ВЫБРАТЬ C.* ИЗ Справочник.Customers КАК C ГДЕ C.Ссылка ССЫЛКА Справочник.Partners\");
+КонецПроцедуры
+";
+        let db = database(source, "", "<ObjectBelonging>Own</ObjectBelonging>", "");
+        let preview = metadata_rename_preview(&db, BASE, &target(), "Heading", 32).unwrap();
+        assert!(preview.edits.is_empty(), "{preview:#?}");
+        assert!(
+            !preview
+                .issues
+                .iter()
+                .any(|issue| issue.kind == MetadataPreviewIssueKind::QueryOutputContract),
+            "{preview:#?}"
+        );
+    }
+
+    #[test]
+    fn metadata_query_unaliased_cast_and_refs_output_contract_checks_exact_token_and_union() {
+        let mut object_path = target();
+        object_path.members.clear();
+        for query in [
+            "ВЫБРАТЬ ВЫРАЗИТЬ(C.Ссылка КАК Справочник.Partners) ИЗ Справочник.Customers КАК C",
+            "ВЫБРАТЬ C.Ссылка ССЫЛКА Справочник.Partners ИЗ Справочник.Customers КАК C",
+        ] {
+            let source =
+                format!("Процедура Тест()\n Q = Новый Запрос(\"{query}\");\nКонецПроцедуры\n");
+            let db = database(&source, "", "<ObjectBelonging>Own</ObjectBelonging>", "");
+            let preview = metadata_rename_preview(&db, BASE, &object_path, "Buyers", 32).unwrap();
+            assert_eq!(preview.edits.len(), 1, "{query}: {preview:#?}");
+            assert!(
+                preview
+                    .issues
+                    .iter()
+                    .any(|issue| issue.kind == MetadataPreviewIssueKind::QueryOutputContract),
+                "{query}: {preview:#?}"
+            );
+            let noop = metadata_rename_preview(&db, BASE, &object_path, "Partners", 32).unwrap();
+            assert!(noop.edits.is_empty(), "{query}: {noop:#?}");
+            assert!(
+                !noop
+                    .issues
+                    .iter()
+                    .any(|issue| issue.kind == MetadataPreviewIssueKind::QueryOutputContract),
+                "{query}: {noop:#?}"
+            );
+        }
+        let safe = "Процедура Тест()\n Q = Новый Запрос(\"ВЫБРАТЬ ВЫРАЗИТЬ(C.Ссылка КАК Справочник.Partners) КАК Партнер, ВЫРАЗИТЬ(C.Ссылка КАК Справочник.Partners).Partners, ЗНАЧЕНИЕ(Справочник.Partners.ПустаяСсылка) ИЗ Справочник.Customers КАК C\");\nКонецПроцедуры\n";
+        let db = database(safe, "", "<ObjectBelonging>Own</ObjectBelonging>", "");
+        let preview = metadata_rename_preview(&db, BASE, &object_path, "Buyers", 32).unwrap();
+        assert_eq!(preview.edits.len(), 3, "{preview:#?}");
+        assert!(
+            !preview
+                .issues
+                .iter()
+                .any(|issue| issue.kind == MetadataPreviewIssueKind::QueryOutputContract),
+            "{preview:#?}"
+        );
+        let union = "Процедура Тест()\n Q = Новый Запрос(\"SELECT P.Ref AS Stable FROM Catalog.Partners AS P UNION ALL SELECT CAST(P.Ref AS Catalog.Partners) FROM Catalog.Partners AS P\");\nКонецПроцедуры\n";
+        let db = database(union, "", "<ObjectBelonging>Own</ObjectBelonging>", "");
+        let preview = metadata_rename_preview(&db, BASE, &object_path, "Buyers", 32).unwrap();
+        assert_eq!(preview.edits.len(), 3, "{preview:#?}");
+        assert!(
+            !preview
+                .issues
+                .iter()
+                .any(|issue| issue.kind == MetadataPreviewIssueKind::QueryOutputContract),
+            "{preview:#?}"
+        );
+    }
+
+    #[test]
+    fn metadata_query_expression_ref_keeps_written_name_on_xml_mismatch() {
+        let mut object_path = target();
+        object_path.members.clear();
+
+        let mismatched = "Процедура Тест()\n Q = Новый Запрос(\"SELECT VALUE(Catalog.Customers.EmptyRef) AS X FROM Catalog.Partners AS P\");\nКонецПроцедуры\n";
+        let mut db = database(mismatched, "", "<ObjectBelonging>Own</ObjectBelonging>", "");
+        db.set_file_text(OTHER_DECLARATION, &declaration("Partners", 3, 4, "", ""));
+        let preview = metadata_rename_preview(&db, BASE, &object_path, "Buyers", 32).unwrap();
+        assert!(!preview.edits.iter().any(|edit| edit.old_text == "Customers"), "{preview:#?}");
+    }
+
+    #[test]
+    fn metadata_query_nested_tabular_section_field_keeps_output_contract_protection() {
+        let source = "Процедура Тест()\n Q = Новый Запрос(\"SELECT P.Ref.Rows.(Caption) AS Detail FROM Catalog.Partners AS P\");\nКонецПроцедуры\n";
+        let mut db = database(source, "", "<ObjectBelonging>Own</ObjectBelonging>", "");
+        let xml = db.file_text(DECLARATION).replace(
+            "</ChildObjects>",
+            "<TabularSection uuid='00000000-0000-0000-0003-000000000001'><Properties><Name>Rows</Name></Properties><ChildObjects><Attribute uuid='00000000-0000-0000-0004-000000000001'><Properties><Name>Caption</Name><Type><v8:Type>xs:string</v8:Type></Type></Properties></Attribute></ChildObjects></TabularSection></ChildObjects>",
+        );
+        db.set_file_text(DECLARATION, &xml);
+        let mut path = target();
+        path.members
+            .insert(0, DeclarationSegment { kind: "TabularSection".into(), name: "Rows".into() });
+        let preview = metadata_rename_preview(&db, BASE, &path, "Heading", 64).unwrap();
+        assert!(
+            preview.edits.iter().any(|edit| edit.file_id == BASE && edit.old_text == "Caption")
+                || preview
+                    .issues
+                    .iter()
+                    .any(|issue| issue.kind == MetadataPreviewIssueKind::QueryOutputContract),
+            "{preview:#?}"
+        );
     }
 
     #[test]

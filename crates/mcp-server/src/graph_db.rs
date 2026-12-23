@@ -105,10 +105,13 @@ use crate::graph::input::{db_for_files_in_snapshot, GraphBatchSnapshot};
 // (`Common[Use][Client].CommonModule`) and enforces owner shadowing, single-argument arity,
 // and preprocessor branch scoping, so version-28 graphs can carry stale call edges when
 // sources match.
-// 30: an incremental patch left a common module's row on the file that defined it before its
-// `Module.bsl` appeared or went. A version-29 graph can hold such a row while every source
+// 30: a reference to a metadata object through its manager without a method call
+// (`Справочники.X` kept in a variable, `Перечисления.X.Значение`) is a `manager_access` edge.
+// Version-29 graphs lack those edges for unchanged sources, so they must be rebuilt before serving.
+// 31: an incremental patch left a common module's row on the file that defined it before its
+// `Module.bsl` appeared or went. A version-30 graph can hold such a row while every source
 // fingerprint matches, so it must be rebuilt before serving.
-pub(crate) const SCHEMA_VERSION: u32 = 30;
+pub(crate) const SCHEMA_VERSION: u32 = 31;
 
 /// One file's persisted identity in the `files` table: its complete content hash,
 /// a compact projection retained for the existing drift API, and (for `.bsl`) its

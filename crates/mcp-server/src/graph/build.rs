@@ -12640,11 +12640,11 @@ mod form_twin_tests {
         assert_eq!(server_module_defined_by(root), "CommonModules/Сервер.xml");
     }
 
-    /// A version-29 graph could keep a common module on the file that defined it before its
+    /// A version-30 graph could keep a common module on the file that defined it before its
     /// body appeared. The sources match its fingerprint, so only the format sends it to a
     /// rebuild.
     #[test]
-    fn a_version_29_graph_with_a_misplaced_common_module_is_rebuilt() {
+    fn a_version_30_graph_with_a_misplaced_common_module_is_rebuilt() {
         let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
@@ -12655,7 +12655,7 @@ mod form_twin_tests {
             .execute_batch(
                 "UPDATE nodes SET file_path = 'CommonModules/Сервер.xml'
                  WHERE id = 'mdo/CommonModule/Сервер';
-                 UPDATE meta SET value = '29' WHERE key = 'schema_version';",
+                 UPDATE meta SET value = '30' WHERE key = 'schema_version';",
             )
             .unwrap();
         assert_eq!(server_module_defined_by(root), "CommonModules/Сервер.xml");
