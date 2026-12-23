@@ -1,6 +1,6 @@
 use bsl_metadata::metadata_object::MdoType;
 use bsl_metadata::traits::MdObject;
-use bsl_metadata::Configuration;
+use bsl_metadata::{Configuration, ObjectBelonging};
 use rmcp::model::{CallToolResult, ContentBlock};
 use rmcp::ErrorData as McpError;
 use std::collections::BTreeMap;
@@ -414,63 +414,42 @@ where
     items.into_iter().inspect(|_| salsa::Database::unwind_if_revision_cancelled(db))
 }
 
-#[cfg(test)]
-fn get_metadata_tree(
+/// A filtered listing must also enumerate the extension configurations: a base-only
+/// answer looks complete, so an extension's own object reads as nonexistent.
+pub(crate) fn get_metadata_tree(
     db: &ide::RootDatabaseImpl,
     config: &Configuration,
     extensions: &[(String, Configuration)],
     filter: Option<String>,
     max_output_tokens: usize,
-) -> Result<CallToolResult, McpError> {
-    tree_for_view(db, config, extensions, filter, max_output_tokens, false)
-}
-
-/// A filtered session listing must also enumerate the selected extension
-/// configurations. Otherwise only the base modules are visible in the tree.
-pub(crate) fn tree_for_view(
-    db: &ide::RootDatabaseImpl,
-    config: &Configuration,
-    extensions: &[(String, Configuration)],
-    filter: Option<String>,
-    max_output_tokens: usize,
-    worktree: bool,
 ) -> Result<CallToolResult, McpError> {
     if let Some(ref category) = filter {
-        let normalized = normalize_filter_category(category);
-        let scoped = matches!(
-            normalized.to_lowercase().as_str(),
-            "subsystem" | "subsystems" | "подсистема" | "подсистемы"
-        ) || matches!(
-            bsl_metadata::read_object::ReadObjectKind::parse(&normalized),
-            Some(
-                bsl_metadata::read_object::ReadObjectKind::CommonCommand
-                    | bsl_metadata::read_object::ReadObjectKind::CommonPicture
-            )
-        );
-        if (scoped || worktree) && !extensions.is_empty() {
+        if !extensions.is_empty() {
             let mut out = String::new();
+            let mut sections = Vec::new();
             for (label, source) in std::iter::once((None, config))
                 .chain(extensions.iter().map(|(name, config)| (Some(name.as_str()), config)))
             {
-                if let Ok(result) = format_filtered_tree(db, source, category, max_output_tokens) {
+                // Uncapped: a section cut on its own would leave its note mid-listing.
+                if let Ok(result) =
+                    format_filtered_tree(db, source, category, usize::MAX, label.is_some())
+                {
                     let scope = label.map_or_else(
                         || format!("Базовая конфигурация {}", source.name()),
                         |name| format!("Расширение {name}"),
                     );
+                    let start = out.len();
                     let _ = writeln!(out, "## {scope}\n");
                     out.push_str(&result.content[0].as_text().expect("text").text);
+                    sections.push((start, scope));
                 }
             }
             if !out.is_empty() {
-                crate::tools::response::truncate_text_to_budget(
-                    &mut out,
-                    max_output_tokens,
-                    "\n-- список усечён под max_output_tokens; запросите объект действием `object` --\n",
-                );
+                truncate_sections_to_budget(&mut out, &sections, max_output_tokens);
                 return Ok(CallToolResult::success(vec![ContentBlock::text(out)]));
             }
         }
-        format_filtered_tree(db, config, category, max_output_tokens)
+        format_filtered_tree(db, config, category, max_output_tokens, false)
     } else {
         let mut result = format_summary_tree(db, config)?;
         if !extensions.is_empty() {
@@ -483,6 +462,52 @@ pub(crate) fn tree_for_view(
         }
         Ok(result)
     }
+}
+
+/// Cut a listing of `(start offset, name)` sections to the budget, naming in the note every
+/// section that lost rows: a section dropped whole otherwise reads as nonexistent.
+fn truncate_sections_to_budget(
+    out: &mut String,
+    sections: &[(usize, String)],
+    max_output_tokens: usize,
+) {
+    let budget = max_output_tokens.saturating_mul(4);
+    if out.len() <= budget {
+        return;
+    }
+    let bare = cut_sections_note(sections, 0).len();
+    // Half of what the bare note leaves, so that the names do not displace all the rows.
+    let every_name = " ()".len() + sections.iter().map(|(_, name)| name.len() + 2).sum::<usize>();
+    let room = (budget.saturating_sub(bare) / 2).min(every_name);
+    let cap = budget.saturating_sub(bare + room);
+    let cut = out.as_bytes()[..cap].iter().rposition(|&byte| byte == b'\n').map_or(0, |i| i + 1);
+    let whole = sections.iter().skip(1).filter(|(start, _)| *start <= cut).count();
+    out.truncate(cut);
+    out.push_str(&cut_sections_note(&sections[whole..], room));
+}
+
+/// The names take at most `room` bytes; those that do not fit are counted.
+fn cut_sections_note(sections: &[(usize, String)], room: usize) -> String {
+    let count = sections.len();
+    let mut listed = String::new();
+    let mut names = String::new();
+    for (i, (_, name)) in sections.iter().enumerate() {
+        if i > 0 {
+            listed.push_str(", ");
+        }
+        listed.push_str(name);
+        let candidate = match count - i - 1 {
+            0 => format!(" ({listed})"),
+            rest => format!(" ({listed} и ещё {rest})"),
+        };
+        if candidate.len() > room {
+            break;
+        }
+        names = candidate;
+    }
+    format!(
+        "\n-- список усечён под max_output_tokens; разделов показано не полностью или не показано совсем: {count}{names}; полный список даст больший `max_output_tokens`, отдельный объект — действие `object` --\n"
+    )
 }
 
 /// `db` is here for one reason: these loops enumerate a whole configuration without
@@ -599,16 +624,30 @@ fn normalize_filter_category(raw: &str) -> String {
     }
 }
 
+/// Marks a row of an extension section that is not known to be the extension's own object.
+/// The mark stays on the row itself, so truncation cannot separate it from the name.
+fn belonging_mark(extension: bool, belonging: ObjectBelonging) -> String {
+    if extension && belonging != ObjectBelonging::Own {
+        format!(" [ObjectBelonging={belonging:?}]")
+    } else {
+        String::new()
+    }
+}
+
 fn format_filtered_tree(
     db: &ide::RootDatabaseImpl,
     config: &Configuration,
     raw_category: &str,
     max_output_tokens: usize,
+    extension: bool,
 ) -> Result<CallToolResult, McpError> {
     let category = normalize_filter_category(raw_category);
     let category = category.as_str();
     let mut out = String::new();
     let mut found = false;
+    // The model does not keep the belonging of services, scheduled jobs, event
+    // subscriptions, defined types and roles.
+    let unknown = belonging_mark(extension, ObjectBelonging::Unknown);
 
     if let Ok(mdo_type) = category.parse::<MdoType>() {
         // The SELECTION walks the whole configuration too, and for a category with no
@@ -622,10 +661,17 @@ fn format_filtered_tree(
             found = true;
             let _ = writeln!(out, "# {} ({})\n", mdo_type.russian_name(), objects.len());
             for obj in checkpointed(db, &objects) {
+                // Some categories are loaded by name alone: no UUID was read there, and
+                // `Own` is only the default.
+                let belonging = match (obj.object_belonging(), obj.uuid()) {
+                    (ObjectBelonging::Own, None) => ObjectBelonging::Unknown,
+                    (belonging, _) => belonging,
+                };
+                let mark = belonging_mark(extension, belonging);
                 if let Some(ref name_en) = obj.name_en {
-                    let _ = writeln!(out, "- {} ({name_en})", obj.name);
+                    let _ = writeln!(out, "- {} ({name_en}){mark}", obj.name);
                 } else {
-                    let _ = writeln!(out, "- {}", obj.name);
+                    let _ = writeln!(out, "- {}{mark}", obj.name);
                 }
             }
         }
@@ -637,14 +683,15 @@ fn format_filtered_tree(
             found = true;
             let _ = writeln!(out, "# {} ({})\n", mdo_type.russian_name(), registers.len());
             for reg in checkpointed(db, &registers) {
-                let _ = writeln!(out, "- {}", reg.name());
+                let mark = belonging_mark(extension, reg.object_belonging());
+                let _ = writeln!(out, "- {}{mark}", reg.name());
             }
         }
     }
 
     if !found {
         if let Some(kind) = parse_service_kind(category) {
-            found = format_service_listing(db, config, kind, &mut out);
+            found = format_service_listing(db, config, kind, &unknown, &mut out);
         }
     }
     if !found {
@@ -653,13 +700,20 @@ fn format_filtered_tree(
                 checkpointed(db, config.read_objects()).filter(|object| object.kind == kind)
             {
                 found = true;
-                let _ =
-                    writeln!(out, "- {}.{}", kind.russian_name(), escape_markdown(&object.name));
-                if matches!(
+                // Commands and pictures state their belonging on a line of their own.
+                let detailed = matches!(
                     kind,
                     bsl_metadata::read_object::ReadObjectKind::CommonCommand
                         | bsl_metadata::read_object::ReadObjectKind::CommonPicture
-                ) {
+                );
+                let mark = belonging_mark(extension && !detailed, object.object_belonging);
+                let _ = writeln!(
+                    out,
+                    "- {}.{}{mark}",
+                    kind.russian_name(),
+                    escape_markdown(&object.name)
+                );
+                if detailed {
                     let _ = writeln!(
                         out,
                         "  ObjectBelonging={:?}; UUID={}; ExtendedConfigurationObject={}",
@@ -681,7 +735,7 @@ fn format_filtered_tree(
             "scheduledjob" | "scheduledjobs" | "регламентноезадание" | "регламентныезадания" => {
                 for job in checkpointed(db, config.scheduled_jobs()) {
                     found = true;
-                    let _ = writeln!(out, "- {}", escape_markdown(job.name()));
+                    let _ = writeln!(out, "- {}{unknown}", escape_markdown(job.name()));
                 }
             }
             "subsystem" | "subsystems" | "подсистема" | "подсистемы" => {
@@ -709,7 +763,8 @@ fn format_filtered_tree(
                     let _ = writeln!(out, "# ОбщиеМодули ({})\n", modules.len());
                     for m in checkpointed(db, modules) {
                         let flags = format_common_module_flags(m);
-                        let _ = writeln!(out, "- {} {flags}", m.name());
+                        let mark = belonging_mark(extension, m.object_belonging());
+                        let _ = writeln!(out, "- {} {flags}{mark}", m.name());
                     }
                 }
             }
@@ -719,7 +774,7 @@ fn format_filtered_tree(
                     found = true;
                     let _ = writeln!(out, "# ПодпискиНаСобытия ({})\n", subs.len());
                     for s in checkpointed(db, subs) {
-                        let _ = writeln!(out, "- {}", s.name());
+                        let _ = writeln!(out, "- {}{unknown}", s.name());
                     }
                 }
             }
@@ -729,7 +784,7 @@ fn format_filtered_tree(
                     found = true;
                     let _ = writeln!(out, "# ОпределяемыеТипы ({})\n", types.len());
                     for t in checkpointed(db, types) {
-                        let _ = writeln!(out, "- {}", t.name());
+                        let _ = writeln!(out, "- {}{unknown}", t.name());
                     }
                 }
             }
@@ -739,7 +794,7 @@ fn format_filtered_tree(
                     found = true;
                     let _ = writeln!(out, "# Роли ({})\n", roles.len());
                     for r in checkpointed(db, roles) {
-                        let _ = writeln!(out, "- {}", r.name());
+                        let _ = writeln!(out, "- {}{unknown}", r.name());
                     }
                 }
             }
@@ -749,7 +804,7 @@ fn format_filtered_tree(
 
     if !found {
         return Err(McpError::invalid_params(
-            format!("Категория '{raw_category}' не найдена. Вызовите get_metadata_tree без фильтра для списка категорий."),
+            format!("Категория '{raw_category}' не найдена. Вызовите metadata с action=\"tree\" без фильтра для списка категорий."),
             None,
         ));
     }
@@ -793,6 +848,7 @@ fn format_service_listing(
     db: &ide::RootDatabaseImpl,
     config: &Configuration,
     kind: ServiceKind,
+    mark: &str,
     out: &mut String,
 ) -> bool {
     match kind {
@@ -803,7 +859,7 @@ fn format_service_listing(
             }
             let _ = writeln!(out, "# HTTPСервисы ({})\n", services.len());
             for service in checkpointed(db, services) {
-                let _ = writeln!(out, "- {}", service.name());
+                let _ = writeln!(out, "- {}{mark}", service.name());
             }
             true
         }
@@ -814,7 +870,7 @@ fn format_service_listing(
             }
             let _ = writeln!(out, "# WebСервисы ({})\n", services.len());
             for service in checkpointed(db, services) {
-                let _ = writeln!(out, "- {}", service.name());
+                let _ = writeln!(out, "- {}{mark}", service.name());
             }
             true
         }
@@ -825,7 +881,7 @@ fn format_service_listing(
             }
             let _ = writeln!(out, "# СервисыИнтеграции ({})\n", services.len());
             for service in checkpointed(db, services) {
-                let _ = writeln!(out, "- {}", service.name());
+                let _ = writeln!(out, "- {}{mark}", service.name());
             }
             true
         }
@@ -2961,7 +3017,192 @@ mod tests {
             usize::MAX,
         );
 
-        assert!(result.is_err(), "should return error for unknown category");
+        let error = result.expect_err("should return error for unknown category");
+        assert!(error.message.contains("metadata с action=\"tree\""), "{}", error.message);
+    }
+
+    fn catalog(name: &str, id: u128, belonging: ObjectBelonging) -> bsl_metadata::MetadataObject {
+        let mut object = bsl_metadata::MetadataObject::new(MdoType::Catalog, name);
+        object.set_uuid(bsl_metadata::Uuid::from_u128(id));
+        object.set_object_belonging(belonging);
+        object
+    }
+
+    #[test]
+    fn metadata_tree_filter_lists_extension_objects_and_marks_adopted_ones() {
+        let mut base = Configuration::new("Base");
+        base.add_metadata_object(catalog("Товары", 1, ObjectBelonging::Own));
+        let mut extension = Configuration::new("Extension");
+        extension.add_metadata_object(catalog("Товары", 2, ObjectBelonging::Adopted));
+        extension.add_metadata_object(catalog("Расш_Бренды", 3, ObjectBelonging::Own));
+        extension.add_common_module(
+            bsl_metadata::CommonModule::builder()
+                .name("ОбщегоНазначения")
+                .object_belonging(ObjectBelonging::Adopted)
+                .server(true)
+                .build(),
+        );
+        extension.add_register(
+            bsl_metadata::Register::builder()
+                .name("Цены")
+                .extension_ownership(ObjectBelonging::Adopted, None)
+                .build(),
+        );
+        let db = ide::RootDatabaseImpl::new();
+        let extensions = [("Расш".to_string(), extension)];
+        let tree = |filter: &str| {
+            let result =
+                get_metadata_tree(&db, &base, &extensions, Some(filter.into()), 6000).unwrap();
+            extract_text(&result).to_string()
+        };
+
+        assert_eq!(
+            tree("Catalog"),
+            "## Базовая конфигурация Base\n\n# Справочник (1)\n\n- Товары\n\
+             ## Расширение Расш\n\n# Справочник (2)\n\n\
+             - Товары [ObjectBelonging=Adopted]\n- Расш_Бренды\n"
+        );
+        // Without extensions the listing carries neither sections nor marks.
+        let plain = get_metadata_tree(&db, &base, &[], Some("Catalog".into()), 6000).unwrap();
+        assert_eq!(extract_text(&plain), "# Справочник (1)\n\n- Товары\n");
+        // Categories the base does not have at all.
+        for (filter, row) in [
+            ("ОбщиеМодули", "- ОбщегоНазначения [Сервер] [ObjectBelonging=Adopted]\n"),
+            ("РегистрСведений", "- Цены [ObjectBelonging=Adopted]\n"),
+        ] {
+            let text = tree(filter);
+            assert!(text.starts_with("## Расширение Расш\n") && text.contains(row), "{text}");
+        }
+    }
+
+    #[test]
+    fn metadata_tree_filter_does_not_present_unread_belonging_as_own() {
+        let mut extension = Configuration::new("Extension");
+        extension.add_http_service(bsl_metadata::HTTPService::new("Обмен"));
+        extension.add_metadata_object(bsl_metadata::MetadataObject::new(
+            MdoType::ExternalDataSource,
+            "Склад",
+        ));
+        let db = ide::RootDatabaseImpl::new();
+        let base = Configuration::new("Base");
+        let extensions = [("Расш".to_string(), extension)];
+        for (filter, row) in [
+            ("HTTPСервис", "- Обмен [ObjectBelonging=Unknown]\n"),
+            ("ExternalDataSource", "- Склад [ObjectBelonging=Unknown]\n"),
+        ] {
+            let result =
+                get_metadata_tree(&db, &base, &extensions, Some(filter.into()), 6000).unwrap();
+            let text = extract_text(&result);
+            assert!(text.contains(row), "{text}");
+        }
+    }
+
+    #[test]
+    fn metadata_tree_filter_bounds_the_listing_across_extensions() {
+        let mut base = Configuration::new("Base");
+        base.add_metadata_object(catalog("Товары", 1, ObjectBelonging::Own));
+        let mut extension = Configuration::new("Extension");
+        for i in 0..200 {
+            let name = format!("Расш_Справочник{i}");
+            extension.add_metadata_object(catalog(&name, 100 + i, ObjectBelonging::Adopted));
+        }
+        let db = ide::RootDatabaseImpl::new();
+        let extensions = [("Расш".to_string(), extension)];
+        let result =
+            get_metadata_tree(&db, &base, &extensions, Some("Catalog".into()), 512).unwrap();
+        let text = extract_text(&result);
+
+        assert!(text.len() <= 512 * 4, "{} bytes", text.len());
+        assert!(text.contains("- Расш_Справочник0 [ObjectBelonging=Adopted]\n"), "{text}");
+        assert!(text.contains("список усечён"), "{text}");
+    }
+
+    #[test]
+    fn metadata_tree_filter_names_the_sections_that_did_not_fit() {
+        let mut base = Configuration::new("Base");
+        for i in 0..400 {
+            let name = format!("Справочник{i}");
+            base.add_metadata_object(catalog(&name, 1 + i, ObjectBelonging::Own));
+            base.add_subsystem(bsl_metadata::Subsystem::new(format!("Подсистема{i}")));
+        }
+        let extension = |id: u128| {
+            let mut extension = Configuration::new("Extension");
+            extension.add_metadata_object(catalog("Расш_Бренды", id, ObjectBelonging::Own));
+            extension.add_subsystem(bsl_metadata::Subsystem::new("Расш_Продажи"));
+            extension
+        };
+        let extensions = [
+            ("Первое".to_string(), extension(1001)),
+            ("Второе".to_string(), extension(1002)),
+            ("Третье".to_string(), Configuration::new("Extension")),
+        ];
+        let db = ide::RootDatabaseImpl::new();
+        for filter in ["Catalog", "Subsystems"] {
+            let result =
+                get_metadata_tree(&db, &base, &extensions, Some(filter.into()), 512).unwrap();
+            let text = extract_text(&result);
+
+            assert!(text.len() <= 512 * 4, "{} bytes", text.len());
+            assert_eq!(text.matches("список усечён").count(), 1, "{text}");
+            assert!(
+                text.contains(
+                    ": 3 (Базовая конфигурация Base, Расширение Первое, Расширение Второе);"
+                ),
+                "{text}"
+            );
+            assert!(!text.contains("Третье"), "{text}");
+        }
+    }
+
+    #[test]
+    fn metadata_tree_filter_adds_no_note_when_every_section_fits() {
+        let mut base = Configuration::new("Base");
+        base.add_metadata_object(catalog("Товары", 1, ObjectBelonging::Own));
+        let mut extension = Configuration::new("Extension");
+        extension.add_metadata_object(catalog("Расш_Бренды", 2, ObjectBelonging::Own));
+        let db = ide::RootDatabaseImpl::new();
+        let extensions = [("Расш".to_string(), extension)];
+        let result =
+            get_metadata_tree(&db, &base, &extensions, Some("Catalog".into()), 512).unwrap();
+        let text = extract_text(&result);
+
+        assert!(text.contains("- Расш_Бренды\n"), "{text}");
+        assert!(!text.contains("усечён"), "{text}");
+    }
+
+    #[test]
+    fn cut_sections_are_exactly_the_named_ones_at_any_budget() {
+        let mut full = String::new();
+        let mut sections = Vec::new();
+        for (section, rows) in [3, 40, 1, 20, 2].into_iter().enumerate() {
+            let scope = format!("Расширение {}{section}", "Р".repeat(section * 7));
+            let start = full.len();
+            let _ = writeln!(full, "## {scope}\n");
+            for row in 0..rows {
+                let _ = writeln!(full, "- Справочник{row}");
+            }
+            sections.push((start, scope));
+        }
+        let bare = cut_sections_note(&sections, 0);
+        for tokens in 0..full.len() / 4 {
+            let mut text = full.clone();
+            truncate_sections_to_budget(&mut text, &sections, tokens);
+            let (rows, note) = text.split_once("\n-- ").expect("note");
+            assert!(full.starts_with(rows), "{tokens}: {text}");
+            assert!(text.len() <= (tokens * 4).max(bare.len()), "{tokens}: {text}");
+            let whole = sections.iter().skip(1).filter(|(start, _)| *start <= rows.len()).count();
+            assert!(
+                note.contains(&format!("совсем: {}", sections.len() - whole)),
+                "{tokens}: {text}"
+            );
+        }
+
+        // Names beyond their share of the budget are counted, not listed.
+        let sections: Vec<_> = (0..300).map(|i| (i, format!("Расширение Расш{i}"))).collect();
+        let note = cut_sections_note(&sections, 1024);
+        assert!(note.len() <= bare.len() + 1024 + 2, "{} bytes", note.len());
+        assert!(note.contains("300 (Расширение Расш0, "), "{note}");
+        assert!(note.contains(" и ещё "), "{note}");
     }
 
     #[test]
