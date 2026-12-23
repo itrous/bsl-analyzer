@@ -5728,11 +5728,18 @@ mod tests {
             let pid = member.id();
             let (_, start) = parse_proc_identity(&RealProcEntry.stat(pid).unwrap()).unwrap();
             member.kill().unwrap();
+            let deadline = Instant::now() + super::super::tests::HANG_GUARD;
             // The member stays unreaped until the loop ends, so its entry cannot vanish.
             let last = loop {
                 let stat = RealProcEntry.stat(pid).unwrap();
                 match leaderless_member(&RealProcEntry, pid, &stat, pid, start, &owned) {
-                    Ok(LeaderlessMember::Live(_)) => std::hint::spin_loop(),
+                    Ok(LeaderlessMember::Live(_)) => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "round {round}: timed out waiting for killed group member to depart"
+                        );
+                        std::hint::spin_loop();
+                    }
                     other => break other,
                 }
             };
