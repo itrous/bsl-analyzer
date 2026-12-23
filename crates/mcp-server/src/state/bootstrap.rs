@@ -1093,7 +1093,7 @@ impl SharedState {
                 &project.root,
                 &watch_roots,
                 project.source_exclusions(),
-                project.auto_discovers_extensions(),
+                project.auto_discovers_topology(),
             ),
             source_exclusions.clone(),
             project.source_exclusions().clone(),

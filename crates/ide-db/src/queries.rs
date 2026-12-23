@@ -346,6 +346,10 @@ pub fn module_metadata_query<'db>(
         if let (Some(config), Some((root, canonical, kind))) =
             (configuration.as_deref(), db.external_root_of_path(&file_path))
         {
+            let exclusions = crate::metadata::WorkspaceConfigsInput::try_get(db)
+                .map(|input| input.snapshot(db).source_exclusions.clone())
+                .unwrap_or_default();
+            let scoped = bsl_metadata::ScopedFs::new(&exclusions);
             crate::metadata::attach_external_owner(
                 &mut metadata,
                 &file_path,
@@ -353,6 +357,7 @@ pub fn module_metadata_query<'db>(
                 &canonical,
                 kind,
                 config,
+                &scoped,
             );
         }
 

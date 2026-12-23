@@ -130,7 +130,7 @@ impl ProjectSnapshot {
             excluded: excluded.to_vec(),
             user_excluded: project.source_exclusions().clone(),
             declaration_epoch: crate::change_hub::next_topology_epoch(),
-            auto_discover_extensions: project.auto_discovers_extensions(),
+            auto_discover_extensions: project.auto_discovers_topology(),
             validated: true,
         }
     }

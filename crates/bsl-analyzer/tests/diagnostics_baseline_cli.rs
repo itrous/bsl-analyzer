@@ -455,3 +455,42 @@ fn finality_scoped_coverage() {
         assert_eq!(fs::read(&baseline).unwrap(), written, "{command} touched the baseline");
     }
 }
+
+#[test]
+fn edt_protected_binary_module_does_not_break_full_baseline_coverage() {
+    let temp = stdx::test_temp::tempdir().unwrap();
+    let root = temp.path();
+    let cfg_dir = root.join("src/Configuration");
+    let open_dir = root.join("src/CommonModules/Открытый");
+    let secret_dir = root.join("src/CommonModules/Секрет");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::create_dir_all(&open_dir).unwrap();
+    fs::create_dir_all(&secret_dir).unwrap();
+    fs::write(
+        cfg_dir.join("Configuration.mdo"),
+        r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>P</name></mdclass:Configuration>"#,
+    )
+    .unwrap();
+    fs::write(
+        open_dir.join("Открытый.mdo"),
+        r#"<mdclass:CommonModule xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000001"><name>Открытый</name><server>true</server></mdclass:CommonModule>"#,
+    )
+    .unwrap();
+    fs::write(open_dir.join("Module.bsl"), BROKEN).unwrap();
+    fs::write(
+        secret_dir.join("Секрет.mdo"),
+        r#"<mdclass:CommonModule xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000002"><name>Секрет</name><server>true</server></mdclass:CommonModule>"#,
+    )
+    .unwrap();
+    let mut payload = bsl_metadata::source_layout::V8_CONTAINER_MAGIC.to_vec();
+    payload.extend_from_slice(&[0x01, 0x00, 0x00, 0x00]);
+    fs::write(secret_dir.join("Module.bsl"), payload).unwrap();
+    fs::write(
+        root.join("bsl-analyzer.toml"),
+        "[source]\nroot = \"src\"\n\n[diagnostics.baseline]\npath = \".bsl-diagnostics-baseline.json\"\n",
+    )
+    .unwrap();
+
+    assert_success(&run(root, &["diagnostics", "baseline", "create", "-s", "."]));
+    assert_success(&run(root, &["diagnostics", "baseline", "check", "-s", "."]));
+}

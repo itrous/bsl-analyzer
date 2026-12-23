@@ -198,6 +198,11 @@ pub struct FileRevisionInput {
     /// source root holds the file either way, and the VFS never forgets a FileId.
     #[returns(copy)]
     pub unreadable: bool,
+
+    /// The unreadable file is a password-protected 1C V8 binary container
+    /// (for example an EDT protected `Module.bsl`). Implies `unreadable == true`.
+    #[returns(copy)]
+    pub protected: bool,
 }
 
 /// Compute the [`FileRevisionInput`] value for some text. Folds the byte length

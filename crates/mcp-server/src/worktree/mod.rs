@@ -314,12 +314,31 @@ impl View {
                 self.notify(path);
                 return WorkspaceRead::Busy;
             }
+            let probe_protected = || -> Option<bool> {
+                match opener.open_unless_paused(path) {
+                    Ok(Some(mut f)) => {
+                        let mut h = [0u8; 8];
+                        Some(
+                            std::io::Read::read_exact(&mut f, &mut h).is_ok()
+                                && bsl_metadata::source_layout::is_protected_module_bytes(&h),
+                        )
+                    }
+                    Ok(None) => None,
+                    Err(_) => Some(false),
+                }
+            };
             let unchanged = match (&current, file.state) {
                 (Ok((actual, _)), ide_host_core::DiskFileState::Readable { revision }) => {
                     *actual == revision
                 }
                 (Err(error), ide_host_core::DiskFileState::Unreadable) => {
                     error.kind() != std::io::ErrorKind::NotFound
+                        && !(error.kind() == std::io::ErrorKind::InvalidData
+                            && probe_protected() != Some(false))
+                }
+                (Err(error), ide_host_core::DiskFileState::ProtectedBinary) => {
+                    error.kind() == std::io::ErrorKind::InvalidData
+                        && probe_protected() == Some(true)
                 }
                 _ => false,
             };
@@ -344,7 +363,11 @@ impl View {
         let Some(file) = snapshot.files.iter().find(|file| file.path == canonical) else {
             return false;
         };
-        if file.state != ide_host_core::DiskFileState::Unreadable {
+        if !matches!(
+            file.state,
+            ide_host_core::DiskFileState::Unreadable
+                | ide_host_core::DiskFileState::ProtectedBinary
+        ) {
             return false;
         }
         let mut paused = false;
@@ -358,10 +381,27 @@ impl View {
         if paused {
             return false;
         }
+        let was_protected = matches!(file.state, ide_host_core::DiskFileState::ProtectedBinary);
         match read {
             Ok(_) => self.notify(&path),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => self.notify(&path),
-            Err(_) => false,
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                let protected_now = match opener.open_unless_paused(&path) {
+                    Ok(Some(mut f)) => {
+                        let mut h = [0u8; 8];
+                        std::io::Read::read_exact(&mut f, &mut h).is_ok()
+                            && bsl_metadata::source_layout::is_protected_module_bytes(&h)
+                    }
+                    Ok(None) => return false,
+                    Err(_) => false,
+                };
+                if protected_now != was_protected {
+                    self.notify(&path)
+                } else {
+                    false
+                }
+            }
+            Err(_) => was_protected && self.notify(&path),
         }
     }
 

@@ -1278,7 +1278,8 @@ impl Scope {
             }
         }
         for cfg in &config_dirs {
-            for rel in ["src/cfe", "cfe", "Расширения"] {
+            for rel in ["src/cfe", "cfe", "Расширения", "src/epf", "epf", "src/erf", "erf"]
+            {
                 let prio = cfg.declared().join(rel);
                 if prio.is_dir() && !sibling_parent_paths.iter().any(|p| p == &prio) {
                     sibling_parent_paths.push(prio);
@@ -1331,6 +1332,21 @@ impl Scope {
             return sibling_parent
                 .is_some_and(|sp| self.sibling_parents.iter().any(|dir| dir.is(sp)));
         }
+        fn strip_src(r: &Path) -> &Path {
+            if r.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("src"))
+            {
+                r.parent().unwrap_or(r)
+            } else {
+                r
+            }
+        }
+        let is_sibling_or_config_project = |owner_root: &Path| {
+            let project_dir = strip_src(owner_root);
+            self.config_dirs.iter().any(|dir| dir.is(project_dir))
+                || project_dir
+                    .parent()
+                    .is_some_and(|sp| self.sibling_parents.iter().any(|dir| dir.is(sp)))
+        };
         if bsl_metadata::source_layout::is_configuration_descriptor_path(path) {
             // `<sibling_parent>/<sibling>/[src/]Configuration/Configuration.mdo` or
             // `<sibling_parent>/<sibling>/[src/]Configuration.xml`.
@@ -1342,20 +1358,22 @@ impl Scope {
             } else {
                 Some(parent)
             };
-            let sibling_dir = owner_root.and_then(|r| {
-                if r.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.eq_ignore_ascii_case("src"))
-                {
-                    r.parent()
-                } else {
-                    Some(r)
-                }
-            });
-            let sibling_parent = sibling_dir.and_then(Path::parent);
-            if sibling_parent.is_some_and(|sp| self.sibling_parents.iter().any(|dir| dir.is(sp))) {
+            if owner_root.is_some_and(is_sibling_or_config_project) {
                 return true;
             }
+        }
+        if bsl_metadata::external_object::is_edt_external_descriptor_path(path) {
+            // `<project>/[src/]<ExternalCollection>/<Obj>/<Obj>.mdo`.
+            if parent.parent().and_then(Path::parent).is_some_and(is_sibling_or_config_project) {
+                return true;
+            }
+        }
+        if bsl_conventions::has_extension(path, bsl_conventions::XML_EXTENSION)
+            && is_sibling_or_config_project(parent)
+        {
+            // Direct `.xml` inside a sibling/container/standalone external root
+            // (`epf/P/Tool.xml`, `epf/P/Old.xml`, `standalone/src/Old.xml`, etc.).
+            return true;
         }
         let named_like_a_config = path
             .file_name()
@@ -1625,6 +1643,67 @@ impl HubInner {
                 }
             };
             let is_sibling_parent = |p: &Path| scope.sibling_parents.iter().any(|sp| sp.is(p));
+            let scan_external_collection =
+                |col_dir: &Path, paths: &mut Vec<PathBuf>, rewatch: &mut Vec<WatchTarget>| {
+                    push_nr(col_dir.to_path_buf(), rewatch);
+                    if let Ok(entries) = std::fs::read_dir(col_dir) {
+                        for entry in entries.flatten() {
+                            let obj_dir = entry.path();
+                            if !obj_dir.is_dir() || scope.is_excluded(&obj_dir) {
+                                continue;
+                            }
+                            let Some(obj_name) = obj_dir.file_name().and_then(|n| n.to_str())
+                            else {
+                                continue;
+                            };
+                            if obj_name.is_empty() || obj_name.starts_with('.') {
+                                continue;
+                            }
+                            push_nr(obj_dir.clone(), rewatch);
+                            let names = bsl_conventions::DirTree::child_names(
+                                &bsl_conventions::RealFs,
+                                &obj_dir,
+                            );
+                            if let Some(mdo) = bsl_conventions::find_listed_child_stem_exact(
+                                &obj_dir,
+                                names.iter().map(std::ffi::OsString::as_os_str),
+                                obj_name,
+                                bsl_conventions::MDO_EXTENSION,
+                            ) {
+                                push_marker(mdo, paths);
+                            }
+                        }
+                    }
+                };
+            let scan_external_base =
+                |base: &Path, paths: &mut Vec<PathBuf>, rewatch: &mut Vec<WatchTarget>| {
+                    if let Ok(entries) = std::fs::read_dir(base) {
+                        for entry in entries.flatten() {
+                            let child = entry.path();
+                            if scope.is_excluded(&child) {
+                                continue;
+                            }
+                            if child.is_file()
+                                && bsl_conventions::has_extension(
+                                    &child,
+                                    bsl_conventions::XML_EXTENSION,
+                                )
+                            {
+                                push_marker(child, paths);
+                            } else if child.is_dir()
+                                && child
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .and_then(
+                                        bsl_metadata::external_object::external_collection_kind,
+                                    )
+                                    .is_some()
+                            {
+                                scan_external_collection(&child, paths, rewatch);
+                            }
+                        }
+                    }
+                };
             for path in &event.paths {
                 if scope.is_excluded(path) || !path.is_dir() {
                     continue;
@@ -1681,9 +1760,11 @@ impl HubInner {
                                 push_marker(mdo, &mut paths);
                             }
                         }
+                        scan_external_base(&base, &mut paths, &mut rewatch);
                     }
                 } else if parent.parent().is_some_and(is_sibling_parent) {
-                    // Direct child of a sibling directory: `DT-INF`, `Configuration`, or `src`.
+                    // Direct child of a sibling directory: `DT-INF`, `Configuration`, `src`,
+                    // or an EDT external collection directory.
                     if bsl_conventions::conventional_of(name)
                         == Some(bsl_conventions::ConventionalName::DtInf)
                     {
@@ -1729,6 +1810,26 @@ impl HubInner {
                                 push_marker(mdo, &mut paths);
                             }
                         }
+                        scan_external_base(path, &mut paths, &mut rewatch);
+                    } else if bsl_metadata::external_object::external_collection_kind(name)
+                        .is_some()
+                    {
+                        scan_external_collection(path, &mut paths, &mut rewatch);
+                    } else if !name.is_empty() && !name.starts_with('.') {
+                        // A Designer object directory (`epf/P/Tool`) appearing beside an
+                        // existing `<Name>.xml` (`epf/P/Tool.xml`) completes a staged
+                        // Designer external export: record the sibling `.xml` so topology
+                        // reloads live.
+                        let names =
+                            bsl_conventions::DirTree::child_names(&bsl_conventions::RealFs, parent);
+                        if let Some(sibling_xml) = bsl_conventions::find_listed_child_stem_exact(
+                            parent,
+                            names.iter().map(std::ffi::OsString::as_os_str),
+                            name,
+                            bsl_conventions::XML_EXTENSION,
+                        ) {
+                            push_marker(sibling_xml, &mut paths);
+                        }
                     }
                 } else if bsl_conventions::conventional_of(name)
                     == Some(bsl_conventions::ConventionalName::Configuration)
@@ -1743,6 +1844,33 @@ impl HubInner {
                         &bsl_conventions::RealFs,
                         path,
                         bsl_conventions::ConventionalName::ConfigurationMdo.canonical(),
+                    ) {
+                        push_marker(mdo, &mut paths);
+                    }
+                } else if bsl_metadata::external_object::external_collection_kind(name).is_some()
+                    && parent
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case("src"))
+                    && parent.parent().and_then(Path::parent).is_some_and(is_sibling_parent)
+                {
+                    scan_external_collection(path, &mut paths, &mut rewatch);
+                } else if parent
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(bsl_metadata::external_object::external_collection_kind)
+                    .is_some()
+                    && !name.is_empty()
+                    && !name.starts_with('.')
+                {
+                    push_nr(path.clone(), &mut rewatch);
+                    let names =
+                        bsl_conventions::DirTree::child_names(&bsl_conventions::RealFs, path);
+                    if let Some(mdo) = bsl_conventions::find_listed_child_stem_exact(
+                        path,
+                        names.iter().map(std::ffi::OsString::as_os_str),
+                        name,
+                        bsl_conventions::MDO_EXTENSION,
                     ) {
                         push_marker(mdo, &mut paths);
                     }
@@ -1763,9 +1891,9 @@ impl HubInner {
         ) {
             for path in &event.paths {
                 let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
-                if (matches!(name, "cfe" | "Расширения")
+                if (matches!(name, "cfe" | "Расширения" | "epf" | "erf")
                     && path.parent().is_some_and(is_config_dir))
-                    || (name == "cfe"
+                    || (matches!(name, "cfe" | "epf" | "erf")
                         && path.parent().is_some_and(|p| {
                             p.file_name()
                                 .and_then(|n| n.to_str())
@@ -1777,7 +1905,10 @@ impl HubInner {
                 } else if name.eq_ignore_ascii_case("src")
                     && path.parent().is_some_and(is_config_dir)
                 {
-                    if path.join("cfe").is_dir() {
+                    if path.join("cfe").is_dir()
+                        || path.join("epf").is_dir()
+                        || path.join("erf").is_dir()
+                    {
                         priority_dir_changed = true;
                     }
                     if may_have_dir_appeared
@@ -1915,15 +2046,33 @@ impl HubInner {
         let is_sibling_parent = |p: &Path| scope.sibling_parents.iter().any(|sp| sp.is(p));
         let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
         let parent = dir.parent();
+        let probe_direct_xmls_and_ext_cols =
+            |base: &Path, push_file: &mut dyn FnMut(PathBuf), push_dir: &mut dyn FnMut(PathBuf)| {
+                if let Ok(entries) = std::fs::read_dir(base) {
+                    for entry in entries.flatten() {
+                        let child = entry.path();
+                        if child.is_file()
+                            && bsl_conventions::has_extension(
+                                &child,
+                                bsl_conventions::XML_EXTENSION,
+                            )
+                        {
+                            push_file(child);
+                        } else if child.is_dir()
+                            && child
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .and_then(bsl_metadata::external_object::external_collection_kind)
+                                .is_some()
+                        {
+                            push_dir(child);
+                        }
+                    }
+                }
+            };
         if parent.is_some_and(is_sibling_parent) {
             // Level 1: `<sibling_parent>/<sibling>`
-            if let Some(xml) = bsl_conventions::find_child_ci_in(
-                &bsl_conventions::RealFs,
-                dir,
-                bsl_conventions::ConventionalName::ConfigurationXml.canonical(),
-            ) {
-                push_file(xml);
-            }
+            probe_direct_xmls_and_ext_cols(dir, &mut push_file, &mut push_dir);
             for sub in [
                 bsl_conventions::ConventionalName::DtInf.canonical(),
                 bsl_conventions::ConventionalName::Configuration.canonical(),
@@ -1936,7 +2085,7 @@ impl HubInner {
                 }
             }
         } else if parent.and_then(Path::parent).is_some_and(is_sibling_parent) {
-            // Level 2: `<sibling_parent>/<sibling>/{DT-INF,Configuration,src}`
+            // Level 2: `<sibling_parent>/<sibling>/{DT-INF,Configuration,src,<ExternalCollection>}`
             if bsl_conventions::conventional_of(name)
                 == Some(bsl_conventions::ConventionalName::DtInf)
             {
@@ -1958,19 +2107,22 @@ impl HubInner {
                     push_file(mdo);
                 }
             } else if name.eq_ignore_ascii_case("src") {
-                if let Some(xml) = bsl_conventions::find_child_ci_in(
-                    &bsl_conventions::RealFs,
-                    dir,
-                    bsl_conventions::ConventionalName::ConfigurationXml.canonical(),
-                ) {
-                    push_file(xml);
-                }
+                probe_direct_xmls_and_ext_cols(dir, &mut push_file, &mut push_dir);
                 if let Some(cfg) = bsl_conventions::find_child_ci_in(
                     &bsl_conventions::RealFs,
                     dir,
                     bsl_conventions::ConventionalName::Configuration.canonical(),
                 ) {
                     push_dir(cfg);
+                }
+            } else if bsl_metadata::external_object::external_collection_kind(name).is_some() {
+                if let Ok(entries) = std::fs::read_dir(dir) {
+                    for entry in entries.flatten() {
+                        let child = entry.path();
+                        if child.is_dir() {
+                            push_dir(child);
+                        }
+                    }
                 }
             }
         } else if bsl_conventions::conventional_of(name)
@@ -1989,12 +2141,46 @@ impl HubInner {
             ) {
                 push_file(mdo);
             }
+        } else if bsl_metadata::external_object::external_collection_kind(name).is_some()
+            && parent
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("src"))
+            && parent.and_then(Path::parent).and_then(Path::parent).is_some_and(is_sibling_parent)
+        {
+            // Level 3: `<sibling_parent>/<sibling>/src/<ExternalCollection>`
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let child = entry.path();
+                    if child.is_dir() {
+                        push_dir(child);
+                    }
+                }
+            }
+        } else if parent
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .and_then(bsl_metadata::external_object::external_collection_kind)
+            .is_some()
+            && !name.is_empty()
+            && !name.starts_with('.')
+        {
+            // External object directory: `.../<ExternalCollection>/<Obj>`
+            let names = bsl_conventions::DirTree::child_names(&bsl_conventions::RealFs, dir);
+            if let Some(mdo) = bsl_conventions::find_listed_child_stem_exact(
+                dir,
+                names.iter().map(std::ffi::OsString::as_os_str),
+                name,
+                bsl_conventions::MDO_EXTENSION,
+            ) {
+                push_file(mdo);
+            }
         }
-        // If `<workspace_root>/src` just appeared and already carries `cfe/`, signal rescan
-        // after arming so no creation race between `mkdir src` and `mkdir src/cfe` is lost.
+        // If `<workspace_root>/src` just appeared and already carries `cfe/`, `epf/`, or
+        // `erf/`, signal rescan after arming so no creation race is lost.
         if name.eq_ignore_ascii_case("src")
             && parent.is_some_and(|p| scope.config_dirs.iter().any(|cfg| cfg.is(p)))
-            && dir.join("cfe").is_dir()
+            && (dir.join("cfe").is_dir() || dir.join("epf").is_dir() || dir.join("erf").is_dir())
         {
             self.lock_acc().enter_rescan(false, DegradeReason::Rearmed);
             self.notify();
@@ -3882,7 +4068,7 @@ use arming::ArmedTarget;
 #[cfg(test)]
 pub(crate) fn watch_targets_for(workspace_root: &Path, scan_roots: &[PathBuf]) -> Vec<WatchTarget> {
     let auto_discover =
-        crate::project::at(workspace_root).map_or(true, |p| p.auto_discovers_extensions());
+        crate::project::at(workspace_root).map_or(true, |p| p.auto_discovers_topology());
     watch_targets_for_scoped(workspace_root, scan_roots, &ExcludedPaths::default(), auto_discover)
 }
 
@@ -3895,11 +4081,80 @@ pub(crate) fn watch_targets_for_scoped(
     let mut targets: Vec<WatchTarget> =
         scan_roots.iter().cloned().map(WatchTarget::recursive).collect();
     targets.push(WatchTarget { path: workspace_root.to_path_buf(), recursive: false });
+    // Even when auto-discovery is disabled, watch the unnormalized parent directory of any
+    // `.../src` scan root (e.g. declared `externals = [{ path = "my_epf" }]` or `../P`
+    // normalized to `.../src`), along with its existing `Configuration/` and EDT external
+    // collection + object directories, so creating a higher-priority `Old.xml` or
+    // `ExternalReports/U/U.mdo` above `src/` is observed live.
+    let ws_canonical = std::fs::canonicalize(workspace_root).ok();
+    let mut push_nr_unique = |dir: PathBuf| {
+        if !targets.iter().any(|t| t.path == dir) {
+            targets.push(WatchTarget { path: dir, recursive: false });
+        }
+    };
+    let scoped = bsl_metadata::ScopedFs::new(exclusions);
+    for scan_root in scan_roots {
+        if scan_root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("src"))
+        {
+            if let Some(proj_dir) = scan_root.parent() {
+                if !proj_dir.is_dir() || exclusions.is_excluded_resolved(proj_dir) {
+                    continue;
+                }
+                let Ok(proj_canonical) = std::fs::canonicalize(proj_dir) else {
+                    continue;
+                };
+                if ws_canonical.as_deref() == Some(proj_canonical.as_path()) {
+                    continue;
+                }
+                push_nr_unique(proj_dir.to_path_buf());
+                if let Some(cfg_dir) = bsl_conventions::find_child_ci_in(
+                    &scoped,
+                    proj_dir,
+                    bsl_conventions::ConventionalName::Configuration.canonical(),
+                )
+                .filter(|d| {
+                    d.is_dir()
+                        && !exclusions.is_excluded_resolved(d)
+                        && std::fs::canonicalize(d).is_ok_and(|c| c.starts_with(&proj_canonical))
+                }) {
+                    push_nr_unique(cfg_dir);
+                }
+                use bsl_conventions::DirTree as _;
+                for entry in scoped.entries(proj_dir) {
+                    if !entry.is_dir() || exclusions.is_excluded_resolved(&entry.path) {
+                        continue;
+                    }
+                    let Some(col_name) = entry.path.file_name().and_then(|n| n.to_str()) else {
+                        continue;
+                    };
+                    if bsl_metadata::external_object::external_collection_kind(col_name).is_none()
+                        || !std::fs::canonicalize(&entry.path)
+                            .is_ok_and(|c| c.starts_with(&proj_canonical))
+                    {
+                        continue;
+                    }
+                    push_nr_unique(entry.path.clone());
+                    for obj in scoped.entries(&entry.path) {
+                        if obj.is_dir()
+                            && !exclusions.is_excluded_resolved(&obj.path)
+                            && std::fs::canonicalize(&obj.path)
+                                .is_ok_and(|c| c.starts_with(&proj_canonical))
+                        {
+                            push_nr_unique(obj.path);
+                        }
+                    }
+                }
+            }
+        }
+    }
     if auto_discover_extensions {
         for dt_inf in
             project_model::edt_sibling_manifest_dirs_scoped(workspace_root, scan_roots, exclusions)
         {
-            targets.push(WatchTarget { path: dt_inf, recursive: false });
+            push_nr_unique(dt_inf);
         }
     }
     targets
@@ -4399,19 +4654,71 @@ impl Poller {
                                         ));
                                     }
                                 };
+                                let probe_external_collection = |col_dir: &Path,
+                                                                 found: &mut Vec<(
+                                    PathBuf,
+                                    PathBuf,
+                                    ChangeKind,
+                                )>| {
+                                    if let Ok(entries) = std::fs::read_dir(col_dir) {
+                                        for entry in entries.flatten() {
+                                            let obj_dir = entry.path();
+                                            if !obj_dir.is_dir() {
+                                                continue;
+                                            }
+                                            let Some(obj_name) =
+                                                obj_dir.file_name().and_then(|n| n.to_str())
+                                            else {
+                                                continue;
+                                            };
+                                            if obj_name.is_empty() || obj_name.starts_with('.') {
+                                                continue;
+                                            }
+                                            let names = bsl_conventions::DirTree::child_names(
+                                                &bsl_conventions::RealFs,
+                                                &obj_dir,
+                                            );
+                                            if let Some(mdo) =
+                                                bsl_conventions::find_listed_child_stem_exact(
+                                                    &obj_dir,
+                                                    names.iter().map(std::ffi::OsString::as_os_str),
+                                                    obj_name,
+                                                    bsl_conventions::MDO_EXTENSION,
+                                                )
+                                            {
+                                                push_polled(mdo, found);
+                                            }
+                                        }
+                                    }
+                                };
                                 let probe_root_descriptors = |dir: &Path,
                                                               found: &mut Vec<(
                                     PathBuf,
                                     PathBuf,
                                     ChangeKind,
                                 )>| {
-                                    if let Some(xml) = bsl_conventions::find_child_ci_in(
-                                        &bsl_conventions::RealFs,
-                                        dir,
-                                        bsl_conventions::ConventionalName::ConfigurationXml
-                                            .canonical(),
-                                    ) {
-                                        push_polled(xml, found);
+                                    if let Ok(entries) = std::fs::read_dir(dir) {
+                                        for entry in entries.flatten() {
+                                            let child = entry.path();
+                                            if child.is_file()
+                                                && bsl_conventions::has_extension(
+                                                    &child,
+                                                    bsl_conventions::XML_EXTENSION,
+                                                )
+                                            {
+                                                push_polled(child, found);
+                                            } else if child.is_dir()
+                                                && child
+                                                    .file_name()
+                                                    .and_then(|n| n.to_str())
+                                                    .and_then(
+                                                        bsl_metadata::external_object::external_collection_kind,
+                                                    )
+                                                    .is_some()
+                                            {
+                                                probe_external_collection(&child, found);
+                                            }
+                                        }
                                     }
                                     if let Some(cfg) = bsl_conventions::find_child_ci_in(
                                         &bsl_conventions::RealFs,
@@ -4452,6 +4759,12 @@ impl Poller {
                                     }
                                 } else if name.eq_ignore_ascii_case("src") {
                                     probe_root_descriptors(&path, &mut found);
+                                } else if bsl_metadata::external_object::external_collection_kind(
+                                    name,
+                                )
+                                .is_some()
+                                {
+                                    probe_external_collection(&path, &mut found);
                                 } else if scope.sibling_parents.iter().any(|sp| sp.is(&target.path))
                                 {
                                     if let Some(dt_inf) = bsl_conventions::find_child_ci_in(
@@ -4499,8 +4812,30 @@ impl Poller {
             }
         }
         let mut priority_dirs = std::collections::HashSet::new();
+        for target in targets {
+            if !target.recursive {
+                // Record Designer companion object directories (`<Name>/` beside `<Name>.xml`)
+                // inside non-recursive watched external roots so polling detects staged
+                // Designer exports when `<Name>/` appears after `<Name>.xml`.
+                if let Ok(entries) = std::fs::read_dir(&target.path) {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        if p.is_file()
+                            && bsl_conventions::has_extension(&p, bsl_conventions::XML_EXTENSION)
+                            && scope.may_record(&p)
+                        {
+                            let obj_dir = p.with_extension("");
+                            if obj_dir.is_dir() {
+                                priority_dirs.insert(resolve_as_far_as_it_goes(&obj_dir));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         for cfg_dir in &scope.config_dirs {
-            for rel in ["cfe", "Расширения", "src/cfe"] {
+            for rel in ["cfe", "Расширения", "src/cfe", "epf", "src/epf", "erf", "src/erf"]
+            {
                 let candidate = cfg_dir.declared().join(rel);
                 if candidate.is_dir() {
                     priority_dirs.insert(resolve_as_far_as_it_goes(&candidate));
@@ -13538,5 +13873,208 @@ mod tests {
             }
             assert!(q.is_empty(), "reprobe_edt_sibling_dir must terminate on self-symlink cycles");
         }
+
+        // Sibling EDT external project with an existing empty object directory
+        // (`P/src/ExternalReports/T`) must be covered by watch_targets_for so adding `T.mdo`
+        // later is observed by the hub.
+        let dir7 = stdx::test_temp::tempdir().unwrap();
+        let root7 = dir7.path();
+        std::fs::create_dir_all(root7.join("erp_cf/src/Configuration")).unwrap();
+        std::fs::write(
+            root7.join("erp_cf/src/Configuration/Configuration.mdo"),
+            r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>ERP</name></mdclass:Configuration>"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(root7.join("P/DT-INF")).unwrap();
+        std::fs::write(root7.join("P/DT-INF/PROJECT.PMF"), "Base-Project: erp_cf\n").unwrap();
+        let empty_obj = root7.join("P/src/ExternalReports/T");
+        std::fs::create_dir_all(&empty_obj).unwrap();
+        std::fs::write(root7.join("bsl-analyzer.toml"), "[source]\nroot = \"erp_cf\"\n").unwrap();
+        let p7 = project_model::Project::new(root7).unwrap();
+        let targets7 = watch_targets_for(root7, &p7.source_roots());
+        assert!(
+            targets7.iter().any(|t| t.path == empty_obj),
+            "watch_targets_for must cover existing empty EDT external object dir {empty_obj:?}: {targets7:?}"
+        );
+        let scope7 = Scope::from_targets_for_test(&ResolvedTargets::here(targets7));
+        let t_mdo = empty_obj.join("T.mdo");
+        std::fs::write(
+            &t_mdo,
+            r#"<m:ExternalReport xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>T</name></m:ExternalReport>"#,
+        )
+        .unwrap();
+        assert_eq!(project_model::Project::new(root7).unwrap().external_paths().len(), 1);
+        assert!(
+            scope7.may_record(&t_mdo),
+            "ChangeHub Scope::may_record must accept external .mdo descriptor {t_mdo:?}"
+        );
+
+        // Post-arm `reprobe_edt_sibling_dir` on an external object directory closes the TOCTOU
+        // window when `T.mdo` is written between initial inspection and `watcher.arm`.
+        let hub7 = WorkspaceChangeHub::start_targets(watch_targets_for(root7, &p7.source_roots()));
+        let cursor7 = hub7.subscribe();
+        let _ = hub7.drain(cursor7);
+        hub7.inner.reprobe_edt_sibling_dir(&empty_obj);
+        let drained7 = hub7.drain(cursor7);
+        assert!(
+            drained7.entries.iter().any(|e| e.raw == t_mdo),
+            "reprobe_edt_sibling_dir must capture T.mdo in external object dir: {:?}",
+            drained7.entries
+        );
+
+        // Polling fallback discovers a newly created `P/src/ExternalReports/T/T.mdo`.
+        let dir8 = stdx::test_temp::tempdir().unwrap();
+        let root8 = dir8.path();
+        std::fs::create_dir_all(root8.join("erp_cf/src/Configuration")).unwrap();
+        std::fs::write(
+            root8.join("erp_cf/src/Configuration/Configuration.mdo"),
+            r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>ERP</name></mdclass:Configuration>"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(root8.join("P/DT-INF")).unwrap();
+        std::fs::write(root8.join("P/DT-INF/PROJECT.PMF"), "Base-Project: erp_cf\n").unwrap();
+        std::fs::write(root8.join("bsl-analyzer.toml"), "[source]\nroot = \"erp_cf\"\n").unwrap();
+        let p8 = project_model::Project::new(root8).unwrap();
+        let t8 = ResolvedTargets::here(watch_targets_for(root8, &p8.source_roots()));
+        let s8 = Scope::from_targets_for_test(&t8);
+        let mut poller8 = Poller::default();
+        poller8.poll(t8.as_slice(), &s8, u64::MAX, true);
+        let new_ext_mdo = root8.join("P/src/ExternalReports/T/T.mdo");
+        std::fs::create_dir_all(new_ext_mdo.parent().unwrap()).unwrap();
+        std::fs::write(
+            &new_ext_mdo,
+            r#"<m:ExternalReport xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>T</name></m:ExternalReport>"#,
+        )
+        .unwrap();
+        let polled8 = poller8.poll(t8.as_slice(), &s8, u64::MAX, false);
+        assert!(
+            polled8.iter().any(|(_, p, _)| p == &new_ext_mdo),
+            "polling fallback must detect new external T.mdo: {polled8:?}"
+        );
+
+        // Moving `src/` carrying `src/epf` into workspace triggers rescan_required.
+        let dir9 = stdx::test_temp::tempdir().unwrap();
+        let root9 = dir9.path();
+        std::fs::create_dir_all(root9.join("cf")).unwrap();
+        std::fs::write(root9.join("cf/Configuration.xml"), "<Configuration/>").unwrap();
+        std::fs::create_dir_all(root9.join("epf/P/Tool")).unwrap();
+        std::fs::write(
+            root9.join("epf/P/Tool.xml"),
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><ExternalDataProcessor uuid="1"><Properties><Name>Tool</Name></Properties></ExternalDataProcessor></MetaDataObject>"#,
+        )
+        .unwrap();
+        std::fs::write(root9.join("bsl-analyzer.toml"), "[source]\nroot = \"cf\"\n").unwrap();
+        let p9 = project_model::Project::new(root9).unwrap();
+        let hub9 = WorkspaceChangeHub::start_targets(watch_targets_for(root9, &p9.source_roots()));
+        std::fs::create_dir_all(root9.join("src/epf")).unwrap();
+        let cursor9 = hub9.subscribe();
+        let _ = hub9.drain(cursor9);
+        hub9.ingest_for_test(change_event(
+            EventKind::Create(notify::event::CreateKind::Folder),
+            root9.join("src"),
+        ));
+        assert!(
+            hub9.drain(cursor9).rescan_required,
+            "moving src/ containing epf/ must trigger rescan_required"
+        );
+
+        // Staged Designer export (`epf/P/Tool.xml` already present, `epf/P/Tool/` created later):
+        // both native Create(Folder) and Poller fallback detect the newly valid export.
+        let dir9b = stdx::test_temp::tempdir().unwrap();
+        let root9b = dir9b.path();
+        std::fs::create_dir_all(root9b.join("cf")).unwrap();
+        std::fs::write(root9b.join("cf/Configuration.xml"), "<Configuration/>").unwrap();
+        std::fs::create_dir_all(root9b.join("epf/P")).unwrap();
+        let staged_xml9b = root9b.join("epf/P/Tool.xml");
+        std::fs::write(
+            &staged_xml9b,
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><ExternalDataProcessor uuid="1"><Properties><Name>Tool</Name></Properties></ExternalDataProcessor></MetaDataObject>"#,
+        )
+        .unwrap();
+        std::fs::write(root9b.join("bsl-analyzer.toml"), "[source]\nroot = \"cf\"\n").unwrap();
+        let p9b = project_model::Project::new(root9b).unwrap();
+        assert!(p9b.external_paths().is_empty());
+        let t9b_vec = watch_targets_for(root9b, &p9b.source_roots());
+        let t9b = ResolvedTargets::here(t9b_vec.clone());
+        let s9b = Scope::from_targets_for_test(&t9b);
+        let walk_before = Poller::walk(t9b.as_slice(), &s9b);
+        let hub9b = WorkspaceChangeHub::start_targets(t9b_vec);
+        let cursor9b = hub9b.subscribe();
+        let _ = hub9b.drain(cursor9b);
+        std::fs::create_dir_all(root9b.join("epf/P/Tool")).unwrap();
+        hub9b.ingest_for_test(change_event(
+            EventKind::Create(notify::event::CreateKind::Folder),
+            root9b.join("epf/P/Tool"),
+        ));
+        let drained9b = hub9b.drain(cursor9b);
+        assert!(
+            drained9b.entries.iter().any(|e| e.raw == staged_xml9b),
+            "Create(Folder) for epf/P/Tool must record sibling Tool.xml: {:?}",
+            drained9b.entries
+        );
+        let walk_after = Poller::walk(t9b.as_slice(), &s9b);
+        assert_ne!(
+            walk_before.priority_dirs, walk_after.priority_dirs,
+            "Poller::walk must detect new Designer companion object dir epf/P/Tool"
+        );
+
+        // Declared external normalized to `my_epf/src` with `extensions = []` still watches
+        // unnormalized `my_epf/` AND existing `my_epf/ExternalReports/U/` (plus external
+        // `../P` outside workspace root) so creating `Old.xml` or `U.mdo` is observed in MCP.
+        let dir10 = stdx::test_temp::tempdir().unwrap();
+        let root10 = dir10.path().join("ws");
+        std::fs::create_dir_all(root10.join("cf")).unwrap();
+        std::fs::write(root10.join("cf/Configuration.xml"), "<Configuration/>").unwrap();
+        std::fs::create_dir_all(root10.join("my_epf/src/ExternalReports/T")).unwrap();
+        std::fs::create_dir_all(root10.join("my_epf/ExternalReports/U")).unwrap();
+        std::fs::write(
+            root10.join("my_epf/src/ExternalReports/T/T.mdo"),
+            r#"<m:ExternalReport xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>T</name></m:ExternalReport>"#,
+        )
+        .unwrap();
+        let ext_outside = dir10.path().join("P");
+        std::fs::create_dir_all(ext_outside.join("src/ExternalReports/Q")).unwrap();
+        std::fs::write(
+            ext_outside.join("src/ExternalReports/Q/Q.mdo"),
+            r#"<m:ExternalReport xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>Q</name></m:ExternalReport>"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root10.join("bsl-analyzer.toml"),
+            "[source]\nroot = \"cf\"\nextensions = []\nexternals = [{ name = \"E\", path = \"my_epf\" }, { name = \"Out\", path = \"../P\" }]\n",
+        )
+        .unwrap();
+        let p10 = project_model::Project::new(&root10).unwrap();
+        let t10 = watch_targets_for_scoped(
+            &root10,
+            &p10.source_roots(),
+            p10.source_exclusions(),
+            p10.auto_discovers_topology(),
+        );
+        assert!(
+            t10.iter().any(|w| w.path == root10.join("my_epf")),
+            "watch_targets_for_scoped must watch unnormalized parent dir of declared my_epf/src: {t10:?}"
+        );
+        assert!(
+            t10.iter().any(|w| w.path == root10.join("my_epf/ExternalReports/U")),
+            "watch_targets_for_scoped must watch existing ExternalReports/U above my_epf/src: {t10:?}"
+        );
+        assert!(
+            t10.iter().any(|w| w.path.canonicalize().ok() == ext_outside.canonicalize().ok()),
+            "watch_targets_for_scoped must watch unnormalized ../P outside workspace root: {t10:?}"
+        );
+        let s10 = Scope::from_targets_for_test(&ResolvedTargets::here(t10));
+        assert!(
+            s10.may_record(&root10.join("my_epf/Old.xml")),
+            "Scope::may_record must accept Old.xml in unnormalized my_epf/"
+        );
+        assert!(
+            s10.may_record(&root10.join("my_epf/ExternalReports/U/U.mdo")),
+            "Scope::may_record must accept U.mdo above my_epf/src"
+        );
+        assert!(
+            s10.may_record(&ext_outside.join("Old.xml")),
+            "Scope::may_record must accept Old.xml in declared ../P outside workspace root"
+        );
     }
 }

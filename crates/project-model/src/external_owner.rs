@@ -238,4 +238,31 @@ mod tests {
             Err(ExternalOwnerError::InvalidConfigurationHeader(_))
         ));
     }
+
+    #[test]
+    fn edt_main_configuration_is_accepted_and_edt_extension_is_refused() {
+        let directory = stdx::test_temp::tempdir().unwrap();
+        let edt_main = directory.path().join("erp_cf");
+        std::fs::create_dir_all(edt_main.join("src/Configuration")).unwrap();
+        std::fs::write(
+            edt_main.join("src/Configuration/Configuration.mdo"),
+            r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>ERP</name><compatibilityMode>8.3.24</compatibilityMode></mdclass:Configuration>"#,
+        )
+        .unwrap();
+        let owner =
+            resolve_external_configuration_owner(directory.path(), Some("erp_cf"), None).unwrap();
+        assert_eq!(owner.proven_root().unwrap().path, edt_main.join("src"));
+
+        let edt_ext = directory.path().join("erp_ext");
+        std::fs::create_dir_all(edt_ext.join("src/Configuration")).unwrap();
+        std::fs::write(
+            edt_ext.join("src/Configuration/Configuration.mdo"),
+            r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>Patch</name><objectBelonging>Adopted</objectBelonging><configurationExtensionPurpose>Patch</configurationExtensionPurpose></mdclass:Configuration>"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            resolve_external_configuration_owner(directory.path(), Some("erp_ext"), None),
+            Err(ExternalOwnerError::ConfigurationExtension(_))
+        ));
+    }
 }
