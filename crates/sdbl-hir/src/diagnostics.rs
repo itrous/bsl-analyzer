@@ -291,6 +291,8 @@ pub fn query_condition_without_index_message(missing_dimension: &str) -> String 
 pub enum LikeUsageKind {
     Allowed,
     Incorrect,
+    /// Computed or non-string pattern (portable standard warning, not a query-schema error).
+    Computed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -462,7 +464,7 @@ impl SdblDiagnostic {
                  «%» и «_», а спецсимволы искомого текста экранируйте через СПЕЦСИМВОЛ"
                     .to_string()
             }
-            Self::LikeUsage { kind: LikeUsageKind::Incorrect, .. } => {
+            Self::LikeUsage { kind: LikeUsageKind::Incorrect | LikeUsageKind::Computed, .. } => {
                 "Шаблон ПОДОБНО задаётся строковым литералом или параметром запроса, а не \
                  вычисляется в запросе"
                     .to_string()
@@ -555,7 +557,7 @@ impl SdblDiagnostic {
             Self::QueryConditionWithoutIndex { .. } => false,
             Self::RefOveruse { .. } => false,
             Self::UnionWithoutAll { .. } => false,
-            Self::LikeUsage { kind: LikeUsageKind::Allowed, .. } => false,
+            Self::LikeUsage { kind: LikeUsageKind::Allowed | LikeUsageKind::Computed, .. } => false,
             Self::LikeUsage { kind: LikeUsageKind::Incorrect, .. } => true,
             Self::SelectTopWithoutOrderBy { .. } => false,
             Self::UnlimitedStringUsage { .. } => true,

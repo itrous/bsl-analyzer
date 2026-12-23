@@ -646,13 +646,29 @@ fn analyze_salsa(
     // the project is still analyzed instead of aborting the run.
     let unreadable =
         ide_host_core::register_files_disk_backed(&mut db, source_root_id, &all_file_ids);
-    let unreadable_errors: std::collections::HashMap<PathBuf, String> = unreadable
-        .into_iter()
-        .map(|(path, error)| {
-            let message = format!("failed to read BSL file {}: {error}", path.display());
-            (path, message)
-        })
+    let protected_binary_modules: std::collections::HashSet<PathBuf> = all_file_ids
+        .iter()
+        .filter(|(file_id, _)| db.file_is_protected(*file_id))
+        .map(|(_, path)| path.clone())
         .collect();
+    let mut unreadable_errors = std::collections::HashMap::new();
+    for (path, error) in unreadable {
+        if protected_binary_modules.contains(&path) {
+            tracing::debug!(path = %path.display(), "skipping password-protected binary BSL module");
+            continue;
+        }
+        let message = format!("failed to read BSL file {}: {error}", path.display());
+        unreadable_errors.insert(path, message);
+    }
+    let (all_file_ids, file_ids) = if protected_binary_modules.is_empty() {
+        (all_file_ids, file_ids)
+    } else {
+        let keep = |(_, path): &(FileId, PathBuf)| !protected_binary_modules.contains(path);
+        (
+            all_file_ids.into_iter().filter(keep).collect(),
+            file_ids.into_iter().filter(keep).collect(),
+        )
+    };
     for (_, path) in &file_ids {
         if let Some(message) = unreadable_errors.get(path) {
             eprintln!("warning: {message}");

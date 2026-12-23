@@ -1066,7 +1066,16 @@ pub fn load_configuration_from_prepared_inputs<'db>(
     }
     for entry in listing.common_modules(db).iter() {
         if let Some(value) = parse_common_module_query(db, CommonModuleFile::new(db, entry.main)) {
-            config.add_common_module((*value).clone());
+            let mut cm = (*value).clone();
+            if entry
+                .module_file
+                .or(entry.unread_module_file)
+                .is_some_and(|body_id| db.file_is_protected(body_id))
+            {
+                cm.set_uri(None);
+                cm.set_protected(true);
+            }
+            config.add_common_module(cm);
         }
     }
     for entry in listing.event_subscriptions(db).iter() {
@@ -2203,6 +2212,7 @@ pub fn common_module_index(
         }
         if let Some(unread) = entry.unread_module_file {
             unread_module_file_by_name.insert(entry.name.fold_lower(), unread);
+            by_module_file.entry(unread).or_insert_with(|| entry.name.fold_lower());
         }
     }
     Arc::new(CommonModuleIndex {
@@ -2211,6 +2221,22 @@ pub fn common_module_index(
         module_file_by_name,
         unread_module_file_by_name,
     })
+}
+
+/// Apply Salsa-tracked V8 binary protection from `body_file` onto a parsed CommonModule.
+fn with_body_protection(
+    db: &dyn base_db::SourceDatabase,
+    module: Arc<bsl_metadata::CommonModule>,
+    body_file: Option<vfs::FileId>,
+) -> Arc<bsl_metadata::CommonModule> {
+    if body_file.is_some_and(|body_id| db.file_is_protected(body_id)) {
+        let mut cm = (*module).clone();
+        cm.set_uri(None);
+        cm.set_protected(true);
+        Arc::new(cm)
+    } else {
+        module
+    }
 }
 
 /// Resolve a single common module's metadata by name within one config root, at
@@ -2231,7 +2257,8 @@ pub fn resolve_common_module(
     let file = CommonModuleFile::new(db, main);
     let module = parse_common_module_query(db, file)?;
     warn_on_stem_name_divergence("CommonModule", &name, module.name());
-    Some(module)
+    let body = index.lookup_module_file(&name).or_else(|| index.lookup_unread_module_file(&name));
+    Some(with_body_protection(db, module, body))
 }
 
 /// Resolve the common module whose `Ext/Module.bsl` is `module_file` within one
@@ -2249,7 +2276,8 @@ pub fn resolve_common_module_by_file(
     let name = index.name_for_module_file(module_file)?;
     let main = index.lookup(name)?;
     let file = CommonModuleFile::new(db, main);
-    parse_common_module_query(db, file)
+    let module = parse_common_module_query(db, file)?;
+    Some(with_body_protection(db, module, Some(module_file)))
 }
 
 fn service_name_from_main_file(db: &dyn crate::RootDatabase, main: vfs::FileId) -> String {
@@ -3183,7 +3211,12 @@ fn resolve_edt_owner_children(
     object_name: &str,
 ) -> Option<Arc<bsl_metadata::xml_parser::EdtOwnerChildren>> {
     let expected_owner_dir = file_path.parent()?.parent()?.parent()?;
-    let mdo_type = bsl_metadata::module_path::collection_directory(collection)?;
+    let mdo_type = bsl_metadata::module_path::collection_directory(collection).or_else(|| {
+        db.external_root_of_path(file_path).map(|(_, _, kind)| kind.mdo_type()).or_else(|| {
+            bsl_metadata::external_object::external_collection_kind(collection)
+                .map(bsl_metadata::ExternalObjectKind::mdo_type)
+        })
+    })?;
     let owner_file = config_index(db, listing).lookup(mdo_type, object_name)?.main;
     let meta_root = db.try_source_root_input(base_db::METADATA_SOURCE_ROOT)?;
     let owner_path = meta_root.root(db).file_set().path_for_file(&owner_file)?.as_path();
@@ -3690,10 +3723,66 @@ pub(crate) fn source_module_metadata(
     }
     if metadata.module_type == ModuleType::ObjectModule {
         if let Some((root, canonical, kind)) = db.external_root_of_path(file_path) {
-            // An external export's configured kind, rather than a collection-like
-            // ancestor directory, owns its object module.
-            metadata.mdo = external_owner_name(file_path, &root, &canonical)
-                .and_then(|name| db.source_metadata_object(file_id, kind.mdo_type(), name));
+            // Bind only when `file_path` is the `ObjectModule.bsl` belonging to the active
+            // external object descriptor (matching directory + layout), so stray
+            // `ObjectModule.bsl` files in parallel collections or inactive layouts never bind.
+            let active_descriptor: Option<PathBuf> = listing
+                .entries(db)
+                .iter()
+                .find(|entry| entry.kind == kind.mdo_type())
+                .and_then(|entry| {
+                    let meta_root = db.try_source_root_input(base_db::METADATA_SOURCE_ROOT)?;
+                    meta_root
+                        .root(db)
+                        .file_set()
+                        .path_for_file(&entry.main)
+                        .map(|p| p.as_path().to_path_buf())
+                })
+                .or_else(|| {
+                    db.try_source_root_input(base_db::METADATA_SOURCE_ROOT)
+                        .is_none()
+                        .then(|| bsl_metadata::external_object::external_object_xml(&root, &scoped))
+                        .flatten()
+                });
+            metadata.mdo = if let Some(ref desc) = active_descriptor {
+                let matches =
+                    bsl_metadata::external_object::external_object_module_matches_descriptor_with(
+                        file_path,
+                        desc,
+                        |actual, expected| {
+                            if actual == expected {
+                                true
+                            } else if db.metadata_snapshot_only() {
+                                db.try_source_root_input(base_db::METADATA_SOURCE_ROOT).is_some_and(
+                                    |meta_root| {
+                                        let index =
+                                            metadata_snapshot_dir_index_query(db, meta_root);
+                                        index.map_to_snapshot(actual).as_ref() == expected
+                                    },
+                                )
+                            } else {
+                                actual
+                                    .canonicalize()
+                                    .ok()
+                                    .zip(expected.canonicalize().ok())
+                                    .is_some_and(|(a, b)| a == b)
+                            }
+                        },
+                    );
+                if matches {
+                    desc.file_stem()
+                        .and_then(|s| s.to_str())
+                        .and_then(|name| db.source_metadata_object(file_id, kind.mdo_type(), name))
+                } else {
+                    None
+                }
+            } else {
+                bsl_metadata::external_object::external_object_owner_name_candidates(
+                    file_path, &root, &canonical, kind, None,
+                )
+                .into_iter()
+                .find_map(|name| db.source_metadata_object(file_id, kind.mdo_type(), name))
+            };
         }
     }
     metadata
@@ -3882,28 +3971,35 @@ pub fn attach_external_owner(
     canonical_root: &Path,
     kind: bsl_metadata::ExternalObjectKind,
     configuration: &bsl_metadata::Configuration,
+    tree: &dyn bsl_conventions::DirTree,
 ) {
     if metadata.module_type != bsl_metadata::ModuleType::ObjectModule {
         return;
     }
-    metadata.mdo = external_owner_name(file_path, root, canonical_root)
-        .and_then(|name| configuration.find_metadata_object(kind.mdo_type(), name))
-        .map(|object| Arc::new(object.clone()));
-}
-
-fn external_owner_name<'a>(
-    file_path: &'a Path,
-    root: &Path,
-    canonical_root: &Path,
-) -> Option<&'a str> {
-    file_path
-        .strip_prefix(root)
-        .or_else(|_| file_path.strip_prefix(canonical_root))
-        .ok()?
-        .components()
-        .next()?
-        .as_os_str()
-        .to_str()
+    metadata.mdo =
+        if let Some(desc) = bsl_metadata::external_object::external_object_xml(root, tree) {
+            if bsl_metadata::external_object::external_object_module_matches_descriptor(
+                file_path, &desc,
+            ) {
+                desc.file_stem()
+                    .and_then(|s| s.to_str())
+                    .and_then(|name| configuration.find_metadata_object(kind.mdo_type(), name))
+                    .map(|object| Arc::new(object.clone()))
+            } else {
+                None
+            }
+        } else {
+            bsl_metadata::external_object::external_object_owner_name_candidates(
+                file_path,
+                root,
+                canonical_root,
+                kind,
+                None,
+            )
+            .into_iter()
+            .find_map(|name| configuration.find_metadata_object(kind.mdo_type(), name))
+            .map(|object| Arc::new(object.clone()))
+        };
 }
 
 /// The object segment of a service module path, taken from the shared

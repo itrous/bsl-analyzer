@@ -276,7 +276,10 @@ pub use hir_ty::query_in_loop::{
     query_in_loop_candidates, BodyQueryFacts, LocalQueryCall, QueryCallKey, QueryExecutionKind,
     QueryExecutionSite, QueryInLoopCandidate,
 };
-pub use hir_ty::query_text_dataflow::{executed_query_texts, ExecutedQueryText};
+pub use hir_ty::query_text_dataflow::{
+    executed_query_texts, query_literal_flow_facts, ExecutedQueryText, QueryLiteralFlowFacts,
+    SdblLikeSpan,
+};
 pub use hir_ty::value_origin::{
     text_comparison_facts, value_origin_of, TextFact, Unproven, ValueOrigin,
 };

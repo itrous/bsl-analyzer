@@ -2,7 +2,7 @@
 
 use super::VfsWrite;
 use crate::{apply_source_batch, BatchTextSource, SourceBatchChange};
-use base_db::{content_revision, read_disk_text, SourceDatabase, SourceRoot, BSL_SOURCE_ROOT};
+use base_db::{content_revision, SourceDatabase, SourceRoot, BSL_SOURCE_ROOT};
 use ide_db::RootDatabaseImpl;
 use project_model::{FileRole, SourceSet};
 use std::path::PathBuf;
@@ -106,10 +106,20 @@ pub(super) fn prepare(
             if changed.is_none() && existing.is_some() {
                 return None;
             }
-            let source = read_disk_text(path.as_path())
-                .map_or(BatchTextSource::Unreadable, |text| {
-                    BatchTextSource::DiskRevision(content_revision(&text))
-                });
+            let source = match base_db::read_disk_bytes(path.as_path()) {
+                Ok(bytes) => match String::from_utf8(bytes) {
+                    Ok(text) => BatchTextSource::DiskRevision(content_revision(&text)),
+                    Err(utf8_err)
+                        if bsl_metadata::source_layout::is_protected_module_bytes(
+                            utf8_err.as_bytes(),
+                        ) =>
+                    {
+                        BatchTextSource::ProtectedBinary
+                    }
+                    Err(_) => BatchTextSource::Unreadable,
+                },
+                Err(_) => BatchTextSource::Unreadable,
+            };
             Some((path, source))
         })
         .collect::<Vec<_>>();
