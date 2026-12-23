@@ -529,15 +529,17 @@ pub(super) fn preprocessor_delete(p: &mut Parser) {
 pub(super) fn preprocessor_insert(p: &mut Parser) {
     let m = p.start();
     p.bump();
-    let body_start = p.token_pos();
 
     while !p.at_end() && !p.at(T![PreEndInsert]) {
         p.check_iteration_limit();
         p.bump();
     }
 
-    p.update_unterminated_from_opaque_body(body_start);
     if p.eat(T![PreEndInsert]) {
+        // The body of `#Вставка` is kept verbatim without parsing, so it may
+        // leave an expression open across a following `#Если` boundary as well.
+        // shortcut: a completed `#Вставка` right before `#Если` suppresses non-call statement errors in that `#Если`; upgrade only if `#Вставка` bodies are parsed
+        p.set_unterminated_expr(true);
         p.mark_torn_tail_pos();
     }
     m.complete(p, NodeKind::PreInsertDir);

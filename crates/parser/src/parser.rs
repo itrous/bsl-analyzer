@@ -9,7 +9,7 @@ pub mod token_set;
 mod torn_if;
 
 use crate::event::{Event, NodeKind};
-use crate::parser::block_words::{block_word, is_name_after, Block, BlockWord};
+use crate::parser::block_words::{block_word, Block, BlockWord};
 use crate::parser::input::{Input, Sig};
 
 const MAX_ITERATIONS: usize = 1_000_000;
@@ -843,25 +843,6 @@ impl<'a> Parser<'a> {
     /// Закончился ли предшествующий живой оператор незавершённым выражением без `;`.
     pub(crate) fn unterminated_expr(&self) -> bool {
         self.unterminated_expr
-    }
-
-    /// Обновляет `unterminated_expr` по последнему токену непрозрачного тела
-    /// `#Вставка`, начавшегося на `body_start`; пустая вставка сохраняет прежнее
-    /// состояние.
-    pub(crate) fn update_unterminated_from_opaque_body(&mut self, body_start: usize) {
-        if self.pos <= body_start {
-            return;
-        }
-        let last_pos = self.pos - 1;
-        let Some(last) = self.input.kind(last_pos) else {
-            return;
-        };
-        let before_last = (last_pos > body_start).then(|| self.input.kind(last_pos - 1)).flatten();
-        let terminated = matches!(last, T![Semicolon] | T![Colon])
-            || (!is_name_after(before_last)
-                && (matches!(last, T![KwBreak] | T![KwContinue] | T![KwThen] | T![KwDo])
-                    || block_word(last, before_last).is_some()));
-        self.unterminated_expr = !terminated;
     }
 
     /// Помечает текущую позицию как возможное продолжение выражения,
