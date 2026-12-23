@@ -211,9 +211,15 @@ fn worktree_busy_engine_reopens_only_proven_base_rows_and_keeps_session_hits() {
     outline.finish(response()).unwrap();
     {
         let mut index = None;
-        wait(|| {
-            index = session.worktree_index().ok().flatten();
-            index.is_some()
+        wait(|| match session.worktree_index() {
+            Ok(live) => {
+                index = live;
+                index.is_some()
+            }
+            Err(error) => {
+                assert_eq!(error, LOADING);
+                false
+            }
         });
         let index = index.unwrap();
         assert_eq!(index.files.modules.len(), 1);
