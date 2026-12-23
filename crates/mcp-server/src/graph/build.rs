@@ -2231,6 +2231,21 @@ fn candidate_marker_path(candidate: &Path) -> PathBuf {
     candidate.with_extension("db.owner")
 }
 
+fn remove_candidate_files(candidate: &Path) {
+    for suffix in ["", "-wal", "-shm"] {
+        let path = candidate.with_file_name(format!(
+            "{}{suffix}",
+            candidate.file_name().and_then(|name| name.to_str()).unwrap_or("bsl-graph.pending.db")
+        ));
+        let _ = std::fs::remove_file(path);
+    }
+    // Keep the owner marker if the database itself could not be removed, so the next check
+    // does not misclassify our own leftover file as one of unknown origin.
+    if !candidate.exists() {
+        let _ = std::fs::remove_file(candidate_marker_path(candidate));
+    }
+}
+
 /// What a replacement found next to the graph may be used for.
 enum CandidateState {
     Absent,
@@ -2448,6 +2463,8 @@ fn build_candidate(
             Err(error) => {
                 if error.reason == LoadFailureReason::TransientRefusal && pending.resumable {
                     *lock_recover(&graph.pending_candidate) = Some(pending);
+                } else {
+                    remove_candidate_files(candidate);
                 }
                 return Err(error);
             }
@@ -2458,9 +2475,13 @@ fn build_candidate(
             Ok(None) => {
                 if pending.resumable {
                     *lock_recover(&graph.pending_candidate) = Some(pending);
+                    return Err(LoadFailure::refused(
+                        "straddled graph candidate could not be proven coherent within its catch-up budget",
+                    ));
                 }
+                remove_candidate_files(candidate);
                 return Err(LoadFailure::refused(
-                    "straddled graph candidate could not be proven coherent within its catch-up budget",
+                    "straddled graph candidate cannot finish incrementally; candidate discarded",
                 ));
             }
         }
@@ -2713,6 +2734,7 @@ fn resume_pending_full_candidate(
                 emit_pending_resume_result(started, "candidate_pending");
                 Err(LoadFailure::refused("pending graph candidate did not prove a complete scan"))
             } else {
+                remove_candidate_files(&pending.path);
                 emit_pending_resume_result(started, "discarded");
                 Ok(None)
             }
@@ -2723,18 +2745,24 @@ fn resume_pending_full_candidate(
                 emit_pending_resume_result(started, "candidate_pending");
                 Err(LoadFailure::refused("pending graph candidate catch-up remains incomplete"))
             } else {
+                remove_candidate_files(&pending.path);
                 emit_pending_resume_result(started, "discarded");
                 Ok(None)
             }
         }
         Err(error) => {
-            if error.reason == LoadFailureReason::TransientRefusal && pending.resumable {
+            let kept = error.reason == LoadFailureReason::TransientRefusal && pending.resumable;
+            if kept {
                 *lock_recover(&graph.pending_candidate) = Some(pending);
+            } else {
+                remove_candidate_files(&pending.path);
             }
             emit_pending_resume_result(
                 started,
-                if error.reason == LoadFailureReason::TransientRefusal {
+                if kept {
                     "candidate_pending"
+                } else if error.reason == LoadFailureReason::TransientRefusal {
+                    "discarded"
                 } else {
                     "failed"
                 },
@@ -2946,13 +2974,13 @@ fn catch_up_straddled_candidate(
             return Ok(None);
         }
         let universe = crate::graph::universe::ScannedUniverse::scan_project(&project);
-        if std::time::Instant::now() >= deadline {
-            return Ok(None);
-        }
         if !universe.clean() {
             // A file that stays unreadable would refuse every resume, while a full build
             // publishes over it and marks the graph `force_stale`.
             pending.resumable = false;
+            return Ok(None);
+        }
+        if std::time::Instant::now() >= deadline {
             return Ok(None);
         }
         let Some(fingerprint) = super::scan::fingerprint_of_project(&universe.stats, &project)
@@ -3213,19 +3241,24 @@ fn apply_patch_candidate(
     let result = apply_patch_candidate_inner(
         graph, project, universe, patch, meta, db_path, plan, coherence, deadline,
     );
+    let outcome = match &result {
+        Ok(_) => "published",
+        Err(failure) if failure.reason == LoadFailureReason::TransientRefusal => {
+            if lock_recover(&graph.pending_candidate).is_some() {
+                "candidate_pending"
+            } else {
+                "discarded"
+            }
+        }
+        Err(_) => "failed",
+    };
     if let Some(context) = bsl_search::lifecycle::Context::current() {
         context.graph_event(
             bsl_search::lifecycle::GraphObservation::new(
                 "incremental_reload",
                 "budget_or_straddle",
                 "candidate_install",
-                match &result {
-                    Ok(_) => "published",
-                    Err(failure) if failure.reason == LoadFailureReason::TransientRefusal => {
-                        "candidate_pending"
-                    }
-                    Err(_) => "failed",
-                },
+                outcome,
             )
             .with_counts(
                 Some(plan.changed.len() as u64),
@@ -3237,7 +3270,7 @@ fn apply_patch_candidate(
         );
     }
     if let Err(failure) = &result {
-        tracing::warn!(graph_operation = "candidate_pending", reason_code = ?failure.reason, "private graph candidate did not publish");
+        tracing::warn!(graph_operation = outcome, reason_code = ?failure.reason, "private graph candidate did not publish");
     }
     result
 }
@@ -3516,6 +3549,8 @@ fn apply_patch_candidate_inner(
                 Err(error) => {
                     if error.reason == LoadFailureReason::TransientRefusal && pending.resumable {
                         *lock_recover(&graph.pending_candidate) = Some(pending);
+                    } else {
+                        remove_candidate_files(&candidate);
                     }
                     return Err(error);
                 }
@@ -3556,13 +3591,17 @@ fn apply_patch_candidate_inner(
                             .map_err(LoadFailure::operation)?;
                     }
                     _ => {
-                        marker.complete = false;
-                        write_candidate_marker(&candidate, &marker)?;
                         if pending.resumable {
+                            marker.complete = false;
+                            write_candidate_marker(&candidate, &marker)?;
                             *lock_recover(&graph.pending_candidate) = Some(pending);
+                            return Err(LoadFailure::refused(
+                                "workspace changed while the private graph candidate was prepared; catch-up remains pending",
+                            ));
                         }
+                        remove_candidate_files(&candidate);
                         return Err(LoadFailure::refused(
-                            "workspace changed while the private graph candidate was prepared; catch-up remains pending",
+                            "workspace changed while the private graph candidate was prepared; private candidate discarded",
                         ));
                     }
                 },
@@ -6306,10 +6345,81 @@ mod tests {
         match graph.try_incremental_reload(root, 2, hub.seq()) {
             PublishAttemptOutcome::Refused(failure) => {
                 assert_eq!(failure.reason, LoadFailureReason::TransientRefusal);
+                assert!(
+                    !failure.message.contains("catch-up remains pending"),
+                    "a discarded candidate must not report pending catch-up: {}",
+                    failure.message,
+                );
             }
             _ => panic!("the patch straddled the form edit and cannot publish"),
         }
+        let candidate = graph.cache().unwrap().graph_candidate_path();
+        assert!(!candidate.exists(), "a discarded private candidate must not remain on disk");
+        assert!(
+            !candidate_marker_path(&candidate).exists(),
+            "a discarded candidate marker must not remain on disk",
+        );
         assert_the_next_build_publishes(root, &graph);
+        hub.shutdown();
+    }
+
+    /// Dropping a non-resumable private candidate must also remove its on-disk files so an
+    /// in-place patch advancing `publication_id` does not make the next private candidate see
+    /// its own stale file as an unrelated replacement.
+    #[test]
+    fn a_discarded_patch_candidate_does_not_block_later_private_patches() {
+        const FORM: &str = "CommonForms/Форма/Ext/Form/Module.bsl";
+        const SERVER: &str = "CommonModules/Сервер/Ext/Module.bsl";
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        sample_workspace(root);
+        write(root, FORM, "Процедура Первая() Экспорт\nКонецПроцедуры");
+        let hub = crate::graph::test_support::manual_workspace_hub(root);
+        let hook_hub = hub.clone();
+        let hook_root = root.to_path_buf();
+        let graph = GraphState::for_workspace(root.to_path_buf())
+            .with_change_hub(hub.clone())
+            .with_patch_precommit_hook_for_test(Arc::new(move |_| {
+                write(
+                    &hook_root,
+                    FORM,
+                    "Процедура Первая() Экспорт\nКонецПроцедуры\nПроцедура Вторая() Экспорт\nКонецПроцедуры",
+                );
+                hook_hub.deliver_modified_for_test(&hook_root.join(FORM));
+            }));
+        graph.ensure_loading();
+        wait_ready(&graph);
+
+        write(root, SERVER, "&НаСервере\nФункция Считать() Экспорт\nВозврат 2;\nКонецФункции");
+        hub.deliver_modified_for_test(&root.join(SERVER));
+        match graph.try_incremental_reload(root, 2, hub.seq()) {
+            PublishAttemptOutcome::Refused(failure) => {
+                assert_eq!(failure.reason, LoadFailureReason::TransientRefusal);
+            }
+            _ => panic!("the patch straddled the form edit and cannot publish"),
+        }
+
+        // Revert the form edit so the remaining body edit publishes in place and advances
+        // publication_id without touching the candidate path.
+        write(root, FORM, "Процедура Первая() Экспорт\nКонецПроцедуры");
+        hub.deliver_modified_for_test(&root.join(FORM));
+        graph.run_load(true);
+        assert_eq!(stored_revision(&graph_db_path(root)), 2);
+
+        // The next edit takes the private-candidate path over the new publication_id.
+        write(root, SERVER, "&НаСервере\nФункция Считать() Экспорт\nВозврат 3;\nКонецФункции");
+        hub.deliver_modified_for_test(&root.join(SERVER));
+        graph.inject_next_patch_budget_for_test();
+        match graph.try_incremental_reload(root, 3, hub.seq()) {
+            PublishAttemptOutcome::Published => {}
+            PublishAttemptOutcome::Refused(error) => {
+                panic!("later private patch failed: {:?}: {}", error.reason, error.message);
+            }
+            PublishAttemptOutcome::FallBack => {
+                panic!("later private patch unexpectedly fell back to full build");
+            }
+        }
+        assert_eq!(stored_revision(&graph_db_path(root)), 3);
         hub.shutdown();
     }
 
