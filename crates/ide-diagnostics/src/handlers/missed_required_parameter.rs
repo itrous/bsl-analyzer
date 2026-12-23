@@ -189,44 +189,101 @@ fn find_manager_module_file(
     mdo_type: bsl_metadata::MdoType,
     mdo_name: &str,
 ) -> Option<FileId> {
-    let english_plural = match mdo_type {
-        bsl_metadata::MdoType::Document => "Documents",
-        bsl_metadata::MdoType::Catalog => "Catalogs",
-        bsl_metadata::MdoType::InformationRegister => "InformationRegisters",
-        bsl_metadata::MdoType::AccumulationRegister => "AccumulationRegisters",
-        bsl_metadata::MdoType::AccountingRegister => "AccountingRegisters",
-        bsl_metadata::MdoType::CalculationRegister => "CalculationRegisters",
-        bsl_metadata::MdoType::ChartOfCharacteristicTypes => "ChartsOfCharacteristicTypes",
-        bsl_metadata::MdoType::ChartOfAccounts => "ChartsOfAccounts",
-        bsl_metadata::MdoType::ChartOfCalculationTypes => "ChartsOfCalculationTypes",
-        bsl_metadata::MdoType::BusinessProcess => "BusinessProcesses",
-        bsl_metadata::MdoType::Task => "Tasks",
-        _ => {
-            tracing::debug!(
-                mdo_type = ?mdo_type,
-                "MDO type does not have Manager Module"
+    let snapshot_is_authoritative = ctx.has_metadata_source_root();
+    let declared_name = ctx.resolve_metadata_object_declared_name(mdo_type, mdo_name);
+    let effective_name = declared_name.as_deref().unwrap_or(mdo_name);
+    for root in ctx.metadata_object_roots(mdo_type, mdo_name) {
+        let snapshot_header = bsl_metadata::source_layout::header_candidates_for_root(&root)
+            .into_iter()
+            .find_map(|(header_path, modes)| {
+                ctx.resolve_vfs_path_ci(base_db::METADATA_SOURCE_ROOT, &header_path, modes)
+                    .map(|_| header_path)
+            });
+        let candidates =
+            bsl_metadata::source_layout::manager_module_candidates_with_descriptors_for_header(
+                &root,
+                mdo_type,
+                effective_name,
+                snapshot_header.as_deref(),
+                snapshot_is_authoritative,
             );
+        if candidates.is_empty() {
+            tracing::debug!(mdo_type = ?mdo_type, "MDO type does not have Manager Module");
             return None;
         }
-    };
-
-    let manager_module_path = format!("{}/{}/Ext/ManagerModule.bsl", english_plural, mdo_name);
-    // Конвенционные позиции кандидата регистронезависимы; `mdo_name` — имя
-    // объекта, его позиция точная.
-    use bsl_conventions::SegmentMatch as M;
-    let modes = [M::Ci, M::Exact, M::Ci, M::Ci];
-
-    for root in ctx.metadata_object_roots(mdo_type, mdo_name) {
-        let full_path = root.join(&manager_module_path);
-        if let Some(file_id) = ctx.resolve_vfs_path_ci(base_db::SourceRootId(0), &full_path, &modes)
-        {
-            return Some(file_id);
+        let descriptor_matches = |cand: &bsl_metadata::source_layout::ManagerModuleCandidate| {
+            if snapshot_is_authoritative {
+                ctx.resolve_vfs_path_ci(
+                    base_db::METADATA_SOURCE_ROOT,
+                    &cand.descriptor_path,
+                    cand.descriptor_modes,
+                )
+                .is_some()
+            } else {
+                let rel_segments = cand
+                    .descriptor_path
+                    .strip_prefix(&root)
+                    .ok()
+                    .map(|rel| rel.components().count())
+                    .unwrap_or(0);
+                if rel_segments == cand.descriptor_modes.len() {
+                    let mut cur = root.clone();
+                    let rel = cand.descriptor_path.strip_prefix(&root).unwrap();
+                    let mut ok = true;
+                    for (comp, mode) in rel.components().zip(cand.descriptor_modes.iter()) {
+                        let Some(seg) = comp.as_os_str().to_str() else {
+                            ok = false;
+                            break;
+                        };
+                        let next = match mode {
+                            bsl_conventions::SegmentMatch::Exact => {
+                                let p = cur.join(seg);
+                                p.exists().then_some(p)
+                            }
+                            bsl_conventions::SegmentMatch::Ci
+                            | bsl_conventions::SegmentMatch::StemExactExtCi => {
+                                bsl_conventions::DirTree::child_names(
+                                    &bsl_conventions::RealFs,
+                                    &cur,
+                                )
+                                .into_iter()
+                                .find(|n| n.to_str().is_some_and(|s| mode.matches(s, seg)))
+                                .map(|n| cur.join(n))
+                            }
+                        };
+                        match next {
+                            Some(p) => cur = p,
+                            None => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    ok && cur.is_file()
+                } else {
+                    cand.descriptor_path.is_file()
+                }
+            }
+        };
+        let enforce_descriptor =
+            snapshot_is_authoritative || candidates.iter().any(&descriptor_matches);
+        for cand in &candidates {
+            if enforce_descriptor && !descriptor_matches(cand) {
+                continue;
+            }
+            if let Some(file_id) = ctx.resolve_vfs_path_ci(
+                base_db::SourceRootId(0),
+                &cand.module_path,
+                cand.module_modes,
+            ) {
+                return Some(file_id);
+            }
         }
-        tracing::warn!(
+        tracing::debug!(
             mdo_type = ?mdo_type,
             mdo_name,
-            path = %full_path.display(),
-            "Manager Module file not found in VFS - ensure file is loaded"
+            root = %root.display(),
+            "Manager Module file not found in VFS"
         );
     }
 
@@ -424,6 +481,126 @@ mod tests {
             messages,
             vec!["Укажите обязательный параметр 'В'".to_string()],
             "only the trailing omission is reported"
+        );
+    }
+
+    #[test]
+    fn manager_module_lookup_respects_active_root_format() {
+        const CONFIGURATION_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+    <Configuration uuid="00000000-0000-0000-0000-000000000001">
+        <Properties><Name>Тест</Name></Properties>
+        <ChildObjects>
+            <Catalog>Товары</Catalog>
+            <CommonModule>Проба</CommonModule>
+        </ChildObjects>
+    </Configuration>
+</MetaDataObject>"#;
+        const CATALOG_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+    <Catalog uuid="00000000-0000-0000-0000-000000000002">
+        <Properties><Name>Товары</Name></Properties>
+    </Catalog>
+</MetaDataObject>"#;
+        const MODULE_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+    <CommonModule uuid="00000000-0000-0000-0000-000000000003">
+        <Properties><Name>Проба</Name><Server>true</Server></Properties>
+    </CommonModule>
+</MetaDataObject>"#;
+        const DESIGNER_CALLER: &str = "CommonModules/Проба/Ext/Module.bsl";
+
+        // 1. Designer root with ONLY a leftover EDT `Catalogs/Товары/ManagerModule.bsl`
+        //    must ignore the inactive EDT file.
+        let designer_messages: Vec<_> = crate::test_utils::check_config_files_with_unreadable(
+            &[
+                ("Configuration.xml", CONFIGURATION_XML),
+                ("Catalogs/Товары.xml", CATALOG_XML),
+                ("CommonModules/Проба.xml", MODULE_XML),
+                (
+                    "Catalogs/Товары/ManagerModule.bsl",
+                    "Функция Три(А, Б, В) Экспорт\n    Возврат А;\nКонецФункции\n",
+                ),
+                (
+                    DESIGNER_CALLER,
+                    "Процедура Тест() Экспорт\n    Х = Справочники.Товары.Три(1, 2);\nКонецПроцедуры\n",
+                ),
+            ],
+            DESIGNER_CALLER,
+            &[],
+        )
+        .into_iter()
+        .filter(|diag| diag.code == DiagnosticCode::MissedRequiredParameter)
+        .map(|diag| diag.message)
+        .collect();
+        assert!(
+            designer_messages.is_empty(),
+            "Designer root must not read inactive EDT ManagerModule.bsl: {designer_messages:?}"
+        );
+
+        // 2. EDT root with active `Catalogs/Заказ/ManagerModule.bsl` and leftover Designer
+        //    `Catalogs/Заказ/Ext/ManagerModule.bsl` must use the active EDT file.
+        const EDT_CONFIG: &str = r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000010"><name>Тест</name><catalogs>Catalog.Заказ</catalogs><commonModules>CommonModule.Проба</commonModules></mdclass:Configuration>"#;
+        const EDT_CATALOG: &str = r#"<mdclass:Catalog xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000011"><name>Заказ</name></mdclass:Catalog>"#;
+        const EDT_MODULE: &str = r#"<mdclass:CommonModule xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000012"><name>Проба</name><server>true</server></mdclass:CommonModule>"#;
+        const EDT_CALLER: &str = "CommonModules/Проба/Module.bsl";
+        let edt_messages: Vec<_> = crate::test_utils::check_config_files_with_unreadable(
+            &[
+                ("Configuration/Configuration.mdo", EDT_CONFIG),
+                ("Catalogs/Заказ/Заказ.mdo", EDT_CATALOG),
+                ("CommonModules/Проба/Проба.mdo", EDT_MODULE),
+                (
+                    "Catalogs/Заказ/ManagerModule.bsl",
+                    "Процедура Проверить(А) Экспорт\nКонецПроцедуры\n",
+                ),
+                (
+                    "Catalogs/Заказ/Ext/ManagerModule.bsl",
+                    "Процедура Проверить(А, Б) Экспорт\nКонецПроцедуры\n",
+                ),
+                (
+                    EDT_CALLER,
+                    "Процедура Тест() Экспорт\n    Справочники.Заказ.Проверить(1);\n    Справочники.Заказ.Проверить();\nКонецПроцедуры\n",
+                ),
+            ],
+            EDT_CALLER,
+            &[],
+        )
+        .into_iter()
+        .filter(|diag| diag.code == DiagnosticCode::MissedRequiredParameter)
+        .map(|diag| diag.message)
+        .collect();
+        assert_eq!(
+            edt_messages,
+            vec!["Укажите обязательный параметр 'А'".to_string()],
+            "EDT root must use active ManagerModule.bsl and ignore leftover Designer Ext/ManagerModule.bsl"
+        );
+
+        // 3. EDT root declaring `Catalogs/Заказ/Заказ.mdo` (without its own ManagerModule)
+        //    must NOT read a stray `Справочники/Заказ/ManagerModule.bsl` that lacks a descriptor.
+        let stray_alias_messages: Vec<_> = crate::test_utils::check_config_files_with_unreadable(
+            &[
+                ("Configuration/Configuration.mdo", EDT_CONFIG),
+                ("Catalogs/Заказ/Заказ.mdo", EDT_CATALOG),
+                ("CommonModules/Проба/Проба.mdo", EDT_MODULE),
+                (
+                    "Справочники/Заказ/ManagerModule.bsl",
+                    "Процедура Проверить(А, Б) Экспорт\nКонецПроцедуры\n",
+                ),
+                (
+                    EDT_CALLER,
+                    "Процедура Тест() Экспорт\n    Справочники.Заказ.Проверить(1);\nКонецПроцедуры\n",
+                ),
+            ],
+            EDT_CALLER,
+            &[],
+        )
+        .into_iter()
+        .filter(|diag| diag.code == DiagnosticCode::MissedRequiredParameter)
+        .map(|diag| diag.message)
+        .collect();
+        assert!(
+            stray_alias_messages.is_empty(),
+            "stray ManagerModule.bsl in an alias collection without descriptor must be ignored: {stray_alias_messages:?}"
         );
     }
 

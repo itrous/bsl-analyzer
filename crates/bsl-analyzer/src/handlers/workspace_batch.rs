@@ -255,15 +255,24 @@ fn build_batch_plan(state: &mut GlobalState) -> Option<WorkspaceBatchPlan> {
     // Vendor-diff file-gate: files with no changed lines are excluded up front so
     // the sweep never spends provider setup on thousands of guaranteed-empty files.
     let analysis_scope = state.analysis_scope.current();
-    let mut file_ids: Vec<vfs::FileId> = file_paths
-        .iter()
-        .filter(|&(file_id, path)| {
-            !state.open_files.contains(&file_id)
-                && crate::handlers::request::path_in_workspace_scope(path, scope, &ext_roots_ref)
-                && analysis_scope.as_ref().is_none_or(|s| s.is_file_in_scope(path))
-        })
-        .map(|(file_id, _)| file_id)
-        .collect();
+    let mut file_ids: Vec<vfs::FileId> = {
+        use base_db::SourceDatabase as _;
+        let db = state.analysis_host.raw_database();
+        file_paths
+            .iter()
+            .filter(|&(file_id, path)| {
+                !state.open_files.contains(&file_id)
+                    && !db.file_is_unread(file_id)
+                    && crate::handlers::request::path_in_workspace_scope(
+                        path,
+                        scope,
+                        &ext_roots_ref,
+                    )
+                    && analysis_scope.as_ref().is_none_or(|s| s.is_file_in_scope(path))
+            })
+            .map(|(file_id, _)| file_id)
+            .collect()
+    };
     file_ids.sort_by_key(|f| f.0);
 
     if file_ids.is_empty() {
@@ -986,6 +995,53 @@ mod finality_tests {
             published_self_assign_lines(&pushed(&mut unscoped).diagnostics),
             vec![2, 3, 4],
             "control"
+        );
+    }
+
+    #[test]
+    fn protected_binary_module_is_excluded_from_workspace_batch_plan() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("bsl-analyzer.toml"),
+            "[features]\nworkspaceDiagnostics = \"all\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("Configuration.xml"),
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20"><Configuration uuid="00000000-0000-0000-0000-000000000001"><Properties><Name>Test</Name></Properties><ChildObjects><CommonForm>F</CommonForm></ChildObjects></Configuration></MetaDataObject>"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("CommonForms/F/Ext/Form")).unwrap();
+        std::fs::write(
+            root.join("CommonForms/F.xml"),
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20"><CommonForm uuid="00000000-0000-0000-0000-000000000002"><Properties><Name>F</Name></Properties></CommonForm></MetaDataObject>"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("CommonForms/F/Ext/Form.xml"),
+            r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform"><Events><Event name="OnOpen">H</Event></Events></Form>"#,
+        )
+        .unwrap();
+        let body = root.join("CommonForms/F/Ext/Form/Module.bsl");
+        let mut payload = bsl_metadata::source_layout::V8_CONTAINER_MAGIC.to_vec();
+        payload.extend_from_slice(&[0x01, 0x00, 0x00, 0x00]);
+        std::fs::write(&body, &payload).unwrap();
+
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut state = GlobalState::new(tx);
+        state.init_empty_source_root();
+        state.set_workspace_root(root.to_path_buf()).unwrap();
+        let abs_body =
+            paths::AbsPathBuf::try_from(paths::Utf8PathBuf::from_path_buf(body).unwrap()).unwrap();
+        crate::server::handle_vfs_msg(&mut state, vec![(abs_body, Some(payload))], false).unwrap();
+        state.init_source_root();
+        state.bootstrap_metadata_substrate();
+        state.vfs_done = true;
+
+        assert!(
+            build_batch_plan(&mut state).is_none(),
+            "protected binary form module must not enter workspace batch diagnostics"
         );
     }
 }

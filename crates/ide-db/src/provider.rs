@@ -133,6 +133,31 @@ pub trait AnalysisProvider {
         merged.map(Arc::new)
     }
 
+    /// The declared metadata object/register name for `(mdo_type, name)` (matched
+    /// case-insensitively in BSL, preserving the declaration's exact casing for path lookups).
+    fn resolve_metadata_object_declared_name(
+        &self,
+        file_id: FileId,
+        mdo_type: bsl_metadata::MdoType,
+        name: &str,
+    ) -> Option<String> {
+        if mdo_type.is_register() {
+            self.visible_configurations(file_id).into_iter().rev().find_map(|visible| {
+                visible
+                    .config
+                    .configuration
+                    .registers()
+                    .iter()
+                    .find(|r| {
+                        r.mdo_type() == mdo_type && stdx::case::eq_ignore_case(r.name(), name)
+                    })
+                    .map(|r| r.name().to_owned())
+            })
+        } else {
+            self.resolve_metadata_object(file_id, mdo_type, name).map(|o| o.name.clone())
+        }
+    }
+
     /// The common module `name` visible to `file_id` — base config plus the file's
     /// own extension (an extension's common module is visible only within that
     /// extension). The default scans the file's visible configs; the salsa-backed
@@ -681,6 +706,12 @@ pub trait AnalysisProvider {
     ) -> Option<FileId> {
         let vfs_path = VfsPath::new(candidate.to_string_lossy().into_owned());
         self.resolve_vfs_path(source_root_id, &vfs_path)
+    }
+
+    /// Whether `METADATA_SOURCE_ROOT` is populated in this provider (distinguishing
+    /// "unbootstrapped" from "prepared snapshot has no header at this root").
+    fn has_metadata_source_root(&self) -> bool {
+        false
     }
 
     fn resolve_module_file(&self, relative_uri: &str) -> Option<FileId>;

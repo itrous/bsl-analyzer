@@ -487,7 +487,7 @@ impl RequestDispatcher<'_> {
             });
             FrozenFilePaths::freeze_database(analysis.database()).with_open_uri_ids(bindings)
         } else {
-            FrozenFilePaths::freeze(&state.vfs.read())
+            FrozenFilePaths::freeze(&state.vfs.read()).with_unread_database_bsl(analysis.database())
         };
         let file_paths = file_paths.with_source_exclusions(Arc::clone(&state.source_exclusions));
         let ctx = LatencyRequestContext {

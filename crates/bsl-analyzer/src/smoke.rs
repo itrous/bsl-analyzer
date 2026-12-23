@@ -470,7 +470,25 @@ fn run_boot(args: &SmokeArgs) -> Result<BootResult, String> {
 fn stream_loader_batch(state: &mut GlobalState, files: Vec<(paths::AbsPathBuf, Option<Vec<u8>>)>) {
     const VFS_WRITE_MINI_BATCH: usize = 16;
 
-    let decoded = crate::loader_decode::decode_files(files, true);
+    let mut accepted = Vec::with_capacity(files.len());
+    let mut protected_paths: Vec<vfs::VfsPath> = Vec::new();
+    for (path, contents) in files {
+        let std_path: &std::path::Path = path.as_ref();
+        if project_model::is_bsl_source_path(std_path)
+            && contents
+                .as_deref()
+                .is_some_and(bsl_metadata::source_layout::is_protected_module_bytes)
+        {
+            if state.skipped_bsl.remove(&path) {
+                state.degraded_files_count = state.skipped_bsl.len();
+            }
+            protected_paths.push(vfs::VfsPath::new(std_path));
+            continue;
+        }
+        accepted.push((path, contents));
+    }
+
+    let decoded = crate::loader_decode::decode_files(accepted, true);
     let mut converted: Vec<(vfs::VfsPath, Option<Arc<str>>)> = Vec::with_capacity(decoded.len());
     for (path, contents_str) in decoded {
         let std_path: &std::path::Path = path.as_ref();
@@ -501,6 +519,28 @@ fn stream_loader_batch(state: &mut GlobalState, files: Vec<(paths::AbsPathBuf, O
         for (vfs_path, contents_str) in chunk {
             vfs.set_file_contents(vfs_path.clone(), contents_str.clone());
         }
+    }
+
+    if !protected_paths.is_empty() {
+        let changes: Vec<_> = {
+            let mut vfs = state.vfs.write();
+            protected_paths
+                .into_iter()
+                .map(|vfs_path| {
+                    let file_id = vfs.alloc_file_id(vfs_path.clone());
+                    ide_host_core::SourceBatchChange::Upsert {
+                        file_id,
+                        path: vfs_path,
+                        source: Some(ide_host_core::BatchTextSource::ProtectedBinary),
+                    }
+                })
+                .collect()
+        };
+        ide_host_core::apply_source_batch(
+            state.analysis_host.raw_database_mut(),
+            base_db::BSL_SOURCE_ROOT,
+            changes,
+        );
     }
 }
 
@@ -1473,5 +1513,37 @@ mod tests {
         let dp = run_deps(&args).expect("deps on synthetic workspace should succeed");
         assert!(dp.roots_sampled >= 1);
         assert!(dp.cold_ms_p50 <= dp.cold_ms_p95);
+    }
+
+    #[test]
+    fn run_boot_accepts_protected_binary_module_without_degradation() {
+        let tmp = stdx::test_temp::tempdir().expect("tempdir");
+        let root = tmp.path();
+        std::fs::write(
+            root.join("Configuration.xml"),
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20"><Configuration uuid="00000000-0000-0000-0000-000000000001"><Properties><Name>Test</Name></Properties><ChildObjects><CommonModule>Секрет</CommonModule></ChildObjects></Configuration></MetaDataObject>"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("CommonModules/Секрет/Ext")).unwrap();
+        std::fs::write(
+            root.join("CommonModules/Секрет.xml"),
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20"><CommonModule uuid="00000000-0000-0000-0000-000000000002"><Properties><Name>Секрет</Name><Server>true</Server></Properties></CommonModule></MetaDataObject>"#,
+        )
+        .unwrap();
+        let mut payload = bsl_metadata::source_layout::V8_CONTAINER_MAGIC.to_vec();
+        payload.extend_from_slice(&[0x01, 0x00, 0x00, 0x00]);
+        std::fs::write(root.join("CommonModules/Секрет/Ext/Module.bsl"), &payload).unwrap();
+
+        let args = SmokeArgs {
+            source_dir: root.to_path_buf(),
+            scenarios: vec![Scenario::Boot],
+            budgets: Budgets::default(),
+            json: false,
+        };
+        let boot = run_boot(&args).expect("smoke boot should succeed with V8 protected module");
+        assert_eq!(
+            boot.degraded_files_count, 0,
+            "password-protected V8 module must not be counted as degraded in smoke boot"
+        );
     }
 }

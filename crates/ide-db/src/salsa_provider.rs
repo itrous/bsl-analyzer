@@ -192,6 +192,19 @@ impl AnalysisProvider for SalsaProvider<'_> {
         self.db.resolve_metadata_object(file_id, mdo_type, name)
     }
 
+    fn resolve_metadata_object_declared_name(
+        &self,
+        file_id: FileId,
+        mdo_type: bsl_metadata::MdoType,
+        name: &str,
+    ) -> Option<String> {
+        if mdo_type.is_register() {
+            self.db.resolve_register(file_id, mdo_type, name).map(|r| r.name().to_owned())
+        } else {
+            self.db.resolve_metadata_object(file_id, mdo_type, name).map(|o| o.name.clone())
+        }
+    }
+
     fn resolve_common_module(
         &self,
         file_id: FileId,
@@ -783,12 +796,17 @@ impl AnalysisProvider for SalsaProvider<'_> {
         candidate: &std::path::Path,
         tail_modes: &[bsl_conventions::SegmentMatch],
     ) -> Option<FileId> {
+        let source_root = self.db.try_source_root_input(source_root_id)?;
         base_db::resolve_vfs_path_ci_query(
             self.db,
-            self.db.source_root_input(source_root_id),
+            source_root,
             candidate.to_string_lossy().into_owned(),
             tail_modes,
         )
+    }
+
+    fn has_metadata_source_root(&self) -> bool {
+        self.db.try_source_root_input(base_db::METADATA_SOURCE_ROOT).is_some()
     }
 
     fn resolve_module_file(&self, relative_uri: &str) -> Option<FileId> {
