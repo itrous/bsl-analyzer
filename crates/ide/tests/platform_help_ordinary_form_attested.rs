@@ -743,10 +743,13 @@ fn attested_ordinary_form_surfaces_judge_calls_and_reads_against_main_attribute_
 
     // 18. `replacement_applicability` judges a bare global target on an ordinary form
     //     surface through `bare_receiver_shadows_global_call`. (a) and (b) differ in
-    //     one detail only: what the owner's object module declares.
+    //     one detail only: what the owner's object module declares, pinning the shadow
+    //     check itself. (c) keeps the readable comparison of (a) but declares the
+    //     owner's object module unread, pinning that an unread owner withholds the
+    //     recommendation instead of answering `Applicable`.
     //     Note: `setup_at_with` sets no `file_compilation_context`, so the
     //     `file_context.is_some()` surface-gap bailout (`Unknown`) is not exercised
-    //     here; this pair pins the shadow check itself.
+    //     here.
     let replacement_body = "Процедура Тест()
     А = 1;
 КонецПроцедуры
@@ -793,6 +796,19 @@ fn attested_ordinary_form_surfaces_judge_calls_and_reads_against_main_attribute_
         applicability(&db, file_id, "НачатьТранзакцию"),
         hir::ReplacementApplicability::Unavailable,
         "an owner-module export must make the bare global replacement unavailable"
+    );
+    // (c) The owner module body was never read, so it could still export the name.
+    //     Without a file compilation context the recommendation must not be `Applicable`.
+    let (mut db, file_id) = setup_at_with(
+        TYPED_READ_FORM_MODULE,
+        replacement_body,
+        &[(DATA_PROCESSOR_OBJECT_MODULE, DATA_PROCESSOR_OBJECT_BODY)],
+    );
+    db.set_file_unreadable(FileId::from_raw(200));
+    assert_eq!(
+        applicability(&db, file_id, "НачатьТранзакцию"),
+        hir::ReplacementApplicability::Unknown,
+        "an unread owner object module must withhold the bare global replacement"
     );
 
     // 19. An ordinary form's owner module exporting `ТипЗнч` shadows the platform built-in in
