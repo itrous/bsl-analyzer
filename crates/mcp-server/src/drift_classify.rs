@@ -504,7 +504,7 @@ mod tests {
             &[entry(b.to_str().unwrap(), ChangeKind::MaybeChanged)],
             &HashSet::new(),
             Some(&base),
-            &[tmp.path().to_owned()],
+            std::slice::from_ref(&root),
             &Default::default(),
         );
         assert!(c.structural_rescan || !c.xml_paths.is_empty());
@@ -518,7 +518,7 @@ mod tests {
             &[entry(b.to_str().unwrap(), ChangeKind::MaybeChanged)],
             &HashSet::new(),
             Some(&base_only_bin),
-            &[tmp.path().to_owned()],
+            std::slice::from_ref(&root),
             &ex,
         );
         assert!(c_ex.xml_paths.is_empty() && c_ex.new_fp.is_empty());
@@ -532,7 +532,7 @@ mod tests {
             ],
             &HashSet::new(),
             Some(&base),
-            &[tmp.path().to_owned()],
+            std::slice::from_ref(&root),
             &Default::default(),
         );
         assert_eq!(c_del.removed_keys, vec![j.to_string_lossy().into_owned()]);
@@ -560,7 +560,7 @@ mod tests {
                 &[entry(b.to_str().unwrap(), ChangeKind::MaybeChanged)],
                 &HashSet::new(),
                 Some(&sym_base),
-                &[tmp.path().to_owned()],
+                std::slice::from_ref(&root),
                 &Default::default(),
             );
             assert_eq!(c_sym.xml_paths.len(), 1);

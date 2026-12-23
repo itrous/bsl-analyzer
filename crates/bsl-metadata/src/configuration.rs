@@ -969,6 +969,10 @@ impl Configuration {
         &self.subsystems
     }
 
+    pub fn subsystems_mut(&mut self) -> &mut [crate::subsystem::Subsystem] {
+        &mut self.subsystems
+    }
+
     /// Record the document journals this root declares (see the field for what `None` means).
     pub fn set_document_journals(&mut self, names: Vec<String>) {
         self.document_journals = Some(names);

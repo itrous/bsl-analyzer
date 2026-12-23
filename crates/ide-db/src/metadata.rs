@@ -864,7 +864,7 @@ fn load_configuration_from_disk<'db>(
 
     let path_str = path_input.path(db);
     let snapshot = WorkspaceConfigsInput::try_get(db).map(|input| input.snapshot(db));
-    let (path, walked_path) = snapshot
+    let (path, walked_path, configured_path) = snapshot
         .as_ref()
         .and_then(|snapshot| {
             snapshot.paths.iter().enumerate().find_map(|(index, (_, configured))| {
@@ -886,11 +886,14 @@ fn load_configuration_from_disk<'db>(
                             .filter(|path| !path.as_os_str().is_empty())
                             .cloned()
                             .unwrap_or_else(|| configured.clone());
-                        (canonical, walked)
+                        (canonical, walked, configured.clone())
                     })
             })
         })
-        .unwrap_or_else(|| (PathBuf::from(&path_str), PathBuf::from(&path_str)));
+        .unwrap_or_else(|| {
+            let p = PathBuf::from(&path_str);
+            (p.clone(), p.clone(), p)
+        });
 
     tracing::warn!(?path, "METADATA LOAD: loading configuration from directory");
 
@@ -988,10 +991,26 @@ fn load_configuration_from_disk<'db>(
     if let Some(handle) = handle.take() {
         let _ = handle.join();
     }
-    let config = result.unwrap_or_else(|e| {
+    let mut config = result.unwrap_or_else(|e| {
         tracing::error!(error = %e, ?path, "failed to load configuration");
         Configuration::new("Configuration")
     });
+    // Disk loading walks `path` (canonical), while per-kind queries (`parse_subsystem_query`,
+    // `load_configuration_from_prepared_inputs`, `designer_config_roots`) record the configured
+    // root spelling in `Subsystem::source_roots`. Align them so whole-config and per-kind
+    // lookups agree when configured and canonical spellings differ (e.g. Windows `\\?\` or
+    // symlinked workspaces).
+    if configured_path != path {
+        let canonical_root = path.to_string_lossy();
+        let configured_root = configured_path.to_string_lossy();
+        for subsystem in config.subsystems_mut() {
+            for root in &mut subsystem.source_roots {
+                if *root == canonical_root {
+                    *root = configured_root.as_ref().to_owned();
+                }
+            }
+        }
+    }
 
     tracing::warn!(
         common_modules = config.common_modules().len(),
@@ -4508,6 +4527,30 @@ mod tests {
         let input2 = ConfigurationPathInput::new(&db, "/path/to/config2".to_string(), 0);
 
         assert_ne!(input1, input2, "Different paths should create different inputs");
+    }
+
+    #[test]
+    fn load_configuration_records_configured_root_spelling_in_subsystem_source_roots() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+        let configured = dir.path().join("sub/../cf");
+        std::fs::create_dir_all(configured.join("Subsystems")).unwrap();
+        std::fs::write(configured.join("Configuration.xml"), "<Configuration/>").unwrap();
+        std::fs::write(
+            configured.join("Subsystems/Sales.xml"),
+            r#"<MetaDataObject><Subsystem uuid="00000000-0000-0000-0000-000000000094"><Properties><Name>Sales</Name><Content/></Properties></Subsystem></MetaDataObject>"#,
+        )
+        .unwrap();
+
+        let db = TestDatabase::default();
+        let _configs = WorkspaceConfigsInput::new(
+            &db,
+            Arc::new(WorkspaceConfigsSnapshot::from_paths(vec![(None, configured.clone())])),
+        );
+        let input = intern_configuration_path(&db, &configured.to_string_lossy(), 0);
+        let config = db.load_configuration(input);
+        let sales = config.subsystems().iter().find(|s| s.name() == "Sales").unwrap();
+        assert_eq!(sales.source_roots, vec![configured.to_string_lossy().into_owned()]);
     }
 
     #[test]

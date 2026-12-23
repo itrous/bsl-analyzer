@@ -4926,7 +4926,7 @@ mod vfs_race_tests {
             )
         }
 
-        let root = stdx::test_temp::unique_dir("bsl_subsystem_parity").canonicalize().unwrap();
+        let root = stdx::test_temp::unique_dir("bsl_subsystem_parity");
         let main_root = root.join("src/cf");
         let ext_root = root.join("src/cfe/X");
         std::fs::create_dir_all(main_root.join("Subsystems")).unwrap();
