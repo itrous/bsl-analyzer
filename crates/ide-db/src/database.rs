@@ -264,43 +264,55 @@ fn salsa_events_enabled_by_env() -> bool {
 fn overlay_common_modules(
     modules: impl Iterator<Item = Option<Arc<bsl_metadata::CommonModule>>>,
 ) -> Option<Arc<bsl_metadata::CommonModule>> {
-    compose_common_modules(modules).map(|composed| composed.module)
+    compose_common_modules(modules.flatten().map(|m| vec![m])).map(|composed| composed.module)
 }
 
 /// [`overlay_common_modules`] for a consumer that also reports whether the result is
-/// proven to be the effective module.
+/// proven to be the effective module. Candidates from the same root never adopt one
+/// another, while a later root can still adopt a distinct identity from an earlier
+/// colliding root.
 fn compose_common_modules(
-    modules: impl Iterator<Item = Option<Arc<bsl_metadata::CommonModule>>>,
+    roots: impl IntoIterator<Item = Vec<Arc<bsl_metadata::CommonModule>>>,
 ) -> Option<bsl_metadata::ComposedCommonModule> {
     use bsl_metadata::traits::MdObject;
     use bsl_metadata::ObjectBelonging;
 
-    // Distinct identity chains seen so far: `(effective_module, unresolved_adoption)`.
-    // Keeping earlier chains preserves an adoption target displaced by an intervening
-    // unrelated namesake in another extension while still marking the result incomplete.
-    let mut chains: Vec<(Arc<bsl_metadata::CommonModule>, bool)> = Vec::new();
+    // Distinct identity chains: `(effective_module, unresolved_adoption, owner_root_idx)`.
+    let mut chains: Vec<(Arc<bsl_metadata::CommonModule>, bool, usize)> = Vec::new();
     let mut active: Option<usize> = None;
     let mut resolution_incomplete = false;
 
-    for overlay in modules.flatten() {
-        if let Some(idx) = active.filter(|&i| overlay.adopts(&chains[i].0)) {
-            Arc::make_mut(&mut chains[idx].0).apply_extension_overlay(&overlay);
-        } else if let Some(idx) = chains.iter().rposition(|(m, _)| overlay.adopts(m)) {
-            Arc::make_mut(&mut chains[idx].0).apply_extension_overlay(&overlay);
+    for (root_idx, root_modules) in roots.into_iter().enumerate() {
+        if root_modules.len() > 1 {
             resolution_incomplete = true;
-            active = Some(idx);
-        } else {
-            let unresolved = overlay.object_belonging() == ObjectBelonging::Adopted;
-            if !chains.is_empty() || overlay.object_belonging() != ObjectBelonging::Own {
+        }
+        for overlay in root_modules {
+            if let Some(idx) =
+                active.filter(|&i| chains[i].2 < root_idx && overlay.adopts(&chains[i].0))
+            {
+                Arc::make_mut(&mut chains[idx].0).apply_extension_overlay(&overlay);
+                chains[idx].2 = root_idx;
+            } else if let Some(idx) = chains
+                .iter()
+                .rposition(|(m, _, owner_root)| *owner_root < root_idx && overlay.adopts(m))
+            {
+                Arc::make_mut(&mut chains[idx].0).apply_extension_overlay(&overlay);
+                chains[idx].2 = root_idx;
                 resolution_incomplete = true;
+                active = Some(idx);
+            } else {
+                let unresolved = overlay.object_belonging() == ObjectBelonging::Adopted;
+                if !chains.is_empty() || overlay.object_belonging() != ObjectBelonging::Own {
+                    resolution_incomplete = true;
+                }
+                active = Some(chains.len());
+                chains.push((overlay, unresolved, root_idx));
             }
-            active = Some(chains.len());
-            chains.push((overlay, unresolved));
         }
     }
 
     let idx = active?;
-    let (module, unresolved_adoption) = chains.swap_remove(idx);
+    let (module, unresolved_adoption, _) = chains.swap_remove(idx);
     Some(bsl_metadata::ComposedCommonModule { module, resolution_incomplete, unresolved_adoption })
 }
 
@@ -2783,14 +2795,14 @@ impl RootDatabaseImpl {
         use bsl_metadata::traits::MdObject;
 
         let mut origins = Vec::new();
-        let mut modules = Vec::new();
+        let mut by_root = Vec::new();
         let mut had_incomplete_source = false;
 
         for root in self.designer_config_roots() {
             let Some(listing) = self.metadata_listing(&root) else { continue };
             let mut root_matched = false;
             let mut root_candidates = 0usize;
-            let mut root_last = None;
+            let mut root_modules = Vec::new();
             for entry in listing.common_modules(self).iter() {
                 if !stdx::case::eq_ignore_case(&entry.name, name) {
                     continue;
@@ -2806,7 +2818,7 @@ impl RootDatabaseImpl {
                     had_incomplete_source = true;
                     continue;
                 }
-                root_last = Some(module);
+                root_modules.push(module);
             }
             if root_matched {
                 origins.push(root);
@@ -2814,12 +2826,12 @@ impl RootDatabaseImpl {
             if root_candidates > 1 {
                 had_incomplete_source = true;
             }
-            if let Some(module) = root_last {
-                modules.push(Some(module));
+            if !root_modules.is_empty() {
+                by_root.push(root_modules);
             }
         }
 
-        let mut composed = compose_common_modules(modules.into_iter())?;
+        let mut composed = compose_common_modules(by_root)?;
         if had_incomplete_source {
             composed.resolution_incomplete = true;
         }

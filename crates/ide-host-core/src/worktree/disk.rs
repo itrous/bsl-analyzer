@@ -279,7 +279,17 @@ pub(super) fn refresh(
         let xml_changes = apply_batch(backend, METADATA_SOURCE_ROOT, xml, cancelled)?;
         let xml_changed = !xml_changes.changed_file_ids.is_empty();
         effects.merge(xml_changes);
-        if !metadata_paths.is_empty() || prefixes.contains(&root.canonical) {
+        let touches_common_modules = prefixes.iter().any(|p| {
+            p.strip_prefix(&root.canonical).is_ok_and(|rel| {
+                rel.components()
+                    .next()
+                    .is_some_and(|c| c.as_os_str().eq_ignore_ascii_case("CommonModules"))
+            })
+        });
+        if !metadata_paths.is_empty()
+            || prefixes.contains(&root.canonical)
+            || touches_common_modules
+        {
             let db = backend.database_mut();
             let mut paths: Vec<_> = logical_bodies.keys().cloned().collect();
             for id in [BSL_SOURCE_ROOT, METADATA_SOURCE_ROOT] {

@@ -61,20 +61,7 @@ pub struct CommonModule {
 
     #[serde(rename = "returnValuesReuse", default, skip_serializing_if = "Option::is_none")]
     return_values_reuse: Option<ReturnValueReuse>,
-
-    /// Bitmask of boolean flags whose XML element was present with an unrecognised value,
-    /// so an adopting overlay overrides the base to unknown (`None`) instead of inheriting.
-    #[serde(skip)]
-    invalid_flags: u8,
 }
-
-pub(crate) const INVALID_SERVER: u8 = 1 << 0;
-pub(crate) const INVALID_GLOBAL: u8 = 1 << 1;
-pub(crate) const INVALID_CLIENT_MANAGED: u8 = 1 << 2;
-pub(crate) const INVALID_CLIENT_ORDINARY: u8 = 1 << 3;
-pub(crate) const INVALID_EXTERNAL_CONNECTION: u8 = 1 << 4;
-pub(crate) const INVALID_SERVER_CALL: u8 = 1 << 5;
-pub(crate) const INVALID_PRIVILEGED: u8 = 1 << 6;
 
 /// The flags of a common module as its source declares them: `None` is a property the
 /// source leaves undeclared, which an adopted module inherits.
@@ -177,30 +164,15 @@ impl CommonModule {
     /// the overlay is inherited from the base, an explicit one wins.
     pub fn apply_extension_overlay(&mut self, overlay: &CommonModule) {
         let inherited = std::mem::replace(self, overlay.clone());
-        let inherit = |cur: &mut Option<bool>, base: Option<bool>, bit: u8| {
-            if self.invalid_flags & bit == 0 {
-                *cur = cur.or(base);
-            }
-        };
-        inherit(&mut self.server, inherited.server, INVALID_SERVER);
-        inherit(&mut self.global, inherited.global, INVALID_GLOBAL);
-        inherit(
-            &mut self.client_managed_application,
-            inherited.client_managed_application,
-            INVALID_CLIENT_MANAGED,
-        );
-        inherit(
-            &mut self.client_ordinary_application,
-            inherited.client_ordinary_application,
-            INVALID_CLIENT_ORDINARY,
-        );
-        inherit(
-            &mut self.external_connection,
-            inherited.external_connection,
-            INVALID_EXTERNAL_CONNECTION,
-        );
-        inherit(&mut self.server_call, inherited.server_call, INVALID_SERVER_CALL);
-        inherit(&mut self.privileged, inherited.privileged, INVALID_PRIVILEGED);
+        self.server = self.server.or(inherited.server);
+        self.global = self.global.or(inherited.global);
+        self.client_managed_application =
+            self.client_managed_application.or(inherited.client_managed_application);
+        self.client_ordinary_application =
+            self.client_ordinary_application.or(inherited.client_ordinary_application);
+        self.external_connection = self.external_connection.or(inherited.external_connection);
+        self.server_call = self.server_call.or(inherited.server_call);
+        self.privileged = self.privileged.or(inherited.privileged);
         self.return_values_reuse = self.return_values_reuse.or(inherited.return_values_reuse);
     }
 
@@ -276,7 +248,6 @@ pub struct CommonModuleBuilder {
     server_call: Option<bool>,
     privileged: Option<bool>,
     return_values_reuse: Option<ReturnValueReuse>,
-    invalid_flags: u8,
 }
 
 impl CommonModuleBuilder {
@@ -360,11 +331,6 @@ impl CommonModuleBuilder {
         self
     }
 
-    pub(crate) fn invalid_flag(mut self, bit: u8) -> Self {
-        self.invalid_flags |= bit;
-        self
-    }
-
     pub fn build(self) -> CommonModule {
         CommonModule {
             uuid: self.uuid.unwrap_or_else(Uuid::new_v4),
@@ -382,7 +348,6 @@ impl CommonModuleBuilder {
             server_call: self.server_call,
             privileged: self.privileged,
             return_values_reuse: self.return_values_reuse,
-            invalid_flags: self.invalid_flags,
         }
     }
 }

@@ -132,6 +132,43 @@ exclude = ["old/private", "old/CommonModules/M"]
     assert!(local.database().resolve_common_module_across_roots("M").is_none());
 }
 
+#[cfg(unix)]
+#[test]
+fn worktree_refresh_updates_common_module_when_bodyless_dir_symlink_toggles_exclusion() {
+    let stand = fixture();
+    let root = stand.dir.path().join("new");
+    let dir_link = root.join("CommonModules/M");
+    write(
+        &dir_link.with_extension("xml"),
+        "<MetaDataObject><CommonModule uuid='00000000-0000-0000-0000-000000000011'><Properties><Name>M</Name><Server>true</Server></Properties></CommonModule></MetaDataObject>",
+    );
+    std::os::unix::fs::symlink(root.join("private"), &dir_link).unwrap();
+    let mut local = prepare(&stand);
+    assert!(local.database().resolve_common_module_across_roots("M").is_none());
+
+    fs::remove_file(&dir_link).unwrap();
+    WorktreeBackend::refresh(
+        &mut local,
+        &stand.project,
+        std::slice::from_ref(&dir_link),
+        |_| Ok(()),
+        || false,
+    )
+    .unwrap();
+    assert!(local.database().resolve_common_module_across_roots("M").is_some());
+
+    std::os::unix::fs::symlink(root.join("private"), &dir_link).unwrap();
+    WorktreeBackend::refresh(
+        &mut local,
+        &stand.project,
+        std::slice::from_ref(&dir_link),
+        |_| Ok(()),
+        || false,
+    )
+    .unwrap();
+    assert!(local.database().resolve_common_module_across_roots("M").is_none());
+}
+
 #[test]
 fn refresh_child_under_a_file_replacement_does_not_fail() {
     let stand = fixture();

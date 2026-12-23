@@ -1,25 +1,13 @@
-use crate::common_module::{
-    CommonModule, CommonModuleBuilder, INVALID_CLIENT_MANAGED, INVALID_CLIENT_ORDINARY,
-    INVALID_EXTERNAL_CONNECTION, INVALID_GLOBAL, INVALID_PRIVILEGED, INVALID_SERVER,
-    INVALID_SERVER_CALL,
-};
+use crate::common_module::CommonModule;
 use crate::enums::ReturnValueReuse;
 use crate::error::{MetadataError, Result};
 use crate::traits::MdObject;
 
 use super::helpers::{
-    child_text, edt_child_text, edt_extension_node, edt_extension_prop_active, edt_find_child,
-    find_child, find_mdo_element, is_edt_mdclass_root, parse_edt_extension_ownership,
-    parse_extension_ownership, parse_uuid, parse_xml,
+    child_bool, child_text, edt_child_text, edt_extension_node, edt_extension_prop_active,
+    edt_find_child, find_child, find_mdo_element, is_edt_mdclass_root,
+    parse_edt_extension_ownership, parse_extension_ownership, parse_uuid, parse_xml,
 };
-
-fn parse_bool_node(node: roxmltree::Node<'_, '_>) -> Option<bool> {
-    match node.text().map(str::trim) {
-        Some(s) if s.eq_ignore_ascii_case("true") || s == "1" => Some(true),
-        Some(s) if s.eq_ignore_ascii_case("false") || s == "0" => Some(false),
-        _ => None,
-    }
-}
 
 pub fn parse_common_module_xml(xml: &str) -> Result<CommonModule> {
     let _span = tracing::debug_span!("parse_common_module_xml").entered();
@@ -32,53 +20,37 @@ pub fn parse_common_module_xml(xml: &str) -> Result<CommonModule> {
         let (object_belonging, extended_configuration_object) = parse_edt_extension_ownership(root);
         let is_own = object_belonging == crate::enums::ObjectBelonging::Own;
         let ext = edt_extension_node(root);
-        let apply_bool =
-            |builder: CommonModuleBuilder,
-             tag: &str,
-             bit: u8,
-             set: fn(CommonModuleBuilder, bool) -> CommonModuleBuilder| {
-                match edt_find_child(root, tag) {
-                    Some(node) => match parse_bool_node(node) {
-                        Some(v) => set(builder, v),
-                        None => builder.invalid_flag(bit),
-                    },
-                    None if is_own || edt_extension_prop_active(ext, tag) => set(builder, false),
-                    None => builder,
-                }
-            };
+        let bool_prop = |tag| {
+            edt_find_child(root, tag)
+                .map(|n| n.text().is_some_and(|s| s.trim().eq_ignore_ascii_case("true")))
+                .or_else(|| (is_own || edt_extension_prop_active(ext, tag)).then_some(false))
+        };
         let mut builder = CommonModule::builder()
             .uuid(uuid)
             .name(name)
             .object_belonging(object_belonging)
             .extended_configuration_object(extended_configuration_object);
-        builder = apply_bool(builder, "server", INVALID_SERVER, CommonModuleBuilder::server);
-        builder = apply_bool(builder, "global", INVALID_GLOBAL, CommonModuleBuilder::global);
-        builder = apply_bool(
-            builder,
-            "clientManagedApplication",
-            INVALID_CLIENT_MANAGED,
-            CommonModuleBuilder::client_managed_application,
-        );
-        builder = apply_bool(
-            builder,
-            "clientOrdinaryApplication",
-            INVALID_CLIENT_ORDINARY,
-            CommonModuleBuilder::client_ordinary_application,
-        );
-        builder = apply_bool(
-            builder,
-            "externalConnection",
-            INVALID_EXTERNAL_CONNECTION,
-            CommonModuleBuilder::external_connection,
-        );
-        builder = apply_bool(
-            builder,
-            "serverCall",
-            INVALID_SERVER_CALL,
-            CommonModuleBuilder::server_call,
-        );
-        builder =
-            apply_bool(builder, "privileged", INVALID_PRIVILEGED, CommonModuleBuilder::privileged);
+        if let Some(v) = bool_prop("server") {
+            builder = builder.server(v);
+        }
+        if let Some(v) = bool_prop("global") {
+            builder = builder.global(v);
+        }
+        if let Some(v) = bool_prop("clientManagedApplication") {
+            builder = builder.client_managed_application(v);
+        }
+        if let Some(v) = bool_prop("clientOrdinaryApplication") {
+            builder = builder.client_ordinary_application(v);
+        }
+        if let Some(v) = bool_prop("externalConnection") {
+            builder = builder.external_connection(v);
+        }
+        if let Some(v) = bool_prop("serverCall") {
+            builder = builder.server_call(v);
+        }
+        if let Some(v) = bool_prop("privileged") {
+            builder = builder.privileged(v);
+        }
         if let Some(node) = edt_find_child(root, "returnValuesReuse") {
             builder =
                 builder.return_values_reuse(ReturnValueReuse::from_name(node.text().unwrap_or("")));
@@ -100,50 +72,35 @@ pub fn parse_common_module_xml(xml: &str) -> Result<CommonModule> {
     let name = child_text(props, "Name").unwrap_or("").to_string();
     let (object_belonging, extended_configuration_object) = parse_extension_ownership(props);
 
-    // A setter is called only for a present element with a recognised boolean: an absent
-    // element inherits from the base, while a present unparseable element overrides to unknown.
-    let apply_bool =
-        |builder: CommonModuleBuilder,
-         tag: &str,
-         bit: u8,
-         set: fn(CommonModuleBuilder, bool) -> CommonModuleBuilder| {
-            match find_child(props, tag) {
-                Some(node) => match parse_bool_node(node) {
-                    Some(v) => set(builder, v),
-                    None => builder.invalid_flag(bit),
-                },
-                None => builder,
-            }
-        };
+    // A setter is called only for a present element: an absent one stays unset
+    // so a borrowed module inherits it from the base configuration.
+    let bool_prop = |tag| find_child(props, tag).map(|_| child_bool(props, tag));
     let mut builder = CommonModule::builder()
         .uuid(uuid)
         .name(name)
         .object_belonging(object_belonging)
         .extended_configuration_object(extended_configuration_object);
-    builder = apply_bool(builder, "Server", INVALID_SERVER, CommonModuleBuilder::server);
-    builder = apply_bool(builder, "Global", INVALID_GLOBAL, CommonModuleBuilder::global);
-    builder = apply_bool(
-        builder,
-        "ClientManagedApplication",
-        INVALID_CLIENT_MANAGED,
-        CommonModuleBuilder::client_managed_application,
-    );
-    builder = apply_bool(
-        builder,
-        "ClientOrdinaryApplication",
-        INVALID_CLIENT_ORDINARY,
-        CommonModuleBuilder::client_ordinary_application,
-    );
-    builder = apply_bool(
-        builder,
-        "ExternalConnection",
-        INVALID_EXTERNAL_CONNECTION,
-        CommonModuleBuilder::external_connection,
-    );
-    builder =
-        apply_bool(builder, "ServerCall", INVALID_SERVER_CALL, CommonModuleBuilder::server_call);
-    builder =
-        apply_bool(builder, "Privileged", INVALID_PRIVILEGED, CommonModuleBuilder::privileged);
+    if let Some(value) = bool_prop("Server") {
+        builder = builder.server(value);
+    }
+    if let Some(value) = bool_prop("Global") {
+        builder = builder.global(value);
+    }
+    if let Some(value) = bool_prop("ClientManagedApplication") {
+        builder = builder.client_managed_application(value);
+    }
+    if let Some(value) = bool_prop("ClientOrdinaryApplication") {
+        builder = builder.client_ordinary_application(value);
+    }
+    if let Some(value) = bool_prop("ExternalConnection") {
+        builder = builder.external_connection(value);
+    }
+    if let Some(value) = bool_prop("ServerCall") {
+        builder = builder.server_call(value);
+    }
+    if let Some(value) = bool_prop("Privileged") {
+        builder = builder.privileged(value);
+    }
     if let Some(node) = find_child(props, "ReturnValuesReuse") {
         builder =
             builder.return_values_reuse(ReturnValueReuse::from_name(node.text().unwrap_or("")));

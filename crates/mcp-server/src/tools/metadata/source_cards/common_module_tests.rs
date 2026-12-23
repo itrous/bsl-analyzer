@@ -449,35 +449,7 @@ fn common_module_card_excludes_extension_module_when_its_directory_is_excluded()
 }
 
 #[test]
-fn common_module_card_handles_boolean_values_and_composition_edge_cases() {
-    // Numeric and empty boolean elements are parsed truthfully rather than coerced to false.
-    let props = flags(true, false, "DontUse")
-        .replace("<Server>true</Server>", "<Server>1</Server>")
-        .replace("<Privileged>false</Privileged>", "<Privileged/>");
-    let (db, _dir) =
-        designer(&[("base", "CommonModules/M.xml", xml("CommonModule", "M", 11, &props))]);
-    let body = object_from_db(&db, "CommonModule", "M").unwrap().structured_content.unwrap();
-    assert_eq!(body["object"]["server"], true);
-    assert_eq!(body["object"]["privileged"], Value::Null);
-    assert_eq!(body["completeness"]["status"], "partial");
-
-    // An unparseable flag in an adopting extension overrides the base to unknown rather than inheriting.
-    let (db, _dir) = designer(&[
-        (
-            "base",
-            "CommonModules/M.xml",
-            xml("CommonModule", "M", 11, &flags(true, false, "DontUse")),
-        ),
-        (
-            "extension",
-            "CommonModules/M.xml",
-            xml("CommonModule", "M", 21, &format!("{}<ServerCall/>", adopts(11))),
-        ),
-    ]);
-    let body = object_from_db(&db, "CommonModule", "M").unwrap().structured_content.unwrap();
-    assert_eq!(body["object"]["server_call"], Value::Null);
-    assert_eq!(body["completeness"]["status"], "partial");
-
+fn common_module_card_handles_composition_edge_cases() {
     // A nil UUID never proves adoption.
     let (db, _dir) = designer(&[
         (
@@ -605,4 +577,28 @@ fn common_module_card_marks_same_root_case_collision_partial() {
     assert!(composed.resolution_incomplete);
     assert!(composed.unresolved_adoption);
     assert_eq!(composed.module.declared_flags().server, None);
+
+    // An extension in a later root can still adopt a distinct UUID from an earlier colliding root.
+    let (db, _dir) = designer(&[
+        (
+            "base",
+            "CommonModules/M.xml",
+            xml("CommonModule", "M", 11, &flags(true, false, "DontUse")),
+        ),
+        (
+            "base",
+            "CommonModules/m.xml",
+            xml("CommonModule", "m", 12, &flags(false, false, "DontUse")),
+        ),
+        (
+            "extension",
+            "CommonModules/M.xml",
+            xml("CommonModule", "M", 21, &format!("{}<ServerCall>true</ServerCall>", adopts(11))),
+        ),
+    ]);
+    let (composed, _) = db.resolve_common_module_across_roots("M").unwrap();
+    assert!(composed.resolution_incomplete);
+    assert!(!composed.unresolved_adoption);
+    assert_eq!(composed.module.declared_flags().server, Some(true));
+    assert_eq!(composed.module.declared_flags().server_call, Some(true));
 }
