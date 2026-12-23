@@ -93,6 +93,116 @@ mod tests {
             assert_eq!(&query[fields[0].range], "Caption");
         }
     }
+
+    /// `Orders.Partner` refers to `Partners`, whose `Caption` is a string; `Kinds` has `Cash`.
+    fn typed_configuration() -> std::sync::Arc<bsl_metadata::Configuration> {
+        use bsl_metadata::{Attribute, AttributeType, MetadataObject};
+        let mut configuration = (*configuration()).clone();
+        let mut orders = MetadataObject::new(MdoType::Document, "Orders");
+        orders.add_attribute(Attribute {
+            name: "Partner".into(),
+            name_en: None,
+            attr_type: AttributeType::Ref { mdo_type: MdoType::Catalog, name: "Partners".into() },
+        });
+        configuration.add_metadata_object(orders);
+        let kinds = "<MetaDataObject xmlns='http://v8.1c.ru/8.3/MDClasses'><Enum uuid='00000000-0000-0000-0000-000000000010'><Properties><Name>Kinds</Name></Properties><ChildObjects><EnumValue uuid='00000000-0000-0000-0000-000000000011'><Properties><Name>Cash</Name></Properties></EnumValue></ChildObjects></Enum></MetaDataObject>";
+        configuration.add_metadata_object(bsl_metadata::xml_parser::parse_enum_xml(kinds).unwrap());
+        std::sync::Arc::new(configuration)
+    }
+
+    type Members<'a> = Vec<(String, &'a str)>;
+
+    /// Member references as (metadata path, query text), and the query texts of the issues.
+    fn members_and_issues(query: &str) -> (Members<'_>, Vec<&str>) {
+        let lowered =
+            crate::lower_sdbl_to_hir(&parser::parse_sdbl(query), Some(typed_configuration()));
+        let members = lowered
+            .source_map
+            .metadata_references()
+            .iter()
+            .filter_map(|found| {
+                let member = found.members.last()?;
+                let path = format!("{}.{}.{}", found.owner_name, member.kind, member.name);
+                Some((path, &query[found.range]))
+            })
+            .collect();
+        let issues = lowered.source_map.metadata_reference_issues();
+        (members, issues.iter().map(|issue| &query[issue.range]).collect())
+    }
+
+    #[test]
+    fn enum_values_and_cast_members_are_references_at_their_names() {
+        for query in [
+            "SELECT CAST(&P AS Document.Orders).Partner.caption AS A FROM Catalog.Customers AS C \
+             WHERE &K = VALUE(Enum.Kinds.cash)",
+            "ВЫБРАТЬ ВЫРАЗИТЬ(&P КАК Документ.Orders).Partner.caption КАК А ИЗ Справочник.Customers КАК C \
+             ГДЕ &K = ЗНАЧЕНИЕ(Перечисление.Kinds.cash)",
+            "SELECT ((CAST(&P AS Document.Orders))).Partner.caption AS A FROM Catalog.Customers AS C \
+             WHERE &K = VALUE(Enum.Kinds.cash)",
+            "SELECT (CAST(&P AS Document.Orders).Partner).caption AS A FROM Catalog.Customers AS C \
+             WHERE &K = VALUE(Enum.Kinds.cash)",
+        ] {
+            let (members, issues) = members_and_issues(query);
+            assert_eq!(
+                members,
+                [
+                    ("Orders.Attribute.Partner".to_string(), "Partner"),
+                    ("Partners.Attribute.Caption".to_string(), "caption"),
+                    ("Kinds.EnumValue.Cash".to_string(), "cash"),
+                ],
+                "{query}"
+            );
+            assert!(issues.is_empty(), "{query}: {issues:?}");
+        }
+    }
+
+    #[test]
+    fn unresolved_enum_values_and_cast_members_are_issues() {
+        for (expression, name) in [
+            ("VALUE(Enum.Kinds.Missing)", "Missing"),
+            ("VALUE(Enum.Unknown.Cash)", "Cash"),
+            ("ЗНАЧЕНИЕ(Перечисление.Kinds.Missing)", "Missing"),
+            ("CAST(&P AS Document.Orders).Missing", "Missing"),
+            ("CAST(&P AS Document.Orders).Partner.Missing", "Missing"),
+            ("CAST(&P AS Document.Unknown).Partner", "Partner"),
+            ("ВЫРАЗИТЬ(&P КАК Документ.Orders).Missing", "Missing"),
+            ("(ВЫРАЗИТЬ(&P КАК Документ.Orders)).Missing", "Missing"),
+            ("((CAST(&P AS Document.Orders)).Partner).Inner", "Inner"),
+            ("(CAST(&P AS Document.Orders).Partner).Inner", "Inner"),
+            ("(C.Caption).Inner", "Inner"),
+            ("(O.Partner).Caption", "Caption"),
+            ("(CASE WHEN TRUE THEN C.Caption END).Inner", "Inner"),
+            ("ISNULL(C.Caption, &P).Inner", "Inner"),
+        ] {
+            let query = format!(
+                "SELECT {expression} AS A FROM Catalog.Customers AS C, Document.Orders AS O"
+            );
+            let (members, issues) = members_and_issues(&query);
+            assert_eq!(issues, [name], "{query}");
+            assert!(members.iter().all(|(_, text)| *text != name), "{query}: {members:?}");
+        }
+    }
+
+    #[test]
+    fn names_that_are_no_declared_members_give_neither_references_nor_issues() {
+        for expression in [
+            "VALUE(Enum.Kinds.EmptyRef)",
+            "ЗНАЧЕНИЕ(Перечисление.Kinds.ПустаяСсылка)",
+            "VALUE(Catalog.Customers.EmptyRef)",
+            "VALUE(Catalog.Customers.Main)",
+            "ЗНАЧЕНИЕ(Справочник.Customers.Main)",
+            "VALUE(BusinessProcess.Approval.RoutePoint.Start)",
+            "ЗНАЧЕНИЕ(БизнесПроцесс.Approval.ТочкаМаршрута.Start)",
+            "VALUE(AccumulationRecordType.Receipt)",
+            "ЗНАЧЕНИЕ(ВидДвиженияНакопления.Приход)",
+            "CAST(&P AS Catalog.Customers).Presentation",
+        ] {
+            let query = format!("SELECT {expression} AS A FROM Catalog.Customers AS C");
+            let (members, issues) = members_and_issues(&query);
+            assert!(members.is_empty() && issues.is_empty(), "{query}: {members:?} {issues:?}");
+        }
+    }
+
     #[test]
     fn implicit_physical_table_alias_resolves_select_and_where() {
         let query = "SELECT Partners.Caption FROM Catalog.Partners WHERE partners.Caption = \"x\"";

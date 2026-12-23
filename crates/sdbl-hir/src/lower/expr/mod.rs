@@ -31,13 +31,26 @@ impl LoweringContext<'_> {
                     return ExprHir::Missing { range: node.text_range() };
                 };
                 let inner = self.lower_expr(&inner);
+                let members: Vec<(TextRange, String)> = syntax::ast_utils::direct_name_tokens(node)
+                    .map(|token| (token.text_range(), token.text().to_string()))
+                    .collect();
+                if members.is_empty() {
+                    return inner;
+                }
+                // Only a cast proves the one object its value refers to: a column or `ВЫБОР` may
+                // carry the type of a single branch.
+                let target = match &inner {
+                    ExprHir::FunctionCall {
+                        function: crate::hir::FunctionKind::Cast,
+                        ty: SdblType::Ref(target),
+                        ..
+                    } => Some(target),
+                    _ => None,
+                };
+                self.record_value_members(target, &members);
                 // `(...).Поле` dereferences the value; the type of the member is not
                 // followed, so it stays unknown rather than the type of the parentheses.
-                if syntax::ast_utils::direct_name_tokens(node).next().is_some() {
-                    inner.with_type(SdblType::Unknown)
-                } else {
-                    inner
-                }
+                inner.with_type(SdblType::Unknown)
             }
             SyntaxKind::SDBL_TUPLE_EXPR => self.lower_tuple_expr(node),
             // A nested query standing as a value, such as an item of an `В` or
@@ -519,7 +532,7 @@ impl LoweringContext<'_> {
                 .collect()
         };
 
-        let member_access: Vec<Name> = {
+        let member_tokens: Vec<(TextRange, String)> = {
             let tokens: Vec<_> =
                 node.children_with_tokens().filter_map(|c| c.into_token()).collect();
 
@@ -529,12 +542,14 @@ impl LoweringContext<'_> {
                 tokens[pos + 1..]
                     .iter()
                     .filter(|t| t.kind().is_name_token())
-                    .map(|t| Name::from(t.text()))
+                    .map(|t| (t.text_range(), t.text().to_string()))
                     .collect()
             } else {
                 Vec::new()
             }
         };
+        let member_access: Vec<Name> =
+            member_tokens.iter().map(|(_, text)| Name::from(text.as_str())).collect();
 
         let is_cast = matches!(function, FunctionKind::Cast);
         let target_type = if is_cast { self.resolve_cast_target(node) } else { SdblType::Unknown };
@@ -545,6 +560,7 @@ impl LoweringContext<'_> {
             SdblType::Ref(target) if is_cast => Some(target.clone()),
             _ => None,
         };
+        self.record_value_members(cast_target.as_ref(), &member_tokens);
 
         let ty = if !is_cast {
             self.infer_function_return_type(&function, &args)
@@ -674,6 +690,54 @@ impl LoweringContext<'_> {
         SdblType::Unknown
     }
 
+    /// Records the names read after the value of a call or of parentheses. `target` is the object
+    /// the value is cast to; without one the first name is an issue, not a silent omission.
+    fn record_value_members(
+        &mut self,
+        target: Option<&crate::types::MdoRef>,
+        members: &[(TextRange, String)],
+    ) {
+        if self.graph_only {
+            return;
+        }
+        let (references, issues) = self.scope.metadata_cast_member_references(target, members);
+        self.source_map.record_metadata_columns(references, issues);
+    }
+
+    /// Records the enumeration value `ЗНАЧЕНИЕ` names, or an issue when it is not established.
+    fn record_enum_value(&mut self, enum_name: &str, value_name: &str, range: TextRange) {
+        use crate::metadata_reference::{
+            MetadataReference, MetadataReferenceIssue, MetadataReferenceIssueKind,
+        };
+
+        if self.graph_only {
+            return;
+        }
+        let owner_kind = bsl_metadata::MdoType::Enum;
+        let declared = self
+            .resolver
+            .and_then(|r| r.resolve_metadata_object(owner_kind, enum_name))
+            .and_then(|object| object.find_enum_value(value_name).map(|value| value.name.clone()));
+        let Some(name) = declared else {
+            let reason = MetadataReferenceIssueKind::Unresolved;
+            self.source_map.record_metadata_columns(
+                Vec::new(),
+                vec![MetadataReferenceIssue { range, reason }],
+            );
+            return;
+        };
+        self.source_map.record_metadata_reference(MetadataReference {
+            range,
+            owner_kind,
+            owner_name: enum_name.to_string(),
+            members: vec![bsl_metadata::declaration_identity::DeclarationSegment {
+                kind: "EnumValue".into(),
+                name,
+            }],
+            is_expression_object_ref: false,
+        });
+    }
+
     fn lower_parameter(&mut self, node: &syntax::SyntaxNode) -> ExprHir {
         // Лексер SDBL склеивает `&` с именем в один токен, поэтому имя не
         // является токеном-именем и берётся из текста токена без ведущего
@@ -773,6 +837,10 @@ impl LoweringContext<'_> {
                 } else {
                     true
                 };
+
+                if mdo_type == bsl_metadata::MdoType::Enum && !is_empty_ref {
+                    self.record_enum_value(object_name, value_name, *range);
+                }
 
                 // An enumeration that lists no values at all is not proof that it has none, so only a
                 // non-empty list can show a value to be absent; a catalog or chart is proven by
