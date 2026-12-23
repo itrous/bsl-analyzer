@@ -528,9 +528,10 @@ fn assignment_or_call(p: &mut Parser) -> bool {
     let errors = p.error_checkpoint();
     let at_torn_tail = p.at_torn_tail();
 
-    let is_valid_stmt = expressions::postfix_expression_for_assignment(p)
+    let end = expressions::postfix_expression_for_assignment(p);
+    let is_valid_stmt = end == expressions::PostfixEnd::Call
         // The rest of an expression begun inside the block, see `statement`.
-        || (at_torn_tail && p.prev_significant() == Some(T![RBracket]));
+        || (at_torn_tail && end == expressions::PostfixEnd::Index);
 
     if p.eat(T![Eq]) {
         expressions::expression(p);

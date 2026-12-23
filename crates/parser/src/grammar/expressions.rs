@@ -24,11 +24,18 @@ const CROSS_LINE_PROPERTY_NAME_TOKENS: TokenSet = TokenSet::new(&[
     T![KwNew],
 ]);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PostfixEnd {
+    Call,
+    Index,
+    Other,
+}
+
 pub fn expression(p: &mut Parser) {
     p.nested(or_expr);
 }
 
-pub fn postfix_expression_for_assignment(p: &mut Parser) -> bool {
+pub(super) fn postfix_expression_for_assignment(p: &mut Parser) -> PostfixEnd {
     postfix_expr_with_call_info(p)
 }
 
@@ -184,14 +191,14 @@ fn postfix_expr(p: &mut Parser) {
 /// placement under which `а.б[0].в` binds left to right as written.
 ///
 /// Provenance: `docs/legal/bsl-clean-room-slice-b3.md`, finding D10.
-fn postfix_expr_with_call_info(p: &mut Parser) -> bool {
+fn postfix_expr_with_call_info(p: &mut Parser) -> PostfixEnd {
     let start = p.token_pos();
     let mut postfix_after_constructor = p.at(T![KwNew]);
     let Some(mut lhs) = primary_expr(p) else {
-        return false;
+        return PostfixEnd::Other;
     };
 
-    let mut is_valid_statement = false;
+    let mut end = PostfixEnd::Other;
 
     loop {
         p.check_iteration_limit();
@@ -232,7 +239,7 @@ fn postfix_expr_with_call_info(p: &mut Parser) -> bool {
                 if at_property_name && !is_orphaned_declaration {
                     p.bump();
                     lhs = m.complete(p, NodeKind::FieldExpr);
-                    is_valid_statement = false;
+                    end = PostfixEnd::Other;
                 } else {
                     p.error_custom_no_bump("ожидалось имя свойства после '.'");
                     m.complete(p, NodeKind::FieldExpr);
@@ -249,14 +256,14 @@ fn postfix_expr_with_call_info(p: &mut Parser) -> bool {
                 });
                 p.expect(T![RBracket]);
                 lhs = m.complete(p, NodeKind::IndexExpr);
-                is_valid_statement = false;
+                end = PostfixEnd::Index;
             }
             Some(T![LParen]) => {
                 let m = lhs.precede(p);
                 postfix_after_constructor = false;
                 arg_list(p);
                 lhs = m.complete(p, NodeKind::CallExpr);
-                is_valid_statement = true;
+                end = PostfixEnd::Call;
             }
             Some(
                 T![PreInsert]
@@ -271,8 +278,8 @@ fn postfix_expr_with_call_info(p: &mut Parser) -> bool {
         }
     }
 
-    p.note_chain_end(start, is_valid_statement);
-    is_valid_statement
+    p.note_chain_end(start, end == PostfixEnd::Call);
+    end
 }
 
 fn primary_expr(p: &mut Parser) -> Option<CompletedMarker> {
