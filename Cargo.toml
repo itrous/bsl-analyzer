@@ -138,7 +138,7 @@ walkdir = "2.4"
 ignore = "0.4"
 globset = "0.4"
 spellbook = "0.4"
-notify = "6.1"
+notify = "9.0"
 camino = "1.1"
 rust-stemmers = "1.2"
 

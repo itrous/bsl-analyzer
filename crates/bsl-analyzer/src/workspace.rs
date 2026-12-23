@@ -2817,7 +2817,7 @@ mod compatibility_mode_tests {
                 let Ok(msg) =
                     state.loader_receiver.recv_timeout(std::time::Duration::from_millis(200))
                 else {
-                    break;
+                    continue;
                 };
                 if matches!(
                     msg,
