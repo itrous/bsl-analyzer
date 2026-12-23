@@ -461,7 +461,7 @@ pub(crate) const SDBL_DISPATCH: &[(DiagnosticCode, crate::sdbl_utils::SdblDispat
 ];
 
 fn collect_sdbl_hir_single_pass(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
-    use crate::sdbl_utils::{build_line_index_shared, sdbl_query_pairs, SdblPositionMapper};
+    use crate::sdbl_utils::{build_line_index_shared, SdblPositionMapper};
 
     let enabled: Vec<_> =
         SDBL_DISPATCH.iter().filter(|(code, _)| !ctx.is_disabled_with_metadata(*code)).collect();
@@ -486,10 +486,13 @@ fn collect_sdbl_hir_single_pass(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
         .then(|| ctx.parse().syntax_node());
 
     let mut diagnostics = Vec::new();
+    let mut file_cache = crate::sdbl_utils::SdblFileCache::default();
 
-    for (sdbl_package, query_info) in sdbl_query_pairs(&sdbl_hirs, &sdbl_queries) {
+    for (sdbl_id, sdbl_package, query_info) in
+        crate::sdbl_utils::sdbl_query_entries(&sdbl_hirs, &sdbl_queries)
+    {
         let mapper = SdblPositionMapper::from_query_info(query_info, &bsl_source, &line_starts);
-        let mut rewritten: Option<bool> = None;
+        let mut cache = crate::sdbl_utils::SdblQueryCache::default();
 
         for hir_diag in sdbl_package.all_diagnostics() {
             if let (
@@ -511,8 +514,7 @@ fn collect_sdbl_hir_single_pass(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
                 continue;
             }
             if crate::sdbl_utils::verdict_depends_on_names(hir_diag)
-                && *rewritten
-                    .get_or_insert_with(|| crate::sdbl_utils::is_rewritten_text(ctx, query_info))
+                && cache.is_rewritten(ctx, query_info)
             {
                 continue;
             }
@@ -525,7 +527,18 @@ fn collect_sdbl_hir_single_pass(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
                     continue;
                 }
             }
-            for (_, dispatch_fn) in &enabled {
+            for (code, dispatch_fn) in &enabled {
+                if crate::sdbl_utils::suppressed_for_rule(
+                    *code,
+                    hir_diag,
+                    sdbl_id,
+                    query_info,
+                    ctx,
+                    &mut cache,
+                    &mut file_cache,
+                ) {
+                    continue;
+                }
                 dispatch_fn(
                     ctx.config,
                     hir_diag,

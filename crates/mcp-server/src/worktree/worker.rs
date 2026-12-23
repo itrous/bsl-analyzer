@@ -290,12 +290,24 @@ impl Builder<'_> {
                         _ => return true,
                     }
                 }
-                DiskFileState::Unreadable => {
+                DiskFileState::Unreadable | DiskFileState::ProtectedBinary => {
                     match base_db::read_disk_revision_with(|| opener.open(&file.path)) {
                         Ok(_) => return true,
                         Err(_) if self.control.stopped() => return false,
                         Err(error) if error.kind() == io::ErrorKind::NotFound => return true,
-                        Err(_) => {}
+                        Err(error) => {
+                            let is_protected = error.kind() == io::ErrorKind::InvalidData
+                                && opener.open(&file.path).ok().is_some_and(|mut f| {
+                                    let mut h = [0u8; 8];
+                                    std::io::Read::read_exact(&mut f, &mut h).is_ok()
+                                        && bsl_metadata::source_layout::is_protected_module_bytes(
+                                            &h,
+                                        )
+                                });
+                            if is_protected != (file.state == DiskFileState::ProtectedBinary) {
+                                return true;
+                            }
+                        }
                     }
                 }
                 DiskFileState::Deleted => {}

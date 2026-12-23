@@ -185,7 +185,10 @@ impl SessionFiles {
                 continue;
             }
             let DiskFileState::Readable { revision } = file.state else {
-                files.unreadable += usize::from(file.state == DiskFileState::Unreadable);
+                files.unreadable += usize::from(matches!(
+                    file.state,
+                    DiskFileState::Unreadable | DiskFileState::ProtectedBinary
+                ));
                 continue;
             };
             files.revisions.insert(file.path.clone(), revision);

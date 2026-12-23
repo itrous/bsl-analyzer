@@ -271,7 +271,7 @@ fn normalized_flow(body: &Body, owner: DefWithBodyId) -> Option<BodyFlow> {
 // A forward jump binds to the first label during graph construction, before
 // the solver sees any preprocessor edges. Keep the arena coordinates but
 // omit excluded alternatives from the builder's traversal in such bodies.
-fn compiled_labels(
+pub(crate) fn compiled_labels(
     body: &Body,
     owner: DefWithBodyId,
     excluded: &FxHashSet<StmtId>,

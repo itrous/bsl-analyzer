@@ -238,7 +238,13 @@ fn load_all_edt_metadata_parallel(
             let xml = stdx::read_gate::read_to_string(&item.main).ok()?;
             let mut cm = parse_common_module_from_text(&xml)?;
             if let Some(body) = item.module_file {
-                cm.set_uri(Some(relative_module_uri(path, &body)));
+                if crate::source_layout::is_protected_module_file(&body) {
+                    cm.set_uri(None);
+                    cm.set_protected(true);
+                } else {
+                    cm.set_uri(Some(relative_module_uri(path, &body)));
+                    cm.set_protected(false);
+                }
             }
             Some(cm)
         })
@@ -982,9 +988,13 @@ fn load_common_modules_parallel(
             let xml = stdx::read_gate::read_to_string(&xml_path).ok()?;
             let mut module = xml_parser::parse_common_module_xml(&xml).ok()?;
 
-            let is_protected = module_bin_path.is_some() && module_bsl_path.is_none();
+            let bsl_is_protected = module_bsl_path
+                .as_ref()
+                .is_some_and(|p| crate::source_layout::is_protected_module_file(p));
+            let is_protected =
+                bsl_is_protected || (module_bin_path.is_some() && module_bsl_path.is_none());
 
-            if let Some(found) = &module_bsl_path {
+            if let Some(found) = module_bsl_path.as_ref().filter(|_| !bsl_is_protected) {
                 let suffix = found
                     .strip_prefix(&module_dir)
                     .unwrap_or(found.as_path())
@@ -5716,5 +5726,22 @@ mod tree_source_tests {
             load_from_directory(root).unwrap().roles().len(),
             discover_role_structure(root, &bsl_conventions::RealFs).len()
         );
+
+        // Designer CommonModule whose `Ext/Module.bsl` carries V8 container magic is marked protected.
+        let cm_dir = root.join("CommonModules/Секрет/Ext");
+        std::fs::create_dir_all(&cm_dir).unwrap();
+        std::fs::write(
+            root.join("CommonModules/Секрет.xml"),
+            "<MetaDataObject xmlns='http://v8.1c.ru/8.3/MDClasses'><CommonModule uuid='10000000-0000-0000-0000-000000000009'><Properties><Name>Секрет</Name><Server>true</Server></Properties></CommonModule></MetaDataObject>",
+        )
+        .unwrap();
+        let mut payload = crate::source_layout::V8_CONTAINER_MAGIC.to_vec();
+        payload.extend_from_slice(&[1, 0, 0, 0]);
+        std::fs::write(cm_dir.join("Module.bsl"), payload).unwrap();
+        let cfg_prot = load_from_directory(root).unwrap();
+        use crate::traits::Module;
+        let cm = cfg_prot.find_common_module("Секрет").unwrap();
+        assert!(cm.is_protected());
+        assert!(cm.uri().is_none());
     }
 }
