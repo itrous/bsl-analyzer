@@ -791,6 +791,163 @@ pub fn module_cyclomatic_query<'db>(
     Arc::new(ModuleCyclomatic { methods })
 }
 
+fn sdbl_like_spans(query: &syntax::SdblQuery) -> Vec<hir::SdblLikeSpan> {
+    let Some(ast) = &query.query_ast else {
+        return Vec::new();
+    };
+    ast.syntax_node()
+        .descendants()
+        .filter(|n| n.kind() == syntax::SyntaxKind::SDBL_LIKE_EXPR)
+        .map(|node| {
+            let diag = syntax::ast_utils::tight_text_range(&node);
+            let like_kw = node
+                .children_with_tokens()
+                .filter_map(|el| el.into_token())
+                .find(|tok| {
+                    !tok.kind().is_trivia()
+                        && (tok.text().eq_ignore_ascii_case("LIKE")
+                            || stdx::case::eq_ignore_case(tok.text(), "подобно"))
+                })
+                .map(|tok| tok.text_range())
+                .unwrap_or(diag);
+            let mut children = node.children();
+            let _lhs = children.next();
+            let pattern = children
+                .next()
+                .map(|pat| syntax::ast_utils::tight_text_range(&pat))
+                .unwrap_or(like_kw);
+            hir::SdblLikeSpan {
+                diag_range: (u32::from(diag.start()), u32::from(diag.end())),
+                like_kw_range: (u32::from(like_kw.start()), u32::from(like_kw.end())),
+                pattern_range: (u32::from(pattern.start()), u32::from(pattern.end())),
+            }
+        })
+        .collect()
+}
+
+/// Memoised per-owner query-text flow facts so `file_diagnostics_result`, `apply_extension_merge`,
+/// and `diagnostics_completeness` share one CFG solve per owner per revision.
+///
+/// Reads query literals directly from `owner`'s `Body::sdbl_exprs()` instead of scanning the
+/// whole file's `all_sdbl`, keeping work O(owner literals) and independent of unrelated methods.
+fn compute_query_literal_flow_facts<'db>(
+    db: &'db dyn RootDatabase,
+    file_id: vfs::FileId,
+    owner: hir::DefWithBodyId,
+    effective: Option<hir::EffectiveModuleId<'db>>,
+    weaving: Option<hir::WeavingModuleId<'db>>,
+) -> Option<Arc<FxHashMap<hir::ExprId, hir::QueryLiteralFlowFacts>>> {
+    let body = if let Some(eid) = effective {
+        let bodies = hir::module_bodies_effective(db, eid);
+        match owner {
+            hir::DefWithBodyId::Method(local_id) => bodies.body_arc(local_id).cloned(),
+            hir::DefWithBodyId::ModuleCode => bodies.module_code_arc().cloned(),
+        }?
+    } else if weaving.is_some() {
+        let bodies = db.module_bodies(ModuleId::new(file_id));
+        match owner {
+            hir::DefWithBodyId::Method(local_id) => bodies.body_arc(local_id).cloned(),
+            hir::DefWithBodyId::ModuleCode => bodies.module_code_arc().cloned(),
+        }?
+    } else {
+        let bodies = db.module_bodies_ref(ModuleId::new(file_id));
+        match owner {
+            hir::DefWithBodyId::Method(local_id) => bodies.body_arc(local_id).cloned(),
+            hir::DefWithBodyId::ModuleCode => bodies.module_code_arc().cloned(),
+        }?
+    };
+
+    let lit_owned: Vec<(hir::ExprId, &str, Vec<hir::SdblLikeSpan>)> = body
+        .sdbl_exprs()
+        .map(|(expr_id, _, query)| (expr_id, query.query_text.as_str(), sdbl_like_spans(query)))
+        .collect();
+    if lit_owned.is_empty() {
+        return Some(Arc::new(FxHashMap::default()));
+    }
+    let literals: Vec<(hir::ExprId, &str, &[hir::SdblLikeSpan])> =
+        lit_owned.iter().map(|(id, text, spans)| (*id, *text, spans.as_slice())).collect();
+
+    let (flow, infer) = if let Some(eid) = effective {
+        let infer = hir::infer_effective_owner(db, eid, owner, &body);
+        let flow = hir::BodyFlow::detached(
+            Arc::clone(&body),
+            matches!(owner, hir::DefWithBodyId::Method(_)),
+        );
+        (flow, infer)
+    } else if let Some(wid) = weaving {
+        let infer = hir::infer_weaving_owner(db, wid, owner, &body);
+        let flow = hir::BodyFlow::detached(
+            Arc::clone(&body),
+            matches!(owner, hir::DefWithBodyId::Method(_)),
+        );
+        (flow, infer)
+    } else {
+        let infer = hir::infer_owner(db, file_id, owner);
+        let flow = match owner {
+            hir::DefWithBodyId::Method(local_id) => {
+                let method_id = hir::MethodId { module: ModuleId::new(file_id), local_id };
+                hir::BodyFlow::for_method(db, hir::MethodIdInput::new(db, method_id), &body)
+            }
+            hir::DefWithBodyId::ModuleCode => hir::BodyFlow::for_module_code(db, file_id, &body),
+        };
+        (flow, infer)
+    };
+
+    let symbols = match effective {
+        Some(eid) => hir::symbol_tree_effective(db, eid),
+        None => db.symbol_tree(ModuleId::new(file_id)),
+    };
+    let base_symbols = weaving.map(|wid| db.symbol_tree(ModuleId::new(wid.base_file(db))));
+
+    let mut referenced_module_vars: FxHashSet<String> = FxHashSet::default();
+    for (_, expr) in flow.body().exprs_iter() {
+        if let hir::Expr::Path(name) = expr {
+            let is_mod_var = symbols.find_variable(name).is_some()
+                || base_symbols.as_ref().is_some_and(|b| b.find_variable(name).is_some());
+            if is_mod_var {
+                referenced_module_vars.insert(stdx::case::fold_lower_per_char(name.as_str()));
+            }
+        }
+    }
+
+    hir::query_literal_flow_facts(
+        db,
+        &flow,
+        &infer,
+        matches!(owner, hir::DefWithBodyId::Method(_)),
+        &referenced_module_vars,
+        &literals,
+    )
+    .map(Arc::new)
+}
+
+#[salsa::tracked(lru = 512, returns(clone))]
+pub fn query_literal_flow_facts_standalone_query<'db>(
+    db: &'db dyn RootDatabase,
+    file_id_input: FileIdInput<'db>,
+    owner: hir::DefWithBodyId,
+) -> Option<Arc<FxHashMap<hir::ExprId, hir::QueryLiteralFlowFacts>>> {
+    compute_query_literal_flow_facts(db, file_id_input.file_id(db), owner, None, None)
+}
+
+#[salsa::tracked(lru = 512, returns(clone))]
+pub fn query_literal_flow_facts_weaving_query<'db>(
+    db: &'db dyn RootDatabase,
+    wid: hir::WeavingModuleId<'db>,
+    owner: hir::DefWithBodyId,
+) -> Option<Arc<FxHashMap<hir::ExprId, hir::QueryLiteralFlowFacts>>> {
+    compute_query_literal_flow_facts(db, wid.ext_file(db), owner, None, Some(wid))
+}
+
+#[salsa::tracked(lru = 512, returns(clone))]
+pub fn query_literal_flow_facts_effective_query<'db>(
+    db: &'db dyn RootDatabase,
+    eid: hir::EffectiveModuleId<'db>,
+    owner: hir::DefWithBodyId,
+) -> Option<Arc<FxHashMap<hir::ExprId, hir::QueryLiteralFlowFacts>>> {
+    compute_query_literal_flow_facts(db, eid.ext_file(db), owner, Some(eid), None)
+}
+
 /// Methods that call themselves, directly or through other methods of the
 /// same module. Derived from the call summary, whose edges carry positions,
 /// but position-free itself: an edit that moves calls without changing them

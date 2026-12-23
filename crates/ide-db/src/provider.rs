@@ -580,6 +580,17 @@ pub trait AnalysisProvider {
         Arc::from(Vec::new())
     }
 
+    /// Flow-sensitive query literal facts (query-object attestation and template rewrite status)
+    /// computed over the body's CFG and inferred receiver types. Returns `None` if the CFG solver
+    /// exhausted its budget or failed to converge.
+    fn query_literal_flow_facts(
+        &self,
+        _file_id: FileId,
+        _owner: DefWithBodyId,
+    ) -> Option<Arc<rustc_hash::FxHashMap<hir::ExprId, hir::QueryLiteralFlowFacts>>> {
+        Some(Arc::default())
+    }
+
     fn arg_diagnostics_of(
         &self,
         _file_id: FileId,

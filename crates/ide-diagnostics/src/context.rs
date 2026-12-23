@@ -529,6 +529,13 @@ impl<'a> AnalysisContext<'a> {
         self.query(|p| p.executed_query_texts(method_id))
     }
 
+    pub fn query_literal_flow_facts(
+        &self,
+        owner: hir::DefWithBodyId,
+    ) -> Option<Arc<rustc_hash::FxHashMap<hir::ExprId, hir::QueryLiteralFlowFacts>>> {
+        self.query(|p| p.query_literal_flow_facts(self.file_id, owner))
+    }
+
     pub fn resolve_vfs_path(
         &self,
         source_root_id: base_db::SourceRootId,
