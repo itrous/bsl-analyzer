@@ -600,6 +600,8 @@ pub struct FieldHir {
 
     pub raw_name: Option<Name>,
 
+    pub raw_name_range: Option<TextRange>,
+
     pub ty: SdblType,
 
     pub is_asterisk: bool,

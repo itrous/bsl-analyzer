@@ -1626,7 +1626,7 @@ fn build_sweep_pool() -> rayon::ThreadPool {
 #[cfg(test)]
 pub(super) mod sweep_probe {
     use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::{Arc, Mutex, OnceLock};
     use std::thread::ThreadId;
 
     #[derive(Default, Clone)]
@@ -1647,9 +1647,12 @@ pub(super) mod sweep_probe {
         deep_trims: Vec<usize>,
         /// Run once, when the build of the fold asks about its first file: the only
         /// point at which a test can act between the start of the build and its
-        /// per-file work.
-        at_fold_file: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+        /// per-file work. The lock is held while the action runs, see
+        /// [`fold_file_asked`].
+        at_fold_file: Option<Arc<Mutex<Option<FoldFileAction>>>>,
     }
+
+    type FoldFileAction = Box<dyn FnOnce() + Send>;
 
     fn observed() -> &'static Mutex<HashMap<ThreadId, Observed>> {
         static OBSERVED: OnceLock<Mutex<HashMap<ThreadId, Observed>>> = OnceLock::new();
@@ -1683,9 +1686,16 @@ pub(super) mod sweep_probe {
 
     /// Called where the build of the fold asks whether to go on to its next file — on a
     /// pool worker, which has to be told which sweep it belongs to.
+    ///
+    /// The workers ask at the same time, and only one of them runs the action. The others
+    /// wait here until it is over: let through, they would get the answer from before the
+    /// action and read their files, as if the test had acted after the per-file work.
     pub(super) fn fold_file_asked(origin: ThreadId) {
-        let action = with_entry(origin, |entry| entry.at_fold_file.take());
-        if let Some(action) = action {
+        let Some(slot) = with_entry(origin, |entry| entry.at_fold_file.clone()) else {
+            return;
+        };
+        let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(action) = slot.take() {
             action();
         }
     }
@@ -1723,8 +1733,11 @@ pub(super) mod sweep_probe {
             with_entry(self.origin, |entry| entry.deep_trims.clone())
         }
 
-        pub(crate) fn at_fold_file(&self, action: impl Fn() + Send + Sync + 'static) {
-            with_entry(self.origin, |entry| entry.at_fold_file = Some(std::sync::Arc::new(action)));
+        pub(crate) fn at_fold_file(&self, action: impl FnOnce() + Send + 'static) {
+            let action: FoldFileAction = Box::new(action);
+            with_entry(self.origin, |entry| {
+                entry.at_fold_file = Some(Arc::new(Mutex::new(Some(action))));
+            });
         }
     }
 
