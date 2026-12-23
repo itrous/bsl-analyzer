@@ -2950,6 +2950,9 @@ fn catch_up_straddled_candidate(
             return Ok(None);
         }
         if !universe.clean() {
+            // A file that stays unreadable would refuse every resume, while a full build
+            // publishes over it and marks the graph `force_stale`.
+            pending.resumable = false;
             return Ok(None);
         }
         let Some(fingerprint) = super::scan::fingerprint_of_project(&universe.stats, &project)
@@ -6342,6 +6345,52 @@ mod tests {
         };
         assert_eq!(failure.reason, LoadFailureReason::TransientRefusal);
         assert_the_next_build_publishes(root, &graph);
+        hub.shutdown();
+    }
+
+    /// A file nobody can read may stay so for good. A full build publishes over it, so a
+    /// catch-up that met one must not hold the graph back until it opens.
+    #[cfg(unix)]
+    #[test]
+    fn a_full_catch_up_over_an_unreadable_file_drops_its_candidate() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        sample_workspace(root);
+        write_common_module(root, "Закрытый", true, "Процедура Скрытая() Экспорт\nКонецПроцедуры");
+        let closed = root.join("CommonModules/Закрытый/Ext/Module.bsl");
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&closed).is_ok() {
+            // Permissions do not bind this user (UID 0): the input cannot exist.
+            return;
+        }
+        let hub = crate::graph::test_support::workspace_hub(root);
+        assert!(hub.wait_until_watching());
+        let edit_once = std::sync::atomic::AtomicBool::new(false);
+        let hook_hub = hub.clone();
+        let hook_root = root.to_path_buf();
+        let graph = GraphState::for_workspace(root.to_path_buf()).with_change_hub(hub.clone());
+        graph.set_build_candidate_hook_for_test(Arc::new(move |graph| {
+            if edit_once.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let before = graph.observation();
+            // One event: a second one landing in the next build would straddle it as well.
+            crate::graph::test_support::replace(
+                &hook_root,
+                "CommonModules/Сервер/Ext/Module.bsl",
+                "&НаСервере\nФункция Считать() Экспорт\nВозврат 2;\nКонецФункции",
+            );
+            crate::graph::test_support::wait_for_hub_seq_above(&hook_hub, before);
+        }));
+
+        let failure = match build_and_publish_graph_file(root, 1, &graph, None) {
+            Ok(_) => panic!("the build straddled the edit and cannot publish"),
+            Err(failure) => failure,
+        };
+        assert_eq!(failure.reason, LoadFailureReason::TransientRefusal);
+        assert_the_next_build_publishes(root, &graph);
+        assert_eq!(meta_string(&graph_db_path(root), "force_stale"), "1");
         hub.shutdown();
     }
 
