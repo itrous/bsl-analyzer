@@ -7933,6 +7933,9 @@ mod tests {
             (canonical(&workspace.join("ext-a")), true),
             (canonical(&workspace.join("ext-b")), true),
             (canonical(&workspace), false),
+            // Existing `<workspace>/src` is watched non-recursively while external auto-discovery
+            // is enabled so creating `src/epf` or `src/erf` is observed live.
+            (canonical(&workspace.join("src")), false),
         ];
         expected.sort();
         assert_eq!(

@@ -1656,7 +1656,7 @@ impl HubInner {
                             else {
                                 continue;
                             };
-                            if obj_name.is_empty() || obj_name.starts_with('.') {
+                            if obj_name.is_empty() || obj_name.as_bytes()[0] == b'.' {
                                 continue;
                             }
                             push_nr(obj_dir.clone(), rewatch);
@@ -1815,7 +1815,7 @@ impl HubInner {
                         .is_some()
                     {
                         scan_external_collection(path, &mut paths, &mut rewatch);
-                    } else if !name.is_empty() && !name.starts_with('.') {
+                    } else if !name.is_empty() && name.as_bytes()[0] != b'.' {
                         // A Designer object directory (`epf/P/Tool`) appearing beside an
                         // existing `<Name>.xml` (`epf/P/Tool.xml`) completes a staged
                         // Designer external export: record the sibling `.xml` so topology
@@ -1861,7 +1861,7 @@ impl HubInner {
                     .and_then(bsl_metadata::external_object::external_collection_kind)
                     .is_some()
                     && !name.is_empty()
-                    && !name.starts_with('.')
+                    && name.as_bytes()[0] != b'.'
                 {
                     push_nr(path.clone(), &mut rewatch);
                     let names =
@@ -2163,7 +2163,7 @@ impl HubInner {
             .and_then(bsl_metadata::external_object::external_collection_kind)
             .is_some()
             && !name.is_empty()
-            && !name.starts_with('.')
+            && name.as_bytes()[0] != b'.'
         {
             // External object directory: `.../<ExternalCollection>/<Obj>`
             let names = bsl_conventions::DirTree::child_names(&bsl_conventions::RealFs, dir);
@@ -4081,74 +4081,15 @@ pub(crate) fn watch_targets_for_scoped(
     let mut targets: Vec<WatchTarget> =
         scan_roots.iter().cloned().map(WatchTarget::recursive).collect();
     targets.push(WatchTarget { path: workspace_root.to_path_buf(), recursive: false });
-    // Even when auto-discovery is disabled, watch the unnormalized parent directory of any
-    // `.../src` scan root (e.g. declared `externals = [{ path = "my_epf" }]` or `../P`
-    // normalized to `.../src`), along with its existing `Configuration/` and EDT external
-    // collection + object directories, so creating a higher-priority `Old.xml` or
-    // `ExternalReports/U/U.mdo` above `src/` is observed live.
-    let ws_canonical = std::fs::canonicalize(workspace_root).ok();
     let mut push_nr_unique = |dir: PathBuf| {
         if !targets.iter().any(|t| t.path == dir) {
             targets.push(WatchTarget { path: dir, recursive: false });
         }
     };
-    let scoped = bsl_metadata::ScopedFs::new(exclusions);
-    for scan_root in scan_roots {
-        if scan_root
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.eq_ignore_ascii_case("src"))
-        {
-            if let Some(proj_dir) = scan_root.parent() {
-                if !proj_dir.is_dir() || exclusions.is_excluded_resolved(proj_dir) {
-                    continue;
-                }
-                let Ok(proj_canonical) = std::fs::canonicalize(proj_dir) else {
-                    continue;
-                };
-                if ws_canonical.as_deref() == Some(proj_canonical.as_path()) {
-                    continue;
-                }
-                push_nr_unique(proj_dir.to_path_buf());
-                if let Some(cfg_dir) = bsl_conventions::find_child_ci_in(
-                    &scoped,
-                    proj_dir,
-                    bsl_conventions::ConventionalName::Configuration.canonical(),
-                )
-                .filter(|d| {
-                    d.is_dir()
-                        && !exclusions.is_excluded_resolved(d)
-                        && std::fs::canonicalize(d).is_ok_and(|c| c.starts_with(&proj_canonical))
-                }) {
-                    push_nr_unique(cfg_dir);
-                }
-                use bsl_conventions::DirTree as _;
-                for entry in scoped.entries(proj_dir) {
-                    if !entry.is_dir() || exclusions.is_excluded_resolved(&entry.path) {
-                        continue;
-                    }
-                    let Some(col_name) = entry.path.file_name().and_then(|n| n.to_str()) else {
-                        continue;
-                    };
-                    if bsl_metadata::external_object::external_collection_kind(col_name).is_none()
-                        || !std::fs::canonicalize(&entry.path)
-                            .is_ok_and(|c| c.starts_with(&proj_canonical))
-                    {
-                        continue;
-                    }
-                    push_nr_unique(entry.path.clone());
-                    for obj in scoped.entries(&entry.path) {
-                        if obj.is_dir()
-                            && !exclusions.is_excluded_resolved(&obj.path)
-                            && std::fs::canonicalize(&obj.path)
-                                .is_ok_and(|c| c.starts_with(&proj_canonical))
-                        {
-                            push_nr_unique(obj.path);
-                        }
-                    }
-                }
-            }
-        }
+    for dir in
+        project_model::unnormalized_src_watch_dirs_scoped(workspace_root, scan_roots, exclusions)
+    {
+        push_nr_unique(dir);
     }
     if auto_discover_extensions {
         for dt_inf in
@@ -4671,7 +4612,8 @@ impl Poller {
                                             else {
                                                 continue;
                                             };
-                                            if obj_name.is_empty() || obj_name.starts_with('.') {
+                                            if obj_name.is_empty() || obj_name.as_bytes()[0] == b'.'
+                                            {
                                                 continue;
                                             }
                                             let names = bsl_conventions::DirTree::child_names(

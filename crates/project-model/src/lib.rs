@@ -3969,6 +3969,82 @@ pub fn is_workspace_project_input_path(
             .is_some_and(|(a, b)| a == b)
 }
 
+/// Existing unnormalized project parent directories of any `.../src` scan roots
+/// (e.g. declared `externals = [{ path = "my_epf" }]` or `../P` normalized to `.../src`),
+/// together with their existing `Configuration/` and EDT external collection + object
+/// subdirectories, so creating a higher-priority descriptor above `src/` is observed live.
+pub fn unnormalized_src_watch_dirs_scoped(
+    workspace_root: &Path,
+    scan_roots: &[PathBuf],
+    exclusions: &ExcludedPaths,
+) -> Vec<PathBuf> {
+    let ws_canonical = std::fs::canonicalize(workspace_root).ok();
+    let scoped = bsl_metadata::ScopedFs::new(exclusions);
+    let mut dirs = Vec::new();
+    let mut push_unique = |dir: PathBuf| {
+        if !dirs.iter().any(|d| d == &dir) {
+            dirs.push(dir);
+        }
+    };
+    for scan_root in scan_roots {
+        if !scan_root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("src"))
+        {
+            continue;
+        }
+        let Some(proj_dir) = scan_root.parent() else { continue };
+        if !proj_dir.is_dir() || exclusions.is_excluded_resolved(proj_dir) {
+            continue;
+        }
+        let Ok(proj_canonical) = std::fs::canonicalize(proj_dir) else {
+            continue;
+        };
+        if ws_canonical.as_deref() == Some(proj_canonical.as_path()) {
+            continue;
+        }
+        push_unique(proj_dir.to_path_buf());
+        if let Some(cfg_dir) = bsl_conventions::find_child_ci_in(
+            &scoped,
+            proj_dir,
+            bsl_conventions::ConventionalName::Configuration.canonical(),
+        )
+        .filter(|d| {
+            d.is_dir()
+                && !exclusions.is_excluded_resolved(d)
+                && std::fs::canonicalize(d).is_ok_and(|c| c.starts_with(&proj_canonical))
+        }) {
+            push_unique(cfg_dir);
+        }
+        use bsl_conventions::DirTree as _;
+        for entry in scoped.entries(proj_dir) {
+            if !entry.is_dir() || exclusions.is_excluded_resolved(&entry.path) {
+                continue;
+            }
+            let Some(col_name) = entry.path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if bsl_metadata::external_object::external_collection_kind(col_name).is_none()
+                || !std::fs::canonicalize(&entry.path).is_ok_and(|c| c.starts_with(&proj_canonical))
+            {
+                continue;
+            }
+            push_unique(entry.path.clone());
+            for obj in scoped.entries(&entry.path) {
+                if obj.is_dir()
+                    && !exclusions.is_excluded_resolved(&obj.path)
+                    && std::fs::canonicalize(&obj.path)
+                        .is_ok_and(|c| c.starts_with(&proj_canonical))
+                {
+                    push_unique(obj.path);
+                }
+            }
+        }
+    }
+    dirs
+}
+
 /// Existing sibling EDT search parents, sibling directories, `DT-INF`, `src`,
 /// `Configuration`, and workspace `src/` directories for `scan_roots`. Returns ONLY
 /// directories that actually exist on disk (so native directory watchers never fail
