@@ -27,8 +27,6 @@ pub fn collect_metadata_diagnostics(ctx: &DiagnosticsContext) -> Vec<Diagnostic>
         return Vec::new();
     }
 
-    let module_bodies = ctx.module_bodies();
-
     let mut diagnostics = Vec::new();
 
     let metadata = ctx.module_metadata();
@@ -54,8 +52,11 @@ pub fn collect_metadata_diagnostics(ctx: &DiagnosticsContext) -> Vec<Diagnostic>
 
     diagnostics.extend(handlers::common_module_name_words::from_metadata(metadata_ref, ctx));
 
-    for var in module_bodies.module_vars() {
-        if var.is_export {
+    if metadata.module_type != bsl_metadata::ModuleType::FormModule {
+        for var in ctx.module_bodies().module_vars() {
+            if !var.is_export {
+                continue;
+            }
             if let Some(diag) = handlers::export_variables::from_hir(&var.name, var.range, ctx) {
                 diagnostics.push(diag);
             }

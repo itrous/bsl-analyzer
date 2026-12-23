@@ -8,6 +8,8 @@ use std::ops::Deref;
 pub enum DiagnosticsIncompleteReason {
     /// The semantic projection of notification registrations hit its work limit.
     NotifyProjection,
+    /// Query-text flow analysis for `IncorrectUseLikeInQuery` hit its work/iteration limit.
+    QueryTextFlow,
 }
 
 /// Whether all enabled diagnostic rules contributed to the file's result.

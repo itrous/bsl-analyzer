@@ -2,6 +2,8 @@ mod control_flow;
 mod diagnostics;
 mod expr;
 
+pub use expr::parse_placeholder as parse_str_template_placeholder;
+
 mod platform_helpers;
 pub(crate) mod preproc;
 mod query_fragment;

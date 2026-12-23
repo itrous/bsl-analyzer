@@ -64,6 +64,34 @@ impl FrozenFilePaths {
         Self { forward: Arc::new(forward), reverse: Arc::new(reverse), ..Self::default() }
     }
 
+    /// Include closed `BSL_SOURCE_ROOT` entries registered directly in Salsa without VFS
+    /// text (e.g. `ProtectedBinary` / `Unreadable` modules) so pull `workspace/diagnostic`
+    /// can emit empty reports that clear stale client diagnostics on standalone servers.
+    pub fn with_unread_database_bsl(mut self, db: &ide::RootDatabaseImpl) -> Self {
+        let Some(input) = db.try_source_root_input(base_db::BSL_SOURCE_ROOT) else {
+            return self;
+        };
+        let root = input.root(db);
+        let mut extras: Vec<(FileId, PathBuf)> = Vec::new();
+        for file_id in root.file_set().iter() {
+            if self.reverse.contains_key(&file_id) || !db.file_is_unread(file_id) {
+                continue;
+            }
+            if let Some(path) = root.file_set().path_for_file(&file_id) {
+                extras.push((file_id, path.as_path().to_path_buf()));
+            }
+        }
+        if !extras.is_empty() {
+            let forward = Arc::make_mut(&mut self.forward);
+            let reverse = Arc::make_mut(&mut self.reverse);
+            for (file_id, path) in extras {
+                forward.entry(path.clone()).or_insert(file_id);
+                reverse.insert(file_id, path);
+            }
+        }
+        self
+    }
+
     /// Adds the exact URI spellings of open documents without changing their canonical paths.
     pub fn with_open_uri_ids(mut self, bindings: impl IntoIterator<Item = (Url, FileId)>) -> Self {
         let mut open_uris = FxHashMap::default();

@@ -767,7 +767,7 @@ jobs:
             done
             return "$missing"
           }
-          run_tests -p bsl-search --lib -- lifecycle
+          run_tests -p bsl-search --lib -- lifecycle a_backslash_spelled_key_resets_the_store_on_the_next_open
           run_tests -p bsl-search -- engine::tests::workspace_constructor_publish_fence engine::tests::embedding_publish_fence
 
   windows-mcp:
@@ -847,6 +847,9 @@ jobs:
             broker::transport::
             broker::daemon::shared_tests::
             broker::daemon::idle_boundary_tests::
+            broker::proxy::windows_lifetime_tests::
+            broker::proxy::windows_spawn::
+            stale_lease_on_an_absent_volume_is_kept
           )
           run_tests -p mcp-server --lib -- "${mcp_server_filters[@]}"
       - name: MCP transports, broker and baselines
@@ -1082,6 +1085,7 @@ jobs:
             diagnostics_keep_wire_version_and_reject_results_from_before_an_edit
             diagnostics_cancelled_by_writer_requeue_only_current_open_version
             g1_origin_guard_
+            own_staging_preserves_destination_creation_time_before_checkpoint_and_replace
             resolve_subsystem_for_file_matches_merged_visible_configuration
           )
           run_tests -p bsl-analyzer --test shared_workspace_backend
@@ -1275,6 +1279,22 @@ jobs:
             return "$missing"
           }
           run_tests -p ide-host-core --lib -- workspace:: worktree::tests:: editor_view_builds_configuration_from_owner_inputs_and_refreshes_xml
+          # Compiled only on Windows, so no Linux leg runs them.
+          windows_only_filters=(
+            native_report_matches_canonical_windows_files_without_a_suffix_fallback
+            extended_unc_prefix_is_preserved_without_reinterpreting_its_components
+            a_verbatim_lookup_finds_a_plainly_spelled_key
+            intern_configuration_path_is_case_insensitive_on_windows
+            intern_configuration_path_strips_extended_prefix_on_windows
+            ordinary_fingerprint_matches_mixed_native_separators
+            patterns_ignore_case_on_windows
+            a_reader_that_met_a_pause_after_its_open_holds_nothing_against_an_exclusive_writer
+            a_listing_and_a_stat_do_not_collide_with_an_exclusive_writer_but_a_read_does
+            a_verbatim_file_path_is_still_inside_the_workdir
+            an_excluded_v8_import_directory_can_be_deleted_and_recreated_on_windows
+            every_windows_spelling_of_a_root_is_stripped
+          )
+          run_tests -p stdx -p vcs -p vfs-notify -p base-db -p hir-def -p ide-db --lib -- "${windows_only_filters[@]}"
 
   windows-build:
     name: Windows build artifacts

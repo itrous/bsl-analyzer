@@ -27,8 +27,11 @@ use bsl_types::intern::TypeKernelDb;
 use bsl_types::kind::TypeKind;
 
 fn setup(source: &str) -> (RootDatabaseImpl, FileId) {
-    let fixture =
-        Fixture::parse(&format!("//- /project/CommonModules/Caller/Ext/Module.bsl\n{source}"));
+    setup_at("CommonModules/Caller/Ext/Module.bsl", source)
+}
+
+fn setup_at(path: &str, source: &str) -> (RootDatabaseImpl, FileId) {
+    let fixture = Fixture::parse(&format!("//- /project/{path}\n{source}"));
     let mut db = RootDatabaseImpl::new();
     // Without a configuration root the application-module exports are unknown, not empty.
     db.set_all_config_paths(vec![(None, "/project".into())], None);
@@ -929,4 +932,287 @@ fn a_write_on_the_read_statement_itself_kills_the_proof() {
             assert!(facts.is_empty(), "{src:?} {facts:?}");
         }
     }
+}
+
+#[test]
+fn single_query_keeps_every_preprocessor_path() {
+    let src = "Процедура П(О)
+    Фраза = Строка(ТипЗнч(О));
+#Если Сервер Тогда
+    Фраза = О;
+#КонецЕсли
+    Итог = Фраза;
+КонецПроцедуры
+";
+    let (db, file_id) = setup_at("Ext/ManagedApplicationModule.bsl", src);
+    let mid = method(&db, file_id, "П");
+    let input = MethodIdInput::new(&db, mid);
+    let body = db.method_body_ref(input);
+    let read = assigned_value(body, "Итог");
+    assert_eq!(
+        hir_ty::value_origin::value_origin_of(
+            &db,
+            file_id,
+            DefWithBodyId::Method(mid.local_id),
+            read
+        ),
+        OTHER
+    );
+}
+
+#[test]
+fn single_query_keeps_proven_by_reference_user_write() {
+    let src = "Процедура Сменить(Арг)
+    Арг = \"другое\";
+КонецПроцедуры
+Процедура П(О)
+    Имя = Строка(ТипЗнч(О));
+    Сменить(Имя);
+    Итог = Имя;
+КонецПроцедуры
+";
+    assert_eq!(origin(src), ValueOrigin::Unproven(Unproven::Rewritten));
+}
+
+#[test]
+fn single_query_keeps_norm_name_locality_for_context_case_folding() {
+    let src = "Процедура П(О)
+    Перем ΟΣ;
+    οσ = Строка(ТипЗнч(О));
+    Итог = ΟΣ;
+КонецПроцедуры
+";
+    assert_eq!(origin(src), TEXT);
+}
+
+#[test]
+fn single_query_names_do_not_follow_a_jump_to_an_excluded_label() {
+    let src = "Процедура П(О)
+    Перем Имя;
+    Имя = Строка(ТипЗнч(О));
+#Если Клиент Тогда
+    Перейти ~Цель;
+#КонецЕсли
+    Возврат;
+#Если Не Клиент Тогда
+~Цель:
+    Счет = 1;
+#Иначе
+~Цель:
+    Имя = \"другое\";
+#КонецЕсли
+    Итог = Имя;
+КонецПроцедуры
+";
+    let (db, file_id) = setup_at("Ext/ManagedApplicationModule.bsl", src);
+    let mid = method(&db, file_id, "П");
+    let input = MethodIdInput::new(&db, mid);
+    let body = db.method_body_ref(input);
+    let read = assigned_value(body, "Итог");
+    assert_eq!(
+        hir_ty::value_origin::value_origin_of(
+            &db,
+            file_id,
+            DefWithBodyId::Method(mid.local_id),
+            read
+        ),
+        OTHER
+    );
+}
+
+#[test]
+fn public_walk_constructor_resolves_locals_from_the_inference_result() {
+    for src in [
+        "Процедура П(О)
+    Имя = Строка(ТипЗнч(О));
+    Итог = Имя;
+КонецПроцедуры
+",
+        "Процедура П(О)
+    οσ = Строка(ТипЗнч(О));
+    Итог = ΟΣ;
+КонецПроцедуры
+",
+        "Процедура П(О)
+    ος = 1;
+    ΟΣ = Строка(ТипЗнч(О));
+    Итог = ΟΣ;
+КонецПроцедуры
+",
+        "Процедура П(О)
+    ΟΣ = 1;
+    ος = Строка(ТипЗнч(О));
+    Итог = ος;
+КонецПроцедуры
+",
+    ] {
+        let (db, file_id) = setup(src);
+        let mid = method(&db, file_id, "П");
+        let input = MethodIdInput::new(&db, mid);
+        let body = db.method_body_ref(input);
+        let infer = db.infer_method_ref(input);
+        let flow = hir::BodyFlow::detached(Arc::clone(body), true);
+        let read = assigned_value(body, "Итог");
+        let mut walk = hir_ty::value_origin::ValueOriginWalk::new(
+            &db,
+            &flow,
+            &infer.call_arg_bindings,
+            &infer.expr_types,
+            &infer.implicit_locals,
+        );
+        assert_eq!(walk.value_origin_on_every_path(read), TEXT, "{src}");
+        assert_eq!(origin(src), TEXT, "{src}");
+    }
+}
+
+#[test]
+fn a_by_reference_parameter_is_not_a_private_local() {
+    let src = "Процедура П(ΟΣ, Б)
+    ΟΣ = Строка(ТипЗнч(1));
+    Б = \"другое\";
+    Итог = οσ;
+КонецПроцедуры
+Процедура Вызов()
+    Х = 0;
+    П(Х, Х);
+КонецПроцедуры
+";
+    assert_ne!(origin(src), TEXT);
+    let (db, file_id) = setup(src);
+    let mid = method(&db, file_id, "П");
+    let input = MethodIdInput::new(&db, mid);
+    let body = db.method_body_ref(input);
+    let infer = db.infer_method_ref(input);
+    let flow = hir::BodyFlow::detached(Arc::clone(body), true);
+    let read = assigned_value(body, "Итог");
+    let mut walk = hir_ty::value_origin::ValueOriginWalk::new(
+        &db,
+        &flow,
+        &infer.call_arg_bindings,
+        &infer.expr_types,
+        &infer.implicit_locals,
+    );
+    assert_ne!(walk.value_origin_on_every_path(read), TEXT);
+}
+
+#[test]
+fn a_remote_server_reference_call_is_proven_rewritten() {
+    let src = "&НаСервере
+Процедура Сменить(Арг)
+    Арг = 1;
+КонецПроцедуры
+&НаКлиенте
+Процедура П(О)
+    Перем Имя;
+    Имя = Строка(ТипЗнч(О));
+    Сменить(Имя);
+    Итог = Имя;
+КонецПроцедуры
+";
+    let (db, file_id) = setup_at("CommonForms/Форма/Ext/Form/Module.bsl", src);
+    let mid = method(&db, file_id, "П");
+    let input = MethodIdInput::new(&db, mid);
+    let body = db.method_body_ref(input);
+    let read = assigned_value(body, "Итог");
+    assert_eq!(
+        hir_ty::value_origin::value_origin_of(
+            &db,
+            file_id,
+            DefWithBodyId::Method(mid.local_id),
+            read
+        ),
+        ValueOrigin::Unproven(Unproven::Rewritten)
+    );
+}
+
+#[test]
+fn a_type_rejected_call_keeps_the_argument_passing_direction() {
+    let src = "// Параметры:
+//  Арг - Строка - результат
+//  Код - Число - код
+Процедура Сменить(Арг, Знач Код) Экспорт
+    Арг = 1;
+КонецПроцедуры
+Процедура П(О)
+    Имя = Строка(ТипЗнч(О));
+    Сменить(Имя, Новый Массив);
+    Итог = Имя;
+КонецПроцедуры
+";
+    assert_eq!(origin(src), ValueOrigin::Unproven(Unproven::Rewritten));
+}
+
+#[test]
+fn an_unproven_platform_call_does_not_remove_a_possible_write() {
+    let src = "Процедура П()
+    Перем Фраза;
+    Фраза = \"Д\";
+    Р = СтрСоединить(Фраза);
+    Итог = Фраза;
+КонецПроцедуры
+";
+    let (mut db, file_id) = setup(src);
+    db.set_workspace_load_complete(false);
+    let batch = Batch::for_method(&db, file_id, "П");
+    assert!(batch.globals.is_empty());
+    let (read, facts) = batch.of_last_assignment_to("Итог");
+    assert_eq!(facts.get(&read), None);
+}
+
+#[test]
+fn a_missing_parameter_variant_does_not_prove_a_reference_write() {
+    let src = "#Если ТонкийКлиент Тогда
+Процедура Сменить(Арг)
+    Арг = 1;
+КонецПроцедуры
+#Иначе
+Процедура Сменить()
+КонецПроцедуры
+#КонецЕсли
+Процедура П(О)
+    Имя = Строка(ТипЗнч(О));
+    Сменить(Имя);
+    Итог = Имя;
+КонецПроцедуры
+";
+    let (db, file_id) = setup_at("Ext/ManagedApplicationModule.bsl", src);
+    let mid = method(&db, file_id, "П");
+    let input = MethodIdInput::new(&db, mid);
+    let body = db.method_body_ref(input);
+    let read = assigned_value(body, "Итог");
+    assert_eq!(
+        hir_ty::value_origin::value_origin_of(
+            &db,
+            file_id,
+            DefWithBodyId::Method(mid.local_id),
+            read
+        ),
+        ValueOrigin::Unproven(Unproven::RewriteDirectionUnknown)
+    );
+}
+
+#[test]
+fn public_walk_does_not_take_an_index_element_for_the_container() {
+    let src = "Процедура П()
+    οσ = Новый Массив(1);
+    οσ[0] = Строка(ТипЗнч(1));
+    Итог = ΟΣ;
+КонецПроцедуры
+";
+    let (db, file_id) = setup(src);
+    let mid = method(&db, file_id, "П");
+    let input = MethodIdInput::new(&db, mid);
+    let body = db.method_body_ref(input);
+    let infer = db.infer_method_ref(input);
+    let flow = hir::BodyFlow::detached(Arc::clone(body), true);
+    let read = assigned_value(body, "Итог");
+    let mut walk = hir_ty::value_origin::ValueOriginWalk::new(
+        &db,
+        &flow,
+        &infer.call_arg_bindings,
+        &infer.expr_types,
+        &infer.implicit_locals,
+    );
+    assert_eq!(walk.value_origin_on_every_path(read), origin(src));
+    assert_eq!(origin(src), ValueOrigin::Unproven(Unproven::OpaqueDefinition));
 }

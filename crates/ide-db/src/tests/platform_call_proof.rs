@@ -386,3 +386,65 @@ fn exception_source_effects_require_the_platform_callee() {
         assert_eq!(effect_callees(bodies.body(key).unwrap(), effects), expected);
     }
 }
+
+#[test]
+fn value_origin_keeps_a_reference_write_through_a_local_module_copy() {
+    let mut fixture = Fixture::new(
+        "Процедура Test(О)\n    М = Сервис;\n    Имя = Строка(ТипЗнч(О));\n    М.Сменить(Имя);\n    Итог = Имя;\nКонецПроцедуры",
+    );
+    fixture.module(
+        "base",
+        "Сервис",
+        false,
+        "Процедура Сменить(Арг) Экспорт\n    Арг = 1;\nКонецПроцедуры",
+    );
+    let owner = fixture.owner(fixture.caller, "Test");
+    let DefWithBodyId::Method(key) = owner else { unreachable!() };
+    let bodies = fixture.db.module_bodies(ModuleId::new(fixture.caller));
+    let body = bodies.body(key).unwrap();
+    let read = body
+        .exprs_iter()
+        .filter_map(|(id, expr)| {
+            matches!(expr, Expr::Path(name) if name.as_str() == "Имя").then_some(id)
+        })
+        .next_back()
+        .unwrap();
+    assert_eq!(
+        hir::value_origin_of(&fixture.db, fixture.caller, owner, read),
+        hir::ValueOrigin::Unproven(hir::Unproven::Rewritten)
+    );
+}
+
+#[test]
+fn value_origin_does_not_prove_a_reference_write_through_mixed_receivers() {
+    let mut fixture = Fixture::new(
+        "Процедура Test(О)\n    Если О Тогда М = Читатель; Иначе М = Сервис; КонецЕсли;\n    Имя = Строка(ТипЗнч(О));\n    М.Сменить(Имя);\n    Итог = Имя;\nКонецПроцедуры",
+    );
+    fixture.module(
+        "base",
+        "Читатель",
+        false,
+        "Процедура Сменить(Знач Арг) Экспорт\nКонецПроцедуры",
+    );
+    fixture.module(
+        "base",
+        "Сервис",
+        false,
+        "Процедура Сменить(Арг) Экспорт\n    Арг = 1;\nКонецПроцедуры",
+    );
+    let owner = fixture.owner(fixture.caller, "Test");
+    let DefWithBodyId::Method(key) = owner else { unreachable!() };
+    let bodies = fixture.db.module_bodies(ModuleId::new(fixture.caller));
+    let body = bodies.body(key).unwrap();
+    let read = body
+        .exprs_iter()
+        .filter_map(|(id, expr)| {
+            matches!(expr, Expr::Path(name) if name.as_str() == "Имя").then_some(id)
+        })
+        .next_back()
+        .unwrap();
+    assert_eq!(
+        hir::value_origin_of(&fixture.db, fixture.caller, owner, read),
+        hir::ValueOrigin::Unproven(hir::Unproven::RewriteDirectionUnknown)
+    );
+}

@@ -680,6 +680,17 @@ mod tests {
     }
 
     #[test]
+    fn a_foreign_dialect_with_a_keyword_inside_a_field_name_reports_nothing() {
+        check_diagnostics_snapshot_for(
+            r#"Процедура Тест()
+    Выборка = Служба.ExecQuery("SELECT Caption, FromDate FROM Win32_Process");
+КонецПроцедуры"#,
+            DiagnosticCode::AssignAliasFieldsInQuery,
+            expect![[r#""#]],
+        );
+    }
+
+    #[test]
     fn a_cyrillic_query_still_reports() {
         assert!(finding_count("ВЫБРАТЬ Должность, Оклад ИЗ Справочник.Сотрудники") > 0);
     }
