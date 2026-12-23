@@ -522,13 +522,17 @@ impl<'a> Parser<'a> {
                 };
                 Some(resume - self.pos)
             }
-            T![PreElsIf] | T![PreElse] | T![PreEndIf] => self
-                .open_torn_ifs
-                .iter()
-                .map(|&(end, close, _)| (end, close))
-                .chain(pending.iter().copied())
-                .find(|&(end, _)| end == at)
-                .map(|(_, close)| close + 1 - self.pos),
+            T![PreElsIf] | T![PreElse] | T![PreEndIf] => {
+                if let Some(index) = pending.iter().position(|&(end, _)| end == at) {
+                    let (_, close) = pending.remove(index);
+                    Some(close + 1 - self.pos)
+                } else {
+                    self.open_torn_ifs
+                        .iter()
+                        .find(|&&(end, _, _)| end == at)
+                        .map(|&(_, close, _)| close + 1 - self.pos)
+                }
+            }
             _ => None,
         }
     }
@@ -855,8 +859,8 @@ impl<'a> Parser<'a> {
                     n += 1;
                     continue;
                 }
-                T![Semicolon] => return false,
-                T![KwRaise] | T![KwEndProcedure] | T![KwEndFunction]
+                T![Semicolon] | T![KwRaise] => return false,
+                T![KwEndProcedure] | T![KwEndFunction]
                     if !(self.nth(n - 1) == Some(T![Dot])
                         && !self.input.a_line_break_precedes(self.pos + n)) =>
                 {
