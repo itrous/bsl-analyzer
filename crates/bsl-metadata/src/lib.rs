@@ -50,8 +50,11 @@ pub use enums::{
 pub use error::{MetadataError, Result};
 pub use event_subscription::{EventSubscription, EventSubscriptionHandler};
 pub use external_object::{
-    discover_external_object_structure, external_object_xml, load_external_object,
-    ExternalObjectKind,
+    classify_external_root_in, discover_external_object_structure, external_collection_kind,
+    external_object_module_candidates, external_object_module_path_from_descriptor,
+    external_object_owner_name_candidates, external_object_xml, is_edt_external_descriptor_path,
+    load_external_object, resolve_external_object_descriptor_in, ExternalObjectKind,
+    ExternalRootProblem,
 };
 pub use form::{
     Form, FormAdditionalColumns, FormAttribute, FormAttributeColumn, FormElement, FormElementKind,

@@ -88,8 +88,19 @@ fn db_touches_edt_root(db: &RootDatabaseImpl) -> bool {
     let snapshot = configs.snapshot(db);
     let scoped = bsl_metadata::ScopedFs::new(&snapshot.source_exclusions);
     let prepared = snapshot.prepared_roots();
-    let paths: Vec<&std::path::Path> = prepared.iter().map(|(_, p, _)| p.as_path()).collect();
-    bsl_metadata::source_layout::any_root_is_edt(&paths, &scoped)
+    for (_, configured, canonical) in &prepared {
+        let snapshot_format = db.inspection_root_format(configured).or_else(|| {
+            (canonical != configured).then(|| db.inspection_root_format(canonical)).flatten()
+        });
+        if let Some(fmt) = snapshot_format {
+            if bsl_metadata::source_layout::is_edt_format(fmt) {
+                return true;
+            }
+        } else if bsl_metadata::source_layout::any_root_is_edt(&[configured.as_path()], &scoped) {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn metadata_rename_preview_at(
@@ -2452,6 +2463,59 @@ mod tests {
     }
 
     #[test]
+    fn metadata_preview_allows_computed_like_pattern() {
+        let source = "Процедура Тест()\n Q = Новый Запрос(\"SELECT P.Caption FROM Catalog.Partners AS P WHERE P.Caption LIKE &Mask + \"\"%\"\"\");\nКонецПроцедуры\n";
+        let db = database(source, "", "<ObjectBelonging>Own</ObjectBelonging>", "");
+        let preview = metadata_rename_preview(&db, BASE, &target(), "Heading", 32).unwrap();
+        assert!(
+            !preview.issues.iter().any(|i| i.kind == MetadataPreviewIssueKind::InvalidQuery),
+            "{preview:#?}"
+        );
+        assert_eq!(preview.edits.len(), 2, "{preview:#?}");
+        let where_caption = TextSize::from(source.rfind("P.Caption").unwrap() as u32 + 2);
+        assert_eq!(metadata_target_at(&db, BASE, where_caption).unwrap().path, target());
+    }
+
+    #[test]
+    fn metadata_preview_keeps_working_with_compact_modulo_in_where() {
+        let source = "Процедура Тест()\n Q = Новый Запрос(\"SELECT P.Caption FROM Catalog.Partners AS P WHERE 1%2 = 0\");\nКонецПроцедуры\n";
+        let db = database(source, "", "<ObjectBelonging>Own</ObjectBelonging>", "");
+        let preview = metadata_rename_preview(&db, BASE, &target(), "Heading", 32).unwrap();
+        assert!(
+            !preview.issues.iter().any(|i| i.kind == MetadataPreviewIssueKind::IncompleteQuery),
+            "{preview:#?}"
+        );
+        assert_eq!(preview.edits.len(), 1, "{preview:#?}");
+        let caption = TextSize::from(source.find("P.Caption").unwrap() as u32 + 2);
+        assert_eq!(metadata_target_at(&db, BASE, caption).unwrap().path, target());
+    }
+
+    #[test]
+    fn metadata_rename_plan_keeps_blocking_field_like_patterns() {
+        for source in [
+            "Процедура Тест()\n Q = Новый Запрос(\"SELECT P.Caption AS Stable FROM Catalog.Partners AS P WHERE P.Caption LIKE (P.Ref).Caption\");\nКонецПроцедуры\n",
+            "Процедура Тест()\n Q = Новый Запрос(\"SELECT P.Caption AS Stable FROM Catalog.Partners AS P WHERE CAST(&Ref AS Catalog.Partners).Caption LIKE P.Caption\");\nКонецПроцедуры\n",
+        ] {
+            let db = database(source, "", "<ObjectBelonging>Own</ObjectBelonging>", "");
+            let preview = metadata_rename_preview(&db, BASE, &target(), "Heading", 64).unwrap();
+            assert!(
+                preview.issues.iter().any(|i| i.kind == MetadataPreviewIssueKind::InvalidQuery),
+                "{preview:#?}"
+            );
+            let plan = crate::metadata_rename_plan::prepare_metadata_rename_plan(
+                &db,
+                BASE,
+                &target(),
+                "Heading",
+                &plan_snapshot(&db),
+                64,
+            )
+            .unwrap();
+            assert!(!plan.can_apply(), "{plan:#?}");
+        }
+    }
+
+    #[test]
     fn metadata_preview_attests_the_query_constructor_but_not_sql_display_text() {
         let source="Процедура Тест()\n Q = Новый Запрос(\"SELECT P.Caption FROM Catalog.Partners AS P\");\n Сообщение = \"SELECT P.Caption FROM Catalog.Partners AS P\";\nКонецПроцедуры\n";
         let db = database(source, "", "<ObjectBelonging>Own</ObjectBelonging>", "");
@@ -2938,10 +3002,68 @@ mod tests {
         );
 
         // Pure EDT root: rejects explicitly too.
-        db.set_all_config_paths(vec![(None, edt_root)], None);
+        db.set_all_config_paths(vec![(None, edt_root.clone())], None);
         assert_eq!(
             metadata_rename_preview_at(&db, BASE, TextSize::from(0), "Renamed", 64),
             Err(MetadataPreviewError::UnsupportedEdtRename)
         );
+
+        // Snapshot-bound EDT detection holds even if Configuration.mdo is removed on disk afterward.
+        let cfg_mdo = edt_root.join("Configuration/Configuration.mdo");
+        add_xml(
+            &mut db,
+            FileId(109),
+            &cfg_mdo.to_string_lossy(),
+            "<mdclass:Configuration xmlns:mdclass='http://g5.1c.ru/v8/dt/metadata/mdclass' uuid='00000000-0000-0000-0000-000000000009'><name>Cfg</name></mdclass:Configuration>",
+        );
+        std::fs::remove_file(&cfg_mdo).unwrap();
+        assert_eq!(
+            metadata_rename_preview_at(&db, BASE, TextSize::from(0), "Renamed", 64),
+            Err(MetadataPreviewError::UnsupportedEdtRename)
+        );
+    }
+
+    #[test]
+    fn transitive_extension_adoption_chain_resolves_declaration_target() {
+        let mut db = database(
+            "",
+            "",
+            "<ObjectBelonging>Adopted</ObjectBelonging><ExtendedConfigurationObject>00000000-0000-0000-0000-000000000001</ExtendedConfigurationObject>",
+            "",
+        );
+        let mut snapshot = ide_db::metadata::WorkspaceConfigsSnapshot::from_paths(vec![
+            (None, fixture_path("/rename/base")),
+            (Some("Extension".into()), fixture_path("/rename/extension")),
+            (Some("B".into()), fixture_path("/rename/b")),
+        ]);
+        snapshot.closures[2] = vec![1];
+        db.set_workspace_configs_snapshot(snapshot);
+        let xml_b = declaration(
+            "Partners",
+            21,
+            22,
+            "<ObjectBelonging>Adopted</ObjectBelonging><ExtendedConfigurationObject>00000000-0000-0000-0000-00000000000b</ExtendedConfigurationObject>",
+            "",
+        );
+        add_xml(&mut db, FileId(103), "/rename/b/Catalogs/Partners.xml", &xml_b);
+        db.set_metadata_listing(
+            &fixture_path("/rename/b").to_string_lossy(),
+            ide_db::metadata::MetadataListingData {
+                entries: vec![ide_db::metadata::MdoEntry {
+                    kind: bsl_metadata::MdoType::Catalog,
+                    name: "Partners".into(),
+                    main: FileId(103),
+                    predefined: None,
+                }],
+                ..ide_db::metadata::MetadataListingData::default()
+            },
+        );
+        let target = metadata_target_at(
+            &db,
+            FileId(103),
+            TextSize::from(xml_b.find("Partners").unwrap() as u32),
+        )
+        .unwrap();
+        assert_eq!(target.identity.declaration_file, DECLARATION);
     }
 }

@@ -297,6 +297,12 @@ target therefore has no runtime symptom, so the curated entries are guarded by
 the tests over the built-in facts (`crates/bsl-platform/tests/bundled_facts.rs`),
 which fail if a target stops resolving.
 
+An entry is redundant only when every corpus the overlay meets already carries
+the fact. The built-in facts come from the 1C:EDT model and the help of an
+installed platform from its own files, so a fact that is right in the first can
+still be wrong in the second. Such an entry stays, and `bundled_facts.rs` lists
+it by name among those the built-in facts do not need.
+
 ## Method return type correction schema
 
 <!-- overlay-document -->

@@ -1,8 +1,13 @@
 use super::*;
 
-use bsl_conventions::{ConventionalName, XML_EXTENSION};
+use base_db::SourceDatabase as _;
+use bsl_conventions::ConventionalName;
 
 use bsl_metadata::inspection_sources::InspectionIdentity;
+use bsl_metadata::source_layout::{
+    inspection_container_aliases, is_common_templates_container, owner_kind_and_name_for_container,
+    role_inspection_layouts_for_format, template_inspection_layouts_for_format,
+};
 use serde_json::{json, Value};
 
 fn segment(value: &str) -> Result<&str, McpError> {
@@ -198,14 +203,19 @@ fn listing(
     category: &str,
 ) -> CallToolResult {
     let mut objects = Vec::new();
+    let mut reasons = Vec::new();
     let mut text = format!("# {category}\n\n");
     for (label, root) in roots {
-        for name in db.inspection_names(root, container) {
+        let (names, incomplete) = db.inspection_names_with_status(root, container);
+        for name in names {
             let _ = writeln!(text, "- {name} [{label}]");
             objects.push(json!({"name":name,"root_id":label}));
         }
+        if let Some(code) = incomplete {
+            reasons.push(json!({"code":code,"origin":format!("{label}:{container}")}));
+        }
     }
-    card(text, json!({"name":category,"items":objects}), vec![])
+    card(text, json!({"name":category,"items":objects}), reasons)
 }
 
 pub fn template_from_db(
@@ -221,27 +231,148 @@ pub fn template_from_db(
         return Ok(listing(db, &roots, &container, "templates"));
     };
     let name = segment(name)?;
-    let mut result = None;
+    type TemplateCard = (String, Value, Vec<Value>);
+    let mut result: Option<TemplateCard> = None;
+    let mut proved: Option<(InspectionIdentity, TemplateCard)> = None;
+    let mut extra_reasons = Vec::new();
+    let container_aliases = inspection_container_aliases(&container);
+    let template_kind =
+        if is_common_templates_container(&container) { "CommonTemplate" } else { "Template" };
     for (label, root) in &roots {
-        let Some(descriptor) =
-            db.inspection_file(root, &format!("{container}/{name}.{XML_EXTENSION}"))
-        else {
+        let is_extension = db.is_extension_root(root);
+        let active_format = db.inspection_root_format(root);
+        let root_layouts: Vec<(String, bsl_metadata::source_layout::TemplateInspectionPaths)> =
+            container_aliases
+                .iter()
+                .flat_map(|alias| {
+                    template_inspection_layouts_for_format(alias, name, active_format)
+                        .into_iter()
+                        .map(move |layout| (alias.clone(), layout))
+                })
+                .collect();
+        let mut matched = None;
+        let mut unread_descriptor = false;
+        for (alias, layout) in &root_layouts {
+            let expected_owner = owner_kind_and_name_for_container(alias);
+            let Some(file) = db.inspection_file_id(root, &layout.descriptor.relative) else {
+                continue;
+            };
+            if db.file_is_unread(file) {
+                unread_descriptor = true;
+                break;
+            }
+            let descriptor = db.file_text_ref(file);
+            if let Some(inline_name) = &layout.descriptor.inline_item {
+                match db
+                    .edt_owner_inline_index(file)
+                    .lookup(template_kind, inline_name, is_extension, expected_owner)
+                    .map_err(|e| McpError::internal_error(e.to_string(), None))?
+                {
+                    Some(id) => {
+                        matched = Some((file, layout, id));
+                        break;
+                    }
+                    None => continue,
+                }
+            } else {
+                let id = if is_extension {
+                    InspectionIdentity::from_extension_form_xml(descriptor, template_kind)
+                } else {
+                    InspectionIdentity::from_xml(descriptor, template_kind)
+                }
+                .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                if !id.name.is_empty() && !stdx::case::eq_ignore_case(&id.name, name) {
+                    return Err(McpError::internal_error(
+                        format!(
+                            "Template descriptor name mismatch: expected {name}, got {}",
+                            id.name
+                        ),
+                        None,
+                    ));
+                }
+                matched = Some((file, layout, id));
+                break;
+            }
+        }
+        let origin = format!("{label}:{container}/{name}");
+        if unread_descriptor {
+            extra_reasons.push(json!({
+                "code": "template_descriptor_unavailable",
+                "origin": origin,
+            }));
+            continue;
+        }
+        let Some((descriptor_file, layout, mut identity)) = matched else {
             continue;
         };
-        let identity = InspectionIdentity::from_xml(
-            &descriptor,
-            if container == "CommonTemplates" { "CommonTemplate" } else { "Template" },
-        )
-        .map_err(|e| McpError::internal_error(e.to_string(), None))?;
-        let origin = format!("{label}:{container}/{name}");
-        let content = db.inspection_file(
-            root,
-            &format!(
-                "{container}/{name}/{}/{}",
-                ConventionalName::Ext.canonical(),
-                ConventionalName::TemplateXml.canonical()
-            ),
-        );
+        let is_adopted = identity.object_belonging == bsl_metadata::ObjectBelonging::Adopted;
+        let adopts_proved =
+            is_adopted && proved.as_ref().is_some_and(|(base, _)| identity.adopts(base));
+        let proved_type = proved.as_ref().and_then(|(base, _)| base.template_type.as_deref());
+        let same_or_inherited_type =
+            identity.template_type.is_none() || identity.template_type.as_deref() == proved_type;
+        if identity.template_type.is_none() && adopts_proved {
+            identity.template_type = proved_type.map(str::to_owned);
+        }
+        let exact_base_dir = db
+            .inspection_file_path(descriptor_file)
+            .and_then(|path| bsl_metadata::source_layout::descriptor_base_dir(&path));
+        enum TemplateContentRead {
+            Text(std::sync::Arc<str>),
+            Unread,
+            Absent,
+        }
+        let read_template_content =
+            |candidate_layout: &bsl_metadata::source_layout::TemplateInspectionPaths| {
+                let Some(cand) =
+                    candidate_layout.content_for_type(identity.template_type.as_deref())
+                else {
+                    return TemplateContentRead::Absent;
+                };
+                let id = if let Some(dir) = &exact_base_dir {
+                    let Some(tail) =
+                        candidate_layout.relative_to_descriptor_dir_for(cand, Some(&identity.name))
+                    else {
+                        return TemplateContentRead::Absent;
+                    };
+                    db.inspection_file_id_in_exact_dir(dir, &tail)
+                } else {
+                    db.inspection_file_id(root, cand)
+                };
+                match id {
+                    Some(file_id) if db.file_is_unread(file_id) => TemplateContentRead::Unread,
+                    Some(file_id) => TemplateContentRead::Text(db.file_text_ref(file_id).clone()),
+                    None => TemplateContentRead::Absent,
+                }
+            };
+        let content_read = match read_template_content(layout) {
+            TemplateContentRead::Absent if layout.descriptor.inline_item.is_some() => root_layouts
+                .iter()
+                .filter(|(_, sibling)| sibling.descriptor.relative == layout.descriptor.relative)
+                .find_map(|(_, sibling)| match read_template_content(sibling) {
+                    TemplateContentRead::Absent => None,
+                    other => Some(other),
+                })
+                .unwrap_or(TemplateContentRead::Absent),
+            other => other,
+        };
+        if matches!(content_read, TemplateContentRead::Absent)
+            && adopts_proved
+            && same_or_inherited_type
+        {
+            if let Some((_, (prev_text, mut prev_obj, prev_reasons))) = proved.take() {
+                prev_obj["identity"] = json!(&identity);
+                prev_obj["origin"] = json!(&origin);
+                let inherited = (prev_text, prev_obj, prev_reasons);
+                proved = Some((identity, inherited.clone()));
+                result = Some(inherited);
+                continue;
+            }
+        }
+        let content = match content_read {
+            TemplateContentRead::Text(text) => Some(text),
+            TemplateContentRead::Unread | TemplateContentRead::Absent => None,
+        };
         let mut reasons = Vec::new();
         let value = match (identity.template_type.as_deref(), content) {
             (Some("DataCompositionSchema"), Some(text)) => {
@@ -287,18 +418,28 @@ pub fn template_from_db(
             identity.template_type.as_deref().unwrap_or("unknown"),
             serde_json::to_string_pretty(&value).unwrap_or_default()
         );
-        result = Some(card(
-            text,
-            json!({"name":name,"identity":identity,"content":value,"origin":origin}),
-            reasons,
+        let obj = json!({"name":name,"identity":&identity,"content":value,"origin":origin});
+        let entry = (text, obj, reasons);
+        if !is_adopted || adopts_proved {
+            proved = Some((identity, entry.clone()));
+        }
+        result = Some(entry);
+    }
+    if let Some((text, object, mut reasons)) = result {
+        reasons.extend(extra_reasons);
+        return Ok(card(text, object, reasons));
+    }
+    if !extra_reasons.is_empty() {
+        return Ok(card(
+            format!("# Макет: {name}\n\nСодержимое недоступно."),
+            json!({"name":name,"content":null}),
+            extra_reasons,
         ));
     }
-    result.ok_or_else(|| {
-        McpError::invalid_params(
-            format!("Template {name} not found in selected source scope"),
-            None,
-        )
-    })
+    Err(McpError::invalid_params(
+        format!("Template {name} not found in selected source scope"),
+        None,
+    ))
 }
 
 pub fn role_from_db(
@@ -311,34 +452,50 @@ pub fn role_from_db(
     let selected =
         roots.last().ok_or_else(|| McpError::invalid_params("No metadata roots", None))?;
     let (label, root) = selected;
-    let descriptor =
-        db.inspection_file(root, &format!("Roles/{name}.{XML_EXTENSION}")).ok_or_else(|| {
+    let active_format = db.inspection_root_format(root);
+    let (descriptor_file, layout) = inspection_container_aliases("Roles")
+        .into_iter()
+        .flat_map(|roles_dir| role_inspection_layouts_for_format(&roles_dir, name, active_format))
+        .find_map(|layout| {
+            let file = db.inspection_file_id(root, &layout.descriptor)?;
+            Some((file, layout))
+        })
+        .ok_or_else(|| {
             McpError::invalid_params(format!("Role {name} not found in root {label}"), None)
         })?;
+    if db.file_is_unread(descriptor_file) {
+        return Err(McpError::internal_error(
+            format!("Role {name} descriptor is unread in root {label}"),
+            None,
+        ));
+    }
+    let descriptor = db.file_text_ref(descriptor_file).clone();
     let identity = InspectionIdentity::from_xml(&descriptor, "Role")
         .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+    if !identity.name.is_empty() && !stdx::case::eq_ignore_case(&identity.name, name) {
+        return Err(McpError::internal_error(
+            format!("Role descriptor name mismatch: expected {name}, got {}", identity.name),
+            None,
+        ));
+    }
     let origin = format!("{label}:Roles/{name}");
     let mut reasons = Vec::new();
-    let rights = db
-        .inspection_file(
-            root,
-            &format!(
-                "Roles/{name}/{}/{}",
-                ConventionalName::Ext.canonical(),
-                ConventionalName::RightsXml.canonical()
-            ),
-        )
-        .and_then(
-            |text| match bsl_metadata::xml_parser::content_inspection::parse_role_inspection(
-                &text, &origin,
-            ) {
-                Ok(value) => Some(value),
-                Err(error) => {
-                    reasons.push(json!({"code":"rights_unread","detail":error.to_string()}));
-                    None
-                }
-            },
-        );
+    let rights_text = db
+        .inspection_file_path(descriptor_file)
+        .and_then(|desc_path| bsl_metadata::source_layout::descriptor_base_dir(&desc_path))
+        .and_then(|sibling_dir| {
+            let tail = layout.relative_to_descriptor_dir(&layout.rights)?;
+            db.inspection_file_in_exact_dir(&sibling_dir, tail)
+        });
+    let rights = rights_text.and_then(|text| {
+        match bsl_metadata::xml_parser::content_inspection::parse_role_inspection(&text, &origin) {
+            Ok(value) => Some(value),
+            Err(error) => {
+                reasons.push(json!({"code":"rights_unread","detail":error.to_string()}));
+                None
+            }
+        }
+    });
     if rights.is_none() && reasons.is_empty() {
         reasons.push(json!({"code":"rights_unavailable"}));
     }
@@ -1642,5 +1799,766 @@ mod tests {
         assert!(body["completeness"]["reasons"]
             .to_string()
             .contains("ordinary_representation_unavailable"));
+    }
+
+    #[test]
+    fn edt_form_template_and_role_inspection_cards_match_designer_contracts() {
+        let catalog_mdo = r#"<mdclass:Catalog xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="10000000-0000-0000-0000-000000000040">
+            <name>Orders</name>
+            <forms uuid="10000000-0000-0000-0000-000000000041"><name>Dialog</name></forms>
+            <templates uuid="10000000-0000-0000-0000-000000000042"><name>Schema</name><templateType>DataCompositionSchema</templateType></templates>
+            <templates uuid="10000000-0000-0000-0000-000000000043"><name>Print</name></templates>
+        </mdclass:Catalog>"#;
+        let form_form = r#"<form:Form xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:form="http://g5.1c.ru/v8/dt/form">
+            <items xsi:type="form:FormField"><name>Title</name><id>1</id><type>InputField</type><dataPath><segments>Object.Title</segments></dataPath></items>
+            <attributes><name>Object</name><valueType><types>CatalogObject.Orders</types></valueType></attributes>
+            <parameters><name>Key</name><valueType><types>String</types></valueType><keyParameter>true</keyParameter></parameters>
+        </form:Form>"#;
+        let common_form_mdo = r#"<mdclass:CommonForm xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="10000000-0000-0000-0000-000000000044"><name>Shared</name></mdclass:CommonForm>"#;
+        let role_mdo = r#"<mdclass:Role xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="10000000-0000-0000-0000-000000000045"><name>Reader</name></mdclass:Role>"#;
+        let dcs = include_str!("../../../../bsl-metadata/fixtures/inspection/composition.xml");
+        let mxlx = include_str!("../../../../bsl-metadata/fixtures/inspection/spreadsheet.xml");
+        let rights = include_str!("../../../../bsl-metadata/fixtures/inspection/rights.xml");
+
+        let db = database(&[
+            ("base/Catalogs/Orders/Orders.mdo", catalog_mdo),
+            ("base/Catalogs/Orders/Forms/Dialog/Form.form", form_form),
+            ("base/Catalogs/Orders/Templates/Schema/Template.dcs", dcs),
+            ("base/Catalogs/Orders/Templates/Print/Template.mxlx", mxlx),
+            ("base/CommonForms/Shared/Shared.mdo", common_form_mdo),
+            ("base/CommonForms/Shared/Form.form", form_form),
+            ("base/Roles/Reader/Reader.mdo", role_mdo),
+            ("base/Roles/Reader/Rights.rights", rights),
+        ]);
+
+        // Listing object forms/templates and common forms from EDT
+        let form_list = form_from_db(&db, None, "Catalog", Some("Orders"), None)
+            .unwrap()
+            .structured_content
+            .unwrap();
+        assert_eq!(form_list["object"]["items"][0]["name"], "Dialog");
+        let common_list =
+            form_from_db(&db, None, "CommonForm", None, None).unwrap().structured_content.unwrap();
+        assert_eq!(common_list["object"]["items"][0]["name"], "Shared");
+        let tmpl_list = template_from_db(&db, None, "Catalog", Some("Orders"), None)
+            .unwrap()
+            .structured_content
+            .unwrap();
+        assert_eq!(
+            tmpl_list["object"]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|i| i["name"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["Print", "Schema"]
+        );
+
+        // Form card
+        let form_card = form_from_db(&db, None, "Catalog", Some("Orders"), Some("Dialog"))
+            .unwrap()
+            .structured_content
+            .unwrap();
+        assert_eq!(form_card["completeness"]["status"], "complete");
+        assert_eq!(form_card["object"]["identity"]["form_type"], "Managed");
+        assert_form_elements(&form_card, &["Title"]);
+
+        // DCS & Spreadsheet template cards
+        let dcs_card = template_from_db(&db, None, "Catalog", Some("Orders"), Some("Schema"))
+            .unwrap()
+            .structured_content
+            .unwrap();
+        assert_eq!(dcs_card["completeness"]["status"], "complete");
+        assert_eq!(dcs_card["object"]["identity"]["template_type"], "DataCompositionSchema");
+        assert!(!dcs_card["object"]["content"]["composition"]["data_sets"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+
+        let mxl_card = template_from_db(&db, None, "Catalog", Some("Orders"), Some("Print"))
+            .unwrap()
+            .structured_content
+            .unwrap();
+        assert_eq!(mxl_card["completeness"]["status"], "complete");
+        assert_eq!(mxl_card["object"]["identity"]["template_type"], "SpreadsheetDocument");
+        assert_eq!(mxl_card["object"]["content"]["spreadsheet"]["areas"][0]["name"], "Header");
+
+        // Role card
+        let role_card = role_from_db(&db, None, "Reader").unwrap().structured_content.unwrap();
+        assert_eq!(role_card["completeness"]["status"], "complete");
+        assert_eq!(
+            role_card["object"]["rights"]["objects"][0]["object"],
+            "Catalog.Partners.Attribute.Secret"
+        );
+
+        // Leftover Designer Dialog.xml + Ext/Form.xml does not hijack an EDT root with Configuration.mdo.
+        let cfg_mdo = "<m:Configuration xmlns:m='http://g5.1c.ru/v8/dt/metadata/mdclass'><name>Demo</name></m:Configuration>";
+        let stale_designer_desc = descriptor(
+            "Form",
+            "Dialog",
+            "10000000-0000-0000-0000-000000000099",
+            "<FormType>Managed</FormType>",
+        );
+        let mixed = database(&[
+            ("base/Configuration/Configuration.mdo", cfg_mdo),
+            ("base/Catalogs/Orders/Orders.mdo", catalog_mdo),
+            ("base/Catalogs/Orders/Forms/Dialog/Form.form", form_form),
+            ("base/Catalogs/Orders/Forms/Dialog.xml", &stale_designer_desc),
+            (
+                "base/Catalogs/Orders/Forms/Dialog/Ext/Form.xml",
+                "<Form xmlns='http://v8.1c.ru/8.3/xcf/logform'><ChildItems><InputField name='Old' id='1'/></ChildItems><Parameters/><Attributes/></Form>",
+            ),
+            ("base/Catalogs/Orders/Templates/Print/Template.mxlx", mxlx),
+            ("base/Catalogs/Orders/Templates/Print/Template.dcs", dcs),
+        ]);
+        let mixed_card = form_from_db(&mixed, None, "Catalog", Some("Orders"), Some("Dialog"))
+            .unwrap()
+            .structured_content
+            .unwrap();
+        assert_eq!(mixed_card["completeness"]["status"], "complete");
+        assert_form_elements(&mixed_card, &["Title"]);
+
+        // Spreadsheet template selects Template.mxlx even when Template.dcs sits beside it.
+        let mixed_mxl = template_from_db(&mixed, None, "Catalog", Some("Orders"), Some("Print"))
+            .unwrap()
+            .structured_content
+            .unwrap();
+        assert_eq!(mixed_mxl["completeness"]["status"], "complete");
+        assert_eq!(mixed_mxl["object"]["content"]["spreadsheet"]["areas"][0]["name"], "Header");
+
+        // Unreadable extension owner .mdo keeps template completeness partial instead of complete.
+        let mut unread_ext = database(&[
+            ("base/Catalogs/Orders/Orders.mdo", catalog_mdo),
+            ("base/Catalogs/Orders/Templates/Print/Template.mxlx", mxlx),
+            ("ext/Catalogs/Orders/Orders.mdo", catalog_mdo),
+        ]);
+        unread_ext.set_file_unreadable(FileId::from_raw(102));
+        let ext_card = template_from_db(
+            &unread_ext,
+            Some("Extension"),
+            "Catalog",
+            Some("Orders"),
+            Some("Print"),
+        )
+        .unwrap()
+        .structured_content
+        .unwrap();
+        assert_eq!(ext_card["completeness"]["status"], "partial");
+
+        // Mismatched owner .mdo (Document.Other under Catalogs/Orders) is rejected.
+        let wrong_owner = catalog_mdo
+            .replace("mdclass:Catalog", "mdclass:Document")
+            .replace("<name>Orders</name>", "<name>Other</name>");
+        let mismatched = database(&[
+            ("base/Catalogs/Orders/Orders.mdo", &wrong_owner),
+            ("base/Catalogs/Orders/Forms/Dialog/Form.form", form_form),
+        ]);
+        assert!(form_from_db(&mismatched, None, "Catalog", Some("Orders"), Some("Dialog")).is_err());
+
+        // Malformed EDT owner .mdo reports partial completeness when listing forms.
+        let broken = database(&[(
+            "base/Catalogs/Orders/Orders.mdo",
+            "<m:Catalog xmlns:m='http://g5.1c.ru/v8/dt/metadata/mdclass'><forms><name>Dialog</name></forms>",
+        )]);
+        let broken_list = form_from_db(&broken, None, "Catalog", Some("Orders"), None)
+            .unwrap()
+            .structured_content
+            .unwrap();
+        assert_eq!(broken_list["completeness"]["status"], "partial");
+        assert_eq!(broken_list["completeness"]["reasons"][0]["code"], "owner_descriptor_unread");
+
+        // Localized Russian common containers work end-to-end through MCP form/template calls.
+        let ru_db = database(&[
+            ("base/ОбщиеФормы/Shared/Shared.mdo", common_form_mdo),
+            ("base/ОбщиеФормы/Shared/Form.form", form_form),
+            (
+                "base/ОбщиеМакеты/Print/Print.mdo",
+                r#"<mdclass:CommonTemplate xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="10000000-0000-0000-0000-000000000046"><name>Print</name></mdclass:CommonTemplate>"#,
+            ),
+            ("base/ОбщиеМакеты/Print/Template.mxlx", mxlx),
+        ]);
+        let ru_form_list = form_from_db(&ru_db, None, "ОбщаяФорма", None, None)
+            .unwrap()
+            .structured_content
+            .unwrap();
+        assert_eq!(ru_form_list["object"]["items"][0]["name"], "Shared");
+        let ru_form_card = form_from_db(&ru_db, None, "ОбщаяФорма", None, Some("Shared"))
+            .unwrap()
+            .structured_content
+            .unwrap();
+        assert_eq!(ru_form_card["completeness"]["status"], "complete");
+        assert_form_elements(&ru_form_card, &["Title"]);
+        let ru_tmpl_card = template_from_db(&ru_db, None, "ОбщийМакет", None, Some("Print"))
+            .unwrap()
+            .structured_content
+            .unwrap();
+        assert_eq!(ru_tmpl_card["completeness"]["status"], "complete");
+        assert_eq!(ru_tmpl_card["object"]["content"]["spreadsheet"]["areas"][0]["name"], "Header");
+
+        // EDT inline descriptor in Orders.mdo still finds content under localized Формы/Макеты.
+        let ru_leaf_db = database(&[
+            ("base/Catalogs/Orders/Orders.mdo", catalog_mdo),
+            ("base/Catalogs/Orders/Формы/Dialog/Form.form", form_form),
+            ("base/Catalogs/Orders/Макеты/Print/Template.mxlx", mxlx),
+        ]);
+        let ru_leaf_form =
+            form_from_db(&ru_leaf_db, None, "Catalog", Some("Orders"), Some("Dialog"))
+                .unwrap()
+                .structured_content
+                .unwrap();
+        assert_form_elements(&ru_leaf_form, &["Title"]);
+        let ru_leaf_tmpl =
+            template_from_db(&ru_leaf_db, None, "Catalog", Some("Orders"), Some("Print"))
+                .unwrap()
+                .structured_content
+                .unwrap();
+        assert_eq!(ru_leaf_tmpl["object"]["content"]["spreadsheet"]["areas"][0]["name"], "Header");
+
+        // Standalone descriptor name mismatch is rejected.
+        let wrong_role = role_mdo.replace(">Reader<", ">Admin<");
+        let wrong_role_db = database(&[
+            ("base/Roles/Reader/Reader.mdo", &wrong_role),
+            ("base/Roles/Reader/Rights.rights", rights),
+        ]);
+        assert!(role_from_db(&wrong_role_db, None, "Reader").is_err());
+
+        // Case-variant sibling directories do not hide a unique CI inspection path.
+        let ci_db = database(&[
+            ("base/CommonForms/Other.xml", "other"),
+            ("base/commonforms/Dialog.xml", "dialog"),
+        ]);
+        assert_eq!(
+            ci_db
+                .inspection_file(std::path::Path::new("/inspection/base"), "CommonForms/Dialog.xml")
+                .as_deref(),
+            Some("dialog")
+        );
+
+        // Case-variant role sibling dirs do not cross-pollinate descriptor and rights.
+        let other_role =
+            role_mdo.replace("Reader", "reader").replace("000000000045", "000000000046");
+        let twin_roles = database(&[
+            ("base/Roles/Reader/Reader.mdo", role_mdo),
+            ("base/Roles/reader/reader.mdo", &other_role),
+            ("base/Roles/reader/Rights.rights", rights),
+        ]);
+        let twin_card =
+            role_from_db(&twin_roles, None, "Reader").unwrap().structured_content.unwrap();
+        assert!(twin_card["object"]["rights"].is_null());
+
+        // Malformed EDT form parameter marks completeness as partial rather than empty-complete.
+        let malformed_form_db = database(&[
+            ("base/CommonForms/Shared/Shared.mdo", common_form_mdo),
+            (
+                "base/CommonForms/Shared/Form.form",
+                "<f:Form xmlns:f='http://g5.1c.ru/v8/dt/form'><parameters><valueType><types>String</types></valueType></parameters></f:Form>",
+            ),
+        ]);
+        let malformed_card =
+            form_from_db(&malformed_form_db, None, "CommonForm", None, Some("Shared"))
+                .unwrap()
+                .structured_content
+                .unwrap();
+        assert_eq!(malformed_card["completeness"]["status"], "partial");
+
+        // Yo-spelling Russian collection (Отчёты) and NFD-decomposed (Отче\u{0308}ты) resolve
+        // both listing and form card.
+        let report_mdo =
+            catalog_mdo.replace("mdclass:Catalog", "mdclass:Report").replace("Orders", "Sales");
+        for dir in ["Отчёты", "Отче\u{0308}ты"] {
+            let yo_db = database(&[
+                (&format!("base/{dir}/Sales/Sales.mdo"), &report_mdo),
+                (&format!("base/{dir}/Sales/Формы/Dialog/Form.form"), form_form),
+            ]);
+            let yo_list = form_from_db(&yo_db, None, "Отчёт", Some("Sales"), None)
+                .unwrap()
+                .structured_content
+                .unwrap();
+            assert_eq!(yo_list["object"]["items"][0]["name"], "Dialog", "{dir}");
+            let yo_card = form_from_db(&yo_db, None, "Отчёт", Some("Sales"), Some("Dialog"))
+                .unwrap()
+                .structured_content
+                .unwrap();
+            assert_form_elements(&yo_card, &["Title"]);
+        }
+
+        // Designer objects named Ext or Form do not get truncated by structural segment names.
+        let ext_form_desc = descriptor(
+            "CommonForm",
+            "Ext",
+            "10000000-0000-0000-0000-000000000001",
+            "<FormType>Managed</FormType>",
+        );
+        let ext_tpl_desc = descriptor(
+            "Template",
+            "Ext",
+            "10000000-0000-0000-0000-000000000002",
+            "<TemplateType>DataCompositionSchema</TemplateType>",
+        );
+        let ext_role_desc = descriptor("Role", "Ext", "10000000-0000-0000-0000-000000000003", "");
+        let form_ord_desc = descriptor(
+            "Form",
+            "Form",
+            "10000000-0000-0000-0000-000000000004",
+            "<FormType>Ordinary</FormType>",
+        );
+        let ext_named_db = database(&[
+            ("base/Configuration.xml", "<MetaDataObject/>"),
+            ("base/CommonForms/Ext.xml", &ext_form_desc),
+            (
+                "base/CommonForms/Ext/Ext/Form.xml",
+                "<Form xmlns='http://v8.1c.ru/8.3/xcf/logform'><Parameters/><Attributes/></Form>",
+            ),
+            ("base/Catalogs/Orders/Templates/Ext.xml", &ext_tpl_desc),
+            (
+                "base/Catalogs/Orders/Templates/Ext/Ext/Template.xml",
+                include_str!("../../../../bsl-metadata/fixtures/inspection/composition.xml"),
+            ),
+            ("base/Roles/Ext.xml", &ext_role_desc),
+            ("base/Roles/Ext/Ext/Rights.xml", rights),
+            ("base/Catalogs/Orders/Forms/Form.xml", &form_ord_desc),
+            (
+                "base/Catalogs/Orders/Forms/Form/Ext/Form/Form.json",
+                r#"{"schema_version":1,"form_type":"Ordinary","title":"Ord"}"#,
+            ),
+        ]);
+        let ext_form_card = form_from_db(&ext_named_db, None, "CommonForm", None, Some("Ext"))
+            .unwrap()
+            .structured_content
+            .unwrap();
+        assert_eq!(ext_form_card["object"]["form"]["form_type"], "Managed");
+        let ext_tpl_card =
+            template_from_db(&ext_named_db, None, "Catalog", Some("Orders"), Some("Ext"))
+                .unwrap()
+                .structured_content
+                .unwrap();
+        assert_eq!(ext_tpl_card["completeness"]["status"], "complete");
+        assert!(ext_tpl_card["object"]["content"]["composition"].is_object());
+        let ext_role_card =
+            role_from_db(&ext_named_db, None, "Ext").unwrap().structured_content.unwrap();
+        assert_eq!(ext_role_card["completeness"]["status"], "complete");
+        assert!(ext_role_card["object"]["rights"].is_object());
+        let form_ord_card =
+            form_from_db(&ext_named_db, None, "Catalog", Some("Orders"), Some("Form"))
+                .unwrap()
+                .structured_content
+                .unwrap();
+        assert_eq!(form_ord_card["object"]["form"]["form_type"], "Ordinary");
+
+        // EDT inline owner descriptor does not borrow content from case-variant sibling owner dir.
+        let sibling_owner_db = database(&[
+            ("base/Configuration/Configuration.mdo", cfg_mdo),
+            ("base/Catalogs/Orders/Orders.mdo", catalog_mdo),
+            ("base/Catalogs/orders/Forms/Dialog/Form.form", form_form),
+            ("base/Catalogs/orders/Templates/Schema/Template.dcs", dcs),
+        ]);
+        let sibling_form =
+            form_from_db(&sibling_owner_db, None, "Catalog", Some("Orders"), Some("Dialog"))
+                .unwrap()
+                .structured_content
+                .unwrap();
+        assert!(sibling_form["object"]["form"].is_null());
+        let sibling_tpl =
+            template_from_db(&sibling_owner_db, None, "Catalog", Some("Orders"), Some("Schema"))
+                .unwrap()
+                .structured_content
+                .unwrap();
+        assert!(sibling_tpl["object"]["content"].is_null());
+
+        // Leftover Form.json in Forms/ does not shadow active Form.form in Формы/ for Managed form.
+        let localized_managed_db = database(&[
+            ("base/Configuration/Configuration.mdo", cfg_mdo),
+            ("base/Catalogs/Orders/Orders.mdo", catalog_mdo),
+            ("base/Catalogs/Orders/Forms/Dialog/Form.json", "{}"),
+            ("base/Catalogs/Orders/Формы/Dialog/Form.form", form_form),
+        ]);
+        let localized_card =
+            form_from_db(&localized_managed_db, None, "Catalog", Some("Orders"), Some("Dialog"))
+                .unwrap()
+                .structured_content
+                .unwrap();
+        assert_form_elements(&localized_card, &["Title"]);
+
+        // Unnamed or duplicate inline declarations report partial completeness instead of complete.
+        let unnamed_inline_db = database(&[(
+            "base/Catalogs/Orders/Orders.mdo",
+            "<m:Catalog xmlns:m='http://g5.1c.ru/v8/dt/metadata/mdclass'><name>Orders</name><forms uuid='10000000-0000-0000-0000-000000000001'/></m:Catalog>",
+        )]);
+        let unnamed_list = form_from_db(&unnamed_inline_db, None, "Catalog", Some("Orders"), None)
+            .unwrap()
+            .structured_content
+            .unwrap();
+        assert_eq!(unnamed_list["completeness"]["status"], "partial");
+
+        let dup_inline_db = database(&[(
+            "base/Catalogs/Orders/Orders.mdo",
+            "<m:Catalog xmlns:m='http://g5.1c.ru/v8/dt/metadata/mdclass'><name>Orders</name><forms uuid='10000000-0000-0000-0000-000000000001'><name>Dialog</name></forms><forms uuid='10000000-0000-0000-0000-000000000002'><name>Dialog</name></forms></m:Catalog>",
+        )]);
+        let dup_list = form_from_db(&dup_inline_db, None, "Catalog", Some("Orders"), None)
+            .unwrap()
+            .structured_content
+            .unwrap();
+        assert_eq!(dup_list["completeness"]["status"], "partial");
+        assert!(
+            form_from_db(&dup_inline_db, None, "Catalog", Some("Orders"), Some("Dialog")).is_err()
+        );
+
+        // Case-variant Designer marker still takes priority over canonical EDT marker.
+        let mixed_case_markers = database(&[
+            ("base/configuration.XML", ""),
+            ("base/Configuration/Configuration.mdo", ""),
+        ]);
+        assert_eq!(
+            mixed_case_markers.inspection_root_format(std::path::Path::new("/inspection/base")),
+            Some(bsl_metadata::SourceFormat::Designer)
+        );
+
+        // Adopted EDT form without <formType> inherits Managed from base and ignores leftover Form.json.
+        let adopted_no_type = catalog_mdo
+            .replace("000000000041", "000000000051")
+            .replace(
+                "<name>Dialog</name>",
+                "<name>Dialog</name><objectBelonging>Adopted</objectBelonging><extendedConfigurationObject>10000000-0000-0000-0000-000000000041</extendedConfigurationObject>",
+            );
+        let current_form = form_form.replace("Title", "Current");
+        let adopted_managed_db = database(&[
+            ("base/Catalogs/Orders/Orders.mdo", catalog_mdo),
+            ("base/Catalogs/Orders/Forms/Dialog/Form.form", form_form),
+            ("ext/Catalogs/Orders/Orders.mdo", &adopted_no_type),
+            (
+                "ext/Catalogs/Orders/Forms/Dialog/Form.json",
+                r#"{"schema":2,"controls":[{"id":1,"name":"Old"}]}"#,
+            ),
+            ("ext/Catalogs/Orders/Формы/Dialog/Form.form", &current_form),
+        ]);
+        let adopted_managed_card = form_from_db(
+            &adopted_managed_db,
+            Some("Extension"),
+            "Catalog",
+            Some("Orders"),
+            Some("Dialog"),
+        )
+        .unwrap()
+        .structured_content
+        .unwrap();
+        assert_form_elements(&adopted_managed_card, &["Current"]);
+
+        // Adopted EDT template without local content preserves base template content.
+        let adopted_tpl_mdo = r#"<mdclass:Catalog xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="10000000-0000-0000-0000-000000000090">
+            <name>Orders</name>
+            <objectBelonging>Adopted</objectBelonging>
+            <extendedConfigurationObject>10000000-0000-0000-0000-000000000040</extendedConfigurationObject>
+            <templates uuid="10000000-0000-0000-0000-000000000093">
+                <name>Print</name>
+                <objectBelonging>Adopted</objectBelonging>
+                <extendedConfigurationObject>10000000-0000-0000-0000-000000000043</extendedConfigurationObject>
+            </templates>
+        </mdclass:Catalog>"#;
+        let adopted_tpl_db = database(&[
+            ("base/Configuration/Configuration.mdo", cfg_mdo),
+            ("base/Catalogs/Orders/Orders.mdo", catalog_mdo),
+            ("base/Catalogs/Orders/Templates/Print/Template.mxlx", mxlx),
+            ("ext/Configuration/Configuration.mdo", cfg_mdo),
+            ("ext/Catalogs/Orders/Orders.mdo", adopted_tpl_mdo),
+        ]);
+        let adopted_tpl_card = template_from_db(
+            &adopted_tpl_db,
+            Some("Extension"),
+            "Catalog",
+            Some("Orders"),
+            Some("Print"),
+        )
+        .unwrap()
+        .structured_content
+        .unwrap();
+        assert!(adopted_tpl_card["object"]["content"]["spreadsheet"].is_object());
+        assert_eq!(
+            adopted_tpl_card["object"]["identity"]["uuid"],
+            "10000000-0000-0000-0000-000000000093"
+        );
+        assert_eq!(adopted_tpl_card["completeness"]["status"], "complete");
+
+        // Listing CommonForms on /inspection/base does not include /inspection/Base.
+        let mut twin_root_db = database(&[
+            ("base/Configuration/Configuration.mdo", ""),
+            (
+                "Base/CommonForms/Shared/Shared.mdo",
+                "<m:CommonForm xmlns:m='http://g5.1c.ru/v8/dt/metadata/mdclass'><name>Shared</name></m:CommonForm>",
+            ),
+        ]);
+        twin_root_db.set_all_config_paths(
+            vec![
+                (None, "/inspection/base".into()),
+                (Some("Other".into()), "/inspection/Base".into()),
+            ],
+            None,
+        );
+        assert!(twin_root_db
+            .inspection_names(std::path::Path::new("/inspection/base"), "CommonForms")
+            .is_empty());
+
+        // Unread adopted template content in extension reports partial rather than base complete.
+        let mut unread_ext_tpl_db = database(&[
+            ("base/Catalogs/Orders/Orders.mdo", catalog_mdo),
+            ("base/Catalogs/Orders/Templates/Print/Template.mxlx", mxlx),
+            ("ext/Catalogs/Orders/Orders.mdo", adopted_tpl_mdo),
+            ("ext/Catalogs/Orders/Templates/Print/Template.mxlx", mxlx),
+        ]);
+        unread_ext_tpl_db.set_file_unreadable(FileId::from_raw(103));
+        let unread_ext_tpl_card = template_from_db(
+            &unread_ext_tpl_db,
+            Some("Extension"),
+            "Catalog",
+            Some("Orders"),
+            Some("Print"),
+        )
+        .unwrap()
+        .structured_content
+        .unwrap();
+        assert_eq!(unread_ext_tpl_card["completeness"]["status"], "partial");
+
+        // Inherited template type filters out contradictory leftover Template.dcs in extension,
+        // even when the extension uses localized Russian collection directory Справочники or
+        // when the base root is canonicalized differently from its configured path.
+        for ext_col in ["Catalogs", "Справочники"] {
+            let mut inherited_type_db = database(&[
+                ("base/Configuration/Configuration.mdo", cfg_mdo),
+                ("base/Catalogs/Orders/Orders.mdo", catalog_mdo),
+                ("base/Catalogs/Orders/Templates/Print/Template.mxlx", mxlx),
+                ("ext/Configuration/Configuration.mdo", cfg_mdo),
+                (&format!("ext/{ext_col}/Orders/Orders.mdo"), adopted_tpl_mdo),
+                (&format!("ext/{ext_col}/Orders/Templates/Print/Template.dcs"), dcs),
+            ]);
+            assert!(
+                !inherited_type_db.is_active_metadata_xml_file(FileId::from_raw(105)),
+                "{ext_col}"
+            );
+            let mut snap = inherited_type_db.workspace_configs_snapshot().as_ref().clone();
+            snap.paths[0].1 = "/virtual/base".into();
+            snap.canonical_paths[0] = "/inspection/base".into();
+            inherited_type_db.set_workspace_configs_snapshot(snap);
+            assert!(
+                !inherited_type_db.is_active_metadata_xml_file(FileId::from_raw(105)),
+                "{ext_col} canonicalized ancestor"
+            );
+        }
+
+        // Sole case-variant inline form file remains active (not treated as its own competitor).
+        let sole_case_db = database(&[
+            ("base/Catalogs/Orders/Orders.mdo", catalog_mdo),
+            ("base/Catalogs/Orders/Forms/dialog/Form.form", form_form),
+        ]);
+        assert!(sole_case_db.is_active_metadata_xml_file(FileId::from_raw(101)));
+
+        // Localized duplicate under shared inline descriptor keeps only canonical Forms/ active.
+        let old_form = form_form.replace("Title", "Old");
+        let localized_dup_db = database(&[
+            ("base/Catalogs/Orders/Orders.mdo", catalog_mdo),
+            ("base/Catalogs/Orders/Forms/Dialog/Form.form", form_form),
+            ("base/Catalogs/Orders/Формы/Dialog/Form.form", &old_form),
+        ]);
+        assert!(localized_dup_db.is_active_metadata_xml_file(FileId::from_raw(101)));
+        assert!(!localized_dup_db.is_active_metadata_xml_file(FileId::from_raw(102)));
+
+        // Unproved extension adoption chain must not inherit content from an unproved ancestor.
+        let first_unproved = adopted_tpl_mdo.replace(
+            "<name>Print</name>",
+            "<name>Print</name><templateType>SpreadsheetDocument</templateType>",
+        );
+        let second_unproved = adopted_tpl_mdo.replace("000000000093", "000000000094");
+        let mut unproved_chain_db = database(&[
+            ("ext/Catalogs/Orders/Orders.mdo", &first_unproved),
+            ("ext/Catalogs/Orders/Templates/Print/Template.mxlx", mxlx),
+            ("other/Catalogs/Orders/Orders.mdo", &second_unproved),
+        ]);
+        let mut unproved_snap = unproved_chain_db.workspace_configs_snapshot().as_ref().clone();
+        unproved_snap.closures[2] = vec![1];
+        unproved_chain_db.set_workspace_configs_snapshot(unproved_snap);
+        let unproved_card = template_from_db(
+            &unproved_chain_db,
+            Some("Other"),
+            "Catalog",
+            Some("Orders"),
+            Some("Print"),
+        )
+        .unwrap()
+        .structured_content
+        .unwrap();
+        assert_eq!(unproved_card["completeness"]["status"], "partial");
+
+        // Unknown effective form_type still prefers managed Form.form in Формы/ over stale Form.json in Forms/.
+        let adopted_no_type = "<mdclass:Catalog xmlns:mdclass='http://g5.1c.ru/v8/dt/metadata/mdclass' uuid='10000000-0000-0000-0000-000000000010'><name>Orders</name><forms uuid='10000000-0000-0000-0000-000000000011'><name>Dialog</name><objectBelonging>Adopted</objectBelonging><extendedConfigurationObject>10000000-0000-0000-0000-000000000099</extendedConfigurationObject></forms></mdclass:Catalog>";
+        let stale_sidecar = r#"{"schema_version":1,"form_type":"Ordinary","title":"Old"}"#;
+        let prefer_managed_db = database(&[
+            ("ext/Catalogs/Orders/Orders.mdo", adopted_no_type),
+            ("ext/Catalogs/Orders/Forms/Dialog/Form.json", stale_sidecar),
+            ("ext/Catalogs/Orders/Формы/Dialog/Form.form", form_form),
+        ]);
+        let prefer_managed_card = form_from_db(
+            &prefer_managed_db,
+            Some("Extension"),
+            "Catalog",
+            Some("Orders"),
+            Some("Dialog"),
+        )
+        .unwrap()
+        .structured_content
+        .unwrap();
+        assert_eq!(prefer_managed_card["object"]["form"]["form_type"], "Managed");
+        assert_form_elements(&prefer_managed_card, &["Title"]);
+
+        // Querying an inline form with different case still selects the declared-case directory.
+        let case_inline_db = database(&[
+            ("base/Catalogs/Orders/Orders.mdo", catalog_mdo),
+            ("base/Catalogs/Orders/Forms/Dialog/Form.form", form_form),
+            ("base/Catalogs/Orders/Forms/dialog/Form.form", &old_form),
+        ]);
+        let case_inline_card =
+            form_from_db(&case_inline_db, None, "Catalog", Some("Orders"), Some("dialog"))
+                .unwrap()
+                .structured_content
+                .unwrap();
+        assert_form_elements(&case_inline_card, &["Title"]);
+        assert!(!case_inline_db.is_active_metadata_xml_file(FileId::from_raw(102)));
+
+        // Unread priority Roles/ descriptor does not fall through to Роли/.
+        let ru_role = role_mdo.replace("000000000045", "000000000046");
+        let mut unread_role_db = database(&[
+            ("base/Roles/Reader/Reader.mdo", role_mdo),
+            ("base/Роли/Reader/Reader.mdo", &ru_role),
+            ("base/Роли/Reader/Rights.rights", rights),
+        ]);
+        unread_role_db.set_file_unreadable(FileId::from_raw(100));
+        assert!(role_from_db(&unread_role_db, None, "Reader").is_err());
+
+        // Malformed EDT form binding (missing procedure name) marks completeness as partial.
+        let bad_binding_db = database(&[
+            ("base/CommonForms/Shared/Shared.mdo", common_form_mdo),
+            (
+                "base/CommonForms/Shared/Form.form",
+                "<f:Form xmlns:f='http://g5.1c.ru/v8/dt/form'><handlers><event>OnOpen</event></handlers></f:Form>",
+            ),
+        ]);
+        let bad_binding_card =
+            form_from_db(&bad_binding_db, None, "CommonForm", None, Some("Shared"))
+                .unwrap()
+                .structured_content
+                .unwrap();
+        assert_eq!(bad_binding_card["completeness"]["status"], "partial");
+
+        // Deleted inline form in readable owner .mdo does not return stale Form.form content.
+        let owner_without_forms: String =
+            catalog_mdo.lines().filter(|s| !s.contains("<forms ")).collect();
+        let deleted_inline_db = database(&[
+            ("base/Configuration/Configuration.mdo", cfg_mdo),
+            ("base/Catalogs/Orders/Orders.mdo", &owner_without_forms),
+            ("base/Catalogs/Orders/Forms/Dialog/Form.form", form_form),
+        ]);
+        assert!(!deleted_inline_db.is_active_metadata_xml_file(FileId::from_raw(102)));
+        assert!(form_from_db(&deleted_inline_db, None, "Catalog", Some("Orders"), Some("Dialog"))
+            .is_err());
+
+        // Mixed Designer ↔ EDT extension chains compose forms accurately in all 4 combinations,
+        // accept EDT `extendedConfigurationObject` XML attribute, and ignore `BaseForm/Form.form`.
+        let des_cfg = "<MetaDataObject><Configuration uuid='10000000-0000-0000-0000-000000000001'><Properties><Name>Base</Name></Properties></Configuration></MetaDataObject>";
+        let des_ext_cfg = "<MetaDataObject><Configuration uuid='10000000-0000-0000-0000-000000000002'><Properties><Name>Ext</Name><ConfigurationExtensionPurpose>Customization</ConfigurationExtensionPurpose></Properties></Configuration></MetaDataObject>";
+        let des_base_cat = "<MetaDataObject xmlns='http://v8.1c.ru/8.3/MDClasses'><Catalog uuid='10000000-0000-0000-0000-000000000040'><Properties><Name>Orders</Name></Properties></Catalog></MetaDataObject>";
+        let des_ext_cat = "<MetaDataObject xmlns='http://v8.1c.ru/8.3/MDClasses'><Catalog uuid='10000000-0000-0000-0000-000000000090'><Properties><Name>Orders</Name><ObjectBelonging>Adopted</ObjectBelonging><ExtendedConfigurationObject>10000000-0000-0000-0000-000000000040</ExtendedConfigurationObject></Properties></Catalog></MetaDataObject>";
+        let des_base_form_desc = "<MetaDataObject xmlns='http://v8.1c.ru/8.3/MDClasses'><Form uuid='10000000-0000-0000-0000-000000000041'><Properties><Name>Dialog</Name><FormType>Managed</FormType></Properties></Form></MetaDataObject>";
+        let des_base_form_xml = "<Form xmlns='http://v8.1c.ru/8.3/xcf/logform'><Attributes/><Parameters/><ChildItems><InputField name='BaseField' id='1'/></ChildItems><Events><Event name='OnOpen'>БазоваяОткрытие</Event></Events></Form>";
+        let des_ext_form_desc = "<MetaDataObject xmlns='http://v8.1c.ru/8.3/MDClasses'><Form uuid='10000000-0000-0000-0000-000000000091'><Properties><Name>Dialog</Name><ObjectBelonging>Adopted</ObjectBelonging><ExtendedConfigurationObject>10000000-0000-0000-0000-000000000041</ExtendedConfigurationObject></Properties></Form></MetaDataObject>";
+        let des_ext_form_xml = "<Form xmlns='http://v8.1c.ru/8.3/xcf/logform'><BaseForm/><Attributes/><Parameters/><ChildItems><InputField name='ExtField' id='2'/></ChildItems><Events><Event name='OnOpen' callType='After'>РасшОткрытие</Event></Events></Form>";
+        let edt_base_form_form = "<f:Form xmlns:f='http://g5.1c.ru/v8/dt/form' xmlns:xsi='http://www.w3.org/2001/XMLSchema-instance'><items xsi:type='f:FormField'><name>BaseField</name><id>1</id></items><handlers><event>OnOpen</event><name>БазоваяОткрытие</name></handlers></f:Form>";
+        let edt_ext_mdo_attr = "<mdclass:Catalog xmlns:mdclass='http://g5.1c.ru/v8/dt/metadata/mdclass' uuid='10000000-0000-0000-0000-000000000090' extendedConfigurationObject='10000000-0000-0000-0000-000000000040'><name>Orders</name><objectBelonging>Adopted</objectBelonging><forms uuid='10000000-0000-0000-0000-000000000091' extendedConfigurationObject='10000000-0000-0000-0000-000000000041'><name>Dialog</name><objectBelonging>Adopted</objectBelonging></forms></mdclass:Catalog>";
+        let edt_ext_form_form = "<f:Form xmlns:f='http://g5.1c.ru/v8/dt/form' xmlns:xsi='http://www.w3.org/2001/XMLSchema-instance'><baseForm/><items xsi:type='f:FormField'><name>ExtField</name><id>2</id></items><handlers><event>OnOpen</event><name>РасшОткрытие</name><callType>After</callType></handlers></f:Form>";
+        let edt_historical_base_form = "<f:Form xmlns:f='http://g5.1c.ru/v8/dt/form' xmlns:xsi='http://www.w3.org/2001/XMLSchema-instance'><items xsi:type='f:FormField'><name>GhostHistorical</name><id>99</id></items></f:Form>";
+
+        for (label, files) in [
+            (
+                "Designer+Designer",
+                vec![
+                    ("base/Configuration.xml", des_cfg),
+                    ("base/Catalogs/Orders.xml", des_base_cat),
+                    ("base/Catalogs/Orders/Forms/Dialog.xml", des_base_form_desc),
+                    ("base/Catalogs/Orders/Forms/Dialog/Ext/Form.xml", des_base_form_xml),
+                    ("ext/Configuration.xml", des_ext_cfg),
+                    ("ext/Catalogs/Orders.xml", des_ext_cat),
+                    ("ext/Catalogs/Orders/Forms/Dialog.xml", des_ext_form_desc),
+                    ("ext/Catalogs/Orders/Forms/Dialog/Ext/Form.xml", des_ext_form_xml),
+                ],
+            ),
+            (
+                "EDT+EDT",
+                vec![
+                    ("base/Configuration/Configuration.mdo", cfg_mdo),
+                    ("base/Catalogs/Orders/Orders.mdo", catalog_mdo),
+                    ("base/Catalogs/Orders/Forms/Dialog/Form.form", edt_base_form_form),
+                    ("ext/Configuration/Configuration.mdo", cfg_mdo),
+                    ("ext/Catalogs/Orders/Orders.mdo", edt_ext_mdo_attr),
+                    ("ext/Catalogs/Orders/Forms/Dialog/Form.form", edt_ext_form_form),
+                    (
+                        "ext/Catalogs/Orders/Forms/Dialog/BaseForm/Form.form",
+                        edt_historical_base_form,
+                    ),
+                ],
+            ),
+            (
+                "Designer+EDT",
+                vec![
+                    ("base/Configuration.xml", des_cfg),
+                    ("base/Catalogs/Orders.xml", des_base_cat),
+                    ("base/Catalogs/Orders/Forms/Dialog.xml", des_base_form_desc),
+                    ("base/Catalogs/Orders/Forms/Dialog/Ext/Form.xml", des_base_form_xml),
+                    ("ext/Configuration/Configuration.mdo", cfg_mdo),
+                    ("ext/Catalogs/Orders/Orders.mdo", edt_ext_mdo_attr),
+                    ("ext/Catalogs/Orders/Forms/Dialog/Form.form", edt_ext_form_form),
+                    (
+                        "ext/Catalogs/Orders/Forms/Dialog/BaseForm/Form.form",
+                        edt_historical_base_form,
+                    ),
+                ],
+            ),
+            (
+                "EDT+Designer",
+                vec![
+                    ("base/Configuration/Configuration.mdo", cfg_mdo),
+                    ("base/Catalogs/Orders/Orders.mdo", catalog_mdo),
+                    ("base/Catalogs/Orders/Forms/Dialog/Form.form", edt_base_form_form),
+                    ("ext/Configuration.xml", des_ext_cfg),
+                    ("ext/Catalogs/Orders.xml", des_ext_cat),
+                    ("ext/Catalogs/Orders/Forms/Dialog.xml", des_ext_form_desc),
+                    ("ext/Catalogs/Orders/Forms/Dialog/Ext/Form.xml", des_ext_form_xml),
+                ],
+            ),
+        ] {
+            let mixed_db = database(&files);
+            let card = form_from_db(
+                &mixed_db,
+                Some("Extension"),
+                "Catalog",
+                Some("Orders"),
+                Some("Dialog"),
+            )
+            .unwrap()
+            .structured_content
+            .unwrap();
+            assert_eq!(card["completeness"]["status"], "complete", "{label}");
+            assert_form_elements(&card, &["BaseField", "ExtField"]);
+            let procs: Vec<&str> = card["object"]["form"]["bindings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|b| b["procedure"].as_str())
+                .collect();
+            assert_eq!(procs, ["БазоваяОткрытие", "РасшОткрытие"], "{label}");
+            if let Some(hist_idx) =
+                files.iter().position(|(p, _)| p.ends_with("BaseForm/Form.form"))
+            {
+                assert!(
+                    !mixed_db.is_active_metadata_xml_file(FileId::from_raw(100 + hist_idx as u32)),
+                    "{label}: historical BaseForm/Form.form must be inactive"
+                );
+            }
+        }
     }
 }

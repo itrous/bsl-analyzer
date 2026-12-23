@@ -313,9 +313,16 @@ pub fn dispatch_hir_diagnostic(
         BodyDiagnostic::WrongUseFunctionProceedWithCall { range } => {
             handlers::wrong_use_function_proceed_with_call::from_hir(*range, ctx)
         }
-        BodyDiagnostic::WrongUseOfRollbackTransactionMethod { range } => {
-            handlers::wrong_use_of_rollback_transaction_method::from_hir(*range, ctx)
-        }
+        BodyDiagnostic::WrongUseOfRollbackTransactionMethod {
+            method_name,
+            callee_range,
+            range,
+        } => handlers::wrong_use_of_rollback_transaction_method::from_hir(
+            method_name,
+            *callee_range,
+            *range,
+            ctx,
+        ),
         BodyDiagnostic::DeprecatedMethodCall { callee, module, range } => {
             handlers::deprecated_method_call::from_hir(
                 callee,

@@ -15,7 +15,7 @@ use cfg_types::IdConversion;
 use super::control_flow::is_statement_node;
 use super::diagnostics::{
     check_commit_transaction_in_try, check_duplicated_code_blocks,
-    check_rollback_transaction_in_try, extend_range_with_semicolon,
+    check_rollback_transaction_in_try, extend_range_with_semicolon, get_call_method_ident,
     is_global_begin_transaction_call, is_global_commit_transaction_call,
     is_global_rollback_transaction_call, is_inside_try_body,
 };
@@ -322,10 +322,7 @@ pub(super) fn lower_stmt_list_with_unreachable(
             }
 
             if is_top_level && is_global_rollback_transaction_call(&child) {
-                let extended_range = extend_range_with_semicolon(&child, child.text_range());
-                ctx.emit(BodyDiagnostic::WrongUseOfRollbackTransactionMethod {
-                    range: extended_range,
-                });
+                emit_wrong_rollback(ctx, &child);
             }
         }
 
@@ -485,7 +482,11 @@ pub(crate) fn lower_stmt(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Option<Stm
         ctx.body.lowering_incomplete = true;
         return None;
     };
-    Some(ctx.alloc_stmt(stmt, range))
+    let stmt_id = ctx.alloc_stmt(stmt, range);
+    if node.kind() == SyntaxKind::RAISE_STMT && node.children().nth(1).is_some() {
+        ctx.opaque_raises.push(stmt_id);
+    }
+    Some(stmt_id)
 }
 
 fn lower_assign_stmt(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Option<Stmt> {
@@ -954,6 +955,16 @@ fn lower_for_each_stmt(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Option<Stmt>
     Some(Stmt::ForEach { var, collection, body })
 }
 
+fn emit_wrong_rollback(ctx: &mut LoweringCtx, call: &SyntaxNode) {
+    let Some((method_name, callee_range)) = get_call_method_ident(call) else { return };
+    let range = extend_range_with_semicolon(call, call.text_range());
+    ctx.emit(BodyDiagnostic::WrongUseOfRollbackTransactionMethod {
+        method_name,
+        callee_range,
+        range,
+    });
+}
+
 fn lower_try_stmt(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Option<Stmt> {
     let violations = check_commit_transaction_in_try(node);
     for (commit_node, _violation) in violations {
@@ -963,9 +974,7 @@ fn lower_try_stmt(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Option<Stmt> {
 
     let rollback_violations = check_rollback_transaction_in_try(node);
     for rollback_node in rollback_violations {
-        let extended_range =
-            extend_range_with_semicolon(&rollback_node, rollback_node.text_range());
-        ctx.emit(BodyDiagnostic::WrongUseOfRollbackTransactionMethod { range: extended_range });
+        emit_wrong_rollback(ctx, &rollback_node);
     }
 
     let body = node

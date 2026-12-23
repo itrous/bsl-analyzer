@@ -101,7 +101,11 @@ use crate::graph::input::{db_for_files_in_snapshot, GraphBatchSnapshot};
 // 28: a graph build refuses a semantic notify projection that stopped at its work budget.
 // Version-27 graphs can contain only a prefix of its `notify_ref` edges, and no fingerprint
 // component notices that omission, so they must be rebuilt before serving.
-pub(crate) const SCHEMA_VERSION: u32 = 28;
+// 29: common-module accessor binding now recognizes English library spellings
+// (`Common[Use][Client].CommonModule`) and enforces owner shadowing, single-argument arity,
+// and preprocessor branch scoping, so version-28 graphs can carry stale call edges when
+// sources match.
+pub(crate) const SCHEMA_VERSION: u32 = 29;
 
 /// One file's persisted identity in the `files` table: its complete content hash,
 /// a compact projection retained for the existing drift API, and (for `.bsl`) its
@@ -1589,24 +1593,11 @@ pub(crate) struct BodyPatch {
     modules: usize,
 }
 
-/// The `Form.xml` descriptor beside a managed form's `Ext/Form/Module.bsl`, spelled with
-/// `/` separators like the descriptor paths it is compared with.
+/// The `Form.xml` (Designer) or `Form.form` (EDT) descriptor beside a managed form's
+/// module, spelled with `/` separators like the descriptor paths it is compared with.
 fn form_xml_for_module(module: &Path) -> Option<String> {
-    use bsl_conventions::{conventional_of, ConventionalName};
-    let form_dir = module.parent()?;
-    let is_module = module
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| conventional_of(name) == Some(ConventionalName::Module));
-    let is_form_dir = form_dir
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| conventional_of(name) == Some(ConventionalName::Form));
-    if !is_module || !is_form_dir {
-        return None;
-    }
-    let xml = form_dir.parent()?.join(ConventionalName::FormXml.canonical());
-    Some(xml.to_string_lossy().replace('\\', "/"))
+    let dialog = bsl_metadata::source_layout::managed_form_dialog_path_for_module(module)?;
+    Some(dialog.to_string_lossy().replace('\\', "/"))
 }
 
 #[cfg(test)]
@@ -1696,6 +1687,7 @@ pub(crate) fn local_metadata_delta(
             forms.push(module_path.clone());
             found_owner = true;
         }
+        let mut matched_form_keys = Vec::new();
         for (_file_id, module_path) in &universe.files {
             let Some(xml_candidate) = form_xml_for_module(module_path) else { continue };
             if !xml.eq_ignore_ascii_case(&xml_candidate) {
@@ -1708,8 +1700,32 @@ pub(crate) fn local_metadata_delta(
                 |(kind, object)| format!("{}/{}", kind.english_name(), object),
             );
             owners.push(format!("form/{scope}/{form_name}"));
-            forms.push(module_path.clone());
+            matched_form_keys.push((owner, form_name));
             found_owner = true;
+        }
+        if !matched_form_keys.is_empty() {
+            for (_file_id, module_path) in &universe.files {
+                let text = module_path.to_string_lossy().replace('\\', "/");
+                let Some((owner, form_name)) = ide::form_key_for_path(&text) else { continue };
+                let same_key = matched_form_keys.iter().any(|(target_owner, target_form)| {
+                    stdx::case::eq_ignore_case(&form_name, target_form)
+                        && match (&owner, target_owner) {
+                            (None, None) => true,
+                            (Some((k1, o1)), Some((k2, o2))) => {
+                                k1 == k2 && stdx::case::eq_ignore_case(o1, o2)
+                            }
+                            _ => false,
+                        }
+                });
+                if same_key {
+                    let scope = owner.as_ref().map_or_else(
+                        || "common".to_owned(),
+                        |(kind, object)| format!("{}/{}", kind.english_name(), object),
+                    );
+                    owners.push(format!("form/{scope}/{form_name}"));
+                    forms.push(module_path.clone());
+                }
+            }
         }
         if !found_owner {
             return Ok(None);
@@ -2546,7 +2562,10 @@ fn write_body_patch(
                 bsl_conventions::str_has_extension(
                     &path.to_string_lossy(),
                     bsl_conventions::XML_EXTENSION,
-                )
+                ) || path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(bsl_metadata::source_layout::is_edt_metadata_extension)
             }) {
                 let canonical = changed_path.to_string_lossy().into_owned();
                 let Some(stat) = stat_by_path.get(&canonical).copied() else { continue };

@@ -429,11 +429,11 @@ pub struct GlobalState {
     /// Cached filter for colliding EDT BSL bodies, rebuilt on project load/reload
     /// and marker changes so per-keystroke LSP handlers do zero directory scans.
     pub(crate) colliding_edt_filter: Arc<project_model::source_set::CollidingEdtFilter>,
-    /// Snapshot of each source root's `(format, has_both_markers, is_extension)` at the last
-    /// project load, used to detect live marker switches (Designer <-> EDT <-> colliding or
-    /// main <-> extension) without reloading on ordinary edits to `Configuration.xml`/`.mdo`.
-    pub(crate) root_layout_signature:
-        Vec<(PathBuf, Option<bsl_metadata::SourceFormat>, bool, Option<bool>)>,
+    /// Snapshot of each source root's `(format, has_both_markers, is_extension)` and the
+    /// auto-discovered extension set at the last project load, used to detect live marker
+    /// switches (Designer <-> EDT <-> colliding, main <-> extension, or `PROJECT.PMF`
+    /// `Base-Project` edits) without reloading on ordinary metadata edits.
+    pub(crate) root_layout_signature: crate::workspace::RootLayoutSignature,
     /// Documents the client opened while `[source].exclude` covered their path. A path the
     /// client names is a path the user is looking at, so the buffer is analysed; the
     /// exclusion still keeps the directory out of the index, which never learns of the
@@ -795,7 +795,7 @@ impl GlobalState {
             project: None,
             source_exclusions: Default::default(),
             colliding_edt_filter: Default::default(),
-            root_layout_signature: Vec::new(),
+            root_layout_signature: crate::workspace::RootLayoutSignature::default(),
             client_named_excluded: Default::default(),
             config_extends_paths: Vec::new(),
             diagnostics_baseline: Arc::new(
@@ -2437,7 +2437,9 @@ mod vfs_race_tests {
                     loader::Entry::Directories(dirs) => {
                         dirs.include.iter().map(|p| p.to_string()).collect::<Vec<_>>()
                     }
-                    loader::Entry::Files(_) | loader::Entry::WatchOnlyFiles(_) => Vec::new(),
+                    loader::Entry::Files(_)
+                    | loader::Entry::WatchOnlyFiles(_)
+                    | loader::Entry::WatchOnlyDirs(_) => Vec::new(),
                 })
                 .collect()
         };

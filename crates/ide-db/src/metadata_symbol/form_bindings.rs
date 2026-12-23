@@ -1,7 +1,5 @@
 use std::sync::Arc;
 
-use bsl_conventions::{ConventionalName, XML_EXTENSION};
-
 use bsl_metadata::FormAttribute;
 use hir::metadata_symbol::{MetadataIdentityError, MetadataIdentityResolver, MetadataSymbolPath};
 use vfs::FileId;
@@ -20,23 +18,13 @@ impl RootDatabaseImpl {
     ) -> Result<Arc<Vec<FormAttribute>>, MetadataIdentityError> {
         let path = crate::vfs_helpers::get_file_path(self, form_xml_file)
             .ok_or(MetadataIdentityError::NoVisibleSource)?;
-        if !path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.eq_ignore_ascii_case(ConventionalName::FormXml.canonical()))
-        {
-            return Err(MetadataIdentityError::MissingDeclaration);
-        }
+        let (module_path, _) = bsl_metadata::source_layout::form_content_module_and_dir(&path)
+            .ok_or(MetadataIdentityError::MissingDeclaration)?;
         let snapshot = self.workspace_configs_snapshot();
         let external_kind = match snapshot.owner_kind_of_path(&path) {
             Some(RootKind::External(kind)) => Some(kind.mdo_type()),
             _ => None,
         };
-        let module_path = path
-            .parent()
-            .ok_or(MetadataIdentityError::MissingDeclaration)?
-            .join(ConventionalName::Form.canonical())
-            .join(ConventionalName::Module.canonical());
         let key = hir::parse_form_module_path(&module_path.to_string_lossy());
         let owner = key.as_ref().and_then(|key| key.owner.as_ref());
         if external_kind.is_none() && key.is_none() {
@@ -68,11 +56,9 @@ impl RootDatabaseImpl {
             .ok_or(MetadataIdentityError::NoVisibleSource)?;
         let relative =
             path.strip_prefix(selected).map_err(|_| MetadataIdentityError::NoVisibleSource)?;
-        let form_directory = relative
-            .parent()
-            .and_then(|ext| ext.parent())
-            .ok_or(MetadataIdentityError::MissingDeclaration)?;
-        let descriptor = form_directory.with_extension(XML_EXTENSION);
+        let (_, form_directory) =
+            bsl_metadata::source_layout::form_content_module_and_dir(relative)
+                .ok_or(MetadataIdentityError::MissingDeclaration)?;
         let kind = if external_kind.is_some() || owner.is_some() {
             FormDescriptorKind::Form
         } else {
@@ -111,9 +97,9 @@ impl RootDatabaseImpl {
                         (label, root)
                     })
                     .collect(),
-                directory: relative_path(form_directory)?,
-                descriptor: relative_path(&descriptor)?,
-                managed: relative_path(relative)?,
+                directory: relative_path(&form_directory)?,
+                managed: Some(relative_path(relative)?),
+                managed_file: Some(form_xml_file),
                 kind,
                 purpose: FormPurpose::Rename(parent),
             },
@@ -282,6 +268,123 @@ mod tests {
         assert_eq!(
             db.metadata_rename_form_attributes(form),
             Err(MetadataIdentityError::MissingDeclaration)
+        );
+    }
+
+    #[test]
+    fn edt_form_bindings_resolve_inline_owner_mdo_and_non_adopting_extension() {
+        let main = std::path::absolute("/edt-form-bindings/base").unwrap();
+        let extension = std::path::absolute("/edt-form-bindings/ext").unwrap();
+        let mut db = RootDatabaseImpl::new();
+        db.set_all_config_paths(
+            vec![(None, main.clone()), (Some("Extension".into()), extension.clone())],
+            None,
+        );
+        db.use_prepared_metadata_inputs();
+        let parent_id = "20000000-0000-0000-0000-000000000001";
+        let ext_parent_id = "20000000-0000-0000-0000-000000000002";
+        let base_form_id = "20000000-0000-0000-0000-000000000003";
+        let ext_form_id = "20000000-0000-0000-0000-000000000004";
+        let base_mdo = format!(
+            r#"<mdclass:Catalog xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="{parent_id}">
+                <name>Orders</name>
+                <forms uuid="{base_form_id}"><name>Dialog</name></forms>
+            </mdclass:Catalog>"#
+        );
+        let ext_mdo_adopted = format!(
+            r#"<mdclass:Catalog xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="{ext_parent_id}">
+                <name>Orders</name>
+                <objectBelonging>Adopted</objectBelonging>
+                <extendedConfigurationObject>{parent_id}</extendedConfigurationObject>
+                <forms uuid="{ext_form_id}">
+                    <name>Dialog</name>
+                    <objectBelonging>Adopted</objectBelonging>
+                    <extendedConfigurationObject>{base_form_id}</extendedConfigurationObject>
+                </forms>
+            </mdclass:Catalog>"#
+        );
+        let base_form = r#"<form:Form xmlns:form="http://g5.1c.ru/v8/dt/form">
+            <attributes><name>Base</name><valueType><types>String</types></valueType></attributes>
+        </form:Form>"#;
+        let ext_form = r#"<form:Form xmlns:form="http://g5.1c.ru/v8/dt/form">
+            <attributes><name>Extension</name><valueType><types>String</types></valueType></attributes>
+        </form:Form>"#;
+        let mut files = FileSet::new();
+        for (index, (root, mdo, content)) in [
+            (&main, base_mdo.as_str(), base_form),
+            (&extension, ext_mdo_adopted.as_str(), ext_form),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mdo_fid = FileId::from_raw(200 + index as u32 * 2);
+            let form_fid = FileId::from_raw(201 + index as u32 * 2);
+            db.set_metadata_listing(
+                &root.to_string_lossy(),
+                MetadataListingData {
+                    entries: vec![MdoEntry {
+                        kind: MdoType::Catalog,
+                        name: "Orders".into(),
+                        main: mdo_fid,
+                        predefined: None,
+                    }],
+                    ..MetadataListingData::default()
+                },
+            );
+            for (fid, rel, text) in [
+                (mdo_fid, "Catalogs/Orders/Orders.mdo", mdo),
+                (form_fid, "Catalogs/Orders/Forms/Dialog/Form.form", content),
+            ] {
+                files.insert(fid, VfsPath::new(root.join(rel)));
+                db.set_file_source_root(fid, METADATA_SOURCE_ROOT);
+                db.set_file_text(fid, text);
+            }
+        }
+        let stray_sibling = FileId::from_raw(204);
+        files.insert(
+            stray_sibling,
+            VfsPath::new(main.join("Catalogs/orders/Forms/Dialog/Form.form")),
+        );
+        db.set_file_source_root(stray_sibling, METADATA_SOURCE_ROOT);
+        db.set_file_text(stray_sibling, &base_form.replace("Base", "Other"));
+        db.set_source_root(METADATA_SOURCE_ROOT, SourceRoot::new_metadata(files));
+        assert!(
+            db.metadata_rename_form_attributes(stray_sibling).is_err(),
+            "case-variant sibling form without its own owner .mdo must not borrow Orders's attributes"
+        );
+        let ext_form_fid = FileId::from_raw(203);
+        let attrs = db.metadata_rename_form_attributes(ext_form_fid).unwrap();
+        assert_eq!(
+            attrs.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
+            ["Base", "Extension"]
+        );
+
+        // When the extension adopts the catalog without adopting the form, inspecting
+        // the base form via the extension root still returns the base form cleanly.
+        let ext_mdo_no_form = format!(
+            r#"<mdclass:Catalog xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="{ext_parent_id}">
+                <name>Orders</name>
+                <objectBelonging>Adopted</objectBelonging>
+                <extendedConfigurationObject>{parent_id}</extendedConfigurationObject>
+            </mdclass:Catalog>"#
+        );
+        db.set_file_text(FileId::from_raw(202), &ext_mdo_no_form);
+        let inspected = db
+            .metadata_inspect_form(
+                vec![(String::new(), main), ("Extension".into(), extension)],
+                "Catalogs/Orders/Forms",
+                "Dialog",
+            )
+            .unwrap();
+        let (_, view) = inspected.inspection().unwrap();
+        assert_eq!(
+            view.attributes
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|a| a.path[0].as_str())
+                .collect::<Vec<_>>(),
+            ["Base"]
         );
     }
 }

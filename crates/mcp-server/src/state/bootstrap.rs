@@ -1000,11 +1000,8 @@ impl SharedState {
         // refuse, one target over.
         let mut watch_roots = project.source_roots();
         watch_roots.extend(project.semantic_dependency_roots());
-        let watched: Vec<PathBuf> =
-            crate::change_hub::watch_targets_for(&project.root, &watch_roots)
-                .into_iter()
-                .map(|target| target.path)
-                .collect();
+        let mut watched = watch_roots.clone();
+        watched.push(project.root.clone());
         let placement_exclusions = cache.placement_exclusions(&project.root);
         if let Some((hole, root)) =
             project_model::PathScope::new(&watched, &placement_exclusions).hole_covering_a_root()
@@ -1092,7 +1089,12 @@ impl SharedState {
         // The user's `[source].exclude` is kept apart from that list: it follows the
         // project on every re-declaration, and nothing declared inside it is carved out.
         let change_hub = WorkspaceChangeHub::start_targets_scoped(
-            crate::change_hub::watch_targets_for(&project.root, &watch_roots),
+            crate::change_hub::watch_targets_for_scoped(
+                &project.root,
+                &watch_roots,
+                project.source_exclusions(),
+                project.auto_discovers_topology(),
+            ),
             source_exclusions.clone(),
             project.source_exclusions().clone(),
         );
@@ -1406,11 +1408,41 @@ impl SharedState {
                     let batch = hub.drain(cursor);
                     let project_input_changed = batch.rescan_required
                         || batch.entries.iter().any(|entry| {
-                            entry
-                                .canonical
-                                .file_name()
-                                .and_then(|name| name.to_str())
-                                .is_some_and(project_model::is_project_input_file_name)
+                            let is_cfg = |p: &Path| {
+                                p.file_name()
+                                    .and_then(|n| n.to_str())
+                                    .is_some_and(project_model::is_project_input_file_name)
+                            };
+                            if is_cfg(&entry.canonical)
+                                || is_cfg(&entry.raw)
+                                || bsl_metadata::source_layout::is_configuration_descriptor_path(
+                                    &entry.canonical,
+                                )
+                                || bsl_metadata::source_layout::is_configuration_descriptor_path(
+                                    &entry.raw,
+                                )
+                            {
+                                return true;
+                            }
+                            if !bsl_metadata::source_layout::is_edt_project_manifest_path(
+                                &entry.canonical,
+                            ) && !bsl_metadata::source_layout::is_edt_project_manifest_path(
+                                &entry.raw,
+                            ) {
+                                return false;
+                            }
+                            let sibling_parent = crate::project::at(&root)
+                                .ok()
+                                .and_then(|p| p.edt_sibling_search_parent().map(Path::to_path_buf));
+                            project_model::is_workspace_project_input_path(
+                                &root,
+                                sibling_parent.as_deref(),
+                                &entry.canonical,
+                            ) || project_model::is_workspace_project_input_path(
+                                &root,
+                                sibling_parent.as_deref(),
+                                &entry.raw,
+                            )
                         });
                     if project_input_changed {
                         let still_same_scope = crate::project::at(&root)
@@ -1854,11 +1886,8 @@ impl SharedState {
         }
         let mut watch_roots = project.source_roots();
         watch_roots.extend(project.semantic_dependency_roots());
-        let watched: Vec<PathBuf> =
-            crate::change_hub::watch_targets_for(&project.root, &watch_roots)
-                .into_iter()
-                .map(|target| target.path)
-                .collect();
+        let mut watched = watch_roots.clone();
+        watched.push(project.root.clone());
         if let Some((hole, scan_root)) =
             project_model::PathScope::new(&watched, &placement_exclusions).hole_covering_a_root()
         {
@@ -4872,7 +4901,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(state.search_engine().lock().unwrap().is_some(), "search startup completed");
-        let before_revision = state.graph().status_report().revision.expect("graph is ready");
+        let before_revision = wait_until_graph_revision(state.graph());
         let inventory = || {
             state
                 .search_engine()
@@ -4923,8 +4952,8 @@ mod tests {
         );
         assert_eq!(inventory(), before_keys, "cache writes do not enter search key inventory");
         assert_eq!(
-            state.graph().status_report().revision,
-            Some(before_revision),
+            wait_until_graph_revision(state.graph()),
+            before_revision,
             "cache writes do not publish a graph rebuild"
         );
 
@@ -7799,7 +7828,7 @@ mod tests {
         let mut revision = None;
         crate::graph::test_support::wait_until_within(
             graph,
-            test_utils::wait::ceiling(std::time::Duration::from_secs(60)),
+            test_utils::wait::hang_guard(std::time::Duration::from_secs(60)),
             "a readable graph revision",
             || {
                 revision = graph.status_report().revision;
@@ -7904,6 +7933,9 @@ mod tests {
             (canonical(&workspace.join("ext-a")), true),
             (canonical(&workspace.join("ext-b")), true),
             (canonical(&workspace), false),
+            // Existing `<workspace>/src` is watched non-recursively while external auto-discovery
+            // is enabled so creating `src/epf` or `src/erf` is observed live.
+            (canonical(&workspace.join("src")), false),
         ];
         expected.sort();
         assert_eq!(

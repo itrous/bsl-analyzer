@@ -238,7 +238,13 @@ fn load_all_edt_metadata_parallel(
             let xml = stdx::read_gate::read_to_string(&item.main).ok()?;
             let mut cm = parse_common_module_from_text(&xml)?;
             if let Some(body) = item.module_file {
-                cm.set_uri(Some(relative_module_uri(path, &body)));
+                if crate::source_layout::is_protected_module_file(&body) {
+                    cm.set_uri(None);
+                    cm.set_protected(true);
+                } else {
+                    cm.set_uri(Some(relative_module_uri(path, &body)));
+                    cm.set_protected(false);
+                }
             }
             Some(cm)
         })
@@ -557,8 +563,31 @@ fn load_all_metadata_parallel(
                 load_scheduled_jobs_parallel(scope, &collection_dir(scope, path, "ScheduledJobs"))
         });
         s.spawn(|_| {
-            *roles.lock().unwrap() =
-                load_roles_parallel(scope, &collection_dir(scope, path, "Roles"))
+            let en_dir = collection_dir(scope, path, "Roles");
+            let mut loaded = load_roles_parallel(scope, &en_dir);
+            let ru_dir = collection_dir(scope, path, "Роли");
+            if scope.kind_of(&ru_dir) == Some(bsl_conventions::EntryKind::Dir) {
+                let mut en_seen: rustc_hash::FxHashSet<String> =
+                    loaded.iter().map(|r| r.name().fold_lower()).collect();
+                if let Ok(entries) = scope.read_dir(&en_dir) {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        if p.is_file()
+                            && bsl_conventions::has_extension(&p, bsl_conventions::XML_EXTENSION)
+                        {
+                            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                                en_seen.insert(stem.fold_lower());
+                            }
+                        }
+                    }
+                }
+                for role in load_roles_parallel(scope, &ru_dir) {
+                    if !en_seen.contains(&role.name().fold_lower()) {
+                        loaded.push(role);
+                    }
+                }
+            }
+            *roles.lock().unwrap() = loaded;
         });
         s.spawn(|_| {
             *defined_types.lock().unwrap() =
@@ -959,9 +988,13 @@ fn load_common_modules_parallel(
             let xml = stdx::read_gate::read_to_string(&xml_path).ok()?;
             let mut module = xml_parser::parse_common_module_xml(&xml).ok()?;
 
-            let is_protected = module_bin_path.is_some() && module_bsl_path.is_none();
+            let bsl_is_protected = module_bsl_path
+                .as_ref()
+                .is_some_and(|p| crate::source_layout::is_protected_module_file(p));
+            let is_protected =
+                bsl_is_protected || (module_bin_path.is_some() && module_bsl_path.is_none());
 
-            if let Some(found) = &module_bsl_path {
+            if let Some(found) = module_bsl_path.as_ref().filter(|_| !bsl_is_protected) {
                 let suffix = found
                     .strip_prefix(&module_dir)
                     .unwrap_or(found.as_path())
@@ -2208,10 +2241,19 @@ pub fn parse_role_from_texts(
 /// files, with optional rights under `Roles/<name>/Ext/Rights.xml`.
 pub fn discover_role_structure(root: &Path, tree: &dyn DirTree) -> Vec<DiscoveredRole> {
     let format = crate::source_layout::detect_root_format_in(root, tree);
-    let dir = collection_dir(tree, root, "Roles");
-    let mut out: Vec<DiscoveredRole> = collection_items(format, tree, &dir)
-        .into_iter()
-        .map(|(name, main)| {
+    let mut out = Vec::new();
+    let mut en_names: rustc_hash::FxHashSet<String> = rustc_hash::FxHashSet::default();
+    for (dir_idx, dir_name) in ["Roles", "Роли"].into_iter().enumerate() {
+        let dir = collection_dir(tree, root, dir_name);
+        if tree.kind_of(&dir) != Some(bsl_conventions::EntryKind::Dir) {
+            continue;
+        }
+        for (name, main) in collection_items(format, tree, &dir) {
+            if dir_idx == 0 {
+                en_names.insert(name.fold_lower());
+            } else if en_names.contains(&name.fold_lower()) {
+                continue;
+            }
             let role_dir = dir.join(&name);
             let rights = match format {
                 crate::source_layout::SourceFormat::Designer => {
@@ -2226,11 +2268,12 @@ pub fn discover_role_structure(root: &Path, tree: &dyn DirTree) -> Vec<Discovere
                 }
             }
             .filter(|p| tree.kind_of(p) == Some(bsl_conventions::EntryKind::File));
-            DiscoveredRole { name, main, rights }
-        })
-        .collect();
+            out.push(DiscoveredRole { name, main, rights });
+        }
+    }
 
     out.sort_by(|a, b| (a.name.fold_lower(), &a.main).cmp(&(b.name.fold_lower(), &b.main)));
+    out.dedup_by(|a, b| a.main == b.main);
     out
 }
 
@@ -5636,5 +5679,69 @@ mod tree_source_tests {
         let d_vs = crate::VendorSupport::load(&des).unwrap().unwrap();
         let e_vs = crate::VendorSupport::load(&edt).unwrap().unwrap();
         assert_eq!(d_vs, e_vs);
+    }
+
+    #[test]
+    fn roles_and_russian_roles_dirs_select_same_role_in_loader_and_discovery() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("Configuration.xml"),
+            "<MetaDataObject xmlns='http://v8.1c.ru/8.3/MDClasses'><Configuration uuid='10000000-0000-0000-0000-000000000000'><Properties><Name>Cfg</Name></Properties></Configuration></MetaDataObject>",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("Roles")).unwrap();
+        std::fs::create_dir_all(root.join("Роли")).unwrap();
+        std::fs::write(
+            root.join("Roles/Reader.xml"),
+            "<MetaDataObject xmlns='http://v8.1c.ru/8.3/MDClasses'><Role uuid='10000000-0000-0000-0000-000000000001'><Properties><Name>Reader</Name></Properties></Role></MetaDataObject>",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("Роли/Reader.xml"),
+            "<MetaDataObject xmlns='http://v8.1c.ru/8.3/MDClasses'><Role uuid='10000000-0000-0000-0000-000000000002'><Properties><Name>Reader</Name></Properties></Role></MetaDataObject>",
+        )
+        .unwrap();
+        let cfg = load_from_directory(root).unwrap();
+        let discovered = discover_role_structure(root, &bsl_conventions::RealFs);
+        assert_eq!(discovered.len(), 1);
+        assert!(discovered[0].main.ends_with("Roles/Reader.xml"));
+        assert_eq!(
+            cfg.find_role("Reader").unwrap().uuid().to_string(),
+            "10000000-0000-0000-0000-000000000001"
+        );
+        // Broken Roles/Reader.xml still shadows Роли/Reader.xml consistently across both loaders.
+        std::fs::write(root.join("Roles/Reader.xml"), "<broken").unwrap();
+        let cfg_broken = load_from_directory(root).unwrap();
+        assert!(cfg_broken.find_role("Reader").is_none());
+
+        // Case-variant roles inside Роли/ alone match discover_role_structure multiplicity.
+        std::fs::remove_file(root.join("Roles/Reader.xml")).unwrap();
+        std::fs::write(
+            root.join("Роли/reader.xml"),
+            "<MetaDataObject xmlns='http://v8.1c.ru/8.3/MDClasses'><Role uuid='10000000-0000-0000-0000-000000000003'><Properties><Name>reader</Name></Properties></Role></MetaDataObject>",
+        )
+        .unwrap();
+        assert_eq!(
+            load_from_directory(root).unwrap().roles().len(),
+            discover_role_structure(root, &bsl_conventions::RealFs).len()
+        );
+
+        // Designer CommonModule whose `Ext/Module.bsl` carries V8 container magic is marked protected.
+        let cm_dir = root.join("CommonModules/Секрет/Ext");
+        std::fs::create_dir_all(&cm_dir).unwrap();
+        std::fs::write(
+            root.join("CommonModules/Секрет.xml"),
+            "<MetaDataObject xmlns='http://v8.1c.ru/8.3/MDClasses'><CommonModule uuid='10000000-0000-0000-0000-000000000009'><Properties><Name>Секрет</Name><Server>true</Server></Properties></CommonModule></MetaDataObject>",
+        )
+        .unwrap();
+        let mut payload = crate::source_layout::V8_CONTAINER_MAGIC.to_vec();
+        payload.extend_from_slice(&[1, 0, 0, 0]);
+        std::fs::write(cm_dir.join("Module.bsl"), payload).unwrap();
+        let cfg_prot = load_from_directory(root).unwrap();
+        use crate::traits::Module;
+        let cm = cfg_prot.find_common_module("Секрет").unwrap();
+        assert!(cm.is_protected());
+        assert!(cm.uri().is_none());
     }
 }

@@ -64,10 +64,12 @@ fn lower_expr(ctx: &mut LoweringCtx, node: &SyntaxNode) -> ExprIdx {
                 .unwrap_or_else(|| ctx.missing_expr());
         }
         SyntaxKind::AWAIT_EXPR => {
-            return active_children(node)
+            let inner = active_children(node)
                 .next()
                 .map(|n| lower_expr_node(ctx, &n))
                 .unwrap_or_else(|| ctx.missing_expr());
+            ctx.await_exprs.push(inner);
+            return inner;
         }
         SyntaxKind::IDENT => {
             let text = node.text().to_string();
@@ -1747,7 +1749,7 @@ fn remove_double_percent(s: &str) -> String {
     result
 }
 
-fn parse_placeholder(bytes: &[u8], pos: usize) -> Option<(usize, usize)> {
+pub fn parse_placeholder(bytes: &[u8], pos: usize) -> Option<(usize, usize)> {
     if pos >= bytes.len() || bytes[pos] != b'%' {
         return None;
     }

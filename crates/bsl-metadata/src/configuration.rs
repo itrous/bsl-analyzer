@@ -47,6 +47,15 @@ pub struct Configuration {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     extension_purpose: Option<String>,
 
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name_prefix: Option<String>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    extension_compatibility_mode: Option<String>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    keep_mapping_to_extended_configuration_objects_by_ids: Option<bool>,
+
     #[serde(rename = "commonModules", default)]
     common_modules: Vec<CommonModule>,
 
@@ -164,6 +173,10 @@ impl PartialEq for Configuration {
             && self.ordinary_forms_in_managed_app_declared
                 == other.ordinary_forms_in_managed_app_declared
             && self.extension_purpose == other.extension_purpose
+            && self.name_prefix == other.name_prefix
+            && self.extension_compatibility_mode == other.extension_compatibility_mode
+            && self.keep_mapping_to_extended_configuration_objects_by_ids
+                == other.keep_mapping_to_extended_configuration_objects_by_ids
             && self.common_modules == other.common_modules
             && self.metadata_objects == other.metadata_objects
             && self.common_attribute_set == other.common_attribute_set
@@ -196,6 +209,9 @@ impl Configuration {
             default_run_mode: None,
             ordinary_forms_in_managed_app_declared: None,
             extension_purpose: None,
+            name_prefix: None,
+            extension_compatibility_mode: None,
+            keep_mapping_to_extended_configuration_objects_by_ids: None,
             common_modules: Vec::new(),
             metadata_objects: Vec::new(),
             common_attribute_set: crate::CommonAttributeSet::default(),
@@ -309,6 +325,31 @@ impl Configuration {
             config.extension_purpose =
                 crate::xml_parser::helpers::child_text(props, "ConfigurationExtensionPurpose")
                     .map(str::to_owned);
+            config.name_prefix = crate::xml_parser::helpers::child_text(props, "NamePrefix")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            config.extension_compatibility_mode = crate::xml_parser::helpers::child_text(
+                props,
+                "ConfigurationExtensionCompatibilityMode",
+            )
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+            config.keep_mapping_to_extended_configuration_objects_by_ids =
+                crate::xml_parser::helpers::child_text(
+                    props,
+                    "KeepMappingToExtendedConfigurationObjectsByIDs",
+                )
+                .and_then(|value| {
+                    if value.trim().eq_ignore_ascii_case("true") {
+                        Some(true)
+                    } else if value.trim().eq_ignore_ascii_case("false") {
+                        Some(false)
+                    } else {
+                        None
+                    }
+                });
             config.modality_use_mode =
                 crate::xml_parser::helpers::child_text(props, "ModalityUseMode").map(str::to_owned);
         }
@@ -318,33 +359,61 @@ impl Configuration {
     }
 
     fn from_edt_node(config_node: roxmltree::Node<'_, '_>) -> Result<Self> {
-        use crate::xml_parser::helpers::child_text;
+        use crate::xml_parser::helpers::{edt_child_text, edt_extension_node};
 
         let uuid = config_node
             .attribute("uuid")
             .and_then(|s| s.parse::<uuid::Uuid>().ok())
             .unwrap_or_else(uuid::Uuid::new_v4);
-        let name = child_text(config_node, "name").unwrap_or("").to_string();
-        let managed = child_text(config_node, "useManagedFormInOrdinaryApplication")
-            .is_some_and(|s| s.eq_ignore_ascii_case("true"));
+        let name = edt_child_text(config_node, "name").unwrap_or("").to_string();
+        let managed = edt_child_text(config_node, "useManagedFormInOrdinaryApplication")
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("true"));
         // In EMF/Xcore, boolean properties default to `false` when omitted.
-        let ordinary_declared = match child_text(config_node, "useOrdinaryFormInManagedApplication")
-        {
-            None => Some(false),
-            Some(v) if v.eq_ignore_ascii_case("true") => Some(true),
-            Some(v) if v.eq_ignore_ascii_case("false") => Some(false),
-            Some(_) => None,
-        };
+        let ordinary_declared =
+            match edt_child_text(config_node, "useOrdinaryFormInManagedApplication") {
+                None => Some(false),
+                Some(v) if v.trim().eq_ignore_ascii_case("true") => Some(true),
+                Some(v) if v.trim().eq_ignore_ascii_case("false") => Some(false),
+                Some(_) => None,
+            };
         let ordinary = ordinary_declared.unwrap_or(false);
 
         let mut config = Configuration::new(name);
         config.uuid = uuid;
-        config.compatibility_mode = child_text(config_node, "compatibilityMode").map(str::to_owned);
+        config.compatibility_mode =
+            edt_child_text(config_node, "compatibilityMode").map(str::to_owned);
         config.ordinary_forms_in_managed_app_declared = ordinary_declared;
-        config.default_run_mode = child_text(config_node, "defaultRunMode").map(str::to_owned);
+        config.default_run_mode = edt_child_text(config_node, "defaultRunMode").map(str::to_owned);
+        // In `MdClass.xcore`, `ConfigurationExtensionPurpose` enum literal 0 is `Patch`,
+        // so EDT omits `<configurationExtensionPurpose>` on patch extensions while still
+        // emitting `<objectBelonging>Adopted</objectBelonging>` / `<extension>`.
+        let explicit_purpose = edt_child_text(config_node, "configurationExtensionPurpose")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let is_adopted_extension = edt_child_text(config_node, "objectBelonging")
+            .is_some_and(|v| v.trim() == "Adopted")
+            || edt_extension_node(config_node).is_some();
         config.extension_purpose =
-            child_text(config_node, "configurationExtensionPurpose").map(str::to_owned);
-        config.modality_use_mode = child_text(config_node, "modalityUseMode").map(str::to_owned);
+            explicit_purpose.or_else(|| is_adopted_extension.then(|| "Patch".to_owned()));
+        config.name_prefix = edt_child_text(config_node, "namePrefix")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        config.extension_compatibility_mode =
+            edt_child_text(config_node, "configurationExtensionCompatibilityMode")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+        config.keep_mapping_to_extended_configuration_objects_by_ids =
+            match edt_child_text(config_node, "keepMappingToExtendedConfigurationObjectsByIDs") {
+                Some(v) if v.trim().eq_ignore_ascii_case("true") => Some(true),
+                Some(v) if v.trim().eq_ignore_ascii_case("false") => Some(false),
+                None if config.extension_purpose.is_some() => Some(false),
+                _ => None,
+            };
+        config.modality_use_mode =
+            edt_child_text(config_node, "modalityUseMode").map(str::to_owned);
         config.use_managed_form_in_ordinary_application = managed;
         config.use_ordinary_form_in_managed_application = ordinary;
         Ok(config)
@@ -365,6 +434,26 @@ impl Configuration {
         self.extension_purpose.is_some()
     }
 
+    /// Declared extension purpose (`Patch`, `Customization`, `AddOn`), if this is an extension.
+    pub fn extension_purpose(&self) -> Option<&str> {
+        self.extension_purpose.as_deref()
+    }
+
+    /// Declared extension name prefix (`NamePrefix` / `namePrefix`), when non-empty.
+    pub fn name_prefix(&self) -> Option<&str> {
+        self.name_prefix.as_deref()
+    }
+
+    /// Declared extension compatibility mode (`ConfigurationExtensionCompatibilityMode`).
+    pub fn extension_compatibility_mode(&self) -> Option<&str> {
+        self.extension_compatibility_mode.as_deref()
+    }
+
+    /// Whether the extension keeps mapping to extended configuration objects by IDs.
+    pub fn keep_mapping_to_extended_configuration_objects_by_ids(&self) -> Option<bool> {
+        self.keep_mapping_to_extended_configuration_objects_by_ids
+    }
+
     pub fn compatibility_mode(&self) -> Option<&str> {
         self.compatibility_mode.as_deref()
     }
@@ -382,6 +471,10 @@ impl Configuration {
         self.default_run_mode.clone_from(&header.default_run_mode);
         self.ordinary_forms_in_managed_app_declared = header.ordinary_forms_in_managed_app_declared;
         self.extension_purpose.clone_from(&header.extension_purpose);
+        self.name_prefix.clone_from(&header.name_prefix);
+        self.extension_compatibility_mode.clone_from(&header.extension_compatibility_mode);
+        self.keep_mapping_to_extended_configuration_objects_by_ids =
+            header.keep_mapping_to_extended_configuration_objects_by_ids;
         self.use_managed_form_in_ordinary_application =
             header.use_managed_form_in_ordinary_application;
         self.use_ordinary_form_in_managed_application =
@@ -493,6 +586,29 @@ impl Configuration {
 
     pub fn common_modules(&self) -> &[CommonModule] {
         &self.common_modules
+    }
+
+    /// Update a common module's protection status and optional root-relative URI while
+    /// keeping `uri_to_module` and `uri_lower_to_common_module` consistent.
+    pub fn set_common_module_protection(
+        &mut self,
+        index: usize,
+        protected: bool,
+        uri: Option<String>,
+    ) {
+        let Some(cm) = self.common_modules.get_mut(index) else {
+            return;
+        };
+        cm.set_protected(protected);
+        cm.set_uri(uri);
+        self.uri_to_module.clear();
+        self.uri_lower_to_common_module.clear();
+        for (idx, module) in self.common_modules.iter().enumerate() {
+            if let Some(u) = module.uri() {
+                self.uri_to_module.insert(u.to_string(), idx);
+                self.uri_lower_to_common_module.entry(u.fold_lower()).or_insert(idx);
+            }
+        }
     }
 
     pub fn find_common_module(&self, name: &str) -> Option<&CommonModule> {
@@ -1023,6 +1139,8 @@ impl Configuration {
         let mut bytes = self.name.capacity() + self.common_attribute_set.estimated_heap_size();
         bytes += self.default_run_mode.as_ref().map_or(0, String::capacity)
             + self.extension_purpose.as_ref().map_or(0, String::capacity)
+            + self.name_prefix.as_ref().map_or(0, String::capacity)
+            + self.extension_compatibility_mode.as_ref().map_or(0, String::capacity)
             + self.compatibility_mode.as_ref().map_or(0, String::capacity)
             + self.modality_use_mode.as_ref().map_or(0, String::capacity)
             + stdx::heap::vec_bytes::<crate::read_object::ReadObject>(self.read_objects.len())
@@ -2596,5 +2714,145 @@ mod tests {
         let delta = std::mem::size_of::<String>() + name.capacity();
         config.set_document_journals(vec![name]);
         assert_eq!(config.estimated_heap_size() - before, delta);
+    }
+
+    #[test]
+    fn edt_extension_header_and_patch_purpose_parity() {
+        // Real EDT Patch extension omits <configurationExtensionPurpose> (EMF default literal 0).
+        let patch_edt = r#"<mdclass:Configuration xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" xmlns:mdclassExtension="http://g5.1c.ru/v8/dt/metadata/mdclass/extension" uuid="7ba67479-91f5-4f75-91d0-46b36876e284">
+            <name>ПТИсп_Фикс</name>
+            <objectBelonging>Adopted</objectBelonging>
+            <extension xsi:type="mdclassExtension:ConfigurationExtension"><defaultRunMode>Checked</defaultRunMode></extension>
+            <namePrefix>ПТИсп_</namePrefix>
+            <configurationExtensionCompatibilityMode>8.3.16</configurationExtensionCompatibilityMode>
+        </mdclass:Configuration>"#;
+        let patch_des = r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><Configuration uuid="7ba67479-91f5-4f75-91d0-46b36876e284"><Properties>
+            <ObjectBelonging>Adopted</ObjectBelonging>
+            <Name>ПТИсп_Фикс</Name>
+            <ConfigurationExtensionPurpose>Patch</ConfigurationExtensionPurpose>
+            <KeepMappingToExtendedConfigurationObjectsByIDs>false</KeepMappingToExtendedConfigurationObjectsByIDs>
+            <NamePrefix>ПТИсп_</NamePrefix>
+            <ConfigurationExtensionCompatibilityMode>Version8_3_16</ConfigurationExtensionCompatibilityMode>
+        </Properties></Configuration></MetaDataObject>"#;
+        let e = Configuration::from_xml_str(patch_edt).unwrap();
+        let d = Configuration::from_xml_str(patch_des).unwrap();
+        assert!(e.is_extension());
+        assert_eq!(e.extension_purpose(), Some("Patch"));
+        assert_eq!(e.extension_purpose(), d.extension_purpose());
+        assert_eq!(e.name_prefix(), Some("ПТИсп_"));
+        assert_eq!(e.name_prefix(), d.name_prefix());
+        assert_eq!(e.extension_compatibility_mode(), Some("8.3.16"));
+        assert_eq!(d.extension_compatibility_mode(), Some("Version8_3_16"));
+        assert_eq!(e.keep_mapping_to_extended_configuration_objects_by_ids(), Some(false));
+        assert_eq!(d.keep_mapping_to_extended_configuration_objects_by_ids(), Some(false));
+
+        // Main configuration carrying configurationExtensionCompatibilityMode is NOT an extension.
+        let main_edt = r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="498ce97d-6689-44e1-a350-7d98de25218c">
+            <name>MainCfg</name>
+            <configurationExtensionCompatibilityMode>8.3.27</configurationExtensionCompatibilityMode>
+        </mdclass:Configuration>"#;
+        let m = Configuration::from_xml_str(main_edt).unwrap();
+        assert!(!m.is_extension());
+        assert_eq!(m.extension_purpose(), None);
+        assert_eq!(m.extension_compatibility_mode(), Some("8.3.27"));
+    }
+
+    #[test]
+    fn edt_mdclass_extension_ownership_attr_and_type_extension() {
+        let base_uuid = Uuid::parse_str("4259c461-12b1-4f3e-8283-5927c75afdb6").unwrap();
+        let cat_xml = format!(
+            r#"<mdclass:Catalog xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" xmlns:mdclassExtension="http://g5.1c.ru/v8/dt/metadata/mdclass/extension" uuid="bdc69a79-3f3c-418b-ae69-bd60380b5c63" extendedConfigurationObject="{base_uuid}">
+                <name>Контрагенты</name>
+                <objectBelonging>Adopted</objectBelonging>
+                <extension xsi:type="mdclassExtension:CatalogExtension"><extendedConfigurationObject>Checked</extendedConfigurationObject></extension>
+                <attributes uuid="10000000-0000-0000-0000-000000000002" extendedConfigurationObject="10000000-0000-0000-0000-000000000001">
+                    <name>ДопРеквизит</name>
+                    <objectBelonging>Adopted</objectBelonging>
+                    <extension xsi:type="mdclassExtension:BasicFeatureExtension">
+                        <typeExtension>
+                            <types><state>Checked</state><type>String</type></types>
+                            <types><state>Extended</state><type>CatalogRef.Номенклатура</type></types>
+                            <types><state>None</state><type>Boolean</type></types>
+                            <stringQualifiers><length>50</length></stringQualifiers>
+                        </typeExtension>
+                    </extension>
+                </attributes>
+            </mdclass:Catalog>"#
+        );
+        let cat = crate::xml_parser::parse_catalog_xml(&cat_xml).unwrap();
+        assert_eq!(cat.object_belonging(), crate::ObjectBelonging::Adopted);
+        assert_eq!(cat.extends_uuid(), Some(&base_uuid));
+        let attr = cat.find_attribute("ДопРеквизит").unwrap();
+        assert_eq!(
+            attr.attr_type,
+            AttributeType::Composite {
+                types: vec![
+                    AttributeType::String { length: Some(50) },
+                    AttributeType::Ref {
+                        mdo_type: MdoType::Catalog, name: "Номенклатура".into()
+                    },
+                ],
+            }
+        );
+
+        // DefinedType with <typeExtension> extends type, while unstated adopted overlay keeps base.
+        let dt_ext = crate::xml_parser::parse_defined_type_xml(
+            r#"<mdclass:DefinedType xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" xmlns:mdclassExtension="http://g5.1c.ru/v8/dt/metadata/mdclass/extension" uuid="10000000-0000-0000-0000-000000000010" extendedConfigurationObject="10000000-0000-0000-0000-000000000009">
+                <name>МойТип</name>
+                <objectBelonging>Adopted</objectBelonging>
+                <extension xsi:type="mdclassExtension:DefinedTypeExtension">
+                    <typeExtension>
+                        <types><state>Extended</state><type>CatalogRef.Товары</type></types>
+                    </typeExtension>
+                </extension>
+            </mdclass:DefinedType>"#,
+        )
+        .unwrap();
+        assert_eq!(
+            dt_ext.underlying_type(),
+            &AttributeType::Ref { mdo_type: MdoType::Catalog, name: "Товары".into() }
+        );
+        let dt_empty = crate::xml_parser::parse_defined_type_xml(
+            r#"<mdclass:DefinedType xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="10000000-0000-0000-0000-000000000011"><name>МойТип</name><objectBelonging>Adopted</objectBelonging></mdclass:DefinedType>"#,
+        )
+        .unwrap();
+        let mut dt_merged = dt_ext.clone();
+        dt_merged.apply_extension_overlay(&dt_empty);
+        assert_eq!(dt_merged.underlying_type(), dt_ext.underlying_type());
+
+        // Inactive or unknown <typeExtension> state (<state>None</state> / <state>Invalid</state>)
+        // without <type> preserves base type.
+        for state in ["None", "Invalid"] {
+            let mut base_const = crate::xml_parser::parse_constant_xml(
+                r#"<m:Constant xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>Flag</name><type><types>Boolean</types></type></m:Constant>"#,
+            )
+            .unwrap();
+            let ext_const = crate::xml_parser::parse_constant_xml(&format!(
+                r#"<m:Constant xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>Flag</name><objectBelonging>Adopted</objectBelonging><extension><typeExtension><types><state>{state}</state><type>String</type></types></typeExtension></extension></m:Constant>"#
+            ))
+            .unwrap();
+            base_const.apply_extension_overlay(&ext_const);
+            assert_eq!(base_const.constant_type, Some(AttributeType::Boolean), "state={state}");
+        }
+
+        // Checked omitted <codeLength> on Adopted Catalog updates both standard attributes and read_properties.
+        let mut base_cat = crate::xml_parser::parse_catalog_xml(
+            r#"<m:Catalog xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>C</name><codeLength>9</codeLength></m:Catalog>"#,
+        )
+        .unwrap();
+        let ext_cat = crate::xml_parser::parse_catalog_xml(
+            r#"<m:Catalog xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>C</name><objectBelonging>Adopted</objectBelonging><extension><codeLength>Checked</codeLength></extension></m:Catalog>"#,
+        )
+        .unwrap();
+        base_cat.apply_extension_overlay(&ext_cat);
+        assert!(base_cat.find_attribute("Код").is_none());
+        assert_eq!(base_cat.read_properties.code_length, Some(0));
+
+        // Configuration::estimated_heap_size accounts for name_prefix and extension_compatibility_mode.
+        let mut cfg_heap = Configuration::new("C");
+        let before_heap = cfg_heap.estimated_heap_size();
+        cfg_heap.name_prefix = Some("ABC_".to_owned());
+        cfg_heap.extension_compatibility_mode = Some("8.3.27".to_owned());
+        assert_eq!(cfg_heap.estimated_heap_size() - before_heap, 10);
     }
 }

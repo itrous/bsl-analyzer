@@ -469,6 +469,16 @@ fn find_param_doc<'a>(
     docs.parameters.iter().find(|param| param.name.fold_lower() == needle)
 }
 
+pub(crate) fn has_explicit_documented_return(
+    db: &dyn HirDatabase,
+    method_id: hir_def::MethodId,
+) -> bool {
+    let Some(method_symbol) = db.interface_method(method_id) else {
+        return false;
+    };
+    materialise_signature(db, &method_symbol, db.map_key_types_enabled()).ret != db.unknown()
+}
+
 pub(crate) fn materialise_signature_enriched(
     db: &dyn HirDatabase,
     method_id: hir_def::MethodId,

@@ -385,16 +385,57 @@ pub(crate) fn replay_open_documents_after_disk_transaction(state: &mut GlobalSta
             }
         }
         state.process_changes(false);
-        let db = state.analysis_host.raw_database_mut();
+        let mut protected_replays: Vec<(vfs::FileId, vfs::VfsPath)> = Vec::new();
         for file_id in previous.difference(&current) {
             if closed_excluded.iter().any(|(evicted, _)| evicted == file_id) {
                 continue;
             }
+            let vfs_path = state.vfs.read().file_path(*file_id).clone();
+            let disk_protected = stdx::read_gate::read_unless_paused(vfs_path.as_path())
+                .ok()
+                .flatten()
+                .as_deref()
+                .is_some_and(bsl_metadata::source_layout::is_protected_module_bytes);
+            if disk_protected {
+                protected_replays.push((*file_id, vfs_path));
+                continue;
+            }
+            let db = state.analysis_host.raw_database_mut();
             if let Some(input) = db.try_file_revision_input(*file_id) {
                 let revision = input.revision(db);
                 db.set_file_revision_from_disk(*file_id, revision);
             }
         }
+        if !protected_replays.is_empty() {
+            let mut touched = Vec::with_capacity(protected_replays.len());
+            let mut changes = Vec::with_capacity(protected_replays.len());
+            {
+                let mut vfs = state.vfs.write();
+                for (file_id, vfs_path) in protected_replays {
+                    touched.push(vfs_path.as_path().to_path_buf());
+                    vfs.set_file_contents(vfs_path.clone(), None);
+                    changes.push(ide_host_core::SourceBatchChange::Upsert {
+                        file_id,
+                        path: vfs_path,
+                        source: Some(ide_host_core::BatchTextSource::ProtectedBinary),
+                    });
+                }
+                let _ = vfs.take_changes();
+            }
+            ide_host_core::apply_source_batch(
+                state.analysis_host.raw_database_mut(),
+                base_db::BSL_SOURCE_ROOT,
+                changes,
+            );
+            if state.vfs_done {
+                if state.project_roots_paused() {
+                    state.pending_paused_metadata_substrate.extend(touched);
+                } else {
+                    state.refresh_metadata_substrate(&touched);
+                }
+            }
+        }
+        let db = state.analysis_host.raw_database_mut();
         for (_, file_id, _, text) in &overlays {
             ide_host_core::set_file_text_source(
                 db,
@@ -1015,8 +1056,51 @@ pub fn handle_did_close(state: &mut GlobalState, params: DidCloseTextDocumentPar
                     state.loader.invalidate(abs_path);
                 }
             }
-            let disk = disk.ok().flatten().and_then(|bytes| String::from_utf8(bytes).ok());
-            if let Some(content) = disk {
+            let disk_bytes = disk.ok().flatten();
+            if disk_bytes
+                .as_deref()
+                .is_some_and(bsl_metadata::source_layout::is_protected_module_bytes)
+            {
+                let vfs_done = state.vfs_done;
+                let path_buf = vfs_path.as_path().to_path_buf();
+                if let Some(abs_path) = paths::Utf8PathBuf::from_path_buf(path_buf.clone())
+                    .ok()
+                    .and_then(|path| paths::AbsPathBuf::try_from(path).ok())
+                {
+                    if state.skipped_bsl.remove(&abs_path) {
+                        state.degraded_files_count = state.skipped_bsl.len();
+                    }
+                }
+                let vfs_changed = state.vfs.write().set_file_contents(vfs_path.clone(), None);
+                if vfs_changed {
+                    state.process_changes(!vfs_done);
+                }
+                state.analysis_host.request_cancellation();
+                let effects = ide_host_core::apply_source_batch(
+                    state.analysis_host.raw_database_mut(),
+                    base_db::BSL_SOURCE_ROOT,
+                    [ide_host_core::SourceBatchChange::Upsert {
+                        file_id,
+                        path: vfs_path,
+                        source: Some(ide_host_core::BatchTextSource::ProtectedBinary),
+                    }],
+                );
+                if vfs_done {
+                    if state.project_roots_paused() {
+                        state.pending_paused_metadata_substrate.push(path_buf);
+                    } else {
+                        state.refresh_metadata_substrate(&[path_buf]);
+                    }
+                    if effects.bsl_source_changed || effects.file_set_changed {
+                        for open_uri in state.opened_document_uris() {
+                            if open_uri != uri {
+                                schedule_diagnostics(state, &open_uri);
+                            }
+                        }
+                    }
+                }
+            } else if let Some(content) = disk_bytes.and_then(|bytes| String::from_utf8(bytes).ok())
+            {
                 // Route the disk text through the VFS so its content hash
                 // reflects what is actually on disk. Leaving the last editor
                 // buffer's hash behind would dedup a later disk-change event
@@ -1512,6 +1596,43 @@ mod tests {
         assert!(!state.open_file_uri_ids.contains_key(&uri));
         assert!(state.analysis_host.raw_database().try_file_text_input(file_id).is_none());
         assert_eq!(&*state.analysis_host.analysis().file_text(file_id), text);
+        drop(_read);
+
+        // Deferred didClose over a V8-protected file on disk must restore `ProtectedBinary`
+        // (never `set_file_revision_from_disk`, which would panic on unmemoized UTF-8 decode).
+        let v8_path = root.path().join("Protected.bsl");
+        let mut v8 = bsl_metadata::source_layout::V8_CONTAINER_MAGIC.to_vec();
+        v8.extend_from_slice(&[0x01, 0x00, 0x00, 0x00]);
+        std::fs::write(&v8_path, &v8).unwrap();
+        let v8_uri = Url::from_file_path(&v8_path).unwrap();
+        handle_did_open(
+            &mut state,
+            DidOpenTextDocumentParams {
+                text_document: TextDocumentItem {
+                    uri: v8_uri.clone(),
+                    language_id: "bsl".into(),
+                    version: 1,
+                    text: text.into(),
+                },
+            },
+        )
+        .unwrap();
+        let v8_id = crate::lsp::file_id(&state, &v8_uri).unwrap();
+        let writer2 =
+            state.workspace_disk_gate().begin_write(std::time::Duration::ZERO, &|| false).unwrap();
+        handle_did_close(
+            &mut state,
+            DidCloseTextDocumentParams {
+                text_document: TextDocumentIdentifier { uri: v8_uri.clone() },
+            },
+        )
+        .unwrap();
+        writer2.finish();
+        let _read2 = state.try_disk_read().unwrap();
+        replay_open_documents_after_disk_transaction(&mut state).unwrap();
+        assert!(state.analysis_host.raw_database().file_is_protected(v8_id));
+        assert!(state.analysis_host.raw_database().file_is_unread(v8_id));
+        assert_eq!(&*state.analysis_host.analysis().file_text(v8_id), "");
     }
 
     #[derive(Debug)]

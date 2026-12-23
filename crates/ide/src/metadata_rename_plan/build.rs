@@ -271,6 +271,7 @@ pub fn prepare_metadata_rename_plan(
                                 }
                             }
                         }
+                        XmlReferenceAnchor::ChildSubsystem { .. } => {}
                         XmlReferenceAnchor::FormValue(attribute) => {
                             let names = reference
                                 .members

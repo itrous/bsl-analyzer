@@ -18,10 +18,11 @@ pub(crate) mod read_properties;
 mod register;
 mod role;
 mod scheduled_job;
-mod standard_attributes;
+pub(crate) mod standard_attributes;
 mod subsystem;
 mod type_parser;
-pub(crate) use type_parser::parse_edt_type_description;
+pub(crate) use type_parser::parse_edt_effective_type;
+pub(crate) use type_parser::parse_edt_type_name;
 pub(crate) use type_parser::parse_type_xml as parse_type_description;
 pub(crate) use type_parser::parse_xml_type_token;
 mod web_service;
@@ -75,6 +76,10 @@ pub use web_service::parse_web_service_xml;
 /// from its file stem without building the object's fields and rich properties.
 pub fn declared_metadata_name(xml: &str) -> Option<String> {
     let doc = helpers::parse_xml(xml).ok()?;
+    let root = doc.root_element();
+    if helpers::is_edt_mdclass_root(root) {
+        return Some(helpers::child_text(root, "name").unwrap_or("").to_owned());
+    }
     let owner = helpers::find_mdo_element(&doc)?;
     let properties = helpers::find_child(owner, "Properties")?;
     Some(helpers::child_text(properties, "Name").unwrap_or("").to_owned())

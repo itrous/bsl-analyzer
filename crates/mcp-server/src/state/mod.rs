@@ -112,10 +112,8 @@ fn roots_inside_service_directory(
     roots: Vec<PathBuf>,
 ) -> Result<(), (PathBuf, PathBuf)> {
     let placement: Vec<PathBuf> = crate::cache::service_directories(workspace_root).collect();
-    let watched: Vec<PathBuf> = crate::change_hub::watch_targets_for(workspace_root, &roots)
-        .into_iter()
-        .map(|target| target.path)
-        .collect();
+    let mut watched = roots;
+    watched.push(workspace_root.to_path_buf());
     if let Some((hole, root)) =
         project_model::PathScope::new(&watched, &placement).hole_covering_a_root()
     {

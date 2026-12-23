@@ -402,6 +402,14 @@ impl<'a> AnalysisContext<'a> {
         self.provider.resolve_metadata_object(self.file_id, mdo_type, name)
     }
 
+    pub fn resolve_metadata_object_declared_name(
+        &self,
+        mdo_type: bsl_metadata::MdoType,
+        name: &str,
+    ) -> Option<String> {
+        self.provider.resolve_metadata_object_declared_name(self.file_id, mdo_type, name)
+    }
+
     fn query<T>(&self, f: impl FnOnce(&dyn ide_db::AnalysisProvider) -> T) -> T {
         f(self.provider)
     }
@@ -529,12 +537,23 @@ impl<'a> AnalysisContext<'a> {
         self.query(|p| p.executed_query_texts(method_id))
     }
 
+    pub fn query_literal_flow_facts(
+        &self,
+        owner: hir::DefWithBodyId,
+    ) -> Option<Arc<rustc_hash::FxHashMap<hir::ExprId, hir::QueryLiteralFlowFacts>>> {
+        self.query(|p| p.query_literal_flow_facts(self.file_id, owner))
+    }
+
     pub fn resolve_vfs_path(
         &self,
         source_root_id: base_db::SourceRootId,
         vfs_path: &vfs::VfsPath,
     ) -> Option<vfs::FileId> {
         self.query(|p| p.resolve_vfs_path(source_root_id, vfs_path))
+    }
+
+    pub fn has_metadata_source_root(&self) -> bool {
+        self.query(|p| p.has_metadata_source_root())
     }
 
     pub fn resolve_vfs_path_ci(
