@@ -12775,6 +12775,63 @@ mod form_twin_tests {
         tx.commit().unwrap();
 
         assert_eq!(server_module_defined_by(root), SERVER_BODY);
+
+        // The same snapshot-key guarantee holds when reprojecting the XML descriptor after the
+        // body is removed and the descriptor is transiently retargeted during SQL write.
+        std::fs::remove_file(root.join(SERVER_BODY)).unwrap();
+        let graph = started_graph(root);
+        let xml_rel = "CommonModules/Сервер.xml";
+        let xml_text = std::fs::read_to_string(root.join(xml_rel)).unwrap();
+        write(root, xml_rel, &xml_text.replace("<Privileged>false", "<Privileged>true"));
+        drop(graph);
+
+        let project = crate::graph::ProjectSnapshot::load_excluding(root, &cache.exclusions(root));
+        let universe = crate::graph::universe::ScannedUniverse::scan_project(&project);
+        let xml_abs = root.join(xml_rel).canonicalize().unwrap();
+        let xml_paths = std::slice::from_ref(&xml_abs);
+        let (owners, forms) =
+            crate::graph_db::local_metadata_delta(&project, &universe, &db, xml_paths)
+                .unwrap()
+                .unwrap();
+        let xml_hash = crate::graph::scan::xml_semantic_hash_file(&xml_abs)
+            .map(|h| u64::from_le_bytes(h[..8].try_into().unwrap()));
+        let xml_patch = crate::graph_db::compute_body_patch_with_metadata(
+            &project,
+            &universe,
+            &db,
+            &[],
+            xml_paths,
+            &owners,
+            &forms,
+            &[(xml_abs.clone(), xml_hash)],
+            GRAPH_BUILD_BATCH,
+        )
+        .unwrap();
+        let saved_xml = root.join("saved-server-xml.xml");
+        std::fs::rename(&xml_abs, &saved_xml).unwrap();
+        std::os::unix::fs::symlink(root.join("CommonModules/Клиент.xml"), &xml_abs).unwrap();
+        let xml_meta = crate::graph_db::GraphMeta {
+            revision: 3,
+            fingerprint: crate::graph_db::GraphFp::default(),
+            files: universe.files.len(),
+            built_at: "test".to_owned(),
+            publication_id: "patch-3".to_owned(),
+        };
+        let xml_tx = crate::graph_db::begin_body_patch(
+            &db,
+            &project,
+            &universe,
+            &xml_patch,
+            &xml_meta,
+            false,
+            std::time::Duration::MAX,
+        )
+        .unwrap();
+        std::fs::remove_file(&xml_abs).unwrap();
+        std::fs::rename(saved_xml, &xml_abs).unwrap();
+        xml_tx.commit().unwrap();
+
+        assert_eq!(server_module_defined_by(root), xml_rel);
     }
 
     #[test]
