@@ -525,7 +525,9 @@ impl GlobalState {
             if let Some(ws) = self.workspace_root.as_deref() {
                 let scoped = bsl_metadata::ScopedFs::new(&self.source_exclusions);
                 let mut watch_dirs = vec![ws.to_path_buf()];
-                if ws.join("src").is_dir() {
+                if bsl_conventions::DirTree::kind_of(&scoped, &ws.join("src"))
+                    == Some(bsl_conventions::EntryKind::Dir)
+                {
                     if let Some(ws_src) =
                         bsl_conventions::find_stored_child_ci_in(&scoped, ws, "src")
                     {

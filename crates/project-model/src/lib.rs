@@ -4128,9 +4128,11 @@ pub fn edt_sibling_manifest_dirs_scoped(
     // Watch existing `<workspace_root>/src` non-recursively even when the base project lives
     // in a nested folder (e.g. `projects/erp_cf`) so creating `<workspace_root>/src/cfe` is
     // observed immediately, unless a case-variant spelling of the same directory is already
-    // a sibling search parent. Guard with `workspace_root.join("src").is_dir()` so a
-    // distinct `SRC` entry on case-sensitive volumes is not conflated with `src`.
-    if workspace_root.join("src").is_dir() {
+    // a sibling search parent. Guard through `scoped.kind_of` on `"src"` so an excluded
+    // `src` or a distinct `SRC` on case-sensitive volumes is not conflated with `src`.
+    if bsl_conventions::DirTree::kind_of(&scoped, &workspace_root.join("src"))
+        == Some(bsl_conventions::EntryKind::Dir)
+    {
         if let Some(ws_src) =
             bsl_conventions::find_stored_child_ci_in(&scoped, workspace_root, "src").filter(|d| {
                 d.is_dir()
@@ -11748,6 +11750,19 @@ externals = [
                 assert!(
                     upper_dirs.contains(&upper_ws.join("projects/E/DT-INF")),
                     "declared search_parent sibling dirs must stay intact: {upper_dirs:?}"
+                );
+
+                // Even when lowercase `src` exists and is excluded, `SRC` must not stand in for it.
+                std::fs::create_dir(upper_ws.join("src")).unwrap();
+                let excl_src = stdx::path_exclusion::ExcludedPaths::new([upper_ws.join("src")]);
+                let excl_dirs = crate::edt_sibling_manifest_dirs_scoped(
+                    &upper_ws,
+                    &[upper_ws.join("projects/cf")],
+                    &excl_src,
+                );
+                assert!(
+                    !excl_dirs.contains(&upper_ws.join("SRC")),
+                    "excluded lowercase src must not fall through to uppercase SRC: {excl_dirs:?}"
                 );
             }
         }
