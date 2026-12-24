@@ -3122,6 +3122,180 @@ mod tests {
     }
 
     #[test]
+    fn object_references_do_not_scan_the_dump_manifest() {
+        let mut db = native_xml_database();
+        let file = |db: &RootDatabaseImpl, relative: &str| {
+            let path = VfsPath::new(fixture_path(format!("/rename/base/{relative}")));
+            let root = db.source_root_input(METADATA_SOURCE_ROOT).root(db);
+            *root.file_set().file_for_path(&path).unwrap()
+        };
+        let manifest = file(&db, "ConfigDumpInfo.xml");
+        let catalog = file(&db, "Catalogs/BaseCatalog.xml");
+        // An unsupported manifest version is reported by whoever inspects the file.
+        let text = db.file_text(manifest).replacen("version=\"2.20\"", "version=\"99.0\"", 1);
+        db.set_file_text(manifest, &text);
+        let source = db.file_text(catalog);
+        let at = source.find("<Name>BaseCatalog").unwrap() + "<Name>B".len();
+        let result = crate::references::find_references_at_rich(
+            &db,
+            catalog,
+            TextSize::from(at as u32),
+            true,
+            64,
+        );
+        assert!(result.hits.iter().any(|hit| hit.file_id == catalog), "{result:#?}");
+        let crate::ReferencesOutcome::Partial { reasons } = &result.outcome else {
+            panic!("XML coverage is always reported: {result:#?}")
+        };
+        assert!(reasons.iter().all(|issue| issue.file_id != Some(manifest)), "{reasons:#?}");
+    }
+
+    #[test]
+    fn object_named_config_dump_info_beside_configuration_object_is_still_indexed() {
+        let mut db = database("", "", "<ObjectBelonging>Own</ObjectBelonging>", "");
+        let dump_info_obj = FileId(400);
+        let config_obj = FileId(401);
+        add_xml(
+            &mut db,
+            dump_info_obj,
+            "/rename/base/Catalogs/ConfigDumpInfo.xml",
+            &declaration("ConfigDumpInfo", 70, 71, "", ""),
+        );
+        add_xml(
+            &mut db,
+            config_obj,
+            "/rename/base/Catalogs/Configuration.xml",
+            &declaration("Configuration", 72, 73, "", ""),
+        );
+        db.set_metadata_listing(
+            fixture_path("/rename/base").to_str().unwrap(),
+            MetadataListingData {
+                entries: vec![
+                    MdoEntry {
+                        kind: MdoType::Catalog,
+                        name: "Partners".into(),
+                        main: DECLARATION,
+                        predefined: None,
+                    },
+                    MdoEntry {
+                        kind: MdoType::Catalog,
+                        name: "Customers".into(),
+                        main: OTHER_DECLARATION,
+                        predefined: None,
+                    },
+                    MdoEntry {
+                        kind: MdoType::Catalog,
+                        name: "ConfigDumpInfo".into(),
+                        main: dump_info_obj,
+                        predefined: None,
+                    },
+                    MdoEntry {
+                        kind: MdoType::Catalog,
+                        name: "Configuration".into(),
+                        main: config_obj,
+                        predefined: None,
+                    },
+                ],
+                ..MetadataListingData::default()
+            },
+        );
+        let at =
+            db.file_text(dump_info_obj).find("<Name>ConfigDumpInfo").unwrap() + "<Name>C".len();
+        let result = crate::references::find_references_at_rich(
+            &db,
+            dump_info_obj,
+            TextSize::from(at as u32),
+            true,
+            64,
+        );
+        assert!(result.hits.iter().any(|hit| hit.file_id == dump_info_obj), "{result:#?}");
+    }
+
+    #[test]
+    fn dump_manifest_is_skipped_with_case_variant_configuration_xml() {
+        let mut db = native_xml_database();
+        let header_path = VfsPath::new(fixture_path("/rename/base/Configuration.xml"));
+        let lower_header_path = VfsPath::new(fixture_path("/rename/base/configuration.xml"));
+        let mut files = FileSet::new();
+        for id in db.source_root_input(METADATA_SOURCE_ROOT).root(&db).iter() {
+            let path = db
+                .source_root_input(METADATA_SOURCE_ROOT)
+                .root(&db)
+                .file_set()
+                .path_for_file(&id)
+                .unwrap()
+                .clone();
+            files.insert(id, if path == header_path { lower_header_path.clone() } else { path });
+        }
+        db.set_source_root(METADATA_SOURCE_ROOT, SourceRoot::new_local(files));
+        let root = db.source_root_input(METADATA_SOURCE_ROOT).root(&db);
+        let manifest = *root
+            .file_set()
+            .file_for_path(&VfsPath::new(fixture_path("/rename/base/ConfigDumpInfo.xml")))
+            .unwrap();
+        let catalog = *root
+            .file_set()
+            .file_for_path(&VfsPath::new(fixture_path("/rename/base/Catalogs/BaseCatalog.xml")))
+            .unwrap();
+        let text = db.file_text(manifest).replacen("version=\"2.20\"", "version=\"99.0\"", 1);
+        db.set_file_text(manifest, &text);
+        let source = db.file_text(catalog);
+        let at = source.find("<Name>BaseCatalog").unwrap() + "<Name>B".len();
+        let result = crate::references::find_references_at_rich(
+            &db,
+            catalog,
+            TextSize::from(at as u32),
+            true,
+            64,
+        );
+        let crate::ReferencesOutcome::Partial { reasons } = &result.outcome else {
+            panic!("XML coverage is always reported: {result:#?}")
+        };
+        assert!(reasons.iter().all(|issue| issue.file_id != Some(manifest)), "{reasons:#?}");
+    }
+
+    #[test]
+    fn external_owner_dump_manifest_is_skipped_in_references() {
+        let mut db = native_xml_database();
+        let file = |db: &RootDatabaseImpl, relative: &str| {
+            let path = VfsPath::new(fixture_path(format!("/rename/base/{relative}")));
+            let root = db.source_root_input(METADATA_SOURCE_ROOT).root(db);
+            *root.file_set().file_for_path(&path).unwrap()
+        };
+        let manifest = file(&db, "ConfigDumpInfo.xml");
+        let header = file(&db, "Configuration.xml");
+        let catalog = file(&db, "Catalogs/BaseCatalog.xml");
+        let mut snapshot = db.workspace_configs_snapshot().as_ref().clone();
+        snapshot.kinds[1] =
+            ide_db::metadata::RootKind::External(bsl_metadata::ExternalObjectKind::DataProcessor);
+        let owner_root = fixture_path("/rename/owner");
+        snapshot.external_owners.push((
+            1,
+            project_model::ExternalConfigurationOwner::Selected(
+                project_model::OwnerConfigurationRoot {
+                    path: owner_root.clone(),
+                    canonical_path: owner_root,
+                },
+            ),
+        ));
+        db.set_workspace_configs_snapshot(snapshot);
+        let manifest_text = db.file_text(manifest).to_string();
+        let header_text = db.file_text(header).to_string();
+        add_xml(&mut db, FileId(5), "/rename/owner/ConfigDumpInfo.xml", &manifest_text);
+        add_xml(&mut db, FileId(405), "/rename/owner/Configuration.xml", &header_text);
+        let source = db.file_text(catalog);
+        let at = source.find("<Name>BaseCatalog").unwrap() + "<Name>B".len();
+        let result = crate::references::find_references_at_rich(
+            &db,
+            catalog,
+            TextSize::from(at as u32),
+            true,
+            1,
+        );
+        assert!(result.hits.iter().any(|hit| hit.file_id == catalog), "{result:#?}");
+    }
+
+    #[test]
     fn metadata_xml_dump_info_refuses_same_name_wrong_uuid_and_duplicate_names() {
         use crate::metadata_rename_plan::*;
         let mut db = native_xml_database();
@@ -3217,6 +3391,43 @@ mod tests {
                 .iter()
                 .all(|edit| edit.expected_bytes == b"Partners"
                     || edit.expected_bytes == b"Cap&#116;ion"));
+        }
+    }
+
+    /// A record of a property kept in its own file is attested by the UUID of its owner. The
+    /// names are those of a platform dump; one it never writes stays unknown.
+    #[test]
+    fn metadata_xml_dump_info_external_properties_of_a_platform_dump_are_attested() {
+        use crate::metadata_rename_plan::*;
+        let path = MetadataSymbolPath { members: Vec::new(), ..target() };
+        for (property, known) in [
+            ("CommandModule", true),
+            ("Picture", true),
+            ("RecordSetModule", true),
+            ("Rights", true),
+            ("Schedule", true),
+            ("ValueManagerModule", true),
+            ("Unheard", false),
+        ] {
+            let mut db = dump_info_database();
+            let record = format!(
+                "<Metadata name='Catalog.Partners.{property}' id='00000000-0000-0000-0000-000000000001.7'/></ConfigVersions>"
+            );
+            let manifest = db.file_text(FileId(211)).replacen("</ConfigVersions>", &record, 1);
+            db.set_file_text(FileId(211), &manifest);
+            let plan =
+                prepare_metadata_rename_plan(&db, BASE, &path, "Buyers", &plan_snapshot(&db), 64)
+                    .unwrap();
+            assert_eq!(plan.can_apply(), known, "{property}: {:#?}", plan.problems);
+            if known {
+                let info = plan
+                    .files
+                    .iter()
+                    .find(|file| file.relative_path.to_string_lossy() == "ConfigDumpInfo.xml")
+                    .unwrap();
+                let after = std::str::from_utf8(&info.after_bytes).unwrap();
+                assert!(after.contains(&format!("'Catalog.Buyers.{property}'")), "{after}");
+            }
         }
     }
 
