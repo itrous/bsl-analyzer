@@ -352,35 +352,71 @@ pub fn register_files_disk_backed_aliased(
     files: &[(FileId, PathBuf)],
     aliases: &HashMap<PathBuf, PathBuf>,
 ) -> Vec<(PathBuf, std::io::Error)> {
+    register_files_disk_backed_inner(db, source_root_id, files, aliases, false).unreadable
+}
+
+/// Outcome of [`register_files_disk_backed_aliased_with_hashes`].
+pub struct DiskBackedRegistration {
+    pub unreadable: Vec<(PathBuf, std::io::Error)>,
+    pub hashes: HashMap<PathBuf, [u8; 32]>,
+}
+
+/// [`register_files_disk_backed_aliased`] that also returns the BLAKE3 digest of the exact
+/// bytes read for every file that opened successfully, so callers can compare what the
+/// database recorded against an earlier scan without re-reading disk.
+pub fn register_files_disk_backed_aliased_with_hashes(
+    db: &mut RootDatabaseImpl,
+    source_root_id: base_db::SourceRootId,
+    files: &[(FileId, PathBuf)],
+    aliases: &HashMap<PathBuf, PathBuf>,
+) -> DiskBackedRegistration {
+    register_files_disk_backed_inner(db, source_root_id, files, aliases, true)
+}
+
+fn register_files_disk_backed_inner(
+    db: &mut RootDatabaseImpl,
+    source_root_id: base_db::SourceRootId,
+    files: &[(FileId, PathBuf)],
+    aliases: &HashMap<PathBuf, PathBuf>,
+    collect_hashes: bool,
+) -> DiskBackedRegistration {
     let mut unreadable = Vec::new();
+    let mut hashes =
+        if collect_hashes { HashMap::with_capacity(files.len()) } else { HashMap::new() };
     let changes = files.iter().map(|(file_id, path)| {
         let walked = aliases.get(path).map_or(path.as_path(), PathBuf::as_path);
         let source = match base_db::read_disk_bytes_aliased(path, walked) {
-            Ok(bytes) => match String::from_utf8(bytes) {
-                Ok(text) => BatchTextSource::DiskOwned(text),
-                Err(utf8_err) => {
-                    let protected =
-                        bsl_metadata::source_layout::is_protected_module_bytes(utf8_err.as_bytes());
-                    let error = std::io::Error::new(std::io::ErrorKind::InvalidData, utf8_err);
-                    if protected {
-                        tracing::debug!(
-                            path = %path.display(),
-                            "resident load: skipping password-protected binary BSL module"
+            Ok(bytes) => {
+                if collect_hashes {
+                    hashes.insert(path.clone(), *blake3::hash(&bytes).as_bytes());
+                }
+                match String::from_utf8(bytes) {
+                    Ok(text) => BatchTextSource::DiskOwned(text),
+                    Err(utf8_err) => {
+                        let protected = bsl_metadata::source_layout::is_protected_module_bytes(
+                            utf8_err.as_bytes(),
                         );
-                    } else {
-                        tracing::warn!(
-                            path = %path.display(),
-                            "resident load: read failed: {error}"
-                        );
-                    }
-                    unreadable.push((path.clone(), error));
-                    if protected {
-                        BatchTextSource::ProtectedBinary
-                    } else {
-                        BatchTextSource::Unreadable
+                        let error = std::io::Error::new(std::io::ErrorKind::InvalidData, utf8_err);
+                        if protected {
+                            tracing::debug!(
+                                path = %path.display(),
+                                "resident load: skipping password-protected binary BSL module"
+                            );
+                        } else {
+                            tracing::warn!(
+                                path = %path.display(),
+                                "resident load: read failed: {error}"
+                            );
+                        }
+                        unreadable.push((path.clone(), error));
+                        if protected {
+                            BatchTextSource::ProtectedBinary
+                        } else {
+                            BatchTextSource::Unreadable
+                        }
                     }
                 }
-            },
+            }
             Err(error) => {
                 tracing::warn!(path = %path.display(), "resident load: read failed: {error}");
                 unreadable.push((path.clone(), error));
@@ -394,7 +430,7 @@ pub fn register_files_disk_backed_aliased(
         }
     });
     apply_source_batch(db, source_root_id, changes);
-    unreadable
+    DiskBackedRegistration { unreadable, hashes }
 }
 
 #[cfg(test)]
