@@ -934,6 +934,8 @@ mod tests {
         for (posting, expected) in [
             ("<Posting>Allow</Posting>", Some("Allow")),
             ("<Posting>Deny</Posting>", Some("Deny")),
+            ("<Posting>   </Posting>", None),
+            ("<Posting>Future</Posting>", None),
             ("", None),
         ] {
             let object =

@@ -100,12 +100,12 @@ pub(crate) fn parse_edt_read_properties(root: roxmltree::Node<'_, '_>) -> Object
     );
     // An adopted document without the tag inherits the base value, unless its `<extension>`
     // marks the property as controlled: then the omitted tag means the default.
-    let posting = edt_child_text_or_default(
-        root,
-        "posting",
-        prop_active("posting") && kind == "Document",
-        "Allow",
-    );
+    let posting = (kind == "Document")
+        .then(|| {
+            edt_child_text_or_default(root, "posting", prop_active("posting"), "Allow")
+                .filter(|value| matches!(value.as_str(), "Allow" | "Deny"))
+        })
+        .flatten();
     let mut result = ObjectReadProperties {
         synonym,
         synonym_complete,
@@ -242,7 +242,21 @@ pub(crate) fn parse_read_properties(mdo: roxmltree::Node<'_, '_>) -> ObjectReadP
         code_allowed_length: child_text(props, "CodeAllowedLength").map(str::to_owned),
         periodicity: child_text(props, "InformationRegisterPeriodicity").map(str::to_owned),
         write_mode: child_text(props, "WriteMode").map(str::to_owned),
-        posting: child_text(props, "Posting").map(str::to_owned),
+        posting: (mdo.tag_name().name() == "Document")
+            .then(|| {
+                props
+                    .children()
+                    .find(|n| {
+                        n.is_element()
+                            && n.tag_name().namespace() == props.tag_name().namespace()
+                            && n.tag_name().name() == "Posting"
+                    })
+                    .and_then(|n| n.text())
+                    .map(str::trim)
+                    .filter(|value| matches!(*value, "Allow" | "Deny"))
+                    .map(str::to_owned)
+            })
+            .flatten(),
         characteristic_value_type: (mdo.tag_name().name() == "ChartOfCharacteristicTypes")
             .then(|| find_child(props, "Type").and_then(|node| parse_type_xml(node).ok()))
             .flatten(),
@@ -452,11 +466,20 @@ mod tests {
         for (posting, expected) in [
             ("<Posting>Allow</Posting>", Some("Allow")),
             ("<Posting>Deny</Posting>", Some("Deny")),
+            ("<Posting> Allow </Posting>", Some("Allow")),
+            ("<Posting>   </Posting>", None),
+            ("<Posting>Future</Posting>", None),
+            (
+                r#"<v:Posting xmlns:v="urn:vendor">Allow</v:Posting><Posting>Deny</Posting>"#,
+                Some("Deny"),
+            ),
             ("", None),
         ] {
             let value = parse_document_xml(&object("Document", posting, "")).unwrap();
             assert_eq!(value.read_properties.posting.as_deref(), expected, "{posting}");
         }
+        let catalog = parse_catalog_xml(&object("Catalog", "<Posting>Deny</Posting>", "")).unwrap();
+        assert_eq!(catalog.read_properties.posting, None);
     }
 
     #[test]
@@ -469,15 +492,20 @@ mod tests {
         let adopted = "<objectBelonging>Adopted</objectBelonging><extendedConfigurationObject>00000000-0000-0000-0000-000000000002</extendedConfigurationObject>";
         for (body, expected) in [
             ("<posting>Deny</posting>".to_string(), Some("Deny")),
+            ("<posting>   </posting>".to_string(), None),
+            ("<posting>Future</posting>".to_string(), None),
             (String::new(), Some("Allow")),
             (adopted.to_string(), None),
             (format!("{adopted}<posting>Deny</posting>"), Some("Deny")),
+            (format!("{adopted}<posting>Future</posting>"), None),
         ] {
             let value = parse_document_xml(&edt("Document", &body)).unwrap();
             assert_eq!(value.read_properties.posting.as_deref(), expected, "{body}");
         }
-        let catalog = parse_catalog_xml(&edt("Catalog", "")).unwrap();
-        assert_eq!(catalog.read_properties.posting, None);
+        for body in ["", "<posting>Deny</posting>"] {
+            let catalog = parse_catalog_xml(&edt("Catalog", body)).unwrap();
+            assert_eq!(catalog.read_properties.posting, None, "{body}");
+        }
     }
 
     #[test]
