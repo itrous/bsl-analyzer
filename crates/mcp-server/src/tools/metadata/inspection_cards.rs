@@ -478,6 +478,8 @@ pub fn role_from_db(
             None,
         ));
     }
+    // The lookup ignores case, so the request's spelling is not a fact about the role.
+    let name = if identity.name.is_empty() { name } else { identity.name.as_str() };
     let origin = format!("{label}:Roles/{name}");
     let mut reasons = Vec::new();
     let rights_text = db
@@ -1768,6 +1770,42 @@ mod tests {
         assert!(bounded["object"].is_null());
         assert_eq!(bounded["completeness"]["reasons"][0]["code"], "output_budget");
     }
+
+    #[test]
+    fn source_role_is_named_as_the_configuration_spells_it() {
+        let identity = descriptor("Role", "Товары", "10000000-0000-0000-0000-000000000021", "");
+        let edt_role = r#"<mdclass:Role xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="10000000-0000-0000-0000-000000000021"><name>Товары</name></mdclass:Role>"#;
+        let rights = "<Rights xmlns='http://v8.1c.ru/8.2/roles'><unknownSection/></Rights>";
+        let designer = database(&[
+            ("base/Roles/Товары.xml", &identity),
+            ("base/Roles/Товары/Ext/Rights.xml", rights),
+            ("ext/Roles/Товары.xml", &identity),
+            ("ext/Roles/Товары/Ext/Rights.xml", rights),
+        ]);
+        let edt = database(&[
+            ("base/Roles/Товары/Товары.mdo", edt_role),
+            ("base/Roles/Товары/Rights.rights", rights),
+        ]);
+        for (db, root, origin) in [
+            (&designer, "", ":Roles/Товары"),
+            (&designer, "Extension", "Extension:Roles/Товары"),
+            (&edt, "", ":Roles/Товары"),
+        ] {
+            for requested in ["Товары", "товары", "ТОВАРЫ"] {
+                let result = role_from_db(db, Some(root), requested).unwrap();
+                let text = &result.content[0].as_text().unwrap().text;
+                assert!(text.starts_with("# Роль: Товары\n"), "{requested}: {text}");
+                assert!(text.contains(&format!("Источник: {origin}\n")), "{requested}: {text}");
+                let body = result.structured_content.as_ref().unwrap();
+                assert_eq!(body["object"]["name"], "Товары", "{requested}");
+                assert_eq!(body["object"]["origin"], origin, "{requested}");
+                assert_eq!(body["object"]["rights"]["origin"], origin, "{requested}");
+                assert_eq!(body["completeness"]["reasons"][0]["origin"], origin, "{requested}");
+            }
+            assert!(role_from_db(db, Some(root), "Товар").is_err());
+        }
+    }
+
     #[test]
     fn own_ordinary_form_without_representation_does_not_return_managed_base() {
         let base = descriptor(
