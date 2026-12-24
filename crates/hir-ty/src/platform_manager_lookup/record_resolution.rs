@@ -3,15 +3,15 @@ use bsl_platform::{MethodParam, PlatformMethod};
 use bsl_types::builders::Builders;
 use bsl_types::intern::TypeKernelDb;
 use bsl_types::kind::{ConfigId, TypeId};
+use bsl_types::testing::RootConfigCtx;
 use hir_def::ty::FunctionSignature;
 use hir_def::Name;
 
 use super::{
-    map_generic_metadata_return_type, map_generic_metadata_return_type_typeid,
-    PlatformMethodRecordResolution,
+    lower_metadata_return_type, map_generic_metadata_return_type, PlatformMethodRecordResolution,
 };
 use crate::call_resolution::{CallCandidateSet, CandidateId, ParamReceiver, PlatformSignatureSlot};
-use crate::lower::type_string::{lower_param_type_string_typeid, lower_platform_type_name_typeid};
+use crate::lower::type_string::lower_param_type_string_typeid;
 
 pub(super) fn build_method_record_resolution(
     db: &dyn TypeKernelDb,
@@ -35,8 +35,9 @@ pub(super) fn build_method_record_resolution(
         .return_type
         .as_ref()
         .map(|raw| {
-            map_generic_metadata_return_type_typeid(db, raw, mdo_type, mdo_name)
-                .unwrap_or_else(|| lower_platform_type_name_typeid(db, raw))
+            lower_metadata_return_type(db, raw, mdo_type, |kind| {
+                db.metadata_ref(kind, mdo_name.as_str().to_string(), &RootConfigCtx)
+            })
         })
         .unwrap_or(db.undefined());
 
@@ -84,10 +85,14 @@ pub(super) fn build_any_metadata_ref_method_record(
     let return_ty = method
         .return_type
         .as_ref()
-        .map(|raw| match map_generic_metadata_return_type(raw, parent_mdo) {
-            Some(kind) if kind.ref_mdo_type().is_some() => db.any_metadata_ref(parent_mdo),
-            Some(_) => db.unknown(),
-            None => lower_platform_type_name_typeid(db, raw),
+        .map(|raw| {
+            lower_metadata_return_type(db, raw, parent_mdo, |kind| {
+                if kind.ref_mdo_type().is_some() {
+                    db.any_metadata_ref(parent_mdo)
+                } else {
+                    db.unknown()
+                }
+            })
         })
         .unwrap_or(db.undefined());
 
@@ -185,6 +190,7 @@ mod tests {
     use super::*;
     use bsl_platform::MethodVariant;
     use bsl_types::testing::InMemoryDb;
+    use hir_def::ty::MetadataKind;
 
     #[test]
     fn generic_reference_parameter_keeps_all_signature_projections_typed() {
@@ -231,5 +237,57 @@ mod tests {
         assert_eq!(result.candidates.as_slice()[1].params[0].ty, reference);
         assert_eq!(result.candidates.as_slice()[1].params[1].ty, db.unknown());
         assert_eq!(result.candidates.as_slice()[0].environment, result.env);
+    }
+
+    fn method_returning(return_type: &str) -> PlatformMethod {
+        PlatformMethod {
+            id: 1,
+            type_name: "CatalogRef.<Name>".into(),
+            name: "Метод".into(),
+            english_name: "Method".into(),
+            return_type: Some(return_type.into()),
+            parameters: Vec::new(),
+            variants: Vec::new(),
+            min_version: None,
+            removed_in: None,
+            context: None,
+        }
+    }
+
+    #[test]
+    fn metadata_alternative_of_a_return_list_is_bound_to_the_receiver() {
+        let db = InMemoryDb::new();
+        let returned = |raw: &str| {
+            build_method_record_resolution(
+                &db,
+                &method_returning(raw),
+                MdoType::Catalog,
+                &Name::new("Валюты"),
+            )
+            .return_ty
+        };
+        let object =
+            db.metadata_ref(MetadataKind::CatalogObject, "Валюты".to_string(), &RootConfigCtx);
+        assert_eq!(returned("СправочникОбъект"), object);
+        assert_eq!(
+            returned("СправочникОбъект, Неопределено"),
+            db.union(vec![object, db.undefined()])
+        );
+        assert_eq!(returned("СправочникОбъект, не описано"), db.unknown());
+    }
+
+    #[test]
+    fn nameless_receiver_binds_only_the_reference_alternative() {
+        let db = InMemoryDb::new();
+        let returned = |raw: &str| {
+            build_any_metadata_ref_method_record(&db, &method_returning(raw), MdoType::Catalog)
+                .return_ty
+        };
+        let reference = db.any_metadata_ref(MdoType::Catalog);
+        assert_eq!(
+            returned("СправочникСсылка, Неопределено"),
+            db.union(vec![reference, db.undefined()])
+        );
+        assert_eq!(returned("СправочникОбъект, Неопределено"), db.unknown());
     }
 }

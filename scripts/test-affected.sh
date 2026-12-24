@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Run tests (and optionally clippy) only for workspace crates affected by changes since BASE_REF.
-# Intended for fast re-verification after `git merge origin/develop` when a full workspace test
-# run already passed on the pre-merge commit:
+# Intended for fast verification in local worktrees and after `git merge origin/develop`:
 #
 #   scripts/test-affected.sh <pre_merge_sha>
 #   scripts/test-affected.sh origin/develop --clippy
+#   scripts/test-affected.sh origin/develop --direct-only --clippy
 #   scripts/test-affected.sh <base_ref> --dry-run
 #   scripts/test-affected.sh --self-test
 set -euo pipefail
@@ -12,16 +12,19 @@ set -euo pipefail
 BASE_REF="origin/develop"
 BASE_SET=0
 RUN_CLIPPY=0
+DIRECT_ONLY=0
 DRY_RUN=0
-FORCE_CARGO_TEST=0
+USE_NEXTEST=0
 SELF_TEST=0
 EXTRA_ARGS=()
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --clippy) RUN_CLIPPY=1; shift ;;
+        --direct-only) DIRECT_ONLY=1; shift ;;
         --dry-run) DRY_RUN=1; shift ;;
-        --cargo-test) FORCE_CARGO_TEST=1; shift ;;
+        --cargo-test) USE_NEXTEST=0; shift ;;
+        --nextest) USE_NEXTEST=1; shift ;;
         --self-test) SELF_TEST=1; shift ;;
         -h|--help)
             sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'
@@ -48,11 +51,19 @@ done
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 cd "$REPO_ROOT"
 
+# Cap local concurrency so parallel worktree runs do not saturate CPU or spill into swap.
+if [ -z "${CI:-}" ]; then
+    export RUST_TEST_THREADS="${RUST_TEST_THREADS:-6}"
+    export NEXTEST_TEST_THREADS="${NEXTEST_TEST_THREADS:-6}"
+    export RAYON_NUM_THREADS="${RAYON_NUM_THREADS:-4}"
+fi
+
 RESOLVER_PY='
 import json, pathlib, subprocess, sys
 
 mode = sys.argv[1]
 repo_root = pathlib.Path(sys.argv[2]).resolve()
+direct_only = len(sys.argv) > 3 and sys.argv[3] == "1"
 
 meta = json.loads(
     subprocess.check_output(
@@ -80,10 +91,12 @@ for pkg in packages:
         if dep_name in workspace_names and dep_name != name:
             rev_deps[dep_name].add(name)
 
-def resolve_affected(changed_files):
+def resolve_affected(changed_files, direct_only=False):
     direct = set()
     for raw in changed_files:
-        path = raw.strip().lstrip("./")
+        path = raw.strip()
+        while path.startswith("./"):
+            path = path[2:]
         if not path:
             continue
         if (
@@ -107,6 +120,7 @@ def resolve_affected(changed_files):
             continue
         if (
             path.startswith(".github/")
+            or path.startswith(".config/")
             or path.startswith("scripts/")
             or path.startswith("skills/")
             or path.startswith("examples/")
@@ -121,6 +135,9 @@ def resolve_affected(changed_files):
 
     if not direct:
         return ("none", [])
+
+    if direct_only:
+        return ("crates", sorted(direct))
 
     affected = set(direct)
     stack = list(direct)
@@ -137,6 +154,9 @@ if mode == "self-test":
     assert kind == "crates" and "mcp-server" in crates and "bsl-analyzer" in crates, (kind, crates)
     assert "ide" not in crates and "hir-ty" not in crates, crates
 
+    kind, crates = resolve_affected(["crates/bsl-platform/data/platform_overlays.json"], direct_only=True)
+    assert kind == "crates" and crates == ["bsl-platform"], (kind, crates)
+
     kind, crates = resolve_affected(["crates/bsl-platform/tools/html-parser/src/lib.rs"])
     assert kind == "crates" and "html-parser" in crates and "bsl-platform" in crates, (kind, crates)
     assert "lexer" not in crates and "parser" not in crates, crates
@@ -144,7 +164,7 @@ if mode == "self-test":
     kind, crates = resolve_affected(["Cargo.lock"])
     assert kind == "workspace", (kind, crates)
 
-    kind, crates = resolve_affected(["README.md", "scripts/test-affected.sh"])
+    kind, crates = resolve_affected(["README.md", "scripts/test-affected.sh", ".config/nextest.toml", ".github/workflows/ci.yml"])
     assert kind == "none" and crates == [], (kind, crates)
 
     kind, crates = resolve_affected(["docs/CI_REPORTERS.md"])
@@ -154,7 +174,7 @@ if mode == "self-test":
     sys.exit(0)
 
 changed = [line for line in sys.stdin.read().splitlines() if line.strip()]
-kind, crates = resolve_affected(changed)
+kind, crates = resolve_affected(changed, direct_only=direct_only)
 print(kind)
 for c in crates:
     print(c)
@@ -173,7 +193,7 @@ CHANGED_FILES="$(
     } | sort -u
 )"
 
-mapfile -t RESULT < <(printf '%s\n' "$CHANGED_FILES" | python3 -c "$RESOLVER_PY" resolve "$REPO_ROOT")
+mapfile -t RESULT < <(printf '%s\n' "$CHANGED_FILES" | python3 -c "$RESOLVER_PY" resolve "$REPO_ROOT" "$DIRECT_ONLY")
 MODE="${RESULT[0]:-workspace}"
 CRATES=("${RESULT[@]:1}")
 
@@ -182,24 +202,70 @@ if [ "$MODE" = "none" ]; then
     exit 0
 fi
 
+# When running inside a pio workspace-seed worktree, keep `--workspace` compilation so Cargo
+# preserves the exact feature unification of the warm seed instead of rebuilding 30+ crates.
+WORKSPACE_BUILD="${TEST_AFFECTED_WORKSPACE_BUILD:-0}"
+if [ -f "$REPO_ROOT/target/.pio-work-mount" ]; then
+    WORKSPACE_BUILD=1
+fi
+
 PKG_ARGS=()
 if [ "$MODE" = "workspace" ]; then
     echo "test-affected: workspace-wide change detected since ${BASE_REF}; running --workspace"
     PKG_ARGS=(--workspace)
 else
-    echo "test-affected: ${#CRATES[@]} affected crate(s) since ${BASE_REF}: ${CRATES[*]}"
+    SCOPE_LABEL="affected"
+    if [ "$DIRECT_ONLY" -eq 1 ]; then
+        SCOPE_LABEL="direct"
+    fi
+    echo "test-affected: ${#CRATES[@]} ${SCOPE_LABEL} crate(s) since ${BASE_REF}: ${CRATES[*]}"
     for c in "${CRATES[@]}"; do
         PKG_ARGS+=(-p "$c")
     done
 fi
 
-if [ "$FORCE_CARGO_TEST" -eq 0 ] && command -v cargo-nextest >/dev/null 2>&1; then
-    TEST_CMD=(cargo nextest run "${PKG_ARGS[@]}" "${EXTRA_ARGS[@]}")
+if [ "$WORKSPACE_BUILD" -eq 1 ]; then
+    CLIPPY_CMD=(cargo clippy --workspace --all-targets -- -D warnings)
 else
-    TEST_CMD=(cargo test "${PKG_ARGS[@]}" "${EXTRA_ARGS[@]}")
+    CLIPPY_CMD=(cargo clippy "${PKG_ARGS[@]}" --all-targets -- -D warnings)
 fi
 
-CLIPPY_CMD=(cargo clippy "${PKG_ARGS[@]}" --all-targets -- -D warnings)
+NEXTEST_FILTER=""
+if [ "$MODE" = "crates" ]; then
+    for c in "${CRATES[@]}"; do
+        if [ -n "$NEXTEST_FILTER" ]; then
+            NEXTEST_FILTER="${NEXTEST_FILTER} | "
+        fi
+        NEXTEST_FILTER="${NEXTEST_FILTER}package(${c})"
+    done
+fi
+
+# Default to `cargo test` rather than `cargo-nextest`: tests share `PlatformDataInner` via a
+# per-process OnceCell, so spawning one process per test under nextest multiplies startup cost.
+HAS_CARGO_EXTRA_FLAG=0
+for arg in "${EXTRA_ARGS[@]}"; do
+    case "$arg" in
+        --lib|--bins|--bin|--tests|--test|--doc|--examples|--example|--all-targets|--all-features|--features|--no-default-features)
+            HAS_CARGO_EXTRA_FLAG=1
+            break
+            ;;
+    esac
+done
+
+if [ "$USE_NEXTEST" -eq 1 ] && command -v cargo-nextest >/dev/null 2>&1; then
+    if [ "$WORKSPACE_BUILD" -eq 1 ] && [ "$MODE" = "crates" ]; then
+        TEST_CMD=(cargo nextest run --workspace -E "$NEXTEST_FILTER" "${EXTRA_ARGS[@]}")
+    else
+        TEST_CMD=(cargo nextest run "${PKG_ARGS[@]}" "${EXTRA_ARGS[@]}")
+    fi
+    RUN_WORKSPACE_BINARIES=0
+elif [ "$WORKSPACE_BUILD" -eq 1 ] && [ "$MODE" = "crates" ] && [ "$HAS_CARGO_EXTRA_FLAG" -eq 0 ]; then
+    TEST_CMD=(cargo test --workspace --no-run --message-format=json-render-diagnostics)
+    RUN_WORKSPACE_BINARIES=1
+else
+    TEST_CMD=(cargo test "${PKG_ARGS[@]}" "${EXTRA_ARGS[@]}")
+    RUN_WORKSPACE_BINARIES=0
+fi
 
 if [ "$DRY_RUN" -eq 1 ]; then
     if [ "$RUN_CLIPPY" -eq 1 ]; then
@@ -210,10 +276,91 @@ if [ "$DRY_RUN" -eq 1 ]; then
     printf 'DRY-RUN:'
     printf ' %q' "${TEST_CMD[@]}"
     echo
+    if [ "$RUN_WORKSPACE_BINARIES" -eq 1 ]; then
+        printf 'DRY-RUN: run compiled test binaries for: %s\n' "${CRATES[*]}"
+    fi
     exit 0
 fi
 
 if [ "$RUN_CLIPPY" -eq 1 ]; then
     "${CLIPPY_CMD[@]}"
 fi
-"${TEST_CMD[@]}"
+
+if [ "$RUN_WORKSPACE_BINARIES" -eq 1 ]; then
+    python3 - "${#CRATES[@]}" "${CRATES[@]}" "${EXTRA_ARGS[@]}" <<'PY'
+import json, os, pathlib, subprocess, sys
+
+n_crates = int(sys.argv[1])
+selected = set(sys.argv[2:2 + n_crates])
+extra = sys.argv[2 + n_crates:]
+if extra and extra[0] == "--":
+    extra = extra[1:]
+
+meta = json.loads(
+    subprocess.check_output(
+        ["cargo", "metadata", "--no-deps", "--format-version", "1"],
+        text=True,
+    )
+)
+manifest_to_pkg = {
+    str(pathlib.Path(pkg["manifest_path"]).resolve()): pkg["name"]
+    for pkg in meta["packages"]
+}
+
+proc = subprocess.Popen(
+    ["cargo", "test", "--workspace", "--no-run", "--message-format=json-render-diagnostics"],
+    stdout=subprocess.PIPE,
+    text=True,
+)
+
+tests = []
+bin_exes = {}
+assert proc.stdout is not None
+for line in proc.stdout:
+    line = line.strip()
+    if not line.startswith("{"):
+        continue
+    try:
+        msg = json.loads(line)
+    except json.JSONDecodeError:
+        continue
+    if msg.get("reason") != "compiler-artifact":
+        continue
+    exe = msg.get("executable")
+    if not exe:
+        continue
+    target = msg.get("target") or {}
+    profile = msg.get("profile") or {}
+    manifest_path = msg.get("manifest_path") or ""
+    resolved_manifest = str(pathlib.Path(manifest_path).resolve()) if manifest_path else ""
+    pkg_dir = str(pathlib.Path(resolved_manifest).parent) if resolved_manifest else ""
+    pkg_name = manifest_to_pkg.get(resolved_manifest, "")
+    if not profile.get("test") and "bin" in (target.get("kind") or []):
+        bin_name = target.get("name")
+        if bin_name:
+            bin_exes[f"CARGO_BIN_EXE_{bin_name}"] = exe
+    if profile.get("test") and pkg_name in selected:
+        tests.append((pkg_name, target.get("name", ""), pkg_dir, exe))
+
+rc = proc.wait()
+if rc != 0:
+    sys.exit(rc)
+
+if not tests:
+    print(f"test-affected: no test binaries compiled for {sorted(selected)}", file=sys.stderr)
+    sys.exit(1)
+
+for pkg_name, target_name, pkg_dir, exe in tests:
+    print(f"=== Running {pkg_name}::{target_name} ({exe}) ===", flush=True)
+    env = os.environ.copy()
+    env.update(bin_exes)
+    if pkg_dir:
+        env["CARGO_MANIFEST_DIR"] = pkg_dir
+    env["CARGO_PKG_NAME"] = pkg_name
+    run = subprocess.run([exe, *extra], cwd=pkg_dir or None, env=env)
+    if run.returncode != 0:
+        sys.exit(run.returncode)
+PY
+else
+    "${TEST_CMD[@]}"
+fi
