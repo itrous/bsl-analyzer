@@ -122,9 +122,14 @@ struct WatchState {
     watcher: RecommendedWatcher,
     registered: std::collections::BTreeMap<PathBuf, RecursiveMode>,
     /// Canonical target recorded when each path was watched on macOS, so retargeting a
-    /// symlink can still unwatch the previous canonical FSEvents key.
+    /// symlink can still unwatch the previous canonical FSEvents key and events reported
+    /// under one alias spelling can be mapped back to sibling watched spellings.
     #[cfg(target_os = "macos")]
     canonical_at_watch: FxHashMap<PathBuf, PathBuf>,
+    /// Ancestor directories watched recursively on macOS after consolidating sibling
+    /// watches to stay within `notify 9`'s `RLIMIT_NOFILE / 12` FSEvents path budget.
+    #[cfg(target_os = "macos")]
+    consolidated_roots: FxHashSet<PathBuf>,
 }
 
 impl WatchState {
@@ -134,18 +139,72 @@ impl WatchState {
             registered: std::collections::BTreeMap::new(),
             #[cfg(target_os = "macos")]
             canonical_at_watch: FxHashMap::default(),
+            #[cfg(target_os = "macos")]
+            consolidated_roots: FxHashSet::default(),
         }
     }
 
     fn watch_and_record(&mut self, target: PathBuf, mode: RecursiveMode) {
-        if log_notify_error(self.watcher.watch(&target, mode)).is_none() {
-            return;
+        match self.watcher.watch(&target, mode) {
+            Ok(()) => {
+                #[cfg(target_os = "macos")]
+                if let Ok(canon) = fs::canonicalize(&target) {
+                    self.canonical_at_watch.insert(target.clone(), canon);
+                }
+                self.registered.insert(target, mode);
+            }
+            #[cfg(target_os = "macos")]
+            Err(err) if matches!(err.kind, notify::ErrorKind::MaxFilesWatch) => {
+                if !self.consolidate_macos_watch(&target) {
+                    log_notify_error::<()>(Err(err));
+                }
+            }
+            Err(err) => {
+                log_notify_error::<()>(Err(err));
+            }
         }
-        #[cfg(target_os = "macos")]
-        if let Ok(canon) = fs::canonicalize(&target) {
-            self.canonical_at_watch.insert(target.clone(), canon);
+    }
+
+    /// Collapse sibling macOS FSEvents watches under their deepest common ancestor when
+    /// `notify 9`'s `fsevents_path_budget` (`RLIMIT_NOFILE / 12`) refuses another root.
+    /// Unwatches covered descendants first to release path slots, then arms the ancestor
+    /// recursively (1 FSEvents slot instead of N).
+    #[cfg(target_os = "macos")]
+    fn consolidate_macos_watch(&mut self, target: &Path) -> bool {
+        let mut candidate = target.parent();
+        let mut freed_any = false;
+        while let Some(ancestor) = candidate {
+            if self.consolidated_roots.contains(ancestor) {
+                return true;
+            }
+            let children: Vec<PathBuf> = self
+                .registered
+                .range::<Path, _>((std::ops::Bound::Included(ancestor), std::ops::Bound::Unbounded))
+                .take_while(|(p, _)| p.starts_with(ancestor))
+                .map(|(p, _)| p.clone())
+                .collect();
+            if !children.is_empty() {
+                for child in &children {
+                    let _ = self.unwatch_macos_entry(child);
+                    self.registered.remove(child);
+                    self.consolidated_roots.remove(child);
+                }
+                freed_any = true;
+            }
+            if freed_any
+                && ancestor.is_dir()
+                && self.watcher.watch(ancestor, RecursiveMode::Recursive).is_ok()
+            {
+                if let Ok(canon) = fs::canonicalize(ancestor) {
+                    self.canonical_at_watch.insert(ancestor.to_path_buf(), canon);
+                }
+                self.registered.insert(ancestor.to_path_buf(), RecursiveMode::Recursive);
+                self.consolidated_roots.insert(ancestor.to_path_buf());
+                return true;
+            }
+            candidate = ancestor.parent();
         }
-        self.registered.insert(target, mode);
+        false
     }
 
     #[cfg(target_os = "macos")]
@@ -205,6 +264,8 @@ impl WatchState {
         let result = self.watcher.unwatch(target);
         log_notify_error(result);
         self.registered.remove(target);
+        #[cfg(target_os = "macos")]
+        self.consolidated_roots.remove(target);
     }
 }
 
@@ -735,9 +796,54 @@ impl NotifyActor {
         }
     }
 
+    /// On macOS, `notify 9`'s FSEvents backend keys watches by canonical path and reports
+    /// events using the last watched spelling for that canonical directory. When two
+    /// watched spellings (e.g. `real` and `alias -> real`) share one canonical directory,
+    /// fan out each event path across all sibling spellings so exact-file watchers on
+    /// earlier spellings still match.
+    #[cfg(target_os = "macos")]
+    fn expand_macos_canonical_aliases(&self, paths: Vec<PathBuf>) -> Vec<PathBuf> {
+        let Some((state, _)) = &self.watcher else { return paths };
+        let state = state.borrow();
+        if state.canonical_at_watch.len() < 2 {
+            return paths;
+        }
+        let mut expanded = Vec::with_capacity(paths.len());
+        for path in paths {
+            let mut extra = Vec::new();
+            for (watched, canon) in &state.canonical_at_watch {
+                let matched = path
+                    .strip_prefix(watched)
+                    .map(|rel| (rel, true))
+                    .or_else(|_| path.strip_prefix(canon).map(|rel| (rel, false)));
+                if let Ok((rel, matched_watched)) = matched {
+                    for (sibling, sibling_canon) in &state.canonical_at_watch {
+                        if sibling_canon == canon && (!matched_watched || sibling != watched) {
+                            let aliased = sibling.join(rel);
+                            if aliased != path && !extra.contains(&aliased) {
+                                extra.push(aliased);
+                            }
+                        }
+                    }
+                }
+            }
+            if !expanded.contains(&path) {
+                expanded.push(path);
+            }
+            for aliased in extra {
+                if !expanded.contains(&aliased) {
+                    expanded.push(aliased);
+                }
+            }
+        }
+        expanded
+    }
+
     /// Turn the paths of one file-system event into loader messages. The single place event
     /// paths are read, so a deferred path re-enters here exactly as a live one does.
     fn process_event_paths(&self, paths: Vec<PathBuf>, appeared: bool) {
+        #[cfg(target_os = "macos")]
+        let paths = self.expand_macos_canonical_aliases(paths);
         if self.deferred_pending() {
             let refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
             if refs.iter().any(|path| !read_gate::is_paused(path))
@@ -2340,7 +2446,10 @@ impl NotifyActor {
             let mut state = state.borrow_mut();
             forget_registrations_beneath(&mut state.registered, target);
             #[cfg(target_os = "macos")]
-            state.canonical_at_watch.retain(|k, _| !k.starts_with(target));
+            {
+                state.canonical_at_watch.retain(|k, _| !k.starts_with(target));
+                state.consolidated_roots.retain(|k| !k.starts_with(target));
+            }
         }
     }
 
@@ -2371,11 +2480,19 @@ impl NotifyActor {
                 if below.is_empty() {
                     continue;
                 }
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                let ancestor_registered = state.registered.contains_key(path);
                 for (target, _) in &below {
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
+                    if !ancestor_registered {
+                        let _ = state.watcher.unwatch(target);
+                    }
                     #[cfg(windows)]
                     let _ = state.watcher.unwatch(target);
                     #[cfg(target_os = "macos")]
                     let _ = state.unwatch_macos_entry(target);
+                    #[cfg(target_os = "macos")]
+                    state.consolidated_roots.remove(target);
                     state.registered.remove(target);
                 }
                 to_rearm.extend(below);
@@ -2452,16 +2569,33 @@ impl NotifyActor {
                 .is_some_and(|p| self.watched_dir_entries.iter().any(|dir| dir.contains_dir(&p)))
                 && !self.has_exclusion_below(target)
         };
-        let stale: Vec<PathBuf> = state
-            .borrow()
-            .registered
-            .iter()
-            .filter(|(target, mode)| {
-                !self.registration_is_requested_with(target, &requested_file_targets)
-                    || (**mode == RecursiveMode::Recursive && !wants_recursive(target))
-            })
-            .map(|(target, _)| target.clone())
-            .collect();
+        let stale: Vec<PathBuf> = {
+            let state = state.borrow();
+            state
+                .registered
+                .iter()
+                .filter(|(target, mode)| {
+                    #[cfg(target_os = "macos")]
+                    if state.consolidated_roots.contains(*target) {
+                        let covers_any =
+                            requested_file_targets.iter().any(|req| req.starts_with(target))
+                                || self.watched_dir_entries.iter().any(|dir| {
+                                    dir.include
+                                        .iter()
+                                        .any(|inc| abs_as_path(inc.as_path()).starts_with(target))
+                                })
+                                || self
+                                    .watched_only_dirs
+                                    .iter()
+                                    .any(|dir| abs_as_path(dir.as_path()).starts_with(target));
+                        return !covers_any;
+                    }
+                    !self.registration_is_requested_with(target, &requested_file_targets)
+                        || (**mode == RecursiveMode::Recursive && !wants_recursive(target))
+                })
+                .map(|(target, _)| target.clone())
+                .collect()
+        };
         if stale.is_empty() {
             return;
         }
@@ -5273,5 +5407,113 @@ mod tests {
             }
         }
         assert!(saw_probe, "a registered symlink replaced by a real directory must remain watched");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn unregistered_ancestor_move_unwatches_descendant_inotify_watch() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let ws = root.join("ws");
+        let p_src = ws.join("P/src");
+        let q_dir = ws.join("Q");
+        std::fs::create_dir_all(&p_src).unwrap();
+        let marker = abs(&ws.join("bsl-analyzer.toml"));
+        std::fs::write(&marker, "").unwrap();
+
+        let (tx, rx) = unbounded();
+        let mut handle = NotifyHandle::spawn(tx);
+        let mut dirs = dirs_for(&abs(&p_src), &["bsl"], &[]);
+        dirs.include.push(abs(&p_src));
+        handle.set_config(loader::Config {
+            load: vec![
+                loader::Entry::Directories(dirs),
+                loader::Entry::Files(vec![marker.clone()]),
+            ],
+            watch: vec![0, 1],
+            version: 1,
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(loader::Message::Progress { n_done: LoadingProgress::Finished, .. }) => break,
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => panic!("vfs-notify exited early"),
+            }
+        }
+        while rx.try_recv().is_ok() {}
+
+        // Move unregistered intermediate directory `ws/P` -> `ws/Q` while `ws` is watched
+        // non-recursively (via `marker`) and `ws/P/src` is watched recursively.
+        std::fs::rename(ws.join("P"), &q_dir).unwrap();
+        std::fs::write(&marker, "# barrier 1\n").unwrap();
+        let barrier = Instant::now() + Duration::from_secs(10);
+        let mut saw_marker = false;
+        while Instant::now() < barrier {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(loader::Message::Changed { files })
+                    if files.iter().any(|(p, _)| *p == marker) =>
+                {
+                    saw_marker = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        assert!(saw_marker, "marker event should arrive after moving ws/P to ws/Q");
+        while rx.try_recv().is_ok() {}
+
+        // Writing inside moved `ws/Q/src` must not fire an event under the stale `ws/P/src`
+        // spelling because `ws/P/src`'s inotify watch was unwatched when `ws/P` moved.
+        std::fs::write(q_dir.join("src/Ghost.bsl"), "Процедура П() КонецПроцедуры").unwrap();
+        std::fs::write(&marker, "# barrier 2\n").unwrap();
+        let barrier = Instant::now() + Duration::from_secs(10);
+        let mut saw_ghost = false;
+        while Instant::now() < barrier {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(loader::Message::Changed { files }) => {
+                    if files.iter().any(|(p, _)| p.as_str().ends_with("Ghost.bsl")) {
+                        saw_ghost = true;
+                    }
+                    if files.iter().any(|(p, _)| *p == marker) {
+                        break;
+                    }
+                }
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        assert!(
+            !saw_ghost,
+            "moving an unregistered ancestor must unwatch its descendant inotify watch"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_alias_expansion_fans_out_across_canonical_siblings() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let real = root.join("real");
+        let alias = root.join("alias");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+
+        let (tx, _rx) = unbounded();
+        let mut actor = NotifyActor::new(tx, Arc::new(AtomicBool::new(false)));
+        give_a_live_watcher(&mut actor);
+        {
+            let (state, _) = actor.watcher.as_ref().unwrap();
+            let mut state = state.borrow_mut();
+            state.canonical_at_watch.insert(real.clone(), real.clone());
+            state.canonical_at_watch.insert(alias.clone(), real.clone());
+        }
+        let expanded = actor.expand_macos_canonical_aliases(vec![alias.join("A.bsl")]);
+        assert!(expanded.contains(&alias.join("A.bsl")));
+        assert!(expanded.contains(&real.join("A.bsl")));
     }
 }
