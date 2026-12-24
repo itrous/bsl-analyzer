@@ -256,16 +256,6 @@ struct PathWalk {
     require_known_on_every_path: bool,
     /// Call bindings by callee expression, also used while proving earlier calls harmless.
     call_bindings: FxHashMap<ExprId, usize>,
-    /// Continue across incomplete/uninferred definitions so partial reaching types can still
-    /// prove a mismatch against a stale sequential type.
-    allow_partial: bool,
-    /// Set when an intermediate receiver inside a member or call chain had reaching types
-    /// that disagreed with the type recorded during the sequential walk.
-    stale_receiver_disagreed: bool,
-    /// Set when a reaching assignment's RHS has not been inferred yet (e.g. a loop back-edge).
-    saw_uninferred_write: bool,
-    /// Set when a reaching definition could not be traced precisely (opaque or unmodeled RHS).
-    saw_opaque: bool,
 }
 
 /// What a definition reaching a read takes its value from.
@@ -5654,7 +5644,7 @@ impl<'db> InferenceContext<'db> {
         })
     }
 
-    /// True when the receiver is read through a local variable and the definitions
+    /// True when the receiver is a reassigned local variable and the definitions
     /// that actually reach this use leave the miss unprovable. Sequential
     /// inference records the textually-last assignment type, so at a use inside a
     /// sibling branch the receiver type may be a cross-branch artefact; reaching
@@ -5666,106 +5656,60 @@ impl<'db> InferenceContext<'db> {
         receiver_ty: TypeId,
         method_name: &hir_def::Name,
     ) -> bool {
-        let resolver = self.get_resolver();
-        let resolves = |ty: TypeId| {
-            !matches!(
-                crate::method_resolution::resolve_user_call(self.db, ty, method_name, &resolver),
-                crate::method_resolution::UserCallTarget::NotUserMethod
-            ) || crate::method_lookup::lookup_method(self.db, ty, method_name).is_some()
+        let Expr::Path(name) = self.body.expr(receiver_expr) else {
+            return false;
         };
-        let is_wildcard = |ty: TypeId| matches!(self.db.lookup_type(ty), TypeKind::Any);
-        let vouches_alone = |ty: TypeId| ty != receiver_ty && (self.is_unknown(ty) || resolves(ty));
-
-        if let Expr::Path(name) = self.body.expr(receiver_expr) {
-            let key = name.as_str().fold_lower();
-            if let Some(info) = self.implicit_locals.get(&key) {
-                if info.assignments.len() >= 2 {
-                    // Without flow facts a non-reaching assignment must not vouch for the
-                    // call (it would hide a real error after a straight-line
-                    // reassignment), so no reaching definitions — no suppression.
-                    let name = name.clone();
-                    if let Some(reaching) =
-                        self.reaching_assignment_types(receiver_expr, name.as_str())
-                    {
-                        // One definition that resolves the method, or that inference could not
-                        // type at all, is enough: it also puts the types recorded for the other
-                        // paths in doubt, so nothing here is provable.
-                        if reaching.iter().any(|def| match def.ty {
-                            Some(ty) => vouches_alone(ty),
-                            // A reaching definition inference could not type (e.g. a loop
-                            // back-edge not seen yet) — "method not found" is unprovable.
-                            None => true,
-                        }) {
-                            return true;
-                        }
-
-                        // A declared wildcard — `Произвольный`, or a bare metadata-kind name that
-                        // documents a family rather than an object (`lower_bare_name_id` lowers a
-                        // documented `СправочникСсылка` with no catalog behind it to exactly this)
-                        // — carries no arms, so it cannot witness that a method is absent either.
-                        // Unlike `Unknown` it is a type inference did record, and it leaves the
-                        // other paths' types standing: where a definition reaching this very use
-                        // carries a type of its own that lacks the method, the miss is provable on
-                        // that path and stays reported.
-                        let mut wildcard_reaches = false;
-                        let every_path_unprovable = reaching.iter().all(|def| match def.ty {
-                            Some(ty) if is_wildcard(ty) => {
-                                wildcard_reaches = true;
-                                true
-                            }
-                            Some(ty) => resolves(ty),
-                            None => true,
-                        });
-                        if every_path_unprovable && wildcard_reaches {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-
-        // Follow copies (`Копия = Приемник`) and chains rooted at a local (`Приемник.Поле.Метод()`):
-        // a single assignment to a copy still inherits a stale sibling-branch type from its source.
-        if !self.read_through_local(receiver_expr) {
+        let key = name.as_str().fold_lower();
+        let Some(info) = self.implicit_locals.get(&key) else {
+            return false;
+        };
+        if info.assignments.len() < 2 {
             return false;
         }
-        let own_defs = (!hir_def::body::events::has_unresolved_jump(&self.body))
-            .then(|| self.executable_reaching_defs())
-            .flatten();
-        let mut walk = PathWalk {
-            inferred_leaves: true,
-            own_defs,
-            allow_partial: true,
-            ..PathWalk::default()
+
+        let resolves =
+            |ty: TypeId| crate::method_lookup::lookup_method(self.db, ty, method_name).is_some();
+        let is_wildcard = |ty: TypeId| matches!(self.db.lookup_type(ty), TypeKind::Any);
+
+        // Without flow facts a non-reaching assignment must not vouch for the
+        // call (it would hide a real error after a straight-line
+        // reassignment), so no reaching definitions — no suppression.
+        let name = name.clone();
+        let Some(reaching) = self.reaching_assignment_types(receiver_expr, name.as_str()) else {
+            return false;
         };
-        match self.types_on_every_path(receiver_expr, &mut walk) {
-            Some(types) => {
-                if walk.stale_receiver_disagreed
-                    || walk.saw_uninferred_write
-                    || types.iter().any(|ty| vouches_alone(*ty))
-                {
-                    return true;
-                }
-                if walk.saw_opaque {
-                    return false;
-                }
-                let mut wildcard_reaches = false;
-                let every_path_unprovable = !types.is_empty()
-                    && types.iter().all(|ty| {
-                        if is_wildcard(*ty) {
-                            wildcard_reaches = true;
-                            true
-                        } else {
-                            resolves(*ty)
-                        }
-                    });
-                every_path_unprovable && wildcard_reaches
-            }
-            // Only suppress on `None` when the walk proved that an intermediate local in a
-            // chain disagreed with the sequential walk's stale type or encountered a loop
-            // back-edge whose RHS has not been inferred yet.
-            None => walk.stale_receiver_disagreed || walk.saw_uninferred_write,
+
+        // One definition that resolves the method, or that inference could not
+        // type at all, is enough: it also puts the types recorded for the other
+        // paths in doubt, so nothing here is provable.
+        let vouches_alone = |ty: TypeId| ty != receiver_ty && (self.is_unknown(ty) || resolves(ty));
+        if reaching.iter().any(|def| match def.ty {
+            Some(ty) => vouches_alone(ty),
+            // A reaching definition inference could not type (e.g. a loop
+            // back-edge not seen yet) — "method not found" is unprovable.
+            None => true,
+        }) {
+            return true;
         }
+
+        // A declared wildcard — `Произвольный`, or a bare metadata-kind name that
+        // documents a family rather than an object (`lower_bare_name_id` lowers a
+        // documented `СправочникСсылка` with no catalog behind it to exactly this)
+        // — carries no arms, so it cannot witness that a method is absent either.
+        // Unlike `Unknown` it is a type inference did record, and it leaves the
+        // other paths' types standing: where a definition reaching this very use
+        // carries a type of its own that lacks the method, the miss is provable on
+        // that path and stays reported.
+        let mut wildcard_reaches = false;
+        let every_path_unprovable = reaching.iter().all(|def| match def.ty {
+            Some(ty) if is_wildcard(ty) => {
+                wildcard_reaches = true;
+                true
+            }
+            Some(ty) => resolves(ty),
+            None => true,
+        });
+        every_path_unprovable && wildcard_reaches
     }
 
     /// The type an enclosing `Если ТипЗнч(Х) = Тип("Т")` fixes for the receiver `Х` of a call
@@ -6694,9 +6638,6 @@ impl<'db> InferenceContext<'db> {
             let walked = self.expr_types.get(&receiver).copied()?;
             let receiver_types = self.types_on_every_path(receiver, walk)?;
             if receiver_types.is_empty() || receiver_types.iter().any(|ty| *ty != walked) {
-                if !receiver_types.is_empty() {
-                    walk.stale_receiver_disagreed = true;
-                }
                 return None;
             }
             Some(vec![self.expr_types.get(&expr).copied()?])
@@ -6716,11 +6657,6 @@ impl<'db> InferenceContext<'db> {
                 }
             }
             Expr::Literal(_) | Expr::New { .. } | Expr::Array(_) if walk.inferred_leaves => {
-                Some(vec![self.expr_types.get(&expr).copied()?])
-            }
-            Expr::Ternary { then_expr, else_expr, .. } if walk.inferred_leaves => {
-                through_receiver(then_expr, walk)?;
-                through_receiver(else_expr, walk)?;
                 Some(vec![self.expr_types.get(&expr).copied()?])
             }
             Expr::Path(name) => {
@@ -6845,49 +6781,19 @@ impl<'db> InferenceContext<'db> {
         for source in sources {
             match *source {
                 DefinitionSource::Value(value) => {
-                    if walk.allow_partial && !self.expr_types.contains_key(&value) {
-                        walk.saw_uninferred_write = true;
-                        continue;
-                    }
-                    match self.types_on_every_path(value, walk) {
-                        Some(sub) => types.extend(sub),
-                        None if walk.allow_partial => {
-                            walk.saw_opaque = true;
-                            if let Some(ty) = self.expr_types.get(&value).copied() {
-                                types.push(ty);
-                            }
-                        }
-                        None => return None,
-                    }
+                    types.extend(self.types_on_every_path(value, walk)?);
                 }
                 DefinitionSource::LoopElement(collection) => {
-                    let Some(collection_types) = self.types_on_every_path(collection, walk) else {
-                        if walk.allow_partial {
-                            walk.saw_opaque = true;
-                            continue;
-                        }
-                        return None;
-                    };
-                    for collection_ty in collection_types {
-                        match crate::iteration_lookup::resolve_iter_element_ty(
+                    for collection_ty in self.types_on_every_path(collection, walk)? {
+                        let element = crate::iteration_lookup::resolve_iter_element_ty(
                             self.db,
                             collection_ty,
                         )
-                        .filter(|ty| !self.is_unknown(*ty))
-                        {
-                            Some(element) => types.push(element),
-                            None if walk.allow_partial => walk.saw_opaque = true,
-                            None => return None,
-                        }
+                        .filter(|ty| !self.is_unknown(*ty))?;
+                        types.push(element);
                     }
                 }
-                DefinitionSource::Opaque => {
-                    if walk.allow_partial {
-                        walk.saw_opaque = true;
-                    } else {
-                        return None;
-                    }
-                }
+                DefinitionSource::Opaque => return None,
             }
         }
         let mut seen = FxHashSet::default();
@@ -9492,31 +9398,37 @@ impl<'db> InferenceContext<'db> {
                         return result;
                     }
                     if !self.checked_receivers.contains_key(&base_id)
-                        && self.branch_guard_rules_out_every_reaching_def(base_id)
+                        && (self.method_resolves_on_alternate_assignment(
+                            base_id,
+                            receiver_ty,
+                            &method_name,
+                        ) || self.branch_guard_rules_out_every_reaching_def(base_id))
                     {
-                        // The definitions that reach this use are all ruled out by the
-                        // condition the branch settled, so nothing about the receiver is
-                        // established here either. A receiver whose type a type check
-                        // proved stays authoritative.
+                        // Inference is sequential, so at this use the variable
+                        // carries the type of its textually-last assignment even
+                        // when that assignment lives in a sibling branch that
+                        // cannot reach this use. If any other recorded assignment
+                        // type resolves the method, the receiver type is a
+                        // cross-branch artefact — stay silent instead of
+                        // reporting a false unresolved call.
+                        //
+                        // The branch guard covers the other half: the definitions
+                        // that do reach this use may all be ruled out by the
+                        // condition the branch settled, and then nothing about the
+                        // receiver is established here either.
+                        //
+                        // Neither applies to a receiver whose type a type check
+                        // proved: that type is authoritative, whatever the reaching
+                        // definitions establish or fail to establish on their own.
                     } else if let Some(receiver_name) = receiver_display_name(self.db, receiver_ty)
                         .or_else(|| self.record_sets_miss_receiver_name(receiver_ty, &method_name))
                     {
-                        if self.checked_receivers.contains_key(&base_id)
-                            || !self.method_resolves_on_alternate_assignment(
-                                base_id,
-                                receiver_ty,
-                                &method_name,
-                            )
-                        {
-                            self.push_inference_diagnostic(
-                                InferenceDiagnostic::UnresolvedMethodCall {
-                                    expr: callee,
-                                    receiver_name,
-                                    method_name: method_name.clone(),
-                                    kind: UnresolvedMethodKind::MethodNotFound,
-                                },
-                            );
-                        }
+                        self.push_inference_diagnostic(InferenceDiagnostic::UnresolvedMethodCall {
+                            expr: callee,
+                            receiver_name,
+                            method_name: method_name.clone(),
+                            kind: UnresolvedMethodKind::MethodNotFound,
+                        });
                     } else if let Some(platform_type) =
                         self.closed_platform_type_candidate(receiver_ty)
                     {
