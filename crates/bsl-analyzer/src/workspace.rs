@@ -1217,11 +1217,14 @@ impl GlobalState {
         true
     }
 
-    /// Whether any currently configured source root (main configuration or discovered
-    /// extension) or any ancestor container between it and `workspace_root` (e.g. `cfe/`
-    /// above an EDT extension root `cfe/E/src`) is temporarily unreadable with a
-    /// non-`NotFound` error (e.g. `EACCES` on `000` or `0111`). Used to avoid rebuilding
-    /// `Project` and pruning extension files while discovery cannot read the container.
+    /// Whether any currently configured source root (main configuration, extension,
+    /// external object, or anonymous root) or any directory that `Project::new` must
+    /// list to rediscover it (raw declared root before `src/` normalization, glob or
+    /// zero-config discovery container, or zero-config search ancestor) is temporarily
+    /// unreadable with a non-`NotFound` error (e.g. `EACCES` on `000` or `0111`).
+    /// Used to avoid rebuilding `Project` and pruning extension files while discovery
+    /// cannot read the container, without inspecting unrelated ancestors above an
+    /// external root or glob.
     pub(crate) fn has_unreadable_source_root(&self) -> bool {
         let Some(project) = &self.project else { return false };
         let unreadable_dir = |dir: &Path| {
@@ -1229,29 +1232,121 @@ impl GlobalState {
                 || std::fs::read_dir(dir)
                     .is_err_and(|err| err.kind() != std::io::ErrorKind::NotFound)
         };
-        let ws_root = self.workspace_root.as_deref();
-        project.source_roots().iter().any(|root| {
-            if unreadable_dir(root) {
-                return true;
-            }
-            if let Some(ws) = ws_root.filter(|ws| root.starts_with(ws)) {
-                root.ancestors().skip(1).take_while(|a| a.starts_with(ws)).any(unreadable_dir)
-            } else {
-                // External root outside `workspace_root` (e.g. `extensions = ["/shared/cfe/*"]`):
-                // check only the extension's own discovery container (`cfe/`), not directories
-                // above the glob (e.g. `/shared` with `0111`).
-                let container = if root
+
+        let source_roots = project.source_roots();
+        if source_roots.iter().any(|root| unreadable_dir(root)) {
+            return true;
+        }
+
+        if let Some(cfg) = project.configuration_path() {
+            if let Some(raw) = project.config.configuration_root.as_deref() {
+                let raw_path = project.root.join(raw);
+                if raw_path != cfg && unreadable_dir(&raw_path) {
+                    return true;
+                }
+            } else if project.config.configuration_dependency.is_none()
+                && cfg.starts_with(&project.root)
+            {
+                if cfg
+                    .ancestors()
+                    .skip(1)
+                    .take_while(|a| a.starts_with(&project.root))
+                    .any(unreadable_dir)
+                {
+                    return true;
+                }
+            } else if let Some(dep) = project.config.configuration_dependency.as_ref() {
+                let expected_raw_leaf = dep.version.as_deref().unwrap_or(dep.id.as_str());
+                if cfg
                     .file_name()
                     .and_then(|n| n.to_str())
                     .is_some_and(|n| n.eq_ignore_ascii_case("src"))
                 {
-                    root.parent().and_then(Path::parent)
-                } else {
-                    root.parent()
-                };
-                container.is_some_and(unreadable_dir)
+                    if let Some(parent) = cfg.parent().filter(|p| {
+                        p.file_name().and_then(|n| n.to_str()) == Some(expected_raw_leaf)
+                    }) {
+                        if unreadable_dir(parent) {
+                            return true;
+                        }
+                    }
+                }
             }
-        })
+        }
+
+        for raw in raw_explicit_extension_roots(project)
+            .into_iter()
+            .chain(raw_explicit_external_roots(project))
+        {
+            if source_roots.iter().any(|r| r.parent() == Some(raw.as_path()))
+                && unreadable_dir(&raw)
+            {
+                return true;
+            }
+        }
+
+        let mut ext_containers: Vec<PathBuf> = Vec::new();
+        match project.config.extensions.as_deref() {
+            Some(list) => {
+                for decl in list {
+                    if let project_model::ExtensionDecl::Path(pattern) = decl {
+                        if !pattern.contains('*') {
+                            continue;
+                        }
+                        let normalized = pattern.replace('\\', "/");
+                        let (parent_rel, name_pattern) = match normalized.rsplit_once('/') {
+                            Some((parent, name)) => (parent, name),
+                            None => ("", normalized.as_str()),
+                        };
+                        if !parent_rel.contains('*') && name_pattern.contains('*') {
+                            let parent_dir = if parent_rel.is_empty() {
+                                project.root.clone()
+                            } else {
+                                project.root.join(parent_rel)
+                            };
+                            ext_containers.push(parent_dir);
+                        }
+                    }
+                }
+            }
+            None => {
+                for rel in ["src/cfe", "cfe", "Расширения"] {
+                    ext_containers.push(project.root.join(rel));
+                }
+                if let Some(sibling) = project.edt_sibling_search_parent() {
+                    ext_containers.push(sibling.to_path_buf());
+                }
+            }
+        }
+
+        let mut external_containers: Vec<PathBuf> = Vec::new();
+        if project.config.externals.is_none() {
+            for rel in ["src/epf", "epf", "src/erf", "erf"] {
+                external_containers.push(project.root.join(rel));
+            }
+            if let Some(sibling) = project.edt_sibling_search_parent() {
+                external_containers.push(sibling.to_path_buf());
+            }
+        }
+
+        let any_container_unreadable = |roots: &[(String, PathBuf)], containers: &[PathBuf]| {
+            roots.iter().any(|(_, ext)| {
+                let Some(parent) = ext.parent() else { return false };
+                if containers.iter().any(|c| c.as_path() == parent) && unreadable_dir(parent) {
+                    return true;
+                }
+                if let Some(grandparent) = parent.parent() {
+                    if containers.iter().any(|c| c.as_path() == grandparent)
+                        && (unreadable_dir(grandparent) || unreadable_dir(parent))
+                    {
+                        return true;
+                    }
+                }
+                false
+            })
+        };
+
+        any_container_unreadable(project.extension_paths(), &ext_containers)
+            || any_container_unreadable(project.external_paths(), &external_containers)
     }
 
     /// Reconcile deletions that happened during an unobserved loader window: tombstone

@@ -11296,5 +11296,98 @@ include = ["main", "extension:Ext"]
         } else {
             std::fs::set_permissions(&cfe, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
+
+        // External glob cases:
+        // 1) Direct extension inside a directory literally named `src` under `/shared/cfe/*`:
+        //    `0111` on `cfe` must preserve the extension.
+        // 2) Case-variant EDT `E/Src` under `/shared/cfe/*`: `0111` on `E` must preserve `E/Src`.
+        // 3) Relative glob `../shared/cfe/*` escaping workspace via `..`: `0111` on `/shared`
+        //    above `cfe` must NOT block applying `extensions = []`.
+        let ext_base = stdx::test_temp::tempdir().unwrap();
+        let ext_base_root = ext_base.path().canonicalize().unwrap();
+        let ws_ext = ext_base_root.join("ws");
+        let shared = ext_base_root.join("shared");
+        let shared_cfe = shared.join("cfe");
+        std::fs::create_dir_all(ws_ext.join("cf")).unwrap();
+        std::fs::write(
+            ws_ext.join("cf/Configuration.xml"),
+            "<MetaDataObject><Configuration/></MetaDataObject>",
+        )
+        .unwrap();
+        std::fs::create_dir_all(shared_cfe.join("src")).unwrap();
+        std::fs::write(
+            shared_cfe.join("src/Configuration.xml"),
+            "<MetaDataObject><Configuration/></MetaDataObject>",
+        )
+        .unwrap();
+        std::fs::create_dir_all(shared_cfe.join("E/Src/Configuration")).unwrap();
+        std::fs::write(
+            shared_cfe.join("E/Src/Configuration/Configuration.mdo"),
+            "<Configuration/>",
+        )
+        .unwrap();
+        let abs_glob = format!("{}/*", shared_cfe.to_string_lossy().replace('\\', "/"));
+        std::fs::write(
+            ws_ext.join("bsl-analyzer.toml"),
+            format!("[source]\nroot = \"cf\"\nextensions = [\"{abs_glob}\"]\n"),
+        )
+        .unwrap();
+        let (tx_ext, _rx_ext) = crossbeam_channel::unbounded();
+        let mut st_ext = crate::global_state::GlobalState::new(tx_ext);
+        st_ext.init_empty_source_root();
+        st_ext.set_workspace_root(ws_ext.clone()).unwrap();
+        assert_eq!(st_ext.project.as_ref().unwrap().extension_paths().len(), 2);
+
+        std::fs::set_permissions(&shared_cfe, std::fs::Permissions::from_mode(0o111)).unwrap();
+        if std::fs::read_dir(&shared_cfe)
+            .is_err_and(|err| err.kind() == std::io::ErrorKind::PermissionDenied)
+        {
+            assert!(
+                !st_ext.reload_project_config(),
+                "0111 on external glob container must defer reload and keep cfe/src extension"
+            );
+            assert_eq!(st_ext.project.as_ref().unwrap().extension_paths().len(), 2);
+        }
+        std::fs::set_permissions(&shared_cfe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let shared_e = shared_cfe.join("E");
+        std::fs::set_permissions(&shared_e, std::fs::Permissions::from_mode(0o111)).unwrap();
+        if std::fs::read_dir(&shared_e)
+            .is_err_and(|err| err.kind() == std::io::ErrorKind::PermissionDenied)
+        {
+            assert!(
+                !st_ext.reload_project_config(),
+                "0111 on EDT wrapper dir E must defer reload so E/Src is not lost"
+            );
+            assert_eq!(st_ext.project.as_ref().unwrap().extension_paths().len(), 2);
+        }
+        std::fs::set_permissions(&shared_e, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Relative glob `../shared/cfe/*` with `0111` on `/shared` above `cfe`.
+        std::fs::write(
+            ws_ext.join("bsl-analyzer.toml"),
+            "[source]\nroot = \"cf\"\nextensions = [\"../shared/cfe/*\"]\n",
+        )
+        .unwrap();
+        assert!(st_ext.reload_project_config());
+        assert_eq!(st_ext.project.as_ref().unwrap().extension_paths().len(), 2);
+
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o111)).unwrap();
+        if std::fs::read_dir(&shared)
+            .is_err_and(|err| err.kind() == std::io::ErrorKind::PermissionDenied)
+        {
+            std::fs::write(
+                ws_ext.join("bsl-analyzer.toml"),
+                "[source]\nroot = \"cf\"\nextensions = []\n",
+            )
+            .unwrap();
+            assert!(
+                st_ext.reload_project_config(),
+                "0111 on ancestor above relative ../shared/cfe/* glob must not block extensions = []"
+            );
+            assert!(!st_ext.pending_paused_config_reload);
+            assert!(st_ext.project.as_ref().unwrap().extension_paths().is_empty());
+        }
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 }
