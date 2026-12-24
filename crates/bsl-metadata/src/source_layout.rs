@@ -846,9 +846,6 @@ fn resolve_chain_pairs_in(
     pairs: &[(&str, &str)],
     tree: &dyn DirTree,
 ) -> Option<PathBuf> {
-    if pairs.is_empty() {
-        return None;
-    }
     let mut frontier: Vec<(PathBuf, Vec<bool>, Vec<bool>)> =
         vec![(root.to_path_buf(), Vec::new(), Vec::new())];
     let mut best: Option<(Vec<bool>, Vec<bool>, PathBuf)> = None;
