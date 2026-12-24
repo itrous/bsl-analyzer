@@ -1234,10 +1234,12 @@ impl GlobalState {
             if unreadable_dir(root) {
                 return true;
             }
-            if let Some(ws) = ws_root {
+            if let Some(ws) = ws_root.filter(|ws| root.starts_with(ws)) {
                 root.ancestors().skip(1).take_while(|a| a.starts_with(ws)).any(unreadable_dir)
             } else {
-                root.parent().is_some_and(unreadable_dir)
+                // External root outside `workspace_root` (e.g. `extensions = ["/shared/cfe/*"]`):
+                // check both immediate parent (`E` for `E/src`) and grandparent container (`cfe`).
+                root.ancestors().skip(1).take(2).any(unreadable_dir)
             }
         })
     }
@@ -1246,8 +1248,8 @@ impl GlobalState {
     /// every closed file in `SourceRoot` that is provably absent (`ErrorKind::NotFound`,
     /// ignoring transient errors such as `PermissionDenied`), and invalidate stale request
     /// origins for any open document whose backing file disappeared while preserving its
-    /// authoritative editor buffer.
-    pub(crate) fn prune_missing_closed_files(&mut self) -> bool {
+    /// authoritative editor buffer. Returns `(pruned, config_reload_attempted)`.
+    pub(crate) fn prune_missing_closed_files(&mut self) -> (bool, bool) {
         use base_db::{SourceDatabase, SourceRootId};
 
         let open_missing: Vec<_> = self
@@ -1319,8 +1321,15 @@ impl GlobalState {
         }
 
         if missing.is_empty() {
-            return !open_missing.is_empty();
+            return (!open_missing.is_empty(), false);
         }
+
+        let config_reload_attempted = missing.iter().any(|(_, vfs_path)| {
+            let path = vfs_path.as_path();
+            let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            project_model::is_project_input_file_name(file_name)
+                || self.config_extends_paths.iter().any(|parent| parent == path)
+        });
 
         let mut direct_removals: Vec<ide_host_core::SourceBatchChange> = Vec::new();
         {
@@ -1348,7 +1357,7 @@ impl GlobalState {
             .bump_config_for_paths(missing.iter().map(|(_, p)| p.as_path()));
         self.supersede_call_hierarchy_index(SourceRootId(0));
         self.process_changes(false);
-        true
+        (true, config_reload_attempted)
     }
 
     /// Whether `path` is a parent config the workspace config inherits through
@@ -1372,6 +1381,7 @@ impl GlobalState {
             self.pending_paused_config_reload = true;
             return false;
         }
+        self.pending_paused_config_reload = false;
         tracing::info!("reloading project config");
         if let Err(e) = self.set_workspace_root(root) {
             // Keep serving the last valid project; the config edit that broke

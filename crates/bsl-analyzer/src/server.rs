@@ -1443,17 +1443,25 @@ fn has_unloaded_non_utf8_project_config(state: &GlobalState) -> bool {
         }
         let already_in_vfs =
             vfs.file_id(&vfs::VfsPath::new(&cfg_path)).is_some_and(|id| vfs.exists(id));
-        !already_in_vfs && std::fs::read_to_string(&cfg_path).is_err()
+        if already_in_vfs {
+            return false;
+        }
+        match stdx::read_gate::read_unless_paused(&cfg_path) {
+            Ok(Some(bytes)) => std::str::from_utf8(&bytes).is_err(),
+            Ok(None) => false,
+            Err(_) => true,
+        }
     })
 }
 
 fn run_rescan_required(state: &mut GlobalState) -> Result<()> {
     let version_before = state.vfs_progress_config_version;
-    let pruned = state.prune_missing_closed_files();
+    let (pruned, config_reload_attempted) = state.prune_missing_closed_files();
     let mut reloaded = state.vfs_progress_config_version != version_before;
     if !reloaded {
         if state.project.is_some() {
-            if !state.has_unreadable_source_root()
+            if !config_reload_attempted
+                && !state.has_unreadable_source_root()
                 && (state.pending_paused_config_reload
                     || state.root_layout_signature_changed()
                     || has_unloaded_non_utf8_project_config(state))
@@ -1468,7 +1476,7 @@ fn run_rescan_required(state: &mut GlobalState) -> Result<()> {
                 state.configure_loader();
                 reloaded = state.vfs_progress_config_version != version_before;
             }
-        } else {
+        } else if !config_reload_attempted {
             reloaded = state.reload_project_config();
         }
     }
@@ -11064,7 +11072,21 @@ include = ["main", "extension:Ext"]
             "RescanRequired must preserve never-saved document fallback overlay"
         );
 
-        // Case 5: a newly appearing non-UTF-8 `bsl-analyzer.toml` reports its error once.
+        // Case 5: replacing a deleted `.bsl-analyzer.json` with a newly appearing
+        // non-UTF-8 `bsl-analyzer.toml` reports its error exactly once.
+        let json_path = root.join(".bsl-analyzer.json");
+        std::fs::write(&json_path, b"{}").unwrap();
+        handle_loader_msg(
+            &mut state,
+            vfs::loader::Message::Changed {
+                files: vec![(
+                    paths::AbsPathBuf::assert_utf8(json_path.clone()),
+                    Some(b"{}".to_vec()),
+                )],
+            },
+        )
+        .unwrap();
+        std::fs::remove_file(&json_path).unwrap();
         let _ = receiver.try_iter().count();
         std::fs::write(&toml_path, b"# \xff\n[source]\nextensions = []\n").unwrap();
         handle_loader_msg(&mut state, vfs::loader::Message::RescanRequired).unwrap();
@@ -11226,7 +11248,14 @@ include = ["main", "extension:Ext"]
             )
             .unwrap();
             std::fs::set_permissions(&cfe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let before = configs.lock().unwrap().len();
             handle_loader_msg(&mut state, vfs::loader::Message::RescanRequired).unwrap();
+            flush_paused_config_reload(&mut state).unwrap();
+            assert_eq!(
+                configs.lock().unwrap().len(),
+                before + 1,
+                "deferred config reload must be cleared so flush_paused_config_reload does not scan twice"
+            );
             assert!(
                 state.project.as_ref().unwrap().extension_paths().is_empty(),
                 "config edit deferred during transient EACCES must apply after access returns"
