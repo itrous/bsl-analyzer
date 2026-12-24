@@ -1058,14 +1058,17 @@ impl CardRefusal {
                 }
             },
             SyntaxHelpItem::Type { name, english_name, methods, .. } => {
-                let lookup = if !english_name.is_empty()
-                    && PlatformDataInner::instance().is_ambiguous_type_name(name)
-                {
-                    display_type_name(english_name)
-                } else {
-                    display_type_name(name)
-                };
-                if methods.is_empty() {
+                let platform = PlatformDataInner::instance();
+                let (lookup, has_methods) =
+                    if !english_name.is_empty() && platform.is_ambiguous_type_name(name) {
+                        (
+                            display_type_name(english_name),
+                            !platform.get_type_methods(english_name).is_empty(),
+                        )
+                    } else {
+                        (display_type_name(name), !methods.is_empty())
+                    };
+                if !has_methods {
                     return whole(lookup);
                 }
                 Self {
@@ -2656,6 +2659,30 @@ mod tests {
             let follow_up = bsl_syntax_help("Количество", Some(owner), 6000).unwrap();
             assert_eq!(structured(&follow_up)["matches"][0]["owner_type"], owner);
         }
+
+        // Homonym without methods of its own must not suggest querying a method even when
+        // the card's method list was populated through the ambiguous Russian name.
+        let methodless_homonym = SyntaxHelpItem::Type {
+            name: "ПустаяЗаписьNDEF".to_owned(),
+            english_name: "EmptyNDEFRecord".to_owned(),
+            min_version: None,
+            contexts: Vec::new(),
+            iterable_element_types: Vec::new(),
+            xdto_name: None,
+            constructors: Vec::new(),
+            methods: vec![SyntaxMethodSummary {
+                name: "ЧужойМетод".to_owned(),
+                english_name: "OtherMethod".to_owned(),
+                return_type: None,
+                min_version: None,
+                contexts: Vec::new(),
+            }],
+            properties: Vec::new(),
+        };
+        assert_eq!(
+            CardRefusal::new(&methodless_homonym).text(400),
+            "Карточка EmptyNDEFRecord не помещается в max_output_tokens. Повысьте бюджет.\n"
+        );
     }
 
     #[test]
