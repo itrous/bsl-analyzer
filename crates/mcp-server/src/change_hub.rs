@@ -2095,10 +2095,7 @@ impl HubInner {
                                         self.scope_from(&ResolvedTargets::here(declared.clone()))
                                     });
                                 let live_scope = walk_scope.as_ref().unwrap_or(&scope);
-                                if has_soft_exclusions
-                                    && scope.is_excluded(&resolved_path)
-                                    && live_scope.is_excluded(&resolved_path)
-                                {
+                                if has_soft_exclusions && live_scope.is_excluded(&resolved_path) {
                                     pruned_soft_holes.push(entry_arrival_path(path));
                                 } else {
                                     rewatch.push(WatchTarget::recursive(path.clone()));
@@ -2109,11 +2106,8 @@ impl HubInner {
                                         None,
                                         Some(&mut nested_doors),
                                         &ancestors,
-                                        has_soft_exclusions.then_some((
-                                            &scope,
-                                            live_scope,
-                                            &mut pruned_soft_holes,
-                                        )),
+                                        has_soft_exclusions
+                                            .then_some((live_scope, &mut pruned_soft_holes)),
                                         scope.paths.exclusions(),
                                     );
                                 }
@@ -2157,7 +2151,7 @@ impl HubInner {
                                                 None,
                                                 Some(&mut nested_doors),
                                                 &sub_ancestors,
-                                                Some((&scope, live_scope, &mut pruned_soft_holes)),
+                                                Some((live_scope, &mut pruned_soft_holes)),
                                                 scope.paths.exclusions(),
                                             );
                                         }
@@ -2626,7 +2620,7 @@ fn collect_subtree_noting_doors(
     mut unreadable: Option<&mut Vec<PathBuf>>,
     mut doors: Option<&mut Vec<PathBuf>>,
     ancestor_targets: &[PathBuf],
-    mut soft_holes: Option<(&Scope, &Scope, &mut Vec<PathBuf>)>,
+    mut soft_holes: Option<(&Scope, &mut Vec<PathBuf>)>,
     user_excluded: &ExcludedPaths,
 ) {
     #[cfg(test)]
@@ -2656,11 +2650,11 @@ fn collect_subtree_noting_doors(
         if entry.depth() > 0 && (!ancestor_targets.is_empty() || soft_holes.is_some()) {
             let need_cycle = is_symlink && is_dir && !ancestor_targets.is_empty();
             if need_cycle || soft_holes.is_some() {
-                if let Some((scope, live_scope, holes)) = soft_holes.as_mut() {
-                    if scope.is_excluded(entry.path()) && live_scope.is_excluded(entry.path()) {
+                if let Some((live_scope, holes)) = soft_holes.as_mut() {
+                    if live_scope.is_excluded(entry.path()) {
                         if is_dir {
                             let resolved = resolve_as_far_as_it_goes(entry.path());
-                            if !scope.paths.exclusions().is_excluded(&resolved) {
+                            if !live_scope.paths.exclusions().is_excluded(&resolved) {
                                 let arrival = entry_arrival_path(entry.path());
                                 if !holes.contains(&arrival) {
                                     holes.push(arrival);
@@ -2684,9 +2678,9 @@ fn collect_subtree_noting_doors(
                 if need_cycle && ancestor_targets.contains(&resolved) {
                     return false;
                 }
-                if let Some((scope, live_scope, holes)) = soft_holes.as_mut() {
-                    if scope.is_excluded(&resolved) && live_scope.is_excluded(&resolved) {
-                        if is_dir && !scope.paths.exclusions().is_excluded(&resolved) {
+                if let Some((live_scope, holes)) = soft_holes.as_mut() {
+                    if live_scope.is_excluded(&resolved) {
+                        if is_dir && !live_scope.paths.exclusions().is_excluded(&resolved) {
                             let arrival = entry_arrival_path(entry.path());
                             if !holes.contains(&arrival) {
                                 holes.push(arrival);
@@ -6635,7 +6629,17 @@ fn coverage_tick(
     // also moved the fingerprint never triggers a second re-arm next tick.
     let rename_invalidated = std::mem::take(declared_needs_rearm);
     let watches_reconcile = inner.watches_reconcile_needed.swap(false, Ordering::AcqRel);
+    fn canonical_of(fp: Option<&Fingerprint>) -> Option<&Path> {
+        match fp {
+            Some(Fingerprint::Present { canonical, .. }) => Some(canonical.as_path()),
+            _ => None,
+        }
+    }
+    let absorbed_root_changed = declared.iter().any(|t| {
+        t.recursive && canonical_of(snapshot.get(&t.path)) != canonical_of(current.get(&t.path))
+    });
     let moved = coverage_moved(declared, snapshot, &current)
+        || absorbed_root_changed
         || rename_invalidated
         || watches_reconcile
         || (doors_gone && unwatching_restarts_the_stream());
@@ -16050,6 +16054,24 @@ mod tests {
                 && h9.materialize(c9).entries.iter().any(|e| e.canonical == f9),
             "events while a declared alias is transiently absent must not mutate scope"
         );
+        // A forced re-arm while the alias is absent drops its carve-out until the alias
+        // returns; the next tick after restoring the alias must re-establish the carve-out
+        // even though the alias target is absorbed by `ws`.
+        h9.reconcile_after_disk_transaction();
+        assert!(h9.tick_now());
+        std::os::unix::fs::symlink(&b9, &a9).unwrap();
+        assert!(h9.tick_now());
+        let c9b = h9.drain(h9.subscribe()).cursor;
+        let f9b = b9.join("Returned.bsl");
+        std::fs::write(&f9b, "x").unwrap();
+        h9.inner.ingest_event(Ok(
+            Event::new(EventKind::Create(notify::event::CreateKind::Any)).add_path(f9b.clone())
+        ));
+        assert!(
+            h9.inner.scope().may_walk(&b9)
+                && h9.materialize(c9b).entries.iter().any(|e| e.canonical == f9b),
+            "restoring an absorbed alias after a forced re-arm must re-establish its carve-out on tick"
+        );
         h9.shutdown();
 
         // Case 10: a declared alias pointing directly to an arriving soft-excluded symlink
@@ -16226,6 +16248,34 @@ mod tests {
         assert!(
             h15.materialize(c15).entries.is_empty(),
             "removing the target of a soft-excluded symlink must not emit a source removal"
+        );
+
+        // Case 16: a previously dangling soft-exclusion symlink (`ws/target -> ws/incoming/lib`)
+        // that resolves when `incoming` arrives must prune `lib` and any outgoing symlinks in it.
+        let (_t16, w16) = resolved_tempdir();
+        let (_s16, s16) = resolved_tempdir();
+        let i16 = w16.join("incoming");
+        let l16 = i16.join("lib");
+        let k16 = w16.join("target");
+        let out16 = l16.join("out");
+        std::os::unix::fs::symlink(&l16, &k16).unwrap();
+        let h16 = WorkspaceChangeHub::start_manual(
+            vec![WatchTarget::recursive(w16)],
+            vec![k16],
+            ExcludedPaths::default(),
+        );
+        let c16 = h16.drain(h16.subscribe()).cursor;
+        std::fs::create_dir_all(&l16).unwrap();
+        std::os::unix::fs::symlink(&s16, &out16).unwrap();
+        std::fs::write(s16.join("M.bsl"), "x").unwrap();
+        let dirs16 = h16
+            .inner
+            .ingest_event(Ok(
+                Event::new(EventKind::Create(notify::event::CreateKind::Any)).add_path(i16)
+            ));
+        assert!(
+            !dirs16.contains(&out16) && h16.materialize(c16).entries.is_empty(),
+            "arriving target of a previously dangling soft-exclusion symlink must be pruned: {dirs16:?}"
         );
     }
 
