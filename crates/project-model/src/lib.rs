@@ -4128,21 +4128,24 @@ pub fn edt_sibling_manifest_dirs_scoped(
     // Watch existing `<workspace_root>/src` non-recursively even when the base project lives
     // in a nested folder (e.g. `projects/erp_cf`) so creating `<workspace_root>/src/cfe` is
     // observed immediately, unless a case-variant spelling of the same directory is already
-    // a sibling search parent.
-    if let Some(ws_src) = bsl_conventions::find_stored_child_ci_in(&scoped, workspace_root, "src")
-        .filter(|d| {
-            d.is_dir()
-                && !covered_by_scan(d)
-                && !exclusions.is_excluded_resolved(d)
-                && std::fs::canonicalize(d).is_ok_and(|c| {
-                    c.starts_with(&root_canonical)
-                        && !parents.iter().any(|(parent, parent_canonical)| {
-                            *parent_canonical == c && is_same_path_case_variant(parent, d)
-                        })
-                })
-        })
-    {
-        dirs.push(ws_src);
+    // a sibling search parent. Guard with `workspace_root.join("src").is_dir()` so a
+    // distinct `SRC` entry on case-sensitive volumes is not conflated with `src`.
+    if workspace_root.join("src").is_dir() {
+        if let Some(ws_src) =
+            bsl_conventions::find_stored_child_ci_in(&scoped, workspace_root, "src").filter(|d| {
+                d.is_dir()
+                    && !covered_by_scan(d)
+                    && !exclusions.is_excluded_resolved(d)
+                    && std::fs::canonicalize(d).is_ok_and(|c| {
+                        c.starts_with(&root_canonical)
+                            && !parents.iter().any(|(parent, parent_canonical)| {
+                                *parent_canonical == c && is_same_path_case_variant(parent, d)
+                            })
+                    })
+            })
+        {
+            dirs.push(ws_src);
+        }
     }
     // Also include existing priority extension and external containers as search parents
     // so adding the first extension or external inside an empty container is observed.
@@ -11724,6 +11727,29 @@ externals = [
                 proj_dirs.contains(&proj_ws.join("src")),
                 "symlinked ws/src with distinct name must stay watched for priority dirs: {proj_dirs:?}"
             );
+
+            // On case-sensitive volumes, an uppercase `SRC -> projects` symlink is not
+            // `workspace_root/src` and must not enter dirs ahead of `projects`.
+            let upper_ws_dir = stdx::test_temp::tempdir().unwrap();
+            let upper_ws = upper_ws_dir.path().canonicalize().unwrap();
+            std::fs::create_dir_all(upper_ws.join("projects/cf")).unwrap();
+            std::fs::create_dir_all(upper_ws.join("projects/E/DT-INF")).unwrap();
+            std::os::unix::fs::symlink(upper_ws.join("projects"), upper_ws.join("SRC")).unwrap();
+            if !upper_ws.join("src").is_dir() {
+                let upper_dirs = crate::edt_sibling_manifest_dirs_scoped(
+                    &upper_ws,
+                    &[upper_ws.join("projects/cf")],
+                    &no_exclusions,
+                );
+                assert!(
+                    !upper_dirs.contains(&upper_ws.join("SRC")),
+                    "uppercase SRC symlink must not be treated as workspace src on case-sensitive volumes: {upper_dirs:?}"
+                );
+                assert!(
+                    upper_dirs.contains(&upper_ws.join("projects/E/DT-INF")),
+                    "declared search_parent sibling dirs must stay intact: {upper_dirs:?}"
+                );
+            }
         }
 
         // Nested base under stored `SRC/cf` with lowercase `src/cf` scan root must not

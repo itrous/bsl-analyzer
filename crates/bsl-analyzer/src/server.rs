@@ -1480,39 +1480,24 @@ pub(crate) fn process_watch_only(
             ) {
                 return true;
             }
-            let canonical_rel = match (first, second) {
-                (Some(a), None) if a.eq_ignore_ascii_case("cfe") => Some("cfe"),
-                (Some(a), None) if a.eq_ignore_ascii_case("epf") => Some("epf"),
-                (Some(a), None) if a.eq_ignore_ascii_case("erf") => Some("erf"),
-                (Some(a), None) if stdx::case::eq_ignore_case(a, "Расширения") => {
-                    Some("Расширения")
-                }
-                (Some(a), Some(b))
-                    if a.eq_ignore_ascii_case("src") && b.eq_ignore_ascii_case("cfe") =>
-                {
-                    Some("src/cfe")
-                }
-                (Some(a), Some(b))
-                    if a.eq_ignore_ascii_case("src") && b.eq_ignore_ascii_case("epf") =>
-                {
-                    Some("src/epf")
-                }
-                (Some(a), Some(b))
-                    if a.eq_ignore_ascii_case("src") && b.eq_ignore_ascii_case("erf") =>
-                {
-                    Some("src/erf")
-                }
-                _ => None,
-            };
-            let Some(canonical_rel) = canonical_rel else {
+            if !cfg!(any(windows, target_os = "macos")) {
                 return false;
-            };
-            if cfg!(windows) {
-                return true;
             }
-            cfg!(target_os = "macos")
-                && stdx::path_exclusion::resolve_as_far_as_it_goes(path)
-                    == stdx::path_exclusion::resolve_as_far_as_it_goes(&root.join(canonical_rel))
+            match (first, second) {
+                (Some(a), None) => {
+                    a.eq_ignore_ascii_case("cfe")
+                        || a.eq_ignore_ascii_case("epf")
+                        || a.eq_ignore_ascii_case("erf")
+                        || stdx::case::eq_ignore_case(a, "Расширения")
+                }
+                (Some(a), Some(b)) => {
+                    a.eq_ignore_ascii_case("src")
+                        && (b.eq_ignore_ascii_case("cfe")
+                            || b.eq_ignore_ascii_case("epf")
+                            || b.eq_ignore_ascii_case("erf"))
+                }
+                _ => false,
+            }
         })
     };
     let files: Vec<_> = files

@@ -525,8 +525,12 @@ impl GlobalState {
             if let Some(ws) = self.workspace_root.as_deref() {
                 let scoped = bsl_metadata::ScopedFs::new(&self.source_exclusions);
                 let mut watch_dirs = vec![ws.to_path_buf()];
-                if let Some(ws_src) = bsl_conventions::find_stored_child_ci_in(&scoped, ws, "src") {
-                    watch_dirs.push(ws_src);
+                if ws.join("src").is_dir() {
+                    if let Some(ws_src) =
+                        bsl_conventions::find_stored_child_ci_in(&scoped, ws, "src")
+                    {
+                        watch_dirs.push(ws_src);
+                    }
                 }
                 if project.config.extensions.is_none() {
                     watch_dirs.extend([ws.join("src/cfe"), ws.join("cfe"), ws.join("Расширения")]);
