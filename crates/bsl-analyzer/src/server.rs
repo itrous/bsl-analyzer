@@ -1462,13 +1462,14 @@ pub(crate) fn process_watch_only(
     let workspace_root = state.workspace_root.clone();
     let is_priority_ext_dir = |path: &std::path::Path| {
         workspace_root.as_deref().is_some_and(|root| {
-            path == root.join("cfe")
-                || path == root.join("src/cfe")
-                || path == root.join("Расширения")
-                || path == root.join("epf")
-                || path == root.join("src/epf")
-                || path == root.join("erf")
-                || path == root.join("src/erf")
+            ["cfe", "src/cfe", "Расширения", "epf", "src/epf", "erf", "src/erf"].iter().any(|rel| {
+                let target = root.join(rel);
+                stdx::path_exclusion::strip_within(path, &target)
+                    .is_some_and(|tail| tail.as_os_str().is_empty())
+                    || (cfg!(target_os = "macos")
+                        && stdx::path_exclusion::resolve_as_far_as_it_goes(path)
+                            == stdx::path_exclusion::resolve_as_far_as_it_goes(&target))
+            })
         })
     };
     let files: Vec<_> = files
