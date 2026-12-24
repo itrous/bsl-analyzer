@@ -284,7 +284,7 @@ struct BuildBaseline {
 /// row visible to deletion detection.
 fn baseline_after_the_build(
     scanned: &[crate::graph::scan::FileStat],
-    metadata_targets: &HashMap<String, String>,
+    metadata_aliases: &[(String, String, Option<crate::graph::content_hash::StatIdentity>)],
     scan_roots: &[(PathBuf, PathBuf)],
     applied_hashes: &HashMap<PathBuf, [u8; 32]>,
     metadata_hashes: &HashMap<PathBuf, [u8; 32]>,
@@ -355,7 +355,7 @@ fn baseline_after_the_build(
     let scanned_by_canonical: HashMap<&str, &crate::graph::scan::FileStat> =
         scanned.iter().map(|stat| (stat.path.as_str(), stat)).collect();
     let mut covered_metadata_paths: HashSet<PathBuf> = HashSet::with_capacity(
-        scanned.len().saturating_mul(2).saturating_add(metadata_targets.len().saturating_mul(2)),
+        scanned.len().saturating_mul(2).saturating_add(metadata_aliases.len().saturating_mul(2)),
     );
     for stat in scanned {
         covered_metadata_paths.insert(stat.canonical.clone());
@@ -368,10 +368,12 @@ fn baseline_after_the_build(
     let mut metadata_recheck_pending = false;
 
     // Logical metadata symlink aliases share a canonical target in `scanned`. When
-    // bootstrap read the alias with different bytes, or missed an alias whose canonical
-    // target IS a bootstrapped metadata file (or recorded a read error on the alias),
-    // schedule a clean metadata recheck without mutating `metadata_targets` or `stats`.
-    for (logical, target_canonical) in metadata_targets {
+    // bootstrap read the alias with different bytes, failed to read it, or the symlink
+    // itself disappeared or changed identity between scan and baseline check, schedule a
+    // clean metadata recheck without mutating `metadata_targets` or `stats`. Permanent
+    // untouched symlinks outside bootstrap discovery keep their link identity and cause
+    // no false recheck.
+    for (logical, target_canonical, scan_link_stat) in metadata_aliases {
         let logical_path = Path::new(logical);
         let canonical_root_logical = logical_under_canonical_root(logical_path, scan_roots);
         covered_metadata_paths.insert(logical_path.to_path_buf());
@@ -385,10 +387,11 @@ fn baseline_after_the_build(
         let alias_diverged = match applied {
             Some(hash) => target_stat.content_hash != Some(*hash),
             None => {
-                (canonical_root_logical != target_stat.canonical
-                    && !canonical_root_logical
-                        .extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("bin")))
+                let link_untouched = scan_link_stat.is_some_and(|expected| {
+                    std::fs::symlink_metadata(logical_path)
+                        .is_ok_and(|now| StatIdentity::of(&now) == expected)
+                });
+                !link_untouched
                     || unread.contains(&canonical_root_logical)
                     || unread.contains(logical_path)
             }
@@ -1974,6 +1977,20 @@ impl DiagnosticsState {
         // sit in the resident forever, invisible to every later drift scan,
         // because the baseline never contained it).
         let universe = crate::graph::universe::ScannedUniverse::scan_project(&snapshot);
+        let metadata_aliases: Vec<(
+            String,
+            String,
+            Option<crate::graph::content_hash::StatIdentity>,
+        )> = universe
+            .metadata_targets
+            .iter()
+            .map(|(logical, target)| {
+                let link_stat = std::fs::symlink_metadata(logical)
+                    .ok()
+                    .map(|meta| crate::graph::content_hash::StatIdentity::of(&meta));
+                (logical.clone(), target.clone(), link_stat)
+            })
+            .collect();
         #[cfg(test)]
         if let Some(hook) = BUILD_SCANNED_HOOK.with(|hook| hook.borrow_mut().take()) {
             hook();
@@ -2097,7 +2114,7 @@ impl DiagnosticsState {
         let BuildBaseline { stats, disowned_paths, metadata_recheck_pending } =
             baseline_after_the_build(
                 &universe.stats,
-                &metadata_targets,
+                &metadata_aliases,
                 &scan_root_pairs,
                 &applied_hashes,
                 &metadata_hashes,
@@ -3705,11 +3722,10 @@ mod tests {
         let empty_hashes = HashMap::new();
         let empty_unread = HashSet::new();
 
-        let targets = HashMap::new();
         let BuildBaseline { stats: clean_baseline, disowned_paths: clean_disowned, .. } =
             baseline_after_the_build(
                 &scanned,
-                &targets,
+                &[],
                 &[],
                 &empty_hashes,
                 &empty_hashes,
@@ -3727,7 +3743,7 @@ mod tests {
         let BuildBaseline { stats: baseline, disowned_paths: disowned, .. } =
             baseline_after_the_build(
                 &scanned,
-                &targets,
+                &[],
                 &[],
                 &empty_hashes,
                 &empty_hashes,
@@ -4259,7 +4275,14 @@ mod tests {
         let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
+        // Untouched non-descriptor XML symlinks (pointing either to an unrelated XML or to a
+        // real catalog outside any collection directory) must not trigger false metadata
+        // rechecks that would keep `stale == true` under an unrelated unreadable file.
+        std::fs::write(root.join("Other.xml"), "<Other/>").unwrap();
+        std::os::unix::fs::symlink("Other.xml", root.join("Backup.xml")).unwrap();
         crate::diagnostics_state::test_support::write_catalog(root, "Товары", 9);
+        std::fs::create_dir_all(root.join("Extra")).unwrap();
+        std::os::unix::fs::symlink("../Catalogs/Товары.xml", root.join("Extra/Копия.xml")).unwrap();
         let module = root.join("Catalogs/Товары/Ext/ObjectModule.bsl");
         crate::diagnostics_state::test_support::write(
             root,
@@ -4660,12 +4683,11 @@ configurationRoot = "legacy"
             large.clone(),
             *blake3::hash(format!("// {}\n", "y".repeat(200_000)).as_bytes()).as_bytes(),
         );
-        let targets = HashMap::new();
         let empty_meta = HashMap::new();
         let BuildBaseline { stats: baseline, disowned_paths: disowned, .. } =
             baseline_after_the_build(
                 &scanned,
-                &targets,
+                &[],
                 &[],
                 &applied_hashes,
                 &empty_meta,
@@ -4684,7 +4706,7 @@ configurationRoot = "legacy"
         let BuildBaseline { stats: baseline, disowned_paths: disowned, .. } =
             baseline_after_the_build(
                 &scanned,
-                &targets,
+                &[],
                 &[],
                 &applied_hashes,
                 &empty_meta,

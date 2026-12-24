@@ -1599,6 +1599,7 @@ impl DiagnosticsState {
                         let prev_env = resident.db.database().env_options();
                         let prev_compat = resident.db.database().compatibility_mode();
                         let prev_oas = resident.config.ordinary_app_support;
+                        let prev_vendor = resident.db.database().vendor_support();
                         ide_host_core::apply_configuration_xml_settings_to_db(
                             resident.db.database_mut(),
                             Some(&resident.project),
@@ -1611,7 +1612,8 @@ impl DiagnosticsState {
                         );
                         let settings_changed = resident.db.database().env_options() != prev_env
                             || resident.db.database().compatibility_mode() != prev_compat
-                            || resident.config.ordinary_app_support != prev_oas;
+                            || resident.config.ordinary_app_support != prev_oas
+                            || resident.db.database().vendor_support() != prev_vendor;
                         if substrate_changed || settings_changed {
                             resident.db.publish_change(Vec::new(), changed_paths, true);
                             moved = true;
@@ -1670,7 +1672,10 @@ impl DiagnosticsState {
                     }
                     for (key, fingerprint) in read_past_scan {
                         build_disowned_paths.remove(&key);
-                        if scan.metadata_targets.contains_key(&key) {
+                        if let Some(target) = scan.metadata_targets.get(&key) {
+                            if fingerprint != new_fp.get(target.as_str()).copied() {
+                                *metadata_recheck_pending = true;
+                            }
                             continue;
                         }
                         match fingerprint {
@@ -7665,6 +7670,53 @@ mod tests {
                 .common_module_for_file_id(heal_fid)
                 .is_some(),
             "healing Pending hole to readable BSL via apply_drained_resident must refresh common_module_for_file_id"
+        );
+    }
+
+    /// A symlinked `Configuration.xml` whose target changes between `throttled_scan` and
+    /// `apply_scan_drift` and then switches back before the next poll must schedule a clean
+    /// metadata recheck instead of silently dropping the mismatch from `read_past_scan`.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_configuration_xml_diverging_between_scan_and_apply_still_converges() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        sample_workspace(root);
+        let cfg = |mode: &str| {
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><MetaDataObject xmlns=\"http://v8.1c.ru/8.3/MDClasses\"><Configuration><Properties><Name>Test</Name><DefaultRunMode>{mode}</DefaultRunMode></Properties></Configuration></MetaDataObject>"
+            )
+        };
+        write(root, "A.xml", &cfg("ManagedApplication"));
+        write(root, "B.xml", &cfg("OrdinaryApplication"));
+        let link = root.join("Configuration.xml");
+        std::os::unix::fs::symlink("A.xml", &link).unwrap();
+
+        let mut state = DiagnosticsState::for_workspace(root.to_path_buf());
+        state.drift_interval = Duration::ZERO;
+        state.ensure_loading();
+        wait_ready(&state);
+
+        let switch = |name: &str| {
+            fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(name, &link).unwrap();
+        };
+        switch("B.xml");
+        let scan = state.throttled_scan(root).unwrap();
+        let (changes, cfg_changed) = scan_drift(&lock_inner(&state.inner), &scan);
+        switch("A.xml");
+        state.apply_scan_drift(&changes, cfg_changed, &scan);
+        switch("B.xml");
+        state.poll_drift();
+
+        let inner = lock_inner(&state.inner);
+        let resident = inner.resident.as_ref().unwrap();
+        assert_eq!(
+            (
+                resident.db().env_options().ordinary_app_support,
+                resident.config().ordinary_app_support
+            ),
+            (true, true)
         );
     }
 }
