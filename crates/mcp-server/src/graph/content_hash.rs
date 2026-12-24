@@ -66,8 +66,8 @@ fn change_identity(_: &std::fs::Metadata) -> Option<ChangeIdentity> {
 }
 
 /// UTF-8 text revision derived from the bytes read during scanning, matching
-/// [`base_db::content_revision`] so [`GraphBatchSnapshot`] can reuse it without
-/// re-reading every `.bsl` file from disk.
+/// [`base_db::content_revision`] so [`GraphBatchSnapshot`] and resident baseline
+/// verification can reuse it without re-reading files from disk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TextRevision {
     Valid(u64),
@@ -80,8 +80,8 @@ pub(crate) struct Observation {
     pub(crate) stat: StatIdentity,
     pub(crate) hash: [u8; 32],
     pub(crate) observed_at_ns: u128,
-    /// Present when this process read the `.bsl` bytes; `None` for non-`.bsl` files or
-    /// observations seeded from SQLite.
+    /// Present when this process read a non-binary file's bytes; `None` for binary
+    /// metadata or observations seeded from SQLite.
     pub(crate) text_revision: Option<TextRevision>,
 }
 
@@ -259,13 +259,11 @@ fn content_of_inner(
     match stdx::read_gate::read_aliased(canonical, walked) {
         Ok(bytes) => {
             let hash = *blake3::hash(&bytes).as_bytes();
-            let text_revision =
-                bsl_conventions::has_extension(canonical, bsl_conventions::BSL_EXTENSION).then(
-                    || match std::str::from_utf8(&bytes) {
-                        Ok(text) => TextRevision::Valid(base_db::content_revision(text)),
-                        Err(_) => TextRevision::InvalidUtf8,
-                    },
-                );
+            let text_revision = (!bsl_metadata::source_layout::is_binary_metadata_path(canonical))
+                .then(|| match std::str::from_utf8(&bytes) {
+                    Ok(text) => TextRevision::Valid(base_db::content_revision(text)),
+                    Err(_) => TextRevision::InvalidUtf8,
+                });
             before_publish();
             let mut memory = super::state::lock_recover(memory());
             let superseded = guard.finish(&mut memory);
