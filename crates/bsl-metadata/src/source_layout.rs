@@ -751,18 +751,43 @@ pub fn application_module_candidate(
     (root.join(dir).join(file_name), MODES)
 }
 
-/// Descriptor of a [`crate::read_object::ReadObject`] relative to a config root, in a
+/// Canonical path of a [`crate::read_object::ReadObject`] under `root` in a
 /// specific storage format (`<Collection>/<Name>.xml` for Designer,
 /// `<Collection>/<Name>/<Name>.mdo` for EDT).
-pub fn read_object_candidate(format: SourceFormat, collection: &str, name: &str) -> String {
+pub fn read_object_candidate(
+    root: &Path,
+    format: SourceFormat,
+    collection: &str,
+    name: &str,
+) -> PathBuf {
     match format {
         SourceFormat::Designer => {
-            format!("{collection}/{name}.{}", bsl_conventions::XML_EXTENSION)
+            root.join(collection).join(format!("{name}.{}", bsl_conventions::XML_EXTENSION))
         }
-        SourceFormat::Edt => {
-            format!("{collection}/{name}/{name}.{}", bsl_conventions::MDO_EXTENSION)
-        }
+        SourceFormat::Edt => root
+            .join(collection)
+            .join(name)
+            .join(format!("{name}.{}", bsl_conventions::MDO_EXTENSION)),
     }
+}
+
+/// Resolve a [`crate::read_object::ReadObject`] descriptor path under `root` in `tree`.
+///
+/// Prefers an exact object name (allowing ASCII case variation on the collection folder
+/// and file extension) over Unicode case variants. In EDT, the `.mdo` stem must match its
+/// parent directory name byte-exactly.
+pub fn resolve_read_object_in(
+    root: &Path,
+    format: SourceFormat,
+    collection: &str,
+    name: &str,
+    tree: &dyn DirTree,
+) -> Option<PathBuf> {
+    let exact = read_object_candidate(root, format, collection, name);
+    if tree.kind_of(&exact) == Some(EntryKind::File) {
+        return Some(exact);
+    }
+    resolve_named_chain_in(root, format, &[(collection, name)], tree)
 }
 
 /// Whether `relative` (relative to a config root) has the valid file shape of a
@@ -783,16 +808,172 @@ pub fn matches_read_object_rel_path(relative: &Path, format: SourceFormat) -> bo
     }
 }
 
-/// Descriptor of the subsystem chain `names` (e.g. `["Operations", "Rules"]`) relative to a
-/// config root, in a specific storage format.
-pub fn subsystem_candidate(format: SourceFormat, names: &[&str]) -> Option<String> {
-    let leaf = names.last()?;
-    let dir: Vec<String> = names.iter().map(|name| format!("Subsystems/{name}")).collect();
-    let dir = dir.join("/");
-    Some(match format {
-        SourceFormat::Designer => format!("{dir}.{}", bsl_conventions::XML_EXTENSION),
-        SourceFormat::Edt => format!("{dir}/{leaf}.{}", bsl_conventions::MDO_EXTENSION),
+/// Canonical path of the subsystem chain `names` (e.g. `["Operations", "Rules"]`) under
+/// `root` in a specific storage format.
+pub fn subsystem_candidate(root: &Path, format: SourceFormat, names: &[&str]) -> Option<PathBuf> {
+    let leaf = *names.last()?;
+    let mut path = root.to_path_buf();
+    for &seg in names {
+        path.push("Subsystems");
+        path.push(seg);
+    }
+    match format {
+        SourceFormat::Designer => {
+            path.set_file_name(format!("{leaf}.{}", bsl_conventions::XML_EXTENSION));
+        }
+        SourceFormat::Edt => {
+            path.push(format!("{leaf}.{}", bsl_conventions::MDO_EXTENSION));
+        }
+    }
+    Some(path)
+}
+
+/// Resolve a subsystem descriptor chain (e.g. `["Operations", "Rules"]`) under `root` in
+/// `tree`, with the same exact-name precedence and EDT directory/stem consistency as
+/// [`resolve_read_object_in`].
+pub fn resolve_subsystem_in(
+    root: &Path,
+    format: SourceFormat,
+    names: &[&str],
+    tree: &dyn DirTree,
+) -> Option<PathBuf> {
+    let exact = subsystem_candidate(root, format, names)?;
+    if tree.kind_of(&exact) == Some(EntryKind::File) {
+        return Some(exact);
+    }
+    let pairs: Vec<(&str, &str)> = names.iter().map(|&name| ("Subsystems", name)).collect();
+    resolve_named_chain_in(root, format, &pairs, tree)
+}
+
+fn resolve_named_chain_in(
+    root: &Path,
+    format: SourceFormat,
+    pairs: &[(&str, &str)],
+    tree: &dyn DirTree,
+) -> Option<PathBuf> {
+    resolve_chain_pairs_in(root, format, pairs, tree, true)
+        .or_else(|| resolve_chain_pairs_in(root, format, pairs, tree, false))
+}
+
+fn matching_child_dirs(
+    tree: &dyn DirTree,
+    dir: &Path,
+    expected: &str,
+    match_fn: impl Fn(&str, &str) -> bool,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let exact = dir.join(expected);
+    if tree.kind_of(&exact) == Some(EntryKind::Dir) {
+        out.push(exact);
+    }
+    for name in tree.child_names(dir) {
+        let Some(text) = name.to_str() else { continue };
+        if text != expected && match_fn(text, expected) {
+            let candidate = dir.join(&name);
+            if tree.kind_of(&candidate) == Some(EntryKind::Dir) {
+                out.push(candidate);
+            }
+        }
+    }
+    out
+}
+
+fn find_file_stem_exact(tree: &dyn DirTree, dir: &Path, stem: &str, ext: &str) -> Option<PathBuf> {
+    let exact = dir.join(format!("{stem}.{ext}"));
+    if tree.kind_of(&exact) == Some(EntryKind::File) {
+        return Some(exact);
+    }
+    let names = tree.child_names(dir);
+    let file_names = names
+        .iter()
+        .filter(|name| tree.kind_of(&dir.join(name)) == Some(EntryKind::File))
+        .map(std::ffi::OsString::as_os_str);
+    bsl_conventions::find_listed_child_stem_exact(dir, file_names, stem, ext)
+}
+
+fn find_designer_leaf(
+    col_dir: &Path,
+    name: &str,
+    tree: &dyn DirTree,
+    exact_name: bool,
+) -> Option<PathBuf> {
+    if let Some(file) = find_file_stem_exact(tree, col_dir, name, bsl_conventions::XML_EXTENSION) {
+        return Some(file);
+    }
+    if exact_name {
+        return None;
+    }
+    tree.child_names(col_dir).into_iter().find_map(|child| {
+        let path = Path::new(&child);
+        if !bsl_conventions::has_extension(path, bsl_conventions::XML_EXTENSION) {
+            return None;
+        }
+        let stem = path.file_stem()?.to_str()?;
+        if !stdx::case::eq_ignore_case(stem, name) {
+            return None;
+        }
+        let full = col_dir.join(&child);
+        (tree.kind_of(&full) == Some(EntryKind::File)).then_some(full)
     })
+}
+
+fn matching_object_dirs(
+    tree: &dyn DirTree,
+    col_dir: &Path,
+    name: &str,
+    exact_name: bool,
+) -> Vec<PathBuf> {
+    if exact_name {
+        let exact = col_dir.join(name);
+        (tree.kind_of(&exact) == Some(EntryKind::Dir)).then_some(exact).into_iter().collect()
+    } else {
+        matching_child_dirs(tree, col_dir, name, stdx::case::eq_ignore_case)
+    }
+}
+
+fn resolve_chain_pairs_in(
+    dir: &Path,
+    format: SourceFormat,
+    pairs: &[(&str, &str)],
+    tree: &dyn DirTree,
+    exact_name: bool,
+) -> Option<PathBuf> {
+    let (&(collection, name), rest) = pairs.split_first()?;
+    for col_dir in matching_child_dirs(tree, dir, collection, str::eq_ignore_ascii_case) {
+        if rest.is_empty() {
+            match format {
+                SourceFormat::Designer => {
+                    if let Some(file) = find_designer_leaf(&col_dir, name, tree, exact_name) {
+                        return Some(file);
+                    }
+                }
+                SourceFormat::Edt => {
+                    for obj_dir in matching_object_dirs(tree, &col_dir, name, exact_name) {
+                        let Some(actual_name) = obj_dir.file_name().and_then(|n| n.to_str()) else {
+                            continue;
+                        };
+                        if let Some(mdo) = find_file_stem_exact(
+                            tree,
+                            &obj_dir,
+                            actual_name,
+                            bsl_conventions::MDO_EXTENSION,
+                        ) {
+                            return Some(mdo);
+                        }
+                    }
+                }
+            }
+        } else {
+            for obj_dir in matching_object_dirs(tree, &col_dir, name, exact_name) {
+                if let Some(found) =
+                    resolve_chain_pairs_in(&obj_dir, format, rest, tree, exact_name)
+                {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Whether any root in `roots` is an EDT configuration root.

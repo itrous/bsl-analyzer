@@ -176,8 +176,16 @@ fn valid_relative(relative: &str) -> bool {
             .all(|part| matches!(part, Component::Normal(_)))
 }
 
+fn active_file_id(source_root: &base_db::SourceRoot, path: PathBuf) -> Option<vfs::FileId> {
+    source_root
+        .file_set()
+        .file_for_path(&vfs::VfsPath::new(path))
+        .copied()
+        .filter(|&id| !source_root.is_detached(id))
+}
+
 fn resolve_ci_in_snapshot_index(
-    file_set: &vfs::file_set::FileSet,
+    source_root: &base_db::SourceRoot,
     index: &super::SnapshotDirIndex,
     dir: &std::path::Path,
     segments: &[&str],
@@ -185,13 +193,13 @@ fn resolve_ci_in_snapshot_index(
     let (&head, tail) = segments.split_first()?;
     let exact = dir.join(head);
     if tail.is_empty() {
-        if let Some(&id) = file_set.file_for_path(&vfs::VfsPath::new(exact)) {
+        if let Some(id) = active_file_id(source_root, exact) {
             return Some(id);
         }
         let children = index.children.get(dir)?;
         for child in children {
             if child.to_str().is_some_and(|s| stdx::case::eq_ignore_case(s, head)) {
-                if let Some(&id) = file_set.file_for_path(&vfs::VfsPath::new(dir.join(child))) {
+                if let Some(id) = active_file_id(source_root, dir.join(child)) {
                     return Some(id);
                 }
             }
@@ -199,7 +207,7 @@ fn resolve_ci_in_snapshot_index(
         return None;
     }
     if index.dirs.contains(&exact) {
-        if let Some(id) = resolve_ci_in_snapshot_index(file_set, index, &exact, tail) {
+        if let Some(id) = resolve_ci_in_snapshot_index(source_root, index, &exact, tail) {
             return Some(id);
         }
     }
@@ -208,7 +216,7 @@ fn resolve_ci_in_snapshot_index(
         if child.to_str().is_some_and(|s| s != head && stdx::case::eq_ignore_case(s, head)) {
             let next = dir.join(child);
             if index.dirs.contains(&next) {
-                if let Some(id) = resolve_ci_in_snapshot_index(file_set, index, &next, tail) {
+                if let Some(id) = resolve_ci_in_snapshot_index(source_root, index, &next, tail) {
                     return Some(id);
                 }
             }
@@ -244,7 +252,10 @@ impl RootDatabaseImpl {
     ) -> Arc<bsl_metadata::inspection_sources::EdtOwnerInlineIndex> {
         edt_owner_inline_inspection_index_query(self, base_db::FileIdInput::new(self, file_id))
     }
-    fn metadata_dir_index(&self, source: base_db::SourceRootInput) -> Arc<super::SnapshotDirIndex> {
+    pub(crate) fn metadata_dir_index(
+        &self,
+        source: base_db::SourceRootInput,
+    ) -> Arc<super::SnapshotDirIndex> {
         if let Some(cell) = &self.frozen_metadata_dir_index {
             return Arc::clone(
                 cell.get_or_init(|| super::metadata_snapshot_dir_index_query(self, source)),
@@ -263,9 +274,9 @@ impl RootDatabaseImpl {
             return None;
         }
         let source = db.try_source_root_input(base_db::METADATA_SOURCE_ROOT)?;
-        let file_set = source.root(db).file_set();
+        let source_root = source.root(db);
         let exact_full = root.join(relative);
-        if let Some(&id) = file_set.file_for_path(&vfs::VfsPath::new(exact_full.clone())) {
+        if let Some(id) = active_file_id(source_root, exact_full.clone()) {
             return Some(id);
         }
         let index = db.metadata_dir_index(source);
@@ -274,7 +285,7 @@ impl RootDatabaseImpl {
                 .components()
                 .filter_map(|c| c.as_os_str().to_str())
                 .collect();
-            return resolve_ci_in_snapshot_index(file_set, &index, root, &segments);
+            return resolve_ci_in_snapshot_index(source_root, &index, root, &segments);
         }
         let candidate = exact_full.to_string_lossy().into_owned();
         let modes = vec![
@@ -313,9 +324,9 @@ impl RootDatabaseImpl {
             return None;
         }
         let source = self.try_source_root_input(base_db::METADATA_SOURCE_ROOT)?;
-        let file_set = source.root(self).file_set();
+        let source_root = source.root(self);
         let exact_full = dir.join(relative_tail);
-        if let Some(&id) = file_set.file_for_path(&vfs::VfsPath::new(exact_full)) {
+        if let Some(id) = active_file_id(source_root, exact_full) {
             return Some(id);
         }
         let index = self.metadata_dir_index(source);
@@ -326,7 +337,7 @@ impl RootDatabaseImpl {
             .components()
             .filter_map(|c| c.as_os_str().to_str())
             .collect();
-        resolve_ci_in_snapshot_index(file_set, &index, dir, &segments)
+        resolve_ci_in_snapshot_index(source_root, &index, dir, &segments)
     }
 
     /// Read a file strictly beneath a known stored `dir` without backtracking into

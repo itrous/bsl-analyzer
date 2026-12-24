@@ -261,3 +261,78 @@ fn every_kind_with_its_own_folder_ignores_letter_case() {
     };
     assert_eq!(role("товары"), role("Товары"));
 }
+
+#[test]
+fn exact_object_name_wins_even_when_extension_or_collection_case_differs() {
+    for (kind, collection) in CARDS_BY_PATH {
+        let lower_col = collection.to_ascii_lowercase();
+        let db = database(&[
+            ("base/Configuration.xml".into(), designer("Configuration", "База", 1, "")),
+            (format!("base/{collection}/Товары.xml"), designer(kind, "Товары", 31, "")),
+            (format!("base/{collection}/товары.XML"), designer(kind, "товары", 32, "")),
+            (format!("base/{collection}/Goods.xml"), designer(kind, "Goods", 33, "")),
+            (format!("base/{collection}/goods.XML"), designer(kind, "goods", 34, "")),
+            (format!("base/{lower_col}/заказ.xml"), designer(kind, "заказ", 35, "")),
+            (format!("base/{collection}/Заказ.xml"), designer(kind, "Заказ", 36, "")),
+        ]);
+        assert!(uuid(&card(&db, kind, "Товары")).ends_with("31"), "{kind}");
+        assert!(uuid(&card(&db, kind, "товары")).ends_with("32"), "{kind}");
+        assert!(uuid(&card(&db, kind, "Goods")).ends_with("33"), "{kind}");
+        assert!(uuid(&card(&db, kind, "goods")).ends_with("34"), "{kind}");
+        assert!(uuid(&card(&db, kind, "заказ")).ends_with("35"), "{kind}");
+        assert!(uuid(&card(&db, kind, "Заказ")).ends_with("36"), "{kind}");
+    }
+
+    let nested = database(&[
+        ("base/Configuration.xml".into(), designer("Configuration", "База", 1, "")),
+        (
+            "base/Subsystems/Склад/Subsystems/Товары.xml".into(),
+            designer("Subsystem", "Товары", 41, ""),
+        ),
+        (
+            "base/Subsystems/Склад/subsystems/товары.XML".into(),
+            designer("Subsystem", "товары", 42, ""),
+        ),
+    ]);
+    assert!(uuid(&card(&nested, "Subsystem", "Склад.Subsystem.товары")).ends_with("42"));
+    assert!(uuid(&card(&nested, "Subsystem", "Склад.Subsystem.Товары")).ends_with("41"));
+}
+
+#[test]
+fn detached_metadata_files_are_not_resolved() {
+    for (kind, collection) in CARDS_BY_PATH {
+        let mut db = database(&[
+            ("base/Configuration.xml".into(), designer("Configuration", "База", 1, "")),
+            (format!("base/{collection}/Товары.xml"), designer(kind, "Товары", 61, "")),
+        ]);
+        let root = db.source_root_input(METADATA_SOURCE_ROOT).root(&db).clone();
+        db.set_source_root(METADATA_SOURCE_ROOT, root.with_detached([FileId::from_raw(101)]));
+        assert!(object_from_db(&db, kind, "Товары").is_err(), "{kind} exact");
+        assert!(object_from_db(&db, kind, "товары").is_err(), "{kind} lower");
+    }
+}
+
+#[test]
+fn edt_requires_mdo_stem_to_match_parent_directory_exactly() {
+    for (kind, collection) in CARDS_BY_PATH {
+        let db = database(&[
+            (format!("extension/{EDT_ROOT}"), edt("Configuration", "Расширение", 2, "")),
+            (format!("extension/{collection}/Отчёты/отчёты.mdo"), edt(kind, "Отчёты", 71, "")),
+            (format!("extension/{collection}/Товары/Товары.MDO"), edt(kind, "Товары", 72, "")),
+        ]);
+        assert!(object_from_db(&db, kind, "Отчёты").is_err(), "{kind} mismatch exact");
+        assert!(object_from_db(&db, kind, "отчёты").is_err(), "{kind} mismatch lower");
+        assert!(uuid(&card(&db, kind, "товары")).ends_with("72"), "{kind} upper .MDO");
+    }
+
+    let nested = database(&[
+        (format!("extension/{EDT_ROOT}"), edt("Configuration", "Расширение", 2, "")),
+        ("extension/Subsystems/Кадры/Кадры.mdo".into(), edt("Subsystem", "Кадры", 81, "")),
+        (
+            "extension/Subsystems/Кадры/Subsystems/Отчёты/отчёты.mdo".into(),
+            edt("Subsystem", "Отчёты", 82, ""),
+        ),
+    ]);
+    assert!(object_from_db(&nested, "Subsystem", "Кадры.Subsystem.Отчёты").is_err());
+    assert!(object_from_db(&nested, "Subsystem", "кадры.Subsystem.отчёты").is_err());
+}
