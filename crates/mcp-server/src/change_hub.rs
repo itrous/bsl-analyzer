@@ -322,7 +322,7 @@ impl Watch {
                 Ok(entries) => {
                     for entry in entries.flatten() {
                         let child = entry.path();
-                        if !std::fs::metadata(&child).is_ok_and(|meta| meta.is_dir())
+                        if !entry.file_type().is_ok_and(|ft| ft.is_dir())
                             || excluded.is_excluded_resolved(&child)
                         {
                             continue;
@@ -6920,12 +6920,10 @@ fn apply_rescope(
                 || scope.is_excluded(&current_resolved)
                 || scope.paths.exclusions().is_excluded_resolved(&entry.target().path)
             {
-                // All watches were disarmed above; mark a transiently unreachable door
-                // `needs_rearm` so the next tick re-arms it even if its target returns at
-                // the same canonical path.
-                if !current_resolved.is_dir() {
-                    entry.mark_needs_rearm();
-                }
+                // All watches were disarmed above; mark the skipped door `needs_rearm` so
+                // the next tick re-arms it if it returns to its previous in-scope target
+                // (or clears `needs_rearm` with the updated resolved path if still excluded).
+                entry.mark_needs_rearm();
                 kept.push(entry);
                 continue;
             }
@@ -16761,6 +16759,63 @@ mod tests {
         assert!(
             after.rescan_required || after.entries.iter().any(|e| e.canonical == file),
             "consumer draining before tick re-arm places nested doors must still observe rescan_required or the file write"
+        );
+        hub.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rescope_while_door_points_into_cache_never_arms_cache_and_rearms_on_return() {
+        let (_tmp, parent) = resolved_tempdir();
+        let ws = parent.join("ws");
+        let cache = parent.join("cache");
+        let outside1 = parent.join("outside1");
+        let switch = parent.join("switch");
+        for dir in [&ws, &cache, &outside1] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::os::unix::fs::symlink(&outside1, &switch).unwrap();
+        std::os::unix::fs::symlink(&switch, ws.join("door")).unwrap();
+
+        let refusals = RefusedWatches::refusing(vec![cache.clone()]);
+        let hub = WorkspaceChangeHub::start_seamed(
+            vec![WatchTarget::recursive(ws.clone())],
+            DEFAULT_CAPACITY,
+            Duration::from_secs(3600),
+            false,
+            None,
+            Some(refusals.as_refusal()),
+            vec![cache.clone()],
+            PollConfig::PRODUCTION,
+            BlindPollSeam::default(),
+        );
+        assert!(hub.wait_until_watching());
+
+        // Redirect `switch -> cache`, then run `rescope` introducing a hard exclusion inside
+        // `ws` (which narrows `ws`). Narrowing `ws` must not follow symlink `ws/door` into
+        // `cache`, and `rescope` must stay covered.
+        std::fs::remove_file(&switch).unwrap();
+        std::os::unix::fs::symlink(&cache, &switch).unwrap();
+        let ok = hub.rescope(ExcludedPaths::new([ws.join("private")]), 1, Duration::from_secs(10));
+        assert!(
+            ok,
+            "narrowing ws during rescope must not fail by following symlink door into cache"
+        );
+        assert_eq!(
+            refusals.arms_of(&cache),
+            0,
+            "narrowing ws during rescope must not arm a soft-excluded cache via symlink door"
+        );
+
+        // Return `switch -> outside1` before the next tick: `apply_rescope` disarmed the
+        // door and marked it `needs_rearm`, so `tick_now` must re-arm `outside1`.
+        refusals.forget_asks();
+        std::fs::remove_file(&switch).unwrap();
+        std::os::unix::fs::symlink(&outside1, &switch).unwrap();
+        assert!(hub.tick_now());
+        assert!(
+            refusals.arms_of(&outside1) > 0,
+            "returning a door from soft cache to its prior target after rescope must re-arm it on tick"
         );
         hub.shutdown();
     }
