@@ -1438,22 +1438,19 @@ fn run_rescan_required(state: &mut GlobalState) -> Result<()> {
     let pruned = state.prune_missing_closed_files();
     let mut reloaded = state.vfs_progress_config_version != version_before;
     if !reloaded {
-        if state.has_unreadable_source_root() {
-            // Keep the last-good project while a root is transiently unreadable (e.g.
-            // `EACCES` on `cfe`), and re-scan accessible sources without dropping roots.
-            state.configure_loader();
-            reloaded = state.vfs_progress_config_version != version_before;
-        } else {
-            reloaded = state.reload_project_config();
-            if !reloaded
-                && state.project.is_some()
-                && state.vfs_progress_config_version == version_before
-            {
-                // Even if `bsl-analyzer.toml` is temporarily invalid, still re-scan the
-                // last-good project's sources so files added during the blind window appear.
+        if state.project.is_some() {
+            if !state.has_unreadable_source_root() && state.root_layout_signature_changed() {
+                reloaded = state.reload_project_config();
+            }
+            if state.vfs_progress_config_version == version_before {
+                // Re-scan sources and config files under the active project. If
+                // `bsl-analyzer.toml` changed (valid or invalid), its `Loaded` batch
+                // triggers `reload_project_config()` exactly once without duplicate errors.
                 state.configure_loader();
                 reloaded = state.vfs_progress_config_version != version_before;
             }
+        } else {
+            reloaded = state.reload_project_config();
         }
     }
     if pruned || reloaded {
@@ -10872,7 +10869,7 @@ include = ["main", "extension:Ext"]
         std::fs::write(root.join("bsl-analyzer.toml"), "[source]\nroot = \"src\"\n").unwrap();
 
         let configs = Arc::new(Mutex::new(Vec::new()));
-        let (sender, _receiver) = crossbeam_channel::unbounded();
+        let (sender, receiver) = crossbeam_channel::unbounded();
         let (_loader_tx, loader_receiver) = crossbeam_channel::bounded(4);
         let mut state = crate::global_state::GlobalState::with_loader(
             sender,
@@ -10948,13 +10945,42 @@ include = ["main", "extension:Ext"]
             "open document buffer must stay authoritative across RescanRequired"
         );
 
-        // Case 2: invalid `bsl-analyzer.toml` still re-scans the last-good project.
+        // Case 2: invalid `bsl-analyzer.toml` still re-scans the last-good project and
+        // reports the invalid-config error only once when the loader delivers the file.
+        let _ = receiver.try_iter().count();
         std::fs::write(root.join("bsl-analyzer.toml"), "[source\n").unwrap();
         handle_loader_msg(&mut state, vfs::loader::Message::RescanRequired).unwrap();
         assert_eq!(
             configs.lock().unwrap().len(),
             3,
             "invalid TOML during RescanRequired must still configure loader for last-good project"
+        );
+        handle_loader_msg(
+            &mut state,
+            vfs::loader::Message::Loaded {
+                files: vec![(
+                    paths::AbsPathBuf::assert_utf8(root.join("bsl-analyzer.toml")),
+                    Some(b"[source\n".to_vec()),
+                )],
+            },
+        )
+        .unwrap();
+        let config_errors = receiver
+            .try_iter()
+            .filter(|m| {
+                matches!(
+                    m,
+                    lsp_server::Message::Notification(n)
+                        if n.method == "window/showMessage"
+                            && n.params["message"]
+                                .as_str()
+                                .is_some_and(|s| s.contains("project config reload failed"))
+                )
+            })
+            .count();
+        assert_eq!(
+            config_errors, 1,
+            "invalid TOML delivered after RescanRequired must show only one error message"
         );
 
         // Case 3: deleting a loaded `bsl-analyzer.toml` triggers only one config scan.
@@ -11095,22 +11121,41 @@ include = ["main", "extension:Ext"]
         let ext_id = state.vfs.read().file_id(&vfs::VfsPath::new(ext_file.clone())).unwrap();
         assert!(state.vfs.read().exists(ext_id));
 
-        std::fs::set_permissions(&cfe, std::fs::Permissions::from_mode(0o000)).unwrap();
-        if std::fs::metadata(&ext_file)
-            .is_err_and(|err| err.kind() == std::io::ErrorKind::PermissionDenied)
-        {
-            handle_loader_msg(&mut state, vfs::loader::Message::RescanRequired).unwrap();
-            std::fs::set_permissions(&cfe, std::fs::Permissions::from_mode(0o755)).unwrap();
-            assert!(
-                state.project.as_ref().unwrap().extension_paths().iter().any(|(_, p)| p == &ext),
-                "transient EACCES during RescanRequired must not drop discovered extension root"
-            );
-            assert!(
-                state.vfs.read().exists(ext_id),
-                "transient EACCES during RescanRequired must not evict extension files"
-            );
-        } else {
-            std::fs::set_permissions(&cfe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for mode in [0o000_u32, 0o111_u32] {
+            std::fs::set_permissions(&cfe, std::fs::Permissions::from_mode(mode)).unwrap();
+            let unreadable = std::fs::read_dir(&cfe)
+                .is_err_and(|err| err.kind() == std::io::ErrorKind::PermissionDenied);
+            if unreadable {
+                handle_loader_msg(&mut state, vfs::loader::Message::RescanRequired).unwrap();
+                let config_version = state.vfs_progress_config_version;
+                handle_loader_msg(
+                    &mut state,
+                    vfs::loader::Message::Progress {
+                        n_total: 1,
+                        n_done: vfs::loader::LoadingProgress::Finished,
+                        dir: None,
+                        config_version,
+                    },
+                )
+                .unwrap();
+                std::fs::set_permissions(&cfe, std::fs::Permissions::from_mode(0o755)).unwrap();
+                assert!(
+                    state
+                        .project
+                        .as_ref()
+                        .unwrap()
+                        .extension_paths()
+                        .iter()
+                        .any(|(_, p)| p == &ext),
+                    "transient EACCES (mode {mode:o}) across RescanRequired + Finished must not drop extension root"
+                );
+                assert!(
+                    state.vfs.read().exists(ext_id),
+                    "transient EACCES (mode {mode:o}) across RescanRequired + Finished must not evict extension files"
+                );
+            } else {
+                std::fs::set_permissions(&cfe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
         }
     }
 }

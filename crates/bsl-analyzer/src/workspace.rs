@@ -1218,16 +1218,23 @@ impl GlobalState {
     }
 
     /// Whether any currently configured source root (main configuration or discovered
-    /// extension) is temporarily unreadable with a non-`NotFound` error (e.g. `EACCES`).
-    /// Used by `RescanRequired` handling to avoid rebuilding `Project` while a root is
-    /// transiently unreadable (which would falsely drop that extension and prune its files).
+    /// extension) or an extension's discovery container directory (e.g. `cfe/`) is
+    /// temporarily unreadable with a non-`NotFound` error (e.g. `EACCES` on `000` or
+    /// `0111`). Used to avoid rebuilding `Project` and pruning extension files while
+    /// discovery cannot read the container.
     pub(crate) fn has_unreadable_source_root(&self) -> bool {
         let Some(project) = &self.project else { return false };
-        project.source_roots().iter().any(|root| {
-            std::fs::metadata(root).is_err_and(|err| err.kind() != std::io::ErrorKind::NotFound)
-                || std::fs::read_dir(root)
+        let unreadable_dir = |dir: &Path| {
+            std::fs::metadata(dir).is_err_and(|err| err.kind() != std::io::ErrorKind::NotFound)
+                || std::fs::read_dir(dir)
                     .is_err_and(|err| err.kind() != std::io::ErrorKind::NotFound)
-        })
+        };
+        project.source_roots().iter().any(|root| unreadable_dir(root))
+            || project
+                .extension_paths()
+                .iter()
+                .filter_map(|(_, ext)| ext.parent())
+                .any(unreadable_dir)
     }
 
     /// Reconcile deletions that happened during an unobserved loader window: tombstone
@@ -1353,6 +1360,9 @@ impl GlobalState {
         let Some(root) = self.workspace_root.clone() else {
             return false;
         };
+        if self.has_unreadable_source_root() {
+            return false;
+        }
         tracing::info!("reloading project config");
         if let Err(e) = self.set_workspace_root(root) {
             // Keep serving the last valid project; the config edit that broke
@@ -1441,6 +1451,9 @@ impl GlobalState {
         let Some(project) = self.project.as_ref() else {
             return false;
         };
+        if self.has_unreadable_source_root() {
+            return false;
+        }
         let live = compute_root_layout_signature(self.workspace_root.as_deref(), project);
         if live != self.root_layout_signature {
             return true;

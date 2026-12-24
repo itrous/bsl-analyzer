@@ -2498,6 +2498,15 @@ impl NotifyActor {
         let Some((target, mode, is_exact_file)) = self.watch_target(path) else {
             return !self.is_hard_excluded(path);
         };
+        #[cfg(target_os = "macos")]
+        if fs::metadata(&target)
+            .is_err_and(|err| err.kind() == std::io::ErrorKind::PermissionDenied)
+        {
+            // Do not treat an existing registration as recovered while the target itself
+            // is still unreadable (`EACCES`, e.g. parent dir has `0400`).
+            self.queue_pending_macos_path(path.to_path_buf());
+            return false;
+        }
         let Some((state, _)) = &self.watcher else { return false };
         let narrowed = !is_exact_file
             && mode == RecursiveMode::NonRecursive
@@ -2572,18 +2581,15 @@ impl NotifyActor {
                                 );
                             }
                             Ok(_) => {}
-                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                            Err(_) => {
-                                // Skip broken/cyclic symlinks (`ELOOP`, etc.) which cannot be
-                                // watched; only re-queue a child with a transient access error
-                                // under its own path so it cannot block the parent's recovery.
+                            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                                // Transient access error (including a symlink whose target
+                                // lies behind an unreadable dir): re-queue under the child's
+                                // own path so it cannot block the parent's recovery, while
+                                // skipping `NotFound` and cyclic symlinks (`ELOOP`).
                                 #[cfg(target_os = "macos")]
-                                if !fs::symlink_metadata(&child)
-                                    .is_ok_and(|m| m.file_type().is_symlink())
-                                {
-                                    self.queue_pending_macos_path(child);
-                                }
+                                self.queue_pending_macos_path(child);
                             }
+                            Err(_) => {}
                         }
                     }
                 }
