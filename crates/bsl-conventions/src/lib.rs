@@ -58,6 +58,8 @@ pub enum ConventionalName {
     // Service XML / EDT files.
     ConfigurationXml,
     ConfigurationMdo,
+    /// The platform's own manifest of a Designer dump, next to `Configuration.xml`.
+    ConfigDumpInfoXml,
     PredefinedXml,
     RightsXml,
     RightsRights,
@@ -108,6 +110,7 @@ impl ConventionalName {
         ConventionalName::Commands,
         ConventionalName::ConfigurationXml,
         ConventionalName::ConfigurationMdo,
+        ConventionalName::ConfigDumpInfoXml,
         ConventionalName::PredefinedXml,
         ConventionalName::RightsXml,
         ConventionalName::RightsRights,
@@ -155,6 +158,7 @@ impl ConventionalName {
             ConventionalName::Commands => "Commands",
             ConventionalName::ConfigurationXml => "Configuration.xml",
             ConventionalName::ConfigurationMdo => "Configuration.mdo",
+            ConventionalName::ConfigDumpInfoXml => "ConfigDumpInfo.xml",
             ConventionalName::PredefinedXml => "Predefined.xml",
             ConventionalName::RightsXml => "Rights.xml",
             ConventionalName::RightsRights => "Rights.rights",
@@ -290,6 +294,7 @@ mod tests {
             Commands
             Configuration.xml
             Configuration.mdo
+            ConfigDumpInfo.xml
             Predefined.xml
             Rights.xml
             Rights.rights

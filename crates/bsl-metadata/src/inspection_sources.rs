@@ -590,7 +590,9 @@ fn collect_container_dir(
 /// Does a changed path name one of the supported inputs, including a removed file?
 pub fn is_input(root: &Path, path: &Path) -> bool {
     let Ok(relative) = path.strip_prefix(root) else { return false };
-    let parts: Vec<_> = relative.iter().filter_map(|p| p.to_str()).collect();
+    let Some(parts) = relative.iter().map(|p| p.to_str()).collect::<Option<Vec<_>>>() else {
+        return false;
+    };
     let (is_common, is_forms, tail) = match parts.as_slice() {
         [collection, tail @ ..] if crate::source_layout::is_common_forms_container(collection) => {
             (true, true, tail)
