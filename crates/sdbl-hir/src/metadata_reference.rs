@@ -93,6 +93,375 @@ mod tests {
             assert_eq!(&query[fields[0].range], "Caption");
         }
     }
+
+    /// `Orders.Partner` refers to `Partners`, whose `Caption` is a string; `Kinds` has `Cash`.
+    fn typed_configuration() -> std::sync::Arc<bsl_metadata::Configuration> {
+        use bsl_metadata::{Attribute, AttributeType, MetadataObject};
+        let mut configuration = (*configuration()).clone();
+        let mut orders = MetadataObject::new(MdoType::Document, "Orders");
+        orders.add_attribute(Attribute {
+            name: "Partner".into(),
+            name_en: None,
+            attr_type: AttributeType::Ref { mdo_type: MdoType::Catalog, name: "Partners".into() },
+        });
+        configuration.add_metadata_object(orders);
+        let kinds = "<MetaDataObject xmlns='http://v8.1c.ru/8.3/MDClasses'><Enum uuid='00000000-0000-0000-0000-000000000010'><Properties><Name>Kinds</Name></Properties><ChildObjects><EnumValue uuid='00000000-0000-0000-0000-000000000011'><Properties><Name>Cash</Name></Properties></EnumValue></ChildObjects></Enum></MetaDataObject>";
+        configuration.add_metadata_object(bsl_metadata::xml_parser::parse_enum_xml(kinds).unwrap());
+        std::sync::Arc::new(configuration)
+    }
+
+    type Members<'a> = Vec<(String, &'a str)>;
+
+    /// Member references as (metadata path, query text), and the query texts of the issues.
+    fn members_and_issues(query: &str) -> (Members<'_>, Vec<&str>) {
+        let lowered =
+            crate::lower_sdbl_to_hir(&parser::parse_sdbl(query), Some(typed_configuration()));
+        let members = lowered
+            .source_map
+            .metadata_references()
+            .iter()
+            .filter_map(|found| {
+                let member = found.members.last()?;
+                let path = format!("{}.{}.{}", found.owner_name, member.kind, member.name);
+                Some((path, &query[found.range]))
+            })
+            .collect();
+        let issues = lowered.source_map.metadata_reference_issues();
+        (members, issues.iter().map(|issue| &query[issue.range]).collect())
+    }
+
+    #[test]
+    fn enum_values_and_cast_members_are_references_at_their_names() {
+        for query in [
+            "SELECT CAST(&P AS Document.Orders).Partner.caption AS A FROM Catalog.Customers AS C \
+             WHERE &K = VALUE(Enum.Kinds.cash)",
+            "ВЫБРАТЬ ВЫРАЗИТЬ(&P КАК Документ.Orders).Partner.caption КАК А ИЗ Справочник.Customers КАК C \
+             ГДЕ &K = ЗНАЧЕНИЕ(Перечисление.Kinds.cash)",
+            "SELECT ((CAST(&P AS Document.Orders))).Partner.caption AS A FROM Catalog.Customers AS C \
+             WHERE &K = VALUE(Enum.Kinds.cash)",
+            "SELECT (CAST(&P AS Document.Orders).Partner).caption AS A FROM Catalog.Customers AS C \
+             WHERE &K = VALUE(Enum.Kinds.cash)",
+        ] {
+            let (members, issues) = members_and_issues(query);
+            assert_eq!(
+                members,
+                [
+                    ("Orders.Attribute.Partner".to_string(), "Partner"),
+                    ("Partners.Attribute.Caption".to_string(), "caption"),
+                    ("Kinds.EnumValue.Cash".to_string(), "cash"),
+                ],
+                "{query}"
+            );
+            assert!(issues.is_empty(), "{query}: {issues:?}");
+        }
+    }
+
+    #[test]
+    fn unresolved_enum_values_and_cast_members_are_issues() {
+        for (expression, name) in [
+            ("VALUE(Enum.Kinds.Missing)", "Missing"),
+            ("VALUE(Enum.Unknown.Cash)", "Cash"),
+            ("ЗНАЧЕНИЕ(Перечисление.Kinds.Missing)", "Missing"),
+            ("CAST(&P AS Document.Orders).Missing", "Missing"),
+            ("CAST(&P AS Document.Orders).Partner.Missing", "Missing"),
+            ("CAST(&P AS Document.Unknown).Partner", "Partner"),
+            ("ВЫРАЗИТЬ(&P КАК Документ.Orders).Missing", "Missing"),
+            ("(ВЫРАЗИТЬ(&P КАК Документ.Orders)).Missing", "Missing"),
+            ("((CAST(&P AS Document.Orders)).Partner).Inner", "Inner"),
+            ("(CAST(&P AS Document.Orders).Partner).Inner", "Inner"),
+            ("(C.Caption).Inner", "Inner"),
+            ("(O.Partner).Caption", "Caption"),
+            ("(CASE WHEN TRUE THEN C.Caption END).Inner", "Inner"),
+            ("ISNULL(C.Caption, &P).Inner", "Inner"),
+        ] {
+            let query = format!(
+                "SELECT {expression} AS A FROM Catalog.Customers AS C, Document.Orders AS O"
+            );
+            let (members, issues) = members_and_issues(&query);
+            assert_eq!(issues, [name], "{query}");
+            assert!(members.iter().all(|(_, text)| *text != name), "{query}: {members:?}");
+        }
+    }
+
+    #[test]
+    fn names_that_are_no_declared_members_give_neither_references_nor_issues() {
+        for expression in [
+            "VALUE(Enum.Kinds.EmptyRef)",
+            "ЗНАЧЕНИЕ(Перечисление.Kinds.ПустаяСсылка)",
+            "VALUE(Catalog.Customers.EmptyRef)",
+            "VALUE(Catalog.Customers.Main)",
+            "ЗНАЧЕНИЕ(Справочник.Customers.Main)",
+            "VALUE(BusinessProcess.Approval.RoutePoint.Start)",
+            "ЗНАЧЕНИЕ(БизнесПроцесс.Approval.ТочкаМаршрута.Start)",
+            "VALUE(AccumulationRecordType.Receipt)",
+            "ЗНАЧЕНИЕ(ВидДвиженияНакопления.Приход)",
+            "VALUE(PRESENTATION(Enum.Kinds.Cash))",
+            "VALUE(DISTINCT Enum.Kinds.Cash)",
+            "CAST(&P AS Catalog.Customers).Presentation",
+        ] {
+            let query = format!("SELECT {expression} AS A FROM Catalog.Customers AS C");
+            let (members, issues) = members_and_issues(&query);
+            assert!(members.is_empty() && issues.is_empty(), "{query}: {members:?} {issues:?}");
+        }
+    }
+
+    #[test]
+    fn cast_member_chains_respect_owner_standard_fields_defined_types_and_composites() {
+        use bsl_metadata::{Attribute, AttributeType, DefinedType, MetadataObject, Uuid};
+        let mut cfg = (*typed_configuration()).clone();
+        cfg.add_metadata_object(
+            bsl_metadata::xml_parser::parse_chart_of_accounts_xml(
+                "<MetaDataObject xmlns='http://v8.1c.ru/8.3/MDClasses'>\
+                 <ChartOfAccounts uuid='11111111-1111-1111-1111-111111111111'>\
+                 <Properties><Name>Main</Name></Properties>\
+                 </ChartOfAccounts></MetaDataObject>",
+            )
+            .unwrap(),
+        );
+        cfg.add_defined_type(
+            DefinedType::builder()
+                .uuid(Uuid::from_u128(1))
+                .name("PartnerRef")
+                .underlying_type(AttributeType::Ref {
+                    mdo_type: MdoType::Catalog,
+                    name: "Partners".into(),
+                })
+                .build(),
+        );
+        let mut doc = MetadataObject::new(MdoType::Document, "Bills");
+        doc.add_attribute(Attribute {
+            name: "Период".into(),
+            name_en: None,
+            attr_type: AttributeType::DateTime,
+        });
+        doc.add_attribute(Attribute {
+            name: "TypedPartner".into(),
+            name_en: None,
+            attr_type: AttributeType::DefinedType { name: "PartnerRef".into() },
+        });
+        doc.add_attribute(Attribute {
+            name: "AnyPartner".into(),
+            name_en: None,
+            attr_type: AttributeType::Composite {
+                types: ["Partners", "Customers"]
+                    .map(|n| AttributeType::Ref { mdo_type: MdoType::Catalog, name: n.into() })
+                    .to_vec(),
+            },
+        });
+        cfg.add_metadata_object(doc);
+        let cfg = std::sync::Arc::new(cfg);
+        let run = |query: &str| {
+            let lowered = crate::lower_sdbl_to_hir(&parser::parse_sdbl(query), Some(cfg.clone()));
+            let members: Vec<(String, String)> = lowered
+                .source_map
+                .metadata_references()
+                .iter()
+                .filter_map(|found| {
+                    let member = found.members.last()?;
+                    Some((
+                        format!("{}.{}.{}", found.owner_name, member.kind, member.name),
+                        query[found.range].to_string(),
+                    ))
+                })
+                .collect();
+            let issues: Vec<String> = lowered
+                .source_map
+                .metadata_reference_issues()
+                .iter()
+                .map(|issue| query[issue.range].to_string())
+                .collect();
+            (members, issues)
+        };
+
+        // ChartOfAccounts synthesized standard attributes stay standard, not declared Attributes.
+        assert_eq!(
+            run("SELECT CAST(&A AS ChartOfAccounts.Main).OffBalance AS A FROM Catalog.Customers AS C"),
+            (vec![], vec![])
+        );
+        // A user attribute on Document named like a register standard attribute is still declared.
+        assert_eq!(
+            run("SELECT CAST(&D AS Document.Bills).Период AS A FROM Catalog.Customers AS C"),
+            (vec![("Bills.Attribute.Период".into(), "Период".into())], vec![])
+        );
+        // Single-ref DefinedType hops resolve after CAST and through parens.
+        assert_eq!(
+            run("SELECT CAST(&D AS Document.Bills).TypedPartner.Caption AS A, \
+                 (CAST(&D AS Document.Bills).TypedPartner).Caption AS B \
+                 FROM Catalog.Customers AS C"),
+            (
+                vec![
+                    ("Bills.Attribute.TypedPartner".into(), "TypedPartner".into()),
+                    ("Partners.Attribute.Caption".into(), "Caption".into()),
+                    ("Bills.Attribute.TypedPartner".into(), "TypedPartner".into()),
+                    ("Partners.Attribute.Caption".into(), "Caption".into()),
+                ],
+                vec![]
+            )
+        );
+        // A composite intermediate field must not collapse to its first branch across parens.
+        let (members, issues) = run(
+            "SELECT (CAST(&D AS Document.Bills).AnyPartner.Ref).Caption AS A FROM Catalog.Customers AS C",
+        );
+        assert!(members.iter().all(|(_, text)| text != "Caption"), "{members:?} {issues:?}");
+        assert_eq!(issues, vec!["Ref", "Caption"]);
+    }
+
+    #[test]
+    fn defined_type_characteristic_value_and_composite_dag_do_not_falsely_resolve_or_blow_up() {
+        use bsl_metadata::{
+            Attribute, AttributeType, DefinedType, MetadataObject, MetadataResolver,
+            QueryMetadataResolver, Register, Uuid,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        // CharacteristicValue through DefinedType must not bind to the chart's own attributes.
+        let mut cfg = (*typed_configuration()).clone();
+        cfg.add_defined_type(
+            DefinedType::builder()
+                .uuid(Uuid::from_u128(2))
+                .name("PropValue")
+                .underlying_type(AttributeType::CharacteristicValue { name: "Props".into() })
+                .build(),
+        );
+        let mut props = MetadataObject::new(MdoType::ChartOfCharacteristicTypes, "Props");
+        props.add_attribute(Attribute {
+            name: "Caption".into(),
+            name_en: None,
+            attr_type: AttributeType::Boolean,
+        });
+        cfg.add_metadata_object(props);
+        let mut doc = MetadataObject::new(MdoType::Document, "Bills");
+        doc.add_attribute(Attribute {
+            name: "Prop".into(),
+            name_en: None,
+            attr_type: AttributeType::DefinedType { name: "PropValue".into() },
+        });
+        doc.add_attribute(Attribute {
+            name: "DirectProp".into(),
+            name_en: None,
+            attr_type: AttributeType::CharacteristicValue { name: "Props".into() },
+        });
+        doc.add_attribute(Attribute {
+            name: "ChartRef".into(),
+            name_en: None,
+            attr_type: AttributeType::Ref {
+                mdo_type: MdoType::ChartOfCharacteristicTypes,
+                name: "Props".into(),
+            },
+        });
+        cfg.add_metadata_object(doc);
+        let cfg = Arc::new(cfg);
+        for (query, attr) in [
+            ("SELECT CAST(&D AS Document.Bills).Prop.Caption AS A FROM Catalog.Customers AS C", "Prop"),
+            ("SELECT (CAST(&D AS Document.Bills).Prop).Caption AS A FROM Catalog.Customers AS C", "Prop"),
+            ("SELECT B.Prop.Caption AS A FROM Document.Bills AS B", "Prop"),
+            ("SELECT CAST(&D AS Document.Bills).DirectProp.Caption AS A FROM Catalog.Customers AS C", "DirectProp"),
+            ("SELECT (CAST(&D AS Document.Bills).DirectProp).Caption AS A FROM Catalog.Customers AS C", "DirectProp"),
+            ("SELECT B.DirectProp.Caption AS A FROM Document.Bills AS B", "DirectProp"),
+        ] {
+            let lowered = crate::lower_sdbl_to_hir(&parser::parse_sdbl(query), Some(cfg.clone()));
+            let members: Vec<_> = lowered
+                .source_map
+                .metadata_references()
+                .iter()
+                .filter_map(|found| {
+                    let member = found.members.last()?;
+                    Some((
+                        format!("{}.{}.{}", found.owner_name, member.kind, member.name),
+                        &query[found.range],
+                    ))
+                })
+                .collect();
+            let issues: Vec<_> = lowered
+                .source_map
+                .metadata_reference_issues()
+                .iter()
+                .map(|issue| &query[issue.range])
+                .collect();
+            assert_eq!(members, [(format!("Bills.Attribute.{attr}"), attr)], "{query}");
+            assert_eq!(issues, ["Caption"], "{query}");
+        }
+        // A genuine Ref to ChartOfCharacteristicTypes still resolves the chart's own attributes.
+        let chart_query =
+            "SELECT CAST(&D AS Document.Bills).ChartRef.Caption AS A FROM Catalog.Customers AS C";
+        let lowered = crate::lower_sdbl_to_hir(&parser::parse_sdbl(chart_query), Some(cfg.clone()));
+        let chart_members: Vec<_> = lowered
+            .source_map
+            .metadata_references()
+            .iter()
+            .filter_map(|found| {
+                let member = found.members.last()?;
+                Some((
+                    format!("{}.{}.{}", found.owner_name, member.kind, member.name),
+                    &chart_query[found.range],
+                ))
+            })
+            .collect();
+        assert_eq!(
+            chart_members,
+            [
+                ("Bills.Attribute.ChartRef".to_string(), "ChartRef"),
+                ("Props.Attribute.Caption".to_string(), "Caption"),
+            ]
+        );
+        assert!(lowered.source_map.metadata_reference_issues().is_empty());
+
+        // Composite DefinedType DAG stops at the first composite without expanding branches.
+        #[derive(Debug)]
+        struct CountingDagResolver {
+            calls: AtomicUsize,
+            doc: Arc<MetadataObject>,
+        }
+        impl MetadataResolver for CountingDagResolver {
+            fn resolve_defined_type(&self, name: &str) -> Option<AttributeType> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                let idx: usize = name.strip_prefix('D')?.parse().ok()?;
+                if idx < 19 {
+                    Some(AttributeType::Composite {
+                        types: vec![
+                            AttributeType::DefinedType { name: format!("D{}", idx + 1) },
+                            AttributeType::DefinedType { name: format!("D{}", idx + 2) },
+                        ],
+                    })
+                } else {
+                    Some(AttributeType::Boolean)
+                }
+            }
+        }
+        impl QueryMetadataResolver for CountingDagResolver {
+            fn resolve_metadata_object(
+                &self,
+                mdo_type: MdoType,
+                name: &str,
+            ) -> Option<Arc<MetadataObject>> {
+                (mdo_type == MdoType::Document && name == "Bills").then(|| self.doc.clone())
+            }
+            fn resolve_register(&self, _: MdoType, _: &str) -> Option<Arc<Register>> {
+                None
+            }
+        }
+        let mut dag_doc = MetadataObject::new(MdoType::Document, "Bills");
+        dag_doc.add_attribute(Attribute {
+            name: "Field".into(),
+            name_en: None,
+            attr_type: AttributeType::DefinedType { name: "D0".into() },
+        });
+        let resolver = CountingDagResolver { calls: AtomicUsize::new(0), doc: Arc::new(dag_doc) };
+        let query =
+            "SELECT (CAST(&D AS Document.Bills)).Field.Caption AS A FROM Catalog.Customers AS C";
+        let lowered =
+            crate::lower_sdbl_to_hir_with_resolver(&parser::parse_sdbl(query), Some(&resolver));
+        assert_eq!(resolver.calls.load(Ordering::Relaxed), 1);
+        let issues: Vec<_> = lowered
+            .source_map
+            .metadata_reference_issues()
+            .iter()
+            .map(|issue| &query[issue.range])
+            .collect();
+        assert_eq!(issues, ["Caption"]);
+    }
+
     #[test]
     fn implicit_physical_table_alias_resolves_select_and_where() {
         let query = "SELECT Partners.Caption FROM Catalog.Partners WHERE partners.Caption = \"x\"";
