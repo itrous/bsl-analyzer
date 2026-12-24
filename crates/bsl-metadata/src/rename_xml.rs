@@ -903,6 +903,19 @@ impl MetadataXmlSource {
             if node.tag_name().namespace() != Some(CORE) {
                 continue;
             }
+            if !node.children().any(|child| child.is_text() || child.is_element()) {
+                continue;
+            }
+            // Reject split text or child elements before `parse_xml_type_token`, which reads
+            // only the first text node and would otherwise turn `cfg:CatalogObject<!--c-->.X`
+            // into a non-referencing `AnyObjectRef`.
+            let Some(value) = self.value(node) else {
+                result.problems.push(XmlReferenceProblem::UnmappableValue);
+                continue;
+            };
+            let Some(value) = value.trimmed() else {
+                continue;
+            };
             let Ok(ty) = crate::xml_parser::parse_xml_type_token(node) else {
                 continue;
             };
@@ -918,10 +931,6 @@ impl MetadataXmlSource {
                 _ => None,
             };
             let Some((kind, name)) = owner else { continue };
-            let Some(value) = self.value(node).and_then(|value| value.trimmed()) else {
-                result.problems.push(XmlReferenceProblem::UnmappableValue);
-                continue;
-            };
             let Some((_, token)) = value.text.rsplit_once('.') else {
                 result.problems.push(XmlReferenceProblem::UnmappableValue);
                 continue;
@@ -2142,11 +2151,15 @@ mod tests {
         assert_eq!(name.text, "Partners");
         assert_eq!(&padded.as_bytes()[name.range.clone()], b"Partners");
 
-        let split = "<MetaDataObject xmlns='http://v8.1c.ru/8.3/MDClasses' xmlns:v8='http://v8.1c.ru/8.1/data/core' xmlns:cfg='http://v8.1c.ru/8.1/data/enterprise/current-config'><SessionParameter uuid='00000000-0000-0000-0000-000000000011'><Properties><Name>CurrentPartner</Name><Type><v8:Type>cfg:CatalogRef.Partners<!--c--> </v8:Type></Type></Properties></SessionParameter></MetaDataObject>";
-        let split_facts = MetadataXmlSource::decode(split.as_bytes()).unwrap().inspect(None);
-        assert!(
-            split_facts.problems.contains(&XmlReferenceProblem::UnmappableValue),
-            "{split_facts:#?}"
-        );
+        for split in [
+            padded.replace(" cfg:CatalogRef.Partners \n", "cfg:CatalogRef.Partners<!--c--> "),
+            padded.replace(" cfg:CatalogRef.Partners \n", "cfg:CatalogObject<!--c-->.Partners"),
+        ] {
+            let split_facts = MetadataXmlSource::decode(split.as_bytes()).unwrap().inspect(None);
+            assert!(
+                split_facts.problems.contains(&XmlReferenceProblem::UnmappableValue),
+                "{split}: {split_facts:#?}"
+            );
+        }
     }
 }

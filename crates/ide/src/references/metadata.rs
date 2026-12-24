@@ -180,7 +180,7 @@ fn all_files(db: &RootDatabaseImpl) -> Vec<FileId> {
         files.extend(input.root(db).iter());
     }
     if let Some(input) = db.try_source_root_input(METADATA_SOURCE_ROOT) {
-        let designer_roots = designer_config_roots(db, input);
+        let designer_roots = designer_config_roots(db);
         let root = input.root(db);
         files.extend(root.iter().filter(|file| !is_dump_manifest(root, *file, &designer_roots)));
     }
@@ -189,37 +189,23 @@ fn all_files(db: &RootDatabaseImpl) -> Vec<FileId> {
     files
 }
 
-fn designer_config_roots(
-    db: &RootDatabaseImpl,
-    metadata_root: ide_db::base_db::SourceRootInput,
-) -> Vec<std::path::PathBuf> {
-    use bsl_metadata::source_layout::{header_candidates_with_format, SourceFormat};
-
-    let snapshot = db.workspace_configs_snapshot();
-    let prepared = snapshot.prepared_roots();
+fn designer_config_roots(db: &RootDatabaseImpl) -> Vec<std::path::PathBuf> {
     let mut roots = Vec::new();
-    for idx in snapshot.designer_order() {
-        let Some((_, configured, canonical)) = prepared.get(idx) else { continue };
-        let mut spellings = vec![configured.as_path()];
-        if canonical != configured {
-            spellings.push(canonical.as_path());
+    for (kind, configured, canonical) in db.workspace_configs_snapshot().prepared_roots() {
+        if matches!(kind, ide_db::metadata::RootKind::External(_)) {
+            continue;
         }
-        let format = spellings
-            .iter()
-            .find_map(|root| {
-                header_candidates_with_format(root).into_iter().find_map(|(fmt, cand, modes)| {
-                    ide_db::base_db::resolve_vfs_path_ci_query(
-                        db,
-                        metadata_root,
-                        cand.to_string_lossy().into_owned(),
-                        modes,
-                    )
-                    .map(|_| fmt)
-                })
+        let format = db
+            .inspection_root_format(&configured)
+            .or_else(|| {
+                (canonical != configured).then(|| db.inspection_root_format(&canonical)).flatten()
             })
-            .unwrap_or(SourceFormat::Designer);
-        if format == SourceFormat::Designer {
-            roots.extend(spellings.into_iter().map(std::path::Path::to_path_buf));
+            .unwrap_or(bsl_metadata::SourceFormat::Designer);
+        if format == bsl_metadata::SourceFormat::Designer {
+            roots.push(configured.clone());
+            if canonical != configured {
+                roots.push(canonical);
+            }
         }
     }
     roots

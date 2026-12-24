@@ -2835,9 +2835,15 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::ffi::OsStrExt;
-            let non_utf8 =
-                designer.join(std::ffi::OsStr::from_bytes(&[0xff])).join("ConfigDumpInfo.xml");
-            assert!(!is_read_metadata_file(&designer, &non_utf8));
+            let bad = std::ffi::OsStr::from_bytes(&[0xff]);
+            assert!(!is_read_metadata_file(
+                &designer,
+                &designer.join(bad).join("ConfigDumpInfo.xml")
+            ));
+            assert!(!is_read_metadata_file(
+                &designer,
+                &designer.join("CommonForms").join(bad).join("ConfigDumpInfo.xml")
+            ));
         }
         assert!(discover_read_metadata_files(&edt, &bsl_conventions::RealFs).is_empty());
     }

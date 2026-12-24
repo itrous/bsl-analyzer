@@ -2990,6 +2990,47 @@ mod tests {
     }
 
     #[test]
+    fn external_owner_dump_manifest_is_skipped_in_references() {
+        let mut db = native_xml_database();
+        let file = |db: &RootDatabaseImpl, relative: &str| {
+            let path = VfsPath::new(fixture_path(format!("/rename/base/{relative}")));
+            let root = db.source_root_input(METADATA_SOURCE_ROOT).root(db);
+            *root.file_set().file_for_path(&path).unwrap()
+        };
+        let manifest = file(&db, "ConfigDumpInfo.xml");
+        let header = file(&db, "Configuration.xml");
+        let catalog = file(&db, "Catalogs/BaseCatalog.xml");
+        let mut snapshot = db.workspace_configs_snapshot().as_ref().clone();
+        snapshot.kinds[1] =
+            ide_db::metadata::RootKind::External(bsl_metadata::ExternalObjectKind::DataProcessor);
+        let owner_root = fixture_path("/rename/owner");
+        snapshot.external_owners.push((
+            1,
+            project_model::ExternalConfigurationOwner::Selected(
+                project_model::OwnerConfigurationRoot {
+                    path: owner_root.clone(),
+                    canonical_path: owner_root,
+                },
+            ),
+        ));
+        db.set_workspace_configs_snapshot(snapshot);
+        let manifest_text = db.file_text(manifest).to_string();
+        let header_text = db.file_text(header).to_string();
+        add_xml(&mut db, FileId(5), "/rename/owner/ConfigDumpInfo.xml", &manifest_text);
+        add_xml(&mut db, FileId(405), "/rename/owner/Configuration.xml", &header_text);
+        let source = db.file_text(catalog);
+        let at = source.find("<Name>BaseCatalog").unwrap() + "<Name>B".len();
+        let result = crate::references::find_references_at_rich(
+            &db,
+            catalog,
+            TextSize::from(at as u32),
+            true,
+            1,
+        );
+        assert!(result.hits.iter().any(|hit| hit.file_id == catalog), "{result:#?}");
+    }
+
+    #[test]
     fn metadata_xml_dump_info_refuses_same_name_wrong_uuid_and_duplicate_names() {
         use crate::metadata_rename_plan::*;
         let mut db = native_xml_database();
