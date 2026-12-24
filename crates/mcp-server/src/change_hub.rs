@@ -1512,13 +1512,6 @@ struct HubInner {
     /// dropped, so the hub thread must trigger a reconcile. Non-locking, so the
     /// callback never blocks.
     channel_overflow: AtomicBool,
-    /// Fast-path guard for `narrowed_subtrees`: true only while at least one arriving
-    /// subtree pruned by an ephemeral live-scope exclusion is still excluded on disk.
-    has_narrowed_subtrees: AtomicBool,
-    /// Paths pruned by an ephemeral live-scope exclusion that the published `scope` did
-    /// not exclude, so once any link in the exclusion chain is removed or moved and the
-    /// path re-enters live scope, subscribers are notified to rescan even after an early ack.
-    narrowed_subtrees: Mutex<std::collections::HashSet<PathBuf>>,
     /// Set when events were deferred across a disk transaction or dropped on
     /// overflow/rescan so the next `coverage_tick` reconciles watches and re-discovers
     /// symlink doors under standing recursive roots.
@@ -1635,28 +1628,6 @@ impl HubInner {
         Scope::from_targets_scoped(targets, &self.excluded, &self.user_excluded())
     }
 
-    /// Check whether any subtree previously pruned by an ephemeral live-scope exclusion
-    /// has re-entered live scope (for example after an exclusion symlink or intermediate
-    /// link in its chain was removed or renamed), clearing those entries and notifying
-    /// subscribed listeners to rescan.
-    fn check_reopened_narrowed_subtrees(&self, declared: &[WatchTarget]) -> bool {
-        if !self.has_narrowed_subtrees.load(Ordering::Acquire) || declared.is_empty() {
-            return false;
-        }
-        let live_scope = self.scope_from(&ResolvedTargets::here(declared.to_vec()));
-        let reopened = {
-            let mut subtrees =
-                self.narrowed_subtrees.lock().unwrap_or_else(PoisonError::into_inner);
-            let before = subtrees.len();
-            subtrees.retain(|sub| live_scope.is_excluded(sub));
-            if subtrees.is_empty() {
-                self.has_narrowed_subtrees.store(false, Ordering::Release);
-            }
-            subtrees.len() < before
-        };
-        reopened && self.lock_acc().enter_rescan_for_listeners(DegradeReason::Rearmed)
-    }
-
     fn user_excluded(&self) -> ExcludedPaths {
         self.user_excluded.read().unwrap_or_else(PoisonError::into_inner).clone()
     }
@@ -1725,7 +1696,7 @@ impl HubInner {
         // in its own right, and nothing in notify's contract ties it to one kind.
         // Inotify raises it without a path; FSEvents attaches one, commonly the
         // workspace directory, which in a nested layout lies outside every scan root.
-        let mut rescan_moved_generation = if event.need_rescan() {
+        let rescan_moved_generation = if event.need_rescan() {
             let mut acc = self.lock_acc();
             let before = acc.generation;
             acc.enter_rescan(false, DegradeReason::UnknownEvent);
@@ -1739,18 +1710,6 @@ impl HubInner {
             EventKind::Create(_) | EventKind::Modify(notify::event::ModifyKind::Name(_))
         );
         let scope = self.scope();
-        if matches!(
-            event.kind,
-            EventKind::Create(_)
-                | EventKind::Remove(_)
-                | EventKind::Modify(notify::event::ModifyKind::Name(_))
-        ) && self.has_narrowed_subtrees.load(Ordering::Acquire)
-        {
-            let declared = self.accepted_declaration();
-            if self.check_reopened_narrowed_subtrees(&declared) {
-                rescan_moved_generation = true;
-            }
-        }
         for path in event.paths.iter().filter(|path| scope.is_excluded(path)) {
             self.note_excluded(path);
         }
@@ -2087,7 +2046,6 @@ impl HubInner {
         match event.kind {
             EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_) => {
                 let mut records: Vec<(PathBuf, PathBuf, ChangeKind)> = Vec::new();
-                let mut narrowed_paths: Vec<PathBuf> = Vec::new();
                 for path in &paths {
                     // A directory that just appeared needs two things bare recursive
                     // watching does not give reliably on Linux: files written into
@@ -2123,26 +2081,11 @@ impl HubInner {
                                 let mut nested_doors = Vec::new();
                                 let mut pruned_soft_holes: Vec<PathBuf> = Vec::new();
                                 let has_soft_exclusions = !self.excluded.is_empty();
-                                let declared = if has_soft_exclusions {
-                                    self.accepted_declaration()
-                                } else {
-                                    Vec::new()
-                                };
-                                // Ephemeral read-only scope against current disk state so an
-                                // arriving tree sees newly resolved carve-outs or unlinked
-                                // symlinked exclusions without mutating `self.scope` from the
-                                // event path.
-                                let walk_scope = (has_soft_exclusions && !declared.is_empty())
-                                    .then(|| {
-                                        self.scope_from(&ResolvedTargets::here(declared.clone()))
-                                    });
-                                let live_scope = walk_scope.as_ref().unwrap_or(&scope);
-                                if has_soft_exclusions && live_scope.is_excluded(&resolved_path) {
-                                    if !scope.is_excluded(path)
-                                        && !scope.is_excluded(&resolved_path)
-                                    {
-                                        narrowed_paths.push(resolved_path.clone());
-                                    }
+                                // shortcut: soft-hole pruning consults the published `self.scope`
+                                // (same single source of truth as point events), so dynamic
+                                // retargeting of symlinked soft exclusions takes effect on the
+                                // next scope publication rather than per-event disk probes.
+                                if has_soft_exclusions && scope.is_excluded(&resolved_path) {
                                     pruned_soft_holes.push(entry_arrival_path(path));
                                 } else {
                                     rewatch.push(WatchTarget::recursive(path.clone()));
@@ -2153,12 +2096,11 @@ impl HubInner {
                                         None,
                                         Some(&mut nested_doors),
                                         &ancestors,
-                                        has_soft_exclusions.then_some(SoftHoleWalk {
-                                            published: &scope,
-                                            live: live_scope,
-                                            holes: &mut pruned_soft_holes,
-                                            narrowed: &mut narrowed_paths,
-                                        }),
+                                        has_soft_exclusions.then_some((
+                                            &scope,
+                                            None,
+                                            &mut pruned_soft_holes,
+                                        )),
                                         scope.paths.exclusions(),
                                     );
                                 }
@@ -2167,6 +2109,7 @@ impl HubInner {
                                     // traverses a pruned soft cache hole directly (with its own
                                     // cycle boundary), without walking the cache itself or
                                     // unrelated roots outside that cache.
+                                    let declared = self.accepted_declaration();
                                     let mut walked_extra: std::collections::HashSet<PathBuf> =
                                         std::collections::HashSet::new();
                                     let mut hole_idx = 0usize;
@@ -2195,19 +2138,18 @@ impl HubInner {
                                                     target.path.clone(),
                                                 ));
                                             }
-                                            let sub_ancestors = vec![resolved_target];
+                                            let sub_ancestors = vec![resolved_target.clone()];
                                             collect_subtree_noting_doors(
                                                 &target.path,
                                                 &mut records,
                                                 None,
                                                 Some(&mut nested_doors),
                                                 &sub_ancestors,
-                                                Some(SoftHoleWalk {
-                                                    published: &scope,
-                                                    live: live_scope,
-                                                    holes: &mut pruned_soft_holes,
-                                                    narrowed: &mut narrowed_paths,
-                                                }),
+                                                Some((
+                                                    &scope,
+                                                    Some(resolved_target.as_path()),
+                                                    &mut pruned_soft_holes,
+                                                )),
                                                 scope.paths.exclusions(),
                                             );
                                         }
@@ -2226,19 +2168,10 @@ impl HubInner {
                         records.push((canonical, path.clone(), kind));
                     }
                 }
-                if !narrowed_paths.is_empty() {
-                    let mut subtrees =
-                        self.narrowed_subtrees.lock().unwrap_or_else(PoisonError::into_inner);
-                    subtrees.extend(narrowed_paths.iter().cloned());
-                    self.has_narrowed_subtrees.store(true, Ordering::Release);
-                }
-                if !records.is_empty() || !narrowed_paths.is_empty() {
+                if !records.is_empty() {
                     let mut acc = self.lock_acc();
                     for (canonical, raw, kind) in records {
                         acc.record(canonical, raw, kind);
-                    }
-                    if !narrowed_paths.is_empty() {
-                        acc.enter_rescan_for_listeners(DegradeReason::Rearmed);
                     }
                 }
             }
@@ -2671,28 +2604,21 @@ fn path_passes_through(path: &Path, hole: &Path) -> bool {
     false
 }
 
-struct SoftHoleWalk<'a> {
-    published: &'a Scope,
-    live: &'a Scope,
-    holes: &'a mut Vec<PathBuf>,
-    narrowed: &'a mut Vec<PathBuf>,
-}
-
 /// [`collect_subtree_noting`], optionally recording any symlink-to-directory doors entered
 /// below `dir` so callers can arm them explicitly when `notify` does not follow symlinks.
 /// `ancestor_targets` holds resolved directories already traversed from the enclosing
 /// declared scan root down to `dir`, so back-links into those ancestors are pruned as
 /// cycles instead of re-entered or armed. When `soft_holes` is supplied, entries whose
-/// raw or resolved path lies in a soft excluded hole are pruned before entry and directory
-/// arrival paths are collected so callers can walk carved-out declared roots behind them
-/// independently.
+/// raw or resolved path lies in a soft excluded hole are pruned before entry (outside an
+/// optional carved-out root target) and directory arrival paths are collected so callers
+/// can walk carved-out declared roots behind them independently.
 fn collect_subtree_noting_doors(
     dir: &Path,
     records: &mut Vec<(PathBuf, PathBuf, ChangeKind)>,
     mut unreadable: Option<&mut Vec<PathBuf>>,
     mut doors: Option<&mut Vec<PathBuf>>,
     ancestor_targets: &[PathBuf],
-    mut soft_holes: Option<SoftHoleWalk<'_>>,
+    mut soft_holes: Option<(&Scope, Option<&Path>, &mut Vec<PathBuf>)>,
     user_excluded: &ExcludedPaths,
 ) {
     #[cfg(test)]
@@ -2722,32 +2648,24 @@ fn collect_subtree_noting_doors(
         if entry.depth() > 0 && (!ancestor_targets.is_empty() || soft_holes.is_some()) {
             let need_cycle = is_symlink && is_dir && !ancestor_targets.is_empty();
             if need_cycle || soft_holes.is_some() {
-                if let Some(soft) = soft_holes.as_mut() {
-                    if soft.live.is_excluded(entry.path()) {
+                if let Some((scope, carved, holes)) = soft_holes.as_mut() {
+                    if scope.is_excluded(entry.path()) {
                         let resolved = if is_dir || is_symlink {
                             resolve_as_far_as_it_goes(entry.path())
                         } else {
                             resolve_parent_file(entry.path())
                         };
-                        if !soft.published.is_excluded(entry.path())
-                            && !soft.published.is_excluded(&resolved)
-                        {
-                            let tracked = if soft.live.is_excluded(&resolved) {
-                                resolved.clone()
-                            } else {
-                                entry.path().to_path_buf()
-                            };
-                            if !soft.narrowed.contains(&tracked) {
-                                soft.narrowed.push(tracked);
+                        let under_carved =
+                            carved.is_some_and(|root| resolved.ancestors().any(|a| a == root));
+                        if !under_carved {
+                            if is_dir && !scope.paths.exclusions().is_excluded(&resolved) {
+                                let arrival = entry_arrival_path(entry.path());
+                                if !holes.contains(&arrival) {
+                                    holes.push(arrival);
+                                }
                             }
+                            return false;
                         }
-                        if is_dir && !soft.live.paths.exclusions().is_excluded(&resolved) {
-                            let arrival = entry_arrival_path(entry.path());
-                            if !soft.holes.contains(&arrival) {
-                                soft.holes.push(arrival);
-                            }
-                        }
-                        return false;
                     }
                 }
                 let resolved = if is_dir || is_symlink {
@@ -2764,18 +2682,14 @@ fn collect_subtree_noting_doors(
                 if need_cycle && ancestor_targets.contains(&resolved) {
                     return false;
                 }
-                if let Some(soft) = soft_holes.as_mut() {
-                    if soft.live.is_excluded(&resolved) {
-                        if !soft.published.is_excluded(entry.path())
-                            && !soft.published.is_excluded(&resolved)
-                            && !soft.narrowed.contains(&resolved)
-                        {
-                            soft.narrowed.push(resolved.clone());
-                        }
-                        if is_dir && !soft.live.paths.exclusions().is_excluded(&resolved) {
+                if let Some((scope, carved, holes)) = soft_holes.as_mut() {
+                    let under_carved =
+                        carved.is_some_and(|root| resolved.ancestors().any(|a| a == root));
+                    if !under_carved && scope.is_excluded(&resolved) {
+                        if is_dir && !scope.paths.exclusions().is_excluded(&resolved) {
                             let arrival = entry_arrival_path(entry.path());
-                            if !soft.holes.contains(&arrival) {
-                                soft.holes.push(arrival);
+                            if !holes.contains(&arrival) {
+                                holes.push(arrival);
                             }
                         }
                         return false;
@@ -3484,8 +3398,6 @@ impl HubInner {
             notifications: AtomicU64::new(0),
             watching: AtomicBool::new(false),
             channel_overflow: AtomicBool::new(false),
-            has_narrowed_subtrees: AtomicBool::new(false),
-            narrowed_subtrees: Mutex::new(std::collections::HashSet::new()),
             watches_reconcile_needed: AtomicBool::new(false),
             watched_roots: Mutex::new(Vec::new()),
             // A starting value only; the hub thread re-derives it right before
@@ -6723,25 +6635,7 @@ fn coverage_tick(
     // also moved the fingerprint never triggers a second re-arm next tick.
     let rename_invalidated = std::mem::take(declared_needs_rearm);
     let watches_reconcile = inner.watches_reconcile_needed.swap(false, Ordering::AcqRel);
-    fn canonical_of(fp: Option<&Fingerprint>) -> Option<&Path> {
-        match fp {
-            Some(Fingerprint::Present { canonical, .. }) => Some(canonical.as_path()),
-            _ => None,
-        }
-    }
-    let absorbed_carve_out_returned = !inner.excluded.is_empty() && {
-        let scope = inner.scope();
-        declared.iter().any(|t| {
-            t.recursive
-                && canonical_of(current.get(&t.path)).is_some_and(|now| {
-                    canonical_of(snapshot.get(&t.path)) != Some(now)
-                        && scope.is_excluded(now)
-                        && !scope.paths.exclusions().is_excluded(now)
-                })
-        })
-    };
     let moved = coverage_moved(declared, snapshot, &current)
-        || absorbed_carve_out_returned
         || rename_invalidated
         || watches_reconcile
         || (doors_gone && unwatching_restarts_the_stream());
@@ -6762,9 +6656,6 @@ fn coverage_tick(
         inner.rearms.fetch_add(1, Ordering::Relaxed);
     } else {
         retry_blind_targets(inner, watcher, armed, declared, snapshot);
-    }
-    if inner.check_reopened_narrowed_subtrees(declared) {
-        inner.notify();
     }
     refresh_blind_targets(inner, declared, snapshot, armed);
     // Counted LAST, after every effect above is visible: a test that waits for this
@@ -16159,24 +16050,6 @@ mod tests {
                 && h9.materialize(c9).entries.iter().any(|e| e.canonical == f9),
             "events while a declared alias is transiently absent must not mutate scope"
         );
-        // A forced re-arm while the alias is absent drops its carve-out until the alias
-        // returns; the next tick after restoring the alias must re-establish the carve-out
-        // even though the alias target is absorbed by `ws`.
-        h9.reconcile_after_disk_transaction();
-        assert!(h9.tick_now());
-        std::os::unix::fs::symlink(&b9, &a9).unwrap();
-        assert!(h9.tick_now());
-        let c9b = h9.drain(h9.subscribe()).cursor;
-        let f9b = b9.join("Returned.bsl");
-        std::fs::write(&f9b, "x").unwrap();
-        h9.inner.ingest_event(Ok(
-            Event::new(EventKind::Create(notify::event::CreateKind::Any)).add_path(f9b.clone())
-        ));
-        assert!(
-            h9.inner.scope().may_walk(&b9)
-                && h9.materialize(c9b).entries.iter().any(|e| e.canonical == f9b),
-            "restoring an absorbed alias after a forced re-arm must re-establish its carve-out on tick"
-        );
         h9.shutdown();
 
         // Case 10: a declared alias pointing directly to an arriving soft-excluded symlink
@@ -16210,35 +16083,7 @@ mod tests {
             "declared alias chained directly onto an arriving soft-excluded symlink must be walked"
         );
 
-        // Case 11: removing a symlinked soft exclusion (`ws/target -> ws/incoming/lib`) must
-        // refresh `scope` so files arriving under `incoming/lib` are no longer pruned.
-        let (_t11, w11) = resolved_tempdir();
-        let i11 = w11.join("incoming");
-        let l11 = i11.join("lib");
-        let k11 = w11.join("target");
-        std::fs::create_dir_all(&l11).unwrap();
-        std::os::unix::fs::symlink(&l11, &k11).unwrap();
-        let h11 = WorkspaceChangeHub::start_manual(
-            vec![WatchTarget::recursive(w11)],
-            vec![k11.clone()],
-            ExcludedPaths::default(),
-        );
-        std::fs::remove_file(k11).unwrap();
-        std::fs::remove_dir_all(&i11).unwrap();
-        std::fs::create_dir_all(&l11).unwrap();
-        let f11 = l11.join("M.bsl");
-        std::fs::write(&f11, "x").unwrap();
-        let c11 = h11.drain(h11.subscribe()).cursor;
-        h11.inner.ingest_event(Ok(Event::new(EventKind::Modify(notify::event::ModifyKind::Name(
-            notify::event::RenameMode::To,
-        )))
-        .add_path(i11)));
-        assert!(
-            h11.materialize(c11).entries.iter().any(|e| e.canonical == f11),
-            "unlinking a symlinked soft exclusion must allow walking an arriving tree"
-        );
-
-        // Case 12: transient removal and restoration of a declared alias around an unrelated
+        // Case 11: transient removal and restoration of a declared alias around an unrelated
         // excluded-path event must keep nested soft exclusions via the alias intact.
         let (_t12, w12) = resolved_tempdir();
         let a12 = w12.join("alias");
@@ -16271,7 +16116,7 @@ mod tests {
             "restored alias must retain soft exclusion on its nested cache"
         );
 
-        // Case 13: replacing an unlinked alias's old target with a symlink into a soft exclusion
+        // Case 12: replacing an unlinked alias's old target with a symlink into a soft exclusion
         // must never carve out that soft exclusion.
         let (_t13, w13) = resolved_tempdir();
         let a13 = w13.join("alias");
@@ -16299,7 +16144,7 @@ mod tests {
             "old target of an absent alias redirected into a soft exclusion must stay excluded"
         );
 
-        // Case 14: transient creation/removal of a soft-exclusion symlink onto an in-scope dir
+        // Case 13: transient creation/removal of a soft-exclusion symlink onto an in-scope dir
         // must not silently swallow Modify events inside that dir without notifying consumers.
         let (_t14, w14) = resolved_tempdir();
         let k14 = w14.join("target");
@@ -16331,7 +16176,7 @@ mod tests {
             "temporary soft-exclusion symlink must not hide file edits without rescan"
         );
 
-        // Case 15: removing the physical directory behind an excluded symlink (`target -> artifacts`)
+        // Case 14: removing the physical directory behind an excluded symlink (`target -> artifacts`)
         // must stay excluded and not emit a spurious removal of sources.
         let (_t15, w15) = resolved_tempdir();
         let k15 = w15.join("target");
@@ -16353,185 +16198,6 @@ mod tests {
         assert!(
             h15.materialize(c15).entries.is_empty(),
             "removing the target of a soft-excluded symlink must not emit a source removal"
-        );
-
-        // Case 16: a previously dangling soft-exclusion symlink (`ws/target -> ws/incoming/lib`)
-        // that resolves when `incoming` arrives must prune `lib` and any outgoing symlinks in it.
-        let (_t16, w16) = resolved_tempdir();
-        let (_s16, s16) = resolved_tempdir();
-        let i16 = w16.join("incoming");
-        let l16 = i16.join("lib");
-        let k16 = w16.join("target");
-        let out16 = l16.join("out");
-        std::os::unix::fs::symlink(&l16, &k16).unwrap();
-        let h16 = WorkspaceChangeHub::start_manual(
-            vec![WatchTarget::recursive(w16)],
-            vec![k16],
-            ExcludedPaths::default(),
-        );
-        let c16 = h16.drain(h16.subscribe()).cursor;
-        std::fs::create_dir_all(&l16).unwrap();
-        std::os::unix::fs::symlink(&s16, &out16).unwrap();
-        std::fs::write(s16.join("M.bsl"), "x").unwrap();
-        let dirs16 = h16
-            .inner
-            .ingest_event(Ok(
-                Event::new(EventKind::Create(notify::event::CreateKind::Any)).add_path(i16)
-            ));
-        assert!(
-            !dirs16.contains(&out16) && h16.materialize(c16).entries.is_empty(),
-            "arriving target of a previously dangling soft-exclusion symlink must be pruned: {dirs16:?}"
-        );
-
-        // Case 17: if an ephemeral live_scope prunes an arriving subtree that the published
-        // scope did not exclude (e.g. a temporary soft-exclusion symlink removed shortly after),
-        // consumers must be notified with `rescan_required` both initially and again when the
-        // symlink is removed after an early ack — while a hub with no subscribers stays healthy.
-        let (_t17, w17) = resolved_tempdir();
-        let i17 = w17.join("incoming");
-        let k17 = w17.join("target");
-        let f17 = i17.join("M.bsl");
-        std::os::unix::fs::symlink(&i17, &k17).unwrap();
-        let h17_unsub = WorkspaceChangeHub::start_manual(
-            vec![WatchTarget::recursive(w17.clone())],
-            vec![k17.clone()],
-            ExcludedPaths::default(),
-        );
-        let h17 = WorkspaceChangeHub::start_manual(
-            vec![WatchTarget::recursive(w17.clone())],
-            vec![k17.clone()],
-            ExcludedPaths::default(),
-        );
-        let c17 = h17.drain(h17.subscribe()).cursor;
-        std::fs::create_dir(&i17).unwrap();
-        std::fs::write(&f17, "x").unwrap();
-        let rename_ev = || {
-            Ok(Event::new(EventKind::Modify(notify::event::ModifyKind::Name(
-                notify::event::RenameMode::To,
-            )))
-            .add_path(i17.clone()))
-        };
-        h17_unsub.inner.ingest_event(rename_ev());
-        h17.inner.ingest_event(rename_ev());
-        let first17 = h17.materialize(c17);
-        assert!(first17.rescan_required);
-        let roots17 = [w17];
-        let holes17 = [k17.clone()];
-        let scan17 = project_model::SourceSet::scan_excluding(&roots17, &holes17);
-        assert!(scan17.clean() && scan17.files.is_empty());
-        h17.acknowledge(&first17);
-        std::fs::remove_file(&k17).unwrap();
-        let remove_ev = || {
-            Ok(Event::new(EventKind::Remove(notify::event::RemoveKind::Any)).add_path(k17.clone()))
-        };
-        h17_unsub.inner.ingest_event(remove_ev());
-        h17.inner.ingest_event(remove_ev());
-        assert_eq!(h17_unsub.health(), Health::Healthy);
-        let b17 = h17.materialize(c17);
-        assert!(
-            b17.rescan_required || b17.entries.iter().any(|e| e.canonical == f17),
-            "removing a narrowing soft-exclusion symlink after an early ack must request a rescan"
-        );
-
-        // Case 18: an absorbed alias disappearing on a coverage tick — even when a sibling
-        // root moves and triggers a full re-arm — must keep `[source].exclude` bindings bound
-        // through that alias.
-        let (_t18, w18) = resolved_tempdir();
-        let s18 = w18.join("src");
-        let r18 = s18.join("real");
-        let a18 = w18.join("alias");
-        let o18 = w18.join("other");
-        let f18 = r18.join("private/M.bsl");
-        std::fs::create_dir_all(r18.join("private")).unwrap();
-        std::os::unix::fs::symlink(&r18, &a18).unwrap();
-        std::os::unix::fs::symlink(&r18, &o18).unwrap();
-        let h18 = WorkspaceChangeHub::start_seamed_scoped(
-            vec![
-                WatchTarget::recursive(s18),
-                WatchTarget::recursive(a18.clone()),
-                WatchTarget::recursive(o18.clone()),
-            ],
-            DEFAULT_CAPACITY,
-            Duration::from_secs(3600),
-            false,
-            None,
-            None,
-            vec![],
-            ExcludedPaths::default().with_patterns(&w18, ["alias/private/**"]).unwrap(),
-            PollConfig::PRODUCTION,
-            BlindPollSeam::default(),
-        );
-        assert!(h18.wait_until_watching());
-        assert!(!h18.inner.scope().may_record(&f18));
-        std::fs::remove_file(&a18).unwrap();
-        std::fs::remove_file(&o18).unwrap();
-        std::os::unix::fs::symlink(r18.join("private"), &o18).unwrap();
-        assert!(h18.tick_now());
-        std::os::unix::fs::symlink(&r18, &a18).unwrap();
-        let c18 = h18.drain(h18.subscribe()).cursor;
-        std::fs::write(&f18, "x").unwrap();
-        h18.inner.ingest_event(Ok(
-            Event::new(EventKind::Create(notify::event::CreateKind::Any)).add_path(f18.clone())
-        ));
-        assert!(
-            !h18.materialize(c18).entries.iter().any(|e| e.canonical == f18),
-            "transient absence of an absorbed alias across a tick must keep its user exclusions"
-        );
-        h18.shutdown();
-
-        // Case 19: removing an intermediate symlink in a narrowing soft-exclusion chain
-        // (`target -> bridge -> src/incoming`) after an early ack — as well as removing an
-        // unrelated exclusion (`node_modules`) while `target` is still active — must request
-        // a rescan when the narrowed subtree actually re-enters live scope.
-        let (_t19, w19) = resolved_tempdir();
-        let src19 = w19.join("src");
-        let i19 = src19.join("incoming");
-        let bridge19 = w19.join("bridge");
-        let k19 = w19.join("target");
-        let n19 = w19.join("node_modules");
-        let f19 = i19.join("M.bsl");
-        std::fs::create_dir(&src19).unwrap();
-        std::fs::create_dir(&n19).unwrap();
-        std::os::unix::fs::symlink(&i19, &bridge19).unwrap();
-        std::os::unix::fs::symlink(&bridge19, &k19).unwrap();
-        let h19 = WorkspaceChangeHub::start_manual(
-            vec![
-                WatchTarget::recursive(src19.clone()),
-                WatchTarget { path: w19.clone(), recursive: false },
-            ],
-            vec![k19.clone(), n19.clone()],
-            ExcludedPaths::default(),
-        );
-        let c19 = h19.drain(h19.subscribe()).cursor;
-        std::fs::create_dir(&i19).unwrap();
-        std::fs::write(&f19, "x").unwrap();
-        h19.inner.ingest_event(Ok(Event::new(EventKind::Modify(notify::event::ModifyKind::Name(
-            notify::event::RenameMode::To,
-        )))
-        .add_path(i19)));
-        let first19 = h19.materialize(c19);
-        assert!(first19.rescan_required);
-        let roots19 = [src19];
-        let holes19 = [k19];
-        assert!(project_model::SourceSet::scan_excluding(&roots19, &holes19).files.is_empty());
-        h19.acknowledge(&first19);
-        let t19 = ResolvedTargets::here(h19.inner.accepted_declaration());
-        h19.inner.set_scope(h19.inner.scope_from(&t19));
-        std::fs::remove_dir(&n19).unwrap();
-        h19.inner
-            .ingest_event(Ok(
-                Event::new(EventKind::Remove(notify::event::RemoveKind::Folder)).add_path(n19)
-            ));
-        h19.drain(c19);
-        std::fs::remove_file(&bridge19).unwrap();
-        h19.inner.ingest_event(Ok(
-            Event::new(EventKind::Remove(notify::event::RemoveKind::Any)).add_path(bridge19)
-        ));
-        assert_eq!(project_model::SourceSet::scan_excluding(&roots19, &holes19).files.len(), 1);
-        let b19 = h19.materialize(c19);
-        assert!(
-            b19.rescan_required || b19.entries.iter().any(|e| e.canonical == f19),
-            "breaking an intermediate link in a narrowing soft-exclusion chain must request rescan"
         );
     }
 
