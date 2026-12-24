@@ -57,6 +57,51 @@ pub fn method_return_type_query<'db>(
     ty
 }
 
+// Whether a value the method returns has no known type, projected from the same body inference
+// as the return type. The type cannot carry it: an unknown arm is absorbed by the concrete
+// arms of the union, so a result typed as one catalog reference may still hold anything the
+// unknown arm produced. A separate `bool` keeps the early cutoff: an edit that changes neither
+// the type nor this fact does not recompute the callers.
+//
+// The recursion floor is `false`, so a recursive method is open only through a return that is
+// open on its own: its provisional value never makes the next round open.
+#[salsa::tracked(
+    lru = 262144,
+    heap_size = stdx::heap::zero,
+    cycle_fn = method_result_open_cycle,
+    cycle_initial = method_result_open_initial,
+    returns(copy),
+)]
+pub fn method_result_open_query<'db>(db: &'db dyn HirDatabase, method: MethodIdInput<'db>) -> bool {
+    infer_method_query(db, method).open_result
+}
+
+#[allow(
+    clippy::needless_lifetimes,
+    reason = "Salsa callback signature requires explicit lifetimes"
+)]
+pub fn method_result_open_initial<'db>(
+    _db: &'db dyn HirDatabase,
+    _id: salsa::Id,
+    _method: MethodIdInput<'db>,
+) -> bool {
+    false
+}
+
+#[allow(
+    clippy::needless_lifetimes,
+    reason = "Salsa callback signature requires explicit lifetimes"
+)]
+pub fn method_result_open_cycle<'db>(
+    _db: &'db dyn HirDatabase,
+    _cycle: &salsa::Cycle,
+    _last_provisional: &bool,
+    value: bool,
+    _method: MethodIdInput<'db>,
+) -> bool {
+    value
+}
+
 #[allow(
     clippy::needless_lifetimes,
     reason = "Salsa callback signature requires explicit lifetimes"
