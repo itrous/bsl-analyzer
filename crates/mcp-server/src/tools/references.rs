@@ -16,6 +16,7 @@
 
 use std::path::Path;
 
+use base_db::{SourceDatabase, METADATA_SOURCE_ROOT};
 use bsl_search::WorkspaceRoots;
 use ide::{
     BodySource, FileIdSet, ReferenceAnchor, ReferenceArea, ReferenceHit, ReferenceKind,
@@ -141,6 +142,9 @@ pub(crate) const CONTENT_NEEDS_PATH: &str =
 /// mistyped prefix reads as "nothing is there" rather than "no references".
 struct Selection {
     files: FileIdSet,
+    /// Resolved keys captured during selection for symlinked metadata files so
+    /// rendering publishes the same address the area filter admitted.
+    pinned_keys: rustc_hash::FxHashMap<vfs::FileId, bsl_search::FileKey>,
     root_id: Option<String>,
     path_prefix: Option<String>,
 }
@@ -420,7 +424,19 @@ fn select(
     }
     let prefix = path_prefix.map(|prefix| prefix.replace('\\', "/").trim_matches('/').to_string());
 
+    let admits = |key: &bsl_search::FileKey| {
+        root_id.is_none_or(|wanted| key.root_id == wanted)
+            && prefix.as_deref().is_none_or(|prefix| {
+                prefix.is_empty()
+                    || key
+                        .path
+                        .replace('\\', "/")
+                        .strip_prefix(prefix)
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            })
+    };
     let mut files = FileIdSet::default();
+    let mut pinned_keys = rustc_hash::FxHashMap::default();
     for (path, file_id) in resident.files() {
         // Nothing in this loop is a salsa query, so the request's token is observed
         // here or not at all: on a large configuration this walks tens of thousands
@@ -433,24 +449,39 @@ fn select(
         // the one the resident holds, so the attribution is the same and the
         // declared-spelling fallback still catches a path canonicalisation could
         // not resolve.
-        let Some(key) = roots.root_of(path, path) else { continue };
-        if root_id.is_some_and(|wanted| key.root_id != wanted) {
-            continue;
+        if roots.root_of(path, path).as_ref().is_some_and(admits) {
+            files.insert(file_id);
         }
-        if let Some(prefix) = &prefix {
-            let key_path = key.path.replace('\\', "/");
-            let under = key_path == *prefix
-                || key_path.starts_with(&format!("{prefix}/"))
-                || prefix.is_empty();
-            if !under {
-                continue;
+    }
+    // The resident's own table holds modules only, while metadata is also referenced from XML.
+    if let Some(metadata) = db.try_source_root_input(METADATA_SOURCE_ROOT) {
+        let metadata = metadata.root(db);
+        let links = db.metadata_symlink_aliases();
+        let link_set: rustc_hash::FxHashSet<&Path> =
+            links.iter().map(|(_, link)| link.as_path()).collect();
+        for file_id in metadata.iter() {
+            salsa::Database::unwind_if_revision_cancelled(db);
+            let Some(path) = metadata.file_set().path_for_file(&file_id) else { continue };
+            let path = path.as_path();
+            // A module path above is resolved whole; this one is resolved up to its root and
+            // keeps every linked folder or file below it. A hit is published under the resolved
+            // address, so under such a link, and only there, the disk is asked — once here and
+            // pinned for rendering so `area` and the published locations stay consistent.
+            let is_linked = !link_set.is_empty()
+                && path.ancestors().any(|ancestor| link_set.contains(ancestor));
+            let key = if is_linked { roots.key_of_path(path) } else { roots.root_of(path, path) };
+            if let Some(key) = key.filter(admits) {
+                files.insert(file_id);
+                if is_linked && path.is_absolute() {
+                    pinned_keys.insert(file_id, key);
+                }
             }
         }
-        files.insert(file_id);
     }
 
     Ok(Selection {
         files,
+        pinned_keys,
         root_id: root_id.map(str::to_string),
         path_prefix: prefix.filter(|p| !p.is_empty()),
     })
@@ -616,7 +647,14 @@ fn render(
             let mut items: Vec<Value> = places
                 .iter()
                 .zip(&shown)
-                .map(|(place, hit)| hit_value(place, roots, hit))
+                .map(|(place, hit)| {
+                    hit_value(
+                        place,
+                        roots,
+                        hit,
+                        area.as_ref().and_then(|a| a.pinned_keys.get(&hit.file_id)),
+                    )
+                })
                 .collect();
             let budget_cut = trim_items_to_budget(&mut items, max_output_tokens);
             let capped = total > shown.len();
@@ -649,11 +687,18 @@ fn render(
                     // syscall per bucket, so it is also the one that must not run on.
                     salsa::Database::unwind_if_revision_cancelled(db);
                     let mut entry = Map::new();
-                    insert_resolved_location(
-                        &ide::resolve_file_range(db, *file_id, None, None),
-                        Some(roots),
-                        &mut entry,
-                    );
+                    if let Some(key) = area.as_ref().and_then(|a| a.pinned_keys.get(file_id)) {
+                        entry.insert(
+                            "location".into(),
+                            loc::Location::from_key(&key.root_id, &key.path).to_value(),
+                        );
+                    } else {
+                        insert_resolved_location(
+                            &ide::resolve_file_range(db, *file_id, None, None),
+                            Some(roots),
+                            &mut entry,
+                        );
+                    }
                     entry.insert("count".into(), json!(count));
                     Value::Object(entry)
                 })
@@ -1292,9 +1337,22 @@ fn items_tokens(body: &Map<String, Value>) -> usize {
     serde_json::to_string(body).map(|text| text.len()).unwrap_or(0).div_ceil(4)
 }
 
-fn hit_value(place: &ide::ResolvedPlace, roots: &WorkspaceRoots, hit: &ReferenceHit) -> Value {
+fn hit_value(
+    place: &ide::ResolvedPlace,
+    roots: &WorkspaceRoots,
+    hit: &ReferenceHit,
+    pinned: Option<&bsl_search::FileKey>,
+) -> Value {
     let mut entry = Map::new();
-    insert_resolved_location(place, Some(roots), &mut entry);
+    match (pinned, place.path.is_some()) {
+        (Some(key), true) => {
+            let location = loc::Location::from_key(&key.root_id, &key.path)
+                .with_range(place.range.map(loc::PositionRange::from))
+                .with_enclosing_range(place.enclosing_range.map(loc::PositionRange::from));
+            entry.insert("location".into(), location.to_value());
+        }
+        _ => insert_resolved_location(place, Some(roots), &mut entry),
+    }
     entry.insert("kind".into(), json!(hit.kind.as_str()));
     Value::Object(entry)
 }
@@ -1726,27 +1784,27 @@ mod tests {
     /// can have come from nothing else.
     #[test]
     fn the_area_filter_observes_a_cancelled_request() {
-        use crate::diagnostics_state::{DiagnosticsState, ResidentOutcome};
+        use crate::diagnostics_state::{test_support, DiagnosticsState, ResidentOutcome};
         use std::panic::AssertUnwindSafe;
 
         let dir = stdx::test_temp::tempdir().unwrap();
-        crate::diagnostics_state::test_support::write_common_module(
+        test_support::write(
             dir.path(),
-            "Модуль",
-            true,
+            "CommonModules/Модуль/Ext/Module.bsl",
             "&НаСервере\nПроцедура П() Экспорт\nКонецПроцедуры\n",
         );
-        crate::diagnostics_state::test_support::write(
-            dir.path(),
-            "bsl-analyzer.toml",
-            "[source]\nroot = \".\"\n",
-        );
+        test_support::write(dir.path(), "bsl-analyzer.toml", "[source]\nroot = \".\"\n");
         let state = DiagnosticsState::for_workspace(dir.path().to_path_buf());
         state.ensure_loading();
-        crate::diagnostics_state::test_support::wait_ready(&state);
+        test_support::wait_ready(&state);
 
         let out = state.read(|resident, _| {
             let db = resident.db().clone();
+            let metadata_files = db
+                .try_source_root_input(METADATA_SOURCE_ROOT)
+                .map_or(0, |root| root.root(&db).iter().count());
+            assert_eq!(resident.files().count(), 1, "control: the module loop has a file to walk");
+            assert_eq!(metadata_files, 0, "metadata would hide the module loop");
             salsa::Database::cancellation_token(&db).cancel();
             let caught = salsa::Cancelled::catch(AssertUnwindSafe(|| {
                 select(resident, &db, None, Some("")).map(|s| s.files.len())
@@ -1756,6 +1814,125 @@ mod tests {
         match out {
             ResidentOutcome::Ready(unwound, _) => {
                 assert!(unwound, "the area filter walked on with the request cancelled");
+            }
+            _ => panic!("expected Ready outcome"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rendered_locations_keep_the_selected_address_after_a_symlink_retargets() {
+        use crate::diagnostics_state::{test_support, DiagnosticsState, ResidentOutcome};
+
+        let dir = stdx::test_temp::tempdir().unwrap();
+        test_support::write(dir.path(), "bsl-analyzer.toml", "[source]\nroot = \".\"\n");
+        test_support::write(
+            dir.path(),
+            "Configuration.xml",
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><Configuration uuid="00000000-0000-4000-8000-000000000001"><Properties><Name>База</Name></Properties></Configuration></MetaDataObject>"#,
+        );
+        test_support::write(
+            dir.path(),
+            "Catalogs/Товары.xml",
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><Catalog uuid="00000000-0000-4000-8000-000000000002"><Properties><Name>Товары</Name></Properties></Catalog></MetaDataObject>"#,
+        );
+        let constant_xml = r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:cfg="http://v8.1c.ru/8.1/data/enterprise/current-config"><Constant uuid="00000000-0000-4000-8000-000000000003"><Properties><Name>ОсновнойТовар</Name><Type><v8:Type>cfg:CatalogRef.Товары</v8:Type></Type></Properties></Constant></MetaDataObject>"#;
+        test_support::write(dir.path(), "Shared/Constants/ОсновнойТовар.xml", constant_xml);
+        test_support::write(dir.path(), "Other/Constants/ОсновнойТовар.xml", constant_xml);
+        let link = dir.path().join("Constants");
+        std::os::unix::fs::symlink(dir.path().join("Shared/Constants"), &link).unwrap();
+
+        let state = DiagnosticsState::for_workspace(dir.path().to_path_buf());
+        state.ensure_loading();
+        test_support::wait_ready(&state);
+
+        let params = Params {
+            symbol: Some("Справочник.Товары"),
+            anchor_root_id: None,
+            root_id: None,
+            path: None,
+            line: None,
+            column: None,
+            line_content: None,
+            area_root_id: None,
+            area_path_prefix: Some("Shared"),
+            kinds: &[],
+            include_declaration: Some(true),
+            limit: None,
+            max_files: None,
+            include_preview: None,
+        };
+        let out = state.read(|resident, _| {
+            let db = resident.db().clone();
+            let (request, area_selection, anchored) = anchor(resident, &db, &params, &[]).unwrap();
+            let result = match anchored {
+                ide::Anchored::Answered(result) => result,
+                ide::Anchored::Walk(_) => panic!("metadata symbol should resolve directly"),
+            };
+            // Retarget the symlink on disk between selection and rendering.
+            std::fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(dir.path().join("Other/Constants"), &link).unwrap();
+            render(
+                &db,
+                resident.workspace_roots(),
+                &result,
+                &params,
+                &request.anchor,
+                area_selection,
+                DEFAULT_LIMIT,
+                DEFAULT_BUDGET,
+                0,
+            )
+        });
+        let ResidentOutcome::Ready(answer, _) = out else {
+            panic!("expected Ready outcome");
+        };
+        assert_eq!(answer.body["total"], 1, "{:?}", answer.body);
+        assert_eq!(
+            answer.body["references"][0]["location"]["path"], "Shared/Constants/ОсновнойТовар.xml",
+            "{:?}",
+            answer.body
+        );
+        assert_eq!(
+            answer.body["files"][0]["location"]["path"], "Shared/Constants/ОсновнойТовар.xml",
+            "{:?}",
+            answer.body
+        );
+    }
+
+    /// The metadata half of the same walk. The workspace holds no module, so the module loop
+    /// never runs and the unwind can only come from the second one.
+    #[test]
+    fn the_area_filter_observes_a_cancelled_request_among_metadata() {
+        use crate::diagnostics_state::{test_support, DiagnosticsState, ResidentOutcome};
+        use std::panic::AssertUnwindSafe;
+
+        let dir = stdx::test_temp::tempdir().unwrap();
+        test_support::write(dir.path(), "bsl-analyzer.toml", "[source]\nroot = \".\"\n");
+        test_support::write(dir.path(), "Configuration.xml", "<Configuration/>");
+        test_support::write(
+            dir.path(),
+            "Catalogs/Товары.xml",
+            "<MetaDataObject><Catalog uuid=\"00000000-0000-0000-0000-000000000001\"><Properties><Name>Товары</Name></Properties></Catalog></MetaDataObject>",
+        );
+        let state = DiagnosticsState::for_workspace(dir.path().to_path_buf());
+        state.ensure_loading();
+        test_support::wait_ready(&state);
+
+        let out = state.read(|resident, _| {
+            assert_eq!(resident.files().count(), 0, "a module would hide the second loop");
+            let db = resident.db().clone();
+            let selected = select(resident, &db, None, Some("Catalogs")).unwrap().files.len();
+            salsa::Database::cancellation_token(&db).cancel();
+            let caught = salsa::Cancelled::catch(AssertUnwindSafe(|| {
+                select(resident, &db, None, Some("")).map(|s| s.files.len())
+            }));
+            (selected, matches!(caught, Err(salsa::Cancelled::Local)))
+        });
+        match out {
+            ResidentOutcome::Ready((selected, unwound), _) => {
+                assert_eq!(selected, 1, "control: the loop has a file to walk");
+                assert!(unwound, "the metadata walk went on with the request cancelled");
             }
             _ => panic!("expected Ready outcome"),
         }
