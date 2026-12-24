@@ -848,19 +848,41 @@ pub fn is_standard_attribute_name(name: &str) -> bool {
     names.contains(&name.fold_lower())
 }
 
+/// Whether `name` is the Russian or English name of a standard attribute synthesized onto
+/// objects of kind `mdo_type` (both platform-template attributes and kind-specific synthesized
+/// ones such as `Вид`/`Забалансовый` on `ChartOfAccounts`). Case-insensitive.
+pub fn is_standard_attribute_for(mdo_type: MdoType, name: &str) -> bool {
+    let in_template = object_standard_template(mdo_type).is_some_and(|template| {
+        standard_attributes_for(template, ObjectView::Object).iter().any(|spec| {
+            stdx::case::eq_ignore_case(spec.kind.russian_name(), name)
+                || stdx::case::eq_ignore_case(spec.kind.english_name(), name)
+        })
+    });
+    if in_template {
+        return true;
+    }
+    match mdo_type {
+        MdoType::ChartOfAccounts => {
+            stdx::case::eq_ignore_case(name, "Вид")
+                || stdx::case::eq_ignore_case(name, "Type")
+                || stdx::case::eq_ignore_case(name, "Забалансовый")
+                || stdx::case::eq_ignore_case(name, "OffBalance")
+        }
+        MdoType::Queue => {
+            stdx::case::eq_ignore_case(name, "Позиция")
+                || stdx::case::eq_ignore_case(name, "Position")
+                || stdx::case::eq_ignore_case(name, "КоличествоПопыток")
+                || stdx::case::eq_ignore_case(name, "AttemptCount")
+        }
+        _ => false,
+    }
+}
+
 /// Whether `name` is the name (Russian or English) of a standard attribute of a document:
 /// the subset of [`is_standard_attribute_name`] the platform gives a document object, so
 /// `Код` or `Период` do not pass. Case-insensitive.
 pub fn is_document_standard_attribute_name(name: &str) -> bool {
-    bsl_platform::standard_attributes_for(
-        bsl_platform::MdoTemplateKind::Document,
-        bsl_platform::ObjectView::Object,
-    )
-    .iter()
-    .any(|spec| {
-        stdx::case::eq_ignore_case(spec.kind.russian_name(), name)
-            || stdx::case::eq_ignore_case(spec.kind.english_name(), name)
-    })
+    is_standard_attribute_for(MdoType::Document, name)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]

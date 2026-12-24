@@ -487,16 +487,35 @@ impl GlobalState {
             watch.push(load.len() - 1);
         }
         let source_roots = project.source_roots();
-        let mut sibling_parent_dirs: Vec<paths::AbsPathBuf> = project
-            .edt_sibling_search_parent()
-            .map(Path::to_path_buf)
-            .into_iter()
-            .filter(|dir| {
-                !source_roots.iter().any(|r| dir.starts_with(r))
-                    && !self.source_exclusions.is_excluded_resolved(dir)
-            })
-            .filter_map(try_abs_utf8)
-            .collect();
+        let resolved_source_roots = project_model::resolve_root_paths(&source_roots);
+        let mut sibling_parent_dirs: Vec<paths::AbsPathBuf> = Vec::new();
+        let mut resolved_watch_dirs: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
+        let mut push_watch_dir = |dir: PathBuf| {
+            if project_model::is_path_covered_by_roots(&dir, &source_roots, &resolved_source_roots)
+                || self.source_exclusions.is_excluded_resolved(&dir)
+            {
+                return;
+            }
+            let resolved = stdx::path_exclusion::resolve_as_far_as_it_goes(&dir);
+            // Deduplicate only case-variant spellings of the same logical path (e.g. `src`
+            // vs `SRC` on case-insensitive volumes) so distinct symlink paths like
+            // `src -> cfe` or `epf/P -> ../erf/P` keep their own container roles.
+            let same_case_variant = resolved.as_ref().is_some_and(|res| {
+                resolved_watch_dirs.iter().any(|(existing, existing_res)| {
+                    existing_res.as_ref() == Some(res)
+                        && project_model::is_same_path_case_variant(existing, &dir)
+                })
+            });
+            if same_case_variant {
+                return;
+            }
+            if let Some(abs) = try_abs_utf8(dir.clone()) {
+                if !sibling_parent_dirs.contains(&abs) {
+                    sibling_parent_dirs.push(abs);
+                    resolved_watch_dirs.push((dir, resolved));
+                }
+            }
+        };
         // When zero-config extension discovery is active, also watch `workspace_root`,
         // existing `workspace_root/src`, and existing priority extension containers
         // (`src/cfe`, `cfe`, `Расширения`) non-recursively when not already covered by
@@ -504,7 +523,17 @@ impl GlobalState {
         // inside an empty or existing priority dir both deliver live events.
         if project.config.extensions.is_none() || project.config.externals.is_none() {
             if let Some(ws) = self.workspace_root.as_deref() {
-                let mut watch_dirs = vec![ws.to_path_buf(), ws.join("src")];
+                let scoped = bsl_metadata::ScopedFs::new(&self.source_exclusions);
+                let mut watch_dirs = vec![ws.to_path_buf()];
+                if bsl_conventions::DirTree::kind_of(&scoped, &ws.join("src"))
+                    == Some(bsl_conventions::EntryKind::Dir)
+                {
+                    if let Some(ws_src) =
+                        bsl_conventions::find_stored_child_ci_in(&scoped, ws, "src")
+                    {
+                        watch_dirs.push(ws_src);
+                    }
+                }
                 if project.config.extensions.is_none() {
                     watch_dirs.extend([ws.join("src/cfe"), ws.join("cfe"), ws.join("Расширения")]);
                 }
@@ -517,29 +546,17 @@ impl GlobalState {
                     ]);
                 }
                 for dir in watch_dirs {
-                    if dir.is_dir()
-                        && !source_roots.iter().any(|r| dir.starts_with(r))
-                        && !self.source_exclusions.is_excluded_resolved(&dir)
-                    {
-                        if let Some(abs) = try_abs_utf8(dir) {
-                            if !sibling_parent_dirs.contains(&abs) {
-                                sibling_parent_dirs.push(abs);
-                            }
-                        }
+                    if dir.is_dir() {
+                        push_watch_dir(dir);
                     }
                 }
             }
         }
         for dir in project.edt_external_watch_dirs() {
-            if !source_roots.iter().any(|r| dir.starts_with(r))
-                && !self.source_exclusions.is_excluded_resolved(&dir)
-            {
-                if let Some(abs) = try_abs_utf8(dir) {
-                    if !sibling_parent_dirs.contains(&abs) {
-                        sibling_parent_dirs.push(abs);
-                    }
-                }
-            }
+            push_watch_dir(dir);
+        }
+        if let Some(dir) = project.edt_sibling_search_parent() {
+            push_watch_dir(dir.to_path_buf());
         }
         if !sibling_parent_dirs.is_empty() {
             load.push(loader::Entry::WatchOnlyDirs(sibling_parent_dirs));
@@ -584,6 +601,7 @@ impl GlobalState {
         };
         let scoped = bsl_metadata::ScopedFs::new(&self.source_exclusions);
         let source_roots = project.source_roots();
+        let resolved_source_roots = project_model::resolve_root_paths(&source_roots);
         let mut paths_out = Vec::new();
         let raw_root = project
             .config
@@ -615,14 +633,22 @@ impl GlobalState {
             for rel in ["src/cfe", "cfe", "Расширения"] {
                 let container = root.join(rel);
                 if container.is_dir()
-                    && !source_roots.iter().any(|r| container.starts_with(r))
+                    && !project_model::is_path_covered_by_roots(
+                        &container,
+                        &source_roots,
+                        &resolved_source_roots,
+                    )
                     && !self.source_exclusions.is_excluded_resolved(&container)
                 {
                     if let Ok(entries) = std::fs::read_dir(&container) {
                         for entry in entries.flatten() {
                             let child = entry.path();
                             if child.is_dir()
-                                && !source_roots.iter().any(|r| child.starts_with(r))
+                                && !project_model::is_path_covered_by_roots(
+                                    &child,
+                                    &source_roots,
+                                    &resolved_source_roots,
+                                )
                                 && !self.source_exclusions.is_excluded_resolved(&child)
                             {
                                 priority_container_children.push(child);
@@ -638,14 +664,23 @@ impl GlobalState {
             .chain(src_normalized_parents)
             .chain(priority_container_children)
         {
-            if !source_roots.iter().any(|r| candidate_raw.starts_with(r)) {
-                let src_dir = bsl_conventions::find_child_ci_in(&scoped, &candidate_raw, "src")
-                    .unwrap_or_else(|| candidate_raw.join("src"));
+            if !project_model::is_path_covered_by_roots(
+                &candidate_raw,
+                &source_roots,
+                &resolved_source_roots,
+            ) {
+                let src_dir =
+                    bsl_conventions::find_stored_child_ci_in(&scoped, &candidate_raw, "src")
+                        .unwrap_or_else(|| candidate_raw.join("src"));
                 for probe_root in [candidate_raw, src_dir] {
-                    if source_roots.iter().any(|r| probe_root.starts_with(r)) {
+                    if project_model::is_path_covered_by_roots(
+                        &probe_root,
+                        &source_roots,
+                        &resolved_source_roots,
+                    ) {
                         continue;
                     }
-                    let direct_xml = bsl_conventions::find_child_ci_in(
+                    let direct_xml = bsl_conventions::find_stored_child_ci_in(
                         &scoped,
                         &probe_root,
                         bsl_conventions::ConventionalName::ConfigurationXml.canonical(),
@@ -655,7 +690,7 @@ impl GlobalState {
                             .join(bsl_conventions::ConventionalName::ConfigurationXml.canonical())
                     });
                     paths_out.push(direct_xml);
-                    let cfg_dir = bsl_conventions::find_child_ci_in(
+                    let cfg_dir = bsl_conventions::find_stored_child_ci_in(
                         &scoped,
                         &probe_root,
                         bsl_conventions::ConventionalName::Configuration.canonical(),
@@ -664,7 +699,7 @@ impl GlobalState {
                         probe_root
                             .join(bsl_conventions::ConventionalName::Configuration.canonical())
                     });
-                    let direct_mdo = bsl_conventions::find_child_ci_in(
+                    let direct_mdo = bsl_conventions::find_stored_child_ci_in(
                         &scoped,
                         &cfg_dir,
                         bsl_conventions::ConventionalName::ConfigurationMdo.canonical(),
@@ -680,9 +715,17 @@ impl GlobalState {
         paths_out.extend(project.edt_sibling_manifest_watch_paths());
         paths_out.extend(project.edt_sibling_descriptor_watch_paths());
         paths_out.extend(project.external_container_descriptor_watch_paths());
+        // Check the containing directory rather than resolving a final-component file
+        // symlink: replacing a symlink whose target lies inside `source_roots` still
+        // mutates its outside parent directory and requires a WatchOnly watch.
         paths_out.retain(|path| {
-            !source_roots.iter().any(|r| path.starts_with(r))
-                && !self.source_exclusions.is_excluded_resolved(path)
+            !path.parent().is_some_and(|parent| {
+                project_model::is_path_covered_by_roots(
+                    parent,
+                    &source_roots,
+                    &resolved_source_roots,
+                )
+            }) && !self.source_exclusions.is_excluded_resolved(path)
         });
         paths_out.sort();
         paths_out.dedup();
@@ -4592,6 +4635,301 @@ mod compatibility_mode_tests {
                     .path_for_file(&alias_fid)
                     .is_none(),
                 "retargeted ProtectedBinary symlink becoming colliding EDT must leave BSL_SOURCE_ROOT"
+            );
+        }
+    }
+
+    #[test]
+    fn watch_only_config_deduplicates_stored_src_and_respects_source_root_casing() {
+        #[derive(Debug)]
+        struct RecordingLoader(std::sync::mpsc::Sender<vfs::loader::Config>);
+        impl vfs::loader::Handle for RecordingLoader {
+            fn spawn(_sender: vfs::loader::Sender) -> Self
+            where
+                Self: Sized,
+            {
+                unreachable!("injected via with_loader")
+            }
+            fn set_config(&mut self, config: vfs::loader::Config) {
+                let _ = self.0.send(config);
+            }
+            fn set_watch_only_files(&mut self, _files: Vec<paths::AbsPathBuf>) {}
+            fn invalidate(&mut self, _path: paths::AbsPathBuf) {}
+            fn load_sync(&mut self, _path: &paths::AbsPath) -> Option<Vec<u8>> {
+                None
+            }
+        }
+
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("cf")).unwrap();
+        std::fs::write(root.join("cf/Configuration.xml"), "<Configuration/>").unwrap();
+        std::fs::create_dir_all(root.join("SRC")).unwrap();
+        std::fs::create_dir_all(root.join("P/SRC")).unwrap();
+        std::fs::write(root.join("P/SRC/Configuration.xml"), "<Configuration/>").unwrap();
+        let ext_path = if root.join("P/src").is_dir() { "P/src" } else { "P/SRC" };
+        std::fs::write(
+            root.join("bsl-analyzer.toml"),
+            format!(
+                "[source]\nroot = \"cf\"\nextensions = [{{ name = \"E\", path = \"{ext_path}\", scope = \"InfoBase\" }}]\n"
+            ),
+        )
+        .unwrap();
+
+        let (configs_tx, configs_rx) = std::sync::mpsc::channel();
+        let (sender, _receiver) = crossbeam_channel::unbounded();
+        let (_loader_tx, loader_receiver) = crossbeam_channel::bounded(4);
+        let mut state = GlobalState::with_loader(
+            sender,
+            Box::new(RecordingLoader(configs_tx)),
+            loader_receiver,
+        );
+        state.init_empty_source_root();
+        state.set_workspace_root(root.to_path_buf()).unwrap();
+
+        let config = configs_rx.try_recv().expect("initial loader config");
+        let watch_dirs: Vec<PathBuf> = config
+            .load
+            .iter()
+            .flat_map(|entry| match entry {
+                vfs::loader::Entry::WatchOnlyDirs(dirs) => {
+                    dirs.iter().map(|p| PathBuf::from(p.as_str())).collect::<Vec<_>>()
+                }
+                _ => Vec::new(),
+            })
+            .collect();
+        let watch_files: Vec<PathBuf> = config
+            .load
+            .iter()
+            .flat_map(|entry| match entry {
+                vfs::loader::Entry::WatchOnlyFiles(files) => {
+                    files.iter().map(|p| PathBuf::from(p.as_str())).collect::<Vec<_>>()
+                }
+                _ => Vec::new(),
+            })
+            .collect();
+
+        let stored_src = root.join("SRC");
+        let lower_src = root.join("src");
+        assert_eq!(
+            watch_dirs.iter().filter(|d| **d == stored_src).count(),
+            1,
+            "stored root SRC must be watched once: {watch_dirs:?}"
+        );
+        assert!(
+            !watch_dirs.contains(&lower_src),
+            "canonical lowercase src must not duplicate stored SRC: {watch_dirs:?}"
+        );
+        assert!(
+            !watch_files.contains(&root.join("P/SRC/Configuration.xml")),
+            "already-loaded extension descriptor must not leak into WatchOnlyFiles: {watch_files:?}"
+        );
+
+        #[cfg(unix)]
+        {
+            let alias = root.join("P/alias_src");
+            std::os::unix::fs::symlink(root.join("P/SRC"), &alias).unwrap();
+            let source_roots = vec![alias];
+            let resolved = project_model::resolve_root_paths(&source_roots);
+            assert!(
+                project_model::is_path_covered_by_roots(
+                    &root.join("P/SRC/Configuration.xml"),
+                    &source_roots,
+                    &resolved
+                ),
+                "resolved source root must cover paths under its canonical target"
+            );
+
+            // A file symlink outside `source_roots` pointing inside `source_roots` must
+            // remain watched so replacing the symlink in its own directory is observed.
+            let sym_dir = stdx::test_temp::tempdir().unwrap();
+            let sym_root = sym_dir.path();
+            std::fs::create_dir_all(sym_root.join("erp_cf/src/Configuration")).unwrap();
+            let cfg_mdo = r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>ERP</name></mdclass:Configuration>"#;
+            std::fs::write(sym_root.join("erp_cf/src/Configuration/Configuration.mdo"), cfg_mdo)
+                .unwrap();
+            let target_pmf = sym_root.join("erp_cf/src/base.txt");
+            std::fs::write(&target_pmf, "Base-Project: erp_cf\n").unwrap();
+            std::fs::create_dir_all(sym_root.join("ext/DT-INF")).unwrap();
+            let pmf_link = sym_root.join("ext/DT-INF/PROJECT.PMF");
+            std::os::unix::fs::symlink(&target_pmf, &pmf_link).unwrap();
+            std::fs::write(sym_root.join("bsl-analyzer.toml"), "[source]\nroot = \"erp_cf\"\n")
+                .unwrap();
+            let (tx_sym, _rx_sym) = crossbeam_channel::unbounded();
+            let (cfg_tx_sym, _cfg_rx_sym) = std::sync::mpsc::channel();
+            let (_l_tx_sym, l_rx_sym) = crossbeam_channel::bounded(4);
+            let mut st_sym =
+                GlobalState::with_loader(tx_sym, Box::new(RecordingLoader(cfg_tx_sym)), l_rx_sym);
+            st_sym.init_empty_source_root();
+            st_sym.set_workspace_root(sym_root.to_path_buf()).unwrap();
+            assert!(
+                st_sym.topology_watch_only_paths().contains(&pmf_link),
+                "symlinked PROJECT.PMF pointing inside source_roots must stay in WatchOnlyFiles"
+            );
+
+            // A symlink `src -> cfe` must not deduplicate away the `cfe` priority
+            // container directory whose name `vfs-notify` keys on.
+            let cfe_dir = stdx::test_temp::tempdir().unwrap();
+            let cfe_root = cfe_dir.path();
+            std::fs::create_dir_all(cfe_root.join("cf")).unwrap();
+            std::fs::write(cfe_root.join("cf/Configuration.xml"), "<Configuration/>").unwrap();
+            std::fs::create_dir_all(cfe_root.join("cfe")).unwrap();
+            std::os::unix::fs::symlink(cfe_root.join("cfe"), cfe_root.join("src")).unwrap();
+            std::fs::write(
+                cfe_root.join("bsl-analyzer.toml"),
+                "[source]\nroot = \"cf\"\nexternals = []\n",
+            )
+            .unwrap();
+            let (tx_cfe, _rx_cfe) = crossbeam_channel::unbounded();
+            let (cfg_tx_cfe, cfg_rx_cfe) = std::sync::mpsc::channel();
+            let (_l_tx_cfe, l_rx_cfe) = crossbeam_channel::bounded(4);
+            let mut st_cfe =
+                GlobalState::with_loader(tx_cfe, Box::new(RecordingLoader(cfg_tx_cfe)), l_rx_cfe);
+            st_cfe.init_empty_source_root();
+            st_cfe.set_workspace_root(cfe_root.to_path_buf()).unwrap();
+            let cfe_cfg = cfg_rx_cfe.try_recv().expect("cfe loader config");
+            let cfe_watch_dirs: Vec<PathBuf> = cfe_cfg
+                .load
+                .iter()
+                .flat_map(|entry| match entry {
+                    vfs::loader::Entry::WatchOnlyDirs(dirs) => {
+                        dirs.iter().map(|p| PathBuf::from(p.as_str())).collect::<Vec<_>>()
+                    }
+                    _ => Vec::new(),
+                })
+                .collect();
+            assert!(
+                cfe_watch_dirs.contains(&cfe_root.join("cfe")),
+                "symlink src -> cfe must not drop cfe from WatchOnlyDirs: {cfe_watch_dirs:?}"
+            );
+
+            // A symlink `epf/P -> ../erf/P` shares its final name and depth, but has a
+            // different parent and must not deduplicate away `erf/P`.
+            let ext_sym_dir = stdx::test_temp::tempdir().unwrap();
+            let ext_sym_root = ext_sym_dir.path();
+            std::fs::create_dir_all(ext_sym_root.join("cf")).unwrap();
+            std::fs::write(ext_sym_root.join("cf/Configuration.xml"), "<Configuration/>").unwrap();
+            std::fs::create_dir_all(ext_sym_root.join("epf")).unwrap();
+            std::fs::create_dir_all(ext_sym_root.join("erf/P")).unwrap();
+            std::os::unix::fs::symlink("../erf/P", ext_sym_root.join("epf/P")).unwrap();
+            std::fs::write(
+                ext_sym_root.join("bsl-analyzer.toml"),
+                "[source]\nroot = \"cf\"\nextensions = []\n",
+            )
+            .unwrap();
+            let (tx_ext_sym, _rx_ext_sym) = crossbeam_channel::unbounded();
+            let (cfg_tx_ext_sym, cfg_rx_ext_sym) = std::sync::mpsc::channel();
+            let (_l_tx_ext_sym, l_rx_ext_sym) = crossbeam_channel::bounded(4);
+            let mut st_ext_sym = GlobalState::with_loader(
+                tx_ext_sym,
+                Box::new(RecordingLoader(cfg_tx_ext_sym)),
+                l_rx_ext_sym,
+            );
+            st_ext_sym.init_empty_source_root();
+            st_ext_sym.set_workspace_root(ext_sym_root.to_path_buf()).unwrap();
+            let ext_sym_cfg = cfg_rx_ext_sym.try_recv().expect("ext_sym loader config");
+            let ext_sym_watch_dirs: Vec<PathBuf> = ext_sym_cfg
+                .load
+                .iter()
+                .flat_map(|entry| match entry {
+                    vfs::loader::Entry::WatchOnlyDirs(dirs) => {
+                        dirs.iter().map(|p| PathBuf::from(p.as_str())).collect::<Vec<_>>()
+                    }
+                    _ => Vec::new(),
+                })
+                .collect();
+            assert!(
+                ext_sym_watch_dirs.contains(&ext_sym_root.join("epf/P"))
+                    && ext_sym_watch_dirs.contains(&ext_sym_root.join("erf/P")),
+                "symlink epf/P -> ../erf/P must keep both parents in WatchOnlyDirs: {ext_sym_watch_dirs:?}"
+            );
+        }
+
+        // When `root = "src/cf"` lives under stored `SRC/cf`, the EDT sibling search
+        // parent (`src`) must deduplicate against stored `SRC` in WatchOnlyDirs.
+        let nested_dir = stdx::test_temp::tempdir().unwrap();
+        let nested_root = nested_dir.path();
+        std::fs::create_dir_all(nested_root.join("SRC/cf")).unwrap();
+        std::fs::write(nested_root.join("SRC/cf/Configuration.xml"), "<Configuration/>").unwrap();
+        let nested_cfg_root = if nested_root.join("src/cf").is_dir() { "src/cf" } else { "SRC/cf" };
+        std::fs::write(
+            nested_root.join("bsl-analyzer.toml"),
+            format!("[source]\nroot = \"{nested_cfg_root}\"\nexternals = []\n"),
+        )
+        .unwrap();
+        let (nested_cfg_tx, nested_cfg_rx) = std::sync::mpsc::channel();
+        let (nested_tx, _nested_rx) = crossbeam_channel::unbounded();
+        let (_nested_l_tx, nested_l_rx) = crossbeam_channel::bounded(4);
+        let mut nested_state = GlobalState::with_loader(
+            nested_tx,
+            Box::new(RecordingLoader(nested_cfg_tx)),
+            nested_l_rx,
+        );
+        nested_state.init_empty_source_root();
+        nested_state.set_workspace_root(nested_root.to_path_buf()).unwrap();
+        let nested_cfg = nested_cfg_rx.try_recv().expect("nested loader config");
+        let nested_watch_dirs: Vec<PathBuf> = nested_cfg
+            .load
+            .iter()
+            .flat_map(|entry| match entry {
+                vfs::loader::Entry::WatchOnlyDirs(dirs) => {
+                    dirs.iter().map(|p| PathBuf::from(p.as_str())).collect::<Vec<_>>()
+                }
+                _ => Vec::new(),
+            })
+            .collect();
+        assert_eq!(
+            nested_watch_dirs.iter().filter(|d| **d == nested_root.join("SRC")).count(),
+            1,
+            "stored SRC must appear once when also an EDT sibling search parent: {nested_watch_dirs:?}"
+        );
+        assert!(
+            !nested_watch_dirs.contains(&nested_root.join("src")),
+            "lowercase src from sibling search parent must not duplicate stored SRC: {nested_watch_dirs:?}"
+        );
+
+        // Creating priority container `SRC/cfe` under stored `SRC` must trigger topology
+        // reload through `process_watch_only` on case-insensitive volumes.
+        if root.join("src").is_dir() {
+            let prio_dir = stdx::test_temp::tempdir().unwrap();
+            let prio_root = prio_dir.path();
+            std::fs::create_dir_all(prio_root.join("SRC")).unwrap();
+            std::fs::create_dir_all(prio_root.join("cf")).unwrap();
+            std::fs::write(prio_root.join("cf/Configuration.xml"), "<Configuration/>").unwrap();
+            std::fs::create_dir_all(prio_root.join("cfe/E")).unwrap();
+            std::fs::write(
+                prio_root.join("cfe/E/Configuration.xml"),
+                "<MetaDataObject><Configuration><Properties><Name>E</Name><ConfigurationExtensionPurpose>AddOn</ConfigurationExtensionPurpose></Properties></Configuration></MetaDataObject>",
+            )
+            .unwrap();
+            std::fs::write(
+                prio_root.join("bsl-analyzer.toml"),
+                "[source]\nroot = \"cf\"\nexternals = []\n",
+            )
+            .unwrap();
+            let (prio_cfg_tx, _prio_cfg_rx) = std::sync::mpsc::channel();
+            let (prio_tx, _prio_rx) = crossbeam_channel::unbounded();
+            let (_prio_l_tx, prio_l_rx) = crossbeam_channel::bounded(4);
+            let mut prio_state = GlobalState::with_loader(
+                prio_tx,
+                Box::new(RecordingLoader(prio_cfg_tx)),
+                prio_l_rx,
+            );
+            prio_state.init_empty_source_root();
+            prio_state.set_workspace_root(prio_root.to_path_buf()).unwrap();
+            prio_state.vfs_done = true;
+            assert_eq!(prio_state.project.as_ref().unwrap().extension_paths().len(), 1);
+            let created = prio_root.join("SRC/cfe");
+            std::fs::create_dir_all(&created).unwrap();
+            crate::server::process_watch_only(
+                &mut prio_state,
+                vec![paths::AbsPathBuf::assert_utf8(created)],
+            )
+            .unwrap();
+            assert_eq!(
+                prio_state.project.as_ref().unwrap().extension_paths().len(),
+                0,
+                "creating SRC/cfe must trigger live priority-container reload"
             );
         }
     }

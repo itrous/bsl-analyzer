@@ -1088,6 +1088,7 @@ jobs:
             g1_origin_guard_
             own_staging_preserves_destination_creation_time_before_checkpoint_and_replace
             resolve_subsystem_for_file_matches_merged_visible_configuration
+            watch_only_config_deduplicates_stored_src_and_respects_source_root_casing
           )
           run_tests -p bsl-analyzer --test shared_workspace_backend
           run_tests -p bsl-analyzer --test shared_workspace_backpressure
@@ -1234,7 +1235,7 @@ jobs:
             done
             return "$missing"
           }
-          run_tests -p project-model -- partitioned_baseline_path_security
+          run_tests -p project-model -- partitioned_baseline_path_security edt_sibling_watch_paths_preserve_on_disk_casing edt_externals_support_declared_container_sibling_and_standalone_layouts
           run_tests -p ide -- selective_loader_rejects_unsafe_enabled_paths_and_links
       - name: Shared workspace host
         shell: bash

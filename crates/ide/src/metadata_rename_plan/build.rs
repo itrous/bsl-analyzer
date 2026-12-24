@@ -389,6 +389,10 @@ fn destination_name_conflicts(
         Err(MetadataIdentityError::MissingDeclaration) => {}
         Err(reason) => return Err(reason),
     }
+    if destination.members.last().is_some_and(|member| member.kind == "EnumValue") {
+        return Ok(stdx::case::eq_ignore_case(&plan.new_name, "ПустаяСсылка")
+            || stdx::case::eq_ignore_case(&plan.new_name, "EmptyRef"));
+    }
     if !destination.members.last().is_some_and(|member| {
         matches!(member.kind.as_str(), "Attribute" | "Dimension" | "Resource" | "TabularSection")
     }) {
