@@ -1512,6 +1512,10 @@ struct HubInner {
     /// dropped, so the hub thread must trigger a reconcile. Non-locking, so the
     /// callback never blocks.
     channel_overflow: AtomicBool,
+    /// Set when an arriving directory walk pruned an entry through an ephemeral
+    /// live-scope exclusion not yet reflected in `scope`, so removing or moving that
+    /// soft-exclusion link later notifies subscribers to rescan even after an early ack.
+    narrowed_soft_exclusion: AtomicBool,
     /// Set when events were deferred across a disk transaction or dropped on
     /// overflow/rescan so the next `coverage_tick` reconciles watches and re-discovers
     /// symlink doors under standing recursive roots.
@@ -1628,6 +1632,33 @@ impl HubInner {
         Scope::from_targets_scoped(targets, &self.excluded, &self.user_excluded())
     }
 
+    /// Like [`Self::scope_from`], while keeping `[source].exclude` alias bindings for any
+    /// still-declared recursive root that is transiently absent on disk (without adding it
+    /// as a synthetic scan root or carving out soft exclusions).
+    fn scope_from_with_absent_aliases(
+        &self,
+        targets: &ResolvedTargets,
+        last_known_canonical: &HashMap<PathBuf, PathBuf>,
+    ) -> Scope {
+        let mut alias_pairs = Vec::new();
+        for target in targets.as_slice().iter().filter(|t| t.recursive) {
+            if !target.path.exists() {
+                if let Some(prev_canonical) = last_known_canonical.get(&target.path) {
+                    if *prev_canonical != target.path {
+                        alias_pairs.push((prev_canonical.clone(), target.path.clone()));
+                        alias_pairs.push((target.path.clone(), prev_canonical.clone()));
+                    }
+                }
+            }
+        }
+        let user_excluded = if alias_pairs.is_empty() {
+            self.user_excluded()
+        } else {
+            self.user_excluded().with_root_aliases(&alias_pairs)
+        };
+        Scope::from_targets_scoped(targets, &self.excluded, &user_excluded)
+    }
+
     fn user_excluded(&self) -> ExcludedPaths {
         self.user_excluded.read().unwrap_or_else(PoisonError::into_inner).clone()
     }
@@ -1696,7 +1727,7 @@ impl HubInner {
         // in its own right, and nothing in notify's contract ties it to one kind.
         // Inotify raises it without a path; FSEvents attaches one, commonly the
         // workspace directory, which in a nested layout lies outside every scan root.
-        let rescan_moved_generation = if event.need_rescan() {
+        let mut rescan_moved_generation = if event.need_rescan() {
             let mut acc = self.lock_acc();
             let before = acc.generation;
             acc.enter_rescan(false, DegradeReason::UnknownEvent);
@@ -1710,6 +1741,27 @@ impl HubInner {
             EventKind::Create(_) | EventKind::Modify(notify::event::ModifyKind::Name(_))
         );
         let scope = self.scope();
+        if matches!(
+            event.kind,
+            EventKind::Remove(_) | EventKind::Modify(notify::event::ModifyKind::Name(_))
+        ) && self.narrowed_soft_exclusion.load(Ordering::Acquire)
+            && event.paths.iter().any(|path| {
+                self.excluded
+                    .iter()
+                    .any(|ex| path == ex || entry_arrival_path(path) == entry_arrival_path(ex))
+            })
+        {
+            let still_narrowed = self.excluded.iter().any(|ex| {
+                let resolved = resolve_as_far_as_it_goes(ex);
+                resolved != entry_arrival_path(ex) && !scope.is_excluded(&resolved)
+            });
+            if !still_narrowed {
+                self.narrowed_soft_exclusion.store(false, Ordering::Release);
+            }
+            if self.lock_acc().enter_rescan_for_listeners(DegradeReason::Rearmed) {
+                rescan_moved_generation = true;
+            }
+        }
         for path in event.paths.iter().filter(|path| scope.is_excluded(path)) {
             self.note_excluded(path);
         }
@@ -2186,12 +2238,15 @@ impl HubInner {
                     }
                 }
                 if !records.is_empty() || pruned_beyond_published_scope {
+                    if pruned_beyond_published_scope {
+                        self.narrowed_soft_exclusion.store(true, Ordering::Release);
+                    }
                     let mut acc = self.lock_acc();
                     for (canonical, raw, kind) in records {
                         acc.record(canonical, raw, kind);
                     }
                     if pruned_beyond_published_scope {
-                        acc.enter_rescan(false, DegradeReason::Rearmed);
+                        acc.enter_rescan_for_listeners(DegradeReason::Rearmed);
                     }
                 }
             }
@@ -3429,6 +3484,7 @@ impl HubInner {
             notifications: AtomicU64::new(0),
             watching: AtomicBool::new(false),
             channel_overflow: AtomicBool::new(false),
+            narrowed_soft_exclusion: AtomicBool::new(false),
             watches_reconcile_needed: AtomicBool::new(false),
             watched_roots: Mutex::new(Vec::new()),
             // A starting value only; the hub thread re-derives it right before
@@ -6305,6 +6361,8 @@ fn run_hub_thread(
     // tree the watcher ended up on, so a retarget racing the arming pass would read as
     // agreement forever; taken before, the same race costs one extra re-arm.
     let mut snapshot = snapshot_of(&declared, &Snapshot::new());
+    let mut last_known_canonical: HashMap<PathBuf, PathBuf> = HashMap::new();
+    record_known_canonicals(&mut last_known_canonical, &declared, &snapshot);
     if let Some(before_arm) = before_arm {
         before_arm();
     }
@@ -6370,6 +6428,7 @@ fn run_hub_thread(
                 &mut armed,
                 &declared,
                 &mut snapshot,
+                &mut last_known_canonical,
                 &mut declared_needs_rearm,
             );
             due = Instant::now() + inner.tick_period;
@@ -6573,6 +6632,7 @@ fn run_hub_thread(
                     &mut armed,
                     &declared,
                     &snapshot,
+                    &last_known_canonical,
                     user_excluded,
                 );
                 let _ = ack.try_send(covered);
@@ -6609,6 +6669,7 @@ fn run_hub_thread(
                     &mut armed,
                     &mut declared,
                     &mut snapshot,
+                    &mut last_known_canonical,
                     targets,
                 );
                 // `try_send`, not `send`: the requester may have timed out and
@@ -6623,6 +6684,7 @@ fn run_hub_thread(
                     &mut armed,
                     &declared,
                     &mut snapshot,
+                    &mut last_known_canonical,
                     &mut declared_needs_rearm,
                 );
                 due = Instant::now() + inner.tick_period;
@@ -6641,12 +6703,26 @@ fn run_hub_thread(
 /// kept ancestor, so any per-target sequence has to rebuild the guarantees
 /// `apply_rearm` already provides by arming additions before removals and defensively
 /// re-watching everything it keeps.
+fn record_known_canonicals(
+    known: &mut HashMap<PathBuf, PathBuf>,
+    declared: &[WatchTarget],
+    snapshot: &Snapshot,
+) {
+    known.retain(|path, _| declared.iter().any(|t| t.recursive && t.path == *path));
+    for target in declared.iter().filter(|t| t.recursive) {
+        if let Some(Fingerprint::Present { canonical, .. }) = snapshot.get(&target.path) {
+            known.insert(target.path.clone(), canonical.clone());
+        }
+    }
+}
+
 fn coverage_tick(
     inner: &Arc<HubInner>,
     watcher: &mut Watch,
     armed: &mut Vec<ArmedTarget>,
     declared: &[WatchTarget],
     snapshot: &mut Snapshot,
+    last_known_canonical: &mut HashMap<PathBuf, PathBuf>,
     declared_needs_rearm: &mut bool,
 ) {
     let Ok(_disk_read) = inner.disk_gate.try_read() else { return };
@@ -6689,10 +6765,17 @@ fn coverage_tick(
     // over a path that no longer exists. Nothing else drifts: when the check says the
     // cover did not move, every fingerprint inside it is equal by definition.
     *snapshot = current;
+    record_known_canonicals(last_known_canonical, declared, snapshot);
     if moved {
         // Already absolute, so placing them again cannot move them; going through the
         // one constructor keeps that the only way a target reaches the watcher.
-        apply_rearm(inner, watcher, armed, ResolvedTargets::here(declared.to_vec()));
+        apply_rearm(
+            inner,
+            watcher,
+            armed,
+            ResolvedTargets::here(declared.to_vec()),
+            last_known_canonical,
+        );
         // Counted AFTER the watch is in place, for the same reason as the tick below:
         // a test that waits for this counter and then makes a one-shot change would
         // otherwise make it inside the window where the new target is not armed yet.
@@ -6778,6 +6861,7 @@ fn apply_declaration(
     armed: &mut Vec<ArmedTarget>,
     declared: &mut Vec<WatchTarget>,
     snapshot: &mut Snapshot,
+    last_known_canonical: &mut HashMap<PathBuf, PathBuf>,
     targets: Vec<WatchTarget>,
 ) -> bool {
     let resolved = ResolvedTargets::here(targets);
@@ -6799,11 +6883,12 @@ fn apply_declaration(
         || cover_differs_from_armed(&cover_from_snapshot(&next, &current), armed);
     *snapshot = current;
     *declared = next;
-    inner.set_scope(inner.scope_from(&resolved));
+    record_known_canonicals(last_known_canonical, declared, snapshot);
+    inner.set_scope(inner.scope_from_with_absent_aliases(&resolved, last_known_canonical));
     if moved {
         // Denies coverage on an unplaced target itself, so the branch below is the only
         // one left without that report.
-        apply_rearm(inner, watcher, armed, resolved);
+        apply_rearm(inner, watcher, armed, resolved, last_known_canonical);
         inner.rearms.fetch_add(1, Ordering::Relaxed);
     } else {
         if !resolved.is_complete() || !declared_coverage(declared, true, armed) {
@@ -6899,12 +6984,13 @@ fn apply_rescope(
     armed: &mut Vec<ArmedTarget>,
     declared: &[WatchTarget],
     snapshot: &Snapshot,
+    last_known_canonical: &HashMap<PathBuf, PathBuf>,
     user_excluded: ExcludedPaths,
 ) -> bool {
     *inner.user_excluded.write().unwrap_or_else(PoisonError::into_inner) = user_excluded;
     let resolved = ResolvedTargets::here(declared.to_vec());
     let placed = resolved.is_complete();
-    let scope = inner.scope_from(&resolved);
+    let scope = inner.scope_from_with_absent_aliases(&resolved, last_known_canonical);
     inner.set_scope(scope.clone());
     for entry in armed.iter() {
         if let Err(error) = watcher.disarm(&entry.target().path) {
@@ -7419,6 +7505,7 @@ fn apply_rearm(
     watcher: &mut Watch,
     armed: &mut Vec<ArmedTarget>,
     new_targets: ResolvedTargets,
+    last_known_canonical: &HashMap<PathBuf, PathBuf>,
 ) -> bool {
     // Scope follows the DESIRED set, before de-duplication: a target absorbed by a
     // recursive ancestor is still part of what the hub watches for.
@@ -7435,7 +7522,7 @@ fn apply_rearm(
     // Taken once and used twice: the scope the events are filtered by, and the same
     // question asked of the watches no declaration names — a door is kept exactly while
     // the new declaration still leads to it.
-    let scope = inner.scope_from(&new_targets);
+    let scope = inner.scope_from_with_absent_aliases(&new_targets, last_known_canonical);
     inner.set_scope(scope.clone());
     let declared_targets = new_targets.as_slice().to_vec();
     let desired = dedup_targets(new_targets.into_inner());
@@ -16319,45 +16406,72 @@ mod tests {
 
         // Case 17: if an ephemeral live_scope prunes an arriving subtree that the published
         // scope did not exclude (e.g. a temporary soft-exclusion symlink removed shortly after),
-        // consumers must be notified with `rescan_required` so the new files are not lost.
+        // consumers must be notified with `rescan_required` both initially and again when the
+        // symlink is removed after an early ack — while a hub with no subscribers stays healthy.
         let (_t17, w17) = resolved_tempdir();
         let i17 = w17.join("incoming");
         let k17 = w17.join("target");
         let f17 = i17.join("M.bsl");
         std::os::unix::fs::symlink(&i17, &k17).unwrap();
+        let h17_unsub = WorkspaceChangeHub::start_manual(
+            vec![WatchTarget::recursive(w17.clone())],
+            vec![k17.clone()],
+            ExcludedPaths::default(),
+        );
         let h17 = WorkspaceChangeHub::start_manual(
-            vec![WatchTarget::recursive(w17)],
+            vec![WatchTarget::recursive(w17.clone())],
             vec![k17.clone()],
             ExcludedPaths::default(),
         );
         let c17 = h17.drain(h17.subscribe()).cursor;
         std::fs::create_dir(&i17).unwrap();
         std::fs::write(&f17, "x").unwrap();
-        h17.inner.ingest_event(Ok(Event::new(EventKind::Modify(notify::event::ModifyKind::Name(
-            notify::event::RenameMode::To,
-        )))
-        .add_path(i17)));
+        let rename_ev = || {
+            Ok(Event::new(EventKind::Modify(notify::event::ModifyKind::Name(
+                notify::event::RenameMode::To,
+            )))
+            .add_path(i17.clone()))
+        };
+        h17_unsub.inner.ingest_event(rename_ev());
+        h17.inner.ingest_event(rename_ev());
+        let first17 = h17.materialize(c17);
+        assert!(first17.rescan_required);
+        let roots17 = [w17];
+        let holes17 = [k17.clone()];
+        let scan17 = project_model::SourceSet::scan_excluding(&roots17, &holes17);
+        assert!(scan17.clean() && scan17.files.is_empty());
+        h17.acknowledge(&first17);
         std::fs::remove_file(&k17).unwrap();
-        h17.inner.ingest_event(Ok(
-            Event::new(EventKind::Remove(notify::event::RemoveKind::Any)).add_path(k17)
-        ));
+        let remove_ev = || {
+            Ok(Event::new(EventKind::Remove(notify::event::RemoveKind::Any)).add_path(k17.clone()))
+        };
+        h17_unsub.inner.ingest_event(remove_ev());
+        h17.inner.ingest_event(remove_ev());
+        assert_eq!(h17_unsub.health(), Health::Healthy);
         let b17 = h17.materialize(c17);
         assert!(
             b17.rescan_required || b17.entries.iter().any(|e| e.canonical == f17),
-            "pruning an arriving subtree beyond the published scope must request a rescan"
+            "removing a narrowing soft-exclusion symlink after an early ack must request a rescan"
         );
 
-        // Case 18: an absorbed alias disappearing on a regular coverage tick must not trigger
-        // a re-arm that strips `[source].exclude` bindings bound through that alias.
+        // Case 18: an absorbed alias disappearing on a coverage tick — even when a sibling
+        // root moves and triggers a full re-arm — must keep `[source].exclude` bindings bound
+        // through that alias.
         let (_t18, w18) = resolved_tempdir();
         let s18 = w18.join("src");
         let r18 = s18.join("real");
         let a18 = w18.join("alias");
+        let o18 = w18.join("other");
         let f18 = r18.join("private/M.bsl");
         std::fs::create_dir_all(r18.join("private")).unwrap();
         std::os::unix::fs::symlink(&r18, &a18).unwrap();
+        std::os::unix::fs::symlink(&r18, &o18).unwrap();
         let h18 = WorkspaceChangeHub::start_seamed_scoped(
-            vec![WatchTarget::recursive(s18), WatchTarget::recursive(a18.clone())],
+            vec![
+                WatchTarget::recursive(s18),
+                WatchTarget::recursive(a18.clone()),
+                WatchTarget::recursive(o18.clone()),
+            ],
             DEFAULT_CAPACITY,
             Duration::from_secs(3600),
             false,
@@ -16371,6 +16485,8 @@ mod tests {
         assert!(h18.wait_until_watching());
         assert!(!h18.inner.scope().may_record(&f18));
         std::fs::remove_file(&a18).unwrap();
+        std::fs::remove_file(&o18).unwrap();
+        std::os::unix::fs::symlink(r18.join("private"), &o18).unwrap();
         assert!(h18.tick_now());
         std::os::unix::fs::symlink(&r18, &a18).unwrap();
         let c18 = h18.drain(h18.subscribe()).cursor;
@@ -16380,7 +16496,7 @@ mod tests {
         ));
         assert!(
             !h18.materialize(c18).entries.iter().any(|e| e.canonical == f18),
-            "transient absence of an absorbed alias across a tick must keep its user exclusions"
+            "transient absence of an absorbed alias across a re-arm must keep its user exclusions"
         );
         h18.shutdown();
     }
