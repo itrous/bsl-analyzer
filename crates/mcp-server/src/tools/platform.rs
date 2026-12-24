@@ -972,6 +972,7 @@ fn syntax_help_result(
     item: SyntaxHelpItem,
     max_output_tokens: usize,
 ) -> Result<CallToolResult, McpError> {
+    let refusal = CardRefusal::new(&item);
     let mut body = serde_json::to_value(SyntaxHelpResponse::Card {
         schema_version: SyntaxHelpSchemaVersion::V2,
         item,
@@ -988,8 +989,8 @@ fn syntax_help_result(
     body["text_truncated"] = json!(text_truncated);
     let budget_exhausted = fit_card_to_budget(&mut body, max_output_tokens, text.len());
     body["budget_exhausted"] = json!(budget_exhausted);
-    if text.len() + serialized_bytes(&body) > max_output_tokens.saturating_mul(4) {
-        text.clear();
+    let ceiling = max_output_tokens.saturating_mul(4);
+    if text.len() + serialized_bytes(&body) > ceiling {
         body = serde_json::to_value(SyntaxHelpResponse::BudgetExhausted {
             schema_version: SyntaxHelpSchemaVersion::V2,
             status: SyntaxHelpBudgetStatus::BudgetExhausted,
@@ -997,8 +998,134 @@ fn syntax_help_result(
             budget_hint: "increase max_output_tokens or request one exact reference_id".to_owned(),
         })
         .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+        text = refusal.text(ceiling.saturating_sub(serialized_bytes(&body)));
     }
     Ok(structured_with_text(text, body))
+}
+
+/// What the text says when the card does not fit the budget. An empty text reads as
+/// "there is no such help", so it names what was found and the call that fits.
+struct CardRefusal {
+    message: String,
+    /// The types whose cards were asked for at once, by the names `type_name` accepts.
+    owners: Vec<String>,
+}
+
+impl CardRefusal {
+    /// The one text that ignores the budget: with less room there is nothing shorter to say.
+    const FLOOR: &str = "Повысьте max_output_tokens";
+
+    fn new(item: &SyntaxHelpItem) -> Self {
+        const RAISE: &str = "не помещается в max_output_tokens. Повысьте бюджет";
+        let whole = |title: String| Self {
+            message: format!("Карточка {title} {RAISE}.\n"),
+            owners: Vec::new(),
+        };
+        match item {
+            SyntaxHelpItem::Method { matches } => match matches.as_slice() {
+                [method] => whole(callable_title(method)),
+                methods => {
+                    let name = shared_name(methods).unwrap_or_default();
+                    Self {
+                        message: format!(
+                            "Метод {name} найден у нескольких типов ({}), в бюджет не помещается. \
+                             Уточните: name=\"{name}\", type_name=\"ИмяТипа\".\n",
+                            methods.len()
+                        ),
+                        owners: methods.iter().filter_map(owner_lookup_name).collect(),
+                    }
+                }
+            },
+            SyntaxHelpItem::Type { name, methods, .. } => {
+                let name = display_type_name(name);
+                if methods.is_empty() {
+                    return whole(name);
+                }
+                Self {
+                    message: format!(
+                        "Карточка {name} {RAISE} или запросите один метод: name=\"ИмяМетода\", \
+                         type_name=\"{name}\".\n"
+                    ),
+                    owners: Vec::new(),
+                }
+            }
+            SyntaxHelpItem::Constructor { constructor } => {
+                let created = constructor.owner_type.as_deref().unwrap_or_default();
+                whole(format!("конструктора {}", display_type_name(created)))
+            }
+            SyntaxHelpItem::GlobalFunction { function } => whole(callable_title(function)),
+            SyntaxHelpItem::Keyword { name, .. } => whole(name.clone()),
+            SyntaxHelpItem::Property { name, owner_type, .. } => {
+                whole(member_title(owner_type.as_deref(), name))
+            }
+        }
+    }
+
+    fn text(&self, budget_bytes: usize) -> String {
+        if self.message.len() > budget_bytes {
+            return Self::FLOOR.to_owned();
+        }
+        let mut text = self.message.clone();
+        let listing = self.owners.iter().fold(String::new(), |mut listing, owner| {
+            let _ = writeln!(listing, "- {owner}");
+            listing
+        });
+        if text.len() + listing.len() <= budget_bytes {
+            text.push_str(&listing);
+            return text;
+        }
+        let total = self.owners.len();
+        let mut shown = 0;
+        let mut fitting = None;
+        for owner in &self.owners {
+            let _ = writeln!(text, "- {owner}");
+            shown += 1;
+            let note = format!("-- показаны типы: {shown} из {total}; повысьте бюджет --\n");
+            if text.len() + note.len() > budget_bytes {
+                break;
+            }
+            fitting = Some((text.len(), note));
+        }
+        match fitting {
+            Some((end, note)) => {
+                text.truncate(end);
+                text.push_str(&note);
+                text
+            }
+            None => self.message.clone(),
+        }
+    }
+}
+
+/// The name that opens every one of the methods found together: one English name covers
+/// several Russian ones (`Get` is `Получить` on most types and `Выбрать` on a few).
+fn shared_name(methods: &[SyntaxCallable]) -> Option<&str> {
+    let first = methods.first()?;
+    if methods.iter().all(|method| method.name == first.name) {
+        return Some(&first.name);
+    }
+    first.english_name.as_deref()
+}
+
+fn callable_title(callable: &SyntaxCallable) -> String {
+    member_title(callable.owner_type.as_deref(), &callable.name)
+}
+
+fn member_title(owner: Option<&str>, name: &str) -> String {
+    owner.map_or_else(|| name.to_owned(), |owner| format!("{owner}.{name}"))
+}
+
+/// The owner by its Russian name where the catalog has one: the catalog keys methods by the
+/// English name, while the code the answer is for is mostly written in Russian.
+fn owner_lookup_name(method: &SyntaxCallable) -> Option<String> {
+    let owner = method.owner_type.as_deref()?;
+    let platform = PlatformDataInner::instance();
+    let named = platform.get_type(&catalog_type_name(owner));
+    let russian = named.map(|named| &named.name).filter(|name| {
+        let found = platform.get_method(name, &method.name);
+        found.is_some_and(|found| display_type_name(&found.type_name) == owner)
+    });
+    Some(russian.map_or_else(|| owner.to_owned(), |name| display_type_name(name)))
 }
 
 fn syntax_help_not_found(
@@ -1392,6 +1519,11 @@ fn method_card(
 /// HTML-escaped (`AccountingRegisterRecordSet.&lt;Accounting register name&gt;`).
 fn display_type_name(type_name: &str) -> String {
     type_name.replace("&lt;", "<").replace("&gt;", ">")
+}
+
+/// The inverse of [`display_type_name`]: the spelling the catalog is keyed by.
+fn catalog_type_name(displayed: &str) -> String {
+    displayed.replace('<', "&lt;").replace('>', "&gt;")
 }
 
 fn constructor_card(
@@ -2243,6 +2375,224 @@ mod tests {
         assert_eq!(card["name"], "Массив", "{card}");
         assert!(!extract_text(&result).is_empty(), "усечённый Markdown не пропадает");
         assert!(pair_bytes(&result) <= 600 * 4 + 1024, "{} bytes", pair_bytes(&result));
+    }
+
+    fn budget_exhausted_envelope() -> Value {
+        json!({
+            "schema_version": "2",
+            "status": "budget_exhausted",
+            "budget_exhausted": true,
+            "budget_hint": "increase max_output_tokens or request one exact reference_id",
+        })
+    }
+
+    fn listed_types(text: &str) -> Vec<&str> {
+        text.lines().filter_map(|line| line.strip_prefix("- ")).collect()
+    }
+
+    /// A method many types share has more cards than the default budget holds. The answer has
+    /// to name those types, and the call it suggests has to open that very method on every one
+    /// of them: otherwise it would send the caller from one dead end to another.
+    #[test]
+    fn a_method_of_many_types_over_the_budget_names_types_that_open_its_card() {
+        let platform = PlatformDataInner::instance();
+        for name in ["Добавить", "Вставить", "Количество", "Add", "Insert", "Count", "Get"]
+        {
+            let result = bsl_syntax_help(name, None, 6000).unwrap();
+            let text = extract_text(&result);
+
+            assert_eq!(structured(&result), &budget_exhausted_envelope(), "{name}");
+            assert!(pair_bytes(&result) <= 6000 * 4, "{name}: {} bytes", pair_bytes(&result));
+            let (suggested, _) = text
+                .split_once("name=\"")
+                .and_then(|(_, tail)| tail.split_once("\", type_name="))
+                .unwrap_or_else(|| panic!("{name}: no call to follow in {text}"));
+
+            let mut owners: Vec<_> = platform
+                .all_methods()
+                .iter()
+                .filter(|method| method.name == name || method.english_name == name)
+                .map(|method| display_type_name(&method.type_name))
+                .collect();
+            let mut opened: Vec<_> = listed_types(text)
+                .into_iter()
+                .map(|listed| {
+                    let (_, item) = syntax_help_card(suggested, Some(listed))
+                        .unwrap_or_else(|error| panic!("{listed}.{suggested}: {}", error.message));
+                    let SyntaxHelpItem::Method { matches } = item else {
+                        panic!("{listed}.{suggested} is not a method");
+                    };
+                    matches[0].owner_type.clone().unwrap()
+                })
+                .collect();
+            owners.sort();
+            opened.sort();
+            assert_eq!(opened, owners, "{name}");
+            assert!(listed_types(text).contains(&"Массив"), "{name}: {text}");
+        }
+        let result = bsl_syntax_help("Добавить", None, 6000).unwrap();
+        assert!(listed_types(extract_text(&result))
+            .contains(&"РегистрНакопленияНаборЗаписей.<Имя регистра накопления>"));
+    }
+
+    /// The control for the listing above: one type's card fits and is served as before.
+    #[test]
+    fn a_method_of_a_named_type_is_served_whole_under_the_same_budget() {
+        let result = bsl_syntax_help("Добавить", Some("Массив"), 6000).unwrap();
+
+        assert!(extract_text(&result).starts_with("# Array.Добавить / Array.Add\n"));
+        assert_eq!(structured(&result)["kind"], "method");
+        assert_eq!(structured(&result)["budget_exhausted"], false);
+    }
+
+    #[test]
+    fn a_list_of_types_cut_by_the_budget_says_how_many_are_missing() {
+        let whole = bsl_syntax_help("Добавить", None, 6000).unwrap();
+        let total = listed_types(extract_text(&whole)).len();
+
+        let result = bsl_syntax_help("Добавить", None, 300).unwrap();
+        let text = extract_text(&result);
+        let shown = listed_types(text);
+
+        assert!(pair_bytes(&result) <= 300 * 4, "{} bytes", pair_bytes(&result));
+        assert!(!shown.is_empty() && shown.len() < total, "{text}");
+        assert_eq!(shown, listed_types(extract_text(&whole))[..shown.len()]);
+        assert!(
+            text.ends_with(&format!(
+                "-- показаны типы: {} из {total}; повысьте бюджет --\n",
+                shown.len()
+            )),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_budget_too_small_for_any_type_still_says_how_to_ask_for_one() {
+        let methods = PlatformDataInner::instance().all_methods();
+        let total = methods.iter().filter(|method| method.name == "Добавить").count();
+
+        let result = bsl_syntax_help("Добавить", None, 90).unwrap();
+
+        assert!(pair_bytes(&result) <= 90 * 4, "{} bytes", pair_bytes(&result));
+        assert_eq!(
+            extract_text(&result),
+            format!(
+                "Метод Добавить найден у нескольких типов ({total}), в бюджет не помещается. \
+                 Уточните: name=\"Добавить\", type_name=\"ИмяТипа\".\n"
+            )
+        );
+    }
+
+    /// The text and the envelope share the ceiling, down to the size of the smallest answer
+    /// there is; below it the answer stays that one instead of losing its text.
+    #[test]
+    fn no_budget_empties_the_text_or_lets_the_pair_over_the_ceiling() {
+        let platform = PlatformDataInner::instance();
+        let id = |name: &str, kind| {
+            let listing = list_platform(Some(kind), Some(name), usize::MAX).unwrap();
+            let items = structured(&listing)["items"].as_array().unwrap().clone();
+            let item = items.iter().find(|item| item["name"] == name).unwrap();
+            item["reference_id"].as_str().unwrap().to_owned()
+        };
+        let method = id("Добавить", PlatformReferenceKind::Method);
+        let array = id("Массив", PlatformReferenceKind::Type);
+        assert!(platform.get_method("Массив", "Добавить").is_some());
+
+        let floor = CardRefusal::FLOOR.len() + serialized_bytes(&budget_exhausted_envelope());
+        let around_the_floor = floor / 4 - 2..=floor / 4 + 12;
+        for budget in around_the_floor.chain([0, 1, 20, 80, 120, 200, 400, 3000, 5999, 6000]) {
+            for (label, result) in [
+                ("Добавить", bsl_syntax_help("Добавить", None, budget)),
+                ("Insert", bsl_syntax_help("Insert", None, budget)),
+                ("Массив.Добавить", bsl_syntax_help("Добавить", Some("Массив"), budget)),
+                ("Массив", bsl_syntax_help("Массив", None, budget)),
+                ("Сообщить", bsl_syntax_help("Сообщить", None, budget)),
+                ("Если", bsl_syntax_help("Если", None, budget)),
+                ("Справочники", bsl_syntax_help("Справочники", None, budget)),
+                ("method id", bsl_syntax_help_by_reference_id(&method, budget)),
+                ("type id", bsl_syntax_help_by_reference_id(&array, budget)),
+            ] {
+                let result = result.unwrap();
+                let text = extract_text(&result);
+                assert!(!text.trim().is_empty(), "{label}, budget {budget}");
+                assert!(
+                    pair_bytes(&result) <= (budget * 4).max(floor),
+                    "{label}, budget {budget}: {} bytes",
+                    pair_bytes(&result)
+                );
+            }
+        }
+    }
+
+    /// Both sides of the smallest budget that holds an answer: under it every request gets one
+    /// constant phrase and the same 185 bytes, from it on not a byte goes over.
+    #[test]
+    fn the_smallest_answer_goes_over_the_budget_only_below_47_tokens() {
+        const SMALLEST_BUDGET: usize = 47;
+        const SMALLEST_ANSWER: usize = 185;
+
+        for budget in 0..=SMALLEST_BUDGET + 13 {
+            for (name, owner) in [
+                ("Добавить", None),
+                ("Insert", None),
+                ("Добавить", Some("Массив")),
+                ("Массив", None),
+                ("Сообщить", None),
+            ] {
+                let result = bsl_syntax_help(name, owner, budget).unwrap();
+                let bytes = pair_bytes(&result);
+                assert_eq!(structured(&result), &budget_exhausted_envelope(), "{name}, {budget}");
+                assert_eq!(structured(&result)["budget_exhausted"], true);
+                if budget < SMALLEST_BUDGET {
+                    assert_eq!(extract_text(&result), "Повысьте max_output_tokens");
+                    assert_eq!(bytes, SMALLEST_ANSWER, "{name}, budget {budget}");
+                    assert!(bytes > budget * 4, "{name}, budget {budget}");
+                } else {
+                    assert!(bytes <= budget * 4, "{name}, budget {budget}: {bytes} bytes");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_single_card_over_the_budget_is_named_in_the_text() {
+        let listing =
+            list_platform(Some(PlatformReferenceKind::Constructor), Some("Массив"), usize::MAX)
+                .unwrap();
+        let constructors = structured(&listing)["items"].as_array().unwrap();
+        let constructor = constructors.iter().find(|item| item["owner"] == "Массив").unwrap();
+        let constructor = constructor["reference_id"].as_str().unwrap();
+
+        for (title, result) in [
+            ("Array.Добавить", bsl_syntax_help("Добавить", Some("Массив"), 100)),
+            ("Сообщить", bsl_syntax_help("Сообщить", None, 100)),
+            ("Если", bsl_syntax_help("Если", None, 100)),
+            ("Global context.Справочники", bsl_syntax_help("Справочники", None, 80)),
+            ("конструктора Array", bsl_syntax_help_by_reference_id(constructor, 100)),
+            ("ВидДвиженияНакопления", bsl_syntax_help("ВидДвиженияНакопления", None, 100)),
+        ] {
+            let result = result.unwrap();
+            assert_eq!(structured(&result), &budget_exhausted_envelope(), "{title}");
+            assert_eq!(
+                extract_text(&result),
+                format!("Карточка {title} не помещается в max_output_tokens. Повысьте бюджет.\n")
+            );
+        }
+        for (name, shown) in [
+            ("Массив", "Массив"),
+            (
+                "РегистрНакопленияНаборЗаписей.&lt;Имя регистра накопления&gt;",
+                "РегистрНакопленияНаборЗаписей.<Имя регистра накопления>",
+            ),
+        ] {
+            assert_eq!(
+                extract_text(&bsl_syntax_help(name, None, 140).unwrap()),
+                format!(
+                    "Карточка {shown} не помещается в max_output_tokens. Повысьте бюджет или \
+                     запросите один метод: name=\"ИмяМетода\", type_name=\"{shown}\".\n"
+                )
+            );
+        }
     }
 
     /// A budget below one exact match returns the minimal envelope rather than an empty `matches`
