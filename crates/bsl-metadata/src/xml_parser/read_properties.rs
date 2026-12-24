@@ -98,6 +98,14 @@ pub(crate) fn parse_edt_read_properties(root: roxmltree::Node<'_, '_>) -> Object
         prop_active("writeMode") && kind == "InformationRegister",
         "Independent",
     );
+    // An adopted document without the tag inherits the base value, unless its `<extension>`
+    // marks the property as controlled: then the omitted tag means the default.
+    let posting = (kind == "Document")
+        .then(|| {
+            edt_child_text_or_default(root, "posting", prop_active("posting"), "Allow")
+                .filter(|value| matches!(value.as_str(), "Allow" | "Deny"))
+        })
+        .flatten();
     let mut result = ObjectReadProperties {
         synonym,
         synonym_complete,
@@ -108,6 +116,7 @@ pub(crate) fn parse_edt_read_properties(root: roxmltree::Node<'_, '_>) -> Object
         code_allowed_length: edt_child_text(root, "codeAllowedLength").map(str::to_owned),
         periodicity,
         write_mode,
+        posting,
         characteristic_value_type: (kind == "ChartOfCharacteristicTypes")
             .then(|| parse_edt_effective_type(root, "type", "typeExtension").ok().flatten())
             .flatten(),
@@ -233,6 +242,21 @@ pub(crate) fn parse_read_properties(mdo: roxmltree::Node<'_, '_>) -> ObjectReadP
         code_allowed_length: child_text(props, "CodeAllowedLength").map(str::to_owned),
         periodicity: child_text(props, "InformationRegisterPeriodicity").map(str::to_owned),
         write_mode: child_text(props, "WriteMode").map(str::to_owned),
+        posting: (mdo.tag_name().name() == "Document")
+            .then(|| {
+                props
+                    .children()
+                    .find(|n| {
+                        n.is_element()
+                            && n.tag_name().namespace() == props.tag_name().namespace()
+                            && n.tag_name().name() == "Posting"
+                    })
+                    .and_then(|n| n.text())
+                    .map(str::trim)
+                    .filter(|value| matches!(*value, "Allow" | "Deny"))
+                    .map(str::to_owned)
+            })
+            .flatten(),
         characteristic_value_type: (mdo.tag_name().name() == "ChartOfCharacteristicTypes")
             .then(|| find_child(props, "Type").and_then(|node| parse_type_xml(node).ok()))
             .flatten(),
@@ -434,6 +458,87 @@ mod tests {
                 assert_eq!(value.read_properties().write_mode.as_deref(), Some(write));
                 assert_eq!(value.read_properties().periodicity.as_deref(), Some(periodicity));
             }
+        }
+    }
+
+    #[test]
+    fn source_read_properties_document_posting_is_declared_or_unknown() {
+        for (posting, expected) in [
+            ("<Posting>Allow</Posting>", Some("Allow")),
+            ("<Posting>Deny</Posting>", Some("Deny")),
+            ("<Posting> Allow </Posting>", Some("Allow")),
+            ("<Posting>   </Posting>", None),
+            ("<Posting>Future</Posting>", None),
+            (
+                r#"<v:Posting xmlns:v="urn:vendor">Allow</v:Posting><Posting>Deny</Posting>"#,
+                Some("Deny"),
+            ),
+            ("", None),
+        ] {
+            let value = parse_document_xml(&object("Document", posting, "")).unwrap();
+            assert_eq!(value.read_properties.posting.as_deref(), expected, "{posting}");
+        }
+        let catalog = parse_catalog_xml(&object("Catalog", "<Posting>Deny</Posting>", "")).unwrap();
+        assert_eq!(catalog.read_properties.posting, None);
+    }
+
+    #[test]
+    fn edt_posting_default_applies_to_own_documents_only() {
+        let edt = |kind: &str, body: &str| {
+            format!(
+                r#"<mdclass:{kind} xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000001"><name>Sample</name>{body}</mdclass:{kind}>"#
+            )
+        };
+        let adopted = "<objectBelonging>Adopted</objectBelonging><extendedConfigurationObject>00000000-0000-0000-0000-000000000002</extendedConfigurationObject>";
+        for (body, expected) in [
+            ("<posting>Deny</posting>".to_string(), Some("Deny")),
+            ("<posting>   </posting>".to_string(), None),
+            ("<posting>Future</posting>".to_string(), None),
+            (String::new(), Some("Allow")),
+            (adopted.to_string(), None),
+            (format!("{adopted}<posting>Deny</posting>"), Some("Deny")),
+            (format!("{adopted}<posting>Future</posting>"), None),
+        ] {
+            let value = parse_document_xml(&edt("Document", &body)).unwrap();
+            assert_eq!(value.read_properties.posting.as_deref(), expected, "{body}");
+        }
+        for body in ["", "<posting>Deny</posting>"] {
+            let catalog = parse_catalog_xml(&edt("Catalog", body)).unwrap();
+            assert_eq!(catalog.read_properties.posting, None, "{body}");
+        }
+    }
+
+    #[test]
+    fn adopted_document_overrides_posting_only_when_it_declares_one() {
+        let designer = |posting: &str| object("Document", posting, "");
+        let edt = |body: &str| {
+            format!(
+                r#"<mdclass:Document xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000001"><name>Sample</name>{body}</mdclass:Document>"#
+            )
+        };
+        let target = "00000000-0000-0000-0000-000000000001";
+        let designer_adopts = |posting: &str| {
+            designer(&format!("<ObjectBelonging>Adopted</ObjectBelonging><ExtendedConfigurationObject>{target}</ExtendedConfigurationObject>{posting}"))
+        };
+        let edt_adopts = |posting: &str| {
+            edt(&format!("<objectBelonging>Adopted</objectBelonging><extendedConfigurationObject>{target}</extendedConfigurationObject>{posting}"))
+        };
+        for (base, overlay, expected) in [
+            (designer("<Posting>Deny</Posting>"), designer_adopts(""), "Deny"),
+            (designer("<Posting>Deny</Posting>"), edt_adopts(""), "Deny"),
+            (edt(""), designer_adopts(""), "Allow"),
+            (edt(""), designer_adopts("<Posting>Deny</Posting>"), "Deny"),
+            (designer("<Posting>Allow</Posting>"), edt_adopts("<posting>Deny</posting>"), "Deny"),
+            (edt("<posting>Deny</posting>"), designer_adopts("<Posting>Allow</Posting>"), "Allow"),
+            (
+                designer("<Posting>Deny</Posting>"),
+                edt_adopts("<extension><posting>Extended</posting></extension>"),
+                "Allow",
+            ),
+        ] {
+            let mut effective = parse_document_xml(&base).unwrap().read_properties;
+            effective.apply_overlay(&parse_document_xml(&overlay).unwrap().read_properties);
+            assert_eq!(effective.posting.as_deref(), Some(expected), "{base} + {overlay}");
         }
     }
 

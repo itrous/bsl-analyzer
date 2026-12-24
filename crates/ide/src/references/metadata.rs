@@ -10,14 +10,16 @@ use hir::metadata_symbol::{
     MetadataSymbolIdentity, MetadataSymbolPath,
 };
 use hir::Name;
-use ide_db::base_db::{RootQueryDb, SourceDatabase, BSL_SOURCE_ROOT, METADATA_SOURCE_ROOT};
+use ide_db::base_db::{
+    RootQueryDb, SourceDatabase, SourceRoot, BSL_SOURCE_ROOT, METADATA_SOURCE_ROOT,
+};
 use ide_db::database::ReferenceSnapshot;
 use ide_db::RootDatabaseImpl;
 use rayon::prelude::*;
 use rustc_hash::FxHashSet;
 use salsa::Database;
 use syntax::{TextRange, TextSize};
-use vfs::FileId;
+use vfs::{FileId, VfsPath};
 
 // Completed batches release their Salsa storage, including outside-batch dependencies.
 const BATCH_SIZE: usize = 96;
@@ -174,15 +176,57 @@ pub(super) fn by_name(
 
 fn all_files(db: &RootDatabaseImpl) -> Vec<FileId> {
     let mut files = Vec::new();
-    for root in [BSL_SOURCE_ROOT, METADATA_SOURCE_ROOT] {
-        if let Some(input) = db.try_source_root_input(root) {
-            files.extend(input.root(db).iter());
-        }
+    if let Some(input) = db.try_source_root_input(BSL_SOURCE_ROOT) {
+        files.extend(input.root(db).iter());
+    }
+    if let Some(input) = db.try_source_root_input(METADATA_SOURCE_ROOT) {
+        let designer_roots = designer_config_roots(db);
+        let root = input.root(db);
+        files.extend(root.iter().filter(|file| !is_dump_manifest(root, *file, &designer_roots)));
     }
     files.sort_unstable_by_key(|file| file.0);
     files.dedup();
     files
 }
+
+fn designer_config_roots(db: &RootDatabaseImpl) -> Vec<std::path::PathBuf> {
+    let mut roots = Vec::new();
+    for (kind, configured, canonical) in db.workspace_configs_snapshot().prepared_roots() {
+        if matches!(kind, ide_db::metadata::RootKind::External(_)) {
+            continue;
+        }
+        let format = db
+            .inspection_root_format(&configured)
+            .or_else(|| {
+                (canonical != configured).then(|| db.inspection_root_format(&canonical)).flatten()
+            })
+            .unwrap_or(bsl_metadata::SourceFormat::Designer);
+        if format == bsl_metadata::SourceFormat::Designer {
+            roots.push(configured.clone());
+            if canonical != configured {
+                roots.push(canonical);
+            }
+        }
+    }
+    roots
+}
+
+/// The dump manifest names every object but yields no reference hits, and on a large
+/// configuration it is tens of megabytes: scanning it would only slow each search down.
+fn is_dump_manifest(
+    root: &SourceRoot,
+    file: FileId,
+    designer_roots: &[std::path::PathBuf],
+) -> bool {
+    use bsl_conventions::{conventional_of, ConventionalName};
+    let Some(path) = root.file_set().path_for_file(&file).map(VfsPath::as_path) else {
+        return false;
+    };
+    path.file_name().and_then(|name| name.to_str()).and_then(conventional_of)
+        == Some(ConventionalName::ConfigDumpInfoXml)
+        && path.parent().is_some_and(|parent| designer_roots.iter().any(|root| root == parent))
+}
+
 fn unresolved(
     file_id: FileId,
     offset: TextSize,
