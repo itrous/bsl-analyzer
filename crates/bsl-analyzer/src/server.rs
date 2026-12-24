@@ -1456,7 +1456,9 @@ fn has_unloaded_non_utf8_project_config(state: &GlobalState) -> bool {
 
 fn run_rescan_required(state: &mut GlobalState) -> Result<()> {
     let version_before = state.vfs_progress_config_version;
-    let (pruned, config_reload_attempted) = state.prune_missing_closed_files();
+    let reload_attempts_before = state.config_reload_attempts;
+    let pruned = state.prune_missing_closed_files();
+    let config_reload_attempted = state.config_reload_attempts != reload_attempts_before;
     let mut reloaded = state.vfs_progress_config_version != version_before;
     if !reloaded {
         if state.project.is_some() {
@@ -11072,8 +11074,39 @@ include = ["main", "extension:Ext"]
             "RescanRequired must preserve never-saved document fallback overlay"
         );
 
-        // Case 5: replacing a deleted `.bsl-analyzer.json` with a newly appearing
-        // non-UTF-8 `bsl-analyzer.toml` reports its error exactly once.
+        // Case 5a: a newly appearing non-UTF-8 `bsl-analyzer.toml` (with no config file
+        // deleted) reports its reload error exactly once via `has_unloaded_non_utf8_project_config`.
+        let _ = receiver.try_iter().count();
+        std::fs::write(&toml_path, b"# \xff\n[source]\nextensions = []\n").unwrap();
+        handle_loader_msg(&mut state, vfs::loader::Message::RescanRequired).unwrap();
+        handle_loader_msg(
+            &mut state,
+            vfs::loader::Message::Loaded {
+                files: vec![(paths::AbsPathBuf::assert_utf8(toml_path.clone()), None)],
+            },
+        )
+        .unwrap();
+        let standalone_non_utf8_errors = receiver
+            .try_iter()
+            .filter(|m| {
+                matches!(
+                    m,
+                    lsp_server::Message::Notification(n)
+                        if n.method == "window/showMessage"
+                            && n.params["message"]
+                                .as_str()
+                                .is_some_and(|s| s.contains("project config reload failed"))
+                )
+            })
+            .count();
+        assert_eq!(
+            standalone_non_utf8_errors, 1,
+            "standalone newly appeared non-UTF-8 bsl-analyzer.toml must show one config reload error"
+        );
+        std::fs::remove_file(&toml_path).unwrap();
+
+        // Case 5b: replacing a deleted `.bsl-analyzer.json` with a newly appearing
+        // non-UTF-8 `bsl-analyzer.toml` still reports its error only once (no duplicate).
         let json_path = root.join(".bsl-analyzer.json");
         std::fs::write(&json_path, b"{}").unwrap();
         handle_loader_msg(
@@ -11112,7 +11145,7 @@ include = ["main", "extension:Ext"]
             .count();
         assert_eq!(
             non_utf8_errors, 1,
-            "newly appeared non-UTF-8 bsl-analyzer.toml must show one config reload error"
+            "replacing deleted JSON with non-UTF-8 bsl-analyzer.toml must show one config reload error"
         );
     }
 
