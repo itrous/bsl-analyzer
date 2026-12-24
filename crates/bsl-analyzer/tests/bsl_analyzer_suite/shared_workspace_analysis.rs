@@ -134,16 +134,21 @@ async fn wait_symbol_return_type(client: &Client, expected: &str, stale: Option<
 
 fn wait_hover_type(
     lsp: &mut Lsp,
-    first_id: u64,
+    next_id: &mut u64,
     params: Value,
     expected: &str,
     stale: Option<&str>,
 ) -> Value {
     let deadline = std::time::Instant::now() + test_utils::wait::ceiling(Duration::from_secs(30));
-    let mut id = first_id;
+    let mut last_response = Value::Null;
     loop {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        assert!(!remaining.is_zero(), "LSP hover never returned type {expected}");
+        assert!(
+            !remaining.is_zero(),
+            "LSP hover never returned type {expected}; last response: {last_response}"
+        );
+        let id = *next_id;
+        *next_id += 1;
         lsp.send(
             json!({"jsonrpc": "2.0", "id": id, "method": "textDocument/hover", "params": params}),
         );
@@ -154,6 +159,22 @@ fn wait_hover_type(
                     && (message.get("result").is_some() || message.get("error").is_some())
             })
             .unwrap_or_else(|| panic!("LSP hover request {id} exceeded its deadline"));
+        // Transient ContentModified (-32801) is expected while a shared workspace reloads or
+        // re-seeds after watched-file, save, and close notifications; terminal project rejection
+        // reuses -32801 and must still fail immediately.
+        let is_transient_content_modified = response["error"]["code"] == -32801
+            && response["error"]["message"]
+                .as_str()
+                .is_none_or(|message| !message.starts_with("project failed to load"));
+        if is_transient_content_modified {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "LSP hover remained ContentModified while waiting for {expected}: {response}"
+            );
+            last_response = response;
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        }
         assert!(response["error"].is_null(), "LSP hover failed: {response}");
         let result = response["result"].to_string();
         if result.contains(expected) {
@@ -165,7 +186,7 @@ fn wait_hover_type(
             "unexpected LSP hover result while waiting for {expected}: {response}"
         );
         assert!(std::time::Instant::now() < deadline, "LSP hover never returned type {expected}");
-        id += 1;
+        last_response = response;
         std::thread::sleep(Duration::from_millis(50));
     }
 }
@@ -355,11 +376,12 @@ async fn unsaved_lsp_overlay_remains_distinct_from_mcp_disk_until_save_and_close
         "saved fixture has the numeric return_type: {disk_number}"
     );
 
+    let mut next_id = 2;
     let hover_params = json!({
         "textDocument": {"uri": caller_uri.clone()},
         "position": {"line": 2, "character": 8}
     });
-    wait_hover_type(&mut lsp, 2, hover_params.clone(), "Число", None);
+    wait_hover_type(&mut lsp, &mut next_id, hover_params.clone(), "Число", None);
 
     lsp.open(&target_path, original_target);
     lsp.send(json!({
@@ -369,7 +391,7 @@ async fn unsaved_lsp_overlay_remains_distinct_from_mcp_disk_until_save_and_close
     }));
     let disk_number_during_overlay = wait_symbol_return_type(&client, "Число", None).await;
     let unsaved_string_hover =
-        wait_hover_type(&mut lsp, 3, hover_params.clone(), "Строка", Some("Число"));
+        wait_hover_type(&mut lsp, &mut next_id, hover_params.clone(), "Строка", Some("Число"));
     assert!(disk_number_during_overlay["return_type"] == "Число");
     assert_ne!(
         unsaved_string_hover["result"].to_string().contains("Строка"),
@@ -383,7 +405,7 @@ async fn unsaved_lsp_overlay_remains_distinct_from_mcp_disk_until_save_and_close
         "jsonrpc": "2.0", "method": "workspace/didChangeWatchedFiles",
         "params": {"changes": [{"uri": target_uri.clone(), "type": 2}]}
     }));
-    wait_hover_type(&mut lsp, 4, hover_params.clone(), "Строка", Some("Число"));
+    wait_hover_type(&mut lsp, &mut next_id, hover_params.clone(), "Строка", Some("Число"));
     let disk_still_number = wait_symbol_return_type(&client, "Число", None).await;
     assert!(
         disk_still_number["return_type"] == "Число",
@@ -404,7 +426,7 @@ async fn unsaved_lsp_overlay_remains_distinct_from_mcp_disk_until_save_and_close
         "params": {"textDocument": {"uri": target_uri}}
     }));
 
-    wait_hover_type(&mut lsp, 5, hover_params, "Строка", Some("Число"));
+    wait_hover_type(&mut lsp, &mut next_id, hover_params, "Строка", Some("Число"));
     let disk_string = wait_symbol_return_type(&client, "Строка", Some("Число")).await;
     assert!(
         disk_string["return_type"] == "Строка",
@@ -413,7 +435,7 @@ async fn unsaved_lsp_overlay_remains_distinct_from_mcp_disk_until_save_and_close
 
     std::fs::write(&target_path, original_target).expect("restore owned fixture contents");
     client.cancel().await.ok();
-    assert!(lsp.shutdown(6).success(), "LSP process exits cleanly");
+    assert!(lsp.shutdown(next_id).success(), "LSP process exits cleanly");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

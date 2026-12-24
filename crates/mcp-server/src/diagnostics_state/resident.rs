@@ -1863,8 +1863,8 @@ enum PreparedFile {
     AddProtected { path: String },
     AddHole { path: String },
     Remove { path: String },
-    Modify { path: String, file_id: FileId, revision: u64 },
-    ModifyUnreadable { path: String, file_id: FileId, protected: bool },
+    Modify { path: String, disk_path: PathBuf, file_id: FileId, revision: u64 },
+    ModifyUnreadable { path: String, disk_path: PathBuf, file_id: FileId, protected: bool },
 }
 
 /// Apply drifted XML metadata + modified BSL bodies to the resident under an
@@ -1924,6 +1924,15 @@ pub(super) fn apply_resident_changes(
             }
         }
     }
+    let disk_path_for = |path: &str| -> PathBuf {
+        resident
+            .by_path
+            .get(path)
+            .map(|&file_id| {
+                resident.vfs.with_write(|vfs| vfs.file_path(file_id).as_path().to_path_buf())
+            })
+            .unwrap_or_else(|| PathBuf::from(path))
+    };
     let paused = |path: &Path| {
         stdx::read_gate::is_paused(path)
             || path.to_str().is_some_and(|key| {
@@ -1935,7 +1944,8 @@ pub(super) fn apply_resident_changes(
     if stdx::read_gate::is_paused(resident.workspace_root())
         || config_tree_paused()
         || xml_paths.iter().any(|path| paused(path))
-        || added_bsl.iter().chain(modified_bsl).any(|path| paused(Path::new(path)))
+        || added_bsl.iter().any(|path| paused(Path::new(path)))
+        || modified_bsl.iter().any(|path| paused(&disk_path_for(path)))
     {
         return ApplyResidentOutcome::Deferred;
     }
@@ -1990,33 +2000,35 @@ pub(super) fn apply_resident_changes(
         if stats.get(path).copied() == Some(fp) {
             continue;
         }
-        let walked = all_aliases.get(path).map(PathBuf::as_path).unwrap_or(Path::new(path));
         if let Some(&file_id) = resident.by_path.get(path) {
-            match stdx::read_gate::read_unless_paused_aliased(Path::new(path), walked) {
+            let disk_path =
+                resident.vfs.with_write(|vfs| vfs.file_path(file_id).as_path().to_path_buf());
+            let walked = all_aliases.get(path).map(PathBuf::as_path).unwrap_or(&disk_path);
+            match stdx::read_gate::read_unless_paused_aliased(&disk_path, walked) {
                 Ok(Some(bytes)) => match String::from_utf8(bytes) {
                     Ok(text) => {
-                        let applied = crate::graph::scan::fingerprint_of_read(
-                            Path::new(path),
-                            text.as_bytes(),
-                        );
+                        let applied =
+                            crate::graph::scan::fingerprint_of_read(&disk_path, text.as_bytes());
                         if applied != fp {
                             read_past_scan.push((path.clone(), Some(applied)));
                         }
                         prepared.push(PreparedFile::Modify {
                             path: path.clone(),
+                            disk_path,
                             file_id,
                             revision: base_db::content_revision(&text),
                         });
                     }
                     Err(utf8_err) => {
                         let raw = utf8_err.as_bytes();
-                        let applied = crate::graph::scan::fingerprint_of_read(Path::new(path), raw);
+                        let applied = crate::graph::scan::fingerprint_of_read(&disk_path, raw);
                         if applied != fp {
                             read_past_scan.push((path.clone(), Some(applied)));
                         }
                         let protected = bsl_metadata::source_layout::is_protected_module_bytes(raw);
                         prepared.push(PreparedFile::ModifyUnreadable {
                             path: path.clone(),
+                            disk_path,
                             file_id,
                             protected,
                         });
@@ -2026,6 +2038,7 @@ pub(super) fn apply_resident_changes(
                 Err(_) => {
                     prepared.push(PreparedFile::ModifyUnreadable {
                         path: path.clone(),
+                        disk_path,
                         file_id,
                         protected: false,
                     });
@@ -2033,6 +2046,7 @@ pub(super) fn apply_resident_changes(
             }
             continue;
         }
+        let walked = all_aliases.get(path).map(PathBuf::as_path).unwrap_or(Path::new(path));
         // `batch_needs_rebuild` admitted only bodies this batch or the resident holds, so
         // a body missing from `by_path` is a hole. Respect `HoleOrigin`: only `Admitted`
         // holes reuse their VFS FileId; `Pending` holes must be freshly admitted on heal
@@ -2057,6 +2071,7 @@ pub(super) fn apply_resident_changes(
                             }
                             prepared.push(PreparedFile::Modify {
                                 path: path.clone(),
+                                disk_path: PathBuf::from(path),
                                 file_id,
                                 revision: base_db::content_revision(&text),
                             });
@@ -2072,6 +2087,7 @@ pub(super) fn apply_resident_changes(
                                 bsl_metadata::source_layout::is_protected_module_bytes(raw);
                             prepared.push(PreparedFile::ModifyUnreadable {
                                 path: path.clone(),
+                                disk_path: PathBuf::from(path),
                                 file_id,
                                 protected,
                             });
@@ -2081,6 +2097,7 @@ pub(super) fn apply_resident_changes(
                     Err(_) => {
                         prepared.push(PreparedFile::ModifyUnreadable {
                             path: path.clone(),
+                            disk_path: PathBuf::from(path),
                             file_id,
                             protected: false,
                         });
@@ -2126,7 +2143,8 @@ pub(super) fn apply_resident_changes(
     if stdx::read_gate::is_paused(resident.workspace_root())
         || config_tree_paused()
         || xml_paths.iter().any(|path| paused(path))
-        || added_bsl.iter().chain(modified_bsl).any(|path| paused(Path::new(path)))
+        || added_bsl.iter().any(|path| paused(Path::new(path)))
+        || modified_bsl.iter().any(|path| paused(&disk_path_for(path)))
     {
         return ApplyResidentOutcome::Deferred;
     }
@@ -2207,26 +2225,26 @@ pub(super) fn apply_resident_changes(
                         source_changes.push(SourceBatchChange::Remove { file_id });
                     }
                 }
-                PreparedFile::Modify { path, file_id, revision } => {
+                PreparedFile::Modify { path, disk_path, file_id, revision } => {
                     if holes.remove(&path).is_some() {
                         by_path.insert(path.clone(), file_id);
-                        changed_membership_paths.push(PathBuf::from(&path));
+                        changed_membership_paths.push(disk_path.clone());
                     }
                     source_changes.push(SourceBatchChange::Upsert {
                         file_id,
-                        path: VfsPath::new(PathBuf::from(path)),
+                        path: VfsPath::new(disk_path),
                         source: Some(BatchTextSource::DiskRevision(revision)),
                     });
                 }
-                PreparedFile::ModifyUnreadable { path, file_id, protected } => {
+                PreparedFile::ModifyUnreadable { path, disk_path, file_id, protected } => {
                     // Keep the FileSet registration but mark the body unreadable; this
                     // preserves the admitted module identity during retries.
                     by_path.remove(&path);
                     holes.insert(path.clone(), HoleOrigin::Admitted);
-                    became_holes.push(PathBuf::from(&path));
+                    became_holes.push(disk_path.clone());
                     source_changes.push(SourceBatchChange::Upsert {
                         file_id,
-                        path: VfsPath::new(PathBuf::from(path)),
+                        path: VfsPath::new(disk_path),
                         source: Some(if protected {
                             BatchTextSource::ProtectedBinary
                         } else {

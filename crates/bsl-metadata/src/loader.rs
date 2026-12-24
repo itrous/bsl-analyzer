@@ -1700,6 +1700,9 @@ fn collect_designer_object_commands(
     }
 }
 
+/// Designer collections no listing reads, enrolled because a rename needs the whole dump.
+const RENAME_ONLY_COLLECTIONS: &[&str] = &["Languages", "SessionParameters"];
+
 /// Additional read-only metadata inputs stored in the same versioned source root.
 pub fn discover_read_metadata_files(root: &Path, tree: &dyn DirTree) -> Vec<PathBuf> {
     let format = crate::source_layout::detect_root_format_in(root, tree);
@@ -1719,6 +1722,18 @@ pub fn discover_read_metadata_files(root: &Path, tree: &dyn DirTree) -> Vec<Path
                 files.push(file);
             }
         }
+        for collection in RENAME_ONLY_COLLECTIONS {
+            let directory = collection_dir(tree, root, collection);
+            files.extend(loose_xml_children(tree, &directory).into_iter().map(|(_, file)| file));
+        }
+        files.extend(
+            bsl_conventions::find_stored_child_ci_in(
+                tree,
+                root,
+                bsl_conventions::ConventionalName::ConfigDumpInfoXml.canonical(),
+            )
+            .filter(|file| tree.kind_of(file) == Some(bsl_conventions::EntryKind::File)),
+        );
     }
     files.extend(crate::inspection_sources::discover(root, tree));
     match format {
@@ -1835,7 +1850,9 @@ pub fn is_read_metadata_file(root: &Path, path: &Path) -> bool {
     let Ok(relative) = path.strip_prefix(root) else {
         return false;
     };
-    let parts: Vec<_> = relative.iter().filter_map(|part| part.to_str()).collect();
+    let Some(parts) = relative.iter().map(|part| part.to_str()).collect::<Option<Vec<_>>>() else {
+        return false;
+    };
     if let [owners @ .., ext, file] = parts.as_slice() {
         if ext.eq_ignore_ascii_case(bsl_conventions::ConventionalName::Ext.canonical())
             && file.eq_ignore_ascii_case(
@@ -1871,8 +1888,13 @@ pub fn is_read_metadata_file(root: &Path, path: &Path) -> bool {
         }
     }
     match parts.as_slice() {
+        [file] => {
+            bsl_conventions::conventional_of(file)
+                == Some(bsl_conventions::ConventionalName::ConfigDumpInfoXml)
+        }
         [collection, file] => {
-            crate::read_object::ReadObjectKind::parse(collection).is_some()
+            (crate::read_object::ReadObjectKind::parse(collection).is_some()
+                || RENAME_ONLY_COLLECTIONS.iter().any(|c| c.eq_ignore_ascii_case(collection)))
                 && bsl_conventions::has_extension(Path::new(file), bsl_conventions::XML_EXTENSION)
         }
         [collection, name, file] => {
@@ -2779,6 +2801,51 @@ mod tests {
             root,
             &root.join("Catalogs/Partners/Ext/CommandInterface.xml")
         ));
+    }
+
+    #[test]
+    fn languages_session_parameters_and_the_dump_manifest_are_designer_inputs() {
+        let directory = stdx::test_temp::tempdir().unwrap();
+        let write = |path: &Path| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "<MetaDataObject/>").unwrap();
+        };
+        let inputs =
+            ["Languages/Русский.xml", "SessionParameters/Область.xml", "ConfigDumpInfo.xml"];
+        let designer = directory.path().join("designer");
+        write(&designer.join("Configuration.xml"));
+        let edt = directory.path().join("edt");
+        write(&edt.join("Configuration/Configuration.mdo"));
+        for input in inputs {
+            write(&designer.join(input));
+            write(&edt.join(input));
+        }
+        write(&designer.join("Languages/Русский/ConfigDumpInfo.xml"));
+
+        let discovered = discover_read_metadata_files(&designer, &bsl_conventions::RealFs);
+        for input in inputs {
+            assert!(discovered.contains(&designer.join(input)), "{input}: {discovered:?}");
+            assert!(is_read_metadata_file(&designer, &designer.join(input)), "{input}");
+        }
+        assert_eq!(discovered.len(), inputs.len(), "{discovered:?}");
+        assert!(!is_read_metadata_file(
+            &designer,
+            &designer.join("Languages/Русский/ConfigDumpInfo.xml")
+        ));
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let bad = std::ffi::OsStr::from_bytes(&[0xff]);
+            assert!(!is_read_metadata_file(
+                &designer,
+                &designer.join(bad).join("ConfigDumpInfo.xml")
+            ));
+            assert!(!is_read_metadata_file(
+                &designer,
+                &designer.join("CommonForms").join(bad).join("ConfigDumpInfo.xml")
+            ));
+        }
+        assert!(discover_read_metadata_files(&edt, &bsl_conventions::RealFs).is_empty());
     }
 
     #[test]

@@ -1556,13 +1556,42 @@ pub(crate) fn process_watch_only(
     let workspace_root = state.workspace_root.clone();
     let is_priority_ext_dir = |path: &std::path::Path| {
         workspace_root.as_deref().is_some_and(|root| {
-            path == root.join("cfe")
-                || path == root.join("src/cfe")
-                || path == root.join("Расширения")
-                || path == root.join("epf")
-                || path == root.join("src/epf")
-                || path == root.join("erf")
-                || path == root.join("src/erf")
+            let Some(rel) = stdx::path_exclusion::strip_within(path, root) else {
+                return false;
+            };
+            let mut comps = rel.components().filter_map(|c| match c {
+                std::path::Component::Normal(s) => s.to_str(),
+                _ => None,
+            });
+            let (first, second, third) = (comps.next(), comps.next(), comps.next());
+            if third.is_some() {
+                return false;
+            }
+            if matches!(
+                (first, second),
+                (Some("cfe" | "epf" | "erf" | "Расширения"), None)
+                    | (Some("src"), Some("cfe" | "epf" | "erf"))
+            ) {
+                return true;
+            }
+            if !cfg!(any(windows, target_os = "macos")) {
+                return false;
+            }
+            match (first, second) {
+                (Some(a), None) => {
+                    a.eq_ignore_ascii_case("cfe")
+                        || a.eq_ignore_ascii_case("epf")
+                        || a.eq_ignore_ascii_case("erf")
+                        || stdx::case::eq_ignore_case(a, "Расширения")
+                }
+                (Some(a), Some(b)) => {
+                    a.eq_ignore_ascii_case("src")
+                        && (b.eq_ignore_ascii_case("cfe")
+                            || b.eq_ignore_ascii_case("epf")
+                            || b.eq_ignore_ascii_case("erf"))
+                }
+                _ => false,
+            }
         })
     };
     let files: Vec<_> = files
