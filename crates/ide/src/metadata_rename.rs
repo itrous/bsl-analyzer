@@ -2886,6 +2886,110 @@ mod tests {
     }
 
     #[test]
+    fn object_named_config_dump_info_beside_configuration_object_is_still_indexed() {
+        let mut db = database("", "", "<ObjectBelonging>Own</ObjectBelonging>", "");
+        let dump_info_obj = FileId(400);
+        let config_obj = FileId(401);
+        add_xml(
+            &mut db,
+            dump_info_obj,
+            "/rename/base/Catalogs/ConfigDumpInfo.xml",
+            &declaration("ConfigDumpInfo", 70, 71, "", ""),
+        );
+        add_xml(
+            &mut db,
+            config_obj,
+            "/rename/base/Catalogs/Configuration.xml",
+            &declaration("Configuration", 72, 73, "", ""),
+        );
+        db.set_metadata_listing(
+            fixture_path("/rename/base").to_str().unwrap(),
+            MetadataListingData {
+                entries: vec![
+                    MdoEntry {
+                        kind: MdoType::Catalog,
+                        name: "Partners".into(),
+                        main: DECLARATION,
+                        predefined: None,
+                    },
+                    MdoEntry {
+                        kind: MdoType::Catalog,
+                        name: "Customers".into(),
+                        main: OTHER_DECLARATION,
+                        predefined: None,
+                    },
+                    MdoEntry {
+                        kind: MdoType::Catalog,
+                        name: "ConfigDumpInfo".into(),
+                        main: dump_info_obj,
+                        predefined: None,
+                    },
+                    MdoEntry {
+                        kind: MdoType::Catalog,
+                        name: "Configuration".into(),
+                        main: config_obj,
+                        predefined: None,
+                    },
+                ],
+                ..MetadataListingData::default()
+            },
+        );
+        let at =
+            db.file_text(dump_info_obj).find("<Name>ConfigDumpInfo").unwrap() + "<Name>C".len();
+        let result = crate::references::find_references_at_rich(
+            &db,
+            dump_info_obj,
+            TextSize::from(at as u32),
+            true,
+            64,
+        );
+        assert!(result.hits.iter().any(|hit| hit.file_id == dump_info_obj), "{result:#?}");
+    }
+
+    #[test]
+    fn dump_manifest_is_skipped_with_case_variant_configuration_xml() {
+        let mut db = native_xml_database();
+        let header_path = VfsPath::new(fixture_path("/rename/base/Configuration.xml"));
+        let lower_header_path = VfsPath::new(fixture_path("/rename/base/configuration.xml"));
+        let mut files = FileSet::new();
+        for id in db.source_root_input(METADATA_SOURCE_ROOT).root(&db).iter() {
+            let path = db
+                .source_root_input(METADATA_SOURCE_ROOT)
+                .root(&db)
+                .file_set()
+                .path_for_file(&id)
+                .unwrap()
+                .clone();
+            files.insert(id, if path == header_path { lower_header_path.clone() } else { path });
+        }
+        db.set_source_root(METADATA_SOURCE_ROOT, SourceRoot::new_local(files));
+        let root = db.source_root_input(METADATA_SOURCE_ROOT).root(&db);
+        let manifest = *root
+            .file_set()
+            .file_for_path(&VfsPath::new(fixture_path("/rename/base/ConfigDumpInfo.xml")))
+            .unwrap();
+        let catalog = *root
+            .file_set()
+            .file_for_path(&VfsPath::new(fixture_path("/rename/base/Catalogs/BaseCatalog.xml")))
+            .unwrap();
+        let text = db.file_text(manifest).replacen("version=\"2.20\"", "version=\"99.0\"", 1);
+        db.set_file_text(manifest, &text);
+        let source = db.file_text(catalog);
+        let at = source.find("<Name>BaseCatalog").unwrap() + "<Name>B".len();
+        let result = crate::references::find_references_at_rich(
+            &db,
+            catalog,
+            TextSize::from(at as u32),
+            true,
+            64,
+        );
+        let crate::ReferencesOutcome::Partial { reasons } = &result.outcome else {
+            panic!("XML coverage is always reported: {result:#?}")
+        };
+        assert!(reasons.iter().all(|issue| issue.file_id != Some(manifest)), "{reasons:#?}");
+    }
+
+    #[test]
     fn metadata_xml_dump_info_refuses_same_name_wrong_uuid_and_duplicate_names() {
         use crate::metadata_rename_plan::*;
         let mut db = native_xml_database();

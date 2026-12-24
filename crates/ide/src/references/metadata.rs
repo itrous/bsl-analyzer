@@ -176,31 +176,69 @@ pub(super) fn by_name(
 
 fn all_files(db: &RootDatabaseImpl) -> Vec<FileId> {
     let mut files = Vec::new();
-    for root in [BSL_SOURCE_ROOT, METADATA_SOURCE_ROOT] {
-        if let Some(input) = db.try_source_root_input(root) {
-            let root = input.root(db);
-            files.extend(root.iter().filter(|file| !is_dump_manifest(root, *file)));
-        }
+    if let Some(input) = db.try_source_root_input(BSL_SOURCE_ROOT) {
+        files.extend(input.root(db).iter());
+    }
+    if let Some(input) = db.try_source_root_input(METADATA_SOURCE_ROOT) {
+        let designer_roots = designer_config_roots(db, input);
+        let root = input.root(db);
+        files.extend(root.iter().filter(|file| !is_dump_manifest(root, *file, &designer_roots)));
     }
     files.sort_unstable_by_key(|file| file.0);
     files.dedup();
     files
 }
 
+fn designer_config_roots(
+    db: &RootDatabaseImpl,
+    metadata_root: ide_db::base_db::SourceRootInput,
+) -> Vec<std::path::PathBuf> {
+    use bsl_metadata::source_layout::{header_candidates_with_format, SourceFormat};
+
+    let snapshot = db.workspace_configs_snapshot();
+    let prepared = snapshot.prepared_roots();
+    let mut roots = Vec::new();
+    for idx in snapshot.designer_order() {
+        let Some((_, configured, canonical)) = prepared.get(idx) else { continue };
+        let mut spellings = vec![configured.as_path()];
+        if canonical != configured {
+            spellings.push(canonical.as_path());
+        }
+        let format = spellings
+            .iter()
+            .find_map(|root| {
+                header_candidates_with_format(root).into_iter().find_map(|(fmt, cand, modes)| {
+                    ide_db::base_db::resolve_vfs_path_ci_query(
+                        db,
+                        metadata_root,
+                        cand.to_string_lossy().into_owned(),
+                        modes,
+                    )
+                    .map(|_| fmt)
+                })
+            })
+            .unwrap_or(SourceFormat::Designer);
+        if format == SourceFormat::Designer {
+            roots.extend(spellings.into_iter().map(std::path::Path::to_path_buf));
+        }
+    }
+    roots
+}
+
 /// The dump manifest names every object but yields no reference hits, and on a large
 /// configuration it is tens of megabytes: scanning it would only slow each search down.
-fn is_dump_manifest(root: &SourceRoot, file: FileId) -> bool {
+fn is_dump_manifest(
+    root: &SourceRoot,
+    file: FileId,
+    designer_roots: &[std::path::PathBuf],
+) -> bool {
     use bsl_conventions::{conventional_of, ConventionalName};
     let Some(path) = root.file_set().path_for_file(&file).map(VfsPath::as_path) else {
         return false;
     };
-    let named = path.file_name().and_then(|name| name.to_str()).and_then(conventional_of)
-        == Some(ConventionalName::ConfigDumpInfoXml);
-    // An object may bear the same name; only the manifest lies next to the root descriptor.
-    named && {
-        let descriptor = path.with_file_name(ConventionalName::ConfigurationXml.canonical());
-        root.file_set().file_for_path(&VfsPath::new(descriptor)).is_some()
-    }
+    path.file_name().and_then(|name| name.to_str()).and_then(conventional_of)
+        == Some(ConventionalName::ConfigDumpInfoXml)
+        && path.parent().is_some_and(|parent| designer_roots.iter().any(|root| root == parent))
 }
 
 fn unresolved(

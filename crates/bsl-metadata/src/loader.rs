@@ -1850,7 +1850,9 @@ pub fn is_read_metadata_file(root: &Path, path: &Path) -> bool {
     let Ok(relative) = path.strip_prefix(root) else {
         return false;
     };
-    let parts: Vec<_> = relative.iter().filter_map(|part| part.to_str()).collect();
+    let Some(parts) = relative.iter().map(|part| part.to_str()).collect::<Option<Vec<_>>>() else {
+        return false;
+    };
     if let [owners @ .., ext, file] = parts.as_slice() {
         if ext.eq_ignore_ascii_case(bsl_conventions::ConventionalName::Ext.canonical())
             && file.eq_ignore_ascii_case(
@@ -2830,6 +2832,13 @@ mod tests {
             &designer,
             &designer.join("Languages/Русский/ConfigDumpInfo.xml")
         ));
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let non_utf8 =
+                designer.join(std::ffi::OsStr::from_bytes(&[0xff])).join("ConfigDumpInfo.xml");
+            assert!(!is_read_metadata_file(&designer, &non_utf8));
+        }
         assert!(discover_read_metadata_files(&edt, &bsl_conventions::RealFs).is_empty());
     }
 
