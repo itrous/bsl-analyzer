@@ -2914,11 +2914,13 @@ mod compatibility_mode_tests {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             let mut saw_finished = false;
             while std::time::Instant::now() < deadline {
-                let Ok(msg) =
-                    state.loader_receiver.recv_timeout(std::time::Duration::from_millis(200))
-                else {
-                    continue;
-                };
+                let msg =
+                    match state.loader_receiver.recv_timeout(std::time::Duration::from_millis(200))
+                    {
+                        Ok(msg) => msg,
+                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+                        Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                    };
                 if matches!(
                     msg,
                     vfs::loader::Message::Progress {

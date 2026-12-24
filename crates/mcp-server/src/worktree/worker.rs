@@ -37,6 +37,14 @@ fn relevant_event_path(path: &Path) -> bool {
     }
 }
 
+/// Per-directory watcher overhead accounted against the broker memory pool.
+/// On Windows, notify 9 allocates a 64 KiB `ReadDirectoryChangesW` buffer per watched
+/// directory in addition to the path and control structures.
+#[cfg(windows)]
+const WATCH_DIR_OVERHEAD_BYTES: usize = 65_536 + 1024;
+#[cfg(not(windows))]
+const WATCH_DIR_OVERHEAD_BYTES: usize = 1024;
+
 /// notify's recursive watcher follows links. Register only the directories
 /// actually reachable from the pinned replacement descriptors.
 fn watch(control: &Arc<Control>, charge: &mut pool::Reservation) -> io::Result<RecommendedWatcher> {
@@ -83,7 +91,7 @@ fn watch(control: &Arc<Control>, charge: &mut pool::Reservation) -> io::Result<R
             if !seen.insert(physical) {
                 continue;
             }
-            bytes = bytes.saturating_add(1024 + path.as_os_str().len() * 4);
+            bytes = bytes.saturating_add(WATCH_DIR_OVERHEAD_BYTES + path.as_os_str().len() * 4);
             charge.grow(bytes)?;
             if let Err(error) = watcher.watch(&path, RecursiveMode::NonRecursive) {
                 if !path.try_exists()? {
@@ -404,7 +412,7 @@ impl Builder<'_> {
         let pool = self.ticket.storage.pool.clone();
         let _permit = pool.acquire(cancelled)?;
         let (sequence, pending) = control.take_pending();
-        let full = pending.full;
+        let mut full = pending.full;
         let mut changed = pending.paths;
         self.ticket.opener.validate_binding()?;
         changed.sort();
@@ -426,6 +434,12 @@ impl Builder<'_> {
             || changed.iter().any(|path| path.is_dir())
             || missing_replaces_sources
         {
+            // Release the previous watcher before creating the replacement so FSEvents
+            // roots (capped at RLIMIT_NOFILE / 12 in notify 9) and pool bytes never
+            // overlap; mark `full` so edits during the brief gap are refreshed below.
+            if self.watcher.take().is_some() {
+                full = true;
+            }
             let mut charge = pool.reserve(0)?;
             self.watcher = Some((watch(control, &mut charge)?, charge));
         }

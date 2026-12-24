@@ -181,6 +181,13 @@ impl HubHold {
 /// is not blind. So the refusal is DECLARED instead, and declared refusal and backend
 /// refusal take the same branch at every call site because there is only one call site
 /// each: [`Self::arm`].
+struct ActiveWalkError {
+    root: PathBuf,
+    first: Option<(PathBuf, String)>,
+}
+
+type WalkErrorSlot = Arc<Mutex<Option<ActiveWalkError>>>;
+
 struct Watch {
     backend: RecommendedWatcher,
     seams: Option<WatchRefusal>,
@@ -190,15 +197,24 @@ struct Watch {
     /// Directories armed non-recursively because an exclusion lies below them, each with
     /// the children armed in its place.
     narrowed: HashMap<PathBuf, Vec<PathBuf>>,
+    /// Active recursive `backend.watch` root and the first subdirectory walk error
+    /// delivered synchronously through notify's callback while that call is in flight.
+    walk_error: WalkErrorSlot,
 }
 
 impl Watch {
-    fn new(backend: RecommendedWatcher, seams: Option<WatchRefusal>, inner: &HubInner) -> Self {
+    fn new(
+        backend: RecommendedWatcher,
+        seams: Option<WatchRefusal>,
+        inner: &HubInner,
+        walk_error: WalkErrorSlot,
+    ) -> Self {
         Self {
             backend,
             seams,
             user_excluded: Arc::clone(&inner.user_excluded),
             narrowed: HashMap::new(),
+            walk_error,
         }
     }
 
@@ -287,7 +303,24 @@ impl Watch {
                 let _ = self.disarm(&child);
             }
         }
-        self.backend.watch(path, mode)
+        if mode != RecursiveMode::Recursive {
+            return self.backend.watch(path, mode);
+        }
+        *self.walk_error.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some(ActiveWalkError { root: path.to_path_buf(), first: None });
+        let result = self.backend.watch(path, mode);
+        let reported = self
+            .walk_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .and_then(|active| active.first);
+        result?;
+        if let Some((failed_path, message)) = reported {
+            let _ = self.backend.unwatch(path);
+            return Err(notify::Error::generic(&message).add_path(failed_path));
+        }
+        Ok(())
     }
 
     /// Whether `dir` lies directly in a directory armed non-recursively because of an
@@ -3958,6 +3991,13 @@ mod arming {
         std::fs::metadata(path).ok().and_then(|meta| meta.created().ok())
     }
 
+    #[cfg(unix)]
+    pub(super) fn symlink_identity(path: &Path) -> Option<(u64, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        meta.file_type().is_symlink().then(|| (meta.dev(), meta.ino()))
+    }
+
     #[derive(Debug, Clone)]
     pub(super) struct ArmedTarget {
         target: WatchTarget,
@@ -3967,6 +4007,11 @@ mod arming {
         /// every target, and there this simply never disagrees — which is the same bargain
         /// [`Fingerprint`] makes for a declared root.
         born: Option<std::time::SystemTime>,
+        /// On Unix, `(dev, ino)` of the symlink itself when `target.path` is a symlink.
+        /// Atomic `rename` over a watched symlink drops the backend watch in notify 9
+        /// even when the new symlink points to the same target directory.
+        #[cfg(unix)]
+        link_id: Option<(u64, u64)>,
         origin: ArmOrigin,
     }
 
@@ -3989,7 +4034,16 @@ mod arming {
         pub(super) fn arming(target: WatchTarget, origin: ArmOrigin) -> Self {
             let resolved = resolve_as_far_as_it_goes(&target.path);
             let born = birth_of(&resolved);
-            Self { target, resolved, born, origin }
+            #[cfg(unix)]
+            let link_id = symlink_identity(&target.path);
+            Self {
+                target,
+                resolved,
+                born,
+                #[cfg(unix)]
+                link_id,
+                origin,
+            }
         }
 
         pub(super) fn target(&self) -> &WatchTarget {
@@ -4019,7 +4073,16 @@ mod arming {
         /// for, and reads as different from the declaration for ever after — a full re-arm,
         /// and the reconcile it costs everyone, on every declaration of the same set.
         pub(super) fn under(&self, target: WatchTarget) -> Self {
-            Self { target, resolved: self.resolved.clone(), born: self.born, origin: self.origin }
+            #[cfg(unix)]
+            let link_id = symlink_identity(&target.path);
+            Self {
+                target,
+                resolved: self.resolved.clone(),
+                born: self.born,
+                #[cfg(unix)]
+                link_id,
+                origin: self.origin,
+            }
         }
 
         /// Whether two records name the SAME watch: the same mode, the same place, and the
@@ -4053,8 +4116,19 @@ mod arming {
             // is gone, so comparing where the path leads would call a dead registration
             // live — and nothing else in the module would ever notice, because the link
             // itself never changed and fires no event.
+            let same_link = {
+                #[cfg(unix)]
+                {
+                    symlink_identity(&self.target.path) == self.link_id
+                }
+                #[cfg(not(unix))]
+                {
+                    true
+                }
+            };
             resolve_as_far_as_it_goes(&self.target.path) == self.resolved
                 && birth_of(&self.resolved) == self.born
+                && same_link
         }
     }
 }
@@ -4123,7 +4197,12 @@ pub(crate) fn watch_targets_for_scoped(
 enum Fingerprint {
     Absent,
     Unknown,
-    Present { canonical: PathBuf, created: Option<SystemTime> },
+    Present {
+        canonical: PathBuf,
+        created: Option<SystemTime>,
+        #[cfg(unix)]
+        link_id: Option<(u64, u64)>,
+    },
 }
 
 /// A link cycle belongs in `Absent` by the same argument as `NotADirectory`, but it
@@ -4140,7 +4219,12 @@ fn target_cannot_exist(kind: std::io::ErrorKind) -> bool {
 fn fingerprint_of(path: &Path, previous: Option<&Fingerprint>) -> Fingerprint {
     match std::fs::metadata(path) {
         Ok(meta) => match path.canonicalize() {
-            Ok(canonical) => Fingerprint::Present { canonical, created: meta.created().ok() },
+            Ok(canonical) => Fingerprint::Present {
+                canonical,
+                created: meta.created().ok(),
+                #[cfg(unix)]
+                link_id: arming::symlink_identity(path),
+            },
             Err(error) if target_cannot_exist(error.kind()) => Fingerprint::Absent,
             Err(_) => previous.cloned().unwrap_or(Fingerprint::Unknown),
         },
@@ -5622,9 +5706,13 @@ fn poll_once(inner: &HubInner, poller: &mut Poller, declared: &[WatchTarget]) {
 
 /// The events a workspace watcher asks for. The default set also reports every file and
 /// directory being opened on Linux, so reading the workspace, the watcher's own walk
-/// included, would fill the queue with events nobody uses.
+/// included, would fill the queue with events nobody uses. Symlink traversal is disabled
+/// so unwatching an incidental symlink door under a recursive root actually removes its
+/// descriptors instead of letting inotify inherit the old target under the parent watch.
 pub(crate) fn watcher_config() -> NotifyConfig {
-    NotifyConfig::default().with_event_kinds(EventKindMask::CORE | EventKindMask::ACCESS_CLOSE)
+    NotifyConfig::default()
+        .with_event_kinds(EventKindMask::CORE | EventKindMask::ACCESS_CLOSE)
+        .with_follow_symlinks(false)
 }
 
 /// Arm the watch over every target and pump events (and control messages) until
@@ -5644,8 +5732,21 @@ fn run_hub_thread(
         return;
     };
     let callback_inner = Arc::clone(&inner);
+    let walk_error: WalkErrorSlot = Arc::new(Mutex::new(None));
+    let callback_walk_error = Arc::clone(&walk_error);
     let watcher = RecommendedWatcher::new(
-        move |res| {
+        move |res: notify::Result<Event>| {
+            if let Err(ref err) = res {
+                let mut active = callback_walk_error.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(active) = active.as_mut() {
+                    if let Some(failed) =
+                        err.paths.iter().find(|p| p.starts_with(active.root.as_path()))
+                    {
+                        active.first.get_or_insert_with(|| (failed.clone(), err.to_string()));
+                        return;
+                    }
+                }
+            }
             // Never block the notify thread: drop-and-flag on a full channel and
             // let the hub thread fold that into a reconcile.
             if event_tx.try_send(HubMsg::Event(res)).is_err() {
@@ -5656,7 +5757,7 @@ fn run_hub_thread(
     );
 
     let mut watcher = match watcher {
-        Ok(backend) => Watch::new(backend, watch_refusal, &inner),
+        Ok(backend) => Watch::new(backend, watch_refusal, &inner, walk_error),
         Err(error) => {
             tracing::warn!("workspace change hub failed to create watcher: {error}");
             let targets = ResolvedTargets::here(targets);
@@ -6565,23 +6666,12 @@ fn an_armed_recursive_watch_reaches(armed: &[ArmedTarget], lies_at: &Path) -> bo
 /// may be left out: a registration inside another's reach goes when that one goes, and only
 /// then does it need no name of its own.
 ///
-/// inotify: yes. `remove_watch` walks its own map and drops every entry whose PATH begins
-/// with the one given, so a directory armed behind a door goes with the door.
+/// inotify (notify 9): no. `unwatch` calls `remove_watch(path, false)`, which preserves
+/// explicit child user watches beneath the removed root, so leaving a child arm unrecorded
+/// leaks its watch descriptors after the parent root is unwatched.
 ///
-/// FSEvents: the question does not arise — nothing beneath an armed recursive watch is ever
-/// armed separately there, and events behind a door arrive under the physical path, outside
-/// every declared root, so no such directory is ever revealed to begin with. Answering `no`
-/// costs nothing and keeps the claim to what can be shown.
-///
-/// Windows: no. Each `ReadDirectoryChangesW` registration stands on its own, so a child
-/// armed behind a door survives the door's removal and would be left with no record able to
-/// name it — a handle held for the life of the process.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn an_unwatch_takes_what_lies_beneath_it() -> bool {
-    true
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+/// FSEvents / Windows: no. Each registration stands on its own, so a child armed behind a
+/// door survives the door's removal and needs a record of its own to be disarmed later.
 fn an_unwatch_takes_what_lies_beneath_it() -> bool {
     false
 }
@@ -14040,5 +14130,144 @@ mod tests {
             s10.may_record(&ext_outside.canonicalize().unwrap().join("Old.xml")),
             "Scope::may_record must accept Old.xml under canonical spelling of ../P"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_incidental_child_watch_is_dropped_when_its_root_leaves_scope() {
+        let (_da, a) = resolved_tempdir();
+        let (_db, b) = resolved_tempdir();
+        let refusals = RefusedWatches::none();
+        let hub = WorkspaceChangeHub::start_targets_refusing(
+            vec![WatchTarget::recursive(a.clone())],
+            Duration::from_secs(3600),
+            &refusals,
+        );
+        assert!(hub.wait_until_watching());
+
+        let sub = a.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        assert!(eventually(|| refusals.arms_of(&sub) > 0), "child directory must be armed");
+        assert!(hub.tick_now());
+
+        assert!(hub.ensure_roots(&[WatchTarget::recursive(b)]));
+        let seen_before = hub.events_seen();
+        std::fs::write(sub.join("X.bsl"), "Процедура П() КонецПроцедуры").unwrap();
+        assert!(
+            !eventually_within(25, || hub.events_seen() > seen_before),
+            "an unwatched root's child watch must not keep delivering events after switching roots"
+        );
+        hub.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_retargeted_door_stops_delivering_events_from_its_old_target() {
+        let (_d_ws, ws) = resolved_tempdir();
+        let (_d_slot, slot_parent) = resolved_tempdir();
+        let old_target = slot_parent.join("cur");
+        let moved_away = slot_parent.join("old");
+        std::fs::create_dir(&old_target).unwrap();
+
+        let refusals = RefusedWatches::none();
+        let hub = WorkspaceChangeHub::start_targets_refusing(
+            vec![WatchTarget::recursive(ws.clone())],
+            Duration::from_secs(3600),
+            &refusals,
+        );
+        assert!(hub.wait_until_watching());
+
+        let door = ws.join("door");
+        std::os::unix::fs::symlink(&old_target, &door).unwrap();
+        assert!(eventually(|| refusals.arms_of(&old_target) > 0), "door must be armed");
+        assert!(hub.tick_now());
+
+        // Move the target out from under the symlink without touching the link itself,
+        // so only `coverage_tick` -> `watcher.disarm(&door)` removes the stale watch.
+        std::fs::rename(&old_target, &moved_away).unwrap();
+        assert!(hub.tick_now());
+        let cursor = hub.drain(hub.subscribe()).cursor;
+
+        std::fs::write(moved_away.join("Probe.bsl"), "Процедура П() КонецПроцедуры").unwrap();
+        assert!(
+            !eventually_within(25, || {
+                hub.materialize(cursor).entries.iter().any(|e| e.raw.ends_with("Probe.bsl"))
+            }),
+            "a disarmed symlink door must not keep delivering events from its previous target"
+        );
+        hub.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_subdirectory_denies_coverage_and_recovers_after_chmod() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_da, a) = resolved_tempdir();
+        let (_db, b) = resolved_tempdir();
+        let locked = b.join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        let set_mode =
+            |mode: u32| std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(mode));
+        set_mode(0).unwrap();
+
+        // Skip under root / CAP_DAC_READ_SEARCH where mode 000 remains readable.
+        if std::fs::read_dir(&locked).is_ok() {
+            let _ = set_mode(0o700);
+            return;
+        }
+
+        let targets = vec![WatchTarget::recursive(a), WatchTarget::recursive(b)];
+        let hub = WorkspaceChangeHub::start_targets(targets.clone());
+        assert!(hub.wait_until_watching());
+        let covered = hub.rearm(targets, Duration::from_secs(5));
+        assert!(!covered, "a root with an unreadable subdirectory must not claim full coverage");
+
+        set_mode(0o700).unwrap();
+        assert!(hub.tick_now());
+        let cursor = hub.drain(hub.subscribe()).cursor;
+
+        std::fs::write(locked.join("New.bsl"), "Процедура П() КонецПроцедуры").unwrap();
+        assert!(
+            eventually(|| {
+                hub.materialize(cursor).entries.iter().any(|e| e.raw.ends_with("New.bsl"))
+            }),
+            "after permissions recover, the previously blind root must be re-armed and deliver writes"
+        );
+        hub.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_atomically_replaced_symlink_root_resumes_delivering_events() {
+        let (_dw, ws) = resolved_tempdir();
+        let (_de, ext) = resolved_tempdir();
+        let link = ws.join("ext");
+        let tmp = ext
+            .parent()
+            .unwrap()
+            .join(format!("{}.new", ext.file_name().unwrap().to_string_lossy()));
+        std::os::unix::fs::symlink(&ext, &link).unwrap();
+
+        let hub = WorkspaceChangeHub::start_targets(vec![
+            WatchTarget { path: ws, recursive: false },
+            WatchTarget::recursive(link.clone()),
+        ]);
+        assert!(hub.wait_until_watching());
+
+        std::os::unix::fs::symlink(&ext, &tmp).unwrap();
+        std::fs::rename(&tmp, &link).unwrap();
+        assert!(eventually(|| hub.events_seen() > 0));
+        assert!(hub.tick_now());
+        let cursor = hub.drain(hub.subscribe()).cursor;
+
+        std::fs::write(ext.join("New.bsl"), "Процедура П() КонецПроцедуры").unwrap();
+        assert!(
+            eventually(|| {
+                hub.materialize(cursor).entries.iter().any(|e| e.raw.ends_with("New.bsl"))
+            }),
+            "an atomically replaced symlink pointing to the same target must remain watched"
+        );
+        hub.shutdown();
     }
 }
