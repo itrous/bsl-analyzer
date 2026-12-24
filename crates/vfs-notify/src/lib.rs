@@ -2574,8 +2574,15 @@ impl NotifyActor {
                             Ok(_) => {}
                             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                             Err(_) => {
+                                // Skip broken/cyclic symlinks (`ELOOP`, etc.) which cannot be
+                                // watched; only re-queue a child with a transient access error
+                                // under its own path so it cannot block the parent's recovery.
                                 #[cfg(target_os = "macos")]
-                                self.queue_pending_macos_path(path.to_path_buf());
+                                if !fs::symlink_metadata(&child)
+                                    .is_ok_and(|m| m.file_type().is_symlink())
+                                {
+                                    self.queue_pending_macos_path(child);
+                                }
                             }
                         }
                     }

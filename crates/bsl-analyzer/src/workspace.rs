@@ -417,7 +417,7 @@ impl GlobalState {
         Ok(())
     }
 
-    fn configure_loader(&mut self) {
+    pub(crate) fn configure_loader(&mut self) {
         let (Some(root), Some(project)) = (&self.workspace_root, &self.project) else { return };
         self.vfs_progress_config_version += 1;
         // A config file inside an excluded directory is not watched either — with
@@ -1217,6 +1217,19 @@ impl GlobalState {
         true
     }
 
+    /// Whether any currently configured source root (main configuration or discovered
+    /// extension) is temporarily unreadable with a non-`NotFound` error (e.g. `EACCES`).
+    /// Used by `RescanRequired` handling to avoid rebuilding `Project` while a root is
+    /// transiently unreadable (which would falsely drop that extension and prune its files).
+    pub(crate) fn has_unreadable_source_root(&self) -> bool {
+        let Some(project) = &self.project else { return false };
+        project.source_roots().iter().any(|root| {
+            std::fs::metadata(root).is_err_and(|err| err.kind() != std::io::ErrorKind::NotFound)
+                || std::fs::read_dir(root)
+                    .is_err_and(|err| err.kind() != std::io::ErrorKind::NotFound)
+        })
+    }
+
     /// Reconcile deletions that happened during an unobserved loader window: tombstone
     /// every closed file in `SourceRoot` that is provably absent (`ErrorKind::NotFound`,
     /// ignoring transient errors such as `PermissionDenied`), and invalidate stale request
@@ -1240,6 +1253,12 @@ impl GlobalState {
             self.mem_docs.invalidate_identity(uri);
         }
 
+        let preserve_missing = |file_id: FileId, path: &Path| {
+            self.pending_closed_rekeys
+                .iter()
+                .any(|(id, pending, preserve)| *preserve && (*id == file_id || pending == path))
+        };
+
         let mut missing: Vec<(FileId, VfsPath)> = Vec::new();
         let mut seen: HashSet<FileId> = HashSet::new();
         {
@@ -1251,6 +1270,11 @@ impl GlobalState {
                     continue;
                 }
                 let Some(vfs_path) = file_set.path_for_file(&file_id) else { continue };
+                if self.is_open_document_path(vfs_path.as_path(), vfs_path)
+                    || preserve_missing(file_id, vfs_path.as_path())
+                {
+                    continue;
+                }
                 if std::fs::metadata(vfs_path.as_path())
                     .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
                 {
@@ -1269,6 +1293,11 @@ impl GlobalState {
                     continue;
                 }
                 let vfs_path = vfs.file_path(file_id);
+                if self.is_open_document_path(vfs_path.as_path(), vfs_path)
+                    || preserve_missing(file_id, vfs_path.as_path())
+                {
+                    continue;
+                }
                 if std::fs::metadata(vfs_path.as_path())
                     .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
                 {

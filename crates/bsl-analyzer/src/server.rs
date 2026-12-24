@@ -1425,6 +1425,7 @@ fn flush_paused_rescan(state: &mut GlobalState) -> Result<()> {
     if !state.pending_paused_rescan
         || state.config_reload_paused()
         || state.pending_paused_load_finish.is_some()
+        || state.metadata_rename.committing()
     {
         return Ok(());
     }
@@ -1433,8 +1434,28 @@ fn flush_paused_rescan(state: &mut GlobalState) -> Result<()> {
 }
 
 fn run_rescan_required(state: &mut GlobalState) -> Result<()> {
+    let version_before = state.vfs_progress_config_version;
     let pruned = state.prune_missing_closed_files();
-    let reloaded = state.reload_project_config();
+    let mut reloaded = state.vfs_progress_config_version != version_before;
+    if !reloaded {
+        if state.has_unreadable_source_root() {
+            // Keep the last-good project while a root is transiently unreadable (e.g.
+            // `EACCES` on `cfe`), and re-scan accessible sources without dropping roots.
+            state.configure_loader();
+            reloaded = state.vfs_progress_config_version != version_before;
+        } else {
+            reloaded = state.reload_project_config();
+            if !reloaded
+                && state.project.is_some()
+                && state.vfs_progress_config_version == version_before
+            {
+                // Even if `bsl-analyzer.toml` is temporarily invalid, still re-scan the
+                // last-good project's sources so files added during the blind window appear.
+                state.configure_loader();
+                reloaded = state.vfs_progress_config_version != version_before;
+            }
+        }
+    }
     if pruned || reloaded {
         state.supersede_call_hierarchy_index(base_db::SourceRootId(0));
         state.reset_workspace_batch();
@@ -1672,7 +1693,7 @@ fn flush_paused_view_config(state: &mut GlobalState) {
 fn paused_work_pending(state: &GlobalState) -> bool {
     !state.pending_paused_watch_only.is_empty()
         || state.pending_paused_config_reload
-        || state.pending_paused_rescan
+        || (state.pending_paused_rescan && !state.metadata_rename.committing())
         || state.pending_paused_view_config
         || state.pending_paused_load_finish.is_some()
         || state.pending_paused_metadata_rename_rescan
@@ -10926,5 +10947,170 @@ include = ["main", "extension:Ext"]
             Some("// edited in buffer"),
             "open document buffer must stay authoritative across RescanRequired"
         );
+
+        // Case 2: invalid `bsl-analyzer.toml` still re-scans the last-good project.
+        std::fs::write(root.join("bsl-analyzer.toml"), "[source\n").unwrap();
+        handle_loader_msg(&mut state, vfs::loader::Message::RescanRequired).unwrap();
+        assert_eq!(
+            configs.lock().unwrap().len(),
+            3,
+            "invalid TOML during RescanRequired must still configure loader for last-good project"
+        );
+
+        // Case 3: deleting a loaded `bsl-analyzer.toml` triggers only one config scan.
+        let toml_path = root.join("bsl-analyzer.toml");
+        std::fs::write(&toml_path, "[source]\nroot = \"src\"\n").unwrap();
+        handle_loader_msg(
+            &mut state,
+            vfs::loader::Message::Loaded {
+                files: vec![(
+                    paths::AbsPathBuf::assert_utf8(toml_path.clone()),
+                    Some(std::fs::read(&toml_path).unwrap()),
+                )],
+            },
+        )
+        .unwrap();
+        let before_delete = configs.lock().unwrap().len();
+        std::fs::remove_file(&toml_path).unwrap();
+        handle_loader_msg(&mut state, vfs::loader::Message::RescanRequired).unwrap();
+        assert_eq!(
+            configs.lock().unwrap().len(),
+            before_delete + 1,
+            "deleting a loaded config file during RescanRequired must trigger only one loader scan"
+        );
+
+        // Case 4: never-saved closed document waiting in `pending_closed_rekeys` keeps
+        // its fallback overlay across `RescanRequired`.
+        let draft_path = src.join("Draft.bsl");
+        let draft_uri = lsp_types::Url::from_file_path(&draft_path).unwrap();
+        crate::handlers::notification::handle_did_open(
+            &mut state,
+            lsp_types::DidOpenTextDocumentParams {
+                text_document: lsp_types::TextDocumentItem {
+                    uri: draft_uri.clone(),
+                    language_id: "bsl".to_owned(),
+                    version: 1,
+                    text: "// draft".to_owned(),
+                },
+            },
+        )
+        .unwrap();
+        let draft_id = state.vfs.read().file_id(&vfs::VfsPath::new(draft_path.clone())).unwrap();
+        let _pause2 = stdx::read_gate::pause(&root, std::time::Duration::from_secs(60)).unwrap();
+        crate::handlers::notification::handle_did_close(
+            &mut state,
+            lsp_types::DidCloseTextDocumentParams {
+                text_document: lsp_types::TextDocumentIdentifier { uri: draft_uri },
+            },
+        )
+        .unwrap();
+        assert!(
+            state
+                .pending_closed_rekeys
+                .iter()
+                .any(|(id, p, preserve)| *id == draft_id && p == &draft_path && *preserve),
+            "never-saved document closed during pause must record preserve_on_missing"
+        );
+        handle_loader_msg(&mut state, vfs::loader::Message::RescanRequired).unwrap();
+        stdx::read_gate::resume(&root).unwrap();
+        flush_paused_rescan(&mut state).unwrap();
+        assert!(
+            state.vfs.read().exists(draft_id),
+            "RescanRequired must preserve never-saved document fallback overlay"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rescan_required_keeps_unreadable_extension_root_and_files() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        #[derive(Debug, Default)]
+        struct RecordingLoader(Arc<Mutex<Vec<vfs::loader::Config>>>);
+        impl vfs::loader::Handle for RecordingLoader {
+            fn spawn(_sender: vfs::loader::Sender) -> Self
+            where
+                Self: Sized,
+            {
+                unreachable!("injected loader")
+            }
+            fn set_config(&mut self, config: vfs::loader::Config) {
+                self.0.lock().unwrap().push(config);
+            }
+            fn set_watch_only_files(&mut self, _files: Vec<paths::AbsPathBuf>) {}
+            fn invalidate(&mut self, _path: paths::AbsPathBuf) {}
+            fn load_sync(&mut self, _path: &paths::AbsPath) -> Option<Vec<u8>> {
+                None
+            }
+        }
+
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let cf = root.join("cf");
+        let cfe = root.join("cfe");
+        let ext = cfe.join("E");
+        std::fs::create_dir_all(&cf).unwrap();
+        std::fs::create_dir_all(&ext).unwrap();
+        std::fs::write(cf.join("Configuration.xml"), "<xml/>").unwrap();
+        std::fs::write(ext.join("Configuration.xml"), "<xml/>").unwrap();
+        let ext_file = ext.join("A.bsl");
+        std::fs::write(&ext_file, "// A").unwrap();
+        std::fs::write(root.join("bsl-analyzer.toml"), "[source]\nroot = \"cf\"\n").unwrap();
+
+        let configs = Arc::new(Mutex::new(Vec::new()));
+        let (sender, _receiver) = crossbeam_channel::unbounded();
+        let (_loader_tx, loader_receiver) = crossbeam_channel::bounded(4);
+        let mut state = crate::global_state::GlobalState::with_loader(
+            sender,
+            Box::new(RecordingLoader(Arc::clone(&configs))),
+            loader_receiver,
+        );
+        state.init_empty_source_root();
+        state.set_workspace_root(root.clone()).unwrap();
+        assert!(
+            state.project.as_ref().unwrap().extension_paths().iter().any(|(_, p)| p == &ext),
+            "extension E should be discovered initially"
+        );
+        handle_loader_msg(
+            &mut state,
+            vfs::loader::Message::Loaded {
+                files: vec![(
+                    paths::AbsPathBuf::assert_utf8(ext_file.clone()),
+                    Some(std::fs::read(&ext_file).unwrap()),
+                )],
+            },
+        )
+        .unwrap();
+        let config_version = state.vfs_progress_config_version;
+        handle_loader_msg(
+            &mut state,
+            vfs::loader::Message::Progress {
+                n_total: 1,
+                n_done: vfs::loader::LoadingProgress::Finished,
+                dir: None,
+                config_version,
+            },
+        )
+        .unwrap();
+        let ext_id = state.vfs.read().file_id(&vfs::VfsPath::new(ext_file.clone())).unwrap();
+        assert!(state.vfs.read().exists(ext_id));
+
+        std::fs::set_permissions(&cfe, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::metadata(&ext_file)
+            .is_err_and(|err| err.kind() == std::io::ErrorKind::PermissionDenied)
+        {
+            handle_loader_msg(&mut state, vfs::loader::Message::RescanRequired).unwrap();
+            std::fs::set_permissions(&cfe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(
+                state.project.as_ref().unwrap().extension_paths().iter().any(|(_, p)| p == &ext),
+                "transient EACCES during RescanRequired must not drop discovered extension root"
+            );
+            assert!(
+                state.vfs.read().exists(ext_id),
+                "transient EACCES during RescanRequired must not evict extension files"
+            );
+        } else {
+            std::fs::set_permissions(&cfe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
     }
 }
