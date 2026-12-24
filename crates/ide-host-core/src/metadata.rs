@@ -1204,7 +1204,11 @@ pub(crate) fn refresh_metadata_roots(
         changed = true;
     }
     let file_set_changed = metadata_file_set.len() != files_before || read_structure_changed;
-    if !is_prepared || file_set_changed || fingerprints_changed {
+    if file_set_changed
+        || fingerprints_changed
+        || (!is_prepared
+            && symlink_aliases_may_have_changed(changed_paths, &existing_symlink_aliases))
+    {
         let new_aliases =
             collect_metadata_symlink_aliases(&metadata_file_set, &db.ordinary_form_fingerprints());
         if *db.metadata_symlink_aliases() != new_aliases {
@@ -1472,14 +1476,17 @@ fn collect_metadata_symlink_aliases(
     }
     let mut aliases = Vec::new();
     for entry in entries {
-        if std::fs::symlink_metadata(&entry).is_ok_and(|meta| is_link_metadata(&meta)) {
-            if let Ok(canon) = entry.canonicalize() {
-                if canon != entry {
-                    aliases.push((canon, entry));
-                }
-            }
+        if let Some(canon) = live_symlink_target(&entry) {
+            aliases.push((canon, entry));
         }
     }
+    sort_dedup_symlink_aliases(&mut aliases);
+    aliases
+}
+
+pub(crate) fn sort_dedup_symlink_aliases(
+    aliases: &mut Vec<ide_db::metadata::inspection::MetadataSymlinkAlias>,
+) {
     aliases.sort_by(|a, b| {
         b.0.components()
             .count()
@@ -1488,7 +1495,45 @@ fn collect_metadata_symlink_aliases(
             .then_with(|| a.1.cmp(&b.1))
     });
     aliases.dedup();
-    aliases
+}
+
+fn live_symlink_target(path: &Path) -> Option<PathBuf> {
+    if !std::fs::symlink_metadata(path).is_ok_and(|meta| is_link_metadata(&meta)) {
+        return None;
+    }
+    path.canonicalize().ok().filter(|canon| canon != path)
+}
+
+/// Fast guard for refreshes whose enrolled file set did not change: probe only
+/// ancestors of `changed_paths` and previously recorded aliases instead of `lstat`ing
+/// every metadata file on every XML save.
+fn symlink_aliases_may_have_changed(
+    changed_paths: &[PathBuf],
+    existing: &[ide_db::metadata::inspection::MetadataSymlinkAlias],
+) -> bool {
+    let existing_by_logical: HashMap<&Path, &Path> =
+        existing.iter().map(|(canon, logical)| (logical.as_path(), canon.as_path())).collect();
+    let mut checked: HashSet<&Path> = HashSet::new();
+    for path in changed_paths {
+        for entry in path.ancestors() {
+            if !checked.insert(entry) {
+                break;
+            }
+            let expected = existing_by_logical.get(entry).copied();
+            if live_symlink_target(entry).as_deref() != expected {
+                return true;
+            }
+        }
+    }
+    for (canon, logical) in existing {
+        if checked.contains(logical.as_path()) {
+            continue;
+        }
+        if live_symlink_target(logical).as_deref() != Some(canon.as_path()) {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_link_metadata(meta: &std::fs::Metadata) -> bool {
@@ -3018,5 +3063,13 @@ mod tests {
         for logical in &expected_logicals {
             assert!(expanded.contains(logical), "missing {logical:?} in {expanded:?}");
         }
+
+        // Incremental refresh guard detects replacing a regular file with a symlink and back.
+        let regular = catalogs.join("Regular.xml");
+        std::fs::write(&regular, "<Catalog/>").unwrap();
+        assert!(!super::symlink_aliases_may_have_changed(std::slice::from_ref(&regular), &first));
+        std::fs::remove_file(&regular).unwrap();
+        std::os::unix::fs::symlink(&shared, &regular).unwrap();
+        assert!(super::symlink_aliases_may_have_changed(std::slice::from_ref(&regular), &first));
     }
 }

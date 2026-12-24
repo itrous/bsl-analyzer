@@ -504,10 +504,7 @@ fn apply_shared(
         symlink_aliases.extend(
             base.metadata_symlink_aliases.iter().filter(|(_, logical)| shared(logical)).cloned(),
         );
-        symlink_aliases.sort_by(|a, b| {
-            b.0.components().count().cmp(&a.0.components().count()).then(a.0.cmp(&b.0))
-        });
-        symlink_aliases.dedup();
+        crate::metadata::sort_dedup_symlink_aliases(&mut symlink_aliases);
         db.set_metadata_symlink_aliases(Arc::new(symlink_aliases));
         let paths: Vec<_> = journal
             .iter()

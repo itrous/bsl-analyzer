@@ -27,7 +27,7 @@ pub struct OrdinaryFormFingerprintsInput {
     pub values: Arc<Vec<OrdinaryFormFingerprint>>,
 }
 
-/// Canonical target -> logical symlinked directory aliases captured when
+/// Canonical target -> logical symlinked directory or file aliases captured when
 /// `METADATA_SOURCE_ROOT` was populated, so snapshot lookups never probe live
 /// symlinks after capture.
 pub type MetadataSymlinkAlias = (PathBuf, PathBuf);
