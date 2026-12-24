@@ -125,6 +125,31 @@ mod tests {
     }
 
     #[test]
+    fn test_predicate_tails_chain_without_a_parse_error() {
+        let code = r#"
+Процедура Тест()
+    ТекстВалюты = "ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Валюты КАК Т
+        |ГДЕ Т.ПометкаУдаления = ИСТИНА В (ВЫБРАТЬ ПЕРВЫЕ 1 ИСТИНА КАК П ИЗ Справочник.Валюты КАК В1)";
+    ТекстВыбора = "ВЫБРАТЬ ВЫБОР КОГДА Х.Ссылка <> ИСТИНА В (ВЫБРАТЬ ПЕРВЫЕ 1 ИСТИНА КАК П ИЗ Справочник.Валюты КАК В1)
+        |ТОГДА ИСТИНА КОНЕЦ КАК Поле ИЗ Справочник.Валюты КАК Х";
+КонецПроцедуры
+"#;
+        check_diagnostics_snapshot_for(code, DiagnosticCode::QueryParseError, expect![[r#""#]]);
+    }
+
+    #[test]
+    fn test_a_really_broken_condition_remainder_is_still_reported() {
+        let code = r#"
+Процедура Тест()
+    Запрос = "ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Валюты КАК Т ГДЕ Т.Код = 1 2";
+КонецПроцедуры
+"#;
+        let diagnostics =
+            crate::test_utils::check_diagnostics_for(code, DiagnosticCode::QueryParseError);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    }
+
+    #[test]
     fn test_incomplete_where() {
         let code = r#"
 Процедура Тест()

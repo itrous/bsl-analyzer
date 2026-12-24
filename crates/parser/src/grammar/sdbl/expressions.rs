@@ -1,5 +1,5 @@
 use crate::event::NodeKind;
-use crate::parser::Parser;
+use crate::parser::{CompletedMarker, Marker, Parser};
 
 pub(super) fn is_expression_start(p: &Parser) -> bool {
     if at_a_keyword_qualifier(p) {
@@ -634,6 +634,67 @@ fn predicate_expr(p: &mut Parser) {
 
     additive_expr(p);
 
+    let mut done = predicate_tail(p, m);
+
+    // The platform reads `А = Б В (...)` as `(А = Б) В (...)` and `А = Н ЕСТЬ NULL` as
+    // `(А = Н) ЕСТЬ NULL` (8.3.27), so tails group to the left: each further tail takes
+    // what was completed so far as its left operand. Which tail may follow depends on the
+    // node just completed, see `at_predicate_tail`.
+    while let Some((left, kind)) = done {
+        if !at_predicate_tail(p, kind) {
+            break;
+        }
+        p.check_iteration_limit();
+        if p.chain_is_too_deep() {
+            break;
+        }
+        let wrapper = left.precede(p);
+        done = predicate_tail(p, wrapper);
+    }
+}
+
+/// Whether a tail that follows a predicate of kind `last` starts here, and
+/// `predicate_tail` is certain to complete it.
+///
+/// Measured on 8.3.27: a comparison, `[НЕ] В (...)` and `ПОДОБНО` chain with each other
+/// without limit; one `ЕСТЬ [НЕ] NULL` may follow such a chain; `[НЕ] МЕЖДУ` may follow any
+/// predicate but `МЕЖДУ` itself; after `ЕСТЬ NULL` or `ССЫЛКА` only `МЕЖДУ` is accepted, and
+/// after `МЕЖДУ` nothing. `ПОДОБНО` and `ССЫЛКА` never take a predicate as their left operand
+/// (it is a boolean), so they are not tails here and the query stays an error.
+/// `ЕСТЬ` without `NULL` gives its node up, and a node already wrapped around the left
+/// operand cannot be given up, so it is not a tail either.
+fn at_predicate_tail(p: &Parser, last: NodeKind) -> bool {
+    let chain_level = matches!(
+        last,
+        NodeKind::SdblComparisonExpr
+            | NodeKind::SdblInExpr
+            | NodeKind::SdblInHierarchyExpr
+            | NodeKind::SdblLikeExpr
+    );
+    let between_follows = last != NodeKind::SdblBetweenExpr
+        && (p.at_keyword("BETWEEN")
+            || p.at_keyword("МЕЖДУ")
+            || (p.at(T![KwNot])
+                && (p.nth_at_keyword(1, "BETWEEN") || p.nth_at_keyword(1, "МЕЖДУ"))));
+    if !chain_level {
+        return between_follows;
+    }
+    match p.current() {
+        Some(T![Eq] | T![Neq] | T![Lt] | T![Le] | T![Gt] | T![Ge]) => true,
+        // `В` in front of a dot is the alias of a source spelled with a reserved word.
+        Some(T![KwIn]) => !next_is_a_qualifying_dot(p),
+        Some(T![KwNot]) => p.nth(1) == Some(T![KwIn]) || between_follows,
+        _ => {
+            between_follows
+                || ((p.at_keyword("IS") || p.at_keyword("ЕСТЬ"))
+                    && (p.nth_at_keyword(1, "NULL")
+                        || (p.nth(1) == Some(T![KwNot]) && p.nth_at_keyword(2, "NULL"))))
+        }
+    }
+}
+
+/// One predicate tail after its left operand; `None` when the marker was abandoned.
+fn predicate_tail(p: &mut Parser, m: Marker) -> Option<(CompletedMarker, NodeKind)> {
     if p.at(T![KwNot]) {
         p.bump();
     }
@@ -645,8 +706,10 @@ fn predicate_expr(p: &mut Parser) {
             p.bump();
 
             if !p.expect(T![LParen]) {
-                m.complete(p, NodeKind::SdblInHierarchyExpr);
-                return;
+                return Some((
+                    m.complete(p, NodeKind::SdblInHierarchyExpr),
+                    NodeKind::SdblInHierarchyExpr,
+                ));
             }
             let mut checkpoint = p.error_checkpoint();
 
@@ -670,11 +733,10 @@ fn predicate_expr(p: &mut Parser) {
 
                 finish_parenthesized(p, checkpoint);
             });
-            m.complete(p, NodeKind::SdblInHierarchyExpr);
+            Some((m.complete(p, NodeKind::SdblInHierarchyExpr), NodeKind::SdblInHierarchyExpr))
         } else {
             if !p.expect(T![LParen]) {
-                m.complete(p, NodeKind::SdblInExpr);
-                return;
+                return Some((m.complete(p, NodeKind::SdblInExpr), NodeKind::SdblInExpr));
             }
             let mut checkpoint = p.error_checkpoint();
 
@@ -696,7 +758,7 @@ fn predicate_expr(p: &mut Parser) {
 
                 finish_parenthesized(p, checkpoint);
             });
-            m.complete(p, NodeKind::SdblInExpr);
+            Some((m.complete(p, NodeKind::SdblInExpr), NodeKind::SdblInExpr))
         }
     } else if p.at_keyword("IS") || p.at_keyword("ЕСТЬ") {
         p.bump();
@@ -707,25 +769,24 @@ fn predicate_expr(p: &mut Parser) {
 
         if !p.at_keyword("NULL") {
             m.abandon(p);
-            return;
+            return None;
         }
         p.bump();
 
-        m.complete(p, NodeKind::SdblIsNullExpr);
+        Some((m.complete(p, NodeKind::SdblIsNullExpr), NodeKind::SdblIsNullExpr))
     } else if p.at_keyword("BETWEEN") || p.at_keyword("МЕЖДУ") {
         p.bump();
 
         additive_expr(p);
 
         if !p.at(T![KwAnd]) {
-            m.complete(p, NodeKind::SdblBetweenExpr);
-            return;
+            return Some((m.complete(p, NodeKind::SdblBetweenExpr), NodeKind::SdblBetweenExpr));
         }
         p.bump();
 
         additive_expr(p);
 
-        m.complete(p, NodeKind::SdblBetweenExpr);
+        Some((m.complete(p, NodeKind::SdblBetweenExpr), NodeKind::SdblBetweenExpr))
     } else if p.at_keyword("LIKE") || p.at_keyword("ПОДОБНО") {
         p.bump();
 
@@ -736,7 +797,7 @@ fn predicate_expr(p: &mut Parser) {
             additive_expr(p);
         }
 
-        m.complete(p, NodeKind::SdblLikeExpr);
+        Some((m.complete(p, NodeKind::SdblLikeExpr), NodeKind::SdblLikeExpr))
     } else if p.at_keyword("REFS") || p.at_keyword("ССЫЛКА") {
         p.bump();
 
@@ -766,16 +827,17 @@ fn predicate_expr(p: &mut Parser) {
             report_missing_name(p, "ожидалось имя таблицы после 'ССЫЛКА' / 'REFS'");
         }
 
-        m.complete(p, NodeKind::SdblRefsExpr);
+        Some((m.complete(p, NodeKind::SdblRefsExpr), NodeKind::SdblRefsExpr))
     } else if matches!(
         p.current(),
         Some(T![Eq]) | Some(T![Neq]) | Some(T![Lt]) | Some(T![Le]) | Some(T![Gt]) | Some(T![Ge])
     ) {
         p.bump();
         additive_expr(p);
-        m.complete(p, NodeKind::SdblComparisonExpr);
+        Some((m.complete(p, NodeKind::SdblComparisonExpr), NodeKind::SdblComparisonExpr))
     } else {
         m.abandon(p);
+        None
     }
 }
 
