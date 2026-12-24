@@ -121,6 +121,24 @@ fn visit_query(
             if field.alias.is_some() {
                 continue;
             }
+            // The output name of an unnamed `ВЫРАЗИТЬ(...).Поле` or `(...).Поле` is not established
+            // here, so a rename of its last name can be neither compensated nor taken for harmless.
+            // The names after parentheses lie outside the range of the expression in them.
+            let value_end = field.expr.range().end();
+            let after_call = matches!(
+                &field.expr,
+                ExprHir::FunctionCall { member_access, .. } if !member_access.is_empty()
+            );
+            if inputs.references.iter().any(|reference| {
+                field.range.contains_range(*reference)
+                    && (reference.start() >= value_end
+                        || after_call && reference.end() == value_end)
+            }) {
+                if defines_output_names {
+                    policy.incomplete.push(field.range);
+                }
+                continue;
+            }
             let ExprHir::ColumnRef { parts, range, .. } = &field.expr else { continue };
             let Some(name) = parts.last() else { continue };
             if !crate::rename::is_valid_identifier(name.as_str()) {

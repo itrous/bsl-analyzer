@@ -3,6 +3,7 @@ use crate::hir::ResolvedTable;
 use crate::metadata_reference::{
     MetadataReference, MetadataReferenceIssue, MetadataReferenceIssueKind,
 };
+use crate::types::MdoRef;
 use bsl_metadata::declaration_identity::DeclarationSegment;
 use text_size::TextRange;
 
@@ -63,17 +64,13 @@ impl Scope<'_> {
         let Some(metadata) = &table.metadata else {
             return issue(MetadataReferenceIssueKind::Unresolved);
         };
-        let (mut owner_kind, mut owner_name) = match metadata {
+        let owner = match metadata {
             ResolvedTable::Metadata { mdo_type, name, .. }
-            | ResolvedTable::Register { mdo_type, name, .. } => (*mdo_type, name.clone()),
+            | ResolvedTable::Register { mdo_type, name, .. } => MdoRef::new(*mdo_type, name),
             ResolvedTable::TempTable { .. } => {
                 return issue(MetadataReferenceIssueKind::Unresolved)
             }
         };
-        // Borrow the table's field list for the common 1-hop case instead of cloning every
-        // metadata field on every column reference; only allocate an owned list when a
-        // multi-hop chain follows a reference to another object.
-        let mut owned_fields: Option<Vec<FieldDef>> = None;
         let mut prefix = Vec::new();
         if table.parts.len() == 3 && !matches!(metadata, ResolvedTable::Register { .. }) {
             prefix.push(DeclarationSegment {
@@ -81,11 +78,51 @@ impl Scope<'_> {
                 name: table.parts[2].to_string(),
             });
         }
+        self.member_chain_references(
+            &tokens[column_index..],
+            owner,
+            prefix,
+            metadata.fields(),
+            Some(metadata),
+        )
+    }
+
+    /// Record the names read after `ВЫРАЗИТЬ(... КАК <target>)`, from the target's own fields;
+    /// an unknown target makes the first name an issue.
+    pub(crate) fn metadata_cast_member_references(
+        &self,
+        target: Option<&MdoRef>,
+        tokens: &[(TextRange, String)],
+    ) -> (Vec<MetadataReference>, Vec<MetadataReferenceIssue>) {
+        let Some((range, _)) = tokens.first() else { return (Vec::new(), Vec::new()) };
+        let resolved =
+            target.and_then(|target| Some((target.clone(), self.resolve_ref_fields(target)?)));
+        let Some((owner, fields)) = resolved else {
+            let reason = MetadataReferenceIssueKind::Unresolved;
+            return (Vec::new(), vec![MetadataReferenceIssue { range: *range, reason }]);
+        };
+        self.member_chain_references(tokens, owner, Vec::new(), &fields, None)
+    }
+
+    /// `first_fields` are the fields the first name is looked up in; `source` is the table they
+    /// belong to, when the chain starts from one.
+    fn member_chain_references(
+        &self,
+        tokens: &[(TextRange, String)],
+        owner: MdoRef,
+        mut prefix: Vec<DeclarationSegment>,
+        first_fields: &[FieldDef],
+        source: Option<&ResolvedTable>,
+    ) -> (Vec<MetadataReference>, Vec<MetadataReferenceIssue>) {
+        let MdoRef { mdo_type: mut owner_kind, name: mut owner_name } = owner;
+        // Borrow the first field list for the common 1-hop case instead of cloning every
+        // metadata field on every column reference; only allocate an owned list when a
+        // multi-hop chain follows a reference to another object.
+        let mut owned_fields: Option<Vec<FieldDef>> = None;
         let mut references = Vec::new();
         let mut issues = Vec::new();
-        for (index, (range, name)) in tokens[column_index..].iter().enumerate() {
-            let current_fields: &[FieldDef] =
-                owned_fields.as_deref().unwrap_or_else(|| metadata.fields());
+        for (index, (range, name)) in tokens.iter().enumerate() {
+            let current_fields: &[FieldDef] = owned_fields.as_deref().unwrap_or(first_fields);
             let mut matched = current_fields.iter().filter(|field| field.matches_name(name));
             let Some(field) = matched.next() else {
                 issues.push(MetadataReferenceIssue {
@@ -115,8 +152,10 @@ impl Scope<'_> {
                 });
             } else if !field.is_standard {
                 let kind = if prefix.is_empty() {
-                    match metadata {
-                        ResolvedTable::Register { dimensions, resources, .. } if index == 0 => {
+                    match source {
+                        Some(ResolvedTable::Register { dimensions, resources, .. })
+                            if index == 0 =>
+                        {
                             if dimensions.iter().any(|member| member.matches_name(name)) {
                                 "Dimension"
                             } else if resources.iter().any(|member| member.matches_name(name)) {
@@ -143,7 +182,7 @@ impl Scope<'_> {
                     is_expression_object_ref: false,
                 });
             }
-            if index + column_index + 1 == tokens.len() {
+            if index + 1 == tokens.len() {
                 break;
             }
             let next_fields = match &field.ty {
@@ -182,7 +221,7 @@ impl Scope<'_> {
                 }
                 _ => {
                     issues.push(MetadataReferenceIssue {
-                        range: tokens[index + column_index + 1].0,
+                        range: tokens[index + 1].0,
                         reason: MetadataReferenceIssueKind::Unresolved,
                     });
                     break;
