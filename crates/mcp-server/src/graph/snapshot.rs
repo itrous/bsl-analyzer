@@ -2029,7 +2029,9 @@ impl GraphState {
                 return;
             };
             match stdx::read_gate::read_aliased(&entry.canonical, &entry.raw) {
-                Ok(bytes) => updates.push((key, Some(*blake3::hash(&bytes).as_bytes()))),
+                Ok(bytes) => {
+                    updates.push((key, Some(super::scan::hash_of_read(&entry.canonical, &bytes))))
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     updates.push((key, None));
                 }
