@@ -901,8 +901,9 @@ pub(crate) fn register_parent_for_kind(kind: MetadataKind) -> Option<MdoType> {
 }
 
 /// Whether the field set of a metadata receiver may be short of a field the platform has,
-/// because a common attribute's composition could not be read. A miss on such a receiver
-/// proves nothing about the code.
+/// either because the object's metadata description is unavailable (so enumeration knows none
+/// of its attributes) or because a common attribute's composition could not be read. A miss
+/// on such a receiver proves nothing about the code.
 pub(crate) fn metadata_fields_open(
     db: &dyn TypeKernelDb,
     resolver: &dyn MetadataResolution,
@@ -917,7 +918,7 @@ pub(crate) fn metadata_fields_open(
     if let Some(mdo_type) = mdo_type_for_kind(kind) {
         return resolver
             .resolve_metadata_object(mdo_type, name.as_str())
-            .is_some_and(|mdo| mdo.common_attributes_open);
+            .is_none_or(|mdo| mdo.common_attributes_open);
     }
     if let Some(parent) = register_parent_for_kind(kind).or(match kind {
         MetadataKind::RegisterFilter { parent } => Some(parent),
@@ -925,7 +926,7 @@ pub(crate) fn metadata_fields_open(
     }) {
         return resolver
             .resolve_register(parent, name.as_str())
-            .is_some_and(|register| register.common_attributes_open());
+            .is_none_or(|register| register.common_attributes_open());
     }
     false
 }

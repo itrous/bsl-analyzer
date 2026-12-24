@@ -11,6 +11,7 @@ mod record_resolution;
 mod return_mapping;
 
 use record_resolution::{build_any_metadata_ref_method_record, build_method_record_resolution};
+use return_mapping::lower_metadata_return_type;
 pub(crate) use return_mapping::{
     map_generic_metadata_return_type, map_generic_metadata_return_type_typeid,
     metadata_kind_to_prefix_and_mdo,
@@ -115,6 +116,14 @@ pub(crate) fn build_resolution(
     mdo_name: &Name,
 ) -> PlatformMethodResolution {
     build_method_record_resolution(db, method, mdo_type, mdo_name).into_resolution()
+}
+
+pub(crate) fn build_any_metadata_ref_resolution(
+    db: &dyn TypeKernelDb,
+    method: &PlatformMethod,
+    parent_mdo: MdoType,
+) -> PlatformMethodResolution {
+    build_any_metadata_ref_method_record(db, method, parent_mdo).into_resolution()
 }
 
 fn build_prefixed_resolution(

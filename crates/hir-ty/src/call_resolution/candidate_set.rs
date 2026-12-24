@@ -22,8 +22,13 @@ impl CallCandidateSet {
                     // Only receiver-path return refinement and environment availability may differ.
                     let existing = entry.get_mut();
                     if existing.return_ty != candidate.return_ty {
+                        let unknown = db.unknown();
                         existing.return_ty =
-                            db.union(vec![existing.return_ty, candidate.return_ty]);
+                            if existing.return_ty == unknown || candidate.return_ty == unknown {
+                                unknown
+                            } else {
+                                db.union(vec![existing.return_ty, candidate.return_ty])
+                            };
                     }
                     existing.environment = existing.environment | candidate.environment;
                 }

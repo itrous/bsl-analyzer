@@ -266,6 +266,34 @@ pub enum UserCallTarget {
     NotUserMethod,
 }
 
+/// The reference or the object of a type that is that value or an empty one, as
+/// `Ссылка.ПолучитьОбъект()` and `Документы.<Имя>.НайтиПоНомеру()` return.
+///
+/// An empty value has no members, so a member access through such a type reads the other one.
+pub(crate) fn data_object_or_empty(db: &dyn TypeKernelDb, ty: TypeId) -> Option<TypeId> {
+    use bsl_types::kind::TypeKind;
+    use hir_def::ty::MetadataKind;
+
+    let TypeKind::Union(arms) = db.lookup_type(ty) else {
+        return None;
+    };
+    let mut present = arms
+        .iter()
+        .copied()
+        .filter(|arm| !matches!(db.lookup_type(*arm), TypeKind::Undefined | TypeKind::Null));
+    let value = present.next()?;
+    let TypeKind::MetadataRef(facet) = db.lookup_type(value) else {
+        return None;
+    };
+    // shortcut: limited to refs and ref-backed objects (excludes DataProcessorObject,
+    // ReportObject, *RegisterRecordSet, ObjectManager); broaden once #1202 fixes
+    // `Метаданные.<Коллекция>.Содержит()` accepting `ОбъектМетаданных` from `.Метаданные()`.
+    let is_data_object = facet.kind.ref_mdo_type().is_some()
+        || object_kind_to_mdo(facet.kind)
+            .is_some_and(|mdo| MetadataKind::ref_kind_for(mdo).is_some());
+    (is_data_object && present.next().is_none()).then_some(value)
+}
+
 /// Resolve a call on a typed receiver against the USER methods of the module the
 /// receiver denotes — object module, record-set module, or manager module.
 ///
@@ -294,6 +322,7 @@ pub fn resolve_user_call(
 ) -> UserCallTarget {
     use bsl_types::kind::TypeKind;
 
+    let receiver_ty = data_object_or_empty(db, receiver_ty).unwrap_or(receiver_ty);
     let coerced =
         crate::this_object::coerce_to_metadata_ref_id(db, receiver_ty).unwrap_or(receiver_ty);
 

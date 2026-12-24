@@ -6566,10 +6566,13 @@ impl<'db> InferenceContext<'db> {
     }
 
     /// Whether a value of `ty` cannot answer `field`: an empty value, or a metadata object whose
-    /// field set is closed and lacks it.
+    /// field set is closed and lacks it. Every alternative of a union must be such a value.
     fn value_certainly_lacks_field(&self, ty: TypeId, field: &hir_def::Name) -> bool {
         match self.db.lookup_type(ty) {
             TypeKind::Undefined | TypeKind::Null => true,
+            TypeKind::Union(arms) => {
+                arms.iter().all(|arm| self.value_certainly_lacks_field(*arm, field))
+            }
             TypeKind::MetadataRef(_) | TypeKind::ThisObject { .. } => {
                 let obj_resolver =
                     crate::object_resolver::DbObjectResolver::new(self.db, self.context_file_id);
@@ -7870,6 +7873,8 @@ impl<'db> InferenceContext<'db> {
 
             Expr::Field { base, field } => {
                 let base_ty = self.infer_expr(ExprId::from_idx(*base));
+                let base_ty = crate::method_resolution::data_object_or_empty(self.db, base_ty)
+                    .unwrap_or(base_ty);
 
                 let resolver = self.get_resolver();
                 let obj_resolver =
@@ -9116,6 +9121,12 @@ impl<'db> InferenceContext<'db> {
                 // would drop detail the check never spoke of (a query result's columns).
                 receiver_ty = self.confirmed_by_type_check(receiver_ty, checked).unwrap_or(checked);
                 self.expr_types.insert(base_id, receiver_ty);
+            }
+
+            if let Some(value) =
+                crate::method_resolution::data_object_or_empty(self.db, receiver_ty)
+            {
+                receiver_ty = value;
             }
 
             if !self.is_unknown(receiver_ty) {

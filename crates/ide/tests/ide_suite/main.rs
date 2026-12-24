@@ -94,6 +94,7 @@ mod issue80_union_receiver;
 mod managed_form_items;
 mod map_key_types;
 mod metadata_cold_navigation;
+mod metadata_method_nullable_result;
 mod method_body_query;
 mod method_increment_churn;
 mod method_increment_cross_module;
