@@ -5831,14 +5831,13 @@ pub(crate) fn watcher_config() -> NotifyConfig {
 }
 
 /// Resolved directories already traversed from the enclosing declared scan root down to
-/// `dir` (inclusive), stopping at the scan root boundary. Ancestors ABOVE the declared
-/// root are deliberately excluded: a link `P/ws/up -> P` is allowed to enter `P` once and
-/// reach sibling files like `P/lib/Module.bsl`, stopping only when re-entering `P/ws` or
-/// revisiting `P` deeper down — matching `workspace_walk::walk_tree`.
+/// `dir` (inclusive), stopping at the scan root boundary, any excluded hole, or a `..`
+/// traversal component. Used when walking from an incidental nested door; a declared root
+/// starts its own walk with `[resolve_as_far_as_it_goes(root)]` alone.
 fn walked_ancestors_within(scope: &Scope, dir: &Path) -> Vec<PathBuf> {
     let mut ancestors = vec![resolve_as_far_as_it_goes(dir)];
     for ancestor in dir.ancestors().skip(1) {
-        if !scope.may_walk(ancestor) {
+        if ancestor.file_name().is_none() || !scope.may_walk(ancestor) {
             break;
         }
         let resolved = resolve_as_far_as_it_goes(ancestor);
@@ -5851,15 +5850,19 @@ fn walked_ancestors_within(scope: &Scope, dir: &Path) -> Vec<PathBuf> {
 
 /// Discover non-excluded symlink-to-directory doors inside `root`, stopping on symlink
 /// cycles and walking each physical target directory at most once.
-fn discover_doors_under(root: &Path, scope: &Scope, excluded: &ExcludedPaths) -> Vec<PathBuf> {
-    if scope.is_excluded(root)
-        || scope.is_excluded(&resolve_as_far_as_it_goes(root))
-        || excluded.is_excluded_resolved(root)
-    {
+fn discover_doors_under(
+    root: &Path,
+    scope: &Scope,
+    excluded: &ExcludedPaths,
+    initial_ancestors: Vec<PathBuf>,
+) -> Vec<PathBuf> {
+    // Reject hard `[source].exclude` before opening `root` (e.g. a previously declared
+    // nested root during `apply_rescope`), while still allowing a declared alias whose
+    // target appeared inside a soft excluded cache after `Scope` was built.
+    if excluded.is_excluded_resolved(root) {
         return Vec::new();
     }
     let mut descended: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
-    let initial_ancestors = walked_ancestors_within(scope, root);
     descended.insert(resolve_as_far_as_it_goes(root));
     let mut stack: Vec<(PathBuf, Vec<PathBuf>)> = vec![(root.to_path_buf(), initial_ancestors)];
     let mut doors: Vec<PathBuf> = Vec::new();
@@ -5909,11 +5912,17 @@ fn arm_discovered_doors(
     watcher: &mut Watch,
     armed: &mut Vec<ArmedTarget>,
     root: &Path,
+    from_declared_root: bool,
 ) -> bool {
     let scope = inner.scope();
     let excluded = inner.user_excluded();
+    let initial_ancestors = if from_declared_root {
+        vec![resolve_as_far_as_it_goes(root)]
+    } else {
+        walked_ancestors_within(&scope, root)
+    };
     let mut armed_any = false;
-    for door_path in discover_doors_under(root, &scope, &excluded) {
+    for door_path in discover_doors_under(root, &scope, &excluded, initial_ancestors) {
         if armed.iter().any(|entry| entry.target().path == door_path) {
             continue;
         }
@@ -5950,7 +5959,7 @@ fn discover_doors_from_declared(
     let mut armed_any = false;
     for target in declared {
         if target.recursive && an_armed_recursive_target_covers(armed, &target.path) {
-            armed_any |= arm_discovered_doors(inner, watcher, armed, &target.path);
+            armed_any |= arm_discovered_doors(inner, watcher, armed, &target.path, true);
         }
     }
     armed_any
@@ -6250,7 +6259,7 @@ fn run_hub_thread(
                                 restore_watches_beneath(&inner, &mut watcher, &mut armed, &dir);
                             }
                             if is_recursive {
-                                arm_discovered_doors(&inner, &mut watcher, &mut armed, &dir);
+                                arm_discovered_doors(&inner, &mut watcher, &mut armed, &dir, false);
                             } else {
                                 for follow in inner.reprobe_edt_sibling_dir(&dir) {
                                     pending_targets.push_back(follow);
@@ -6800,7 +6809,7 @@ fn rearm_doors_that_moved(inner: &HubInner, watcher: &mut Watch, armed: &mut Vec
                 record_arm(armed, candidate);
                 restore_watches_beneath(inner, watcher, armed, &target.path);
                 if target.recursive {
-                    arm_discovered_doors(inner, watcher, armed, &target.path);
+                    arm_discovered_doors(inner, watcher, armed, &target.path, false);
                 }
             }
             Err(error) => {
@@ -15177,6 +15186,70 @@ mod tests {
                 hub.materialize(cursor).entries.iter().any(|e| e.raw.ends_with("Module.bsl"))
             }),
             "cycle ancestor checks must stop at excluded cache boundaries"
+        );
+        hub.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn declared_root_with_dotdot_escape_discovers_parent_symlink_door() {
+        let (_dp, parent) = resolved_tempdir();
+        let ws = parent.join("ws");
+        std::fs::create_dir(&ws).unwrap();
+        std::fs::create_dir(parent.join("ext")).unwrap();
+        std::os::unix::fs::symlink("..", parent.join("ext/up")).unwrap();
+
+        let refusals = RefusedWatches::none();
+        let hub = WorkspaceChangeHub::start_targets_refusing(
+            vec![WatchTarget::recursive(ws.clone()), WatchTarget::recursive(ws.join("../ext"))],
+            Duration::from_secs(3600),
+            &refusals,
+        );
+        assert!(hub.wait_until_watching());
+        assert!(
+            refusals.arms_of(&parent) > 0,
+            "a declared root spelled via `..` starts its own cycle walk and must arm `up -> ..`"
+        );
+        let cursor = hub.drain(hub.subscribe()).cursor;
+        std::fs::write(parent.join("Module.bsl"), "Процедура П() КонецПроцедуры").unwrap();
+        assert!(eventually(|| {
+            hub.materialize(cursor).entries.iter().any(|e| e.raw.ends_with("Module.bsl"))
+        }));
+        hub.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn declared_alias_into_cache_appearing_before_arm_still_discovers_its_doors() {
+        let (_dw, ws) = resolved_tempdir();
+        let (_ds, shared) = resolved_tempdir();
+        let cache = ws.join("cache");
+        std::fs::create_dir(&cache).unwrap();
+        let ext = cache.join("ext");
+        let alias = ws.join("alias");
+        std::os::unix::fs::symlink(&ext, &alias).unwrap();
+
+        let dest = shared.clone();
+        let refusals = RefusedWatches::none();
+        let hub = WorkspaceChangeHub::start_seamed(
+            vec![WatchTarget::recursive(ws), WatchTarget::recursive(alias)],
+            DEFAULT_CAPACITY,
+            Duration::from_secs(3600),
+            false,
+            Some(Arc::new(move || {
+                std::fs::create_dir(&ext).unwrap();
+                std::os::unix::fs::symlink(&dest, ext.join("door")).unwrap();
+            })),
+            Some(refusals.as_refusal()),
+            vec![cache],
+            PollConfig::PRODUCTION,
+            BlindPollSeam::default(),
+        );
+        assert!(hub.wait_until_watching());
+        assert!(hub.tick_now());
+        assert!(
+            refusals.arms_of(&shared) > 0,
+            "a declared alias whose cache target appears before arm must still arm its doors"
         );
         hub.shutdown();
     }

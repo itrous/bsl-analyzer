@@ -155,19 +155,27 @@ impl WatchState {
             // canonical FSEvents key, unwatching `target` (even after deletion, via
             // `reported_path`) would strip the surviving alias. Re-anchor FSEvents on the
             // surviving spelling instead.
-            if let Some(survivor) = self
-                .canonical_at_watch
-                .iter()
-                .find(|(p, canon)| {
-                    *canon == &old_canon
-                        && fs::canonicalize(p).ok().as_deref() == Some(old_canon.as_path())
-                })
-                .map(|(p, _)| p.clone())
-            {
+            let mut stale_peers = Vec::new();
+            let mut live_survivor = None;
+            for (p, canon) in &self.canonical_at_watch {
+                if canon == &old_canon {
+                    if fs::canonicalize(p).ok().as_deref() == Some(old_canon.as_path()) {
+                        live_survivor = Some(p.clone());
+                        break;
+                    } else {
+                        stale_peers.push(p.clone());
+                    }
+                }
+            }
+            if let Some(survivor) = live_survivor {
                 if let Some(&mode) = self.registered.get(&survivor) {
                     let _ = self.watcher.watch(&survivor, mode);
                 }
                 return Ok(());
+            }
+            for stale in stale_peers {
+                self.canonical_at_watch.remove(&stale);
+                self.registered.remove(&stale);
             }
             if fs::symlink_metadata(target).is_ok()
                 && fs::canonicalize(target).ok().as_deref() != Some(old_canon.as_path())
