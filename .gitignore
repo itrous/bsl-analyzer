@@ -46,7 +46,6 @@ coverage/
 .codex
 .pi-subagents/
 /opencode.json
-AGENTS.md
 plans/
 
 # 1C platform auto-generated
