@@ -43,11 +43,11 @@ pub(crate) fn apply_method_parameter_overlays(
 }
 
 fn has_type(data: &Value, canonical_type: &str) -> bool {
-    data.get("types")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .any(|ty| ty.get("english_name").and_then(Value::as_str) == Some(canonical_type))
+    data.get("types").and_then(Value::as_array).into_iter().flatten().any(|ty| {
+        ty.get("english_name")
+            .and_then(Value::as_str)
+            .is_some_and(|name| stdx::case::eq_ignore_case(name, canonical_type))
+    })
 }
 
 /// Global-context functions live apart from type methods in the extract, so
@@ -1213,7 +1213,9 @@ fn method_matches(
         .filter_map(|(index, method)| {
             let object = method.as_object()?;
             let owned = match canonical_type {
-                Some(canonical_type) => object.get("type_name")?.as_str()? == canonical_type,
+                Some(canonical_type) => {
+                    stdx::case::eq_ignore_case(object.get("type_name")?.as_str()?, canonical_type)
+                }
                 None => true,
             };
             let method_name = object.get(name_field)?.as_str()?;

@@ -83,6 +83,20 @@ fn an_absent_type_leaves_an_older_corpus_unchanged() {
 }
 
 #[test]
+fn applies_override_when_corpus_type_casing_differs() {
+    let mut data = base_data();
+    data["types"][0]["english_name"] = json!("DomDocument");
+    data["methods"][0]["type_name"] = json!("DomDocument");
+
+    apply_method_parameter_overlays(&mut data, &valid_overlay()).unwrap();
+
+    assert!(data["methods"][0]["parameters"][0]["param_type"]
+        .as_str()
+        .unwrap()
+        .contains("ЭлементHTML"));
+}
+
+#[test]
 fn rejects_missing_method_of_a_present_type_deterministically() {
     let mut data = base_data();
     data["methods"] = json!([]);
