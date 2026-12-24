@@ -1481,7 +1481,11 @@ fn collect_metadata_symlink_aliases(
         }
     }
     aliases.sort_by(|a, b| {
-        b.0.components().count().cmp(&a.0.components().count()).then(a.0.cmp(&b.0))
+        b.0.components()
+            .count()
+            .cmp(&a.0.components().count())
+            .then_with(|| a.0.cmp(&b.0))
+            .then_with(|| a.1.cmp(&b.1))
     });
     aliases.dedup();
     aliases
@@ -1511,15 +1515,24 @@ fn expand_changed_via_symlink_aliases(
     changed_paths: &[PathBuf],
     aliases: &[ide_db::metadata::inspection::MetadataSymlinkAlias],
 ) -> Option<Vec<PathBuf>> {
-    if aliases.is_empty() {
+    if aliases.is_empty() || changed_paths.is_empty() {
         return None;
+    }
+    let mut by_canon: HashMap<&Path, Vec<&Path>> = HashMap::new();
+    for (canon, logical) in aliases {
+        by_canon.entry(canon.as_path()).or_default().push(logical.as_path());
     }
     let mut expanded: Option<Vec<PathBuf>> = None;
     for path in changed_paths {
-        for (canon, logical) in aliases {
-            if let Ok(rel) = path.strip_prefix(canon) {
-                let mapped =
-                    if rel.as_os_str().is_empty() { logical.clone() } else { logical.join(rel) };
+        for ancestor in path.ancestors() {
+            let Some(logicals) = by_canon.get(ancestor) else { continue };
+            let rel = path.strip_prefix(ancestor).expect("ancestor is a prefix of path");
+            for logical in logicals {
+                let mapped = if rel.as_os_str().is_empty() {
+                    logical.to_path_buf()
+                } else {
+                    logical.join(rel)
+                };
                 expanded.get_or_insert_with(|| changed_paths.to_vec()).push(mapped);
             }
         }
@@ -2968,5 +2981,42 @@ mod tests {
             super::bootstrap_metadata_substrate_with_hashes(host.raw_database_mut(), &vfs);
         assert!(!hashes.contains_key(&lost));
         assert!(failed.contains(&lost));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_target_file_symlink_aliases_are_deterministic_and_expand_changed_paths() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let shared = root.join("Shared.xml");
+        std::fs::write(&shared, "<Catalog/>").unwrap();
+        let catalogs = root.join("Catalogs");
+        std::fs::create_dir(&catalogs).unwrap();
+        let mut files = FileSet::new();
+        let mut expected_logicals = Vec::new();
+        for i in 0..8u32 {
+            let link = catalogs.join(format!("A{i}.xml"));
+            std::os::unix::fs::symlink(&shared, &link).unwrap();
+            files.insert(FileId(i), VfsPath::new(link.to_string_lossy().as_ref()));
+            expected_logicals.push(link);
+        }
+
+        let first = super::collect_metadata_symlink_aliases(&files, &[]);
+        for _ in 0..8 {
+            assert_eq!(super::collect_metadata_symlink_aliases(&files, &[]), first);
+        }
+        assert_eq!(first.len(), expected_logicals.len());
+        assert_eq!(
+            first.iter().map(|(_, logical)| logical.clone()).collect::<Vec<_>>(),
+            expected_logicals
+        );
+
+        let expanded =
+            super::expand_changed_via_symlink_aliases(std::slice::from_ref(&shared), &first)
+                .expect("shared target must expand to all logical aliases");
+        assert_eq!(expanded.len(), 1 + expected_logicals.len());
+        for logical in &expected_logicals {
+            assert!(expanded.contains(logical), "missing {logical:?} in {expanded:?}");
+        }
     }
 }
