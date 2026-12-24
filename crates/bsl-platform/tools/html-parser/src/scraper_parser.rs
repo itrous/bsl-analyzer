@@ -744,6 +744,166 @@ pub fn extract_examples(html_content: &str) -> Vec<CodeExample> {
     examples
 }
 
+pub fn extract_see_also(html_content: &str) -> Vec<String> {
+    let html = Html::parse_fragment(html_content);
+    let chapter_sel = Selector::parse(CHAPTER_SELECTOR).unwrap();
+
+    for chapter in html.select(&chapter_sel) {
+        let text = chapter.text().collect::<String>();
+        if !text.contains("См. также") {
+            continue;
+        }
+
+        let mut references = Vec::new();
+        let mut current_ref = String::new();
+        let mut node = chapter.next_sibling();
+
+        while let Some(n) = node {
+            if let Some(elem) = n.value().as_element() {
+                if elem.name() == "p" && elem.attr("class") == Some("V8SH_chapter") {
+                    break;
+                }
+            }
+
+            if let Some(text_node) = n.value().as_text() {
+                let t = text_node.text.trim_start();
+                if !t.is_empty() {
+                    current_ref.push_str(t);
+                }
+            } else if let Some(elem_ref) = ElementRef::wrap(n) {
+                if elem_ref.value().name() == "a" {
+                    let link_text = elem_ref.text().collect::<String>();
+                    let trimmed = link_text.trim();
+                    if !trimmed.is_empty() {
+                        current_ref.push_str(trimmed);
+                    }
+                } else if elem_ref.value().name() == "br" {
+                    // <br> ends current reference
+                    let trimmed = current_ref.trim().trim_end_matches(',').trim().to_string();
+                    if !trimmed.is_empty() {
+                        references.push(trimmed);
+                    }
+                    current_ref.clear();
+                }
+            }
+
+            node = n.next_sibling();
+        }
+
+        // Don't forget last reference (if no trailing <br>)
+        let trimmed = current_ref.trim().trim_end_matches(',').trim().to_string();
+        if !trimmed.is_empty() {
+            references.push(trimmed);
+        }
+
+        return references;
+    }
+
+    Vec::new()
+}
+
+/// Keyword documentation structure (intermediate format for JSON)
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct KeywordDocumentation {
+    pub keyword_ru: String,
+    pub keyword_en: String,
+    pub syntax: String,
+    pub description: String,
+    pub params: Vec<ParamDescription>,
+    pub min_version: Option<String>,
+}
+
+/// Extracts keyword name from H1 title.
+///
+/// Format: "Для (For)" or "Процедура (Procedure)"; returns (russian, english).
+pub fn extract_keyword_name(html_content: &str) -> Option<(String, String)> {
+    let html = Html::parse_fragment(html_content);
+    let h1_selector = Selector::parse("h1.V8SH_pagetitle").ok()?;
+
+    for h1 in html.select(&h1_selector) {
+        let text = h1.text().collect::<String>();
+        let text = text.replace('\u{00A0}', " ");
+
+        if let Some(open_paren) = text.find('(') {
+            if let Some(close_paren) = text.find(')') {
+                let russian = text[..open_paren].trim().to_string();
+                let english = text[open_paren + 1..close_paren].trim().to_string();
+
+                if !russian.is_empty() && !english.is_empty() {
+                    return Some((russian, english));
+                }
+            }
+        }
+    }
+
+    None
+}
+
+pub fn extract_constructor_variant_name(html_content: &str) -> Option<String> {
+    let html = Html::parse_fragment(html_content);
+    let heading_sel = Selector::parse("p.V8SH_heading").ok()?;
+    if let Some(heading) = html.select(&heading_sel).next() {
+        let txt = heading.text().collect::<String>().replace('\u{00A0}', " ");
+        let trimmed = txt.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+
+    let h1_sel = Selector::parse("h1.V8SH_pagetitle").ok()?;
+    if let Some(h1) = html.select(&h1_sel).next() {
+        let txt = h1.text().collect::<String>().replace('\u{00A0}', " ");
+        if let Some((_, after)) = txt.split_once('.') {
+            let trimmed = after.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+
+    None
+}
+
+pub fn extract_readonly(html_content: &str) -> bool {
+    let Some(text) = extract_chapter_content(html_content, "Использование") else {
+        return false;
+    };
+    let lc = text.to_lowercase();
+    lc.contains("только чтение")
+}
+
+pub fn extract_property_types(html_content: &str) -> Vec<String> {
+    let Some(desc) = extract_chapter_content(html_content, "Описание") else {
+        return Vec::new();
+    };
+    let Some(pos) = desc.find("Тип:") else {
+        return Vec::new();
+    };
+    let after = &desc[pos + "Тип:".len()..];
+    let end = after.find('.').or_else(|| after.find('\n')).unwrap_or(after.len());
+    let segment = after[..end].trim();
+    segment
+        .split(',')
+        .map(|s| s.trim().trim_matches('.').trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+pub fn parse_keyword_html(html_content: &str) -> Option<KeywordDocumentation> {
+    let (keyword_ru, keyword_en) = extract_keyword_name(html_content)?;
+
+    let syntax = extract_syntax(html_content).unwrap_or_default();
+    let description = extract_description(html_content).unwrap_or_default();
+    let params = extract_parameter_descriptions(html_content);
+    let min_version = extract_version(html_content);
+
+    if description.is_empty() {
+        return None;
+    }
+
+    Some(KeywordDocumentation { keyword_ru, keyword_en, syntax, description, params, min_version })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1492,164 +1652,4 @@ mod tests {
             vec!["A".to_string(), "B".to_string(), "C".to_string()]
         );
     }
-}
-
-pub fn extract_see_also(html_content: &str) -> Vec<String> {
-    let html = Html::parse_fragment(html_content);
-    let chapter_sel = Selector::parse(CHAPTER_SELECTOR).unwrap();
-
-    for chapter in html.select(&chapter_sel) {
-        let text = chapter.text().collect::<String>();
-        if !text.contains("См. также") {
-            continue;
-        }
-
-        let mut references = Vec::new();
-        let mut current_ref = String::new();
-        let mut node = chapter.next_sibling();
-
-        while let Some(n) = node {
-            if let Some(elem) = n.value().as_element() {
-                if elem.name() == "p" && elem.attr("class") == Some("V8SH_chapter") {
-                    break;
-                }
-            }
-
-            if let Some(text_node) = n.value().as_text() {
-                let t = text_node.text.trim_start();
-                if !t.is_empty() {
-                    current_ref.push_str(t);
-                }
-            } else if let Some(elem_ref) = ElementRef::wrap(n) {
-                if elem_ref.value().name() == "a" {
-                    let link_text = elem_ref.text().collect::<String>();
-                    let trimmed = link_text.trim();
-                    if !trimmed.is_empty() {
-                        current_ref.push_str(trimmed);
-                    }
-                } else if elem_ref.value().name() == "br" {
-                    // <br> ends current reference
-                    let trimmed = current_ref.trim().trim_end_matches(',').trim().to_string();
-                    if !trimmed.is_empty() {
-                        references.push(trimmed);
-                    }
-                    current_ref.clear();
-                }
-            }
-
-            node = n.next_sibling();
-        }
-
-        // Don't forget last reference (if no trailing <br>)
-        let trimmed = current_ref.trim().trim_end_matches(',').trim().to_string();
-        if !trimmed.is_empty() {
-            references.push(trimmed);
-        }
-
-        return references;
-    }
-
-    Vec::new()
-}
-
-/// Keyword documentation structure (intermediate format for JSON)
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct KeywordDocumentation {
-    pub keyword_ru: String,
-    pub keyword_en: String,
-    pub syntax: String,
-    pub description: String,
-    pub params: Vec<ParamDescription>,
-    pub min_version: Option<String>,
-}
-
-/// Extracts keyword name from H1 title.
-///
-/// Format: "Для (For)" or "Процедура (Procedure)"; returns (russian, english).
-pub fn extract_keyword_name(html_content: &str) -> Option<(String, String)> {
-    let html = Html::parse_fragment(html_content);
-    let h1_selector = Selector::parse("h1.V8SH_pagetitle").ok()?;
-
-    for h1 in html.select(&h1_selector) {
-        let text = h1.text().collect::<String>();
-        let text = text.replace('\u{00A0}', " ");
-
-        if let Some(open_paren) = text.find('(') {
-            if let Some(close_paren) = text.find(')') {
-                let russian = text[..open_paren].trim().to_string();
-                let english = text[open_paren + 1..close_paren].trim().to_string();
-
-                if !russian.is_empty() && !english.is_empty() {
-                    return Some((russian, english));
-                }
-            }
-        }
-    }
-
-    None
-}
-
-pub fn extract_constructor_variant_name(html_content: &str) -> Option<String> {
-    let html = Html::parse_fragment(html_content);
-    let heading_sel = Selector::parse("p.V8SH_heading").ok()?;
-    if let Some(heading) = html.select(&heading_sel).next() {
-        let txt = heading.text().collect::<String>().replace('\u{00A0}', " ");
-        let trimmed = txt.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
-        }
-    }
-
-    let h1_sel = Selector::parse("h1.V8SH_pagetitle").ok()?;
-    if let Some(h1) = html.select(&h1_sel).next() {
-        let txt = h1.text().collect::<String>().replace('\u{00A0}', " ");
-        if let Some((_, after)) = txt.split_once('.') {
-            let trimmed = after.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
-            }
-        }
-    }
-
-    None
-}
-
-pub fn extract_readonly(html_content: &str) -> bool {
-    let Some(text) = extract_chapter_content(html_content, "Использование") else {
-        return false;
-    };
-    let lc = text.to_lowercase();
-    lc.contains("только чтение")
-}
-
-pub fn extract_property_types(html_content: &str) -> Vec<String> {
-    let Some(desc) = extract_chapter_content(html_content, "Описание") else {
-        return Vec::new();
-    };
-    let Some(pos) = desc.find("Тип:") else {
-        return Vec::new();
-    };
-    let after = &desc[pos + "Тип:".len()..];
-    let end = after.find('.').or_else(|| after.find('\n')).unwrap_or(after.len());
-    let segment = after[..end].trim();
-    segment
-        .split(',')
-        .map(|s| s.trim().trim_matches('.').trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect()
-}
-
-pub fn parse_keyword_html(html_content: &str) -> Option<KeywordDocumentation> {
-    let (keyword_ru, keyword_en) = extract_keyword_name(html_content)?;
-
-    let syntax = extract_syntax(html_content).unwrap_or_default();
-    let description = extract_description(html_content).unwrap_or_default();
-    let params = extract_parameter_descriptions(html_content);
-    let min_version = extract_version(html_content);
-
-    if description.is_empty() {
-        return None;
-    }
-
-    Some(KeywordDocumentation { keyword_ru, keyword_en, syntax, description, params, min_version })
 }

@@ -69,6 +69,13 @@ impl TryFrom<Utf8PathBuf> for AbsPathBuf {
     }
 }
 
+impl std::str::FromStr for AbsPathBuf {
+    type Err = Utf8PathBuf;
+    fn from_str(path: &str) -> Result<Self, Self::Err> {
+        AbsPathBuf::try_from(Utf8PathBuf::from(path))
+    }
+}
+
 impl TryFrom<&str> for AbsPathBuf {
     type Error = Utf8PathBuf;
     fn try_from(path: &str) -> Result<AbsPathBuf, Utf8PathBuf> {
@@ -266,6 +273,13 @@ impl TryFrom<Utf8PathBuf> for RelPathBuf {
             return Err(path_buf);
         }
         Ok(RelPathBuf(path_buf))
+    }
+}
+
+impl std::str::FromStr for RelPathBuf {
+    type Err = Utf8PathBuf;
+    fn from_str(path: &str) -> Result<Self, Self::Err> {
+        RelPathBuf::try_from(Utf8PathBuf::from(path))
     }
 }
 
