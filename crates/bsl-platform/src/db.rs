@@ -645,7 +645,15 @@ impl PlatformDataInner {
 
     pub fn get_type(&self, name: &str) -> Option<&PlatformType> {
         let key: SmolStr = name.fold_lower().into();
-        let idx = *self.types_by_name.get(&key)?;
+        let idx = self.types_by_name.get(&key).copied().or_else(|| {
+            // Callers spell placeholder types bare (`<Catalog name>`) while the
+            // corpus keeps them HTML-escaped; mirror `get_type_methods` on miss.
+            if !key.contains('<') && !key.contains('>') {
+                return None;
+            }
+            let escaped: SmolStr = key.replace('<', "&lt;").replace('>', "&gt;").into();
+            self.types_by_name.get(&escaped).copied()
+        })?;
         self.types.get(idx)
     }
 
@@ -1963,6 +1971,17 @@ mod display_name_tests {
             missing_reason: None,
             snapshot,
         });
+        for type_name in [
+            "CatalogManager.&lt;Catalog name&gt;",
+            "CatalogManager.<Catalog name>",
+            "СправочникМенеджер.&lt;Имя справочника&gt;",
+            "СправочникМенеджер.<Имя справочника>",
+        ] {
+            let found = data
+                .get_type(type_name)
+                .unwrap_or_else(|| panic!("{type_name} must resolve via get_type"));
+            assert_eq!(found.english_name, "CatalogManager.&lt;Catalog name&gt;");
+        }
         for (type_name, member) in [
             ("CatalogManager.&lt;Catalog name&gt;", "СоздатьЭлемент"),
             ("CatalogManager.<Catalog name>", "СоздатьЭлемент"),

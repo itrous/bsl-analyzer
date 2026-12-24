@@ -1061,6 +1061,8 @@ impl CardRefusal {
                 let platform = PlatformDataInner::instance();
                 let (lookup, has_methods) =
                     if !english_name.is_empty() && platform.is_ambiguous_type_name(name) {
+                        // shortcut: #1199 — type_card populates methods via ambiguous item.name;
+                        // replace with `!methods.is_empty()` once type_card queries by english_name.
                         (
                             display_type_name(english_name),
                             !platform.get_type_methods(english_name).is_empty(),
@@ -1167,7 +1169,7 @@ fn member_title(owner: Option<&str>, name: &str) -> String {
 fn owner_lookup_name(method: &SyntaxCallable, lookup_method: &str) -> Option<String> {
     let owner = method.owner_type.as_deref()?;
     let platform = PlatformDataInner::instance();
-    let named = platform.get_type(&catalog_type_name(owner));
+    let named = platform.get_type(owner);
     let russian = named.map(|named| &named.name).filter(|name| {
         let found = platform.get_method(name, lookup_method);
         found.is_some_and(|found| display_type_name(&found.type_name) == owner)
@@ -1566,11 +1568,6 @@ fn method_card(
 /// HTML-escaped (`AccountingRegisterRecordSet.&lt;Accounting register name&gt;`).
 fn display_type_name(type_name: &str) -> String {
     type_name.replace("&lt;", "<").replace("&gt;", ">")
-}
-
-/// The inverse of [`display_type_name`]: the spelling the catalog is keyed by.
-fn catalog_type_name(displayed: &str) -> String {
-    displayed.replace('<', "&lt;").replace('>', "&gt;")
 }
 
 fn constructor_card(
