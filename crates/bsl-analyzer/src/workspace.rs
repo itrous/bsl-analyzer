@@ -54,6 +54,26 @@ fn raw_explicit_external_roots(project: &Project) -> Vec<PathBuf> {
     externals.iter().map(|decl| project.root.join(&decl.path)).collect()
 }
 
+fn resolve_source_roots(source_roots: &[PathBuf]) -> Vec<PathBuf> {
+    source_roots
+        .iter()
+        .filter_map(|root| stdx::path_exclusion::resolve_as_far_as_it_goes(root))
+        .collect()
+}
+
+fn is_covered_by_source_roots(
+    path: &Path,
+    source_roots: &[PathBuf],
+    resolved_source_roots: &[PathBuf],
+) -> bool {
+    source_roots.iter().any(|r| stdx::path_exclusion::strip_within(path, r).is_some())
+        || stdx::path_exclusion::resolve_as_far_as_it_goes(path).is_some_and(|resolved| {
+            resolved_source_roots
+                .iter()
+                .any(|r| stdx::path_exclusion::strip_within(&resolved, r).is_some())
+        })
+}
+
 fn compute_root_layout_signature(
     workspace_root: Option<&Path>,
     project: &Project,
@@ -487,12 +507,13 @@ impl GlobalState {
             watch.push(load.len() - 1);
         }
         let source_roots = project.source_roots();
+        let resolved_source_roots = resolve_source_roots(&source_roots);
         let mut sibling_parent_dirs: Vec<paths::AbsPathBuf> = project
             .edt_sibling_search_parent()
             .map(Path::to_path_buf)
             .into_iter()
             .filter(|dir| {
-                !source_roots.iter().any(|r| dir.starts_with(r))
+                !is_covered_by_source_roots(dir, &source_roots, &resolved_source_roots)
                     && !self.source_exclusions.is_excluded_resolved(dir)
             })
             .filter_map(try_abs_utf8)
@@ -504,7 +525,11 @@ impl GlobalState {
         // inside an empty or existing priority dir both deliver live events.
         if project.config.extensions.is_none() || project.config.externals.is_none() {
             if let Some(ws) = self.workspace_root.as_deref() {
-                let mut watch_dirs = vec![ws.to_path_buf(), ws.join("src")];
+                let scoped = bsl_metadata::ScopedFs::new(&self.source_exclusions);
+                let mut watch_dirs = vec![ws.to_path_buf()];
+                if let Some(ws_src) = bsl_conventions::find_stored_child_ci_in(&scoped, ws, "src") {
+                    watch_dirs.push(ws_src);
+                }
                 if project.config.extensions.is_none() {
                     watch_dirs.extend([ws.join("src/cfe"), ws.join("cfe"), ws.join("Расширения")]);
                 }
@@ -518,7 +543,7 @@ impl GlobalState {
                 }
                 for dir in watch_dirs {
                     if dir.is_dir()
-                        && !source_roots.iter().any(|r| dir.starts_with(r))
+                        && !is_covered_by_source_roots(&dir, &source_roots, &resolved_source_roots)
                         && !self.source_exclusions.is_excluded_resolved(&dir)
                     {
                         if let Some(abs) = try_abs_utf8(dir) {
@@ -531,7 +556,7 @@ impl GlobalState {
             }
         }
         for dir in project.edt_external_watch_dirs() {
-            if !source_roots.iter().any(|r| dir.starts_with(r))
+            if !is_covered_by_source_roots(&dir, &source_roots, &resolved_source_roots)
                 && !self.source_exclusions.is_excluded_resolved(&dir)
             {
                 if let Some(abs) = try_abs_utf8(dir) {
@@ -584,6 +609,7 @@ impl GlobalState {
         };
         let scoped = bsl_metadata::ScopedFs::new(&self.source_exclusions);
         let source_roots = project.source_roots();
+        let resolved_source_roots = resolve_source_roots(&source_roots);
         let mut paths_out = Vec::new();
         let raw_root = project
             .config
@@ -615,14 +641,22 @@ impl GlobalState {
             for rel in ["src/cfe", "cfe", "Расширения"] {
                 let container = root.join(rel);
                 if container.is_dir()
-                    && !source_roots.iter().any(|r| container.starts_with(r))
+                    && !is_covered_by_source_roots(
+                        &container,
+                        &source_roots,
+                        &resolved_source_roots,
+                    )
                     && !self.source_exclusions.is_excluded_resolved(&container)
                 {
                     if let Ok(entries) = std::fs::read_dir(&container) {
                         for entry in entries.flatten() {
                             let child = entry.path();
                             if child.is_dir()
-                                && !source_roots.iter().any(|r| child.starts_with(r))
+                                && !is_covered_by_source_roots(
+                                    &child,
+                                    &source_roots,
+                                    &resolved_source_roots,
+                                )
                                 && !self.source_exclusions.is_excluded_resolved(&child)
                             {
                                 priority_container_children.push(child);
@@ -638,12 +672,16 @@ impl GlobalState {
             .chain(src_normalized_parents)
             .chain(priority_container_children)
         {
-            if !source_roots.iter().any(|r| candidate_raw.starts_with(r)) {
+            if !is_covered_by_source_roots(&candidate_raw, &source_roots, &resolved_source_roots) {
                 let src_dir =
                     bsl_conventions::find_stored_child_ci_in(&scoped, &candidate_raw, "src")
                         .unwrap_or_else(|| candidate_raw.join("src"));
                 for probe_root in [candidate_raw, src_dir] {
-                    if source_roots.iter().any(|r| probe_root.starts_with(r)) {
+                    if is_covered_by_source_roots(
+                        &probe_root,
+                        &source_roots,
+                        &resolved_source_roots,
+                    ) {
                         continue;
                     }
                     let direct_xml = bsl_conventions::find_stored_child_ci_in(
@@ -682,7 +720,7 @@ impl GlobalState {
         paths_out.extend(project.edt_sibling_descriptor_watch_paths());
         paths_out.extend(project.external_container_descriptor_watch_paths());
         paths_out.retain(|path| {
-            !source_roots.iter().any(|r| path.starts_with(r))
+            !is_covered_by_source_roots(path, &source_roots, &resolved_source_roots)
                 && !self.source_exclusions.is_excluded_resolved(path)
         });
         paths_out.sort();
@@ -4593,6 +4631,109 @@ mod compatibility_mode_tests {
                     .path_for_file(&alias_fid)
                     .is_none(),
                 "retargeted ProtectedBinary symlink becoming colliding EDT must leave BSL_SOURCE_ROOT"
+            );
+        }
+    }
+
+    #[test]
+    fn watch_only_config_deduplicates_stored_src_and_respects_source_root_casing() {
+        #[derive(Debug)]
+        struct RecordingLoader(std::sync::mpsc::Sender<vfs::loader::Config>);
+        impl vfs::loader::Handle for RecordingLoader {
+            fn spawn(_sender: vfs::loader::Sender) -> Self
+            where
+                Self: Sized,
+            {
+                unreachable!("injected via with_loader")
+            }
+            fn set_config(&mut self, config: vfs::loader::Config) {
+                let _ = self.0.send(config);
+            }
+            fn set_watch_only_files(&mut self, _files: Vec<paths::AbsPathBuf>) {}
+            fn invalidate(&mut self, _path: paths::AbsPathBuf) {}
+            fn load_sync(&mut self, _path: &paths::AbsPath) -> Option<Vec<u8>> {
+                None
+            }
+        }
+
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("cf")).unwrap();
+        std::fs::write(root.join("cf/Configuration.xml"), "<Configuration/>").unwrap();
+        std::fs::create_dir_all(root.join("SRC")).unwrap();
+        std::fs::create_dir_all(root.join("P/SRC")).unwrap();
+        std::fs::write(root.join("P/SRC/Configuration.xml"), "<Configuration/>").unwrap();
+        let ext_path = if root.join("P/src").is_dir() { "P/src" } else { "P/SRC" };
+        std::fs::write(
+            root.join("bsl-analyzer.toml"),
+            format!(
+                "[source]\nroot = \"cf\"\nextensions = [{{ name = \"E\", path = \"{ext_path}\", scope = \"InfoBase\" }}]\n"
+            ),
+        )
+        .unwrap();
+
+        let (configs_tx, configs_rx) = std::sync::mpsc::channel();
+        let (sender, _receiver) = crossbeam_channel::unbounded();
+        let (_loader_tx, loader_receiver) = crossbeam_channel::bounded(4);
+        let mut state = GlobalState::with_loader(
+            sender,
+            Box::new(RecordingLoader(configs_tx)),
+            loader_receiver,
+        );
+        state.init_empty_source_root();
+        state.set_workspace_root(root.to_path_buf()).unwrap();
+
+        let config = configs_rx.try_recv().expect("initial loader config");
+        let watch_dirs: Vec<PathBuf> = config
+            .load
+            .iter()
+            .flat_map(|entry| match entry {
+                vfs::loader::Entry::WatchOnlyDirs(dirs) => {
+                    dirs.iter().map(|p| PathBuf::from(p.as_str())).collect::<Vec<_>>()
+                }
+                _ => Vec::new(),
+            })
+            .collect();
+        let watch_files: Vec<PathBuf> = config
+            .load
+            .iter()
+            .flat_map(|entry| match entry {
+                vfs::loader::Entry::WatchOnlyFiles(files) => {
+                    files.iter().map(|p| PathBuf::from(p.as_str())).collect::<Vec<_>>()
+                }
+                _ => Vec::new(),
+            })
+            .collect();
+
+        let stored_src = root.join("SRC");
+        let lower_src = root.join("src");
+        assert_eq!(
+            watch_dirs.iter().filter(|d| **d == stored_src).count(),
+            1,
+            "stored root SRC must be watched once: {watch_dirs:?}"
+        );
+        assert!(
+            !watch_dirs.contains(&lower_src),
+            "canonical lowercase src must not duplicate stored SRC: {watch_dirs:?}"
+        );
+        assert!(
+            !watch_files.contains(&root.join("P/SRC/Configuration.xml")),
+            "already-loaded extension descriptor must not leak into WatchOnlyFiles: {watch_files:?}"
+        );
+
+        #[cfg(unix)]
+        {
+            let alias = root.join("P/alias_src");
+            std::os::unix::fs::symlink(root.join("P/SRC"), &alias).unwrap();
+            let source_roots = vec![alias];
+            let resolved = resolve_source_roots(&source_roots);
+            assert!(
+                is_covered_by_source_roots(
+                    &root.join("P/SRC/Configuration.xml"),
+                    &source_roots,
+                    &resolved
+                ),
+                "resolved source root must cover paths under its canonical target"
             );
         }
     }
