@@ -222,11 +222,15 @@ assert selects and all(re.fullmatch(r"\s+select: \"[^\"]*\"", line) for line in 
 legs = dict(re.findall(r"^\s+- shard: (\S+)\n\s+select: \"([^\"]*)\"$", check, re.MULTILINE))
 assert len(legs) == len(selects), legs
 words = {shard: shlex.split(select) for shard, select in legs.items()}
+unit_legs = sorted(shard for shard in legs if shard.startswith("unit-"))
+assert unit_legs and unit_legs[0] == "unit-a" and len(unit_legs) >= 2, unit_legs
 skipped = {words["unit-a"][i + 1] for i, word in enumerate(words["unit-a"]) if word == "--skip"}
-filtered = set(words["unit-b"][words["unit-b"].index("--") + 1:])
-assert skipped and skipped == filtered, f"unit-a skips {skipped}, unit-b runs {filtered}"
+filtered_lists = [words[s][words[s].index("--") + 1:] for s in unit_legs[1:]]
+filtered = [item for sub in filtered_lists for item in sub]
+assert len(filtered) == len(set(filtered)), f"duplicate filters across unit legs: {filtered}"
+assert skipped and skipped == set(filtered), f"unit-a skips {skipped}, other unit legs run {set(filtered)}"
 assert not any("-p" in leg for leg in words.values()), "a check leg selects a package"
-assert all(legs[shard].startswith("--lib --bins --") for shard in ("unit-a", "unit-b")), legs
+assert all(legs[shard].startswith("--lib --bins --") for shard in unit_legs), legs
 assert sum("--examples" in leg for leg in words.values()) == 1, "examples must be built by one leg"
 assert re.search(
     r"^      - if: \$\{\{ !cancelled\(\) && matrix\.shard == 'unit-b' \}\}\n"
@@ -287,12 +291,12 @@ assert any(
     for package in metadata["packages"] for dependency in package["dependencies"]
 ), "no dev-dependency uses a test seam: the check above looked at nothing"
 
-# Every job restricts rust-cache saving to develop (and matrix jobs to one writer leg).
-# Only single-unification test jobs enable cache-on-failure, on the exact same predicate.
+# Every Rust job restricts rust-cache saving to develop (and matrix jobs to one writer leg).
+# Single-unification test jobs enable cache-on-failure on the exact same predicate.
+NO_RUST_CACHE_JOBS = {"changes"}
 RUST_CACHE_SAVE_IF = {
     "lint": "${{ github.ref == 'refs/heads/develop' }}",
     "check": "${{ github.ref == 'refs/heads/develop' && matrix.shard == 'unit-a' }}",
-    "corpus-contract": "${{ github.ref == 'refs/heads/develop' }}",
     "windows-mcp-contract": "${{ github.ref == 'refs/heads/develop' }}",
     "windows-mcp": "${{ github.ref == 'refs/heads/develop' }}",
     "windows-analyzer": "${{ github.ref == 'refs/heads/develop' }}",
@@ -300,10 +304,23 @@ RUST_CACHE_SAVE_IF = {
     "windows-build": "${{ github.ref == 'refs/heads/develop' }}",
     "partitioned-baseline-scale": "${{ github.ref == 'refs/heads/develop' && endsWith(matrix.shard, '-partitioned') }}",
 }
-CACHE_ON_FAILURE_JOBS = {"check", "windows-mcp", "windows-analyzer", "partitioned-baseline-scale"}
-assert set(jobs) == set(RUST_CACHE_SAVE_IF), f"update RUST_CACHE_SAVE_IF for {set(jobs) ^ set(RUST_CACHE_SAVE_IF)}"
+CACHE_ON_FAILURE_JOBS = {
+    "check",
+    "windows-mcp-contract",
+    "windows-mcp",
+    "windows-analyzer",
+    "windows-core",
+    "partitioned-baseline-scale",
+}
+assert set(jobs) - NO_RUST_CACHE_JOBS == set(RUST_CACHE_SAVE_IF), (
+    f"update RUST_CACHE_SAVE_IF for {(set(jobs) - NO_RUST_CACHE_JOBS) ^ set(RUST_CACHE_SAVE_IF)}"
+)
+assert NO_RUST_CACHE_JOBS.issubset(jobs), f"missing non-cache jobs {NO_RUST_CACHE_JOBS - set(jobs)}"
 
 for name, body in jobs.items():
+    if name in NO_RUST_CACHE_JOBS:
+        assert "Swatinem/rust-cache" not in body, f"{name}: unexpected rust-cache step"
+        continue
     steps = re.findall(
         r"^      - uses: Swatinem/rust-cache@v2\n((?:        [^\n]*\n|[ ]*(?:#[^\n]*)?\n)*)",
         body,
