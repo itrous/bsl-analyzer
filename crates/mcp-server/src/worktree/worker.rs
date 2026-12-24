@@ -52,14 +52,17 @@ const WATCH_DIR_OVERHEAD_BYTES: usize = 1024;
 /// directory non-recursively through the pinned replacement reader.
 const NATIVE_RECURSIVE_WATCH: bool = cfg!(any(target_os = "macos", windows));
 
+/// Checks only the raw event path (not the target of a leaf symlink) so events inside an
+/// excluded directory are ignored under native recursive watches while atomically replacing
+/// a non-excluded file with a symlink into an exclusion still reaches refresh and tombstones
+/// the previous file.
 fn path_excluded_in_worktree(control: &Control, path: &Path) -> bool {
     let exclusions = control.view.project.source_exclusions();
-    if exclusions.is_excluded_resolved(path) {
+    if exclusions.is_excluded(path) {
         return true;
     }
     control.view.replacements.iter().any(|root| {
-        root.relative_path(path)
-            .is_some_and(|rel| exclusions.is_excluded_resolved(&root.original.join(rel)))
+        root.relative_path(path).is_some_and(|rel| exclusions.is_excluded(&root.original.join(rel)))
     })
 }
 

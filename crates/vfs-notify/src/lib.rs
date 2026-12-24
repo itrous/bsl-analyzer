@@ -120,7 +120,7 @@ type NotifyEvent = notify::Result<notify::Event>;
 /// it, so a dropped watcher must take every record with it.
 struct WatchState {
     watcher: RecommendedWatcher,
-    registered: FxHashMap<PathBuf, RecursiveMode>,
+    registered: std::collections::BTreeMap<PathBuf, RecursiveMode>,
     /// Canonical target recorded when each path was watched on macOS, so retargeting a
     /// symlink can still unwatch the previous canonical FSEvents key.
     #[cfg(target_os = "macos")]
@@ -131,61 +131,52 @@ impl WatchState {
     fn new(watcher: RecommendedWatcher) -> Self {
         Self {
             watcher,
-            registered: FxHashMap::default(),
+            registered: std::collections::BTreeMap::new(),
             #[cfg(target_os = "macos")]
             canonical_at_watch: FxHashMap::default(),
         }
     }
 
-    fn watch_and_record(&mut self, target: PathBuf, mode: RecursiveMode) -> bool {
+    fn watch_and_record(&mut self, target: PathBuf, mode: RecursiveMode) {
         if log_notify_error(self.watcher.watch(&target, mode)).is_none() {
-            return false;
+            return;
         }
         #[cfg(target_os = "macos")]
         if let Ok(canon) = fs::canonicalize(&target) {
             self.canonical_at_watch.insert(target.clone(), canon);
         }
         self.registered.insert(target, mode);
-        true
+    }
+
+    #[cfg(target_os = "macos")]
+    fn unwatch_macos_entry(&mut self, target: &Path) -> notify::Result<()> {
+        if let Some(old_canon) = self.canonical_at_watch.remove(target) {
+            if fs::symlink_metadata(target).is_ok()
+                && fs::canonicalize(target).ok().as_deref() != Some(old_canon.as_path())
+            {
+                // Avoid calling `unwatch(target)` while `target` resolves elsewhere, and
+                // avoid calling `unwatch(&old_canon)` if `old_canon` itself now resolves
+                // to another live directory (e.g. a symlink replacing the old directory).
+                let old_canon_repointed =
+                    fs::canonicalize(&old_canon).is_ok_and(|resolved| resolved != old_canon);
+                if !old_canon_repointed
+                    && !self.canonical_at_watch.values().any(|other| other == &old_canon)
+                {
+                    return self.watcher.unwatch(&old_canon);
+                }
+                return Ok(());
+            }
+        }
+        self.watcher.unwatch(target)
     }
 
     fn unwatch_and_remove(&mut self, target: &Path) {
         #[cfg(target_os = "macos")]
-        let previous_canon = self.canonical_at_watch.remove(target);
+        let result = self.unwatch_macos_entry(target);
+        #[cfg(not(target_os = "macos"))]
         let result = self.watcher.unwatch(target);
-        #[cfg(target_os = "macos")]
-        if let Some(old_canon) = previous_canon {
-            let moved = fs::canonicalize(target).ok().as_deref() != Some(old_canon.as_path());
-            if moved && !self.canonical_at_watch.values().any(|other| other == &old_canon) {
-                let fallback = self.watcher.unwatch(&old_canon);
-                if result.is_err() {
-                    log_notify_error(fallback);
-                    self.registered.remove(target);
-                    return;
-                }
-            }
-        }
         log_notify_error(result);
         self.registered.remove(target);
-    }
-
-    #[cfg(target_os = "macos")]
-    fn unwatch_moved_beneath(&mut self, path: &Path) {
-        let removed: Vec<(PathBuf, PathBuf)> = self
-            .canonical_at_watch
-            .iter()
-            .filter(|(target, _)| target.starts_with(path))
-            .map(|(target, canon)| (target.clone(), canon.clone()))
-            .collect();
-        for (target, _) in &removed {
-            self.canonical_at_watch.remove(target);
-        }
-        for (target, old_canon) in removed {
-            let moved = fs::canonicalize(&target).ok().as_deref() != Some(old_canon.as_path());
-            if moved && !self.canonical_at_watch.values().any(|other| other == &old_canon) {
-                let _ = self.watcher.unwatch(&old_canon);
-            }
-        }
     }
 }
 
@@ -2325,15 +2316,15 @@ impl NotifyActor {
         }
     }
 
-    /// Re-arm registered watches at or beneath paths touched by a `Modify(Name)` event.
+    /// Re-arm registered watches at or beneath paths touched by a `Modify(Name)` or
+    /// `Remove` event.
     ///
-    /// On Linux, notify 9's `MOVED_TO` drops all user watches under the destination prefix
-    /// (`remove_watch(path, true)`) — whether `path` itself is registered or only hosts
-    /// nested registrations, and whether `path` is still a symlink or was replaced by a real
-    /// directory. On macOS, retargeting a symlink leaves the previous canonical key in
-    /// FSEvents unless unwatched explicitly. Re-arming checks hard exclusions on the new
-    /// target and only delegates directory-entry roots to `self.watch` so a non-recursive
-    /// exact-file parent never widens into a tree walk.
+    /// On Linux, notify 9's `MOVED_TO`/`MOVED_FROM`/`DELETE` drops all user watches under
+    /// the path prefix (`remove_watch(path, true)`). On Windows, moving an unregistered
+    /// ancestor leaves child `ReadDirectoryChangesW` handles alive until unwatched
+    /// explicitly. On macOS, retargeting a symlink leaves the previous canonical key in
+    /// FSEvents unless unwatched explicitly. Lookup uses `BTreeMap::range` so ordinary
+    /// file events with no matching directory registration take O(log N).
     fn rearm_replaced_symlink_watches(&self, paths: &[PathBuf]) {
         let Some((state, _)) = &self.watcher else { return };
         let mut to_rearm: Vec<(PathBuf, RecursiveMode)> = Vec::new();
@@ -2342,16 +2333,23 @@ impl NotifyActor {
             for path in paths {
                 let below: Vec<(PathBuf, RecursiveMode)> = state
                     .registered
-                    .iter()
-                    .filter(|(target, _)| target.starts_with(path))
+                    .range::<Path, _>((
+                        std::ops::Bound::Included(path.as_path()),
+                        std::ops::Bound::Unbounded,
+                    ))
+                    .take_while(|(target, _)| target.starts_with(path))
                     .map(|(target, &mode)| (target.clone(), mode))
                     .collect();
                 if below.is_empty() {
                     continue;
                 }
-                #[cfg(target_os = "macos")]
-                state.unwatch_moved_beneath(path);
-                forget_registrations_beneath(&mut state.registered, path);
+                for (target, _) in &below {
+                    #[cfg(windows)]
+                    let _ = state.watcher.unwatch(target);
+                    #[cfg(target_os = "macos")]
+                    let _ = state.unwatch_macos_entry(target);
+                    state.registered.remove(target);
+                }
                 to_rearm.extend(below);
             }
         }
@@ -2603,7 +2601,7 @@ fn resolve_entry_under_appeared_dir(entry: &Path, plain: &Path) -> Option<PathBu
 /// without adding coverage. Preserve raw spelling through a child link: watching
 /// its resolved target instead would change the paths consumers receive.
 fn registration_stands(
-    registered: &FxHashMap<PathBuf, RecursiveMode>,
+    registered: &std::collections::BTreeMap<PathBuf, RecursiveMode>,
     target: &Path,
     mode: RecursiveMode,
 ) -> bool {
@@ -2627,8 +2625,18 @@ fn registration_stands(
 /// gone the backend has released it (inotify drops the descriptor), so a surviving
 /// record would make a directory recreated under the same name look already watched
 /// and leave it blind for the life of the process.
-fn forget_registrations_beneath(registered: &mut FxHashMap<PathBuf, RecursiveMode>, path: &Path) {
-    registered.retain(|target, _| !target.starts_with(path));
+fn forget_registrations_beneath(
+    registered: &mut std::collections::BTreeMap<PathBuf, RecursiveMode>,
+    path: &Path,
+) {
+    let keys: Vec<PathBuf> = registered
+        .range::<Path, _>((std::ops::Bound::Included(path), std::ops::Bound::Unbounded))
+        .take_while(|(target, _)| target.starts_with(path))
+        .map(|(target, _)| target.clone())
+        .collect();
+    for key in keys {
+        registered.remove(&key);
+    }
 }
 
 /// What the one content read found.
@@ -3612,7 +3620,7 @@ mod tests {
         for directory in [&child, &sibling, &other] {
             fs::create_dir_all(directory).unwrap();
         }
-        let mut registered = FxHashMap::default();
+        let mut registered = std::collections::BTreeMap::new();
         registered.insert(root.clone(), RecursiveMode::Recursive);
         for target in [&root, &leaf, &child] {
             for mode in [RecursiveMode::Recursive, RecursiveMode::NonRecursive] {
@@ -3800,7 +3808,7 @@ mod tests {
     /// a prefix keeps its registration, and so does everything above.
     #[test]
     fn a_removed_subtree_releases_the_records_beneath_it() {
-        let mut registered = FxHashMap::default();
+        let mut registered = std::collections::BTreeMap::new();
         for path in ["/root", "/root/gone", "/root/gone/deep", "/root/gone-not"] {
             registered.insert(PathBuf::from(path), RecursiveMode::Recursive);
         }
@@ -3828,8 +3836,7 @@ mod tests {
 
     fn registered_of(actor: &NotifyActor) -> FxHashMap<PathBuf, RecursiveMode> {
         let (state, _) = actor.watcher.as_ref().expect("watcher");
-        let registered = state.borrow().registered.clone();
-        registered
+        state.borrow().registered.iter().map(|(k, &v)| (k.clone(), v)).collect()
     }
 
     /// A registration is released when its directory is gone, and only then. The
