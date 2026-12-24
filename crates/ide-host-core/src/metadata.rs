@@ -1204,9 +1204,20 @@ pub(crate) fn refresh_metadata_roots(
         changed = true;
     }
     let file_set_changed = metadata_file_set.len() != files_before || read_structure_changed;
-    if !is_prepared || file_set_changed || fingerprints_changed {
-        let new_aliases =
-            collect_metadata_symlink_aliases(&metadata_file_set, &db.ordinary_form_fingerprints());
+    let binaries = db.ordinary_form_fingerprints();
+    if file_set_changed
+        || fingerprints_changed
+        || (!is_prepared
+            && symlink_aliases_may_have_changed(
+                &changed_set,
+                &dir_prefixes,
+                &metadata_file_set,
+                &binaries,
+                &existing_symlink_aliases,
+                tree,
+            ))
+    {
+        let new_aliases = collect_metadata_symlink_aliases(&metadata_file_set, &binaries);
         if *db.metadata_symlink_aliases() != new_aliases {
             db.set_metadata_symlink_aliases(std::sync::Arc::new(new_aliases));
             changed = true;
@@ -1444,46 +1455,135 @@ fn enroll_refresh(
     }
 }
 
-/// Capture `(canonical_dir, logical_symlink_dir)` pairs at snapshot build/refresh time so
-/// frozen snapshots never consult live symlinks on disk and physical-path deletions still
-/// locate the enrolled logical path even after the target disappears.
+/// Capture `(canonical_path, logical_symlink_path)` pairs for symlinked directories and
+/// metadata files at snapshot build/refresh time so frozen snapshots never consult live
+/// symlinks on disk and physical-path edits/deletions still locate the enrolled logical path
+/// even after the target disappears.
 fn collect_metadata_symlink_aliases(
     file_set: &FileSet,
     binaries: &[ide_db::metadata::inspection::OrdinaryFormFingerprint],
 ) -> Vec<ide_db::metadata::inspection::MetadataSymlinkAlias> {
-    let mut dirs = HashSet::new();
-    let mut collect_parents = |path: &Path| {
-        let mut cur = path.parent();
-        while let Some(dir) = cur {
-            if !dirs.insert(dir.to_path_buf()) {
+    let mut entries = HashSet::new();
+    let mut collect_ancestors = |path: &Path| {
+        let mut cur = Some(path);
+        while let Some(entry) = cur {
+            if !entries.insert(entry.to_path_buf()) {
                 break;
             }
-            cur = dir.parent();
+            cur = entry.parent();
         }
     };
     for id in file_set.iter() {
         if let Some(p) = file_set.path_for_file(&id).map(VfsPath::as_path) {
-            collect_parents(p);
+            collect_ancestors(p);
         }
     }
     for (p, _) in binaries {
-        collect_parents(p);
+        collect_ancestors(p);
     }
     let mut aliases = Vec::new();
-    for dir in dirs {
-        if std::fs::symlink_metadata(&dir).is_ok_and(|meta| meta.file_type().is_symlink()) {
-            if let Ok(canon) = dir.canonicalize() {
-                if canon != dir {
-                    aliases.push((canon, dir));
-                }
-            }
+    for entry in entries {
+        if let Some(canon) = live_symlink_target(&entry) {
+            aliases.push((canon, entry));
         }
     }
+    sort_dedup_symlink_aliases(&mut aliases);
+    aliases
+}
+
+pub(crate) fn sort_dedup_symlink_aliases(
+    aliases: &mut Vec<ide_db::metadata::inspection::MetadataSymlinkAlias>,
+) {
     aliases.sort_by(|a, b| {
-        b.0.components().count().cmp(&a.0.components().count()).then(a.0.cmp(&b.0))
+        b.0.components()
+            .count()
+            .cmp(&a.0.components().count())
+            .then_with(|| a.0.cmp(&b.0))
+            .then_with(|| a.1.cmp(&b.1))
     });
     aliases.dedup();
-    aliases
+}
+
+fn live_symlink_target(path: &Path) -> Option<PathBuf> {
+    if !std::fs::symlink_metadata(path).is_ok_and(|meta| is_link_metadata(&meta)) {
+        return None;
+    }
+    path.canonicalize().ok().filter(|canon| canon != path)
+}
+
+/// Fast guard for refreshes whose enrolled file set did not change: probe only
+/// ancestors of touched enrolled metadata files/binaries (including survivors under
+/// `dir_prefixes`) and previously recorded aliases instead of `lstat`ing every
+/// metadata file or touching excluded directories.
+fn symlink_aliases_may_have_changed<'a>(
+    changed_set: &HashSet<&'a Path>,
+    dir_prefixes: &HashSet<&'a Path>,
+    metadata_file_set: &FileSet,
+    binaries: &'a [ide_db::metadata::inspection::OrdinaryFormFingerprint],
+    existing: &[ide_db::metadata::inspection::MetadataSymlinkAlias],
+    tree: &dyn DirTree,
+) -> bool {
+    let existing_by_logical: HashMap<&Path, &Path> =
+        existing.iter().map(|(canon, logical)| (logical.as_path(), canon.as_path())).collect();
+    let mut checked: HashSet<&'a Path> = HashSet::new();
+    let mut probe_ancestors = |path: &'a Path| -> bool {
+        for entry in path.ancestors() {
+            if !checked.insert(entry) {
+                break;
+            }
+            let expected = existing_by_logical.get(entry).copied();
+            if live_symlink_target(entry).as_deref() != expected {
+                return true;
+            }
+        }
+        false
+    };
+    for &path in changed_set {
+        if metadata_file_set.file_for_path(&VfsPath::new(path.to_path_buf())).is_some()
+            && probe_ancestors(path)
+        {
+            return true;
+        }
+    }
+    for &dir in dir_prefixes {
+        if !tree.is_excluded(dir) && probe_ancestors(dir) {
+            return true;
+        }
+    }
+    for (path, _) in binaries {
+        let touched = changed_set.contains(path.as_path())
+            || (!dir_prefixes.is_empty()
+                && path.ancestors().skip(1).any(|anc| dir_prefixes.contains(anc)));
+        if touched && probe_ancestors(path) {
+            return true;
+        }
+    }
+    for (canon, logical) in existing {
+        if checked.contains(logical.as_path()) {
+            continue;
+        }
+        if live_symlink_target(logical).as_deref() != Some(canon.as_path()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_link_metadata(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // NTFS directory junctions are reparse points that `FileType::is_symlink` does not report.
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.is_dir() && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 /// Expand `changed_paths` with their logical symlinked spellings using previously
@@ -1493,15 +1593,24 @@ fn expand_changed_via_symlink_aliases(
     changed_paths: &[PathBuf],
     aliases: &[ide_db::metadata::inspection::MetadataSymlinkAlias],
 ) -> Option<Vec<PathBuf>> {
-    if aliases.is_empty() {
+    if aliases.is_empty() || changed_paths.is_empty() {
         return None;
+    }
+    let mut by_canon: HashMap<&Path, Vec<&Path>> = HashMap::new();
+    for (canon, logical) in aliases {
+        by_canon.entry(canon.as_path()).or_default().push(logical.as_path());
     }
     let mut expanded: Option<Vec<PathBuf>> = None;
     for path in changed_paths {
-        for (canon, logical) in aliases {
-            if let Ok(rel) = path.strip_prefix(canon) {
-                let mapped =
-                    if rel.as_os_str().is_empty() { logical.clone() } else { logical.join(rel) };
+        for ancestor in path.ancestors() {
+            let Some(logicals) = by_canon.get(ancestor) else { continue };
+            let rel = path.strip_prefix(ancestor).expect("ancestor is a prefix of path");
+            for logical in logicals {
+                let mapped = if rel.as_os_str().is_empty() {
+                    logical.to_path_buf()
+                } else {
+                    logical.join(rel)
+                };
                 expanded.get_or_insert_with(|| changed_paths.to_vec()).push(mapped);
             }
         }
@@ -2950,5 +3059,133 @@ mod tests {
             super::bootstrap_metadata_substrate_with_hashes(host.raw_database_mut(), &vfs);
         assert!(!hashes.contains_key(&lost));
         assert!(failed.contains(&lost));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_target_file_symlink_aliases_are_deterministic_and_expand_changed_paths() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let shared = root.join("Shared.xml");
+        std::fs::write(&shared, "<Catalog/>").unwrap();
+        let catalogs = root.join("Catalogs");
+        std::fs::create_dir(&catalogs).unwrap();
+        let mut files = FileSet::new();
+        let mut expected_logicals = Vec::new();
+        for i in 0..8u32 {
+            let link = catalogs.join(format!("A{i}.xml"));
+            std::os::unix::fs::symlink(&shared, &link).unwrap();
+            files.insert(FileId(i), VfsPath::new(link.to_string_lossy().as_ref()));
+            expected_logicals.push(link);
+        }
+
+        let first = super::collect_metadata_symlink_aliases(&files, &[]);
+        for _ in 0..8 {
+            assert_eq!(super::collect_metadata_symlink_aliases(&files, &[]), first);
+        }
+        assert_eq!(first.len(), expected_logicals.len());
+        assert_eq!(
+            first.iter().map(|(_, logical)| logical.clone()).collect::<Vec<_>>(),
+            expected_logicals
+        );
+
+        let expanded =
+            super::expand_changed_via_symlink_aliases(std::slice::from_ref(&shared), &first)
+                .expect("shared target must expand to all logical aliases");
+        assert_eq!(expanded.len(), 1 + expected_logicals.len());
+        for logical in &expected_logicals {
+            assert!(expanded.contains(logical), "missing {logical:?} in {expanded:?}");
+        }
+
+        // Incremental refresh guard detects replacing a regular enrolled file with a symlink
+        // and ignores unenrolled paths (e.g. inside excluded directories).
+        let regular = catalogs.join("Regular.xml");
+        std::fs::write(&regular, "<Catalog/>").unwrap();
+        let excluded_link = root.join("ExcludedLink.xml");
+        std::os::unix::fs::symlink(&shared, &excluded_link).unwrap();
+        files.insert(FileId(100), VfsPath::new(regular.to_string_lossy().as_ref()));
+        let empty_dirs: HashSet<&Path> = HashSet::new();
+        let excluded_only: HashSet<&Path> = HashSet::from([excluded_link.as_path()]);
+        assert!(!super::symlink_aliases_may_have_changed(
+            &excluded_only,
+            &empty_dirs,
+            &files,
+            &[],
+            &first,
+            &bsl_conventions::RealFs,
+        ));
+        let regular_only: HashSet<&Path> = HashSet::from([regular.as_path()]);
+        assert!(!super::symlink_aliases_may_have_changed(
+            &regular_only,
+            &empty_dirs,
+            &files,
+            &[],
+            &first,
+            &bsl_conventions::RealFs,
+        ));
+        std::fs::remove_file(&regular).unwrap();
+        std::os::unix::fs::symlink(&shared, &regular).unwrap();
+        assert!(super::symlink_aliases_may_have_changed(
+            &regular_only,
+            &empty_dirs,
+            &files,
+            &[],
+            &first,
+            &bsl_conventions::RealFs,
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refresh_on_parent_directory_records_new_nested_symlink_alias() {
+        for event_rel in ["Catalogs", "Catalogs/../Catalogs/Items"] {
+            let dir = stdx::test_temp::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap().join("src");
+            let cat_dir = root.join("Catalogs/Items");
+            std::fs::create_dir_all(&cat_dir).unwrap();
+            std::fs::create_dir_all(root.join("Configuration")).unwrap();
+            std::fs::write(
+                root.join("Configuration/Configuration.mdo"),
+                r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000001"><name>Cfg</name><catalogs>Catalog.Items</catalogs></mdclass:Configuration>"#,
+            )
+            .unwrap();
+            let mdo = cat_dir.join("Items.mdo");
+            std::fs::write(
+                &mdo,
+                r#"<mdclass:Catalog xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000002"><name>Items</name></mdclass:Catalog>"#,
+            )
+            .unwrap();
+
+            let mut host = AnalysisHost::default();
+            host.raw_database_mut().set_all_config_paths(vec![(None, root.clone())], None);
+            let vfs = TestVfs(RefCell::new(Vfs::default()));
+            host.bootstrap_metadata_substrate(&vfs);
+            let cat_file_id = {
+                let db = host.raw_database();
+                let root_data = db.source_root_input(METADATA_SOURCE_ROOT).root(db);
+                *root_data
+                    .file_set()
+                    .file_for_path(&VfsPath::new(mdo.to_string_lossy().as_ref()))
+                    .expect("enrolled Items.mdo")
+            };
+
+            // Move Catalogs/Items outside the root and replace it with a symlink, then refresh
+            // via either the parent directory or an equivalent path spelling.
+            let store = dir.path().canonicalize().unwrap().join("store");
+            std::fs::rename(&cat_dir, &store).unwrap();
+            std::os::unix::fs::symlink(&store, &cat_dir).unwrap();
+            host.refresh_metadata_substrate(&vfs, &[root.join(event_rel)]);
+
+            // Subsequent deletion at the physical target must evict the enrolled logical path.
+            let gone = store.join("Items.mdo");
+            std::fs::remove_file(&gone).unwrap();
+            host.refresh_metadata_substrate(&vfs, &[gone]);
+            let db = host.raw_database();
+            let root_data = db.source_root_input(METADATA_SOURCE_ROOT).root(db);
+            assert!(
+                root_data.file_set().path_for_file(&cat_file_id).is_none(),
+                "event_rel={event_rel}"
+            );
+        }
     }
 }

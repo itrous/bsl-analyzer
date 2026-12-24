@@ -670,6 +670,13 @@ pub struct GlobalState {
     pub(crate) pending_paused_watch_only: Vec<paths::AbsPathBuf>,
     /// A project-config reload (didSave, config-file change) deferred by a source pause.
     pub(crate) pending_paused_config_reload: bool,
+    /// Counts actual `reload_project_config` attempts (excluding deferred unreadable-root
+    /// skips) so `RescanRequired` can tell whether `prune_missing_closed_files` already
+    /// attempted a reload.
+    pub(crate) config_reload_attempts: u64,
+    /// A full workspace rescan requested by the VFS loader (e.g. after a watch recovered
+    /// from an unobserved window) that was deferred because a source pause covers the workspace.
+    pub(crate) pending_paused_rescan: bool,
     /// A shared-view config application skipped by a source pause.
     pub(crate) pending_paused_view_config: bool,
 
@@ -891,6 +898,8 @@ impl GlobalState {
             open_disk_existing: std::collections::HashSet::new(),
             pending_paused_watch_only: Vec::new(),
             pending_paused_config_reload: false,
+            config_reload_attempts: 0,
+            pending_paused_rescan: false,
             pending_paused_view_config: false,
             pending_paused_load_finish: None,
             pending_paused_metadata_rename_rescan: false,

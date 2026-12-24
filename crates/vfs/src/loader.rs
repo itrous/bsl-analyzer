@@ -76,6 +76,11 @@ pub enum Message {
     RemovedRecursive {
         paths: Vec<AbsPathBuf>,
     },
+    /// One or more previously refused watches recovered after an unobserved window
+    /// (for example after macOS FSEvents path budget exhaustion cleared). Consumers
+    /// should reconcile against disk — pruning missing closed files and re-running a
+    /// full configuration/load scan — once any active source pause lifts.
+    RescanRequired,
 }
 
 pub type Sender = crossbeam_channel::Sender<Message>;
@@ -211,6 +216,7 @@ impl fmt::Debug for Message {
             Message::RemovedRecursive { paths } => {
                 f.debug_struct("RemovedRecursive").field("n_paths", &paths.len()).finish()
             }
+            Message::RescanRequired => f.write_str("RescanRequired"),
             Message::Progress { n_total, n_done, dir, config_version } => f
                 .debug_struct("Progress")
                 .field("n_total", n_total)

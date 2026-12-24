@@ -1,10 +1,47 @@
 use bsl_metadata::MdoType;
+use bsl_platform::split_type_alternatives;
 use bsl_types::builders::Builders;
 use bsl_types::intern::TypeKernelDb;
 use bsl_types::kind::TypeId;
 use bsl_types::testing::RootConfigCtx;
 use hir_def::ty::MetadataKind;
 use hir_def::Name;
+
+use crate::lower::type_string::lower_platform_type_name_typeid;
+
+/// Lowers the documented return type of a metadata method.
+///
+/// The platform may document several alternatives in one string: a method that
+/// finds nothing returns `СправочникОбъект, Неопределено`. A generic metadata name
+/// is meaningful only next to the receiver, so when at least one alternative is
+/// recognised as such each alternative is lowered on its own and `lower_kind` binds
+/// the generic ones; otherwise the raw string keeps the plain platform lowering.
+pub(super) fn lower_metadata_return_type(
+    db: &dyn TypeKernelDb,
+    raw: &str,
+    mdo_type: MdoType,
+    lower_kind: impl Fn(MetadataKind) -> TypeId,
+) -> TypeId {
+    let alternatives = split_type_alternatives(raw);
+    let kinds: Vec<Option<MetadataKind>> =
+        alternatives.iter().map(|name| map_generic_metadata_return_type(name, mdo_type)).collect();
+    if kinds.iter().all(Option::is_none) {
+        return lower_platform_type_name_typeid(db, raw);
+    }
+    let arms: Vec<TypeId> = alternatives
+        .iter()
+        .zip(kinds)
+        .map(|(name, kind)| match kind {
+            Some(kind) => lower_kind(kind),
+            None => lower_platform_type_name_typeid(db, name),
+        })
+        .collect();
+    // A union drops an unknown arm, which would claim that only the others remain.
+    if arms.contains(&db.unknown()) {
+        return db.unknown();
+    }
+    db.union(arms)
+}
 
 pub(crate) fn map_generic_metadata_return_type_typeid(
     db: &dyn TypeKernelDb,

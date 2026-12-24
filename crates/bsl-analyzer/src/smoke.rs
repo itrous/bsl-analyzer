@@ -447,8 +447,8 @@ pub(crate) fn bootstrap_smoke(args: &SmokeArgs) -> Result<SmokeBootstrap, String
                     vfs.register_watch_only(vfs::VfsPath::new(path.as_path()));
                 }
             }
-            // Batch smoke loads a snapshot once; live removals don't apply.
-            loader::Message::RemovedRecursive { .. } => {}
+            // Batch smoke loads a snapshot once; live removals and rescans don't apply.
+            loader::Message::RemovedRecursive { .. } | loader::Message::RescanRequired => {}
         }
     }
 

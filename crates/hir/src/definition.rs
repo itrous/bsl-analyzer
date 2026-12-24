@@ -200,7 +200,11 @@ impl Definition {
                 let qualifier = match &handle.origin {
                     PlatformMethodOrigin::Scalar { type_name } => type_name.to_string(),
                     PlatformMethodOrigin::Prefixed { mdo_type, mdo_name, .. } => {
-                        format!("{}.{}", mdo_type.russian_name(), mdo_name.as_str())
+                        if mdo_name.as_str().is_empty() {
+                            mdo_type.russian_name().to_string()
+                        } else {
+                            format!("{}.{}", mdo_type.russian_name(), mdo_name.as_str())
+                        }
                     }
                 };
                 format!("{}.{}()", qualifier, method_name.as_str())

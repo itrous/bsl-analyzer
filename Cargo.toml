@@ -138,7 +138,7 @@ walkdir = "2.4"
 ignore = "0.4"
 globset = "0.4"
 spellbook = "0.4"
-notify = "6.1"
+notify = "9.0"
 camino = "1.1"
 rust-stemmers = "1.2"
 
@@ -165,6 +165,15 @@ debug = 0
 
 [profile.dev.package."*"]
 opt-level = 3
+
+# `bsl-platform` constructs and hashes thousands of platform type/method maps on every
+# process start (`bsl-analyzer-app` CLI/LSP tests spawn it hundreds of times); `stdx`
+# provides the `fold_lower` hot loop used across every indexed name.
+[profile.dev.package.bsl-platform]
+opt-level = 2
+
+[profile.dev.package.stdx]
+opt-level = 2
 
 # The retired-material gate hashes every tracked file of `ide-diagnostics` over hundreds of
 # window lengths; unoptimised it is the longest test of the workspace.
