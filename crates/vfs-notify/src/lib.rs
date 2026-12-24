@@ -2243,11 +2243,26 @@ impl NotifyActor {
     /// look already watched. The disk is asked only when a record is actually held, and
     /// only an outright absence counts: a transient stat error must never drop a live
     /// watch.
+    fn release_watch_if_gone(&self, path: &AbsPath) {
+        let Some((state, _)) = &self.watcher else { return };
+        let target: &Path = path.as_ref();
+        if !state.borrow().registered.contains_key(target) {
+            return;
+        }
+        let gone = fs::symlink_metadata(target)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+        if gone {
+            forget_registrations_beneath(&mut state.borrow_mut().registered, target);
+        }
+    }
+
     /// Re-arm watches on registered symlinks replaced via atomic `rename`.
     ///
     /// On Linux, notify 9 drops the inotify watch at the `MOVED_TO` destination and only
     /// auto-watches real directories (`IN_ISDIR`), so an atomically replaced symlink loses
-    /// its backend watch while staying present in `registered`.
+    /// its backend watch while staying present in `registered`. Re-arming checks hard
+    /// exclusions on the new target and only delegates directory-entry roots to `self.watch`
+    /// so a non-recursive exact-file parent never widens into a tree walk.
     fn rearm_replaced_symlink_watches(&self, paths: &[PathBuf]) {
         let Some((state, _)) = &self.watcher else { return };
         let mut to_rearm: Vec<(PathBuf, RecursiveMode)> = Vec::new();
@@ -2272,10 +2287,16 @@ impl NotifyActor {
         }
         to_rearm.sort_by_key(|(path, _)| path.components().count());
         for (target, mode) in to_rearm {
-            if !target.is_dir() {
+            if !target.is_dir() || self.is_hard_excluded(&target) {
                 continue;
             }
-            if self.has_exclusion_below(&target) && mode == RecursiveMode::NonRecursive {
+            let covered_by_dir_entry = Utf8PathBuf::from_path_buf(target.clone())
+                .ok()
+                .and_then(|dir| AbsPathBuf::try_from(dir).ok())
+                .is_some_and(|dir| {
+                    self.watched_dir_entries.iter().any(|entry| entry.contains_dir(&dir))
+                });
+            if covered_by_dir_entry {
                 self.watch(&target);
             } else {
                 let mut state = state.borrow_mut();
@@ -2285,19 +2306,6 @@ impl NotifyActor {
                     state.registered.insert(target, mode);
                 }
             }
-        }
-    }
-
-    fn release_watch_if_gone(&self, path: &AbsPath) {
-        let Some((state, _)) = &self.watcher else { return };
-        let target: &Path = path.as_ref();
-        if !state.borrow().registered.contains_key(target) {
-            return;
-        }
-        let gone = fs::symlink_metadata(target)
-            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
-        if gone {
-            forget_registrations_beneath(&mut state.borrow_mut().registered, target);
         }
     }
 
@@ -4949,6 +4957,65 @@ mod tests {
         assert!(
             saw_probe,
             "an atomically replaced symlink pointing to the same directory must stay watched"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rearm_replaced_symlink_respects_hard_exclude_and_keeps_exact_file_parents_narrow() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let ws = root.join("ws");
+        let allowed = root.join("allowed");
+        let hidden = root.join("hidden");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&allowed).unwrap();
+        std::fs::create_dir_all(&hidden).unwrap();
+        let link = ws.join("ext");
+        std::os::unix::fs::symlink(&allowed, &link).unwrap();
+
+        let (tx, _rx) = unbounded();
+        let mut actor = NotifyActor::new(tx, Arc::new(AtomicBool::new(false)));
+        give_a_live_watcher(&mut actor);
+        let mut dirs = dirs_for(&abs(&link), &["bsl"], &[]);
+        dirs.hard_exclude = stdx::path_exclusion::ExcludedPaths::new([hidden.clone()]);
+        actor.watched_dir_entries.push(dirs);
+        actor.watch(&link);
+        assert!(registered_of(&actor).contains_key(&link));
+
+        let tmp = root.join("ext.hidden");
+        std::os::unix::fs::symlink(&hidden, &tmp).unwrap();
+        std::fs::rename(&tmp, &link).unwrap();
+        actor.rearm_replaced_symlink_watches(std::slice::from_ref(&link));
+        assert!(
+            !registered_of(&actor).contains_key(&link),
+            "a symlink atomically redirected into hard_exclude must not be re-watched"
+        );
+
+        // Non-recursive parent of an exact watch_only_file with an exclusion below it
+        // must stay non-recursive and must not watch unrelated sibling subdirectories.
+        let real = root.join("real");
+        std::fs::create_dir_all(real.join("skip")).unwrap();
+        std::fs::create_dir_all(real.join("unrelated/deep")).unwrap();
+        let other = root.join("other");
+        std::os::unix::fs::symlink(&real, &other).unwrap();
+        let exact_file = abs(&other.join("Configuration.xml"));
+        let mut dirs2 = dirs_for(&abs(&ws), &["bsl"], &[]);
+        dirs2.hard_exclude = stdx::path_exclusion::ExcludedPaths::new([real.join("skip")]);
+        actor.watched_dir_entries.push(dirs2);
+        actor.watched_only_file_entries.insert(exact_file.clone());
+        actor.watch(exact_file.as_ref());
+        assert_eq!(registered_of(&actor).get(&other), Some(&RecursiveMode::NonRecursive));
+        assert!(!registered_of(&actor).contains_key(&other.join("unrelated")));
+
+        let tmp2 = root.join("other.new");
+        std::os::unix::fs::symlink(&real, &tmp2).unwrap();
+        std::fs::rename(&tmp2, &other).unwrap();
+        actor.rearm_replaced_symlink_watches(std::slice::from_ref(&other));
+        assert_eq!(registered_of(&actor).get(&other), Some(&RecursiveMode::NonRecursive));
+        assert!(
+            !registered_of(&actor).contains_key(&other.join("unrelated")),
+            "re-arming an exact-file parent symlink must not walk unrelated siblings"
         );
     }
 }
