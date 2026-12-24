@@ -1480,7 +1480,10 @@ fn active_root_format_in_metadata_source(
         .unwrap_or(bsl_metadata::SourceFormat::Designer)
 }
 
-fn active_file_in_root(source_root: &base_db::SourceRoot, path: &Path) -> Option<vfs::FileId> {
+pub(crate) fn active_file_in_root(
+    source_root: &base_db::SourceRoot,
+    path: &Path,
+) -> Option<vfs::FileId> {
     source_root
         .file_set()
         .file_for_path(&vfs::VfsPath::new(path.to_path_buf()))
@@ -1499,9 +1502,9 @@ fn resolve_metadata_file_in_root(
         return Some(id);
     }
     let index = db.metadata_dir_index(source);
-    let tree = SnapshotDirTree { source_root, index: &index };
+    let tree = SnapshotDirTree { source_root, index: &index, follow_symlink_aliases: false };
     let path = fallback(&tree)?;
-    tree.active_file(tree.map_path(&path).as_ref())
+    tree.active_file(&path)
 }
 
 /// `name` comes from a request rather than from a stored path, so its letter case is free,
@@ -3392,6 +3395,7 @@ pub(crate) fn metadata_snapshot_dir_index_query(
 struct SnapshotDirTree<'a> {
     source_root: &'a base_db::SourceRoot,
     index: &'a SnapshotDirIndex,
+    follow_symlink_aliases: bool,
 }
 
 impl SnapshotDirTree<'_> {
@@ -3399,11 +3403,19 @@ impl SnapshotDirTree<'_> {
         active_file_in_root(self.source_root, path)
     }
 
+    fn map_dir<'a>(&self, path: &'a Path) -> std::borrow::Cow<'a, Path> {
+        if self.follow_symlink_aliases {
+            self.index.map_to_snapshot(path)
+        } else {
+            std::borrow::Cow::Borrowed(path)
+        }
+    }
+
     fn map_path<'a>(&self, path: &'a Path) -> std::borrow::Cow<'a, Path> {
         if self.active_file(path).is_some() {
             return std::borrow::Cow::Borrowed(path);
         }
-        self.index.map_to_snapshot(path)
+        self.map_dir(path)
     }
 }
 
@@ -3422,7 +3434,7 @@ impl bsl_conventions::DirTree for SnapshotDirTree<'_> {
     }
 
     fn child_names(&self, dir: &Path) -> Vec<std::ffi::OsString> {
-        let mapped = self.index.map_to_snapshot(dir);
+        let mapped = self.map_dir(dir);
         self.index.children.get(mapped.as_ref()).cloned().unwrap_or_default()
     }
 
@@ -3444,7 +3456,11 @@ pub(crate) fn managed_form_dialog_exists(db: &dyn crate::RootDatabase, module_pa
     if db.metadata_snapshot_only() {
         if let Some(meta_root) = db.try_source_root_input(base_db::METADATA_SOURCE_ROOT) {
             let index = metadata_snapshot_dir_index_query(db, meta_root);
-            let tree = SnapshotDirTree { source_root: meta_root.root(db), index: &index };
+            let tree = SnapshotDirTree {
+                source_root: meta_root.root(db),
+                index: &index,
+                follow_symlink_aliases: true,
+            };
             return bsl_metadata::source_layout::managed_form_dialog_exists_in(module_path, &tree);
         }
     }
@@ -3607,9 +3623,11 @@ fn load_form_for_db(
         .then_some(meta_root)
         .flatten()
         .map(|mr| (mr, metadata_snapshot_dir_index_query(db, mr)));
-    let snapshot_tree = snapshot_index
-        .as_ref()
-        .map(|(mr, index)| SnapshotDirTree { source_root: mr.root(db), index });
+    let snapshot_tree = snapshot_index.as_ref().map(|(mr, index)| SnapshotDirTree {
+        source_root: mr.root(db),
+        index,
+        follow_symlink_aliases: true,
+    });
     let active_tree: &dyn bsl_conventions::DirTree = match &snapshot_tree {
         Some(tree) => tree,
         None => scoped,
@@ -3669,9 +3687,11 @@ fn load_command_for_db(
         .then_some(meta_root)
         .flatten()
         .map(|mr| (mr, metadata_snapshot_dir_index_query(db, mr)));
-    let snapshot_tree = snapshot_index
-        .as_ref()
-        .map(|(mr, index)| SnapshotDirTree { source_root: mr.root(db), index });
+    let snapshot_tree = snapshot_index.as_ref().map(|(mr, index)| SnapshotDirTree {
+        source_root: mr.root(db),
+        index,
+        follow_symlink_aliases: true,
+    });
     let active_tree: &dyn bsl_conventions::DirTree = match &snapshot_tree {
         Some(tree) => tree,
         None => scoped,

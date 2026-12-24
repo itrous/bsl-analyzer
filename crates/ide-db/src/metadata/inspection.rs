@@ -176,14 +176,6 @@ fn valid_relative(relative: &str) -> bool {
             .all(|part| matches!(part, Component::Normal(_)))
 }
 
-fn active_file_id(source_root: &base_db::SourceRoot, path: PathBuf) -> Option<vfs::FileId> {
-    source_root
-        .file_set()
-        .file_for_path(&vfs::VfsPath::new(path))
-        .copied()
-        .filter(|&id| !source_root.is_detached(id))
-}
-
 fn resolve_ci_in_snapshot_index(
     source_root: &base_db::SourceRoot,
     index: &super::SnapshotDirIndex,
@@ -193,13 +185,13 @@ fn resolve_ci_in_snapshot_index(
     let (&head, tail) = segments.split_first()?;
     let exact = dir.join(head);
     if tail.is_empty() {
-        if let Some(id) = active_file_id(source_root, exact) {
+        if let Some(id) = super::active_file_in_root(source_root, &exact) {
             return Some(id);
         }
         let children = index.children.get(dir)?;
         for child in children {
             if child.to_str().is_some_and(|s| stdx::case::eq_ignore_case(s, head)) {
-                if let Some(id) = active_file_id(source_root, dir.join(child)) {
+                if let Some(id) = super::active_file_in_root(source_root, &dir.join(child)) {
                     return Some(id);
                 }
             }
@@ -276,7 +268,7 @@ impl RootDatabaseImpl {
         let source = db.try_source_root_input(base_db::METADATA_SOURCE_ROOT)?;
         let source_root = source.root(db);
         let exact_full = root.join(relative);
-        if let Some(id) = active_file_id(source_root, exact_full.clone()) {
+        if let Some(id) = super::active_file_in_root(source_root, &exact_full) {
             return Some(id);
         }
         let index = db.metadata_dir_index(source);
@@ -326,7 +318,7 @@ impl RootDatabaseImpl {
         let source = self.try_source_root_input(base_db::METADATA_SOURCE_ROOT)?;
         let source_root = source.root(self);
         let exact_full = dir.join(relative_tail);
-        if let Some(id) = active_file_id(source_root, exact_full) {
+        if let Some(id) = super::active_file_in_root(source_root, &exact_full) {
             return Some(id);
         }
         let index = self.metadata_dir_index(source);

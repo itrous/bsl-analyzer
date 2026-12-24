@@ -295,7 +295,9 @@ fn exact_object_name_wins_even_when_extension_or_collection_case_differs() {
         ),
     ]);
     assert!(uuid(&card(&nested, "Subsystem", "Склад.Subsystem.товары")).ends_with("42"));
+    assert!(uuid(&card(&nested, "Subsystem", "склад.Subsystem.товары")).ends_with("42"));
     assert!(uuid(&card(&nested, "Subsystem", "Склад.Subsystem.Товары")).ends_with("41"));
+    assert!(uuid(&card(&nested, "Subsystem", "склад.Subsystem.Товары")).ends_with("41"));
 }
 
 #[test]
@@ -335,4 +337,20 @@ fn edt_requires_mdo_stem_to_match_parent_directory_exactly() {
     ]);
     assert!(object_from_db(&nested, "Subsystem", "Кадры.Subsystem.Отчёты").is_err());
     assert!(object_from_db(&nested, "Subsystem", "кадры.Subsystem.отчёты").is_err());
+}
+
+#[test]
+fn symlink_alias_does_not_rewrite_subsystem_address() {
+    let mut db = database(&[
+        (format!("extension/{EDT_ROOT}"), edt("Configuration", "Config", 1, "")),
+        ("extension/Subsystems/A/A.mdo".into(), edt("Subsystem", "A", 2, "")),
+        ("extension/Subsystems/Z/Z.mdo".into(), edt("Subsystem", "Z", 3, "")),
+        ("extension/Subsystems/Z/Subsystems/X/X.mdo".into(), edt("Subsystem", "X", 4, "")),
+    ]);
+    db.set_metadata_symlink_aliases(std::sync::Arc::new(vec![(
+        "/name-case/extension/Subsystems/A/Subsystems".into(),
+        "/name-case/extension/Subsystems/Z/Subsystems".into(),
+    )]));
+    assert!(object_from_db(&db, "Subsystem", "A.Subsystem.X").is_err());
+    assert_eq!(card(&db, "Subsystem", "Z.Subsystem.X")[1]["object"]["name"], "Z.Subsystem.X");
 }
