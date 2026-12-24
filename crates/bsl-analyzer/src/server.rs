@@ -1399,7 +1399,7 @@ fn flush_paused_config_reload(state: &mut GlobalState) -> Result<()> {
     if !state.pending_paused_config_reload {
         return Ok(());
     }
-    if state.config_reload_paused() {
+    if state.config_reload_paused() || state.has_unreadable_source_root() {
         return Ok(());
     }
     state.pending_paused_config_reload = false;
@@ -1433,13 +1433,32 @@ fn flush_paused_rescan(state: &mut GlobalState) -> Result<()> {
     run_rescan_required(state)
 }
 
+fn has_unloaded_non_utf8_project_config(state: &GlobalState) -> bool {
+    let Some(root) = state.workspace_root.as_deref() else { return false };
+    let vfs = state.vfs.read();
+    project_model::PROJECT_INPUT_FILE_NAMES.iter().any(|name| {
+        let cfg_path = root.join(name);
+        if !cfg_path.is_file() {
+            return false;
+        }
+        let already_in_vfs =
+            vfs.file_id(&vfs::VfsPath::new(&cfg_path)).is_some_and(|id| vfs.exists(id));
+        !already_in_vfs && std::fs::read_to_string(&cfg_path).is_err()
+    })
+}
+
 fn run_rescan_required(state: &mut GlobalState) -> Result<()> {
     let version_before = state.vfs_progress_config_version;
     let pruned = state.prune_missing_closed_files();
     let mut reloaded = state.vfs_progress_config_version != version_before;
     if !reloaded {
         if state.project.is_some() {
-            if !state.has_unreadable_source_root() && state.root_layout_signature_changed() {
+            if !state.has_unreadable_source_root()
+                && (state.pending_paused_config_reload
+                    || state.root_layout_signature_changed()
+                    || has_unloaded_non_utf8_project_config(state))
+            {
+                state.pending_paused_config_reload = false;
                 reloaded = state.reload_project_config();
             }
             if state.vfs_progress_config_version == version_before {
@@ -1689,7 +1708,7 @@ fn flush_paused_view_config(state: &mut GlobalState) {
 
 fn paused_work_pending(state: &GlobalState) -> bool {
     !state.pending_paused_watch_only.is_empty()
-        || state.pending_paused_config_reload
+        || (state.pending_paused_config_reload && !state.has_unreadable_source_root())
         || (state.pending_paused_rescan && !state.metadata_rename.committing())
         || state.pending_paused_view_config
         || state.pending_paused_load_finish.is_some()
@@ -11044,6 +11063,35 @@ include = ["main", "extension:Ext"]
             state.vfs.read().exists(draft_id),
             "RescanRequired must preserve never-saved document fallback overlay"
         );
+
+        // Case 5: a newly appearing non-UTF-8 `bsl-analyzer.toml` reports its error once.
+        let _ = receiver.try_iter().count();
+        std::fs::write(&toml_path, b"# \xff\n[source]\nextensions = []\n").unwrap();
+        handle_loader_msg(&mut state, vfs::loader::Message::RescanRequired).unwrap();
+        handle_loader_msg(
+            &mut state,
+            vfs::loader::Message::Loaded {
+                files: vec![(paths::AbsPathBuf::assert_utf8(toml_path.clone()), None)],
+            },
+        )
+        .unwrap();
+        let non_utf8_errors = receiver
+            .try_iter()
+            .filter(|m| {
+                matches!(
+                    m,
+                    lsp_server::Message::Notification(n)
+                        if n.method == "window/showMessage"
+                            && n.params["message"]
+                                .as_str()
+                                .is_some_and(|s| s.contains("project config reload failed"))
+                )
+            })
+            .count();
+        assert_eq!(
+            non_utf8_errors, 1,
+            "newly appeared non-UTF-8 bsl-analyzer.toml must show one config reload error"
+        );
     }
 
     #[cfg(unix)]
@@ -11074,11 +11122,11 @@ include = ["main", "extension:Ext"]
         let root = dir.path().canonicalize().unwrap();
         let cf = root.join("cf");
         let cfe = root.join("cfe");
-        let ext = cfe.join("E");
+        let ext = cfe.join("E/src");
         std::fs::create_dir_all(&cf).unwrap();
-        std::fs::create_dir_all(&ext).unwrap();
+        std::fs::create_dir_all(ext.join("Configuration")).unwrap();
         std::fs::write(cf.join("Configuration.xml"), "<xml/>").unwrap();
-        std::fs::write(ext.join("Configuration.xml"), "<xml/>").unwrap();
+        std::fs::write(ext.join("Configuration/Configuration.mdo"), "<Configuration/>").unwrap();
         let ext_file = ext.join("A.bsl");
         std::fs::write(&ext_file, "// A").unwrap();
         std::fs::write(root.join("bsl-analyzer.toml"), "[source]\nroot = \"cf\"\n").unwrap();
@@ -11156,6 +11204,35 @@ include = ["main", "extension:Ext"]
             } else {
                 std::fs::set_permissions(&cfe, std::fs::Permissions::from_mode(0o755)).unwrap();
             }
+        }
+
+        // A valid config edit (`extensions = []`) arriving while `cfe` is `0111` must
+        // stay pending and take effect once access returns and RescanRequired runs.
+        std::fs::set_permissions(&cfe, std::fs::Permissions::from_mode(0o111)).unwrap();
+        if std::fs::read_dir(&cfe)
+            .is_err_and(|err| err.kind() == std::io::ErrorKind::PermissionDenied)
+        {
+            let toml_path = root.join("bsl-analyzer.toml");
+            let disabled = b"[source]\nroot = \"cf\"\nextensions = []\n";
+            std::fs::write(&toml_path, disabled).unwrap();
+            handle_loader_msg(
+                &mut state,
+                vfs::loader::Message::Changed {
+                    files: vec![(
+                        paths::AbsPathBuf::assert_utf8(toml_path.clone()),
+                        Some(disabled.to_vec()),
+                    )],
+                },
+            )
+            .unwrap();
+            std::fs::set_permissions(&cfe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            handle_loader_msg(&mut state, vfs::loader::Message::RescanRequired).unwrap();
+            assert!(
+                state.project.as_ref().unwrap().extension_paths().is_empty(),
+                "config edit deferred during transient EACCES must apply after access returns"
+            );
+        } else {
+            std::fs::set_permissions(&cfe, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
     }
 }

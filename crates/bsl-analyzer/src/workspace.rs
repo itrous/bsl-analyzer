@@ -1218,10 +1218,10 @@ impl GlobalState {
     }
 
     /// Whether any currently configured source root (main configuration or discovered
-    /// extension) or an extension's discovery container directory (e.g. `cfe/`) is
-    /// temporarily unreadable with a non-`NotFound` error (e.g. `EACCES` on `000` or
-    /// `0111`). Used to avoid rebuilding `Project` and pruning extension files while
-    /// discovery cannot read the container.
+    /// extension) or any ancestor container between it and `workspace_root` (e.g. `cfe/`
+    /// above an EDT extension root `cfe/E/src`) is temporarily unreadable with a
+    /// non-`NotFound` error (e.g. `EACCES` on `000` or `0111`). Used to avoid rebuilding
+    /// `Project` and pruning extension files while discovery cannot read the container.
     pub(crate) fn has_unreadable_source_root(&self) -> bool {
         let Some(project) = &self.project else { return false };
         let unreadable_dir = |dir: &Path| {
@@ -1229,12 +1229,17 @@ impl GlobalState {
                 || std::fs::read_dir(dir)
                     .is_err_and(|err| err.kind() != std::io::ErrorKind::NotFound)
         };
-        project.source_roots().iter().any(|root| unreadable_dir(root))
-            || project
-                .extension_paths()
-                .iter()
-                .filter_map(|(_, ext)| ext.parent())
-                .any(unreadable_dir)
+        let ws_root = self.workspace_root.as_deref();
+        project.source_roots().iter().any(|root| {
+            if unreadable_dir(root) {
+                return true;
+            }
+            if let Some(ws) = ws_root {
+                root.ancestors().skip(1).take_while(|a| a.starts_with(ws)).any(unreadable_dir)
+            } else {
+                root.parent().is_some_and(unreadable_dir)
+            }
+        })
     }
 
     /// Reconcile deletions that happened during an unobserved loader window: tombstone
@@ -1361,6 +1366,10 @@ impl GlobalState {
             return false;
         };
         if self.has_unreadable_source_root() {
+            // Keep the pending reload so a config edit (such as `extensions = []`) that
+            // arrived while a container was transiently unreadable still takes effect once
+            // access returns.
+            self.pending_paused_config_reload = true;
             return false;
         }
         tracing::info!("reloading project config");

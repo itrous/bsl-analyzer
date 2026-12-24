@@ -2489,21 +2489,32 @@ impl NotifyActor {
         );
     }
 
+    #[cfg(target_os = "macos")]
+    fn is_not_found_or_eloop(err: &std::io::Error) -> bool {
+        // Darwin `<sys/errno.h>`: `#define ELOOP 62` (`ErrorKind::FilesystemLoop` is unstable).
+        const MACOS_ELOOP: i32 = 62;
+        err.kind() == std::io::ErrorKind::NotFound || err.raw_os_error() == Some(MACOS_ELOOP)
+    }
+
     fn watch_visiting_inner(
         &self,
         path: &Path,
         visited: &mut FxHashSet<PathBuf>,
         #[cfg(target_os = "macos")] log_budget_error: bool,
     ) -> bool {
+        #[cfg(target_os = "macos")]
+        if fs::metadata(path).is_err_and(|err| !Self::is_not_found_or_eloop(&err)) {
+            // Do not treat an exact file or directory as recovered (even when covered by
+            // an outer watch) while probing the logical path itself still fails with a
+            // transient access or IO error.
+            self.queue_pending_macos_path(path.to_path_buf());
+            return false;
+        }
         let Some((target, mode, is_exact_file)) = self.watch_target(path) else {
             return !self.is_hard_excluded(path);
         };
         #[cfg(target_os = "macos")]
-        if fs::metadata(&target)
-            .is_err_and(|err| err.kind() == std::io::ErrorKind::PermissionDenied)
-        {
-            // Do not treat an existing registration as recovered while the target itself
-            // is still unreadable (`EACCES`, e.g. parent dir has `0400`).
+        if fs::metadata(&target).is_err_and(|err| !Self::is_not_found_or_eloop(&err)) {
             self.queue_pending_macos_path(path.to_path_buf());
             return false;
         }
@@ -2581,15 +2592,18 @@ impl NotifyActor {
                                 );
                             }
                             Ok(_) => {}
-                            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
-                                // Transient access error (including a symlink whose target
-                                // lies behind an unreadable dir): re-queue under the child's
-                                // own path so it cannot block the parent's recovery, while
-                                // skipping `NotFound` and cyclic symlinks (`ELOOP`).
+                            Err(err) => {
+                                // Transient access/IO error (e.g. `EACCES` on a symlink
+                                // target or `EIO` on a subdirectory): re-queue under the
+                                // child's own path so it cannot block the parent's recovery,
+                                // while skipping `NotFound` and cyclic symlinks (`ELOOP`).
                                 #[cfg(target_os = "macos")]
-                                self.queue_pending_macos_path(child);
+                                if !Self::is_not_found_or_eloop(&err) {
+                                    self.queue_pending_macos_path(child);
+                                }
+                                #[cfg(not(target_os = "macos"))]
+                                let _ = err;
                             }
-                            Err(_) => {}
                         }
                     }
                 }
