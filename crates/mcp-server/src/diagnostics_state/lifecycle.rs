@@ -206,9 +206,7 @@ impl DiagnosticsState {
         *lock_recover(&self.validated_project) = Some(project);
         inner.resident = Some(built.resident);
         inner.stats = built.stats;
-        if built.has_disowned_baseline {
-            self.force_scan.store(true, Ordering::SeqCst);
-        }
+        inner.build_reconcile_pending = built.has_disowned_baseline;
         inner.baseline_epoch += 1;
         inner.config_fp = built.config_fp;
         inner.topology = built.topology;
@@ -234,18 +232,21 @@ impl DiagnosticsState {
 }
 
 /// The drift baseline of a build that has read every file: the scanned fingerprints, except
-/// for the files whose recorded database revision disagrees with the scan or that were
-/// touched while unregistered.
+/// for the files whose recorded database revision disagrees with the scan or whose stat
+/// changed since the scan.
 ///
-/// The build reads a file once for its fingerprint and again for the revision it records.
-/// Bytes that changed in between and then returned leave the fingerprint equal to the disk
-/// and the revision equal to neither: no walk reports a drift, and every read of the file is
-/// superseded for good. Comparing the database's recorded revision against the scan's
-/// `text_revision` catches any content divergence even when stat metadata matches (same-tick
-/// writes or restored mtime on Windows) without disowning mtime-only touches. Files absent
-/// from the database (e.g. a descriptor deleted during bootstrap) or seeded without a text
-/// revision fall back to comparing `StatIdentity`. A disowned file gets `!fingerprint` so
-/// the next poll applies it again while keeping its row visible to deletion detection.
+/// The build reads a file once for its fingerprint and again for the revision it records
+/// (and reads `Configuration.xml` earlier for project settings). Bytes that changed in
+/// between and then returned leave the fingerprint equal to the disk and the revision equal
+/// to neither: no walk reports a drift, and every read of the file is superseded for good.
+/// Comparing the database's recorded revision against the scan's `text_revision` (reading
+/// once to verify and cache `text_revision` when the scan hit a SQLite-seeded observation)
+/// catches content divergence even when stat metadata matches (same-tick writes or restored
+/// mtime on Windows), while still requiring an unchanged `StatIdentity` for UTF-8 paths so
+/// mid-build config-setting reads cannot hide behind a matching later revision; non-UTF-8
+/// paths with a matching revision are spared mtime-only disowns because incremental drift
+/// keys by lossy UTF-8. A disowned file gets `!fingerprint` so the next poll applies it
+/// again while keeping its row visible to deletion detection.
 fn baseline_after_the_build(
     scanned: &[crate::graph::scan::FileStat],
     db: &ide::RootDatabaseImpl,
@@ -259,8 +260,18 @@ fn baseline_after_the_build(
     enum BuildVerification {
         Matches,
         Mismatched,
+        CheckSeed { scan_hash: [u8; 32], db_rev: u64, db_unreadable: bool },
         CheckStat,
     }
+
+    let revision_matches_db = |scan_rev: TextRevision, db_rev: u64, db_unreadable: bool| match (
+        scan_rev,
+        db_unreadable,
+    ) {
+        (TextRevision::Valid(rev), false) => db_rev == rev,
+        (TextRevision::InvalidUtf8, true) => true,
+        _ => false,
+    };
 
     let file_ids: Vec<Option<vfs::FileId>> = vfs.0.with_vfs(|vfs| {
         scanned
@@ -282,35 +293,68 @@ fn baseline_after_the_build(
                 return BuildVerification::CheckStat;
             };
             let db_unreadable = rev_input.unreadable(db);
-            match (stat.content_hash.is_some(), stat.text_revision, db_unreadable) {
-                (true, Some(TextRevision::Valid(scan_rev)), false) => {
-                    if rev_input.revision(db) == scan_rev {
+            match (stat.content_hash, stat.text_revision, db_unreadable) {
+                (Some(_), Some(scan_rev), _) => {
+                    if revision_matches_db(scan_rev, rev_input.revision(db), db_unreadable) {
                         BuildVerification::Matches
                     } else {
                         BuildVerification::Mismatched
                     }
                 }
-                (true, Some(TextRevision::InvalidUtf8), true) | (false, _, true) => {
-                    BuildVerification::Matches
-                }
-                (true, Some(TextRevision::Valid(_)), true)
-                | (true, Some(TextRevision::InvalidUtf8), false)
-                | (false, _, false) => BuildVerification::Mismatched,
-                (true, None, _) => BuildVerification::CheckStat,
+                (None, _, true) => BuildVerification::Matches,
+                (None, _, false) => BuildVerification::Mismatched,
+                (Some(scan_hash), None, _) => BuildVerification::CheckSeed {
+                    scan_hash,
+                    db_rev: rev_input.revision(db),
+                    db_unreadable,
+                },
             }
         })
         .collect();
 
+    let stat_untouched = |stat: &crate::graph::scan::FileStat| {
+        std::fs::metadata(&stat.canonical).is_ok_and(|now| StatIdentity::of(&now) == stat.stat)
+    };
     let has_disowned = AtomicBool::new(false);
     let stats = scanned
         .par_iter()
         .zip(checks)
         .map(|(stat, check)| {
+            let allow_lossy_mtime = stat.canonical.to_str().is_none();
             let trusted = match check {
-                BuildVerification::Matches => true,
+                BuildVerification::Matches => allow_lossy_mtime || stat_untouched(stat),
                 BuildVerification::Mismatched => false,
-                BuildVerification::CheckStat => std::fs::metadata(&stat.canonical)
-                    .is_ok_and(|now| StatIdentity::of(&now) == stat.stat),
+                BuildVerification::CheckSeed { scan_hash, db_rev, db_unreadable } => {
+                    let rev_matches =
+                        match stdx::read_gate::read_aliased(&stat.canonical, &stat.walked) {
+                            Ok(bytes) => {
+                                let disk_hash = *blake3::hash(&bytes).as_bytes();
+                                if disk_hash != scan_hash {
+                                    crate::graph::content_hash::forget_if_outdated(
+                                        &stat.canonical,
+                                        &disk_hash,
+                                    );
+                                    false
+                                } else {
+                                    let text_rev = match std::str::from_utf8(&bytes) {
+                                        Ok(text) => {
+                                            TextRevision::Valid(base_db::content_revision(text))
+                                        }
+                                        Err(_) => TextRevision::InvalidUtf8,
+                                    };
+                                    crate::graph::content_hash::remember_text_revision(
+                                        &stat.canonical,
+                                        &disk_hash,
+                                        text_rev,
+                                    );
+                                    revision_matches_db(text_rev, db_rev, db_unreadable)
+                                }
+                            }
+                            Err(_) => false,
+                        };
+                    rev_matches && (allow_lossy_mtime || stat_untouched(stat))
+                }
+                BuildVerification::CheckStat => stat_untouched(stat),
             };
             let fingerprint = stat.fingerprint();
             let baseline_fp = if trusted {
@@ -365,6 +409,9 @@ pub(super) struct Inner {
     /// A hole heal refreshed the metadata substrate while part of the tree was
     /// unreadable; re-run metadata discovery on the next complete walk.
     pub(super) metadata_recheck_pending: bool,
+    /// The build disowned at least one baseline row; reconcile via a complete scan
+    /// (without skipping queued hub entries) and keep `freshness.stale` true until it lands.
+    pub(super) build_reconcile_pending: bool,
     /// Symlinked metadata descriptor -> canonical target observed by the last applied
     /// scan; retargeting it inside the tree must refresh metadata even when both
     /// targets already exist with unchanged bytes.
@@ -943,6 +990,7 @@ impl DiagnosticsState {
                 stats: HashMap::new(),
                 config_fp: 0,
                 metadata_recheck_pending: false,
+                build_reconcile_pending: false,
                 metadata_targets: HashMap::new(),
                 topology: 0,
                 generation: 0,
@@ -3596,7 +3644,7 @@ mod tests {
         let xml_path = root.join("Catalogs/Товары.xml");
         let xml_orig = std::fs::read_to_string(&xml_path).unwrap();
         let xml_alt =
-            xml_orig.replacen("<CodeLength>9</CodeLength>", "<CodeLength>8</CodeLength>", 1);
+            xml_orig.replacen("<CodeLength>9</CodeLength>", "<CodeLength>0</CodeLength>", 1);
         assert_eq!(xml_alt.len(), xml_orig.len());
         assert_ne!(xml_alt, xml_orig);
         let xml_mtime = std::fs::metadata(&xml_path).unwrap().modified().unwrap();
@@ -3630,18 +3678,77 @@ mod tests {
             resident.analysis().file_text(resident.file_id_for(&bsl_path).unwrap()).to_string()
         });
         assert_eq!(served, bsl_orig);
-        let found = read_now(&state, |resident| {
+        let has_code = read_now(&state, |resident| {
             let file_id = resident.file_id_for(&bsl_path).unwrap();
-            resident
+            let obj = resident
                 .db()
                 .resolve_metadata_object_for_file(file_id, bsl_metadata::MdoType::Catalog, "Товары")
-                .is_some()
+                .expect("catalog should resolve");
+            !obj.absent_conditional_standard_attribute("Код")
         });
-        assert!(found);
+        assert!(has_code, "restored CodeLength=9 must restore the standard Code attribute");
+    }
+
+    /// Warm starts seeded from SQLite carry `text_revision: None`; a same-length edit
+    /// with restored mtime during the build is still caught and healed on the first poll.
+    #[test]
+    fn seeded_observation_without_text_revision_catches_same_length_edit_with_restored_mtime() {
+        use crate::diagnostics_state::test_support::module_path;
+        use crate::graph::content_hash::{seed, Observation, StatIdentity};
+
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        sample_workspace(root);
+
+        let bsl_path = module_path(root, "Сервер");
+        let bsl_orig = std::fs::read_to_string(&bsl_path).unwrap();
+        let bsl_alt = bsl_orig.replacen("Экспорт", "ЭКСПОРТ", 1);
+        assert_eq!(bsl_alt.len(), bsl_orig.len());
+        assert_ne!(bsl_alt, bsl_orig);
+
+        let aged = std::time::SystemTime::now() - Duration::from_secs(60);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&bsl_path)
+            .unwrap()
+            .set_modified(aged)
+            .unwrap();
+        let canonical = bsl_path.canonicalize().unwrap();
+        let stat = StatIdentity::of(&std::fs::metadata(&canonical).unwrap());
+        let bsl_mtime = std::fs::metadata(&canonical).unwrap().modified().unwrap();
+        seed([(
+            canonical,
+            Observation {
+                stat,
+                hash: *blake3::hash(bsl_orig.as_bytes()).as_bytes(),
+                observed_at_ns: stat.mtime_ns + 60_000_000_000,
+                text_revision: None,
+            },
+        )]);
+
+        let bsl_p = bsl_path.clone();
+        let bsl_o = bsl_orig.clone();
+        let bsl_a = bsl_alt.clone();
+        let edit = move |on: bool| {
+            std::fs::write(&bsl_p, if on { &bsl_a } else { &bsl_o }).unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&bsl_p)
+                .unwrap()
+                .set_modified(bsl_mtime)
+                .unwrap();
+        };
+
+        let state = polled_after_an_edit_undone_during_the_build(root, edit);
+        let served = read_now(&state, |resident| {
+            resident.analysis().file_text(resident.file_id_for(&bsl_path).unwrap()).to_string()
+        });
+        assert_eq!(served, bsl_orig);
     }
 
     /// When the build disowned at least one baseline row, the first poll reconciles via
-    /// scan even if the change hub is healthy with an empty queue.
+    /// scan without skipping already-queued hub entries, and `stale` stays true until the
+    /// reconciliation completes.
     #[test]
     fn missing_descriptor_restored_during_build_heals_on_first_poll_with_healthy_hub() {
         use crate::diagnostics_state::test_support::{module_path, write_catalog};
@@ -3650,6 +3757,12 @@ mod tests {
         let root = dir.path();
         sample_workspace(root);
         write_catalog(root, "Склады2", 9);
+
+        let module = module_path(root, "Сервер");
+        std::fs::write(&module, "// aa").unwrap();
+        let aged = std::time::SystemTime::now() - Duration::from_secs(60);
+        std::fs::OpenOptions::new().write(true).open(&module).unwrap().set_modified(aged).unwrap();
+        let saved_mtime = std::fs::metadata(&module).unwrap().modified().unwrap();
 
         let workspace = root.to_path_buf();
         BUILD_SCANNED_HOOK.with(|hook| {
@@ -3665,26 +3778,88 @@ mod tests {
         let _ = state.resubscribe_cursor();
         state.publish_build_success(&mut lock_inner(&state.inner), built);
         assert!(matches!(hub.health_for(*lock_recover(&state.hub_cursor)), Health::Healthy));
+        {
+            let inner = lock_inner(&state.inner);
+            assert!(
+                compute_freshness(&inner, None, false).stale,
+                "resident with pending build reconciliation must report stale before first poll"
+            );
+        }
 
-        let module = module_path(root, "Сервер");
+        // Queue a same-length, restored-mtime edit on another file before the first poll;
+        // reconciling the disowned descriptor must not skip draining this queued entry.
+        std::fs::write(&module, "// bb").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&module)
+            .unwrap()
+            .set_modified(saved_mtime)
+            .unwrap();
+        hub.notify_path_changed(&module);
+        wait_until("hub queued module edit", || {
+            let cursor = (*lock_recover(&state.hub_cursor)).unwrap();
+            let count = hub.materialize(cursor).entries.len();
+            if count > 0 {
+                Ok(())
+            } else {
+                Err(count)
+            }
+        });
+
         match state.read(|resident, _| {
             let file_id = resident.file_id_for(&module).unwrap();
-            resident
+            let text = resident.analysis().file_text(file_id).to_string();
+            let found = resident
                 .db()
                 .resolve_metadata_object_for_file(
                     file_id,
                     bsl_metadata::MdoType::Catalog,
                     "Склады2",
                 )
-                .is_some()
+                .is_some();
+            (text, found)
         }) {
-            ResidentOutcome::Ready(found, freshness) => {
+            ResidentOutcome::Ready((text, found), freshness) => {
+                assert_eq!(text, "// bb", "queued hub entry must not be skipped");
                 assert!(found, "the restored descriptor must be resolved on the first read");
                 assert!(!freshness.stale);
             }
             _ => panic!("expected Ready"),
         }
         state.shutdown();
+    }
+
+    /// Touching `Configuration.xml` (e.g. edited before `apply_project_to_db` and restored
+    /// before `bootstrap_metadata_substrate`) still disowns the baseline row even when the
+    /// final XML revision matches the scan.
+    #[test]
+    fn configuration_xml_touched_during_build_still_disowns_baseline() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        sample_workspace(root);
+        crate::diagnostics_state::test_support::write(
+            root,
+            "Configuration.xml",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><MetaDataObject xmlns=\"http://v8.1c.ru/8.3/MDClasses\"><Configuration><Properties><Name>Test</Name></Properties></Configuration></MetaDataObject>",
+        );
+
+        let cfg = root.join("Configuration.xml");
+        let touched = cfg.clone();
+        BUILD_SCANNED_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&touched)
+                    .unwrap()
+                    .set_modified(std::time::SystemTime::now() + Duration::from_secs(60))
+                    .unwrap();
+            }));
+        });
+        let built = DiagnosticsState::build_resident(root, &[]).unwrap();
+        assert!(built.has_disowned_baseline);
+        let key = canonical_key(&cfg);
+        let expected_fp = crate::graph::scan::file_fingerprint(&cfg).unwrap();
+        assert_eq!(built.stats[&key], !expected_fp);
     }
 
     /// A non-UTF-8 BSL path whose mtime alone moved during the build keeps its matching

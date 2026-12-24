@@ -323,6 +323,17 @@ pub(crate) fn forget_if_outdated(canonical: &Path, read: &[u8; 32]) {
     super::state::lock_recover(memory()).record_direct_read(canonical, *read, MAX_DIRECT_READS);
 }
 
+/// Attach `revision` to a cached observation whose hash matches `hash`, so warm builds
+/// seeded from SQLite without `text_revision` do not re-read the file on later builds.
+pub(crate) fn remember_text_revision(canonical: &Path, hash: &[u8; 32], revision: TextRevision) {
+    let mut memory = super::state::lock_recover(memory());
+    if let Some(observation) = memory.observations.get_mut(canonical) {
+        if observation.hash == *hash && observation.text_revision.is_none() {
+            observation.text_revision = Some(revision);
+        }
+    }
+}
+
 /// Forget remembered files under `roots` that a complete walk of those roots did not list.
 pub(crate) fn retain_listed(roots: &[PathBuf], listed: &HashSet<&Path>) {
     let roots: Vec<PathBuf> = roots

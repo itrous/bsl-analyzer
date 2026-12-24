@@ -925,6 +925,12 @@ impl DiagnosticsState {
                 && scan.verdict.clean()
                 && !scan.dependency_incomplete;
         if !metadata_recheck {
+            if scan.verdict.clean() && !scan.dependency_incomplete {
+                let mut inner = lock_inner(&self.inner);
+                if scan.baseline_epoch == inner.baseline_epoch {
+                    inner.build_reconcile_pending = false;
+                }
+            }
             if lock_inner(&self.inner).metadata_recheck_pending {
                 self.force_scan.store(true, Ordering::SeqCst);
             }
@@ -1078,7 +1084,8 @@ impl DiagnosticsState {
         // what the hub dropped, and the entries cover what the scan's cache is too old to
         // see — this path does not force a fresh walk, so a cache younger than the drift
         // interval answers with a snapshot taken before these very entries.
-        if batch.rescan_required {
+        let build_reconcile = lock_inner(&self.inner).build_reconcile_pending;
+        if batch.rescan_required || build_reconcile {
             let reconciled = self.poll_drift_via_scan(root);
             if lock_inner(&self.inner).reload == ReloadState::Running {
                 hub.acknowledge(&batch);
@@ -1474,6 +1481,12 @@ impl DiagnosticsState {
                 && !scan.dependency_incomplete;
             let (residual, config_moved) = scan_drift(&inner, scan);
             if residual.is_empty() && !config_moved && !recheck_metadata {
+                if scan.verdict.clean()
+                    && !scan.dependency_incomplete
+                    && scan.baseline_epoch == inner.baseline_epoch
+                {
+                    inner.build_reconcile_pending = false;
+                }
                 return false;
             }
             // The baseline moved after this snapshot was taken, so the two describe
@@ -1508,6 +1521,7 @@ impl DiagnosticsState {
                 status,
                 baseline_epoch,
                 metadata_recheck_pending,
+                build_reconcile_pending,
                 metadata_targets,
                 ..
             } = &mut *inner
@@ -1591,6 +1605,7 @@ impl DiagnosticsState {
                     let mut baseline_moved = if scan.verdict.clean() && !defer_metadata {
                         *stats =
                             scan.stats.iter().map(|s| (s.path.clone(), s.fingerprint())).collect();
+                        *build_reconcile_pending = false;
                         true
                     } else {
                         let applied_xml: Vec<&str> = if defer_metadata {
@@ -2415,6 +2430,7 @@ pub(super) fn compute_freshness(
                         && r.dependency_fingerprint.is_none())
             })
             || inner.metadata_recheck_pending
+            || inner.build_reconcile_pending
             || scan.is_some_and(|s| {
                 (lite_fresh_read && !s.verdict.clean()) || s.dependency_incomplete
             })
