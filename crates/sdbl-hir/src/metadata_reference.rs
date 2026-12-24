@@ -337,12 +337,28 @@ mod tests {
             name_en: None,
             attr_type: AttributeType::DefinedType { name: "PropValue".into() },
         });
+        doc.add_attribute(Attribute {
+            name: "DirectProp".into(),
+            name_en: None,
+            attr_type: AttributeType::CharacteristicValue { name: "Props".into() },
+        });
+        doc.add_attribute(Attribute {
+            name: "ChartRef".into(),
+            name_en: None,
+            attr_type: AttributeType::Ref {
+                mdo_type: MdoType::ChartOfCharacteristicTypes,
+                name: "Props".into(),
+            },
+        });
         cfg.add_metadata_object(doc);
         let cfg = Arc::new(cfg);
-        for query in [
-            "SELECT CAST(&D AS Document.Bills).Prop.Caption AS A FROM Catalog.Customers AS C",
-            "SELECT (CAST(&D AS Document.Bills).Prop).Caption AS A FROM Catalog.Customers AS C",
-            "SELECT B.Prop.Caption AS A FROM Document.Bills AS B",
+        for (query, attr) in [
+            ("SELECT CAST(&D AS Document.Bills).Prop.Caption AS A FROM Catalog.Customers AS C", "Prop"),
+            ("SELECT (CAST(&D AS Document.Bills).Prop).Caption AS A FROM Catalog.Customers AS C", "Prop"),
+            ("SELECT B.Prop.Caption AS A FROM Document.Bills AS B", "Prop"),
+            ("SELECT CAST(&D AS Document.Bills).DirectProp.Caption AS A FROM Catalog.Customers AS C", "DirectProp"),
+            ("SELECT (CAST(&D AS Document.Bills).DirectProp).Caption AS A FROM Catalog.Customers AS C", "DirectProp"),
+            ("SELECT B.DirectProp.Caption AS A FROM Document.Bills AS B", "DirectProp"),
         ] {
             let lowered = crate::lower_sdbl_to_hir(&parser::parse_sdbl(query), Some(cfg.clone()));
             let members: Vec<_> = lowered
@@ -363,9 +379,33 @@ mod tests {
                 .iter()
                 .map(|issue| &query[issue.range])
                 .collect();
-            assert_eq!(members, [("Bills.Attribute.Prop".to_string(), "Prop")], "{query}");
+            assert_eq!(members, [(format!("Bills.Attribute.{attr}"), attr)], "{query}");
             assert_eq!(issues, ["Caption"], "{query}");
         }
+        // A genuine Ref to ChartOfCharacteristicTypes still resolves the chart's own attributes.
+        let chart_query =
+            "SELECT CAST(&D AS Document.Bills).ChartRef.Caption AS A FROM Catalog.Customers AS C";
+        let lowered = crate::lower_sdbl_to_hir(&parser::parse_sdbl(chart_query), Some(cfg.clone()));
+        let chart_members: Vec<_> = lowered
+            .source_map
+            .metadata_references()
+            .iter()
+            .filter_map(|found| {
+                let member = found.members.last()?;
+                Some((
+                    format!("{}.{}.{}", found.owner_name, member.kind, member.name),
+                    &chart_query[found.range],
+                ))
+            })
+            .collect();
+        assert_eq!(
+            chart_members,
+            [
+                ("Bills.Attribute.ChartRef".to_string(), "ChartRef"),
+                ("Props.Attribute.Caption".to_string(), "Caption"),
+            ]
+        );
+        assert!(lowered.source_map.metadata_reference_issues().is_empty());
 
         // Composite DefinedType DAG stops at the first composite without expanding branches.
         #[derive(Debug)]

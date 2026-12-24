@@ -115,6 +115,9 @@ impl Scope<'_> {
         if members.is_empty() {
             return Some(base.clone());
         }
+        let mut owner_kind = base.mdo_type;
+        let mut owner_name = base.name.clone();
+        let mut ts_name: Option<String> = None;
         let mut current_fields = self.resolve_ref_fields(base)?;
         for (index, name) in members.iter().enumerate() {
             let mut matched =
@@ -123,7 +126,8 @@ impl Scope<'_> {
             if matched.next().is_some() || field.provisional {
                 return None;
             }
-            let hop_ty = self.resolve_member_hop_type(&field.ty);
+            let hop_ty =
+                self.resolve_member_hop_type(owner_kind, &owner_name, ts_name.as_deref(), field);
             if index + 1 == members.len() {
                 return match hop_ty {
                     SdblType::Ref(reference) => Some(reference),
@@ -131,50 +135,153 @@ impl Scope<'_> {
                 };
             }
             current_fields = match hop_ty {
-                SdblType::Ref(reference) => self.resolve_ref_fields(&reference)?,
-                SdblType::TabularSectionRef { parent_mdo_type, parent_mdo_name, ts_name } => self
-                    .resolve_tabular_section_fields(
+                SdblType::Ref(reference) => {
+                    owner_kind = reference.mdo_type;
+                    owner_name = reference.name.clone();
+                    ts_name = None;
+                    self.resolve_ref_fields(&reference)?
+                }
+                SdblType::TabularSectionRef {
                     parent_mdo_type,
-                    &parent_mdo_name,
-                    &ts_name,
-                )?,
+                    parent_mdo_name,
+                    ts_name: next_ts,
+                } => {
+                    owner_kind = parent_mdo_type;
+                    owner_name = parent_mdo_name.clone();
+                    ts_name = Some(next_ts.clone());
+                    self.resolve_tabular_section_fields(
+                        parent_mdo_type,
+                        &parent_mdo_name,
+                        &next_ts,
+                    )?
+                }
                 _ => return None,
             };
         }
         None
     }
 
-    fn resolve_member_hop_type(&self, ty: &SdblType) -> SdblType {
-        let SdblType::DefinedType { name, .. } = ty else {
-            return ty.clone();
-        };
+    fn resolve_member_hop_type(
+        &self,
+        owner_kind: bsl_metadata::MdoType,
+        owner_name: &str,
+        ts_name: Option<&str>,
+        field: &FieldDef,
+    ) -> SdblType {
+        match &field.ty {
+            SdblType::DefinedType { name, .. } => {
+                let Some(metadata) = self.metadata.as_ref() else {
+                    return SdblType::Unknown;
+                };
+                let resolver = metadata.resolver();
+                let mut visited = std::collections::HashSet::new();
+                let mut current =
+                    bsl_metadata::resolve_defined_type_terminal(resolver, name, &mut visited);
+                // Unwrap only single-arm composites; multi-arm composites cannot prove a single
+                // owner and must stop immediately rather than expanding shared DAG branches.
+                while let Some(bsl_metadata::AttributeType::Composite { mut types }) = current {
+                    if types.len() != 1 {
+                        return SdblType::Unknown;
+                    }
+                    current = match types.pop().unwrap() {
+                        bsl_metadata::AttributeType::DefinedType { name } => {
+                            bsl_metadata::resolve_defined_type_terminal(
+                                resolver,
+                                &name,
+                                &mut visited,
+                            )
+                        }
+                        other => Some(other),
+                    };
+                }
+                match current {
+                    // Only an explicit object Ref proves a single owner; CharacteristicValue is
+                    // an open value type, not a reference to the chart of characteristic types.
+                    Some(bsl_metadata::AttributeType::Ref { mdo_type, name }) => {
+                        SdblType::Ref(MdoRef::new(mdo_type, name))
+                    }
+                    _ => SdblType::Unknown,
+                }
+            }
+            // `SdblType::from_attribute_type` lowers `AttributeType::CharacteristicValue` into
+            // `SdblType::Ref(ChartOfCharacteristicTypes)`; reject that open value type here while
+            // keeping genuine references to the chart itself.
+            SdblType::Ref(reference)
+                if reference.mdo_type == bsl_metadata::MdoType::ChartOfCharacteristicTypes
+                    && self
+                        .field_is_characteristic_value(owner_kind, owner_name, ts_name, field) =>
+            {
+                SdblType::Unknown
+            }
+            other => other.clone(),
+        }
+    }
+
+    fn field_is_characteristic_value(
+        &self,
+        owner_kind: bsl_metadata::MdoType,
+        owner_name: &str,
+        ts_name: Option<&str>,
+        field: &FieldDef,
+    ) -> bool {
         let Some(metadata) = self.metadata.as_ref() else {
-            return SdblType::Unknown;
+            return false;
         };
         let resolver = metadata.resolver();
-        let mut visited = std::collections::HashSet::new();
-        let mut current = bsl_metadata::resolve_defined_type_terminal(resolver, name, &mut visited);
-        // Unwrap only single-arm composites; multi-arm composites cannot prove a single owner
-        // and must stop immediately rather than expanding shared DAG branches.
-        while let Some(bsl_metadata::AttributeType::Composite { mut types }) = current {
-            if types.len() != 1 {
-                return SdblType::Unknown;
-            }
-            current = match types.pop().unwrap() {
-                bsl_metadata::AttributeType::DefinedType { name } => {
-                    bsl_metadata::resolve_defined_type_terminal(resolver, &name, &mut visited)
-                }
-                other => Some(other),
+        let matches = |name: &str, name_en: Option<&str>| {
+            field.matches_name(name) || name_en.is_some_and(|en| field.matches_name(en))
+        };
+        if let Some(ts_name) = ts_name {
+            return resolver
+                .resolve_metadata_object(owner_kind, owner_name)
+                .and_then(|obj| {
+                    obj.find_tabular_section(ts_name).and_then(|ts| {
+                        ts.attributes()
+                            .iter()
+                            .find(|attr| matches(attr.name(), attr.name_en()))
+                            .map(|attr| is_characteristic_value(attr.attr_type()))
+                    })
+                })
+                .unwrap_or(false);
+        }
+        if owner_kind.is_register() {
+            let Some(reg) = resolver.resolve_register(owner_kind, owner_name) else {
+                return false;
             };
+            let attr_type = reg
+                .dimensions()
+                .iter()
+                .find(|d| field.matches_name(d.name()))
+                .and_then(|d| d.attr_type())
+                .or_else(|| {
+                    reg.resources()
+                        .iter()
+                        .find(|r| matches(r.name(), r.name_en()))
+                        .and_then(|r| r.attr_type())
+                })
+                .or_else(|| {
+                    reg.attributes()
+                        .iter()
+                        .find(|a| matches(a.name(), a.name_en()))
+                        .and_then(|a| a.attr_type())
+                });
+            return attr_type.is_some_and(is_characteristic_value);
         }
-        match current {
-            // Only an explicit object Ref proves a single owner; CharacteristicValue is an open
-            // value type, not a reference to the chart of characteristic types itself.
-            Some(bsl_metadata::AttributeType::Ref { mdo_type, name }) => {
-                SdblType::Ref(MdoRef::new(mdo_type, name))
-            }
-            _ => SdblType::Unknown,
-        }
+        let Some(obj) = resolver.resolve_metadata_object(owner_kind, owner_name) else {
+            return false;
+        };
+        let attr_type = obj
+            .attributes
+            .iter()
+            .find(|a| matches(&a.name, a.name_en.as_deref()))
+            .map(|a| &a.attr_type)
+            .or_else(|| {
+                obj.common_attributes
+                    .iter()
+                    .find(|c| field.matches_name(&c.name))
+                    .map(|c| &c.attr_type)
+            });
+        attr_type.is_some_and(is_characteristic_value)
     }
 
     /// `first_fields` are the fields the first name is looked up in; `source` is the table they
@@ -258,50 +365,60 @@ impl Scope<'_> {
             if index + 1 == tokens.len() {
                 break;
             }
-            let next_fields = match self.resolve_member_hop_type(&field.ty) {
-                SdblType::Ref(reference) => {
-                    owner_kind = reference.mdo_type;
-                    owner_name = reference.name.clone();
-                    prefix.clear();
-                    let Some(next) = self.resolve_ref_fields(&reference) else {
+            let ts_name = prefix.first().map(|segment| segment.name.as_str());
+            let next_fields =
+                match self.resolve_member_hop_type(owner_kind, &owner_name, ts_name, field) {
+                    SdblType::Ref(reference) => {
+                        owner_kind = reference.mdo_type;
+                        owner_name = reference.name.clone();
+                        prefix.clear();
+                        let Some(next) = self.resolve_ref_fields(&reference) else {
+                            issues.push(MetadataReferenceIssue {
+                                range: *range,
+                                reason: MetadataReferenceIssueKind::Unresolved,
+                            });
+                            break;
+                        };
+                        next
+                    }
+                    SdblType::TabularSectionRef { parent_mdo_type, parent_mdo_name, ts_name } => {
+                        owner_kind = parent_mdo_type;
+                        owner_name = parent_mdo_name.clone();
+                        prefix = vec![DeclarationSegment {
+                            kind: "TabularSection".into(),
+                            name: ts_name.clone(),
+                        }];
+                        let Some(next) = self.resolve_tabular_section_fields(
+                            parent_mdo_type,
+                            &parent_mdo_name,
+                            &ts_name,
+                        ) else {
+                            issues.push(MetadataReferenceIssue {
+                                range: *range,
+                                reason: MetadataReferenceIssueKind::Unresolved,
+                            });
+                            break;
+                        };
+                        next
+                    }
+                    _ => {
                         issues.push(MetadataReferenceIssue {
-                            range: *range,
+                            range: tokens[index + 1].0,
                             reason: MetadataReferenceIssueKind::Unresolved,
                         });
                         break;
-                    };
-                    next
-                }
-                SdblType::TabularSectionRef { parent_mdo_type, parent_mdo_name, ts_name } => {
-                    owner_kind = parent_mdo_type;
-                    owner_name = parent_mdo_name.clone();
-                    prefix = vec![DeclarationSegment {
-                        kind: "TabularSection".into(),
-                        name: ts_name.clone(),
-                    }];
-                    let Some(next) = self.resolve_tabular_section_fields(
-                        parent_mdo_type,
-                        &parent_mdo_name,
-                        &ts_name,
-                    ) else {
-                        issues.push(MetadataReferenceIssue {
-                            range: *range,
-                            reason: MetadataReferenceIssueKind::Unresolved,
-                        });
-                        break;
-                    };
-                    next
-                }
-                _ => {
-                    issues.push(MetadataReferenceIssue {
-                        range: tokens[index + 1].0,
-                        reason: MetadataReferenceIssueKind::Unresolved,
-                    });
-                    break;
-                }
-            };
+                    }
+                };
             owned_fields = Some(next_fields);
         }
         (references, issues)
     }
+}
+
+fn is_characteristic_value(mut attr_type: &bsl_metadata::AttributeType) -> bool {
+    while let bsl_metadata::AttributeType::Composite { types } = attr_type {
+        let [only] = types.as_slice() else { return false };
+        attr_type = only;
+    }
+    matches!(attr_type, bsl_metadata::AttributeType::CharacteristicValue { .. })
 }
