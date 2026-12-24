@@ -593,16 +593,18 @@ fn a_correction_without_a_target_leaves_the_corpus_alone() {
     assert_eq!(control["properties"][0]["is_readonly"], true);
 }
 
+/// The platform accepts a write into the range value depending on the state of the
+/// cell, so no curated correction may mark it read-only.
 #[test]
-fn corrects_the_curated_spreadsheet_range_value() {
+fn the_curated_overlay_leaves_the_spreadsheet_range_value_writable() {
     let mut data = range_data();
 
     apply_type_property_corrections(&mut data, include_str!("../data/platform_overlays.json"))
         .unwrap();
 
     assert_eq!(
-        data["properties"][0]["is_readonly"], true,
-        "the curated overlay must correct ОбластьЯчеекТабличногоДокумента.Значение"
+        data["properties"][0]["is_readonly"], false,
+        "the curated overlay must not mark ОбластьЯчеекТабличногоДокумента.Значение read-only"
     );
 }
 
