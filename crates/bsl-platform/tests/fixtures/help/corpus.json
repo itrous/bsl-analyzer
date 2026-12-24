@@ -717,6 +717,28 @@
      ]
     }
    ]
+  },
+  {
+   "id": 25,
+   "name": "ПоказатьПредупреждение",
+   "english_name": "ShowMessageBox",
+   "min_version": "8.3.8",
+   "parameters": [
+    {"name": "ОписаниеОповещенияОЗавершении", "param_type": "ОписаниеОповещения", "is_optional": false},
+    {"name": "ТекстПредупреждения", "param_type": "Строка, ФорматированнаяСтрока", "is_optional": false},
+    {"name": "Таймаут", "param_type": "Число", "is_optional": true},
+    {"name": "Заголовок", "param_type": "Строка", "is_optional": true}
+   ]
+  },
+  {
+   "id": 26,
+   "name": "ПоказатьЗначение",
+   "english_name": "ShowValue",
+   "min_version": "8.3.8",
+   "parameters": [
+    {"name": "ОписаниеОповещенияОЗавершении", "param_type": "ОписаниеОповещения", "is_optional": false},
+    {"name": "Значение", "param_type": "Произвольный", "is_optional": true}
+   ]
   }
  ],
  "constructors": [
