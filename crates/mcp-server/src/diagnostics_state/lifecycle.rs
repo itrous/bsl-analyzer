@@ -23,6 +23,14 @@ static RESIDENT_BOOTSTRAP_COUNT: AtomicUsize = AtomicUsize::new(0);
 pub(super) const LAST_GOOD_INVALID_PROJECT: &str =
     "bsl-analyzer: project config reload failed: check bsl-analyzer.toml and .env; using the last valid configuration";
 
+#[cfg(test)]
+thread_local! {
+    /// Runs between a build's scan and its read of the bodies: the build reaches that point
+    /// deep inside one call, where no parameter reaches.
+    static BUILD_SCANNED_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Drop the resident database after this long with no `diagnostics file` call, so a
 /// standalone server reclaims the ~2.8 GB after a burst. The next call rebuilds.
 const IDLE_EVICTION: Duration = Duration::from_secs(600);
@@ -220,6 +228,30 @@ impl DiagnosticsState {
             declaration_epoch: built.declaration_epoch,
         }
     }
+}
+
+/// The drift baseline of a build that has read every file: the scanned fingerprints, except
+/// for the files touched since the scan.
+///
+/// The build reads a file once for its fingerprint and again for the revision it records.
+/// Bytes that changed in between and then returned leave the fingerprint equal to the disk
+/// and the revision equal to neither: no walk reports a drift, and every read of the file is
+/// superseded for good. A touched file gets a fingerprint nothing matches, so the next poll
+/// applies it again. Its row is not dropped: the resident holds the file, and a deletion must
+/// still be seen as one.
+fn baseline_after_the_build(scanned: &[crate::graph::scan::FileStat]) -> HashMap<String, u64> {
+    use crate::graph::content_hash::StatIdentity;
+    use rayon::prelude::*;
+
+    scanned
+        .par_iter()
+        .map(|stat| {
+            let untouched = std::fs::metadata(&stat.canonical)
+                .is_ok_and(|now| StatIdentity::of(&now) == stat.stat);
+            let fingerprint = stat.fingerprint();
+            (stat.path.clone(), if untouched { fingerprint } else { !fingerprint })
+        })
+        .collect()
 }
 
 /// One resident build's output: the resident itself, the drift baseline and the
@@ -1766,6 +1798,10 @@ impl DiagnosticsState {
         // sit in the resident forever, invisible to every later drift scan,
         // because the baseline never contained it).
         let universe = crate::graph::universe::ScannedUniverse::scan_project(&snapshot);
+        #[cfg(test)]
+        if let Some(hook) = BUILD_SCANNED_HOOK.with(|hook| hook.borrow_mut().take()) {
+            hook();
+        }
         let scan_clean = universe.clean();
         let files = &universe.files;
         // `ProjectSnapshot` already registers canonical roots, matching the
@@ -1833,8 +1869,7 @@ impl DiagnosticsState {
         // files (and the config identity from the same snapshot) — a fresh walk
         // here could reflect a change that landed mid-build, and comparing later
         // scans against that newer baseline would hide the drift forever.
-        let stats: HashMap<String, u64> =
-            universe.stats.iter().map(|s| (s.path.clone(), s.fingerprint())).collect();
+        let stats = baseline_after_the_build(&universe.stats);
         let metadata_targets = universe.metadata_targets.clone();
         let config_fp = config_identity(config_files_fp, &snapshot.configs);
 
@@ -2199,7 +2234,7 @@ pub(crate) fn lock_inner<T>(mutex: &ide::FairMutex<T>) -> impl DerefMut<Target =
 mod tests {
     use super::*;
     use crate::diagnostics_state::test_support::{
-        sample_workspace, state_with_hub, wait_ready, wait_until,
+        sample_workspace, state_with_hub, wait_ready, wait_until, write_common_module,
     };
 
     #[test]
@@ -3324,5 +3359,133 @@ mod tests {
         );
         assert!(hub.is_watching(), "the stand's watch was armed all along");
         state.shutdown();
+    }
+
+    /// Publish a resident built over `root` while `edit(true)` was in force, undo the edit,
+    /// and poll once.
+    fn polled_after_an_edit_undone_during_the_build(
+        root: &Path,
+        edit: impl Fn(bool) + Clone + 'static,
+    ) -> DiagnosticsState {
+        let during_the_build = edit.clone();
+        BUILD_SCANNED_HOOK
+            .with(|hook| *hook.borrow_mut() = Some(Box::new(move || during_the_build(true))));
+        let built = DiagnosticsState::build_resident(root, &[]).unwrap();
+        edit(false);
+
+        let mut state = DiagnosticsState::for_workspace(root.to_path_buf());
+        state.drift_interval = Duration::ZERO;
+        state.publish_build_success(&mut lock_inner(&state.inner), built);
+        state.poll_drift();
+        state
+    }
+
+    fn read_now<T>(state: &DiagnosticsState, read: impl FnOnce(&DiagnosticsResident) -> T) -> T {
+        salsa::Cancelled::catch(std::panic::AssertUnwindSafe(|| {
+            match state.read(|resident, _| read(resident)) {
+                ResidentOutcome::Ready(answer, _) => answer,
+                _ => panic!("expected Ready"),
+            }
+        }))
+        .unwrap_or_else(|_| panic!("the read is superseded: the resident is not on the disk bytes"))
+    }
+
+    /// The scan and the disk agree while the recorded revision is of other bytes. One poll
+    /// has to heal every such file: a branch switched there and back leaves thousands.
+    #[test]
+    fn bodies_edited_and_restored_during_the_build_are_served_after_one_poll() {
+        use crate::diagnostics_state::test_support::module_path;
+
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        sample_workspace(root);
+        write_common_module(root, "Клиент", false, "Процедура Показать() Экспорт КонецПроцедуры");
+        let bodies = ["Сервер", "Клиент"].map(|name| {
+            let path = module_path(root, name);
+            let text = std::fs::read_to_string(&path).unwrap();
+            (path, text)
+        });
+        let edited = bodies.clone();
+        let edit = move |on: bool| {
+            for (path, text) in &edited {
+                let tail = if on {
+                    "\nПроцедура Временная()\nКонецПроцедуры"
+                } else {
+                    ""
+                };
+                std::fs::write(path, format!("{text}{tail}")).unwrap();
+            }
+        };
+
+        let state = polled_after_an_edit_undone_during_the_build(root, edit);
+
+        for (path, text) in &bodies {
+            let served = read_now(&state, |resident| {
+                resident.analysis().file_text(resident.file_id_for(path).unwrap()).to_string()
+            });
+            assert_eq!(&served, text);
+        }
+    }
+
+    /// The same for metadata descriptors: one read with other bytes, and one missing at the
+    /// moment the build recorded its revision.
+    #[test]
+    fn descriptors_edited_and_restored_during_the_build_are_served_after_one_poll() {
+        use crate::diagnostics_state::test_support::{module_path, write_catalog};
+
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        sample_workspace(root);
+        write_catalog(root, "Товары", 9);
+        write_catalog(root, "Склады2", 9);
+        let workspace = root.to_path_buf();
+        let edit = move |on: bool| {
+            write_catalog(&workspace, "Товары", if on { 12 } else { 9 });
+            if on {
+                std::fs::remove_file(workspace.join("Catalogs/Склады2.xml")).unwrap();
+            } else {
+                write_catalog(&workspace, "Склады2", 9);
+            }
+        };
+
+        let state = polled_after_an_edit_undone_during_the_build(root, edit);
+
+        let module = module_path(root, "Сервер");
+        for name in ["Товары", "Склады2"] {
+            let found = read_now(&state, |resident| {
+                let file_id = resident.file_id_for(&module).unwrap();
+                resident
+                    .db()
+                    .resolve_metadata_object_for_file(file_id, bsl_metadata::MdoType::Catalog, name)
+                    .is_some()
+            });
+            assert!(found, "{name}");
+        }
+    }
+
+    /// Bytes equal to the scanned ones do not clear a file: only its stat tells that it was
+    /// other bytes for a while. The file nobody touched keeps the fingerprint of the scan.
+    #[test]
+    fn the_baseline_disowns_only_the_files_touched_since_the_scan() {
+        use crate::diagnostics_state::test_support::module_path;
+
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        sample_workspace(root);
+        write_common_module(root, "Клиент", false, "Процедура Показать() Экспорт КонецПроцедуры");
+        let snapshot = ProjectSnapshot::load(root);
+        let scanned = crate::graph::universe::ScannedUniverse::scan_project(&snapshot).stats;
+
+        let touched = module_path(root, "Сервер").canonicalize().unwrap();
+        let file = std::fs::OpenOptions::new().append(true).open(&touched).unwrap();
+        file.set_modified(std::time::SystemTime::now() + Duration::from_secs(60)).unwrap();
+        drop(file);
+
+        let baseline = baseline_after_the_build(&scanned);
+        assert_eq!(baseline.len(), scanned.len());
+        for stat in &scanned {
+            let trusted = baseline[&stat.path] == stat.fingerprint();
+            assert_eq!(trusted, stat.canonical != touched, "{}", stat.path);
+        }
     }
 }
