@@ -2857,6 +2857,35 @@ mod tests {
     }
 
     #[test]
+    fn object_references_do_not_scan_the_dump_manifest() {
+        let mut db = native_xml_database();
+        let file = |db: &RootDatabaseImpl, relative: &str| {
+            let path = VfsPath::new(fixture_path(format!("/rename/base/{relative}")));
+            let root = db.source_root_input(METADATA_SOURCE_ROOT).root(db);
+            *root.file_set().file_for_path(&path).unwrap()
+        };
+        let manifest = file(&db, "ConfigDumpInfo.xml");
+        let catalog = file(&db, "Catalogs/BaseCatalog.xml");
+        // An unsupported manifest version is reported by whoever inspects the file.
+        let text = db.file_text(manifest).replacen("version=\"2.20\"", "version=\"99.0\"", 1);
+        db.set_file_text(manifest, &text);
+        let source = db.file_text(catalog);
+        let at = source.find("<Name>BaseCatalog").unwrap() + "<Name>B".len();
+        let result = crate::references::find_references_at_rich(
+            &db,
+            catalog,
+            TextSize::from(at as u32),
+            true,
+            64,
+        );
+        assert!(result.hits.iter().any(|hit| hit.file_id == catalog), "{result:#?}");
+        let crate::ReferencesOutcome::Partial { reasons } = &result.outcome else {
+            panic!("XML coverage is always reported: {result:#?}")
+        };
+        assert!(reasons.iter().all(|issue| issue.file_id != Some(manifest)), "{reasons:#?}");
+    }
+
+    #[test]
     fn metadata_xml_dump_info_refuses_same_name_wrong_uuid_and_duplicate_names() {
         use crate::metadata_rename_plan::*;
         let mut db = native_xml_database();
@@ -2952,6 +2981,43 @@ mod tests {
                 .iter()
                 .all(|edit| edit.expected_bytes == b"Partners"
                     || edit.expected_bytes == b"Cap&#116;ion"));
+        }
+    }
+
+    /// A record of a property kept in its own file is attested by the UUID of its owner. The
+    /// names are those of a platform dump; one it never writes stays unknown.
+    #[test]
+    fn metadata_xml_dump_info_external_properties_of_a_platform_dump_are_attested() {
+        use crate::metadata_rename_plan::*;
+        let path = MetadataSymbolPath { members: Vec::new(), ..target() };
+        for (property, known) in [
+            ("CommandModule", true),
+            ("Picture", true),
+            ("RecordSetModule", true),
+            ("Rights", true),
+            ("Schedule", true),
+            ("ValueManagerModule", true),
+            ("Unheard", false),
+        ] {
+            let mut db = dump_info_database();
+            let record = format!(
+                "<Metadata name='Catalog.Partners.{property}' id='00000000-0000-0000-0000-000000000001.7'/></ConfigVersions>"
+            );
+            let manifest = db.file_text(FileId(211)).replacen("</ConfigVersions>", &record, 1);
+            db.set_file_text(FileId(211), &manifest);
+            let plan =
+                prepare_metadata_rename_plan(&db, BASE, &path, "Buyers", &plan_snapshot(&db), 64)
+                    .unwrap();
+            assert_eq!(plan.can_apply(), known, "{property}: {:#?}", plan.problems);
+            if known {
+                let info = plan
+                    .files
+                    .iter()
+                    .find(|file| file.relative_path.to_string_lossy() == "ConfigDumpInfo.xml")
+                    .unwrap();
+                let after = std::str::from_utf8(&info.after_bytes).unwrap();
+                assert!(after.contains(&format!("'Catalog.Buyers.{property}'")), "{after}");
+            }
         }
     }
 

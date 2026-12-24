@@ -10,14 +10,16 @@ use hir::metadata_symbol::{
     MetadataSymbolIdentity, MetadataSymbolPath,
 };
 use hir::Name;
-use ide_db::base_db::{RootQueryDb, SourceDatabase, BSL_SOURCE_ROOT, METADATA_SOURCE_ROOT};
+use ide_db::base_db::{
+    RootQueryDb, SourceDatabase, SourceRoot, BSL_SOURCE_ROOT, METADATA_SOURCE_ROOT,
+};
 use ide_db::database::ReferenceSnapshot;
 use ide_db::RootDatabaseImpl;
 use rayon::prelude::*;
 use rustc_hash::FxHashSet;
 use salsa::Database;
 use syntax::{TextRange, TextSize};
-use vfs::FileId;
+use vfs::{FileId, VfsPath};
 
 // Completed batches release their Salsa storage, including outside-batch dependencies.
 const BATCH_SIZE: usize = 96;
@@ -176,13 +178,31 @@ fn all_files(db: &RootDatabaseImpl) -> Vec<FileId> {
     let mut files = Vec::new();
     for root in [BSL_SOURCE_ROOT, METADATA_SOURCE_ROOT] {
         if let Some(input) = db.try_source_root_input(root) {
-            files.extend(input.root(db).iter());
+            let root = input.root(db);
+            files.extend(root.iter().filter(|file| !is_dump_manifest(root, *file)));
         }
     }
     files.sort_unstable_by_key(|file| file.0);
     files.dedup();
     files
 }
+
+/// The dump manifest names every object but yields no reference hits, and on a large
+/// configuration it is tens of megabytes: scanning it would only slow each search down.
+fn is_dump_manifest(root: &SourceRoot, file: FileId) -> bool {
+    use bsl_conventions::{conventional_of, ConventionalName};
+    let Some(path) = root.file_set().path_for_file(&file).map(VfsPath::as_path) else {
+        return false;
+    };
+    let named = path.file_name().and_then(|name| name.to_str()).and_then(conventional_of)
+        == Some(ConventionalName::ConfigDumpInfoXml);
+    // An object may bear the same name; only the manifest lies next to the root descriptor.
+    named && {
+        let descriptor = path.with_file_name(ConventionalName::ConfigurationXml.canonical());
+        root.file_set().file_for_path(&VfsPath::new(descriptor)).is_some()
+    }
+}
+
 fn unresolved(
     file_id: FileId,
     offset: TextSize,
