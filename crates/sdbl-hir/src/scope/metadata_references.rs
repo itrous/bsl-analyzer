@@ -248,22 +248,35 @@ impl Scope<'_> {
             let Some(reg) = resolver.resolve_register(owner_kind, owner_name) else {
                 return false;
             };
+            let matches_member = |name: &str, name_en: Option<&str>| {
+                matches(name, name_en)
+                    || field.source.as_deref().is_some_and(|src| {
+                        stdx::case::eq_ignore_case(src, name)
+                            || name_en.is_some_and(|en| stdx::case::eq_ignore_case(src, en))
+                    })
+            };
             let attr_type = reg
                 .dimensions()
                 .iter()
-                .find(|d| field.matches_name(d.name()))
+                .find(|d| matches_member(d.name(), None))
                 .and_then(|d| d.attr_type())
                 .or_else(|| {
                     reg.resources()
                         .iter()
-                        .find(|r| matches(r.name(), r.name_en()))
+                        .find(|r| matches_member(r.name(), r.name_en()))
                         .and_then(|r| r.attr_type())
                 })
                 .or_else(|| {
                     reg.attributes()
                         .iter()
-                        .find(|a| matches(a.name(), a.name_en()))
+                        .find(|a| matches_member(a.name(), a.name_en()))
                         .and_then(|a| a.attr_type())
+                })
+                .or_else(|| {
+                    reg.common_attributes()
+                        .iter()
+                        .find(|c| matches_member(&c.name, None))
+                        .map(|c| &c.attr_type)
                 });
             return attr_type.is_some_and(is_characteristic_value);
         }
