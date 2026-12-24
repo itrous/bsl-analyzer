@@ -373,9 +373,14 @@ pub struct Project {
     /// Cached EDT sibling search parent computed at project load time (zero disk I/O
     /// when queried under locks or during read pauses).
     edt_sibling_search_parent: Option<PathBuf>,
+    /// Discovery directories recorded for the base configuration (before node merge).
+    base_discovery_dirs: Vec<PathBuf>,
+    /// Discovery directories recorded per active topology node (keyed by canonical path).
+    node_discovery_dirs: NodeDiscoveryDirs,
     /// Exact directories that discovery read or listed to produce the active source roots
-    /// (each active root, any raw pre-`src/`-normalization root, and the exact glob,
-    /// zero-config container, or search ancestor that yielded each accepted root).
+    /// (each active root, any raw pre-`src/`-normalization root, descriptor subdirectories
+    /// inside EDT roots, and the exact glob, zero-config container, or search ancestor
+    /// that yielded each accepted root).
     discovery_dirs: Vec<PathBuf>,
     /// Whether the exclusions removed a root the project would otherwise have had.
     /// Such a project must not fall back to the workspace root as an anonymous source
@@ -434,6 +439,23 @@ pub struct ExternalDiscoverySummary {
 
 /// Directories that discovery read or listed per node (keyed by canonical path).
 type NodeDiscoveryDirs = std::collections::HashMap<PathBuf, Vec<PathBuf>>;
+
+/// Record every directory strictly between `descriptor` and `root` (e.g.
+/// `Configuration` for EDT `Configuration/Configuration.mdo`, or the collection
+/// and object subdirectories for EDT `ExternalReports/T/T.mdo`).
+pub(crate) fn push_descriptor_ancestors(dirs: &mut Vec<PathBuf>, root: &Path, descriptor: &Path) {
+    let mut cur = descriptor.parent();
+    while let Some(dir) = cur {
+        if dir == root {
+            break;
+        }
+        dirs.push(dir.to_path_buf());
+        if !dir.starts_with(root) {
+            break;
+        }
+        cur = dir.parent();
+    }
+}
 
 /// What discovery found at the places a main configuration is expected.
 struct DiscoveredSource {
@@ -611,25 +633,13 @@ impl Project {
             None
         };
         let sources_cut = base_excluded || candidates_cut || nodes_cut;
-        let mut discovery_dirs = base_discovery_dirs;
-        for node in topology.nodes() {
-            if let Some(dirs) = node_discovery_dirs.get(node.canonical_path()) {
-                discovery_dirs.extend(dirs.iter().cloned());
-            } else {
-                discovery_dirs.push(node.path().to_path_buf());
-            }
-        }
-        if source_path.is_none()
-            && extension_paths.is_empty()
-            && external_paths.is_empty()
-            && !sources_cut
-            && !exclusions.is_excluded_resolved(&root)
-        {
-            discovery_dirs.push(root.clone());
-        }
-        discovery_dirs.sort();
-        discovery_dirs.dedup();
-        Ok(Self {
+        let active_canonicals: std::collections::HashSet<&Path> =
+            topology.nodes().iter().map(|node| node.canonical_path()).collect();
+        let node_discovery_dirs: NodeDiscoveryDirs = node_discovery_dirs
+            .into_iter()
+            .filter(|(canonical, _)| active_canonicals.contains(canonical.as_path()))
+            .collect();
+        let mut project = Self {
             root,
             config,
             source_path,
@@ -641,9 +651,36 @@ impl Project {
             topology,
             exclusions,
             edt_sibling_search_parent,
-            discovery_dirs,
+            base_discovery_dirs,
+            node_discovery_dirs,
+            discovery_dirs: Vec::new(),
             sources_cut,
-        })
+        };
+        project.rebuild_discovery_dirs();
+        Ok(project)
+    }
+
+    pub(crate) fn rebuild_discovery_dirs(&mut self) {
+        let mut discovery_dirs = self.base_discovery_dirs.clone();
+        for node in self.topology.nodes() {
+            discovery_dirs.extend(
+                self.node_discovery_dirs
+                    .get(node.canonical_path())
+                    .expect("every topology node has recorded discovery dirs")
+                    .iter()
+                    .cloned(),
+            );
+        }
+        if self.source_path.is_none()
+            && self.extension_paths.is_empty()
+            && self.external_paths.is_empty()
+            && self.anonymous_root_allowed()
+        {
+            discovery_dirs.push(self.root.clone());
+        }
+        discovery_dirs.sort();
+        discovery_dirs.dedup();
+        self.discovery_dirs = discovery_dirs;
     }
 
     /// The directories the user took out of the project with `[source].exclude`.
@@ -1900,8 +1937,15 @@ impl Project {
                     excluded: true,
                 });
             }
+            let scoped = bsl_metadata::ScopedFs::new(exclusions);
+            let mut dirs = vec![path.clone()];
+            if let Some(desc) =
+                bsl_metadata::source_layout::configuration_descriptor_in(&path, &scoped)
+            {
+                push_descriptor_ancestors(&mut dirs, &path, &desc.path);
+            }
             return Ok(DiscoveredSource {
-                discovery_dirs: vec![path.clone()],
+                discovery_dirs: dirs,
                 configuration: Some(path),
                 extension: config.anchored_extension.clone(),
                 excluded: false,
@@ -1931,12 +1975,15 @@ impl Project {
             // `resolve_configuration_path` already performed the single allowed EDT
             // `src/` descent; check the resolved directory directly so an excluded
             // `A/src/Configuration` cannot descend a second time into `A/src/src`.
-            if bsl_metadata::source_layout::configuration_descriptor_in(&path, &scoped).is_some() {
+            if let Some(desc) =
+                bsl_metadata::source_layout::configuration_descriptor_in(&path, &scoped)
+            {
                 tracing::info!(?path, "found explicitly configured 1C configuration");
                 let mut dirs = vec![path.clone()];
                 if raw_path != path {
                     dirs.push(raw_path);
                 }
+                push_descriptor_ancestors(&mut dirs, &path, &desc.path);
                 return Ok(found(path, dirs));
             }
             // If an explicitly named root exists on disk but its descriptor was hidden
@@ -1979,11 +2026,17 @@ impl Project {
         match search_configuration(root, 2, exclusions, &mut excluded) {
             SearchOutcome::Configuration(path) => {
                 tracing::info!(?path, "found configuration descriptor by search");
-                let dirs = path
+                let scoped = bsl_metadata::ScopedFs::new(exclusions);
+                let mut dirs: Vec<PathBuf> = path
                     .ancestors()
                     .take_while(|a| a.starts_with(root))
                     .map(Path::to_path_buf)
                     .collect();
+                if let Some(desc) =
+                    bsl_metadata::source_layout::configuration_descriptor_in(&path, &scoped)
+                {
+                    push_descriptor_ancestors(&mut dirs, &path, &desc.path);
+                }
                 return Ok(found(path, dirs));
             }
             SearchOutcome::Extension(path) => extension = extension.or(Some(path)),
@@ -2153,7 +2206,7 @@ impl Project {
     ) -> Result<(Vec<ExtensionNodeSpec>, NodeDiscoveryDirs), TopologyError> {
         let mut node_discovery_dirs = NodeDiscoveryDirs::new();
         enum Candidate {
-            Legacy { path: PathBuf, container: Option<PathBuf>, respect_exclusions: bool },
+            Legacy { path: PathBuf, extra_dirs: Vec<PathBuf>, respect_exclusions: bool },
             Structured(StructuredExtensionDecl, PathBuf),
         }
 
@@ -2165,9 +2218,9 @@ impl Project {
                 candidates.extend(
                     Self::auto_discover_extensions(root, project_default, exclusions, cut)
                         .into_iter()
-                        .map(|(path, container)| Candidate::Legacy {
+                        .map(|(path, extra_dirs)| Candidate::Legacy {
                             path,
-                            container,
+                            extra_dirs,
                             respect_exclusions: true,
                         }),
                 );
@@ -2182,7 +2235,7 @@ impl Project {
                                         .into_iter()
                                         .map(|(path, container)| Candidate::Legacy {
                                             path,
-                                            container: Some(container),
+                                            extra_dirs: vec![container],
                                             respect_exclusions: true,
                                         }),
                                 );
@@ -2192,7 +2245,7 @@ impl Project {
                                 // and exclusions prune the built graph via `retain`.
                                 candidates.push(Candidate::Legacy {
                                     path: root.join(ext_path_str),
-                                    container: None,
+                                    extra_dirs: Vec::new(),
                                     respect_exclusions: false,
                                 });
                             }
@@ -2221,7 +2274,7 @@ impl Project {
             std::collections::HashSet::new();
         for candidate in candidates {
             match candidate {
-                Candidate::Legacy { path: raw_path, container, respect_exclusions } => {
+                Candidate::Legacy { path: raw_path, extra_dirs, respect_exclusions } => {
                     let raw_canonical =
                         std::fs::canonicalize(&raw_path).unwrap_or_else(|_| raw_path.clone());
                     if skipped.contains(&(raw_canonical.clone(), respect_exclusions)) {
@@ -2252,8 +2305,11 @@ impl Project {
                     if raw_path != path {
                         dirs.push(raw_path);
                     }
-                    if let Some(container) = container {
-                        dirs.push(container);
+                    dirs.extend(extra_dirs);
+                    if let Some(desc) =
+                        bsl_metadata::source_layout::configuration_descriptor_in(&path, tree)
+                    {
+                        push_descriptor_ancestors(&mut dirs, &path, &desc.path);
                     }
                     node_discovery_dirs.insert(canonical.clone(), dirs);
                     seen.insert(canonical.clone(), specs.len());
@@ -2274,7 +2330,7 @@ impl Project {
                             path: raw_path,
                         });
                     }
-                    let Some((path, _)) =
+                    let Some((path, desc)) =
                         bsl_metadata::source_layout::resolve_explicit_configuration_root(
                             &raw_path,
                             &bsl_conventions::RealFs,
@@ -2302,6 +2358,7 @@ impl Project {
                     if raw_path != path {
                         dirs.push(raw_path);
                     }
+                    push_descriptor_ancestors(&mut dirs, &path, &desc.path);
                     node_discovery_dirs.insert(canonical.clone(), dirs);
                     seen.insert(canonical.clone(), specs.len());
                     specs.push(ExtensionNodeSpec {
@@ -2434,6 +2491,11 @@ impl Project {
             if raw_path != path {
                 dirs.push(raw_path);
             }
+            if let Some(desc_path) =
+                bsl_metadata::external_object::external_object_xml(&path, &bsl_conventions::RealFs)
+            {
+                push_descriptor_ancestors(&mut dirs, &path, &desc_path);
+            }
             node_discovery_dirs.insert(canonical.clone(), dirs);
             seen.insert(canonical.clone(), specs.len());
             specs.push(ExtensionNodeSpec {
@@ -2474,7 +2536,7 @@ impl Project {
         let mut seen_objects: std::collections::HashMap<(ExternalObjectKind, String), usize> =
             std::collections::HashMap::new();
         let scoped = bsl_metadata::ScopedFs::new(exclusions);
-        for (candidate, container) in
+        for (candidate, extra_dirs) in
             Self::auto_discover_externals(root, base_config_path, exclusions, cut)
         {
             let (path, kind, object) = match classify_external_root(&candidate, &scoped) {
@@ -2547,8 +2609,11 @@ impl Project {
             if candidate != path {
                 dirs.push(candidate);
             }
-            if let Some(container) = container {
-                dirs.push(container);
+            dirs.extend(extra_dirs);
+            if let Some(desc_path) =
+                bsl_metadata::external_object::external_object_xml(&path, &scoped)
+            {
+                push_descriptor_ancestors(&mut dirs, &path, &desc_path);
             }
             node_discovery_dirs.insert(canonical.clone(), dirs);
             taken_names.insert(folded_name, specs.len());
@@ -2584,7 +2649,7 @@ impl Project {
         base_config_path: Option<&Path>,
         exclusions: &ExcludedPaths,
         cut: &mut bool,
-    ) -> Vec<(PathBuf, Option<PathBuf>)> {
+    ) -> Vec<(PathBuf, Vec<PathBuf>)> {
         let mut found = Vec::new();
         for family in [["src/epf", "epf"], ["src/erf", "erf"]] {
             if let Some(parent) = family.into_iter().find(|parent| root.join(parent).is_dir()) {
@@ -2609,7 +2674,7 @@ impl Project {
                     "auto-discovered external candidates"
                 );
                 found.extend(
-                    candidates.into_iter().map(|(path, container)| (path, Some(container))),
+                    candidates.into_iter().map(|(path, container)| (path, vec![container])),
                 );
             }
         }
@@ -2671,7 +2736,15 @@ impl Project {
                             && std::fs::canonicalize(&desc)
                                 .is_ok_and(|c| c.starts_with(&root_canonical))
                         {
-                            found.push((candidate, Some(search_parent.clone())));
+                            let mut extra_dirs = vec![search_parent.clone()];
+                            if let Some(dt_inf) = bsl_conventions::find_child_ci_in(
+                                &scoped,
+                                &candidate,
+                                bsl_conventions::ConventionalName::DtInf.canonical(),
+                            ) {
+                                extra_dirs.push(dt_inf);
+                            }
+                            found.push((candidate, extra_dirs));
                         }
                     } else if !exclusions.is_empty()
                         && has_excluded_external_export(&candidate, exclusions)
@@ -2684,7 +2757,7 @@ impl Project {
         if found.is_empty() {
             if !exclusions.is_excluded_resolved(root) {
                 match classify_external_root(root, &scoped) {
-                    Ok(_) => found.push((root.to_path_buf(), None)),
+                    Ok(_) => found.push((root.to_path_buf(), Vec::new())),
                     Err(problem) if !exclusions.is_empty() => {
                         let excluded_hidden = has_excluded_external_export(root, exclusions)
                             || matches!(
@@ -2752,14 +2825,14 @@ impl Project {
         base_config_path: Option<&Path>,
         exclusions: &ExcludedPaths,
         cut: &mut bool,
-    ) -> Vec<(PathBuf, Option<PathBuf>)> {
+    ) -> Vec<(PathBuf, Vec<PathBuf>)> {
         for parent in ["src/cfe", "cfe", "Расширения"] {
             if root.join(parent).is_dir() {
                 let found = expand_extension_glob(root, &format!("{parent}/*"), exclusions, cut);
                 tracing::info!(parent, count = found.len(), "auto-discovered extension candidates");
                 return found
                     .into_iter()
-                    .map(|(path, container)| (path, Some(container)))
+                    .map(|(path, container)| (path, vec![container]))
                     .collect();
             }
         }
@@ -2819,7 +2892,15 @@ impl Project {
                     continue;
                 }
                 if configuration_kind_in(&resolved, &scoped) == ConfigurationKind::Extension {
-                    found.push((candidate, Some(search_parent.clone())));
+                    let mut extra_dirs = vec![search_parent.clone()];
+                    if let Some(dt_inf) = bsl_conventions::find_child_ci_in(
+                        &scoped,
+                        &candidate,
+                        bsl_conventions::ConventionalName::DtInf.canonical(),
+                    ) {
+                        extra_dirs.push(dt_inf);
+                    }
+                    found.push((candidate, extra_dirs));
                 }
             }
         }

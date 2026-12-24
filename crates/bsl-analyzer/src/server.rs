@@ -11340,8 +11340,10 @@ include = ["main", "extension:Ext"]
         std::fs::set_permissions(&shared_src_cfe, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         // 2) Case-variant EDT `E/Src` under `/shared/cfe/*`: `0111` on `E` must preserve `E/Src`.
-        // 3) Mixed globs `["/shared/cfe/*", "/shared/Other*"]` where `Other*` matched nothing,
-        //    plus relative glob `../shared/cfe/*`: `0111` on `/shared` must NOT block `extensions = []`.
+        // 3) Mixed globs `["/shared/cfe/*", "/shared/Other*"]` where `Other*` matched nothing
+        //    on a direct root `shared/cfe/Direct/Configuration.xml` (so `shared` is its
+        //    grandparent), plus relative glob `../shared/cfe/*`: `0111` on `/shared` must NOT
+        //    block `extensions = []`.
         let ext_base = stdx::test_temp::tempdir().unwrap();
         let ext_base_root = ext_base.path().canonicalize().unwrap();
         let ws_ext = ext_base_root.join("ws");
@@ -11350,6 +11352,12 @@ include = ["main", "extension:Ext"]
         std::fs::create_dir_all(ws_ext.join("cf")).unwrap();
         std::fs::write(
             ws_ext.join("cf/Configuration.xml"),
+            "<MetaDataObject><Configuration/></MetaDataObject>",
+        )
+        .unwrap();
+        std::fs::create_dir_all(shared_cfe.join("Direct")).unwrap();
+        std::fs::write(
+            shared_cfe.join("Direct/Configuration.xml"),
             "<MetaDataObject><Configuration/></MetaDataObject>",
         )
         .unwrap();
@@ -11370,7 +11378,7 @@ include = ["main", "extension:Ext"]
         let mut st_ext = crate::global_state::GlobalState::new(tx_ext);
         st_ext.init_empty_source_root();
         st_ext.set_workspace_root(ws_ext.clone()).unwrap();
-        assert_eq!(st_ext.project.as_ref().unwrap().extension_paths().len(), 1);
+        assert_eq!(st_ext.project.as_ref().unwrap().extension_paths().len(), 2);
 
         let shared_e = shared_cfe.join("E");
         std::fs::set_permissions(&shared_e, std::fs::Permissions::from_mode(0o111)).unwrap();
@@ -11381,7 +11389,7 @@ include = ["main", "extension:Ext"]
                 !st_ext.reload_project_config(),
                 "0111 on EDT wrapper dir E must defer reload so E/Src is not lost"
             );
-            assert_eq!(st_ext.project.as_ref().unwrap().extension_paths().len(), 1);
+            assert_eq!(st_ext.project.as_ref().unwrap().extension_paths().len(), 2);
         }
         std::fs::set_permissions(&shared_e, std::fs::Permissions::from_mode(0o755)).unwrap();
 
@@ -11396,7 +11404,7 @@ include = ["main", "extension:Ext"]
             .unwrap();
             assert!(
                 st_ext.reload_project_config(),
-                "0111 on parent of unused sibling glob must not block extensions = []"
+                "0111 on grandparent shared (parent of unused sibling glob) must not block extensions = []"
             );
             assert!(!st_ext.pending_paused_config_reload);
             assert!(st_ext.project.as_ref().unwrap().extension_paths().is_empty());
@@ -11410,7 +11418,7 @@ include = ["main", "extension:Ext"]
         )
         .unwrap();
         assert!(st_ext.reload_project_config());
-        assert_eq!(st_ext.project.as_ref().unwrap().extension_paths().len(), 1);
+        assert_eq!(st_ext.project.as_ref().unwrap().extension_paths().len(), 2);
 
         std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o111)).unwrap();
         if std::fs::read_dir(&shared)
@@ -11511,5 +11519,19 @@ include = ["main", "extension:Ext"]
             );
         }
         std::fs::set_permissions(&sa_ws, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sa_col = sa_ws.join("SRC/ExternalReports");
+        std::fs::set_permissions(&sa_col, std::fs::Permissions::from_mode(0o111)).unwrap();
+        if std::fs::read_dir(&sa_col)
+            .is_err_and(|err| err.kind() == std::io::ErrorKind::PermissionDenied)
+        {
+            handle_loader_msg(&mut st_sa, vfs::loader::Message::RescanRequired).unwrap();
+            assert_eq!(
+                st_sa.project.as_ref().unwrap().external_paths().len(),
+                1,
+                "0111 on EDT ExternalReports collection dir must preserve standalone external"
+            );
+        }
+        std::fs::set_permissions(&sa_col, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 }

@@ -444,6 +444,21 @@ impl Project {
                 }
             }
             project.exclusions = self.exclusions.with_root_aliases(&aliases);
+            for (_, change) in &changes {
+                project.node_discovery_dirs.remove(&change.original_canonical);
+            }
+            let scoped = bsl_metadata::ScopedFs::new(&project.exclusions);
+            for (_, change) in &changes {
+                let mut dirs = vec![change.declared.clone()];
+                if let Some(desc) = bsl_metadata::source_layout::configuration_descriptor_in(
+                    &change.declared,
+                    &scoped,
+                ) {
+                    super::push_descriptor_ancestors(&mut dirs, &change.declared, &desc.path);
+                }
+                project.node_discovery_dirs.insert(change.canonical.clone(), dirs);
+            }
+            project.rebuild_discovery_dirs();
         }
         Ok(WorktreeProject {
             project,
@@ -738,5 +753,15 @@ exclude_globs = ["old/a/**/hidden.bsl","wt/a/**/actual.bsl"]
         descriptor(&root);
         fs::write(root.join("file.bsl"), "replacement").unwrap();
         assert!(reader.open(&root.join("file.bsl")).is_err());
+    }
+
+    #[test]
+    fn worktree_replacement_updates_discovery_dirs() {
+        let (temp, base) = fixture();
+        let view = replace(&base, &[("первый", "wt/a")]).unwrap();
+        let p = &view.project;
+        assert!(p.source_roots().contains(&temp.path().join("wt/a")));
+        assert!(p.discovery_dirs().contains(&temp.path().join("wt/a")));
+        assert!(!p.discovery_dirs().contains(&temp.path().join("old/a")));
     }
 }
