@@ -2293,9 +2293,7 @@ impl NotifyActor {
             let covered_by_dir_entry = Utf8PathBuf::from_path_buf(target.clone())
                 .ok()
                 .and_then(|dir| AbsPathBuf::try_from(dir).ok())
-                .is_some_and(|dir| {
-                    self.watched_dir_entries.iter().any(|entry| entry.contains_dir(&dir))
-                });
+                .is_some_and(|dir| self.takes_dir(&dir));
             if covered_by_dir_entry {
                 self.watch(&target);
             } else {
