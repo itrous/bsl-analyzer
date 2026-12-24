@@ -298,6 +298,22 @@ fn exact_object_name_wins_even_when_extension_or_collection_case_differs() {
     assert!(uuid(&card(&nested, "Subsystem", "склад.Subsystem.товары")).ends_with("42"));
     assert!(uuid(&card(&nested, "Subsystem", "Склад.Subsystem.Товары")).ends_with("41"));
     assert!(uuid(&card(&nested, "Subsystem", "склад.Subsystem.Товары")).ends_with("41"));
+
+    let split_root_col = database(&[
+        ("base/Configuration.xml".into(), designer("Configuration", "База", 1, "")),
+        (
+            "base/Subsystems/Склад/Subsystems/Товары.xml".into(),
+            designer("Subsystem", "Товары", 43, ""),
+        ),
+        (
+            "base/subsystems/Склад/Subsystems/товары.XML".into(),
+            designer("Subsystem", "товары", 44, ""),
+        ),
+    ]);
+    assert!(uuid(&card(&split_root_col, "Subsystem", "Склад.Subsystem.товары")).ends_with("44"));
+    assert!(uuid(&card(&split_root_col, "Subsystem", "склад.Subsystem.товары")).ends_with("44"));
+    assert!(uuid(&card(&split_root_col, "Subsystem", "Склад.Subsystem.Товары")).ends_with("43"));
+    assert!(uuid(&card(&split_root_col, "Subsystem", "склад.Subsystem.Товары")).ends_with("43"));
 }
 
 #[test]
