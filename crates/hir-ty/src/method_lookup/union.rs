@@ -34,5 +34,7 @@ pub(super) fn lookup(
         }
     }
     let candidates = CallCandidateSet::merge_by_id(db, signatures).ok()?;
-    hit_any.then(|| MethodInfo { return_ty: db.union(returns), candidates, env })
+    let unknown = db.unknown();
+    let return_ty = if returns.contains(&unknown) { unknown } else { db.union(returns) };
+    hit_any.then_some(MethodInfo { return_ty, candidates, env })
 }

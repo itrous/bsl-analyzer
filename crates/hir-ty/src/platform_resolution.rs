@@ -128,7 +128,9 @@ fn resolve_method_inner(
             }
         }
         let mut result = chosen?;
-        result.return_ty = kernel_db.union(returns);
+        let unknown = kernel_db.unknown();
+        result.return_ty =
+            if returns.contains(&unknown) { unknown } else { kernel_db.union(returns) };
         result.candidates = CallCandidateSet::merge_by_id(kernel_db, signatures).ok()?;
         result.env = env;
         return Some(result);

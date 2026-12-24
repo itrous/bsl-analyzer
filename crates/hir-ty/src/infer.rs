@@ -5644,7 +5644,7 @@ impl<'db> InferenceContext<'db> {
         })
     }
 
-    /// True when the receiver is a reassigned local variable and the definitions
+    /// True when the receiver is read through a local variable and the definitions
     /// that actually reach this use leave the miss unprovable. Sequential
     /// inference records the textually-last assignment type, so at a use inside a
     /// sibling branch the receiver type may be a cross-branch artefact; reaching
@@ -5656,60 +5656,93 @@ impl<'db> InferenceContext<'db> {
         receiver_ty: TypeId,
         method_name: &hir_def::Name,
     ) -> bool {
-        let Expr::Path(name) = self.body.expr(receiver_expr) else {
-            return false;
+        let resolver = self.get_resolver();
+        let resolves = |ty: TypeId| {
+            !matches!(
+                crate::method_resolution::resolve_user_call(self.db, ty, method_name, &resolver),
+                crate::method_resolution::UserCallTarget::NotUserMethod
+            ) || crate::method_lookup::lookup_method(self.db, ty, method_name).is_some()
         };
-        let key = name.as_str().fold_lower();
-        let Some(info) = self.implicit_locals.get(&key) else {
-            return false;
-        };
-        if info.assignments.len() < 2 {
-            return false;
-        }
-
-        let resolves =
-            |ty: TypeId| crate::method_lookup::lookup_method(self.db, ty, method_name).is_some();
         let is_wildcard = |ty: TypeId| matches!(self.db.lookup_type(ty), TypeKind::Any);
-
-        // Without flow facts a non-reaching assignment must not vouch for the
-        // call (it would hide a real error after a straight-line
-        // reassignment), so no reaching definitions — no suppression.
-        let name = name.clone();
-        let Some(reaching) = self.reaching_assignment_types(receiver_expr, name.as_str()) else {
-            return false;
-        };
-
-        // One definition that resolves the method, or that inference could not
-        // type at all, is enough: it also puts the types recorded for the other
-        // paths in doubt, so nothing here is provable.
         let vouches_alone = |ty: TypeId| ty != receiver_ty && (self.is_unknown(ty) || resolves(ty));
-        if reaching.iter().any(|def| match def.ty {
-            Some(ty) => vouches_alone(ty),
-            // A reaching definition inference could not type (e.g. a loop
-            // back-edge not seen yet) — "method not found" is unprovable.
-            None => true,
-        }) {
-            return true;
+
+        if let Expr::Path(name) = self.body.expr(receiver_expr) {
+            let key = name.as_str().fold_lower();
+            if let Some(info) = self.implicit_locals.get(&key) {
+                if info.assignments.len() >= 2 {
+                    // Without flow facts a non-reaching assignment must not vouch for the
+                    // call (it would hide a real error after a straight-line
+                    // reassignment), so no reaching definitions — no suppression.
+                    let name = name.clone();
+                    if let Some(reaching) =
+                        self.reaching_assignment_types(receiver_expr, name.as_str())
+                    {
+                        // One definition that resolves the method, or that inference could not
+                        // type at all, is enough: it also puts the types recorded for the other
+                        // paths in doubt, so nothing here is provable.
+                        if reaching.iter().any(|def| match def.ty {
+                            Some(ty) => vouches_alone(ty),
+                            // A reaching definition inference could not type (e.g. a loop
+                            // back-edge not seen yet) — "method not found" is unprovable.
+                            None => true,
+                        }) {
+                            return true;
+                        }
+
+                        // A declared wildcard — `Произвольный`, or a bare metadata-kind name that
+                        // documents a family rather than an object (`lower_bare_name_id` lowers a
+                        // documented `СправочникСсылка` with no catalog behind it to exactly this)
+                        // — carries no arms, so it cannot witness that a method is absent either.
+                        // Unlike `Unknown` it is a type inference did record, and it leaves the
+                        // other paths' types standing: where a definition reaching this very use
+                        // carries a type of its own that lacks the method, the miss is provable on
+                        // that path and stays reported.
+                        let mut wildcard_reaches = false;
+                        let every_path_unprovable = reaching.iter().all(|def| match def.ty {
+                            Some(ty) if is_wildcard(ty) => {
+                                wildcard_reaches = true;
+                                true
+                            }
+                            Some(ty) => resolves(ty),
+                            None => true,
+                        });
+                        if every_path_unprovable && wildcard_reaches {
+                            return true;
+                        }
+                    }
+                }
+            }
         }
 
-        // A declared wildcard — `Произвольный`, or a bare metadata-kind name that
-        // documents a family rather than an object (`lower_bare_name_id` lowers a
-        // documented `СправочникСсылка` with no catalog behind it to exactly this)
-        // — carries no arms, so it cannot witness that a method is absent either.
-        // Unlike `Unknown` it is a type inference did record, and it leaves the
-        // other paths' types standing: where a definition reaching this very use
-        // carries a type of its own that lacks the method, the miss is provable on
-        // that path and stays reported.
-        let mut wildcard_reaches = false;
-        let every_path_unprovable = reaching.iter().all(|def| match def.ty {
-            Some(ty) if is_wildcard(ty) => {
-                wildcard_reaches = true;
-                true
+        // Follow copies (`Копия = Приемник`) and chains rooted at a local (`Приемник.Поле.Метод()`):
+        // a single assignment to a copy still inherits a stale sibling-branch type from its source.
+        if !self.read_through_local(receiver_expr) {
+            return false;
+        }
+        let mut walk = PathWalk { inferred_leaves: true, ..PathWalk::default() };
+        match self.types_on_every_path(receiver_expr, &mut walk) {
+            Some(types) => {
+                if types.iter().any(|ty| vouches_alone(*ty)) {
+                    return true;
+                }
+                let mut wildcard_reaches = false;
+                let every_path_unprovable = !types.is_empty()
+                    && types.iter().all(|ty| {
+                        if is_wildcard(*ty) {
+                            wildcard_reaches = true;
+                            true
+                        } else {
+                            resolves(*ty)
+                        }
+                    });
+                every_path_unprovable && wildcard_reaches
             }
-            Some(ty) => resolves(ty),
-            None => true,
-        });
-        every_path_unprovable && wildcard_reaches
+            // For a chain (`base.member.Method()`), `None` means an intermediate local's reaching
+            // types disagreed with the stale type recorded during the sequential walk. A bare path
+            // can yield `None` simply because a parameter has no initial write, which stays governed
+            // by the branch-guard checks above.
+            None => !matches!(self.body.expr(receiver_expr), Expr::Path(_)),
+        }
     }
 
     /// The type an enclosing `Если ТипЗнч(Х) = Тип("Т")` fixes for the receiver `Х` of a call
@@ -7873,7 +7906,8 @@ impl<'db> InferenceContext<'db> {
 
             Expr::Field { base, field } => {
                 let base_ty = self.infer_expr(ExprId::from_idx(*base));
-                let base_ty = data_object_or_empty(self.db, base_ty).unwrap_or(base_ty);
+                let base_ty = crate::method_resolution::data_object_or_empty(self.db, base_ty)
+                    .unwrap_or(base_ty);
 
                 let resolver = self.get_resolver();
                 let obj_resolver =
@@ -9122,7 +9156,9 @@ impl<'db> InferenceContext<'db> {
                 self.expr_types.insert(base_id, receiver_ty);
             }
 
-            if let Some(value) = data_object_or_empty(self.db, receiver_ty) {
+            if let Some(value) =
+                crate::method_resolution::data_object_or_empty(self.db, receiver_ty)
+            {
                 receiver_ty = value;
             }
 
@@ -11097,38 +11133,6 @@ fn is_missing_method_name_diagnostic(diag: &InferenceDiagnostic) -> bool {
             ..
         } if method_name.is_missing()
     )
-}
-
-/// The reference or the object of a type that is that value or an empty one, as
-/// `Ссылка.ПолучитьОбъект()` and `Документы.<Имя>.НайтиПоНомеру()` return.
-///
-/// An empty value has no members, so a member access through such a type reads the other one.
-fn data_object_or_empty(db: &dyn TypeKernelDb, ty: TypeId) -> Option<TypeId> {
-    use hir_def::ty::MetadataKind;
-    let TypeKind::Union(arms) = db.lookup_type(ty) else {
-        return None;
-    };
-    let mut present = arms
-        .iter()
-        .copied()
-        .filter(|arm| !matches!(db.lookup_type(*arm), TypeKind::Undefined | TypeKind::Null));
-    let value = present.next()?;
-    let TypeKind::MetadataRef(facet) = db.lookup_type(value) else {
-        return None;
-    };
-    let is_data_object = facet.kind.ref_mdo_type().is_some()
-        || matches!(
-            facet.kind,
-            MetadataKind::CatalogObject
-                | MetadataKind::DocumentObject
-                | MetadataKind::TaskObject
-                | MetadataKind::BusinessProcessObject
-                | MetadataKind::ExchangePlanObject
-                | MetadataKind::ChartOfAccountsObject
-                | MetadataKind::ChartOfCharacteristicTypesObject
-                | MetadataKind::ChartOfCalculationTypesObject
-        );
-    (is_data_object && present.next().is_none()).then_some(value)
 }
 
 fn receiver_display_name(db: &dyn TypeKernelDb, receiver_ty: TypeId) -> Option<hir_def::Name> {

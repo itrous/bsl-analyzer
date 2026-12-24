@@ -13,8 +13,9 @@ use crate::lower::type_string::lower_platform_type_name_typeid;
 ///
 /// The platform may document several alternatives in one string: a method that
 /// finds nothing returns `СправочникОбъект, Неопределено`. A generic metadata name
-/// is meaningful only next to the receiver, so each alternative is tried on its
-/// own and `lower_kind` binds the recognised ones.
+/// is meaningful only next to the receiver, so when at least one alternative is
+/// recognised as such each alternative is lowered on its own and `lower_kind` binds
+/// the generic ones; otherwise the raw string keeps the plain platform lowering.
 pub(super) fn lower_metadata_return_type(
     db: &dyn TypeKernelDb,
     raw: &str,
