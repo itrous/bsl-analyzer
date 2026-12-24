@@ -7106,7 +7106,6 @@ fn restore_watches_beneath(
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
         let _ = (inner, watcher, armed, dropped);
-        return;
     }
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
