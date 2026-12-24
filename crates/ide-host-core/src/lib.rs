@@ -21,10 +21,14 @@ pub use disk_gate::{
 };
 pub use load::{
     apply_source_batch, build_source_root, register_files_disk_backed,
-    register_files_disk_backed_aliased, set_file_text_source, BatchTextSource, FileTextSource,
+    register_files_disk_backed_aliased, register_files_disk_backed_aliased_with_hashes,
+    set_file_text_source, BatchTextSource, DiskBackedRegistration, FileTextSource,
     SourceBatchChange, SourceBatchEffects,
 };
-pub use metadata::{bootstrap_metadata_substrate, refresh_metadata_substrate, VfsWrite};
+pub use metadata::{
+    bootstrap_metadata_substrate, bootstrap_metadata_substrate_with_hashes,
+    refresh_metadata_substrate, VfsWrite,
+};
 pub use project_config::{
     apply_compatibility_mode_to_db, apply_configuration_xml_settings_to_db, apply_features_to_db,
     apply_ordinary_app_support_to_db, apply_project_config_to_db, apply_project_settings_to_db,

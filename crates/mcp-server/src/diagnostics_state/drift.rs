@@ -787,6 +787,7 @@ impl DiagnosticsState {
                 baseline_epoch,
                 status,
                 metadata_recheck_pending,
+                build_disowned_paths,
                 ..
             } = &mut *inner
             else {
@@ -808,6 +809,7 @@ impl DiagnosticsState {
             }
             for (key, fp) in &reclassified {
                 stats.insert(key.clone(), *fp);
+                build_disowned_paths.remove(key);
             }
             // Healing changed the bytes this file serves, so its baseline entry moves
             // with it — to the fingerprint taken BEFORE the read, the one describing
@@ -821,12 +823,14 @@ impl DiagnosticsState {
                         stats.remove(key);
                     }
                 }
+                build_disowned_paths.remove(key);
             }
             // Gone: the key goes UNCONDITIONALLY. Re-stating it here would restore an
             // entry for a file just taken out of service — and a recreation matching
             // it would count as neither added nor modified, never coming back.
             for key in &vanished {
                 stats.remove(key);
+                build_disowned_paths.remove(key);
             }
             // The heal may have refreshed metadata over a root that is still missing
             // entries behind another hole; ask the next complete walk to refresh again
@@ -925,9 +929,12 @@ impl DiagnosticsState {
                 && scan.verdict.clean()
                 && !scan.dependency_incomplete;
         if !metadata_recheck {
-            if lock_inner(&self.inner).metadata_recheck_pending {
+            let mut inner = lock_inner(&self.inner);
+            clear_build_reconcile(&mut inner, scan);
+            if inner.metadata_recheck_pending {
                 self.force_scan.store(true, Ordering::SeqCst);
             }
+            drop(inner);
             self.drift_deferred.store(false, Ordering::SeqCst);
             return false;
         }
@@ -1078,7 +1085,11 @@ impl DiagnosticsState {
         // what the hub dropped, and the entries cover what the scan's cache is too old to
         // see — this path does not force a fresh walk, so a cache younger than the drift
         // interval answers with a snapshot taken before these very entries.
-        if batch.rescan_required {
+        let build_reconcile = {
+            let inner = lock_inner(&self.inner);
+            !inner.build_disowned_paths.is_empty() || inner.metadata_recheck_pending
+        };
+        if batch.rescan_required || build_reconcile {
             let reconciled = self.poll_drift_via_scan(root);
             if lock_inner(&self.inner).reload == ReloadState::Running {
                 hub.acknowledge(&batch);
@@ -1350,7 +1361,13 @@ impl DiagnosticsState {
                 return false;
             }
             let Inner {
-                resident: Some(resident), stats, generation, status, baseline_epoch, ..
+                resident: Some(resident),
+                stats,
+                generation,
+                status,
+                baseline_epoch,
+                build_disowned_paths,
+                ..
             } = &mut *inner
             else {
                 return false;
@@ -1380,8 +1397,10 @@ impl DiagnosticsState {
                     }
                     for (key, fp) in new_fp {
                         stats.insert(key.clone(), *fp);
+                        build_disowned_paths.remove(key);
                     }
                     for (key, fingerprint) in read_past_scan {
+                        build_disowned_paths.remove(&key);
                         match fingerprint {
                             Some(fp) => {
                                 stats.insert(key, fp);
@@ -1393,6 +1412,7 @@ impl DiagnosticsState {
                     }
                     for key in removed_keys {
                         stats.remove(key);
+                        build_disowned_paths.remove(key);
                     }
                     *baseline_epoch += 1;
                     if moved {
@@ -1474,6 +1494,7 @@ impl DiagnosticsState {
                 && !scan.dependency_incomplete;
             let (residual, config_moved) = scan_drift(&inner, scan);
             if residual.is_empty() && !config_moved && !recheck_metadata {
+                clear_build_reconcile(&mut inner, scan);
                 return false;
             }
             // The baseline moved after this snapshot was taken, so the two describe
@@ -1508,6 +1529,7 @@ impl DiagnosticsState {
                 status,
                 baseline_epoch,
                 metadata_recheck_pending,
+                build_disowned_paths,
                 metadata_targets,
                 ..
             } = &mut *inner
@@ -1568,13 +1590,31 @@ impl DiagnosticsState {
                             .into_iter()
                             .map(|path| std::fs::canonicalize(&path).unwrap_or(path))
                             .collect();
-                        if !changed_paths.is_empty()
+                        let substrate_changed = !changed_paths.is_empty()
                             && ide_host_core::refresh_metadata_substrate(
                                 &mut resident.db,
                                 &resident.vfs,
                                 &changed_paths,
-                            )
-                        {
+                            );
+                        let prev_env = resident.db.database().env_options();
+                        let prev_compat = resident.db.database().compatibility_mode();
+                        let prev_oas = resident.config.ordinary_app_support;
+                        let prev_vendor = resident.db.database().vendor_support();
+                        ide_host_core::apply_configuration_xml_settings_to_db(
+                            resident.db.database_mut(),
+                            Some(&resident.project),
+                        );
+                        resident.config.ordinary_app_support =
+                            ide_host_core::effective_ordinary_app_support(&resident.project);
+                        ide_host_core::apply_vendor_support_to_db(
+                            resident.db.database_mut(),
+                            Some(&resident.project),
+                        );
+                        let settings_changed = resident.db.database().env_options() != prev_env
+                            || resident.db.database().compatibility_mode() != prev_compat
+                            || resident.config.ordinary_app_support != prev_oas
+                            || resident.db.database().vendor_support() != prev_vendor;
+                        if substrate_changed || settings_changed {
                             resident.db.publish_change(Vec::new(), changed_paths, true);
                             moved = true;
                         }
@@ -1591,6 +1631,7 @@ impl DiagnosticsState {
                     let mut baseline_moved = if scan.verdict.clean() && !defer_metadata {
                         *stats =
                             scan.stats.iter().map(|s| (s.path.clone(), s.fingerprint())).collect();
+                        build_disowned_paths.clear();
                         true
                     } else {
                         let applied_xml: Vec<&str> = if defer_metadata {
@@ -1598,12 +1639,23 @@ impl DiagnosticsState {
                         } else {
                             xml_paths.iter().filter_map(|p| p.to_str()).collect()
                         };
-                        let applied = applied_xml
+                        let applied_keys: Vec<&str> = applied_xml
                             .iter()
                             .copied()
                             .chain(added_bsl.iter().map(String::as_str))
-                            .chain(modified_bsl.iter().map(String::as_str));
-                        rebase_over_incomplete_scan(stats, applied, &new_fp)
+                            .chain(modified_bsl.iter().map(String::as_str))
+                            .collect();
+                        let moved_incomplete = rebase_over_incomplete_scan(
+                            stats,
+                            applied_keys.iter().copied(),
+                            &new_fp,
+                        );
+                        for key in applied_keys {
+                            if new_fp.contains_key(key) {
+                                build_disowned_paths.remove(key);
+                            }
+                        }
+                        moved_incomplete
                     };
                     let removed_xml: Vec<&str> = if defer_metadata {
                         Vec::new()
@@ -1616,8 +1668,10 @@ impl DiagnosticsState {
                     };
                     for key in removed_bsl.iter().map(String::as_str).chain(removed_xml) {
                         baseline_moved |= stats.remove(key).is_some();
+                        build_disowned_paths.remove(key);
                     }
                     for (key, fingerprint) in read_past_scan {
+                        build_disowned_paths.remove(&key);
                         match fingerprint {
                             Some(fp) => {
                                 baseline_moved |= stats.insert(key, fp) != Some(fp);
@@ -2019,6 +2073,7 @@ impl DiagnosticsState {
                 && !scan.dependency_incomplete
         };
         if changes.is_empty() && !config_changed && !metadata_recheck {
+            clear_build_reconcile(&mut lock_inner(&self.inner), &scan);
             return;
         }
 
@@ -2029,13 +2084,17 @@ impl DiagnosticsState {
         //    above. Drain once more: the paths it now delivers were merely late, not missed.
         delivered.extend(self.drain_delivered_paths(&hub, &root));
 
+        // Snapshot build-disowned paths before step 4 clears them so step 5 distinguishes
+        // build reconciliation debt from genuinely undelivered hub events.
+        let build_disowned = lock_inner(&self.inner).build_disowned_paths.clone();
+
         // 4. Apply the residual drift (the just-delivered paths now match and are skipped).
         self.apply_scan_drift(&changes, config_changed, &scan);
 
         // 5. Degrade only if a FILE change (bsl/xml) was genuinely undelivered. Config drift
         //    is already fully rebuilt above and is expected to reach the reconciler in nested
         //    layouts (the config file sits above the watched root), so it is not a miss.
-        let missed = has_undelivered_drift(&changes, &delivered);
+        let missed = has_undelivered_drift(&changes, &delivered, &build_disowned, &scan.stats);
         if missed {
             tracing::warn!(
                 "diagnostics reconciler found drift the change hub did not deliver; \
@@ -2258,9 +2317,23 @@ impl DeliveredPaths {
 /// appearance or an edit may not: the entry that reported the directory gone says nothing
 /// about what showed up there afterwards, and treating it as delivery would silently forgive
 /// a watcher that stopped seeing that subtree.
-fn has_undelivered_drift(changes: &WorkspaceDiff, delivered: &DeliveredPaths) -> bool {
+fn has_undelivered_drift(
+    changes: &WorkspaceDiff,
+    delivered: &DeliveredPaths,
+    build_disowned: &HashMap<String, u64>,
+    scan_stats: &[FileStat],
+) -> bool {
+    let scan_fp: HashMap<&str, u64> =
+        scan_stats.iter().map(|stat| (stat.path.as_str(), stat.fingerprint())).collect();
+    let explained_modification = |path: &str| -> bool {
+        build_disowned
+            .get(path)
+            .is_some_and(|&expected_fp| scan_fp.get(path).copied() == Some(expected_fp))
+    };
+
     changes.removed.iter().any(|p| !delivered.covers_removal(p))
-        || changes.added.iter().chain(&changes.modified).any(|p| !delivered.covers(p))
+        || changes.added.iter().any(|p| !delivered.covers(p))
+        || changes.modified.iter().any(|p| !delivered.covers(p) && !explained_modification(p))
 }
 
 pub(super) struct OwnedScan {
@@ -2415,12 +2488,22 @@ pub(super) fn compute_freshness(
                         && r.dependency_fingerprint.is_none())
             })
             || inner.metadata_recheck_pending
+            || !inner.build_disowned_paths.is_empty()
             || scan.is_some_and(|s| {
                 (lite_fresh_read && !s.verdict.clean()) || s.dependency_incomplete
             })
             || lite_fresh_read && scan.is_none(),
         reload: inner.reload.label(),
         topology: inner.topology,
+    }
+}
+
+fn clear_build_reconcile(inner: &mut Inner, scan: &OwnedScan) {
+    if scan.verdict.clean()
+        && !scan.dependency_incomplete
+        && scan.baseline_epoch == inner.baseline_epoch
+    {
+        inner.build_disowned_paths.clear();
     }
 }
 
@@ -5047,7 +5130,7 @@ mod tests {
                 modified: vec![],
             };
             assert!(
-                !has_undelivered_drift(&gone, &delivered),
+                !has_undelivered_drift(&gone, &delivered, &HashMap::new(), &[]),
                 "the removal of a dotted directory accounts for the files under it",
             );
         }
@@ -5065,7 +5148,7 @@ mod tests {
                 modified: vec![],
             };
             assert!(
-                !has_undelivered_drift(&gone, &delivered),
+                !has_undelivered_drift(&gone, &delivered, &HashMap::new(), &[]),
                 "the vanished directory accounts for its descendants disappearing",
             );
 
@@ -5075,7 +5158,7 @@ mod tests {
                 modified: vec![],
             };
             assert!(
-                has_undelivered_drift(&reborn, &delivered),
+                has_undelivered_drift(&reborn, &delivered, &HashMap::new(), &[]),
                 "but not for a file that appeared there afterwards",
             );
         }
