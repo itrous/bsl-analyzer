@@ -1,0 +1,6 @@
+[profile.default]
+# Cap per-invocation concurrency so parallel worktrees do not thrash host RAM/CPU.
+test-threads = 6
+
+[profile.ci]
+test-threads = "num-cpus"
