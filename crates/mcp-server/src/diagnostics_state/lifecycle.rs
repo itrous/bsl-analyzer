@@ -3546,11 +3546,14 @@ mod tests {
         state.fail_for_test("synthetic failure again");
         state.ensure_loading();
         wait_ready(&state);
-        let third = cursor_of();
-        assert!(
-            matches!(hub.health_for(Some(third)), Health::Healthy),
-            "the successful rebuild's baseline scan settled the window it carried",
-        );
+        // `publish_build_success` releases `wait_ready` right before the loader thread calls
+        // `settle_rebuild_debt`, so wait for the settle itself.
+        wait_until("the successful rebuild's baseline scan settled the window it carried", || {
+            match hub.health_for(Some(cursor_of())) {
+                Health::Healthy => Ok(()),
+                owed => Err(format!("the cursor still owes {owed:?}")),
+            }
+        });
         state.shutdown();
     }
 
