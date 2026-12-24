@@ -1082,6 +1082,7 @@ jobs:
           lib_filters=(
             panic_watch::
             shared_admission_
+            root_layout_signature_tracks_raw_explicit_edt_extension_before_src_normalization
             mem_docs::tests::
             diagnostics_keep_wire_version_and_reject_results_from_before_an_edit
             diagnostics_cancelled_by_writer_requeue_only_current_open_version
