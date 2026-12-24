@@ -130,6 +130,11 @@ struct WatchState {
     /// watches to stay within `notify 9`'s `RLIMIT_NOFILE / 12` FSEvents path budget.
     #[cfg(target_os = "macos")]
     consolidated_roots: FxHashSet<PathBuf>,
+    /// Targets refused with `ErrorKind::MaxFilesWatch` when no local siblings could be
+    /// consolidated (e.g. another watcher in this process exhausted the FSEvents budget);
+    /// retried automatically on `Event::Idle`.
+    #[cfg(target_os = "macos")]
+    pending_budget_watches: Vec<(PathBuf, RecursiveMode)>,
 }
 
 impl WatchState {
@@ -141,10 +146,37 @@ impl WatchState {
             canonical_at_watch: FxHashMap::default(),
             #[cfg(target_os = "macos")]
             consolidated_roots: FxHashSet::default(),
+            #[cfg(target_os = "macos")]
+            pending_budget_watches: Vec::new(),
         }
     }
 
-    fn watch_and_record(&mut self, target: PathBuf, mode: RecursiveMode) {
+    fn watch_and_record(
+        &mut self,
+        target: PathBuf,
+        mode: RecursiveMode,
+        #[cfg(target_os = "macos")] has_exclusion_below: impl Fn(&Path) -> bool,
+        #[cfg(target_os = "macos")] log_budget_error: bool,
+    ) -> bool {
+        #[cfg(target_os = "macos")]
+        if mode == RecursiveMode::NonRecursive {
+            if let Ok(canon) = fs::canonicalize(&target) {
+                // `notify 9` keys FSEvents watches by canonical path and replaces
+                // `is_recursive` on re-watch; avoid downgrading a co-canonical recursive
+                // watch via a non-recursive sibling alias. Events are already fanned out
+                // across sibling spellings by `expand_macos_canonical_aliases`.
+                let already_recursive = self.canonical_at_watch.iter().any(|(other, c)| {
+                    c == &canon
+                        && self.registered.get(other) == Some(&RecursiveMode::Recursive)
+                        && fs::canonicalize(other).ok().as_deref() == Some(canon.as_path())
+                });
+                if already_recursive {
+                    self.canonical_at_watch.insert(target.clone(), canon);
+                    self.registered.insert(target, mode);
+                    return true;
+                }
+            }
+        }
         match self.watcher.watch(&target, mode) {
             Ok(()) => {
                 #[cfg(target_os = "macos")]
@@ -152,57 +184,93 @@ impl WatchState {
                     self.canonical_at_watch.insert(target.clone(), canon);
                 }
                 self.registered.insert(target, mode);
+                true
             }
             #[cfg(target_os = "macos")]
             Err(err) if matches!(err.kind, notify::ErrorKind::MaxFilesWatch) => {
-                if !self.consolidate_macos_watch(&target) {
-                    log_notify_error::<()>(Err(err));
+                if self.consolidate_macos_watch(&target, has_exclusion_below) {
+                    true
+                } else {
+                    if log_budget_error {
+                        log_notify_error::<()>(Err(err));
+                    }
+                    if !self.pending_budget_watches.iter().any(|(p, _)| p == &target) {
+                        self.pending_budget_watches.push((target, mode));
+                    }
+                    false
                 }
             }
             Err(err) => {
                 log_notify_error::<()>(Err(err));
+                false
             }
         }
     }
 
-    /// Collapse sibling macOS FSEvents watches under their deepest common ancestor when
-    /// `notify 9`'s `fsevents_path_budget` (`RLIMIT_NOFILE / 12`) refuses another root.
-    /// Unwatches covered descendants first to release path slots, then arms the ancestor
-    /// recursively (1 FSEvents slot instead of N).
+    /// Collapse sibling macOS FSEvents watches under their deepest safe common ancestor
+    /// when `notify 9`'s `fsevents_path_budget` (`RLIMIT_NOFILE / 12`) refuses another
+    /// root. Skips ancestors that cross a hard exclusion and never unwatches symlinks
+    /// whose canonical target lies outside the ancestor.
     #[cfg(target_os = "macos")]
-    fn consolidate_macos_watch(&mut self, target: &Path) -> bool {
+    fn consolidate_macos_watch(
+        &mut self,
+        target: &Path,
+        has_exclusion_below: impl Fn(&Path) -> bool,
+    ) -> bool {
+        let Ok(target_canon) = fs::canonicalize(target) else { return false };
         let mut candidate = target.parent();
-        let mut freed_any = false;
+        let mut removed_children: Vec<(PathBuf, RecursiveMode)> = Vec::new();
         while let Some(ancestor) = candidate {
+            if !ancestor.is_dir() || has_exclusion_below(ancestor) {
+                candidate = ancestor.parent();
+                continue;
+            }
+            let Ok(ancestor_canon) = fs::canonicalize(ancestor) else {
+                candidate = ancestor.parent();
+                continue;
+            };
+            if !target_canon.starts_with(&ancestor_canon) {
+                candidate = ancestor.parent();
+                continue;
+            }
             if self.consolidated_roots.contains(ancestor) {
                 return true;
             }
-            let children: Vec<PathBuf> = self
+            let children: Vec<(PathBuf, RecursiveMode)> = self
                 .registered
                 .range::<Path, _>((std::ops::Bound::Included(ancestor), std::ops::Bound::Unbounded))
                 .take_while(|(p, _)| p.starts_with(ancestor))
-                .map(|(p, _)| p.clone())
+                .filter(|(p, _)| {
+                    !fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink())
+                        && self
+                            .canonical_at_watch
+                            .get(*p)
+                            .is_some_and(|c| c.starts_with(&ancestor_canon))
+                })
+                .map(|(p, &m)| (p.clone(), m))
                 .collect();
             if !children.is_empty() {
-                for child in &children {
+                for (child, mode) in &children {
                     let _ = self.unwatch_macos_entry(child);
                     self.registered.remove(child);
                     self.consolidated_roots.remove(child);
+                    removed_children.push((child.clone(), *mode));
                 }
-                freed_any = true;
             }
-            if freed_any
-                && ancestor.is_dir()
+            if !removed_children.is_empty()
                 && self.watcher.watch(ancestor, RecursiveMode::Recursive).is_ok()
             {
-                if let Ok(canon) = fs::canonicalize(ancestor) {
-                    self.canonical_at_watch.insert(ancestor.to_path_buf(), canon);
-                }
+                self.canonical_at_watch.insert(ancestor.to_path_buf(), ancestor_canon);
                 self.registered.insert(ancestor.to_path_buf(), RecursiveMode::Recursive);
                 self.consolidated_roots.insert(ancestor.to_path_buf());
                 return true;
             }
             candidate = ancestor.parent();
+        }
+        for (child, mode) in removed_children {
+            if !self.pending_budget_watches.iter().any(|(p, _)| p == &child) {
+                self.pending_budget_watches.push((child, mode));
+            }
         }
         false
     }
@@ -218,23 +286,26 @@ impl WatchState {
         // Checked BEFORE unwatching: if another live registration shares this
         // canonical FSEvents key, unwatching `target` (even after deletion, via
         // `reported_path`) would strip the surviving alias. Re-anchor FSEvents on the
-        // surviving spelling instead.
+        // surviving spelling instead, preferring a Recursive peer if one exists.
         let mut stale_peers = Vec::new();
-        let mut live_survivor = None;
+        let mut live_survivor: Option<(PathBuf, RecursiveMode)> = None;
         for (p, canon) in &self.canonical_at_watch {
             if canon == &old_canon {
                 if fs::canonicalize(p).ok().as_deref() == Some(old_canon.as_path()) {
-                    live_survivor = Some(p.clone());
-                    break;
+                    let mode =
+                        self.registered.get(p).copied().unwrap_or(RecursiveMode::NonRecursive);
+                    if live_survivor.as_ref().is_none_or(|(_, prev)| {
+                        *prev != RecursiveMode::Recursive && mode == RecursiveMode::Recursive
+                    }) {
+                        live_survivor = Some((p.clone(), mode));
+                    }
                 } else {
                     stale_peers.push(p.clone());
                 }
             }
         }
-        if let Some(survivor) = live_survivor {
-            if let Some(&mode) = self.registered.get(&survivor) {
-                let _ = self.watcher.watch(&survivor, mode);
-            }
+        if let Some((survivor, mode)) = live_survivor {
+            let _ = self.watcher.watch(&survivor, mode);
             return Ok(());
         }
         for stale in stale_peers {
@@ -371,9 +442,71 @@ impl NotifyActor {
     }
 
     fn deferred_pending(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if self.watcher.as_ref().is_some_and(|(s, _)| !s.borrow().pending_budget_watches.is_empty())
+        {
+            return true;
+        }
         !self.deferred_events.borrow().is_empty()
             || !self.deferred_removed_subtrees.borrow().is_empty()
             || !self.deferred_invalidations.borrow().is_empty()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn retry_pending_macos_watches(&self) {
+        let Some((state, _)) = &self.watcher else { return };
+        let pending: Vec<(PathBuf, RecursiveMode)> =
+            std::mem::take(&mut state.borrow_mut().pending_budget_watches);
+        if pending.is_empty() {
+            return;
+        }
+        let requested_file_targets = self.requested_file_target_dirs();
+        let mut recovered: Vec<PathBuf> = Vec::new();
+        for (target, mode) in pending {
+            if !target.is_dir()
+                || self.is_hard_excluded(&target)
+                || !self.registration_is_requested_with(&target, &requested_file_targets)
+            {
+                continue;
+            }
+            let armed = {
+                let mut state = state.borrow_mut();
+                if registration_stands(&state.registered, &target, mode) {
+                    true
+                } else {
+                    state.watch_and_record(
+                        target.clone(),
+                        mode,
+                        |p| self.has_exclusion_below(p),
+                        false,
+                    )
+                }
+            };
+            if armed {
+                recovered.push(target);
+            }
+        }
+        for target in recovered {
+            if let Some(abs_dir) = Utf8PathBuf::from_path_buf(target.clone())
+                .ok()
+                .and_then(|p| AbsPathBuf::try_from(p).ok())
+            {
+                if self.takes_dir(&abs_dir) || !self.include_roots_below(&abs_dir).is_empty() {
+                    self.scan_appeared_dir(&abs_dir);
+                }
+            }
+            let exact_files: Vec<PathBuf> = self
+                .watched_file_entries
+                .iter()
+                .chain(&self.watched_only_file_entries)
+                .chain(self.dynamic_watch_only_entries.borrow().iter())
+                .filter(|f| abs_as_path(f.as_path()).parent() == Some(target.as_path()))
+                .map(|f| abs_as_path(f.as_path()).to_path_buf())
+                .collect();
+            if !exact_files.is_empty() {
+                self.process_event_paths(exact_files, false);
+            }
+        }
     }
 
     /// Whether a fresh event path is an ancestor of, or equal to, a still-deferred path, or
@@ -520,11 +653,15 @@ impl NotifyActor {
                 && (matches!(event, Event::Idle) || last_deferred_check.elapsed() >= RESUME_POLL)
             {
                 self.flush_deferred();
+                #[cfg(target_os = "macos")]
+                self.retry_pending_macos_watches();
                 last_deferred_check = Instant::now();
             }
             match event {
                 Event::Idle => {
                     self.flush_deferred();
+                    #[cfg(target_os = "macos")]
+                    self.retry_pending_macos_watches();
                     last_deferred_check = Instant::now();
                 }
                 Event::Message(msg) => match msg {
@@ -606,6 +743,10 @@ impl NotifyActor {
                         self.dynamic_watch_only_entries.borrow_mut().clear();
                         self.dynamic_watch_only_ci_by_parent.borrow_mut().clear();
                         self.dynamic_watch_only_dirs.borrow_mut().clear();
+                        #[cfg(target_os = "macos")]
+                        if let Some((state, _)) = &self.watcher {
+                            state.borrow_mut().pending_budget_watches.clear();
+                        }
                         for (i, entry) in config.load.iter().enumerate() {
                             if !config.watch.contains(&i) {
                                 continue;
@@ -2250,6 +2391,9 @@ impl NotifyActor {
                 registration_stands(&state.registered, &target, mode)
             };
             if !stands {
+                #[cfg(target_os = "macos")]
+                state.watch_and_record(target.clone(), mode, |p| self.has_exclusion_below(p), true);
+                #[cfg(not(target_os = "macos"))]
                 state.watch_and_record(target.clone(), mode);
             }
         }
@@ -2512,6 +2656,9 @@ impl NotifyActor {
             } else {
                 let mut state = state.borrow_mut();
                 if !registration_stands(&state.registered, &target, mode) {
+                    #[cfg(target_os = "macos")]
+                    state.watch_and_record(target, mode, |p| self.has_exclusion_below(p), true);
+                    #[cfg(not(target_os = "macos"))]
                     state.watch_and_record(target, mode);
                 }
             }
@@ -5423,8 +5570,7 @@ mod tests {
 
         let (tx, rx) = unbounded();
         let mut handle = NotifyHandle::spawn(tx);
-        let mut dirs = dirs_for(&abs(&p_src), &["bsl"], &[]);
-        dirs.include.push(abs(&p_src));
+        let dirs = dirs_for(&abs(&p_src), &["bsl"], &[]);
         handle.set_config(loader::Config {
             load: vec![
                 loader::Entry::Directories(dirs),
@@ -5472,6 +5618,7 @@ mod tests {
         std::fs::write(&marker, "# barrier 2\n").unwrap();
         let barrier = Instant::now() + Duration::from_secs(10);
         let mut saw_ghost = false;
+        let mut saw_barrier2 = false;
         while Instant::now() < barrier {
             match rx.recv_timeout(Duration::from_millis(200)) {
                 Ok(loader::Message::Changed { files }) => {
@@ -5479,6 +5626,7 @@ mod tests {
                         saw_ghost = true;
                     }
                     if files.iter().any(|(p, _)| *p == marker) {
+                        saw_barrier2 = true;
                         break;
                     }
                 }
@@ -5487,6 +5635,10 @@ mod tests {
                 Err(RecvTimeoutError::Disconnected) => break,
             }
         }
+        assert!(
+            saw_barrier2,
+            "second marker barrier must arrive before asserting Ghost.bsl absence"
+        );
         assert!(
             !saw_ghost,
             "moving an unregistered ancestor must unwatch its descendant inotify watch"
