@@ -577,7 +577,11 @@ impl NotifyActor {
             self.budget_retry_delay.set(RESUME_POLL);
             return;
         }
-        let pending: Vec<PathBuf> = self.pending_budget_paths.borrow_mut().drain().collect();
+        let mut pending: Vec<PathBuf> = self.pending_budget_paths.borrow_mut().drain().collect();
+        // Process deepest paths first so a recovered child branch clears from
+        // `pending_budget_paths` before its parent decides whether a full `RemovedRecursive`
+        // reconciliation is safe.
+        pending.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
         let mut recovered: Vec<PathBuf> = Vec::new();
         for path in pending {
             if !self.logical_path_is_requested(&path) {
@@ -631,10 +635,26 @@ impl NotifyActor {
             match fs::metadata(path) {
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                     if read_gate::is_paused(path) {
-                        // Keep dynamic entries intact until resume; `flush_deferred` will
-                        // route `path` through `process_event_paths` and emit WatchOnly
-                        // for every affected marker once the pause lifts.
-                        self.deferred_events.borrow_mut().insert(abs);
+                        // Keep dynamic entries intact until resume and defer the directory,
+                        // nested dynamic watch-only dirs, and tracked markers so `flush_deferred`
+                        // still prunes and emits `WatchOnly` even if `path` is recreated empty
+                        // before resume.
+                        let mut deferred = self.deferred_events.borrow_mut();
+                        deferred.insert(abs);
+                        for d in self.dynamic_watch_only_dirs.borrow().iter() {
+                            if abs_as_path(d.as_path()).starts_with(path) {
+                                deferred.insert(d.clone());
+                            }
+                        }
+                        for f in self
+                            .watched_only_file_entries
+                            .iter()
+                            .chain(self.dynamic_watch_only_entries.borrow().iter())
+                        {
+                            if abs_as_path(f.as_path()).starts_with(path) {
+                                deferred.insert(f.clone());
+                            }
+                        }
                     } else {
                         self.process_event_paths(vec![path.to_path_buf()], false);
                     }
@@ -649,10 +669,33 @@ impl NotifyActor {
                 Ok(_) => {}
             }
             let mut probe_paths: Vec<PathBuf> = Vec::new();
-            if let Ok(entries) = fs::read_dir(path) {
-                for entry in entries.flatten() {
-                    probe_paths.push(entry.path());
+            let mut had_unreadable_child = false;
+            match fs::read_dir(path) {
+                Ok(entries) => {
+                    for entry in entries.flatten() {
+                        let child = entry.path();
+                        match fs::metadata(&child) {
+                            Ok(_) => probe_paths.push(child),
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                                probe_paths.push(child);
+                            }
+                            Err(_) => {
+                                // Unreadable child (e.g. parent has `0400` without execute):
+                                // do not pass it to `process_event_paths` where `!exists()`
+                                // would prune live dynamic entries; retry later instead.
+                                had_unreadable_child = true;
+                            }
+                        }
+                    }
                 }
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                    self.queue_pending_macos_path(path.to_path_buf());
+                    return;
+                }
+                Err(_) => {}
+            }
+            if had_unreadable_child {
+                self.queue_pending_macos_path(path.to_path_buf());
             }
             if !probe_paths.is_empty() {
                 self.process_event_paths(probe_paths, true);
@@ -676,10 +719,24 @@ impl NotifyActor {
             return;
         }
         if self.takes_dir(&abs) || !self.include_roots_below(&abs).is_empty() {
+            let has_pending_child =
+                self.pending_budget_paths.borrow().iter().any(|p| p != path && p.starts_with(path));
             if read_gate::is_paused(path) {
-                self.deferred_removed_subtrees.borrow_mut().insert(abs.clone());
+                if !has_pending_child {
+                    self.deferred_removed_subtrees.borrow_mut().insert(abs.clone());
+                }
                 self.deferred_events.borrow_mut().insert(abs.clone());
                 self.deferred_appeared.borrow_mut().insert(abs);
+                if has_pending_child {
+                    self.queue_pending_macos_path(path.to_path_buf());
+                }
+            } else if has_pending_child {
+                // A child branch under `path` is currently unreadable/pending: scan the
+                // accessible files now without emitting `RemovedRecursive` (which would
+                // evict loaded files inside the unreadable branch), and retry full
+                // reconciliation once all child branches clear.
+                self.scan_appeared_dir(&abs);
+                self.queue_pending_macos_path(path.to_path_buf());
             } else {
                 // Clear any files deleted during the unwatched window, then re-scan all
                 // files currently present on disk.
