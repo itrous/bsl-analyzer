@@ -205,7 +205,7 @@ struct Watch {
     /// so retargeting `link` from `old` to `new` misses `old` unless the previously armed
     /// canonical path is unwatched too.
     #[cfg(target_os = "macos")]
-    armed_canonical: HashMap<PathBuf, PathBuf>,
+    armed_canonical: HashMap<PathBuf, (PathBuf, RecursiveMode)>,
 }
 
 impl Watch {
@@ -230,24 +230,35 @@ impl Watch {
         self.backend.watch(path, mode)?;
         #[cfg(target_os = "macos")]
         {
-            self.armed_canonical.insert(path.to_path_buf(), resolve_as_far_as_it_goes(path));
+            self.armed_canonical
+                .insert(path.to_path_buf(), (resolve_as_far_as_it_goes(path), mode));
         }
         Ok(())
     }
 
     fn unwatch_backend(&mut self, path: &Path) -> notify::Result<()> {
         #[cfg(target_os = "macos")]
-        if let Some(old_canon) = self.armed_canonical.remove(path) {
+        if let Some((old_canon, _)) = self.armed_canonical.remove(path) {
+            // Checked BEFORE unwatching: if another live registration shares this
+            // canonical FSEvents key, unwatching `path` (even after deletion, via
+            // `reported_path`) would strip the surviving alias. Re-anchor FSEvents on the
+            // surviving spelling instead.
+            if let Some((survivor, mode)) = self
+                .armed_canonical
+                .iter()
+                .find(|(_, (canon, _))| canon == &old_canon)
+                .map(|(p, (_, mode))| (p.clone(), *mode))
+            {
+                let _ = self.backend.watch(&survivor, mode);
+                return Ok(());
+            }
             // When `path` still exists on disk and now resolves elsewhere (e.g. a
             // retargeted symlink `link -> new`), `fsevent.rs::watched_path(path)` would
             // canonicalize `path` to `new` instead of matching `reported_path`, missing
             // `old_canon` and risking unwatching an unrelated watch on `new`. Unwatch
-            // `old_canon` directly only if `old_canon` still resolves to itself (not a
-            // symlink to another live watch) and no other armed entry owns it.
+            // `old_canon` directly only if `old_canon` still resolves to itself.
             if path.symlink_metadata().is_ok() && resolve_as_far_as_it_goes(path) != old_canon {
-                if resolve_as_far_as_it_goes(&old_canon) == old_canon
-                    && !self.armed_canonical.values().any(|other| other == &old_canon)
-                {
+                if resolve_as_far_as_it_goes(&old_canon) == old_canon {
                     return self.backend.unwatch(&old_canon);
                 }
                 return Ok(());
@@ -2059,11 +2070,13 @@ impl HubInner {
                             if meta.is_dir() {
                                 rewatch.push(WatchTarget::recursive(path.clone()));
                                 let mut nested_doors = Vec::new();
+                                let ancestors = walked_ancestors_within(&scope, path);
                                 collect_subtree_noting_doors(
                                     path,
                                     &mut records,
                                     None,
                                     Some(&mut nested_doors),
+                                    &ancestors,
                                     scope.paths.exclusions(),
                                 );
                                 for door in nested_doors {
@@ -2433,16 +2446,20 @@ fn collect_subtree_noting(
     unreadable: Option<&mut Vec<PathBuf>>,
     user_excluded: &ExcludedPaths,
 ) {
-    collect_subtree_noting_doors(dir, records, unreadable, None, user_excluded);
+    collect_subtree_noting_doors(dir, records, unreadable, None, &[], user_excluded);
 }
 
 /// [`collect_subtree_noting`], optionally recording any symlink-to-directory doors entered
 /// below `dir` so callers can arm them explicitly when `notify` does not follow symlinks.
+/// `ancestor_targets` holds resolved directories already traversed from the enclosing
+/// declared scan root down to `dir`, so back-links into those ancestors are pruned as
+/// cycles instead of re-entered or armed.
 fn collect_subtree_noting_doors(
     dir: &Path,
     records: &mut Vec<(PathBuf, PathBuf, ChangeKind)>,
     mut unreadable: Option<&mut Vec<PathBuf>>,
     mut doors: Option<&mut Vec<PathBuf>>,
+    ancestor_targets: &[PathBuf],
     user_excluded: &ExcludedPaths,
 ) {
     #[cfg(test)]
@@ -2452,6 +2469,13 @@ fn collect_subtree_noting_doors(
     // already full of files must not be read inside an exclusion, under any spelling.
     let mut pruned = project_model::ResolvedDirs::default();
     let walk = WalkDir::new(dir).follow_links(true).into_iter().filter_entry(|entry| {
+        if entry.depth() > 0
+            && entry.path_is_symlink()
+            && entry.file_type().is_dir()
+            && ancestor_targets.contains(&resolve_as_far_as_it_goes(entry.path()))
+        {
+            return false;
+        }
         if entry.file_type().is_dir() || entry.depth() == 0 || entry.path_is_symlink() {
             !user_excluded.prunes_walked_dir(entry.path(), entry.path_is_symlink(), &mut pruned)
         } else {
@@ -5802,19 +5826,30 @@ pub(crate) fn watcher_config() -> NotifyConfig {
         .with_follow_symlinks(false)
 }
 
+/// Resolved directories already traversed from the enclosing declared scan root down to
+/// `dir` (inclusive), stopping at the scan root boundary. Ancestors ABOVE the declared
+/// root are deliberately excluded: a link `P/ws/up -> P` is allowed to enter `P` once and
+/// reach sibling files like `P/lib/Module.bsl`, stopping only when re-entering `P/ws` or
+/// revisiting `P` deeper down — matching `workspace_walk::walk_tree`.
+fn walked_ancestors_within(scope: &Scope, dir: &Path) -> Vec<PathBuf> {
+    let mut ancestors = vec![resolve_as_far_as_it_goes(dir)];
+    for ancestor in dir.ancestors().skip(1) {
+        if !scope.paths.covers(ancestor) {
+            break;
+        }
+        let resolved = resolve_as_far_as_it_goes(ancestor);
+        if !ancestors.contains(&resolved) {
+            ancestors.push(resolved);
+        }
+    }
+    ancestors
+}
+
 /// Discover non-excluded symlink-to-directory doors inside `root`, stopping on symlink
 /// cycles and walking each physical target directory at most once.
 fn discover_doors_under(root: &Path, scope: &Scope, excluded: &ExcludedPaths) -> Vec<PathBuf> {
     let mut descended: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
-    // Seed ancestors from every prefix of `root` so starting discovery at a nested
-    // door (`ws/d/next`) still sees cycles back to `ws` or `ws/d`.
-    let mut initial_ancestors: Vec<PathBuf> = Vec::new();
-    for ancestor in root.ancestors() {
-        let resolved = resolve_as_far_as_it_goes(ancestor);
-        if !initial_ancestors.contains(&resolved) {
-            initial_ancestors.push(resolved);
-        }
-    }
+    let initial_ancestors = walked_ancestors_within(scope, root);
     descended.insert(resolve_as_far_as_it_goes(root));
     let mut stack: Vec<(PathBuf, Vec<PathBuf>)> = vec![(root.to_path_buf(), initial_ancestors)];
     let mut doors: Vec<PathBuf> = Vec::new();
@@ -5857,15 +5892,17 @@ fn discover_doors_under(root: &Path, scope: &Scope, excluded: &ExcludedPaths) ->
 }
 
 /// Arm every non-excluded symlink-to-directory door already present under `root` that is
-/// not already recorded or covered by a standing declared recursive watch.
+/// not already recorded or covered by a standing declared recursive watch. Returns whether
+/// at least one new door watch was placed.
 fn arm_discovered_doors(
     inner: &HubInner,
     watcher: &mut Watch,
     armed: &mut Vec<ArmedTarget>,
     root: &Path,
-) {
+) -> bool {
     let scope = inner.scope();
     let excluded = inner.user_excluded();
+    let mut armed_any = false;
     for door_path in discover_doors_under(root, &scope, &excluded) {
         if armed.iter().any(|entry| entry.target().path == door_path) {
             continue;
@@ -5876,7 +5913,10 @@ fn arm_discovered_doors(
             continue;
         }
         match watcher.arm(&door_path, RecursiveMode::Recursive) {
-            Ok(()) => record_arm(armed, candidate),
+            Ok(()) => {
+                record_arm(armed, candidate);
+                armed_any = true;
+            }
             Err(error) => {
                 tracing::debug!(root = ?door_path, "workspace change hub could not arm discovered symlink door: {error}");
                 candidate.mark_needs_rearm();
@@ -5885,22 +5925,25 @@ fn arm_discovered_doors(
             }
         }
     }
+    armed_any
 }
 
 /// Discover doors under every declared recursive target currently covered by `armed`,
 /// including carved-out roots inside an excluded cache that `dedup_targets` absorbed into
-/// an outer recursive root.
+/// an outer recursive root. Returns whether at least one new door watch was placed.
 fn discover_doors_from_declared(
     inner: &HubInner,
     watcher: &mut Watch,
     armed: &mut Vec<ArmedTarget>,
     declared: &[WatchTarget],
-) {
+) -> bool {
+    let mut armed_any = false;
     for target in declared {
         if target.recursive && an_armed_recursive_target_covers(armed, &target.path) {
-            arm_discovered_doors(inner, watcher, armed, &target.path);
+            armed_any |= arm_discovered_doors(inner, watcher, armed, &target.path);
         }
     }
+    armed_any
 }
 
 /// Arm the watch over every target and pump events (and control messages) until
@@ -6524,10 +6567,11 @@ fn apply_declaration(
             // covered" over a subtree nothing is watching.
             inner.publish_watched_roots(armed);
         }
-        if !dropped.is_empty() {
-            // The unwatch above took whatever lay beneath it and the pass put it back, and
-            // between the two nothing was watching — the same window `apply_rearm` pays for
-            // at its end, for the same reason, so it is owed here too.
+        let discovered = discover_doors_from_declared(inner, watcher, armed, declared);
+        if !dropped.is_empty() || discovered {
+            // The unwatch above took whatever lay beneath it and the pass put it back, or
+            // newly uncovered carved-out roots gained symlink doors that were previously
+            // unwatched — owed to listeners like any re-arm.
             inner.lock_acc().enter_rescan_for_listeners(DegradeReason::Rearmed);
             inner.notify();
         }
@@ -6848,8 +6892,26 @@ fn where_the_spelling_lies(path: &Path) -> PathBuf {
 /// deliver under it again, so the registration behind it is one only this can still name.
 fn the_scope_still_reaches(scope: &Scope, entry: &ArmedTarget) -> bool {
     let path = &entry.target().path;
-    (scope.may_walk(path) || scope.may_walk(&where_the_spelling_lies(path)))
-        && !the_spelling_is_gone(path)
+    if the_spelling_is_gone(path) {
+        return false;
+    }
+    if scope.may_walk(path) || scope.may_walk(&where_the_spelling_lies(path)) {
+        return true;
+    }
+    // Non-recursive incidental watches are placed outside recursive scan roots for
+    // stepwise EDT sibling/config discovery (up to 4 levels under a sibling parent, or
+    // `<config_dir>/src`); keep them while their owning parent remains in scope.
+    if !entry.target().recursive && !scope.is_excluded(path) {
+        let under_sibling_parent = path
+            .ancestors()
+            .skip(1)
+            .take(4)
+            .any(|ancestor| scope.sibling_parents.iter().any(|sp| sp.is(ancestor)));
+        let under_config_dir =
+            path.parent().is_some_and(|parent| scope.config_dirs.iter().any(|cfg| cfg.is(parent)));
+        return under_sibling_parent || under_config_dir;
+    }
+    false
 }
 
 /// Whether a path is PROVABLY absent, as against merely impossible to look at.
@@ -14924,6 +14986,110 @@ mod tests {
         std::os::unix::fs::symlink(&b, a.join("next")).unwrap();
         std::os::unix::fs::symlink(&a, b.join("back")).unwrap();
 
+        // Event-driven subtree walk on `ws/d/next` must also recognize `ws/d -> a` as a
+        // walked ancestor and refuse to enqueue `ws/d/next/back`.
+        let manual = WorkspaceChangeHub::start_manual(
+            vec![WatchTarget::recursive(ws.clone())],
+            vec![],
+            ExcludedPaths::default(),
+        );
+        let event_rewatch = manual.inner.ingest_event(Ok(Event::new(EventKind::Modify(
+            notify::event::ModifyKind::Name(notify::event::RenameMode::To),
+        ))
+        .add_path(ws.join("d/next"))));
+        assert!(
+            !event_rewatch.contains(&ws.join("d/next/back")),
+            "event walk must not enqueue cycle back-link: {event_rewatch:?}"
+        );
+
+        let raw_arms: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&raw_arms);
+        let seams = Arc::new(WatchSeams {
+            refuses: Box::new(move |path: &Path| {
+                recorded.lock().unwrap_or_else(PoisonError::into_inner).push(path.to_path_buf());
+                false
+            }),
+            disarmed: Box::new(|_| {}),
+        });
+        let hub = WorkspaceChangeHub::start_seamed(
+            vec![WatchTarget::recursive(ws.clone())],
+            DEFAULT_CAPACITY,
+            Duration::from_secs(3600),
+            false,
+            None,
+            Some(seams),
+            Vec::new(),
+            PollConfig::PRODUCTION,
+            BlindPollSeam::default(),
+        );
+        assert!(hub.wait_until_watching());
+        let cursor = hub.subscribe();
+        hub.reconcile_after_disk_transaction();
+        let _cursor = hub.drain(cursor).cursor;
+        assert!(hub.tick_now());
+
+        let asked = raw_arms.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(
+            asked.contains(&ws.join("d")),
+            "raw arm seam must observe the symlink door spelling: {asked:?}"
+        );
+        assert!(
+            !asked.iter().any(|p| p.components().any(|c| c.as_os_str() == "back")),
+            "cycle path `d/next/back` must never be armed: {asked:?}"
+        );
+        hub.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn carved_out_cache_root_added_later_discovers_pre_existing_doors() {
+        let (_dw, ws) = resolved_tempdir();
+        let cache = ws.join("cache");
+        let extension = cache.join("ext");
+        std::fs::create_dir_all(&extension).unwrap();
+        let (_ds, shared) = resolved_tempdir();
+        std::os::unix::fs::symlink(&shared, extension.join("door")).unwrap();
+
+        let refusals = RefusedWatches::none();
+        let hub = WorkspaceChangeHub::start_seamed(
+            vec![WatchTarget::recursive(ws.clone())],
+            DEFAULT_CAPACITY,
+            Duration::from_secs(3600),
+            false,
+            None,
+            Some(refusals.as_refusal()),
+            vec![cache],
+            PollConfig::PRODUCTION,
+            BlindPollSeam::default(),
+        );
+        assert!(hub.wait_until_watching());
+        assert_eq!(refusals.arms_of(&shared), 0);
+
+        assert!(hub.ensure_roots(&[WatchTarget::recursive(ws), WatchTarget::recursive(extension)]));
+        assert!(hub.tick_now());
+        assert!(
+            refusals.arms_of(&shared) >= 1,
+            "adding a carved-out root inside an excluded cache must discover its pre-existing doors"
+        );
+        let cursor = hub.drain(hub.subscribe()).cursor;
+        std::fs::write(shared.join("New.bsl"), "Процедура П() КонецПроцедуры").unwrap();
+        assert!(eventually(|| {
+            hub.materialize(cursor).entries.iter().any(|e| e.raw.ends_with("New.bsl"))
+        }));
+        hub.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_to_parent_above_declared_root_is_armed_at_startup() {
+        let (_dp, parent) = resolved_tempdir();
+        let ws = parent.join("ws");
+        std::fs::create_dir(&ws).unwrap();
+        std::fs::create_dir(parent.join("lib")).unwrap();
+        std::os::unix::fs::symlink("..", ws.join("up")).unwrap();
+        let file = parent.join("lib/Module.bsl");
+        std::fs::write(&file, "before").unwrap();
+
         let refusals = RefusedWatches::none();
         let hub = WorkspaceChangeHub::start_targets_refusing(
             vec![WatchTarget::recursive(ws)],
@@ -14931,18 +15097,47 @@ mod tests {
             &refusals,
         );
         assert!(hub.wait_until_watching());
-        refusals.forget_asks();
-        let cursor = hub.subscribe();
-        hub.reconcile_after_disk_transaction();
-        let _cursor = hub.drain(cursor).cursor;
-        assert!(hub.tick_now());
-        // The cycle `d/next/back -> a` must never be armed as a new door path.
         assert!(
-            !refusals.calls().iter().any(
-                |(kind, p)| *kind == WatchCallKind::Arm && p.to_string_lossy().contains("back")
-            ),
-            "cycle path must not be armed: {:?}",
-            refusals.calls()
+            refusals.arms_of(&parent) > 0,
+            "a link from a scan root to its enclosing parent must be armed so sibling trees are observed"
+        );
+        hub.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reconcile_after_disk_transaction_preserves_edt_sibling_watches() {
+        let (_dw, ws) = resolved_tempdir();
+        let src = ws.join("erp_cf/src");
+        std::fs::create_dir_all(&src).unwrap();
+        let refusals = RefusedWatches::none();
+        let hub = WorkspaceChangeHub::start_targets_refusing(
+            vec![WatchTarget::recursive(src), WatchTarget { path: ws.clone(), recursive: false }],
+            Duration::from_secs(3600),
+            &refusals,
+        );
+        assert!(hub.wait_until_watching());
+
+        let dt = ws.join("patch/DT-INF");
+        std::fs::create_dir_all(&dt).unwrap();
+        assert!(eventually(|| refusals.arms_of(&dt) > 0));
+        assert!(hub.tick_now());
+        refusals.forget_asks();
+
+        hub.reconcile_after_disk_transaction();
+        assert!(hub.tick_now());
+        assert!(
+            !unwatched(&refusals, &dt),
+            "reconciling after a disk transaction must not drop incidental EDT sibling watches"
+        );
+
+        let cursor = hub.drain(hub.subscribe()).cursor;
+        std::fs::write(dt.join("PROJECT.PMF"), "Base-Project: erp_cf\n").unwrap();
+        assert!(
+            eventually(|| {
+                hub.materialize(cursor).entries.iter().any(|e| e.raw.ends_with("PROJECT.PMF"))
+            }),
+            "DT-INF/PROJECT.PMF written after disk-transaction reconcile must be delivered"
         );
         hub.shutdown();
     }

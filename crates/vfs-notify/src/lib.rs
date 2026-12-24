@@ -151,6 +151,21 @@ impl WatchState {
     #[cfg(target_os = "macos")]
     fn unwatch_macos_entry(&mut self, target: &Path) -> notify::Result<()> {
         if let Some(old_canon) = self.canonical_at_watch.remove(target) {
+            // Checked BEFORE unwatching: if another live registration shares this
+            // canonical FSEvents key, unwatching `target` (even after deletion, via
+            // `reported_path`) would strip the surviving alias. Re-anchor FSEvents on the
+            // surviving spelling instead.
+            if let Some(survivor) = self
+                .canonical_at_watch
+                .iter()
+                .find(|(_, canon)| *canon == &old_canon)
+                .map(|(p, _)| p.clone())
+            {
+                if let Some(&mode) = self.registered.get(&survivor) {
+                    let _ = self.watcher.watch(&survivor, mode);
+                }
+                return Ok(());
+            }
             if fs::symlink_metadata(target).is_ok()
                 && fs::canonicalize(target).ok().as_deref() != Some(old_canon.as_path())
             {
@@ -159,9 +174,7 @@ impl WatchState {
                 // to another live directory (e.g. a symlink replacing the old directory).
                 let old_canon_repointed =
                     fs::canonicalize(&old_canon).is_ok_and(|resolved| resolved != old_canon);
-                if !old_canon_repointed
-                    && !self.canonical_at_watch.values().any(|other| other == &old_canon)
-                {
+                if !old_canon_repointed {
                     return self.watcher.unwatch(&old_canon);
                 }
                 return Ok(());
