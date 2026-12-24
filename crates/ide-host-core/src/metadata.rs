@@ -1444,37 +1444,38 @@ fn enroll_refresh(
     }
 }
 
-/// Capture `(canonical_dir, logical_symlink_dir)` pairs at snapshot build/refresh time so
-/// frozen snapshots never consult live symlinks on disk and physical-path deletions still
-/// locate the enrolled logical path even after the target disappears.
+/// Capture `(canonical_path, logical_symlink_path)` pairs for symlinked directories and
+/// metadata files at snapshot build/refresh time so frozen snapshots never consult live
+/// symlinks on disk and physical-path edits/deletions still locate the enrolled logical path
+/// even after the target disappears.
 fn collect_metadata_symlink_aliases(
     file_set: &FileSet,
     binaries: &[ide_db::metadata::inspection::OrdinaryFormFingerprint],
 ) -> Vec<ide_db::metadata::inspection::MetadataSymlinkAlias> {
-    let mut dirs = HashSet::new();
-    let mut collect_parents = |path: &Path| {
-        let mut cur = path.parent();
-        while let Some(dir) = cur {
-            if !dirs.insert(dir.to_path_buf()) {
+    let mut entries = HashSet::new();
+    let mut collect_ancestors = |path: &Path| {
+        let mut cur = Some(path);
+        while let Some(entry) = cur {
+            if !entries.insert(entry.to_path_buf()) {
                 break;
             }
-            cur = dir.parent();
+            cur = entry.parent();
         }
     };
     for id in file_set.iter() {
         if let Some(p) = file_set.path_for_file(&id).map(VfsPath::as_path) {
-            collect_parents(p);
+            collect_ancestors(p);
         }
     }
     for (p, _) in binaries {
-        collect_parents(p);
+        collect_ancestors(p);
     }
     let mut aliases = Vec::new();
-    for dir in dirs {
-        if std::fs::symlink_metadata(&dir).is_ok_and(|meta| meta.file_type().is_symlink()) {
-            if let Ok(canon) = dir.canonicalize() {
-                if canon != dir {
-                    aliases.push((canon, dir));
+    for entry in entries {
+        if std::fs::symlink_metadata(&entry).is_ok_and(|meta| is_link_metadata(&meta)) {
+            if let Ok(canon) = entry.canonicalize() {
+                if canon != entry {
+                    aliases.push((canon, entry));
                 }
             }
         }
@@ -1484,6 +1485,23 @@ fn collect_metadata_symlink_aliases(
     });
     aliases.dedup();
     aliases
+}
+
+fn is_link_metadata(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // NTFS directory junctions are reparse points that `FileType::is_symlink` does not report.
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.is_dir() && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 /// Expand `changed_paths` with their logical symlinked spellings using previously

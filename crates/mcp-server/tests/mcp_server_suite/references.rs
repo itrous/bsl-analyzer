@@ -673,6 +673,42 @@ async fn an_area_reads_a_linked_folder_the_way_its_hits_are_published() {
     client.cancel().await.ok();
 }
 
+/// Same contract when the symlink is the XML file itself rather than an enclosing folder.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_area_reads_a_linked_metadata_file_the_way_its_hits_are_published() {
+    let ws = stdx::test_temp::tempdir().unwrap();
+    let unused = stdx::test_temp::tempdir().unwrap();
+    stage_metadata_references(ws.path(), unused.path());
+    std::fs::create_dir(ws.path().join("Shared")).unwrap();
+    std::fs::rename(
+        ws.path().join("Constants/ОсновнойТовар.xml"),
+        ws.path().join("Shared/ОсновнойТовар.xml"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        ws.path().join("Shared/ОсновнойТовар.xml"),
+        ws.path().join("Constants/ОсновнойТовар.xml"),
+    )
+    .unwrap();
+    let client = client_with_references(ws.path()).await;
+
+    let published = "Shared/ОсновнойТовар.xml";
+    let wide = references(&client, &[("symbol", GOODS.into())]).await;
+    assert!(places_of(&wide).iter().any(|(_, path, _)| path == published), "{wide}");
+    let shared =
+        references(&client, &[("symbol", GOODS.into()), ("area_path_prefix", "Shared".into())])
+            .await;
+    let found = places_of(&shared).into_iter().map(|(_, path, _)| path).collect::<Vec<_>>();
+    assert_eq!(found, vec![published], "{shared}");
+    let constants =
+        references(&client, &[("symbol", GOODS.into()), ("area_path_prefix", "Constants".into())])
+            .await;
+    assert_eq!(places_of(&constants), Vec::<(String, String, u64)>::new(), "{constants}");
+    assert_eq!(constants["area"]["files_in_area"], 0, "{constants}");
+    client.cancel().await.ok();
+}
+
 /// A code symbol is never referenced from XML, so XML in its area changes nothing but the
 /// number of files the area names.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
