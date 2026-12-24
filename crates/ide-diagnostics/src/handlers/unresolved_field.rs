@@ -47,19 +47,24 @@ mod tests {
 
     #[test]
     fn emits_on_module_level_code_not_only_inside_methods() {
-        let fixture = r#"
-//- /CommonModules/ОбщийМодуль/Ext/Module.bsl
-// Возвращаемое значение:
-//   СправочникСсылка.Справочник1
+        let common_module = r#"// Возвращаемое значение:
+//   СправочникСсылка.Товары
 Функция Ссылка() Экспорт
     Возврат Неопределено;
 КонецФункции
-
-//- /test.bsl
-С = ОбщийМодуль.Ссылка();
-Х = С.НесуществующееПоле;
 "#;
-        let diags = check_hir_diagnostic_with_fixtures(fixture);
+        let module_code = "С = Проба.Ссылка();\nХ = С.НесуществующееПоле;\n";
+        let files = [
+            ("Configuration.xml", DESCRIPTION_CONFIGURATION_XML),
+            ("Catalogs/Товары.xml", DESCRIPTION_CATALOG_XML),
+            ("CommonModules/Проба.xml", DESCRIPTION_MODULE_XML),
+            (DESCRIPTION_MODULE, common_module),
+            ("DataProcessors/Тест/Ext/ObjectModule.bsl", module_code),
+        ];
+        let diags = crate::test_utils::check_config_files(
+            &files,
+            "DataProcessors/Тест/Ext/ObjectModule.bsl",
+        );
         let unresolved: Vec<_> =
             diags.iter().filter(|d| d.code == DiagnosticCode::UnresolvedField).collect();
         assert_eq!(
@@ -71,21 +76,29 @@ mod tests {
 
     #[test]
     fn emits_on_missing_field_of_known_catalog_ref() {
-        let fixture = r#"
-//- /CommonModules/ОбщийМодуль/Ext/Module.bsl
-// Возвращаемое значение:
-//   СправочникСсылка.Справочник1
+        let common_module = r#"// Возвращаемое значение:
+//   СправочникСсылка.Товары
 Функция Ссылка() Экспорт
     Возврат Неопределено;
 КонецФункции
-
-//- /test.bsl
-Функция Тест()
-    С = ОбщийМодуль.Ссылка();
+"#;
+        let caller = r#"Функция Тест()
+    С = Проба.Ссылка();
+    Есть = С.Артикул;
     Возврат С.НесуществующееПоле;
 КонецФункции
 "#;
-        let diags = check_hir_diagnostic_with_fixtures(fixture);
+        let files = [
+            ("Configuration.xml", DESCRIPTION_CONFIGURATION_XML),
+            ("Catalogs/Товары.xml", DESCRIPTION_CATALOG_XML),
+            ("CommonModules/Проба.xml", DESCRIPTION_MODULE_XML),
+            (DESCRIPTION_MODULE, common_module),
+            ("DataProcessors/Тест/Ext/ObjectModule.bsl", caller),
+        ];
+        let diags = crate::test_utils::check_config_files(
+            &files,
+            "DataProcessors/Тест/Ext/ObjectModule.bsl",
+        );
         let unresolved: Vec<_> =
             diags.iter().filter(|d| d.code == DiagnosticCode::UnresolvedField).collect();
         assert_eq!(unresolved.len(), 1, "expected one UnresolvedField, got: {diags:?}");
