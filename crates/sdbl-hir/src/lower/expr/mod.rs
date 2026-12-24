@@ -38,16 +38,21 @@ impl LoweringContext<'_> {
                     return inner;
                 }
                 // Only a cast proves the one object its value refers to: a column or `ВЫБОР` may
-                // carry the type of a single branch.
+                // carry the type of a single branch, and `inner.ty` on a cast chain can collapse
+                // a composite attribute to its first branch.
                 let target = match &inner {
                     ExprHir::FunctionCall {
                         function: crate::hir::FunctionKind::Cast,
-                        ty: SdblType::Ref(target),
+                        cast_target: Some(base),
+                        member_access,
+                        ty,
                         ..
-                    } => Some(target),
+                    } if !ty.is_unknown_or_error() => {
+                        self.scope.proven_cast_member_target(base, member_access)
+                    }
                     _ => None,
                 };
-                self.record_value_members(target, &members);
+                self.record_value_members(target.as_ref(), &members);
                 // `(...).Поле` dereferences the value; the type of the member is not
                 // followed, so it stays unknown rather than the type of the parentheses.
                 inner.with_type(SdblType::Unknown)
@@ -791,14 +796,15 @@ impl LoweringContext<'_> {
                 );
             }
 
+            let is_plain_value_path =
+                ident_ranges.len() == 3 && plain_value_column_ref(node).as_ref() == Some(&col_ref);
+
             if let Some((range, text)) = ident_ranges.get(1) {
                 self.source_map.add_token(
                     crate::source_map::TokenInfo::new(*range, syntax::SyntaxKind::IDENT, text),
                     crate::source_map::TokenCategory::TableName,
                 );
-                if ident_ranges.len() == 3
-                    && plain_value_column_ref(node).as_ref() == Some(&col_ref)
-                {
+                if is_plain_value_path {
                     self.record_expression_metadata_object_ref(mdo_type, text, *range);
                 }
             }
@@ -838,7 +844,7 @@ impl LoweringContext<'_> {
                     true
                 };
 
-                if mdo_type == bsl_metadata::MdoType::Enum && !is_empty_ref {
+                if is_plain_value_path && mdo_type == bsl_metadata::MdoType::Enum && !is_empty_ref {
                     self.record_enum_value(object_name, value_name, *range);
                 }
 

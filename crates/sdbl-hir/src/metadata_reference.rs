@@ -195,12 +195,115 @@ mod tests {
             "ЗНАЧЕНИЕ(БизнесПроцесс.Approval.ТочкаМаршрута.Start)",
             "VALUE(AccumulationRecordType.Receipt)",
             "ЗНАЧЕНИЕ(ВидДвиженияНакопления.Приход)",
+            "VALUE(PRESENTATION(Enum.Kinds.Cash))",
+            "VALUE(DISTINCT Enum.Kinds.Cash)",
             "CAST(&P AS Catalog.Customers).Presentation",
         ] {
             let query = format!("SELECT {expression} AS A FROM Catalog.Customers AS C");
             let (members, issues) = members_and_issues(&query);
             assert!(members.is_empty() && issues.is_empty(), "{query}: {members:?} {issues:?}");
         }
+    }
+
+    #[test]
+    fn cast_member_chains_respect_owner_standard_fields_defined_types_and_composites() {
+        use bsl_metadata::{Attribute, AttributeType, DefinedType, MetadataObject, Uuid};
+        let mut cfg = (*typed_configuration()).clone();
+        cfg.add_metadata_object(
+            bsl_metadata::xml_parser::parse_chart_of_accounts_xml(
+                "<MetaDataObject xmlns='http://v8.1c.ru/8.3/MDClasses'>\
+                 <ChartOfAccounts uuid='11111111-1111-1111-1111-111111111111'>\
+                 <Properties><Name>Main</Name></Properties>\
+                 </ChartOfAccounts></MetaDataObject>",
+            )
+            .unwrap(),
+        );
+        cfg.add_defined_type(
+            DefinedType::builder()
+                .uuid(Uuid::from_u128(1))
+                .name("PartnerRef")
+                .underlying_type(AttributeType::Ref {
+                    mdo_type: MdoType::Catalog,
+                    name: "Partners".into(),
+                })
+                .build(),
+        );
+        let mut doc = MetadataObject::new(MdoType::Document, "Bills");
+        doc.add_attribute(Attribute {
+            name: "Период".into(),
+            name_en: None,
+            attr_type: AttributeType::DateTime,
+        });
+        doc.add_attribute(Attribute {
+            name: "TypedPartner".into(),
+            name_en: None,
+            attr_type: AttributeType::DefinedType { name: "PartnerRef".into() },
+        });
+        doc.add_attribute(Attribute {
+            name: "AnyPartner".into(),
+            name_en: None,
+            attr_type: AttributeType::Composite {
+                types: ["Partners", "Customers"]
+                    .map(|n| AttributeType::Ref { mdo_type: MdoType::Catalog, name: n.into() })
+                    .to_vec(),
+            },
+        });
+        cfg.add_metadata_object(doc);
+        let cfg = std::sync::Arc::new(cfg);
+        let run = |query: &str| {
+            let lowered = crate::lower_sdbl_to_hir(&parser::parse_sdbl(query), Some(cfg.clone()));
+            let members: Vec<(String, String)> = lowered
+                .source_map
+                .metadata_references()
+                .iter()
+                .filter_map(|found| {
+                    let member = found.members.last()?;
+                    Some((
+                        format!("{}.{}.{}", found.owner_name, member.kind, member.name),
+                        query[found.range].to_string(),
+                    ))
+                })
+                .collect();
+            let issues: Vec<String> = lowered
+                .source_map
+                .metadata_reference_issues()
+                .iter()
+                .map(|issue| query[issue.range].to_string())
+                .collect();
+            (members, issues)
+        };
+
+        // ChartOfAccounts synthesized standard attributes stay standard, not declared Attributes.
+        assert_eq!(
+            run("SELECT CAST(&A AS ChartOfAccounts.Main).OffBalance AS A FROM Catalog.Customers AS C"),
+            (vec![], vec![])
+        );
+        // A user attribute on Document named like a register standard attribute is still declared.
+        assert_eq!(
+            run("SELECT CAST(&D AS Document.Bills).Период AS A FROM Catalog.Customers AS C"),
+            (vec![("Bills.Attribute.Период".into(), "Период".into())], vec![])
+        );
+        // Single-ref DefinedType hops resolve after CAST and through parens.
+        assert_eq!(
+            run("SELECT CAST(&D AS Document.Bills).TypedPartner.Caption AS A, \
+                 (CAST(&D AS Document.Bills).TypedPartner).Caption AS B \
+                 FROM Catalog.Customers AS C"),
+            (
+                vec![
+                    ("Bills.Attribute.TypedPartner".into(), "TypedPartner".into()),
+                    ("Partners.Attribute.Caption".into(), "Caption".into()),
+                    ("Bills.Attribute.TypedPartner".into(), "TypedPartner".into()),
+                    ("Partners.Attribute.Caption".into(), "Caption".into()),
+                ],
+                vec![]
+            )
+        );
+        // A composite intermediate field must not collapse to its first branch across parens.
+        let (members, issues) = run(
+            "SELECT (CAST(&D AS Document.Bills).AnyPartner.Ref).Caption AS A FROM Catalog.Customers AS C",
+        );
+        assert!(members.iter().all(|(_, text)| text != "Caption"), "{members:?} {issues:?}");
+        assert_eq!(issues, vec!["Ref", "Caption"]);
     }
 
     #[test]

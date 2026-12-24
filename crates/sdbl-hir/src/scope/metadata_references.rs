@@ -104,6 +104,59 @@ impl Scope<'_> {
         self.member_chain_references(tokens, owner, Vec::new(), &fields, None)
     }
 
+    /// Follows `members` from a `CAST` target only through single, unambiguous, non-provisional
+    /// hops (never collapsing a composite type to its first branch), returning the proven target
+    /// object if the chain lands on one.
+    pub(crate) fn proven_cast_member_target(
+        &self,
+        base: &MdoRef,
+        members: &[crate::hir::Name],
+    ) -> Option<MdoRef> {
+        if members.is_empty() {
+            return Some(base.clone());
+        }
+        let mut current_fields = self.resolve_ref_fields(base)?;
+        for (index, name) in members.iter().enumerate() {
+            let mut matched =
+                current_fields.iter().filter(|field| field.matches_name(name.as_str()));
+            let field = matched.next()?;
+            if matched.next().is_some() || field.provisional {
+                return None;
+            }
+            let hop_ty = self.resolve_member_hop_type(&field.ty);
+            if index + 1 == members.len() {
+                return match hop_ty {
+                    SdblType::Ref(reference) => Some(reference),
+                    _ => None,
+                };
+            }
+            current_fields = match hop_ty {
+                SdblType::Ref(reference) => self.resolve_ref_fields(&reference)?,
+                SdblType::TabularSectionRef { parent_mdo_type, parent_mdo_name, ts_name } => self
+                    .resolve_tabular_section_fields(
+                    parent_mdo_type,
+                    &parent_mdo_name,
+                    &ts_name,
+                )?,
+                _ => return None,
+            };
+        }
+        None
+    }
+
+    fn resolve_member_hop_type(&self, ty: &SdblType) -> SdblType {
+        let mut current = match ty {
+            SdblType::DefinedType { .. } => {
+                ty.clone().resolve_defined_types(self.metadata.as_ref().map(|m| m.resolver()))
+            }
+            _ => return ty.clone(),
+        };
+        while let SdblType::DefinedType { underlying_type: Some(inner), .. } = current {
+            current = *inner;
+        }
+        current
+    }
+
     /// `first_fields` are the fields the first name is looked up in; `source` is the table they
     /// belong to, when the chain starts from one.
     fn member_chain_references(
@@ -185,12 +238,12 @@ impl Scope<'_> {
             if index + 1 == tokens.len() {
                 break;
             }
-            let next_fields = match &field.ty {
+            let next_fields = match self.resolve_member_hop_type(&field.ty) {
                 SdblType::Ref(reference) => {
                     owner_kind = reference.mdo_type;
                     owner_name = reference.name.clone();
                     prefix.clear();
-                    let Some(next) = self.resolve_ref_fields(reference) else {
+                    let Some(next) = self.resolve_ref_fields(&reference) else {
                         issues.push(MetadataReferenceIssue {
                             range: *range,
                             reason: MetadataReferenceIssueKind::Unresolved,
@@ -200,16 +253,16 @@ impl Scope<'_> {
                     next
                 }
                 SdblType::TabularSectionRef { parent_mdo_type, parent_mdo_name, ts_name } => {
-                    owner_kind = *parent_mdo_type;
+                    owner_kind = parent_mdo_type;
                     owner_name = parent_mdo_name.clone();
                     prefix = vec![DeclarationSegment {
                         kind: "TabularSection".into(),
                         name: ts_name.clone(),
                     }];
                     let Some(next) = self.resolve_tabular_section_fields(
-                        *parent_mdo_type,
-                        parent_mdo_name,
-                        ts_name,
+                        parent_mdo_type,
+                        &parent_mdo_name,
+                        &ts_name,
                     ) else {
                         issues.push(MetadataReferenceIssue {
                             range: *range,
