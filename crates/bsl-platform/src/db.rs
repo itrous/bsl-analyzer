@@ -598,6 +598,8 @@ impl PlatformDataInner {
     pub fn is_ambiguous_type_name(&self, name: &str) -> bool {
         let key: SmolStr = name.fold_lower().into();
         self.ambiguous_type_names.contains(&key)
+            || escape_placeholder_key(&key)
+                .is_some_and(|escaped| self.ambiguous_type_names.contains(&escaped))
     }
 
     /// Whether the curated overlays attest that the extracted `surface` of the
@@ -646,12 +648,7 @@ impl PlatformDataInner {
     pub fn get_type(&self, name: &str) -> Option<&PlatformType> {
         let key: SmolStr = name.fold_lower().into();
         let idx = self.types_by_name.get(&key).copied().or_else(|| {
-            // Callers spell placeholder types bare (`<Catalog name>`) while the
-            // corpus keeps them HTML-escaped; mirror `get_type_methods` on miss.
-            if !key.contains('<') && !key.contains('>') {
-                return None;
-            }
-            let escaped: SmolStr = key.replace('<', "&lt;").replace('>', "&gt;").into();
+            let escaped = escape_placeholder_key(&key)?;
             self.types_by_name.get(&escaped).copied()
         })?;
         self.types.get(idx)
@@ -694,12 +691,7 @@ impl PlatformDataInner {
         };
         let type_key: SmolStr = type_name.fold_lower().into();
         let idxs = lookup(&type_key).or_else(|| {
-            // Callers spell placeholder types bare (`<Catalog name>`) while the
-            // corpus keeps them HTML-escaped; mirror `get_method` on miss.
-            if !type_key.contains('<') && !type_key.contains('>') {
-                return None;
-            }
-            let escaped: SmolStr = type_key.replace('<', "&lt;").replace('>', "&gt;").into();
+            let escaped = escape_placeholder_key(&type_key)?;
             lookup(&escaped)
         });
         match idxs {
@@ -1522,6 +1514,16 @@ fn get_keyword_docs_static(keyword: &str) -> Option<crate::types::KeywordDocs> {
 
 pub type PlatformData = PlatformDataInner;
 
+/// Callers spell placeholder types bare (`<Catalog name>`) while the corpus
+/// keeps them HTML-escaped; return the escaped lookup key when `key` carries
+/// angle brackets.
+fn escape_placeholder_key(key: &str) -> Option<SmolStr> {
+    if !key.contains('<') && !key.contains('>') {
+        return None;
+    }
+    Some(key.replace('<', "&lt;").replace('>', "&gt;").into())
+}
+
 /// Whether `active` is the version an attestation was verified against or a
 /// newer one. The two are compared component by component with the shorter
 /// treated as zero-padded on the right, so `8.3.27` and `8.3.27.0` are the same
@@ -1965,12 +1967,21 @@ mod display_name_tests {
             see_also: Vec::new(),
         });
 
+        for (en, min_version) in [("TwinA", "8.3.20"), ("TwinB", "8.3.24")] {
+            let mut twin = snapshot.types[0].clone();
+            twin.name = "Тёзка.&lt;Имя&gt;".into();
+            twin.english_name = en.into();
+            twin.min_version = Some(min_version.into());
+            snapshot.types.push(twin);
+        }
         let data = PlatformDataInner::from_help(PlatformHelp {
             request: PlatformHelpRequest::None,
             origin: None,
             missing_reason: None,
             snapshot,
         });
+        assert!(data.is_ambiguous_type_name("Тёзка.&lt;Имя&gt;"));
+        assert!(data.is_ambiguous_type_name("Тёзка.<Имя>"));
         for type_name in [
             "CatalogManager.&lt;Catalog name&gt;",
             "CatalogManager.<Catalog name>",
