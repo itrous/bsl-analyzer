@@ -6656,10 +6656,8 @@ fn coverage_tick(
     // also moved the fingerprint never triggers a second re-arm next tick.
     let rename_invalidated = std::mem::take(declared_needs_rearm);
     let watches_reconcile = inner.watches_reconcile_needed.swap(false, Ordering::AcqRel);
-    let moved = coverage_moved(declared, snapshot, &current)
-        || rename_invalidated
-        || watches_reconcile
-        || (doors_gone && unwatching_restarts_the_stream());
+    let moved =
+        coverage_moved(declared, snapshot, &current) || rename_invalidated || watches_reconcile;
     // Stored on BOTH branches. "Coverage did not move" is a statement about the targets
     // IN the cover; the ones outside it can still have changed, and blindness is read off
     // this snapshot. A target first described as undescribable and later proven gone moves
@@ -6677,7 +6675,9 @@ fn coverage_tick(
         inner.rearms.fetch_add(1, Ordering::Relaxed);
     } else {
         retry_blind_targets(inner, watcher, armed, declared, snapshot);
-        if doors_gone && discover_doors_from_declared(inner, watcher, armed, declared, false) {
+        let rediscovered =
+            doors_gone && discover_doors_from_declared(inner, watcher, armed, declared, false);
+        if rediscovered || (doors_gone && unwatching_restarts_the_stream()) {
             inner.note_arming_window(Path::new(""));
         }
     }
@@ -6914,10 +6914,18 @@ fn apply_rescope(
             if !the_scope_still_reaches(&scope, &entry) {
                 continue;
             }
-            if !entry.resolved().is_dir()
+            let current_resolved = resolve_as_far_as_it_goes(&entry.target().path);
+            if !current_resolved.is_dir()
                 || scope.is_excluded(entry.resolved())
+                || scope.is_excluded(&current_resolved)
                 || scope.paths.exclusions().is_excluded_resolved(&entry.target().path)
             {
+                // All watches were disarmed above; mark a transiently unreachable door
+                // `needs_rearm` so the next tick re-arms it even if its target returns at
+                // the same canonical path.
+                if !current_resolved.is_dir() {
+                    entry.mark_needs_rearm();
+                }
                 kept.push(entry);
                 continue;
             }
@@ -7055,15 +7063,16 @@ fn rearm_doors_that_moved(
         }
         match watcher.arm(&target.path, target.mode()) {
             Ok(()) => {
-                // A replacement is a window on every backend: the old registration is gone
-                // and the new one starts from now.
-                inner.note_arming_window(&target.path);
                 record_arm(armed, candidate);
                 restore_watches_beneath(inner, watcher, armed, &target.path);
                 if target.recursive {
                     arm_discovered_doors(inner, watcher, armed, &target.path, &fresh_scope, false);
                     rearmed_any = true;
                 }
+                // Noted AFTER both the door and any nested doors discovered beneath it are
+                // armed, so a consumer scanning on `rescan_required` cannot miss writes
+                // landing while those watches were being placed.
+                inner.note_arming_window(&target.path);
             }
             Err(error) => {
                 for entry in armed.iter_mut() {
@@ -7084,10 +7093,10 @@ fn rearm_doors_that_moved(
             }
         }
     }
-    if rearmed_any {
+    if rearmed_any && discover_doors_from_declared(inner, watcher, armed, declared, true) {
         // A re-pointed intermediate door may have revealed a declared root nested behind
         // an intermediate excluded layer (e.g. `ws/link/layer/ext` inside `ws/cache`).
-        discover_doors_from_declared(inner, watcher, armed, declared, true);
+        inner.note_arming_window(Path::new(""));
     }
 }
 
@@ -7563,8 +7572,10 @@ fn apply_rearm(
     // but it does not deny COVERAGE: the declaration never asked for it, so its loss is
     // not an answer to what the declaration asked.
     for mut entry in doors {
-        if !entry.resolved().is_dir()
+        let current_resolved = resolve_as_far_as_it_goes(&entry.target().path);
+        if !current_resolved.is_dir()
             || scope.is_excluded(entry.resolved())
+            || scope.is_excluded(&current_resolved)
             || scope.paths.exclusions().is_excluded_resolved(&entry.target().path)
         {
             kept.push(entry);
@@ -16369,14 +16380,8 @@ mod tests {
 
         std::fs::remove_file(&switch).unwrap();
         std::os::unix::fs::symlink(&cache, &switch).unwrap();
-        assert!(hub.tick_now());
-        assert_eq!(
-            refusals.arms_of(&cache),
-            0,
-            "retargeting an external door into a soft exclusion must disarm it without arming the cache"
-        );
-        // Re-arming declared roots while the door still points at the excluded cache must
-        // keep the door disarmed rather than re-arming the cache during the defensive pass.
+        // Even before a tick runs `rearm_doors_that_moved`, a defensive `rearm` of other
+        // declared roots must check the door's current target and never arm the cache.
         assert!(hub.rearm(
             vec![
                 WatchTarget::recursive(parent.join("ws")),
@@ -16387,9 +16392,20 @@ mod tests {
         assert_eq!(
             refusals.arms_of(&cache),
             0,
-            "re-arming unrelated declared roots must not re-arm a door retargeted into an exclusion"
+            "re-arming unrelated declared roots before tick must not arm a door retargeted into an exclusion"
+        );
+        assert!(hub.tick_now());
+        assert_eq!(
+            refusals.arms_of(&cache),
+            0,
+            "retargeting an external door into a soft exclusion must disarm it without arming the cache"
         );
         assert!(hub.rearm(vec![WatchTarget::recursive(parent.join("ws"))], Duration::from_secs(10)));
+        assert_eq!(
+            refusals.arms_of(&cache),
+            0,
+            "re-arming declared roots after tick must keep the excluded door disarmed"
+        );
 
         std::fs::remove_file(&switch).unwrap();
         std::os::unix::fs::symlink(&outside2, &switch).unwrap();
@@ -16642,6 +16658,109 @@ mod tests {
         assert!(
             after.rescan_required || after.entries.iter().any(|e| e.canonical == file),
             "consumer draining before nested door arms must still observe rescan_required or the file write"
+        );
+        hub.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rescope_while_door_target_is_transiently_moved_rearms_door_on_return() {
+        let (_tmp, parent) = resolved_tempdir();
+        let ws = parent.join("ws");
+        let outside = parent.join("outside");
+        let parked = parent.join("parked");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(outside.join("tree")).unwrap();
+        std::os::unix::fs::symlink(outside.join("tree"), ws.join("door")).unwrap();
+
+        let hub = WorkspaceChangeHub::start_targets_with_period(
+            vec![WatchTarget::recursive(ws)],
+            Duration::from_secs(3600),
+        );
+        assert!(hub.wait_until_watching());
+
+        std::fs::rename(&outside, &parked).unwrap();
+        assert!(hub.rescope(
+            ExcludedPaths::new([parent.join("unused")]),
+            1,
+            Duration::from_secs(10),
+        ));
+        std::fs::rename(&parked, &outside).unwrap();
+        assert!(hub.tick_now());
+
+        let cursor = hub.drain(hub.subscribe()).cursor;
+        std::fs::write(outside.join("tree/M.bsl"), "x").unwrap();
+        assert!(
+            eventually(|| {
+                hub.materialize(cursor).entries.iter().any(|e| e.raw.ends_with("M.bsl"))
+            }),
+            "a door transiently unreachable during rescope must be re-armed on tick once its target returns"
+        );
+        hub.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tick_rearm_notes_window_after_nested_doors_beneath_repointed_door_are_armed() {
+        let (_tmp, parent) = resolved_tempdir();
+        let ws = parent.join("ws");
+        let old = parent.join("old");
+        let new = parent.join("new");
+        let shared = parent.join("shared");
+        let switch = parent.join("switch");
+        for dir in [&ws, &old, &new, &shared] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::os::unix::fs::symlink(&shared, new.join("lib")).unwrap();
+        std::os::unix::fs::symlink(&old, &switch).unwrap();
+        let door = ws.join("door");
+        std::os::unix::fs::symlink(&switch, &door).unwrap();
+
+        let nested_lib = door.join("lib");
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let entered_seam = Arc::clone(&entered);
+        let release_seam = Arc::clone(&release);
+        let seams: WatchRefusal = Arc::new(WatchSeams {
+            refuses: Box::new(move |path: &Path| {
+                if path == nested_lib {
+                    entered_seam.wait();
+                    release_seam.wait();
+                }
+                false
+            }),
+            disarmed: Box::new(|_| {}),
+        });
+        let hub = WorkspaceChangeHub::start_seamed(
+            vec![WatchTarget::recursive(ws)],
+            DEFAULT_CAPACITY,
+            Duration::from_secs(3600),
+            false,
+            None,
+            Some(seams),
+            vec![],
+            PollConfig::PRODUCTION,
+            BlindPollSeam::default(),
+        );
+        assert!(hub.wait_until_watching());
+        let cursor = hub.drain(hub.subscribe()).cursor;
+
+        std::fs::remove_file(&switch).unwrap();
+        std::os::unix::fs::symlink(&new, &switch).unwrap();
+        let file = shared.join("M.bsl");
+        let mid_cursor = std::thread::scope(|s| {
+            let tick = s.spawn(|| assert!(hub.tick_now()));
+            entered.wait();
+            let mid = hub.drain(cursor);
+            std::fs::write(&file, "x").unwrap();
+            release.wait();
+            tick.join().unwrap();
+            mid.cursor
+        });
+        let after = hub.materialize(mid_cursor);
+        assert!(
+            after.rescan_required || after.entries.iter().any(|e| e.canonical == file),
+            "consumer draining before tick re-arm places nested doors must still observe rescan_required or the file write"
         );
         hub.shutdown();
     }

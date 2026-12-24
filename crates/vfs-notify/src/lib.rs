@@ -130,11 +130,13 @@ struct WatchState {
     /// watches to stay within `notify 9`'s `RLIMIT_NOFILE / 12` FSEvents path budget.
     #[cfg(target_os = "macos")]
     consolidated_roots: FxHashSet<PathBuf>,
-    /// Targets refused with `ErrorKind::MaxFilesWatch` when no local siblings could be
-    /// consolidated (e.g. another watcher in this process exhausted the FSEvents budget);
-    /// retried automatically on `Event::Idle`.
-    #[cfg(target_os = "macos")]
-    pending_budget_watches: Vec<(PathBuf, RecursiveMode)>,
+}
+
+#[cfg(target_os = "macos")]
+enum WatchRecordResult {
+    Watched,
+    BudgetExhausted(Vec<PathBuf>),
+    Failed,
 }
 
 impl WatchState {
@@ -146,80 +148,90 @@ impl WatchState {
             canonical_at_watch: FxHashMap::default(),
             #[cfg(target_os = "macos")]
             consolidated_roots: FxHashSet::default(),
-            #[cfg(target_os = "macos")]
-            pending_budget_watches: Vec::new(),
         }
     }
 
+    #[cfg(not(target_os = "macos"))]
+    fn watch_and_record(&mut self, target: PathBuf, mode: RecursiveMode) {
+        match self.watcher.watch(&target, mode) {
+            Ok(()) => {
+                self.registered.insert(target, mode);
+            }
+            Err(err) => {
+                log_notify_error::<()>(Err(err));
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
     fn watch_and_record(
         &mut self,
         target: PathBuf,
         mode: RecursiveMode,
-        #[cfg(target_os = "macos")] has_exclusion_below: impl Fn(&Path) -> bool,
-        #[cfg(target_os = "macos")] log_budget_error: bool,
-    ) -> bool {
-        #[cfg(target_os = "macos")]
+        has_exclusion_below: impl Fn(&Path) -> bool,
+        log_budget_error: bool,
+    ) -> WatchRecordResult {
         if mode == RecursiveMode::NonRecursive {
             if let Ok(canon) = fs::canonicalize(&target) {
                 // `notify 9` keys FSEvents watches by canonical path and replaces
                 // `is_recursive` on re-watch; avoid downgrading a co-canonical recursive
-                // watch via a non-recursive sibling alias. Events are already fanned out
-                // across sibling spellings by `expand_macos_canonical_aliases`.
+                // watch via a *different* non-recursive sibling alias (`other != &target`).
+                // Self-downgrade (`other == &target`) must still reach the backend so a
+                // newly narrowed root stops watching excluded subtrees.
                 let already_recursive = self.canonical_at_watch.iter().any(|(other, c)| {
-                    c == &canon
+                    other != &target
+                        && c == &canon
                         && self.registered.get(other) == Some(&RecursiveMode::Recursive)
                         && fs::canonicalize(other).ok().as_deref() == Some(canon.as_path())
                 });
                 if already_recursive {
                     self.canonical_at_watch.insert(target.clone(), canon);
                     self.registered.insert(target, mode);
-                    return true;
+                    return WatchRecordResult::Watched;
                 }
             }
         }
         match self.watcher.watch(&target, mode) {
             Ok(()) => {
-                #[cfg(target_os = "macos")]
                 if let Ok(canon) = fs::canonicalize(&target) {
                     self.canonical_at_watch.insert(target.clone(), canon);
                 }
                 self.registered.insert(target, mode);
-                true
+                WatchRecordResult::Watched
             }
-            #[cfg(target_os = "macos")]
             Err(err) if matches!(err.kind, notify::ErrorKind::MaxFilesWatch) => {
-                if self.consolidate_macos_watch(&target, has_exclusion_below) {
-                    true
-                } else {
-                    if log_budget_error {
-                        log_notify_error::<()>(Err(err));
+                match self.consolidate_macos_watch(&target, mode, has_exclusion_below) {
+                    Ok(()) => WatchRecordResult::Watched,
+                    Err(displaced) => {
+                        if log_budget_error {
+                            log_notify_error::<()>(Err(err));
+                        }
+                        WatchRecordResult::BudgetExhausted(displaced)
                     }
-                    if !self.pending_budget_watches.iter().any(|(p, _)| p == &target) {
-                        self.pending_budget_watches.push((target, mode));
-                    }
-                    false
                 }
             }
             Err(err) => {
                 log_notify_error::<()>(Err(err));
-                false
+                WatchRecordResult::Failed
             }
         }
     }
 
     /// Collapse sibling macOS FSEvents watches under their deepest safe common ancestor
     /// when `notify 9`'s `fsevents_path_budget` (`RLIMIT_NOFILE / 12`) refuses another
-    /// root. Skips ancestors that cross a hard exclusion and never unwatches symlinks
-    /// whose canonical target lies outside the ancestor.
+    /// root. Skips ancestors with hard exclusions below them, only consolidates children
+    /// reached without traversing symlinks (so alias spellings are never lost), and only
+    /// claims coverage of `target` when `ancestor -> target` itself traverses no symlinks.
     #[cfg(target_os = "macos")]
     fn consolidate_macos_watch(
         &mut self,
         target: &Path,
+        mode: RecursiveMode,
         has_exclusion_below: impl Fn(&Path) -> bool,
-    ) -> bool {
-        let Ok(target_canon) = fs::canonicalize(target) else { return false };
+    ) -> Result<(), Vec<PathBuf>> {
+        let Ok(target_canon) = fs::canonicalize(target) else { return Err(Vec::new()) };
         let mut candidate = target.parent();
-        let mut removed_children: Vec<(PathBuf, RecursiveMode)> = Vec::new();
+        let mut removed_children: Vec<PathBuf> = Vec::new();
         while let Some(ancestor) = candidate {
             if !ancestor.is_dir() || has_exclusion_below(ancestor) {
                 candidate = ancestor.parent();
@@ -229,50 +241,58 @@ impl WatchState {
                 candidate = ancestor.parent();
                 continue;
             };
-            if !target_canon.starts_with(&ancestor_canon) {
-                candidate = ancestor.parent();
-                continue;
+            let target_covered_by_ancestor = target
+                .strip_prefix(ancestor)
+                .ok()
+                .is_some_and(|rel| ancestor_canon.join(rel) == target_canon);
+            if target_covered_by_ancestor && self.consolidated_roots.contains(ancestor) {
+                return Ok(());
             }
-            if self.consolidated_roots.contains(ancestor) {
-                return true;
-            }
-            let children: Vec<(PathBuf, RecursiveMode)> = self
+            let children: Vec<PathBuf> = self
                 .registered
                 .range::<Path, _>((std::ops::Bound::Included(ancestor), std::ops::Bound::Unbounded))
                 .take_while(|(p, _)| p.starts_with(ancestor))
                 .filter(|(p, _)| {
-                    !fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink())
-                        && self
-                            .canonical_at_watch
+                    p.strip_prefix(ancestor).ok().is_some_and(|rel| {
+                        self.canonical_at_watch
                             .get(*p)
-                            .is_some_and(|c| c.starts_with(&ancestor_canon))
+                            .is_some_and(|c| ancestor_canon.join(rel) == *c)
+                    })
                 })
-                .map(|(p, &m)| (p.clone(), m))
+                .map(|(p, _)| p.clone())
                 .collect();
-            if !children.is_empty() {
-                for (child, mode) in &children {
+            let enough_slots = if target_covered_by_ancestor {
+                !children.is_empty() || !removed_children.is_empty()
+            } else {
+                children.len() + removed_children.len() >= 2
+            };
+            if enough_slots {
+                for child in &children {
                     let _ = self.unwatch_macos_entry(child);
                     self.registered.remove(child);
                     self.consolidated_roots.remove(child);
-                    removed_children.push((child.clone(), *mode));
+                    removed_children.push(child.clone());
                 }
-            }
-            if !removed_children.is_empty()
-                && self.watcher.watch(ancestor, RecursiveMode::Recursive).is_ok()
-            {
-                self.canonical_at_watch.insert(ancestor.to_path_buf(), ancestor_canon);
-                self.registered.insert(ancestor.to_path_buf(), RecursiveMode::Recursive);
-                self.consolidated_roots.insert(ancestor.to_path_buf());
-                return true;
+                if self.watcher.watch(ancestor, RecursiveMode::Recursive).is_ok() {
+                    self.canonical_at_watch.insert(ancestor.to_path_buf(), ancestor_canon);
+                    self.registered.insert(ancestor.to_path_buf(), RecursiveMode::Recursive);
+                    self.consolidated_roots.insert(ancestor.to_path_buf());
+                    if target_covered_by_ancestor {
+                        return Ok(());
+                    }
+                    // Freed slots by consolidating real-path siblings; retry watching the
+                    // symlink target directly so its alias spelling stays intact.
+                    if self.watcher.watch(target, mode).is_ok() {
+                        self.canonical_at_watch.insert(target.to_path_buf(), target_canon);
+                        self.registered.insert(target.to_path_buf(), mode);
+                        return Ok(());
+                    }
+                    return Err(Vec::new());
+                }
             }
             candidate = ancestor.parent();
         }
-        for (child, mode) in removed_children {
-            if !self.pending_budget_watches.iter().any(|(p, _)| p == &child) {
-                self.pending_budget_watches.push((child, mode));
-            }
-        }
-        false
+        Err(removed_children)
     }
 
     #[cfg(target_os = "macos")]
@@ -381,6 +401,15 @@ struct NotifyActor {
     deferred_invalidations: RefCell<FxHashSet<AbsPathBuf>>,
     /// Source roots registered on this actor's behalf for the active config.
     owned_roots: RefCell<FxHashSet<AbsPathBuf>>,
+    /// Logical watch paths refused on macOS with `ErrorKind::MaxFilesWatch` when no
+    /// local consolidation could free slots. Stored as logical paths (not resolved parent
+    /// directories or old modes) so retry re-evaluates `watch_target` and exclusions fresh.
+    #[cfg(target_os = "macos")]
+    pending_budget_paths: RefCell<FxHashSet<PathBuf>>,
+    #[cfg(target_os = "macos")]
+    budget_retry_delay: std::cell::Cell<Duration>,
+    #[cfg(target_os = "macos")]
+    budget_retry_at: std::cell::Cell<Option<Instant>>,
 }
 
 #[derive(Debug)]
@@ -438,73 +467,156 @@ impl NotifyActor {
             deferred_appeared: RefCell::default(),
             deferred_invalidations: RefCell::default(),
             owned_roots: RefCell::default(),
+            #[cfg(target_os = "macos")]
+            pending_budget_paths: RefCell::default(),
+            #[cfg(target_os = "macos")]
+            budget_retry_delay: std::cell::Cell::new(RESUME_POLL),
+            #[cfg(target_os = "macos")]
+            budget_retry_at: std::cell::Cell::new(None),
         }
     }
 
     fn deferred_pending(&self) -> bool {
-        #[cfg(target_os = "macos")]
-        if self.watcher.as_ref().is_some_and(|(s, _)| !s.borrow().pending_budget_watches.is_empty())
-        {
-            return true;
-        }
         !self.deferred_events.borrow().is_empty()
             || !self.deferred_removed_subtrees.borrow().is_empty()
             || !self.deferred_invalidations.borrow().is_empty()
     }
 
     #[cfg(target_os = "macos")]
+    fn queue_pending_macos_path(&self, path: PathBuf) {
+        self.pending_budget_paths.borrow_mut().insert(path);
+        if self.budget_retry_at.get().is_none() {
+            self.budget_retry_at.set(Some(Instant::now() + self.budget_retry_delay.get()));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn queue_pending_macos_dir(&self, dir: &Path) {
+        for file in self
+            .watched_file_entries
+            .iter()
+            .chain(&self.watched_only_file_entries)
+            .chain(self.dynamic_watch_only_entries.borrow().iter())
+        {
+            let p: &Path = file.as_ref();
+            if p.starts_with(dir) {
+                self.queue_pending_macos_path(p.to_path_buf());
+            }
+        }
+        if self.logical_path_is_requested(dir) {
+            self.queue_pending_macos_path(dir.to_path_buf());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn logical_path_is_requested(&self, path: &Path) -> bool {
+        if self.is_hard_excluded(path) {
+            return false;
+        }
+        let Some(abs) = Utf8PathBuf::from_path_buf(path.to_path_buf())
+            .ok()
+            .and_then(|p| AbsPathBuf::try_from(p).ok())
+        else {
+            return false;
+        };
+        self.watched_file_entries.contains(&abs)
+            || self.watched_only_file_entries.contains(&abs)
+            || self.dynamic_watch_only_entries.borrow().contains(&abs)
+            || self.watched_only_dirs.contains(&abs)
+            || self.dynamic_watch_only_dirs.borrow().contains(&abs)
+            || self.takes_dir(&abs)
+            || !self.include_roots_below(&abs).is_empty()
+    }
+
+    #[cfg(target_os = "macos")]
     fn retry_pending_macos_watches(&self) {
-        let Some((state, _)) = &self.watcher else { return };
-        let pending: Vec<(PathBuf, RecursiveMode)> =
-            std::mem::take(&mut state.borrow_mut().pending_budget_watches);
-        if pending.is_empty() {
+        if self.pending_budget_paths.borrow().is_empty() {
+            self.budget_retry_at.set(None);
+            self.budget_retry_delay.set(RESUME_POLL);
             return;
         }
-        let requested_file_targets = self.requested_file_target_dirs();
+        let pending: Vec<PathBuf> = self.pending_budget_paths.borrow_mut().drain().collect();
         let mut recovered: Vec<PathBuf> = Vec::new();
-        for (target, mode) in pending {
-            if !target.is_dir()
-                || self.is_hard_excluded(&target)
-                || !self.registration_is_requested_with(&target, &requested_file_targets)
-            {
+        for path in pending {
+            if !self.logical_path_is_requested(&path) {
                 continue;
             }
-            let armed = {
-                let mut state = state.borrow_mut();
-                if registration_stands(&state.registered, &target, mode) {
-                    true
-                } else {
-                    state.watch_and_record(
-                        target.clone(),
-                        mode,
-                        |p| self.has_exclusion_below(p),
-                        false,
-                    )
-                }
-            };
-            if armed {
-                recovered.push(target);
+            self.watch_visiting_inner(&path, &mut FxHashSet::default(), false);
+            if !self.pending_budget_paths.borrow().contains(&path) {
+                recovered.push(path);
             }
         }
-        for target in recovered {
-            if let Some(abs_dir) = Utf8PathBuf::from_path_buf(target.clone())
-                .ok()
-                .and_then(|p| AbsPathBuf::try_from(p).ok())
-            {
-                if self.takes_dir(&abs_dir) || !self.include_roots_below(&abs_dir).is_empty() {
-                    self.scan_appeared_dir(&abs_dir);
+        for path in recovered {
+            self.reconcile_recovered_macos_path(&path);
+        }
+        if self.pending_budget_paths.borrow().is_empty() {
+            self.budget_retry_delay.set(RESUME_POLL);
+            self.budget_retry_at.set(None);
+        } else {
+            let next_delay = (self.budget_retry_delay.get() * 2).min(Duration::from_secs(5));
+            self.budget_retry_delay.set(next_delay);
+            self.budget_retry_at.set(Some(Instant::now() + next_delay));
+        }
+    }
+
+    /// Reconcile a logical path whose macOS watch just succeeded after a `MaxFilesWatch`
+    /// blind window, reporting deletions as well as additions/edits.
+    #[cfg(target_os = "macos")]
+    fn reconcile_recovered_macos_path(&self, path: &Path) {
+        let Some(abs) = Utf8PathBuf::from_path_buf(path.to_path_buf())
+            .ok()
+            .and_then(|p| AbsPathBuf::try_from(p).ok())
+        else {
+            return;
+        };
+        if self.watched_file_entries.contains(&abs) {
+            self.invalidate_path(abs);
+            return;
+        }
+        if self.watched_only_file_entries.contains(&abs)
+            || self.dynamic_watch_only_entries.borrow().contains(&abs)
+        {
+            if read_gate::is_paused(path) {
+                self.deferred_events.borrow_mut().insert(abs);
+            } else {
+                self.send(loader::Message::WatchOnly { files: vec![abs] });
+            }
+            return;
+        }
+        if self.watched_only_dirs.contains(&abs)
+            || self.dynamic_watch_only_dirs.borrow().contains(&abs)
+        {
+            let mut probe_paths: Vec<PathBuf> = Vec::new();
+            if let Ok(entries) = fs::read_dir(path) {
+                for entry in entries.flatten() {
+                    probe_paths.push(entry.path());
                 }
             }
-            let exact_files: Vec<PathBuf> = self
-                .watched_file_entries
+            if !probe_paths.is_empty() {
+                self.process_event_paths(probe_paths, true);
+            }
+            let tracked: Vec<AbsPathBuf> = self
+                .watched_only_file_entries
                 .iter()
-                .chain(&self.watched_only_file_entries)
                 .chain(self.dynamic_watch_only_entries.borrow().iter())
-                .filter(|f| abs_as_path(f.as_path()).parent() == Some(target.as_path()))
-                .map(|f| abs_as_path(f.as_path()).to_path_buf())
+                .filter(|f| abs_as_path(f.as_path()).starts_with(path))
+                .cloned()
                 .collect();
-            if !exact_files.is_empty() {
-                self.process_event_paths(exact_files, false);
+            if !tracked.is_empty() {
+                self.send(loader::Message::WatchOnly { files: tracked });
+            }
+            return;
+        }
+        if self.takes_dir(&abs) || !self.include_roots_below(&abs).is_empty() {
+            if read_gate::is_paused(path) {
+                self.deferred_removed_subtrees.borrow_mut().insert(abs.clone());
+                self.deferred_events.borrow_mut().insert(abs.clone());
+                self.deferred_appeared.borrow_mut().insert(abs);
+            } else {
+                // Clear any files deleted during the unwatched window, then re-scan all
+                // files currently present on disk.
+                self.send(loader::Message::RemovedRecursive { paths: vec![abs.clone()] });
+                self.scan_appeared_dir(&abs);
             }
         }
     }
@@ -540,9 +652,14 @@ impl NotifyActor {
     }
 
     fn next_event(&self, receiver: &Receiver<Message>) -> Option<Event> {
-        // A timeout exists only while something is deferred: nothing else tells the loader
-        // that a pause ended, and an idle loader must keep blocking rather than tick.
+        // A timeout exists only while something is deferred or awaiting macOS FSEvents
+        // budget backoff: an idle loader keeps blocking rather than ticking.
         let poll = self.deferred_pending().then_some(RESUME_POLL);
+        #[cfg(target_os = "macos")]
+        let poll = self.budget_retry_at.get().map_or(poll, |at| {
+            let rem = at.saturating_duration_since(Instant::now());
+            Some(poll.map_or(rem, |d| d.min(rem)))
+        });
         let Some((_, watcher_receiver)) = &self.watcher else {
             return match poll {
                 None => receiver.recv().ok().map(Event::Message),
@@ -648,21 +765,28 @@ impl NotifyActor {
         while let Some(event) = self.next_event(&inbox) {
             tracing::debug!(?event, "vfs-notify event");
             // Events keep the receiver busy, so an inactivity timeout would never fire under
-            // a continuous stream. Check on elapsed time as well as on Idle.
-            if self.deferred_pending()
-                && (matches!(event, Event::Idle) || last_deferred_check.elapsed() >= RESUME_POLL)
-            {
-                self.flush_deferred();
+            // a continuous stream. Check on elapsed time for non-Idle events; Idle runs once
+            // in its match arm below.
+            if !matches!(event, Event::Idle) {
+                if self.deferred_pending() && last_deferred_check.elapsed() >= RESUME_POLL {
+                    self.flush_deferred();
+                    last_deferred_check = Instant::now();
+                }
                 #[cfg(target_os = "macos")]
-                self.retry_pending_macos_watches();
-                last_deferred_check = Instant::now();
+                if self.budget_retry_at.get().is_some_and(|at| Instant::now() >= at) {
+                    self.retry_pending_macos_watches();
+                }
             }
             match event {
                 Event::Idle => {
-                    self.flush_deferred();
+                    if self.deferred_pending() {
+                        self.flush_deferred();
+                        last_deferred_check = Instant::now();
+                    }
                     #[cfg(target_os = "macos")]
-                    self.retry_pending_macos_watches();
-                    last_deferred_check = Instant::now();
+                    if self.budget_retry_at.get().is_some_and(|at| Instant::now() >= at) {
+                        self.retry_pending_macos_watches();
+                    }
                 }
                 Event::Message(msg) => match msg {
                     Message::Config(config) => {
@@ -744,8 +868,10 @@ impl NotifyActor {
                         self.dynamic_watch_only_ci_by_parent.borrow_mut().clear();
                         self.dynamic_watch_only_dirs.borrow_mut().clear();
                         #[cfg(target_os = "macos")]
-                        if let Some((state, _)) = &self.watcher {
-                            state.borrow_mut().pending_budget_watches.clear();
+                        {
+                            self.pending_budget_paths.borrow_mut().clear();
+                            self.budget_retry_delay.set(RESUME_POLL);
+                            self.budget_retry_at.set(None);
                         }
                         for (i, entry) in config.load.iter().enumerate() {
                             if !config.watch.contains(&i) {
@@ -2374,6 +2500,20 @@ impl NotifyActor {
     /// descent has entered: a symlink back into one of them — a loop — is not entered
     /// again.
     fn watch_visiting(&self, path: &Path, visited: &mut FxHashSet<PathBuf>) {
+        self.watch_visiting_inner(
+            path,
+            visited,
+            #[cfg(target_os = "macos")]
+            true,
+        );
+    }
+
+    fn watch_visiting_inner(
+        &self,
+        path: &Path,
+        visited: &mut FxHashSet<PathBuf>,
+        #[cfg(target_os = "macos")] log_budget_error: bool,
+    ) {
         let Some((target, mode, is_exact_file)) = self.watch_target(path) else { return };
         let Some((state, _)) = &self.watcher else { return };
         let narrowed = !is_exact_file
@@ -2383,6 +2523,8 @@ impl NotifyActor {
         {
             return;
         }
+        #[cfg(target_os = "macos")]
+        let mut budget_exhausted: Option<Vec<PathBuf>> = None;
         {
             let mut state = state.borrow_mut();
             let stands = if narrowed {
@@ -2392,9 +2534,23 @@ impl NotifyActor {
             };
             if !stands {
                 #[cfg(target_os = "macos")]
-                state.watch_and_record(target.clone(), mode, |p| self.has_exclusion_below(p), true);
+                if let WatchRecordResult::BudgetExhausted(displaced) = state.watch_and_record(
+                    target.clone(),
+                    mode,
+                    |p| self.has_exclusion_below(p),
+                    log_budget_error,
+                ) {
+                    budget_exhausted = Some(displaced);
+                }
                 #[cfg(not(target_os = "macos"))]
                 state.watch_and_record(target.clone(), mode);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(displaced) = budget_exhausted {
+            self.queue_pending_macos_path(path.to_path_buf());
+            for dir in displaced {
+                self.queue_pending_macos_dir(&dir);
             }
         }
         if narrowed {
@@ -2404,7 +2560,12 @@ impl NotifyActor {
                 if fs::metadata(&child).is_ok_and(|meta| meta.is_dir())
                     && !self.is_hard_excluded(&child)
                 {
-                    self.watch_visiting(&child, visited);
+                    self.watch_visiting_inner(
+                        &child,
+                        visited,
+                        #[cfg(target_os = "macos")]
+                        log_budget_error,
+                    );
                 }
             }
         }
@@ -2654,12 +2815,32 @@ impl NotifyActor {
             if covered_by_dir_entry {
                 self.watch(&target);
             } else {
-                let mut state = state.borrow_mut();
-                if !registration_stands(&state.registered, &target, mode) {
-                    #[cfg(target_os = "macos")]
-                    state.watch_and_record(target, mode, |p| self.has_exclusion_below(p), true);
-                    #[cfg(not(target_os = "macos"))]
-                    state.watch_and_record(target, mode);
+                #[cfg(target_os = "macos")]
+                let mut budget_exhausted: Option<(PathBuf, Vec<PathBuf>)> = None;
+                {
+                    let mut state = state.borrow_mut();
+                    if !registration_stands(&state.registered, &target, mode) {
+                        #[cfg(target_os = "macos")]
+                        if let WatchRecordResult::BudgetExhausted(displaced) = state
+                            .watch_and_record(
+                                target.clone(),
+                                mode,
+                                |p| self.has_exclusion_below(p),
+                                true,
+                            )
+                        {
+                            budget_exhausted = Some((target, displaced));
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        state.watch_and_record(target, mode);
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                if let Some((dir, displaced)) = budget_exhausted {
+                    self.queue_pending_macos_dir(&dir);
+                    for d in displaced {
+                        self.queue_pending_macos_dir(&d);
+                    }
                 }
             }
         }
@@ -2724,6 +2905,9 @@ impl NotifyActor {
                 .filter(|(target, mode)| {
                     #[cfg(target_os = "macos")]
                     if state.consolidated_roots.contains(*target) {
+                        if self.has_exclusion_below(target) {
+                            return true;
+                        }
                         let covers_any =
                             requested_file_targets.iter().any(|req| req.starts_with(target))
                                 || self.watched_dir_entries.iter().any(|dir| {
@@ -2733,6 +2917,11 @@ impl NotifyActor {
                                 })
                                 || self
                                     .watched_only_dirs
+                                    .iter()
+                                    .any(|dir| abs_as_path(dir.as_path()).starts_with(target))
+                                || self
+                                    .dynamic_watch_only_dirs
+                                    .borrow()
                                     .iter()
                                     .any(|dir| abs_as_path(dir.as_path()).starts_with(target));
                         return !covers_any;
@@ -2779,6 +2968,7 @@ impl NotifyActor {
         };
         self.watched_dir_entries.iter().any(|dir| dir.contains_dir(&target))
             || self.watched_only_dirs.contains(&target)
+            || self.dynamic_watch_only_dirs.borrow().contains(&target)
     }
 
     /// Replace the exact watch-only list, as [`loader::Handle::set_watch_only_files`]
@@ -5625,7 +5815,9 @@ mod tests {
                     if files.iter().any(|(p, _)| p.as_str().ends_with("Ghost.bsl")) {
                         saw_ghost = true;
                     }
-                    if files.iter().any(|(p, _)| *p == marker) {
+                    if files.iter().any(|(p, contents)| {
+                        *p == marker && contents.as_deref() == Some(b"# barrier 2\n")
+                    }) {
                         saw_barrier2 = true;
                         break;
                     }
