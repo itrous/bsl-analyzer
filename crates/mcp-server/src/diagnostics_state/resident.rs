@@ -139,13 +139,13 @@ pub(super) fn retry_resident_holes(
                 }
                 match String::from_utf8(bytes) {
                     Ok(text) => {
-                        let fp = crate::graph::scan::fingerprint_of_bytes(text.as_bytes());
+                        let fp = crate::graph::scan::fingerprint_of_read(path, text.as_bytes());
                         probes.push(HoleProbe::Healed { key, text, fp });
                     }
                     Err(utf8_err) => {
                         let raw = utf8_err.as_bytes();
                         let protected = bsl_metadata::source_layout::is_protected_module_bytes(raw);
-                        let fp = crate::graph::scan::fingerprint_of_bytes(raw);
+                        let fp = crate::graph::scan::fingerprint_of_read(path, raw);
                         if origin == HoleOrigin::Pending {
                             if protected {
                                 probes.push(HoleProbe::AdmitProtected { key, fp });
@@ -1955,7 +1955,8 @@ pub(super) fn apply_resident_changes(
         match stdx::read_gate::read_unless_paused_aliased(Path::new(path), walked) {
             Ok(Some(bytes)) => match String::from_utf8(bytes) {
                 Ok(text) => {
-                    let applied = crate::graph::scan::fingerprint_of_bytes(text.as_bytes());
+                    let applied =
+                        crate::graph::scan::fingerprint_of_read(Path::new(path), text.as_bytes());
                     if fp_of(path) != Some(applied) {
                         read_past_scan.push((path.clone(), Some(applied)));
                     }
@@ -1966,7 +1967,7 @@ pub(super) fn apply_resident_changes(
                 }
                 Err(utf8_err) => {
                     let raw = utf8_err.as_bytes();
-                    let applied = crate::graph::scan::fingerprint_of_bytes(raw);
+                    let applied = crate::graph::scan::fingerprint_of_read(Path::new(path), raw);
                     if fp_of(path) != Some(applied) {
                         read_past_scan.push((path.clone(), Some(applied)));
                     }
@@ -1994,7 +1995,10 @@ pub(super) fn apply_resident_changes(
             match stdx::read_gate::read_unless_paused_aliased(Path::new(path), walked) {
                 Ok(Some(bytes)) => match String::from_utf8(bytes) {
                     Ok(text) => {
-                        let applied = crate::graph::scan::fingerprint_of_bytes(text.as_bytes());
+                        let applied = crate::graph::scan::fingerprint_of_read(
+                            Path::new(path),
+                            text.as_bytes(),
+                        );
                         if applied != fp {
                             read_past_scan.push((path.clone(), Some(applied)));
                         }
@@ -2006,7 +2010,7 @@ pub(super) fn apply_resident_changes(
                     }
                     Err(utf8_err) => {
                         let raw = utf8_err.as_bytes();
-                        let applied = crate::graph::scan::fingerprint_of_bytes(raw);
+                        let applied = crate::graph::scan::fingerprint_of_read(Path::new(path), raw);
                         if applied != fp {
                             read_past_scan.push((path.clone(), Some(applied)));
                         }
@@ -2044,7 +2048,10 @@ pub(super) fn apply_resident_changes(
                 match stdx::read_gate::read_unless_paused_aliased(Path::new(path), walked) {
                     Ok(Some(bytes)) => match String::from_utf8(bytes) {
                         Ok(text) => {
-                            let applied = crate::graph::scan::fingerprint_of_bytes(text.as_bytes());
+                            let applied = crate::graph::scan::fingerprint_of_read(
+                                Path::new(path),
+                                text.as_bytes(),
+                            );
                             if applied != fp {
                                 read_past_scan.push((path.clone(), Some(applied)));
                             }
@@ -2056,7 +2063,8 @@ pub(super) fn apply_resident_changes(
                         }
                         Err(utf8_err) => {
                             let raw = utf8_err.as_bytes();
-                            let applied = crate::graph::scan::fingerprint_of_bytes(raw);
+                            let applied =
+                                crate::graph::scan::fingerprint_of_read(Path::new(path), raw);
                             if applied != fp {
                                 read_past_scan.push((path.clone(), Some(applied)));
                             }
@@ -2083,7 +2091,10 @@ pub(super) fn apply_resident_changes(
                 match stdx::read_gate::read_unless_paused_aliased(Path::new(path), walked) {
                     Ok(Some(bytes)) => match String::from_utf8(bytes) {
                         Ok(text) => {
-                            let applied = crate::graph::scan::fingerprint_of_bytes(text.as_bytes());
+                            let applied = crate::graph::scan::fingerprint_of_read(
+                                Path::new(path),
+                                text.as_bytes(),
+                            );
                             if applied != fp {
                                 read_past_scan.push((path.clone(), Some(applied)));
                             }
@@ -2094,7 +2105,8 @@ pub(super) fn apply_resident_changes(
                         }
                         Err(utf8_err) => {
                             let raw = utf8_err.as_bytes();
-                            let applied = crate::graph::scan::fingerprint_of_bytes(raw);
+                            let applied =
+                                crate::graph::scan::fingerprint_of_read(Path::new(path), raw);
                             if applied != fp {
                                 read_past_scan.push((path.clone(), Some(applied)));
                             }

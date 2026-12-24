@@ -343,17 +343,16 @@ impl DiagnosticsState {
             Unreadable { fp: Option<u64>, protected: bool },
         }
         let disk = match stdx::read_gate::read_unless_paused_aliased(&path, &walked) {
-            Ok(Some(bytes)) => match base_db::decode_disk_bytes(&bytes) {
-                Some(text) => {
-                    let hash = blake3::hash(&bytes);
-                    let fp = u64::from_le_bytes(hash.as_bytes()[..8].try_into().unwrap());
-                    DiskState::Readable(text, fp)
+            Ok(Some(bytes)) => {
+                let fp = crate::graph::scan::fingerprint_of_read(&path, &bytes);
+                match base_db::decode_disk_bytes(&bytes) {
+                    Some(text) => DiskState::Readable(text, fp),
+                    None => DiskState::Unreadable {
+                        fp: Some(fp),
+                        protected: bsl_metadata::source_layout::is_protected_module_bytes(&bytes),
+                    },
                 }
-                None => DiskState::Unreadable {
-                    fp: Some(fingerprint_bytes(&bytes)),
-                    protected: bsl_metadata::source_layout::is_protected_module_bytes(&bytes),
-                },
-            },
+            }
             Ok(None) => return WorkspaceRead::Busy,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => DiskState::Deleted,
             // Keep the drift baseline aligned with the regular stat path even when the
@@ -2194,11 +2193,6 @@ impl DiagnosticsState {
     }
 }
 
-fn fingerprint_bytes(bytes: &[u8]) -> u64 {
-    let hash = blake3::hash(bytes);
-    u64::from_le_bytes(hash.as_bytes()[..8].try_into().expect("BLAKE3 digest has eight bytes"))
-}
-
 /// What a tick's drains handed over, in the two shapes the hub can name it: exact paths,
 /// and directories whose disappearance stands for descendants no drain can enumerate.
 ///
@@ -3500,6 +3494,8 @@ mod tests {
         let module = module_path(root, "Сервер");
         // Exactly two bytes either way, so only the CONTENT differs.
         fs::write(&module, UNREADABLE).unwrap();
+        // Old enough for the walk to trust its remembered hash of these bytes.
+        restore_mtime(&module, mtime_of(&module) - Duration::from_secs(60));
 
         let mut state = DiagnosticsState::for_workspace(root.to_path_buf());
         state.drift_interval = Duration::from_millis(0);

@@ -8,7 +8,8 @@
 //! crate whose build script output changed.
 
 /// The short commit hash the crate was built from, or `None` when the build could not
-/// determine it (no git, or a source tree that is not a repository).
+/// determine it (debug builds without `BSL_STAMP_BUILD_INFO=1`, no git, or a source tree
+/// that is not a repository).
 pub fn commit() -> Option<&'static str> {
     option_env!("BSL_BUILD_COMMIT")
 }

@@ -8,6 +8,21 @@ use std::path::Path;
 use std::process::Command;
 
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=BSL_STAMP_BUILD_INFO");
+
+    // In debug/test builds, stamping HEAD into every binary invalidates `bsl-search`,
+    // `mcp-server`, and `bsl-analyzer` (and breaks sccache) on every commit or merge.
+    // Release profiles always stamp; debug builds can opt in via `BSL_STAMP_BUILD_INFO=1`.
+    let force_stamp = matches!(
+        std::env::var("BSL_STAMP_BUILD_INFO").as_deref(),
+        Ok("1" | "true" | "TRUE" | "yes" | "YES")
+    );
+    let profile = std::env::var("PROFILE").unwrap_or_default();
+    if profile == "debug" && !force_stamp {
+        return;
+    }
+
     track_head();
 
     // Both or neither: a date without a commit identifies nothing, and a commit without a
