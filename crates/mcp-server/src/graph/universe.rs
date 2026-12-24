@@ -82,13 +82,13 @@ impl ScanVerdict {
 }
 
 /// Metadata symlink alias observed during a scan, retaining raw `PathBuf` spellings and
-/// both the link's own stat and its resolved target stat so non-UTF-8 targets cannot
-/// collide under lossy string keys.
+/// both the link's own stat and the walk's resolved target stat so non-UTF-8 targets
+/// cannot collide under lossy string keys or race a second `metadata()` call.
 pub(crate) struct MetadataAliasLink {
     pub(crate) logical: PathBuf,
     pub(crate) canonical: PathBuf,
     pub(crate) link_stat: Option<super::content_hash::StatIdentity>,
-    pub(crate) resolved_stat: Option<super::content_hash::StatIdentity>,
+    pub(crate) resolved_stat: super::content_hash::StatIdentity,
 }
 
 /// One traversal of the scan roots, projected into every shape the graph's passes
@@ -247,9 +247,7 @@ fn metadata_alias_links(set: &SourceSet) -> Vec<MetadataAliasLink> {
             let link_stat = std::fs::symlink_metadata(&file.walked)
                 .ok()
                 .map(|meta| super::content_hash::StatIdentity::of(&meta));
-            let resolved_stat = std::fs::metadata(&file.walked)
-                .ok()
-                .map(|meta| super::content_hash::StatIdentity::of(&meta));
+            let resolved_stat = super::content_hash::StatIdentity::of(&file.metadata);
             MetadataAliasLink {
                 logical: file.walked.clone(),
                 canonical: file.canonical.clone(),

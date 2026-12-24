@@ -1166,7 +1166,6 @@ mod tests {
             baseline_epoch: 0,
             verdict: crate::graph::universe::ScanVerdict::for_test(0, 0),
             metadata_targets: std::collections::HashMap::new(),
-            metadata_alias_sidecar_stale: std::collections::HashMap::new(),
         });
         state
     }

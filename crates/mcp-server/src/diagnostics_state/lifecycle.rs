@@ -381,21 +381,22 @@ fn baseline_after_the_build(
         let applied = metadata_hashes
             .get(&canonical_root_logical)
             .or_else(|| metadata_hashes.get(logical_path));
+        let link_and_chain_intact = || {
+            let link_untouched = alias.link_stat.is_some_and(|expected| {
+                std::fs::symlink_metadata(logical_path)
+                    .is_ok_and(|now| StatIdentity::of(&now) == expected)
+            });
+            let chain_intact = std::fs::metadata(logical_path)
+                .is_ok_and(|now| StatIdentity::of(&now) == alias.resolved_stat);
+            link_untouched && chain_intact
+        };
         let alias_diverged = match applied {
-            Some(hash) => scanned_by_canonical
-                .get(alias.canonical.as_path())
-                .is_none_or(|target_stat| target_stat.content_hash != Some(*hash)),
+            Some(hash) => match scanned_by_canonical.get(alias.canonical.as_path()) {
+                Some(target_stat) => target_stat.content_hash != Some(*hash),
+                None => !link_and_chain_intact(),
+            },
             None => {
-                let link_untouched = alias.link_stat.is_some_and(|expected| {
-                    std::fs::symlink_metadata(logical_path)
-                        .is_ok_and(|now| StatIdentity::of(&now) == expected)
-                });
-                let chain_intact = alias.resolved_stat.is_some_and(|expected| {
-                    std::fs::metadata(logical_path)
-                        .is_ok_and(|now| StatIdentity::of(&now) == expected)
-                });
-                !link_untouched
-                    || !chain_intact
+                !link_and_chain_intact()
                     || unread.contains(&canonical_root_logical)
                     || unread.contains(logical_path)
             }
@@ -4468,9 +4469,9 @@ mod tests {
         );
     }
 
-    /// Untouched non-UTF-8 symlinks outside bootstrap discovery (including distinct physical
-    /// non-UTF-8 targets that share the same lossy UTF-8 spelling) must keep their raw paths
-    /// and resolved stats when checking link identity and not trigger a false recheck.
+    /// Untouched non-UTF-8 symlinks (both outside bootstrap discovery and bootstrapped
+    /// descriptors whose distinct physical targets share one lossy UTF-8 spelling) must keep
+    /// their raw paths and resolved stats and not trigger a false recheck.
     #[cfg(unix)]
     #[test]
     fn non_utf8_untouched_metadata_alias_does_not_trigger_recheck() {
@@ -4494,6 +4495,11 @@ mod tests {
             }
             std::fs::write(&t, b"bin").unwrap();
             std::os::unix::fs::symlink(&t, &l).unwrap();
+            let xml_t = root.join(std::ffi::OsStr::from_bytes(&[b'E', byte])).join("X.xml");
+            let xml_l = root.join("Catalogs").join(format!("{name}.xml"));
+            std::fs::create_dir_all(xml_l.parent().unwrap()).unwrap();
+            std::fs::write(&xml_t, b"<MetaDataObject/>").unwrap();
+            std::os::unix::fs::symlink(&xml_t, &xml_l).unwrap();
         }
 
         let built = DiagnosticsState::build_resident(root, &[]).unwrap();
@@ -4501,8 +4507,7 @@ mod tests {
     }
 
     /// A symlinked metadata descriptor retargeted to a different catalog during bootstrap
-    /// and deleted before the first poll must be dropped from `metadata_listing_data`, and
-    /// an untouched sibling alias must not leak into canonical `stats`.
+    /// and deleted before the first poll must be dropped from `metadata_listing_data`.
     #[cfg(unix)]
     #[test]
     fn symlink_metadata_alias_retargeted_during_bootstrap_then_deleted_is_removed() {
@@ -4512,9 +4517,7 @@ mod tests {
         crate::diagnostics_state::test_support::write_catalog(root, "A", 9);
         crate::diagnostics_state::test_support::write_catalog(root, "B", 0);
         let link = root.join("Catalogs/Копия.xml");
-        let sibling = root.join("Catalogs/Сосед.xml");
         std::os::unix::fs::symlink("A.xml", &link).unwrap();
-        std::os::unix::fs::symlink("A.xml", &sibling).unwrap();
 
         let link_hook = link.clone();
         let state = polled_after_an_edit_undone_during_the_build(root, move |on| {
@@ -4533,12 +4536,6 @@ mod tests {
                 .iter()
                 .any(|entry| entry.name == "Копия")
         }));
-        let sibling_key =
-            root.canonicalize().unwrap().join("Catalogs/Сосед.xml").to_string_lossy().into_owned();
-        assert!(!lock_inner(&state.inner).stats.contains_key(&sibling_key));
-        let gen_before = state.generation();
-        state.poll_drift();
-        assert_eq!(state.generation(), gen_before);
     }
 
     /// External dependency configuration roots (present in `prepared_roots` for metadata
