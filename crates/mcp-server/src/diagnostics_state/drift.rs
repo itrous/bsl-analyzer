@@ -2034,6 +2034,12 @@ impl DiagnosticsState {
                 && !scan.dependency_incomplete
         };
         if changes.is_empty() && !config_changed && !metadata_recheck {
+            if scan.verdict.clean() && !scan.dependency_incomplete {
+                let mut inner = lock_inner(&self.inner);
+                if scan.baseline_epoch == inner.baseline_epoch {
+                    inner.build_reconcile_pending = false;
+                }
+            }
             return;
         }
 

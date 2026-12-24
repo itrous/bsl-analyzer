@@ -315,44 +315,105 @@ fn baseline_after_the_build(
     let stat_untouched = |stat: &crate::graph::scan::FileStat| {
         std::fs::metadata(&stat.canonical).is_ok_and(|now| StatIdentity::of(&now) == stat.stat)
     };
+    let verify_seeded_file = |stat: &crate::graph::scan::FileStat,
+                              scan_hash: [u8; 32],
+                              db_rev: u64,
+                              db_unreadable: bool| {
+        // Stream large files (> 1 MiB) so warm starts over huge XML descriptors stay O(1)
+        // in memory instead of allocating a whole-file Vec.
+        const STREAM_THRESHOLD: u64 = 1024 * 1024;
+        let current_len = std::fs::metadata(&stat.canonical).map(|m| m.len()).unwrap_or(stat.len);
+        if stat.len.max(current_len) > STREAM_THRESHOLD {
+            let Ok(mut file) = stdx::read_gate::open_aliased_settled(&stat.canonical, &stat.walked)
+            else {
+                return false;
+            };
+            let mut hasher = blake3::Hasher::new();
+            if hasher.update_reader(&mut file).is_err() {
+                return false;
+            }
+            let disk_hash = *hasher.finalize().as_bytes();
+            if disk_hash != scan_hash {
+                crate::graph::content_hash::forget_if_outdated(&stat.canonical, &disk_hash);
+                return false;
+            }
+            let text_rev = match base_db::read_disk_revision_aliased(&stat.canonical, &stat.walked)
+            {
+                Ok((rev, _)) => TextRevision::Valid(rev),
+                Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
+                    TextRevision::InvalidUtf8
+                }
+                Err(_) => return false,
+            };
+            crate::graph::content_hash::remember_text_revision(
+                &stat.canonical,
+                &disk_hash,
+                text_rev,
+            );
+            return revision_matches_db(text_rev, db_rev, db_unreadable);
+        }
+        match stdx::read_gate::read_aliased(&stat.canonical, &stat.walked) {
+            Ok(bytes) => {
+                let disk_hash = *blake3::hash(&bytes).as_bytes();
+                if disk_hash != scan_hash {
+                    crate::graph::content_hash::forget_if_outdated(&stat.canonical, &disk_hash);
+                    false
+                } else {
+                    let text_rev = match std::str::from_utf8(&bytes) {
+                        Ok(text) => TextRevision::Valid(base_db::content_revision(text)),
+                        Err(_) => TextRevision::InvalidUtf8,
+                    };
+                    crate::graph::content_hash::remember_text_revision(
+                        &stat.canonical,
+                        &disk_hash,
+                        text_rev,
+                    );
+                    revision_matches_db(text_rev, db_rev, db_unreadable)
+                }
+            }
+            Err(_) => false,
+        }
+    };
+
+    let seed_indices: Vec<usize> = checks
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, check)| {
+            matches!(check, BuildVerification::CheckSeed { .. }).then_some(idx)
+        })
+        .collect();
+    let mut seed_results: Vec<Option<bool>> = vec![None; scanned.len()];
+    if !seed_indices.is_empty() {
+        let sizes: Vec<u64> = seed_indices.iter().map(|&idx| scanned[idx].len).collect();
+        let verified = crate::graph::byte_budget::map_largest_first(
+            &sizes,
+            crate::graph::byte_budget::SCAN_BYTES_IN_FLIGHT,
+            |pos| {
+                let idx = seed_indices[pos];
+                let BuildVerification::CheckSeed { scan_hash, db_rev, db_unreadable } = checks[idx]
+                else {
+                    unreachable!("seed_indices only holds CheckSeed entries");
+                };
+                verify_seeded_file(&scanned[idx], scan_hash, db_rev, db_unreadable)
+            },
+        );
+        for (pos, ok) in verified.into_iter().enumerate() {
+            seed_results[seed_indices[pos]] = Some(ok);
+        }
+    }
+
     let has_disowned = AtomicBool::new(false);
     let stats = scanned
         .par_iter()
-        .zip(checks)
-        .map(|(stat, check)| {
+        .enumerate()
+        .map(|(idx, stat)| {
             let allow_lossy_mtime = stat.canonical.to_str().is_none();
-            let trusted = match check {
+            let trusted = match checks[idx] {
                 BuildVerification::Matches => allow_lossy_mtime || stat_untouched(stat),
                 BuildVerification::Mismatched => false,
-                BuildVerification::CheckSeed { scan_hash, db_rev, db_unreadable } => {
-                    let rev_matches =
-                        match stdx::read_gate::read_aliased(&stat.canonical, &stat.walked) {
-                            Ok(bytes) => {
-                                let disk_hash = *blake3::hash(&bytes).as_bytes();
-                                if disk_hash != scan_hash {
-                                    crate::graph::content_hash::forget_if_outdated(
-                                        &stat.canonical,
-                                        &disk_hash,
-                                    );
-                                    false
-                                } else {
-                                    let text_rev = match std::str::from_utf8(&bytes) {
-                                        Ok(text) => {
-                                            TextRevision::Valid(base_db::content_revision(text))
-                                        }
-                                        Err(_) => TextRevision::InvalidUtf8,
-                                    };
-                                    crate::graph::content_hash::remember_text_revision(
-                                        &stat.canonical,
-                                        &disk_hash,
-                                        text_rev,
-                                    );
-                                    revision_matches_db(text_rev, db_rev, db_unreadable)
-                                }
-                            }
-                            Err(_) => false,
-                        };
-                    rev_matches && (allow_lossy_mtime || stat_untouched(stat))
+                BuildVerification::CheckSeed { .. } => {
+                    seed_results[idx].unwrap_or(false)
+                        && (allow_lossy_mtime || stat_untouched(stat))
                 }
                 BuildVerification::CheckStat => stat_untouched(stat),
             };
@@ -3860,6 +3921,104 @@ mod tests {
         let key = canonical_key(&cfg);
         let expected_fp = crate::graph::scan::file_fingerprint(&cfg).unwrap();
         assert_eq!(built.stats[&key], !expected_fp);
+    }
+
+    /// A clean background `reconcile_tick` clears `build_reconcile_pending` when its initial
+    /// drain already healed every disowned row, so the next read stays on the drain hot path.
+    #[test]
+    fn reconcile_tick_clears_build_reconcile_pending_after_clean_scan() {
+        use crate::diagnostics_state::test_support::write_catalog;
+
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        sample_workspace(root);
+        write_catalog(root, "Склады2", 9);
+
+        let workspace = root.to_path_buf();
+        BUILD_SCANNED_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                std::fs::remove_file(workspace.join("Catalogs/Склады2.xml")).unwrap();
+            }));
+        });
+        let built = DiagnosticsState::build_resident(root, &[]).unwrap();
+        assert!(built.has_disowned_baseline);
+        write_catalog(root, "Склады2", 9);
+
+        let (state, hub) = state_with_hub(root);
+        let _ = state.resubscribe_cursor();
+        state.publish_build_success(&mut lock_inner(&state.inner), built);
+        hub.notify_path_changed(&root.join("Catalogs/Склады2.xml"));
+        wait_until("hub queued restored catalog", || {
+            let cursor = (*lock_recover(&state.hub_cursor)).unwrap();
+            let count = hub.materialize(cursor).entries.len();
+            if count > 0 {
+                Ok(())
+            } else {
+                Err(count)
+            }
+        });
+
+        state.reconcile_tick();
+        assert!(!lock_inner(&state.inner).build_reconcile_pending);
+        let scans = state.scan_count();
+        let _ = state.read(|_, _| ());
+        assert_eq!(state.scan_count(), scans, "next read must not re-walk after clean tick");
+        state.shutdown();
+    }
+
+    /// Large (> 1 MiB) SQLite-seeded files take the streaming verification path and still
+    /// catch same-length edits with restored mtime without whole-file allocation.
+    #[test]
+    fn large_seeded_file_uses_streaming_verification_and_catches_restored_mtime_edit() {
+        use crate::diagnostics_state::test_support::module_path;
+        use crate::graph::content_hash::{seed, Observation, StatIdentity};
+
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        sample_workspace(root);
+
+        let bsl_path = module_path(root, "Сервер");
+        let pad = " ".repeat(1_100_000);
+        let bsl_orig = format!("&НаСервере\nФункция Считать() Экспорт\n//{pad}A\nКонецФункции");
+        let bsl_alt = format!("&НаСервере\nФункция Считать() Экспорт\n//{pad}B\nКонецФункции");
+        assert_eq!(bsl_alt.len(), bsl_orig.len());
+        std::fs::write(&bsl_path, &bsl_orig).unwrap();
+        let aged = std::time::SystemTime::now() - Duration::from_secs(60);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&bsl_path)
+            .unwrap()
+            .set_modified(aged)
+            .unwrap();
+        let canonical = bsl_path.canonicalize().unwrap();
+        let stat = StatIdentity::of(&std::fs::metadata(&canonical).unwrap());
+        let bsl_mtime = std::fs::metadata(&canonical).unwrap().modified().unwrap();
+        seed([(
+            canonical,
+            Observation {
+                stat,
+                hash: *blake3::hash(bsl_orig.as_bytes()).as_bytes(),
+                observed_at_ns: stat.mtime_ns + 60_000_000_000,
+                text_revision: None,
+            },
+        )]);
+
+        let bsl_p = bsl_path.clone();
+        let bsl_o = bsl_orig.clone();
+        let bsl_a = bsl_alt.clone();
+        let state = polled_after_an_edit_undone_during_the_build(root, move |on| {
+            std::fs::write(&bsl_p, if on { &bsl_a } else { &bsl_o }).unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&bsl_p)
+                .unwrap()
+                .set_modified(bsl_mtime)
+                .unwrap();
+        });
+        let served = read_now(&state, |resident| {
+            resident.analysis().file_text(resident.file_id_for(&bsl_path).unwrap()).to_string()
+        });
+        assert_eq!(served, bsl_orig);
     }
 
     /// A non-UTF-8 BSL path whose mtime alone moved during the build keeps its matching
