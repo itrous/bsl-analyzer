@@ -136,7 +136,8 @@ struct WatchState {
 enum WatchRecordResult {
     Watched(Vec<PathBuf>),
     BudgetExhausted(Vec<PathBuf>),
-    Failed { retryable: bool },
+    Gone,
+    Failed,
 }
 
 impl WatchState {
@@ -211,11 +212,19 @@ impl WatchState {
                 }
             }
             Err(err) => {
-                let retryable = !matches!(err.kind, notify::ErrorKind::PathNotFound);
-                if log_budget_error {
-                    log_notify_error::<()>(Err(err));
+                // `notify 9`'s FSEvents backend reports `ErrorKind::PathNotFound` for
+                // `!path.exists()`, which conflates `NotFound` with `PermissionDenied`.
+                // Probe disk directly so only a provably absent path counts as `Gone`.
+                if fs::metadata(&target)
+                    .is_err_and(|io_err| io_err.kind() == std::io::ErrorKind::NotFound)
+                {
+                    WatchRecordResult::Gone
+                } else {
+                    if log_budget_error {
+                        log_notify_error::<()>(Err(err));
+                    }
+                    WatchRecordResult::Failed
                 }
-                WatchRecordResult::Failed { retryable }
             }
         }
     }
@@ -520,6 +529,22 @@ impl NotifyActor {
                 self.queue_pending_macos_path(p.to_path_buf());
             }
         }
+        for wdir in
+            self.watched_only_dirs.iter().chain(self.dynamic_watch_only_dirs.borrow().iter())
+        {
+            let p: &Path = wdir.as_ref();
+            if p.starts_with(dir) {
+                self.queue_pending_macos_path(p.to_path_buf());
+            }
+        }
+        for entry in &self.watched_dir_entries {
+            for inc in &entry.include {
+                let p: &Path = inc.as_ref();
+                if p.starts_with(dir) {
+                    self.queue_pending_macos_path(p.to_path_buf());
+                }
+            }
+        }
         if self.logical_path_is_requested(dir) {
             self.queue_pending_macos_path(dir.to_path_buf());
         }
@@ -603,9 +628,25 @@ impl NotifyActor {
         if self.watched_only_dirs.contains(&abs)
             || self.dynamic_watch_only_dirs.borrow().contains(&abs)
         {
-            if !path.exists() {
-                self.process_event_paths(vec![path.to_path_buf()], false);
-                return;
+            match fs::metadata(path) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    if read_gate::is_paused(path) {
+                        // Keep dynamic entries intact until resume; `flush_deferred` will
+                        // route `path` through `process_event_paths` and emit WatchOnly
+                        // for every affected marker once the pause lifts.
+                        self.deferred_events.borrow_mut().insert(abs);
+                    } else {
+                        self.process_event_paths(vec![path.to_path_buf()], false);
+                    }
+                    return;
+                }
+                Err(_) => {
+                    // Transient access error (e.g. `PermissionDenied`): keep tracked
+                    // entries intact and retry once the directory becomes readable again.
+                    self.queue_pending_macos_path(path.to_path_buf());
+                    return;
+                }
+                Ok(_) => {}
             }
             let mut probe_paths: Vec<PathBuf> = Vec::new();
             if let Ok(entries) = fs::read_dir(path) {
@@ -2541,7 +2582,9 @@ impl NotifyActor {
         visited: &mut FxHashSet<PathBuf>,
         #[cfg(target_os = "macos")] log_budget_error: bool,
     ) -> bool {
-        let Some((target, mode, is_exact_file)) = self.watch_target(path) else { return false };
+        let Some((target, mode, is_exact_file)) = self.watch_target(path) else {
+            return !self.is_hard_excluded(path);
+        };
         let Some((state, _)) = &self.watcher else { return false };
         let narrowed = !is_exact_file
             && mode == RecursiveMode::NonRecursive
@@ -2573,46 +2616,57 @@ impl NotifyActor {
                 state.watch_and_record(target.clone(), mode);
             }
         }
-        let mut ok = true;
         #[cfg(target_os = "macos")]
-        match outcome {
+        let self_ok = match outcome {
             Some(WatchRecordResult::Watched(displaced)) => {
                 for dir in displaced {
                     self.queue_pending_macos_dir(&dir);
                 }
+                true
             }
+            Some(WatchRecordResult::Gone) | None => true,
             Some(WatchRecordResult::BudgetExhausted(displaced)) => {
-                ok = false;
                 self.queue_pending_macos_path(path.to_path_buf());
                 for dir in displaced {
                     self.queue_pending_macos_dir(&dir);
                 }
+                false
             }
-            Some(WatchRecordResult::Failed { retryable }) => {
-                ok = false;
-                if retryable {
-                    self.queue_pending_macos_path(path.to_path_buf());
-                }
+            Some(WatchRecordResult::Failed) => {
+                self.queue_pending_macos_path(path.to_path_buf());
+                false
             }
-            None => {}
-        }
+        };
+        #[cfg(not(target_os = "macos"))]
+        let self_ok = true;
         if narrowed {
-            let Ok(entries) = fs::read_dir(&target) else { return false };
-            for entry in entries.flatten() {
-                let child = entry.path();
-                if fs::metadata(&child).is_ok_and(|meta| meta.is_dir())
-                    && !self.is_hard_excluded(&child)
-                {
-                    ok &= self.watch_visiting_inner(
-                        &child,
-                        visited,
-                        #[cfg(target_os = "macos")]
-                        log_budget_error,
-                    );
+            match fs::read_dir(&target) {
+                Ok(entries) => {
+                    for entry in entries.flatten() {
+                        let child = entry.path();
+                        if fs::metadata(&child).is_ok_and(|meta| meta.is_dir())
+                            && !self.is_hard_excluded(&child)
+                        {
+                            let _ = self.watch_visiting_inner(
+                                &child,
+                                visited,
+                                #[cfg(target_os = "macos")]
+                                log_budget_error,
+                            );
+                        }
+                    }
+                }
+                Err(err) => {
+                    #[cfg(target_os = "macos")]
+                    if err.kind() != std::io::ErrorKind::NotFound {
+                        self.queue_pending_macos_path(path.to_path_buf());
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    let _ = err;
                 }
             }
         }
-        ok
+        self_ok
     }
 
     /// Deliver what a directory that just appeared under a watched root already holds.
@@ -2891,10 +2945,10 @@ impl NotifyActor {
                             self.queue_pending_macos_dir(&d);
                         }
                     }
-                    Some((dir, WatchRecordResult::Failed { retryable: true })) => {
+                    Some((dir, WatchRecordResult::Failed)) => {
                         self.queue_pending_macos_dir(&dir);
                     }
-                    Some((_, WatchRecordResult::Failed { retryable: false })) | None => {}
+                    Some((_, WatchRecordResult::Gone)) | None => {}
                 }
             }
         }
