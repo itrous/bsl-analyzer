@@ -11533,5 +11533,90 @@ include = ["main", "extension:Ext"]
             );
         }
         std::fs::set_permissions(&sa_col, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 6) Dual-marker EDT `E/src` (`Configuration.xml` + `Configuration/Configuration.mdo`):
+        //    `000` on `E/src/Configuration` must preserve `E/src` across RescanRequired;
+        //    replacing `E/src/Configuration` with a regular file must NOT block `extensions = []`.
+        let dual_dir = stdx::test_temp::tempdir().unwrap();
+        let dual_root = dual_dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(dual_root.join("cf")).unwrap();
+        std::fs::write(
+            dual_root.join("cf/Configuration.xml"),
+            "<MetaDataObject><Configuration/></MetaDataObject>",
+        )
+        .unwrap();
+        let dual_cfg_dir = dual_root.join("E/src/Configuration");
+        std::fs::create_dir_all(&dual_cfg_dir).unwrap();
+        std::fs::write(
+            dual_root.join("E/src/Configuration.xml"),
+            "<MetaDataObject><Configuration/></MetaDataObject>",
+        )
+        .unwrap();
+        std::fs::write(dual_cfg_dir.join("Configuration.mdo"), "<Configuration/>").unwrap();
+        std::fs::write(
+            dual_root.join("bsl-analyzer.toml"),
+            "[source]\nroot = \"cf\"\nextensions = [\"E\"]\n",
+        )
+        .unwrap();
+        let (tx_dual, _rx_dual) = crossbeam_channel::unbounded();
+        let mut st_dual = crate::global_state::GlobalState::new(tx_dual);
+        st_dual.init_empty_source_root();
+        st_dual.set_workspace_root(dual_root.clone()).unwrap();
+        assert_eq!(st_dual.project.as_ref().unwrap().extension_paths().len(), 1);
+        std::fs::set_permissions(&dual_cfg_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(&dual_cfg_dir)
+            .is_err_and(|err| err.kind() == std::io::ErrorKind::PermissionDenied)
+        {
+            handle_loader_msg(&mut st_dual, vfs::loader::Message::RescanRequired).unwrap();
+            assert_eq!(
+                st_dual.project.as_ref().unwrap().extension_paths().len(),
+                1,
+                "000 on EDT marker dir authorizing src/ descent must preserve dual-marker extension"
+            );
+        }
+        std::fs::set_permissions(&dual_cfg_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::remove_dir_all(&dual_cfg_dir).unwrap();
+        std::fs::write(&dual_cfg_dir, "retired").unwrap();
+        std::fs::write(
+            dual_root.join("bsl-analyzer.toml"),
+            "[source]\nroot = \"cf\"\nextensions = []\n",
+        )
+        .unwrap();
+        assert!(
+            st_dual.reload_project_config(),
+            "replacing a previously recorded descriptor dir with a regular file must not block reload"
+        );
+        assert!(st_dual.project.as_ref().unwrap().extension_paths().is_empty());
+
+        // 7) Common-pattern symlinked EDT base (`ws/src -> ../app` with `app/Configuration/Configuration.mdo`):
+        //    `000` on `app/Configuration` must preserve `ws/src` across RescanRequired.
+        let sym_dir = stdx::test_temp::tempdir().unwrap();
+        let sym_base = sym_dir.path().canonicalize().unwrap();
+        let sym_ws = sym_base.join("ws");
+        let sym_app_cfg = sym_base.join("app/Configuration");
+        std::fs::create_dir_all(&sym_ws).unwrap();
+        std::fs::create_dir_all(&sym_app_cfg).unwrap();
+        std::fs::write(sym_app_cfg.join("Configuration.mdo"), "<Configuration/>").unwrap();
+        std::os::unix::fs::symlink(std::path::Path::new("../app"), sym_ws.join("src")).unwrap();
+        let (tx_sym, _rx_sym) = crossbeam_channel::unbounded();
+        let mut st_sym = crate::global_state::GlobalState::new(tx_sym);
+        st_sym.init_empty_source_root();
+        st_sym.set_workspace_root(sym_ws.clone()).unwrap();
+        assert_eq!(
+            st_sym.project.as_ref().unwrap().configuration_path(),
+            Some(sym_ws.join("src").as_path())
+        );
+        std::fs::set_permissions(&sym_app_cfg, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(&sym_app_cfg)
+            .is_err_and(|err| err.kind() == std::io::ErrorKind::PermissionDenied)
+        {
+            handle_loader_msg(&mut st_sym, vfs::loader::Message::RescanRequired).unwrap();
+            assert_eq!(
+                st_sym.project.as_ref().unwrap().configuration_path(),
+                Some(sym_ws.join("src").as_path()),
+                "000 on EDT descriptor dir of symlinked common-pattern base must preserve ws/src"
+            );
+        }
+        std::fs::set_permissions(&sym_app_cfg, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 }

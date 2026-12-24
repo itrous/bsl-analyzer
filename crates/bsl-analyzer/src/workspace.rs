@@ -1224,10 +1224,15 @@ impl GlobalState {
     /// directories or unused declarations.
     pub(crate) fn has_unreadable_source_root(&self) -> bool {
         let Some(project) = &self.project else { return false };
-        let unreadable_dir = |dir: &Path| {
-            std::fs::metadata(dir).is_err_and(|err| err.kind() != std::io::ErrorKind::NotFound)
-                || std::fs::read_dir(dir)
-                    .is_err_and(|err| err.kind() != std::io::ErrorKind::NotFound)
+        let is_transient_dir_error = |err: &std::io::Error| {
+            !matches!(err.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory)
+        };
+        let unreadable_dir = |dir: &Path| match std::fs::metadata(dir) {
+            Ok(meta) => {
+                meta.is_dir()
+                    && std::fs::read_dir(dir).is_err_and(|err| is_transient_dir_error(&err))
+            }
+            Err(err) => is_transient_dir_error(&err),
         };
         project.discovery_dirs().iter().any(|dir| unreadable_dir(dir))
     }

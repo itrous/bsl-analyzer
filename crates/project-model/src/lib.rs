@@ -1982,6 +1982,12 @@ impl Project {
                 let mut dirs = vec![path.clone()];
                 if raw_path != path {
                     dirs.push(raw_path);
+                    if let Some(edt_desc) = bsl_metadata::source_layout::edt_descriptor_in(
+                        &path,
+                        &bsl_conventions::RealFs,
+                    ) {
+                        push_descriptor_ancestors(&mut dirs, &path, &edt_desc);
+                    }
                 }
                 push_descriptor_ancestors(&mut dirs, &path, &desc.path);
                 return Ok(found(path, dirs));
@@ -2058,7 +2064,13 @@ impl Project {
                 continue;
             }
             tracing::info!(?path, pattern, "found configuration using common pattern");
-            return Ok(found(path.clone(), vec![path]));
+            let mut dirs = vec![path.clone()];
+            if let Some(desc) =
+                bsl_metadata::source_layout::configuration_descriptor_in(&path, &scoped)
+            {
+                push_descriptor_ancestors(&mut dirs, &path, &desc.path);
+            }
+            return Ok(found(path, dirs));
         }
 
         tracing::debug!(?root, "no 1C configuration found");
@@ -2304,6 +2316,11 @@ impl Project {
                     let mut dirs = vec![path.clone()];
                     if raw_path != path {
                         dirs.push(raw_path);
+                        if let Some(edt_desc) =
+                            bsl_metadata::source_layout::edt_descriptor_in(&path, tree)
+                        {
+                            push_descriptor_ancestors(&mut dirs, &path, &edt_desc);
+                        }
                     }
                     dirs.extend(extra_dirs);
                     if let Some(desc) =
@@ -2357,6 +2374,12 @@ impl Project {
                     let mut dirs = vec![path.clone()];
                     if raw_path != path {
                         dirs.push(raw_path);
+                        if let Some(edt_desc) = bsl_metadata::source_layout::edt_descriptor_in(
+                            &path,
+                            &bsl_conventions::RealFs,
+                        ) {
+                            push_descriptor_ancestors(&mut dirs, &path, &edt_desc);
+                        }
                     }
                     push_descriptor_ancestors(&mut dirs, &path, &desc.path);
                     node_discovery_dirs.insert(canonical.clone(), dirs);
