@@ -2081,6 +2081,7 @@ impl HubInner {
                                     None,
                                     Some(&mut nested_doors),
                                     &ancestors,
+                                    Some(&scope),
                                     scope.paths.exclusions(),
                                 );
                                 for door in nested_doors {
@@ -2450,20 +2451,22 @@ fn collect_subtree_noting(
     unreadable: Option<&mut Vec<PathBuf>>,
     user_excluded: &ExcludedPaths,
 ) {
-    collect_subtree_noting_doors(dir, records, unreadable, None, &[], user_excluded);
+    collect_subtree_noting_doors(dir, records, unreadable, None, &[], None, user_excluded);
 }
 
 /// [`collect_subtree_noting`], optionally recording any symlink-to-directory doors entered
 /// below `dir` so callers can arm them explicitly when `notify` does not follow symlinks.
 /// `ancestor_targets` holds resolved directories already traversed from the enclosing
 /// declared scan root down to `dir`, so back-links into those ancestors are pruned as
-/// cycles instead of re-entered or armed.
+/// cycles instead of re-entered or armed. When `soft_scope` is supplied, directories whose
+/// raw or resolved path lies in a soft excluded cache are also pruned.
 fn collect_subtree_noting_doors(
     dir: &Path,
     records: &mut Vec<(PathBuf, PathBuf, ChangeKind)>,
     mut unreadable: Option<&mut Vec<PathBuf>>,
     mut doors: Option<&mut Vec<PathBuf>>,
     ancestor_targets: &[PathBuf],
+    soft_scope: Option<&Scope>,
     user_excluded: &ExcludedPaths,
 ) {
     #[cfg(test)]
@@ -2473,12 +2476,19 @@ fn collect_subtree_noting_doors(
     // already full of files must not be read inside an exclusion, under any spelling.
     let mut pruned = project_model::ResolvedDirs::default();
     let walk = WalkDir::new(dir).follow_links(true).into_iter().filter_entry(|entry| {
-        if entry.depth() > 0
-            && entry.path_is_symlink()
-            && entry.file_type().is_dir()
-            && ancestor_targets.contains(&resolve_as_far_as_it_goes(entry.path()))
-        {
-            return false;
+        if entry.depth() > 0 && (entry.file_type().is_dir() || entry.path_is_symlink()) {
+            let resolved = resolve_as_far_as_it_goes(entry.path());
+            if entry.path_is_symlink()
+                && entry.file_type().is_dir()
+                && ancestor_targets.contains(&resolved)
+            {
+                return false;
+            }
+            if soft_scope.is_some_and(|scope| {
+                scope.is_excluded(entry.path()) || scope.is_excluded(&resolved)
+            }) {
+                return false;
+            }
         }
         if entry.file_type().is_dir() || entry.depth() == 0 || entry.path_is_symlink() {
             !user_excluded.prunes_walked_dir(entry.path(), entry.path_is_symlink(), &mut pruned)
@@ -5877,26 +5887,30 @@ fn discover_doors_under(
     while let Some((dir, ancestors)) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };
         for entry in entries.flatten() {
-            let path = entry.path();
             let Ok(ft) = entry.file_type() else { continue };
+            let is_dir = ft.is_dir();
+            let is_symlink = ft.is_symlink();
+            if !is_dir && !is_symlink {
+                continue;
+            }
+            let path = entry.path();
+            if is_symlink && !std::fs::metadata(&path).is_ok_and(|meta| meta.is_dir()) {
+                continue;
+            }
+            let canon = resolve_as_far_as_it_goes(&path);
             if scope.is_excluded(&path)
-                || scope.is_excluded(&resolve_as_far_as_it_goes(&path))
+                || scope.is_excluded(&canon)
                 || excluded.is_excluded_resolved(&path)
             {
                 continue;
             }
-            if ft.is_dir() {
-                let canon = resolve_as_far_as_it_goes(&path);
+            if is_dir {
                 if descended.insert(canon.clone()) {
                     let mut next = ancestors.clone();
                     next.push(canon);
                     stack.push((path, next));
                 }
-            } else if ft.is_symlink() {
-                if !std::fs::metadata(&path).is_ok_and(|meta| meta.is_dir()) {
-                    continue;
-                }
-                let canon = resolve_as_far_as_it_goes(&path);
+            } else {
                 if ancestors.contains(&canon) {
                     continue;
                 }
@@ -6272,13 +6286,14 @@ fn run_hub_thread(
                                 restore_watches_beneath(&inner, &mut watcher, &mut armed, &dir);
                             }
                             if is_recursive {
-                                let scope = inner.scope();
+                                let fresh_scope =
+                                    inner.scope_from(&ResolvedTargets::here(declared.clone()));
                                 arm_discovered_doors(
                                     &inner,
                                     &mut watcher,
                                     &mut armed,
                                     &dir,
-                                    &scope,
+                                    &fresh_scope,
                                     false,
                                 );
                             } else {
@@ -6411,7 +6426,7 @@ fn coverage_tick(
     // so the re-arm below pays for the window the unwatch cost and puts back whatever it
     // stripped — the same bargain `apply_rearm` makes for every other unwatch it issues.
     let doors_gone = drop_doors_that_are_gone(watcher, armed);
-    rearm_doors_that_moved(inner, watcher, armed);
+    rearm_doors_that_moved(inner, watcher, armed, declared);
     let current = snapshot_of(declared, snapshot);
     // A door that went costs a re-arm only where the unwatch cost the stream: there the
     // window has to be paid for and whatever the swap dropped put back. Where it does not,
@@ -6795,7 +6810,12 @@ fn drop_doors_that_are_gone(watcher: &mut Watch, armed: &mut Vec<ArmedTarget>) -
 /// A door leading NOWHERE is left exactly as it stands: the arm would fail, and the record
 /// is both the only handle to the registration and the only thing that will notice when the
 /// tree comes back.
-fn rearm_doors_that_moved(inner: &HubInner, watcher: &mut Watch, armed: &mut Vec<ArmedTarget>) {
+fn rearm_doors_that_moved(
+    inner: &HubInner,
+    watcher: &mut Watch,
+    armed: &mut Vec<ArmedTarget>,
+    declared: &[WatchTarget],
+) {
     let moved: Vec<WatchTarget> = armed
         .iter()
         .filter(|entry| {
@@ -6803,6 +6823,10 @@ fn rearm_doors_that_moved(inner: &HubInner, watcher: &mut Watch, armed: &mut Vec
         })
         .map(|entry| entry.target().clone())
         .collect();
+    if moved.is_empty() {
+        return;
+    }
+    let fresh_scope = inner.scope_from(&ResolvedTargets::here(declared.to_vec()));
     for target in &moved {
         if let Err(error) = watcher.disarm(&target.path) {
             tracing::debug!(root = ?target.path, "workspace change hub unwatch of a door being re-pointed: {error}");
@@ -6830,8 +6854,7 @@ fn rearm_doors_that_moved(inner: &HubInner, watcher: &mut Watch, armed: &mut Vec
                 record_arm(armed, candidate);
                 restore_watches_beneath(inner, watcher, armed, &target.path);
                 if target.recursive {
-                    let scope = inner.scope();
-                    arm_discovered_doors(inner, watcher, armed, &target.path, &scope, false);
+                    arm_discovered_doors(inner, watcher, armed, &target.path, &fresh_scope, false);
                 }
             }
             Err(error) => {
@@ -15349,6 +15372,77 @@ mod tests {
             "an excluded cache reached via `src/up -> ..` must not be walked or have its doors armed"
         );
         hub.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retargeting_intermediate_door_into_cache_still_discovers_declared_nested_root_doors() {
+        let (_tmp, parent) = resolved_tempdir();
+        let ws = parent.join("ws");
+        let cache = ws.join("cache");
+        let shared = parent.join("shared");
+        let switch = parent.join("switch");
+        for dir in [ws.join("plain"), cache.join("ext"), parent.join("old"), shared.clone()] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::os::unix::fs::symlink(ws.join("plain"), parent.join("old/ext")).unwrap();
+        std::os::unix::fs::symlink(parent.join("old"), &switch).unwrap();
+        std::os::unix::fs::symlink(&switch, ws.join("link")).unwrap();
+        std::os::unix::fs::symlink(&shared, cache.join("ext/door")).unwrap();
+
+        let refusals = RefusedWatches::none();
+        let hub = WorkspaceChangeHub::start_seamed(
+            vec![WatchTarget::recursive(ws.clone()), WatchTarget::recursive(ws.join("link/ext"))],
+            DEFAULT_CAPACITY,
+            Duration::from_secs(3600),
+            false,
+            None,
+            Some(refusals.as_refusal()),
+            vec![cache.clone()],
+            PollConfig::PRODUCTION,
+            BlindPollSeam::default(),
+        );
+        assert!(hub.wait_until_watching());
+        assert_eq!(refusals.arms_of(&shared), 0);
+
+        std::fs::remove_file(&switch).unwrap();
+        std::os::unix::fs::symlink(&cache, &switch).unwrap();
+        assert!(hub.tick_now());
+        assert!(
+            refusals.arms_of(&shared) > 0,
+            "re-arming an intermediate door into an excluded cache must use a fresh scope so declared nested roots stay carved out"
+        );
+        hub.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn event_subtree_walk_prunes_excluded_cache_reached_via_parent_symlink() {
+        let (_tmp, parent) = resolved_tempdir();
+        let src = parent.join("ws/src");
+        let cache = parent.join("ws/.build");
+        let incoming = src.join("incoming");
+        let shared = parent.join("shared");
+        for dir in [&src, &cache, &shared] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::os::unix::fs::symlink(&shared, cache.join("door")).unwrap();
+        let hub = WorkspaceChangeHub::start_manual(
+            vec![WatchTarget::recursive(src)],
+            vec![cache],
+            ExcludedPaths::default(),
+        );
+        std::fs::create_dir(&incoming).unwrap();
+        std::os::unix::fs::symlink("../..", incoming.join("up")).unwrap();
+
+        let dirs = hub.inner.ingest_event(Ok(Event::new(EventKind::Modify(
+            notify::event::ModifyKind::Name(notify::event::RenameMode::To),
+        ))
+        .add_path(incoming.clone())));
+        assert!(
+            !dirs.contains(&incoming.join("up/.build/door")),
+            "event subtree walk must prune soft excluded caches reached via parent symlinks: {dirs:?}"
+        );
     }
 
     #[cfg(unix)]
