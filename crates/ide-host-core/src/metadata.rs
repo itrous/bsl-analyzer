@@ -1214,6 +1214,7 @@ pub(crate) fn refresh_metadata_roots(
                 &metadata_file_set,
                 &binaries,
                 &existing_symlink_aliases,
+                tree,
             ))
     {
         let new_aliases = collect_metadata_symlink_aliases(&metadata_file_set, &binaries);
@@ -1516,10 +1517,11 @@ fn live_symlink_target(path: &Path) -> Option<PathBuf> {
 /// metadata file or touching excluded directories.
 fn symlink_aliases_may_have_changed<'a>(
     changed_set: &HashSet<&'a Path>,
-    dir_prefixes: &HashSet<&Path>,
+    dir_prefixes: &HashSet<&'a Path>,
     metadata_file_set: &FileSet,
     binaries: &'a [ide_db::metadata::inspection::OrdinaryFormFingerprint],
     existing: &[ide_db::metadata::inspection::MetadataSymlinkAlias],
+    tree: &dyn DirTree,
 ) -> bool {
     let existing_by_logical: HashMap<&Path, &Path> =
         existing.iter().map(|(canon, logical)| (logical.as_path(), canon.as_path())).collect();
@@ -1540,6 +1542,11 @@ fn symlink_aliases_may_have_changed<'a>(
         if metadata_file_set.file_for_path(&VfsPath::new(path.to_path_buf())).is_some()
             && probe_ancestors(path)
         {
+            return true;
+        }
+    }
+    for &dir in dir_prefixes {
+        if !tree.is_excluded(dir) && probe_ancestors(dir) {
             return true;
         }
     }
@@ -3105,6 +3112,7 @@ mod tests {
             &files,
             &[],
             &first,
+            &bsl_conventions::RealFs,
         ));
         let regular_only: HashSet<&Path> = HashSet::from([regular.as_path()]);
         assert!(!super::symlink_aliases_may_have_changed(
@@ -3113,6 +3121,7 @@ mod tests {
             &files,
             &[],
             &first,
+            &bsl_conventions::RealFs,
         ));
         std::fs::remove_file(&regular).unwrap();
         std::os::unix::fs::symlink(&shared, &regular).unwrap();
@@ -3122,55 +3131,61 @@ mod tests {
             &files,
             &[],
             &first,
+            &bsl_conventions::RealFs,
         ));
     }
 
     #[cfg(unix)]
     #[test]
     fn refresh_on_parent_directory_records_new_nested_symlink_alias() {
-        let dir = stdx::test_temp::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap().join("src");
-        let cat_dir = root.join("Catalogs/Items");
-        std::fs::create_dir_all(&cat_dir).unwrap();
-        std::fs::create_dir_all(root.join("Configuration")).unwrap();
-        std::fs::write(
-            root.join("Configuration/Configuration.mdo"),
-            r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000001"><name>Cfg</name><catalogs>Catalog.Items</catalogs></mdclass:Configuration>"#,
-        )
-        .unwrap();
-        let mdo = cat_dir.join("Items.mdo");
-        std::fs::write(
-            &mdo,
-            r#"<mdclass:Catalog xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000002"><name>Items</name></mdclass:Catalog>"#,
-        )
-        .unwrap();
+        for event_rel in ["Catalogs", "Catalogs/../Catalogs/Items"] {
+            let dir = stdx::test_temp::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap().join("src");
+            let cat_dir = root.join("Catalogs/Items");
+            std::fs::create_dir_all(&cat_dir).unwrap();
+            std::fs::create_dir_all(root.join("Configuration")).unwrap();
+            std::fs::write(
+                root.join("Configuration/Configuration.mdo"),
+                r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000001"><name>Cfg</name><catalogs>Catalog.Items</catalogs></mdclass:Configuration>"#,
+            )
+            .unwrap();
+            let mdo = cat_dir.join("Items.mdo");
+            std::fs::write(
+                &mdo,
+                r#"<mdclass:Catalog xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000002"><name>Items</name></mdclass:Catalog>"#,
+            )
+            .unwrap();
 
-        let mut host = AnalysisHost::default();
-        host.raw_database_mut().set_all_config_paths(vec![(None, root.clone())], None);
-        let vfs = TestVfs(RefCell::new(Vfs::default()));
-        host.bootstrap_metadata_substrate(&vfs);
-        let cat_file_id = {
+            let mut host = AnalysisHost::default();
+            host.raw_database_mut().set_all_config_paths(vec![(None, root.clone())], None);
+            let vfs = TestVfs(RefCell::new(Vfs::default()));
+            host.bootstrap_metadata_substrate(&vfs);
+            let cat_file_id = {
+                let db = host.raw_database();
+                let root_data = db.source_root_input(METADATA_SOURCE_ROOT).root(db);
+                *root_data
+                    .file_set()
+                    .file_for_path(&VfsPath::new(mdo.to_string_lossy().as_ref()))
+                    .expect("enrolled Items.mdo")
+            };
+
+            // Move Catalogs/Items outside the root and replace it with a symlink, then refresh
+            // via either the parent directory or an equivalent path spelling.
+            let store = dir.path().canonicalize().unwrap().join("store");
+            std::fs::rename(&cat_dir, &store).unwrap();
+            std::os::unix::fs::symlink(&store, &cat_dir).unwrap();
+            host.refresh_metadata_substrate(&vfs, &[root.join(event_rel)]);
+
+            // Subsequent deletion at the physical target must evict the enrolled logical path.
+            let gone = store.join("Items.mdo");
+            std::fs::remove_file(&gone).unwrap();
+            host.refresh_metadata_substrate(&vfs, &[gone]);
             let db = host.raw_database();
             let root_data = db.source_root_input(METADATA_SOURCE_ROOT).root(db);
-            *root_data
-                .file_set()
-                .file_for_path(&VfsPath::new(mdo.to_string_lossy().as_ref()))
-                .expect("enrolled Items.mdo")
-        };
-
-        // Move Catalogs/Items outside the root and replace it with a symlink, then refresh via
-        // the parent directory event only (logical file set is unchanged).
-        let store = dir.path().canonicalize().unwrap().join("store");
-        std::fs::rename(&cat_dir, &store).unwrap();
-        std::os::unix::fs::symlink(&store, &cat_dir).unwrap();
-        host.refresh_metadata_substrate(&vfs, &[root.join("Catalogs")]);
-
-        // Subsequent deletion at the physical target must evict the enrolled logical path.
-        let gone = store.join("Items.mdo");
-        std::fs::remove_file(&gone).unwrap();
-        host.refresh_metadata_substrate(&vfs, &[gone]);
-        let db = host.raw_database();
-        let root_data = db.source_root_input(METADATA_SOURCE_ROOT).root(db);
-        assert!(root_data.file_set().path_for_file(&cat_file_id).is_none());
+            assert!(
+                root_data.file_set().path_for_file(&cat_file_id).is_none(),
+                "event_rel={event_rel}"
+            );
+        }
     }
 }
