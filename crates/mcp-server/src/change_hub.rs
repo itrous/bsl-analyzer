@@ -1512,10 +1512,13 @@ struct HubInner {
     /// dropped, so the hub thread must trigger a reconcile. Non-locking, so the
     /// callback never blocks.
     channel_overflow: AtomicBool,
-    /// Set when an arriving directory walk pruned an entry through an ephemeral
-    /// live-scope exclusion not yet reflected in `scope`, so removing or moving that
-    /// soft-exclusion link later notifies subscribers to rescan even after an early ack.
-    narrowed_soft_exclusion: AtomicBool,
+    /// Fast-path guard for `narrowed_subtrees`: true only while at least one arriving
+    /// subtree pruned by an ephemeral live-scope exclusion is still excluded on disk.
+    has_narrowed_subtrees: AtomicBool,
+    /// Paths pruned by an ephemeral live-scope exclusion that the published `scope` did
+    /// not exclude, so once any link in the exclusion chain is removed or moved and the
+    /// path re-enters live scope, subscribers are notified to rescan even after an early ack.
+    narrowed_subtrees: Mutex<std::collections::HashSet<PathBuf>>,
     /// Set when events were deferred across a disk transaction or dropped on
     /// overflow/rescan so the next `coverage_tick` reconciles watches and re-discovers
     /// symlink doors under standing recursive roots.
@@ -1632,31 +1635,26 @@ impl HubInner {
         Scope::from_targets_scoped(targets, &self.excluded, &self.user_excluded())
     }
 
-    /// Like [`Self::scope_from`], while keeping `[source].exclude` alias bindings for any
-    /// still-declared recursive root that is transiently absent on disk (without adding it
-    /// as a synthetic scan root or carving out soft exclusions).
-    fn scope_from_with_absent_aliases(
-        &self,
-        targets: &ResolvedTargets,
-        last_known_canonical: &HashMap<PathBuf, PathBuf>,
-    ) -> Scope {
-        let mut alias_pairs = Vec::new();
-        for target in targets.as_slice().iter().filter(|t| t.recursive) {
-            if !target.path.exists() {
-                if let Some(prev_canonical) = last_known_canonical.get(&target.path) {
-                    if *prev_canonical != target.path {
-                        alias_pairs.push((prev_canonical.clone(), target.path.clone()));
-                        alias_pairs.push((target.path.clone(), prev_canonical.clone()));
-                    }
-                }
-            }
+    /// Check whether any subtree previously pruned by an ephemeral live-scope exclusion
+    /// has re-entered live scope (for example after an exclusion symlink or intermediate
+    /// link in its chain was removed or renamed), clearing those entries and notifying
+    /// subscribed listeners to rescan.
+    fn check_reopened_narrowed_subtrees(&self, declared: &[WatchTarget]) -> bool {
+        if !self.has_narrowed_subtrees.load(Ordering::Acquire) || declared.is_empty() {
+            return false;
         }
-        let user_excluded = if alias_pairs.is_empty() {
-            self.user_excluded()
-        } else {
-            self.user_excluded().with_root_aliases(&alias_pairs)
+        let live_scope = self.scope_from(&ResolvedTargets::here(declared.to_vec()));
+        let reopened = {
+            let mut subtrees =
+                self.narrowed_subtrees.lock().unwrap_or_else(PoisonError::into_inner);
+            let before = subtrees.len();
+            subtrees.retain(|sub| live_scope.is_excluded(sub));
+            if subtrees.is_empty() {
+                self.has_narrowed_subtrees.store(false, Ordering::Release);
+            }
+            subtrees.len() < before
         };
-        Scope::from_targets_scoped(targets, &self.excluded, &user_excluded)
+        reopened && self.lock_acc().enter_rescan_for_listeners(DegradeReason::Rearmed)
     }
 
     fn user_excluded(&self) -> ExcludedPaths {
@@ -1743,22 +1741,13 @@ impl HubInner {
         let scope = self.scope();
         if matches!(
             event.kind,
-            EventKind::Remove(_) | EventKind::Modify(notify::event::ModifyKind::Name(_))
-        ) && self.narrowed_soft_exclusion.load(Ordering::Acquire)
-            && event.paths.iter().any(|path| {
-                self.excluded
-                    .iter()
-                    .any(|ex| path == ex || entry_arrival_path(path) == entry_arrival_path(ex))
-            })
+            EventKind::Create(_)
+                | EventKind::Remove(_)
+                | EventKind::Modify(notify::event::ModifyKind::Name(_))
+        ) && self.has_narrowed_subtrees.load(Ordering::Acquire)
         {
-            let still_narrowed = self.excluded.iter().any(|ex| {
-                let resolved = resolve_as_far_as_it_goes(ex);
-                resolved != entry_arrival_path(ex) && !scope.is_excluded(&resolved)
-            });
-            if !still_narrowed {
-                self.narrowed_soft_exclusion.store(false, Ordering::Release);
-            }
-            if self.lock_acc().enter_rescan_for_listeners(DegradeReason::Rearmed) {
+            let declared = self.accepted_declaration();
+            if self.check_reopened_narrowed_subtrees(&declared) {
                 rescan_moved_generation = true;
             }
         }
@@ -2098,7 +2087,7 @@ impl HubInner {
         match event.kind {
             EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_) => {
                 let mut records: Vec<(PathBuf, PathBuf, ChangeKind)> = Vec::new();
-                let mut pruned_beyond_published_scope = false;
+                let mut narrowed_paths: Vec<PathBuf> = Vec::new();
                 for path in &paths {
                     // A directory that just appeared needs two things bare recursive
                     // watching does not give reliably on Linux: files written into
@@ -2152,7 +2141,7 @@ impl HubInner {
                                     if !scope.is_excluded(path)
                                         && !scope.is_excluded(&resolved_path)
                                     {
-                                        pruned_beyond_published_scope = true;
+                                        narrowed_paths.push(resolved_path.clone());
                                     }
                                     pruned_soft_holes.push(entry_arrival_path(path));
                                 } else {
@@ -2168,7 +2157,7 @@ impl HubInner {
                                             published: &scope,
                                             live: live_scope,
                                             holes: &mut pruned_soft_holes,
-                                            narrowed: &mut pruned_beyond_published_scope,
+                                            narrowed: &mut narrowed_paths,
                                         }),
                                         scope.paths.exclusions(),
                                     );
@@ -2217,7 +2206,7 @@ impl HubInner {
                                                     published: &scope,
                                                     live: live_scope,
                                                     holes: &mut pruned_soft_holes,
-                                                    narrowed: &mut pruned_beyond_published_scope,
+                                                    narrowed: &mut narrowed_paths,
                                                 }),
                                                 scope.paths.exclusions(),
                                             );
@@ -2237,15 +2226,18 @@ impl HubInner {
                         records.push((canonical, path.clone(), kind));
                     }
                 }
-                if !records.is_empty() || pruned_beyond_published_scope {
-                    if pruned_beyond_published_scope {
-                        self.narrowed_soft_exclusion.store(true, Ordering::Release);
-                    }
+                if !narrowed_paths.is_empty() {
+                    let mut subtrees =
+                        self.narrowed_subtrees.lock().unwrap_or_else(PoisonError::into_inner);
+                    subtrees.extend(narrowed_paths.iter().cloned());
+                    self.has_narrowed_subtrees.store(true, Ordering::Release);
+                }
+                if !records.is_empty() || !narrowed_paths.is_empty() {
                     let mut acc = self.lock_acc();
                     for (canonical, raw, kind) in records {
                         acc.record(canonical, raw, kind);
                     }
-                    if pruned_beyond_published_scope {
+                    if !narrowed_paths.is_empty() {
                         acc.enter_rescan_for_listeners(DegradeReason::Rearmed);
                     }
                 }
@@ -2679,6 +2671,13 @@ fn path_passes_through(path: &Path, hole: &Path) -> bool {
     false
 }
 
+struct SoftHoleWalk<'a> {
+    published: &'a Scope,
+    live: &'a Scope,
+    holes: &'a mut Vec<PathBuf>,
+    narrowed: &'a mut Vec<PathBuf>,
+}
+
 /// [`collect_subtree_noting`], optionally recording any symlink-to-directory doors entered
 /// below `dir` so callers can arm them explicitly when `notify` does not follow symlinks.
 /// `ancestor_targets` holds resolved directories already traversed from the enclosing
@@ -2687,13 +2686,6 @@ fn path_passes_through(path: &Path, hole: &Path) -> bool {
 /// raw or resolved path lies in a soft excluded hole are pruned before entry and directory
 /// arrival paths are collected so callers can walk carved-out declared roots behind them
 /// independently.
-struct SoftHoleWalk<'a> {
-    published: &'a Scope,
-    live: &'a Scope,
-    holes: &'a mut Vec<PathBuf>,
-    narrowed: &'a mut bool,
-}
-
 fn collect_subtree_noting_doors(
     dir: &Path,
     records: &mut Vec<(PathBuf, PathBuf, ChangeKind)>,
@@ -2740,7 +2732,14 @@ fn collect_subtree_noting_doors(
                         if !soft.published.is_excluded(entry.path())
                             && !soft.published.is_excluded(&resolved)
                         {
-                            *soft.narrowed = true;
+                            let tracked = if soft.live.is_excluded(&resolved) {
+                                resolved.clone()
+                            } else {
+                                entry.path().to_path_buf()
+                            };
+                            if !soft.narrowed.contains(&tracked) {
+                                soft.narrowed.push(tracked);
+                            }
                         }
                         if is_dir && !soft.live.paths.exclusions().is_excluded(&resolved) {
                             let arrival = entry_arrival_path(entry.path());
@@ -2769,8 +2768,9 @@ fn collect_subtree_noting_doors(
                     if soft.live.is_excluded(&resolved) {
                         if !soft.published.is_excluded(entry.path())
                             && !soft.published.is_excluded(&resolved)
+                            && !soft.narrowed.contains(&resolved)
                         {
-                            *soft.narrowed = true;
+                            soft.narrowed.push(resolved.clone());
                         }
                         if is_dir && !soft.live.paths.exclusions().is_excluded(&resolved) {
                             let arrival = entry_arrival_path(entry.path());
@@ -3484,7 +3484,8 @@ impl HubInner {
             notifications: AtomicU64::new(0),
             watching: AtomicBool::new(false),
             channel_overflow: AtomicBool::new(false),
-            narrowed_soft_exclusion: AtomicBool::new(false),
+            has_narrowed_subtrees: AtomicBool::new(false),
+            narrowed_subtrees: Mutex::new(std::collections::HashSet::new()),
             watches_reconcile_needed: AtomicBool::new(false),
             watched_roots: Mutex::new(Vec::new()),
             // A starting value only; the hub thread re-derives it right before
@@ -6361,8 +6362,6 @@ fn run_hub_thread(
     // tree the watcher ended up on, so a retarget racing the arming pass would read as
     // agreement forever; taken before, the same race costs one extra re-arm.
     let mut snapshot = snapshot_of(&declared, &Snapshot::new());
-    let mut last_known_canonical: HashMap<PathBuf, PathBuf> = HashMap::new();
-    record_known_canonicals(&mut last_known_canonical, &declared, &snapshot);
     if let Some(before_arm) = before_arm {
         before_arm();
     }
@@ -6428,7 +6427,6 @@ fn run_hub_thread(
                 &mut armed,
                 &declared,
                 &mut snapshot,
-                &mut last_known_canonical,
                 &mut declared_needs_rearm,
             );
             due = Instant::now() + inner.tick_period;
@@ -6632,7 +6630,6 @@ fn run_hub_thread(
                     &mut armed,
                     &declared,
                     &snapshot,
-                    &last_known_canonical,
                     user_excluded,
                 );
                 let _ = ack.try_send(covered);
@@ -6669,7 +6666,6 @@ fn run_hub_thread(
                     &mut armed,
                     &mut declared,
                     &mut snapshot,
-                    &mut last_known_canonical,
                     targets,
                 );
                 // `try_send`, not `send`: the requester may have timed out and
@@ -6684,7 +6680,6 @@ fn run_hub_thread(
                     &mut armed,
                     &declared,
                     &mut snapshot,
-                    &mut last_known_canonical,
                     &mut declared_needs_rearm,
                 );
                 due = Instant::now() + inner.tick_period;
@@ -6703,26 +6698,12 @@ fn run_hub_thread(
 /// kept ancestor, so any per-target sequence has to rebuild the guarantees
 /// `apply_rearm` already provides by arming additions before removals and defensively
 /// re-watching everything it keeps.
-fn record_known_canonicals(
-    known: &mut HashMap<PathBuf, PathBuf>,
-    declared: &[WatchTarget],
-    snapshot: &Snapshot,
-) {
-    known.retain(|path, _| declared.iter().any(|t| t.recursive && t.path == *path));
-    for target in declared.iter().filter(|t| t.recursive) {
-        if let Some(Fingerprint::Present { canonical, .. }) = snapshot.get(&target.path) {
-            known.insert(target.path.clone(), canonical.clone());
-        }
-    }
-}
-
 fn coverage_tick(
     inner: &Arc<HubInner>,
     watcher: &mut Watch,
     armed: &mut Vec<ArmedTarget>,
     declared: &[WatchTarget],
     snapshot: &mut Snapshot,
-    last_known_canonical: &mut HashMap<PathBuf, PathBuf>,
     declared_needs_rearm: &mut bool,
 ) {
     let Ok(_disk_read) = inner.disk_gate.try_read() else { return };
@@ -6748,13 +6729,19 @@ fn coverage_tick(
             _ => None,
         }
     }
-    let absorbed_root_changed = declared.iter().any(|t| {
-        t.recursive
-            && canonical_of(current.get(&t.path))
-                .is_some_and(|now| canonical_of(snapshot.get(&t.path)) != Some(now))
-    });
+    let absorbed_carve_out_returned = !inner.excluded.is_empty() && {
+        let scope = inner.scope();
+        declared.iter().any(|t| {
+            t.recursive
+                && canonical_of(current.get(&t.path)).is_some_and(|now| {
+                    canonical_of(snapshot.get(&t.path)) != Some(now)
+                        && scope.is_excluded(now)
+                        && !scope.paths.exclusions().is_excluded(now)
+                })
+        })
+    };
     let moved = coverage_moved(declared, snapshot, &current)
-        || absorbed_root_changed
+        || absorbed_carve_out_returned
         || rename_invalidated
         || watches_reconcile
         || (doors_gone && unwatching_restarts_the_stream());
@@ -6765,23 +6752,19 @@ fn coverage_tick(
     // over a path that no longer exists. Nothing else drifts: when the check says the
     // cover did not move, every fingerprint inside it is equal by definition.
     *snapshot = current;
-    record_known_canonicals(last_known_canonical, declared, snapshot);
     if moved {
         // Already absolute, so placing them again cannot move them; going through the
         // one constructor keeps that the only way a target reaches the watcher.
-        apply_rearm(
-            inner,
-            watcher,
-            armed,
-            ResolvedTargets::here(declared.to_vec()),
-            last_known_canonical,
-        );
+        apply_rearm(inner, watcher, armed, ResolvedTargets::here(declared.to_vec()));
         // Counted AFTER the watch is in place, for the same reason as the tick below:
         // a test that waits for this counter and then makes a one-shot change would
         // otherwise make it inside the window where the new target is not armed yet.
         inner.rearms.fetch_add(1, Ordering::Relaxed);
     } else {
         retry_blind_targets(inner, watcher, armed, declared, snapshot);
+    }
+    if inner.check_reopened_narrowed_subtrees(declared) {
+        inner.notify();
     }
     refresh_blind_targets(inner, declared, snapshot, armed);
     // Counted LAST, after every effect above is visible: a test that waits for this
@@ -6861,7 +6844,6 @@ fn apply_declaration(
     armed: &mut Vec<ArmedTarget>,
     declared: &mut Vec<WatchTarget>,
     snapshot: &mut Snapshot,
-    last_known_canonical: &mut HashMap<PathBuf, PathBuf>,
     targets: Vec<WatchTarget>,
 ) -> bool {
     let resolved = ResolvedTargets::here(targets);
@@ -6883,12 +6865,11 @@ fn apply_declaration(
         || cover_differs_from_armed(&cover_from_snapshot(&next, &current), armed);
     *snapshot = current;
     *declared = next;
-    record_known_canonicals(last_known_canonical, declared, snapshot);
-    inner.set_scope(inner.scope_from_with_absent_aliases(&resolved, last_known_canonical));
+    inner.set_scope(inner.scope_from(&resolved));
     if moved {
         // Denies coverage on an unplaced target itself, so the branch below is the only
         // one left without that report.
-        apply_rearm(inner, watcher, armed, resolved, last_known_canonical);
+        apply_rearm(inner, watcher, armed, resolved);
         inner.rearms.fetch_add(1, Ordering::Relaxed);
     } else {
         if !resolved.is_complete() || !declared_coverage(declared, true, armed) {
@@ -6984,13 +6965,12 @@ fn apply_rescope(
     armed: &mut Vec<ArmedTarget>,
     declared: &[WatchTarget],
     snapshot: &Snapshot,
-    last_known_canonical: &HashMap<PathBuf, PathBuf>,
     user_excluded: ExcludedPaths,
 ) -> bool {
     *inner.user_excluded.write().unwrap_or_else(PoisonError::into_inner) = user_excluded;
     let resolved = ResolvedTargets::here(declared.to_vec());
     let placed = resolved.is_complete();
-    let scope = inner.scope_from_with_absent_aliases(&resolved, last_known_canonical);
+    let scope = inner.scope_from(&resolved);
     inner.set_scope(scope.clone());
     for entry in armed.iter() {
         if let Err(error) = watcher.disarm(&entry.target().path) {
@@ -7505,7 +7485,6 @@ fn apply_rearm(
     watcher: &mut Watch,
     armed: &mut Vec<ArmedTarget>,
     new_targets: ResolvedTargets,
-    last_known_canonical: &HashMap<PathBuf, PathBuf>,
 ) -> bool {
     // Scope follows the DESIRED set, before de-duplication: a target absorbed by a
     // recursive ancestor is still part of what the hub watches for.
@@ -7522,7 +7501,7 @@ fn apply_rearm(
     // Taken once and used twice: the scope the events are filtered by, and the same
     // question asked of the watches no declaration names — a door is kept exactly while
     // the new declaration still leads to it.
-    let scope = inner.scope_from_with_absent_aliases(&new_targets, last_known_canonical);
+    let scope = inner.scope_from(&new_targets);
     inner.set_scope(scope.clone());
     let declared_targets = new_targets.as_slice().to_vec();
     let desired = dedup_targets(new_targets.into_inner());
@@ -16496,9 +16475,64 @@ mod tests {
         ));
         assert!(
             !h18.materialize(c18).entries.iter().any(|e| e.canonical == f18),
-            "transient absence of an absorbed alias across a re-arm must keep its user exclusions"
+            "transient absence of an absorbed alias across a tick must keep its user exclusions"
         );
         h18.shutdown();
+
+        // Case 19: removing an intermediate symlink in a narrowing soft-exclusion chain
+        // (`target -> bridge -> src/incoming`) after an early ack — as well as removing an
+        // unrelated exclusion (`node_modules`) while `target` is still active — must request
+        // a rescan when the narrowed subtree actually re-enters live scope.
+        let (_t19, w19) = resolved_tempdir();
+        let src19 = w19.join("src");
+        let i19 = src19.join("incoming");
+        let bridge19 = w19.join("bridge");
+        let k19 = w19.join("target");
+        let n19 = w19.join("node_modules");
+        let f19 = i19.join("M.bsl");
+        std::fs::create_dir(&src19).unwrap();
+        std::fs::create_dir(&n19).unwrap();
+        std::os::unix::fs::symlink(&i19, &bridge19).unwrap();
+        std::os::unix::fs::symlink(&bridge19, &k19).unwrap();
+        let h19 = WorkspaceChangeHub::start_manual(
+            vec![
+                WatchTarget::recursive(src19.clone()),
+                WatchTarget { path: w19.clone(), recursive: false },
+            ],
+            vec![k19.clone(), n19.clone()],
+            ExcludedPaths::default(),
+        );
+        let c19 = h19.drain(h19.subscribe()).cursor;
+        std::fs::create_dir(&i19).unwrap();
+        std::fs::write(&f19, "x").unwrap();
+        h19.inner.ingest_event(Ok(Event::new(EventKind::Modify(notify::event::ModifyKind::Name(
+            notify::event::RenameMode::To,
+        )))
+        .add_path(i19)));
+        let first19 = h19.materialize(c19);
+        assert!(first19.rescan_required);
+        let roots19 = [src19];
+        let holes19 = [k19];
+        assert!(project_model::SourceSet::scan_excluding(&roots19, &holes19).files.is_empty());
+        h19.acknowledge(&first19);
+        let t19 = ResolvedTargets::here(h19.inner.accepted_declaration());
+        h19.inner.set_scope(h19.inner.scope_from(&t19));
+        std::fs::remove_dir(&n19).unwrap();
+        h19.inner
+            .ingest_event(Ok(
+                Event::new(EventKind::Remove(notify::event::RemoveKind::Folder)).add_path(n19)
+            ));
+        h19.drain(c19);
+        std::fs::remove_file(&bridge19).unwrap();
+        h19.inner.ingest_event(Ok(
+            Event::new(EventKind::Remove(notify::event::RemoveKind::Any)).add_path(bridge19)
+        ));
+        assert_eq!(project_model::SourceSet::scan_excluding(&roots19, &holes19).files.len(), 1);
+        let b19 = h19.materialize(c19);
+        assert!(
+            b19.rescan_required || b19.entries.iter().any(|e| e.canonical == f19),
+            "breaking an intermediate link in a narrowing soft-exclusion chain must request rescan"
+        );
     }
 
     #[cfg(unix)]
