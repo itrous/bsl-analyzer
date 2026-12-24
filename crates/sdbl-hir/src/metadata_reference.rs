@@ -307,6 +307,122 @@ mod tests {
     }
 
     #[test]
+    fn defined_type_characteristic_value_and_composite_dag_do_not_falsely_resolve_or_blow_up() {
+        use bsl_metadata::{
+            Attribute, AttributeType, DefinedType, MetadataObject, MetadataResolver,
+            QueryMetadataResolver, Register, Uuid,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        // CharacteristicValue through DefinedType must not bind to the chart's own attributes.
+        let mut cfg = (*typed_configuration()).clone();
+        cfg.add_defined_type(
+            DefinedType::builder()
+                .uuid(Uuid::from_u128(2))
+                .name("PropValue")
+                .underlying_type(AttributeType::CharacteristicValue { name: "Props".into() })
+                .build(),
+        );
+        let mut props = MetadataObject::new(MdoType::ChartOfCharacteristicTypes, "Props");
+        props.add_attribute(Attribute {
+            name: "Caption".into(),
+            name_en: None,
+            attr_type: AttributeType::Boolean,
+        });
+        cfg.add_metadata_object(props);
+        let mut doc = MetadataObject::new(MdoType::Document, "Bills");
+        doc.add_attribute(Attribute {
+            name: "Prop".into(),
+            name_en: None,
+            attr_type: AttributeType::DefinedType { name: "PropValue".into() },
+        });
+        cfg.add_metadata_object(doc);
+        let cfg = Arc::new(cfg);
+        for query in [
+            "SELECT CAST(&D AS Document.Bills).Prop.Caption AS A FROM Catalog.Customers AS C",
+            "SELECT (CAST(&D AS Document.Bills).Prop).Caption AS A FROM Catalog.Customers AS C",
+            "SELECT B.Prop.Caption AS A FROM Document.Bills AS B",
+        ] {
+            let lowered = crate::lower_sdbl_to_hir(&parser::parse_sdbl(query), Some(cfg.clone()));
+            let members: Vec<_> = lowered
+                .source_map
+                .metadata_references()
+                .iter()
+                .filter_map(|found| {
+                    let member = found.members.last()?;
+                    Some((
+                        format!("{}.{}.{}", found.owner_name, member.kind, member.name),
+                        &query[found.range],
+                    ))
+                })
+                .collect();
+            let issues: Vec<_> = lowered
+                .source_map
+                .metadata_reference_issues()
+                .iter()
+                .map(|issue| &query[issue.range])
+                .collect();
+            assert_eq!(members, [("Bills.Attribute.Prop".to_string(), "Prop")], "{query}");
+            assert_eq!(issues, ["Caption"], "{query}");
+        }
+
+        // Composite DefinedType DAG stops at the first composite without expanding branches.
+        #[derive(Debug)]
+        struct CountingDagResolver {
+            calls: AtomicUsize,
+            doc: Arc<MetadataObject>,
+        }
+        impl MetadataResolver for CountingDagResolver {
+            fn resolve_defined_type(&self, name: &str) -> Option<AttributeType> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                let idx: usize = name.strip_prefix('D')?.parse().ok()?;
+                if idx < 19 {
+                    Some(AttributeType::Composite {
+                        types: vec![
+                            AttributeType::DefinedType { name: format!("D{}", idx + 1) },
+                            AttributeType::DefinedType { name: format!("D{}", idx + 2) },
+                        ],
+                    })
+                } else {
+                    Some(AttributeType::Boolean)
+                }
+            }
+        }
+        impl QueryMetadataResolver for CountingDagResolver {
+            fn resolve_metadata_object(
+                &self,
+                mdo_type: MdoType,
+                name: &str,
+            ) -> Option<Arc<MetadataObject>> {
+                (mdo_type == MdoType::Document && name == "Bills").then(|| self.doc.clone())
+            }
+            fn resolve_register(&self, _: MdoType, _: &str) -> Option<Arc<Register>> {
+                None
+            }
+        }
+        let mut dag_doc = MetadataObject::new(MdoType::Document, "Bills");
+        dag_doc.add_attribute(Attribute {
+            name: "Field".into(),
+            name_en: None,
+            attr_type: AttributeType::DefinedType { name: "D0".into() },
+        });
+        let resolver = CountingDagResolver { calls: AtomicUsize::new(0), doc: Arc::new(dag_doc) };
+        let query =
+            "SELECT (CAST(&D AS Document.Bills)).Field.Caption AS A FROM Catalog.Customers AS C";
+        let lowered =
+            crate::lower_sdbl_to_hir_with_resolver(&parser::parse_sdbl(query), Some(&resolver));
+        assert_eq!(resolver.calls.load(Ordering::Relaxed), 1);
+        let issues: Vec<_> = lowered
+            .source_map
+            .metadata_reference_issues()
+            .iter()
+            .map(|issue| &query[issue.range])
+            .collect();
+        assert_eq!(issues, ["Caption"]);
+    }
+
+    #[test]
     fn implicit_physical_table_alias_resolves_select_and_where() {
         let query = "SELECT Partners.Caption FROM Catalog.Partners WHERE partners.Caption = \"x\"";
         let lowered = crate::lower_sdbl_to_hir(&parser::parse_sdbl(query), Some(configuration()));

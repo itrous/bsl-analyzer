@@ -145,16 +145,36 @@ impl Scope<'_> {
     }
 
     fn resolve_member_hop_type(&self, ty: &SdblType) -> SdblType {
-        let mut current = match ty {
-            SdblType::DefinedType { .. } => {
-                ty.clone().resolve_defined_types(self.metadata.as_ref().map(|m| m.resolver()))
-            }
-            _ => return ty.clone(),
+        let SdblType::DefinedType { name, .. } = ty else {
+            return ty.clone();
         };
-        while let SdblType::DefinedType { underlying_type: Some(inner), .. } = current {
-            current = *inner;
+        let Some(metadata) = self.metadata.as_ref() else {
+            return SdblType::Unknown;
+        };
+        let resolver = metadata.resolver();
+        let mut visited = std::collections::HashSet::new();
+        let mut current = bsl_metadata::resolve_defined_type_terminal(resolver, name, &mut visited);
+        // Unwrap only single-arm composites; multi-arm composites cannot prove a single owner
+        // and must stop immediately rather than expanding shared DAG branches.
+        while let Some(bsl_metadata::AttributeType::Composite { mut types }) = current {
+            if types.len() != 1 {
+                return SdblType::Unknown;
+            }
+            current = match types.pop().unwrap() {
+                bsl_metadata::AttributeType::DefinedType { name } => {
+                    bsl_metadata::resolve_defined_type_terminal(resolver, &name, &mut visited)
+                }
+                other => Some(other),
+            };
         }
-        current
+        match current {
+            // Only an explicit object Ref proves a single owner; CharacteristicValue is an open
+            // value type, not a reference to the chart of characteristic types itself.
+            Some(bsl_metadata::AttributeType::Ref { mdo_type, name }) => {
+                SdblType::Ref(MdoRef::new(mdo_type, name))
+            }
+            _ => SdblType::Unknown,
+        }
     }
 
     /// `first_fields` are the fields the first name is looked up in; `source` is the table they

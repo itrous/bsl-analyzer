@@ -122,7 +122,9 @@ fn visit_query(
                 continue;
             }
             if let ExprHir::ColumnRef { parts, range, .. } = &field.expr {
-                if field.raw_name_range.is_none_or(|raw| range.contains_range(raw)) {
+                let is_plain_column = *range == field.diagnostic_range
+                    && field.raw_name_range.is_some_and(|raw| raw.end() == range.end());
+                if is_plain_column {
                     let Some(name) = parts.last() else { continue };
                     if !crate::rename::is_valid_identifier(name.as_str()) {
                         if inputs
@@ -139,6 +141,14 @@ fn visit_query(
                     }) {
                         policy.preserve_aliases.push((*reference, name.to_string()));
                     }
+                    continue;
+                }
+                if defines_output_names
+                    && inputs.changed_references.iter().any(|reference| {
+                        reference.end() == range.end() && range.contains_range(*reference)
+                    })
+                {
+                    policy.incomplete.push(field.range);
                     continue;
                 }
             }

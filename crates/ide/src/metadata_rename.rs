@@ -1533,6 +1533,45 @@ mod tests {
                 .any(|issue| issue.kind == MetadataPreviewIssueKind::QueryOutputContract),
             "{preview:#?}"
         );
+
+        // Parenthesized column ref `(P.Caption)` and nested tabular section `P.Rows.(Caption)`
+        // must not splice `AS` inside parens or miss renaming the tabular section output name.
+        let parens_source = "Процедура Тест()\n Q = Новый Запрос(\"SELECT (P.Caption) FROM Catalog.Partners AS P\");\nКонецПроцедуры\n";
+        let db = database_with_enum(parens_source);
+        let preview = metadata_rename_preview(&db, BASE, &target(), "Heading", 64).unwrap();
+        assert!(
+            preview
+                .issues
+                .iter()
+                .any(|issue| issue.kind == MetadataPreviewIssueKind::QueryOutputContract),
+            "{preview:#?}"
+        );
+        assert!(preview.edits.iter().all(|edit| !edit.new_text.contains("AS ")), "{preview:#?}");
+
+        let nested_ts_source = "Процедура Тест()\n Q = Новый Запрос(\"SELECT P.Ref.Rows.(Caption) FROM Catalog.Partners AS P\");\nКонецПроцедуры\n";
+        let mut db = database_with_enum(nested_ts_source);
+        let xml = db.file_text(DECLARATION).replace(
+            "</ChildObjects>",
+            "<TabularSection uuid='00000000-0000-0000-0003-000000000001'><Properties><Name>Rows</Name></Properties><ChildObjects><Attribute uuid='00000000-0000-0000-0004-000000000001'><Properties><Name>Caption</Name><Type><v8:Type>xs:string</v8:Type></Type></Properties></Attribute></ChildObjects></TabularSection></ChildObjects>",
+        );
+        db.set_file_text(DECLARATION, &xml);
+        let rows_path = MetadataSymbolPath {
+            owner_kind: MdoType::Catalog,
+            owner_name: Name::new("Partners"),
+            members: vec![DeclarationSegment {
+                kind: "TabularSection".into(),
+                name: "Rows".into(),
+            }],
+        };
+        let preview = metadata_rename_preview(&db, BASE, &rows_path, "Lines", 64).unwrap();
+        assert!(
+            preview
+                .issues
+                .iter()
+                .any(|issue| issue.kind == MetadataPreviewIssueKind::QueryOutputContract),
+            "{preview:#?}"
+        );
+        assert!(preview.edits.iter().all(|edit| !edit.new_text.contains("AS ")), "{preview:#?}");
     }
 
     #[test]
