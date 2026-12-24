@@ -256,9 +256,16 @@ struct PathWalk {
     require_known_on_every_path: bool,
     /// Call bindings by callee expression, also used while proving earlier calls harmless.
     call_bindings: FxHashMap<ExprId, usize>,
+    /// Continue across incomplete/uninferred definitions so partial reaching types can still
+    /// prove a mismatch against a stale sequential type.
+    allow_partial: bool,
     /// Set when an intermediate receiver inside a member or call chain had reaching types
     /// that disagreed with the type recorded during the sequential walk.
     stale_receiver_disagreed: bool,
+    /// Set when a reaching assignment's RHS has not been inferred yet (e.g. a loop back-edge).
+    saw_uninferred_write: bool,
+    /// Set when a reaching definition could not be traced precisely (opaque or unmodeled RHS).
+    saw_opaque: bool,
 }
 
 /// What a definition reaching a read takes its value from.
@@ -5725,11 +5732,22 @@ impl<'db> InferenceContext<'db> {
         let own_defs = (!hir_def::body::events::has_unresolved_jump(&self.body))
             .then(|| self.executable_reaching_defs())
             .flatten();
-        let mut walk = PathWalk { inferred_leaves: true, own_defs, ..PathWalk::default() };
+        let mut walk = PathWalk {
+            inferred_leaves: true,
+            own_defs,
+            allow_partial: true,
+            ..PathWalk::default()
+        };
         match self.types_on_every_path(receiver_expr, &mut walk) {
             Some(types) => {
-                if types.iter().any(|ty| vouches_alone(*ty)) {
+                if walk.stale_receiver_disagreed
+                    || walk.saw_uninferred_write
+                    || types.iter().any(|ty| vouches_alone(*ty))
+                {
                     return true;
+                }
+                if walk.saw_opaque {
+                    return false;
                 }
                 let mut wildcard_reaches = false;
                 let every_path_unprovable = !types.is_empty()
@@ -5744,9 +5762,9 @@ impl<'db> InferenceContext<'db> {
                 every_path_unprovable && wildcard_reaches
             }
             // Only suppress on `None` when the walk proved that an intermediate local in a
-            // chain disagreed with the sequential walk's stale type — never when the walk
-            // simply could not inspect an expression form such as a ternary or a parameter.
-            None => walk.stale_receiver_disagreed,
+            // chain disagreed with the sequential walk's stale type or encountered a loop
+            // back-edge whose RHS has not been inferred yet.
+            None => walk.stale_receiver_disagreed || walk.saw_uninferred_write,
         }
     }
 
@@ -6700,6 +6718,11 @@ impl<'db> InferenceContext<'db> {
             Expr::Literal(_) | Expr::New { .. } | Expr::Array(_) if walk.inferred_leaves => {
                 Some(vec![self.expr_types.get(&expr).copied()?])
             }
+            Expr::Ternary { then_expr, else_expr, .. } if walk.inferred_leaves => {
+                through_receiver(then_expr, walk)?;
+                through_receiver(else_expr, walk)?;
+                Some(vec![self.expr_types.get(&expr).copied()?])
+            }
             Expr::Path(name) => {
                 if let Some(known) = walk.resolved.get(&expr) {
                     return known.clone();
@@ -6822,19 +6845,49 @@ impl<'db> InferenceContext<'db> {
         for source in sources {
             match *source {
                 DefinitionSource::Value(value) => {
-                    types.extend(self.types_on_every_path(value, walk)?);
+                    if walk.allow_partial && !self.expr_types.contains_key(&value) {
+                        walk.saw_uninferred_write = true;
+                        continue;
+                    }
+                    match self.types_on_every_path(value, walk) {
+                        Some(sub) => types.extend(sub),
+                        None if walk.allow_partial => {
+                            walk.saw_opaque = true;
+                            if let Some(ty) = self.expr_types.get(&value).copied() {
+                                types.push(ty);
+                            }
+                        }
+                        None => return None,
+                    }
                 }
                 DefinitionSource::LoopElement(collection) => {
-                    for collection_ty in self.types_on_every_path(collection, walk)? {
-                        let element = crate::iteration_lookup::resolve_iter_element_ty(
+                    let Some(collection_types) = self.types_on_every_path(collection, walk) else {
+                        if walk.allow_partial {
+                            walk.saw_opaque = true;
+                            continue;
+                        }
+                        return None;
+                    };
+                    for collection_ty in collection_types {
+                        match crate::iteration_lookup::resolve_iter_element_ty(
                             self.db,
                             collection_ty,
                         )
-                        .filter(|ty| !self.is_unknown(*ty))?;
-                        types.push(element);
+                        .filter(|ty| !self.is_unknown(*ty))
+                        {
+                            Some(element) => types.push(element),
+                            None if walk.allow_partial => walk.saw_opaque = true,
+                            None => return None,
+                        }
                     }
                 }
-                DefinitionSource::Opaque => return None,
+                DefinitionSource::Opaque => {
+                    if walk.allow_partial {
+                        walk.saw_opaque = true;
+                    } else {
+                        return None;
+                    }
+                }
             }
         }
         let mut seen = FxHashSet::default();

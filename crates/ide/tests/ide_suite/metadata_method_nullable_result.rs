@@ -143,6 +143,30 @@ fn chain_off_local_with_ternary_rhs_still_reports_unresolved_method() {
 }
 
 #[test]
+fn stale_receiver_in_ternary_and_while_loop_back_edge_does_not_report_false_miss() {
+    let found = unresolved_members(
+        r#"Процедура Тест(Флаг, Выбор, Граница) Экспорт
+	Источник = ?(Выбор, Документы.Документ1.НайтиПоНомеру("1"), Документы.Документ1.НайтиПоНомеру("2"));
+	Если Флаг Тогда
+		Источник = Справочники.Справочник1.ПустаяСсылка();
+	Иначе
+		Источник.ПолучитьОбъект().УстановитьНовыйНомер();
+	КонецЕсли;
+	Текущий = Документы.Документ1.НайтиПоНомеру("1");
+	Если Флаг Тогда
+		Текущий = Справочники.Справочник1.ПустаяСсылка();
+	Иначе
+		Пока Текущий.ПолучитьОбъект().МоментВремени() < Граница Цикл
+			Текущий = Документы.Документ1.НайтиПоНомеру("2");
+		КонецЦикла;
+	КонецЕсли;
+КонецПроцедуры
+"#,
+    );
+    assert!(found.is_empty(), "stale sibling-branch type must not fire: {found:?}");
+}
+
+#[test]
 fn inference_and_navigation_agree_on_user_method_through_nullable_object() {
     let config =
         PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../bsl-metadata/fixtures/designer"));
