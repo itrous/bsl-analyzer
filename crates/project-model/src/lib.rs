@@ -2056,20 +2056,16 @@ impl Project {
                 excluded |= configuration_xml_in(&path).is_some();
                 continue;
             }
-            if configuration_xml_in_tree(&path, &scoped).is_none() {
+            let Some(desc_path) = configuration_xml_in_tree(&path, &scoped) else {
                 continue;
-            }
+            };
             if configuration_kind_in(&path, &scoped) == ConfigurationKind::Extension {
                 extension = extension.or(Some(path));
                 continue;
             }
             tracing::info!(?path, pattern, "found configuration using common pattern");
             let mut dirs = vec![path.clone()];
-            if let Some(desc) =
-                bsl_metadata::source_layout::configuration_descriptor_in(&path, &scoped)
-            {
-                push_descriptor_ancestors(&mut dirs, &path, &desc.path);
-            }
+            push_descriptor_ancestors(&mut dirs, &path, &desc_path);
             return Ok(found(path, dirs));
         }
 

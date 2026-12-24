@@ -2654,7 +2654,7 @@ fn collect_subtree_noting_doors(
             if need_cycle || soft_holes.is_some() {
                 let resolved = if is_dir || is_symlink {
                     let resolved = resolve_as_far_as_it_goes(entry.path());
-                    if is_dir && !is_symlink {
+                    if (is_dir && !is_symlink) || (is_symlink && !is_dir) {
                         resolved_dirs
                             .borrow_mut()
                             .insert(entry.path().to_path_buf(), resolved.clone());
@@ -2718,7 +2718,10 @@ fn collect_subtree_noting_doors(
         }
         let file = entry.path();
         let canonical = if entry.path_is_symlink() {
-            let resolved = resolve_as_far_as_it_goes(file);
+            let resolved = resolved_dirs
+                .borrow_mut()
+                .remove(file)
+                .unwrap_or_else(|| resolve_as_far_as_it_goes(file));
             // The role has to hold for BOTH spellings — the second half of the walk's rule,
             // and inseparable from the first. A link named `Alias.txt` onto a `Target.bsl`
             // resolves to a key the walk of the TARGET's root does list, but this walk was

@@ -216,7 +216,7 @@ impl WatchState {
                 // `!path.exists()`, which conflates `NotFound` with `PermissionDenied`.
                 // Probe disk directly so only a provably absent path counts as `Gone`.
                 if fs::metadata(&target)
-                    .is_err_and(|io_err| io_err.kind() == std::io::ErrorKind::NotFound)
+                    .is_err_and(|io_err| NotifyActor::is_not_found_or_eloop(&io_err))
                 {
                     WatchRecordResult::Gone
                 } else {
@@ -2610,7 +2610,7 @@ impl NotifyActor {
                 }
                 Err(err) => {
                     #[cfg(target_os = "macos")]
-                    if err.kind() != std::io::ErrorKind::NotFound {
+                    if !Self::is_not_found_or_eloop(&err) {
                         self.queue_pending_macos_path(path.to_path_buf());
                     }
                     #[cfg(not(target_os = "macos"))]
