@@ -38,6 +38,7 @@ pub use stdx::path_exclusion::ResolvedDirs;
 pub struct Spellings {
     declared: PathBuf,
     canonical: PathBuf,
+    resolved: bool,
 }
 
 impl Spellings {
@@ -46,9 +47,13 @@ impl Spellings {
     /// falling back to the declared spelling keeps such a path decidable instead of
     /// dropping it.
     pub fn of(path: &Path) -> Self {
-        Self {
-            declared: path.to_path_buf(),
-            canonical: path.canonicalize().unwrap_or_else(|_| path.to_path_buf()),
+        match path.canonicalize() {
+            Ok(canonical) => Self { declared: path.to_path_buf(), canonical, resolved: true },
+            Err(_) => Self {
+                declared: path.to_path_buf(),
+                canonical: path.to_path_buf(),
+                resolved: false,
+            },
         }
     }
 
@@ -58,6 +63,12 @@ impl Spellings {
 
     pub fn canonical(&self) -> &Path {
         &self.canonical
+    }
+
+    /// Whether [`Self::of`] resolved `declared` on disk via canonicalization rather than
+    /// falling back to the declared spelling.
+    pub fn is_resolved(&self) -> bool {
+        self.resolved
     }
 
     /// Whether `path` lies at or under this directory, under either spelling.
@@ -209,6 +220,16 @@ impl PathScope {
     /// The user's hard exclusions, as this scope matches them.
     pub fn exclusions(&self) -> &ExcludedPaths {
         &self.excluded
+    }
+
+    /// The resolved spellings of the roots captured when this scope was constructed.
+    pub fn root_spellings(&self) -> &[Spellings] {
+        &self.roots
+    }
+
+    /// The resolved spellings of the soft holes captured when this scope was constructed.
+    pub fn hole_spellings(&self) -> impl Iterator<Item = &Spellings> {
+        self.holes.iter().map(|hole| &hole.named)
     }
 
     /// A hole that swallows a whole root, if there is one, as `(hole, root)` in the

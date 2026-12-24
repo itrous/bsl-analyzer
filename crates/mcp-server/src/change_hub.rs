@@ -1607,66 +1607,98 @@ impl HubInner {
         *self.declared_published.lock().unwrap_or_else(PoisonError::into_inner) = declared.to_vec();
     }
 
-    /// Build and publish `scope` from `targets`, and synchronize `known_root_targets` with
-    /// the same disk state so [`Self::refresh_scope`] never drifts from re-arm or rescope
-    /// passes.
+    /// Build and publish `scope` from `targets`, preserving last-known carve-outs and
+    /// `[source].exclude` alias bindings for any still-declared recursive root that is
+    /// transiently absent on disk, and updating `known_root_targets` strictly from the
+    /// spellings captured inside the newly built `Scope` (no second disk snapshot).
     fn publish_scope(&self, targets: &ResolvedTargets) -> Scope {
-        let scope = self.scope_from(targets);
-        self.set_scope(scope.clone());
         let mut known = self.known_root_targets.lock().unwrap_or_else(PoisonError::into_inner);
-        known.clear();
-        for target in targets.as_slice().iter().filter(|t| t.recursive) {
-            if target.path.exists() {
-                known.insert(target.path.clone(), resolve_as_far_as_it_goes(&target.path));
-            }
-        }
-        scope
-    }
+        let declared_recursive: std::collections::HashSet<&Path> =
+            targets.as_slice().iter().filter(|t| t.recursive).map(|t| t.path.as_path()).collect();
+        known.retain(|path, _| declared_recursive.contains(path.as_path()));
+        let declared_recursive_count = targets.as_slice().iter().filter(|t| t.recursive).count();
 
-    /// Refresh `scope` when at least one declared recursive root now resolves to a
-    /// different existing path on disk than last observed (for example, an alias whose
-    /// target inside an excluded cache just arrived), while preserving last-known
-    /// carve-outs and `[source].exclude` alias bindings for any sibling root that is
-    /// transiently absent.
-    fn refresh_scope(&self, declared: &[WatchTarget]) -> Option<Scope> {
-        let mut changed = false;
-        let mut extra = Vec::new();
-        let mut alias_pairs = Vec::new();
-        {
-            let mut known = self.known_root_targets.lock().unwrap_or_else(PoisonError::into_inner);
-            for target in declared.iter().filter(|t| t.recursive) {
-                if target.path.exists() {
-                    let resolved = resolve_as_far_as_it_goes(&target.path);
-                    if known.get(&target.path) != Some(&resolved) {
-                        known.insert(target.path.clone(), resolved);
-                        changed = true;
-                    }
-                } else if let Some(previous) = known.get(&target.path) {
-                    extra.push(WatchTarget::recursive(previous.clone()));
-                    if *previous != target.path {
-                        alias_pairs.push((previous.clone(), target.path.clone()));
-                        alias_pairs.push((target.path.clone(), previous.clone()));
+        let build_with_absent = |absent_overrides: &[(PathBuf, PathBuf)]| -> Scope {
+            if absent_overrides.is_empty() {
+                return self.scope_from(targets);
+            }
+            let mut combined = targets.as_slice().to_vec();
+            let mut alias_pairs = Vec::new();
+            for (declared_path, previous) in absent_overrides {
+                combined.push(WatchTarget::recursive(previous.clone()));
+                if previous != declared_path {
+                    alias_pairs.push((previous.clone(), declared_path.clone()));
+                    alias_pairs.push((declared_path.clone(), previous.clone()));
+                }
+            }
+            let user_excluded = if alias_pairs.is_empty() {
+                self.user_excluded()
+            } else {
+                self.user_excluded().with_root_aliases(&alias_pairs)
+            };
+            Scope::from_targets_scoped(
+                &ResolvedTargets::here(combined),
+                &self.excluded,
+                &user_excluded,
+            )
+        };
+
+        let mut absent_overrides: Vec<(PathBuf, PathBuf)> = targets
+            .as_slice()
+            .iter()
+            .filter(|t| t.recursive)
+            .filter_map(|t| {
+                let previous = known.get(&t.path)?;
+                (!Spellings::of(&t.path).is_resolved()).then(|| (t.path.clone(), previous.clone()))
+            })
+            .collect();
+        let mut scope = build_with_absent(&absent_overrides);
+        let mut missing_in_scope = false;
+        for spelling in scope.paths.root_spellings().iter().take(declared_recursive_count) {
+            if !spelling.is_resolved() {
+                if let Some(previous) = known.get(spelling.declared()) {
+                    if !absent_overrides.iter().any(|(d, _)| d == spelling.declared()) {
+                        absent_overrides
+                            .push((spelling.declared().to_path_buf(), previous.clone()));
+                        missing_in_scope = true;
                     }
                 }
             }
         }
-        if !changed {
+        if missing_in_scope {
+            scope = build_with_absent(&absent_overrides);
+        }
+        for spelling in scope.paths.root_spellings().iter().take(declared_recursive_count) {
+            if spelling.is_resolved() {
+                known.insert(spelling.declared().to_path_buf(), spelling.canonical().to_path_buf());
+            }
+        }
+        self.set_scope(scope.clone());
+        scope
+    }
+
+    /// Refresh `scope` when a soft exclusion or a declared recursive root now resolves
+    /// differently on disk than captured in `current_scope` / `known_root_targets`, while
+    /// keeping last-known carve-outs and `[source].exclude` alias bindings for any
+    /// transiently absent sibling root.
+    fn refresh_scope(&self, declared: &[WatchTarget], current_scope: &Scope) -> Option<Scope> {
+        let excluded_changed = self
+            .excluded
+            .iter()
+            .zip(current_scope.paths.hole_spellings())
+            .any(|(ex, recorded)| Spellings::of(ex) != *recorded);
+        let roots_changed = !excluded_changed && {
+            let known = self.known_root_targets.lock().unwrap_or_else(PoisonError::into_inner);
+            declared.iter().filter(|t| t.recursive).any(|target| {
+                let live = Spellings::of(&target.path);
+                live.is_resolved()
+                    && known.get(&target.path).map(PathBuf::as_path) != Some(live.canonical())
+            })
+        };
+        if !excluded_changed && !roots_changed {
             return None;
         }
-        let mut combined = declared.to_vec();
-        combined.extend(extra);
-        let user_excluded = if alias_pairs.is_empty() {
-            self.user_excluded()
-        } else {
-            self.user_excluded().with_root_aliases(&alias_pairs)
-        };
-        let fresh = Scope::from_targets_scoped(
-            &ResolvedTargets::here(combined),
-            &self.excluded,
-            &user_excluded,
-        );
-        self.set_scope(fresh.clone());
-        Some(fresh)
+        Some(self.publish_scope(&ResolvedTargets::here(declared.to_vec())))
     }
 
     /// Record (or clear) the moment from which an observation is owed but not yet made.
@@ -1781,7 +1813,7 @@ impl HubInner {
         {
             let declared = self.accepted_declaration();
             if !declared.is_empty() {
-                if let Some(fresh) = self.refresh_scope(&declared) {
+                if let Some(fresh) = self.refresh_scope(&declared, &scope) {
                     scope = fresh;
                 }
             }
@@ -2645,12 +2677,14 @@ fn path_passes_through(path: &Path, hole: &Path) -> bool {
             }
             Step::Normal(name) => current.push(name),
         }
-        if !queue.is_empty()
+        let is_symlink =
+            std::fs::symlink_metadata(&current).is_ok_and(|meta| meta.file_type().is_symlink());
+        if (!queue.is_empty() || is_symlink)
             && stdx::path_exclusion::same_path_ignoring_windows_verbatim(&current, hole)
         {
             return true;
         }
-        if std::fs::symlink_metadata(&current).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        if is_symlink {
             hops = hops.saturating_add(1);
             if hops > 40 {
                 return false;
@@ -2688,11 +2722,18 @@ fn collect_subtree_noting_doors(
 ) {
     #[cfg(test)]
     SUBTREE_WALKS.with(|walks| walks.set(walks.get() + 1));
-    let mut resolved_dirs: HashMap<PathBuf, PathBuf> = HashMap::new();
+    let resolved_dirs = std::cell::RefCell::new(HashMap::<PathBuf, PathBuf>::new());
+    let resolve_parent_file = |path: &Path| match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => resolved_dirs
+            .borrow_mut()
+            .entry(parent.to_path_buf())
+            .or_insert_with(|| resolve_as_far_as_it_goes(parent))
+            .join(name),
+        _ => resolve_as_far_as_it_goes(path),
+    };
     // The user's exclusions are pruned before the walk enters them — a directory arriving
     // already full of files must not be read inside an exclusion, under any spelling.
     let mut pruned = project_model::ResolvedDirs::default();
-    let mut filter_resolved_dirs: HashMap<PathBuf, PathBuf> = HashMap::new();
     let walk = WalkDir::new(dir).follow_links(true).into_iter().filter_entry(|entry| {
         let is_dir = entry.file_type().is_dir();
         let is_symlink = entry.path_is_symlink();
@@ -2721,17 +2762,15 @@ fn collect_subtree_noting_doors(
                     }
                 }
                 let resolved = if is_dir || is_symlink {
-                    resolve_as_far_as_it_goes(entry.path())
-                } else if let Some(parent) = entry.path().parent() {
-                    let resolved_parent = filter_resolved_dirs
-                        .entry(parent.to_path_buf())
-                        .or_insert_with(|| resolve_as_far_as_it_goes(parent));
-                    match entry.path().file_name() {
-                        Some(name) => resolved_parent.join(name),
-                        None => resolved_parent.clone(),
+                    let resolved = resolve_as_far_as_it_goes(entry.path());
+                    if is_dir && !is_symlink {
+                        resolved_dirs
+                            .borrow_mut()
+                            .insert(entry.path().to_path_buf(), resolved.clone());
                     }
+                    resolved
                 } else {
-                    entry.path().to_path_buf()
+                    resolve_parent_file(entry.path())
                 };
                 if need_cycle && ancestor_targets.contains(&resolved) {
                     return false;
@@ -2786,13 +2825,7 @@ fn collect_subtree_noting_doors(
             }
             resolved
         } else {
-            match (file.parent(), file.file_name()) {
-                (Some(parent), Some(name)) => resolved_dirs
-                    .entry(parent.to_path_buf())
-                    .or_insert_with(|| resolve_as_far_as_it_goes(parent))
-                    .join(name),
-                _ => resolve_as_far_as_it_goes(file),
-            }
+            resolve_parent_file(file)
         };
         records.push((canonical, file.to_path_buf(), ChangeKind::MaybeChanged));
     }
@@ -16096,6 +16129,8 @@ mod tests {
         assert!(h9.tick_now());
         assert!(h9.inner.scope().may_walk(&b9));
         std::fs::remove_file(&a9).unwrap();
+        h9.inner.watches_reconcile_needed.store(true, Ordering::Release);
+        assert!(h9.tick_now());
         let f9 = b9.join("M.bsl");
         let c9 = h9.drain(h9.subscribe()).cursor;
         std::fs::write(&f9, "x").unwrap();
@@ -16105,9 +16140,68 @@ mod tests {
         assert!(
             h9.inner.scope().may_walk(&b9)
                 && h9.materialize(c9).entries.iter().any(|e| e.canonical == f9),
-            "re-arm via coverage tick must synchronize last known alias target"
+            "re-arm via coverage tick must keep the last known target of a transiently absent alias"
         );
         h9.shutdown();
+
+        // Case 10: a declared alias pointing directly to an arriving soft-excluded symlink
+        // (`ws/alias -> ws/incoming/cache`, `cache -> p/ext`) must be walked when `incoming` arrives.
+        let (_t10, d10) = resolved_tempdir();
+        let w10 = d10.join("ws");
+        let i10 = w10.join("incoming");
+        let k10 = i10.join("cache");
+        let a10 = w10.join("alias");
+        let p10 = d10.join("p");
+        let f10 = p10.join("ext/M.bsl");
+        std::fs::create_dir(&w10).unwrap();
+        std::fs::create_dir_all(p10.join("ext")).unwrap();
+        std::fs::write(&f10, "x").unwrap();
+        std::os::unix::fs::symlink(&k10, &a10).unwrap();
+        let h10 = WorkspaceChangeHub::start_manual(
+            vec![WatchTarget::recursive(w10), WatchTarget::recursive(a10.clone())],
+            vec![k10.clone()],
+            ExcludedPaths::default(),
+        );
+        let c10 = h10.drain(h10.subscribe()).cursor;
+        std::fs::create_dir_all(&i10).unwrap();
+        std::os::unix::fs::symlink(p10.join("ext"), &k10).unwrap();
+        assert!(a10.is_dir());
+        h10.inner.ingest_event(Ok(Event::new(EventKind::Modify(notify::event::ModifyKind::Name(
+            notify::event::RenameMode::To,
+        )))
+        .add_path(i10)));
+        assert!(
+            h10.materialize(c10).entries.iter().any(|e| e.canonical == f10),
+            "declared alias chained directly onto an arriving soft-excluded symlink must be walked"
+        );
+
+        // Case 11: removing a symlinked soft exclusion (`ws/target -> ws/incoming/lib`) must
+        // refresh `scope` so files arriving under `incoming/lib` are no longer pruned.
+        let (_t11, w11) = resolved_tempdir();
+        let i11 = w11.join("incoming");
+        let l11 = i11.join("lib");
+        let k11 = w11.join("target");
+        std::fs::create_dir_all(&l11).unwrap();
+        std::os::unix::fs::symlink(&l11, &k11).unwrap();
+        let h11 = WorkspaceChangeHub::start_manual(
+            vec![WatchTarget::recursive(w11)],
+            vec![k11.clone()],
+            ExcludedPaths::default(),
+        );
+        std::fs::remove_file(k11).unwrap();
+        std::fs::remove_dir_all(&i11).unwrap();
+        std::fs::create_dir_all(&l11).unwrap();
+        let f11 = l11.join("M.bsl");
+        std::fs::write(&f11, "x").unwrap();
+        let c11 = h11.drain(h11.subscribe()).cursor;
+        h11.inner.ingest_event(Ok(Event::new(EventKind::Modify(notify::event::ModifyKind::Name(
+            notify::event::RenameMode::To,
+        )))
+        .add_path(i11)));
+        assert!(
+            h11.materialize(c11).entries.iter().any(|e| e.canonical == f11),
+            "unlinking a symlinked soft exclusion must refresh scope before walking an arriving tree"
+        );
     }
 
     #[cfg(unix)]
