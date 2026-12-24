@@ -1462,14 +1462,54 @@ pub(crate) fn process_watch_only(
     let workspace_root = state.workspace_root.clone();
     let is_priority_ext_dir = |path: &std::path::Path| {
         workspace_root.as_deref().is_some_and(|root| {
-            ["cfe", "src/cfe", "Расширения", "epf", "src/epf", "erf", "src/erf"].iter().any(|rel| {
-                let target = root.join(rel);
-                stdx::path_exclusion::strip_within(path, &target)
-                    .is_some_and(|tail| tail.as_os_str().is_empty())
-                    || (cfg!(target_os = "macos")
-                        && stdx::path_exclusion::resolve_as_far_as_it_goes(path)
-                            == stdx::path_exclusion::resolve_as_far_as_it_goes(&target))
-            })
+            let Some(rel) = stdx::path_exclusion::strip_within(path, root) else {
+                return false;
+            };
+            let mut comps = rel.components().filter_map(|c| match c {
+                std::path::Component::Normal(s) => s.to_str(),
+                _ => None,
+            });
+            let (first, second, third) = (comps.next(), comps.next(), comps.next());
+            if third.is_some() {
+                return false;
+            }
+            if matches!(
+                (first, second),
+                (Some("cfe" | "epf" | "erf" | "Расширения"), None)
+                    | (Some("src"), Some("cfe" | "epf" | "erf"))
+            ) {
+                return true;
+            }
+            let canonical_rel = match (first, second) {
+                (Some(a), None) if a.eq_ignore_ascii_case("cfe") => Some("cfe"),
+                (Some(a), None) if a.eq_ignore_ascii_case("epf") => Some("epf"),
+                (Some(a), None) if a.eq_ignore_ascii_case("erf") => Some("erf"),
+                (Some(a), Some(b))
+                    if a.eq_ignore_ascii_case("src") && b.eq_ignore_ascii_case("cfe") =>
+                {
+                    Some("src/cfe")
+                }
+                (Some(a), Some(b))
+                    if a.eq_ignore_ascii_case("src") && b.eq_ignore_ascii_case("epf") =>
+                {
+                    Some("src/epf")
+                }
+                (Some(a), Some(b))
+                    if a.eq_ignore_ascii_case("src") && b.eq_ignore_ascii_case("erf") =>
+                {
+                    Some("src/erf")
+                }
+                _ => None,
+            };
+            let Some(canonical_rel) = canonical_rel else {
+                return false;
+            };
+            if cfg!(windows) {
+                return true;
+            }
+            cfg!(target_os = "macos")
+                && stdx::path_exclusion::resolve_as_far_as_it_goes(path)
+                    == stdx::path_exclusion::resolve_as_far_as_it_goes(&root.join(canonical_rel))
         })
     };
     let files: Vec<_> = files

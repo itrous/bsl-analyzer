@@ -4083,16 +4083,10 @@ pub fn edt_sibling_manifest_dirs_scoped(
     let covered_by_scan =
         |dir: &Path| is_path_covered_by_roots(dir, scan_roots, &resolved_scan_roots);
     let scoped = bsl_metadata::ScopedFs::new(exclusions);
-    let ws_src =
-        bsl_conventions::find_stored_child_ci_in(&scoped, workspace_root, "src").filter(|d| {
-            d.is_dir()
-                && !exclusions.is_excluded_resolved(d)
-                && std::fs::canonicalize(d).is_ok_and(|c| c.starts_with(&root_canonical))
-        });
-    let ws_src_canonical = ws_src.as_deref().and_then(|d| std::fs::canonicalize(d).ok());
 
     let mut parents = Vec::new();
-    let mut parent_canonicals: Vec<PathBuf> = Vec::new();
+    let mut parent_canonicals: std::collections::HashSet<PathBuf> =
+        std::collections::HashSet::new();
     for scan_root in scan_roots {
         let proj_dir = if scan_root
             .file_name()
@@ -4107,53 +4101,46 @@ pub fn edt_sibling_manifest_dirs_scoped(
         let Ok(parent_canonical) = std::fs::canonicalize(search_parent) else { continue };
         if parent_canonical.starts_with(&root_canonical)
             && !exclusions.is_excluded_resolved(search_parent)
-            && !parent_canonicals.contains(&parent_canonical)
+            && !parents.iter().any(|p: &PathBuf| p == search_parent)
         {
-            let preferred = if ws_src_canonical.as_deref() == Some(parent_canonical.as_path()) {
-                ws_src.clone().unwrap_or_else(|| search_parent.to_path_buf())
-            } else {
-                search_parent.to_path_buf()
-            };
-            parent_canonicals.push(parent_canonical);
-            parents.push(preferred);
+            parent_canonicals.insert(parent_canonical);
+            parents.push(search_parent.to_path_buf());
         }
     }
     let mut dirs = Vec::new();
-    let mut dir_canonicals: Vec<PathBuf> = Vec::new();
-    let mut push_dir = |dir: PathBuf, canonical: PathBuf| {
-        if !dir_canonicals.contains(&canonical) {
-            dir_canonicals.push(canonical);
-            dirs.push(dir);
-        }
-    };
     // Watch existing `<workspace_root>/src` non-recursively even when the base project lives
     // in a nested folder (e.g. `projects/erp_cf`) so creating `<workspace_root>/src/cfe` is
-    // observed immediately.
-    if let (Some(ws_src), Some(ws_src_canonical)) = (ws_src, ws_src_canonical) {
-        if !covered_by_scan(&ws_src) {
-            push_dir(ws_src, ws_src_canonical);
-        }
+    // observed immediately, unless that physical directory is already a sibling search parent.
+    if let Some(ws_src) = bsl_conventions::find_stored_child_ci_in(&scoped, workspace_root, "src")
+        .filter(|d| {
+            d.is_dir()
+                && !covered_by_scan(d)
+                && !exclusions.is_excluded_resolved(d)
+                && std::fs::canonicalize(d).is_ok_and(|c| {
+                    c.starts_with(&root_canonical) && !parent_canonicals.contains(&c)
+                })
+        })
+    {
+        dirs.push(ws_src);
     }
     // Also include existing priority extension and external containers as search parents
     // so adding the first extension or external inside an empty container is observed.
     for rel in ["src/cfe", "cfe", "Расширения", "src/epf", "epf", "src/erf", "erf"] {
         let prio = workspace_root.join(rel);
-        if prio.is_dir() && !covered_by_scan(&prio) && !exclusions.is_excluded_resolved(&prio) {
-            if let Ok(prio_canonical) = std::fs::canonicalize(&prio) {
-                if prio_canonical.starts_with(&root_canonical)
-                    && !parent_canonicals.contains(&prio_canonical)
-                {
-                    parent_canonicals.push(prio_canonical);
-                    parents.push(prio);
-                }
-            }
+        if prio.is_dir()
+            && !covered_by_scan(&prio)
+            && !exclusions.is_excluded_resolved(&prio)
+            && std::fs::canonicalize(&prio).is_ok_and(|c| c.starts_with(&root_canonical))
+            && !parents.iter().any(|p| p == &prio)
+        {
+            parents.push(prio);
         }
     }
     for search_parent in parents {
-        if let Ok(parent_canonical) = std::fs::canonicalize(&search_parent) {
-            if parent_canonical != root_canonical && !covered_by_scan(&search_parent) {
-                push_dir(search_parent.clone(), parent_canonical);
-            }
+        if std::fs::canonicalize(&search_parent).is_ok_and(|c| c != root_canonical)
+            && !covered_by_scan(&search_parent)
+        {
+            dirs.push(search_parent.clone());
         }
         let Ok(entries) = std::fs::read_dir(&search_parent) else { continue };
         for entry in entries.flatten() {
@@ -4180,38 +4167,30 @@ pub fn edt_sibling_manifest_dirs_scoped(
                 &candidate,
                 bsl_conventions::ConventionalName::DtInf.canonical(),
             )
-            .and_then(|d| {
-                if d.is_dir() && !covered_by_scan(&d) && !exclusions.is_excluded_resolved(&d) {
-                    std::fs::canonicalize(&d)
-                        .ok()
-                        .filter(|c| c.starts_with(&root_canonical))
-                        .map(|c| (d, c))
-                } else {
-                    None
-                }
+            .filter(|d| {
+                d.is_dir()
+                    && !covered_by_scan(d)
+                    && !exclusions.is_excluded_resolved(d)
+                    && std::fs::canonicalize(d).is_ok_and(|c| c.starts_with(&root_canonical))
             });
             // Watch existing sibling directory non-recursively so `mkdir DT-INF`,
             // `mkdir Configuration`, `mkdir src`, or creating `Configuration.xml`
             // delivers live OS events even when those subdirectories did not exist yet.
-            push_dir(candidate.clone(), cand_canonical);
-            if let Some((dt_inf_dir, dt_inf_canonical)) = dt_inf {
-                push_dir(dt_inf_dir, dt_inf_canonical);
+            dirs.push(candidate.clone());
+            if let Some(dt_inf_dir) = dt_inf {
+                dirs.push(dt_inf_dir);
             }
             let src_dir = bsl_conventions::find_stored_child_ci_in(&scoped, &candidate, "src")
-                .and_then(|d| {
-                    if d.is_dir() && !covered_by_scan(&d) && !exclusions.is_excluded_resolved(&d) {
-                        std::fs::canonicalize(&d)
-                            .ok()
-                            .filter(|c| c.starts_with(&root_canonical))
-                            .map(|c| (d, c))
-                    } else {
-                        None
-                    }
+                .filter(|d| {
+                    d.is_dir()
+                        && !covered_by_scan(d)
+                        && !exclusions.is_excluded_resolved(d)
+                        && std::fs::canonicalize(d).is_ok_and(|c| c.starts_with(&root_canonical))
                 });
-            if let Some((ref s, ref s_canonical)) = src_dir {
-                push_dir(s.clone(), s_canonical.clone());
+            if let Some(ref s) = src_dir {
+                dirs.push(s.clone());
             }
-            for base in [Some(candidate), src_dir.map(|(s, _)| s)].into_iter().flatten() {
+            for base in [Some(candidate), src_dir].into_iter().flatten() {
                 if let Some(cfg_dir) = bsl_conventions::find_stored_child_ci_in(
                     &scoped,
                     &base,
@@ -4220,12 +4199,10 @@ pub fn edt_sibling_manifest_dirs_scoped(
                     if cfg_dir.is_dir()
                         && !covered_by_scan(&cfg_dir)
                         && !exclusions.is_excluded_resolved(&cfg_dir)
+                        && std::fs::canonicalize(&cfg_dir)
+                            .is_ok_and(|c| c.starts_with(&root_canonical))
                     {
-                        if let Ok(cfg_canonical) = std::fs::canonicalize(&cfg_dir) {
-                            if cfg_canonical.starts_with(&root_canonical) {
-                                push_dir(cfg_dir, cfg_canonical);
-                            }
-                        }
+                        dirs.push(cfg_dir);
                     }
                 }
                 // Also watch existing EDT external collection dirs and their immediate
@@ -4242,16 +4219,13 @@ pub fn edt_sibling_manifest_dirs_scoped(
                     let Some(col_name) = col_entry.path.file_name().and_then(|n| n.to_str()) else {
                         continue;
                     };
-                    if bsl_metadata::external_object::external_collection_kind(col_name).is_none() {
+                    if bsl_metadata::external_object::external_collection_kind(col_name).is_none()
+                        || !std::fs::canonicalize(&col_entry.path)
+                            .is_ok_and(|c| c.starts_with(&root_canonical))
+                    {
                         continue;
                     }
-                    let Ok(col_canonical) = std::fs::canonicalize(&col_entry.path) else {
-                        continue;
-                    };
-                    if !col_canonical.starts_with(&root_canonical) {
-                        continue;
-                    }
-                    push_dir(col_entry.path.clone(), col_canonical);
+                    dirs.push(col_entry.path.clone());
                     for obj_entry in scoped.entries(&col_entry.path) {
                         if !obj_entry.is_dir()
                             || covered_by_scan(&obj_entry.path)
@@ -4259,10 +4233,10 @@ pub fn edt_sibling_manifest_dirs_scoped(
                         {
                             continue;
                         }
-                        if let Ok(obj_canonical) = std::fs::canonicalize(&obj_entry.path) {
-                            if obj_canonical.starts_with(&root_canonical) {
-                                push_dir(obj_entry.path, obj_canonical);
-                            }
+                        if std::fs::canonicalize(&obj_entry.path)
+                            .is_ok_and(|c| c.starts_with(&root_canonical))
+                        {
+                            dirs.push(obj_entry.path);
                         }
                     }
                 }
@@ -11708,6 +11682,27 @@ externals = [
                 !dt_dirs.contains(&dt_ws.join("ext/DT-INF")),
                 "DT-INF covered by scan_roots must not be added: {dt_dirs:?}"
             );
+
+            // A `src -> projects` symlink must not rewrite sibling traversal paths away
+            // from the declared `projects` parent that ChangeHub::Scope expects.
+            let proj_ws_dir = stdx::test_temp::tempdir().unwrap();
+            let proj_ws = proj_ws_dir.path().canonicalize().unwrap();
+            std::fs::create_dir_all(proj_ws.join("projects/cf")).unwrap();
+            std::fs::create_dir_all(proj_ws.join("projects/E/DT-INF")).unwrap();
+            std::os::unix::fs::symlink(proj_ws.join("projects"), proj_ws.join("src")).unwrap();
+            let proj_dirs = crate::edt_sibling_manifest_dirs_scoped(
+                &proj_ws,
+                &[proj_ws.join("projects/cf")],
+                &no_exclusions,
+            );
+            assert!(
+                proj_dirs.contains(&proj_ws.join("projects/E/DT-INF")),
+                "sibling traversal must keep declared search_parent spelling: {proj_dirs:?}"
+            );
+            assert!(
+                !proj_dirs.contains(&proj_ws.join("src")),
+                "symlinked ws/src aliasing search_parent must not duplicate it: {proj_dirs:?}"
+            );
         }
 
         // Nested base under stored `SRC/cf` with lowercase `src/cf` scan root must not
@@ -11717,15 +11712,16 @@ externals = [
         std::fs::create_dir_all(ws3.join("SRC/cf")).unwrap();
         let ws3_scan =
             if ws3.join("src/cf").is_dir() { ws3.join("src/cf") } else { ws3.join("SRC/cf") };
+        let ws3_expected_parent = ws3_scan.parent().unwrap().to_path_buf();
         let ws3_dirs = crate::edt_sibling_manifest_dirs_scoped(ws3, &[ws3_scan], &no_exclusions);
         assert_eq!(
-            ws3_dirs.iter().filter(|d| **d == ws3.join("SRC")).count(),
+            ws3_dirs.iter().filter(|d| **d == ws3.join("SRC") || **d == ws3.join("src")).count(),
             1,
-            "stored SRC must appear once when also parent of scan_root: {ws3_dirs:?}"
+            "workspace src/SRC must appear once when also parent of scan_root: {ws3_dirs:?}"
         );
         assert!(
-            !ws3_dirs.contains(&ws3.join("src")),
-            "lowercase src must not duplicate stored SRC: {ws3_dirs:?}"
+            ws3_dirs.contains(&ws3_expected_parent),
+            "scan_root search_parent must keep its declared spelling: {ws3_dirs:?}"
         );
     }
 

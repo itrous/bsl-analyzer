@@ -489,7 +489,7 @@ impl GlobalState {
         let source_roots = project.source_roots();
         let resolved_source_roots = project_model::resolve_root_paths(&source_roots);
         let mut sibling_parent_dirs: Vec<paths::AbsPathBuf> = Vec::new();
-        let mut resolved_watch_dirs: Vec<PathBuf> = Vec::new();
+        let mut resolved_watch_dirs: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
         let mut push_watch_dir = |dir: PathBuf| {
             if project_model::is_path_covered_by_roots(&dir, &source_roots, &resolved_source_roots)
                 || self.source_exclusions.is_excluded_resolved(&dir)
@@ -497,15 +497,27 @@ impl GlobalState {
                 return;
             }
             let resolved = stdx::path_exclusion::resolve_as_far_as_it_goes(&dir);
-            if resolved.as_ref().is_some_and(|r| resolved_watch_dirs.contains(r)) {
+            // Deduplicate only case-variant spellings of the same logical path (e.g. `src`
+            // vs `SRC` on case-insensitive volumes) so a symlink aliasing a named container
+            // like `src -> cfe` never drops the container role `vfs-notify` keys on.
+            let same_case_variant = resolved.as_ref().is_some_and(|res| {
+                resolved_watch_dirs.iter().any(|(existing, existing_res)| {
+                    existing_res.as_ref() == Some(res)
+                        && existing.components().count() == dir.components().count()
+                        && existing
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .zip(dir.file_name().and_then(|n| n.to_str()))
+                            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+                })
+            });
+            if same_case_variant {
                 return;
             }
-            if let Some(abs) = try_abs_utf8(dir) {
+            if let Some(abs) = try_abs_utf8(dir.clone()) {
                 if !sibling_parent_dirs.contains(&abs) {
                     sibling_parent_dirs.push(abs);
-                    if let Some(resolved) = resolved {
-                        resolved_watch_dirs.push(resolved);
-                    }
+                    resolved_watch_dirs.push((dir, resolved));
                 }
             }
         };
@@ -4752,6 +4764,42 @@ mod compatibility_mode_tests {
             assert!(
                 st_sym.topology_watch_only_paths().contains(&pmf_link),
                 "symlinked PROJECT.PMF pointing inside source_roots must stay in WatchOnlyFiles"
+            );
+
+            // A symlink `src -> cfe` must not deduplicate away the `cfe` priority
+            // container directory whose name `vfs-notify` keys on.
+            let cfe_dir = stdx::test_temp::tempdir().unwrap();
+            let cfe_root = cfe_dir.path();
+            std::fs::create_dir_all(cfe_root.join("cf")).unwrap();
+            std::fs::write(cfe_root.join("cf/Configuration.xml"), "<Configuration/>").unwrap();
+            std::fs::create_dir_all(cfe_root.join("cfe")).unwrap();
+            std::os::unix::fs::symlink(cfe_root.join("cfe"), cfe_root.join("src")).unwrap();
+            std::fs::write(
+                cfe_root.join("bsl-analyzer.toml"),
+                "[source]\nroot = \"cf\"\nexternals = []\n",
+            )
+            .unwrap();
+            let (tx_cfe, _rx_cfe) = crossbeam_channel::unbounded();
+            let (cfg_tx_cfe, cfg_rx_cfe) = std::sync::mpsc::channel();
+            let (_l_tx_cfe, l_rx_cfe) = crossbeam_channel::bounded(4);
+            let mut st_cfe =
+                GlobalState::with_loader(tx_cfe, Box::new(RecordingLoader(cfg_tx_cfe)), l_rx_cfe);
+            st_cfe.init_empty_source_root();
+            st_cfe.set_workspace_root(cfe_root.to_path_buf()).unwrap();
+            let cfe_cfg = cfg_rx_cfe.try_recv().expect("cfe loader config");
+            let cfe_watch_dirs: Vec<PathBuf> = cfe_cfg
+                .load
+                .iter()
+                .flat_map(|entry| match entry {
+                    vfs::loader::Entry::WatchOnlyDirs(dirs) => {
+                        dirs.iter().map(|p| PathBuf::from(p.as_str())).collect::<Vec<_>>()
+                    }
+                    _ => Vec::new(),
+                })
+                .collect();
+            assert!(
+                cfe_watch_dirs.contains(&cfe_root.join("cfe")),
+                "symlink src -> cfe must not drop cfe from WatchOnlyDirs: {cfe_watch_dirs:?}"
             );
         }
 
