@@ -2073,38 +2073,85 @@ impl HubInner {
                         if let Ok(meta) = std::fs::metadata(path) {
                             if meta.is_dir() {
                                 rewatch.push(WatchTarget::recursive(path.clone()));
+                                let declared = self.accepted_declaration();
+                                let walk_scope = if declared.is_empty() {
+                                    scope.clone()
+                                } else {
+                                    let fresh =
+                                        self.scope_from(&ResolvedTargets::here(declared.clone()));
+                                    self.set_scope(fresh.clone());
+                                    fresh
+                                };
                                 let mut nested_doors = Vec::new();
-                                let ancestors = walked_ancestors_within(&scope, path);
+                                let ancestors = walked_ancestors_within(&walk_scope, path);
                                 collect_subtree_noting_doors(
                                     path,
                                     &mut records,
                                     None,
                                     Some(&mut nested_doors),
                                     &ancestors,
-                                    scope.paths.exclusions(),
+                                    Some(&walk_scope),
+                                    walk_scope.paths.exclusions(),
                                 );
-                                if !nested_doors.is_empty() {
-                                    let declared = self.accepted_declaration();
-                                    let door_scope = if declared.is_empty() {
-                                        scope.clone()
-                                    } else {
-                                        self.scope_from(&ResolvedTargets::here(declared))
-                                    };
-                                    for door in nested_doors {
-                                        let parent_excluded = door.parent().is_some_and(|parent| {
-                                            door_scope.is_excluded(parent)
-                                                || door_scope
-                                                    .is_excluded(&resolve_as_far_as_it_goes(parent))
-                                        });
-                                        let door_excluded = door_scope.is_excluded(&door)
-                                            || door_scope
-                                                .is_excluded(&resolve_as_far_as_it_goes(&door));
-                                        if !parent_excluded
-                                            && !door_excluded
-                                            && !rewatch.iter().any(|t| t.path == door)
-                                        {
-                                            rewatch.push(WatchTarget::recursive(door));
-                                        }
+                                // If `path` contains a soft excluded cache that was pruned
+                                // above, walk any declared recursive root carved out behind
+                                // that cache directly (matching `workspace_walk`).
+                                let resolved_path = resolve_as_far_as_it_goes(path);
+                                let mut extra_roots: Vec<PathBuf> = Vec::new();
+                                for target in &declared {
+                                    if !target.recursive {
+                                        continue;
+                                    }
+                                    let candidate =
+                                        if target.path.ancestors().skip(1).any(|a| a == path) {
+                                            Some((target.path.clone(), path.as_path()))
+                                        } else {
+                                            let resolved_target =
+                                                resolve_as_far_as_it_goes(&target.path);
+                                            if resolved_target
+                                                .ancestors()
+                                                .skip(1)
+                                                .any(|a| a == resolved_path)
+                                            {
+                                                Some((resolved_target, resolved_path.as_path()))
+                                            } else {
+                                                None
+                                            }
+                                        };
+                                    let Some((sub, base)) = candidate else { continue };
+                                    if !sub.is_dir()
+                                        || walk_scope.paths.exclusions().is_excluded_resolved(&sub)
+                                        || walk_scope.is_excluded(&sub)
+                                    {
+                                        continue;
+                                    }
+                                    let crossed_hole =
+                                        sub.ancestors().skip(1).take_while(|a| *a != base).any(
+                                            |a| {
+                                                walk_scope.is_excluded(a)
+                                                    || walk_scope
+                                                        .is_excluded(&resolve_as_far_as_it_goes(a))
+                                            },
+                                        );
+                                    if crossed_hole && !extra_roots.contains(&sub) {
+                                        extra_roots.push(sub);
+                                    }
+                                }
+                                for sub in extra_roots {
+                                    let sub_ancestors = vec![resolve_as_far_as_it_goes(&sub)];
+                                    collect_subtree_noting_doors(
+                                        &sub,
+                                        &mut records,
+                                        None,
+                                        Some(&mut nested_doors),
+                                        &sub_ancestors,
+                                        Some(&walk_scope),
+                                        walk_scope.paths.exclusions(),
+                                    );
+                                }
+                                for door in nested_doors {
+                                    if !rewatch.iter().any(|t| t.path == door) {
+                                        rewatch.push(WatchTarget::recursive(door));
                                     }
                                 }
                                 continue;
@@ -2469,20 +2516,22 @@ fn collect_subtree_noting(
     unreadable: Option<&mut Vec<PathBuf>>,
     user_excluded: &ExcludedPaths,
 ) {
-    collect_subtree_noting_doors(dir, records, unreadable, None, &[], user_excluded);
+    collect_subtree_noting_doors(dir, records, unreadable, None, &[], None, user_excluded);
 }
 
 /// [`collect_subtree_noting`], optionally recording any symlink-to-directory doors entered
 /// below `dir` so callers can arm them explicitly when `notify` does not follow symlinks.
 /// `ancestor_targets` holds resolved directories already traversed from the enclosing
 /// declared scan root down to `dir`, so back-links into those ancestors are pruned as
-/// cycles instead of re-entered or armed.
+/// cycles instead of re-entered or armed. When `soft_scope` is supplied, directories whose
+/// raw or resolved path lies in a soft excluded cache are pruned during traversal.
 fn collect_subtree_noting_doors(
     dir: &Path,
     records: &mut Vec<(PathBuf, PathBuf, ChangeKind)>,
     mut unreadable: Option<&mut Vec<PathBuf>>,
     mut doors: Option<&mut Vec<PathBuf>>,
     ancestor_targets: &[PathBuf],
+    soft_scope: Option<&Scope>,
     user_excluded: &ExcludedPaths,
 ) {
     #[cfg(test)]
@@ -2492,13 +2541,20 @@ fn collect_subtree_noting_doors(
     // already full of files must not be read inside an exclusion, under any spelling.
     let mut pruned = project_model::ResolvedDirs::default();
     let walk = WalkDir::new(dir).follow_links(true).into_iter().filter_entry(|entry| {
-        if !ancestor_targets.is_empty()
-            && entry.depth() > 0
-            && entry.path_is_symlink()
-            && entry.file_type().is_dir()
-            && ancestor_targets.contains(&resolve_as_far_as_it_goes(entry.path()))
-        {
-            return false;
+        if entry.depth() > 0 && (!ancestor_targets.is_empty() || soft_scope.is_some()) {
+            let is_dir = entry.file_type().is_dir();
+            let is_symlink = entry.path_is_symlink();
+            if (is_dir || is_symlink) && (soft_scope.is_some() || (is_symlink && is_dir)) {
+                let resolved = resolve_as_far_as_it_goes(entry.path());
+                if is_symlink && is_dir && ancestor_targets.contains(&resolved) {
+                    return false;
+                }
+                if soft_scope.is_some_and(|scope| {
+                    scope.is_excluded(entry.path()) || scope.is_excluded(&resolved)
+                }) {
+                    return false;
+                }
+            }
         }
         if entry.file_type().is_dir() || entry.depth() == 0 || entry.path_is_symlink() {
             !user_excluded.prunes_walked_dir(entry.path(), entry.path_is_symlink(), &mut pruned)
@@ -15487,6 +15543,86 @@ mod tests {
         assert!(
             hub2.materialize(cursor2).entries.iter().any(|e| e.raw == file2),
             "event walk must not drop files in a carved-out root behind a soft cache"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn event_subtree_walk_prunes_symlinks_leaving_excluded_cache_and_refreshes_scope() {
+        // Case 1: entering an excluded cache via symlink and exiting via another symlink
+        // (`incoming/cache -> .build`, `.build/out -> shared`, `shared/deep -> other`)
+        // must neither arm `deep` nor record `other/M.bsl`.
+        let (_tmp, parent) = resolved_tempdir();
+        let src = parent.join("ws/src");
+        let cache = parent.join("ws/.build");
+        let incoming = src.join("incoming");
+        let shared = parent.join("shared");
+        let other = parent.join("other");
+        for dir in [&src, &cache, &shared, &other] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::os::unix::fs::symlink(&shared, cache.join("out")).unwrap();
+        std::os::unix::fs::symlink(&other, shared.join("deep")).unwrap();
+        std::fs::write(other.join("M.bsl"), "x").unwrap();
+
+        let hub = WorkspaceChangeHub::start_manual(
+            vec![WatchTarget::recursive(src)],
+            vec![cache.clone()],
+            ExcludedPaths::default(),
+        );
+        let cursor = hub.drain(hub.subscribe()).cursor;
+        std::fs::create_dir(&incoming).unwrap();
+        std::os::unix::fs::symlink(&cache, incoming.join("cache")).unwrap();
+        let dirs = hub
+            .inner
+            .ingest_event(Ok(Event::new(EventKind::Create(notify::event::CreateKind::Any))
+                .add_path(incoming.clone())));
+        assert!(
+            !dirs.contains(&incoming.join("cache/out/deep")),
+            "symlinks leaving an excluded cache must not be armed: {dirs:?}"
+        );
+        assert!(
+            !hub.materialize(cursor).entries.iter().any(|e| e.canonical == other.join("M.bsl")),
+            "files reached only through an excluded cache must not be recorded"
+        );
+
+        // Case 2: a declared alias into an excluded cache appears with an incoming tree;
+        // subsequent events on its discovered door must pass the refreshed scope filter.
+        let (_tmp2, parent2) = resolved_tempdir();
+        let ws2 = parent2.join("ws");
+        let inc2 = ws2.join("incoming");
+        let cache2 = inc2.join("cache");
+        let ext2 = cache2.join("ext");
+        let alias2 = ws2.join("alias");
+        let shared2 = parent2.join("shared");
+        std::fs::create_dir(&ws2).unwrap();
+        std::fs::create_dir(&shared2).unwrap();
+        std::os::unix::fs::symlink(&ext2, &alias2).unwrap();
+
+        let hub2 = WorkspaceChangeHub::start_manual(
+            vec![WatchTarget::recursive(ws2), WatchTarget::recursive(alias2)],
+            vec![cache2],
+            ExcludedPaths::default(),
+        );
+        std::fs::create_dir_all(&ext2).unwrap();
+        let door2 = ext2.join("door");
+        std::os::unix::fs::symlink(&shared2, &door2).unwrap();
+        let dirs2 = hub2
+            .inner
+            .ingest_event(Ok(
+                Event::new(EventKind::Create(notify::event::CreateKind::Any)).add_path(inc2)
+            ));
+        assert!(dirs2.contains(&door2), "carved-out root door must be discovered: {dirs2:?}");
+
+        let cursor2 = hub2.drain(hub2.subscribe()).cursor;
+        let file2 = door2.join("New.bsl");
+        std::fs::write(&file2, "x").unwrap();
+        hub2.inner
+            .ingest_event(Ok(Event::new(EventKind::Create(notify::event::CreateKind::Any))
+                .add_path(file2.clone())));
+        assert!(
+            hub2.materialize(cursor2).entries.iter().any(|e| e.raw == file2),
+            "subsequent events on a newly carved-out root's door must pass the refreshed scope"
         );
     }
 
