@@ -256,6 +256,9 @@ struct PathWalk {
     require_known_on_every_path: bool,
     /// Call bindings by callee expression, also used while proving earlier calls harmless.
     call_bindings: FxHashMap<ExprId, usize>,
+    /// Set when an intermediate receiver inside a member or call chain had reaching types
+    /// that disagreed with the type recorded during the sequential walk.
+    stale_receiver_disagreed: bool,
 }
 
 /// What a definition reaching a read takes its value from.
@@ -5719,7 +5722,10 @@ impl<'db> InferenceContext<'db> {
         if !self.read_through_local(receiver_expr) {
             return false;
         }
-        let mut walk = PathWalk { inferred_leaves: true, ..PathWalk::default() };
+        let own_defs = (!hir_def::body::events::has_unresolved_jump(&self.body))
+            .then(|| self.executable_reaching_defs())
+            .flatten();
+        let mut walk = PathWalk { inferred_leaves: true, own_defs, ..PathWalk::default() };
         match self.types_on_every_path(receiver_expr, &mut walk) {
             Some(types) => {
                 if types.iter().any(|ty| vouches_alone(*ty)) {
@@ -5737,11 +5743,10 @@ impl<'db> InferenceContext<'db> {
                     });
                 every_path_unprovable && wildcard_reaches
             }
-            // For a chain (`base.member.Method()`), `None` means an intermediate local's reaching
-            // types disagreed with the stale type recorded during the sequential walk. A bare path
-            // can yield `None` simply because a parameter has no initial write, which stays governed
-            // by the branch-guard checks above.
-            None => !matches!(self.body.expr(receiver_expr), Expr::Path(_)),
+            // Only suppress on `None` when the walk proved that an intermediate local in a
+            // chain disagreed with the sequential walk's stale type — never when the walk
+            // simply could not inspect an expression form such as a ternary or a parameter.
+            None => walk.stale_receiver_disagreed,
         }
     }
 
@@ -6671,6 +6676,9 @@ impl<'db> InferenceContext<'db> {
             let walked = self.expr_types.get(&receiver).copied()?;
             let receiver_types = self.types_on_every_path(receiver, walk)?;
             if receiver_types.is_empty() || receiver_types.iter().any(|ty| *ty != walked) {
+                if !receiver_types.is_empty() {
+                    walk.stale_receiver_disagreed = true;
+                }
                 return None;
             }
             Some(vec![self.expr_types.get(&expr).copied()?])
@@ -9431,37 +9439,31 @@ impl<'db> InferenceContext<'db> {
                         return result;
                     }
                     if !self.checked_receivers.contains_key(&base_id)
-                        && (self.method_resolves_on_alternate_assignment(
-                            base_id,
-                            receiver_ty,
-                            &method_name,
-                        ) || self.branch_guard_rules_out_every_reaching_def(base_id))
+                        && self.branch_guard_rules_out_every_reaching_def(base_id)
                     {
-                        // Inference is sequential, so at this use the variable
-                        // carries the type of its textually-last assignment even
-                        // when that assignment lives in a sibling branch that
-                        // cannot reach this use. If any other recorded assignment
-                        // type resolves the method, the receiver type is a
-                        // cross-branch artefact — stay silent instead of
-                        // reporting a false unresolved call.
-                        //
-                        // The branch guard covers the other half: the definitions
-                        // that do reach this use may all be ruled out by the
-                        // condition the branch settled, and then nothing about the
-                        // receiver is established here either.
-                        //
-                        // Neither applies to a receiver whose type a type check
-                        // proved: that type is authoritative, whatever the reaching
-                        // definitions establish or fail to establish on their own.
+                        // The definitions that reach this use are all ruled out by the
+                        // condition the branch settled, so nothing about the receiver is
+                        // established here either. A receiver whose type a type check
+                        // proved stays authoritative.
                     } else if let Some(receiver_name) = receiver_display_name(self.db, receiver_ty)
                         .or_else(|| self.record_sets_miss_receiver_name(receiver_ty, &method_name))
                     {
-                        self.push_inference_diagnostic(InferenceDiagnostic::UnresolvedMethodCall {
-                            expr: callee,
-                            receiver_name,
-                            method_name: method_name.clone(),
-                            kind: UnresolvedMethodKind::MethodNotFound,
-                        });
+                        if self.checked_receivers.contains_key(&base_id)
+                            || !self.method_resolves_on_alternate_assignment(
+                                base_id,
+                                receiver_ty,
+                                &method_name,
+                            )
+                        {
+                            self.push_inference_diagnostic(
+                                InferenceDiagnostic::UnresolvedMethodCall {
+                                    expr: callee,
+                                    receiver_name,
+                                    method_name: method_name.clone(),
+                                    kind: UnresolvedMethodKind::MethodNotFound,
+                                },
+                            );
+                        }
                     } else if let Some(platform_type) =
                         self.closed_platform_type_candidate(receiver_ty)
                     {

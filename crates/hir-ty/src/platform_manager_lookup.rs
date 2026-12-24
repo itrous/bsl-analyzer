@@ -118,6 +118,14 @@ pub(crate) fn build_resolution(
     build_method_record_resolution(db, method, mdo_type, mdo_name).into_resolution()
 }
 
+pub(crate) fn build_any_metadata_ref_resolution(
+    db: &dyn TypeKernelDb,
+    method: &PlatformMethod,
+    parent_mdo: MdoType,
+) -> PlatformMethodResolution {
+    build_any_metadata_ref_method_record(db, method, parent_mdo).into_resolution()
+}
+
 fn build_prefixed_resolution(
     db: &dyn TypeKernelDb,
     methods: Vec<PlatformMethod>,

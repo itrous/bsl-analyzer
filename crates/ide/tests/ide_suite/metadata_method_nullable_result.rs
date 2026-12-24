@@ -93,6 +93,56 @@ fn method_call_through_copy_in_sibling_branch_follows_reaching_write() {
 }
 
 #[test]
+fn copy_of_chain_with_stale_intermediate_receiver_does_not_report_false_miss() {
+    let found = unresolved_members(
+        r#"Процедура Тест(Флаг) Экспорт
+	Источник = Документы.Документ1.НайтиПоНомеру("1");
+	Если Флаг Тогда
+		Источник = Справочники.Справочник1.ПустаяСсылка();
+	Иначе
+		Копия = Источник.ПолучитьОбъект();
+		Копия.УстановитьНовыйНомер();
+	КонецЕсли;
+КонецПроцедуры
+"#,
+    );
+    assert!(
+        found.is_empty(),
+        "stale intermediate receiver in copied chain must not fire: {found:?}"
+    );
+}
+
+#[test]
+fn method_call_in_branch_condition_uses_header_reaching_defs() {
+    let found = unresolved_members(
+        r#"Процедура Тест(Флаг) Экспорт
+	Док = Документы.Документ1.СоздатьДокумент();
+	Если Док.Ссылка.ПустаяОпечатка() Тогда Возврат; КонецЕсли;
+	Если Флаг Тогда
+		Док = Документы.Документ1.НайтиПоНомеру("1");
+	Иначе
+		Копия = Док;
+		Если Копия.ЭтоНовый() Тогда Возврат; КонецЕсли;
+	КонецЕсли;
+КонецПроцедуры
+"#,
+    );
+    assert_eq!(found, ["ПустаяОпечатка"]);
+}
+
+#[test]
+fn chain_off_local_with_ternary_rhs_still_reports_unresolved_method() {
+    let found = unresolved_members(
+        r#"Процедура Тест(Флаг) Экспорт
+	Объект = ?(Флаг, Документы.Документ1.НайтиПоНомеру("1"), Документы.Документ1.НайтиПоНомеру("1"));
+	Объект.ПолучитьОбъект().НесуществующийМетод();
+КонецПроцедуры
+"#,
+    );
+    assert_eq!(found, ["НесуществующийМетод"]);
+}
+
+#[test]
 fn inference_and_navigation_agree_on_user_method_through_nullable_object() {
     let config =
         PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../bsl-metadata/fixtures/designer"));
