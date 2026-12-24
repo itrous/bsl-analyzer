@@ -641,7 +641,16 @@ impl DiagnosticsState {
     /// Re-read every held hole; serve the ones that came back and drop the ones that
     /// vanished. Cheap in the normal case — the list is empty.
     fn retry_holes(&self) {
-        self.retry_holes_in(None);
+        self.retry_holes_in_inner(None, None);
+    }
+
+    /// [`Self::retry_holes`] that also collects `(modified, removed)` keys whose build-disowned
+    /// hole healed or vanished to a state differing from the build scan, so `reconcile_tick`
+    /// can still detect an undelivered post-build edit on that path.
+    fn retry_holes_collecting_drift(&self) -> (Vec<String>, Vec<String>) {
+        let mut unexpected = (Vec::new(), Vec::new());
+        self.retry_holes_in_inner(None, Some(&mut unexpected));
+        unexpected
     }
 
     /// Re-read the ONE hole a request just asked about, whatever the window says.
@@ -708,6 +717,14 @@ impl DiagnosticsState {
     /// Says whether a re-read was ATTEMPTED, so a caller pacing itself pays for a retry that
     /// happened rather than for one that was refused before it began.
     fn retry_holes_in(&self, only: Option<&str>) -> bool {
+        self.retry_holes_in_inner(only, None)
+    }
+
+    fn retry_holes_in_inner(
+        &self,
+        only: Option<&str>,
+        mut unexpected_drift: Option<&mut (Vec<String>, Vec<String>)>,
+    ) -> bool {
         {
             let inner = lock_inner(&self.inner);
             let Some(resident) = inner.resident.as_ref() else { return false };
@@ -809,7 +826,13 @@ impl DiagnosticsState {
             }
             for (key, fp) in &reclassified {
                 stats.insert(key.clone(), *fp);
-                build_disowned_paths.remove(key);
+                if let Some(expected_fp) = build_disowned_paths.remove(key) {
+                    if *fp != expected_fp {
+                        if let Some((modified, _)) = unexpected_drift.as_deref_mut() {
+                            modified.push(key.clone());
+                        }
+                    }
+                }
             }
             // Healing changed the bytes this file serves, so its baseline entry moves
             // with it — to the fingerprint taken BEFORE the read, the one describing
@@ -823,14 +846,24 @@ impl DiagnosticsState {
                         stats.remove(key);
                     }
                 }
-                build_disowned_paths.remove(key);
+                if let Some(expected_fp) = build_disowned_paths.remove(key) {
+                    if *fp != Some(expected_fp) {
+                        if let Some((modified, _)) = unexpected_drift.as_deref_mut() {
+                            modified.push(key.clone());
+                        }
+                    }
+                }
             }
             // Gone: the key goes UNCONDITIONALLY. Re-stating it here would restore an
             // entry for a file just taken out of service — and a recreation matching
             // it would count as neither added nor modified, never coming back.
             for key in &vanished {
                 stats.remove(key);
-                build_disowned_paths.remove(key);
+                if build_disowned_paths.remove(key).is_some() {
+                    if let Some((_, removed)) = unexpected_drift.as_deref_mut() {
+                        removed.push(key.clone());
+                    }
+                }
             }
             // The heal may have refreshed metadata over a root that is still missing
             // entries behind another hole; ask the next complete walk to refresh again
@@ -1085,7 +1118,10 @@ impl DiagnosticsState {
         // what the hub dropped, and the entries cover what the scan's cache is too old to
         // see — this path does not force a fresh walk, so a cache younger than the drift
         // interval answers with a snapshot taken before these very entries.
-        let build_reconcile = !lock_inner(&self.inner).build_disowned_paths.is_empty();
+        let build_reconcile = {
+            let inner = lock_inner(&self.inner);
+            !inner.build_disowned_paths.is_empty() || inner.metadata_recheck_pending
+        };
         if batch.rescan_required || build_reconcile {
             let reconciled = self.poll_drift_via_scan(root);
             if lock_inner(&self.inner).reload == ReloadState::Running {
@@ -1665,12 +1701,6 @@ impl DiagnosticsState {
                     }
                     if !defer_metadata {
                         *metadata_targets = scan.metadata_targets.clone();
-                        build_disowned_paths.retain(|_, expected| {
-                            !matches!(
-                                expected,
-                                super::lifecycle::BuildDisownedExpectation::MetadataAlias { .. }
-                            )
-                        });
                     }
                     if moved {
                         *generation = resident.db.snapshot().generation;
@@ -2021,7 +2051,7 @@ impl DiagnosticsState {
         //    this is the only path a daemon nobody queries ever walks. Without it a
         //    client that polls `diagnostics status` alone (which reads the state
         //    directly and never drifts) would watch `unread_files` stay at 1 forever.
-        self.retry_holes();
+        let (healed_modified, healed_removed) = self.retry_holes_collecting_drift();
 
         // 1. Apply everything the hub delivered so far. Draining also clears this cursor's
         //    reconcile flag, so a degraded hub recovers once the scan below is clean. The
@@ -2059,6 +2089,20 @@ impl DiagnosticsState {
         };
         if changes.is_empty() && !config_changed && !metadata_recheck {
             clear_build_reconcile(&mut lock_inner(&self.inner), &scan);
+            if healed_modified.iter().any(|p| !delivered.covers(p))
+                || healed_removed.iter().any(|p| !delivered.covers_removal(p))
+            {
+                delivered.extend(self.drain_delivered_paths(&hub, &root));
+                if healed_modified.iter().any(|p| !delivered.covers(p))
+                    || healed_removed.iter().any(|p| !delivered.covers_removal(p))
+                {
+                    tracing::warn!(
+                        "diagnostics reconciler found hole-heal drift the change hub did not deliver; \
+                         degrading to scan-on-read until the watcher recovers"
+                    );
+                    hub.degrade_external();
+                }
+            }
             return;
         }
 
@@ -2079,13 +2123,9 @@ impl DiagnosticsState {
         // 5. Degrade only if a FILE change (bsl/xml) was genuinely undelivered. Config drift
         //    is already fully rebuilt above and is expected to reach the reconciler in nested
         //    layouts (the config file sits above the watched root), so it is not a miss.
-        let missed = has_undelivered_drift(
-            &changes,
-            &delivered,
-            &build_disowned,
-            &scan.stats,
-            &scan.metadata_targets,
-        );
+        let missed = has_undelivered_drift(&changes, &delivered, &build_disowned, &scan.stats)
+            || healed_modified.iter().any(|p| !delivered.covers(p))
+            || healed_removed.iter().any(|p| !delivered.covers_removal(p));
         if missed {
             tracing::warn!(
                 "diagnostics reconciler found drift the change hub did not deliver; \
@@ -2311,39 +2351,18 @@ impl DeliveredPaths {
 fn has_undelivered_drift(
     changes: &WorkspaceDiff,
     delivered: &DeliveredPaths,
-    build_disowned: &HashMap<String, super::lifecycle::BuildDisownedExpectation>,
+    build_disowned: &HashMap<String, u64>,
     scan_stats: &[FileStat],
-    scan_metadata_targets: &HashMap<String, String>,
 ) -> bool {
-    use super::lifecycle::BuildDisownedExpectation;
-
-    let scan_by_path: HashMap<&str, &FileStat> =
-        scan_stats.iter().map(|stat| (stat.path.as_str(), stat)).collect();
+    let scan_fp: HashMap<&str, u64> =
+        scan_stats.iter().map(|stat| (stat.path.as_str(), stat.fingerprint())).collect();
     let explained_modification = |path: &str| -> bool {
-        match build_disowned.get(path) {
-            Some(BuildDisownedExpectation::ScannedFingerprint(expected_fp)) => {
-                scan_by_path.get(path).is_some_and(|stat| stat.fingerprint() == *expected_fp)
-            }
-            Some(BuildDisownedExpectation::BootstrapOnly(expected_hash)) => scan_by_path
-                .get(path)
-                .or_else(|| {
-                    scan_metadata_targets
-                        .get(path)
-                        .and_then(|target| scan_by_path.get(target.as_str()))
-                })
-                .is_some_and(|stat| stat.content_hash == Some(*expected_hash)),
-            Some(BuildDisownedExpectation::MetadataAlias { target_fp }) => scan_metadata_targets
-                .get(path)
-                .and_then(|target| scan_by_path.get(target.as_str()))
-                .is_some_and(|stat| stat.fingerprint() == *target_fp),
-            None => false,
-        }
-    };
-    let explained_removal = |path: &str| -> bool {
-        matches!(build_disowned.get(path), Some(BuildDisownedExpectation::BootstrapOnly(_)))
+        build_disowned
+            .get(path)
+            .is_some_and(|&expected_fp| scan_fp.get(path).copied() == Some(expected_fp))
     };
 
-    changes.removed.iter().any(|p| !delivered.covers_removal(p) && !explained_removal(p))
+    changes.removed.iter().any(|p| !delivered.covers_removal(p))
         || changes.added.iter().any(|p| !delivered.covers(p))
         || changes.modified.iter().any(|p| !delivered.covers(p) && !explained_modification(p))
 }
@@ -5142,7 +5161,7 @@ mod tests {
                 modified: vec![],
             };
             assert!(
-                !has_undelivered_drift(&gone, &delivered, &HashMap::new(), &[], &HashMap::new()),
+                !has_undelivered_drift(&gone, &delivered, &HashMap::new(), &[]),
                 "the removal of a dotted directory accounts for the files under it",
             );
         }
@@ -5160,7 +5179,7 @@ mod tests {
                 modified: vec![],
             };
             assert!(
-                !has_undelivered_drift(&gone, &delivered, &HashMap::new(), &[], &HashMap::new()),
+                !has_undelivered_drift(&gone, &delivered, &HashMap::new(), &[]),
                 "the vanished directory accounts for its descendants disappearing",
             );
 
@@ -5170,7 +5189,7 @@ mod tests {
                 modified: vec![],
             };
             assert!(
-                has_undelivered_drift(&reborn, &delivered, &HashMap::new(), &[], &HashMap::new()),
+                has_undelivered_drift(&reborn, &delivered, &HashMap::new(), &[]),
                 "but not for a file that appeared there afterwards",
             );
         }

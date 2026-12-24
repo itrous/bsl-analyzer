@@ -214,7 +214,7 @@ impl DiagnosticsState {
         inner.config_fp = built.config_fp;
         inner.topology = built.topology;
         inner.reload = ReloadState::Idle;
-        inner.metadata_recheck_pending = false;
+        inner.metadata_recheck_pending = built.metadata_recheck_pending;
         inner.metadata_targets = built.metadata_targets;
         inner.loading_since = None;
         // A build that succeeded answers both the failure it retried and the schedule that
@@ -234,36 +234,32 @@ impl DiagnosticsState {
     }
 }
 
-/// Expected on-disk state for a baseline entry disowned by [`baseline_after_the_build`].
-///
-/// `reconcile_tick` compares a later scan against this expectation so genuine post-build
-/// missed hub events on the same path still degrade the hub, while pure build reconciliation
-/// debt does not.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum BuildDisownedExpectation {
-    /// File was in the build scan with this `FileStat::fingerprint()`, disowned as `!fp`.
-    ScannedFingerprint(u64),
-    /// Metadata descriptor appeared only during bootstrap (absent from the build scan),
-    /// recorded with a sentinel in `stats` so a mid-build add-then-delete cannot leave a
-    /// ghost listing entry.
-    BootstrapOnly([u8; 32]),
-    /// Symlinked metadata alias present in the build scan's `metadata_targets`, omitted
-    /// from `inner.metadata_targets` because bootstrap did not observe it with the scan's
-    /// bytes.
-    MetadataAlias { target_fp: u64 },
-}
-
-fn logical_under_canonical_root(path: &Path, root_aliases: &[(PathBuf, PathBuf)]) -> PathBuf {
-    for (walked, canonical) in root_aliases {
-        if let Ok(rel) = path.strip_prefix(walked) {
-            return if rel.as_os_str().is_empty() {
-                canonical.clone()
-            } else {
-                canonical.join(rel)
-            };
+fn logical_under_canonical_root(path: &Path, scan_roots: &[(PathBuf, PathBuf)]) -> PathBuf {
+    for (walked, canonical) in scan_roots {
+        if walked != canonical {
+            if let Ok(rel) = path.strip_prefix(walked) {
+                return if rel.as_os_str().is_empty() {
+                    canonical.clone()
+                } else {
+                    canonical.join(rel)
+                };
+            }
         }
     }
     path.to_path_buf()
+}
+
+/// Output of [`baseline_after_the_build`].
+struct BuildBaseline {
+    stats: HashMap<String, u64>,
+    /// Canonical keys disowned as `!fingerprint`, mapped to the scanned `fingerprint` they
+    /// were disowned from so `reconcile_tick` still degrades on genuinely missed post-build
+    /// edits to the same path.
+    disowned_paths: HashMap<String, u64>,
+    /// Whether metadata bootstrap observed logical symlink aliases or bootstrap-only source
+    /// descriptors disagreeing with the scan, requiring a clean metadata recheck on the next
+    /// poll without mutating `stats` or `metadata_targets`.
+    metadata_recheck_pending: bool,
 }
 
 /// The drift baseline of a build that has read every file: the scanned fingerprints, except
@@ -280,20 +276,21 @@ fn logical_under_canonical_root(path: &Path, root_aliases: &[(PathBuf, PathBuf)]
 /// parent-directory swaps — with zero extra disk reads on ordinary files, without falsely
 /// disowning mtime-only touches on non-UTF-8 paths. `Configuration.xml` also checks that
 /// the settings read into `db` and `resident.config` agree with the end-of-build descriptor
-/// whose bytes still match the scan, logical metadata symlink aliases are checked by their
-/// walked descriptor path, and descriptors that appeared only during metadata bootstrap get
-/// a sentinel row so mid-build add-then-delete leaves no ghost listing entry. A disowned
-/// file gets `!fingerprint` so the next poll applies it again while keeping its row visible
-/// to deletion detection.
+/// whose bytes still match the scan. Divergent logical metadata symlink aliases or
+/// descriptors under `source_roots` that appeared only during metadata bootstrap raise
+/// `metadata_recheck_pending` so the next clean poll re-discovers metadata without
+/// inserting non-canonical paths into `stats` or dropping keys from `metadata_targets`.
+/// A disowned file gets `!fingerprint` so the next poll applies it again while keeping its
+/// row visible to deletion detection.
 fn baseline_after_the_build(
     scanned: &[crate::graph::scan::FileStat],
-    metadata_targets: &mut HashMap<String, String>,
-    root_aliases: &[(PathBuf, PathBuf)],
+    metadata_targets: &HashMap<String, String>,
+    scan_roots: &[(PathBuf, PathBuf)],
     applied_hashes: &HashMap<PathBuf, [u8; 32]>,
     metadata_hashes: &HashMap<PathBuf, [u8; 32]>,
     unread: &HashSet<PathBuf>,
     config_settings_drifted: bool,
-) -> (HashMap<String, u64>, HashMap<String, BuildDisownedExpectation>) {
+) -> BuildBaseline {
     use crate::graph::content_hash::StatIdentity;
     use rayon::prelude::*;
 
@@ -302,19 +299,19 @@ fn baseline_after_the_build(
     };
     let disk_hash_matches = |stat: &crate::graph::scan::FileStat| {
         stat.content_hash.is_some_and(|expected| {
-            std::fs::read(&stat.canonical)
+            stdx::read_gate::read_aliased(&stat.canonical, &stat.walked)
                 .ok()
                 .is_some_and(|bytes| *blake3::hash(&bytes).as_bytes() == expected)
         })
     };
     let disowned = Mutex::new(HashMap::new());
-    let mut stats: HashMap<String, u64> = scanned
+    let stats: HashMap<String, u64> = scanned
         .par_iter()
         .map(|stat| {
             let applied = applied_hashes.get(&stat.canonical).or_else(|| {
                 (stat.walked != stat.canonical)
                     .then(|| {
-                        let logical = logical_under_canonical_root(&stat.walked, root_aliases);
+                        let logical = logical_under_canonical_root(&stat.walked, scan_roots);
                         applied_hashes.get(&logical).or_else(|| applied_hashes.get(&stat.walked))
                     })
                     .flatten()
@@ -347,16 +344,13 @@ fn baseline_after_the_build(
             let baseline_fp = if trusted {
                 fingerprint
             } else {
-                lock_recover(&disowned).insert(
-                    stat.path.clone(),
-                    BuildDisownedExpectation::ScannedFingerprint(fingerprint),
-                );
+                lock_recover(&disowned).insert(stat.path.clone(), fingerprint);
                 !fingerprint
             };
             (stat.path.clone(), baseline_fp)
         })
         .collect();
-    let mut disowned_paths = disowned.into_inner().unwrap_or_else(|e| e.into_inner());
+    let disowned_paths = disowned.into_inner().unwrap_or_else(|e| e.into_inner());
 
     let scanned_by_canonical: HashMap<&str, &crate::graph::scan::FileStat> =
         scanned.iter().map(|stat| (stat.path.as_str(), stat)).collect();
@@ -367,16 +361,19 @@ fn baseline_after_the_build(
         covered_metadata_paths.insert(stat.canonical.clone());
         if stat.walked != stat.canonical {
             covered_metadata_paths.insert(stat.walked.clone());
-            covered_metadata_paths.insert(logical_under_canonical_root(&stat.walked, root_aliases));
+            covered_metadata_paths.insert(logical_under_canonical_root(&stat.walked, scan_roots));
         }
     }
 
-    // Logical metadata symlink aliases share a canonical target in `scanned`, so verify
-    // each logical descriptor path independently against what metadata bootstrap read.
-    let mut disowned_aliases = Vec::new();
-    for (logical, target_canonical) in metadata_targets.iter() {
+    let mut metadata_recheck_pending = false;
+
+    // Logical metadata symlink aliases share a canonical target in `scanned`. When
+    // bootstrap read the alias with different bytes, or missed an alias whose canonical
+    // target IS a bootstrapped metadata file (or recorded a read error on the alias),
+    // schedule a clean metadata recheck without mutating `metadata_targets` or `stats`.
+    for (logical, target_canonical) in metadata_targets {
         let logical_path = Path::new(logical);
-        let canonical_root_logical = logical_under_canonical_root(logical_path, root_aliases);
+        let canonical_root_logical = logical_under_canonical_root(logical_path, scan_roots);
         covered_metadata_paths.insert(logical_path.to_path_buf());
         covered_metadata_paths.insert(canonical_root_logical.clone());
         let Some(target_stat) = scanned_by_canonical.get(target_canonical.as_str()) else {
@@ -385,36 +382,36 @@ fn baseline_after_the_build(
         let applied = metadata_hashes
             .get(&canonical_root_logical)
             .or_else(|| metadata_hashes.get(logical_path));
-        if target_stat.content_hash.is_none() || applied != target_stat.content_hash.as_ref() {
-            disowned_aliases.push((logical.clone(), target_stat.fingerprint()));
-        }
-    }
-    for (logical, target_fp) in disowned_aliases {
-        metadata_targets.remove(&logical);
-        disowned_paths.insert(logical, BuildDisownedExpectation::MetadataAlias { target_fp });
-    }
-
-    // Descriptors that appeared only between the build scan and metadata bootstrap (and may
-    // already be deleted again before the next poll) are absent from `scanned`; give each
-    // one a sentinel baseline row so the next poll reconciles its listing entry.
-    for (path, hash) in metadata_hashes {
-        if covered_metadata_paths.contains(path) {
-            continue;
-        }
-        let canon_key = canonical_key(path);
-        let key = if stats.contains_key(&canon_key) {
-            path.to_string_lossy().into_owned()
-        } else {
-            canon_key
+        let alias_diverged = match applied {
+            Some(hash) => target_stat.content_hash != Some(*hash),
+            None => {
+                (canonical_root_logical != target_stat.canonical
+                    && metadata_hashes.contains_key(&target_stat.canonical))
+                    || unread.contains(&canonical_root_logical)
+                    || unread.contains(logical_path)
+            }
         };
-        if !stats.contains_key(&key) {
-            let sentinel = !u64::from_le_bytes(hash[..8].try_into().expect("32-byte blake3 hash"));
-            stats.insert(key.clone(), sentinel);
-            disowned_paths.insert(key, BuildDisownedExpectation::BootstrapOnly(*hash));
+        if alias_diverged {
+            metadata_recheck_pending = true;
         }
     }
 
-    (stats, disowned_paths)
+    // Descriptors under the scanned `source_roots` that appeared only between the scan
+    // and metadata bootstrap (excluding external `semantic_dependency_roots`, which the
+    // scan intentionally does not walk) require a metadata recheck so a mid-build
+    // add-then-delete cannot leave a ghost listing entry.
+    if !metadata_recheck_pending {
+        for path in metadata_hashes.keys() {
+            if !covered_metadata_paths.contains(path)
+                && scan_roots.iter().any(|(_, canonical)| path.starts_with(canonical))
+            {
+                metadata_recheck_pending = true;
+                break;
+            }
+        }
+    }
+
+    BuildBaseline { stats, disowned_paths, metadata_recheck_pending }
 }
 
 /// One resident build's output: the resident itself, the drift baseline and the
@@ -424,9 +421,13 @@ struct ResidentBuild {
     resident: DiagnosticsResident,
     stats: HashMap<String, u64>,
     /// Baseline keys disowned because the build saw drift between its scan and the
-    /// database reads; reconciled on the next poll without skipping queued hub entries
-    /// and distinguished from missed hub events in `reconcile_tick`.
-    disowned_paths: HashMap<String, BuildDisownedExpectation>,
+    /// database reads, mapped to their scanned fingerprints; reconciled on the next poll
+    /// without skipping queued hub entries and distinguished from missed hub events in
+    /// `reconcile_tick`.
+    disowned_paths: HashMap<String, u64>,
+    /// Whether metadata bootstrap disagreed with the scan on a logical symlink alias or a
+    /// source-root descriptor absent from the scan.
+    metadata_recheck_pending: bool,
     config_fp: u64,
     scan_roots: Vec<PathBuf>,
     /// The age of the build snapshot these roots were taken from, for the hub declaration:
@@ -457,11 +458,11 @@ pub(super) struct Inner {
     /// A hole heal refreshed the metadata substrate while part of the tree was
     /// unreadable; re-run metadata discovery on the next complete walk.
     pub(super) metadata_recheck_pending: bool,
-    /// Baseline keys disowned during the build; kept non-empty until reconciled by a clean
-    /// scan (or individual event/hole/incomplete-scan applications) so `freshness.stale`
-    /// stays true, `poll_drift_via_drain` reconciles them, and `reconcile_tick` distinguishes
-    /// build debt from genuinely missed hub events.
-    pub(super) build_disowned_paths: HashMap<String, BuildDisownedExpectation>,
+    /// Baseline keys disowned during the build, mapped to their scanned fingerprints; kept
+    /// non-empty until reconciled by a clean scan (or individual event/hole/incomplete-scan
+    /// applications) so `freshness.stale` stays true, `poll_drift_via_drain` reconciles them,
+    /// and `reconcile_tick` distinguishes build debt from genuinely missed hub events.
+    pub(super) build_disowned_paths: HashMap<String, u64>,
     /// Symlinked metadata descriptor -> canonical target observed by the last applied
     /// scan; retargeting it inside the tree must refresh metadata even when both
     /// targets already exist with unchanged bytes.
@@ -2051,12 +2052,12 @@ impl DiagnosticsState {
         let config_fp = config_identity(config_files_fp, &snapshot.configs);
         let topology = snapshot.portable_topology;
         let physical_topology = crate::graph::scan::topology_u64(&snapshot.configs);
-        let root_aliases: Vec<(PathBuf, PathBuf)> = snapshot
+        let scan_root_pairs: Vec<(PathBuf, PathBuf)> = snapshot
             .scan_roots
             .iter()
-            .filter_map(|walked| {
-                let canonical = std::fs::canonicalize(walked).ok()?;
-                (canonical != *walked).then(|| (walked.clone(), canonical))
+            .map(|walked| {
+                let canonical = std::fs::canonicalize(walked).unwrap_or_else(|_| walked.clone());
+                (walked.clone(), canonical)
             })
             .collect();
         let backend = ide_host_core::WorkspaceBackend::from_database_with_catalog(db, catalog);
@@ -2090,20 +2091,22 @@ impl DiagnosticsState {
         // files (and the config identity from the same snapshot) — a fresh walk
         // here could reflect a change that landed mid-build, and comparing later
         // scans against that newer baseline would hide the drift forever.
-        let mut metadata_targets = universe.metadata_targets.clone();
-        let (stats, disowned_paths) = baseline_after_the_build(
-            &universe.stats,
-            &mut metadata_targets,
-            &root_aliases,
-            &applied_hashes,
-            &metadata_hashes,
-            &build_unread,
-            config_settings_drifted,
-        );
+        let metadata_targets = universe.metadata_targets.clone();
+        let BuildBaseline { stats, disowned_paths, metadata_recheck_pending } =
+            baseline_after_the_build(
+                &universe.stats,
+                &metadata_targets,
+                &scan_root_pairs,
+                &applied_hashes,
+                &metadata_hashes,
+                &build_unread,
+                config_settings_drifted,
+            );
         Ok(ResidentBuild {
             resident,
             stats,
             disowned_paths,
+            metadata_recheck_pending,
             config_fp,
             scan_roots: snapshot.scan_roots,
             declaration_epoch: snapshot.declaration_epoch,
@@ -2337,6 +2340,7 @@ impl DiagnosticsState {
         inner.resident = None;
         inner.stats.clear();
         inner.build_disowned_paths.clear();
+        inner.metadata_recheck_pending = false;
         inner.baseline_epoch += 1;
         inner.status = DiagnosticsStatus::Idle;
         // Release the hub cursor while `inner` is still held: `status` reads under the
@@ -3699,16 +3703,17 @@ mod tests {
         let empty_hashes = HashMap::new();
         let empty_unread = HashSet::new();
 
-        let mut targets = HashMap::new();
-        let (clean_baseline, clean_disowned) = baseline_after_the_build(
-            &scanned,
-            &mut targets,
-            &[],
-            &empty_hashes,
-            &empty_hashes,
-            &empty_unread,
-            false,
-        );
+        let targets = HashMap::new();
+        let BuildBaseline { stats: clean_baseline, disowned_paths: clean_disowned, .. } =
+            baseline_after_the_build(
+                &scanned,
+                &targets,
+                &[],
+                &empty_hashes,
+                &empty_hashes,
+                &empty_unread,
+                false,
+            );
         assert!(clean_disowned.is_empty());
         assert_eq!(clean_baseline.len(), scanned.len());
 
@@ -3717,15 +3722,16 @@ mod tests {
         file.set_modified(std::time::SystemTime::now() + Duration::from_secs(60)).unwrap();
         drop(file);
 
-        let (baseline, disowned) = baseline_after_the_build(
-            &scanned,
-            &mut targets,
-            &[],
-            &empty_hashes,
-            &empty_hashes,
-            &empty_unread,
-            false,
-        );
+        let BuildBaseline { stats: baseline, disowned_paths: disowned, .. } =
+            baseline_after_the_build(
+                &scanned,
+                &targets,
+                &[],
+                &empty_hashes,
+                &empty_hashes,
+                &empty_unread,
+                false,
+            );
         assert!(!disowned.is_empty());
         assert_eq!(baseline.len(), scanned.len());
         for stat in &scanned {
@@ -4162,6 +4168,101 @@ mod tests {
             );
             state.shutdown();
         }
+
+        // Case 4: A disowned BSL hole (invalid UTF-8 during build) restored to original, then
+        // overwritten with a missed edit -> `retry_holes` inside `reconcile_tick` heals it AND
+        // `reconcile_tick` still degrades the hub for the undelivered edit.
+        {
+            let dir = stdx::test_temp::tempdir().unwrap();
+            let root = dir.path();
+            sample_workspace(root);
+
+            let module = module_path(root, "Сервер");
+            let orig = std::fs::read_to_string(&module).unwrap();
+            let during = module.clone();
+            BUILD_SCANNED_HOOK.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    std::fs::write(&during, [0xffu8]).unwrap();
+                }));
+            });
+            let built = DiagnosticsState::build_resident(root, &[]).unwrap();
+            assert!(!built.disowned_paths.is_empty());
+            std::fs::write(&module, &orig).unwrap();
+
+            let (state, hub) = state_with_hub(root);
+            let _ = state.resubscribe_cursor();
+            state.publish_build_success(&mut lock_inner(&state.inner), built);
+
+            std::fs::write(&module, "// missed").unwrap();
+            wait_until("hub observed hole-path write", || {
+                let cursor = (*lock_recover(&state.hub_cursor)).unwrap();
+                let count = hub.materialize(cursor).entries.len();
+                if count > 0 {
+                    Ok(())
+                } else {
+                    Err(count)
+                }
+            });
+            state.drain_and_discard_cursor();
+            let post_state = state.clone();
+            state.set_post_scan_probe(move || post_state.drain_and_discard_cursor());
+
+            state.reconcile_tick();
+            assert!(lock_inner(&state.inner).build_disowned_paths.is_empty());
+            assert_eq!(
+                hub.health().label(),
+                "degraded:reconcile-miss",
+                "healing a disowned hole to an undelivered post-build edit must degrade the hub"
+            );
+            state.shutdown();
+        }
+
+        // Case 5 (Unix): Two sibling metadata symlinks where only one vanished during
+        // bootstrap and returned before publish -> `reconcile_tick` heals via metadata recheck
+        // without degrading the hub due to the untouched sibling alias.
+        #[cfg(unix)]
+        {
+            let dir = stdx::test_temp::tempdir().unwrap();
+            let root = dir.path();
+            sample_workspace(root);
+            write_catalog(root, "Склады2", 9);
+            let link_a = root.join("Catalogs/A.xml");
+            let link_b = root.join("Catalogs/B.xml");
+            std::os::unix::fs::symlink("Склады2.xml", &link_a).unwrap();
+            std::os::unix::fs::symlink("Склады2.xml", &link_b).unwrap();
+
+            let link_a_hook = link_a.clone();
+            BUILD_SCANNED_HOOK.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    std::fs::remove_file(&link_a_hook).unwrap();
+                }));
+            });
+            let built = DiagnosticsState::build_resident(root, &[]).unwrap();
+            assert!(built.metadata_recheck_pending);
+            std::os::unix::fs::symlink("Склады2.xml", &link_a).unwrap();
+
+            let (state, hub) = state_with_hub(root);
+            let _ = state.resubscribe_cursor();
+            state.publish_build_success(&mut lock_inner(&state.inner), built);
+
+            state.reconcile_tick();
+            assert!(!lock_inner(&state.inner).metadata_recheck_pending);
+            assert!(
+                matches!(hub.health_for(*lock_recover(&state.hub_cursor)), Health::Healthy),
+                "sibling untouched alias must not degrade the healthy hub"
+            );
+            let key = root.canonicalize().unwrap().to_string_lossy().into_owned();
+            assert!(read_now(&state, |resident| {
+                resident
+                    .db()
+                    .metadata_listing_data(&key)
+                    .unwrap()
+                    .entries
+                    .iter()
+                    .any(|entry| entry.name == "A")
+            }));
+            state.shutdown();
+        }
     }
 
     /// Healing a disowned hole via `retry_holes` clears its entry from `build_disowned_paths`
@@ -4184,6 +4285,11 @@ mod tests {
         let bad = root.join("Catalogs/Bad.xml");
         std::fs::write(&bad, "<MetaDataObject/>").unwrap();
         std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&bad).is_ok() {
+            // Permissions do not restrict reads for UID 0 / CAP_DAC_OVERRIDE.
+            std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o644)).unwrap();
+            return;
+        }
 
         let module_perm = module.clone();
         BUILD_SCANNED_HOOK.with(|hook| {
@@ -4273,6 +4379,152 @@ mod tests {
                 .iter()
                 .any(|entry| entry.name == "Копия")
         }));
+        let alias_key =
+            root.canonicalize().unwrap().join("Catalogs/Копия.xml").to_string_lossy().into_owned();
+        assert!(
+            !lock_inner(&state.inner).stats.contains_key(&alias_key),
+            "canonical baseline must not retain a non-canonical logical alias key"
+        );
+        let gen_before = state.generation();
+        state.poll_drift();
+        assert_eq!(
+            state.generation(),
+            gen_before,
+            "second poll after alias recovery must not drift or bump generation"
+        );
+    }
+
+    /// A symlinked metadata descriptor retargeted to a different catalog during bootstrap
+    /// and deleted before the first poll must be dropped from `metadata_listing_data`.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_metadata_alias_retargeted_during_bootstrap_then_deleted_is_removed() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        sample_workspace(root);
+        crate::diagnostics_state::test_support::write_catalog(root, "A", 9);
+        crate::diagnostics_state::test_support::write_catalog(root, "B", 0);
+        let link = root.join("Catalogs/Копия.xml");
+        std::os::unix::fs::symlink("A.xml", &link).unwrap();
+
+        let link_hook = link.clone();
+        let state = polled_after_an_edit_undone_during_the_build(root, move |on| {
+            std::fs::remove_file(&link_hook).unwrap();
+            if on {
+                std::os::unix::fs::symlink("B.xml", &link_hook).unwrap();
+            }
+        });
+        let key = root.canonicalize().unwrap().to_string_lossy().into_owned();
+        assert!(!read_now(&state, |resident| {
+            resident
+                .db()
+                .metadata_listing_data(&key)
+                .unwrap()
+                .entries
+                .iter()
+                .any(|entry| entry.name == "Копия")
+        }));
+    }
+
+    /// External dependency configuration roots (present in `prepared_roots` for metadata
+    /// bootstrap but outside `source_roots`) and non-bootstrapped XML files under a
+    /// symlinked extension root must not produce perpetual build debt or metadata rechecks.
+    #[cfg(unix)]
+    #[test]
+    fn external_owner_roots_and_unbootstrapped_symlink_xml_produce_no_build_debt() {
+        // 1. External EPF referencing a separate `configuration_root` outside `source_roots`.
+        {
+            let dir = stdx::test_temp::tempdir().unwrap();
+            let root = dir.path();
+            let cfg_xml = |name: &str, compat: &str| {
+                format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.18">
+  <Configuration uuid="00000000-0000-0000-0000-000000000001">
+    <Properties>
+      <Name>{name}</Name>
+      <DefaultRunMode>ManagedApplication</DefaultRunMode>
+      <CompatibilityMode>{compat}</CompatibilityMode>
+    </Properties>
+  </Configuration>
+</MetaDataObject>"#
+                )
+            };
+            crate::diagnostics_state::test_support::write(
+                root,
+                "modern/Configuration.xml",
+                &cfg_xml("Modern", "Version8_3_20"),
+            );
+            crate::diagnostics_state::test_support::write(
+                root,
+                "legacy/Configuration.xml",
+                &cfg_xml("Legacy", "Version8_2_16"),
+            );
+            crate::diagnostics_state::test_support::write(
+                root,
+                "legacy-external/L.xml",
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.18">
+  <ExternalDataProcessor uuid="00000000-0000-0000-0000-000000000002">
+    <Properties><Name>L</Name></Properties>
+  </ExternalDataProcessor>
+</MetaDataObject>"#,
+            );
+            crate::diagnostics_state::test_support::write(
+                root,
+                "legacy-external/L/Ext/ObjectModule.bsl",
+                "Процедура Тест() Экспорт КонецПроцедуры",
+            );
+            crate::diagnostics_state::test_support::write(
+                root,
+                "bsl-analyzer.toml",
+                r#"[source]
+root = "modern"
+
+[[source.externals]]
+name = "L"
+path = "legacy-external"
+configurationRoot = "legacy"
+"#,
+            );
+            let built = DiagnosticsState::build_resident(root, &[]).unwrap();
+            assert!(
+                built.disowned_paths.is_empty(),
+                "external dependency root must not be disowned: {:?}",
+                built.disowned_paths
+            );
+            assert!(!built.metadata_recheck_pending);
+        }
+
+        // 2. Non-bootstrapped XML file inside a symlinked extension root.
+        {
+            let dir = stdx::test_temp::tempdir().unwrap();
+            let outside = stdx::test_temp::tempdir().unwrap();
+            let root = dir.path();
+            let ext_target = outside.path().join("ext_one");
+            std::fs::create_dir_all(&ext_target).unwrap();
+            crate::diagnostics_state::test_support::write(
+                root,
+                "cf/Configuration.xml",
+                r#"<?xml version="1.0" encoding="UTF-8"?><MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><Configuration><Properties><Name>Main</Name></Properties></Configuration></MetaDataObject>"#,
+            );
+            crate::diagnostics_state::test_support::write(
+                &ext_target,
+                "Configuration.xml",
+                r#"<?xml version="1.0" encoding="UTF-8"?><MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><Configuration><Properties><Name>ExtOne</Name><ConfigurationExtensionPurpose>AddOn</ConfigurationExtensionPurpose></Properties></Configuration></MetaDataObject>"#,
+            );
+            std::fs::write(ext_target.join("Other.xml"), "<Other/>").unwrap();
+            std::os::unix::fs::symlink(&ext_target, root.join("ext")).unwrap();
+            crate::diagnostics_state::test_support::write(
+                root,
+                "bsl-analyzer.toml",
+                "[source]\nroot = \"cf\"\nextensions = [\"ext\"]\n",
+            );
+
+            let built = DiagnosticsState::build_resident(root, &[]).unwrap();
+            assert!(built.disowned_paths.is_empty());
+            assert!(!built.metadata_recheck_pending);
+        }
     }
 
     /// A parent-directory swap that exposes a different `Configuration.xml` only during
@@ -4370,17 +4622,18 @@ mod tests {
             large.clone(),
             *blake3::hash(format!("// {}\n", "y".repeat(200_000)).as_bytes()).as_bytes(),
         );
-        let mut targets = HashMap::new();
+        let targets = HashMap::new();
         let empty_meta = HashMap::new();
-        let (baseline, disowned) = baseline_after_the_build(
-            &scanned,
-            &mut targets,
-            &[],
-            &applied_hashes,
-            &empty_meta,
-            &HashSet::new(),
-            false,
-        );
+        let BuildBaseline { stats: baseline, disowned_paths: disowned, .. } =
+            baseline_after_the_build(
+                &scanned,
+                &targets,
+                &[],
+                &applied_hashes,
+                &empty_meta,
+                &HashSet::new(),
+                false,
+            );
         assert_eq!(disowned.len(), 2);
         for row in &scanned {
             assert!(disowned.contains_key(&row.path));
@@ -4390,15 +4643,16 @@ mod tests {
         // Matching applied hashes are trusted without disowning.
         applied_hashes.insert(small.clone(), *blake3::hash(small_text.as_bytes()).as_bytes());
         applied_hashes.insert(large.clone(), *blake3::hash(large_text.as_bytes()).as_bytes());
-        let (baseline, disowned) = baseline_after_the_build(
-            &scanned,
-            &mut targets,
-            &[],
-            &applied_hashes,
-            &empty_meta,
-            &HashSet::new(),
-            false,
-        );
+        let BuildBaseline { stats: baseline, disowned_paths: disowned, .. } =
+            baseline_after_the_build(
+                &scanned,
+                &targets,
+                &[],
+                &applied_hashes,
+                &empty_meta,
+                &HashSet::new(),
+                false,
+            );
         assert!(disowned.is_empty());
         for row in &scanned {
             assert_eq!(baseline[&row.path], row.fingerprint());
