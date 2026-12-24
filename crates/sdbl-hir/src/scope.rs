@@ -684,7 +684,10 @@ impl<'a> Scope<'a> {
         let mut fields = Vec::new();
 
         for attr in &mdo_object.attributes {
-            let is_standard = bsl_metadata::is_standard_attribute_name(&attr.name);
+            let is_standard = bsl_metadata::is_standard_attribute_for(mdo_ref.mdo_type, &attr.name)
+                || attr.name_en.as_deref().is_some_and(|en| {
+                    bsl_metadata::is_standard_attribute_for(mdo_ref.mdo_type, en)
+                });
             fields.push(FieldDef::new_with_names(
                 attr.name.clone(),
                 attr.name_en.clone(),

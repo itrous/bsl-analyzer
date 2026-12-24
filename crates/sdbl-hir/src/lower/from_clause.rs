@@ -5,7 +5,7 @@ use crate::standard_fields::{
     register_table_of_path, virtual_table_parameters, ParameterSlot, VirtualTableType,
 };
 use crate::SdblType;
-use bsl_metadata::{is_standard_attribute_name, MdoType};
+use bsl_metadata::{is_standard_attribute_for, MdoType};
 use rustc_hash::FxHashSet;
 use stdx::case::{eq_case_folded, eq_ignore_case, CaseExt};
 use syntax::ast::AstNode;
@@ -1165,8 +1165,11 @@ impl LoweringContext<'_> {
 
                     for attribute in &obj.attributes {
                         let ty = self.resolve_attribute_type(&attribute.attr_type);
-                        let is_standard = is_standard_attribute_name(&attribute.name)
-                            || attribute.name_en.as_deref().is_some_and(is_standard_attribute_name);
+                        let is_standard = is_standard_attribute_for(mdo_type, &attribute.name)
+                            || attribute
+                                .name_en
+                                .as_deref()
+                                .is_some_and(|en| is_standard_attribute_for(mdo_type, en));
                         fields.push(FieldDef::new_with_names(
                             attribute.name.clone(),
                             attribute.name_en.clone(),
