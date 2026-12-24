@@ -643,6 +643,7 @@ fn run_event_loop(state: &mut GlobalState, receiver: &Receiver<Message>) -> Resu
         flush_paused_watch_only(state)?;
         flush_paused_metadata_substrate(state);
         flush_paused_config_reload(state)?;
+        flush_paused_rescan(state)?;
         flush_paused_view_config(state);
         flush_paused_metadata_rename_completion(state)?;
         flush_paused_metadata_rename_rescan(state)?;
@@ -975,9 +976,14 @@ fn finish_metadata_rename_now(
     if std::mem::take(&mut state.metadata_rename.needs_rescan) {
         if state.project_roots_paused() {
             state.pending_paused_metadata_rename_rescan = true;
-        } else if let Some(root) = state.workspace_root.clone() {
-            state.set_workspace_root(root)?;
-            state.metadata_rename.rescan_version = Some(state.vfs_progress_config_version);
+        } else {
+            if std::mem::take(&mut state.pending_paused_rescan) {
+                state.prune_missing_closed_files();
+            }
+            if let Some(root) = state.workspace_root.clone() {
+                state.set_workspace_root(root)?;
+                state.metadata_rename.rescan_version = Some(state.vfs_progress_config_version);
+            }
         }
     }
     Ok(())
@@ -999,6 +1005,9 @@ pub(crate) fn handle_loader_msg(
 ) -> Result<()> {
     if state.metadata_rename.committing() {
         state.metadata_rename.needs_rescan = true;
+        if matches!(msg, vfs::loader::Message::RescanRequired) {
+            state.pending_paused_rescan = true;
+        }
         return Ok(());
     }
     let mut transaction_scan_finished = false;
@@ -1093,6 +1102,9 @@ pub(crate) fn handle_loader_msg(
                 return Ok(());
             }
             process_removed_recursive(state, paths);
+        }
+        vfs::loader::Message::RescanRequired => {
+            handle_rescan_required(state)?;
         }
     }
     if transaction_scan_finished {
@@ -1387,11 +1399,90 @@ fn flush_paused_config_reload(state: &mut GlobalState) -> Result<()> {
     if !state.pending_paused_config_reload {
         return Ok(());
     }
-    if state.config_reload_paused() {
+    if state.config_reload_paused() || state.has_unreadable_source_root() {
         return Ok(());
     }
     state.pending_paused_config_reload = false;
     if state.reload_project_config() {
+        state.supersede_call_hierarchy_index(base_db::SourceRootId(0));
+        state.reset_workspace_batch();
+        for uri in state.opened_document_uris() {
+            crate::handlers::notification::schedule_diagnostics(state, &uri);
+        }
+    }
+    Ok(())
+}
+
+fn handle_rescan_required(state: &mut GlobalState) -> Result<()> {
+    if state.config_reload_paused() || state.pending_paused_load_finish.is_some() {
+        state.pending_paused_rescan = true;
+        return Ok(());
+    }
+    run_rescan_required(state)
+}
+
+fn flush_paused_rescan(state: &mut GlobalState) -> Result<()> {
+    if !state.pending_paused_rescan
+        || state.config_reload_paused()
+        || state.pending_paused_load_finish.is_some()
+        || state.metadata_rename.committing()
+    {
+        return Ok(());
+    }
+    state.pending_paused_rescan = false;
+    run_rescan_required(state)
+}
+
+fn has_unloaded_non_utf8_project_config(state: &GlobalState) -> bool {
+    let Some(root) = state.workspace_root.as_deref() else { return false };
+    let vfs = state.vfs.read();
+    project_model::PROJECT_INPUT_FILE_NAMES.iter().any(|name| {
+        let cfg_path = root.join(name);
+        if !cfg_path.is_file() {
+            return false;
+        }
+        let already_in_vfs =
+            vfs.file_id(&vfs::VfsPath::new(&cfg_path)).is_some_and(|id| vfs.exists(id));
+        if already_in_vfs {
+            return false;
+        }
+        match stdx::read_gate::read_unless_paused(&cfg_path) {
+            Ok(Some(bytes)) => std::str::from_utf8(&bytes).is_err(),
+            Ok(None) => false,
+            Err(_) => true,
+        }
+    })
+}
+
+fn run_rescan_required(state: &mut GlobalState) -> Result<()> {
+    let version_before = state.vfs_progress_config_version;
+    let reload_attempts_before = state.config_reload_attempts;
+    let pruned = state.prune_missing_closed_files();
+    let config_reload_attempted = state.config_reload_attempts != reload_attempts_before;
+    let mut reloaded = state.vfs_progress_config_version != version_before;
+    if !reloaded {
+        if state.project.is_some() {
+            if !config_reload_attempted
+                && !state.has_unreadable_source_root()
+                && (state.pending_paused_config_reload
+                    || state.root_layout_signature_changed()
+                    || has_unloaded_non_utf8_project_config(state))
+            {
+                state.pending_paused_config_reload = false;
+                reloaded = state.reload_project_config();
+            }
+            if state.vfs_progress_config_version == version_before {
+                // Re-scan sources and config files under the active project. If
+                // `bsl-analyzer.toml` changed (valid or invalid), its `Loaded` batch
+                // triggers `reload_project_config()` exactly once without duplicate errors.
+                state.configure_loader();
+                reloaded = state.vfs_progress_config_version != version_before;
+            }
+        } else if !config_reload_attempted {
+            reloaded = state.reload_project_config();
+        }
+    }
+    if pruned || reloaded {
         state.supersede_call_hierarchy_index(base_db::SourceRootId(0));
         state.reset_workspace_batch();
         for uri in state.opened_document_uris() {
@@ -1419,6 +1510,9 @@ fn flush_paused_metadata_rename_rescan(state: &mut GlobalState) -> Result<()> {
         return Ok(());
     }
     state.pending_paused_metadata_rename_rescan = false;
+    if std::mem::take(&mut state.pending_paused_rescan) {
+        state.prune_missing_closed_files();
+    }
     if let Some(root) = state.workspace_root.clone() {
         state.set_workspace_root(root)?;
         state.metadata_rename.rescan_version = Some(state.vfs_progress_config_version);
@@ -1653,7 +1747,8 @@ fn flush_paused_view_config(state: &mut GlobalState) {
 
 fn paused_work_pending(state: &GlobalState) -> bool {
     !state.pending_paused_watch_only.is_empty()
-        || state.pending_paused_config_reload
+        || (state.pending_paused_config_reload && !state.has_unreadable_source_root())
+        || (state.pending_paused_rescan && !state.metadata_rename.committing())
         || state.pending_paused_view_config
         || state.pending_paused_load_finish.is_some()
         || state.pending_paused_metadata_rename_rescan
@@ -10796,5 +10891,761 @@ include = ["main", "extension:Ext"]
                 "a reload that left the observed names as they were asked the loader for an update"
             );
         }
+    }
+
+    #[test]
+    fn rescan_required_prunes_missing_closed_files_respects_pause_and_reloads_config() {
+        #[derive(Debug, Default)]
+        struct RecordingLoader(Arc<Mutex<Vec<vfs::loader::Config>>>);
+        impl vfs::loader::Handle for RecordingLoader {
+            fn spawn(_sender: vfs::loader::Sender) -> Self
+            where
+                Self: Sized,
+            {
+                unreachable!("injected loader")
+            }
+            fn set_config(&mut self, config: vfs::loader::Config) {
+                self.0.lock().unwrap().push(config);
+            }
+            fn set_watch_only_files(&mut self, _files: Vec<paths::AbsPathBuf>) {}
+            fn invalidate(&mut self, _path: paths::AbsPathBuf) {}
+            fn load_sync(&mut self, _path: &paths::AbsPath) -> Option<Vec<u8>> {
+                None
+            }
+        }
+
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let src = root.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let kept_file = src.join("Kept.bsl");
+        let deleted_file = src.join("Deleted.bsl");
+        let open_file = src.join("Open.bsl");
+        std::fs::write(&kept_file, "Процедура Остался() КонецПроцедуры").unwrap();
+        std::fs::write(&deleted_file, "Процедура Удален() КонецПроцедуры").unwrap();
+        std::fs::write(&open_file, "Процедура Открыт() КонецПроцедуры").unwrap();
+        std::fs::write(root.join("bsl-analyzer.toml"), "[source]\nroot = \"src\"\n").unwrap();
+
+        let configs = Arc::new(Mutex::new(Vec::new()));
+        let (sender, receiver) = crossbeam_channel::unbounded();
+        let (_loader_tx, loader_receiver) = crossbeam_channel::bounded(4);
+        let mut state = crate::global_state::GlobalState::with_loader(
+            sender,
+            Box::new(RecordingLoader(Arc::clone(&configs))),
+            loader_receiver,
+        );
+        state.init_empty_source_root();
+        state.set_workspace_root(root.clone()).unwrap();
+        assert_eq!(configs.lock().unwrap().len(), 1);
+
+        let load_files = [&kept_file, &deleted_file, &open_file]
+            .into_iter()
+            .map(|p| (paths::AbsPathBuf::assert_utf8(p.clone()), Some(std::fs::read(p).unwrap())))
+            .collect();
+        handle_loader_msg(&mut state, vfs::loader::Message::Loaded { files: load_files }).unwrap();
+        let config_version = state.vfs_progress_config_version;
+        handle_loader_msg(
+            &mut state,
+            vfs::loader::Message::Progress {
+                n_total: 3,
+                n_done: vfs::loader::LoadingProgress::Finished,
+                dir: None,
+                config_version,
+            },
+        )
+        .unwrap();
+
+        // Mark `open_file` as open in the editor with authoritative buffer text.
+        let open_uri = lsp_types::Url::from_file_path(&open_file).unwrap();
+        let open_id = state.vfs.read().file_id(&vfs::VfsPath::new(open_file.clone())).unwrap();
+        state.open_files.insert(open_id);
+        state.mem_docs.insert(open_uri.clone(), "// edited in buffer".to_owned(), 1);
+
+        // Delete both `deleted_file` (closed) and `open_file` (open) while paused.
+        let _pause = stdx::read_gate::pause(&root, std::time::Duration::from_secs(60)).unwrap();
+        std::fs::remove_file(&deleted_file).unwrap();
+        std::fs::remove_file(&open_file).unwrap();
+
+        handle_loader_msg(&mut state, vfs::loader::Message::RescanRequired).unwrap();
+        assert!(state.pending_paused_rescan, "RescanRequired must defer while paused");
+        assert!(paused_work_pending(&state));
+        assert_eq!(
+            configs.lock().unwrap().len(),
+            1,
+            "RescanRequired must not trigger loader reload while paused"
+        );
+        let deleted_id =
+            state.vfs.read().file_id(&vfs::VfsPath::new(deleted_file.clone())).unwrap();
+        assert!(
+            state.vfs.read().exists(deleted_id),
+            "closed file must not be pruned before pause lifts"
+        );
+
+        // Resume and flush: missing closed file is tombstoned, kept file remains, open
+        // buffer stays authoritative, and loader receives a fresh config scan.
+        stdx::read_gate::resume(&root).unwrap();
+        flush_paused_rescan(&mut state).unwrap();
+        assert!(!state.pending_paused_rescan);
+        assert_eq!(
+            configs.lock().unwrap().len(),
+            2,
+            "RescanRequired must trigger a fresh loader config scan after resume"
+        );
+        assert!(
+            !state.vfs.read().exists(deleted_id),
+            "missing closed file must be tombstoned on RescanRequired"
+        );
+        let kept_id = state.vfs.read().file_id(&vfs::VfsPath::new(kept_file)).unwrap();
+        assert!(state.vfs.read().exists(kept_id), "existing closed file must stay in VFS");
+        assert_eq!(
+            state.mem_docs.get(&open_uri).as_deref(),
+            Some("// edited in buffer"),
+            "open document buffer must stay authoritative across RescanRequired"
+        );
+
+        // Case 2: invalid `bsl-analyzer.toml` still re-scans the last-good project and
+        // reports the invalid-config error only once when the loader delivers the file.
+        let _ = receiver.try_iter().count();
+        std::fs::write(root.join("bsl-analyzer.toml"), "[source\n").unwrap();
+        handle_loader_msg(&mut state, vfs::loader::Message::RescanRequired).unwrap();
+        assert_eq!(
+            configs.lock().unwrap().len(),
+            3,
+            "invalid TOML during RescanRequired must still configure loader for last-good project"
+        );
+        handle_loader_msg(
+            &mut state,
+            vfs::loader::Message::Loaded {
+                files: vec![(
+                    paths::AbsPathBuf::assert_utf8(root.join("bsl-analyzer.toml")),
+                    Some(b"[source\n".to_vec()),
+                )],
+            },
+        )
+        .unwrap();
+        let config_errors = receiver
+            .try_iter()
+            .filter(|m| {
+                matches!(
+                    m,
+                    lsp_server::Message::Notification(n)
+                        if n.method == "window/showMessage"
+                            && n.params["message"]
+                                .as_str()
+                                .is_some_and(|s| s.contains("project config reload failed"))
+                )
+            })
+            .count();
+        assert_eq!(
+            config_errors, 1,
+            "invalid TOML delivered after RescanRequired must show only one error message"
+        );
+
+        // Case 3: deleting a loaded `bsl-analyzer.toml` triggers only one config scan.
+        let toml_path = root.join("bsl-analyzer.toml");
+        std::fs::write(&toml_path, "[source]\nroot = \"src\"\n").unwrap();
+        handle_loader_msg(
+            &mut state,
+            vfs::loader::Message::Loaded {
+                files: vec![(
+                    paths::AbsPathBuf::assert_utf8(toml_path.clone()),
+                    Some(std::fs::read(&toml_path).unwrap()),
+                )],
+            },
+        )
+        .unwrap();
+        let before_delete = configs.lock().unwrap().len();
+        std::fs::remove_file(&toml_path).unwrap();
+        handle_loader_msg(&mut state, vfs::loader::Message::RescanRequired).unwrap();
+        assert_eq!(
+            configs.lock().unwrap().len(),
+            before_delete + 1,
+            "deleting a loaded config file during RescanRequired must trigger only one loader scan"
+        );
+
+        // Case 4: never-saved closed document waiting in `pending_closed_rekeys` keeps
+        // its fallback overlay across `RescanRequired`.
+        let draft_path = src.join("Draft.bsl");
+        let draft_uri = lsp_types::Url::from_file_path(&draft_path).unwrap();
+        crate::handlers::notification::handle_did_open(
+            &mut state,
+            lsp_types::DidOpenTextDocumentParams {
+                text_document: lsp_types::TextDocumentItem {
+                    uri: draft_uri.clone(),
+                    language_id: "bsl".to_owned(),
+                    version: 1,
+                    text: "// draft".to_owned(),
+                },
+            },
+        )
+        .unwrap();
+        let draft_id = state.vfs.read().file_id(&vfs::VfsPath::new(draft_path.clone())).unwrap();
+        let _pause2 = stdx::read_gate::pause(&root, std::time::Duration::from_secs(60)).unwrap();
+        crate::handlers::notification::handle_did_close(
+            &mut state,
+            lsp_types::DidCloseTextDocumentParams {
+                text_document: lsp_types::TextDocumentIdentifier { uri: draft_uri },
+            },
+        )
+        .unwrap();
+        assert!(
+            state
+                .pending_closed_rekeys
+                .iter()
+                .any(|(id, p, preserve)| *id == draft_id && p == &draft_path && *preserve),
+            "never-saved document closed during pause must record preserve_on_missing"
+        );
+        handle_loader_msg(&mut state, vfs::loader::Message::RescanRequired).unwrap();
+        stdx::read_gate::resume(&root).unwrap();
+        flush_paused_rescan(&mut state).unwrap();
+        assert!(
+            state.vfs.read().exists(draft_id),
+            "RescanRequired must preserve never-saved document fallback overlay"
+        );
+
+        // Case 5a: a newly appearing non-UTF-8 `bsl-analyzer.toml` (with no config file
+        // deleted) reports its reload error exactly once via `has_unloaded_non_utf8_project_config`.
+        let _ = receiver.try_iter().count();
+        std::fs::write(&toml_path, b"# \xff\n[source]\nextensions = []\n").unwrap();
+        handle_loader_msg(&mut state, vfs::loader::Message::RescanRequired).unwrap();
+        handle_loader_msg(
+            &mut state,
+            vfs::loader::Message::Loaded {
+                files: vec![(paths::AbsPathBuf::assert_utf8(toml_path.clone()), None)],
+            },
+        )
+        .unwrap();
+        let standalone_non_utf8_errors = receiver
+            .try_iter()
+            .filter(|m| {
+                matches!(
+                    m,
+                    lsp_server::Message::Notification(n)
+                        if n.method == "window/showMessage"
+                            && n.params["message"]
+                                .as_str()
+                                .is_some_and(|s| s.contains("project config reload failed"))
+                )
+            })
+            .count();
+        assert_eq!(
+            standalone_non_utf8_errors, 1,
+            "standalone newly appeared non-UTF-8 bsl-analyzer.toml must show one config reload error"
+        );
+        std::fs::remove_file(&toml_path).unwrap();
+
+        // Case 5b: replacing a deleted `.bsl-analyzer.json` with a newly appearing
+        // non-UTF-8 `bsl-analyzer.toml` still reports its error only once (no duplicate).
+        let json_path = root.join(".bsl-analyzer.json");
+        std::fs::write(&json_path, b"{}").unwrap();
+        handle_loader_msg(
+            &mut state,
+            vfs::loader::Message::Changed {
+                files: vec![(
+                    paths::AbsPathBuf::assert_utf8(json_path.clone()),
+                    Some(b"{}".to_vec()),
+                )],
+            },
+        )
+        .unwrap();
+        std::fs::remove_file(&json_path).unwrap();
+        let _ = receiver.try_iter().count();
+        std::fs::write(&toml_path, b"# \xff\n[source]\nextensions = []\n").unwrap();
+        handle_loader_msg(&mut state, vfs::loader::Message::RescanRequired).unwrap();
+        handle_loader_msg(
+            &mut state,
+            vfs::loader::Message::Loaded {
+                files: vec![(paths::AbsPathBuf::assert_utf8(toml_path.clone()), None)],
+            },
+        )
+        .unwrap();
+        let non_utf8_errors = receiver
+            .try_iter()
+            .filter(|m| {
+                matches!(
+                    m,
+                    lsp_server::Message::Notification(n)
+                        if n.method == "window/showMessage"
+                            && n.params["message"]
+                                .as_str()
+                                .is_some_and(|s| s.contains("project config reload failed"))
+                )
+            })
+            .count();
+        assert_eq!(
+            non_utf8_errors, 1,
+            "replacing deleted JSON with non-UTF-8 bsl-analyzer.toml must show one config reload error"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rescan_required_keeps_unreadable_extension_root_and_files() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        #[derive(Debug, Default)]
+        struct RecordingLoader(Arc<Mutex<Vec<vfs::loader::Config>>>);
+        impl vfs::loader::Handle for RecordingLoader {
+            fn spawn(_sender: vfs::loader::Sender) -> Self
+            where
+                Self: Sized,
+            {
+                unreachable!("injected loader")
+            }
+            fn set_config(&mut self, config: vfs::loader::Config) {
+                self.0.lock().unwrap().push(config);
+            }
+            fn set_watch_only_files(&mut self, _files: Vec<paths::AbsPathBuf>) {}
+            fn invalidate(&mut self, _path: paths::AbsPathBuf) {}
+            fn load_sync(&mut self, _path: &paths::AbsPath) -> Option<Vec<u8>> {
+                None
+            }
+        }
+
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let cf = root.join("cf");
+        let cfe = root.join("cfe");
+        let ext = cfe.join("E/src");
+        std::fs::create_dir_all(&cf).unwrap();
+        std::fs::create_dir_all(ext.join("Configuration")).unwrap();
+        std::fs::write(cf.join("Configuration.xml"), "<xml/>").unwrap();
+        std::fs::write(ext.join("Configuration/Configuration.mdo"), "<Configuration/>").unwrap();
+        let ext_file = ext.join("A.bsl");
+        std::fs::write(&ext_file, "// A").unwrap();
+        std::fs::write(root.join("bsl-analyzer.toml"), "[source]\nroot = \"cf\"\n").unwrap();
+
+        let configs = Arc::new(Mutex::new(Vec::new()));
+        let (sender, _receiver) = crossbeam_channel::unbounded();
+        let (_loader_tx, loader_receiver) = crossbeam_channel::bounded(4);
+        let mut state = crate::global_state::GlobalState::with_loader(
+            sender,
+            Box::new(RecordingLoader(Arc::clone(&configs))),
+            loader_receiver,
+        );
+        state.init_empty_source_root();
+        state.set_workspace_root(root.clone()).unwrap();
+        assert!(
+            state.project.as_ref().unwrap().extension_paths().iter().any(|(_, p)| p == &ext),
+            "extension E should be discovered initially"
+        );
+        handle_loader_msg(
+            &mut state,
+            vfs::loader::Message::Loaded {
+                files: vec![(
+                    paths::AbsPathBuf::assert_utf8(ext_file.clone()),
+                    Some(std::fs::read(&ext_file).unwrap()),
+                )],
+            },
+        )
+        .unwrap();
+        let config_version = state.vfs_progress_config_version;
+        handle_loader_msg(
+            &mut state,
+            vfs::loader::Message::Progress {
+                n_total: 1,
+                n_done: vfs::loader::LoadingProgress::Finished,
+                dir: None,
+                config_version,
+            },
+        )
+        .unwrap();
+        let ext_id = state.vfs.read().file_id(&vfs::VfsPath::new(ext_file.clone())).unwrap();
+        assert!(state.vfs.read().exists(ext_id));
+
+        for mode in [0o000_u32, 0o111_u32] {
+            std::fs::set_permissions(&cfe, std::fs::Permissions::from_mode(mode)).unwrap();
+            let unreadable = std::fs::read_dir(&cfe)
+                .is_err_and(|err| err.kind() == std::io::ErrorKind::PermissionDenied);
+            if unreadable {
+                handle_loader_msg(&mut state, vfs::loader::Message::RescanRequired).unwrap();
+                let config_version = state.vfs_progress_config_version;
+                handle_loader_msg(
+                    &mut state,
+                    vfs::loader::Message::Progress {
+                        n_total: 1,
+                        n_done: vfs::loader::LoadingProgress::Finished,
+                        dir: None,
+                        config_version,
+                    },
+                )
+                .unwrap();
+                std::fs::set_permissions(&cfe, std::fs::Permissions::from_mode(0o755)).unwrap();
+                assert!(
+                    state
+                        .project
+                        .as_ref()
+                        .unwrap()
+                        .extension_paths()
+                        .iter()
+                        .any(|(_, p)| p == &ext),
+                    "transient EACCES (mode {mode:o}) across RescanRequired + Finished must not drop extension root"
+                );
+                assert!(
+                    state.vfs.read().exists(ext_id),
+                    "transient EACCES (mode {mode:o}) across RescanRequired + Finished must not evict extension files"
+                );
+            } else {
+                std::fs::set_permissions(&cfe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+
+        // A valid config edit (`extensions = []`) arriving while `cfe` is `0111` must
+        // stay pending and take effect once access returns and RescanRequired runs.
+        std::fs::set_permissions(&cfe, std::fs::Permissions::from_mode(0o111)).unwrap();
+        if std::fs::read_dir(&cfe)
+            .is_err_and(|err| err.kind() == std::io::ErrorKind::PermissionDenied)
+        {
+            let toml_path = root.join("bsl-analyzer.toml");
+            let disabled = b"[source]\nroot = \"cf\"\nextensions = []\n";
+            std::fs::write(&toml_path, disabled).unwrap();
+            handle_loader_msg(
+                &mut state,
+                vfs::loader::Message::Changed {
+                    files: vec![(
+                        paths::AbsPathBuf::assert_utf8(toml_path.clone()),
+                        Some(disabled.to_vec()),
+                    )],
+                },
+            )
+            .unwrap();
+            std::fs::set_permissions(&cfe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let before = configs.lock().unwrap().len();
+            handle_loader_msg(&mut state, vfs::loader::Message::RescanRequired).unwrap();
+            flush_paused_config_reload(&mut state).unwrap();
+            assert_eq!(
+                configs.lock().unwrap().len(),
+                before + 1,
+                "deferred config reload must be cleared so flush_paused_config_reload does not scan twice"
+            );
+            assert!(
+                state.project.as_ref().unwrap().extension_paths().is_empty(),
+                "config edit deferred during transient EACCES must apply after access returns"
+            );
+        } else {
+            std::fs::set_permissions(&cfe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // External glob cases (each isolated so no sibling root masks a missing check):
+        // 1) Sole direct extension inside a directory literally named `src` under `/shared/cfe/*`:
+        //    `0111` on `cfe` must preserve `cfe/src`.
+        let src_base = stdx::test_temp::tempdir().unwrap();
+        let src_base_root = src_base.path().canonicalize().unwrap();
+        let ws_src = src_base_root.join("ws");
+        let shared_src_cfe = src_base_root.join("shared/cfe");
+        std::fs::create_dir_all(ws_src.join("cf")).unwrap();
+        std::fs::write(
+            ws_src.join("cf/Configuration.xml"),
+            "<MetaDataObject><Configuration/></MetaDataObject>",
+        )
+        .unwrap();
+        std::fs::create_dir_all(shared_src_cfe.join("src")).unwrap();
+        std::fs::write(
+            shared_src_cfe.join("src/Configuration.xml"),
+            "<MetaDataObject><Configuration/></MetaDataObject>",
+        )
+        .unwrap();
+        let abs_src_glob = format!("{}/*", shared_src_cfe.to_string_lossy().replace('\\', "/"));
+        std::fs::write(
+            ws_src.join("bsl-analyzer.toml"),
+            format!("[source]\nroot = \"cf\"\nextensions = [\"{abs_src_glob}\"]\n"),
+        )
+        .unwrap();
+        let (tx_src, _rx_src) = crossbeam_channel::unbounded();
+        let mut st_src = crate::global_state::GlobalState::new(tx_src);
+        st_src.init_empty_source_root();
+        st_src.set_workspace_root(ws_src).unwrap();
+        assert_eq!(st_src.project.as_ref().unwrap().extension_paths().len(), 1);
+        std::fs::set_permissions(&shared_src_cfe, std::fs::Permissions::from_mode(0o111)).unwrap();
+        if std::fs::read_dir(&shared_src_cfe)
+            .is_err_and(|err| err.kind() == std::io::ErrorKind::PermissionDenied)
+        {
+            assert!(
+                !st_src.reload_project_config(),
+                "0111 on external glob container must defer reload and keep sole cfe/src extension"
+            );
+            assert_eq!(st_src.project.as_ref().unwrap().extension_paths().len(), 1);
+        }
+        std::fs::set_permissions(&shared_src_cfe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 2) Case-variant EDT `E/Src` under `/shared/cfe/*`: `0111` on `E` must preserve `E/Src`.
+        // 3) Mixed globs `["/shared/cfe/*", "/shared/Other*"]` where `Other*` matched nothing
+        //    on a direct root `shared/cfe/Direct/Configuration.xml` (so `shared` is its
+        //    grandparent), plus relative glob `../shared/cfe/*`: `0111` on `/shared` must NOT
+        //    block `extensions = []`.
+        let ext_base = stdx::test_temp::tempdir().unwrap();
+        let ext_base_root = ext_base.path().canonicalize().unwrap();
+        let ws_ext = ext_base_root.join("ws");
+        let shared = ext_base_root.join("shared");
+        let shared_cfe = shared.join("cfe");
+        std::fs::create_dir_all(ws_ext.join("cf")).unwrap();
+        std::fs::write(
+            ws_ext.join("cf/Configuration.xml"),
+            "<MetaDataObject><Configuration/></MetaDataObject>",
+        )
+        .unwrap();
+        std::fs::create_dir_all(shared_cfe.join("Direct")).unwrap();
+        std::fs::write(
+            shared_cfe.join("Direct/Configuration.xml"),
+            "<MetaDataObject><Configuration/></MetaDataObject>",
+        )
+        .unwrap();
+        std::fs::create_dir_all(shared_cfe.join("E/Src/Configuration")).unwrap();
+        std::fs::write(
+            shared_cfe.join("E/Src/Configuration/Configuration.mdo"),
+            "<Configuration/>",
+        )
+        .unwrap();
+        let abs_glob = format!("{}/*", shared_cfe.to_string_lossy().replace('\\', "/"));
+        let unused_glob = format!("{}/Other*", shared.to_string_lossy().replace('\\', "/"));
+        std::fs::write(
+            ws_ext.join("bsl-analyzer.toml"),
+            format!("[source]\nroot = \"cf\"\nextensions = [\"{abs_glob}\", \"{unused_glob}\"]\n"),
+        )
+        .unwrap();
+        let (tx_ext, _rx_ext) = crossbeam_channel::unbounded();
+        let mut st_ext = crate::global_state::GlobalState::new(tx_ext);
+        st_ext.init_empty_source_root();
+        st_ext.set_workspace_root(ws_ext.clone()).unwrap();
+        assert_eq!(st_ext.project.as_ref().unwrap().extension_paths().len(), 2);
+
+        let shared_e = shared_cfe.join("E");
+        std::fs::set_permissions(&shared_e, std::fs::Permissions::from_mode(0o111)).unwrap();
+        if std::fs::read_dir(&shared_e)
+            .is_err_and(|err| err.kind() == std::io::ErrorKind::PermissionDenied)
+        {
+            assert!(
+                !st_ext.reload_project_config(),
+                "0111 on EDT wrapper dir E must defer reload so E/Src is not lost"
+            );
+            assert_eq!(st_ext.project.as_ref().unwrap().extension_paths().len(), 2);
+        }
+        std::fs::set_permissions(&shared_e, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o111)).unwrap();
+        if std::fs::read_dir(&shared)
+            .is_err_and(|err| err.kind() == std::io::ErrorKind::PermissionDenied)
+        {
+            std::fs::write(
+                ws_ext.join("bsl-analyzer.toml"),
+                "[source]\nroot = \"cf\"\nextensions = []\n",
+            )
+            .unwrap();
+            assert!(
+                st_ext.reload_project_config(),
+                "0111 on grandparent shared (parent of unused sibling glob) must not block extensions = []"
+            );
+            assert!(!st_ext.pending_paused_config_reload);
+            assert!(st_ext.project.as_ref().unwrap().extension_paths().is_empty());
+        }
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Relative glob `../shared/cfe/*` with `0111` on `/shared` above `cfe`.
+        std::fs::write(
+            ws_ext.join("bsl-analyzer.toml"),
+            "[source]\nroot = \"cf\"\nextensions = [\"../shared/cfe/*\"]\n",
+        )
+        .unwrap();
+        assert!(st_ext.reload_project_config());
+        assert_eq!(st_ext.project.as_ref().unwrap().extension_paths().len(), 2);
+
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o111)).unwrap();
+        if std::fs::read_dir(&shared)
+            .is_err_and(|err| err.kind() == std::io::ErrorKind::PermissionDenied)
+        {
+            std::fs::write(
+                ws_ext.join("bsl-analyzer.toml"),
+                "[source]\nroot = \"cf\"\nextensions = []\n",
+            )
+            .unwrap();
+            assert!(
+                st_ext.reload_project_config(),
+                "0111 on ancestor above relative ../shared/cfe/* glob must not block extensions = []"
+            );
+            assert!(!st_ext.pending_paused_config_reload);
+            assert!(st_ext.project.as_ref().unwrap().extension_paths().is_empty());
+        }
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 4) Fallback `search_configuration` when explicit `[source].root` misses or points
+        //    to a file: `0111` on searched ancestor `pkg` preserves `pkg/Base`, and a file
+        //    path in `root` never permanently blocks fixing TOML.
+        let fb_dir = stdx::test_temp::tempdir().unwrap();
+        let fb_root = fb_dir.path().canonicalize().unwrap();
+        let fb_pkg = fb_root.join("pkg");
+        let fb_base = fb_pkg.join("Base");
+        std::fs::create_dir_all(&fb_base).unwrap();
+        std::fs::write(fb_base.join("Configuration.xml"), "<Configuration/>").unwrap();
+        std::fs::write(
+            fb_root.join("bsl-analyzer.toml"),
+            "[source]\nroot = \"pkg/Base/Configuration.xml\"\nextensions = []\n",
+        )
+        .unwrap();
+        let (tx_fb, _rx_fb) = crossbeam_channel::unbounded();
+        let mut st_fb = crate::global_state::GlobalState::new(tx_fb);
+        st_fb.init_empty_source_root();
+        st_fb.set_workspace_root(fb_root.clone()).unwrap();
+        assert_eq!(
+            st_fb.project.as_ref().unwrap().configuration_path(),
+            Some(fb_base.as_path()),
+            "fallback search must discover pkg/Base"
+        );
+        std::fs::set_permissions(&fb_pkg, std::fs::Permissions::from_mode(0o111)).unwrap();
+        if std::fs::read_dir(&fb_pkg)
+            .is_err_and(|err| err.kind() == std::io::ErrorKind::PermissionDenied)
+        {
+            handle_loader_msg(&mut st_fb, vfs::loader::Message::RescanRequired).unwrap();
+            assert_eq!(
+                st_fb.project.as_ref().unwrap().configuration_path(),
+                Some(fb_base.as_path()),
+                "0111 on search ancestor pkg must preserve fallback-discovered configuration"
+            );
+        }
+        std::fs::set_permissions(&fb_pkg, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(
+            fb_root.join("bsl-analyzer.toml"),
+            "[source]\nroot = \"pkg/Base\"\nextensions = []\n",
+        )
+        .unwrap();
+        assert!(
+            st_fb.reload_project_config(),
+            "unused file path in previous root must not block applying corrected TOML"
+        );
+
+        // 5) Standalone EDT external object discovered from workspace root into `SRC`:
+        //    `0111` on workspace root must preserve the external root across RescanRequired.
+        let sa_dir = stdx::test_temp::tempdir().unwrap();
+        let sa_base = sa_dir.path().canonicalize().unwrap();
+        let sa_cf = sa_base.join("cf");
+        let sa_ws = sa_base.join("ws");
+        std::fs::create_dir_all(&sa_cf).unwrap();
+        std::fs::write(sa_cf.join("Configuration.xml"), "<Configuration/>").unwrap();
+        std::fs::create_dir_all(sa_ws.join("SRC/ExternalReports/T")).unwrap();
+        std::fs::write(
+            sa_ws.join("SRC/ExternalReports/T/T.mdo"),
+            r#"<mdclass:ExternalReport xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>T</name></mdclass:ExternalReport>"#,
+        )
+        .unwrap();
+        std::fs::write(
+            sa_ws.join("bsl-analyzer.toml"),
+            "[source]\nroot = \"../cf\"\nextensions = []\n",
+        )
+        .unwrap();
+        let (tx_sa, _rx_sa) = crossbeam_channel::unbounded();
+        let mut st_sa = crate::global_state::GlobalState::new(tx_sa);
+        st_sa.init_empty_source_root();
+        st_sa.set_workspace_root(sa_ws.clone()).unwrap();
+        assert_eq!(st_sa.project.as_ref().unwrap().external_paths().len(), 1);
+        std::fs::set_permissions(&sa_ws, std::fs::Permissions::from_mode(0o111)).unwrap();
+        if std::fs::read_dir(&sa_ws)
+            .is_err_and(|err| err.kind() == std::io::ErrorKind::PermissionDenied)
+        {
+            handle_loader_msg(&mut st_sa, vfs::loader::Message::RescanRequired).unwrap();
+            assert_eq!(
+                st_sa.project.as_ref().unwrap().external_paths().len(),
+                1,
+                "0111 on workspace root must preserve standalone EDT external in ws/SRC"
+            );
+        }
+        std::fs::set_permissions(&sa_ws, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sa_col = sa_ws.join("SRC/ExternalReports");
+        std::fs::set_permissions(&sa_col, std::fs::Permissions::from_mode(0o111)).unwrap();
+        if std::fs::read_dir(&sa_col)
+            .is_err_and(|err| err.kind() == std::io::ErrorKind::PermissionDenied)
+        {
+            handle_loader_msg(&mut st_sa, vfs::loader::Message::RescanRequired).unwrap();
+            assert_eq!(
+                st_sa.project.as_ref().unwrap().external_paths().len(),
+                1,
+                "0111 on EDT ExternalReports collection dir must preserve standalone external"
+            );
+        }
+        std::fs::set_permissions(&sa_col, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 6) Dual-marker EDT `E/src` (`Configuration.xml` + `Configuration/Configuration.mdo`):
+        //    `000` on `E/src/Configuration` must preserve `E/src` across RescanRequired;
+        //    replacing `E/src/Configuration` with a regular file must NOT block `extensions = []`.
+        let dual_dir = stdx::test_temp::tempdir().unwrap();
+        let dual_root = dual_dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(dual_root.join("cf")).unwrap();
+        std::fs::write(
+            dual_root.join("cf/Configuration.xml"),
+            "<MetaDataObject><Configuration/></MetaDataObject>",
+        )
+        .unwrap();
+        let dual_cfg_dir = dual_root.join("E/src/Configuration");
+        std::fs::create_dir_all(&dual_cfg_dir).unwrap();
+        std::fs::write(
+            dual_root.join("E/src/Configuration.xml"),
+            "<MetaDataObject><Configuration/></MetaDataObject>",
+        )
+        .unwrap();
+        std::fs::write(dual_cfg_dir.join("Configuration.mdo"), "<Configuration/>").unwrap();
+        std::fs::write(
+            dual_root.join("bsl-analyzer.toml"),
+            "[source]\nroot = \"cf\"\nextensions = [\"E\"]\n",
+        )
+        .unwrap();
+        let (tx_dual, _rx_dual) = crossbeam_channel::unbounded();
+        let mut st_dual = crate::global_state::GlobalState::new(tx_dual);
+        st_dual.init_empty_source_root();
+        st_dual.set_workspace_root(dual_root.clone()).unwrap();
+        assert_eq!(st_dual.project.as_ref().unwrap().extension_paths().len(), 1);
+        std::fs::set_permissions(&dual_cfg_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(&dual_cfg_dir)
+            .is_err_and(|err| err.kind() == std::io::ErrorKind::PermissionDenied)
+        {
+            handle_loader_msg(&mut st_dual, vfs::loader::Message::RescanRequired).unwrap();
+            assert_eq!(
+                st_dual.project.as_ref().unwrap().extension_paths().len(),
+                1,
+                "000 on EDT marker dir authorizing src/ descent must preserve dual-marker extension"
+            );
+        }
+        std::fs::set_permissions(&dual_cfg_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::remove_dir_all(&dual_cfg_dir).unwrap();
+        std::fs::write(&dual_cfg_dir, "retired").unwrap();
+        std::fs::write(
+            dual_root.join("bsl-analyzer.toml"),
+            "[source]\nroot = \"cf\"\nextensions = []\n",
+        )
+        .unwrap();
+        assert!(
+            st_dual.reload_project_config(),
+            "replacing a previously recorded descriptor dir with a regular file must not block reload"
+        );
+        assert!(st_dual.project.as_ref().unwrap().extension_paths().is_empty());
+
+        // 7) Common-pattern symlinked EDT base (`ws/src -> ../app` with `app/Configuration/Configuration.mdo`):
+        //    `000` on `app/Configuration` must preserve `ws/src` across RescanRequired.
+        let sym_dir = stdx::test_temp::tempdir().unwrap();
+        let sym_base = sym_dir.path().canonicalize().unwrap();
+        let sym_ws = sym_base.join("ws");
+        let sym_app_cfg = sym_base.join("app/Configuration");
+        std::fs::create_dir_all(&sym_ws).unwrap();
+        std::fs::create_dir_all(&sym_app_cfg).unwrap();
+        std::fs::write(sym_app_cfg.join("Configuration.mdo"), "<Configuration/>").unwrap();
+        std::os::unix::fs::symlink(std::path::Path::new("../app"), sym_ws.join("src")).unwrap();
+        let (tx_sym, _rx_sym) = crossbeam_channel::unbounded();
+        let mut st_sym = crate::global_state::GlobalState::new(tx_sym);
+        st_sym.init_empty_source_root();
+        st_sym.set_workspace_root(sym_ws.clone()).unwrap();
+        assert_eq!(
+            st_sym.project.as_ref().unwrap().configuration_path(),
+            Some(sym_ws.join("src").as_path())
+        );
+        std::fs::set_permissions(&sym_app_cfg, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(&sym_app_cfg)
+            .is_err_and(|err| err.kind() == std::io::ErrorKind::PermissionDenied)
+        {
+            handle_loader_msg(&mut st_sym, vfs::loader::Message::RescanRequired).unwrap();
+            assert_eq!(
+                st_sym.project.as_ref().unwrap().configuration_path(),
+                Some(sym_ws.join("src").as_path()),
+                "000 on EDT descriptor dir of symlinked common-pattern base must preserve ws/src"
+            );
+        }
+        std::fs::set_permissions(&sym_app_cfg, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 }
