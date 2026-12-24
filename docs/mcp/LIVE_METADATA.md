@@ -28,6 +28,8 @@
 Так же возвращаются `hierarchy_type`, `code_type`, `code_allowed_length`,
 `periodicity` и `write_mode`; примеры последних — `Nonperiodical` и `Independent`.
 Неподдержанное значение остаётся неизвестным.
+Проведение документа (`posting`) HTTP-сервис не возвращает: его показывает
+source-карточка, а в карточке из базы `completeness` называет его недоступным.
 
 `fill_value` сохраняет XML-тип, лексическое значение и признак отсутствия:
 
