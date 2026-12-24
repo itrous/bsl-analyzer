@@ -1088,6 +1088,7 @@ jobs:
             g1_origin_guard_
             own_staging_preserves_destination_creation_time_before_checkpoint_and_replace
             resolve_subsystem_for_file_matches_merged_visible_configuration
+            watch_only_config_deduplicates_stored_src_and_respects_source_root_casing
           )
           run_tests -p bsl-analyzer --test shared_workspace_backend
           run_tests -p bsl-analyzer --test shared_workspace_backpressure

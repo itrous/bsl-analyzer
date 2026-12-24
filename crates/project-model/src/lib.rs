@@ -4045,6 +4045,27 @@ pub fn unnormalized_src_watch_dirs_scoped(
     dirs
 }
 
+/// Resolves root paths as far as they exist on disk (resolving symlinks and
+/// on-disk casing on case-insensitive volumes) for [`is_path_covered_by_roots`].
+pub fn resolve_root_paths(roots: &[PathBuf]) -> Vec<PathBuf> {
+    roots.iter().filter_map(|root| stdx::path_exclusion::resolve_as_far_as_it_goes(root)).collect()
+}
+
+/// Whether `path` lies at or beneath any root in `roots`, matching both
+/// platform-native path components and resolved on-disk spellings.
+pub fn is_path_covered_by_roots(
+    path: &Path,
+    roots: &[PathBuf],
+    resolved_roots: &[PathBuf],
+) -> bool {
+    roots.iter().any(|r| stdx::path_exclusion::strip_within(path, r).is_some())
+        || stdx::path_exclusion::resolve_as_far_as_it_goes(path).is_some_and(|resolved| {
+            resolved_roots
+                .iter()
+                .any(|r| stdx::path_exclusion::strip_within(&resolved, r).is_some())
+        })
+}
+
 /// Existing sibling EDT search parents, sibling directories, `DT-INF`, `src`,
 /// `Configuration`, and workspace `src/` directories for `scan_roots`. Returns ONLY
 /// directories that actually exist on disk (so native directory watchers never fail
@@ -4078,18 +4099,21 @@ pub fn edt_sibling_manifest_dirs_scoped(
             parents.push(search_parent.to_path_buf());
         }
     }
+    let resolved_scan_roots = resolve_root_paths(scan_roots);
     let covered_by_scan =
-        |dir: &Path| scan_roots.iter().any(|scan_root| dir.starts_with(scan_root));
+        |dir: &Path| is_path_covered_by_roots(dir, scan_roots, &resolved_scan_roots);
     let scoped = bsl_metadata::ScopedFs::new(exclusions);
     let mut dirs = Vec::new();
     // Watch existing `<workspace_root>/src` non-recursively even when the base project lives
     // in a nested folder (e.g. `projects/erp_cf`) so creating `<workspace_root>/src/cfe` is
     // observed immediately.
-    let ws_src = workspace_root.join("src");
-    if ws_src.is_dir()
-        && !covered_by_scan(&ws_src)
-        && !exclusions.is_excluded_resolved(&ws_src)
-        && std::fs::canonicalize(&ws_src).is_ok_and(|c| c.starts_with(&root_canonical))
+    if let Some(ws_src) = bsl_conventions::find_stored_child_ci_in(&scoped, workspace_root, "src")
+        .filter(|d| {
+            d.is_dir()
+                && !covered_by_scan(d)
+                && !exclusions.is_excluded_resolved(d)
+                && std::fs::canonicalize(d).is_ok_and(|c| c.starts_with(&root_canonical))
+        })
     {
         dirs.push(ws_src);
     }
@@ -11584,6 +11608,54 @@ externals = [
             scoped_dirs.iter().all(|d| !excl.is_excluded_resolved(d)),
             "excluded subdirectories must not leak into edt_sibling_manifest_dirs_scoped: {scoped_dirs:?}"
         );
+
+        // Stored `<workspace_root>/SRC` keeps its on-disk casing, and a scan root whose
+        // spelling differs in case (or via symlink) still covers `<sibling>/SRC` and its
+        // `Configuration` directory.
+        let ws2_dir = stdx::test_temp::tempdir().unwrap();
+        let ws2 = ws2_dir.path();
+        std::fs::create_dir_all(ws2.join("SRC")).unwrap();
+        std::fs::create_dir_all(ws2.join("erp_cf/SRC/Configuration")).unwrap();
+        std::fs::create_dir_all(ws2.join("ext_c/SRC/Configuration")).unwrap();
+        let ext_scan_root = if ws2.join("ext_c/src").is_dir() {
+            ws2.join("ext_c/src")
+        } else {
+            ws2.join("ext_c/SRC")
+        };
+        let ws2_dirs = crate::edt_sibling_manifest_dirs_scoped(
+            ws2,
+            &[ws2.join("erp_cf/SRC"), ext_scan_root],
+            &no_exclusions,
+        );
+        assert_eq!(
+            ws2_dirs.iter().filter(|d| **d == ws2.join("SRC")).count(),
+            1,
+            "workspace SRC must keep its on-disk casing and appear once: {ws2_dirs:?}"
+        );
+        assert!(
+            !ws2_dirs.contains(&ws2.join("src")),
+            "canonical lowercase workspace src must not duplicate stored SRC: {ws2_dirs:?}"
+        );
+        assert!(
+            !ws2_dirs.contains(&ws2.join("ext_c/SRC"))
+                && !ws2_dirs.contains(&ws2.join("ext_c/SRC/Configuration")),
+            "already-scanned sibling SRC must stay covered regardless of scan root casing: {ws2_dirs:?}"
+        );
+        #[cfg(unix)]
+        {
+            let alias = ws2.join("ext_c/alias_src");
+            std::os::unix::fs::symlink(ws2.join("ext_c/SRC"), &alias).unwrap();
+            let scan_roots = vec![alias];
+            let resolved = crate::resolve_root_paths(&scan_roots);
+            assert!(
+                crate::is_path_covered_by_roots(
+                    &ws2.join("ext_c/SRC/Configuration"),
+                    &scan_roots,
+                    &resolved
+                ),
+                "resolved scan root must cover paths under its canonical target"
+            );
+        }
     }
 
     #[test]

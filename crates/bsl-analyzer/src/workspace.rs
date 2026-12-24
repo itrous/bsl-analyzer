@@ -54,26 +54,6 @@ fn raw_explicit_external_roots(project: &Project) -> Vec<PathBuf> {
     externals.iter().map(|decl| project.root.join(&decl.path)).collect()
 }
 
-fn resolve_source_roots(source_roots: &[PathBuf]) -> Vec<PathBuf> {
-    source_roots
-        .iter()
-        .filter_map(|root| stdx::path_exclusion::resolve_as_far_as_it_goes(root))
-        .collect()
-}
-
-fn is_covered_by_source_roots(
-    path: &Path,
-    source_roots: &[PathBuf],
-    resolved_source_roots: &[PathBuf],
-) -> bool {
-    source_roots.iter().any(|r| stdx::path_exclusion::strip_within(path, r).is_some())
-        || stdx::path_exclusion::resolve_as_far_as_it_goes(path).is_some_and(|resolved| {
-            resolved_source_roots
-                .iter()
-                .any(|r| stdx::path_exclusion::strip_within(&resolved, r).is_some())
-        })
-}
-
 fn compute_root_layout_signature(
     workspace_root: Option<&Path>,
     project: &Project,
@@ -507,13 +487,13 @@ impl GlobalState {
             watch.push(load.len() - 1);
         }
         let source_roots = project.source_roots();
-        let resolved_source_roots = resolve_source_roots(&source_roots);
+        let resolved_source_roots = project_model::resolve_root_paths(&source_roots);
         let mut sibling_parent_dirs: Vec<paths::AbsPathBuf> = project
             .edt_sibling_search_parent()
             .map(Path::to_path_buf)
             .into_iter()
             .filter(|dir| {
-                !is_covered_by_source_roots(dir, &source_roots, &resolved_source_roots)
+                !project_model::is_path_covered_by_roots(dir, &source_roots, &resolved_source_roots)
                     && !self.source_exclusions.is_excluded_resolved(dir)
             })
             .filter_map(try_abs_utf8)
@@ -543,7 +523,11 @@ impl GlobalState {
                 }
                 for dir in watch_dirs {
                     if dir.is_dir()
-                        && !is_covered_by_source_roots(&dir, &source_roots, &resolved_source_roots)
+                        && !project_model::is_path_covered_by_roots(
+                            &dir,
+                            &source_roots,
+                            &resolved_source_roots,
+                        )
                         && !self.source_exclusions.is_excluded_resolved(&dir)
                     {
                         if let Some(abs) = try_abs_utf8(dir) {
@@ -556,7 +540,7 @@ impl GlobalState {
             }
         }
         for dir in project.edt_external_watch_dirs() {
-            if !is_covered_by_source_roots(&dir, &source_roots, &resolved_source_roots)
+            if !project_model::is_path_covered_by_roots(&dir, &source_roots, &resolved_source_roots)
                 && !self.source_exclusions.is_excluded_resolved(&dir)
             {
                 if let Some(abs) = try_abs_utf8(dir) {
@@ -609,7 +593,7 @@ impl GlobalState {
         };
         let scoped = bsl_metadata::ScopedFs::new(&self.source_exclusions);
         let source_roots = project.source_roots();
-        let resolved_source_roots = resolve_source_roots(&source_roots);
+        let resolved_source_roots = project_model::resolve_root_paths(&source_roots);
         let mut paths_out = Vec::new();
         let raw_root = project
             .config
@@ -641,7 +625,7 @@ impl GlobalState {
             for rel in ["src/cfe", "cfe", "Расширения"] {
                 let container = root.join(rel);
                 if container.is_dir()
-                    && !is_covered_by_source_roots(
+                    && !project_model::is_path_covered_by_roots(
                         &container,
                         &source_roots,
                         &resolved_source_roots,
@@ -652,7 +636,7 @@ impl GlobalState {
                         for entry in entries.flatten() {
                             let child = entry.path();
                             if child.is_dir()
-                                && !is_covered_by_source_roots(
+                                && !project_model::is_path_covered_by_roots(
                                     &child,
                                     &source_roots,
                                     &resolved_source_roots,
@@ -672,12 +656,16 @@ impl GlobalState {
             .chain(src_normalized_parents)
             .chain(priority_container_children)
         {
-            if !is_covered_by_source_roots(&candidate_raw, &source_roots, &resolved_source_roots) {
+            if !project_model::is_path_covered_by_roots(
+                &candidate_raw,
+                &source_roots,
+                &resolved_source_roots,
+            ) {
                 let src_dir =
                     bsl_conventions::find_stored_child_ci_in(&scoped, &candidate_raw, "src")
                         .unwrap_or_else(|| candidate_raw.join("src"));
                 for probe_root in [candidate_raw, src_dir] {
-                    if is_covered_by_source_roots(
+                    if project_model::is_path_covered_by_roots(
                         &probe_root,
                         &source_roots,
                         &resolved_source_roots,
@@ -720,7 +708,7 @@ impl GlobalState {
         paths_out.extend(project.edt_sibling_descriptor_watch_paths());
         paths_out.extend(project.external_container_descriptor_watch_paths());
         paths_out.retain(|path| {
-            !is_covered_by_source_roots(path, &source_roots, &resolved_source_roots)
+            !project_model::is_path_covered_by_roots(path, &source_roots, &resolved_source_roots)
                 && !self.source_exclusions.is_excluded_resolved(path)
         });
         paths_out.sort();
@@ -4726,9 +4714,9 @@ mod compatibility_mode_tests {
             let alias = root.join("P/alias_src");
             std::os::unix::fs::symlink(root.join("P/SRC"), &alias).unwrap();
             let source_roots = vec![alias];
-            let resolved = resolve_source_roots(&source_roots);
+            let resolved = project_model::resolve_root_paths(&source_roots);
             assert!(
-                is_covered_by_source_roots(
+                project_model::is_path_covered_by_roots(
                     &root.join("P/SRC/Configuration.xml"),
                     &source_roots,
                     &resolved
