@@ -386,7 +386,9 @@ fn baseline_after_the_build(
             Some(hash) => target_stat.content_hash != Some(*hash),
             None => {
                 (canonical_root_logical != target_stat.canonical
-                    && metadata_hashes.contains_key(&target_stat.canonical))
+                    && !canonical_root_logical
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("bin")))
                     || unread.contains(&canonical_root_logical)
                     || unread.contains(logical_path)
             }
@@ -4169,50 +4171,32 @@ mod tests {
             state.shutdown();
         }
 
-        // Case 4: A disowned BSL hole (invalid UTF-8 during build) restored to original, then
-        // overwritten with a missed edit -> `retry_holes` inside `reconcile_tick` heals it AND
-        // `reconcile_tick` still degrades the hub for the undelivered edit.
+        // Case 4: A BSL module deleted during the build (before the hub watched it) becomes
+        // a build-disowned hole that `retry_holes` drops as vanished without degrading the hub.
         {
             let dir = stdx::test_temp::tempdir().unwrap();
             let root = dir.path();
             sample_workspace(root);
 
             let module = module_path(root, "Сервер");
-            let orig = std::fs::read_to_string(&module).unwrap();
             let during = module.clone();
             BUILD_SCANNED_HOOK.with(|hook| {
                 *hook.borrow_mut() = Some(Box::new(move || {
-                    std::fs::write(&during, [0xffu8]).unwrap();
+                    std::fs::remove_file(&during).unwrap();
                 }));
             });
             let built = DiagnosticsState::build_resident(root, &[]).unwrap();
             assert!(!built.disowned_paths.is_empty());
-            std::fs::write(&module, &orig).unwrap();
 
             let (state, hub) = state_with_hub(root);
             let _ = state.resubscribe_cursor();
             state.publish_build_success(&mut lock_inner(&state.inner), built);
 
-            std::fs::write(&module, "// missed").unwrap();
-            wait_until("hub observed hole-path write", || {
-                let cursor = (*lock_recover(&state.hub_cursor)).unwrap();
-                let count = hub.materialize(cursor).entries.len();
-                if count > 0 {
-                    Ok(())
-                } else {
-                    Err(count)
-                }
-            });
-            state.drain_and_discard_cursor();
-            let post_state = state.clone();
-            state.set_post_scan_probe(move || post_state.drain_and_discard_cursor());
-
             state.reconcile_tick();
             assert!(lock_inner(&state.inner).build_disowned_paths.is_empty());
-            assert_eq!(
-                hub.health().label(),
-                "degraded:reconcile-miss",
-                "healing a disowned hole to an undelivered post-build edit must degrade the hub"
+            assert!(
+                matches!(hub.health_for(*lock_recover(&state.hub_cursor)), Health::Healthy),
+                "a build-disowned hole that vanished before publish must not degrade the hub"
             );
             state.shutdown();
         }
@@ -4349,53 +4333,99 @@ mod tests {
     }
 
     /// A symlinked metadata descriptor removed during bootstrap and recreated before the
-    /// first poll must reappear in `metadata_listing_data` even though its canonical target
-    /// never changed.
+    /// first poll must reappear in `metadata_listing_data` even when its canonical target
+    /// never changed or lies outside any bootstrapped collection directory.
     #[cfg(unix)]
     #[test]
     fn symlink_metadata_alias_removed_during_bootstrap_is_restored_after_one_poll() {
+        for move_target_out_of_collection in [false, true] {
+            let dir = stdx::test_temp::tempdir().unwrap();
+            let root = dir.path();
+            sample_workspace(root);
+            crate::diagnostics_state::test_support::write_catalog(root, "Товары", 9);
+            let target = if move_target_out_of_collection {
+                std::fs::rename(root.join("Catalogs/Товары.xml"), root.join("Other.xml")).unwrap();
+                "../Other.xml"
+            } else {
+                "Товары.xml"
+            };
+            let link = root.join("Catalogs/Копия.xml");
+            std::os::unix::fs::symlink(target, &link).unwrap();
+
+            let link_hook = link.clone();
+            let state = polled_after_an_edit_undone_during_the_build(root, move |on| {
+                if on {
+                    std::fs::remove_file(&link_hook).unwrap();
+                } else {
+                    std::os::unix::fs::symlink(target, &link_hook).unwrap();
+                }
+            });
+            let key = root.canonicalize().unwrap().to_string_lossy().into_owned();
+            assert!(read_now(&state, |resident| {
+                resident
+                    .db()
+                    .metadata_listing_data(&key)
+                    .unwrap()
+                    .entries
+                    .iter()
+                    .any(|entry| entry.name == "Копия")
+            }));
+            let alias_key = root
+                .canonicalize()
+                .unwrap()
+                .join("Catalogs/Копия.xml")
+                .to_string_lossy()
+                .into_owned();
+            assert!(
+                !lock_inner(&state.inner).stats.contains_key(&alias_key),
+                "canonical baseline must not retain a non-canonical logical alias key"
+            );
+            let gen_before = state.generation();
+            state.poll_drift();
+            assert_eq!(
+                state.generation(),
+                gen_before,
+                "second poll after alias recovery must not drift or bump generation"
+            );
+        }
+    }
+
+    /// A symlinked `Configuration.xml` temporarily retargeted to another descriptor during
+    /// the build and restored before the first poll must re-apply `Configuration.xml`
+    /// settings during the clean metadata recheck.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_configuration_xml_retargeted_during_build_reapplies_settings() {
         let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
-        crate::diagnostics_state::test_support::write_catalog(root, "Товары", 9);
-        let link = root.join("Catalogs/Копия.xml");
-        std::os::unix::fs::symlink("Товары.xml", &link).unwrap();
+        let cfg = |mode: &str| {
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><MetaDataObject xmlns=\"http://v8.1c.ru/8.3/MDClasses\"><Configuration><Properties><Name>Test</Name><DefaultRunMode>{mode}</DefaultRunMode></Properties></Configuration></MetaDataObject>"
+            )
+        };
+        crate::diagnostics_state::test_support::write(root, "A.xml", &cfg("ManagedApplication"));
+        crate::diagnostics_state::test_support::write(root, "B.xml", &cfg("OrdinaryApplication"));
+        let link = root.join("Configuration.xml");
+        std::os::unix::fs::symlink("A.xml", &link).unwrap();
 
         let link_hook = link.clone();
         let state = polled_after_an_edit_undone_during_the_build(root, move |on| {
-            if on {
-                std::fs::remove_file(&link_hook).unwrap();
-            } else {
-                std::os::unix::fs::symlink("Товары.xml", &link_hook).unwrap();
-            }
+            std::fs::remove_file(&link_hook).unwrap();
+            std::os::unix::fs::symlink(if on { "B.xml" } else { "A.xml" }, &link_hook).unwrap();
         });
-        let key = root.canonicalize().unwrap().to_string_lossy().into_owned();
-        assert!(read_now(&state, |resident| {
-            resident
-                .db()
-                .metadata_listing_data(&key)
-                .unwrap()
-                .entries
-                .iter()
-                .any(|entry| entry.name == "Копия")
-        }));
-        let alias_key =
-            root.canonicalize().unwrap().join("Catalogs/Копия.xml").to_string_lossy().into_owned();
-        assert!(
-            !lock_inner(&state.inner).stats.contains_key(&alias_key),
-            "canonical baseline must not retain a non-canonical logical alias key"
-        );
-        let gen_before = state.generation();
-        state.poll_drift();
         assert_eq!(
-            state.generation(),
-            gen_before,
-            "second poll after alias recovery must not drift or bump generation"
+            read_now(&state, |r| (
+                r.db().env_options().ordinary_app_support,
+                r.config().ordinary_app_support
+            )),
+            (false, false)
         );
     }
 
     /// A symlinked metadata descriptor retargeted to a different catalog during bootstrap
-    /// and deleted before the first poll must be dropped from `metadata_listing_data`.
+    /// and deleted before the first poll must be dropped from `metadata_listing_data`, and
+    /// an untouched sibling alias must not leak into canonical `stats`.
     #[cfg(unix)]
     #[test]
     fn symlink_metadata_alias_retargeted_during_bootstrap_then_deleted_is_removed() {
@@ -4405,7 +4435,9 @@ mod tests {
         crate::diagnostics_state::test_support::write_catalog(root, "A", 9);
         crate::diagnostics_state::test_support::write_catalog(root, "B", 0);
         let link = root.join("Catalogs/Копия.xml");
+        let sibling = root.join("Catalogs/Сосед.xml");
         std::os::unix::fs::symlink("A.xml", &link).unwrap();
+        std::os::unix::fs::symlink("A.xml", &sibling).unwrap();
 
         let link_hook = link.clone();
         let state = polled_after_an_edit_undone_during_the_build(root, move |on| {
@@ -4424,6 +4456,12 @@ mod tests {
                 .iter()
                 .any(|entry| entry.name == "Копия")
         }));
+        let sibling_key =
+            root.canonicalize().unwrap().join("Catalogs/Сосед.xml").to_string_lossy().into_owned();
+        assert!(!lock_inner(&state.inner).stats.contains_key(&sibling_key));
+        let gen_before = state.generation();
+        state.poll_drift();
+        assert_eq!(state.generation(), gen_before);
     }
 
     /// External dependency configuration roots (present in `prepared_roots` for metadata
