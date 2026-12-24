@@ -158,7 +158,10 @@ impl WatchState {
             if let Some(survivor) = self
                 .canonical_at_watch
                 .iter()
-                .find(|(_, canon)| *canon == &old_canon)
+                .find(|(p, canon)| {
+                    *canon == &old_canon
+                        && fs::canonicalize(p).ok().as_deref() == Some(old_canon.as_path())
+                })
                 .map(|(p, _)| p.clone())
             {
                 if let Some(&mode) = self.registered.get(&survivor) {

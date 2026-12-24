@@ -246,7 +246,11 @@ impl Watch {
             if let Some((survivor, mode)) = self
                 .armed_canonical
                 .iter()
-                .find(|(_, (canon, _))| canon == &old_canon)
+                .find(|(p, (canon, _))| {
+                    canon == &old_canon
+                        && p.symlink_metadata().is_ok()
+                        && resolve_as_far_as_it_goes(p) == old_canon
+                })
                 .map(|(p, (_, mode))| (p.clone(), *mode))
             {
                 let _ = self.backend.watch(&survivor, mode);
@@ -5834,7 +5838,7 @@ pub(crate) fn watcher_config() -> NotifyConfig {
 fn walked_ancestors_within(scope: &Scope, dir: &Path) -> Vec<PathBuf> {
     let mut ancestors = vec![resolve_as_far_as_it_goes(dir)];
     for ancestor in dir.ancestors().skip(1) {
-        if !scope.paths.covers(ancestor) {
+        if !scope.may_walk(ancestor) {
             break;
         }
         let resolved = resolve_as_far_as_it_goes(ancestor);
@@ -5848,6 +5852,12 @@ fn walked_ancestors_within(scope: &Scope, dir: &Path) -> Vec<PathBuf> {
 /// Discover non-excluded symlink-to-directory doors inside `root`, stopping on symlink
 /// cycles and walking each physical target directory at most once.
 fn discover_doors_under(root: &Path, scope: &Scope, excluded: &ExcludedPaths) -> Vec<PathBuf> {
+    if scope.is_excluded(root)
+        || scope.is_excluded(&resolve_as_far_as_it_goes(root))
+        || excluded.is_excluded_resolved(root)
+    {
+        return Vec::new();
+    }
     let mut descended: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     let initial_ancestors = walked_ancestors_within(scope, root);
     descended.insert(resolve_as_far_as_it_goes(root));
@@ -15138,6 +15148,35 @@ mod tests {
                 hub.materialize(cursor).entries.iter().any(|e| e.raw.ends_with("PROJECT.PMF"))
             }),
             "DT-INF/PROJECT.PMF written after disk-transaction reconcile must be delivered"
+        );
+        hub.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn carved_out_root_behind_excluded_symlink_can_link_to_its_physical_parent() {
+        let (_dw, ws) = resolved_tempdir();
+        let (_dp, p) = resolved_tempdir();
+        let cache = ws.join("cache");
+        std::fs::create_dir(&cache).unwrap();
+        std::fs::create_dir(p.join("ext")).unwrap();
+        std::os::unix::fs::symlink(&p, cache.join("link")).unwrap();
+        std::os::unix::fs::symlink("..", p.join("ext/up")).unwrap();
+        let ext = cache.join("link/ext");
+
+        let hub = WorkspaceChangeHub::start_targets_excluding(
+            vec![WatchTarget::recursive(ws), WatchTarget::recursive(ext)],
+            vec![cache],
+        );
+        assert!(hub.wait_until_watching());
+        let cursor = hub.drain(hub.subscribe()).cursor;
+
+        std::fs::write(p.join("Module.bsl"), "Процедура П() КонецПроцедуры").unwrap();
+        assert!(
+            eventually(|| {
+                hub.materialize(cursor).entries.iter().any(|e| e.raw.ends_with("Module.bsl"))
+            }),
+            "cycle ancestor checks must stop at excluded cache boundaries"
         );
         hub.shutdown();
     }
