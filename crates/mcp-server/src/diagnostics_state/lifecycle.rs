@@ -4108,26 +4108,13 @@ mod tests {
             let built = DiagnosticsState::build_resident(root, &[]).unwrap();
             assert!(!built.disowned_paths.is_empty());
             write_catalog(root, "Склады2", 9);
+            // Edit `Сервер` before starting the hub so the hub genuinely never observed it.
+            let module = module_path(root, "Сервер");
+            std::fs::write(&module, "// missed").unwrap();
 
             let (state, hub) = state_with_hub(root);
             let _ = state.resubscribe_cursor();
             state.publish_build_success(&mut lock_inner(&state.inner), built);
-
-            // Edit `Сервер` and drop its hub delivery so the hub genuinely missed it.
-            let module = module_path(root, "Сервер");
-            std::fs::write(&module, "// missed").unwrap();
-            wait_until("hub observed module write", || {
-                let cursor = (*lock_recover(&state.hub_cursor)).unwrap();
-                let count = hub.materialize(cursor).entries.len();
-                if count > 0 {
-                    Ok(())
-                } else {
-                    Err(count)
-                }
-            });
-            state.drain_and_discard_cursor();
-            let post_state = state.clone();
-            state.set_post_scan_probe(move || post_state.drain_and_discard_cursor());
 
             state.reconcile_tick();
             assert!(lock_inner(&state.inner).build_disowned_paths.is_empty());
@@ -4147,7 +4134,6 @@ mod tests {
             sample_workspace(root);
 
             let module = module_path(root, "Сервер");
-            let orig = std::fs::read_to_string(&module).unwrap();
             let during = module.clone();
             BUILD_SCANNED_HOOK.with(|hook| {
                 *hook.borrow_mut() = Some(Box::new(move || {
@@ -4156,25 +4142,12 @@ mod tests {
             });
             let built = DiagnosticsState::build_resident(root, &[]).unwrap();
             assert!(!built.disowned_paths.is_empty());
-            std::fs::write(&module, &orig).unwrap();
+            // Write C before starting the hub so the hub genuinely never observed it.
+            std::fs::write(&module, "// missed").unwrap();
 
             let (state, hub) = state_with_hub(root);
             let _ = state.resubscribe_cursor();
             state.publish_build_success(&mut lock_inner(&state.inner), built);
-
-            std::fs::write(&module, "// missed").unwrap();
-            wait_until("hub observed same-path write", || {
-                let cursor = (*lock_recover(&state.hub_cursor)).unwrap();
-                let count = hub.materialize(cursor).entries.len();
-                if count > 0 {
-                    Ok(())
-                } else {
-                    Err(count)
-                }
-            });
-            state.drain_and_discard_cursor();
-            let post_state = state.clone();
-            state.set_post_scan_probe(move || post_state.drain_and_discard_cursor());
 
             state.reconcile_tick();
             assert!(lock_inner(&state.inner).build_disowned_paths.is_empty());
