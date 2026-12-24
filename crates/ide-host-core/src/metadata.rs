@@ -97,6 +97,23 @@ fn walked_path_for(aliases: &[(PathBuf, PathBuf)], path: &Path) -> PathBuf {
 /// [`RootDatabaseImpl`] (the MCP diagnostics resident) can share the exact policy
 /// [`AnalysisHost`] runs, without wrapping its db in an `AnalysisHost`.
 pub fn bootstrap_metadata_substrate(db: &mut RootDatabaseImpl, vfs: &impl VfsWrite) {
+    let _ = bootstrap_metadata_substrate_inner(db, vfs, false);
+}
+
+/// [`bootstrap_metadata_substrate`] that also returns the BLAKE3 digest of every composing
+/// metadata file read during bootstrap together with paths whose read failed.
+pub fn bootstrap_metadata_substrate_with_hashes(
+    db: &mut RootDatabaseImpl,
+    vfs: &impl VfsWrite,
+) -> (HashMap<PathBuf, [u8; 32]>, HashSet<PathBuf>) {
+    bootstrap_metadata_substrate_inner(db, vfs, true)
+}
+
+fn bootstrap_metadata_substrate_inner(
+    db: &mut RootDatabaseImpl,
+    vfs: &impl VfsWrite,
+    collect_hashes: bool,
+) -> (HashMap<PathBuf, [u8; 32]>, HashSet<PathBuf>) {
     let start = Instant::now();
 
     let alias_snapshot = db.workspace_configs_snapshot();
@@ -110,7 +127,7 @@ pub fn bootstrap_metadata_substrate(db: &mut RootDatabaseImpl, vfs: &impl VfsWri
     let prepared_roots = snapshot.prepared_roots();
     if prepared_roots.is_empty() {
         db.set_ordinary_form_fingerprints(std::sync::Arc::new(Vec::new()));
-        return;
+        return (HashMap::new(), HashSet::new());
     }
 
     // One config root's discovered (stat-only) structure, before any file is
@@ -233,7 +250,7 @@ pub fn bootstrap_metadata_substrate(db: &mut RootDatabaseImpl, vfs: &impl VfsWri
     let revision_start = Instant::now();
     to_read.retain(|path| !inspection_inputs::is_binary(path));
     let bytes_read = std::sync::atomic::AtomicU64::new(0);
-    let (revisions_by_path, unreadable_paths): (HashMap<PathBuf, u64>, HashSet<PathBuf>) = {
+    let (revisions_by_path, unreadable_paths, failed_paths, applied_hashes) = {
         use rayon::prelude::*;
         let reads: Vec<(PathBuf, PathBuf)> = to_read
             .into_iter()
@@ -244,29 +261,74 @@ pub fn bootstrap_metadata_substrate(db: &mut RootDatabaseImpl, vfs: &impl VfsWri
             .collect();
         let mut readable = HashMap::new();
         let mut unreadable = HashSet::new();
-        let outcomes: Vec<(PathBuf, std::io::Result<u64>)> = reads
+        let mut failed = HashSet::new();
+        let mut hashes = HashMap::new();
+        let outcomes: Vec<_> = reads
             .into_par_iter()
             .map(|(path, walked)| {
-                let res =
-                    base_db::read_disk_revision_aliased(&path, &walked).map(|(rev, bytes)| {
-                        bytes_read.fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
-                        rev
-                    });
-                (path, res)
+                if collect_hashes {
+                    let mut hasher = blake3::Hasher::new();
+                    let res =
+                        base_db::read_disk_revision_streaming_aliased(&path, &walked, |event| {
+                            match event {
+                                None => {
+                                    hasher.reset();
+                                }
+                                Some(chunk) => {
+                                    hasher.update(chunk);
+                                }
+                            }
+                        });
+                    match res {
+                        Ok((base_db::DiskRevisionRead::Valid(rev), bytes)) => {
+                            bytes_read
+                                .fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
+                            (path, Ok(rev), Some(*hasher.finalize().as_bytes()))
+                        }
+                        Ok((base_db::DiskRevisionRead::InvalidUtf8, bytes)) => {
+                            bytes_read
+                                .fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
+                            (
+                                path,
+                                Err(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    "invalid UTF-8",
+                                )),
+                                Some(*hasher.finalize().as_bytes()),
+                            )
+                        }
+                        Err(err) => (path, Err(err), None),
+                    }
+                } else {
+                    let res =
+                        base_db::read_disk_revision_aliased(&path, &walked).map(|(rev, bytes)| {
+                            bytes_read
+                                .fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
+                            rev
+                        });
+                    (path, res, None)
+                }
             })
             .collect();
-        for (path, res) in outcomes {
+        for (path, res, hash) in outcomes {
+            if let Some(hash) = hash {
+                hashes.insert(path.clone(), hash);
+            }
             match res {
                 Ok(rev) => {
                     readable.insert(path, rev);
                 }
-                Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
-                    unreadable.insert(path);
+                Err(err) => {
+                    if collect_hashes {
+                        failed.insert(path.clone());
+                    }
+                    if err.kind() != std::io::ErrorKind::NotFound {
+                        unreadable.insert(path);
+                    }
                 }
-                Err(_) => {}
             }
         }
-        (readable, unreadable)
+        (readable, unreadable, failed, hashes)
     };
 
     let revision_elapsed = revision_start.elapsed();
@@ -521,8 +583,8 @@ pub fn bootstrap_metadata_substrate(db: &mut RootDatabaseImpl, vfs: &impl VfsWri
                 },
             });
         }
-        for path in unreadable_paths {
-            let vfs_path = VfsPath::new(path);
+        for path in &unreadable_paths {
+            let vfs_path = VfsPath::new(path.clone());
             let file_id = vfs.alloc_file_id(vfs_path);
             metadata_file_set.insert(file_id, vfs.file_path(file_id).clone());
             unreadable_file_ids.push(file_id);
@@ -563,6 +625,7 @@ pub fn bootstrap_metadata_substrate(db: &mut RootDatabaseImpl, vfs: &impl VfsWri
         elapsed_ms = start.elapsed().as_millis() as u64,
         "bootstrapped metadata substrate",
     );
+    (applied_hashes, failed_paths)
 }
 
 /// Incrementally refresh the metadata substrate for the config roots that own
@@ -2869,5 +2932,23 @@ mod tests {
             m8.form.as_ref().is_none_or(|f| !f.is_handler("H")),
             "removed Form.bin under DimensionTables must not keep stale ordinary fingerprint"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bootstrap_metadata_substrate_with_hashes_reports_not_found_in_failed() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("Catalogs")).unwrap();
+        let lost = root.join("Catalogs/Lost.xml");
+        std::os::unix::fs::symlink("absent", &lost).unwrap();
+
+        let mut host = AnalysisHost::default();
+        host.raw_database_mut().set_all_config_paths(vec![(None, root)], None);
+        let vfs = TestVfs(RefCell::new(Vfs::default()));
+        let (hashes, failed) =
+            super::bootstrap_metadata_substrate_with_hashes(host.raw_database_mut(), &vfs);
+        assert!(!hashes.contains_key(&lost));
+        assert!(failed.contains(&lost));
     }
 }

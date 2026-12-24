@@ -1309,6 +1309,271 @@ mod tests {
         );
     }
 
+    const MEMBER_NAMES: &str = "Процедура Тест()\n X = Перечисления.Kinds.Cash;\n Q = Новый Запрос(\"SELECT C.Caption AS A FROM Catalog.Customers AS C WHERE C.Caption = VALUE(Enum.Kinds.Cash) OR C.Caption = VALUE(Enum.Kinds.EmptyRef)\");\n Q = Новый Запрос(\"ВЫБРАТЬ C.Caption КАК A ИЗ Справочник.Customers КАК C ГДЕ C.Caption = ЗНАЧЕНИЕ(Перечисление.Kinds.Cash)\");\n Q = Новый Запрос(\"SELECT CAST(&P AS Catalog.Partners).Caption AS A FROM Catalog.Customers AS C WHERE CAST(&P AS Catalog.Partners).Caption = C.Caption\");\n Q = Новый Запрос(\"ВЫБРАТЬ ВЫРАЗИТЬ(&P КАК Справочник.Partners).Caption КАК A ИЗ Справочник.Customers КАК C\");\n Q = Новый Запрос(\"SELECT (CAST(&P AS Catalog.Partners)).Caption AS A FROM Catalog.Customers AS C\");\nКонецПроцедуры\n";
+
+    fn database_with_enum(source: &str) -> RootDatabaseImpl {
+        let mut db = database(source, "", "<ObjectBelonging>Own</ObjectBelonging>", "");
+        let kinds = FileId(110);
+        add_xml(&mut db, kinds, "/rename/base/Enums/Kinds.xml", "<MetaDataObject xmlns='http://v8.1c.ru/8.3/MDClasses'><Enum uuid='00000000-0000-0000-0000-000000000010'><Properties><Name>Kinds</Name></Properties><ChildObjects><EnumValue uuid='00000000-0000-0000-0000-000000000011'><Properties><Name>Cash</Name></Properties></EnumValue></ChildObjects></Enum></MetaDataObject>");
+        let entries = [
+            (MdoType::Catalog, "Partners", DECLARATION),
+            (MdoType::Catalog, "Customers", OTHER_DECLARATION),
+            (MdoType::Enum, "Kinds", kinds),
+        ]
+        .map(|(kind, name, main)| MdoEntry { kind, name: name.into(), main, predefined: None })
+        .to_vec();
+        db.set_metadata_listing(
+            fixture_path("/rename/base").to_str().unwrap(),
+            MetadataListingData { entries, ..MetadataListingData::default() },
+        );
+        db
+    }
+
+    #[test]
+    fn metadata_member_references_include_enum_values_and_cast_members() {
+        let db = database_with_enum(MEMBER_NAMES);
+        for (anchor, member) in [("VALUE(Enum.Kinds.Cash", ".Cash"), (").Caption", ").Caption")] {
+            let at = MEMBER_NAMES.find(anchor).unwrap() + anchor.len() - 1;
+            let at = TextSize::from(at as u32);
+            let result = crate::references::find_references_at_rich(&db, BASE, at, false, 32);
+            let mut found = result
+                .hits
+                .iter()
+                .filter(|hit| hit.file_id == BASE)
+                .map(|hit| usize::from(hit.range.start()))
+                .collect::<Vec<_>>();
+            found.sort_unstable();
+            let name = member.rfind('.').unwrap() + 1;
+            let expected = MEMBER_NAMES
+                .match_indices(member)
+                .map(|(offset, _)| offset + name)
+                .collect::<Vec<_>>();
+            assert_eq!(found, expected, "{member}: {result:#?}");
+        }
+    }
+
+    #[test]
+    fn metadata_rename_plan_updates_enum_values_and_cast_members() {
+        let db = database_with_enum(MEMBER_NAMES);
+        let snapshot = plan_snapshot(&db);
+        let cash = MetadataSymbolPath {
+            owner_kind: MdoType::Enum,
+            owner_name: Name::new("Kinds"),
+            members: vec![DeclarationSegment { kind: "EnumValue".into(), name: "Cash".into() }],
+        };
+        for (path, new_name, expected) in [
+            (cash, "Money", MEMBER_NAMES.replace(".Cash", ".Money")),
+            (target(), "Heading", MEMBER_NAMES.replace(").Caption", ").Heading")),
+        ] {
+            let plan = crate::metadata_rename_plan::prepare_metadata_rename_plan(
+                &db, BASE, &path, new_name, &snapshot, 64,
+            )
+            .unwrap();
+            assert!(plan.can_apply(), "{new_name}: {:#?}", plan.problems);
+            let module = plan
+                .files
+                .iter()
+                .find(|file| file.relative_path.ends_with("Module.bsl"))
+                .unwrap_or_else(|| panic!("{plan:#?}"));
+            assert_eq!(std::str::from_utf8(&module.after_bytes).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn metadata_rename_plan_refuses_unresolved_members_and_unnamed_cast_outputs() {
+        use sdbl_hir::metadata_reference::MetadataReferenceIssueKind::Unresolved;
+        for (field, kind) in [
+            (
+                "CAST(&P AS Catalog.Partners).Missing AS A",
+                MetadataPreviewIssueKind::QueryReference(Unresolved),
+            ),
+            ("VALUE(Enum.Unknown.Cash) AS A", MetadataPreviewIssueKind::QueryReference(Unresolved)),
+            ("CAST(&P AS Catalog.Partners).Caption", MetadataPreviewIssueKind::QueryOutputContract),
+            (
+                "(CAST(&P AS Catalog.Partners)).Caption",
+                MetadataPreviewIssueKind::QueryOutputContract,
+            ),
+            ("(C.Caption).Caption AS A", MetadataPreviewIssueKind::QueryReference(Unresolved)),
+        ] {
+            let source = format!("Процедура Тест()\n Q = Новый Запрос(\"SELECT {field} FROM Catalog.Customers AS C\");\nКонецПроцедуры\n");
+            let db = database_with_enum(&source);
+            let preview = metadata_rename_preview(&db, BASE, &target(), "Heading", 64).unwrap();
+            assert!(preview.issues.iter().any(|issue| issue.kind == kind), "{field}: {preview:#?}");
+            let plan = crate::metadata_rename_plan::prepare_metadata_rename_plan(
+                &db,
+                BASE,
+                &target(),
+                "Heading",
+                &plan_snapshot(&db),
+                64,
+            )
+            .unwrap();
+            assert!(!plan.can_apply(), "{field}: {plan:#?}");
+        }
+        // The first query of a union names the columns, so the second may be renamed.
+        let source = "Процедура Тест()\n Q = Новый Запрос(\"SELECT C.Caption AS A FROM Catalog.Customers AS C UNION ALL SELECT (CAST(&P AS Catalog.Partners)).Caption FROM Catalog.Customers AS C\");\nКонецПроцедуры\n";
+        let db = database_with_enum(source);
+        let preview = metadata_rename_preview(&db, BASE, &target(), "Heading", 64).unwrap();
+        assert_eq!(preview.edits.len(), 1, "{preview:#?}");
+        assert!(
+            !preview.issues.iter().any(|issue| matches!(
+                issue.kind,
+                MetadataPreviewIssueKind::QueryOutputContract
+                    | MetadataPreviewIssueKind::QueryReference(_)
+            )),
+            "{preview:#?}"
+        );
+    }
+
+    #[test]
+    fn metadata_rename_output_contract_and_enum_empty_ref_guards() {
+        // Read-only references and unchanged/case-only renames do not trigger QueryOutputContract
+        // on unaliased CAST(...).Member.
+        let unaliased_cast = "Процедура Тест()\n Q = Новый Запрос(\"SELECT CAST(&P AS Catalog.Partners).Caption FROM Catalog.Customers AS C\");\nКонецПроцедуры\n";
+        let db = database_with_enum(unaliased_cast);
+        let at = TextSize::from(
+            (unaliased_cast.find(").Caption").unwrap() + ").Caption".len() - 1) as u32,
+        );
+        let refs = crate::references::find_references_at_rich(&db, BASE, at, false, 32);
+        if let crate::ReferencesOutcome::Partial { reasons } = &refs.outcome {
+            assert!(
+                !reasons
+                    .iter()
+                    .any(|issue| issue.kind == MetadataPreviewIssueKind::QueryOutputContract),
+                "{refs:#?}"
+            );
+        }
+        for same in ["Caption", "cAPTION"] {
+            let plan = crate::metadata_rename_plan::prepare_metadata_rename_plan(
+                &db,
+                BASE,
+                &target(),
+                same,
+                &plan_snapshot(&db),
+                64,
+            )
+            .unwrap();
+            assert!(plan.can_apply(), "{same}: {:#?}", plan.problems);
+        }
+
+        // Unaliased VALUE(Enum.Kinds.Cash) feeds an implicit output column name (`INTO Tmp ... INDEX BY Cash`).
+        let cash = MetadataSymbolPath {
+            owner_kind: MdoType::Enum,
+            owner_name: Name::new("Kinds"),
+            members: vec![DeclarationSegment { kind: "EnumValue".into(), name: "Cash".into() }],
+        };
+        let value_into = "Процедура Тест()\n Q = Новый Запрос(\"SELECT VALUE(Enum.Kinds.Cash) INTO Tmp FROM Catalog.Customers AS C INDEX BY Cash\");\nКонецПроцедуры\n";
+        let db = database_with_enum(value_into);
+        let preview = metadata_rename_preview(&db, BASE, &cash, "Money", 64).unwrap();
+        assert!(
+            preview
+                .issues
+                .iter()
+                .any(|issue| issue.kind == MetadataPreviewIssueKind::QueryOutputContract),
+            "{preview:#?}"
+        );
+        let plan = crate::metadata_rename_plan::prepare_metadata_rename_plan(
+            &db,
+            BASE,
+            &cash,
+            "Money",
+            &plan_snapshot(&db),
+            64,
+        )
+        .unwrap();
+        assert!(!plan.can_apply(), "{plan:#?}");
+
+        // Renaming an EnumValue to EmptyRef / ПустаяСсылка collides with the built-in empty ref.
+        let db = database_with_enum(MEMBER_NAMES);
+        let snapshot = plan_snapshot(&db);
+        for reserved in ["EmptyRef", "eMPTYrEF", "ПустаяСсылка", "пустаяссылка"]
+        {
+            let plan = crate::metadata_rename_plan::prepare_metadata_rename_plan(
+                &db, BASE, &cash, reserved, &snapshot, 64,
+            )
+            .unwrap();
+            assert!(
+                plan.problems
+                    .contains(&crate::metadata_rename_plan::MetadataPlanProblem::NameCollision),
+                "{reserved}: {:#?}",
+                plan.problems
+            );
+            assert!(!plan.can_apply(), "{reserved}: {plan:#?}");
+        }
+
+        // Renaming an intermediate hop in `(CAST(...)).Partner.Caption` does not change the output name `Caption`.
+        let intermediate = "Процедура Тест()\n Q = Новый Запрос(\"SELECT (CAST(&P AS Document.Orders)).Partner.Caption FROM Catalog.Customers AS C\");\nКонецПроцедуры\n";
+        let mut db = database_with_enum(intermediate);
+        let orders = FileId(111);
+        add_xml(&mut db, orders, "/rename/base/Documents/Orders.xml", "<MetaDataObject xmlns='http://v8.1c.ru/8.3/MDClasses' xmlns:v8='http://v8.1c.ru/8.1/data/core' xmlns:cfg='http://v8.1c.ru/8.1/data/enterprise/current-config'><Document uuid='00000000-0000-0000-0000-000000000020'><Properties><Name>Orders</Name></Properties><ChildObjects><Attribute uuid='00000000-0000-0000-0000-000000000021'><Properties><Name>Partner</Name><Type><v8:Type>cfg:CatalogRef.Partners</v8:Type></Type></Properties></Attribute></ChildObjects></Document></MetaDataObject>");
+        let kinds = FileId(110);
+        let entries = [
+            (MdoType::Catalog, "Partners", DECLARATION),
+            (MdoType::Catalog, "Customers", OTHER_DECLARATION),
+            (MdoType::Enum, "Kinds", kinds),
+            (MdoType::Document, "Orders", orders),
+        ]
+        .map(|(kind, name, main)| MdoEntry { kind, name: name.into(), main, predefined: None })
+        .to_vec();
+        db.set_metadata_listing(
+            fixture_path("/rename/base").to_str().unwrap(),
+            MetadataListingData { entries, ..MetadataListingData::default() },
+        );
+        let partner = MetadataSymbolPath {
+            owner_kind: MdoType::Document,
+            owner_name: Name::new("Orders"),
+            members: vec![DeclarationSegment { kind: "Attribute".into(), name: "Partner".into() }],
+        };
+        let preview = metadata_rename_preview(&db, BASE, &partner, "Buyer", 64).unwrap();
+        assert_eq!(preview.edits.len(), 1, "{preview:#?}");
+        assert!(
+            !preview
+                .issues
+                .iter()
+                .any(|issue| issue.kind == MetadataPreviewIssueKind::QueryOutputContract),
+            "{preview:#?}"
+        );
+
+        // Parenthesized column ref `(P.Caption)` and nested tabular section `P.Rows.(Caption)`
+        // must not splice `AS` inside parens or miss renaming the tabular section output name.
+        let parens_source = "Процедура Тест()\n Q = Новый Запрос(\"SELECT (P.Caption) FROM Catalog.Partners AS P\");\nКонецПроцедуры\n";
+        let db = database_with_enum(parens_source);
+        let preview = metadata_rename_preview(&db, BASE, &target(), "Heading", 64).unwrap();
+        assert!(
+            preview
+                .issues
+                .iter()
+                .any(|issue| issue.kind == MetadataPreviewIssueKind::QueryOutputContract),
+            "{preview:#?}"
+        );
+        assert!(preview.edits.iter().all(|edit| !edit.new_text.contains("AS ")), "{preview:#?}");
+
+        let nested_ts_source = "Процедура Тест()\n Q = Новый Запрос(\"SELECT P.Ref.Rows.(Caption) FROM Catalog.Partners AS P\");\nКонецПроцедуры\n";
+        let mut db = database_with_enum(nested_ts_source);
+        let xml = db.file_text(DECLARATION).replace(
+            "</ChildObjects>",
+            "<TabularSection uuid='00000000-0000-0000-0003-000000000001'><Properties><Name>Rows</Name></Properties><ChildObjects><Attribute uuid='00000000-0000-0000-0004-000000000001'><Properties><Name>Caption</Name><Type><v8:Type>xs:string</v8:Type></Type></Properties></Attribute></ChildObjects></TabularSection></ChildObjects>",
+        );
+        db.set_file_text(DECLARATION, &xml);
+        let rows_path = MetadataSymbolPath {
+            owner_kind: MdoType::Catalog,
+            owner_name: Name::new("Partners"),
+            members: vec![DeclarationSegment {
+                kind: "TabularSection".into(),
+                name: "Rows".into(),
+            }],
+        };
+        let preview = metadata_rename_preview(&db, BASE, &rows_path, "Lines", 64).unwrap();
+        assert!(
+            preview
+                .issues
+                .iter()
+                .any(|issue| issue.kind == MetadataPreviewIssueKind::QueryOutputContract),
+            "{preview:#?}"
+        );
+        assert!(preview.edits.iter().all(|edit| !edit.new_text.contains("AS ")), "{preview:#?}");
+    }
+
     #[test]
     fn metadata_public_references_share_cursor_identity_and_report_partial() {
         let source = "Процедура Тест()\n P = Справочники.Partners.ПустаяСсылка();\n X = P.Caption;\n Q = Новый Запрос(\"SELECT P.Caption AS Stable FROM Catalog.Partners AS P\");\nКонецПроцедуры\n";
