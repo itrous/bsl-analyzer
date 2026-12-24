@@ -1484,6 +1484,9 @@ pub(crate) fn process_watch_only(
                 (Some(a), None) if a.eq_ignore_ascii_case("cfe") => Some("cfe"),
                 (Some(a), None) if a.eq_ignore_ascii_case("epf") => Some("epf"),
                 (Some(a), None) if a.eq_ignore_ascii_case("erf") => Some("erf"),
+                (Some(a), None) if stdx::case::eq_ignore_case(a, "Расширения") => {
+                    Some("Расширения")
+                }
                 (Some(a), Some(b))
                     if a.eq_ignore_ascii_case("src") && b.eq_ignore_ascii_case("cfe") =>
                 {

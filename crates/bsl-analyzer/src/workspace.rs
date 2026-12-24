@@ -498,17 +498,12 @@ impl GlobalState {
             }
             let resolved = stdx::path_exclusion::resolve_as_far_as_it_goes(&dir);
             // Deduplicate only case-variant spellings of the same logical path (e.g. `src`
-            // vs `SRC` on case-insensitive volumes) so a symlink aliasing a named container
-            // like `src -> cfe` never drops the container role `vfs-notify` keys on.
+            // vs `SRC` on case-insensitive volumes) so distinct symlink paths like
+            // `src -> cfe` or `epf/P -> ../erf/P` keep their own container roles.
             let same_case_variant = resolved.as_ref().is_some_and(|res| {
                 resolved_watch_dirs.iter().any(|(existing, existing_res)| {
                     existing_res.as_ref() == Some(res)
-                        && existing.components().count() == dir.components().count()
-                        && existing
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .zip(dir.file_name().and_then(|n| n.to_str()))
-                            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+                        && project_model::is_same_path_case_variant(existing, &dir)
                 })
             });
             if same_case_variant {
@@ -4800,6 +4795,47 @@ mod compatibility_mode_tests {
             assert!(
                 cfe_watch_dirs.contains(&cfe_root.join("cfe")),
                 "symlink src -> cfe must not drop cfe from WatchOnlyDirs: {cfe_watch_dirs:?}"
+            );
+
+            // A symlink `epf/P -> ../erf/P` shares its final name and depth, but has a
+            // different parent and must not deduplicate away `erf/P`.
+            let ext_sym_dir = stdx::test_temp::tempdir().unwrap();
+            let ext_sym_root = ext_sym_dir.path();
+            std::fs::create_dir_all(ext_sym_root.join("cf")).unwrap();
+            std::fs::write(ext_sym_root.join("cf/Configuration.xml"), "<Configuration/>").unwrap();
+            std::fs::create_dir_all(ext_sym_root.join("epf")).unwrap();
+            std::fs::create_dir_all(ext_sym_root.join("erf/P")).unwrap();
+            std::os::unix::fs::symlink("../erf/P", ext_sym_root.join("epf/P")).unwrap();
+            std::fs::write(
+                ext_sym_root.join("bsl-analyzer.toml"),
+                "[source]\nroot = \"cf\"\nextensions = []\n",
+            )
+            .unwrap();
+            let (tx_ext_sym, _rx_ext_sym) = crossbeam_channel::unbounded();
+            let (cfg_tx_ext_sym, cfg_rx_ext_sym) = std::sync::mpsc::channel();
+            let (_l_tx_ext_sym, l_rx_ext_sym) = crossbeam_channel::bounded(4);
+            let mut st_ext_sym = GlobalState::with_loader(
+                tx_ext_sym,
+                Box::new(RecordingLoader(cfg_tx_ext_sym)),
+                l_rx_ext_sym,
+            );
+            st_ext_sym.init_empty_source_root();
+            st_ext_sym.set_workspace_root(ext_sym_root.to_path_buf()).unwrap();
+            let ext_sym_cfg = cfg_rx_ext_sym.try_recv().expect("ext_sym loader config");
+            let ext_sym_watch_dirs: Vec<PathBuf> = ext_sym_cfg
+                .load
+                .iter()
+                .flat_map(|entry| match entry {
+                    vfs::loader::Entry::WatchOnlyDirs(dirs) => {
+                        dirs.iter().map(|p| PathBuf::from(p.as_str())).collect::<Vec<_>>()
+                    }
+                    _ => Vec::new(),
+                })
+                .collect();
+            assert!(
+                ext_sym_watch_dirs.contains(&ext_sym_root.join("epf/P"))
+                    && ext_sym_watch_dirs.contains(&ext_sym_root.join("erf/P")),
+                "symlink epf/P -> ../erf/P must keep both parents in WatchOnlyDirs: {ext_sym_watch_dirs:?}"
             );
         }
 

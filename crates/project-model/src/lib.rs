@@ -4066,6 +4066,26 @@ pub fn is_path_covered_by_roots(
         })
 }
 
+/// Whether `left` and `right` have identical path components up to case folding.
+/// Combined with resolved-path equality, this identifies case-variant spellings of
+/// the same directory on case-insensitive volumes without conflating distinct symlink
+/// paths (such as `src -> cfe`, `src -> projects`, or `epf/P -> ../erf/P`).
+pub fn is_same_path_case_variant(left: &Path, right: &Path) -> bool {
+    let mut left = left.components();
+    let mut right = right.components();
+    loop {
+        match (left.next(), right.next()) {
+            (None, None) => return true,
+            (Some(a), Some(b)) if a == b => {}
+            (Some(a), Some(b)) => match (a.as_os_str().to_str(), b.as_os_str().to_str()) {
+                (Some(sa), Some(sb)) if stdx::case::eq_ignore_case(sa, sb) => {}
+                _ => return false,
+            },
+            _ => return false,
+        }
+    }
+}
+
 /// Existing sibling EDT search parents, sibling directories, `DT-INF`, `src`,
 /// `Configuration`, and workspace `src/` directories for `scan_roots`. Returns ONLY
 /// directories that actually exist on disk (so native directory watchers never fail
@@ -4084,9 +4104,7 @@ pub fn edt_sibling_manifest_dirs_scoped(
         |dir: &Path| is_path_covered_by_roots(dir, scan_roots, &resolved_scan_roots);
     let scoped = bsl_metadata::ScopedFs::new(exclusions);
 
-    let mut parents = Vec::new();
-    let mut parent_canonicals: std::collections::HashSet<PathBuf> =
-        std::collections::HashSet::new();
+    let mut parents: Vec<(PathBuf, PathBuf)> = Vec::new();
     for scan_root in scan_roots {
         let proj_dir = if scan_root
             .file_name()
@@ -4101,23 +4119,26 @@ pub fn edt_sibling_manifest_dirs_scoped(
         let Ok(parent_canonical) = std::fs::canonicalize(search_parent) else { continue };
         if parent_canonical.starts_with(&root_canonical)
             && !exclusions.is_excluded_resolved(search_parent)
-            && !parents.iter().any(|p: &PathBuf| p == search_parent)
+            && !parents.iter().any(|(p, _)| p == search_parent)
         {
-            parent_canonicals.insert(parent_canonical);
-            parents.push(search_parent.to_path_buf());
+            parents.push((search_parent.to_path_buf(), parent_canonical));
         }
     }
     let mut dirs = Vec::new();
     // Watch existing `<workspace_root>/src` non-recursively even when the base project lives
     // in a nested folder (e.g. `projects/erp_cf`) so creating `<workspace_root>/src/cfe` is
-    // observed immediately, unless that physical directory is already a sibling search parent.
+    // observed immediately, unless a case-variant spelling of the same directory is already
+    // a sibling search parent.
     if let Some(ws_src) = bsl_conventions::find_stored_child_ci_in(&scoped, workspace_root, "src")
         .filter(|d| {
             d.is_dir()
                 && !covered_by_scan(d)
                 && !exclusions.is_excluded_resolved(d)
                 && std::fs::canonicalize(d).is_ok_and(|c| {
-                    c.starts_with(&root_canonical) && !parent_canonicals.contains(&c)
+                    c.starts_with(&root_canonical)
+                        && !parents.iter().any(|(parent, parent_canonical)| {
+                            *parent_canonical == c && is_same_path_case_variant(parent, d)
+                        })
                 })
         })
     {
@@ -4127,19 +4148,18 @@ pub fn edt_sibling_manifest_dirs_scoped(
     // so adding the first extension or external inside an empty container is observed.
     for rel in ["src/cfe", "cfe", "Расширения", "src/epf", "epf", "src/erf", "erf"] {
         let prio = workspace_root.join(rel);
-        if prio.is_dir()
-            && !covered_by_scan(&prio)
-            && !exclusions.is_excluded_resolved(&prio)
-            && std::fs::canonicalize(&prio).is_ok_and(|c| c.starts_with(&root_canonical))
-            && !parents.iter().any(|p| p == &prio)
-        {
-            parents.push(prio);
+        if prio.is_dir() && !covered_by_scan(&prio) && !exclusions.is_excluded_resolved(&prio) {
+            if let Ok(prio_canonical) = std::fs::canonicalize(&prio) {
+                if prio_canonical.starts_with(&root_canonical)
+                    && !parents.iter().any(|(p, _)| p == &prio)
+                {
+                    parents.push((prio, prio_canonical));
+                }
+            }
         }
     }
-    for search_parent in parents {
-        if std::fs::canonicalize(&search_parent).is_ok_and(|c| c != root_canonical)
-            && !covered_by_scan(&search_parent)
-        {
+    for (search_parent, parent_canonical) in parents {
+        if parent_canonical != root_canonical && !covered_by_scan(&search_parent) {
             dirs.push(search_parent.clone());
         }
         let Ok(entries) = std::fs::read_dir(&search_parent) else { continue };
@@ -11683,8 +11703,9 @@ externals = [
                 "DT-INF covered by scan_roots must not be added: {dt_dirs:?}"
             );
 
-            // A `src -> projects` symlink must not rewrite sibling traversal paths away
-            // from the declared `projects` parent that ChangeHub::Scope expects.
+            // A `src -> projects` symlink must keep the declared `projects` parent
+            // spelling for sibling traversal AND keep `src` itself watched so creating
+            // `src/cfe` remains observable.
             let proj_ws_dir = stdx::test_temp::tempdir().unwrap();
             let proj_ws = proj_ws_dir.path().canonicalize().unwrap();
             std::fs::create_dir_all(proj_ws.join("projects/cf")).unwrap();
@@ -11700,8 +11721,8 @@ externals = [
                 "sibling traversal must keep declared search_parent spelling: {proj_dirs:?}"
             );
             assert!(
-                !proj_dirs.contains(&proj_ws.join("src")),
-                "symlinked ws/src aliasing search_parent must not duplicate it: {proj_dirs:?}"
+                proj_dirs.contains(&proj_ws.join("src")),
+                "symlinked ws/src with distinct name must stay watched for priority dirs: {proj_dirs:?}"
             );
         }
 
