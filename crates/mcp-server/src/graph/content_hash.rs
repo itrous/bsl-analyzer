@@ -66,8 +66,8 @@ fn change_identity(_: &std::fs::Metadata) -> Option<ChangeIdentity> {
 }
 
 /// UTF-8 text revision derived from the bytes read during scanning, matching
-/// [`base_db::content_revision`] so [`GraphBatchSnapshot`] and resident baseline
-/// verification can reuse it without re-reading files from disk.
+/// [`base_db::content_revision`] so [`GraphBatchSnapshot`] can reuse it without
+/// re-reading every `.bsl` file from disk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TextRevision {
     Valid(u64),
@@ -80,8 +80,8 @@ pub(crate) struct Observation {
     pub(crate) stat: StatIdentity,
     pub(crate) hash: [u8; 32],
     pub(crate) observed_at_ns: u128,
-    /// Present when this process read a non-binary file's bytes; `None` for binary
-    /// metadata or observations seeded from SQLite.
+    /// Present when this process read the `.bsl` bytes; `None` for non-`.bsl` files or
+    /// observations seeded from SQLite.
     pub(crate) text_revision: Option<TextRevision>,
 }
 
@@ -99,7 +99,7 @@ pub(crate) struct ContentRead {
     pub(crate) hash: Option<[u8; 32]>,
     /// When the bytes behind `hash` were read; `None` for an unreadable file.
     pub(crate) observed_at_ns: Option<u128>,
-    /// UTF-8 revision computed from the same bytes for non-binary files.
+    /// UTF-8 revision computed from the same bytes for `.bsl` files.
     pub(crate) text_revision: Option<TextRevision>,
     /// Whether this call read the file rather than reusing a remembered hash.
     pub(crate) read: bool,
@@ -259,11 +259,13 @@ fn content_of_inner(
     match stdx::read_gate::read_aliased(canonical, walked) {
         Ok(bytes) => {
             let hash = *blake3::hash(&bytes).as_bytes();
-            let text_revision = (!bsl_metadata::source_layout::is_binary_metadata_path(canonical))
-                .then(|| match std::str::from_utf8(&bytes) {
-                    Ok(text) => TextRevision::Valid(base_db::content_revision(text)),
-                    Err(_) => TextRevision::InvalidUtf8,
-                });
+            let text_revision =
+                bsl_conventions::has_extension(canonical, bsl_conventions::BSL_EXTENSION).then(
+                    || match std::str::from_utf8(&bytes) {
+                        Ok(text) => TextRevision::Valid(base_db::content_revision(text)),
+                        Err(_) => TextRevision::InvalidUtf8,
+                    },
+                );
             before_publish();
             let mut memory = super::state::lock_recover(memory());
             let superseded = guard.finish(&mut memory);
@@ -321,17 +323,6 @@ fn content_of_inner(
 /// can reinstate an older hash even if [`retain_listed`] runs in between.
 pub(crate) fn forget_if_outdated(canonical: &Path, read: &[u8; 32]) {
     super::state::lock_recover(memory()).record_direct_read(canonical, *read, MAX_DIRECT_READS);
-}
-
-/// Attach `revision` to a cached observation whose hash matches `hash`, so warm builds
-/// seeded from SQLite without `text_revision` do not re-read the file on later builds.
-pub(crate) fn remember_text_revision(canonical: &Path, hash: &[u8; 32], revision: TextRevision) {
-    let mut memory = super::state::lock_recover(memory());
-    if let Some(observation) = memory.observations.get_mut(canonical) {
-        if observation.hash == *hash && observation.text_revision.is_none() {
-            observation.text_revision = Some(revision);
-        }
-    }
 }
 
 /// Forget remembered files under `roots` that a complete walk of those roots did not list.

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -1081,7 +1081,7 @@ impl DiagnosticsState {
         // what the hub dropped, and the entries cover what the scan's cache is too old to
         // see — this path does not force a fresh walk, so a cache younger than the drift
         // interval answers with a snapshot taken before these very entries.
-        let build_reconcile = lock_inner(&self.inner).build_reconcile_pending;
+        let build_reconcile = !lock_inner(&self.inner).build_disowned_paths.is_empty();
         if batch.rescan_required || build_reconcile {
             let reconciled = self.poll_drift_via_scan(root);
             if lock_inner(&self.inner).reload == ReloadState::Running {
@@ -1354,7 +1354,13 @@ impl DiagnosticsState {
                 return false;
             }
             let Inner {
-                resident: Some(resident), stats, generation, status, baseline_epoch, ..
+                resident: Some(resident),
+                stats,
+                generation,
+                status,
+                baseline_epoch,
+                build_disowned_paths,
+                ..
             } = &mut *inner
             else {
                 return false;
@@ -1384,8 +1390,10 @@ impl DiagnosticsState {
                     }
                     for (key, fp) in new_fp {
                         stats.insert(key.clone(), *fp);
+                        build_disowned_paths.remove(key);
                     }
                     for (key, fingerprint) in read_past_scan {
+                        build_disowned_paths.remove(&key);
                         match fingerprint {
                             Some(fp) => {
                                 stats.insert(key, fp);
@@ -1397,6 +1405,7 @@ impl DiagnosticsState {
                     }
                     for key in removed_keys {
                         stats.remove(key);
+                        build_disowned_paths.remove(key);
                     }
                     *baseline_epoch += 1;
                     if moved {
@@ -1513,7 +1522,7 @@ impl DiagnosticsState {
                 status,
                 baseline_epoch,
                 metadata_recheck_pending,
-                build_reconcile_pending,
+                build_disowned_paths,
                 metadata_targets,
                 ..
             } = &mut *inner
@@ -1597,7 +1606,7 @@ impl DiagnosticsState {
                     let mut baseline_moved = if scan.verdict.clean() && !defer_metadata {
                         *stats =
                             scan.stats.iter().map(|s| (s.path.clone(), s.fingerprint())).collect();
-                        *build_reconcile_pending = false;
+                        build_disowned_paths.clear();
                         true
                     } else {
                         let applied_xml: Vec<&str> = if defer_metadata {
@@ -1953,12 +1962,7 @@ impl DiagnosticsState {
         // keeps its entries on every input but a channel overflow, and a path it handed over
         // was handed over whatever else it also asked for. The scan still runs — the entries
         // are a SUBSET of the truth, not all of it.
-        let build_reconcile = lock_inner(&self.inner).build_reconcile_pending;
-        let rescan_ok = if batch.rescan_required || build_reconcile {
-            self.poll_drift_via_scan(root)
-        } else {
-            true
-        };
+        let rescan_ok = if batch.rescan_required { self.poll_drift_via_scan(root) } else { true };
         let completed =
             rescan_ok && (batch.entries.is_empty() || self.apply_drained_entries(&batch.entries));
         if completed {
@@ -2042,13 +2046,17 @@ impl DiagnosticsState {
         //    above. Drain once more: the paths it now delivers were merely late, not missed.
         delivered.extend(self.drain_delivered_paths(&hub, &root));
 
+        // Snapshot build-disowned paths before step 4 clears them so step 5 distinguishes
+        // build reconciliation debt from genuinely undelivered hub events.
+        let build_disowned = lock_inner(&self.inner).build_disowned_paths.clone();
+
         // 4. Apply the residual drift (the just-delivered paths now match and are skipped).
         self.apply_scan_drift(&changes, config_changed, &scan);
 
         // 5. Degrade only if a FILE change (bsl/xml) was genuinely undelivered. Config drift
         //    is already fully rebuilt above and is expected to reach the reconciler in nested
         //    layouts (the config file sits above the watched root), so it is not a miss.
-        let missed = has_undelivered_drift(&changes, &delivered);
+        let missed = has_undelivered_drift(&changes, &delivered, &build_disowned);
         if missed {
             tracing::warn!(
                 "diagnostics reconciler found drift the change hub did not deliver; \
@@ -2271,9 +2279,17 @@ impl DeliveredPaths {
 /// appearance or an edit may not: the entry that reported the directory gone says nothing
 /// about what showed up there afterwards, and treating it as delivery would silently forgive
 /// a watcher that stopped seeing that subtree.
-fn has_undelivered_drift(changes: &WorkspaceDiff, delivered: &DeliveredPaths) -> bool {
+fn has_undelivered_drift(
+    changes: &WorkspaceDiff,
+    delivered: &DeliveredPaths,
+    build_disowned: &HashSet<String>,
+) -> bool {
     changes.removed.iter().any(|p| !delivered.covers_removal(p))
-        || changes.added.iter().chain(&changes.modified).any(|p| !delivered.covers(p))
+        || changes
+            .added
+            .iter()
+            .chain(&changes.modified)
+            .any(|p| !delivered.covers(p) && !build_disowned.contains(p))
 }
 
 pub(super) struct OwnedScan {
@@ -2428,7 +2444,7 @@ pub(super) fn compute_freshness(
                         && r.dependency_fingerprint.is_none())
             })
             || inner.metadata_recheck_pending
-            || inner.build_reconcile_pending
+            || !inner.build_disowned_paths.is_empty()
             || scan.is_some_and(|s| {
                 (lite_fresh_read && !s.verdict.clean()) || s.dependency_incomplete
             })
@@ -2443,7 +2459,7 @@ fn clear_build_reconcile(inner: &mut Inner, scan: &OwnedScan) {
         && !scan.dependency_incomplete
         && scan.baseline_epoch == inner.baseline_epoch
     {
-        inner.build_reconcile_pending = false;
+        inner.build_disowned_paths.clear();
     }
 }
 
@@ -5070,7 +5086,7 @@ mod tests {
                 modified: vec![],
             };
             assert!(
-                !has_undelivered_drift(&gone, &delivered),
+                !has_undelivered_drift(&gone, &delivered, &HashSet::new()),
                 "the removal of a dotted directory accounts for the files under it",
             );
         }
@@ -5088,7 +5104,7 @@ mod tests {
                 modified: vec![],
             };
             assert!(
-                !has_undelivered_drift(&gone, &delivered),
+                !has_undelivered_drift(&gone, &delivered, &HashSet::new()),
                 "the vanished directory accounts for its descendants disappearing",
             );
 
@@ -5098,7 +5114,7 @@ mod tests {
                 modified: vec![],
             };
             assert!(
-                has_undelivered_drift(&reborn, &delivered),
+                has_undelivered_drift(&reborn, &delivered, &HashSet::new()),
                 "but not for a file that appeared there afterwards",
             );
         }

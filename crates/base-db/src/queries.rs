@@ -142,7 +142,7 @@ pub fn read_disk_revision_aliased(path: &Path, walked: &Path) -> std::io::Result
 
 /// Stream `path` once in fixed chunks (`REVISION_CHUNK_BYTES`), calling `on_event(None)` at
 /// the start of each attempt and `on_event(Some(chunk))` for every raw byte read, returning
-/// whether the bytes were valid UTF-8 together with their [`content_revision`].
+/// whether the bytes were valid UTF-8 together with their [`content_revision`] and byte length.
 ///
 /// I/O failures and racing size changes return `Err` and are never reported as
 /// [`DiskRevisionRead::InvalidUtf8`].
@@ -150,13 +150,12 @@ pub fn read_disk_revision_streaming_aliased(
     path: &Path,
     walked: &Path,
     mut on_event: impl FnMut(Option<&[u8]>),
-) -> std::io::Result<DiskRevisionRead> {
+) -> std::io::Result<(DiskRevisionRead, usize)> {
     retry_racing_revision(|| {
         on_event(None);
         let file = stdx::read_gate::open_aliased_settled(path, walked)
             .map_err(RevisionReadError::Unreadable)?;
         read_disk_revision_streaming_once(file, false, &mut |chunk| on_event(Some(chunk)))
-            .map(|(outcome, _)| outcome)
     })
 }
 
@@ -215,23 +214,14 @@ fn read_disk_revision_streaming_once(
     let unreadable = Error::other;
     let len = usize::try_from(file.metadata().map_err(RevisionReadError::Unreadable)?.len())
         .map_err(|error| RevisionReadError::Unreadable(unreadable(error)))?;
-    if len <= REVISION_CHUNK_BYTES {
-        let mut raw = Vec::with_capacity(len);
-        file.read_to_end(&mut raw).map_err(RevisionReadError::Unreadable)?;
-        on_chunk(&raw);
-        return match std::str::from_utf8(&raw) {
-            Ok(text) => Ok((DiskRevisionRead::Valid(content_revision(text)), raw.len())),
-            Err(error) if stop_on_invalid_utf8 => {
-                Err(RevisionReadError::Unreadable(Error::new(ErrorKind::InvalidData, error)))
-            }
-            Err(_) => Ok((DiskRevisionRead::InvalidUtf8, raw.len())),
-        };
-    }
 
     let mut hasher = rustc_hash::FxHasher::default();
     hasher.write_usize(len);
+    if len == 0 {
+        hasher.write(&[]);
+    }
     // A code point split at a read boundary needs at most three preceding bytes.
-    let mut buf = vec![0; REVISION_CHUNK_BYTES + 3];
+    let mut buf = vec![0; len.min(REVISION_CHUNK_BYTES) + 3];
     let mut carry = 0;
     let mut remaining = len;
     let mut utf8_valid = true;
@@ -957,5 +947,53 @@ mod revision_retry_tests {
         .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
         assert_eq!(attempts.get(), 1);
+    }
+
+    #[test]
+    fn streaming_revision_matches_content_revision_across_sizes_and_invalid_utf8() {
+        use super::{read_disk_revision_streaming_aliased, DiskRevisionRead};
+        use crate::input::{content_revision, REVISION_CHUNK_BYTES};
+
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let cases = [
+            ("empty.bsl", String::new()),
+            ("small.bsl", "// Привет".to_owned()),
+            ("exact.bsl", "a".repeat(REVISION_CHUNK_BYTES)),
+            ("multi.bsl", format!("{}Ж{}", "x".repeat(REVISION_CHUNK_BYTES - 1), "y".repeat(1024))),
+        ];
+        for (name, text) in &cases {
+            let path = dir.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            let mut collected = Vec::new();
+            let (outcome, len) =
+                read_disk_revision_streaming_aliased(&path, &path, |ev| match ev {
+                    None => collected.clear(),
+                    Some(chunk) => {
+                        assert!(chunk.len() <= REVISION_CHUNK_BYTES);
+                        collected.extend_from_slice(chunk);
+                    }
+                })
+                .unwrap();
+            assert_eq!(outcome, DiskRevisionRead::Valid(content_revision(text)), "{name}");
+            assert_eq!(len, text.len(), "{name}");
+            assert_eq!(collected, text.as_bytes(), "{name}");
+        }
+
+        let invalid = dir.path().join("invalid.bsl");
+        let bad = vec![0xffu8; REVISION_CHUNK_BYTES + 17];
+        std::fs::write(&invalid, &bad).unwrap();
+        let mut collected = Vec::new();
+        let (outcome, len) =
+            read_disk_revision_streaming_aliased(&invalid, &invalid, |ev| match ev {
+                None => collected.clear(),
+                Some(chunk) => {
+                    assert!(chunk.len() <= REVISION_CHUNK_BYTES);
+                    collected.extend_from_slice(chunk);
+                }
+            })
+            .unwrap();
+        assert_eq!(outcome, DiskRevisionRead::InvalidUtf8);
+        assert_eq!(len, bad.len());
+        assert_eq!(collected, bad);
     }
 }
