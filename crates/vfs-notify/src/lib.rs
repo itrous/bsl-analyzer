@@ -150,46 +150,50 @@ impl WatchState {
 
     #[cfg(target_os = "macos")]
     fn unwatch_macos_entry(&mut self, target: &Path) -> notify::Result<()> {
-        if let Some(old_canon) = self.canonical_at_watch.remove(target) {
-            // Checked BEFORE unwatching: if another live registration shares this
-            // canonical FSEvents key, unwatching `target` (even after deletion, via
-            // `reported_path`) would strip the surviving alias. Re-anchor FSEvents on the
-            // surviving spelling instead.
-            let mut stale_peers = Vec::new();
-            let mut live_survivor = None;
-            for (p, canon) in &self.canonical_at_watch {
-                if canon == &old_canon {
-                    if fs::canonicalize(p).ok().as_deref() == Some(old_canon.as_path()) {
-                        live_survivor = Some(p.clone());
-                        break;
-                    } else {
-                        stale_peers.push(p.clone());
-                    }
-                }
-            }
-            if let Some(survivor) = live_survivor {
-                if let Some(&mode) = self.registered.get(&survivor) {
-                    let _ = self.watcher.watch(&survivor, mode);
-                }
+        let Some(old_canon) = self.canonical_at_watch.remove(target) else {
+            if !self.registered.contains_key(target) {
                 return Ok(());
             }
-            for stale in stale_peers {
-                self.canonical_at_watch.remove(&stale);
-                self.registered.remove(&stale);
-            }
-            if fs::symlink_metadata(target).is_ok()
-                && fs::canonicalize(target).ok().as_deref() != Some(old_canon.as_path())
-            {
-                // Avoid calling `unwatch(target)` while `target` resolves elsewhere, and
-                // avoid calling `unwatch(&old_canon)` if `old_canon` itself now resolves
-                // to another live directory (e.g. a symlink replacing the old directory).
-                let old_canon_repointed =
-                    fs::canonicalize(&old_canon).is_ok_and(|resolved| resolved != old_canon);
-                if !old_canon_repointed {
-                    return self.watcher.unwatch(&old_canon);
+            return self.watcher.unwatch(target);
+        };
+        // Checked BEFORE unwatching: if another live registration shares this
+        // canonical FSEvents key, unwatching `target` (even after deletion, via
+        // `reported_path`) would strip the surviving alias. Re-anchor FSEvents on the
+        // surviving spelling instead.
+        let mut stale_peers = Vec::new();
+        let mut live_survivor = None;
+        for (p, canon) in &self.canonical_at_watch {
+            if canon == &old_canon {
+                if fs::canonicalize(p).ok().as_deref() == Some(old_canon.as_path()) {
+                    live_survivor = Some(p.clone());
+                    break;
+                } else {
+                    stale_peers.push(p.clone());
                 }
-                return Ok(());
             }
+        }
+        if let Some(survivor) = live_survivor {
+            if let Some(&mode) = self.registered.get(&survivor) {
+                let _ = self.watcher.watch(&survivor, mode);
+            }
+            return Ok(());
+        }
+        for stale in stale_peers {
+            self.canonical_at_watch.remove(&stale);
+            self.registered.remove(&stale);
+        }
+        if fs::symlink_metadata(target).is_ok()
+            && fs::canonicalize(target).ok().as_deref() != Some(old_canon.as_path())
+        {
+            // Avoid calling `unwatch(target)` while `target` resolves elsewhere, and
+            // avoid calling `unwatch(&old_canon)` if `old_canon` itself now resolves
+            // to another live directory (e.g. a symlink replacing the old directory).
+            let old_canon_repointed =
+                fs::canonicalize(&old_canon).is_ok_and(|resolved| resolved != old_canon);
+            if !old_canon_repointed {
+                return self.watcher.unwatch(&old_canon);
+            }
+            return Ok(());
         }
         self.watcher.unwatch(target)
     }

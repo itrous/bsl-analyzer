@@ -5837,12 +5837,17 @@ pub(crate) fn watcher_config() -> NotifyConfig {
 fn walked_ancestors_within(scope: &Scope, dir: &Path) -> Vec<PathBuf> {
     let mut ancestors = vec![resolve_as_far_as_it_goes(dir)];
     for ancestor in dir.ancestors().skip(1) {
-        if ancestor.file_name().is_none() || !scope.may_walk(ancestor) {
+        let resolved = resolve_as_far_as_it_goes(ancestor);
+        if !scope.may_walk(ancestor)
+            || (ancestor.file_name().is_none() && !scope.may_walk(&resolved))
+        {
             break;
         }
-        let resolved = resolve_as_far_as_it_goes(ancestor);
         if !ancestors.contains(&resolved) {
             ancestors.push(resolved);
+        }
+        if ancestor.file_name().is_none() {
+            break;
         }
     }
     ancestors
@@ -5872,8 +5877,8 @@ fn discover_doors_under(
             let path = entry.path();
             let Ok(ft) = entry.file_type() else { continue };
             if scope.is_excluded(&path)
-                || scope.is_excluded(&resolve_as_far_as_it_goes(&path))
                 || excluded.is_excluded_resolved(&path)
+                || (ft.is_symlink() && scope.is_excluded(&resolve_as_far_as_it_goes(&path)))
             {
                 continue;
             }
@@ -15237,8 +15242,8 @@ mod tests {
             Duration::from_secs(3600),
             false,
             Some(Arc::new(move || {
-                std::fs::create_dir(&ext).unwrap();
-                std::os::unix::fs::symlink(&dest, ext.join("door")).unwrap();
+                std::fs::create_dir_all(ext.join("src")).unwrap();
+                std::os::unix::fs::symlink(&dest, ext.join("src/door")).unwrap();
             })),
             Some(refusals.as_refusal()),
             vec![cache],
@@ -15249,9 +15254,44 @@ mod tests {
         assert!(hub.tick_now());
         assert!(
             refusals.arms_of(&shared) > 0,
-            "a declared alias whose cache target appears before arm must still arm its doors"
+            "a declared alias whose cache target appears before arm must still arm nested doors"
         );
         hub.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn event_walk_under_dotdot_root_prunes_backlink_cycle_to_root() {
+        let (_tmp, parent) = resolved_tempdir();
+        std::fs::create_dir(parent.join("ws")).unwrap();
+        std::fs::write(parent.join("Stable.bsl"), "before").unwrap();
+        let root = parent.join("ws/..");
+
+        let hub = WorkspaceChangeHub::start_manual(
+            vec![WatchTarget::recursive(root.clone())],
+            vec![],
+            ExcludedPaths::default(),
+        );
+        let cursor = hub.drain(hub.subscribe()).cursor;
+        let incoming = root.join("incoming");
+        std::fs::create_dir(&incoming).unwrap();
+        std::os::unix::fs::symlink("..", incoming.join("back")).unwrap();
+
+        let rewatch = hub.inner.ingest_event(Ok(Event::new(EventKind::Modify(
+            notify::event::ModifyKind::Name(notify::event::RenameMode::To),
+        ))
+        .add_path(incoming.clone())));
+        assert!(
+            !rewatch.contains(&incoming.join("back")),
+            "backlink to a root ending in `..` must be pruned as a cycle: {rewatch:?}"
+        );
+        assert!(
+            !hub.materialize(cursor)
+                .entries
+                .iter()
+                .any(|e| e.raw == incoming.join("back/Stable.bsl")),
+            "files reached only through a backlink cycle to the root must not be emitted"
+        );
     }
 
     #[cfg(unix)]
