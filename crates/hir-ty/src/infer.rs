@@ -9023,7 +9023,7 @@ impl<'db> InferenceContext<'db> {
 
     /// A common module named like the manager whose module this is still denotes
     /// the common module (it extends the global context), so a call through it is
-    /// not the self-qualified access that verdict names (itrous/bsl-analyzer#225).
+    /// not the self-qualified access that verdict names.
     fn in_manager_module(&self) -> bool {
         crate::this_object::resolve_this_manager_owner(self.db, &self.get_resolver()).is_some()
     }

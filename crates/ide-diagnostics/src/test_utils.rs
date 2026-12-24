@@ -1521,7 +1521,10 @@ pub(crate) fn check_cfe_at_with_db(
 
 /// [`check_cfe_at_with_db`], with `db_setup` run on the fresh database before any
 /// file is loaded — for project-level inputs such as `min_platform_version`.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each argument is an independent project-level input the callers vary"
+)]
 pub(crate) fn check_cfe_at_with_db_setup(
     caller_relative: &str,
     source: &str,
