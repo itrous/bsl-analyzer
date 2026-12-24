@@ -114,6 +114,7 @@ crates/bsl-metadata/src/rename_xml/properties.rs	Form	10	вне-класса: в
 crates/epf-carrier/src/lib.rs	AdmittedModule	1	вне-класса: имя Rust-типа в debug_struct, не имя файла
 crates/ide-db/src/metadata/inspection.rs	Form	1	вне-класса: вид XML-дескриптора формы, не путь контейнера
 crates/ide-db/src/metadata_symbol/form_composition.rs	Form	1	вне-класса: вид XML descriptor, не путь контейнера формы
+crates/ide/src/metadata_rename_plan/build/xml_paths.rs	CommandModule	1	вне-класса: имя внутренней записи ConfigDumpInfo, не имя файла
 crates/ide/src/metadata_rename_plan/build/xml_paths.rs	ExternalConnectionModule	1	вне-класса: имя внутренней записи ConfigDumpInfo, не имя файла
 crates/ide/src/metadata_rename_plan/build/xml_paths.rs	Form	3	вне-класса: вид XML декларации и имя внутренней записи ConfigDumpInfo
 crates/ide/src/metadata_rename_plan/build/xml_paths.rs	ManagedApplicationModule	1	вне-класса: имя внутренней записи ConfigDumpInfo, не имя файла
@@ -121,7 +122,10 @@ crates/ide/src/metadata_rename_plan/build/xml_paths.rs	ManagerModule	1	вне-к
 crates/ide/src/metadata_rename_plan/build/xml_paths.rs	Module	1	вне-класса: имя внутренней записи ConfigDumpInfo, не имя файла
 crates/ide/src/metadata_rename_plan/build/xml_paths.rs	ObjectModule	1	вне-класса: имя внутренней записи ConfigDumpInfo, не имя файла
 crates/ide/src/metadata_rename_plan/build/xml_paths.rs	OrdinaryApplicationModule	1	вне-класса: имя внутренней записи ConfigDumpInfo, не имя файла
+crates/ide/src/metadata_rename_plan/build/xml_paths.rs	RecordSetModule	1	вне-класса: имя внутренней записи ConfigDumpInfo, не имя файла
+crates/ide/src/metadata_rename_plan/build/xml_paths.rs	Rights	1	вне-класса: имя внутренней записи ConfigDumpInfo, не имя файла
 crates/ide/src/metadata_rename_plan/build/xml_paths.rs	SessionModule	1	вне-класса: имя внутренней записи ConfigDumpInfo, не имя файла
+crates/ide/src/metadata_rename_plan/build/xml_paths.rs	ValueManagerModule	1	вне-класса: имя внутренней записи ConfigDumpInfo, не имя файла
 crates/mcp-server/src/tools/metadata/inspection_cards.rs	form	2	вне-класса: поле JSON результата source-карточки
 crates/mcp-server/src/tools/metadata/inspection_cards.rs	forms	1	вне-класса: поле JSON результата списка source-форм
 crates/onec-client/src/epf_module.rs	ObjectModule	1	вне-класса: английский сегмент штатного кадра ошибки 1С, не имя файла

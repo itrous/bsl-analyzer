@@ -900,12 +900,22 @@ impl MetadataXmlSource {
         for node in
             root.descendants().filter(|node| node.is_element() && node.tag_name().name() == "Type")
         {
-            let Some(value) = self.value(node) else {
-                continue;
-            };
             if node.tag_name().namespace() != Some(CORE) {
                 continue;
             }
+            if !node.children().any(|child| child.is_text() || child.is_element()) {
+                continue;
+            }
+            // Reject split text or child elements before `parse_xml_type_token`, which reads
+            // only the first text node and would otherwise turn `cfg:CatalogObject<!--c-->.X`
+            // into a non-referencing `AnyObjectRef`.
+            let Some(value) = self.value(node) else {
+                result.problems.push(XmlReferenceProblem::UnmappableValue);
+                continue;
+            };
+            let Some(value) = value.trimmed() else {
+                continue;
+            };
             let Ok(ty) = crate::xml_parser::parse_xml_type_token(node) else {
                 continue;
             };
@@ -922,9 +932,11 @@ impl MetadataXmlSource {
             };
             let Some((kind, name)) = owner else { continue };
             let Some((_, token)) = value.text.rsplit_once('.') else {
+                result.problems.push(XmlReferenceProblem::UnmappableValue);
                 continue;
             };
             if token != name {
+                result.problems.push(XmlReferenceProblem::UnmappableValue);
                 continue;
             }
             let start = value.text.len() - name.len();
@@ -937,6 +949,8 @@ impl MetadataXmlSource {
                     members: Vec::new(),
                     declared_member_kinds: Vec::new(),
                 });
+            } else {
+                result.problems.push(XmlReferenceProblem::UnmappableValue);
             }
         }
     }
@@ -2122,5 +2136,30 @@ mod tests {
         let cmi_sub = "<c:CommandInterface xmlns:c='http://g5.1c.ru/v8/dt/cmi'><subsystems>Subsystem.Top.Subsystem.Middle</subsystems></c:CommandInterface>";
         let cmi_facts = MetadataXmlSource::decode(cmi_sub.as_bytes()).unwrap().inspect(None);
         assert!(cmi_facts.references.iter().any(|r| r.members.iter().any(|m| m.text == "Middle")));
+    }
+
+    #[test]
+    fn v8_type_trims_surrounding_whitespace_and_rejects_unmappable_ref() {
+        let padded = "<MetaDataObject xmlns='http://v8.1c.ru/8.3/MDClasses' xmlns:v8='http://v8.1c.ru/8.1/data/core' xmlns:cfg='http://v8.1c.ru/8.1/data/enterprise/current-config'><SessionParameter uuid='00000000-0000-0000-0000-000000000011'><Properties><Name>CurrentPartner</Name><Type><v8:Type> cfg:CatalogRef.Partners \n</v8:Type></Type></Properties></SessionParameter></MetaDataObject>";
+        let facts = MetadataXmlSource::decode(padded.as_bytes()).unwrap().inspect(None);
+        assert!(facts.problems.is_empty(), "{facts:#?}");
+        assert_eq!(facts.references.len(), 1, "{facts:#?}");
+        let XmlReferenceAnchor::Metadata { kind, name } = &facts.references[0].anchor else {
+            panic!("expected metadata anchor");
+        };
+        assert_eq!(*kind, MdoType::Catalog);
+        assert_eq!(name.text, "Partners");
+        assert_eq!(&padded.as_bytes()[name.range.clone()], b"Partners");
+
+        for split in [
+            padded.replace(" cfg:CatalogRef.Partners \n", "cfg:CatalogRef.Partners<!--c--> "),
+            padded.replace(" cfg:CatalogRef.Partners \n", "cfg:CatalogObject<!--c-->.Partners"),
+        ] {
+            let split_facts = MetadataXmlSource::decode(split.as_bytes()).unwrap().inspect(None);
+            assert!(
+                split_facts.problems.contains(&XmlReferenceProblem::UnmappableValue),
+                "{split}: {split_facts:#?}"
+            );
+        }
     }
 }

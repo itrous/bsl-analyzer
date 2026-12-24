@@ -1576,7 +1576,6 @@ mod tests {
 
         fn with_root(root: &str) -> Self {
             let source = stdx::test_temp::tempdir().unwrap();
-            let cache = stdx::test_temp::tempdir().unwrap();
             let configuration_root = source.path().join(root);
             let catalog = configuration_root.join("Catalogs/Partners");
             std::fs::create_dir_all(catalog.join("Ext")).unwrap();
@@ -1591,6 +1590,53 @@ mod tests {
             std::fs::write(&descriptor, "\u{feff}<MetaDataObject xmlns='http://v8.1c.ru/8.3/MDClasses' xmlns:v8='http://v8.1c.ru/8.1/data/core' xmlns:xs='http://www.w3.org/2001/XMLSchema'><Catalog uuid='00000000-0000-0000-0000-000000000001'><Properties><Name>Partners</Name></Properties>\r\n<ChildObjects><Attribute uuid='00000000-0000-0000-0000-000000000002'>\r\n<Properties><Name>Caption</Name><Type><v8:Type>xs:string</v8:Type></Type></Properties></Attribute></ChildObjects></Catalog></MetaDataObject>").unwrap();
             let module = catalog.join("Ext/ObjectModule.bsl");
             std::fs::write(&module, "\u{feff}Процедура Тест()\r\n P = Справочники.Partners.ПустаяСсылка();\r\n X = P.Caption;\r\nКонецПроцедуры\r\n").unwrap();
+            Self::open(source, descriptor, module)
+        }
+
+        /// The repository's native Designer dump with its languages, session parameters
+        /// and `ConfigDumpInfo.xml`, plus one module that uses the catalog.
+        fn native_dump() -> Self {
+            let source = stdx::test_temp::tempdir().unwrap();
+            let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../bsl-metadata/fixtures");
+            let dump = fixtures.join("extension_common_attributes/base");
+            let configuration_root = source.path().join("cf");
+            for entry in walkdir::WalkDir::new(&dump) {
+                let entry = entry.unwrap();
+                let target = configuration_root.join(entry.path().strip_prefix(&dump).unwrap());
+                if entry.file_type().is_dir() {
+                    std::fs::create_dir_all(target).unwrap();
+                } else {
+                    std::fs::copy(entry.path(), target).unwrap();
+                }
+            }
+            std::fs::copy(
+                fixtures.join("rename/native-config-dump-info.xml"),
+                configuration_root.join("ConfigDumpInfo.xml"),
+            )
+            .unwrap();
+            std::fs::write(
+                source.path().join("bsl-analyzer.toml"),
+                "[source]\nroot = 'cf'\nextensions = []\nexternals = []\n",
+            )
+            .unwrap();
+            let module = configuration_root.join("Catalogs/BaseCatalog/Ext/ObjectModule.bsl");
+            std::fs::create_dir_all(module.parent().unwrap()).unwrap();
+            std::fs::write(
+                &module,
+                "Процедура Тест()\n P = Справочники.BaseCatalog.ПустаяСсылка();\nКонецПроцедуры\n",
+            )
+            .unwrap();
+            let descriptor = configuration_root.join("Catalogs/BaseCatalog.xml");
+            Self::open(source, descriptor, module)
+        }
+
+        /// Load the project from disk the way the server does.
+        fn open(
+            source: tempfile::TempDir,
+            descriptor: std::path::PathBuf,
+            module: std::path::PathBuf,
+        ) -> Self {
+            let cache = stdx::test_temp::tempdir().unwrap();
             let (sender, receiver) = crossbeam_channel::unbounded();
             let mut state = GlobalState::new(sender);
             state.init_empty_source_root();
@@ -1763,6 +1809,20 @@ mod tests {
         assert!(std::fs::read_to_string(fixture.source.path().join("cf/Configuration.xml"))
             .unwrap()
             .contains("<Catalog>Buyers</Catalog>"));
+    }
+
+    #[test]
+    fn a_native_dump_loaded_from_disk_is_a_complete_plan() {
+        let mut fixture = Fixture::native_dump();
+        let preview = fixture.preview_name("BaseCatalog", "RenamedCatalog", json!([]));
+        assert_eq!(preview["canApply"], true, "{:#}", preview["problems"]);
+        let files = preview["files"].as_array().unwrap();
+        for changed in ["/ConfigDumpInfo.xml", "/Configuration.xml", "/ObjectModule.bsl"] {
+            assert!(
+                files.iter().any(|file| file["uri"].as_str().unwrap().ends_with(changed)),
+                "{changed} is not in the plan"
+            );
+        }
     }
 
     #[test]
