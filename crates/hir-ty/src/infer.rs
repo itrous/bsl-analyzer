@@ -8087,10 +8087,11 @@ impl<'db> InferenceContext<'db> {
                     _ => None,
                 };
                 if let Some(name) = type_name {
-                    if matches!(
+                    let is_type_description = matches!(
                         name.as_str().fold_lower().as_str(),
                         "описаниетипов" | "typedescription"
-                    ) {
+                    );
+                    if is_type_description {
                         let arg_ids: Vec<ExprId> =
                             args.iter().copied().map(ExprId::from_idx).collect();
                         self.check_type_description_arguments(&arg_ids);
@@ -8120,6 +8121,9 @@ impl<'db> InferenceContext<'db> {
                             &ctors,
                             environment,
                         ) {
+                            if is_type_description {
+                                self.accept_type_list_as_source_description(&mut candidates, args);
+                            }
                             let min_platform = self.effective_min_platform();
                             if let Some(minimum) = min_platform {
                                 candidates.lower_to_platform(minimum);
@@ -9801,6 +9805,35 @@ impl<'db> InferenceContext<'db> {
                 crate::metadata_path::MetadataPathFunction::TypeDescription,
                 arg,
             );
+        }
+    }
+
+    /// `Новый ОписаниеТипов("Строка", , , , <Квалификаторы>)`: with the added and the removed
+    /// types both omitted, the platform takes a list of types in the place of the source
+    /// description, although the help documents the list for the other form only. With either
+    /// of the two present it answers «Type mismatch» (run on 8.3.24 and 8.3.27).
+    fn accept_type_list_as_source_description(
+        &self,
+        candidates: &mut crate::call_resolution::CallCandidateSet,
+        args: &[ExprIdx],
+    ) {
+        let omitted = |position: usize| {
+            args.get(position)
+                .is_some_and(|arg| matches!(self.body.expr(ExprId::from_idx(*arg)), Expr::Missing))
+        };
+        if !omitted(1) || !omitted(2) {
+            return;
+        }
+        let lower =
+            |raw: &str| crate::lower::type_string::lower_param_type_string_typeid(self.db, raw);
+        let source_description = lower("ОписаниеТипов");
+        let accepted = self.db.union(vec![source_description, lower("Массив, Строка")]);
+        for candidate in candidates.signatures_mut() {
+            if let Some(first) = candidate.params.first_mut() {
+                if first.ty == source_description {
+                    first.ty = accepted;
+                }
+            }
         }
     }
 
