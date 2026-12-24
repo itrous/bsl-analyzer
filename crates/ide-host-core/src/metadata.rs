@@ -250,7 +250,7 @@ fn bootstrap_metadata_substrate_inner(
     let revision_start = Instant::now();
     to_read.retain(|path| !inspection_inputs::is_binary(path));
     let bytes_read = std::sync::atomic::AtomicU64::new(0);
-    let (revisions_by_path, unreadable_paths, applied_hashes) = {
+    let (revisions_by_path, unreadable_paths, failed_paths, applied_hashes) = {
         use rayon::prelude::*;
         let reads: Vec<(PathBuf, PathBuf)> = to_read
             .into_iter()
@@ -261,6 +261,7 @@ fn bootstrap_metadata_substrate_inner(
             .collect();
         let mut readable = HashMap::new();
         let mut unreadable = HashSet::new();
+        let mut failed = HashSet::new();
         let mut hashes = HashMap::new();
         let outcomes: Vec<_> = reads
             .into_par_iter()
@@ -317,13 +318,17 @@ fn bootstrap_metadata_substrate_inner(
                 Ok(rev) => {
                     readable.insert(path, rev);
                 }
-                Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
-                    unreadable.insert(path);
+                Err(err) => {
+                    if collect_hashes {
+                        failed.insert(path.clone());
+                    }
+                    if err.kind() != std::io::ErrorKind::NotFound {
+                        unreadable.insert(path);
+                    }
                 }
-                Err(_) => {}
             }
         }
-        (readable, unreadable, hashes)
+        (readable, unreadable, failed, hashes)
     };
 
     let revision_elapsed = revision_start.elapsed();
@@ -620,7 +625,7 @@ fn bootstrap_metadata_substrate_inner(
         elapsed_ms = start.elapsed().as_millis() as u64,
         "bootstrapped metadata substrate",
     );
-    (applied_hashes, unreadable_paths)
+    (applied_hashes, failed_paths)
 }
 
 /// Incrementally refresh the metadata substrate for the config roots that own
@@ -2927,5 +2932,23 @@ mod tests {
             m8.form.as_ref().is_none_or(|f| !f.is_handler("H")),
             "removed Form.bin under DimensionTables must not keep stale ordinary fingerprint"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bootstrap_metadata_substrate_with_hashes_reports_not_found_in_failed() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("Catalogs")).unwrap();
+        let lost = root.join("Catalogs/Lost.xml");
+        std::os::unix::fs::symlink("absent", &lost).unwrap();
+
+        let mut host = AnalysisHost::default();
+        host.raw_database_mut().set_all_config_paths(vec![(None, root)], None);
+        let vfs = TestVfs(RefCell::new(Vfs::default()));
+        let (hashes, failed) =
+            super::bootstrap_metadata_substrate_with_hashes(host.raw_database_mut(), &vfs);
+        assert!(!hashes.contains_key(&lost));
+        assert!(failed.contains(&lost));
     }
 }

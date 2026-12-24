@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -787,6 +787,7 @@ impl DiagnosticsState {
                 baseline_epoch,
                 status,
                 metadata_recheck_pending,
+                build_disowned_paths,
                 ..
             } = &mut *inner
             else {
@@ -808,6 +809,7 @@ impl DiagnosticsState {
             }
             for (key, fp) in &reclassified {
                 stats.insert(key.clone(), *fp);
+                build_disowned_paths.remove(key);
             }
             // Healing changed the bytes this file serves, so its baseline entry moves
             // with it — to the fingerprint taken BEFORE the read, the one describing
@@ -821,12 +823,14 @@ impl DiagnosticsState {
                         stats.remove(key);
                     }
                 }
+                build_disowned_paths.remove(key);
             }
             // Gone: the key goes UNCONDITIONALLY. Re-stating it here would restore an
             // entry for a file just taken out of service — and a recreation matching
             // it would count as neither added nor modified, never coming back.
             for key in &vanished {
                 stats.remove(key);
+                build_disowned_paths.remove(key);
             }
             // The heal may have refreshed metadata over a root that is still missing
             // entries behind another hole; ask the next complete walk to refresh again
@@ -1614,12 +1618,23 @@ impl DiagnosticsState {
                         } else {
                             xml_paths.iter().filter_map(|p| p.to_str()).collect()
                         };
-                        let applied = applied_xml
+                        let applied_keys: Vec<&str> = applied_xml
                             .iter()
                             .copied()
                             .chain(added_bsl.iter().map(String::as_str))
-                            .chain(modified_bsl.iter().map(String::as_str));
-                        rebase_over_incomplete_scan(stats, applied, &new_fp)
+                            .chain(modified_bsl.iter().map(String::as_str))
+                            .collect();
+                        let moved_incomplete = rebase_over_incomplete_scan(
+                            stats,
+                            applied_keys.iter().copied(),
+                            &new_fp,
+                        );
+                        for key in applied_keys {
+                            if new_fp.contains_key(key) {
+                                build_disowned_paths.remove(key);
+                            }
+                        }
+                        moved_incomplete
                     };
                     let removed_xml: Vec<&str> = if defer_metadata {
                         Vec::new()
@@ -1632,8 +1647,10 @@ impl DiagnosticsState {
                     };
                     for key in removed_bsl.iter().map(String::as_str).chain(removed_xml) {
                         baseline_moved |= stats.remove(key).is_some();
+                        build_disowned_paths.remove(key);
                     }
                     for (key, fingerprint) in read_past_scan {
+                        build_disowned_paths.remove(&key);
                         match fingerprint {
                             Some(fp) => {
                                 baseline_moved |= stats.insert(key, fp) != Some(fp);
@@ -1648,6 +1665,12 @@ impl DiagnosticsState {
                     }
                     if !defer_metadata {
                         *metadata_targets = scan.metadata_targets.clone();
+                        build_disowned_paths.retain(|_, expected| {
+                            !matches!(
+                                expected,
+                                super::lifecycle::BuildDisownedExpectation::MetadataAlias { .. }
+                            )
+                        });
                     }
                     if moved {
                         *generation = resident.db.snapshot().generation;
@@ -2056,7 +2079,13 @@ impl DiagnosticsState {
         // 5. Degrade only if a FILE change (bsl/xml) was genuinely undelivered. Config drift
         //    is already fully rebuilt above and is expected to reach the reconciler in nested
         //    layouts (the config file sits above the watched root), so it is not a miss.
-        let missed = has_undelivered_drift(&changes, &delivered, &build_disowned);
+        let missed = has_undelivered_drift(
+            &changes,
+            &delivered,
+            &build_disowned,
+            &scan.stats,
+            &scan.metadata_targets,
+        );
         if missed {
             tracing::warn!(
                 "diagnostics reconciler found drift the change hub did not deliver; \
@@ -2282,14 +2311,41 @@ impl DeliveredPaths {
 fn has_undelivered_drift(
     changes: &WorkspaceDiff,
     delivered: &DeliveredPaths,
-    build_disowned: &HashSet<String>,
+    build_disowned: &HashMap<String, super::lifecycle::BuildDisownedExpectation>,
+    scan_stats: &[FileStat],
+    scan_metadata_targets: &HashMap<String, String>,
 ) -> bool {
-    changes.removed.iter().any(|p| !delivered.covers_removal(p))
-        || changes
-            .added
-            .iter()
-            .chain(&changes.modified)
-            .any(|p| !delivered.covers(p) && !build_disowned.contains(p))
+    use super::lifecycle::BuildDisownedExpectation;
+
+    let scan_by_path: HashMap<&str, &FileStat> =
+        scan_stats.iter().map(|stat| (stat.path.as_str(), stat)).collect();
+    let explained_modification = |path: &str| -> bool {
+        match build_disowned.get(path) {
+            Some(BuildDisownedExpectation::ScannedFingerprint(expected_fp)) => {
+                scan_by_path.get(path).is_some_and(|stat| stat.fingerprint() == *expected_fp)
+            }
+            Some(BuildDisownedExpectation::BootstrapOnly(expected_hash)) => scan_by_path
+                .get(path)
+                .or_else(|| {
+                    scan_metadata_targets
+                        .get(path)
+                        .and_then(|target| scan_by_path.get(target.as_str()))
+                })
+                .is_some_and(|stat| stat.content_hash == Some(*expected_hash)),
+            Some(BuildDisownedExpectation::MetadataAlias { target_fp }) => scan_metadata_targets
+                .get(path)
+                .and_then(|target| scan_by_path.get(target.as_str()))
+                .is_some_and(|stat| stat.fingerprint() == *target_fp),
+            None => false,
+        }
+    };
+    let explained_removal = |path: &str| -> bool {
+        matches!(build_disowned.get(path), Some(BuildDisownedExpectation::BootstrapOnly(_)))
+    };
+
+    changes.removed.iter().any(|p| !delivered.covers_removal(p) && !explained_removal(p))
+        || changes.added.iter().any(|p| !delivered.covers(p))
+        || changes.modified.iter().any(|p| !delivered.covers(p) && !explained_modification(p))
 }
 
 pub(super) struct OwnedScan {
@@ -5086,7 +5142,7 @@ mod tests {
                 modified: vec![],
             };
             assert!(
-                !has_undelivered_drift(&gone, &delivered, &HashSet::new()),
+                !has_undelivered_drift(&gone, &delivered, &HashMap::new(), &[], &HashMap::new()),
                 "the removal of a dotted directory accounts for the files under it",
             );
         }
@@ -5104,7 +5160,7 @@ mod tests {
                 modified: vec![],
             };
             assert!(
-                !has_undelivered_drift(&gone, &delivered, &HashSet::new()),
+                !has_undelivered_drift(&gone, &delivered, &HashMap::new(), &[], &HashMap::new()),
                 "the vanished directory accounts for its descendants disappearing",
             );
 
@@ -5114,7 +5170,7 @@ mod tests {
                 modified: vec![],
             };
             assert!(
-                has_undelivered_drift(&reborn, &delivered, &HashSet::new()),
+                has_undelivered_drift(&reborn, &delivered, &HashMap::new(), &[], &HashMap::new()),
                 "but not for a file that appeared there afterwards",
             );
         }
