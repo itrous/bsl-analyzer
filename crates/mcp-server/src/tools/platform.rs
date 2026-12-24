@@ -2,7 +2,7 @@ use crate::tools::response::{serialized_bytes, structured_with_text, truncate_te
 use bsl_platform::PlatformDataInner;
 use rmcp::model::CallToolResult;
 use rmcp::ErrorData as McpError;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -1007,45 +1007,73 @@ fn syntax_help_result(
 /// "there is no such help", so it names what was found and the call that fits.
 struct CardRefusal {
     message: String,
+    /// A shorter refusal that still names the entity when `message` does not fit.
+    short_message: Option<String>,
     /// The types whose cards were asked for at once, by the names `type_name` accepts.
     owners: Vec<String>,
 }
 
 impl CardRefusal {
-    /// The one text that ignores the budget: with less room there is nothing shorter to say.
+    /// The one text that ignores the budget: when neither the full nor the short refusal fits,
+    /// there is nothing shorter to say.
     const FLOOR: &str = "Повысьте max_output_tokens";
 
     fn new(item: &SyntaxHelpItem) -> Self {
         const RAISE: &str = "не помещается в max_output_tokens. Повысьте бюджет";
         let whole = |title: String| Self {
             message: format!("Карточка {title} {RAISE}.\n"),
+            short_message: None,
             owners: Vec::new(),
         };
         match item {
             SyntaxHelpItem::Method { matches } => match matches.as_slice() {
                 [method] => whole(callable_title(method)),
                 methods => {
-                    let name = shared_name(methods).unwrap_or_default();
+                    let Some(name) = shared_name(methods) else {
+                        return whole(methods.first().map(callable_title).unwrap_or_default());
+                    };
+                    let mut seen = FxHashSet::default();
+                    let mut owners = Vec::new();
+                    for method in methods {
+                        if let Some(owner) = owner_lookup_name(method, name) {
+                            if seen.insert(owner.clone()) {
+                                owners.push(owner);
+                            }
+                        }
+                    }
+                    if owners.len() <= 1 {
+                        return whole(
+                            methods.first().map(callable_title).unwrap_or_else(|| name.to_owned()),
+                        );
+                    }
                     Self {
                         message: format!(
                             "Метод {name} найден у нескольких типов ({}), в бюджет не помещается. \
                              Уточните: name=\"{name}\", type_name=\"ИмяТипа\".\n",
-                            methods.len()
+                            owners.len()
                         ),
-                        owners: methods.iter().filter_map(owner_lookup_name).collect(),
+                        short_message: Some(format!("Метод {name} {RAISE}.\n")),
+                        owners,
                     }
                 }
             },
-            SyntaxHelpItem::Type { name, methods, .. } => {
-                let name = display_type_name(name);
+            SyntaxHelpItem::Type { name, english_name, methods, .. } => {
+                let lookup = if !english_name.is_empty()
+                    && PlatformDataInner::instance().is_ambiguous_type_name(name)
+                {
+                    display_type_name(english_name)
+                } else {
+                    display_type_name(name)
+                };
                 if methods.is_empty() {
-                    return whole(name);
+                    return whole(lookup);
                 }
                 Self {
                     message: format!(
-                        "Карточка {name} {RAISE} или запросите один метод: name=\"ИмяМетода\", \
-                         type_name=\"{name}\".\n"
+                        "Карточка {lookup} {RAISE} или запросите один метод: name=\"ИмяМетода\", \
+                         type_name=\"{lookup}\".\n"
                     ),
+                    short_message: Some(format!("Карточка {lookup} {RAISE}.\n")),
                     owners: Vec::new(),
                 }
             }
@@ -1063,7 +1091,12 @@ impl CardRefusal {
 
     fn text(&self, budget_bytes: usize) -> String {
         if self.message.len() > budget_bytes {
-            return Self::FLOOR.to_owned();
+            return self
+                .short_message
+                .as_deref()
+                .filter(|short| short.len() <= budget_bytes)
+                .unwrap_or(Self::FLOOR)
+                .to_owned();
         }
         let mut text = self.message.clone();
         let listing = self.owners.iter().fold(String::new(), |mut listing, owner| {
@@ -1097,14 +1130,25 @@ impl CardRefusal {
     }
 }
 
-/// The name that opens every one of the methods found together: one English name covers
-/// several Russian ones (`Get` is `Получить` on most types and `Выбрать` on a few).
+/// The name that opens every one of the methods found together, matching the
+/// case-insensitive RU/EN lookup rule of `syntax_help_card` (`Get` is `Получить`
+/// on most types and `Выбрать` on a few).
 fn shared_name(methods: &[SyntaxCallable]) -> Option<&str> {
     let first = methods.first()?;
-    if methods.iter().all(|method| method.name == first.name) {
+    let matches_all = |candidate: &str| {
+        let folded = candidate.to_lowercase();
+        methods.iter().all(|method| {
+            method.name.to_lowercase() == folded
+                || method
+                    .english_name
+                    .as_deref()
+                    .is_some_and(|english| english.to_lowercase() == folded)
+        })
+    };
+    if matches_all(&first.name) {
         return Some(&first.name);
     }
-    first.english_name.as_deref()
+    first.english_name.as_deref().filter(|english| matches_all(english))
 }
 
 fn callable_title(callable: &SyntaxCallable) -> String {
@@ -1117,12 +1161,12 @@ fn member_title(owner: Option<&str>, name: &str) -> String {
 
 /// The owner by its Russian name where the catalog has one: the catalog keys methods by the
 /// English name, while the code the answer is for is mostly written in Russian.
-fn owner_lookup_name(method: &SyntaxCallable) -> Option<String> {
+fn owner_lookup_name(method: &SyntaxCallable, lookup_method: &str) -> Option<String> {
     let owner = method.owner_type.as_deref()?;
     let platform = PlatformDataInner::instance();
     let named = platform.get_type(&catalog_type_name(owner));
     let russian = named.map(|named| &named.name).filter(|name| {
-        let found = platform.get_method(name, &method.name);
+        let found = platform.get_method(name, lookup_method);
         found.is_some_and(|found| display_type_name(&found.type_name) == owner)
     });
     Some(russian.map_or_else(|| owner.to_owned(), |name| display_type_name(name)))
@@ -2593,6 +2637,88 @@ mod tests {
                 )
             );
         }
+    }
+
+    #[test]
+    fn homonym_type_refusal_keeps_unambiguous_english_owner() {
+        for owner in ["Controls", "FormItems"] {
+            let result = bsl_syntax_help(owner, None, 100).unwrap();
+            let text = extract_text(&result);
+            assert_eq!(structured(&result), &budget_exhausted_envelope(), "{owner}");
+            assert!(pair_bytes(&result) <= 100 * 4, "{owner}: {} bytes", pair_bytes(&result));
+            assert_eq!(
+                text,
+                format!(
+                    "Карточка {owner} не помещается в max_output_tokens. Повысьте бюджет или \
+                     запросите один метод: name=\"ИмяМетода\", type_name=\"{owner}\".\n"
+                )
+            );
+            let follow_up = bsl_syntax_help("Количество", Some(owner), 6000).unwrap();
+            assert_eq!(structured(&follow_up)["matches"][0]["owner_type"], owner);
+        }
+    }
+
+    #[test]
+    fn refusal_falls_back_to_short_named_message_before_floor() {
+        let long_type = bsl_syntax_help(
+            "РегистрНакопленияНаборЗаписей.&lt;Имя регистра накопления&gt;",
+            None,
+            100,
+        )
+        .unwrap();
+        assert!(pair_bytes(&long_type) <= 100 * 4, "{} bytes", pair_bytes(&long_type));
+        assert_eq!(
+            extract_text(&long_type),
+            "Карточка РегистрНакопленияНаборЗаписей.<Имя регистра накопления> \
+             не помещается в max_output_tokens. Повысьте бюджет.\n"
+        );
+
+        let long_method = bsl_syntax_help("ПроверитьЗаполнение", None, 90).unwrap();
+        assert!(pair_bytes(&long_method) <= 90 * 4, "{} bytes", pair_bytes(&long_method));
+        assert_eq!(
+            extract_text(&long_method),
+            "Метод ПроверитьЗаполнение не помещается в max_output_tokens. Повысьте бюджет.\n"
+        );
+    }
+
+    #[test]
+    fn shared_name_matches_case_insensitively_and_refusal_deduplicates_owners() {
+        let method = |owner: &str, name: &str, english_name: &str| SyntaxCallable {
+            name: name.to_owned(),
+            english_name: Some(english_name.to_owned()),
+            owner_type: Some(owner.to_owned()),
+            variant_name: None,
+            return_type: None,
+            parameters: Vec::new(),
+            variants: Vec::new(),
+            min_version: None,
+            contexts: Vec::new(),
+            documentation: None,
+        };
+
+        let mixed_case = [method("Dialog", "Выбрать", "Choose"), method("Mail", "ВЫБРАТЬ", "Get")];
+        assert_eq!(shared_name(&mixed_case), Some("Выбрать"));
+
+        let same_owner = SyntaxHelpItem::Method {
+            matches: vec![method("Stream", "Читать", "Read"), method("Stream", "Читать", "Read")],
+        };
+        let refusal = CardRefusal::new(&same_owner);
+        assert!(refusal.owners.is_empty());
+        assert_eq!(
+            refusal.text(400),
+            "Карточка Stream.Читать не помещается в max_output_tokens. Повысьте бюджет.\n"
+        );
+
+        let duplicate_among_many = SyntaxHelpItem::Method {
+            matches: vec![
+                method("Stream", "Читать", "Read"),
+                method("Stream", "Читать", "Read"),
+                method("TextReader", "Читать", "Read"),
+            ],
+        };
+        let refusal = CardRefusal::new(&duplicate_among_many);
+        assert_eq!(refusal.owners.len(), 2);
+        assert!(refusal.text(400).contains("найден у нескольких типов (2)"));
     }
 
     /// A budget below one exact match returns the minimal envelope rather than an empty `matches`
