@@ -200,6 +200,12 @@ struct Watch {
     /// Active recursive `backend.watch` root and the first subdirectory walk error
     /// delivered synchronously through notify's callback while that call is in flight.
     walk_error: WalkErrorSlot,
+    /// Canonical target recorded at arm time on macOS. `notify 9`'s FSEvents backend keys
+    /// watches by canonical target and `unwatch(link)` canonicalizes the live link first,
+    /// so retargeting `link` from `old` to `new` misses `old` unless the previously armed
+    /// canonical path is unwatched too.
+    #[cfg(target_os = "macos")]
+    armed_canonical: HashMap<PathBuf, PathBuf>,
 }
 
 impl Watch {
@@ -215,7 +221,35 @@ impl Watch {
             user_excluded: Arc::clone(&inner.user_excluded),
             narrowed: HashMap::new(),
             walk_error,
+            #[cfg(target_os = "macos")]
+            armed_canonical: HashMap::new(),
         }
+    }
+
+    fn watch_backend(&mut self, path: &Path, mode: RecursiveMode) -> notify::Result<()> {
+        self.backend.watch(path, mode)?;
+        #[cfg(target_os = "macos")]
+        if let Ok(canon) = path.canonicalize() {
+            self.armed_canonical.insert(path.to_path_buf(), canon);
+        }
+        Ok(())
+    }
+
+    fn unwatch_backend(&mut self, path: &Path) -> notify::Result<()> {
+        #[cfg(target_os = "macos")]
+        let previous_canon = self.armed_canonical.remove(path);
+        let result = self.backend.unwatch(path);
+        #[cfg(target_os = "macos")]
+        if let Some(old_canon) = previous_canon {
+            let moved = path.canonicalize().ok().as_deref() != Some(old_canon.as_path());
+            if moved && !self.armed_canonical.values().any(|other| other == &old_canon) {
+                let fallback = self.backend.unwatch(&old_canon);
+                if result.is_err() {
+                    return fallback;
+                }
+            }
+        }
+        result
     }
 
     /// Place a registration, never one that reaches into a user exclusion.
@@ -258,7 +292,7 @@ impl Watch {
                 return Ok(());
             }
             visited.push(resolved);
-            self.backend.watch(path, RecursiveMode::NonRecursive)?;
+            self.watch_backend(path, RecursiveMode::NonRecursive)?;
             let mut children = Vec::new();
             let mut failure = None;
             match std::fs::read_dir(path) {
@@ -288,7 +322,7 @@ impl Watch {
                 for child in children.into_iter().chain(previous) {
                     let _ = self.disarm(&child);
                 }
-                let _ = self.backend.unwatch(path);
+                let _ = self.unwatch_backend(path);
                 return Err(error);
             }
             if let Some(previous) = self.narrowed.insert(path.to_path_buf(), children.clone()) {
@@ -304,11 +338,11 @@ impl Watch {
             }
         }
         if mode != RecursiveMode::Recursive {
-            return self.backend.watch(path, mode);
+            return self.watch_backend(path, mode);
         }
         *self.walk_error.lock().unwrap_or_else(PoisonError::into_inner) =
             Some(ActiveWalkError { root: path.to_path_buf(), first: None });
-        let result = self.backend.watch(path, mode);
+        let result = self.watch_backend(path, mode);
         let reported = self
             .walk_error
             .lock()
@@ -317,7 +351,7 @@ impl Watch {
             .and_then(|active| active.first);
         result?;
         if let Some((failed_path, message)) = reported {
-            let _ = self.backend.unwatch(path);
+            let _ = self.unwatch_backend(path);
             return Err(notify::Error::generic(&message).add_path(failed_path));
         }
         Ok(())
@@ -355,7 +389,7 @@ impl Watch {
                 let _ = self.disarm(&child);
             }
         }
-        self.backend.unwatch(path)
+        self.unwatch_backend(path)
     }
 }
 
@@ -1455,6 +1489,10 @@ struct HubInner {
     /// dropped, so the hub thread must trigger a reconcile. Non-locking, so the
     /// callback never blocks.
     channel_overflow: AtomicBool,
+    /// Set when events were deferred across a disk transaction or dropped on
+    /// overflow/rescan so the next `coverage_tick` re-discovers symlink doors under
+    /// standing recursive roots.
+    doors_discovery_needed: AtomicBool,
     /// `(canonical path, recursive)` of the currently-armed watch targets,
     /// published by the hub thread at setup and after every re-arm, so a consumer
     /// can compare a project snapshot's targets against the live set without a
@@ -1503,6 +1541,7 @@ struct HubInner {
 
 impl HubInner {
     fn defer_disk_classification(&self) {
+        self.doors_discovery_needed.store(true, Ordering::Release);
         let epoch = self.disk_gate.epoch();
         if self.deferred_disk_epoch.swap(epoch, Ordering::SeqCst) == epoch {
             return;
@@ -2249,6 +2288,7 @@ impl HubInner {
     /// reconcile path once.
     fn drain_channel_overflow(&self) {
         if self.channel_overflow.swap(false, Ordering::Relaxed) {
+            self.doors_discovery_needed.store(true, Ordering::Release);
             self.lock_acc().enter_rescan(true, DegradeReason::Overflow);
             self.notify();
         }
@@ -2647,6 +2687,7 @@ impl WorkspaceChangeHub {
     }
 
     pub(crate) fn reconcile_after_disk_transaction(&self) {
+        self.inner.doors_discovery_needed.store(true, Ordering::Release);
         // A pre-write reader may have settled the paused hints before source mutations began.
         if self.inner.lock_acc().enter_rescan_for_listeners(DegradeReason::Rearmed) {
             self.inner.notify();
@@ -3113,6 +3154,7 @@ impl HubInner {
             notifications: AtomicU64::new(0),
             watching: AtomicBool::new(false),
             channel_overflow: AtomicBool::new(false),
+            doors_discovery_needed: AtomicBool::new(false),
             watched_roots: Mutex::new(Vec::new()),
             // A starting value only; the hub thread re-derives it right before
             // arming, so the relative spellings are resolved against the same
@@ -5754,7 +5796,7 @@ pub(crate) fn watcher_config() -> NotifyConfig {
 
 /// Discover non-excluded symlink-to-directory doors inside `root`, stopping on symlink
 /// cycles and walking each physical target directory at most once.
-fn discover_doors_under(root: &Path, excluded: &ExcludedPaths) -> Vec<PathBuf> {
+fn discover_doors_under(root: &Path, scope: &Scope, excluded: &ExcludedPaths) -> Vec<PathBuf> {
     let mut descended: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     let mut initial_ancestors: Vec<PathBuf> = Vec::new();
     if let Ok(canon) = root.canonicalize() {
@@ -5768,7 +5810,10 @@ fn discover_doors_under(root: &Path, excluded: &ExcludedPaths) -> Vec<PathBuf> {
         for entry in entries.flatten() {
             let path = entry.path();
             let Ok(ft) = entry.file_type() else { continue };
-            if excluded.is_excluded_resolved(&path) {
+            if scope.is_excluded(&path)
+                || scope.is_excluded(&resolve_as_far_as_it_goes(&path))
+                || excluded.is_excluded_resolved(&path)
+            {
                 continue;
             }
             if ft.is_dir() {
@@ -5800,15 +5845,18 @@ fn discover_doors_under(root: &Path, excluded: &ExcludedPaths) -> Vec<PathBuf> {
 }
 
 /// Arm every non-excluded symlink-to-directory door already present under `root` that is
-/// not already recorded or covered by a standing declared recursive watch.
+/// not already recorded or covered by a standing declared recursive watch. Returns whether
+/// at least one new door watch was placed.
 fn arm_discovered_doors(
     inner: &HubInner,
     watcher: &mut Watch,
     armed: &mut Vec<ArmedTarget>,
     root: &Path,
-) {
-    let excluded = inner.user_excluded.read().unwrap_or_else(PoisonError::into_inner).clone();
-    for door_path in discover_doors_under(root, &excluded) {
+) -> bool {
+    let scope = inner.scope();
+    let excluded = inner.user_excluded();
+    let mut armed_any = false;
+    for door_path in discover_doors_under(root, &scope, &excluded) {
         if armed.iter().any(|entry| entry.target().path == door_path) {
             continue;
         }
@@ -5818,7 +5866,10 @@ fn arm_discovered_doors(
             continue;
         }
         match watcher.arm(&door_path, RecursiveMode::Recursive) {
-            Ok(()) => record_arm(armed, candidate),
+            Ok(()) => {
+                record_arm(armed, candidate);
+                armed_any = true;
+            }
             Err(error) => {
                 tracing::debug!(root = ?door_path, "workspace change hub could not arm discovered symlink door: {error}");
                 candidate.mark_needs_rearm();
@@ -5827,6 +5878,7 @@ fn arm_discovered_doors(
             }
         }
     }
+    armed_any
 }
 
 /// Arm the watch over every target and pump events (and control messages) until
@@ -5856,7 +5908,13 @@ fn run_hub_thread(
                     if let Some(failed) =
                         err.paths.iter().find(|p| p.starts_with(active.root.as_path()))
                     {
-                        active.first.get_or_insert_with(|| (failed.clone(), err.to_string()));
+                        let scope = callback_inner.scope();
+                        let excluded_walk = scope.is_excluded(failed)
+                            || scope.is_excluded(&resolve_as_far_as_it_goes(failed))
+                            || callback_inner.user_excluded().is_excluded_resolved(failed);
+                        if !excluded_walk {
+                            active.first.get_or_insert_with(|| (failed.clone(), err.to_string()));
+                        }
                         return;
                     }
                 }
@@ -5999,25 +6057,33 @@ fn run_hub_thread(
                 // them: a declared non-scan parent (or nested root beneath it) may not appear
                 // in `rewatch`, yet notify 9 drops watches by prefix on `MOVED_FROM`/`MOVED_TO`
                 // and `DELETE`.
-                if let Ok(ref event) = res {
-                    if matches!(
-                        event.kind,
-                        EventKind::Modify(notify::event::ModifyKind::Name(_))
-                            | EventKind::Remove(_)
-                    ) {
-                        for ev_path in &event.paths {
-                            for entry in armed.iter_mut() {
-                                if entry.target().path == *ev_path
-                                    || entry.target().path.starts_with(ev_path)
-                                {
-                                    if entry.is_declared() {
-                                        declared_needs_rearm = true;
-                                    } else {
-                                        entry.mark_needs_rearm();
+                match &res {
+                    Ok(event) => {
+                        if event.need_rescan() {
+                            inner.doors_discovery_needed.store(true, Ordering::Release);
+                        }
+                        if matches!(
+                            event.kind,
+                            EventKind::Modify(notify::event::ModifyKind::Name(_))
+                                | EventKind::Remove(_)
+                        ) {
+                            for ev_path in &event.paths {
+                                for entry in armed.iter_mut() {
+                                    if entry.target().path == *ev_path
+                                        || entry.target().path.starts_with(ev_path)
+                                    {
+                                        if entry.is_declared() {
+                                            declared_needs_rearm = true;
+                                        } else {
+                                            entry.mark_needs_rearm();
+                                        }
                                     }
                                 }
                             }
                         }
+                    }
+                    Err(_) => {
+                        inner.doors_discovery_needed.store(true, Ordering::Release);
                     }
                 }
                 let is_name_event = matches!(
@@ -6097,16 +6163,12 @@ fn run_hub_thread(
 
                     // A recursive record over a directory armed narrowly does not cover a
                     // newcomer placed right in it: the backend watch there is non-recursive.
-                    let covered = if is_recursive {
-                        an_armed_recursive_watch_reaches(&armed, candidate.resolved())
-                            && !watcher.is_in_narrowed(&dir)
-                    } else {
-                        an_arm_already_recorded_covers(&armed, &candidate)
-                    };
+                    let covered = is_recursive
+                        && an_armed_recursive_watch_reaches(&armed, candidate.resolved())
+                        && !watcher.is_in_narrowed(&dir);
                     if !watch_is_additive_and_needed(covered) {
                         continue;
                     }
-                    let recorded = an_arm_already_recorded_covers(&armed, &candidate);
                     match watcher.arm(&dir, mode) {
                         Ok(()) => {
                             // A replacement is a window on EVERY backend — the old
@@ -6115,9 +6177,7 @@ fn run_hub_thread(
                             if arming_restarts_the_stream() {
                                 inner.note_arming_window(&dir);
                             }
-                            if !recorded {
-                                record_arm(&mut armed, candidate);
-                            }
+                            record_arm(&mut armed, candidate);
                             if replacing {
                                 restore_watches_beneath(&inner, &mut watcher, &mut armed, &dir);
                             }
@@ -6130,11 +6190,9 @@ fn run_hub_thread(
                             }
                         }
                         Err(error) => {
-                            // The door itself has nothing to take back: a replacement
-                            // dropped both the old registration and its record above, and a
-                            // first arm placed neither. What DOES have to be put back is
-                            // everything the unwatch took from beneath it — the arm that
-                            // would have re-walked that subtree is the one that just failed.
+                            // Keep a failed first arm recorded with `needs_rearm` so the
+                            // next `coverage_tick` retries it once the transient obstacle
+                            // (such as an unreadable subdirectory) clears.
                             if replacing {
                                 for entry in armed.iter_mut() {
                                     if !entry.is_declared() && entry.target().path == dir {
@@ -6142,6 +6200,10 @@ fn run_hub_thread(
                                     }
                                 }
                                 restore_watches_beneath(&inner, &mut watcher, &mut armed, &dir);
+                            } else {
+                                let mut failed = candidate;
+                                failed.mark_needs_rearm();
+                                record_arm(&mut armed, failed);
                             }
                             inner.note_rewatch_failed(&dir, &error);
                         }
@@ -6280,6 +6342,21 @@ fn coverage_tick(
         inner.rearms.fetch_add(1, Ordering::Relaxed);
     } else {
         retry_blind_targets(inner, watcher, armed, declared, snapshot);
+        if inner.doors_discovery_needed.swap(false, Ordering::AcqRel) {
+            let standing_recursive: Vec<PathBuf> = armed
+                .iter()
+                .filter(|entry| entry.target().recursive && !entry.needs_rearm())
+                .map(|entry| entry.target().path.clone())
+                .collect();
+            let mut discovered_any = false;
+            for root in standing_recursive {
+                discovered_any |= arm_discovered_doors(inner, watcher, armed, &root);
+            }
+            if discovered_any {
+                inner.lock_acc().enter_rescan_for_listeners(DegradeReason::Rearmed);
+                inner.notify();
+            }
+        }
     }
     refresh_blind_targets(inner, declared, snapshot, armed);
     // Counted LAST, after every effect above is visible: a test that waits for this
@@ -6440,7 +6517,7 @@ fn apply_declaration(
                     }
                 }
             }
-            unwatch_the_lost(watcher, &lost, &restored);
+            unwatch_the_lost(watcher, &lost);
             *armed = restored;
             // Republished because the set changed here: `ensure_roots` compares the live
             // list against what it is about to declare, and a root left in it after its
@@ -6516,6 +6593,7 @@ fn apply_rescope(
         }
     }
     *armed = kept;
+    inner.doors_discovery_needed.store(false, Ordering::Release);
     let rescoped_recursive: Vec<PathBuf> = armed
         .iter()
         .filter(|entry| entry.target().recursive && !entry.needs_rearm())
@@ -6860,68 +6938,12 @@ fn an_armed_recursive_target_covers(armed: &[ArmedTarget], path: &Path) -> bool 
     an_armed_recursive_watch_reaches(armed, &resolve_as_far_as_it_goes(path))
 }
 
-/// Whether a registration this arm is about to place is one an existing record already
-/// answers for — the only ground on which recording it can be skipped.
-///
-/// About REGISTRATIONS, not about trees, and the difference is the whole point. A record
-/// exists so that a re-arm can hand its path to `unwatch`; another record answers for this
-/// one exactly when un-watching that one takes this one with it, which is a question about
-/// the paths the backend was given. Two doors into ONE tree are two registrations and two
-/// spellings: the second lies under neither the first nor any declared root, so nothing
-/// would ever drop it, and its watch would outlive every topology that could justify it.
-/// A directory revealed BEHIND a door does lie under the door's spelling, and that is what
-/// keeps the set from taking a record for every directory a checkout creates.
-fn an_arm_already_recorded_covers(armed: &[ArmedTarget], candidate: &ArmedTarget) -> bool {
-    if !an_unwatch_takes_what_lies_beneath_it() {
-        return false;
-    }
-    armed.iter().any(|entry| {
-        // Inside the other registration BOTH ways: under its spelling, so the unwatch takes
-        // it, and inside the tree it reaches, so the arm that follows puts it back. A
-        // directory created behind a door — or inside a declared root — satisfies both, and
-        // that is what keeps the set from taking a record for every directory a checkout
-        // creates. A door revealed INSIDE another registration does not: it leads out of
-        // that tree, so re-arming the outer one never places it again, and without a record
-        // of its own nothing could ever name what it left behind when its own link is later
-        // re-pointed.
-        //
-        // Declared and incidental alike, because the question is about what an unwatch
-        // takes, and the backend does not care why a registration was placed.
-        candidate.resolved().starts_with(entry.resolved())
-            // The candidate's OWN spelling is excluded, and it is the reason this is a
-            // function and not an inline `starts_with`: containment is reflexive, so a
-            // record of this very door would otherwise answer "already covered" and send
-            // the arm past the one place that refreshes it. The record would then keep the
-            // resolution the door had BEFORE it was retargeted, and the re-arm — which
-            // reads exactly that to decide what to drop — would unwatch a live door the
-            // declaration still reaches, with nothing left able to arm it again.
-            && entry.target().path != candidate.target().path
-            && candidate.target().path.starts_with(&entry.target().path)
-    })
-}
-
 /// The same question asked of a path already placed, for the caller that has the
 /// resolution in hand and must not read it a second time.
 fn an_armed_recursive_watch_reaches(armed: &[ArmedTarget], lies_at: &Path) -> bool {
     armed.iter().any(|entry| {
         entry.is_declared() && entry.target().recursive && lies_at.starts_with(entry.resolved())
     })
-}
-
-/// Whether handing a path to `unwatch` takes the registrations placed beneath it.
-///
-/// A fourth question about one backend's mechanics, and the one that decides when a record
-/// may be left out: a registration inside another's reach goes when that one goes, and only
-/// then does it need no name of its own.
-///
-/// inotify (notify 9): no. `unwatch` calls `remove_watch(path, false)`, which preserves
-/// explicit child user watches beneath the removed root, so leaving a child arm unrecorded
-/// leaks its watch descriptors after the parent root is unwatched.
-///
-/// FSEvents / Windows: no. Each registration stands on its own, so a child armed behind a
-/// door survives the door's removal and needs a record of its own to be disarmed later.
-fn an_unwatch_takes_what_lies_beneath_it() -> bool {
-    false
 }
 
 /// Whether arming a path costs the stream that was already running.
@@ -7001,34 +7023,12 @@ fn a_kept_target_must_be_re_armed() -> bool {
     true
 }
 
-/// Whether handing `path` to `unwatch` would take the registration of any of `records`
-/// with it: one of them names a path strictly BENEATH `path`, and the backend strips by
-/// spelling ([`an_unwatch_takes_what_lies_beneath_it`]).
+/// Unwatch every path in `lost` — records a pass dropped after a refused arm.
 ///
-/// Asked before an unwatch that goes with a dropped record: such an unwatch would take the
-/// registrations of records that are staying, and their claims of coverage would then be
-/// lies nothing downstream could notice. The leak left by NOT unwatching is the smaller
-/// wrong: it belongs to a declared root that is reported blind and put back by the retry,
-/// which is exactly what walks the two back into agreement (github#185). Where each
-/// registration stands on its own, nothing beneath is at stake, and the unwatch always goes.
-fn an_unwatch_would_strip_a_record<'a>(
-    records: impl IntoIterator<Item = &'a Path>,
-    path: &Path,
-) -> bool {
-    an_unwatch_takes_what_lies_beneath_it()
-        && records.into_iter().any(|other| other != path && other.starts_with(path))
-}
-
-/// Unwatch every path in `lost` — records a pass dropped after a refused arm — unless that
-/// would strip a registration one of `standing`, the records the pass ends with, still needs.
-fn unwatch_the_lost(watcher: &mut Watch, lost: &[PathBuf], standing: &[ArmedTarget]) {
+/// In notify 9 explicit `unwatch` preserves child user watches on every backend, so
+/// disarming a lost root never strips staying records beneath it.
+fn unwatch_the_lost(watcher: &mut Watch, lost: &[PathBuf]) {
     for path in lost {
-        if an_unwatch_would_strip_a_record(
-            standing.iter().map(|entry| entry.target().path.as_path()),
-            path,
-        ) {
-            continue;
-        }
         if let Err(error) = watcher.disarm(path) {
             tracing::debug!(root = ?path, "workspace change hub unwatch of a lost root: {error}");
         }
@@ -7089,7 +7089,6 @@ fn apply_rearm(
     // this spelling needs a watch and may not have one.
     let mut needs_placing: Vec<PathBuf> = Vec::new();
     let mut next_armed: Vec<ArmedTarget> = Vec::new();
-    let mut newly_armed_recursive: Vec<PathBuf> = Vec::new();
     for (target, _) in &desired {
         let candidate = ArmedTarget::arming(target.clone(), ArmOrigin::Declared);
         if let Some(standing) = armed
@@ -7138,9 +7137,6 @@ fn apply_rearm(
         match watcher.arm(&candidate.target().path, candidate.target().mode()) {
             Ok(()) => {
                 tracing::info!(root = ?target.path, recursive = target.recursive, "workspace change hub watching root (re-arm)");
-                if target.recursive {
-                    newly_armed_recursive.push(candidate.target().path.clone());
-                }
                 next_armed.push(candidate);
             }
             Err(error) => {
@@ -7240,18 +7236,7 @@ fn apply_rearm(
             kept.push(entry);
             continue;
         }
-        // Was the registration this record names PROVABLY gone before the pass ran? Only
-        // where an unwatch takes what lies beneath it, and only when one of the paths handed
-        // to `unwatch` above is an ancestor of this one. Then a failed arm is not an open
-        // question: the record would name nothing, and no later pass would ever notice,
-        // because the door still leads where it did and the object behind it has not moved.
-        let stripped = an_unwatch_takes_what_lies_beneath_it()
-            && needs_placing.iter().any(|gone| entry.target().path.starts_with(gone));
         if let Err(error) = watcher.arm(&entry.target().path, entry.target().mode()) {
-            if stripped {
-                tracing::warn!(root = ?entry.target().path, "workspace change hub lost a watch no declaration names and could not place it again: {error}");
-                continue;
-            }
             // KEPT, unlike a declared target that fails the same pass. There the record is a
             // claim of coverage, so holding one over a watch that may be gone would answer
             // the next declaration yes over an unwatched subtree — and the blind set reports
@@ -7269,17 +7254,17 @@ fn apply_rearm(
     }
     // A refused arm of an ALREADY watched path does not take the old registration away, and
     // left behind a dropped record it would outlive every name that could ever unwatch it,
-    // feeding events from a root the declaration no longer holds (github#185). Decided only
-    // now, against the records the pass ends with: a record beneath a lost root spares its
-    // unwatch only while it stands, and one this pass lost later, or unwatched as obsolete
-    // earlier, holds nothing to spare. A declared root spelled under the lost one while
-    // resolving elsewhere is among them, which is why the spellings are what is compared.
-    unwatch_the_lost(watcher, &lost, &kept);
+    // feeding events from a root the declaration no longer holds (github#185).
+    unwatch_the_lost(watcher, &lost);
     *armed = kept;
-    for root in newly_armed_recursive {
-        if armed.iter().any(|entry| entry.is_declared() && entry.target().path == root) {
-            arm_discovered_doors(inner, watcher, armed, &root);
-        }
+    inner.doors_discovery_needed.store(false, Ordering::Release);
+    let standing_recursive: Vec<PathBuf> = armed
+        .iter()
+        .filter(|entry| entry.is_declared() && entry.target().recursive)
+        .map(|entry| entry.target().path.clone())
+        .collect();
+    for root in standing_recursive {
+        arm_discovered_doors(inner, watcher, armed, &root);
     }
     inner.publish_watched_roots(armed);
 
@@ -10327,27 +10312,6 @@ mod tests {
         }
         assert_eq!(hub.rescan_request_count(), rescans, "polls raised reconciles of their own");
         hub.shutdown();
-    }
-
-    /// The guard on a dropped record's unwatch spares a staying record only where the backend
-    /// would actually take it along: on a backend whose registrations stand alone, sparing it
-    /// would leave the dropped registration with no name able to remove it (github#185).
-    #[test]
-    fn an_unwatch_spares_a_record_beneath_only_where_it_would_strip_it() {
-        let root = Path::new("/w/a");
-        let beneath = [Path::new("/w/a/b")];
-        assert_eq!(
-            an_unwatch_would_strip_a_record(beneath, root),
-            an_unwatch_takes_what_lies_beneath_it(),
-        );
-        assert!(
-            !an_unwatch_would_strip_a_record([Path::new("/w/a")], root),
-            "the record's own spelling is not one beneath it",
-        );
-        assert!(
-            !an_unwatch_would_strip_a_record([Path::new("/w/ab"), Path::new("/w")], root),
-            "a sibling sharing a prefix of the spelling, or a parent, is not beneath it",
-        );
     }
 
     /// The guard on a lost record's unwatch spares only records that are STAYING. A record
@@ -14767,5 +14731,162 @@ mod tests {
             );
             hub.shutdown();
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn doors_under_a_surviving_root_are_restored_when_a_covering_root_leaves() {
+        let (_dw, ws) = resolved_tempdir();
+        let (_de, ext) = resolved_tempdir();
+        std::os::unix::fs::symlink(&ext, ws.join("libs")).unwrap();
+        let w = WatchTarget::recursive(ws);
+        let hub =
+            WorkspaceChangeHub::start_targets(vec![w.clone(), WatchTarget::recursive(ext.clone())]);
+        assert!(hub.wait_until_watching());
+
+        assert!(hub.ensure_roots(&[w]));
+        assert!(hub.tick_now());
+        let cursor = hub.drain(hub.subscribe()).cursor;
+
+        std::fs::write(ext.join("New.bsl"), "Процедура П() КонецПроцедуры").unwrap();
+        assert!(
+            eventually(|| {
+                hub.materialize(cursor).entries.iter().any(|e| e.raw.ends_with("New.bsl"))
+            }),
+            "a symlink door under a surviving root must be armed once its separate covering root leaves"
+        );
+        hub.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn doors_under_a_root_are_discovered_after_an_alias_swap() {
+        let (_dr, root) = resolved_tempdir();
+        let real = root.join("real");
+        std::fs::create_dir(&real).unwrap();
+        let (_de, ext) = resolved_tempdir();
+        std::os::unix::fs::symlink(&ext, real.join("doors")).unwrap();
+        std::os::unix::fs::symlink(&real, root.join("alias")).unwrap();
+
+        let hub =
+            WorkspaceChangeHub::start_targets(vec![WatchTarget::recursive(root.join("alias"))]);
+        assert!(hub.wait_until_watching());
+
+        std::fs::remove_file(root.join("alias")).unwrap();
+        assert!(hub.ensure_roots(&[WatchTarget::recursive(real)]));
+        assert!(hub.tick_now());
+        let cursor = hub.drain(hub.subscribe()).cursor;
+
+        std::fs::write(ext.join("Probe.bsl"), "Процедура П() КонецПроцедуры").unwrap();
+        assert!(
+            eventually(|| {
+                hub.materialize(cursor).entries.iter().any(|e| e.raw.ends_with("Probe.bsl"))
+            }),
+            "symlink doors inside a root must be discovered after switching from an alias to the canonical root"
+        );
+        hub.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn doors_moved_in_during_a_disk_transaction_are_discovered_on_tick() {
+        let (_dw, ws) = resolved_tempdir();
+        let (_ds, staging) = resolved_tempdir();
+        let (_de, ext) = resolved_tempdir();
+        std::os::unix::fs::symlink(&ext, staging.join("lib")).unwrap();
+
+        let hub = WorkspaceChangeHub::start_targets_with_period(
+            vec![WatchTarget::recursive(ws.clone())],
+            Duration::from_secs(3600),
+        );
+        assert!(hub.wait_until_watching());
+        let cursor = hub.drain(hub.subscribe()).cursor;
+
+        let gate = hub.disk_gate();
+        let mut writer = gate.begin_write(Duration::from_secs(1), &|| false).unwrap();
+        writer.mark_writing();
+        std::fs::rename(&staging, ws.join("import")).unwrap();
+        assert!(eventually(|| hub.materialize(cursor).rescan_required));
+        writer.finish();
+        hub.reconcile_after_disk_transaction();
+        assert!(hub.tick_now());
+        let cursor = hub.drain(cursor).cursor;
+
+        std::fs::write(ext.join("Later.bsl"), "Процедура П() КонецПроцедуры").unwrap();
+        assert!(
+            eventually(|| {
+                hub.materialize(cursor).entries.iter().any(|e| e.raw.ends_with("Later.bsl"))
+            }),
+            "a symlink door moved in while disk_gate deferred classification must be armed on tick"
+        );
+        hub.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_door_whose_first_arm_fails_on_walk_error_recovers_on_tick() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_dw, ws) = resolved_tempdir();
+        let (_de, ext) = resolved_tempdir();
+        let locked = ext.join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o0)).unwrap();
+        if std::fs::read_dir(&locked).is_ok() {
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+            return;
+        }
+
+        let hub = WorkspaceChangeHub::start_targets_with_period(
+            vec![WatchTarget::recursive(ws.clone())],
+            Duration::from_secs(3600),
+        );
+        assert!(hub.wait_until_watching());
+        let cursor = hub.drain(hub.subscribe()).cursor;
+
+        std::os::unix::fs::symlink(&ext, ws.join("lib")).unwrap();
+        assert!(eventually(|| hub.materialize(cursor).rescan_required));
+        assert!(hub.tick_now());
+
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(hub.tick_now());
+        let cursor = hub.drain(cursor).cursor;
+
+        std::fs::write(ext.join("Probe.bsl"), "Процедура П() КонецПроцедуры").unwrap();
+        assert!(
+            eventually(|| {
+                hub.materialize(cursor).entries.iter().any(|e| e.raw.ends_with("Probe.bsl"))
+            }),
+            "a newly revealed door whose initial watch failed must be retried on tick"
+        );
+        hub.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_directory_inside_an_excluded_cache_does_not_fail_root_arm() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_dr, root) = resolved_tempdir();
+        let cache = root.join(".build");
+        let locked = cache.join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o0)).unwrap();
+        if std::fs::read_dir(&locked).is_ok() {
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+            return;
+        }
+
+        let hub = WorkspaceChangeHub::start_targets_excluding(
+            vec![WatchTarget::recursive(root)],
+            vec![cache],
+        );
+        let watching = hub.wait_until_watching();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            watching,
+            "an unreadable directory inside an excluded cache must not fail watching the root"
+        );
+        hub.shutdown();
     }
 }

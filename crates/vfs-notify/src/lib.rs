@@ -121,6 +121,72 @@ type NotifyEvent = notify::Result<notify::Event>;
 struct WatchState {
     watcher: RecommendedWatcher,
     registered: FxHashMap<PathBuf, RecursiveMode>,
+    /// Canonical target recorded when each path was watched on macOS, so retargeting a
+    /// symlink can still unwatch the previous canonical FSEvents key.
+    #[cfg(target_os = "macos")]
+    canonical_at_watch: FxHashMap<PathBuf, PathBuf>,
+}
+
+impl WatchState {
+    fn new(watcher: RecommendedWatcher) -> Self {
+        Self {
+            watcher,
+            registered: FxHashMap::default(),
+            #[cfg(target_os = "macos")]
+            canonical_at_watch: FxHashMap::default(),
+        }
+    }
+
+    fn watch_and_record(&mut self, target: PathBuf, mode: RecursiveMode) -> bool {
+        if log_notify_error(self.watcher.watch(&target, mode)).is_none() {
+            return false;
+        }
+        #[cfg(target_os = "macos")]
+        if let Ok(canon) = fs::canonicalize(&target) {
+            self.canonical_at_watch.insert(target.clone(), canon);
+        }
+        self.registered.insert(target, mode);
+        true
+    }
+
+    fn unwatch_and_remove(&mut self, target: &Path) {
+        #[cfg(target_os = "macos")]
+        let previous_canon = self.canonical_at_watch.remove(target);
+        let result = self.watcher.unwatch(target);
+        #[cfg(target_os = "macos")]
+        if let Some(old_canon) = previous_canon {
+            let moved = fs::canonicalize(target).ok().as_deref() != Some(old_canon.as_path());
+            if moved && !self.canonical_at_watch.values().any(|other| other == &old_canon) {
+                let fallback = self.watcher.unwatch(&old_canon);
+                if result.is_err() {
+                    log_notify_error(fallback);
+                    self.registered.remove(target);
+                    return;
+                }
+            }
+        }
+        log_notify_error(result);
+        self.registered.remove(target);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn unwatch_moved_beneath(&mut self, path: &Path) {
+        let removed: Vec<(PathBuf, PathBuf)> = self
+            .canonical_at_watch
+            .iter()
+            .filter(|(target, _)| target.starts_with(path))
+            .map(|(target, canon)| (target.clone(), canon.clone()))
+            .collect();
+        for (target, _) in &removed {
+            self.canonical_at_watch.remove(target);
+        }
+        for (target, old_canon) in removed {
+            let moved = fs::canonicalize(&target).ok().as_deref() != Some(old_canon.as_path());
+            if moved && !self.canonical_at_watch.values().any(|other| other == &old_canon) {
+                let _ = self.watcher.unwatch(&old_canon);
+            }
+        }
+    }
 }
 
 struct NotifyActor {
@@ -406,8 +472,7 @@ impl NotifyActor {
                                 watcher_config(),
                             ));
                             self.watcher = watcher.map(|it| {
-                                let state =
-                                    WatchState { watcher: it, registered: FxHashMap::default() };
+                                let state = WatchState::new(it);
                                 (RefCell::new(state), watcher_receiver)
                             });
                         }
@@ -631,6 +696,7 @@ impl NotifyActor {
                             if matches!(
                                 event.kind,
                                 EventKind::Modify(notify::event::ModifyKind::Name(_))
+                                    | EventKind::Remove(_)
                             ) {
                                 self.rearm_replaced_symlink_watches(&event.paths);
                             }
@@ -2058,8 +2124,8 @@ impl NotifyActor {
             } else {
                 registration_stands(&state.registered, &target, mode)
             };
-            if !stands && log_notify_error(state.watcher.watch(&target, mode)).is_some() {
-                state.registered.insert(target.clone(), mode);
+            if !stands {
+                state.watch_and_record(target.clone(), mode);
             }
         }
         if narrowed {
@@ -2252,35 +2318,39 @@ impl NotifyActor {
         let gone = fs::symlink_metadata(target)
             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
         if gone {
-            forget_registrations_beneath(&mut state.borrow_mut().registered, target);
+            let mut state = state.borrow_mut();
+            forget_registrations_beneath(&mut state.registered, target);
+            #[cfg(target_os = "macos")]
+            state.canonical_at_watch.retain(|k, _| !k.starts_with(target));
         }
     }
 
-    /// Re-arm watches on registered symlinks replaced via atomic `rename`.
+    /// Re-arm registered watches at or beneath paths touched by a `Modify(Name)` event.
     ///
-    /// On Linux, notify 9 drops the inotify watch at the `MOVED_TO` destination and only
-    /// auto-watches real directories (`IN_ISDIR`), so an atomically replaced symlink loses
-    /// its backend watch while staying present in `registered`. Re-arming checks hard
-    /// exclusions on the new target and only delegates directory-entry roots to `self.watch`
-    /// so a non-recursive exact-file parent never widens into a tree walk.
+    /// On Linux, notify 9's `MOVED_TO` drops all user watches under the destination prefix
+    /// (`remove_watch(path, true)`) — whether `path` itself is registered or only hosts
+    /// nested registrations, and whether `path` is still a symlink or was replaced by a real
+    /// directory. On macOS, retargeting a symlink leaves the previous canonical key in
+    /// FSEvents unless unwatched explicitly. Re-arming checks hard exclusions on the new
+    /// target and only delegates directory-entry roots to `self.watch` so a non-recursive
+    /// exact-file parent never widens into a tree walk.
     fn rearm_replaced_symlink_watches(&self, paths: &[PathBuf]) {
         let Some((state, _)) = &self.watcher else { return };
         let mut to_rearm: Vec<(PathBuf, RecursiveMode)> = Vec::new();
         {
             let mut state = state.borrow_mut();
             for path in paths {
-                if !state.registered.contains_key(path) {
-                    continue;
-                }
-                if !fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
-                    continue;
-                }
                 let below: Vec<(PathBuf, RecursiveMode)> = state
                     .registered
                     .iter()
                     .filter(|(target, _)| target.starts_with(path))
                     .map(|(target, &mode)| (target.clone(), mode))
                     .collect();
+                if below.is_empty() {
+                    continue;
+                }
+                #[cfg(target_os = "macos")]
+                state.unwatch_moved_beneath(path);
                 forget_registrations_beneath(&mut state.registered, path);
                 to_rearm.extend(below);
             }
@@ -2298,10 +2368,8 @@ impl NotifyActor {
                 self.watch(&target);
             } else {
                 let mut state = state.borrow_mut();
-                if !registration_stands(&state.registered, &target, mode)
-                    && log_notify_error(state.watcher.watch(&target, mode)).is_some()
-                {
-                    state.registered.insert(target, mode);
+                if !registration_stands(&state.registered, &target, mode) {
+                    state.watch_and_record(target, mode);
                 }
             }
         }
@@ -2373,8 +2441,7 @@ impl NotifyActor {
         }
         let mut state = state.borrow_mut();
         for target in stale {
-            log_notify_error(state.watcher.unwatch(&target));
-            state.registered.remove(&target);
+            state.unwatch_and_remove(&target);
         }
     }
 
@@ -3755,7 +3822,7 @@ mod tests {
             watcher_config(),
         )
         .expect("watcher");
-        let state = WatchState { watcher, registered: FxHashMap::default() };
+        let state = WatchState::new(watcher);
         actor.watcher = Some((RefCell::new(state), watcher_receiver));
     }
 
@@ -5015,5 +5082,161 @@ mod tests {
             !registered_of(&actor).contains_key(&other.join("unrelated")),
             "re-arming an exact-file parent symlink must not walk unrelated siblings"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rearm_replaced_symlink_recovers_nested_include_under_excluded_symlink() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let ws = root.join("ws");
+        let ext = root.join("ext");
+        let ext_src = ext.join("src");
+        std::fs::create_dir(&ws).unwrap();
+        std::fs::create_dir_all(&ext_src).unwrap();
+        let link = ws.join("ext");
+        std::os::unix::fs::symlink(&ext, &link).unwrap();
+        let marker = abs(&ws.join("bsl-analyzer.toml"));
+        std::fs::write(&marker, "").unwrap();
+
+        let (tx, rx) = unbounded();
+        let mut handle = NotifyHandle::spawn(tx);
+        let mut dirs = dirs_for(&abs(&ws), &["bsl"], &[]);
+        dirs.exclude.push(abs(&link));
+        dirs.include.push(abs(&link.join("src")));
+        handle.set_config(loader::Config {
+            load: vec![
+                loader::Entry::Directories(dirs),
+                loader::Entry::Files(vec![marker.clone()]),
+            ],
+            watch: vec![0, 1],
+            version: 1,
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(loader::Message::Progress { n_done: LoadingProgress::Finished, .. }) => break,
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => panic!("vfs-notify exited early"),
+            }
+        }
+        while rx.try_recv().is_ok() {}
+
+        let tmp = root.join("ext.new");
+        std::os::unix::fs::symlink(&ext, &tmp).unwrap();
+        std::fs::rename(&tmp, &link).unwrap();
+        std::fs::write(&marker, "# touch\n").unwrap();
+        let barrier = Instant::now() + Duration::from_secs(10);
+        let mut saw_marker = false;
+        while Instant::now() < barrier {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(loader::Message::Changed { files })
+                    if files.iter().any(|(p, _)| *p == marker) =>
+                {
+                    saw_marker = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        assert!(saw_marker, "marker event should arrive after atomic symlink replacement");
+
+        std::fs::write(ext_src.join("AfterReplace.bsl"), "Процедура П() КонецПроцедуры").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut saw_probe = false;
+        while Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(loader::Message::Changed { files })
+                    if files.iter().any(|(p, _)| p.as_str().ends_with("AfterReplace.bsl")) =>
+                {
+                    saw_probe = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        assert!(
+            saw_probe,
+            "a nested include beneath an excluded symlink must stay watched after atomic replacement"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rearm_replaced_symlink_recovers_when_symlink_is_replaced_by_real_directory() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let ws = root.join("ws");
+        let ext = root.join("ext");
+        std::fs::create_dir(&ws).unwrap();
+        std::fs::create_dir(&ext).unwrap();
+        let link = ws.join("ext");
+        std::os::unix::fs::symlink(&ext, &link).unwrap();
+        let marker = abs(&ws.join("bsl-analyzer.toml"));
+        std::fs::write(&marker, "").unwrap();
+
+        let (tx, rx) = unbounded();
+        let mut handle = NotifyHandle::spawn(tx);
+        handle.set_config(loader::Config {
+            load: vec![
+                loader::Entry::Directories(dirs_for(&abs(&link), &["bsl"], &[])),
+                loader::Entry::Files(vec![marker.clone()]),
+            ],
+            watch: vec![0, 1],
+            version: 1,
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(loader::Message::Progress { n_done: LoadingProgress::Finished, .. }) => break,
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => panic!("vfs-notify exited early"),
+            }
+        }
+        while rx.try_recv().is_ok() {}
+
+        std::fs::remove_file(&link).unwrap();
+        std::fs::rename(&ext, &link).unwrap();
+        std::fs::write(&marker, "# touch\n").unwrap();
+        let barrier = Instant::now() + Duration::from_secs(10);
+        let mut saw_marker = false;
+        while Instant::now() < barrier {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(loader::Message::Changed { files })
+                    if files.iter().any(|(p, _)| *p == marker) =>
+                {
+                    saw_marker = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        assert!(saw_marker, "marker event should arrive after replacing symlink with real dir");
+
+        std::fs::write(link.join("AfterReplace.bsl"), "Процедура П() КонецПроцедуры").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut saw_probe = false;
+        while Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(loader::Message::Changed { files })
+                    if files.iter().any(|(p, _)| p.as_str().ends_with("AfterReplace.bsl")) =>
+                {
+                    saw_probe = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        assert!(saw_probe, "a registered symlink replaced by a real directory must remain watched");
     }
 }
