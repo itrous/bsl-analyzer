@@ -43,6 +43,8 @@ pub(super) struct ScanCache {
     pub(super) at: Instant,
     pub(super) stats: Vec<FileStat>,
     pub(super) metadata_targets: HashMap<String, String>,
+    /// Scan-time `sidecar_stale` verdict for symlinked `Form.json` entries in `metadata_targets`.
+    pub(super) metadata_alias_sidecar_stale: HashMap<String, bool>,
     pub(super) config_fp: u64,
     /// The baseline this snapshot is comparable against — see `Inner::baseline_epoch`.
     pub(super) baseline_epoch: u64,
@@ -1673,20 +1675,22 @@ impl DiagnosticsState {
                     for (key, fingerprint) in read_past_scan {
                         build_disowned_paths.remove(&key);
                         if let Some(target) = scan.metadata_targets.get(&key) {
-                            let matches_target = new_fp.get(target.as_str()).copied()
-                                == fingerprint
-                                || (project_model::file_role::is_form_sidecar_path(Path::new(
-                                    &key,
-                                )) && scan
-                                    .stats
-                                    .iter()
-                                    .find(|s| s.path == *target)
-                                    .is_some_and(|stat| {
-                                        let mut alt = stat.clone();
-                                        alt.sidecar_stale = !stat.sidecar_stale;
-                                        Some(alt.fingerprint()) == fingerprint
-                                    }));
-                            if !matches_target {
+                            let expected_fp = if let Some(&alias_stale) =
+                                scan.metadata_alias_sidecar_stale.get(&key)
+                            {
+                                scan.stats.iter().find(|s| s.path == *target).map(|stat| {
+                                    if stat.sidecar_stale == alias_stale {
+                                        stat.fingerprint()
+                                    } else {
+                                        let mut adjusted = stat.clone();
+                                        adjusted.sidecar_stale = alias_stale;
+                                        adjusted.fingerprint()
+                                    }
+                                })
+                            } else {
+                                new_fp.get(target.as_str()).copied()
+                            };
+                            if fingerprint != expected_fp {
                                 *metadata_recheck_pending = true;
                             }
                             continue;
@@ -2189,6 +2193,7 @@ impl DiagnosticsState {
                 dependency_incomplete: c.dependency_incomplete,
                 stats: c.stats.clone(),
                 metadata_targets: c.metadata_targets.clone(),
+                metadata_alias_sidecar_stale: c.metadata_alias_sidecar_stale.clone(),
                 config_fp: c.config_fp,
                 baseline_epoch: c.baseline_epoch,
                 verdict: c.verdict,
@@ -2237,6 +2242,22 @@ impl DiagnosticsState {
         let dependency_incomplete = has_dependencies && dependency_fingerprint.is_none();
         let (stats, verdict, metadata_targets) =
             crate::graph::scan::scan_stats_with_targets_over_project(&project);
+        let metadata_alias_sidecar_stale: HashMap<String, bool> = metadata_targets
+            .iter()
+            .filter(|(logical, _)| {
+                project_model::file_role::is_form_sidecar_path(Path::new(logical))
+            })
+            .filter_map(|(logical, target)| {
+                let stat = stats.iter().find(|s| s.path == *target)?;
+                Some((
+                    logical.clone(),
+                    crate::graph::scan::ordinary_sidecar_is_stale(
+                        Path::new(logical),
+                        stat.stat.mtime_ns,
+                    ),
+                ))
+            })
+            .collect();
         let config_fp = config_identity(config_files_fp, &project.configs);
         if armed_before_the_walk {
             // This call read the tree itself, with the watch already holding it: the walk
@@ -2253,6 +2274,7 @@ impl DiagnosticsState {
                     at: Instant::now(),
                     stats: stats.clone(),
                     metadata_targets: metadata_targets.clone(),
+                    metadata_alias_sidecar_stale: metadata_alias_sidecar_stale.clone(),
                     config_fp,
                     baseline_epoch,
                     verdict,
@@ -2264,6 +2286,7 @@ impl DiagnosticsState {
             dependency_incomplete,
             stats,
             metadata_targets,
+            metadata_alias_sidecar_stale,
             config_fp,
             baseline_epoch,
             verdict,
@@ -2360,6 +2383,7 @@ pub(super) struct OwnedScan {
     pub(super) dependency_incomplete: bool,
     pub(super) stats: Vec<FileStat>,
     pub(super) metadata_targets: HashMap<String, String>,
+    pub(super) metadata_alias_sidecar_stale: HashMap<String, bool>,
     pub(super) config_fp: u64,
     pub(super) baseline_epoch: u64,
     pub(super) verdict: ScanVerdict,
@@ -4377,6 +4401,7 @@ mod tests {
             baseline_epoch: 0,
             verdict: ScanVerdict::for_test(0, 0),
             metadata_targets: HashMap::new(),
+            metadata_alias_sidecar_stale: HashMap::new(),
         });
         let owed = state.force_rescan();
         assert!(
@@ -4404,6 +4429,7 @@ mod tests {
             baseline_epoch: 0,
             verdict: ScanVerdict::for_test(0, 0),
             metadata_targets: HashMap::new(),
+            metadata_alias_sidecar_stale: HashMap::new(),
         });
         assert_eq!(
             state.force_rescan(),
@@ -5386,6 +5412,7 @@ mod tests {
             baseline_epoch: snapshot.baseline_epoch,
             verdict: snapshot.verdict,
             metadata_targets: snapshot.metadata_targets.clone(),
+            metadata_alias_sidecar_stale: snapshot.metadata_alias_sidecar_stale.clone(),
         });
 
         // Set directly rather than through `force_rescan`, whose storm guard declines to arm
@@ -5504,6 +5531,7 @@ mod tests {
             baseline_epoch: snapshot.baseline_epoch,
             verdict: snapshot.verdict,
             metadata_targets: snapshot.metadata_targets.clone(),
+            metadata_alias_sidecar_stale: snapshot.metadata_alias_sidecar_stale.clone(),
         });
 
         let rebuilds = state.rebuilds_started.load(Ordering::SeqCst);
@@ -7764,5 +7792,56 @@ mod tests {
         let inner = lock_inner(&state.inner);
         assert!(!inner.metadata_recheck_pending);
         assert!(!compute_freshness(&inner, None, false).stale);
+    }
+
+    /// When a symlinked `Form.json` alias's sibling `Form.bin` flips from fresh to stale
+    /// between `throttled_scan` and `apply_scan_drift` and returns to fresh before the next
+    /// poll, the scan-time `metadata_alias_sidecar_stale` catches the mismatch and schedules
+    /// a clean metadata recheck so `legacy_sidecar_stale` converges back to `Some(false)`.
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_form_json_sidecar_staleness_flip_between_scan_and_apply_converges() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        sample_workspace(root);
+        let form_a = root.join("CommonForms/A/Ext/Form/Form.json");
+        let bin_b = root.join("CommonForms/B/Ext/Form.bin");
+        write(root, "CommonForms/A/Ext/Form/Form.json", "{}");
+        write(root, "CommonForms/B/Ext/Form.bin", "bin");
+        let t_json = std::time::UNIX_EPOCH + Duration::from_secs(100);
+        let t_bin = std::time::UNIX_EPOCH + Duration::from_secs(50);
+        fs::OpenOptions::new().write(true).open(&form_a).unwrap().set_modified(t_json).unwrap();
+        fs::OpenOptions::new().write(true).open(&bin_b).unwrap().set_modified(t_bin).unwrap();
+
+        let mut state = DiagnosticsState::for_workspace(root.to_path_buf());
+        state.drift_interval = Duration::ZERO;
+        state.ensure_loading();
+        wait_ready(&state);
+
+        let form_b = root.join("CommonForms/B/Ext/Form/Form.json");
+        fs::create_dir_all(form_b.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&form_a, &form_b).unwrap();
+
+        let scan = state.throttled_scan(root).unwrap();
+        let (changes, cfg) = scan_drift(&lock_inner(&state.inner), &scan);
+        let bin_file = fs::OpenOptions::new().write(true).open(&bin_b).unwrap();
+        bin_file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(200)).unwrap();
+        state.apply_scan_drift(&changes, cfg, &scan);
+        bin_file.set_modified(t_bin).unwrap();
+        drop(bin_file);
+        state.poll_drift();
+
+        let inner = lock_inner(&state.inner);
+        let fps = inner.resident.as_ref().unwrap().db().ordinary_form_fingerprints();
+        assert_eq!(
+            fps.iter()
+                .find(|(p, _)| p.ends_with("CommonForms/B/Ext/Form.bin"))
+                .unwrap()
+                .1
+                .as_ref()
+                .unwrap()
+                .legacy_sidecar_stale,
+            Some(false)
+        );
     }
 }

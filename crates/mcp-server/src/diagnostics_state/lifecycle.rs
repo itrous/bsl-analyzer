@@ -284,7 +284,7 @@ struct BuildBaseline {
 /// row visible to deletion detection.
 fn baseline_after_the_build(
     scanned: &[crate::graph::scan::FileStat],
-    metadata_aliases: &[(PathBuf, String, Option<crate::graph::content_hash::StatIdentity>)],
+    metadata_aliases: &[crate::graph::universe::MetadataAliasLink],
     scan_roots: &[(PathBuf, PathBuf)],
     applied_hashes: &HashMap<PathBuf, [u8; 32]>,
     metadata_hashes: &HashMap<PathBuf, [u8; 32]>,
@@ -352,8 +352,8 @@ fn baseline_after_the_build(
         .collect();
     let disowned_paths = disowned.into_inner().unwrap_or_else(|e| e.into_inner());
 
-    let scanned_by_canonical: HashMap<&str, &crate::graph::scan::FileStat> =
-        scanned.iter().map(|stat| (stat.path.as_str(), stat)).collect();
+    let scanned_by_canonical: HashMap<&Path, &crate::graph::scan::FileStat> =
+        scanned.iter().map(|stat| (stat.canonical.as_path(), stat)).collect();
     let mut covered_metadata_paths: HashSet<PathBuf> = HashSet::with_capacity(
         scanned.len().saturating_mul(2).saturating_add(metadata_aliases.len().saturating_mul(2)),
     );
@@ -373,25 +373,27 @@ fn baseline_after_the_build(
     // schedule a clean metadata recheck without mutating `metadata_targets` or `stats`.
     // Permanent untouched symlinks outside bootstrap discovery keep both their link
     // identity and their resolved target identity and cause no false recheck.
-    for (logical_path, target_canonical, scan_link_stat) in metadata_aliases {
+    for alias in metadata_aliases {
+        let logical_path = alias.logical.as_path();
         let canonical_root_logical = logical_under_canonical_root(logical_path, scan_roots);
-        covered_metadata_paths.insert(logical_path.clone());
+        covered_metadata_paths.insert(alias.logical.clone());
         covered_metadata_paths.insert(canonical_root_logical.clone());
-        let Some(target_stat) = scanned_by_canonical.get(target_canonical.as_str()) else {
-            continue;
-        };
         let applied = metadata_hashes
             .get(&canonical_root_logical)
             .or_else(|| metadata_hashes.get(logical_path));
         let alias_diverged = match applied {
-            Some(hash) => target_stat.content_hash != Some(*hash),
+            Some(hash) => scanned_by_canonical
+                .get(alias.canonical.as_path())
+                .is_none_or(|target_stat| target_stat.content_hash != Some(*hash)),
             None => {
-                let link_untouched = scan_link_stat.is_some_and(|expected| {
+                let link_untouched = alias.link_stat.is_some_and(|expected| {
                     std::fs::symlink_metadata(logical_path)
                         .is_ok_and(|now| StatIdentity::of(&now) == expected)
                 });
-                let chain_intact = std::fs::metadata(logical_path)
-                    .is_ok_and(|now| StatIdentity::of(&now) == target_stat.stat);
+                let chain_intact = alias.resolved_stat.is_some_and(|expected| {
+                    std::fs::metadata(logical_path)
+                        .is_ok_and(|now| StatIdentity::of(&now) == expected)
+                });
                 !link_untouched
                     || !chain_intact
                     || unread.contains(&canonical_root_logical)
@@ -4466,8 +4468,9 @@ mod tests {
         );
     }
 
-    /// An untouched non-UTF-8 symlink outside bootstrap discovery (such as `Extra\xff/Ext/Form.bin`)
-    /// must keep its original `PathBuf` when checking link identity and not trigger a false recheck.
+    /// Untouched non-UTF-8 symlinks outside bootstrap discovery (including distinct physical
+    /// non-UTF-8 targets that share the same lossy UTF-8 spelling) must keep their raw paths
+    /// and resolved stats when checking link identity and not trigger a false recheck.
     #[cfg(unix)]
     #[test]
     fn non_utf8_untouched_metadata_alias_does_not_trigger_recheck() {
@@ -4483,6 +4486,15 @@ mod tests {
         }
         std::fs::write(&target, b"bin").unwrap();
         std::os::unix::fs::symlink(&target, &link).unwrap();
+        for (byte, name) in [(0xfeu8, "L1"), (0xffu8, "L2")] {
+            let t = root.join(std::ffi::OsStr::from_bytes(&[b'E', byte])).join("Ext/Form.bin");
+            let l = root.join(name).join("Ext/Form.bin");
+            for p in [&t, &l] {
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            }
+            std::fs::write(&t, b"bin").unwrap();
+            std::os::unix::fs::symlink(&t, &l).unwrap();
+        }
 
         let built = DiagnosticsState::build_resident(root, &[]).unwrap();
         assert!(!built.metadata_recheck_pending);

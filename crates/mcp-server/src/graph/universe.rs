@@ -81,6 +81,16 @@ impl ScanVerdict {
     }
 }
 
+/// Metadata symlink alias observed during a scan, retaining raw `PathBuf` spellings and
+/// both the link's own stat and its resolved target stat so non-UTF-8 targets cannot
+/// collide under lossy string keys.
+pub(crate) struct MetadataAliasLink {
+    pub(crate) logical: PathBuf,
+    pub(crate) canonical: PathBuf,
+    pub(crate) link_stat: Option<super::content_hash::StatIdentity>,
+    pub(crate) resolved_stat: Option<super::content_hash::StatIdentity>,
+}
+
 /// One traversal of the scan roots, projected into every shape the graph's passes
 /// consume. Passes handed the same instance provably share one universe: the
 /// enumeration a build lowers, the stats its `files` table persists and the
@@ -96,8 +106,7 @@ pub(crate) struct ScannedUniverse {
     /// needs the walked alias when a symlink target lies outside the registered roots.
     walked_by_canonical: HashMap<PathBuf, PathBuf>,
     pub(crate) metadata_targets: HashMap<String, String>,
-    pub(crate) metadata_alias_links:
-        Vec<(PathBuf, String, Option<super::content_hash::StatIdentity>)>,
+    pub(crate) metadata_alias_links: Vec<MetadataAliasLink>,
     verdict: ScanVerdict,
     /// How many files this walk read rather than reusing a remembered hash.
     pub(crate) hashed_files: usize,
@@ -230,9 +239,7 @@ pub(super) fn metadata_targets(set: &SourceSet) -> HashMap<String, String> {
         .collect()
 }
 
-fn metadata_alias_links(
-    set: &SourceSet,
-) -> Vec<(PathBuf, String, Option<super::content_hash::StatIdentity>)> {
+fn metadata_alias_links(set: &SourceSet) -> Vec<MetadataAliasLink> {
     set.files
         .iter()
         .filter(|file| is_metadata_alias(&file.walked, &file.canonical))
@@ -240,7 +247,15 @@ fn metadata_alias_links(
             let link_stat = std::fs::symlink_metadata(&file.walked)
                 .ok()
                 .map(|meta| super::content_hash::StatIdentity::of(&meta));
-            (file.walked.clone(), file.canonical.to_string_lossy().into_owned(), link_stat)
+            let resolved_stat = std::fs::metadata(&file.walked)
+                .ok()
+                .map(|meta| super::content_hash::StatIdentity::of(&meta));
+            MetadataAliasLink {
+                logical: file.walked.clone(),
+                canonical: file.canonical.clone(),
+                link_stat,
+                resolved_stat,
+            }
         })
         .collect()
 }
