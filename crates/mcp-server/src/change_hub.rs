@@ -2162,17 +2162,14 @@ impl HubInner {
                                 rewatch.push(WatchTarget::recursive(target.path.clone()));
                             }
                             let sub_ancestors = vec![resolved_target.clone()];
+                            let carved_root = Spellings::of(&target.path);
                             collect_subtree_noting_doors(
                                 &target.path,
                                 &mut records,
                                 None,
                                 Some(&mut nested_doors),
                                 &sub_ancestors,
-                                Some((
-                                    &scope,
-                                    Some(resolved_target.as_path()),
-                                    &mut pruned_soft_holes,
-                                )),
+                                Some((&scope, Some(&carved_root), &mut pruned_soft_holes)),
                                 scope.paths.exclusions(),
                             );
                         }
@@ -2625,7 +2622,7 @@ fn collect_subtree_noting_doors(
     mut unreadable: Option<&mut Vec<PathBuf>>,
     mut doors: Option<&mut Vec<PathBuf>>,
     ancestor_targets: &[PathBuf],
-    mut soft_holes: Option<(&Scope, Option<&Path>, &mut Vec<PathBuf>)>,
+    mut soft_holes: Option<(&Scope, Option<&Spellings>, &mut Vec<PathBuf>)>,
     user_excluded: &ExcludedPaths,
 ) {
     #[cfg(test)]
@@ -2655,26 +2652,6 @@ fn collect_subtree_noting_doors(
         if entry.depth() > 0 && (!ancestor_targets.is_empty() || soft_holes.is_some()) {
             let need_cycle = is_symlink && is_dir && !ancestor_targets.is_empty();
             if need_cycle || soft_holes.is_some() {
-                if let Some((scope, carved, holes)) = soft_holes.as_mut() {
-                    if scope.is_excluded(entry.path()) {
-                        let resolved = if is_dir || is_symlink {
-                            resolve_as_far_as_it_goes(entry.path())
-                        } else {
-                            resolve_parent_file(entry.path())
-                        };
-                        let under_carved =
-                            carved.is_some_and(|root| resolved.ancestors().any(|a| a == root));
-                        if !under_carved {
-                            if is_dir && !scope.paths.exclusions().is_excluded(&resolved) {
-                                let arrival = where_the_spelling_lies(entry.path());
-                                if !holes.contains(&arrival) {
-                                    holes.push(arrival);
-                                }
-                            }
-                            return false;
-                        }
-                    }
-                }
                 let resolved = if is_dir || is_symlink {
                     let resolved = resolve_as_far_as_it_goes(entry.path());
                     if is_dir && !is_symlink {
@@ -2686,19 +2663,30 @@ fn collect_subtree_noting_doors(
                 } else {
                     resolve_parent_file(entry.path())
                 };
+                let under_carved = soft_holes
+                    .as_ref()
+                    .and_then(|(_, carved, _)| *carved)
+                    .is_some_and(|root| root.covers(&resolved));
+                let prune_soft_hole = |scope: &Scope, holes: &mut Vec<PathBuf>| {
+                    if is_dir && !scope.paths.exclusions().is_excluded(&resolved) {
+                        let arrival = where_the_spelling_lies(entry.path());
+                        if !holes.contains(&arrival) {
+                            holes.push(arrival);
+                        }
+                    }
+                };
+                if let Some((scope, _, holes)) = soft_holes.as_mut() {
+                    if !under_carved && scope.is_excluded(entry.path()) {
+                        prune_soft_hole(scope, holes);
+                        return false;
+                    }
+                }
                 if need_cycle && ancestor_targets.contains(&resolved) {
                     return false;
                 }
-                if let Some((scope, carved, holes)) = soft_holes.as_mut() {
-                    let under_carved =
-                        carved.is_some_and(|root| resolved.ancestors().any(|a| a == root));
+                if let Some((scope, _, holes)) = soft_holes.as_mut() {
                     if !under_carved && scope.is_excluded(&resolved) {
-                        if is_dir && !scope.paths.exclusions().is_excluded(&resolved) {
-                            let arrival = where_the_spelling_lies(entry.path());
-                            if !holes.contains(&arrival) {
-                                holes.push(arrival);
-                            }
-                        }
+                        prune_soft_hole(scope, holes);
                         return false;
                     }
                 }

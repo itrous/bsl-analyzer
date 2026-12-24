@@ -2493,7 +2493,8 @@ impl NotifyActor {
     fn is_not_found_or_eloop(err: &std::io::Error) -> bool {
         // Darwin `<sys/errno.h>`: `#define ELOOP 62` (`ErrorKind::FilesystemLoop` is unstable).
         const MACOS_ELOOP: i32 = 62;
-        err.kind() == std::io::ErrorKind::NotFound || err.raw_os_error() == Some(MACOS_ELOOP)
+        matches!(err.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory)
+            || err.raw_os_error() == Some(MACOS_ELOOP)
     }
 
     fn watch_visiting_inner(
