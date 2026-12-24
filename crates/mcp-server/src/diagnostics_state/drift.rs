@@ -925,15 +925,12 @@ impl DiagnosticsState {
                 && scan.verdict.clean()
                 && !scan.dependency_incomplete;
         if !metadata_recheck {
-            if scan.verdict.clean() && !scan.dependency_incomplete {
-                let mut inner = lock_inner(&self.inner);
-                if scan.baseline_epoch == inner.baseline_epoch {
-                    inner.build_reconcile_pending = false;
-                }
-            }
-            if lock_inner(&self.inner).metadata_recheck_pending {
+            let mut inner = lock_inner(&self.inner);
+            clear_build_reconcile(&mut inner, scan);
+            if inner.metadata_recheck_pending {
                 self.force_scan.store(true, Ordering::SeqCst);
             }
+            drop(inner);
             self.drift_deferred.store(false, Ordering::SeqCst);
             return false;
         }
@@ -1481,12 +1478,7 @@ impl DiagnosticsState {
                 && !scan.dependency_incomplete;
             let (residual, config_moved) = scan_drift(&inner, scan);
             if residual.is_empty() && !config_moved && !recheck_metadata {
-                if scan.verdict.clean()
-                    && !scan.dependency_incomplete
-                    && scan.baseline_epoch == inner.baseline_epoch
-                {
-                    inner.build_reconcile_pending = false;
-                }
+                clear_build_reconcile(&mut inner, scan);
                 return false;
             }
             // The baseline moved after this snapshot was taken, so the two describe
@@ -1961,7 +1953,12 @@ impl DiagnosticsState {
         // keeps its entries on every input but a channel overflow, and a path it handed over
         // was handed over whatever else it also asked for. The scan still runs — the entries
         // are a SUBSET of the truth, not all of it.
-        let rescan_ok = if batch.rescan_required { self.poll_drift_via_scan(root) } else { true };
+        let build_reconcile = lock_inner(&self.inner).build_reconcile_pending;
+        let rescan_ok = if batch.rescan_required || build_reconcile {
+            self.poll_drift_via_scan(root)
+        } else {
+            true
+        };
         let completed =
             rescan_ok && (batch.entries.is_empty() || self.apply_drained_entries(&batch.entries));
         if completed {
@@ -2034,12 +2031,7 @@ impl DiagnosticsState {
                 && !scan.dependency_incomplete
         };
         if changes.is_empty() && !config_changed && !metadata_recheck {
-            if scan.verdict.clean() && !scan.dependency_incomplete {
-                let mut inner = lock_inner(&self.inner);
-                if scan.baseline_epoch == inner.baseline_epoch {
-                    inner.build_reconcile_pending = false;
-                }
-            }
+            clear_build_reconcile(&mut lock_inner(&self.inner), &scan);
             return;
         }
 
@@ -2443,6 +2435,15 @@ pub(super) fn compute_freshness(
             || lite_fresh_read && scan.is_none(),
         reload: inner.reload.label(),
         topology: inner.topology,
+    }
+}
+
+fn clear_build_reconcile(inner: &mut Inner, scan: &OwnedScan) {
+    if scan.verdict.clean()
+        && !scan.dependency_incomplete
+        && scan.baseline_epoch == inner.baseline_epoch
+    {
+        inner.build_reconcile_pending = false;
     }
 }
 

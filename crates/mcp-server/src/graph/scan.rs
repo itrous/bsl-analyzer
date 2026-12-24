@@ -32,7 +32,7 @@ pub(crate) struct FileStat {
     pub(crate) stat: super::content_hash::StatIdentity,
     /// When the bytes behind `content_hash` were read; `None` when they were not.
     pub(crate) observed_at_ns: Option<u128>,
-    /// UTF-8 revision computed from the same bytes for `.bsl` files.
+    /// UTF-8 revision computed from the same bytes for non-binary files.
     pub(crate) text_revision: Option<super::content_hash::TextRevision>,
     /// Whether this scan observed an ordinary-form `Form.json` older than its `Form.bin`.
     /// Captured with the snapshot so one row never changes its fingerprint mid-pass.

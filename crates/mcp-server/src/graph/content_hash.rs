@@ -99,7 +99,7 @@ pub(crate) struct ContentRead {
     pub(crate) hash: Option<[u8; 32]>,
     /// When the bytes behind `hash` were read; `None` for an unreadable file.
     pub(crate) observed_at_ns: Option<u128>,
-    /// UTF-8 revision computed from the same bytes for `.bsl` files.
+    /// UTF-8 revision computed from the same bytes for non-binary files.
     pub(crate) text_revision: Option<TextRevision>,
     /// Whether this call read the file rather than reusing a remembered hash.
     pub(crate) read: bool,

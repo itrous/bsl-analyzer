@@ -231,6 +231,54 @@ impl DiagnosticsState {
     }
 }
 
+fn revision_matches_db(
+    scan_rev: crate::graph::content_hash::TextRevision,
+    db_rev: u64,
+    db_unreadable: bool,
+) -> bool {
+    match (scan_rev, db_unreadable) {
+        (crate::graph::content_hash::TextRevision::Valid(rev), false) => db_rev == rev,
+        (crate::graph::content_hash::TextRevision::InvalidUtf8, true) => true,
+        _ => false,
+    }
+}
+
+fn verify_seeded_file(
+    stat: &crate::graph::scan::FileStat,
+    scan_hash: [u8; 32],
+    db_rev: u64,
+    db_unreadable: bool,
+) -> bool {
+    use crate::graph::content_hash::TextRevision;
+
+    let mut hasher = blake3::Hasher::new();
+    let outcome =
+        base_db::read_disk_revision_streaming_aliased(&stat.canonical, &stat.walked, |event| {
+            match event {
+                None => {
+                    hasher.reset();
+                }
+                Some(chunk) => {
+                    hasher.update(chunk);
+                }
+            }
+        });
+    let Ok(outcome) = outcome else {
+        return false;
+    };
+    let disk_hash = *hasher.finalize().as_bytes();
+    if disk_hash != scan_hash {
+        crate::graph::content_hash::forget_if_outdated(&stat.canonical, &disk_hash);
+        return false;
+    }
+    let text_rev = match outcome {
+        base_db::DiskRevisionRead::Valid(rev) => TextRevision::Valid(rev),
+        base_db::DiskRevisionRead::InvalidUtf8 => TextRevision::InvalidUtf8,
+    };
+    crate::graph::content_hash::remember_text_revision(&stat.canonical, &disk_hash, text_rev);
+    revision_matches_db(text_rev, db_rev, db_unreadable)
+}
+
 /// The drift baseline of a build that has read every file: the scanned fingerprints, except
 /// for the files whose recorded database revision disagrees with the scan or whose stat
 /// changed since the scan.
@@ -239,20 +287,22 @@ impl DiagnosticsState {
 /// (and reads `Configuration.xml` earlier for project settings). Bytes that changed in
 /// between and then returned leave the fingerprint equal to the disk and the revision equal
 /// to neither: no walk reports a drift, and every read of the file is superseded for good.
-/// Comparing the database's recorded revision against the scan's `text_revision` (reading
-/// once to verify and cache `text_revision` when the scan hit a SQLite-seeded observation)
-/// catches content divergence even when stat metadata matches (same-tick writes or restored
-/// mtime on Windows), while still requiring an unchanged `StatIdentity` for UTF-8 paths so
+/// Comparing the database's recorded revision against the scan's `text_revision` catches
+/// content divergence even when stat metadata matches (same-tick writes or restored mtime
+/// on Windows), while still requiring an unchanged `StatIdentity` for UTF-8 paths so
 /// mid-build config-setting reads cannot hide behind a matching later revision; non-UTF-8
 /// paths with a matching revision are spared mtime-only disowns because incremental drift
-/// keys by lossy UTF-8. A disowned file gets `!fingerprint` so the next poll applies it
-/// again while keeping its row visible to deletion detection.
+/// keys by lossy UTF-8. Warm-start observations seeded from SQLite without `text_revision`
+/// trust an unchanged Unix `ChangeIdentity` (already outside `RACY_WINDOW`) without
+/// re-reading the tree, and otherwise verify in one streaming pass via
+/// `base_db::read_disk_revision_streaming_aliased`. A disowned file gets `!fingerprint` so
+/// the next poll applies it again while keeping its row visible to deletion detection.
 fn baseline_after_the_build(
     scanned: &[crate::graph::scan::FileStat],
     db: &ide::RootDatabaseImpl,
     vfs: &ResidentVfs,
 ) -> (HashMap<String, u64>, bool) {
-    use crate::graph::content_hash::{StatIdentity, TextRevision};
+    use crate::graph::content_hash::StatIdentity;
     use base_db::SourceDatabase;
     use rayon::prelude::*;
 
@@ -263,15 +313,6 @@ fn baseline_after_the_build(
         CheckSeed { scan_hash: [u8; 32], db_rev: u64, db_unreadable: bool },
         CheckStat,
     }
-
-    let revision_matches_db = |scan_rev: TextRevision, db_rev: u64, db_unreadable: bool| match (
-        scan_rev,
-        db_unreadable,
-    ) {
-        (TextRevision::Valid(rev), false) => db_rev == rev,
-        (TextRevision::InvalidUtf8, true) => true,
-        _ => false,
-    };
 
     let file_ids: Vec<Option<vfs::FileId>> = vfs.0.with_vfs(|vfs| {
         scanned
@@ -315,105 +356,27 @@ fn baseline_after_the_build(
     let stat_untouched = |stat: &crate::graph::scan::FileStat| {
         std::fs::metadata(&stat.canonical).is_ok_and(|now| StatIdentity::of(&now) == stat.stat)
     };
-    let verify_seeded_file = |stat: &crate::graph::scan::FileStat,
-                              scan_hash: [u8; 32],
-                              db_rev: u64,
-                              db_unreadable: bool| {
-        // Stream large files (> 1 MiB) so warm starts over huge XML descriptors stay O(1)
-        // in memory instead of allocating a whole-file Vec.
-        const STREAM_THRESHOLD: u64 = 1024 * 1024;
-        let current_len = std::fs::metadata(&stat.canonical).map(|m| m.len()).unwrap_or(stat.len);
-        if stat.len.max(current_len) > STREAM_THRESHOLD {
-            let Ok(mut file) = stdx::read_gate::open_aliased_settled(&stat.canonical, &stat.walked)
-            else {
-                return false;
-            };
-            let mut hasher = blake3::Hasher::new();
-            if hasher.update_reader(&mut file).is_err() {
-                return false;
-            }
-            let disk_hash = *hasher.finalize().as_bytes();
-            if disk_hash != scan_hash {
-                crate::graph::content_hash::forget_if_outdated(&stat.canonical, &disk_hash);
-                return false;
-            }
-            let text_rev = match base_db::read_disk_revision_aliased(&stat.canonical, &stat.walked)
-            {
-                Ok((rev, _)) => TextRevision::Valid(rev),
-                Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
-                    TextRevision::InvalidUtf8
-                }
-                Err(_) => return false,
-            };
-            crate::graph::content_hash::remember_text_revision(
-                &stat.canonical,
-                &disk_hash,
-                text_rev,
-            );
-            return revision_matches_db(text_rev, db_rev, db_unreadable);
-        }
-        match stdx::read_gate::read_aliased(&stat.canonical, &stat.walked) {
-            Ok(bytes) => {
-                let disk_hash = *blake3::hash(&bytes).as_bytes();
-                if disk_hash != scan_hash {
-                    crate::graph::content_hash::forget_if_outdated(&stat.canonical, &disk_hash);
-                    false
-                } else {
-                    let text_rev = match std::str::from_utf8(&bytes) {
-                        Ok(text) => TextRevision::Valid(base_db::content_revision(text)),
-                        Err(_) => TextRevision::InvalidUtf8,
-                    };
-                    crate::graph::content_hash::remember_text_revision(
-                        &stat.canonical,
-                        &disk_hash,
-                        text_rev,
-                    );
-                    revision_matches_db(text_rev, db_rev, db_unreadable)
-                }
-            }
-            Err(_) => false,
-        }
-    };
-
-    let seed_indices: Vec<usize> = checks
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, check)| {
-            matches!(check, BuildVerification::CheckSeed { .. }).then_some(idx)
-        })
-        .collect();
-    let mut seed_results: Vec<Option<bool>> = vec![None; scanned.len()];
-    if !seed_indices.is_empty() {
-        let sizes: Vec<u64> = seed_indices.iter().map(|&idx| scanned[idx].len).collect();
-        let verified = crate::graph::byte_budget::map_largest_first(
-            &sizes,
-            crate::graph::byte_budget::SCAN_BYTES_IN_FLIGHT,
-            |pos| {
-                let idx = seed_indices[pos];
-                let BuildVerification::CheckSeed { scan_hash, db_rev, db_unreadable } = checks[idx]
-                else {
-                    unreachable!("seed_indices only holds CheckSeed entries");
-                };
-                verify_seeded_file(&scanned[idx], scan_hash, db_rev, db_unreadable)
-            },
-        );
-        for (pos, ok) in verified.into_iter().enumerate() {
-            seed_results[seed_indices[pos]] = Some(ok);
-        }
-    }
-
     let has_disowned = AtomicBool::new(false);
     let stats = scanned
         .par_iter()
-        .enumerate()
-        .map(|(idx, stat)| {
+        .zip(checks)
+        .map(|(stat, check)| {
             let allow_lossy_mtime = stat.canonical.to_str().is_none();
-            let trusted = match checks[idx] {
+            let trusted = match check {
                 BuildVerification::Matches => allow_lossy_mtime || stat_untouched(stat),
                 BuildVerification::Mismatched => false,
-                BuildVerification::CheckSeed { .. } => {
-                    seed_results[idx].unwrap_or(false)
-                        && (allow_lossy_mtime || stat_untouched(stat))
+                BuildVerification::CheckSeed { scan_hash, db_rev, db_unreadable } => {
+                    let untouched = allow_lossy_mtime || stat_untouched(stat);
+                    if !untouched {
+                        false
+                    } else if !allow_lossy_mtime && stat.stat.change.is_some() {
+                        // On Unix, `ChangeIdentity` (ctime/ino/dev) already proved unchanged
+                        // on a seed observation outside `RACY_WINDOW`; avoid re-reading the
+                        // whole tree on warm start.
+                        true
+                    } else {
+                        verify_seeded_file(stat, scan_hash, db_rev, db_unreadable)
+                    }
                 }
                 BuildVerification::CheckStat => stat_untouched(stat),
             };
@@ -3960,10 +3923,173 @@ mod tests {
 
         state.reconcile_tick();
         assert!(!lock_inner(&state.inner).build_reconcile_pending);
+        assert!(matches!(hub.health_for(*lock_recover(&state.hub_cursor)), Health::Healthy));
         let scans = state.scan_count();
         let _ = state.read(|_, _| ());
         assert_eq!(state.scan_count(), scans, "next read must not re-walk after clean tick");
         state.shutdown();
+    }
+
+    /// Background `reconcile_tick` with an empty hub queue reconciles `build_reconcile_pending`
+    /// during its drain phase and does not falsely degrade a healthy `WorkspaceChangeHub`.
+    #[test]
+    fn reconcile_tick_with_empty_hub_reconciles_build_debt_without_degrading_hub() {
+        use crate::diagnostics_state::test_support::{module_path, write_catalog};
+
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        sample_workspace(root);
+        write_catalog(root, "Склады2", 9);
+
+        let workspace = root.to_path_buf();
+        BUILD_SCANNED_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                std::fs::remove_file(workspace.join("Catalogs/Склады2.xml")).unwrap();
+            }));
+        });
+        let built = DiagnosticsState::build_resident(root, &[]).unwrap();
+        assert!(built.has_disowned_baseline);
+        write_catalog(root, "Склады2", 9);
+
+        let (state, hub) = state_with_hub(root);
+        let _ = state.resubscribe_cursor();
+        state.publish_build_success(&mut lock_inner(&state.inner), built);
+
+        state.reconcile_tick();
+        assert!(!lock_inner(&state.inner).build_reconcile_pending);
+        assert!(
+            matches!(hub.health_for(*lock_recover(&state.hub_cursor)), Health::Healthy),
+            "build reconciliation debt must not falsely degrade the healthy hub"
+        );
+        let module = module_path(root, "Сервер");
+        let found = read_now(&state, |resident| {
+            let file_id = resident.file_id_for(&module).unwrap();
+            resident
+                .db()
+                .resolve_metadata_object_for_file(
+                    file_id,
+                    bsl_metadata::MdoType::Catalog,
+                    "Склады2",
+                )
+                .is_some()
+        });
+        assert!(found);
+        state.shutdown();
+    }
+
+    /// Direct unit gate on `baseline_after_the_build` when disk `StatIdentity` is unchanged
+    /// (independent of Unix `ctime`), exercising `Mismatched` and Windows-like `CheckSeed`
+    /// (`change: None`) for both small and > 128 KiB streaming inputs.
+    #[test]
+    fn baseline_catches_revision_mismatch_even_when_stat_identity_is_unchanged() {
+        use crate::graph::content_hash::{StatIdentity, TextRevision};
+        use crate::graph::scan::FileStat;
+        use base_db::SourceDatabase;
+
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        let small = root.join("Small.bsl");
+        let large = root.join("Large.bsl");
+        let small_text = "// A";
+        let large_text = format!("// {}\n", "x".repeat(200_000));
+        std::fs::write(&small, small_text).unwrap();
+        std::fs::write(&large, &large_text).unwrap();
+
+        let catalog = WorkspaceCatalog::new();
+        let vfs = ResidentVfs(catalog.clone());
+        let mut db = ide::RootDatabaseImpl::default();
+        let small_id = catalog.intern_path(small.clone());
+        let large_id = catalog.intern_path(large.clone());
+        // Record DIFFERENT revisions in db than what is currently on disk.
+        db.set_file_revision_from_disk(small_id, base_db::content_revision("// B"));
+        db.set_file_revision_from_disk(
+            large_id,
+            base_db::content_revision(&format!("// {}\n", "y".repeat(200_000))),
+        );
+
+        let make_stat =
+            |path: &Path, text: &str, text_revision: Option<TextRevision>, unix_change: bool| {
+                let meta = std::fs::metadata(path).unwrap();
+                let mut stat = StatIdentity::of(&meta);
+                if !unix_change {
+                    stat.change = None;
+                }
+                let mut row = FileStat::for_test(&path.to_string_lossy(), stat.mtime_ns, stat.len);
+                row.canonical = path.to_path_buf();
+                row.walked = path.to_path_buf();
+                row.content_hash = Some(*blake3::hash(text.as_bytes()).as_bytes());
+                row.stat = stat;
+                row.observed_at_ns = Some(stat.mtime_ns + 60_000_000_000);
+                row.text_revision = text_revision;
+                row
+            };
+
+        // 1) Known `text_revision`: mismatch caught even with exact matching Unix StatIdentity.
+        let scanned_known = vec![make_stat(
+            &small,
+            small_text,
+            Some(TextRevision::Valid(base_db::content_revision(small_text))),
+            true,
+        )];
+        let (baseline, disowned) = baseline_after_the_build(&scanned_known, &db, &vfs);
+        assert!(disowned);
+        assert_eq!(baseline[&scanned_known[0].path], !scanned_known[0].fingerprint());
+
+        // 2) Direct verification of `verify_seeded_file` (the Windows `change: None` path)
+        //    for both small and > 128 KiB streaming files, plus invalid UTF-8.
+        let small_row = make_stat(&small, small_text, None, false);
+        let large_row = make_stat(&large, &large_text, None, false);
+        let small_hash = small_row.content_hash.unwrap();
+        let large_hash = large_row.content_hash.unwrap();
+        assert!(!verify_seeded_file(
+            &small_row,
+            small_hash,
+            base_db::content_revision("// B"),
+            false
+        ));
+        assert!(verify_seeded_file(
+            &small_row,
+            small_hash,
+            base_db::content_revision(small_text),
+            false
+        ));
+        assert!(!verify_seeded_file(
+            &large_row,
+            large_hash,
+            base_db::content_revision(&format!("// {}\n", "y".repeat(200_000))),
+            false,
+        ));
+        assert!(verify_seeded_file(
+            &large_row,
+            large_hash,
+            base_db::content_revision(&large_text),
+            false
+        ));
+
+        let bad_utf8 = root.join("Invalid.bsl");
+        let bad_bytes = vec![0xffu8; 150_000];
+        std::fs::write(&bad_utf8, &bad_bytes).unwrap();
+        let bad_hash = *blake3::hash(&bad_bytes).as_bytes();
+        let bad_meta = std::fs::metadata(&bad_utf8).unwrap();
+        let bad_stat = StatIdentity::of(&bad_meta);
+        let mut bad_row =
+            FileStat::for_test(&bad_utf8.to_string_lossy(), bad_stat.mtime_ns, bad_stat.len);
+        bad_row.canonical = bad_utf8.clone();
+        bad_row.walked = bad_utf8.clone();
+        bad_row.content_hash = Some(bad_hash);
+        bad_row.stat = bad_stat;
+        assert!(verify_seeded_file(&bad_row, bad_hash, 0, true));
+        assert!(!verify_seeded_file(&bad_row, bad_hash, 0, false));
+
+        // 3) On Unix, an aged SQLite seed with unchanged `ChangeIdentity` trusts the stat
+        //    without re-reading the file from disk.
+        #[cfg(unix)]
+        {
+            let scanned_unix_seed = vec![make_stat(&small, small_text, None, true)];
+            let (baseline, disowned) = baseline_after_the_build(&scanned_unix_seed, &db, &vfs);
+            assert!(!disowned);
+            assert_eq!(baseline[&scanned_unix_seed[0].path], scanned_unix_seed[0].fingerprint());
+        }
     }
 
     /// Large (> 1 MiB) SQLite-seeded files take the streaming verification path and still
