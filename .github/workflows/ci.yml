@@ -18,12 +18,136 @@ env:
   RUSTFLAGS: "-D warnings"
 
 jobs:
+  changes:
+    # Fast PR path classifier so Windows jobs skip when a pull request only touches
+    # OS-independent semantic/parser/platform-data crates. Non-PR events (push to
+    # develop, workflow_dispatch) and any API failure fail-open and run every job.
+    name: Detect affected platforms
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      windows_mcp: ${{ steps.filter.outputs.windows_mcp }}
+      windows_analyzer: ${{ steps.filter.outputs.windows_analyzer }}
+      windows_core: ${{ steps.filter.outputs.windows_core }}
+    steps:
+      - name: Classify changed paths
+        id: filter
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import os, subprocess
+
+          def emit(mcp, analyzer, core):
+              print(f"windows_mcp={'true' if mcp else 'false'}")
+              print(f"windows_analyzer={'true' if analyzer else 'false'}")
+              print(f"windows_core={'true' if core else 'false'}")
+
+          if os.environ.get("EVENT_NAME") != "pull_request" or not os.environ.get("PR_NUMBER"):
+              emit(True, True, True)
+              raise SystemExit(0)
+
+          try:
+              out = subprocess.check_output(
+                  [
+                      "gh", "api", "--paginate",
+                      f"repos/{os.environ['REPO']}/pulls/{os.environ['PR_NUMBER']}/files",
+                      "--jq", ".[].filename",
+                  ],
+                  text=True,
+              )
+              files = [line.strip() for line in out.splitlines() if line.strip()]
+          except Exception:
+              emit(True, True, True)
+              raise SystemExit(0)
+
+          if not files:
+              emit(True, True, True)
+              raise SystemExit(0)
+
+          SHARED_ALL = (
+              "Cargo.toml",
+              "Cargo.lock",
+              ".github/workflows/ci.yml",
+              "rust-toolchain",
+              ".cargo/",
+          )
+          MCP_PREFIXES = (
+              "crates/mcp-server/",
+              "crates/bsl-search/",
+              "crates/test-utils/",
+              "crates/ide-host-core/",
+              "crates/project-model/",
+              "crates/vfs-notify/",
+              "crates/vfs/",
+              "crates/paths/",
+              "crates/stdx/",
+              "crates/bsl-metadata/",
+              "crates/bsl-conventions/",
+          )
+          ANALYZER_PREFIXES = (
+              "scripts/clippy-windows.sh",
+              "crates/bsl-analyzer/",
+              "crates/mcp-server/",
+              "crates/bsl-search/",
+              "crates/ide-host-core/",
+              "crates/project-model/",
+              "crates/vfs-notify/",
+              "crates/vfs/",
+              "crates/paths/",
+              "crates/stdx/",
+              "crates/bsl-metadata/",
+              "crates/bsl-config/",
+              "crates/bsl-launcher/",
+              "crates/vcs/",
+          )
+          CORE_PREFIXES = (
+              "crates/bsl-check-executor/",
+              "crates/project-model/",
+              "crates/ide-host-core/",
+              "crates/stdx/",
+              "crates/vcs/",
+              "crates/vfs-notify/",
+              "crates/vfs/",
+              "crates/paths/",
+              "crates/base-db/",
+              "crates/hir-def/",
+              "crates/ide-db/",
+              "crates/ide/",
+              "crates/ide-diagnostics/",
+              "crates/bsl-metadata/",
+          )
+
+          mcp = analyzer = core = False
+          for path in files:
+              if any(path == p or path.startswith(p) for p in SHARED_ALL):
+                  mcp = analyzer = core = True
+                  break
+              if any(path.startswith(p) for p in MCP_PREFIXES):
+                  mcp = True
+              if any(path.startswith(p) for p in ANALYZER_PREFIXES):
+                  analyzer = True
+              if any(path.startswith(p) for p in CORE_PREFIXES):
+                  core = True
+
+          emit(mcp, analyzer, core)
+          PY
+
   lint:
     name: Lint
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    env:
+      RUSTFLAGS: "-D warnings -C link-arg=-fuse-ld=mold"
     steps:
       - uses: actions/checkout@v7
+      - name: Install mold linker
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq mold
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -35,27 +159,35 @@ jobs:
   check:
     # Every leg runs its share of `cargo test --workspace` under the same feature
     # unification, so the legs together run exactly what one full run would: the
-    # `--skip`s of `unit-a` are the library filters of `unit-b`, and the integration
-    # target masks cover every name once.
+    # `--skip`s of `unit-a` are the disjoint union of the library filters of `unit-b`
+    # and `unit-c`, and the integration target masks cover every name once.
     name: Check (${{ matrix.shard }})
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    env:
+      RUSTFLAGS: "-D warnings -C link-arg=-fuse-ld=mold"
     strategy:
       fail-fast: false
       matrix:
         include:
           - shard: unit-a
-            select: "--lib --bins -- --skip state::overlay_ --skip state::bootstrap:: --skip state::embed:: --skip state::sync::"
+            select: "--lib --bins -- --skip state::overlay_ --skip state::bootstrap:: --skip state::embed:: --skip state::sync:: --skip graph:: --skip diagnostics_state::"
           - shard: unit-b
             select: "--lib --bins -- state::overlay_ state::bootstrap:: state::embed:: state::sync::"
-          - shard: tests-a-g
-            select: "--test '[a-g]*'"
+          - shard: unit-c
+            select: "--lib --bins -- graph:: diagnostics_state::"
+          - shard: tests-a-b
+            select: "--test '[a-b]*'"
+          - shard: tests-c-g
+            select: "--test '[c-g]*'"
           - shard: tests-h-r
             select: "--test '[h-r]*'"
           - shard: tests-s-z
             select: "--test '[!a-r]*' --examples"
     steps:
       - uses: actions/checkout@v7
+      - name: Install mold linker
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq mold
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -361,9 +493,10 @@ jobs:
           list_tests --exact test_utils --workspace --lib -- "${test_utils_names[@]}"
           list_tests mcp_server --workspace --lib -- workspace_cache_ vector_lifecycle
           list_tests bsl_search --workspace --lib -- lifecycle
+          list_tests platform_help --workspace --lib
           list_tests bsl_analyzer_app --workspace --bin bsl-analyzer-app -- workspace_cache_scope_ cli::logging
       - name: Named integration regressions exist
-        if: matrix.shard == 'tests-s-z'
+        if: matrix.shard == 'tests-a-b' || matrix.shard == 'tests-h-r' || matrix.shard == 'tests-s-z'
         shell: bash
         run: |
           set -euo pipefail
@@ -411,49 +544,30 @@ jobs:
             done
             return "$missing"
           }
-          list_tests source_set_cli --workspace --test source_set_cli -- workspace_cache_scope_
-          list_tests vector_journal_cli --workspace --test vector_journal_cli
-
-  corpus-contract:
-    # The platform help corpus is not in the repository (#312) and CI does not
-    # fetch it. The built-in interface facts serve every run, so the tests marked
-    # `corpus_contract` (which assert on the texts of the pinned corpus and refuse
-    # to run on the facts) stay ignored here; they run on a machine that holds the
-    # corpus. What this job pins is the text path of the help loader, on synthetic
-    # fixtures (`tests/fixtures/help/corpus.json`, invented descriptions,
-    # parameter descriptions and examples) and the built-in facts: each call must
-    # execute at least one test, so an ignored or filtered-out suite fails the job.
-    name: Corpus contract
-    runs-on: ubuntu-latest
-    env:
-      RUSTFLAGS: "-D warnings"
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/develop' }}
-      - name: Help loader text path and built-in facts
-        timeout-minutes: 60
-        shell: bash
-        run: |
-          set -euo pipefail
-          run_nonempty() {
-            output=$(cargo test "$@" 2>&1) || { printf '%s\n' "$output"; return 1; }
-            printf '%s\n' "$output"
-            grep -Eq 'test result: ok\. [1-9][0-9]* passed' <<<"$output"
-          }
-          run_nonempty -p bsl-platform --test help_snapshot_decoder
-          run_nonempty -p bsl-platform --test help_library_default
-          run_nonempty -p bsl-platform --test bundled_facts
-          run_nonempty -p platform-help
-          run_nonempty -p ide --test platform_help_fixture
-          run_nonempty -p bsl-analyzer --test platform_help_process
+          case "${{ matrix.shard }}" in
+            tests-a-b)
+              # Built-in platform help facts: pin that the suite ran runnable tests.
+              list_tests bundled_facts --workspace --test bundled_facts
+              ;;
+            tests-h-r)
+              # Platform help text path and built-in facts on synthetic fixtures.
+              list_tests help_snapshot_decoder --workspace --test help_snapshot_decoder
+              list_tests help_library_default --workspace --test help_library_default
+              list_tests platform_help_fixture --workspace --test platform_help_fixture
+              list_tests platform_help_process --workspace --test platform_help_process
+              ;;
+            tests-s-z)
+              list_tests source_set_cli --workspace --test source_set_cli -- workspace_cache_scope_
+              list_tests vector_journal_cli --workspace --test vector_journal_cli
+              ;;
+          esac
 
   # The Windows jobs are split by the packages they select: each `-p` set unifies
   # features its own way and rebuilds the tree, so one job builds one tree once.
   windows-mcp-contract:
     name: Windows MCP drift contract
+    needs: [changes]
+    if: ${{ needs.changes.outputs.windows_mcp == 'true' }}
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -462,6 +576,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/develop' }}
+          cache-on-failure: ${{ github.ref == 'refs/heads/develop' }}
       - name: Drift contract and workspace lease regressions
         shell: bash
         run: |
@@ -772,6 +887,8 @@ jobs:
 
   windows-mcp:
     name: Windows MCP transports + secure broker
+    needs: [changes]
+    if: ${{ needs.changes.outputs.windows_mcp == 'true' }}
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -970,6 +1087,8 @@ jobs:
 
   windows-analyzer:
     name: Windows analyzer CLI + shared LSP
+    needs: [changes]
+    if: ${{ needs.changes.outputs.windows_analyzer == 'true' }}
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -1097,6 +1216,8 @@ jobs:
 
   windows-core:
     name: Windows core crates
+    needs: [changes]
+    if: ${{ needs.changes.outputs.windows_core == 'true' }}
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -1105,6 +1226,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/develop' }}
+          cache-on-failure: ${{ github.ref == 'refs/heads/develop' }}
       - name: Native check executor tests without 1C
         shell: bash
         run: |
@@ -1335,6 +1457,8 @@ jobs:
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    env:
+      RUSTFLAGS: "-D warnings -C link-arg=-fuse-ld=mold"
     strategy:
       fail-fast: false
       matrix:
@@ -1353,6 +1477,8 @@ jobs:
             command: cargo test -p bsl-analyzer --release --test selective_baseline_scale large_selective_v1_migration_streams_skipped_entries_with_bounded_rss -- --ignored --exact
     steps:
       - uses: actions/checkout@v7
+      - name: Install mold linker
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq mold
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
