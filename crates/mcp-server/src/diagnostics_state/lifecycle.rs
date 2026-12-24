@@ -393,7 +393,12 @@ fn baseline_after_the_build(
         let alias_diverged = match applied {
             Some(hash) => match scanned_by_canonical.get(alias.canonical.as_path()) {
                 Some(target_stat) => target_stat.content_hash != Some(*hash),
-                None => !link_and_chain_intact(),
+                None => {
+                    !link_and_chain_intact()
+                        || stdx::read_gate::read_aliased(&alias.canonical, logical_path)
+                            .ok()
+                            .is_none_or(|bytes| *blake3::hash(&bytes).as_bytes() != *hash)
+                }
             },
             None => {
                 !link_and_chain_intact()
@@ -4504,6 +4509,34 @@ mod tests {
 
         let built = DiagnosticsState::build_resident(root, &[]).unwrap();
         assert!(!built.metadata_recheck_pending);
+
+        // If the colliding non-UTF-8 directory is swapped for different bytes during
+        // bootstrap and restored before baseline verification, comparing the applied hash
+        // against the target bytes still flags `metadata_recheck_pending`.
+        let r = root.canonicalize().unwrap();
+        let u = crate::graph::universe::ScannedUniverse::scan(std::slice::from_ref(&r));
+        let l2 = r.join("Catalogs/L2.xml");
+        let d = r.join(std::ffi::OsStr::from_bytes(b"E\xff"));
+        let saved = r.join("saved");
+        std::fs::rename(&d, &saved).unwrap();
+        std::fs::create_dir(&d).unwrap();
+        std::fs::write(d.join("X.xml"), b"<Other/>").unwrap();
+        let h = HashMap::from([(
+            l2.clone(),
+            *blake3::hash(&stdx::read_gate::read_aliased(&l2, &l2).unwrap()).as_bytes(),
+        )]);
+        std::fs::remove_dir_all(&d).unwrap();
+        std::fs::rename(saved, &d).unwrap();
+        let b = baseline_after_the_build(
+            &u.stats,
+            &u.metadata_alias_links,
+            &[(r.clone(), r)],
+            &h,
+            &h,
+            &HashSet::new(),
+            false,
+        );
+        assert!(b.metadata_recheck_pending);
     }
 
     /// A symlinked metadata descriptor retargeted to a different catalog during bootstrap
