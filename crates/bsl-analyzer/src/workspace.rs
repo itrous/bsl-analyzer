@@ -1217,6 +1217,99 @@ impl GlobalState {
         true
     }
 
+    /// Reconcile deletions that happened during an unobserved loader window: tombstone
+    /// every closed file in `SourceRoot` that is provably absent (`ErrorKind::NotFound`,
+    /// ignoring transient errors such as `PermissionDenied`), and invalidate stale request
+    /// origins for any open document whose backing file disappeared while preserving its
+    /// authoritative editor buffer.
+    pub(crate) fn prune_missing_closed_files(&mut self) -> bool {
+        use base_db::{SourceDatabase, SourceRootId};
+
+        let open_missing: Vec<_> = self
+            .mem_docs
+            .uris()
+            .into_iter()
+            .filter(|uri| {
+                uri.to_file_path().ok().is_some_and(|path| {
+                    std::fs::metadata(&path)
+                        .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+                })
+            })
+            .collect();
+        for uri in &open_missing {
+            self.mem_docs.invalidate_identity(uri);
+        }
+
+        let mut missing: Vec<(FileId, VfsPath)> = Vec::new();
+        let mut seen: HashSet<FileId> = HashSet::new();
+        {
+            let db = self.analysis_host.raw_database();
+            let source_root = db.source_root_input(SourceRootId(0)).root(db);
+            let file_set = source_root.file_set();
+            for file_id in file_set.iter() {
+                if self.open_files.contains(&file_id) || !seen.insert(file_id) {
+                    continue;
+                }
+                let Some(vfs_path) = file_set.path_for_file(&file_id) else { continue };
+                if std::fs::metadata(vfs_path.as_path())
+                    .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+                {
+                    missing.push((file_id, vfs_path.clone()));
+                }
+            }
+        }
+        {
+            let vfs = self.vfs.read();
+            for raw_id in 0..vfs.num_file_ids() {
+                let file_id = FileId(raw_id);
+                if self.open_files.contains(&file_id)
+                    || !vfs.exists(file_id)
+                    || !seen.insert(file_id)
+                {
+                    continue;
+                }
+                let vfs_path = vfs.file_path(file_id);
+                if std::fs::metadata(vfs_path.as_path())
+                    .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+                {
+                    missing.push((file_id, vfs_path.clone()));
+                }
+            }
+        }
+
+        if missing.is_empty() {
+            return !open_missing.is_empty();
+        }
+
+        let mut direct_removals: Vec<ide_host_core::SourceBatchChange> = Vec::new();
+        {
+            let mut vfs = self.vfs.write();
+            for (file_id, vfs_path) in &missing {
+                if vfs.exists(*file_id) {
+                    vfs.set_file_contents(vfs_path.clone(), None);
+                } else {
+                    direct_removals
+                        .push(ide_host_core::SourceBatchChange::Remove { file_id: *file_id });
+                }
+            }
+        }
+
+        self.analysis_host.request_cancellation();
+        if !direct_removals.is_empty() {
+            ide_host_core::apply_source_batch(
+                self.analysis_host.raw_database_mut(),
+                SourceRootId(0),
+                direct_removals,
+            );
+        }
+        self.analysis_host
+            .raw_database_mut()
+            .bump_config_for_paths(missing.iter().map(|(_, p)| p.as_path()));
+        self.supersede_call_hierarchy_index(SourceRootId(0));
+        self.process_changes(false);
+        true
+    }
+
     /// Whether `path` is a parent config the workspace config inherits through
     /// `extends`, under any spelling of its directory.
     pub(crate) fn is_config_extends_path(&self, path: &Path) -> bool {

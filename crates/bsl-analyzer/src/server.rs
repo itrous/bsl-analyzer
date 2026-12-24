@@ -643,6 +643,7 @@ fn run_event_loop(state: &mut GlobalState, receiver: &Receiver<Message>) -> Resu
         flush_paused_watch_only(state)?;
         flush_paused_metadata_substrate(state);
         flush_paused_config_reload(state)?;
+        flush_paused_rescan(state)?;
         flush_paused_view_config(state);
         flush_paused_metadata_rename_completion(state)?;
         flush_paused_metadata_rename_rescan(state)?;
@@ -975,9 +976,14 @@ fn finish_metadata_rename_now(
     if std::mem::take(&mut state.metadata_rename.needs_rescan) {
         if state.project_roots_paused() {
             state.pending_paused_metadata_rename_rescan = true;
-        } else if let Some(root) = state.workspace_root.clone() {
-            state.set_workspace_root(root)?;
-            state.metadata_rename.rescan_version = Some(state.vfs_progress_config_version);
+        } else {
+            if std::mem::take(&mut state.pending_paused_rescan) {
+                state.prune_missing_closed_files();
+            }
+            if let Some(root) = state.workspace_root.clone() {
+                state.set_workspace_root(root)?;
+                state.metadata_rename.rescan_version = Some(state.vfs_progress_config_version);
+            }
         }
     }
     Ok(())
@@ -999,6 +1005,9 @@ pub(crate) fn handle_loader_msg(
 ) -> Result<()> {
     if state.metadata_rename.committing() {
         state.metadata_rename.needs_rescan = true;
+        if matches!(msg, vfs::loader::Message::RescanRequired) {
+            state.pending_paused_rescan = true;
+        }
         return Ok(());
     }
     let mut transaction_scan_finished = false;
@@ -1093,6 +1102,9 @@ pub(crate) fn handle_loader_msg(
                 return Ok(());
             }
             process_removed_recursive(state, paths);
+        }
+        vfs::loader::Message::RescanRequired => {
+            handle_rescan_required(state)?;
         }
     }
     if transaction_scan_finished {
@@ -1401,6 +1413,38 @@ fn flush_paused_config_reload(state: &mut GlobalState) -> Result<()> {
     Ok(())
 }
 
+fn handle_rescan_required(state: &mut GlobalState) -> Result<()> {
+    if state.config_reload_paused() || state.pending_paused_load_finish.is_some() {
+        state.pending_paused_rescan = true;
+        return Ok(());
+    }
+    run_rescan_required(state)
+}
+
+fn flush_paused_rescan(state: &mut GlobalState) -> Result<()> {
+    if !state.pending_paused_rescan
+        || state.config_reload_paused()
+        || state.pending_paused_load_finish.is_some()
+    {
+        return Ok(());
+    }
+    state.pending_paused_rescan = false;
+    run_rescan_required(state)
+}
+
+fn run_rescan_required(state: &mut GlobalState) -> Result<()> {
+    let pruned = state.prune_missing_closed_files();
+    let reloaded = state.reload_project_config();
+    if pruned || reloaded {
+        state.supersede_call_hierarchy_index(base_db::SourceRootId(0));
+        state.reset_workspace_batch();
+        for uri in state.opened_document_uris() {
+            crate::handlers::notification::schedule_diagnostics(state, &uri);
+        }
+    }
+    Ok(())
+}
+
 fn flush_paused_load_finish(state: &mut GlobalState) -> Result<()> {
     if state.pending_paused_load_finish.is_none() || state.project_roots_paused() {
         return Ok(());
@@ -1419,6 +1463,9 @@ fn flush_paused_metadata_rename_rescan(state: &mut GlobalState) -> Result<()> {
         return Ok(());
     }
     state.pending_paused_metadata_rename_rescan = false;
+    if std::mem::take(&mut state.pending_paused_rescan) {
+        state.prune_missing_closed_files();
+    }
     if let Some(root) = state.workspace_root.clone() {
         state.set_workspace_root(root)?;
         state.metadata_rename.rescan_version = Some(state.vfs_progress_config_version);
@@ -1625,6 +1672,7 @@ fn flush_paused_view_config(state: &mut GlobalState) {
 fn paused_work_pending(state: &GlobalState) -> bool {
     !state.pending_paused_watch_only.is_empty()
         || state.pending_paused_config_reload
+        || state.pending_paused_rescan
         || state.pending_paused_view_config
         || state.pending_paused_load_finish.is_some()
         || state.pending_paused_metadata_rename_rescan
@@ -10767,5 +10815,116 @@ include = ["main", "extension:Ext"]
                 "a reload that left the observed names as they were asked the loader for an update"
             );
         }
+    }
+
+    #[test]
+    fn rescan_required_prunes_missing_closed_files_respects_pause_and_reloads_config() {
+        #[derive(Debug, Default)]
+        struct RecordingLoader(Arc<Mutex<Vec<vfs::loader::Config>>>);
+        impl vfs::loader::Handle for RecordingLoader {
+            fn spawn(_sender: vfs::loader::Sender) -> Self
+            where
+                Self: Sized,
+            {
+                unreachable!("injected loader")
+            }
+            fn set_config(&mut self, config: vfs::loader::Config) {
+                self.0.lock().unwrap().push(config);
+            }
+            fn set_watch_only_files(&mut self, _files: Vec<paths::AbsPathBuf>) {}
+            fn invalidate(&mut self, _path: paths::AbsPathBuf) {}
+            fn load_sync(&mut self, _path: &paths::AbsPath) -> Option<Vec<u8>> {
+                None
+            }
+        }
+
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let src = root.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let kept_file = src.join("Kept.bsl");
+        let deleted_file = src.join("Deleted.bsl");
+        let open_file = src.join("Open.bsl");
+        std::fs::write(&kept_file, "Процедура Остался() КонецПроцедуры").unwrap();
+        std::fs::write(&deleted_file, "Процедура Удален() КонецПроцедуры").unwrap();
+        std::fs::write(&open_file, "Процедура Открыт() КонецПроцедуры").unwrap();
+        std::fs::write(root.join("bsl-analyzer.toml"), "[source]\nroot = \"src\"\n").unwrap();
+
+        let configs = Arc::new(Mutex::new(Vec::new()));
+        let (sender, _receiver) = crossbeam_channel::unbounded();
+        let (_loader_tx, loader_receiver) = crossbeam_channel::bounded(4);
+        let mut state = crate::global_state::GlobalState::with_loader(
+            sender,
+            Box::new(RecordingLoader(Arc::clone(&configs))),
+            loader_receiver,
+        );
+        state.init_empty_source_root();
+        state.set_workspace_root(root.clone()).unwrap();
+        assert_eq!(configs.lock().unwrap().len(), 1);
+
+        let load_files = [&kept_file, &deleted_file, &open_file]
+            .into_iter()
+            .map(|p| (paths::AbsPathBuf::assert_utf8(p.clone()), Some(std::fs::read(p).unwrap())))
+            .collect();
+        handle_loader_msg(&mut state, vfs::loader::Message::Loaded { files: load_files }).unwrap();
+        let config_version = state.vfs_progress_config_version;
+        handle_loader_msg(
+            &mut state,
+            vfs::loader::Message::Progress {
+                n_total: 3,
+                n_done: vfs::loader::LoadingProgress::Finished,
+                dir: None,
+                config_version,
+            },
+        )
+        .unwrap();
+
+        // Mark `open_file` as open in the editor with authoritative buffer text.
+        let open_uri = lsp_types::Url::from_file_path(&open_file).unwrap();
+        let open_id = state.vfs.read().file_id(&vfs::VfsPath::new(open_file.clone())).unwrap();
+        state.open_files.insert(open_id);
+        state.mem_docs.insert(open_uri.clone(), "// edited in buffer".to_owned(), 1);
+
+        // Delete both `deleted_file` (closed) and `open_file` (open) while paused.
+        let _pause = stdx::read_gate::pause(&root, std::time::Duration::from_secs(60)).unwrap();
+        std::fs::remove_file(&deleted_file).unwrap();
+        std::fs::remove_file(&open_file).unwrap();
+
+        handle_loader_msg(&mut state, vfs::loader::Message::RescanRequired).unwrap();
+        assert!(state.pending_paused_rescan, "RescanRequired must defer while paused");
+        assert!(paused_work_pending(&state));
+        assert_eq!(
+            configs.lock().unwrap().len(),
+            1,
+            "RescanRequired must not trigger loader reload while paused"
+        );
+        let deleted_id =
+            state.vfs.read().file_id(&vfs::VfsPath::new(deleted_file.clone())).unwrap();
+        assert!(
+            state.vfs.read().exists(deleted_id),
+            "closed file must not be pruned before pause lifts"
+        );
+
+        // Resume and flush: missing closed file is tombstoned, kept file remains, open
+        // buffer stays authoritative, and loader receives a fresh config scan.
+        stdx::read_gate::resume(&root).unwrap();
+        flush_paused_rescan(&mut state).unwrap();
+        assert!(!state.pending_paused_rescan);
+        assert_eq!(
+            configs.lock().unwrap().len(),
+            2,
+            "RescanRequired must trigger a fresh loader config scan after resume"
+        );
+        assert!(
+            !state.vfs.read().exists(deleted_id),
+            "missing closed file must be tombstoned on RescanRequired"
+        );
+        let kept_id = state.vfs.read().file_id(&vfs::VfsPath::new(kept_file)).unwrap();
+        assert!(state.vfs.read().exists(kept_id), "existing closed file must stay in VFS");
+        assert_eq!(
+            state.mem_docs.get(&open_uri).as_deref(),
+            Some("// edited in buffer"),
+            "open document buffer must stay authoritative across RescanRequired"
+        );
     }
 }

@@ -670,6 +670,9 @@ pub struct GlobalState {
     pub(crate) pending_paused_watch_only: Vec<paths::AbsPathBuf>,
     /// A project-config reload (didSave, config-file change) deferred by a source pause.
     pub(crate) pending_paused_config_reload: bool,
+    /// A full workspace rescan requested by the VFS loader (e.g. after a watch recovered
+    /// from an unobserved window) that was deferred because a source pause covers the workspace.
+    pub(crate) pending_paused_rescan: bool,
     /// A shared-view config application skipped by a source pause.
     pub(crate) pending_paused_view_config: bool,
 
@@ -891,6 +894,7 @@ impl GlobalState {
             open_disk_existing: std::collections::HashSet::new(),
             pending_paused_watch_only: Vec::new(),
             pending_paused_config_reload: false,
+            pending_paused_rescan: false,
             pending_paused_view_config: false,
             pending_paused_load_finish: None,
             pending_paused_metadata_rename_rescan: false,
