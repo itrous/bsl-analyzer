@@ -4,7 +4,7 @@ on:
   push:
     tags: ["v*"]
   schedule:
-    - cron: "37 20 * * *"
+    - cron: "0 4 * * *"
 
 concurrency:
   group: ${{ github.event_name == 'schedule' && format('release-nightly-{0}', github.sha) || format('release-push-{0}', github.run_id) }}

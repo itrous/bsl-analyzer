@@ -101,9 +101,9 @@ assert re.search(r"^  push:\n    tags: \[\"v\*\"\]$", on_block.group(1), re.MULT
     "Release must stay triggered by push tags v*"
 assert "branches:" not in on_block.group(1), "push must not trigger on branches"
 assert re.search(
-    r"^  schedule:\n    - cron: ['\"]37 20 \* \* \*['\"]$",
+    r"^  schedule:\n    - cron: ['\"]0 4 \* \* \*['\"]$",
     on_block.group(1), re.MULTILINE,
-), "nightly schedule must be 37 20 * * *"
+), "nightly schedule must be 0 4 * * *"
 concurrency = re.search(r"^concurrency:\n(.*?)(?=^[A-Za-z])", header, re.MULTILINE | re.DOTALL)
 assert concurrency, "workflow has no concurrency group"
 group_line = re.search(r"^  group: (.*)$", concurrency.group(1), re.MULTILINE)
