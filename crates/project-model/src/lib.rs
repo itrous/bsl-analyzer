@@ -373,6 +373,10 @@ pub struct Project {
     /// Cached EDT sibling search parent computed at project load time (zero disk I/O
     /// when queried under locks or during read pauses).
     edt_sibling_search_parent: Option<PathBuf>,
+    /// Exact directories that discovery read or listed to produce the active source roots
+    /// (each active root, any raw pre-`src/`-normalization root, and the exact glob,
+    /// zero-config container, or search ancestor that yielded each accepted root).
+    discovery_dirs: Vec<PathBuf>,
     /// Whether the exclusions removed a root the project would otherwise have had.
     /// Such a project must not fall back to the workspace root as an anonymous source
     /// root: the user narrowed the project, and the fallback would widen it instead.
@@ -428,10 +432,15 @@ pub struct ExternalDiscoverySummary {
     pub omitted_count: usize,
 }
 
+/// Directories that discovery read or listed per node (keyed by canonical path).
+type NodeDiscoveryDirs = std::collections::HashMap<PathBuf, Vec<PathBuf>>;
+
 /// What discovery found at the places a main configuration is expected.
 struct DiscoveredSource {
     configuration: Option<PathBuf>,
     extension: Option<PathBuf>,
+    /// Exact directories traversed or listed to discover `configuration`.
+    discovery_dirs: Vec<PathBuf>,
     /// A configuration was declared or found, and the user excluded it.
     excluded: bool,
 }
@@ -456,6 +465,7 @@ impl Project {
         let DiscoveredSource {
             configuration: mut source_path,
             extension: extension_in_config_location,
+            discovery_dirs: mut base_discovery_dirs,
             excluded: base_excluded,
         } = Self::discover_source_path(&root, &config, &exclusions)?;
         let scoped = bsl_metadata::ScopedFs::new(&exclusions);
@@ -507,7 +517,7 @@ impl Project {
             external_owners.push((resolved_ext, owner));
         }
         let mut candidates_cut = false;
-        let specs = Self::resolve_extension_specs(
+        let (specs, node_discovery_dirs) = Self::resolve_extension_specs(
             &root,
             &config,
             &exclusions,
@@ -533,6 +543,7 @@ impl Project {
                     .any(|spec| spec.kind.is_external() && spec.canonical_path == canonical_anchor)
                 {
                     source_path = None;
+                    base_discovery_dirs.clear();
                 }
             }
         }
@@ -599,6 +610,25 @@ impl Project {
         } else {
             None
         };
+        let sources_cut = base_excluded || candidates_cut || nodes_cut;
+        let mut discovery_dirs = base_discovery_dirs;
+        for node in topology.nodes() {
+            if let Some(dirs) = node_discovery_dirs.get(node.canonical_path()) {
+                discovery_dirs.extend(dirs.iter().cloned());
+            } else {
+                discovery_dirs.push(node.path().to_path_buf());
+            }
+        }
+        if source_path.is_none()
+            && extension_paths.is_empty()
+            && external_paths.is_empty()
+            && !sources_cut
+            && !exclusions.is_excluded_resolved(&root)
+        {
+            discovery_dirs.push(root.clone());
+        }
+        discovery_dirs.sort();
+        discovery_dirs.dedup();
         Ok(Self {
             root,
             config,
@@ -611,7 +641,8 @@ impl Project {
             topology,
             exclusions,
             edt_sibling_search_parent,
-            sources_cut: base_excluded || candidates_cut || nodes_cut,
+            discovery_dirs,
+            sources_cut,
         })
     }
 
@@ -685,6 +716,13 @@ impl Project {
 
     pub fn configuration_path(&self) -> Option<&Path> {
         self.source_path.as_deref()
+    }
+
+    /// Directories that discovery read or listed to produce the active [`Self::source_roots`]:
+    /// each active root itself, any raw pre-`src/`-normalization root, and the exact glob,
+    /// zero-config container, or search ancestor that yielded each accepted root.
+    pub fn discovery_dirs(&self) -> &[PathBuf] {
+        &self.discovery_dirs
     }
 
     /// Re-run main configuration discovery with this project's config and
@@ -1843,9 +1881,10 @@ impl Project {
         config: &ProjectConfig,
         exclusions: &ExcludedPaths,
     ) -> Result<DiscoveredSource, ConfigLoadError> {
-        let found = |path: PathBuf| DiscoveredSource {
+        let found = |path: PathBuf, discovery_dirs: Vec<PathBuf>| DiscoveredSource {
             configuration: Some(path),
             extension: None,
+            discovery_dirs,
             excluded: false,
         };
         // The caller already chose this directory (`analyze -s`). A missing
@@ -1857,10 +1896,12 @@ impl Project {
                 return Ok(DiscoveredSource {
                     configuration: None,
                     extension: None,
+                    discovery_dirs: Vec::new(),
                     excluded: true,
                 });
             }
             return Ok(DiscoveredSource {
+                discovery_dirs: vec![path.clone()],
                 configuration: Some(path),
                 extension: config.anchored_extension.clone(),
                 excluded: false,
@@ -1872,8 +1913,8 @@ impl Project {
         // extension — which is exactly what the standalone advisory reports.
         let mut extension = None;
         if config.configuration_root.is_some() || config.configuration_dependency.is_some() {
-            let path = config
-                .resolve_configuration_path(root)?
+            let (path, raw_path) = config
+                .resolve_configuration_path_with_raw(root)?
                 .expect("configured source resolves to a path");
             // Decided before anything inside is read, and final: the user excluded the
             // configuration they declared, so no other directory is searched in its place.
@@ -1882,6 +1923,7 @@ impl Project {
                 return Ok(DiscoveredSource {
                     configuration: None,
                     extension: None,
+                    discovery_dirs: Vec::new(),
                     excluded: true,
                 });
             }
@@ -1891,7 +1933,11 @@ impl Project {
             // `A/src/Configuration` cannot descend a second time into `A/src/src`.
             if bsl_metadata::source_layout::configuration_descriptor_in(&path, &scoped).is_some() {
                 tracing::info!(?path, "found explicitly configured 1C configuration");
-                return Ok(found(path));
+                let mut dirs = vec![path.clone()];
+                if raw_path != path {
+                    dirs.push(raw_path);
+                }
+                return Ok(found(path, dirs));
             }
             // If an explicitly named root exists on disk but its descriptor was hidden
             // by `[source].exclude` (e.g. `exclude = ["A/src/Configuration"]`), treat it
@@ -1910,6 +1956,7 @@ impl Project {
                 return Ok(DiscoveredSource {
                     configuration: None,
                     extension: None,
+                    discovery_dirs: Vec::new(),
                     excluded: true,
                 });
             }
@@ -1932,7 +1979,12 @@ impl Project {
         match search_configuration(root, 2, exclusions, &mut excluded) {
             SearchOutcome::Configuration(path) => {
                 tracing::info!(?path, "found configuration descriptor by search");
-                return Ok(found(path));
+                let dirs = path
+                    .ancestors()
+                    .take_while(|a| a.starts_with(root))
+                    .map(Path::to_path_buf)
+                    .collect();
+                return Ok(found(path, dirs));
             }
             SearchOutcome::Extension(path) => extension = extension.or(Some(path)),
             SearchOutcome::None => {}
@@ -1953,11 +2005,16 @@ impl Project {
                 continue;
             }
             tracing::info!(?path, pattern, "found configuration using common pattern");
-            return Ok(found(path));
+            return Ok(found(path.clone(), vec![path]));
         }
 
         tracing::debug!(?root, "no 1C configuration found");
-        Ok(DiscoveredSource { configuration: None, extension, excluded })
+        Ok(DiscoveredSource {
+            configuration: None,
+            extension,
+            discovery_dirs: Vec::new(),
+            excluded,
+        })
     }
 
     pub fn extension_paths(&self) -> &[(String, PathBuf)] {
@@ -2060,7 +2117,7 @@ impl Project {
         root: &Path,
         config: &ProjectConfig,
     ) -> Result<Vec<(String, PathBuf)>, TopologyError> {
-        let specs = Self::resolve_extension_specs(
+        let (specs, _) = Self::resolve_extension_specs(
             root,
             config,
             &ExcludedPaths::default(),
@@ -2093,9 +2150,10 @@ impl Project {
         external_discovery_rejections: &mut Vec<ExternalDiscoveryRejection>,
         external_owners: &[(PathBuf, ExternalConfigurationOwner)],
         project_default: Option<&Path>,
-    ) -> Result<Vec<ExtensionNodeSpec>, TopologyError> {
+    ) -> Result<(Vec<ExtensionNodeSpec>, NodeDiscoveryDirs), TopologyError> {
+        let mut node_discovery_dirs = NodeDiscoveryDirs::new();
         enum Candidate {
-            Legacy { path: PathBuf, respect_exclusions: bool },
+            Legacy { path: PathBuf, container: Option<PathBuf>, respect_exclusions: bool },
             Structured(StructuredExtensionDecl, PathBuf),
         }
 
@@ -2107,7 +2165,11 @@ impl Project {
                 candidates.extend(
                     Self::auto_discover_extensions(root, project_default, exclusions, cut)
                         .into_iter()
-                        .map(|path| Candidate::Legacy { path, respect_exclusions: true }),
+                        .map(|(path, container)| Candidate::Legacy {
+                            path,
+                            container,
+                            respect_exclusions: true,
+                        }),
                 );
             }
             Some(list) => {
@@ -2118,8 +2180,9 @@ impl Project {
                                 candidates.extend(
                                     expand_extension_glob(root, ext_path_str, exclusions, cut)
                                         .into_iter()
-                                        .map(|path| Candidate::Legacy {
+                                        .map(|(path, container)| Candidate::Legacy {
                                             path,
+                                            container: Some(container),
                                             respect_exclusions: true,
                                         }),
                                 );
@@ -2129,6 +2192,7 @@ impl Project {
                                 // and exclusions prune the built graph via `retain`.
                                 candidates.push(Candidate::Legacy {
                                     path: root.join(ext_path_str),
+                                    container: None,
                                     respect_exclusions: false,
                                 });
                             }
@@ -2157,7 +2221,7 @@ impl Project {
             std::collections::HashSet::new();
         for candidate in candidates {
             match candidate {
-                Candidate::Legacy { path: raw_path, respect_exclusions } => {
+                Candidate::Legacy { path: raw_path, container, respect_exclusions } => {
                     let raw_canonical =
                         std::fs::canonicalize(&raw_path).unwrap_or_else(|_| raw_path.clone());
                     if skipped.contains(&(raw_canonical.clone(), respect_exclusions)) {
@@ -2184,6 +2248,14 @@ impl Project {
                     if seen.contains_key(&canonical) {
                         continue;
                     }
+                    let mut dirs = vec![path.clone()];
+                    if raw_path != path {
+                        dirs.push(raw_path);
+                    }
+                    if let Some(container) = container {
+                        dirs.push(container);
+                    }
+                    node_discovery_dirs.insert(canonical.clone(), dirs);
                     seen.insert(canonical.clone(), specs.len());
                     specs.push(ExtensionNodeSpec {
                         kind: NodeKind::Extension,
@@ -2195,22 +2267,22 @@ impl Project {
                         scope: None,
                     });
                 }
-                Candidate::Structured(structured, path) => {
-                    if !path.exists() {
+                Candidate::Structured(structured, raw_path) => {
+                    if !raw_path.exists() {
                         return Err(TopologyError::StructuredPathMissing {
                             name: structured.name,
-                            path,
+                            path: raw_path,
                         });
                     }
                     let Some((path, _)) =
                         bsl_metadata::source_layout::resolve_explicit_configuration_root(
-                            &path,
+                            &raw_path,
                             &bsl_conventions::RealFs,
                         )
                     else {
                         return Err(TopologyError::StructuredNotAnExtension {
                             name: structured.name,
-                            path,
+                            path: raw_path,
                         });
                     };
                     let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
@@ -2226,6 +2298,11 @@ impl Project {
                         path = %path.display(),
                         "resolved extension"
                     );
+                    let mut dirs = vec![path.clone()];
+                    if raw_path != path {
+                        dirs.push(raw_path);
+                    }
+                    node_discovery_dirs.insert(canonical.clone(), dirs);
                     seen.insert(canonical.clone(), specs.len());
                     specs.push(ExtensionNodeSpec {
                         kind: NodeKind::Extension,
@@ -2248,15 +2325,17 @@ impl Project {
         // and enters with a unique name so that it is indistinguishable from a
         // declared one afterwards.
         match &config.externals {
-            None => Self::discover_externals(
-                root,
-                project_default,
-                exclusions,
-                cut,
-                &mut specs,
-                &mut seen,
-                external_discovery_rejections,
-            ),
+            None => {
+                node_discovery_dirs.extend(Self::discover_externals(
+                    root,
+                    project_default,
+                    exclusions,
+                    cut,
+                    &mut specs,
+                    &mut seen,
+                    external_discovery_rejections,
+                ));
+            }
             Some(list) => Self::declare_externals(
                 root,
                 list,
@@ -2264,9 +2343,10 @@ impl Project {
                 project_default,
                 &mut specs,
                 &mut seen,
+                &mut node_discovery_dirs,
             )?,
         }
-        Ok(specs)
+        Ok((specs, node_discovery_dirs))
     }
 
     fn declare_externals(
@@ -2276,6 +2356,7 @@ impl Project {
         project_default: Option<&Path>,
         specs: &mut Vec<ExtensionNodeSpec>,
         seen: &mut std::collections::HashMap<PathBuf, usize>,
+        node_discovery_dirs: &mut NodeDiscoveryDirs,
     ) -> Result<(), TopologyError> {
         // A name is ambiguous within one owner. Only distinct explicit owners
         // establish that two same-named exports belong to different scopes.
@@ -2349,6 +2430,11 @@ impl Project {
                 decl.depends_on.clone()
             };
             tracing::info!(name = %decl.name, path = %path.display(), ?kind, "resolved external");
+            let mut dirs = vec![path.clone()];
+            if raw_path != path {
+                dirs.push(raw_path);
+            }
+            node_discovery_dirs.insert(canonical.clone(), dirs);
             seen.insert(canonical.clone(), specs.len());
             specs.push(ExtensionNodeSpec {
                 kind: NodeKind::External(kind),
@@ -2378,7 +2464,8 @@ impl Project {
         specs: &mut Vec<ExtensionNodeSpec>,
         seen: &mut std::collections::HashMap<PathBuf, usize>,
         rejections: &mut Vec<ExternalDiscoveryRejection>,
-    ) {
+    ) -> NodeDiscoveryDirs {
+        let mut node_discovery_dirs = NodeDiscoveryDirs::new();
         let mut taken_names: std::collections::HashMap<String, usize> = specs
             .iter()
             .enumerate()
@@ -2387,7 +2474,9 @@ impl Project {
         let mut seen_objects: std::collections::HashMap<(ExternalObjectKind, String), usize> =
             std::collections::HashMap::new();
         let scoped = bsl_metadata::ScopedFs::new(exclusions);
-        for candidate in Self::auto_discover_externals(root, base_config_path, exclusions, cut) {
+        for (candidate, container) in
+            Self::auto_discover_externals(root, base_config_path, exclusions, cut)
+        {
             let (path, kind, object) = match classify_external_root(&candidate, &scoped) {
                 Ok(classified) => classified,
                 Err(problem) => {
@@ -2454,6 +2543,14 @@ impl Project {
                 continue;
             }
             tracing::info!(name = %name, path = %path.display(), ?kind, "discovered external");
+            let mut dirs = vec![path.clone()];
+            if candidate != path {
+                dirs.push(candidate);
+            }
+            if let Some(container) = container {
+                dirs.push(container);
+            }
+            node_discovery_dirs.insert(canonical.clone(), dirs);
             taken_names.insert(folded_name, specs.len());
             seen_objects.insert(object_key, specs.len());
             seen.insert(canonical.clone(), specs.len());
@@ -2467,6 +2564,7 @@ impl Project {
                 scope: None,
             });
         }
+        node_discovery_dirs
     }
 
     /// The conventional containers of external objects. Two families, both
@@ -2486,7 +2584,7 @@ impl Project {
         base_config_path: Option<&Path>,
         exclusions: &ExcludedPaths,
         cut: &mut bool,
-    ) -> Vec<PathBuf> {
+    ) -> Vec<(PathBuf, Option<PathBuf>)> {
         let mut found = Vec::new();
         for family in [["src/epf", "epf"], ["src/erf", "erf"]] {
             if let Some(parent) = family.into_iter().find(|parent| root.join(parent).is_dir()) {
@@ -2510,7 +2608,9 @@ impl Project {
                     count = candidates.len(),
                     "auto-discovered external candidates"
                 );
-                found.extend(candidates);
+                found.extend(
+                    candidates.into_iter().map(|(path, container)| (path, Some(container))),
+                );
             }
         }
         let scoped = bsl_metadata::ScopedFs::new(exclusions);
@@ -2571,7 +2671,7 @@ impl Project {
                             && std::fs::canonicalize(&desc)
                                 .is_ok_and(|c| c.starts_with(&root_canonical))
                         {
-                            found.push(candidate);
+                            found.push((candidate, Some(search_parent.clone())));
                         }
                     } else if !exclusions.is_empty()
                         && has_excluded_external_export(&candidate, exclusions)
@@ -2584,7 +2684,7 @@ impl Project {
         if found.is_empty() {
             if !exclusions.is_excluded_resolved(root) {
                 match classify_external_root(root, &scoped) {
-                    Ok(_) => found.push(root.to_path_buf()),
+                    Ok(_) => found.push((root.to_path_buf(), None)),
                     Err(problem) if !exclusions.is_empty() => {
                         let excluded_hidden = has_excluded_external_export(root, exclusions)
                             || matches!(
@@ -2603,8 +2703,8 @@ impl Project {
                 *cut = true;
             }
         }
-        found.sort();
-        found.dedup();
+        found.sort_by(|a, b| a.0.cmp(&b.0));
+        found.dedup_by(|a, b| a.0 == b.0);
         found
     }
 
@@ -2652,12 +2752,15 @@ impl Project {
         base_config_path: Option<&Path>,
         exclusions: &ExcludedPaths,
         cut: &mut bool,
-    ) -> Vec<PathBuf> {
+    ) -> Vec<(PathBuf, Option<PathBuf>)> {
         for parent in ["src/cfe", "cfe", "Расширения"] {
             if root.join(parent).is_dir() {
                 let found = expand_extension_glob(root, &format!("{parent}/*"), exclusions, cut);
                 tracing::info!(parent, count = found.len(), "auto-discovered extension candidates");
-                return found;
+                return found
+                    .into_iter()
+                    .map(|(path, container)| (path, Some(container)))
+                    .collect();
             }
         }
         let Some((search_parent, root_canonical, base_canonical, base_project_name)) =
@@ -2716,11 +2819,11 @@ impl Project {
                     continue;
                 }
                 if configuration_kind_in(&resolved, &scoped) == ConfigurationKind::Extension {
-                    found.push(candidate);
+                    found.push((candidate, Some(search_parent.clone())));
                 }
             }
         }
-        found.sort();
+        found.sort_by(|a, b| a.0.cmp(&b.0));
         if !found.is_empty() {
             tracing::info!(
                 base_project = %base_project_name,
@@ -2976,7 +3079,7 @@ fn expand_extension_glob(
     pattern: &str,
     exclusions: &ExcludedPaths,
     cut: &mut bool,
-) -> Vec<PathBuf> {
+) -> Vec<(PathBuf, PathBuf)> {
     let normalized = pattern.replace('\\', "/");
     let (parent_rel, name_pattern) = match normalized.rsplit_once('/') {
         Some((parent, name)) => (parent, name),
@@ -3020,7 +3123,7 @@ fn expand_extension_glob(
         })
         .collect();
     matched.sort();
-    matched
+    matched.into_iter().map(|path| (path, parent_dir.clone())).collect()
 }
 
 /// Whether `dir` names a root by its own marker file: `Configuration.xml` inside it,
@@ -4749,59 +4852,63 @@ impl ProjectConfig {
         .map_err(|error| self.config_error(format!("source.exclude_globs {error}")))
     }
 
+    fn resolve_configuration_path_with_raw(
+        &self,
+        project_root: &Path,
+    ) -> Result<Option<(PathBuf, PathBuf)>, ConfigLoadError> {
+        self.validate_configuration_source()?;
+        let raw = if let Some(root) = self.configuration_root.as_deref() {
+            project_root.join(root)
+        } else if let Some(configuration) = self.configuration_dependency.as_ref() {
+            let env_file = self
+                .config_file_path
+                .as_deref()
+                .and_then(Path::parent)
+                .unwrap_or(project_root)
+                .join(".env");
+            let shared_root = match env::var_os(SHARED_CONFIGURATIONS_ROOT_ENV) {
+                Some(value) if !value.is_empty() => PathBuf::from(value),
+                _ => dotenv_value(&env_file, SHARED_CONFIGURATIONS_ROOT_ENV)
+                    .map_err(|message| self.config_error(message))?
+                    .filter(|value| !value.trim().is_empty())
+                    .map(PathBuf::from)
+                    .ok_or_else(|| {
+                        self.config_error(format!(
+                            "source.configuration.id={:?} requires {SHARED_CONFIGURATIONS_ROOT_ENV}; set it in the process environment or {}",
+                            configuration.id,
+                            env_file.display()
+                        ))
+                    })?,
+            };
+            // Anchored to the project exactly like `[source].root` is: an absolute
+            // value passes through `join` untouched, while a relative one — the natural
+            // way to point at a store next to the checkout — stops depending on the
+            // process working directory. Every consumer of a source root demands an
+            // absolute path, and the LSP aborts on anything else.
+            let shared_root = project_root.join(shared_root);
+            let mut resolved = shared_root.join(&configuration.id);
+            if let Some(version) = configuration.version.as_deref() {
+                resolved.push(version);
+            }
+            resolved
+        } else {
+            return Ok(None);
+        };
+        let normalized = bsl_metadata::source_layout::resolve_explicit_configuration_root(
+            &raw,
+            &bsl_conventions::RealFs,
+        )
+        .map_or_else(|| raw.clone(), |(resolved, _)| resolved);
+        Ok(Some((normalized, raw)))
+    }
+
     pub fn resolve_configuration_path(
         &self,
         project_root: &Path,
     ) -> Result<Option<PathBuf>, ConfigLoadError> {
-        self.validate_configuration_source()?;
-        if let Some(root) = self.configuration_root.as_deref() {
-            let raw = project_root.join(root);
-            let normalized = bsl_metadata::source_layout::resolve_explicit_configuration_root(
-                &raw,
-                &bsl_conventions::RealFs,
-            )
-            .map_or(raw, |(resolved, _)| resolved);
-            return Ok(Some(normalized));
-        }
-        let Some(configuration) = self.configuration_dependency.as_ref() else {
-            return Ok(None);
-        };
-        let env_file = self
-            .config_file_path
-            .as_deref()
-            .and_then(Path::parent)
-            .unwrap_or(project_root)
-            .join(".env");
-        let shared_root = match env::var_os(SHARED_CONFIGURATIONS_ROOT_ENV) {
-            Some(value) if !value.is_empty() => PathBuf::from(value),
-            _ => dotenv_value(&env_file, SHARED_CONFIGURATIONS_ROOT_ENV)
-                .map_err(|message| self.config_error(message))?
-                .filter(|value| !value.trim().is_empty())
-                .map(PathBuf::from)
-                .ok_or_else(|| {
-                    self.config_error(format!(
-                        "source.configuration.id={:?} requires {SHARED_CONFIGURATIONS_ROOT_ENV}; set it in the process environment or {}",
-                        configuration.id,
-                        env_file.display()
-                    ))
-                })?,
-        };
-        // Anchored to the project exactly like `[source].root` is: an absolute
-        // value passes through `join` untouched, while a relative one — the natural
-        // way to point at a store next to the checkout — stops depending on the
-        // process working directory. Every consumer of a source root demands an
-        // absolute path, and the LSP aborts on anything else.
-        let shared_root = project_root.join(shared_root);
-        let mut resolved = shared_root.join(&configuration.id);
-        if let Some(version) = configuration.version.as_deref() {
-            resolved.push(version);
-        }
-        let normalized = bsl_metadata::source_layout::resolve_explicit_configuration_root(
-            &resolved,
-            &bsl_conventions::RealFs,
-        )
-        .map_or(resolved, |(path, _)| path);
-        Ok(Some(normalized))
+        Ok(self
+            .resolve_configuration_path_with_raw(project_root)?
+            .map(|(normalized, _)| normalized))
     }
 
     pub fn diagnostics_baseline_path(&self, project_root: &Path) -> Option<PathBuf> {
