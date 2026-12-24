@@ -871,6 +871,7 @@ fn edt_external_data_processor_resolves_object_module_and_form_context() {
     let extra_col = ru_root.join("src/ExternalDataProcessors/Инструмент/ObjectModule.bsl");
     std::fs::create_dir_all(extra_col.parent().unwrap()).unwrap();
     std::fs::write(&extra_col, "").unwrap();
+    #[cfg_attr(not(unix), allow(unused_mut))] // Mutated only by the symlink case below.
     let (mut ru_host, _, ru_ids) = host(
         &ru_project,
         &[(ru_obj_bsl, obj_code), (ru_form_bsl, form_code), (stale_designer, ""), (extra_col, "")],
