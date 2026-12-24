@@ -284,7 +284,7 @@ struct BuildBaseline {
 /// row visible to deletion detection.
 fn baseline_after_the_build(
     scanned: &[crate::graph::scan::FileStat],
-    metadata_aliases: &[(String, String, Option<crate::graph::content_hash::StatIdentity>)],
+    metadata_aliases: &[(PathBuf, String, Option<crate::graph::content_hash::StatIdentity>)],
     scan_roots: &[(PathBuf, PathBuf)],
     applied_hashes: &HashMap<PathBuf, [u8; 32]>,
     metadata_hashes: &HashMap<PathBuf, [u8; 32]>,
@@ -369,14 +369,13 @@ fn baseline_after_the_build(
 
     // Logical metadata symlink aliases share a canonical target in `scanned`. When
     // bootstrap read the alias with different bytes, failed to read it, or the symlink
-    // itself disappeared or changed identity between scan and baseline check, schedule a
-    // clean metadata recheck without mutating `metadata_targets` or `stats`. Permanent
-    // untouched symlinks outside bootstrap discovery keep their link identity and cause
-    // no false recheck.
-    for (logical, target_canonical, scan_link_stat) in metadata_aliases {
-        let logical_path = Path::new(logical);
+    // itself or its resolution chain changed/broke between scan and baseline check,
+    // schedule a clean metadata recheck without mutating `metadata_targets` or `stats`.
+    // Permanent untouched symlinks outside bootstrap discovery keep both their link
+    // identity and their resolved target identity and cause no false recheck.
+    for (logical_path, target_canonical, scan_link_stat) in metadata_aliases {
         let canonical_root_logical = logical_under_canonical_root(logical_path, scan_roots);
-        covered_metadata_paths.insert(logical_path.to_path_buf());
+        covered_metadata_paths.insert(logical_path.clone());
         covered_metadata_paths.insert(canonical_root_logical.clone());
         let Some(target_stat) = scanned_by_canonical.get(target_canonical.as_str()) else {
             continue;
@@ -391,7 +390,10 @@ fn baseline_after_the_build(
                     std::fs::symlink_metadata(logical_path)
                         .is_ok_and(|now| StatIdentity::of(&now) == expected)
                 });
+                let chain_intact = std::fs::metadata(logical_path)
+                    .is_ok_and(|now| StatIdentity::of(&now) == target_stat.stat);
                 !link_untouched
+                    || !chain_intact
                     || unread.contains(&canonical_root_logical)
                     || unread.contains(logical_path)
             }
@@ -1977,20 +1979,6 @@ impl DiagnosticsState {
         // sit in the resident forever, invisible to every later drift scan,
         // because the baseline never contained it).
         let universe = crate::graph::universe::ScannedUniverse::scan_project(&snapshot);
-        let metadata_aliases: Vec<(
-            String,
-            String,
-            Option<crate::graph::content_hash::StatIdentity>,
-        )> = universe
-            .metadata_targets
-            .iter()
-            .map(|(logical, target)| {
-                let link_stat = std::fs::symlink_metadata(logical)
-                    .ok()
-                    .map(|meta| crate::graph::content_hash::StatIdentity::of(&meta));
-                (logical.clone(), target.clone(), link_stat)
-            })
-            .collect();
         #[cfg(test)]
         if let Some(hook) = BUILD_SCANNED_HOOK.with(|hook| hook.borrow_mut().take()) {
             hook();
@@ -2114,7 +2102,7 @@ impl DiagnosticsState {
         let BuildBaseline { stats, disowned_paths, metadata_recheck_pending } =
             baseline_after_the_build(
                 &universe.stats,
-                &metadata_aliases,
+                &universe.metadata_alias_links,
                 &scan_root_pairs,
                 &applied_hashes,
                 &metadata_hashes,
@@ -4444,6 +4432,60 @@ mod tests {
             )),
             (false, false)
         );
+    }
+
+    /// Breaking an intermediate symlink in a `Configuration.xml -> current -> A.xml` chain
+    /// during the build and restoring it before the first poll must still schedule a clean
+    /// metadata recheck so `Configuration.xml` settings converge to `A.xml`.
+    #[cfg(unix)]
+    #[test]
+    fn chained_symlink_configuration_xml_broken_during_build_reapplies_settings() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        sample_workspace(root);
+        let cfg = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><MetaDataObject xmlns=\"http://v8.1c.ru/8.3/MDClasses\"><Configuration><Properties><Name>Test</Name><DefaultRunMode>OrdinaryApplication</DefaultRunMode></Properties></Configuration></MetaDataObject>";
+        crate::diagnostics_state::test_support::write(root, "A.xml", cfg);
+        let mid = root.join("current");
+        std::os::unix::fs::symlink("A.xml", &mid).unwrap();
+        std::os::unix::fs::symlink("current", root.join("Configuration.xml")).unwrap();
+
+        let mid_hook = mid.clone();
+        let state = polled_after_an_edit_undone_during_the_build(root, move |on| {
+            if on {
+                std::fs::remove_file(&mid_hook).unwrap();
+            } else {
+                std::os::unix::fs::symlink("A.xml", &mid_hook).unwrap();
+            }
+        });
+        assert_eq!(
+            read_now(&state, |r| (
+                r.db().env_options().ordinary_app_support,
+                r.config().ordinary_app_support
+            )),
+            (true, true)
+        );
+    }
+
+    /// An untouched non-UTF-8 symlink outside bootstrap discovery (such as `Extra\xff/Ext/Form.bin`)
+    /// must keep its original `PathBuf` when checking link identity and not trigger a false recheck.
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_untouched_metadata_alias_does_not_trigger_recheck() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        sample_workspace(root);
+        let target = root.join("Other/Ext/Form.bin");
+        let link = root.join(std::ffi::OsStr::from_bytes(b"Extra\xff/Ext/Form.bin"));
+        for p in [&target, &link] {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        }
+        std::fs::write(&target, b"bin").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let built = DiagnosticsState::build_resident(root, &[]).unwrap();
+        assert!(!built.metadata_recheck_pending);
     }
 
     /// A symlinked metadata descriptor retargeted to a different catalog during bootstrap

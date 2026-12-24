@@ -1673,7 +1673,20 @@ impl DiagnosticsState {
                     for (key, fingerprint) in read_past_scan {
                         build_disowned_paths.remove(&key);
                         if let Some(target) = scan.metadata_targets.get(&key) {
-                            if fingerprint != new_fp.get(target.as_str()).copied() {
+                            let matches_target = new_fp.get(target.as_str()).copied()
+                                == fingerprint
+                                || (project_model::file_role::is_form_sidecar_path(Path::new(
+                                    &key,
+                                )) && scan
+                                    .stats
+                                    .iter()
+                                    .find(|s| s.path == *target)
+                                    .is_some_and(|stat| {
+                                        let mut alt = stat.clone();
+                                        alt.sidecar_stale = !stat.sidecar_stale;
+                                        Some(alt.fingerprint()) == fingerprint
+                                    }));
+                            if !matches_target {
                                 *metadata_recheck_pending = true;
                             }
                             continue;
@@ -7718,5 +7731,38 @@ mod tests {
             ),
             (true, true)
         );
+    }
+
+    /// Adding a symlinked `Form.json` whose sibling `Form.bin` has a different `sidecar_stale`
+    /// flag than the canonical target's sibling must not falsely leave `metadata_recheck_pending`
+    /// set after a clean poll.
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_form_json_with_different_sidecar_staleness_is_not_treated_as_race() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        sample_workspace(root);
+        let form_a = root.join("CommonForms/A/Ext/Form/Form.json");
+        let bin_b = root.join("CommonForms/B/Ext/Form.bin");
+        write(root, "CommonForms/A/Ext/Form/Form.json", "{}");
+        write(root, "CommonForms/B/Ext/Form.bin", "bin");
+        let t_json = std::time::UNIX_EPOCH + Duration::from_secs(100);
+        let t_bin = std::time::UNIX_EPOCH + Duration::from_secs(200);
+        fs::OpenOptions::new().write(true).open(&form_a).unwrap().set_modified(t_json).unwrap();
+        fs::OpenOptions::new().write(true).open(&bin_b).unwrap().set_modified(t_bin).unwrap();
+
+        let mut state = DiagnosticsState::for_workspace(root.to_path_buf());
+        state.drift_interval = Duration::ZERO;
+        state.ensure_loading();
+        wait_ready(&state);
+
+        let form_b = root.join("CommonForms/B/Ext/Form/Form.json");
+        fs::create_dir_all(form_b.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&form_a, &form_b).unwrap();
+        state.poll_drift();
+
+        let inner = lock_inner(&state.inner);
+        assert!(!inner.metadata_recheck_pending);
+        assert!(!compute_freshness(&inner, None, false).stale);
     }
 }

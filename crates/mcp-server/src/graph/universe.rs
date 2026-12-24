@@ -96,6 +96,8 @@ pub(crate) struct ScannedUniverse {
     /// needs the walked alias when a symlink target lies outside the registered roots.
     walked_by_canonical: HashMap<PathBuf, PathBuf>,
     pub(crate) metadata_targets: HashMap<String, String>,
+    pub(crate) metadata_alias_links:
+        Vec<(PathBuf, String, Option<super::content_hash::StatIdentity>)>,
     verdict: ScanVerdict,
     /// How many files this walk read rather than reusing a remembered hash.
     pub(crate) hashed_files: usize,
@@ -134,6 +136,7 @@ impl ScannedUniverse {
         let walked_by_canonical =
             stats.iter().map(|stat| (stat.canonical.clone(), stat.walked.clone())).collect();
         let metadata_targets = metadata_targets(&set);
+        let metadata_alias_links = metadata_alias_links(&set);
         // The content pass is part of the same walk's authority. A listed
         // file that could not be hashed must keep the snapshot dirty; it is
         // never equivalent to an empty or deleted input.
@@ -142,6 +145,7 @@ impl ScannedUniverse {
             stats,
             walked_by_canonical,
             metadata_targets,
+            metadata_alias_links,
             verdict: ScanVerdict::of(&set).with_content_unreadable(unreadable),
             hashed_files: hashed,
         };
@@ -222,6 +226,21 @@ pub(super) fn metadata_targets(set: &SourceSet) -> HashMap<String, String> {
                 file.walked.to_string_lossy().into_owned(),
                 file.canonical.to_string_lossy().into_owned(),
             )
+        })
+        .collect()
+}
+
+fn metadata_alias_links(
+    set: &SourceSet,
+) -> Vec<(PathBuf, String, Option<super::content_hash::StatIdentity>)> {
+    set.files
+        .iter()
+        .filter(|file| is_metadata_alias(&file.walked, &file.canonical))
+        .map(|file| {
+            let link_stat = std::fs::symlink_metadata(&file.walked)
+                .ok()
+                .map(|meta| super::content_hash::StatIdentity::of(&meta));
+            (file.walked.clone(), file.canonical.to_string_lossy().into_owned(), link_stat)
         })
         .collect()
 }
