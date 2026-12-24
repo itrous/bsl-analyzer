@@ -751,28 +751,17 @@ pub fn application_module_candidate(
     (root.join(dir).join(file_name), MODES)
 }
 
-/// Candidate path and segment match modes for a [`crate::read_object::ReadObject`]
-/// in a specific storage format (`<Collection>/<Name>.xml` for Designer,
+/// Descriptor of a [`crate::read_object::ReadObject`] relative to a config root, in a
+/// specific storage format (`<Collection>/<Name>.xml` for Designer,
 /// `<Collection>/<Name>/<Name>.mdo` for EDT).
-pub fn read_object_candidate(
-    root: &Path,
-    format: SourceFormat,
-    collection: &str,
-    name: &str,
-) -> (PathBuf, &'static [SegmentMatch]) {
-    const DESIGNER_MODES: &[SegmentMatch] = &[SegmentMatch::Ci, SegmentMatch::Ci];
-    const EDT_MODES: &[SegmentMatch] = &[SegmentMatch::Ci, SegmentMatch::Ci, SegmentMatch::Ci];
+pub fn read_object_candidate(format: SourceFormat, collection: &str, name: &str) -> String {
     match format {
-        SourceFormat::Designer => (
-            root.join(collection).join(format!("{name}.{}", bsl_conventions::XML_EXTENSION)),
-            DESIGNER_MODES,
-        ),
-        SourceFormat::Edt => (
-            root.join(collection)
-                .join(name)
-                .join(format!("{name}.{}", bsl_conventions::MDO_EXTENSION)),
-            EDT_MODES,
-        ),
+        SourceFormat::Designer => {
+            format!("{collection}/{name}.{}", bsl_conventions::XML_EXTENSION)
+        }
+        SourceFormat::Edt => {
+            format!("{collection}/{name}/{name}.{}", bsl_conventions::MDO_EXTENSION)
+        }
     }
 }
 
@@ -794,29 +783,16 @@ pub fn matches_read_object_rel_path(relative: &Path, format: SourceFormat) -> bo
     }
 }
 
-/// Candidate path and segment match modes for a subsystem chain `names`
-/// (e.g. `["Operations", "Rules"]`) in a specific storage format.
-pub fn subsystem_candidate(
-    root: &Path,
-    format: SourceFormat,
-    names: &[&str],
-) -> Option<(PathBuf, Vec<SegmentMatch>)> {
-    let leaf = *names.last()?;
-    let mut path = root.to_path_buf();
-    for seg in names {
-        path.push("Subsystems");
-        path.push(seg);
-    }
-    match format {
-        SourceFormat::Designer => {
-            path.set_extension(bsl_conventions::XML_EXTENSION);
-            Some((path, vec![SegmentMatch::Ci; names.len() * 2]))
-        }
-        SourceFormat::Edt => {
-            let edt = path.join(format!("{leaf}.{}", bsl_conventions::MDO_EXTENSION));
-            Some((edt, vec![SegmentMatch::Ci; names.len() * 2 + 1]))
-        }
-    }
+/// Descriptor of the subsystem chain `names` (e.g. `["Operations", "Rules"]`) relative to a
+/// config root, in a specific storage format.
+pub fn subsystem_candidate(format: SourceFormat, names: &[&str]) -> Option<String> {
+    let leaf = names.last()?;
+    let dir: Vec<String> = names.iter().map(|name| format!("Subsystems/{name}")).collect();
+    let dir = dir.join("/");
+    Some(match format {
+        SourceFormat::Designer => format!("{dir}.{}", bsl_conventions::XML_EXTENSION),
+        SourceFormat::Edt => format!("{dir}/{leaf}.{}", bsl_conventions::MDO_EXTENSION),
+    })
 }
 
 /// Whether any root in `roots` is an EDT configuration root.
