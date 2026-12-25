@@ -59,6 +59,8 @@ pub struct Parser<'a> {
     events: Vec<Event>,
     /// What is being read may still be taken back by [`Parser::attempt`].
     attempting: bool,
+    /// Set by [`Parser::fail_attempt`] when a rule recovers without an error event.
+    attempt_failed: bool,
     iteration_count: usize,
     nesting_depth: u32,
     /// The deepest level at which a rule asked to descend, past the bound or
@@ -105,6 +107,7 @@ impl<'a> Parser<'a> {
             pos: 0,
             events: Vec::new(),
             attempting: false,
+            attempt_failed: false,
             iteration_count: 0,
             nesting_depth: 0,
             deepest_nesting: 0,
@@ -1063,6 +1066,19 @@ impl<'a> Parser<'a> {
         self.nesting_depth -= 1;
     }
 
+    /// Ends the enclosing [`Parser::attempt`] as failed without emitting a
+    /// parse error outside an attempt.
+    ///
+    /// Used where a rule recovers silently so incomplete fragments stay quiet
+    /// at top level, yet an attempt must not accept the truncated construct as
+    /// whole.
+    pub(crate) fn fail_attempt(&mut self) {
+        if self.attempting {
+            self.attempt_failed = true;
+            self.pos = self.end;
+        }
+    }
+
     /// Runs `rule` over the next `len` tokens as if nothing followed them, and
     /// keeps what it read only if it took them all and reported nothing.
     /// Otherwise the parser stands where it stood and the attempt leaves no
@@ -1083,11 +1099,13 @@ impl<'a> Parser<'a> {
 
         let outer_end = std::mem::replace(&mut self.end, pos + len);
         let within_another = std::mem::replace(&mut self.attempting, true);
+        let outer_failed = std::mem::replace(&mut self.attempt_failed, false);
         rule(self);
         let took_all = self.at_end();
+        let failed = std::mem::replace(&mut self.attempt_failed, outer_failed);
         self.attempting = within_another;
         self.end = outer_end;
-        if took_all && !self.has_error_since(checkpoint) {
+        if took_all && !failed && !self.has_error_since(checkpoint) {
             return true;
         }
 
@@ -1482,7 +1500,7 @@ mod attempt_tests {
 
     /// Everything a query rule can move, as the rules after the attempt see it.
     fn state(p: &Parser) -> impl PartialEq + std::fmt::Debug {
-        let read = (p.pos, p.end, p.events.len(), p.attempting);
+        let read = (p.pos, p.end, p.events.len(), p.attempting, p.attempt_failed);
         (read, p.open_group_count(), p.deepest_nesting, p.open_nodes.clone())
     }
 
@@ -1511,9 +1529,18 @@ mod attempt_tests {
         assert!(!complained);
         assert_eq!(state(&p), before);
 
+        let rejected_silently = p.attempt(3, |p| {
+            p.nested(dig);
+            p.fail_attempt();
+            assert!(p.at_end(), "the rest is not read once the attempt is lost");
+        });
+        assert!(!rejected_silently);
+        assert_eq!(state(&p), before);
+
         // A lost attempt inside another costs the outer one nothing.
         let accepted = p.attempt(2, |p| {
             assert!(!p.attempt(1, |p| p.error_custom_no_bump("жалоба")));
+            assert!(!p.attempt(1, |p| p.fail_attempt()));
             assert!(p.attempting);
             dig(p);
             dig(p);

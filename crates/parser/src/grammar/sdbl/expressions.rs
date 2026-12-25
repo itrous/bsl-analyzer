@@ -634,9 +634,7 @@ fn predicate_expr(p: &mut Parser) {
 
     additive_expr(p);
 
-    if p.at(T![KwNot]) {
-        p.bump();
-    }
+    let has_not = p.eat(T![KwNot]);
 
     if p.at(T![KwIn]) {
         p.bump();
@@ -706,6 +704,7 @@ fn predicate_expr(p: &mut Parser) {
         }
 
         if !p.at_keyword("NULL") {
+            p.fail_attempt();
             m.abandon(p);
             return;
         }
@@ -718,6 +717,7 @@ fn predicate_expr(p: &mut Parser) {
         additive_expr(p);
 
         if !p.at(T![KwAnd]) {
+            p.fail_attempt();
             m.complete(p, NodeKind::SdblBetweenExpr);
             return;
         }
@@ -754,6 +754,8 @@ fn predicate_expr(p: &mut Parser) {
                     // it is a fragment, is worse than not reporting it here.
                     if at_property_name(p) {
                         report_missing_name(p, "ожидалось имя объекта после '.'");
+                    } else {
+                        p.fail_attempt();
                     }
                     break;
                 }
@@ -775,6 +777,9 @@ fn predicate_expr(p: &mut Parser) {
         additive_expr(p);
         m.complete(p, NodeKind::SdblComparisonExpr);
     } else {
+        if has_not {
+            p.fail_attempt();
+        }
         m.abandon(p);
     }
 }
@@ -1023,6 +1028,7 @@ fn when_clause(p: &mut Parser) {
     expression(p);
 
     if !p.at_keyword("THEN") && !p.at_keyword("ТОГДА") {
+        p.fail_attempt();
         m.complete(p, NodeKind::SdblWhenClause);
         return;
     }

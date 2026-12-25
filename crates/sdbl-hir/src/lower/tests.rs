@@ -740,6 +740,20 @@ fn joins_in_braces_lower_like_the_same_joins_without_them() {
 }
 
 #[test]
+fn comments_in_braced_join_extension_do_not_change_join_type() {
+    for query in [
+        "ВЫБРАТЬ Т.Код ИЗ Справочник.Товары КАК Т \
+         {ВНУТРЕННЕЕ СОЕДИНЕНИЕ Справочник.Группы КАК Г ПО Г.Ссылка = Т.Группа // Полное наименование\n}",
+        "ВЫБРАТЬ Т.Код ИЗ Справочник.Товары КАК Т \
+         {// Левое примечание\nВНУТРЕННЕЕ СОЕДИНЕНИЕ Справочник.Группы КАК Г ПО Г.Ссылка = Т.Группа}",
+    ] {
+        let plain = query.replace(['{', '}'], "");
+        assert_eq!(lower_query(&plain).joins[0].join_type, JoinType::Inner, "{plain}");
+        assert_eq!(lower_query(query).joins[0].join_type, JoinType::Inner, "{query}");
+    }
+}
+
+#[test]
 fn test_into_clause_russian() {
     let hir = lower_query("ВЫБРАТЬ Поле1 ПОМЕСТИТЬ ВременнаяТаблица ИЗ Справочник.Валюты");
 

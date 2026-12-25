@@ -297,6 +297,8 @@ pub(super) fn selected_fields(p: &mut Parser) {
         // stays quiet: that is a query being typed, not one missing a
         // selection.
         p.error_custom_no_bump("ожидался список полей выборки после 'ВЫБРАТЬ' / 'SELECT'");
+    } else {
+        p.fail_attempt();
     }
 
     m.complete(p, NodeKind::SdblFieldList);
@@ -939,6 +941,7 @@ fn group_by_clause(p: &mut Parser) {
     eat_sdbl_keyword(p, "GROUP", "СГРУППИРОВАТЬ");
 
     if !at_sdbl_keyword(p, "BY", "ПО") {
+        p.fail_attempt();
         m.complete(p, NodeKind::SdblGroupClause);
         return;
     }
@@ -960,6 +963,7 @@ fn order_by_clause(p: &mut Parser) {
     eat_sdbl_keyword(p, "ORDER", "УПОРЯДОЧИТЬ");
 
     if !at_sdbl_keyword(p, "BY", "ПО") {
+        p.fail_attempt();
         m.complete(p, NodeKind::SdblOrderClause);
         return;
     }
@@ -1059,6 +1063,8 @@ fn for_update_clause(p: &mut Parser) {
                 // `для` reads as `ДЛЯ` and whose full stop reads as a dot.
                 if !p.at_end() && !p.at_error() {
                     report_the_component_the_dot_promised(p);
+                } else {
+                    p.fail_attempt();
                 }
                 break;
             }
@@ -1096,6 +1102,7 @@ fn index_by_clause(p: &mut Parser) {
     eat_sdbl_keyword(p, "INDEX", "ИНДЕКСИРОВАТЬ");
 
     if !at_sdbl_keyword(p, "BY", "ПО") {
+        p.fail_attempt();
         m.complete(p, NodeKind::SdblIndexBy);
         return;
     }
@@ -1155,6 +1162,7 @@ fn totals_by_clause(p: &mut Parser) {
     }
 
     if !at_sdbl_keyword(p, "BY", "ПО") {
+        p.fail_attempt();
         m.complete(p, NodeKind::SdblTotalsBy);
         return;
     }
