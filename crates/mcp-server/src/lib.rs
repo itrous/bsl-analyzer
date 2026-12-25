@@ -2728,6 +2728,8 @@ impl McpServer {
                             .map_err(|e| McpError::invalid_params(e, None))?;
                         tools::graph::validate_edge_kinds(&p.edge_kinds)
                             .map_err(|e| McpError::invalid_params(e, None))?;
+                        tools::graph::validate_provenance(&p.provenance)
+                            .map_err(|e| McpError::invalid_params(e, None))?;
                         let max_call_sites = tools::graph::call_site_cap(p.max_call_sites)
                             .map_err(|e| McpError::invalid_params(e, None))?;
                         let neighbors = ide::NeighborsParams {
@@ -2839,7 +2841,7 @@ impl McpServer {
         let diag = self.state.diagnostics().clone();
         diag.ensure_loading();
 
-        let sections = tools::symbol_info::sections_from(&p.include);
+        let sections = tools::symbol_info::sections_from(&p.include)?;
         let locale = tools::symbol_info::locale_from(p.locale.as_deref())?;
         let max_output_tokens =
             p.max_output_tokens.unwrap_or(tools::response::DEFAULT_OUTPUT_BUDGET_TOKENS);
@@ -3344,6 +3346,8 @@ impl McpServer {
             .map_err(|e| McpError::invalid_params(e, None))?;
         let detailed =
             parse_detail(p.detail.as_deref()).map_err(|e| McpError::invalid_params(e, None))?;
+        tools::diagnostics::validate_codes(&p.codes)
+            .map_err(|e| McpError::invalid_params(e, None))?;
         let range = match (p.range_start, p.range_end) {
             (Some(s), Some(e)) => Some((s, e)),
             (Some(s), None) => Some((s, usize::MAX)),
@@ -3449,6 +3453,7 @@ impl McpServer {
         )
         .map_err(invalid)?
         .with_search_hint(matches!(profile, McpProfile::Workspace));
+        tools::diagnostics::validate_codes(&p.codes).map_err(invalid)?;
         let filters = SnippetFilters {
             min_severity: parse_min_severity(p.min_severity.as_deref()).map_err(invalid)?,
             codes: p.codes,
@@ -3544,6 +3549,8 @@ impl McpServer {
         diag.ensure_loading();
 
         let min_severity = parse_min_severity(p.min_severity.as_deref())
+            .map_err(|e| McpError::invalid_params(e, None))?;
+        tools::diagnostics::validate_codes(&p.codes)
             .map_err(|e| McpError::invalid_params(e, None))?;
         let max_output_tokens = p.max_output_tokens;
         let opts = SweepOptions {

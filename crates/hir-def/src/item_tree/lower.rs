@@ -406,6 +406,14 @@ mod tests {
             self.files.disk_drift_count()
         }
 
+        fn note_disk_missing(&self) {
+            self.files.note_disk_missing();
+        }
+
+        fn disk_missing_counter(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
+            self.files.disk_missing_counter()
+        }
+
         fn source_root_input(
             &self,
             source_root_id: base_db::SourceRootId,

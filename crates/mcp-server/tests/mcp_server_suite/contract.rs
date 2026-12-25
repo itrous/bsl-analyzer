@@ -684,3 +684,165 @@ async fn reference_tools_reject_unknown_fields() {
 async fn lite_tools_reject_unknown_fields() {
     assert_unknown_fields_are_rejected(catalog_server(McpProfile::Lite), "lite").await;
 }
+
+/// Enum and filter parameters across `graph`, `symbol_info`, and `diagnostics` must refuse
+/// unrecognized values with JSON-RPC `-32602` instead of silently returning empty results.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn enum_filter_typos_are_rejected_with_invalid_params() {
+    let ws = stdx::test_temp::tempdir().unwrap();
+    let module_dir = ws.path().join("CommonModules/Модуль/Ext");
+    std::fs::create_dir_all(&module_dir).unwrap();
+    std::fs::write(ws.path().join("bsl-analyzer.toml"), "[source]\nroot = \".\"\n").unwrap();
+    std::fs::write(
+        module_dir.join("Module.bsl"),
+        "&НаСервере\nФункция П() Экспорт\n    Возврат 1;\nКонецФункции\n",
+    )
+    .unwrap();
+
+    let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
+    tokio::spawn(serve_stream(workspace_server(&ws), server_io));
+    let client = ().serve(client_io).await.expect("session initialized");
+
+    // Wait for the tiny 1-file graph to finish building so `graph` reaches parameter validation.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let resp = client
+            .call_tool(
+                CallToolRequestParams::new("graph")
+                    .with_arguments(Map::from_iter([("action".to_owned(), json!("overview"))])),
+            )
+            .await
+            .expect("graph overview call");
+        let is_loading = resp
+            .structured_content
+            .as_ref()
+            .is_some_and(|v| v.get("status") == Some(&json!("loading")));
+        if !is_loading {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "1-file graph did not become ready within 30s"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    let cases: &[(&str, &str, Value, &str)] = &[
+        (
+            "graph/callers provenance typo",
+            "graph",
+            json!({"action": "callers", "id": "m", "provenance": ["resolvd"]}),
+            "provenance",
+        ),
+        (
+            "graph/callers edge_kinds typo",
+            "graph",
+            json!({"action": "callers", "id": "m", "edge_kinds": ["cal"]}),
+            "edge_kind",
+        ),
+        (
+            "graph/callers detail typo",
+            "graph",
+            json!({"action": "callers", "id": "m", "detail": "verbose"}),
+            "detail",
+        ),
+        (
+            "graph/neighbors dir typo",
+            "graph",
+            json!({"action": "neighbors", "id": "m", "dir": "sideways"}),
+            "dir",
+        ),
+        (
+            "symbol_info include typo",
+            "symbol_info",
+            json!({"symbol": "Массив", "include": ["signature"]}),
+            "include",
+        ),
+        (
+            "symbol_info locale typo",
+            "symbol_info",
+            json!({"symbol": "Массив", "locale": "de"}),
+            "locale",
+        ),
+        (
+            "diagnostics/file codes typo",
+            "diagnostics",
+            json!({"action": "file", "path": "CommonModules/Модуль/Ext/Module.bsl", "codes": ["SelfAsign"]}),
+            "SelfAsign",
+        ),
+        (
+            "diagnostics/file min_severity typo",
+            "diagnostics",
+            json!({"action": "file", "path": "CommonModules/Модуль/Ext/Module.bsl", "min_severity": "bogus"}),
+            "min_severity",
+        ),
+        (
+            "diagnostics/file detail typo",
+            "diagnostics",
+            json!({"action": "file", "path": "CommonModules/Модуль/Ext/Module.bsl", "detail": "verbose"}),
+            "detail",
+        ),
+        (
+            "diagnostics/snippet codes typo",
+            "diagnostics",
+            json!({"action": "snippet", "code": "А = 1;", "codes": ["SelfAsign"]}),
+            "SelfAsign",
+        ),
+        (
+            "diagnostics/snippet min_severity typo",
+            "diagnostics",
+            json!({"action": "snippet", "code": "А = 1;", "min_severity": "bogus"}),
+            "min_severity",
+        ),
+        (
+            "diagnostics/snippet detail typo",
+            "diagnostics",
+            json!({"action": "snippet", "code": "А = 1;", "detail": "verbose"}),
+            "detail",
+        ),
+        (
+            "diagnostics/workspace codes typo",
+            "diagnostics",
+            json!({"action": "workspace", "codes": ["SelfAsign"]}),
+            "SelfAsign",
+        ),
+        (
+            "diagnostics/workspace min_severity typo",
+            "diagnostics",
+            json!({"action": "workspace", "min_severity": "bogus"}),
+            "min_severity",
+        ),
+    ];
+
+    for (label, tool, arguments, expected_fragment) in cases {
+        let result = client
+            .call_tool(
+                CallToolRequestParams::new((*tool).to_owned())
+                    .with_arguments(arguments.as_object().unwrap().clone()),
+            )
+            .await;
+        match result {
+            Err(ServiceError::McpError(err)) => {
+                assert_eq!(err.code.0, -32602, "{label}: expected -32602, got {err}");
+                assert!(
+                    err.message.contains(expected_fragment),
+                    "{label}: expected error mentioning '{expected_fragment}', got '{}'",
+                    err.message
+                );
+            }
+            other => panic!("{label} must be refused with -32602, got {other:?}"),
+        }
+    }
+
+    // Positive control: `diagnostics catalog` keeps its lookup-table `unknown_codes` contract.
+    let catalog = client
+        .call_tool(CallToolRequestParams::new("diagnostics").with_arguments(
+            json!({"action": "catalog", "codes": ["SelfAsign"]}).as_object().unwrap().clone(),
+        ))
+        .await
+        .expect("diagnostics catalog reports unknown_codes rather than failing");
+    let body = catalog.structured_content.expect("catalog structuredContent");
+    assert_eq!(body["unknown_codes"], json!(["SelfAsign"]));
+
+    client.cancel().await.expect("session closed");
+}

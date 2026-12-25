@@ -472,6 +472,10 @@ impl DiagnosticsResident {
         self.db.analysis()
     }
 
+    pub(super) fn disk_missing_counter(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
+        base_db::SourceDatabase::disk_missing_counter(self.db.analysis().database())
+    }
+
     /// Run `f` while `file_id` reads as `text`, and put the file back afterwards.
     ///
     /// The text is an in-memory overlay on the master handle: nothing touches the disk,
@@ -1602,11 +1606,16 @@ const SWEEP_THREAD_PREFIX: &str = "bsl-diag-fanout-";
 /// Named so a test can tell a dedicated worker from a shared one, and so a stack in a
 /// report names the pool that owns the frame. Sized BELOW the core count: the sweep is a
 /// batch job and must leave a core for the interactive requests it runs beside.
+/// Stack reservation for diagnostics fan-out workers; virtual headroom so deep AST/type
+/// walks on a workspace sweep do not abort on the default 2 MiB stack (#1174).
+const SWEEP_STACK_BYTES: usize = 16 * 1024 * 1024;
+
 fn build_sweep_pool() -> rayon::ThreadPool {
     let threads =
         std::thread::available_parallelism().map(|n| n.get().saturating_sub(1).max(1)).unwrap_or(1);
     rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
+        .stack_size(SWEEP_STACK_BYTES)
         .thread_name(|i| format!("{SWEEP_THREAD_PREFIX}{i}"))
         .build()
         .expect("a rayon pool with an explicit thread count")

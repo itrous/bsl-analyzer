@@ -327,6 +327,12 @@ pub trait SourceDatabase: salsa::Database {
     /// How many disk reads of this database drifted from their revision. See
     /// [`Files::disk_drift_count`].
     fn disk_drift_count(&self) -> u64;
+
+    /// Count a disk read that failed because the file vanished on disk (`NotFound`).
+    fn note_disk_missing(&self);
+
+    /// Shared counter of disk reads that failed with `NotFound`.
+    fn disk_missing_counter(&self) -> Arc<AtomicU64>;
 }
 
 /// Предыдущий разбор открытого файла и текст, из которого он получен —
@@ -400,6 +406,7 @@ pub struct Files {
     parse_snapshots: Arc<DashMap<FileId, ParseSnapshot, BuildHasherDefault<FxHasher>>>,
     parse_counters: Arc<ParseCounters>,
     disk_drifts: Arc<AtomicU64>,
+    disk_missing: Arc<AtomicU64>,
 }
 
 impl Files {
@@ -440,6 +447,14 @@ impl Files {
     /// eviction and every other exclusive access cancel the same way without one.
     pub fn disk_drift_count(&self) -> u64 {
         self.disk_drifts.load(Ordering::SeqCst)
+    }
+
+    pub fn note_disk_missing(&self) {
+        self.disk_missing.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn disk_missing_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.disk_missing)
     }
 
     pub fn count_parse(&self, outcome: ParseOutcome) {
@@ -984,6 +999,14 @@ mod tests {
 
         fn disk_drift_count(&self) -> u64 {
             self.files.disk_drift_count()
+        }
+
+        fn note_disk_missing(&self) {
+            self.files.note_disk_missing();
+        }
+
+        fn disk_missing_counter(&self) -> Arc<AtomicU64> {
+            self.files.disk_missing_counter()
         }
 
         fn source_root_input(&self, source_root_id: SourceRootId) -> SourceRootInput {

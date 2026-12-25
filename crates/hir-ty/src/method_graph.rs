@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::sync::Arc;
 
 use bsl_types::builders::Builders;
@@ -6,6 +7,34 @@ use hir_def::{DefWithBodyId, MethodIdInput};
 
 use crate::db::HirDatabase;
 use crate::infer::{BodyInferenceResult, InferenceContext};
+
+thread_local! {
+    static RETURN_TYPE_INFER_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Cap on nested `infer_method_query` calls when resolving return types across a chain of
+/// un-annotated functions. Beyond this depth, callers degrade conservatively to `Unknown`
+/// (and `open_result = true`) without entering or poisoning the callee's Salsa cell.
+const MAX_RETURN_TYPE_INFER_DEPTH: usize = 64;
+
+pub(crate) fn return_type_depth_exceeded() -> bool {
+    RETURN_TYPE_INFER_DEPTH.with(|depth| depth.get() >= MAX_RETURN_TYPE_INFER_DEPTH)
+}
+
+struct ReturnTypeDepthGuard;
+
+impl ReturnTypeDepthGuard {
+    fn enter() -> Self {
+        RETURN_TYPE_INFER_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
+        Self
+    }
+}
+
+impl Drop for ReturnTypeDepthGuard {
+    fn drop(&mut self) {
+        RETURN_TYPE_INFER_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
 
 // A callee's inferred return type, projected from its single full body inference
 // (`infer_method_query`) rather than a second, throwaway `infer_all`. Holding just
@@ -167,6 +196,7 @@ pub fn infer_method_query<'db>(
     )
     .entered();
 
+    let _depth_guard = ReturnTypeDepthGuard::enter();
     let body = db.method_body_ref(method);
     let mut ctx = InferenceContext::new_for_method(db, method, body);
     ctx.infer_all();
