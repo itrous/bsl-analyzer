@@ -1046,7 +1046,9 @@ fn for_update_clause(p: &mut Parser) {
 
     eat_sdbl_keyword(p, "FOR", "ДЛЯ");
 
-    eat_sdbl_keyword(p, "UPDATE", "ИЗМЕНЕНИЯ");
+    if !eat_sdbl_keyword(p, "UPDATE", "ИЗМЕНЕНИЯ") {
+        p.fail_attempt();
+    }
 
     if super::at_field_name(p) {
         p.bump();
@@ -1162,7 +1164,6 @@ fn totals_by_clause(p: &mut Parser) {
     }
 
     if !at_sdbl_keyword(p, "BY", "ПО") {
-        p.fail_attempt();
         m.complete(p, NodeKind::SdblTotalsBy);
         return;
     }
