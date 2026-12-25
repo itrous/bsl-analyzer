@@ -167,6 +167,7 @@ class Stops(unittest.TestCase):
         self.old["checks"].append(check("rule.X.пример", area="rule"))
         self.new["checks"].append(check("rule.X.пример", "skip", area="rule"))
         self.assertEqual(self.why(), {})
+        self.assertIn("Правила, у которых пропал пример, поэтому они больше не проверяются: 1. X", report.summary(self.new, report.compare(self.new, self.old)))
 
     def test_examples_gone_from_many_rules(self) -> None:
         for r in (self.old, self.new):
@@ -390,6 +391,49 @@ class Gaps(unittest.TestCase):
         code, kept, _ = outcome(rep("1.0.0", check("a"), check("server.start", "fail")), rep("1.1.0", check("a"), check("server.start")))
         self.assertEqual(code, 3)
         self.assertIn("Проверено не всё: Отчёт прошлой версии 1.0.0 неполный", report.summary(kept, None))
+
+
+class SelfCheck(unittest.TestCase):
+    """Сканер не заметил порчу данных или пустую проверку: такому отчёту верить нельзя, чей бы он ни был."""
+
+    IDS = ("scanner.damage", "scanner.effects")
+
+    def blind(self, cid: str, status: str = "fail") -> dict:
+        return check(cid, status, cause="scanner", area="source", actual="порча не замечена")
+
+    def test_failed_in_either_version(self) -> None:
+        for cid in self.IDS:
+            for old, new, want in (("fail", "pass", 3), ("pass", "fail", 3), ("pass", "pass", 0)):
+                with self.subTest(cid, old=old, new=new):
+                    code, kept, _ = outcome(rep("1.0.0", self.blind(cid, old)), *[rep("1.1.0", self.blind(cid, new))] * (2 if new == "fail" else 1))
+                    self.assertEqual((code, report.summary(kept, None).count("\nПроверено не всё: ")), (want, 1 if want else 0))
+
+    def test_is_not_a_regression(self) -> None:
+        """Не прошла только у новой версии: сравнение неполное, но в программе ничего не отвалилось. Удачный повтор снимает и это."""
+        for cid in self.IDS:
+            old, bad, good = rep("1.0.0", self.blind(cid, "pass")), rep("1.1.0", self.blind(cid)), rep("1.1.0", self.blind(cid, "pass"))
+            with self.subTest(cid):
+                code, kept, text = outcome(old, bad, bad)
+                self.assertEqual((code, report.compare(kept, old)["regressed"]), (3, []), "заголовок карты строится по этому списку")
+                self.assertIn("\nПроверено не всё: Не прошла самопроверка сканера: ", text)
+                self.assertIn("отвалилось 0, новые сбои 0", text)
+                self.assertNotIn("  отвалилось  ", text)
+                self.assertEqual(outcome(old, bad, good)[0], 0)
+
+    def test_saved_report_is_replaced(self) -> None:
+        for cid in self.IDS:
+            for again in ([rep("1.0.0", self.blind(cid)), rep("1.0.0", self.blind(cid, "pass"))], [rep("1.0.0", self.blind(cid))] * 2):
+                with self.subTest(cid), tempfile.TemporaryDirectory() as tmp, mock.patch.object(scan, "scan", side_effect=again) as run, mock.patch.object(scan, "save"), \
+                        mock.patch.object(release, "get", return_value=(None, None)):
+                    Path(tmp, "1.0.0").mkdir()
+                    Path(tmp, "1.0.0", "report.json").write_text(json.dumps(rep("1.0.0", self.blind(cid))), encoding="utf-8")
+                    self.assertIs(scan.by_version("1.0.0", mock.Mock(out=Path(tmp), fresh=False)), again[-1])
+                    self.assertEqual(run.call_count, 2)
+
+    def test_reason_is_on_the_map(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            report.html({**rep("1.1.0"), "static": {}, "version_line": "", "platform": "", "date": "", "gaps": ["прошлый выпуск не скачался"]}, None, Path(tmp, "map.html"))
+            self.assertIn('"gaps":["прошлый выпуск не скачался"]', Path(tmp, "map.html").read_text(encoding="utf-8"))
 
 
 class Fields(unittest.TestCase):

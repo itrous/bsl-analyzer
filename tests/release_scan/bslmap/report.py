@@ -33,8 +33,13 @@ def blocked(rep: dict[str, Any]) -> list[str]:
 
 
 def cut(rep: dict[str, Any]) -> list[str]:
-    """Почему отчёт неполный: сервер упал или сломалась сама проверка. Чего в нём нет, того не сравнить."""
-    return [c["title"] for c in rep["checks"] if c["status"] == "fail" and (c["id"] in SERVER or c["cause"] == "scanner-crash" and c["area"] not in QUIET)]
+    """Почему отчёт неполный: упал сервер, сломалась проверка или не прошла самопроверка сканера. Такому отчёту верить нельзя."""
+    return [c["title"] for c in rep["checks"] if c["status"] == "fail" and (c["id"] in SERVER or blind(c) or c["cause"] == "scanner-crash" and c["area"] not in QUIET)]
+
+
+def blind(c: dict[str, Any]) -> bool:
+    """Самопроверка сканера. Её сбой значит, что проверено не всё, а в самой программе ничего не отвалилось."""
+    return c["cause"] == "scanner"
 
 
 def build(lab: Lab, static: dict[str, Any], ws: Path, version: str, version_line: str, seconds: float) -> dict[str, Any]:
@@ -149,10 +154,11 @@ def lost_fields(old: dict[str, Any], new: dict[str, Any]) -> list[dict[str, str]
     return out
 
 
-def lost_rules(new: dict[str, Any], old: dict[str, Any]) -> None:
+def lost_rules(new: dict[str, Any], old: dict[str, Any]) -> list[str]:
     """Правило, которое в прошлой версии ловило свой пример, а теперь молчит, - это сбой, а не «нет проверки».
     Если в описании правила примера больше нет (нет и вызова), сравнивать нечего. Но когда примеры пропали
-    у многих правил сразу, сменилась разметка описаний, и правила остались без проверки."""
+    у многих правил сразу, сменилась разметка описаний, и правила остались без проверки.
+    Возвращает правила, которые остались без примера."""
     was = {c["id"] for c in old["checks"] if c["status"] == "pass" and c["id"].startswith("rule.")}
     gone = set()
     for c in new["checks"]:
@@ -165,16 +171,17 @@ def lost_rules(new: dict[str, Any], old: dict[str, Any]) -> None:
         for c in new["checks"]:
             if c["id"] == "rules.examples":
                 c.update(status="fail", actual=f"в прошлой версии примеры были, а теперь пропали у правил: {len(gone)}")
+    return sorted(i.removeprefix("rule.") for i in gone)
 
 
 def compare(new: dict[str, Any], old: dict[str, Any]) -> dict[str, Any]:
-    lost_rules(new, old)
+    unchecked = lost_rules(new, old)
     a, b = {c["id"]: c for c in old["checks"]}, {c["id"]: c for c in new["checks"]}
     failed = lambda c: c and c["status"] == "fail"  # noqa: E731
     out: dict[str, Any] = {"old": old["version"], "new": new["version"],
-                           "regressed": [i for i, c in b.items() if failed(c) and i in a and a[i]["status"] == "pass"],
-                           "appeared": [i for i, c in b.items() if failed(c) and i not in a],
-                           "fixed": [i for i, c in a.items() if failed(c) and i in b and b[i]["status"] == "pass" and not b[i].get("flaky")]}
+                           "regressed": [i for i, c in b.items() if failed(c) and not blind(c) and i in a and a[i]["status"] == "pass"],
+                           "appeared": [i for i, c in b.items() if failed(c) and not blind(c) and i not in a],
+                           "fixed": [i for i, c in a.items() if failed(c) and not blind(c) and i in b and b[i]["status"] == "pass" and not b[i].get("flaky")]}
     schema = []
     for t in sorted(set(old["schema"]) | set(new["schema"])):
         x, y = old["schema"].get(t), new["schema"].get(t)
@@ -207,7 +214,7 @@ def compare(new: dict[str, Any], old: dict[str, Any]) -> dict[str, Any]:
     brief = lambda c: {k: c.get(k) for k in ("id", "title", "tool", "table")}  # noqa: E731
     eased = {f"{t}.{p}.required" for t, x in old["schema"].items() if t in new["schema"] for p in x["required"] if p not in new["schema"][t]["required"]}
     vanished = [brief(c) for i, c in a.items() if c["status"] == "pass" and c["area"] not in QUIET and i not in b and i not in eased and not named(c)]
-    # Правила без примера не в счёт: для них своя мера в lost_rules.
+    # Правила без примера не в счёт: для них своя мера в lost_rules, а названы они в out["unchecked"].
     skipped = [brief(c) for i, c in b.items() if c["status"] == "skip" and c["area"] not in (*QUIET, "rule") and a.get(i, {}).get("status") == "pass" and not named(c)]
     # от убранного правила пропадают и проверки его примеров: называем только само правило
     rules = tuple(c["id"][: -len("есть")] for c in vanished if re.fullmatch(r"rule\..+\.есть", c["id"]))
@@ -218,7 +225,7 @@ def compare(new: dict[str, Any], old: dict[str, Any]) -> dict[str, Any]:
         if x["answer"] == y["answer"]:
             continue
         answers.append({"tool": y["tool"], "args": y["args"], "old": x["answer"][:2500], "new": y["answer"][:2500], "stand": y["stand"], "delta": delta(x["answer"], y["answer"])})
-    out.update(schema=schema, vanished=vanished, skipped=skipped, fields=lost_fields(old, new), answers=answers)
+    out.update(schema=schema, unchecked=unchecked, vanished=vanished, skipped=skipped, fields=lost_fields(old, new), answers=answers)
     return out
 
 
@@ -271,6 +278,8 @@ def summary(rep: dict[str, Any], diff: dict[str, Any] | None) -> str:
     flaky = [f"{i} ({what})" for i, what in rep.get("unstable", {}).items()] + [c["id"] for c in rep["checks"] if c.get("flaky")]
     if flaky:
         lines.append(f"Нестабильно, прошли только в одном прогоне из двух: {len(flaky)}. {', '.join(flaky[:10])}" + (" …" if len(flaky) > 10 else ""))
+    if diff and diff["unchecked"]:
+        lines.append(f"Правила, у которых пропал пример, поэтому они больше не проверяются: {len(diff['unchecked'])}. {', '.join(diff['unchecked'][:20])}" + (" …" if len(diff["unchecked"]) > 20 else ""))
     lines += [f"Проверено не всё: {text}" for text in rep.get("gaps", ())]
     lines.append("")
     for g in groups(rep, diff):
@@ -329,6 +338,7 @@ def html(rep: dict[str, Any], diff: dict[str, Any] | None, out: Path) -> None:
     data["stands"], data["faults"] = TITLES, FAULTS
     data["sources"], data["groups_of"], data["kinds"] = SOURCES, GROUPS, [[k.en, k.ru] for k in model.KINDS.values()]
     data["areas"], data["groups"], data["diff"], data["verdict"], data["unstable"] = AREAS, groups(rep, diff), diff, rep.get("verdict"), rep.get("unstable")
+    data["gaps"] = rep.get("gaps", [])
     text = json.dumps(data, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/").replace("<!--", "<\\!--").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
     page = (HERE / "template.html").read_text(encoding="utf-8")
     out.write_text(page.replace("/*DATA*/null", text), encoding="utf-8")

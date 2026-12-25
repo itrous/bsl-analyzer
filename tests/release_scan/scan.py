@@ -6,7 +6,7 @@
   python scan.py --binary ./bsl-analyzer-app --source .
 
 Код возврата: 0 - ничего не отвалилось, 1 - отвалилось, 2 - сервер упал,
-3 - ничего не отвалилось, но проверено не всё (прошлый выпуск не скачался), 4 - сбой сканера.
+3 - ничего не отвалилось, но проверено не всё (например, не скачался прошлый выпуск или не прошла самопроверка), 4 - сбой сканера.
 """
 
 from __future__ import annotations
@@ -196,8 +196,8 @@ def main() -> int:
             gaps.append(f"Сравнить не с чем, новые сбои не отличить от прежних. Всего не прошло проверок: {failed}. {exc}")
     diff = report.compare(rep, base) if base else None
     down, broken = stops(rep, base, diff, accept)
-    if down or broken:
-        print(f"Не прошло то, что проходило раньше: {len(down) + len(broken)}. Проверяю ещё раз, чтобы отсеять случайность.", flush=True)
+    if down or broken or report.cut(rep):
+        print(f"Не прошло то, что проходило раньше: {len(down) + len(broken)}." if down or broken else f"Сравнение неполное: {'; '.join(report.cut(rep))}.", "Проверяю ещё раз, чтобы отсеять случайность.", flush=True)
         again = scan(binary, source, version, args.keep)
         down_again = stops(again, base, None, accept)[0]
         if down and not down_again:
@@ -208,9 +208,9 @@ def main() -> int:
             report.confirm(rep, again, base)
         diff = report.compare(rep, base) if base else None
         down, broken = stops(rep, base, diff, accept)
-    gaps += [f"{c['title']}. {c['actual']}" for c in rep["checks"] if c["cause"] in ("scanner", "scanner-crash") and c["status"] == "fail"]
+    gaps += [("Не прошла самопроверка сканера: " if report.blind(c) else "") + f"{c['title']}. {c['actual']}" for c in rep["checks"] if (report.blind(c) or c["cause"] == "scanner-crash") and c["status"] == "fail"]
     if base and report.cut(base):
-        gaps.append(f"Отчёт прошлой версии {base['version']} неполный, часть проверок сравнить не с чем: {'; '.join(report.cut(base))}")
+        gaps.append(f"Отчёт прошлой версии {base['version']} неполный, сравнению с ним верить нельзя. Не прошло: {'; '.join(report.cut(base))}")
     if base and not down and not broken and (same := report.blocked(rep)):  # новый сбой остановил бы выпуск сам
         gaps.append(f"Не прошло и в прошлой версии, поэтому часть проверок ничего не значит: {'; '.join(same)}")
     rep["gaps"] = gaps
