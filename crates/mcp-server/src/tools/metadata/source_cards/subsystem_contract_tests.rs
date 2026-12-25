@@ -55,7 +55,7 @@ fn resident(
     (db, directory)
 }
 
-fn pin(db: &mut ide::RootDatabaseImpl) {
+pub(super) fn pin(db: &mut ide::RootDatabaseImpl) {
     let vfs = TestVfs(std::cell::RefCell::new(vfs::Vfs::default()));
     ide_host_core::bootstrap_metadata_substrate(db, &vfs);
     let source = db.source_root_input(METADATA_SOURCE_ROOT).root(db);

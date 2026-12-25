@@ -1,3 +1,4 @@
+use base_db::SourceDatabase as _;
 use bsl_metadata::Configuration;
 use intern::NormName;
 use rustc_hash::FxHashMap;
@@ -1479,8 +1480,37 @@ fn active_root_format_in_metadata_source(
         .unwrap_or(bsl_metadata::SourceFormat::Designer)
 }
 
+pub(crate) fn active_file_in_root(
+    source_root: &base_db::SourceRoot,
+    path: &Path,
+) -> Option<vfs::FileId> {
+    source_root
+        .file_set()
+        .file_for_path(&vfs::VfsPath::new(path.to_path_buf()))
+        .copied()
+        .filter(|&id| !source_root.is_detached(id))
+}
+
+fn resolve_metadata_file_in_root(
+    db: &crate::RootDatabaseImpl,
+    source: base_db::SourceRootInput,
+    exact_path: PathBuf,
+    fallback: impl FnOnce(&dyn bsl_conventions::DirTree) -> Option<PathBuf>,
+) -> Option<vfs::FileId> {
+    let source_root = source.root(db);
+    if let Some(id) = active_file_in_root(source_root, &exact_path) {
+        return Some(id);
+    }
+    let index = db.metadata_dir_index(source);
+    let tree = SnapshotDirTree { source_root, index: &index, follow_symlink_aliases: false };
+    let path = fallback(&tree)?;
+    tree.active_file(&path)
+}
+
+/// `name` comes from a request rather than from a stored path, so its letter case is free,
+/// as in the name indexes the other kinds are looked up in.
 pub fn resolve_read_object_in_root(
-    db: &dyn base_db::SourceDatabase,
+    db: &crate::RootDatabaseImpl,
     root: &str,
     kind: bsl_metadata::read_object::ReadObjectKind,
     name: &str,
@@ -1491,18 +1521,21 @@ pub fn resolve_read_object_in_root(
     let source = db.try_source_root_input(base_db::METADATA_SOURCE_ROOT)?;
     let root_path = Path::new(root);
     let active_format = active_root_format_in_metadata_source(db, source, root_path);
-    let (candidate_path, modes) = bsl_metadata::source_layout::read_object_candidate(
+    let exact = bsl_metadata::source_layout::read_object_candidate(
         root_path,
         active_format,
         kind.collection(),
         name,
     );
-    let main = base_db::resolve_vfs_path_ci_query(
-        db,
-        source,
-        candidate_path.to_string_lossy().into_owned(),
-        modes,
-    )?;
+    let main = resolve_metadata_file_in_root(db, source, exact, |tree| {
+        bsl_metadata::source_layout::resolve_read_object_in(
+            root_path,
+            active_format,
+            kind.collection(),
+            name,
+            tree,
+        )
+    })?;
     parse_read_object_query(db, ReadObjectFile::new(db, kind, main))
 }
 
@@ -2832,8 +2865,10 @@ pub fn parse_subsystem_query(
     Some(Arc::new(subsystem))
 }
 
+/// `name` is `Parent.Subsystem.Child` for a nested subsystem; the letter case of every part
+/// is free, as in [`resolve_read_object_in_root`].
 pub fn resolve_subsystem_in_root(
-    db: &dyn base_db::SourceDatabase,
+    db: &crate::RootDatabaseImpl,
     root: &str,
     name: &str,
 ) -> Option<Arc<bsl_metadata::Subsystem>> {
@@ -2848,14 +2883,10 @@ pub fn resolve_subsystem_in_root(
     let root_path = Path::new(root);
     let active_format = active_root_format_in_metadata_source(db, source, root_path);
     let names: Vec<&str> = parts.iter().step_by(2).copied().collect();
-    let (candidate_path, modes) =
-        bsl_metadata::source_layout::subsystem_candidate(root_path, active_format, &names)?;
-    let main = base_db::resolve_vfs_path_ci_query(
-        db,
-        source,
-        candidate_path.to_string_lossy().into_owned(),
-        &modes,
-    )?;
+    let exact = bsl_metadata::source_layout::subsystem_candidate(root_path, active_format, &names)?;
+    let main = resolve_metadata_file_in_root(db, source, exact, |tree| {
+        bsl_metadata::source_layout::resolve_subsystem_in(root_path, active_format, &names, tree)
+    })?;
     parse_subsystem_query(db, SubsystemFile::new(db, main))
 }
 
@@ -3278,7 +3309,7 @@ pub(crate) struct SnapshotDirIndex {
 
 impl SnapshotDirIndex {
     fn build(
-        file_set: &vfs::file_set::FileSet,
+        source_root: &base_db::SourceRoot,
         binaries: &[inspection::OrdinaryFormFingerprint],
         symlink_aliases: &[inspection::MetadataSymlinkAlias],
     ) -> Self {
@@ -3299,7 +3330,8 @@ impl SnapshotDirIndex {
                 child = parent;
             }
         };
-        for id in file_set.iter() {
+        let file_set = source_root.file_set();
+        for id in source_root.iter() {
             if let Some(p) = file_set.path_for_file(&id).map(vfs::VfsPath::as_path) {
                 register_file(p);
             }
@@ -3348,36 +3380,49 @@ pub(crate) fn metadata_snapshot_dir_index_query(
     db: &dyn crate::RootDatabase,
     meta_root: base_db::SourceRootInput,
 ) -> Arc<SnapshotDirIndex> {
-    let file_set = meta_root.root(db).file_set();
+    let source_root = meta_root.root(db);
     let fingerprints =
         inspection::OrdinaryFormFingerprintsInput::try_get(db).map(|input| input.values(db));
     let aliases =
         inspection::MetadataSymlinkAliasesInput::try_get(db).map(|input| input.values(db));
     Arc::new(SnapshotDirIndex::build(
-        file_set,
+        source_root,
         fingerprints.as_deref().map_or(&[], Vec::as_slice),
         aliases.as_deref().map_or(&[], Vec::as_slice),
     ))
 }
 
 struct SnapshotDirTree<'a> {
-    file_set: &'a vfs::file_set::FileSet,
+    source_root: &'a base_db::SourceRoot,
     index: &'a SnapshotDirIndex,
+    follow_symlink_aliases: bool,
 }
 
 impl SnapshotDirTree<'_> {
+    fn active_file(&self, path: &Path) -> Option<vfs::FileId> {
+        active_file_in_root(self.source_root, path)
+    }
+
+    fn map_dir<'a>(&self, path: &'a Path) -> std::borrow::Cow<'a, Path> {
+        if self.follow_symlink_aliases {
+            self.index.map_to_snapshot(path)
+        } else {
+            std::borrow::Cow::Borrowed(path)
+        }
+    }
+
     fn map_path<'a>(&self, path: &'a Path) -> std::borrow::Cow<'a, Path> {
-        if self.file_set.file_for_path(&vfs::VfsPath::new(path.to_path_buf())).is_some() {
+        if self.active_file(path).is_some() {
             return std::borrow::Cow::Borrowed(path);
         }
-        self.index.map_to_snapshot(path)
+        self.map_dir(path)
     }
 }
 
 impl bsl_conventions::DirTree for SnapshotDirTree<'_> {
     fn kind_of(&self, path: &Path) -> Option<bsl_conventions::EntryKind> {
         let mapped = self.map_path(path);
-        if self.file_set.file_for_path(&vfs::VfsPath::new(mapped.to_path_buf())).is_some()
+        if self.active_file(mapped.as_ref()).is_some()
             || self.index.binaries.contains(mapped.as_ref())
         {
             return Some(bsl_conventions::EntryKind::File);
@@ -3389,7 +3434,7 @@ impl bsl_conventions::DirTree for SnapshotDirTree<'_> {
     }
 
     fn child_names(&self, dir: &Path) -> Vec<std::ffi::OsString> {
-        let mapped = self.index.map_to_snapshot(dir);
+        let mapped = self.map_dir(dir);
         self.index.children.get(mapped.as_ref()).cloned().unwrap_or_default()
     }
 
@@ -3411,7 +3456,11 @@ pub(crate) fn managed_form_dialog_exists(db: &dyn crate::RootDatabase, module_pa
     if db.metadata_snapshot_only() {
         if let Some(meta_root) = db.try_source_root_input(base_db::METADATA_SOURCE_ROOT) {
             let index = metadata_snapshot_dir_index_query(db, meta_root);
-            let tree = SnapshotDirTree { file_set: meta_root.root(db).file_set(), index: &index };
+            let tree = SnapshotDirTree {
+                source_root: meta_root.root(db),
+                index: &index,
+                follow_symlink_aliases: true,
+            };
             return bsl_metadata::source_layout::managed_form_dialog_exists_in(module_path, &tree);
         }
     }
@@ -3574,9 +3623,11 @@ fn load_form_for_db(
         .then_some(meta_root)
         .flatten()
         .map(|mr| (mr, metadata_snapshot_dir_index_query(db, mr)));
-    let snapshot_tree = snapshot_index
-        .as_ref()
-        .map(|(mr, index)| SnapshotDirTree { file_set: mr.root(db).file_set(), index });
+    let snapshot_tree = snapshot_index.as_ref().map(|(mr, index)| SnapshotDirTree {
+        source_root: mr.root(db),
+        index,
+        follow_symlink_aliases: true,
+    });
     let active_tree: &dyn bsl_conventions::DirTree = match &snapshot_tree {
         Some(tree) => tree,
         None => scoped,
@@ -3636,9 +3687,11 @@ fn load_command_for_db(
         .then_some(meta_root)
         .flatten()
         .map(|mr| (mr, metadata_snapshot_dir_index_query(db, mr)));
-    let snapshot_tree = snapshot_index
-        .as_ref()
-        .map(|(mr, index)| SnapshotDirTree { file_set: mr.root(db).file_set(), index });
+    let snapshot_tree = snapshot_index.as_ref().map(|(mr, index)| SnapshotDirTree {
+        source_root: mr.root(db),
+        index,
+        follow_symlink_aliases: true,
+    });
     let active_tree: &dyn bsl_conventions::DirTree = match &snapshot_tree {
         Some(tree) => tree,
         None => scoped,

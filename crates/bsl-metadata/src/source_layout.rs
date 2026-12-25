@@ -751,29 +751,39 @@ pub fn application_module_candidate(
     (root.join(dir).join(file_name), MODES)
 }
 
-/// Candidate path and segment match modes for a [`crate::read_object::ReadObject`]
-/// in a specific storage format (`<Collection>/<Name>.xml` for Designer,
+/// Canonical path of a [`crate::read_object::ReadObject`] under `root` in a
+/// specific storage format (`<Collection>/<Name>.xml` for Designer,
 /// `<Collection>/<Name>/<Name>.mdo` for EDT).
 pub fn read_object_candidate(
     root: &Path,
     format: SourceFormat,
     collection: &str,
     name: &str,
-) -> (PathBuf, &'static [SegmentMatch]) {
-    const DESIGNER_MODES: &[SegmentMatch] = &[SegmentMatch::Ci, SegmentMatch::Ci];
-    const EDT_MODES: &[SegmentMatch] = &[SegmentMatch::Ci, SegmentMatch::Ci, SegmentMatch::Ci];
+) -> PathBuf {
     match format {
-        SourceFormat::Designer => (
-            root.join(collection).join(format!("{name}.{}", bsl_conventions::XML_EXTENSION)),
-            DESIGNER_MODES,
-        ),
-        SourceFormat::Edt => (
-            root.join(collection)
-                .join(name)
-                .join(format!("{name}.{}", bsl_conventions::MDO_EXTENSION)),
-            EDT_MODES,
-        ),
+        SourceFormat::Designer => {
+            root.join(collection).join(format!("{name}.{}", bsl_conventions::XML_EXTENSION))
+        }
+        SourceFormat::Edt => root
+            .join(collection)
+            .join(name)
+            .join(format!("{name}.{}", bsl_conventions::MDO_EXTENSION)),
     }
+}
+
+/// Resolve a [`crate::read_object::ReadObject`] descriptor path under `root` in `tree`.
+///
+/// Prefers an exact object name (allowing ASCII case variation on the collection folder
+/// and file extension) over Unicode case variants. In EDT, the `.mdo` stem must match its
+/// parent directory name byte-exactly.
+pub fn resolve_read_object_in(
+    root: &Path,
+    format: SourceFormat,
+    collection: &str,
+    name: &str,
+    tree: &dyn DirTree,
+) -> Option<PathBuf> {
+    resolve_chain_pairs_in(root, format, &[(collection, name)], tree)
 }
 
 /// Whether `relative` (relative to a config root) has the valid file shape of a
@@ -794,29 +804,146 @@ pub fn matches_read_object_rel_path(relative: &Path, format: SourceFormat) -> bo
     }
 }
 
-/// Candidate path and segment match modes for a subsystem chain `names`
-/// (e.g. `["Operations", "Rules"]`) in a specific storage format.
-pub fn subsystem_candidate(
-    root: &Path,
-    format: SourceFormat,
-    names: &[&str],
-) -> Option<(PathBuf, Vec<SegmentMatch>)> {
+/// Canonical path of the subsystem chain `names` (e.g. `["Operations", "Rules"]`) under
+/// `root` in a specific storage format.
+pub fn subsystem_candidate(root: &Path, format: SourceFormat, names: &[&str]) -> Option<PathBuf> {
     let leaf = *names.last()?;
     let mut path = root.to_path_buf();
-    for seg in names {
+    for &seg in names {
         path.push("Subsystems");
         path.push(seg);
     }
     match format {
         SourceFormat::Designer => {
-            path.set_extension(bsl_conventions::XML_EXTENSION);
-            Some((path, vec![SegmentMatch::Ci; names.len() * 2]))
+            path.set_file_name(format!("{leaf}.{}", bsl_conventions::XML_EXTENSION));
         }
         SourceFormat::Edt => {
-            let edt = path.join(format!("{leaf}.{}", bsl_conventions::MDO_EXTENSION));
-            Some((edt, vec![SegmentMatch::Ci; names.len() * 2 + 1]))
+            path.push(format!("{leaf}.{}", bsl_conventions::MDO_EXTENSION));
         }
     }
+    Some(path)
+}
+
+/// Resolve a subsystem descriptor chain (e.g. `["Operations", "Rules"]`) under `root` in
+/// `tree`, with the same exact-name precedence and EDT directory/stem consistency as
+/// [`resolve_read_object_in`].
+pub fn resolve_subsystem_in(
+    root: &Path,
+    format: SourceFormat,
+    names: &[&str],
+    tree: &dyn DirTree,
+) -> Option<PathBuf> {
+    if names.is_empty() {
+        return None;
+    }
+    let pairs: Vec<(&str, &str)> = names.iter().map(|&name| ("Subsystems", name)).collect();
+    resolve_chain_pairs_in(root, format, &pairs, tree)
+}
+
+fn resolve_chain_pairs_in(
+    root: &Path,
+    format: SourceFormat,
+    pairs: &[(&str, &str)],
+    tree: &dyn DirTree,
+) -> Option<PathBuf> {
+    let mut frontier: Vec<(PathBuf, Vec<bool>, Vec<bool>)> =
+        vec![(root.to_path_buf(), Vec::new(), Vec::new())];
+    let mut best: Option<(Vec<bool>, Vec<bool>, PathBuf)> = None;
+
+    for (idx, &(collection, name)) in pairs.iter().enumerate() {
+        let is_leaf = idx + 1 == pairs.len();
+        let mut next_frontier = Vec::new();
+        for (dir, name_miss, svc_miss) in frontier {
+            for col_name in tree.child_names(&dir) {
+                let Some(col_text) = col_name.to_str() else { continue };
+                if !col_text.eq_ignore_ascii_case(collection) {
+                    continue;
+                }
+                let col_dir = dir.join(&col_name);
+                if tree.kind_of(&col_dir) != Some(EntryKind::Dir) {
+                    continue;
+                }
+                let mut col_svc_miss = svc_miss.clone();
+                col_svc_miss.push(col_text != collection);
+
+                if is_leaf && format == SourceFormat::Designer {
+                    for child in tree.child_names(&col_dir) {
+                        let path = Path::new(&child);
+                        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+                            continue;
+                        };
+                        if !ext.eq_ignore_ascii_case(bsl_conventions::XML_EXTENSION) {
+                            continue;
+                        }
+                        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                            continue;
+                        };
+                        if !stdx::case::eq_ignore_case(stem, name) {
+                            continue;
+                        }
+                        let full = col_dir.join(&child);
+                        if tree.kind_of(&full) != Some(EntryKind::File) {
+                            continue;
+                        }
+                        let mut cand_name_miss = name_miss.clone();
+                        cand_name_miss.push(stem != name);
+                        let mut cand_svc_miss = col_svc_miss.clone();
+                        cand_svc_miss.push(ext != bsl_conventions::XML_EXTENSION);
+                        let candidate = (cand_name_miss, cand_svc_miss, full);
+                        if best.as_ref().is_none_or(|cur| candidate < *cur) {
+                            best = Some(candidate);
+                        }
+                    }
+                    continue;
+                }
+
+                for obj_name in tree.child_names(&col_dir) {
+                    let Some(obj_text) = obj_name.to_str() else { continue };
+                    if !stdx::case::eq_ignore_case(obj_text, name) {
+                        continue;
+                    }
+                    let obj_dir = col_dir.join(&obj_name);
+                    if tree.kind_of(&obj_dir) != Some(EntryKind::Dir) {
+                        continue;
+                    }
+                    let mut cand_name_miss = name_miss.clone();
+                    cand_name_miss.push(obj_text != name);
+
+                    if is_leaf {
+                        for child in tree.child_names(&obj_dir) {
+                            let path = Path::new(&child);
+                            let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+                                continue;
+                            };
+                            if !ext.eq_ignore_ascii_case(bsl_conventions::MDO_EXTENSION) {
+                                continue;
+                            }
+                            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                                continue;
+                            };
+                            if stem != obj_text {
+                                continue;
+                            }
+                            let full = obj_dir.join(&child);
+                            if tree.kind_of(&full) != Some(EntryKind::File) {
+                                continue;
+                            }
+                            let mut cand_svc_miss = col_svc_miss.clone();
+                            cand_svc_miss.push(ext != bsl_conventions::MDO_EXTENSION);
+                            let candidate = (cand_name_miss.clone(), cand_svc_miss, full);
+                            if best.as_ref().is_none_or(|cur| candidate < *cur) {
+                                best = Some(candidate);
+                            }
+                        }
+                    } else {
+                        next_frontier.push((obj_dir, cand_name_miss, col_svc_miss.clone()));
+                    }
+                }
+            }
+        }
+        frontier = next_frontier;
+    }
+    best.map(|(_, _, path)| path)
 }
 
 /// Whether any root in `roots` is an EDT configuration root.
@@ -2322,5 +2449,104 @@ mod tests {
         use crate::traits::Module;
         assert!(cm.is_protected());
         assert!(cm.uri().is_none());
+    }
+
+    #[test]
+    fn resolve_edt_rejects_dir_stem_mismatch_even_on_case_insensitive_tree() {
+        struct CaseInsensitiveTree {
+            files: Vec<PathBuf>,
+            dirs: Vec<PathBuf>,
+        }
+        impl CaseInsensitiveTree {
+            fn path_eq(a: &Path, b: &Path) -> bool {
+                a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+            }
+        }
+        impl DirTree for CaseInsensitiveTree {
+            fn kind_of(&self, path: &Path) -> Option<EntryKind> {
+                if self.files.iter().any(|p| Self::path_eq(p, path)) {
+                    return Some(EntryKind::File);
+                }
+                if self.dirs.iter().any(|p| Self::path_eq(p, path)) {
+                    return Some(EntryKind::Dir);
+                }
+                None
+            }
+            fn child_names(&self, dir: &Path) -> Vec<std::ffi::OsString> {
+                self.files
+                    .iter()
+                    .chain(&self.dirs)
+                    .filter(|p| p.parent().is_some_and(|parent| Self::path_eq(parent, dir)))
+                    .filter_map(|p| p.file_name().map(std::ffi::OsStr::to_os_string))
+                    .collect()
+            }
+            fn entries(&self, dir: &Path) -> Vec<bsl_conventions::TreeEntry> {
+                self.child_names(dir)
+                    .into_iter()
+                    .filter_map(|name| {
+                        let path = dir.join(name);
+                        Some(bsl_conventions::TreeEntry { kind: self.kind_of(&path)?, path })
+                    })
+                    .collect()
+            }
+        }
+
+        let root = Path::new("/root");
+        let tree = CaseInsensitiveTree {
+            dirs: vec![
+                root.to_path_buf(),
+                root.join("CommonCommands"),
+                root.join("CommonCommands/Reports"),
+                root.join("CommonCommands/Orders"),
+                root.join("Subsystems"),
+                root.join("Subsystems/Sales"),
+            ],
+            files: vec![
+                root.join("CommonCommands/Reports/reports.mdo"),
+                root.join("CommonCommands/Orders/Orders.MDO"),
+                root.join("Subsystems/Sales/sales.mdo"),
+            ],
+        };
+        assert_eq!(
+            resolve_read_object_in(root, SourceFormat::Edt, "CommonCommands", "Reports", &tree),
+            None
+        );
+        assert_eq!(
+            resolve_read_object_in(root, SourceFormat::Edt, "CommonCommands", "orders", &tree),
+            Some(root.join("CommonCommands/Orders/Orders.MDO"))
+        );
+        assert_eq!(resolve_subsystem_in(root, SourceFormat::Edt, &["Sales"], &tree), None);
+    }
+
+    #[test]
+    fn resolve_read_object_only_checks_kind_of_matching_files() {
+        struct CountingTree {
+            inner: bsl_conventions::PathSetTree,
+            file_probes: std::cell::Cell<usize>,
+        }
+        impl DirTree for CountingTree {
+            fn kind_of(&self, path: &Path) -> Option<EntryKind> {
+                if path.extension().is_some() {
+                    self.file_probes.set(self.file_probes.get() + 1);
+                }
+                self.inner.kind_of(path)
+            }
+            fn entries(&self, dir: &Path) -> Vec<bsl_conventions::TreeEntry> {
+                self.inner.entries(dir)
+            }
+        }
+
+        let root = Path::new("/r");
+        let tree = CountingTree {
+            inner: bsl_conventions::PathSetTree::from_files(
+                ["A", "B", "C"].map(|s| root.join(format!("CommonCommands/{s}.xml"))),
+            ),
+            file_probes: std::cell::Cell::new(0),
+        };
+        assert_eq!(
+            resolve_read_object_in(root, SourceFormat::Designer, "CommonCommands", "A", &tree),
+            Some(root.join("CommonCommands/A.xml"))
+        );
+        assert_eq!(tree.file_probes.get(), 1);
     }
 }
