@@ -372,6 +372,22 @@ for name in ("windows-mcp", "windows-analyzer"):
         f"{name}: first test step after clippy must call `run_tests` in `run:` even on develop clippy failure"
     )
 
+SCCACHE_RW_MODE = {
+    "lint": "${{ github.ref == 'refs/heads/develop' && 'READ_WRITE' || 'READ_ONLY' }}",
+    "check": "${{ github.ref == 'refs/heads/develop' && matrix.shard == 'unit-a' && 'READ_WRITE' || 'READ_ONLY' }}",
+    "windows-mcp-contract": "${{ github.ref == 'refs/heads/develop' && 'READ_WRITE' || 'READ_ONLY' }}",
+    "windows-mcp": "${{ github.ref == 'refs/heads/develop' && 'READ_WRITE' || 'READ_ONLY' }}",
+    "windows-analyzer": "${{ github.ref == 'refs/heads/develop' && 'READ_WRITE' || 'READ_ONLY' }}",
+    "windows-core": "${{ github.ref == 'refs/heads/develop' && 'READ_WRITE' || 'READ_ONLY' }}",
+}
+for name, expected_rw in SCCACHE_RW_MODE.items():
+    body = jobs[name]
+    assert "mozilla-actions/sccache-action@" in body, f"{name}: missing sccache-action step"
+    m = re.search(r"^\s+SCCACHE_GHA_RW_MODE:\s*(.+)$", body, re.MULTILINE)
+    assert m and m.group(1).strip() == expected_rw, (
+        f"{name}: SCCACHE_GHA_RW_MODE ({m.group(1).strip() if m else None!r}) must be {expected_rw!r}"
+    )
+
 
 print(
     f"PASS: {len(wrappers)} CI wrappers (run_nonempty success/empty/failure; run_tests filters, "
