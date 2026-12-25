@@ -249,9 +249,19 @@ jobs:
           docker run --rm --network none -v "$PWD/artifacts:/a:ro" debian:12 \
             /a/bsl-native-check-linux-amd64 --help
 
+  # Сравнение с прошлым выпуском: если какой-то ответ работал и перестал,
+  # выпуск по тегу не публикуется, а карта с местом поломки лежит в прогоне.
+  scan:
+    name: Compare with the previous release
+    needs: build
+    uses: ./.github/workflows/release-scan.yml
+    with:
+      artifact: binaries-linux-amd64
+      strict: ${{ github.event_name == 'push' }}
+
   release:
     name: Create Release
-    needs: [build, verify-linux-compat]
+    needs: [build, verify-linux-compat, scan]
     runs-on: ubuntu-latest
     permissions:
       contents: write      # publish the GitHub Release
@@ -260,6 +270,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
+          pattern: binaries-* # карта проверки к выпуску не прикладывается
           path: artifacts
           merge-multiple: true
 
