@@ -164,6 +164,10 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: python3 scripts/test-ci-test-output.py
       - run: cargo clippy --all-targets --all-features
+      - name: Report sccache stats
+        if: always()
+        continue-on-error: true
+        run: sccache --show-stats
 
   check:
     # Every leg runs its share of `cargo test --workspace` under the same feature
@@ -193,10 +197,10 @@ jobs:
             select: "--test '[a-b]*'"
           - shard: tests-c-g
             select: "--test '[c-g]*'"
-          - shard: tests-h-o
-            select: "--test '[h-o]*'"
-          - shard: tests-p-z
-            select: "--test '[!a-o]*' --examples"
+          - shard: tests-h-p
+            select: "--test '[h-p]*'"
+          - shard: tests-q-z
+            select: "--test '[!a-p]*' --examples"
     steps:
       - uses: actions/checkout@v7
       - name: Install mold linker
@@ -512,7 +516,7 @@ jobs:
           list_tests platform_help --workspace --lib
           list_tests bsl_analyzer_app --workspace --bin bsl-analyzer-app -- workspace_cache_scope_ cli::logging
       - name: Named integration regressions exist
-        if: matrix.shard == 'tests-a-b' || matrix.shard == 'tests-h-r' || matrix.shard == 'tests-s-z'
+        if: matrix.shard == 'tests-a-b' || matrix.shard == 'tests-h-p' || matrix.shard == 'tests-q-z'
         shell: bash
         run: |
           set -euo pipefail
@@ -565,18 +569,22 @@ jobs:
               # Built-in platform help facts: pin that the suite ran runnable tests.
               list_tests bundled_facts --workspace --test bundled_facts
               ;;
-            tests-h-r)
+            tests-h-p)
               # Platform help text path and built-in facts on synthetic fixtures.
               list_tests help_snapshot_decoder --workspace --test help_snapshot_decoder
               list_tests help_library_default --workspace --test help_library_default
               list_tests platform_help_fixture --workspace --test platform_help_fixture
               list_tests platform_help_process --workspace --test platform_help_process
               ;;
-            tests-s-z)
+            tests-q-z)
               list_tests source_set_cli --workspace --test source_set_cli -- workspace_cache_scope_
               list_tests vector_journal_cli --workspace --test vector_journal_cli
               ;;
           esac
+      - name: Report sccache stats
+        if: always()
+        continue-on-error: true
+        run: sccache --show-stats
 
   # The Windows jobs are split by the packages they select: each `-p` set unifies
   # features its own way and rebuilds the tree, so one job builds one tree once.
@@ -865,6 +873,10 @@ jobs:
           contract_pkgs=(-p mcp-server -p bsl-search -p test-utils)
           run_tests --exact "${contract_pkgs[@]}" --lib -- "${mcp_server_names[@]}" "${bsl_search_names[@]}" "${test_utils_names[@]}"
           run_tests "${contract_pkgs[@]}" --lib -- vector_lifecycle_ indexing_pass_lifecycle_ lifecycle_artifact_ a_backslash_spelled_key_resets_the_store_on_the_next_open engine::tests::workspace_constructor_publish_fence engine::tests::embedding_publish_fence
+      - name: Report sccache stats
+        if: always()
+        continue-on-error: true
+        run: sccache --show-stats
 
   windows-mcp:
     name: Windows MCP transports + secure broker
@@ -1024,6 +1036,10 @@ jobs:
           }
           run_tests -p mcp-server --test diagnostics_baseline --test http --test broker --test name_dictionary
           run_tests -p mcp-server --test broker -- superseded_backend_lifecycle
+      - name: Report sccache stats
+        if: always()
+        continue-on-error: true
+        run: sccache --show-stats
 
   windows-analyzer:
     name: Windows analyzer CLI + shared LSP
@@ -1160,6 +1176,10 @@ jobs:
           )
           run_tests -p bsl-analyzer --test shared_workspace_backend --test shared_workspace_backpressure
           run_tests -p bsl-analyzer --lib -- "${lib_filters[@]}"
+      - name: Report sccache stats
+        if: always()
+        continue-on-error: true
+        run: sccache --show-stats
 
   windows-core:
     name: Windows core crates
@@ -1270,6 +1290,10 @@ jobs:
           )
           run_tests --locked "${core_pkgs[@]}" --bin bsl-native-check
           run_tests --locked "${core_pkgs[@]}" --lib -- "${core_lib_filters[@]}"
+      - name: Report sccache stats
+        if: always()
+        continue-on-error: true
+        run: sccache --show-stats
 
   windows-build:
     name: Windows build artifacts

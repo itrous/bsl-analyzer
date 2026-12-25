@@ -257,6 +257,36 @@ for name in sorted(targets | set(alphabet) | {c + "x" for c in alphabet}):
     matched = [mask for mask in masks if fnmatch.fnmatchcase(name, mask)]
     assert len(matched) == 1, f"integration target {name!r} falls under {matched}"
 
+referenced_shards = set(re.findall(r"matrix\.shard == '([^']+)'", check))
+assert referenced_shards <= set(legs), (
+    f"check references unknown shards: {sorted(referenced_shards - set(legs))}"
+)
+named_int_step = re.findall(
+    r"^      - name: Named integration regressions exist\n(.*?)(?=^      - |^  \S|\Z)",
+    check,
+    re.MULTILINE | re.DOTALL,
+)
+assert len(named_int_step) == 1, "expected one Named integration regressions exist step"
+if_shards = set(re.findall(r"matrix\.shard == '([^']+)'", named_int_step[0]))
+case_branches = re.findall(
+    r"^            ([a-z0-9-]+)\)\n(.*?)^              ;;$",
+    named_int_step[0],
+    re.MULTILINE | re.DOTALL,
+)
+case_shards = {shard for shard, _ in case_branches}
+assert if_shards and if_shards == case_shards, (
+    f"Named integration regressions if-shards {sorted(if_shards)} != case-shards {sorted(case_shards)}"
+)
+shard_masks = {
+    shard: [leg[i + 1] for i, word in enumerate(leg) if word == "--test"]
+    for shard, leg in words.items()
+}
+for shard, body in case_branches:
+    for target in re.findall(r"--test\s+(\S+)", body):
+        assert any(fnmatch.fnmatchcase(target, mask) for mask in shard_masks[shard]), (
+            f"Named integration target {target!r} does not belong to shard {shard!r} ({shard_masks[shard]})"
+        )
+
 def seam_leaks(packages):
     """Every way a `test-seams` feature can reach a build other than through a
     dev-dependency: a normal or build dependency that turns one on, a feature of any
@@ -387,6 +417,14 @@ for name, expected_rw in SCCACHE_RW_MODE.items():
     assert m and m.group(1).strip() == expected_rw, (
         f"{name}: SCCACHE_GHA_RW_MODE ({m.group(1).strip() if m else None!r}) must be {expected_rw!r}"
     )
+    assert re.search(
+        r"^      - name: Report sccache stats\n"
+        r"        if: always\(\)\n"
+        r"        continue-on-error: true\n"
+        r"        run: sccache --show-stats$",
+        body,
+        re.MULTILINE,
+    ), f"{name}: missing always() sccache --show-stats step"
 
 
 print(
