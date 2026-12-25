@@ -1,3 +1,8 @@
+// Before every other module: a `macro_rules!` macro is visible only below its definition.
+#[cfg(not(test))]
+#[macro_use]
+mod stdout;
+
 pub mod tracing {
     pub mod config;
     pub mod hprof;
