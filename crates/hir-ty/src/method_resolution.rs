@@ -508,17 +508,44 @@ pub(crate) fn has_explicit_documented_return(
     materialise_signature(db, &method_symbol, db.map_key_types_enabled()).ret != db.unknown()
 }
 
+/// Whether documentation on `method_id` decides its return type on its own.
+///
+/// A documented return that names only metadata objects missing from the visible configuration is
+/// dropped by [`reconcile_documented_metadata_return`], leaving the body to supply the type; in
+/// that case the documentation does not close the result either.
+pub(crate) fn documented_return_decides(
+    db: &dyn HirDatabase,
+    method_id: hir_def::MethodId,
+) -> bool {
+    let method_input = hir_def::MethodIdInput::new(db, method_id);
+    if crate::doc_see::doc_see_signature_query(db, method_input).ret.is_some() {
+        return true;
+    }
+    let Some(method_symbol) = db.interface_method(method_id) else {
+        return false;
+    };
+    let ret = materialise_signature(db, &method_symbol, db.map_key_types_enabled()).ret;
+    if ret == db.unknown() {
+        return false;
+    }
+    let file_id = method_id.module.file_id;
+    if mentions_metadata_ref(db, ret) && db.file_has_visible_config(file_id) {
+        let resolver = crate::object_resolver::DbObjectResolver::new(db, file_id);
+        if without_missing_objects(db, &resolver, ret).is_none() {
+            return false;
+        }
+    }
+    true
+}
+
 /// Whether a call's result may hold a value of no known type: the method's type comes from its
 /// body, and the body returns such a value on some path. Documentation that names the result
 /// decides the type on its own and keeps deciding, so a documented method is never open.
 pub(crate) fn result_open_from_body(db: &dyn HirDatabase, method_id: hir_def::MethodId) -> bool {
-    if has_explicit_documented_return(db, method_id) {
+    if documented_return_decides(db, method_id) {
         return false;
     }
     let method_input = hir_def::MethodIdInput::new(db, method_id);
-    if crate::doc_see::doc_see_signature_query(db, method_input).ret.is_some() {
-        return false;
-    }
     crate::method_graph::method_result_open_query(db, method_input)
 }
 

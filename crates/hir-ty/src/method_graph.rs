@@ -144,7 +144,8 @@ pub fn method_return_type_cycle<'db>(
 // the batch loop enters `infer_method(A)` first, `infer_method(A)` is the re-entered
 // cycle head and must recover rather than panic. The `cycle_initial` sentinel is the
 // empty body result; it is sound ONLY because a provisional `infer_method` value is
-// consumed exclusively as a return-type projection (via `method_return_type`), never
+// consumed exclusively as return projections (`method_return_type` and
+// `method_result_open`, for which `empty_for` yields `open_result: false`), never
 // read directly for its `expr_types`/diagnostics. A future direct consumer of a
 // provisional result would observe the empty sentinel and must not assume otherwise.
 #[salsa::tracked(

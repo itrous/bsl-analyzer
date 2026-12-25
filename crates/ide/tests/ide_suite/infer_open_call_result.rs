@@ -386,13 +386,34 @@ fn undefined_as_the_second_arm_is_not_an_open_result() {
     );
     assert_eq!(
         with_undefined,
-        (Vec::<String>::new(), Vec::<String>::new()),
-        "an empty value joins the reference into a union, which is no closed receiver"
+        (vec!["НетТакогоРеквизита".to_string()], vec!["НетТакогоМетода".to_string()]),
+        "a reference or Undefined is closed on the reference itself, not an open result"
     );
     assert_eq!(
         bare_return,
         (vec!["НетТакогоРеквизита".to_string()], vec!["НетТакогоМетода".to_string()]),
         "a bare return adds no arm to the result type, so the reference still closes it"
+    );
+}
+
+#[test]
+fn reference_undefined_and_unknown_arm_keeps_the_result_open() {
+    assert_silent(
+        r#"Функция Найти(Режим, Ссылка) Экспорт
+	Если Режим = 1 Тогда
+		Возврат Справочники.Справочник1.ПустаяСсылка();
+	ИначеЕсли Режим = 2 Тогда
+		Возврат Неопределено;
+	КонецЕсли;
+	Возврат Ссылка;
+КонецФункции
+
+Процедура Печать(Док) Экспорт
+	Владелец = Найти(3, Док);
+	Вес = Владелец.НетТакогоРеквизита;
+	Владелец.НетТакогоМетода();
+КонецПроцедуры
+"#,
     );
 }
 
@@ -422,7 +443,8 @@ fn documented_return_keeps_deciding_over_an_unknown_arm() {
 /// The woven module of an extension that changes `Получить` of the common module `ПервыйОбщийМодуль`:
 /// the names of the fields and methods reported as missing, fields first.
 fn effective_misses(base: &str, extension: &str) -> (Vec<String>, Vec<String>) {
-    let extension_root = stdx::test_temp::tempdir().unwrap().keep();
+    let extension_dir = stdx::test_temp::tempdir().unwrap();
+    let extension_root = extension_dir.path().to_path_buf();
     let base_path = designer_fixture_path().join(COMMON_MODULE);
     let extension_path = extension_root.join(COMMON_MODULE);
     let mut db = RootDatabaseImpl::new();
@@ -504,4 +526,238 @@ fn a_changed_body_decides_over_an_open_base_body() {
     );
     assert_eq!(fields, ["НетТакогоРеквизита"]);
     assert_eq!(methods, ["НетТакогоМетода"]);
+}
+
+#[test]
+fn recursion_through_a_local_does_not_latch_provisional_unknown() {
+    use hir::DefDatabase;
+
+    let (db, file_id) = setup(
+        r#"Функция Глубже(Н) Экспорт
+	Если Н = 0 Тогда
+		Возврат Справочники.Справочник1.ПустаяСсылка();
+	КонецЕсли;
+	Рез = Глубже(Н - 1);
+	Возврат Рез;
+КонецФункции
+
+Процедура Тест() Экспорт
+	А = Глубже(2).НетПоля;
+	Глубже(2).НетМетода();
+КонецПроцедуры
+"#,
+        None,
+    );
+    let id = db
+        .symbol_tree(hir::ModuleId::new(file_id))
+        .find_method(&hir::Name::new("Глубже"))
+        .unwrap()
+        .id;
+    let _ = db.infer_method(hir::MethodIdInput::new(&db, id));
+    let result = db.infer(file_id);
+    let mut fields = Vec::new();
+    let mut methods = Vec::new();
+    for (_, diag) in &result.diagnostics {
+        match diag {
+            InferenceDiagnostic::UnresolvedField { field_name, .. } => {
+                fields.push(field_name.as_str().to_string());
+            }
+            InferenceDiagnostic::UnresolvedMethodCall { method_name, .. } => {
+                methods.push(method_name.as_str().to_string());
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(fields, ["НетПоля"]);
+    assert_eq!(methods, ["НетМетода"]);
+}
+
+#[test]
+fn unreachable_and_uncompiled_returns_do_not_open_the_result() {
+    assert_reported(
+        r#"Функция ДатьПрепроц(П) Экспорт
+#Если Сервер И Не Сервер Тогда
+	Возврат П;
+#КонецЕсли
+	Возврат Справочники.Справочник1.ПустаяСсылка();
+КонецФункции
+
+Функция ДатьПослеВозврата(П) Экспорт
+	Возврат Справочники.Справочник1.ПустаяСсылка();
+	Возврат П;
+КонецФункции
+
+Процедура Тест(П) Экспорт
+	А = ДатьПрепроц(П).НетПоля1;
+	ДатьПрепроц(П).НетМетода1();
+	Б = ДатьПослеВозврата(П).НетПоля2;
+	ДатьПослеВозврата(П).НетМетода2();
+КонецПроцедуры
+"#,
+        &["НетПоля1", "НетПоля2"],
+        &["НетМетода1", "НетМетода2"],
+    );
+}
+
+#[test]
+fn exact_type_check_keeps_field_and_method_checks_active() {
+    assert_reported(
+        r#"Функция Дать(П) Экспорт
+	Если П = Неопределено Тогда
+		Возврат Справочники.Справочник1.ПустаяСсылка();
+	КонецЕсли;
+	Возврат П;
+КонецФункции
+
+Процедура Тест(П) Экспорт
+	Х = Дать(П);
+	Если ТипЗнч(Х) = Тип("СправочникСсылка.Справочник1") Тогда
+		А = Х.НетПоля;
+		Х.НетМетода();
+	КонецЕсли;
+КонецПроцедуры
+"#,
+        &["НетПоля"],
+        &["НетМетода"],
+    );
+}
+
+#[test]
+fn for_each_loop_rebinds_variable_instead_of_inheriting_prior_open_value() {
+    assert_reported(
+        r#"Функция Дать(П) Экспорт
+	Возврат П;
+КонецФункции
+
+Процедура Тест(П) Экспорт
+	Описание = Дать(П);
+	Для Каждого Описание Из Метаданные.Справочники Цикл
+		А = Описание.ПредопределенныеЗначения;
+	КонецЦикла;
+КонецПроцедуры
+"#,
+        &["ПредопределенныеЗначения"],
+        &[],
+    );
+}
+
+#[test]
+fn condition_header_sees_open_local_result() {
+    assert_silent(
+        r#"Функция Дать(П) Экспорт
+	Если П = Неопределено Тогда
+		Возврат Справочники.Справочник1.ПустаяСсылка();
+	КонецЕсли;
+	Возврат П;
+КонецФункции
+
+Процедура Тест(П) Экспорт
+	Х = Дать(П);
+	Если Х.ЕстьДоступ() Тогда
+		А = 1;
+	КонецЕсли;
+КонецПроцедуры
+"#,
+    );
+}
+
+#[test]
+fn open_receiver_stay_silent_on_common_module_dispatch_and_chain() {
+    let common = r#"Функция ДатьСсылку() Экспорт
+	Возврат Справочники.Справочник1.ПустаяСсылка();
+КонецФункции
+"#;
+    let text = r#"Функция Выбор(П) Экспорт
+	Если П = Неопределено Тогда
+		Возврат ПервыйОбщийМодуль;
+	КонецЕсли;
+	Возврат П;
+КонецФункции
+
+Процедура Тест(П) Экспорт
+	Выбор(П).Проверить();
+	А = Выбор(П).ДатьСсылку().Вес;
+КонецПроцедуры
+"#;
+    assert_eq!(misses_with(text, Some(common)), (Vec::<String>::new(), Vec::<String>::new()));
+}
+
+#[test]
+fn discarded_missing_metadata_doc_does_not_close_open_body() {
+    assert_silent(
+        r#"// Возвращаемое значение:
+//  СправочникСсылка.НетТакогоСправочника - значение.
+Функция Дать(П) Экспорт
+	Если П = Неопределено Тогда
+		Возврат Справочники.Справочник1.ПустаяСсылка();
+	КонецЕсли;
+	Возврат П;
+КонецФункции
+
+Процедура Тест(П) Экспорт
+	А = Дать(П).Вес;
+КонецПроцедуры
+"#,
+    );
+}
+
+#[test]
+fn all_reachable_local_preproc_overloads_contribute_to_openness() {
+    assert_silent(
+        r#"#Если Сервер Тогда
+Функция Дать(П) Экспорт
+	Возврат Справочники.Справочник1.ПустаяСсылка();
+КонецФункции
+#Иначе
+Функция Дать(П) Экспорт
+	Возврат П;
+КонецФункции
+#КонецЕсли
+
+Процедура Тест(П) Экспорт
+	А = Дать(П).Вес;
+КонецПроцедуры
+"#,
+    );
+}
+
+#[test]
+fn unicode_case_variants_match_local_openness() {
+    assert_silent(
+        "Функция Дать(П) Экспорт\n\tЕсли П = Неопределено Тогда\n\t\tВозврат Справочники.Справочник1.ПустаяСсылка();\n\tКонецЕсли;\n\tВозврат П;\nКонецФункции\n\nПроцедура Тест(П) Экспорт\n\t\u{039F}\u{03A3} = Дать(П);\n\t\u{03BF}\u{03C3}.ЕстьДоступ();\nКонецПроцедуры\n",
+    );
+}
+
+#[test]
+fn effective_wrapper_propagates_changed_openness_both_ways() {
+    let base_open = format!(
+        "{OPEN_BASE_BODY}Функция Обёртка(Объект) Экспорт\n\tВозврат Получить(Объект);\nКонецФункции\n{PRINT_BASE}"
+    );
+    let close_get = "&ИзменениеИКонтроль(\"Получить\")\nФункция Расш1_Получить(Объект)\n\tЕсли Объект = Неопределено Тогда\n\t\tВозврат Справочники.Справочник1.ПустаяСсылка();\n\tКонецЕсли;\n#Удаление\n\tВозврат Объект;\n#КонецУдаления\n#Вставка\n\tВозврат Справочники.Справочник1.ПустаяСсылка();\n#КонецВставки\nКонецФункции\n";
+    let wrapper_consumer = "&ИзменениеИКонтроль(\"Печать\")\nПроцедура Расш1_Печать(Сбор)\n#Вставка\n\tВладелец = Обёртка(Сбор);\n\tВес = Владелец.НетТакогоРеквизита;\n\tВладелец.НетТакогоМетода();\n#КонецВставки\nКонецПроцедуры\n";
+    assert_eq!(
+        effective_misses(&base_open, &format!("{close_get}\n{wrapper_consumer}")),
+        (vec!["НетТакогоРеквизита".to_string()], vec!["НетТакогоМетода".to_string()])
+    );
+
+    let base_closed = format!(
+        "{KNOWN_BASE_BODY}Функция Обёртка(Объект) Экспорт\n\tВозврат Получить(Объект);\nКонецФункции\n{PRINT_BASE}"
+    );
+    let open_get = "&ИзменениеИКонтроль(\"Получить\")\nФункция Расш1_Получить(Объект)\n#Вставка\n\tЕсли Объект <> Неопределено Тогда\n\t\tВозврат Объект;\n\tКонецЕсли;\n#КонецВставки\n\tВозврат Справочники.Справочник1.ПустаяСсылка();\nКонецФункции\n";
+    assert_eq!(
+        effective_misses(&base_closed, &format!("{open_get}\n{wrapper_consumer}")),
+        (Vec::<String>::new(), Vec::<String>::new())
+    );
+}
+
+#[test]
+fn effective_documented_changed_method_stays_closed() {
+    let base = format!(
+        "// Возвращаемое значение:\n//  СправочникСсылка.Справочник1 - владелец.\n{KNOWN_BASE_BODY}{PRINT_BASE}"
+    );
+    let open_get = "&ИзменениеИКонтроль(\"Получить\")\nФункция Расш1_Получить(Объект)\n#Вставка\n\tЕсли Объект <> Неопределено Тогда\n\t\tВозврат Объект;\n\tКонецЕсли;\n#КонецВставки\n\tВозврат Справочники.Справочник1.ПустаяСсылка();\nКонецФункции\n";
+    assert_eq!(
+        effective_misses(&base, &format!("{open_get}\n{CONSUMER}")),
+        (vec!["НетТакогоРеквизита".to_string()], vec!["НетТакогоМетода".to_string()])
+    );
 }
