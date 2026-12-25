@@ -101,6 +101,8 @@ pub fn is_known_collection_dir(segment: &str) -> bool {
         composed.as_str(),
         "documentjournals"
             | "журналыдокументов"
+            | "eventsubscriptions"
+            | "подпискинасобытия"
             | "externaldataprocessors"
             | "внешниеобработки"
             | "externalreports"

@@ -1708,6 +1708,22 @@ fn collect_designer_object_commands(
 /// Designer collections no listing reads, enrolled because a rename needs the whole dump.
 const RENAME_ONLY_COLLECTIONS: &[&str] = &["Languages", "SessionParameters"];
 
+/// Main discovery (`discover_metadata_structure` / `discover_register_structure`) only walks
+/// English collection directories; Russian-named directories (e.g. `Справочники`) and non-`MdoType`
+/// or external collections must be enrolled by `discover_read_metadata_files`.
+fn is_enrolled_by_main_discovery(dir_name: &str) -> bool {
+    dir_name.is_ascii()
+        && (dir_name.eq_ignore_ascii_case("EventSubscriptions")
+            || crate::module_path::collection_directory(dir_name).is_some_and(|mdo| {
+                !matches!(
+                    mdo,
+                    MdoType::ExternalDataSource
+                        | MdoType::ExternalDataProcessor
+                        | MdoType::ExternalReport
+                )
+            }))
+}
+
 /// Additional read-only metadata inputs stored in the same versioned source root.
 pub fn discover_read_metadata_files(root: &Path, tree: &dyn DirTree) -> Vec<PathBuf> {
     let format = crate::source_layout::detect_root_format_in(root, tree);
@@ -1754,6 +1770,11 @@ pub fn discover_read_metadata_files(root: &Path, tree: &dyn DirTree) -> Vec<Path
                 if tree.kind_of(&dir_path) != Some(bsl_conventions::EntryKind::Dir) {
                     continue;
                 }
+                if !is_enrolled_by_main_discovery(dir_name) {
+                    files.extend(
+                        loose_xml_children(tree, &dir_path).into_iter().map(|(_, file)| file),
+                    );
+                }
                 for object in tree
                     .entries(&dir_path)
                     .into_iter()
@@ -1793,19 +1814,7 @@ pub fn discover_read_metadata_files(root: &Path, tree: &dyn DirTree) -> Vec<Path
                 if !crate::inspection_sources::is_owner_collection_dir(dir_name) {
                     continue;
                 }
-                // Main discovery (`discover_metadata_structure` / `discover_register_structure`)
-                // only walks English collection directory names; Russian-named directories
-                // (e.g. `Справочники`) and non-MdoType collections must be enrolled here.
-                let already_enrolled = dir_name.is_ascii()
-                    && crate::module_path::collection_directory(dir_name).is_some_and(|mdo| {
-                        !matches!(
-                            mdo,
-                            MdoType::ExternalDataSource
-                                | MdoType::ExternalDataProcessor
-                                | MdoType::ExternalReport
-                        )
-                    });
-                if already_enrolled {
+                if is_enrolled_by_main_discovery(dir_name) {
                     continue;
                 }
                 let dir_path = root.join(&dir_os);
@@ -1899,7 +1908,9 @@ pub fn is_read_metadata_file(root: &Path, path: &Path) -> bool {
         }
         [collection, file] => {
             (crate::read_object::ReadObjectKind::parse(collection).is_some()
-                || RENAME_ONLY_COLLECTIONS.iter().any(|c| c.eq_ignore_ascii_case(collection)))
+                || RENAME_ONLY_COLLECTIONS.iter().any(|c| c.eq_ignore_ascii_case(collection))
+                || (crate::inspection_sources::is_owner_collection_dir(collection)
+                    && !is_enrolled_by_main_discovery(collection)))
                 && bsl_conventions::has_extension(Path::new(file), bsl_conventions::XML_EXTENSION)
         }
         [collection, name, file] => {

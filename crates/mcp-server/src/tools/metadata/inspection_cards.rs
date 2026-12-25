@@ -64,15 +64,24 @@ pub(crate) fn form_from_db_in(
     object_name: Option<&str>,
     form_name: Option<&str>,
 ) -> Result<CallToolResult, McpError> {
-    let mut roots = db
-        .inspection_roots_resolved(root_id, exact_path)
-        .map_err(|e| McpError::invalid_params(e, None))?;
-    disk_probe::disambiguate_inspection_roots(db, workspace_roots, &mut roots);
+    let roots = disk_probe::resolve_inspection_roots_for_owner(
+        db,
+        workspace_roots,
+        root_id,
+        exact_path,
+        object_type,
+        object_name,
+    )?;
     let container = container(object_type, object_name, true)?;
     let Some(name) = form_name else {
-        return Ok(listing(db, &roots, &container, "forms"));
+        return listing_for_owner(db, &roots, &container, "forms", object_type, object_name);
     };
     let name = segment(name)?;
+    let fallback_root_id = root_id
+        .map(str::to_owned)
+        .or_else(|| (roots.len() == 1).then(|| roots[0].0.clone()))
+        .unwrap_or_default();
+    let origin_suffix = format!(":{container}/{name}");
     let composition = db
         .metadata_inspect_form(roots, &container, name)
         .map_err(|error| McpError::internal_error(error, None))?;
@@ -90,12 +99,31 @@ pub(crate) fn form_from_db_in(
                 None,
             ));
         }
+        let reason_root_id = root_id
+            .map(str::to_owned)
+            .or_else(|| {
+                composition
+                    .inspection_reasons()
+                    .last()
+                    .and_then(|(_, origin, _)| origin.strip_suffix(&origin_suffix))
+                    .map(str::to_owned)
+            })
+            .unwrap_or(fallback_root_id);
         return Ok(card(
             format!("# Форма: {name}\n\nСодержимое недоступно."),
-            json!({"name":name,"form":null,"root_id":root_id.unwrap_or("")}),
+            json!({"name":name,"form":null,"root_id":reason_root_id}),
             reasons,
         ));
     };
+    let effective_root_id = root_id
+        .map(str::to_owned)
+        .or_else(|| {
+            view.origins
+                .last()
+                .and_then(|origin| origin.strip_suffix(&origin_suffix))
+                .map(str::to_owned)
+        })
+        .unwrap_or(fallback_root_id);
     if view.parameters.is_none() {
         reasons.push(json!({"code":"form_parameters_unread","path":"/object/form/parameters"}));
     }
@@ -207,17 +235,19 @@ pub(crate) fn form_from_db_in(
     }
     Ok(card(
         text,
-        json!({"name":name,"identity":identity,"form":view,"root_id":root_id.unwrap_or("")}),
+        json!({"name":name,"identity":identity,"form":view,"root_id":effective_root_id}),
         reasons,
     ))
 }
 
-fn listing(
+fn listing_for_owner(
     db: &ide::RootDatabaseImpl,
     roots: &[(String, std::path::PathBuf)],
     container: &str,
     category: &str,
-) -> CallToolResult {
+    object_type: &str,
+    object_name: Option<&str>,
+) -> Result<CallToolResult, McpError> {
     let mut objects = Vec::new();
     let mut reasons = Vec::new();
     let mut text = format!("# {category}\n\n");
@@ -231,7 +261,21 @@ fn listing(
             reasons.push(json!({"code":code,"origin":format!("{label}:{container}")}));
         }
     }
-    card(text, json!({"name":category,"items":objects}), reasons)
+    if objects.is_empty() && reasons.is_empty() {
+        if let Some(owner) = object_name {
+            if disk_probe::owner_exists_in_roots(db, roots, object_type, owner, container)
+                == Some(false)
+            {
+                return Err(McpError::invalid_params(
+                    format!(
+                        "Объект {object_type}.{owner} не найден в выбранной области метаданных"
+                    ),
+                    None,
+                ));
+            }
+        }
+    }
+    Ok(card(text, json!({"name":category,"items":objects}), reasons))
 }
 
 #[cfg(test)]
@@ -254,13 +298,17 @@ pub(crate) fn template_from_db_in(
     object_name: Option<&str>,
     template_name: Option<&str>,
 ) -> Result<CallToolResult, McpError> {
-    let mut roots = db
-        .inspection_roots_resolved(root_id, exact_path)
-        .map_err(|e| McpError::invalid_params(e, None))?;
-    disk_probe::disambiguate_inspection_roots(db, workspace_roots, &mut roots);
+    let roots = disk_probe::resolve_inspection_roots_for_owner(
+        db,
+        workspace_roots,
+        root_id,
+        exact_path,
+        object_type,
+        object_name,
+    )?;
     let container = container(object_type, object_name, false)?;
     let Some(name) = template_name else {
-        return Ok(listing(db, &roots, &container, "templates"));
+        return listing_for_owner(db, &roots, &container, "templates", object_type, object_name);
     };
     let name = segment(name)?;
     type TemplateCard = (String, Value, Vec<Value>);
@@ -491,10 +539,7 @@ pub(crate) fn role_from_db_in(
     name: &str,
 ) -> Result<CallToolResult, McpError> {
     segment(name)?;
-    let mut roots = db
-        .inspection_roots_resolved(root_id, exact_path)
-        .map_err(|e| McpError::invalid_params(e, None))?;
-    disk_probe::disambiguate_inspection_roots(db, workspace_roots, &mut roots);
+    let roots = disk_probe::resolve_inspection_roots(db, workspace_roots, root_id, exact_path)?;
     let selected =
         roots.last().ok_or_else(|| McpError::invalid_params("No metadata roots", None))?;
     let (label, root) = selected;

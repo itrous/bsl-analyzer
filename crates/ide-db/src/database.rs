@@ -2395,12 +2395,12 @@ impl RootDatabaseImpl {
                     std::collections::HashMap::new();
                 let mut order: Vec<String> = Vec::new();
                 for listing in listings {
-                    let names: Vec<String> =
-                        listing.subsystems(self).iter().map(|entry| entry.name.clone()).collect();
-                    for name in names {
-                        if let Some(sub) = metadata::resolve_subsystem(self, listing, name.clone())
-                        {
-                            let key = name.fold_lower();
+                    let entries: Vec<vfs::FileId> =
+                        listing.subsystems(self).iter().map(|entry| entry.main).collect();
+                    for main in entries {
+                        let file = metadata::SubsystemFile::new(self, main);
+                        if let Some(sub) = metadata::parse_subsystem_query(self, file) {
+                            let key = sub.address().fold_lower();
                             match acc.get_mut(&key) {
                                 Some(existing) => {
                                     let mut merged = (**existing).clone();

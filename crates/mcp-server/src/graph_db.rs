@@ -114,7 +114,9 @@ use crate::graph::input::{db_for_files_in_snapshot, GraphBatchSnapshot};
 // 32: a join written in braces (`{ЛЕВОЕ СОЕДИНЕНИЕ …}`) now yields the same `query_ref` edges
 // as one written without them. Version-31 graphs lack those edges while the sources they were
 // built from still match, so they must be rebuilt before serving.
-pub(crate) const SCHEMA_VERSION: u32 = 32;
+// 33: nested subsystems use qualified node IDs (`Parent.Subsystem.Child`) and `.Подсистема.`
+// qualified labels, so version-32 graphs with leaf-only subsystem IDs must be rebuilt.
+pub(crate) const SCHEMA_VERSION: u32 = 33;
 
 /// One file's persisted identity in the `files` table: its complete content hash,
 /// a compact projection retained for the existing drift API, and (for `.bsl`) its

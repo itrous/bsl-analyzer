@@ -104,7 +104,7 @@ pub use roxmltree;
 pub use scheduled_job::{ScheduledJob, ScheduledJobHandler};
 pub use scoped_fs::ScopedFs;
 pub use source_layout::{RootDescriptor, SourceFormat};
-pub use subsystem::Subsystem;
+pub use subsystem::{subsystem_address_from_path, Subsystem};
 pub use tabular_section::{TabularSection, TabularSectionAttribute};
 pub use traits::{MdObject, Module};
 pub use uuid::Uuid;

@@ -2007,13 +2007,33 @@ fn mdo_type_to_dir(object_type: &str) -> Option<&'static str> {
     match object_type.to_lowercase().as_str() {
         "catalog" | "справочник" => Some("Catalogs"),
         "document" | "документ" => Some("Documents"),
+        "documentjournal" | "журналдокументов" => Some("DocumentJournals"),
         "dataprocessor" | "обработка" => Some("DataProcessors"),
         "report" | "отчет" | "отчёт" => Some("Reports"),
+        "externaldataprocessor" | "внешняяобработка" => {
+            Some("ExternalDataProcessors")
+        }
+        "externalreport" | "внешнийотчет" | "внешнийотчёт" => {
+            Some("ExternalReports")
+        }
         "enum" | "перечисление" => Some("Enums"),
         "chartofcharacteristictypes" | "планвидовхарактеристик" => {
             Some("ChartsOfCharacteristicTypes")
         }
         "chartofaccounts" | "плансчетов" => Some("ChartsOfAccounts"),
+        "chartofcalculationtypes" | "планвидоврасчета" | "планвидоврасчёта" => {
+            Some("ChartsOfCalculationTypes")
+        }
+        "informationregister" | "регистрсведений" => Some("InformationRegisters"),
+        "accumulationregister" | "регистрнакопления" => {
+            Some("AccumulationRegisters")
+        }
+        "accountingregister" | "регистрбухгалтерии" => {
+            Some("AccountingRegisters")
+        }
+        "calculationregister" | "регистррасчета" | "регистррасчёта" => {
+            Some("CalculationRegisters")
+        }
         "exchangeplan" | "планобмена" => Some("ExchangePlans"),
         "businessprocess" | "бизнеспроцесс" => Some("BusinessProcesses"),
         "task" | "задача" => Some("Tasks"),

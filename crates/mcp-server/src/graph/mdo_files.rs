@@ -97,7 +97,8 @@ fn collect_root(
         put(MdoType::Role, &role.name, &role.main);
     }
     for subsystem in bsl_metadata::discover_subsystem_structure(root, tree) {
-        put(MdoType::Subsystem, &subsystem.name, &subsystem.main);
+        let addr = bsl_metadata::subsystem_address_from_path(root, &subsystem.main);
+        put(MdoType::Subsystem, addr.as_deref().unwrap_or(&subsystem.name), &subsystem.main);
     }
     for subscription in bsl_metadata::discover_event_subscription_structure(root, tree) {
         put(MdoType::EventSubscription, &subscription.name, &subscription.main);
@@ -203,12 +204,22 @@ mod tests {
         let tree = tree(&[
             "/ws/cf/Roles/ПолныеПрава.xml",
             "/ws/cf/Subsystems/Продажи.xml",
+            "/ws/cf/Subsystems/Продажи/Subsystems/Опт.xml",
+            "/ws/cf/Subsystems/Закупки/Subsystems/Опт.xml",
             "/ws/cf/EventSubscriptions/ПриЗаписи.xml",
         ]);
         let map = mdo_files(&configs(&[(None, "/ws/cf")]), &tree);
 
         assert!(file_of(&map, MdoType::Role, "полныеправа").is_some());
         assert!(file_of(&map, MdoType::Subsystem, "продажи").is_some());
+        assert_eq!(
+            file_of(&map, MdoType::Subsystem, "продажи.subsystem.опт").as_deref(),
+            Some("/ws/cf/Subsystems/Продажи/Subsystems/Опт.xml"),
+        );
+        assert_eq!(
+            file_of(&map, MdoType::Subsystem, "закупки.subsystem.опт").as_deref(),
+            Some("/ws/cf/Subsystems/Закупки/Subsystems/Опт.xml"),
+        );
         assert!(file_of(&map, MdoType::EventSubscription, "призаписи").is_some());
     }
 }
