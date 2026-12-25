@@ -44,3 +44,33 @@ fn is_null_after_a_comparison_keeps_its_own_negation_and_operand() {
     assert!(negated);
     assert!(matches!(expr.as_ref(), ExprHir::BinaryOp { .. }));
 }
+
+#[test]
+fn deep_predicate_chain_lowers_within_small_stack() {
+    std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(|| {
+            for query in [
+                format!("ВЫБРАТЬ 1 ГДЕ ИСТИНА{}", " = ИСТИНА".repeat(4000)),
+                format!("ВЫБРАТЬ 1 ГДЕ ИСТИНА{}", " В (ИСТИНА)".repeat(4000)),
+            ] {
+                let parse = parser::parse_sdbl(&query);
+                assert!(parse.has_errors(), "excessive predicate chain must be capped");
+                let _package = lower_sdbl_to_hir(&parse, None);
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn outer_query_diagnostics_stay_on_outer_query_with_chained_subquery() {
+    let query = "ВЫБРАТЬ ВЫДУМАННАЯФУНКЦИЯ(1) КАК Поле ГДЕ 1 = 1 В (ВЫБРАТЬ ИСТИНА)";
+    let package = lower_sdbl_to_hir(&parser::parse_sdbl(query), None);
+    let outer = &package.queries()[0].hir;
+    assert!(
+        outer.diagnostics.iter().any(|d| matches!(d, SdblDiagnostic::UnknownFunction { .. })),
+        "outer query must keep its own diagnostic, got {outer:#?}"
+    );
+}

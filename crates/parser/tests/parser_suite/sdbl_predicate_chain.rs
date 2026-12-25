@@ -104,7 +104,7 @@ fn comparison_chain_groups_left() {
 }
 
 #[test]
-fn like_and_in_chain_with_a_comparison_in_either_order() {
+fn comparisons_and_in_chain_after_like_and_each_other() {
     assert_eq!(where_shape("С ПОДОБНО \"а%\" = А"), "Cmp(Like(С \"а%\") А)");
     assert_eq!(where_shape("С ПОДОБНО \"а%\" В (ИСТИНА)"), "In(Like(С \"а%\") ИСТИНА)");
     assert_eq!(where_shape("А = Б В (ИСТИНА) = А"), "Cmp(In(Cmp(А Б) ИСТИНА) А)");
@@ -178,8 +178,15 @@ fn a_leading_not_before_a_comparison_keeps_the_old_reading() {
 
 #[test]
 fn an_unfinished_tail_after_a_comparison_is_still_reported() {
-    for input in ["ВЫБРАТЬ 1 ГДЕ Т.Код = 1 2", "ВЫБРАТЬ 1 ГДЕ А = 1 ЕСТЬ", "ВЫБРАТЬ 1 ГДЕ А = 1 НЕ"]
-    {
+    for input in [
+        "ВЫБРАТЬ 1 ГДЕ Т.Код = 1 2",
+        "ВЫБРАТЬ 1 ГДЕ А = 1 ЕСТЬ",
+        "ВЫБРАТЬ 1 ГДЕ А = 1 НЕ",
+        "ВЫБРАТЬ 1 ГДЕ А = 1 МЕЖДУ 0",
+        "ВЫБРАТЬ Т.Код ИЗ Справочник.Валюты КАК Т ГДЕ Т.ПометкаУдаления = ИСТИНА МЕЖДУ ЛОЖЬ УПОРЯДОЧИТЬ ПО Т.Код",
+        "ВЫБРАТЬ 1 ГДЕ А ЕСТЬ NULL МЕЖДУ ЛОЖЬ",
+        "ВЫБРАТЬ 1 ГДЕ Р ССЫЛКА Справочник.Валюты МЕЖДУ ЛОЖЬ",
+    ] {
         let parse = parse_sdbl(input);
         assert!(parse.has_errors(), "{input:?} must still be reported");
         assert_eq!(parse.syntax_node().text().to_string(), input);

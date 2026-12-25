@@ -634,33 +634,41 @@ fn predicate_expr(p: &mut Parser) {
 
     additive_expr(p);
 
-    let mut done = predicate_tail(p, m);
-
     // The platform reads `А = Б В (...)` as `(А = Б) В (...)` and `А = Н ЕСТЬ NULL` as
     // `(А = Н) ЕСТЬ NULL` (8.3.27), so tails group to the left: each further tail takes
     // what was completed so far as its left operand. Which tail may follow depends on the
     // node just completed, see `at_predicate_tail`.
-    while let Some((left, kind)) = done {
-        if !at_predicate_tail(p, kind) {
-            break;
-        }
-        p.check_iteration_limit();
-        if p.chain_is_too_deep() {
-            break;
-        }
-        let wrapper = left.precede(p);
-        done = predicate_tail(p, wrapper);
+    if let Some((left, kind)) = predicate_tail(p, m, false) {
+        predicate_tails(p, left, kind);
     }
+}
+
+/// Continues a left-grouped predicate chain within the parser's nesting bound.
+///
+/// Each link wraps the previous node via `precede`, and downstream recursive consumers
+/// (`sdbl-hir` lowering and `ExprHir` drop) descend one frame per link; bounding the chain
+/// with `Parser::nested` keeps the tree within the same depth cap as parenthesised expressions.
+fn predicate_tails(p: &mut Parser, left: CompletedMarker, kind: NodeKind) {
+    if !at_predicate_tail(p, kind) {
+        return;
+    }
+    p.nested(|p| {
+        let wrapper = left.precede(p);
+        if let Some((next_left, next_kind)) = predicate_tail(p, wrapper, true) {
+            predicate_tails(p, next_left, next_kind);
+        }
+    });
 }
 
 /// Whether a tail that follows a predicate of kind `last` starts here, and
 /// `predicate_tail` is certain to complete it.
 ///
-/// Measured on 8.3.27: a comparison, `[НЕ] В (...)` and `ПОДОБНО` chain with each other
-/// without limit; one `ЕСТЬ [НЕ] NULL` may follow such a chain; `[НЕ] МЕЖДУ` may follow any
-/// predicate but `МЕЖДУ` itself; after `ЕСТЬ NULL` or `ССЫЛКА` only `МЕЖДУ` is accepted, and
-/// after `МЕЖДУ` nothing. `ПОДОБНО` and `ССЫЛКА` never take a predicate as their left operand
-/// (it is a boolean), so they are not tails here and the query stays an error.
+/// Measured on 8.3.27: comparisons and `[НЕ] В (...)` chain with each other without limit
+/// and may also follow `ПОДОБНО`; one `ЕСТЬ [НЕ] NULL` may follow such a chain;
+/// `[НЕ] МЕЖДУ` may follow any predicate but `МЕЖДУ` itself; after `ЕСТЬ NULL` or `ССЫЛКА`
+/// only `МЕЖДУ` is accepted, and after `МЕЖДУ` nothing. `ПОДОБНО` and `ССЫЛКА` never take
+/// a predicate as their left operand (it is a boolean), so they are not tails here and the
+/// query stays an error.
 /// `ЕСТЬ` without `NULL` gives its node up, and a node already wrapped around the left
 /// operand cannot be given up, so it is not a tail either.
 fn at_predicate_tail(p: &Parser, last: NodeKind) -> bool {
@@ -694,7 +702,7 @@ fn at_predicate_tail(p: &Parser, last: NodeKind) -> bool {
 }
 
 /// One predicate tail after its left operand; `None` when the marker was abandoned.
-fn predicate_tail(p: &mut Parser, m: Marker) -> Option<(CompletedMarker, NodeKind)> {
+fn predicate_tail(p: &mut Parser, m: Marker, chained: bool) -> Option<(CompletedMarker, NodeKind)> {
     if p.at(T![KwNot]) {
         p.bump();
     }
@@ -777,9 +785,13 @@ fn predicate_tail(p: &mut Parser, m: Marker) -> Option<(CompletedMarker, NodeKin
     } else if p.at_keyword("BETWEEN") || p.at_keyword("МЕЖДУ") {
         p.bump();
 
+        let checkpoint = p.error_checkpoint();
         additive_expr(p);
 
         if !p.at(T![KwAnd]) {
+            if chained && !p.has_error_since(checkpoint) {
+                p.error_custom_no_bump("ожидалось 'И' / 'AND' в выражении BETWEEN");
+            }
             return Some((m.complete(p, NodeKind::SdblBetweenExpr), NodeKind::SdblBetweenExpr));
         }
         p.bump();

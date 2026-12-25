@@ -81,6 +81,7 @@ impl LoweringContext<'_> {
                 let has_union_siblings = queries.len() > 1;
 
                 if let Some(main_query) = queries.first() {
+                    let mut saved_diagnostics = std::mem::take(&mut self.diagnostics);
                     self.scope.push_frame();
                     let mut main_hir = self.lower_query(main_query, has_union_siblings, true);
                     self.scope.pop_frame();
@@ -92,6 +93,8 @@ impl LoweringContext<'_> {
                         self.scope.pop_frame();
                         union_hirs.push(union_hir);
                     }
+                    saved_diagnostics.append(&mut self.diagnostics);
+                    self.diagnostics = saved_diagnostics;
 
                     let mismatches = {
                         let members: Vec<&SdblHir> =
@@ -153,7 +156,11 @@ impl LoweringContext<'_> {
         );
 
         if negated {
-            self.record_direct_token(node, syntax::SyntaxKind::KW_NOT);
+            self.record_direct_token(
+                node,
+                syntax::SyntaxKind::KW_NOT,
+                crate::source_map::TokenCategory::Operator,
+            );
         }
 
         self.record_own_keyword(
@@ -183,10 +190,18 @@ impl LoweringContext<'_> {
         let negated = has_direct_token(node, syntax::SyntaxKind::KW_NOT);
 
         if negated {
-            self.record_direct_token(node, syntax::SyntaxKind::KW_NOT);
+            self.record_direct_token(
+                node,
+                syntax::SyntaxKind::KW_NOT,
+                crate::source_map::TokenCategory::Operator,
+            );
         }
 
-        self.record_own_token(node, syntax::SyntaxKind::KW_IN);
+        self.record_direct_token(
+            node,
+            syntax::SyntaxKind::KW_IN,
+            crate::source_map::TokenCategory::SpecialKeyword,
+        );
 
         let mut children = node.children().skip(1);
         let values = if let Some(child) = children.next() {
@@ -245,10 +260,18 @@ impl LoweringContext<'_> {
 
         let negated = has_direct_token(node, syntax::SyntaxKind::KW_NOT);
         if negated {
-            self.record_direct_token(node, syntax::SyntaxKind::KW_NOT);
+            self.record_direct_token(
+                node,
+                syntax::SyntaxKind::KW_NOT,
+                crate::source_map::TokenCategory::Operator,
+            );
         }
 
-        self.record_own_token(node, syntax::SyntaxKind::KW_IN);
+        self.record_direct_token(
+            node,
+            syntax::SyntaxKind::KW_IN,
+            crate::source_map::TokenCategory::SpecialKeyword,
+        );
 
         self.record_own_keyword(
             node,
@@ -331,10 +354,18 @@ impl LoweringContext<'_> {
         let negated = has_direct_token(node, syntax::SyntaxKind::KW_NOT);
 
         if negated {
-            self.record_direct_token(node, syntax::SyntaxKind::KW_NOT);
+            self.record_direct_token(
+                node,
+                syntax::SyntaxKind::KW_NOT,
+                crate::source_map::TokenCategory::Operator,
+            );
         }
 
-        self.record_direct_token(node, syntax::SyntaxKind::KW_AND);
+        self.record_direct_token(
+            node,
+            syntax::SyntaxKind::KW_AND,
+            crate::source_map::TokenCategory::Operator,
+        );
 
         self.record_own_keyword(
             node,
@@ -374,7 +405,11 @@ impl LoweringContext<'_> {
         let negated = has_direct_token(node, syntax::SyntaxKind::KW_NOT);
 
         if negated {
-            self.record_direct_token(node, syntax::SyntaxKind::KW_NOT);
+            self.record_direct_token(
+                node,
+                syntax::SyntaxKind::KW_NOT,
+                crate::source_map::TokenCategory::Operator,
+            );
         }
 
         self.record_own_keyword(
@@ -465,18 +500,6 @@ impl LoweringContext<'_> {
         }
     }
 
-    /// The first token of `kind` directly under the node: its left operand may be a
-    /// predicate of its own, and that one's keywords come earlier in the text.
-    fn record_own_token(&mut self, node: &syntax::SyntaxNode, kind: syntax::SyntaxKind) {
-        if let Some(token) = node
-            .children_with_tokens()
-            .filter_map(|element| element.into_token())
-            .find(|token| token.kind() == kind)
-        {
-            self.record_token(&token, crate::source_map::TokenCategory::SpecialKeyword);
-        }
-    }
-
     /// Like `record_keyword_by_text`, over the node's own tokens only: `NULL` or a column
     /// spelled like a keyword inside the left operand must not be taken for the predicate's.
     fn record_own_keyword(
@@ -497,13 +520,20 @@ impl LoweringContext<'_> {
         }
     }
 
-    fn record_direct_token(&mut self, node: &syntax::SyntaxNode, kind: syntax::SyntaxKind) {
+    /// The first token of `kind` directly under the node: its left operand may be a
+    /// predicate of its own, and that one's tokens come earlier in the text.
+    fn record_direct_token(
+        &mut self,
+        node: &syntax::SyntaxNode,
+        kind: syntax::SyntaxKind,
+        category: crate::source_map::TokenCategory,
+    ) {
         if let Some(token) = node
             .children_with_tokens()
             .filter_map(|element| element.into_token())
             .find(|token| token.kind() == kind)
         {
-            self.record_token(&token, crate::source_map::TokenCategory::Operator);
+            self.record_token(&token, category);
         }
     }
 }
