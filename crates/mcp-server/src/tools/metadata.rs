@@ -3349,7 +3349,7 @@ mod tests {
         let result = bound_source_response(result, 155).unwrap();
         let text = extract_text(&result);
         assert!(text.contains("список усечён"), "{text}");
-        assert!(!text.contains("действие `object`"), "{text}");
+        assert!(!text.contains("`object`"), "{text}");
 
         // Without extensions, the single-section path also preserves its wire-fitted note and
         // two-line Subsystem records through `bound_source_response`.
@@ -3360,7 +3360,7 @@ mod tests {
         let plain_dt_text = extract_text(&plain_dt);
         assert!(live_result_payload_bytes(&plain_dt) <= 100 * 4);
         assert!(plain_dt_text.contains("повысьте бюджет для полного списка"), "{plain_dt_text}");
-        assert!(!plain_dt_text.contains("действие `object`"), "{plain_dt_text}");
+        assert!(!plain_dt_text.contains("`object`"), "{plain_dt_text}");
 
         for tokens in 60..200 {
             let plain_sub =
