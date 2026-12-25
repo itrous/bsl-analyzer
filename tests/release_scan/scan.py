@@ -27,7 +27,7 @@ from pathlib import Path
 if sys.version_info < (3, 9):
     sys.exit("Нужен Python 3.9 или новее.")
 
-from bslmap import checks, http_checks, index_checks, lsp, release, report, rules, selftest, stands, static_rust
+from bslmap import checks, debugger, http_checks, index_checks, lsp, release, report, rules, selftest, stands, static_rust
 from bslmap.fake1c import Fake1C
 from bslmap.lab import Lab
 from bslmap.server import Server, remove
@@ -70,11 +70,12 @@ def scan(binary: Path, source: Path | None, version: str, keep: bool) -> dict:
             return report.build(lab, static, ws, version, line, time.monotonic() - started)
         if source:
             checks.guard(lab, lambda _: lab.facts.update(static_rust.facts(source)), area="source")
-        with ThreadPoolExecutor(7) as pool:
-            jobs = [pool.submit(checks.guard, lab, f, binary, ws) for f in (index_checks.incremental, index_checks.restart, index_checks.startup_edit, rules.run, rules.commands, lsp.run, http_checks.run)]
+        with ThreadPoolExecutor(8) as pool:
+            jobs = [pool.submit(checks.guard, lab, f, binary, ws) for f in (index_checks.incremental, index_checks.restart, index_checks.startup_edit, rules.run, rules.commands, lsp.run, http_checks.run, debugger.run)]
             checks.run(lab)
             for j in jobs:
                 j.result()
+        checks.guard(lab, checks.unchecked)
         checks.guard(lab, selftest.run, binary, ws)
         if source:
             checks.guard(lab, lambda _: static.update(static_rust.run(lab, source)), area="source")
@@ -127,10 +128,8 @@ def stops(rep: dict, base: dict | None, diff: dict | None, accept: list[dict]) -
              if c["cause"] == "scanner-crash" and c["status"] == "fail" and c["area"] not in report.QUIET and c["id"] not in was]
     if diff and "server.start" not in down:  # не запустился: остальное только следствие
         found += [(i, "работало и перестало") for i in diff["regressed"] if by[i]["area"] not in report.QUIET and i not in down]
-        found += [(s["id"], s["what"]) for s in diff["schema"] if s["bad"]]
-        found += [(f["id"], "больше нет ни в одном ответе") for f in diff["fields"]]
-        if not down:  # после падения не выполнилось почти всё, причина уже названа
-            found += [(c["id"], "проверка раньше проходила, а теперь не выполнилась") for c in diff["vanished"]]
+        lost = {c["id"] for c in diff["vanished"]} if down else set()  # после падения не выполнилось почти всё, причина уже названа
+        found += [(i, what) for i, what in report.gone(diff) if i not in lost]
     why: dict[str, str] = {}
     for i, text in found:
         why[i] = f"{why[i]}; {text}" if i in why else text
@@ -206,22 +205,21 @@ def main() -> int:
         if down or down_again:
             report.crashed(rep, again)  # по оборванному прогону остальное не перепроверить
         else:
-            report.confirm(rep, again)
+            report.confirm(rep, again, base)
         diff = report.compare(rep, base) if base else None
         down, broken = stops(rep, base, diff, accept)
+    gaps += [f"{c['title']}. {c['actual']}" for c in rep["checks"] if c["cause"] in ("scanner", "scanner-crash") and c["status"] == "fail"]
+    if base and report.cut(base):
+        gaps.append(f"Отчёт прошлой версии {base['version']} неполный, часть проверок сравнить не с чем: {'; '.join(report.cut(base))}")
+    if base and not down and not broken and (same := report.blocked(rep)):  # новый сбой остановил бы выпуск сам
+        gaps.append(f"Не прошло и в прошлой версии, поэтому часть проверок ничего не значит: {'; '.join(same)}")
+    rep["gaps"] = gaps
     new = save(rep, diff, args.out / version)
     print()
     print(report.summary(rep, diff))
     print(f"\nКарта: {args.out / version / 'map.html'}")
     if new:
         print(f"Черновики issue по новым причинам ({len(new)}): {args.out / version / 'new_issues'}")
-    gaps += [f"{c['title']}. {c['actual']}" for c in rep["checks"] if c["cause"] in ("scanner", "scanner-crash") and c["status"] == "fail"]
-    if base and report.cut(base):
-        gaps.append(f"Отчёт прошлой версии {base['version']} неполный, часть проверок сравнить не с чем: {'; '.join(report.cut(base))}")
-    if base and not down and not broken and (same := report.blocked(rep)):  # новый сбой остановил бы выпуск сам
-        gaps.append(f"Не прошло и в прошлой версии, поэтому часть проверок ничего не значит: {'; '.join(same)}")
-    for text in gaps:
-        print(f"Проверено не всё: {text}")
     return 2 if down else 1 if broken else 3 if gaps else 0
 
 

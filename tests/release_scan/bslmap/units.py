@@ -37,7 +37,7 @@ READS: dict[str, list[str]] = {
 APPLIES: dict[str, dict[str, list[str]]] = {
     "metadata": {"connection": ["tree", "object"], "mode": ["info", "tree", "object", "form", "template"], "object_type": ["object", "form", "template"], "object_name": ["object", "form", "template"], "root_id": ["form", "template", "object"],
                  "max_output_tokens": ["info", "tree", "object", "form", "template"], "filter": ["tree"], "max_items": ["tree"], "meta_type": ["tree"], "name_mask": ["tree"], "form_name": ["form"], "template_name": ["template"], "predefined_code": ["object"]},
-    "graph": {"call_sites": ["neighbors", "callers", "callees"], "max_call_sites": ["neighbors", "callers", "callees"], "depth": ["neighbors"], "dir": ["neighbors"], "detail": ["node", "source", "neighbors", "callers", "callees"],
+    "graph": {"call_sites": ["neighbors", "callers", "callees"], "max_call_sites": ["neighbors", "callers", "callees"], "depth": ["neighbors"], "dir": ["neighbors"], "detail": ["node", "neighbors", "callers", "callees"],
               "edge_kinds": ["neighbors", "callers", "callees"], "provenance": ["neighbors", "callers", "callees"], "id": ["node", "neighbors", "callers", "callees"], "ids": ["source"], "max_nodes": ["neighbors", "callers", "callees"],
               "max_output_tokens": ["source", "node", "neighbors", "callers", "callees"], "query": ["resolve"], "top": ["overview", "resolve"]},
     "query": {"connection": ["validate", "execute"], "query": ["validate", "execute"], "limit": ["execute"], "parameters": ["execute"], "max_output_tokens": ["validate", "execute"], "root_id": ["validate"]},

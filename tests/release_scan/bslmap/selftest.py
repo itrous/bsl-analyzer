@@ -20,7 +20,7 @@ MUST_FAIL = ["card.Document.ЗаказПокупателя", "form.bindings", "c
 def run(lab: Lab, binary: Path, ws: Path) -> None:
     blind = []
     for e in EFFECTS:
-        if not lab.has(e.tool, e.param) or e.test is None or e.param in lab.required(e.tool):
+        if not lab.has(e.tool, e.param) or e.param in lab.required(e.tool):
             continue
         b = lab.call(e.stand, e.tool, e.rest)
         try:

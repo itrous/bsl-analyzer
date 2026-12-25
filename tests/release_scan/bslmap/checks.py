@@ -44,14 +44,15 @@ def guard(lab: Lab, step: Any, *args: Any, area: str = "tool") -> None:
 
 
 def base(lab: Lab, unit: str) -> None:
-    stand, args = BASE[unit]
+    stand, args, word = BASE[unit]
     lab.add(f"{unit}.exists", "Инструмент есть", lab.has(unit), tool=unit, area="tool", sev="crit", cause="tool-missing", expected="действие есть в tools/list",
             actual="в этой версии его нет. Если он убран намеренно, уберите его из BASE и строк P(…) в bslmap/effects.py")
     if not lab.has(unit):
         return
     a = lab.call(stand, unit, args, keep=True)
-    good = a.ok and bool(a.text.strip()) and a.soft in ("", "valid")
-    lab.add(f"{unit}.answers", "Опорный вызов отвечает", good, tool=unit, area="tool", sev="crit", cause="answer-error", call=a, expected="содержательный ответ без ошибки")
+    sent = args.get("code") or args.get("query") if stand == "live" else None
+    good = a.ok and a.soft in ("", "valid") and word in a.full() and (not sent or sent in (a.body or {}).values())
+    lab.add(f"{unit}.answers", "Опорный вызов отвечает", good, tool=unit, area="tool", sev="crit", cause="answer-error", call=a, expected=f"ответ без ошибки, в нём есть «{word}»")
 
 
 def no_keys(lab: Lab) -> None:
@@ -62,10 +63,8 @@ def no_keys(lab: Lab) -> None:
 
 
 def params(lab: Lab) -> None:
-    done = set()
     for e in EFFECTS:
-        done.add((e.tool, e.param))
-        if not lab.has(e.tool, e.param) or e.test is None:
+        if not lab.has(e.tool, e.param):
             continue
         a = lab.call(e.stand, e.tool, {**e.rest, e.param: fx.value(lab, e)}, keep=True)
         b = None if e.param in lab.required(e.tool) else lab.call(e.stand, e.tool, e.rest)
@@ -74,10 +73,18 @@ def params(lab: Lab) -> None:
         except Exception:  # noqa: BLE001 - ответ не той формы, что ожидалась
             ok = False
         lab.add(f"{e.tool}.{e.param}.effect", f"{e.param} действует", ok, tool=e.tool, param=e.param, area="param", sev=e.sev, cause="param-no-effect", call=a, expected=e.want)
+
+
+def unchecked(lab: Lab) -> None:
+    """Параметры из схемы, действие которых никто не проверил. Вызывается, когда остальные проверки закончены."""
+    if lab.fallen:  # после падения не выполнилось почти всё: проверки параметров есть, до них не дошло
+        return
+    seen = {c["id"] for c in lab.checks}
+    abroad = {"its_help": "нужен ключ 1С:Напарник", "search search_docs": "нужна служба эмбеддингов"}
     for unit, sch in lab.schema.items():
         for p in sch["params"]:
-            if (unit, p) not in done and unit not in ("search search_docs",):
-                note = "нужна живая отладка 1С" if unit == "debug" else "нужен ключ 1С:Напарник" if unit == "its_help" else "добавьте строку в effects.py"
+            if f"{unit}.{p}.effect" not in seen:
+                note = abroad.get(unit, "добавьте строку в effects.py")
                 lab.add(f"{unit}.{p}.effect", f"{p}: проверки нет", None, tool=unit, param=p, area="param", cause="no-check", note=note)
 
 
@@ -111,7 +118,7 @@ def told(a: Answer, value: Any) -> bool:
 
 
 def negative(lab: Lab) -> None:
-    for unit, (stand, args) in BASE.items():
+    for unit, (stand, args, _) in BASE.items():
         if not lab.has(unit):
             continue
         tool = UNITS[unit][0]
@@ -171,10 +178,10 @@ def kinds(lab: Lab) -> None:
         lab.add(f"kind.{en}.дерево", f"{k.ru}: объекты есть в дереве", set(names) <= got, tool="metadata tree", param="filter", table=X, lang=k.ru, cause="tree-kinds", call=a, expected=", ".join(names))
         a = lab.call("dump", "metadata object", {"object_type": k.ru, "object_name": names[0], "max_output_tokens": 50000})
         named = "не поддерживается" in a.text and "Виды с карточкой" in a.text
-        lab.add(f"kind.{en}.карточка", f"{k.ru}: карточка объекта", (a.ok and names[0] in a.text) or named, tool="metadata object", param="object_type", table=X, lang=k.ru, sev="major" if en in ("Constant", "CommonModule") else "minor", cause="card-kinds", call=a,
+        lab.add(f"kind.{en}.карточка", f"{k.ru}: карточка объекта", (a.ok and names[0] in a.text.split("\n")[0]) or named, tool="metadata object", param="object_type", table=X, lang=k.ru, sev="major" if en in ("Constant", "CommonModule") else "minor", cause="card-kinds", call=a,
                 expected="карточка либо прямое «карточка этого вида не поддерживается»")
         a = lab.call("dump", "symbol_info", {"symbol": f"{k.ru}.{names[0]}"})
-        lab.add(f"kind.{en}.символ", f"{k.ru}: symbol_info по полному имени", a.data.get("status") == "ok" or names[0] in json.dumps(cands(a), ensure_ascii=False), tool="symbol_info", param="symbol", table=X, lang=k.ru, sev="minor", cause="symbol-kinds", call=a, expected=f"карточка {k.ru}.{names[0]} или кандидат с этим именем")
+        lab.add(f"kind.{en}.символ", f"{k.ru}: symbol_info по полному имени", names[0] in json.dumps([a.data.get("container"), a.data.get("definitions")] if a.data.get("status") == "ok" else cands(a), ensure_ascii=False), tool="symbol_info", param="symbol", table=X, lang=k.ru, sev="minor", cause="symbol-kinds", call=a, expected=f"карточка {k.ru}.{names[0]} или кандидат с этим именем")
         a = lab.call("dump", "graph resolve", {"query": names[0], "top": 200})
         want = [c for c in cands(a) if str(c.get("id") or "").startswith((f"mdo/{en}/", "module/common/")) or (c.get("address", {}).get("symbol") or "").startswith((k.ru + ".", names[0]))]
         lab.add(f"kind.{en}.словарь", f"{k.ru}: имя находит graph resolve", bool(want), tool="graph resolve", param="query", table=G, lang=k.ru, sev="minor", cause="symbol-kinds", call=a, expected=f"кандидат {k.ru}.{names[0]}")
@@ -205,7 +212,7 @@ def objects(lab: Lab) -> None:
         miss = [f"{n}: {ru_types(t)}" for _, r in rows for n, s, t in r if not re.search(rf"\| {n} \| {re.escape(ru_types(t))}", text)]
         miss += [f"{tab}.{n}" for tab, r in o.tabs for n, s, t in r if tab not in text or not re.search(rf"\| {n} \| {re.escape(ru_types(t))}", text)]
         miss += [n for n, _ in o.values if n not in text]
-        lab.add(f"card.{o.kind}.{o.name}", f"{o.ru}: реквизиты и типы", a.ok and not miss, call=a, expected="все реквизиты, измерения, ресурсы, части и значения с типами", actual="нет: " + ", ".join(miss) + "\n\n" + a.short() if miss else "", **kw)
+        lab.add(f"card.{o.kind}.{o.name}", f"{o.ru}: реквизиты и типы", a.ok and o.ru in text and not miss, call=a, expected="все реквизиты, измерения, ресурсы, части и значения с типами", actual="нет: " + ", ".join(miss) + "\n\n" + a.short() if miss else "", **kw)
         syn = [s for _, r in rows for n, s, t in r if s != n] + ([o.syn] if o.syn != o.name else [])
         if syn:
             lab.add(f"card.{o.kind}.{o.name}.синонимы", f"{o.ru}: синонимы", all(s in text for s in syn), call=a, expected=", ".join(syn), **{**kw, "cause": "synonym-lost"})
@@ -214,7 +221,7 @@ def objects(lab: Lab) -> None:
     a = lab.call("dump", "symbol_info", {"symbol": "Константа.ОсновнойСклад"})
     lab.add("symbol.constant.type", "symbol_info называет тип константы", "Справочник.Склады" in a.full(), tool="symbol_info", table=X, cause="constant-type", call=a, expected="тип Справочник.Склады")
     a = card("Document", "ЗаказПокупателя")
-    lab.add("card.document.standard", "У документа есть стандартные реквизиты", all(f"| {n} |" in a.text for n in ("Ссылка", "Номер", "Дата", "Проведен", "ПометкаУдаления")), call=a, expected="Ссылка, Номер, Дата, Проведен, ПометкаУдаления", **kw)
+    lab.add("card.document.standard", "У документа есть стандартные реквизиты", "Документ.ЗаказПокупателя" in a.text and all(f"| {n} |" in a.text for n in ("Ссылка", "Номер", "Дата", "Проведен", "ПометкаУдаления")), call=a, expected="Ссылка, Номер, Дата, Проведен, ПометкаУдаления", **kw)
     lab.add("card.document.posting", "Видно, проводится ли документ", '"posting"' in a.full() or "Проведение" in a.text, call=a, expected="posting: Allow", sev="minor", **{**kw, "cause": "card-property"})
     a = card("InformationRegister", "ЦеныНоменклатуры")
     lab.add("card.register.properties", "Периодичность и режим записи регистра", "Day" in a.full() and "Independent" in a.full(), call=a, expected="Day и Independent", **kw)
@@ -241,7 +248,7 @@ def objects(lab: Lab) -> None:
         a = lab.call("dump", "metadata object", {"object_type": kind, "object_name": "Оплата"})
         lab.add(f"spelling.{form}", f"Вид {kind}: карточка или подсказка", "Документ.Оплата" in a.text or (not a.ok and "Документ" in a.text.replace(kind, "")), tool="metadata object", param="object_type", sev="major" if ok_kind else "minor", cause="kind-spelling", call=a, expected="карточка или отказ с верным написанием «Документ»")
     a = lab.call("dump", "metadata object", {"object_type": "Справочник", "object_name": "склады"})
-    lab.add("spelling.name_case", "Регистр имени объекта не важен", a.ok, tool="metadata object", param="object_name", sev="minor", cause="kind-spelling", call=a, expected="карточка справочника Склады")
+    lab.add("spelling.name_case", "Регистр имени объекта не важен", "Справочник.Склады" in a.text, tool="metadata object", param="object_name", sev="minor", cause="kind-spelling", call=a, expected="карточка справочника Склады")
     sub = lab.call("dump", "metadata tree", {"filter": "Догов"})
     desc = lab.params("metadata tree").get("filter", {}).get("description") or ""
     lab.add("metadata tree.filter.substring", "filter действует, как описано", "Договоры" in sub.text or "substring" not in desc, tool="metadata tree", param="filter", area="param", cause="filter-doc", call=sub, expected=f"описание обещает: «{desc}»")
@@ -263,7 +270,7 @@ def forms(lab: Lab) -> None:
     big = lab.call("dump", "metadata form", {**ORDER, "form_name": "ФормаДокумента", "max_output_tokens": 1500})
     lab.add("form.budget", "Форма больше бюджета показана частично", big.data.get("object") is not None and "Контрагент" in big.full(), tool="metadata form", param="max_output_tokens", table=F, cause="card-all-or-nothing", call=big, expected="поместившаяся часть и сколько осталось")
     big = lab.call("dump", "metadata object", {**ORDER, "max_output_tokens": 700})
-    lab.add("card.budget", "Карточка больше бюджета показана частично", big.data.get("object") is not None, tool="metadata object", param="max_output_tokens", table=X, cause="card-all-or-nothing", call=big, expected="поместившаяся часть и сколько осталось")
+    lab.add("card.budget", "Карточка больше бюджета показана частично", big.data.get("object") is not None and "ЗаказПокупателя" in big.full(), tool="metadata object", param="max_output_tokens", table=X, cause="card-all-or-nothing", call=big, expected="поместившаяся часть и сколько осталось")
     a = lab.call("dump", "metadata form", {"object_type": "ОбщаяФорма", "form_name": "ФормаВопроса"})
     lab.add("form.common", "Общая форма открывается без владельца", "ПолеВопроса" in a.full(), call=a, expected="элемент ПолеВопроса", **kw)
     a = lab.call("dump", "metadata template", {"object_type": "Отчет", "object_name": "АнализПродаж", "template_name": "ОсновнаяСхема"}, keep=True)
@@ -295,7 +302,7 @@ def calls(lab: Lab) -> None:
     u = lab.call("dump", "symbol_info", {"symbol": "Цены.Пересчитать"})
     lab.add("usages.count", "usages.count равен числу мест в графе", (u.data.get("usages") or {}).get("count") == sum(sites.values()), tool="symbol_info", table=G, cause="calls-graph", call=u, expected=f"count {sum(sites.values())}")
     a = lab.call("dump", "graph callers", {"id": "method/common/Цены/НикемНеВызывается"})
-    lab.add("calls.none", "У невызываемого метода вызывающих нет", a.ok and not a.soft and not edges(a), tool="graph callers", table=G, cause="calls-graph", call=a, expected="пустой список")
+    lab.add("calls.none", "У невызываемого метода вызывающих нет", a.ok and not a.soft and "НикемНеВызывается" in a.text and not edges(a), tool="graph callers", table=G, cause="calls-graph", call=a, expected="пустой список")
     for cid, title, target, src, cause in (
         ("calls.subscription", "Подписка на событие связана с обработчиком", "method/common/РаботаСЗаказами/ПередЗаписьюЗаказа", "ПередЗаписьюЗаказа", "calls-metadata"), ("calls.object_module", "Вызов из модуля объекта", "method/common/РаботаСЗаказами/ОбработатьЗаказ", "Document/ЗаказПокупателя", "calls-graph"),
         ("calls.job", "Регламентное задание связано с обработчиком", "method/common/ОбщегоНазначения/ОкруглитьСумму", "ScheduledJob", "calls-metadata")):
@@ -325,7 +332,7 @@ def maps(lab: Lab) -> None:
         a = lab.call("dump", "graph resolve", {"query": word})
         lab.add(f"module.{path}.словарь", f"graph resolve: {path}", any(path in json.dumps(c, ensure_ascii=False) or c.get("id") for c in cands(a) if c.get("display") == word), tool="graph resolve", table=G, cause="search-miss", call=a, expected=f"метод {word}")
         a = lab.call("dump", "diagnostics file", {"path": path, "root_id": "", "min_severity": "hint"})
-        lab.add(f"module.{path}.диагностика", f"diagnostics: {path}", a.ok and not a.soft, tool="diagnostics file", table="Правила диагностики", cause="answer-error", call=a, expected="ответ без ошибки")
+        lab.add(f"module.{path}.диагностика", f"diagnostics: {path}", a.ok and not a.soft and all(f["location"]["path"] == path for f in a.result["findings"]), tool="diagnostics file", table="Правила диагностики", cause="answer-error", call=a, expected="ответ без ошибки, все находки из этого модуля")
     a = lab.call("dump", "outline", {"path": "CommonModules/Цены/Ext/Module.bsl", "root_id": "", "mode": "regions"})
     lab.add("outline.regions", "Области модуля", [r["name"] for r in a.data.get("regions", [])] == [r[0] for r in regions(m.M_PRICES)], tool="outline", param="mode", table="Модули BSL", cause="outline-wrong", call=a, expected="ПрограммныйИнтерфейс")
     a = lab.call("dump", "outline", {"path": "CommonModules/Сложный/Ext/Module.bsl", "root_id": ""})
@@ -349,7 +356,7 @@ def search(lab: Lab) -> None:
     a = lab.call("dump", "search search_code", {"query": "НетТакогоСловаНигде"})
     lab.add("search.nothing", "Ничего не найдено — так и сказано", a.ok and not hits(a) and a.data.get("total") == 0, cause="search-miss", call=a, expected="0 находок", **kw)
     a = lab.call("dump", "search search_code", {"query": "ложнаявкомментарии"})
-    lab.add("search.comments", "Слово из комментария находится", bool(hits(a)), sev="minor", cause="search-miss", call=a, expected="модуль Сложный", **kw)
+    lab.add("search.comments", "Слово из комментария находится", any("/Сложный/" in h["path"] for h in hits(a)), sev="minor", cause="search-miss", call=a, expected="модуль Сложный", **kw)
     files, wrong = m.dump_files(), []
     for h in hits(one):
         line = files[h["path"]].split("\n")[h["line_start"] - 1]
@@ -371,18 +378,18 @@ def addresses(lab: Lab) -> None:
                 tried[key] += 1
                 if key == "symbol":
                     a = lab.call("dump", "symbol_info", {"symbol": ad[key]})
-                    ok = a.data.get("status") == "ok" or a.data.get("total", 0) > 1
+                    ok = (a.data.get("status") == "ok" or a.data.get("total", 0) > 1) and ad[key].split(".")[-1] in a.text
                 elif key == "graph_id":
                     a = lab.call("dump", "graph node", {"id": ad[key]})
-                    ok = a.ok and not a.soft
+                    ok = a.ok and (a.result.get("node") or {}).get("id") == ad[key]
                 elif key == "syntax_help":
                     a = lab.call("dump", "syntax_help", ad[key])
-                    ok = a.ok and "не найдена" not in a.text and bool(a.text.strip())
+                    ok = a.ok and "не найдена" not in a.text and ad[key]["name"] in a.text
                 else:
                     if not ad[key]["path"].endswith(".bsl"):
                         continue
                     a = lab.call("dump", "outline", {"path": ad[key]["path"], "root_id": ad[key]["root_id"]})
-                    ok = a.ok and not a.soft
+                    ok = a.ok and (a.data.get("location") or {}).get("path") == ad[key]["path"]
                 if not ok:
                     bad[key].append(f"{json.dumps(ad[key], ensure_ascii=False)[:160]} → {a.tool}: {a.short(160)}")
     who = {"symbol": "symbol_info", "graph_id": "graph node", "location": "outline", "syntax_help": "syntax_help"}
@@ -390,7 +397,7 @@ def addresses(lab: Lab) -> None:
         lab.add(f"address.{key}", f"Адрес {key} принимает {who[key]}", not rows, tool="graph resolve", table=G, cause="address-dead", expected=f"все {tried[key]} адресов рабочие", actual="\n".join(rows[:6]))
     a = lab.call("dump", "diagnostics file", fx.MOD)
     gids = {f["graph_id"] for f in a.result.get("findings", []) if f.get("graph_id")}
-    dead = [g for g in gids if lab.call("dump", "graph node", {"id": g}).soft]
+    dead = [g for g in gids if (lab.call("dump", "graph node", {"id": g}).result.get("node") or {}).get("id") != g]
     lab.add("address.finding", "graph_id находки открывается в graph", bool(gids) and not dead, tool="diagnostics file", table=G, cause="address-dead", call=a, expected="узел найден", actual=", ".join(dead))
 
 
@@ -401,19 +408,19 @@ def platform(lab: Lab) -> None:
         a = lab.call("dump", "syntax_help", {"name": name}, keep=True)
         lab.add(f"syntax_help.{cid}", f"syntax_help: {title}", want in a.text, cause="help-miss", call=a, expected=want, **kw)
     a = lab.call("dump", "syntax_help", {"name": "Добавить"})
-    lab.add("syntax_help.many", "Метод многих типов: назван хотя бы список типов", bool(a.text.strip()), cause="help-empty", call=a, expected="перечень типов с этим методом", **kw)
+    lab.add("syntax_help.many", "Метод многих типов: назван хотя бы список типов", "Добавить" in a.text, cause="help-empty", call=a, expected="перечень типов с этим методом", **kw)
     a = lab.call("dump", "syntax_help", {"name": "FindByCode"})
     lab.add("syntax_help.en_member", "Английское имя метода без типа", "НайтиПоКоду" in a.text or "FindByCode" in a.text.replace("не найдена: FindByCode", ""), sev="minor", cause="help-miss", call=a, expected="карточка НайтиПоКоду", **kw)
     a = lab.call("dump", "syntax_help", {"name": "Массив.Добавить"})
     lab.add("syntax_help.dotted", "Имя с точкой: Массив.Добавить", "Array.Add" in a.text or "type_name" in a.text, sev="minor", cause="help-dotted", call=a, expected="карточка метода или подсказка про type_name", **kw)
     a = lab.call("dump", "syntax_help", {"name": "НайтиПоКоду"})
-    lab.add("syntax_help.entities", "В тексте нет HTML-подстановок", "&lt;" not in a.text, sev="minor", cause="html-entities", call=a, expected="<Имя справочника>, а не &lt;Имя справочника&gt;", **kw)
+    lab.add("syntax_help.entities", "В тексте нет HTML-подстановок", "НайтиПоКоду" in a.text and "&lt;" not in a.text, sev="minor", cause="html-entities", call=a, expected="<Имя справочника>, а не &lt;Имя справочника&gt;", **kw)
 
 
 def snippets(lab: Lab) -> None:
     kw: dict[str, Any] = {"tool": "diagnostics snippet", "param": "code", "table": "Правила диагностики"}
     a = lab.call("dump", "diagnostics snippet", {"code": "Процедура Выполнить1()\n\n\tА = 1;\nКонецПроцедуры\n", "codes": ["ConsecutiveEmptyLines"], "min_severity": "hint"})
-    lab.add("snippet.empty_lines", "Перевод строки в конце кода не даёт находку", not codes(a), cause="snippet-wrapper", sev="minor", call=a, expected="находок нет: лишних пустых строк в коде нет", **kw)
+    lab.add("snippet.empty_lines", "Перевод строки в конце кода не даёт находку", a.ok and not codes(a), cause="snippet-wrapper", sev="minor", call=a, expected="находок нет: лишних пустых строк в коде нет", **kw)
     a = lab.call("dump", "diagnostics snippet", {"code": "Б = 1;\nА = А;"})
     f = [x for x in a.result.get("findings", []) if x["code"] == "SelfAssign"]
     lab.add("snippet.range", "Строки считаются от начала кода", bool(f) and f[0]["range"]["start_line"] == 1, cause="position-wrong", call=a, expected="находка во второй строке (1 от нуля)", **kw)
@@ -530,9 +537,10 @@ def extension(lab: Lab) -> None:
     a = lab.call(s, "graph callers", {"id": "method/common/ОбщегоНазначения/ОкруглитьСумму"})
     lab.add("ext.weaving_graph", "Перехватчик связан с методом в графе", any("др_ОкруглитьСумму" in i for i in ids(a)), tool="graph callers", table="Расширения", sev="minor", cause="ext-weaving", call=a, expected="др_ОкруглитьСумму среди вызывающих")
     root = next((h["root_id"] for h in hits(lab.call(s, "search search_code", {"query": "МаркерСвоегоМодуля"}))), "")
-    for unit, args in (("outline", {"path": f"CommonModules/{own}/Ext/Module.bsl"}), ("diagnostics file", {"path": f"CommonModules/{own}/Ext/Module.bsl"}), ("metadata form", {**ORDER, "form_name": "др_Форма"}), ("query validate", {"query": SELECT})):
+    for unit, args, word in (("outline", {"path": f"CommonModules/{own}/Ext/Module.bsl"}, "др_Скидка"), ("diagnostics file", {"path": f"CommonModules/{own}/Ext/Module.bsl"}, f"CommonModules/{own}/"), ("metadata form", {**ORDER, "form_name": "др_Форма"}, "др_Поле"),
+                             ("query validate", {"query": SELECT}, f'"{root}"')):
         a = lab.call(s, unit, {**args, "root_id": root})
-        lab.add(f"ext.root_id.{unit}", f"root_id из ответа search принимает {unit}", a.ok and a.soft == "", tool=unit, param="root_id", table="Расширения", cause="root-id", call=a, expected=f"ответ для корня {root}")
+        lab.add(f"ext.root_id.{unit}", f"root_id из ответа search принимает {unit}", a.ok and a.soft == "" and word in a.full(), tool=unit, param="root_id", table="Расширения", cause="root-id", call=a, expected=f"ответ для корня {root}, в нём есть {word}")
 
 
 def odd(lab: Lab) -> None:
@@ -545,3 +553,8 @@ def odd(lab: Lab) -> None:
     for unit, args in (("outline", {"path": p, "root_id": ""}), ("diagnostics file", {"path": p, "root_id": ""}), ("symbol_info", {"symbol": "Кодировка1251.МетодВ1251"}), ("references", {"symbol": "Кодировка1251.МетодВ1251"}), ("graph callers", {"id": "method/common/Кодировка1251/МетодВ1251"}), ("search search_code", {"query": "МетодВ1251"})):
         a = lab.call("odd", unit, args)
         lab.add(f"layout.cp1251.{unit}", f"{unit}: сказано, что часть файлов не прочитана", "unreadable" in a.full(), tool=unit, table="Модули BSL" if unit != "search search_code" else S, cause="unreadable-silent", call=a, expected="причина unreadable_files в completeness")
+    if lab.has("source_pause"):  # последней: во время паузы ответы этого стенда ждут
+        kw: dict[str, Any] = {"tool": "source_pause", "area": "param", "cause": "param-no-effect"}
+        on, off = lab.call("odd", "source_pause", {"action": "pause", "seconds": 600}), lab.call("odd", "source_pause", {"action": "resume"})
+        lab.add("source_pause.seconds.effect", "seconds действует", on.data.get("paused") is True and 540 < (on.data.get("remaining_seconds") or 0) <= 660, param="seconds", call=on, expected="пауза около 600 с, а не 120 по умолчанию", **kw)
+        lab.add("source_pause.action.effect", "action действует", on.data.get("paused") is True and off.data.get("paused") is False, param="action", call=off, expected="pause ставит паузу, resume снимает", **kw)

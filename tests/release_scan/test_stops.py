@@ -7,6 +7,7 @@ import contextlib
 import copy
 import http.client
 import io
+import json
 import subprocess
 import sys
 import tempfile
@@ -15,10 +16,12 @@ import time
 import unittest
 import urllib.error
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 import scan
-from bslmap import checks, http_checks, index_checks, lsp, release, report, rules
+from bslmap import checks, debugger, http_checks, index_checks, lsp, release, report, rules
+from bslmap.effects import BASE
 from bslmap.lab import Answer, Lab, fields, panicked
 from bslmap.server import Down, Server, clean_env
 
@@ -33,7 +36,20 @@ def rep(version: str, *checks: dict) -> dict:
     return {"version": version, "calls": 1, "seconds": 1, "checks": [check("server.alive"), *checks], "schema": schema, "answers": {"t {}": answer}}
 
 
+DEBUG = ("action", "auto_attach", "condition", "config_root", "direction", "expression", "extensions", "host", "infobase", "line", "max_output_tokens", "module", "port", "stack_level", "target", "timeout_secs")
 CRASH = dict(status="fail", cause="scanner-crash", actual="AttributeError")
+
+
+def outcome(old: dict, *runs: dict) -> tuple[int, dict, str]:
+    """Весь путь scan.main без сервера: код, отчёт и напечатанное. Лишний или недостающий прогон - ошибка."""
+    out, kept = io.TextIOWrapper(io.BytesIO(), encoding="utf-8"), []
+    with mock.patch.object(sys, "argv", ["scan.py", "--release", "1.1.0"]), mock.patch.object(scan.signal, "signal"), mock.patch.object(release, "get", return_value=(None, None)), \
+            mock.patch.object(scan, "scan", side_effect=[copy.deepcopy(r) for r in runs]) as scans, mock.patch.object(scan, "previous", return_value=copy.deepcopy(old)), \
+            mock.patch.object(scan, "save", side_effect=lambda r, *_: kept.append(r) or []), mock.patch.object(sys, "stdout", out), mock.patch.object(sys, "stderr", io.TextIOWrapper(io.BytesIO())):
+        code = scan.main()
+    out.flush()
+    assert scans.call_count == len(runs), f"прогонов {scans.call_count}, а нужно {len(runs)}"
+    return code, kept[0], out.buffer.getvalue().decode("utf-8")
 
 
 class Stops(unittest.TestCase):
@@ -177,45 +193,45 @@ class TwoRuns(unittest.TestCase):
     def test_flaky_is_marked_and_not_fixed(self) -> None:
         old = rep("1.0.0", check("a"), check("b", "fail"))
         one, two = rep("1.1.0", check("a", "fail"), check("b", "fail")), rep("1.1.0", check("a"), check("b"))
-        report.confirm(one, two)
+        report.confirm(one, two, old)
         self.assertEqual({c["id"] for c in one["checks"] if c.get("flaky")}, {"a", "b"})
         diff = report.compare(one, old)
         self.assertEqual((diff["regressed"], diff["fixed"]), ([], []))
 
     def test_skip_does_not_excuse(self) -> None:
         one, two = rep("1.1.0", check("a", "fail")), rep("1.1.0", check("a", "skip"))
-        report.confirm(one, two)
+        report.confirm(one, two, rep("1.0.0", check("a")))
         self.assertEqual(one["checks"][0]["status"], "fail")
 
     def test_answer_failed_once_takes_fields_from_second_run(self) -> None:
         for first, second, want in ((None, ["a"], ["a"]), (["a"], ["b"], ["a", "b"]), (None, None, None)):
             one, two = rep("1.1.0"), rep("1.1.0")
             one["answers"]["t {}"]["fields"], two["answers"]["t {}"]["fields"] = first, second
-            report.confirm(one, two)
+            report.confirm(one, two, rep("1.0.0"))
             self.assertEqual(one["answers"]["t {}"]["fields"], want)
 
     def test_broken_once_takes_checks_from_second_run(self) -> None:
         old = rep("1.0.0", check("a"), check("b"))
         one, two = rep("1.1.0", check("scanner.crash.f.1", **CRASH)), rep("1.1.0", check("a"), check("b"))
-        report.confirm(one, two)
+        report.confirm(one, two, old)
         self.assertEqual(scan.stops(one, old, report.compare(one, old), [])[1], {})
 
     def test_skipped_then_failed(self) -> None:
         """После сбоя шага следующие пропускаются. Шаг, который не прошёл ни в одном прогоне, - сбой."""
         old = rep("1.0.0", check("a"), check("b"))
         one, two = rep("1.1.0", check("a", "fail"), check("b", "skip")), rep("1.1.0", check("a"), check("b", "fail"))
-        report.confirm(one, two)
+        report.confirm(one, two, old)
         self.assertEqual(set(scan.stops(one, old, report.compare(one, old), [])[1]), {"b"})
 
     def test_failed_only_in_second_run_is_unstable(self) -> None:
         one, two = rep("1.1.0", check("a", "fail"), check("b")), rep("1.1.0", check("a"), check("b", "fail"))
-        report.confirm(one, two)
+        report.confirm(one, two, rep("1.0.0", check("a"), check("b")))
         self.assertEqual([c["id"] for c in one["checks"] if c.get("flaky")], ["a", "b"])
 
     def test_tools_list_failed_once(self) -> None:
         old, one, two = rep("1.0.0"), rep("1.1.0", check("a", "fail")), rep("1.1.0", check("a"))
         one["schema"] = {}
-        report.confirm(one, two)
+        report.confirm(one, two, old)
         self.assertEqual(scan.stops(one, old, report.compare(one, old), [])[1], {})
 
     def test_same_failure_in_both_is_named(self) -> None:
@@ -232,7 +248,7 @@ class TwoRuns(unittest.TestCase):
         old = rep("1.0.0", check("a"))
         for second, want in (("scanner.crash.f.norm.2", {"scanner.crash.f.settle.1"}), ("scanner.crash.g.settle.1", set())):
             one, two = rep("1.1.0", check("a"), check("scanner.crash.f.settle.1", **CRASH)), rep("1.1.0", check("a"), check(second, **CRASH))
-            report.confirm(one, two)
+            report.confirm(one, two, old)
             self.assertEqual(set(scan.stops(one, old, report.compare(one, old), [])[1]), want)
 
     def test_accepted_failure_is_not_an_old_one(self) -> None:
@@ -249,7 +265,7 @@ class TwoRuns(unittest.TestCase):
         old, crash = rep("1.0.0", check("cache.a")), check("cache.a", "fail", crash=True)
         for one, two in ((crash, check("cache.a")), (check("cache.a"), crash), (check("cache.a", "skip"), crash)):
             new = rep("1.1.0", dict(one))
-            report.confirm(new, rep("1.1.0", dict(two)))
+            report.confirm(new, rep("1.1.0", dict(two)), old)
             with self.subTest(one["status"]):
                 self.assertEqual((scan.stops(new, old, report.compare(new, old), [])[1], "flaky" in new["checks"][1]), ({"cache.a": "работало и перестало"}, False))
 
@@ -273,13 +289,189 @@ class TwoRuns(unittest.TestCase):
             self.assertEqual(report.cut(rep("1.0.0", c)), [c["title"]])
 
 
+class OnceOrTwice(unittest.TestCase):
+    """Останавливает только то, что случилось в обоих прогонах. Разовое названо нестабильным и видно в сводке."""
+
+    def setUp(self) -> None:
+        self.old = rep("1.0.0", check("a"), *(check(i, area="tool", tool=i.replace(".", " ")) for i in ("cli.contract", "lsp.hover", "http.call")), check("t.tz.effect", tool="t", param="tz", area="param"))
+        self.good = {**copy.deepcopy(self.old), "version": "1.1.0"}
+
+    def spoiled(self, change: Any) -> dict:
+        out = copy.deepcopy(self.good)
+        change(out)
+        return out
+
+    def once_or_twice(self, cid: str, change: Any) -> None:
+        bad, other = self.spoiled(change), self.spoiled(lambda r: r["checks"][1].update(status="fail"))
+        for title, runs in (("плохой, хороший", (bad, self.good)), ("хороший, плохой", (other, bad))):  # во втором случае повтор начался из-за другой проверки
+            with self.subTest(cid, runs=title):
+                code, kept, text = outcome(self.old, *runs)
+                self.assertEqual(code, 0, text)
+                self.assertIn("Нестабильно", text)
+                self.assertIn(cid, {c["id"] for c in kept["checks"] if c.get("flaky")} | set(kept.get("unstable", ())))
+        with self.subTest(cid, runs="плохой, плохой"):
+            code, kept, _ = outcome(self.old, bad, bad)
+            self.assertEqual((code, set(kept["verdict"]["stops"])), (1, {cid}))
+
+    def test_schema(self) -> None:
+        params = lambda r: r["schema"]["t"]["params"]  # noqa: E731
+        self.old["schema"]["t"]["params"]["q"]["enum"] = ["a", "b"]
+        self.good["schema"]["t"]["params"]["q"]["enum"] = ["a", "b"]
+        self.once_or_twice("schema.t.tz", lambda r: params(r).pop("tz"))
+        self.once_or_twice("schema.t.tz", lambda r: params(r)["tz"].update(type="integer"))
+        self.once_or_twice("schema.t.q", lambda r: params(r)["q"].update(enum=["a"]))
+        self.once_or_twice("schema.t.tz", lambda r: r["schema"]["t"]["required"].append("tz"))
+        self.once_or_twice("schema.t.new", lambda r: (params(r).update(new=copy.deepcopy(params(r)["tz"])), r["schema"]["t"]["required"].append("new")))
+        self.once_or_twice("schema.t", lambda r: r.update(schema={}))
+
+    def test_param_and_its_check_are_gone_together(self) -> None:
+        self.once_or_twice("schema.t.tz", lambda r: (r["schema"]["t"]["params"].pop("tz"), r["checks"].pop(next(n for n, c in enumerate(r["checks"]) if c["id"] == "t.tz.effect"))))
+
+    def test_different_params_lost_in_each_run(self) -> None:
+        """В каждом прогоне пропал свой параметр: ни одна пропажа не подтвердилась."""
+        one, two = (self.spoiled(lambda r, p=p: r["schema"]["t"]["params"].pop(p)) for p in ("q", "tz"))
+        code, kept, text = outcome(self.old, one, two)
+        self.assertEqual((code, set(kept["unstable"])), (0, {"schema.t.q", "schema.t.tz"}), text)
+
+    def test_param_is_never_right(self) -> None:
+        """Сломан в обоих прогонах, но по-разному: верного ответа не было ни разу."""
+        one = self.spoiled(lambda r: r["schema"]["t"]["params"]["tz"].update(type="integer"))
+        for change in (lambda r: r["schema"]["t"]["params"].pop("tz"), lambda r: r.update(schema={})):
+            for runs in ((one, self.spoiled(change)), (self.spoiled(change), one)):
+                self.assertEqual(outcome(self.old, *runs)[0], 1)
+
+    def test_field(self) -> None:
+        self.once_or_twice("field.t.rows[].line", lambda r: r["answers"]["t {}"].update(fields=["rows", "rows[].path"]))
+
+    def test_checks_of_every_client(self) -> None:
+        """MCP, командная строка, LSP и HTTP: проверка не прошла, пропущена или не выполнилась."""
+        for cid in ("t.tz.effect", "cli.contract", "lsp.hover", "http.call"):
+            place = next(n for n, c in enumerate(self.good["checks"]) if c["id"] == cid)
+            for status in ("fail", "skip"):
+                self.once_or_twice(cid, lambda r: r["checks"][place].update(status=status))
+            self.once_or_twice(cid, lambda r: r["checks"].pop(place))
+
+    def test_rule(self) -> None:
+        silent = dict(status="skip", call={"tool": "diagnostics", "args": {}})
+        for r in (self.old, self.good):
+            r["checks"] += [check(f"rule.X.{part}", area="rule") for part in ("есть", "пример")]
+        self.once_or_twice("rule.X.пример", lambda r: r["checks"][-1].update(silent))
+        self.once_or_twice("rule.X.есть", lambda r: r.update(checks=r["checks"][:-2]))
+
+    def test_examples_of_rules(self) -> None:
+        for r in (self.old, self.good):
+            r["checks"] += [check("rules.examples", area="rule"), *(check(f"rule.R{k}.пример", area="rule") for k in range(11))]
+        self.once_or_twice("rules.examples", lambda r: [c.update(status="skip") for c in r["checks"][-11:]])
+
+    def test_skipped(self) -> None:
+        """Проверка параметра исчезла из сканера: прошла -> пропущена."""
+        def status(r: dict) -> dict:
+            return next(c for c in r["checks"] if c["id"] == "t.tz.effect")
+        skip = self.spoiled(lambda r: status(r).update(status="skip", cause="no-check"))
+        code, kept, text = outcome(self.old, skip, skip)
+        self.assertEqual((code, kept["verdict"]["stops"]), (1, {"t.tz.effect": "проверка раньше проходила, а теперь пропущена"}))
+        code, kept, text = outcome(self.old, skip, self.good)
+        self.assertEqual((code, status(kept)["status"], status(kept)["flaky"]), (0, "pass", True), text)
+
+    def test_skip_that_does_not_stop(self) -> None:
+        extra = check("t.extra.effect", "skip", tool="t", param="extra", area="param")
+        new = self.spoiled(lambda r: (r["schema"]["t"]["params"].update(extra=r["schema"]["t"]["params"]["tz"]), r["checks"].append(extra)))
+        self.assertEqual(outcome(self.old, new)[0], 0, "новый параметр, проверки ещё не было")
+        gone = self.spoiled(lambda r: (r["schema"]["t"]["params"]["tz"].update(type="integer"), r["checks"][-1].update(status="skip")))
+        self.assertEqual(set(outcome(self.old, gone, gone)[1]["verdict"]["stops"]), {"schema.t.tz"}, "причина уже названа в схеме")
+        for area in report.QUIET:
+            self.old["checks"].append(check(area, area=area))
+            self.assertEqual(outcome(self.old, self.spoiled(lambda r: r["checks"].append(check(area, "skip", area=area))))[0], 0)
+
+
+class Gaps(unittest.TestCase):
+    def test_reason_of_code_3_is_saved(self) -> None:
+        """Причина кода 3 лежит в summary.txt, а не только в журнале."""
+        code, kept, _ = outcome(rep("1.0.0", check("a"), check("server.start", "fail")), rep("1.1.0", check("a"), check("server.start")))
+        self.assertEqual(code, 3)
+        self.assertIn("Проверено не всё: Отчёт прошлой версии 1.0.0 неполный", report.summary(kept, None))
+
+
+class Fields(unittest.TestCase):
+    """Одинаковые вызовы сравниваются вместе: поле живо, пока оно есть хотя бы в одном ответе инструмента."""
+
+    def lost(self, was: list, now: list) -> list[str]:
+        old, new = rep("1.0.0"), rep("1.1.0")
+        for r, answers in ((old, was), (new, now)):
+            r["answers"] = {f't {{"k": {n}}}': {"tool": "t", "args": {"k": n}, "stand": "dump", "answer": str(f), "fields": f} for n, f in enumerate(answers)}
+        return [f["id"] for f in report.compare(new, old)["fields"]]
+
+    def test_moved_to_another_answer(self) -> None:
+        self.assertEqual(self.lost([["a"], []], [[], ["a"]]), [])
+        self.assertEqual(self.lost([[], ["a"]], [["a"], []]), [])
+
+    def test_gone_from_both(self) -> None:
+        self.assertEqual(self.lost([["a"], []], [[], []]), ["field.t.a"])
+        self.assertEqual(self.lost([["a"], ["a"]], [["b"], []]), ["field.t.a"])
+
+    def test_no_answer_is_not_an_empty_one(self) -> None:
+        self.assertEqual(self.lost([["a"], None], [[], ["a"]]), ["field.t.a"], "второго ответа раньше не было: сравнивать его не с чем")
+        self.assertEqual(self.lost([["a"], []], [None, []]), [], "ответа нет: полей из него не посчитать")
+
+
+class ForeignAnswer(unittest.TestCase):
+    """Удачный ответ, но не на тот вопрос: проверки обязаны это заметить."""
+
+    def lab(self, text: str) -> Lab:
+        lab = Lab(None, [])
+        lab.schema = {u: {"description": "", "params": {}, "required": []} for u in BASE} | {"debug": {"description": "", "params": dict.fromkeys(DEBUG, {}), "required": ["action"]}}
+        lab.call = lambda stand, unit, args=None, **_: Answer(stand, unit, args, {"kind": "ok", "text": text, "sc": None, "ms": 1}, [])  # type: ignore[method-assign]
+        return lab
+
+    def test_base_calls(self) -> None:
+        lab = self.lab(json.dumps({"id": "method/common/Другой/Метод", "name": "Другой"}, ensure_ascii=False))
+        for unit in BASE:
+            checks.base(lab, unit)
+        self.assertEqual([c["id"] for c in lab.checks if c["status"] == "pass" and c["id"].endswith(".answers")], [])
+
+    def test_debugger(self) -> None:
+        lab, fake = self.lab("Готово"), debugger.FakeDebug()
+        try:
+            debugger.steps(lab, fake, Path("."))
+        finally:
+            fake.close()
+        self.assertEqual([c["id"] for c in lab.checks if c["status"] != "fail"], [])
+        self.assertEqual({c["param"] for c in lab.checks if c["id"].endswith(".effect")}, set(DEBUG))
+
+    def test_password(self) -> None:
+        """Совет проверить пароль - не утечка, а сам пароль - утечка."""
+        for text, status in (("401: проверьте имя и пароль", "pass"), (f"401: Администратор:{checks.PASSWORD}", "fail")):
+            lab = self.lab(text)
+            lab.stands["faults"] = mock.Mock(alive=True)
+            checks.faults(lab)
+            self.assertEqual([c["status"] for c in lab.checks if c["id"] == "live.password"], [status])
+
+    def test_escaped_pipe(self) -> None:
+        for cell, status in (("Кресло \\| офисное", "pass"), ("Кресло | офисное", "fail")):
+            lab = self.lab(f"| Наименование | Количество |\n|---|---|\n| {cell} | 2 |")
+            checks.live(lab)
+            self.assertEqual([c["status"] for c in lab.checks if c["id"] == "live.table"], [status])
+
+    def test_param_without_check_is_shown(self) -> None:
+        lab = self.lab("Готово")
+        lab.schema = {"debug": {"description": "", "params": {"host": {}, "new": {}}, "required": []}}
+        lab.add("debug.host.effect", "host действует", False)
+        checks.unchecked(lab)
+        self.assertEqual([c["id"] for c in lab.checks if c["status"] == "skip"], ["debug.new.effect"])
+        lab.checks.clear()
+        lab.fallen.append("сервер завершился")
+        checks.unchecked(lab)
+        self.assertEqual(lab.checks, [], "проверка есть, до неё не дошло")
+
+
 class Summary(unittest.TestCase):
     def test_names_every_reason(self) -> None:
         old, new = rep("1.0.0", check("a", tool="t"), check("b"), check("c")), rep("1.1.0", check("a", "fail", tool="t"), check("c", flaky=True))
         diff = report.compare(new, old)
         scan.stops(new, old, diff, [{"id": "b", "baseline": "1.0.0", "reason": "убрана"}])
+        new["unstable"] = {"schema.t.tz": "параметр убран"}
         text = report.summary(new, diff)
-        for part in ("отвалилось  t: 1", "Принято намеренно  b: убрана", "Нестабильно, прошли только в одном прогоне из двух: 1. c"):
+        for part in ("отвалилось  t: 1", "Принято намеренно  b: убрана", "Нестабильно, прошли только в одном прогоне из двух: 2. schema.t.tz (параметр убран), c"):
             self.assertIn(part, text)
         scan.stops(new, old, diff, [])
         self.assertIn("  b: проверка раньше проходила", report.summary(new, diff))

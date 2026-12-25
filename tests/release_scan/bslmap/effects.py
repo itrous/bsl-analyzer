@@ -18,16 +18,17 @@ ROOT = "src/cfe/Доработки"  # так корень расширения 
 SELF = "А = А;"
 SELECT = "ВЫБРАТЬ Т.Наименование КАК Наименование ИЗ Справочник.Номенклатура КАК Т"
 
-# Опорный вызов: (стенд, аргументы). Обязан вернуть содержательный ответ.
-BASE: dict[str, tuple[str, dict[str, Any]]] = {
-    "search search_code": ("dump", {"query": "Пересчитать"}), "search status": ("dump", {}), "search find_docs": ("ref", {"query": "СтрНайти"}), "search list_platform": ("dump", {"name": "СтрНайти"}),
-    "syntax_help": ("dump", {"name": "СтрНайти"}), "symbol_info": ("dump", {"symbol": "Цены.Пересчитать"}), "outline": ("dump", PRICES), "references": ("dump", {"symbol": "Цены.Пересчитать"}),
-    "graph overview": ("dump", {}), "graph node": ("dump", {"id": PRICE}), "graph source": ("dump", {"ids": [PRICE]}), "graph neighbors": ("dump", {"id": PRICE}), "graph callers": ("dump", {"id": PRICE}),
-    "graph callees": ("dump", {"id": "method/common/Запуск/ДваРаза"}), "graph resolve": ("dump", {"query": "Пересчитать"}), "graph schema": ("dump", {}), "graph status": ("dump", {}),
-    "metadata info": ("dump", {}), "metadata tree": ("dump", {}), "metadata object": ("dump", ORDER), "metadata form": ("dump", ORDER), "metadata template": ("dump", {"object_type": "Отчет", "object_name": "АнализПродаж"}), "metadata status": ("dump", {}),
-    "diagnostics file": ("dump", MOD), "diagnostics snippet": ("dump", {"code": SELF}), "diagnostics workspace": ("dump", {}), "diagnostics catalog": ("dump", {}), "diagnostics schema": ("dump", {}), "diagnostics status": ("dump", {}),
-    "query validate": ("dump", {"query": SELECT}), "query execute": ("live", {"query": SELECT, "connection": "ok"}), "query schema": ("dump", {}),
-    "execute check": ("live", {"code": "А = 1;", "connection": "ok"}), "execute run": ("live", {"code": "А = 1;", "connection": "ok"}), "execute eval": ("live", {"code": "6 * 7", "connection": "ok"}), "event_log": ("live", {"connection": "ok"}),
+# Опорный вызов: (стенд, аргументы, что обязано быть в ответе). Третье отличает ответ на вопрос от удачного ответа про другой объект.
+BASE: dict[str, tuple[str, dict[str, Any], str]] = {
+    "search search_code": ("dump", {"query": "Пересчитать"}, PRICE), "search status": ("dump", {}, "ready"), "search find_docs": ("ref", {"query": "СтрНайти"}, "StrFind"), "search list_platform": ("dump", {"name": "СтрНайти"}, "StrFind"),
+    "syntax_help": ("dump", {"name": "СтрНайти"}, "StrFind"), "symbol_info": ("dump", {"symbol": "Цены.Пересчитать"}, "Функция Пересчитать("), "outline": ("dump", PRICES, PRICES["path"]), "references": ("dump", {"symbol": "Цены.Пересчитать"}, PRICE),
+    "graph overview": ("dump", {}, "top_by_centrality"), "graph node": ("dump", {"id": PRICE}, PRICE), "graph source": ("dump", {"ids": [PRICE]}, "Функция Пересчитать("), "graph neighbors": ("dump", {"id": PRICE}, PRICE), "graph callers": ("dump", {"id": PRICE}, PRICE),
+    "graph callees": ("dump", {"id": "method/common/Запуск/ДваРаза"}, "method/common/Запуск/ДваРаза"), "graph resolve": ("dump", {"query": "Пересчитать"}, PRICE), "graph schema": ("dump", {}, "callees"), "graph status": ("dump", {}, "ready"),
+    "metadata info": ("dump", {}, "ПроверочнаяКонфигурация"), "metadata tree": ("dump", {}, "ПроверочнаяКонфигурация"), "metadata object": ("dump", ORDER, "Документ.ЗаказПокупателя"), "metadata form": ("dump", ORDER, "ФормаДокумента"),
+    "metadata template": ("dump", {"object_type": "Отчет", "object_name": "АнализПродаж"}, "ОсновнаяСхема"), "metadata status": ("dump", {}, "ready"),
+    "diagnostics file": ("dump", MOD, MOD["path"]), "diagnostics snippet": ("dump", {"code": SELF}, "SelfAssign"), "diagnostics workspace": ("dump", {}, "aggregates"), "diagnostics catalog": ("dump", {}, "SelfAssign"), "diagnostics schema": ("dump", {}, "snippet"), "diagnostics status": ("dump", {}, "ready"),
+    "query validate": ("dump", {"query": SELECT}, "checked_against_metadata"), "query execute": ("live", {"query": SELECT, "connection": "ok"}, "Кресло"), "query schema": ("dump", {}, "validate"),
+    "execute check": ("live", {"code": "А = 1;", "connection": "ok"}, "valid"), "execute run": ("live", {"code": "А = 1;", "connection": "ok"}, "Второе"), "execute eval": ("live", {"code": "6 * 7", "connection": "ok"}, "42"), "event_log": ("live", {"connection": "ok"}, "Кассир"),
 }
 
 
@@ -37,7 +38,7 @@ class P(NamedTuple):
     stand: str
     rest: dict[str, Any]
     value: Any
-    test: Callable | None
+    test: Callable
     want: str
     sev: str = "major"
 
@@ -174,7 +175,6 @@ EFFECTS: list[P] = [
     P("graph callees", "detail", "dump", {"id": "method/common/Запуск/ДваРаза"}, "names", lambda a, b: size(a) < size(b) and ids(a) == ids(b), "те же методы без сигнатур"),
     P("graph callees", "max_call_sites", "dump", {"id": "method/common/Запуск/ДваРаза", "call_sites": True}, 1, lambda a, b: len(edges(a)[0]["call_sites"]) == 1 and edges(a)[0].get("call_sites_truncated"), "одно место и call_sites_truncated"),
     P("graph callees", "provenance", "dump", {"id": "method/common/РаботаСЗаказами/ОбработатьЗаказ"}, ["resolved"], lambda a, b: edges(a) and all(e["provenance"] == "resolved" for e in edges(a)), "только связи resolved"),
-    P("graph source", "detail", "dump", {"ids": [PRICE]}, "names", None, ""),
     P("graph callers", "max_output_tokens", "dump", {**T, "detail": "bodies"}, 60, cut(60), "тела урезаны, стоит budget_exhausted"),
     P("graph callees", "max_output_tokens", "dump", {"id": "method/common/Запуск/ДваРаза", "detail": "bodies"}, 20, cut(20), "тела урезаны, стоит budget_exhausted"),
     P("graph resolve", "query", "dump", {}, "Номенклатура", lambda a, b: "mdo/Catalog/Номенклатура" in [c.get("id") for c in cands(a)], "кандидат mdo/Catalog/Номенклатура"),
@@ -192,9 +192,9 @@ EFFECTS: list[P] = [
     P("metadata object", "object_type", "dump", {"object_name": "Хозрасчетный"}, "ПланСчетов", lambda a, b: "ПланСчетов.Хозрасчетный" in a.text, "план счетов, а не регистр"),
     P("metadata object", "object_name", "dump", {"object_type": "Документ"}, "Оплата", lambda a, b: "Документ.Оплата" in a.text, "документ Оплата"),
     P("metadata object", "mode", "live", {"object_type": "Справочник", "object_name": "Договоры", **LIVE}, "source", lambda a, b: a.ok and a.body is None and "Сумма" in a.text and b.body is not None, "карточка из исходников, в базу ничего не ушло"),
-    P("metadata object", "connection", "live", {"object_type": "Справочники", "object_name": "Договоры", "mode": "infobase"}, "ok", lambda a, b: a.body is not None and not b.ok, "запрос ушёл в выбранную базу"),
+    P("metadata object", "connection", "live", {"object_type": "Справочники", "object_name": "Договоры", "mode": "infobase"}, "ok", lambda a, b: a.body is not None and a.body["name"] == "Договоры" and not b.ok, "запрос ушёл в выбранную базу"),
     P("metadata object", "predefined_code", "dump", {"object_type": "ПланСчетов", "object_name": "Хозрасчетный"}, "41", lambda a, b: "Товары" in a.text and "Касса" not in a.text and "Касса" in b.full(), "только счёт 41"),
-    P("metadata object", "root_id", "ext", {"object_type": "Role", "object_name": "Менеджер"}, "Доработки", lambda a, b: b.ok and a.norm() != b.norm(), "роль ищется в расширении"),
+    P("metadata object", "root_id", "ext", {"object_type": "Role", "object_name": "Менеджер"}, "Доработки", lambda a, b: b.ok and a.refuses("Доработки"), "роль ищется в расширении, там её нет"),
     P("metadata object", "max_output_tokens", "dump", ORDER, 300, cut(300), "короче или пометка об усечении"),
     P("metadata form", "object_type", "dump", {"object_name": "Контрагенты"}, "Справочник", lambda a, b: "ФормаВыбора" in a.text, "формы справочника"),
     P("metadata form", "object_name", "dump", {"object_type": "Справочник"}, "Контрагенты", lambda a, b: "ФормаВыбора" in a.text, "формы контрагентов"),
@@ -211,7 +211,7 @@ EFFECTS: list[P] = [
     # диагностики
     P("diagnostics file", "path", "dump", {"root_id": ""}, MOD["path"], lambda a, b: codes(a) and all(f["location"]["path"] == MOD["path"] for f in a.result["findings"]), "находки этого файла"),
     P("diagnostics file", "root_id", "ext", {"path": "CommonModules/ОбщегоНазначения/Ext/Module.bsl"}, ROOT, lambda a, b: "Доработки" in a.full() and a.norm() != b.norm(), "файл расширения"),
-    P("diagnostics file", "codes", "dump", MOD, ["ExecuteExternalCode"], lambda a, b: not codes(a) and codes(b), "других правил нет"),
+    P("diagnostics file", "codes", "dump", MOD, ["MissingParameterDescription"], lambda a, b: set(codes(a)) == {"MissingParameterDescription"} < set(codes(b)), "только это правило"),
     P("diagnostics file", "min_severity", "dump", MOD, "hint", lambda a, b: len(codes(a)) > len(codes(b)), "добавились подсказки"),
     P("diagnostics file", "max_findings", "dump", MOD, 1, lambda a, b: len(codes(a)) == 1 < len(codes(b)) and a.result["truncated"] is True, "одна находка и truncated"),
     P("diagnostics file", "range_start", "dump", MOD, 15, lambda a, b: codes(b) and all(f["location"]["range"]["start_line"] >= 15 for f in a.result["findings"]) and len(codes(a)) < len(codes(b)), "находки не выше 16-й строки"),
@@ -236,16 +236,16 @@ EFFECTS: list[P] = [
     P("diagnostics catalog", "max_output_tokens", "dump", {}, 400, cut(400), "меньше правил и budget_exhausted"),
     # запросы и живая база
     P("query validate", "query", "dump", {}, "ВЫБРАТЬ 1 КАК А ИЗ", lambda a, b: "QueryParseError" in a.text, "ошибка разбора QueryParseError"),
-    P("query validate", "root_id", "ext", {"query": SELECT}, ROOT, lambda a, b: a.sc["context"] != b.sc["context"], "проверка в контексте расширения"),
+    P("query validate", "root_id", "ext", {"query": SELECT}, ROOT, lambda a, b: ROOT in str(a.sc["context"]) and ROOT not in str(b.sc["context"]), "проверка в контексте расширения"),
     P("query validate", "connection", "live", {"query": SELECT}, "ok", lambda a, b: a.body == {"query": SELECT} and "платформ" in a.text, "вдобавок проверка платформой"),
     P("query validate", "max_output_tokens", "dump", {"query": "ВЫБРАТЬ " + ", ".join(f"Поле{i}" for i in range(60)) + " ИЗ Справочник.Номенклатура"}, 300, cut(300), "меньше замечаний и пометка"),
     P("query execute", "query", "live", LIVE, SELECT, lambda a, b: a.body["query"] == SELECT and "Кресло" in a.text, "запрос ушёл в базу, строки показаны"),
-    P("query execute", "connection", "live", {"query": SELECT}, "ok", lambda a, b: a.body is not None and not b.ok, "запрос ушёл в выбранную базу"),
+    P("query execute", "connection", "live", {"query": SELECT}, "ok", lambda a, b: a.body["query"] == SELECT and not b.ok, "запрос ушёл в выбранную базу"),
     P("query execute", "limit", "live", {"query": SELECT, **LIVE}, 1, lambda a, b: a.body["limit"] == 1 and "Стол" not in a.text and "усеч" in a.text, "одна строка и пометка об усечении"),
     P("query execute", "parameters", "live", {"query": SELECT, **LIVE}, {"Склад": "Главный", "Число": 5}, lambda a, b: a.body.get("parameters") == {"Склад": "Главный", "Число": 5} and "parameters" not in b.body, "параметры ушли в базу"),
     P("query execute", "max_output_tokens", "live", {"query": SELECT, **LIVE}, 40, cut(40), "строки урезаны, об этом сказано"),
     P("execute check", "code", "live", LIVE, "А = = 1;", lambda a, b: "Ожидается выражение" in a.text and a.body == {"code": "А = = 1;"}, "ошибка синтаксиса из базы"),
-    P("execute check", "connection", "live", {"code": "А = 1;"}, "ok", lambda a, b: a.body is not None and not b.ok, "код ушёл в выбранную базу"),
+    P("execute check", "connection", "live", {"code": "А = 1;"}, "ok", lambda a, b: a.body == {"code": "А = 1;"} and not b.ok, "код ушёл в выбранную базу"),
     P("execute check", "input_kind", "live", {"code": "А = 1;", **LIVE}, "module", lambda a, b: "unsupported" in a.full() and a.body is None, "без исполнителя — статус unsupported, в базу ничего не ушло"),
     P("execute check", "module_type", "live", {"code": "А = 1;", **LIVE}, "common_module", lambda a, b: a.refuses("module_type") or a.refuses("unknown variant"), "отказ: параметр только для полного модуля"),
     P("execute check", "context", "live", {"code": "А = 1;", **LIVE}, {"kind": "server"}, lambda a, b: a.kind in ("refusal", "protocol"), "отказ: параметр только для полного модуля"),
@@ -260,7 +260,7 @@ EFFECTS: list[P] = [
     P("event_log", "level", "live", LIVE, "Ошибка", lambda a, b: a.body["level"] == "Ошибка" and a.data["returned"] == 1, "одна запись с ошибкой"),
     P("event_log", "user", "live", LIVE, "Кассир", lambda a, b: a.body["user"] == "Кассир" and a.data["returned"] == 1, "записи кассира"),
     P("event_log", "event", "live", LIVE, "Обмен.Ошибка", lambda a, b: a.body["event"] == "Обмен.Ошибка" and a.data["returned"] == 1, "записи этого события"),
-    P("event_log", "metadata", "live", LIVE, "Документ.ЗаказПокупателя", lambda a, b: a.body["metadata"] == "Документ.ЗаказПокупателя", "отбор ушёл в базу"),
+    P("event_log", "metadata", "live", LIVE, "Документ.ЗаказПокупателя", lambda a, b: a.body["metadata"] == "Документ.ЗаказПокупателя" and a.data["returned"] == 1, "одна запись об этом документе"),
     P("event_log", "contains", "live", LIVE, "не найден", lambda a, b: a.body["contains"] == "не найден" and a.data["returned"] == 1, "запись с этим текстом"),
     P("event_log", "date_from", "live", LIVE, "2026-07-05T00:00:00", lambda a, b: a.body["date_from"] == "2026-07-05T00:00:00" and a.data["returned"] == 2, "записи с 5 июля"),
     P("event_log", "date_to", "live", LIVE, "2026-07-04T23:59:59", lambda a, b: a.body["date_to"] == "2026-07-04T23:59:59" and a.data["returned"] == 1, "записи по 4 июля"),

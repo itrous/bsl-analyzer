@@ -79,8 +79,16 @@ def enum(s: dict[str, Any]) -> list[Any]:
 
 # ─────────────────────────── сравнение версий ───────────────────────────────
 
-def confirm(rep: dict[str, Any], again: dict[str, Any]) -> None:
-    """Сбоем считается то, что не прошло оба раза, и падение отдельного процесса в любом из них. Остальное помечается как нестабильное."""
+def gone(diff: dict[str, Any]) -> list[tuple[str, str]]:
+    """[(id, что не так)] помимо сбоев проверок: схема, поля ответов, проверки, которых не стало."""
+    return [(s["id"], s["what"]) for s in diff["schema"] if s["bad"]] + [(f["id"], "больше нет ни в одном ответе") for f in diff["fields"]] \
+        + [(c["id"], "проверка раньше проходила, а теперь не выполнилась") for c in diff["vanished"]] + [(c["id"], "проверка раньше проходила, а теперь пропущена") for c in diff["skipped"]]
+
+
+def confirm(rep: dict[str, Any], again: dict[str, Any], old: dict[str, Any]) -> None:
+    """Сбоем считается то, что не прошло оба раза, и падение отдельного процесса в любом из них. Остальное помечается как нестабильное:
+    проверка - flaky, а схема, поля ответов и пропавшие проверки перечислены в rep["unstable"]."""
+    one, two = compare(rep, old), compare(again, old)
     mine, other = {c["id"] for c in rep["checks"]}, {c["id"]: c for c in again["checks"]}
     step = lambda c: ".".join(c["id"].split(".")[:3])  # noqa: E731 - дальше в id место в коде, а сломаться проверка могла в разных местах
     broken = [step(c) for c in again["checks"] if c["cause"] == "scanner-crash"]
@@ -97,12 +105,24 @@ def confirm(rep: dict[str, Any], again: dict[str, Any]) -> None:
             c.update(twin)
         elif twin and twin["status"] == "fail" and c["status"] == "pass":
             c.update(flaky=True, note="Из двух прогонов прошла в одном.")
+        elif twin and {c["status"], twin["status"]} == {"pass", "skip"}:
+            c.update({**(twin if c["status"] == "skip" else c), "flaky": True, "note": "Из двух прогонов прошла в одном, в другом пропущена."})
     # Если проверка сломалась один раз, следующие за ней в первом прогоне не выполнились: берём их из второго.
     rep["checks"] = sorted(rep["checks"] + [c for i, c in other.items() if i not in mine and c["cause"] != "scanner-crash"], key=lambda c: c["id"])
     rep["schema"] = {**again["schema"], **rep["schema"]}  # tools/list мог не ответить один раз
-    for key, a in rep["answers"].items():
-        both = [f for f in (a.get("fields"), again["answers"].get(key, {}).get("fields")) if f is not None]
+    # Параметр, который несовместим только в первом прогоне, берём из второго.
+    mine, other = ({(s["tool"], s.get("param")) for s in d["schema"] if s["bad"]} for d in (one, two))
+    for tool, param in mine:
+        if param and not other & {(tool, param), (tool, None)}:
+            x, y = rep["schema"][tool], again["schema"][tool]
+            x["params"] = {**{k: v for k, v in x["params"].items() if k != param}, **{k: v for k, v in y["params"].items() if k == param}}
+            x["required"] = [p for p in x["required"] if p != param] + [p for p in y["required"] if p == param]
+    for key, b in again["answers"].items():
+        a = rep["answers"].setdefault(key, b)
+        both = [f for f in (a.get("fields"), b.get("fields")) if f is not None]
         a["fields"] = sorted(set().union(*both)) if both else None
+    stay = {i for i, _ in gone(compare(rep, old))} | {c["id"] for c in rep["checks"] if c["status"] == "fail" or c.get("flaky")}
+    rep["unstable"] = {i: what for i, what in gone(two) + gone(one) if i not in stay}
 
 
 def crashed(rep: dict[str, Any], again: dict[str, Any]) -> None:
@@ -117,7 +137,7 @@ def lost_fields(old: dict[str, Any], new: dict[str, Any]) -> list[dict[str, str]
     have: dict[str, tuple[set[str], set[str]]] = {}
     for key in set(old["answers"]) & set(new["answers"]):
         x, y = old["answers"][key].get("fields"), new["answers"][key].get("fields")
-        if x and y is not None:  # None - ответа не было или он с ошибкой
+        if x is not None and y is not None:  # None - ответа не было или он с ошибкой, а [] - удачный ответ без полей: поле могло переехать в него
             was, now = have.setdefault(new["answers"][key]["tool"], (set(), set()))
             was.update(x)
             now.update(y)
@@ -183,9 +203,12 @@ def compare(new: dict[str, Any], old: dict[str, Any]) -> dict[str, Any]:
     # Причина уже названа в schema, поэтому сами проверки отдельно не перечисляем.
     whole = {s["tool"] for s in schema if s["bad"] and ("param" not in s or s["param"] in new["schema"][s["tool"]]["required"])}
     changed = {(s["tool"], s["param"]) for s in schema if s["bad"] and "param" in s}
+    named = lambda c: c.get("tool") in whole or (c.get("tool"), c.get("param")) in changed  # noqa: E731
+    brief = lambda c: {k: c.get(k) for k in ("id", "title", "tool", "table")}  # noqa: E731
     eased = {f"{t}.{p}.required" for t, x in old["schema"].items() if t in new["schema"] for p in x["required"] if p not in new["schema"][t]["required"]}
-    vanished = [{k: c.get(k) for k in ("id", "title", "tool", "table")} for i, c in a.items()
-                if c["status"] == "pass" and c["area"] not in QUIET and i not in b and i not in eased and c.get("tool") not in whole and (c.get("tool"), c.get("param")) not in changed]
+    vanished = [brief(c) for i, c in a.items() if c["status"] == "pass" and c["area"] not in QUIET and i not in b and i not in eased and not named(c)]
+    # Правила без примера не в счёт: для них своя мера в lost_rules.
+    skipped = [brief(c) for i, c in b.items() if c["status"] == "skip" and c["area"] not in (*QUIET, "rule") and a.get(i, {}).get("status") == "pass" and not named(c)]
     # от убранного правила пропадают и проверки его примеров: называем только само правило
     rules = tuple(c["id"][: -len("есть")] for c in vanished if re.fullmatch(r"rule\..+\.есть", c["id"]))
     vanished = [c for c in vanished if c["id"].endswith(".есть") or not c["id"].startswith(rules)]
@@ -195,7 +218,7 @@ def compare(new: dict[str, Any], old: dict[str, Any]) -> dict[str, Any]:
         if x["answer"] == y["answer"]:
             continue
         answers.append({"tool": y["tool"], "args": y["args"], "old": x["answer"][:2500], "new": y["answer"][:2500], "stand": y["stand"], "delta": delta(x["answer"], y["answer"])})
-    out.update(schema=schema, vanished=vanished, fields=lost_fields(old, new), answers=answers)
+    out.update(schema=schema, vanished=vanished, skipped=skipped, fields=lost_fields(old, new), answers=answers)
     return out
 
 
@@ -245,9 +268,10 @@ def summary(rep: dict[str, Any], diff: dict[str, Any] | None) -> str:
         lines.append(f"Кроме того, выпуск останавливают: {len(other)}. Если изменение намеренное, впишите id в accepted_changes.json.")
         lines += [f"  {i}: {why}" for i, why in other[:20]] + ([f"  и ещё {len(other) - 20}, все в report.json"] if len(other) > 20 else [])
     lines += [f"Принято намеренно  {i}: {why}" for i, why in verdict["accepted"].items()]
-    flaky = [c["id"] for c in rep["checks"] if c.get("flaky")]
+    flaky = [f"{i} ({what})" for i, what in rep.get("unstable", {}).items()] + [c["id"] for c in rep["checks"] if c.get("flaky")]
     if flaky:
         lines.append(f"Нестабильно, прошли только в одном прогоне из двух: {len(flaky)}. {', '.join(flaky[:10])}" + (" …" if len(flaky) > 10 else ""))
+    lines += [f"Проверено не всё: {text}" for text in rep.get("gaps", ())]
     lines.append("")
     for g in groups(rep, diff):
         mark = "отвалилось" if g["regressed"] else {"crit": "ошибка!", "major": "ошибка", "minor": "мелочь"}[g["sev"]] if g["kind"] == "bug" else "улучшение"
@@ -304,7 +328,7 @@ def html(rep: dict[str, Any], diff: dict[str, Any] | None, out: Path) -> None:
                       "tables": st.get("tables", {})}
     data["stands"], data["faults"] = TITLES, FAULTS
     data["sources"], data["groups_of"], data["kinds"] = SOURCES, GROUPS, [[k.en, k.ru] for k in model.KINDS.values()]
-    data["areas"], data["groups"], data["diff"], data["verdict"] = AREAS, groups(rep, diff), diff, rep.get("verdict")
+    data["areas"], data["groups"], data["diff"], data["verdict"], data["unstable"] = AREAS, groups(rep, diff), diff, rep.get("verdict"), rep.get("unstable")
     text = json.dumps(data, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/").replace("<!--", "<\\!--").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
     page = (HERE / "template.html").read_text(encoding="utf-8")
     out.write_text(page.replace("/*DATA*/null", text), encoding="utf-8")

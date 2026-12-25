@@ -54,6 +54,8 @@ def reply(path: str, b: dict) -> tuple[int, Any]:
                 and (b.get("level") not in ("Ошибка", "Error") or r[1] == "Ошибка") and (not b.get("date_from") or r[0] >= b["date_from"]) and (not b.get("date_to") or r[0] <= b["date_to"])]
         if b.get("metadata") and not any(o.ru == b["metadata"] for o in m.OBJECTS):
             return 400, {"error": "Объект метаданных не найден: " + b["metadata"]}
+        if b.get("metadata"):  # из записей эталона с документом связано только проведение
+            rows = [r for r in rows if r[3] == "_$Data$_.Post"]
         rows = rows[: b["limit"] or 100]
         return 200, {"columns": LOG["columns"], "rows": rows, "total": len(rows), "truncated": len(rows) >= (b["limit"] or 100)}
     kind = next((k for k in m.KINDS.values() if k.many == b.get("meta_type")), None)
