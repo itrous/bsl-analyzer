@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import functools
+import copy
 import html
 import json
 import re
@@ -67,6 +68,7 @@ DIRECTIVES = {"НаСервере": "at_server", "НаКлиенте": "at_clien
 PROCEED = "ПродолжитьВызов|ProceedWithCall"
 PROVENANCE = {"resolved", "inferred", "string_resolved", "visibility_blocked", "unresolved"}
 PREFIXES = {"module", "method", "mdo", "attribute", "ts_attr", "tabular_section", "form", "form_item", "form_attr"}
+HOOKED = {"mdo": {"call", "scheduled_job"}, "method": {"call", "weaving", "intercept"}}  # как может быть названа связь задания и перехватчика с их методом
 HEADS = {"Реквизиты", "Измерения", "Ресурсы", "Значения перечисления", "Предопределённые элементы", "Операции", "Каналы"}  # разделы карточки, состав которых известен
 ENGLISH = {"Number": "Число", "String": "Строка", "Boolean": YES, "Date": "ДатаВремя", "DateTime": "ДатаВремя", "ValueTable": "ТаблицаЗначений", **{e: k.ru for k in m.KINDS.values() for e in (k.en, k.en + "Ref")}}
 UNMARKED = {"HTTPService", "WebService", "IntegrationService", "ScheduledJob", "EventSubscription", "DefinedType", "Role", "ExternalDataSource", "CommonForm", "CommonTemplate", "DocumentJournal", "SessionParameter", "CommandGroup", "CommonAttribute",
@@ -346,7 +348,8 @@ class World:
     def there(self, i: str) -> bool:
         """Есть ли такой узел. У вида узлов, которого сканер не знает, сверяется, что имена в его пути взяты из проекта."""
         prefix, _, path = i.partition("/")
-        return i in self.ids or (bare(i) in self.ids or prefix not in PREFIXES and re.fullmatch("[a-z_]+", prefix)) and set(re.findall(r"\w+", PART.sub("", path))) <= self.words
+        words = re.findall(r"\w+", PART.sub("", path))
+        return i in self.ids or bool(words) and (bare(i) in self.ids or prefix not in {*PREFIXES, "unknown"} and re.fullmatch("[a-z_]+", prefix)) and set(words) <= self.words
 
     def key(self, where: dict) -> tuple[str, str]:
         return where.get("root_id") or "", where.get("path") or ""
@@ -406,10 +409,10 @@ class World:
 
     def linked(self, kind: str, a: str, b: str) -> int:
         """Сколько раз начало связи упоминает её конец: вызов в тексте метода, имя в XML объекта, ПродолжитьВызов в перехватчике."""
-        if kind in SURE_LINKS:
+        if kind in SURE_LINKS or not re.fullmatch("[a-z_]+", str(kind)) or kind == "unknown":
             return int((kind, a, b) in self.links)
-        if kind != "call" and {(a, b), (b, a)} & self.hooks.keys():
-            return 1
+        if {(a, b), (b, a)} & self.hooks.keys() and (kind != "call" or a not in self.bodies):
+            return int((a, b) in self.hooks and kind in HOOKED[a.split("/")[0]])
         name = re.escape(re.split("/|::", PART.sub("", b))[-1])
         if a in self.bodies:
             text, code = self.bodies[a]
@@ -528,7 +531,7 @@ def node(w: World, x: dict, at: str) -> Iterable[str]:
             i = bare(x[k])
             if not w.there(x[k]):
                 yield f"{at}.{k}: узла {i} в проекте нет"
-            elif i in w.ids and k in ("id", "graph_id") and name and not i.startswith("module/") and "location" not in at and at != "" and "findings" not in at and not named(PART.sub("", name), i):
+            elif k in ("id", "graph_id") and name and not i.startswith("module/") and "location" not in at and at != "" and "findings" not in at and not named(PART.sub("", name), i):
                 yield f"{at}: {name} и {i} - разные узлы"
     facts = w.facts.get(bare(str(x.get("id"))), [])
     if facts:
@@ -589,11 +592,18 @@ def tables(text: str) -> list[tuple[str, int | None, list[list[str]], list[str]]
 # ─────────────────────────── метаданные ──────────────────────────────────────
 
 def tree(a: Answer, w: World) -> list[str]:
-    kind = next((k for k in m.KINDS.values() if k.ru == a.args.get("filter")), None)
-    parts = tables(a.text)
+    spelled = lambda x: next((k for k in m.KINDS.values() if re.sub(r"\s", "", str(x)).casefold() in {n.casefold() for n in (k.ru, k.many, k.en, k.folder)}), None)  # noqa: E731
+    kind, parts = spelled(a.args.get("filter")), tables(a.text)
     if a.args.get("filter") and not kind:  # поиск по части имени
-        found = [(k, i[2:].split(" ")[0].removeprefix(f"{k.ru}.").replace(".Subsystem.", ".")) for h, *_, items in parts for k in m.KINDS.values() if h in (k.ru, k.many) for i in items]
-        return [f"{k.ru}: лишнее «{n}»" for k, n in found if n not in w.names(k.en)] + [f"повтор «{n}»" for (_, n), c in Counter(found).items() if c > 1]
+        found, layer, k = [], "", None
+        for line in a.text.split("\n"):  # заимствованный объект стоит и в разделе своего расширения
+            if line.startswith("## "):
+                layer = line
+            elif line.startswith("# "):
+                k = spelled(re.sub(r" \(\d+\)$", "", line[2:]))
+            elif line.startswith("- ") and k:
+                found.append((layer, k, line[2:].split(" ")[0].removeprefix(f"{k.ru}.").replace(".Subsystem.", ".")))
+        return [f"{k.ru}: лишнее «{n}»" for _, k, n in found if n not in w.names(k.en)] + [f"повтор «{n}»" for (*_, n), c in Counter(found).items() if c > 1]
     if not kind and len(w.roots) > 1:  # виды названы отдельно по каждому корню
         return []
     if not kind:
@@ -630,7 +640,8 @@ def tree(a: Answer, w: World) -> list[str]:
             heads[layer] = int(head[2])
         elif line and not line.startswith("-- "):
             bad.append(f"строка не узнана: {line[:100]}")
-        if mark := re.search(r"ObjectBelonging=(\w+)", line):
+            prior = ""  # пометка этой строки не относится к соседнему объекту
+        if prior and (mark := re.search(r"ObjectBelonging=(\w+)", line)):
             want = "Adopted" if w.layers.get(layer.partition(" ")[2], {}).get((kind.en, prior)) else "Own"
             bad += say(mark[1] == want or mark[1] == "Unknown" and kind.en in UNMARKED, f"{layer or 'конфигурация'}: у {prior} {mark[1]}, а в выгрузке {want}")
             marked.add((layer, prior))
@@ -739,7 +750,7 @@ def card(a: Answer, w: World) -> list[str]:
         elif s := re.match(r"- (\w+): (.*)", line):  # у остальных свойств сверяется то, что есть в XML: новое свойство не ошибка
             own = re.search(rf"<{s[1]}>([^<]*)</{s[1]}>", t.text)
             bad += say(not own or s[2] in (own[1], "unknown"), f"чужое свойство «{line}»")
-        elif line.startswith("- Синоним ") or re.match(r"- *(:|$)", line):
+        elif line.startswith("- Синоним ") or line.startswith("-") and not re.match(r"- \w[^:]*: *\S", line):
             bad.append(f"строка не узнана: {line[:100]}")
         key = line if "Источник" in line else line.split(": ")[0]  # источников у подписки бывает несколько, остальное - по одному
         if line.lstrip().startswith(("- ", "Предопределённый счёт ")) and key in seen:
@@ -864,7 +875,7 @@ def graph(a: Answer, w: World) -> list[str]:
         bad += say(n, f"связи {f} → {t} ({e.get('kind')}) в проекте нет")
         mark, sure = w.links.get((e.get("kind"), f, t), (None, False))
         bad += same(f"связь {f} → {t}", e, {"provenance": mark if sure or e.get("kind") != "call" else None})
-        bad += say(e.get("provenance") in {None, *PROVENANCE}, f"связь {f} → {t}: неизвестный provenance {e.get('provenance')}")
+        bad += say(e.get("provenance") in {None, *PROVENANCE} - ({"visibility_blocked", "unresolved"} if (f, t) in w.hooks else set()), f"связь {f} → {t}: неизвестный provenance {e.get('provenance')}")
         bad += say(r.get("connectors_dropped") or {f, t} <= near, f"конца связи {f} → {t} нет среди узлов")
         bad += say(not (a.tool.endswith("callers") and "from" not in e or a.tool.endswith("callees") and "to" not in e), f"связь {f} → {t} в другую сторону")
         if "call_sites_total" in e and f in w.bodies:
@@ -930,7 +941,7 @@ def candidates(x: dict, query: str, w: World) -> list[str]:
     bad, rows, q = [], x.get("candidates") or [], query.casefold()
     for c in rows:
         name, full = str(c.get("display")).casefold(), json.dumps([c.get("id"), c.get("address"), c.get("display")], ensure_ascii=False).casefold()
-        fits = {"exact": name == q or name.split(".")[-1] == q.split(".")[-1] and all(p in full or f"/{KINDS.get(p)}/" in full for p in q.split(".")), "prefix": name.split(".")[-1].startswith(q), "substring": q in name or q in full, "name": q.split(".")[-1] in full}.get(c.get("match"), True)
+        fits = {"exact": name == q or name.split(".")[-1] == q.split(".")[-1] and all(p in full or f"/{KINDS.get(p)}/" in full for p in q.split(".")), "prefix": name.startswith(q) or name.split(".")[-1].startswith(q), "substring": q in name or q in full, "name": q.split(".")[-1] in full}.get(c.get("match"), True)
         ad = c.get("address") or {}
         same = {str(v).split(".")[-1] for v in (ad.get("symbol"), (ad.get("syntax_help") or {}).get("name")) if v} <= {str(c.get("display")).split(".")[-1]} and ad.get("graph_id") in (None, c.get("id"))
         spot = ad.get("location") or {}
@@ -1032,6 +1043,7 @@ def symbol(a: Answer, w: World) -> list[str]:
     if t and t.kind != "CommonModule":
         bad += members(d, w, t, entire(a) and not a.args.keys() & {"include", "member_kind", "member_name"})
     facts, name = w.facts.get(str(d.get("graph_id")), []), str(d.get("symbol") or "").split(".")[-1]
+    bad += say(bare(str(d.get("graph_id"))) in {"None", *w.ids} or str(d["graph_id"]).split("/")[-1].casefold() == name.casefold(), f"{name} и {d.get('graph_id')} - разные узлы")
     places = d.get("definitions") or []
     for r in places:
         token = w.token(r["location"]) if r["location"].get("range") else name
@@ -1125,6 +1137,13 @@ def ranked(a: Answer, rows: list[dict]) -> list[str]:
             + say([r["rank"] for r in rows if "rank" in r] in ([], list(range(1, len(rows) + 1))), "номера находок идут не подряд"))
 
 
+def excerpt(line: str, own: str) -> bool:
+    """Строка модуля целиком или, если она длинная, её часть с отметкой о пропуске."""
+    line, own = line.strip(), own.strip()
+    parts = [p.strip() for p in re.split(r"…|\.\.\.$", line)]
+    return line == own or len(own) > max(len(line), 80) and len(parts) > 1 and any(parts) and bool(re.search(".*".join(map(re.escape, parts)), own))
+
+
 def search(a: Answer, w: World) -> list[str]:
     hits, q = a.data.get("hits") or [], a.args["query"]
     bad, limit = ranked(a, hits), a.args.get("limit", 10)
@@ -1138,7 +1157,7 @@ def search(a: Answer, w: World) -> list[str]:
         found = next((x for x in w.methods.get(key, []) if x["name"] == name), None)
         text = "\n".join(w.texts.get(key, "").split("\n")[h.get("line_start", 1) - 1:h.get("line_end", 0)]).casefold()
         part = PART.search(str(h.get("symbol"))) or found and found["line"] < h.get("line_start", 0) - 1 < next((x["line"] for x in w.methods[key] if x["line"] > found["line"]), 10**9)  # кусок длинного метода
-        bad += say(found and (found["kind"] == h.get("kind") or h.get("kind") not in ("procedure", "function") and re.fullmatch("[a-z_]+", str(h.get("kind")))) and (part or h.get("line_start", 0) - 1 <= found["line"] < h.get("line_end", 0)), f"в {h.get('path')} нет «{h.get('kind')} {name}» в строках {h.get('line_start')}-{h.get('line_end')}")
+        bad += say(found and found["kind"] == h.get("kind") and (part or h.get("line_start", 0) - 1 <= found["line"] < h.get("line_end", 0)), f"в {h.get('path')} нет «{h.get('kind')} {name}» в строках {h.get('line_start')}-{h.get('line_end')}")
         bad += say(any(p in text for p in re.split(r"[\s.]+", a.args["query"].casefold())) or part, f"в {name} нет слова «{a.args['query']}»")
         where = h.get("location") or {}
         spot = w.span(where, "enclosing_range")
@@ -1146,8 +1165,8 @@ def search(a: Answer, w: World) -> list[str]:
         bad += say(key == (where.get("root_id") or "", where.get("path")), f"у {name} два разных пути")
         size = h.get("line_end", 0) - h.get("line_start", 0) + 1
         lines_ = w.texts.get(key, "").split("\n")[max(h.get("line_start", 1) - 1, 0):]
-        shown = [re.split(r"…|\.\.\.$", line, maxsplit=2) for line in (h.get("snippet") or "").split("\n")]  # от длинной строки может быть показано окно
-        bad += say(len(lines_) >= len(shown) and all(p.strip().casefold() in own.casefold() for own, parts in zip(lines_, shown) for p in parts), f"у {name} чужой текст")
+        shown = (h.get("snippet") or "").split("\n")
+        bad += say(len(lines_) >= len(shown) and all(map(excerpt, shown, lines_)), f"у {name} чужой текст")
         bad += say(len((h.get("snippet") or "").split("\n")) + (h.get("snippet_truncated_lines") or 0) == size, f"у {name} показано не столько строк, сколько в {h.get('line_start')}-{h.get('line_end')}")
     lines = re.findall(r"(?m)^#\d+ \[\S+\] (?:\[[^\]]*\] )?(\S+?):(\d+)-\d+ :: (.*) \(\w+\)$", a.text)
     return bad + (equal("находки в тексте", [f"{p.split(':')[-1]} {n} {s}" for p, n, s in lines], [f"{h.get('path')} {h.get('line_start')} {h.get('symbol')}" for h in hits]) if a.text.lstrip()[:1] != "{" else [])
@@ -1296,11 +1315,11 @@ def base(a: Answer, w: World) -> list[str]:
 
 def info(a: Answer, w: World) -> list[str]:
     """Сводка конфигурации: счётчики по видам складываются в общее число, остальное есть в Configuration.xml."""
-    rows, text = re.findall(r"(?m)^- (\w.*?): (.*)$", a.text), html.unescape(w.texts["", "Configuration.xml"])
+    rows, text = re.findall(r"(?m)^- (\w.*?):(?: (.*))?$", a.text), html.unescape(w.texts["", "Configuration.xml"])
     count, main = {k: int(v) for k, v in rows if v.isdigit()}, len({(k, n) for k, n in w.things if (k, n) in w.main})
     total = count.pop("Всего объектов метаданных", 0)
     bad = scalars("конфигурация", a.data.get("configuration"), text) + [f"повтор «{k}»" for k, n in Counter(k for k, _ in rows).items() if n > 1]
-    bad += [f"{k}: {v} нет в Configuration.xml" for k, v in rows if not v.isdigit() and v not in text and v not in ("—", "unknown")]
+    bad += [f"{k}: {v or 'пустое значение'} нет в Configuration.xml" for k, v in rows if not v.isdigit() and (not v or v not in text)]
     if len(w.roots) > 1:
         return bad
     bad += [f"{k.many}: {count[t]}, а их {len(w.names(k.en))}" for k in m.KINDS.values() for t in (k.ru, k.many) if t in count and count[t] != len(w.names(k.en))]
@@ -1319,6 +1338,9 @@ def wrong(a: Answer, w: World, rules: set[str] = frozenset()) -> list[str]:  # t
     if a.soft in ("not_found", "ambiguous") and "candidates" not in a.data and "lookup" not in a.data:
         return same("отказ", {**a.data, **a.result}, {k: a.args.get(k) for k in ("id", "symbol", "query")})
     out = []
+    if a.text.lstrip()[:1] != "{":  # на месте пустого значения в строке остаётся лишний пробел: «- Имя  [ObjectBelonging=Adopted]»
+        a = copy.copy(a)
+        a.text = re.sub(r"(?m)(?<=[^\s-]) +$|(?<=\S) +(?= )", "", a.text)
     if a.sc is not None and a.text.lstrip()[:1] == "{" and json.loads(a.text) != a.sc:
         out.append("текст и structuredContent - разные ответы")
     live = bool(a.seen) and a.tool in ("metadata tree", "metadata object")

@@ -59,10 +59,25 @@ def variants(schema: dict) -> list[dict]:
     return [full(s) for s in schema.get("oneOf", [])] or [{"properties": schema.get("properties", {}), "required": schema.get("required", [])}]
 
 
+def plain(s: dict, defs: dict, deep: int = 6) -> dict:
+    """Описание параметра без ссылок. Перечисление Rust записано как anyOf из $ref и null, а значения с описаниями - как oneOf из const."""
+    if not isinstance(s, dict) or not deep:
+        return s if isinstance(s, dict) else {}
+    if "$ref" in s:
+        return plain({**defs.get(s["$ref"].rsplit("/", 1)[1], {}), **{k: v for k, v in s.items() if k != "$ref"}}, defs, deep - 1)
+    if "items" in s:
+        s = {**s, "items": plain(s["items"], defs, deep - 1)}
+    key = next((k for k in ("anyOf", "oneOf") if s.get(k)), None)
+    some = [x for x in (plain(x, defs, deep - 1) for x in s.get(key, [])) if x.get("type") != "null"] if key else []
+    if some and all("const" in x or "enum" in x for x in some):
+        some = [{"type": some[0].get("type") or "string", "enum": [v for x in some for v in (x["enum"] if "enum" in x else [x["const"]])]}]
+    return {**some[0], **{k: v for k, v in s.items() if k != key}} if len(some) == 1 else s
+
+
 def params_of(tool: dict) -> dict[str, dict]:
     """{единица: {"description", "params", "required"}} для одного инструмента из tools/list."""
     name, text = tool["name"], tool.get("description") or ""
-    vs = variants(tool["inputSchema"])
+    vs = [{**v, "properties": {p: plain(d, tool["inputSchema"].get("$defs", {})) for p, d in v["properties"].items()}} for v in variants(tool["inputSchema"])]
     if name not in ACTIONS or name == "debug":
         params = {k: v for s in vs for k, v in s["properties"].items()}
         req = [k for k in params if all(k in s["required"] for s in vs)]

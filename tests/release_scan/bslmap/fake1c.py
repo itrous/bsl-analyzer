@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import threading
 import time
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -34,6 +36,12 @@ def structure(o: m.Obj) -> dict:
             "Ресурсы": items(o.res), "ТабличныеЧасти": [{"name": n, "synonym": n, "attributes": items(rows)} for n, rows in o.tabs], "enum_values": [{"name": n, "synonym": s} for n, s in o.values]}
 
 
+def moment(text: str) -> datetime | None:
+    """ДатаИзISO: из строки берутся цифры; меньше восьми - отбора нет, невозможная дата - исключение."""
+    digits = re.sub("[^0-9]", "", text)
+    return datetime.strptime((digits + "0" * 14)[:14], "%Y%m%d%H%M%S") if len(digits) >= 8 else None
+
+
 def reply(path: str, b: dict) -> tuple[int, Any]:
     if path == "/query":
         rows = ROWS["rows"][: min(b["limit"] or 100, 1000)]
@@ -50,8 +58,12 @@ def reply(path: str, b: dict) -> tuple[int, Any]:
             return 200, {"success": True, "result": "значение " * 300, "type": "Строка"}
         return 200, {"success": True, "result": "" if b["expression"] == "Неопределено" else 42, "type": "Неопределено" if b["expression"] == "Неопределено" else "Число"}
     if path == "/event-log":
+        try:
+            since, till = moment(b.get("date_from") or ""), moment(b.get("date_to") or "")
+        except ValueError as e:
+            return 400, {"error": str(e)}
         rows = [r for r in LOG["rows"] if (not b.get("user") or r[2] == b["user"]) and (not b.get("event") or r[3] == b["event"]) and (not b.get("contains") or b["contains"].lower() in r[4].lower())
-                and (b.get("level") not in ("Ошибка", "Error") or r[1] == "Ошибка") and (not b.get("date_from") or r[0] >= b["date_from"]) and (not b.get("date_to") or r[0] <= b["date_to"])]
+                and (b.get("level") not in ("Ошибка", "Error") or r[1] == "Ошибка") and (not since or moment(r[0]) >= since) and (not till or moment(r[0]) <= till)]
         if b.get("metadata") and not any(o.ru == b["metadata"] for o in m.OBJECTS):
             return 400, {"error": "Объект метаданных не найден: " + b["metadata"]}
         if b.get("metadata"):  # из записей эталона с документом связано только проведение

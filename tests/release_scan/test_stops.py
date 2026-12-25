@@ -24,9 +24,9 @@ from typing import Any
 from unittest import mock
 
 import scan
-from bslmap import checks, debugger, fake1c, http_checks, index_checks, lsp, model as m, release, report, rows, rules
+from bslmap import checks, debugger, fake1c, http_checks, index_checks, lsp, model as m, release, report, rows, rules, units
 from bslmap.bsltext import methods
-from bslmap.effects import BASE, PRICE
+from bslmap.effects import BASE, EFFECTS, PRICE
 from bslmap.lab import Answer, Lab, fields, panicked
 from bslmap.server import Down, Server, clean_env
 
@@ -106,6 +106,34 @@ class Stops(unittest.TestCase):
         self.assertEqual(self.why(), {}, "новое значение никому не мешает")
         now["enum"] = ["a"]
         self.assertEqual(self.why(), {"schema.t.tz": "больше не принимает: b"})
+        was["enum"] = []
+        self.assertEqual(self.why(), {"schema.t.tz": "принимает только значения из списка"}, "раньше годилось любое")
+        for status, want in (("fail", {"schema.t.tz"}), ("pass", set())):
+            for r in (self.old, self.new):
+                r["checks"] = [c for c in r["checks"] if c["id"] != "t.tz.bad_value"] + [check("t.tz.bad_value", status, tool="t", param="tz")]
+            self.assertEqual(set(self.why()), want, "чужое значение отклонялось и без списка" if not want else "")
+        for own, others, want in ((None, ("pass", "pass"), False), (None, ("pass", "fail"), True), ("fail", ("pass", "pass"), True), ("pass", ("fail", "pass"), False)):
+            for r in (self.old, self.new):
+                r["checks"] = [c for c in r["checks"] if not c["id"].endswith("tz.bad_value")] + [check(f"{u}.tz.bad_value", s, tool="t", param="tz") for u, s in zip(("t", "t a", "t b", "tt"), (own, *others, "pass")) if s]
+            self.assertEqual("schema.t.tz" in self.why(), want, f"у действия {own}, у соседних {others}")
+        for cid, unit, param, want in (("tt.tz.bad_value", "t", "tz", False), ("debug.unknown_action", "debug", "action", True), ("debug.unknown_action", "debug", "tz", False)):
+            self.assertEqual(report.picky({cid: check(cid)}, unit, param), want, cid)
+            self.assertFalse(report.picky({cid: check(cid, "fail")}, unit, param), cid)
+
+    def test_enum_behind_a_reference(self) -> None:
+        """Перечисление Rust в схеме - ссылка, а у значений с описаниями ещё и oneOf из const. Для сравнения это строка со списком."""
+        listed = {"type": "string", "enum": ["in", "out"]}
+        named = {"oneOf": [{"type": "string", "const": "in", "description": "входящие"}, {"type": "string", "const": "out"}]}
+        spec = lambda d, defs: units.params_of({"name": "t", "inputSchema": {"properties": {"dir": d}, "$defs": defs}})["t"]["params"]["dir"]  # noqa: E731
+        for body in (listed, named):
+            for d in ({"$ref": "#/$defs/Dir"}, {"anyOf": [{"$ref": "#/$defs/Dir"}, {"type": "null"}], "description": "куда"}, {"type": ["array", "null"], "items": {"$ref": "#/$defs/Dir"}}):
+                with self.subTest(d=d, body=body):
+                    got = spec(d, {"Dir": body})
+                    self.assertEqual((report.enum(got), report.kind(got)), (["in", "out"], "array<string>" if "items" in d else "string"))
+        self.assertEqual(report.enum(spec({"$ref": "#/$defs/A"}, {"A": {"$ref": "#/$defs/Dir"}, "Dir": listed})), ["in", "out"], "ссылка на ссылку")
+        self.assertEqual(report.enum(spec({"type": ["string", "null"], "enum": ["in", "out", None]}, {})), ["in", "out"])
+        self.assertEqual(report.kind(spec({"anyOf": [{"type": "integer"}, {"type": "string"}, {"type": "null"}]}, {})), "integer", "несколько типов: как раньше, первый")
+        self.assertEqual(report.kind(spec({"$ref": "#/$defs/Loop"}, {"Loop": {"type": "array", "items": {"$ref": "#/$defs/Loop"}}}))[:12], "array<array<", "ссылка на себя не зацикливает")
 
     def test_server_did_not_start_is_named_alone(self) -> None:
         self.old["checks"].append(check("server.start"))
@@ -607,6 +635,15 @@ class ExtraRows(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual(self.statuses(checks.objects, r"card\.Catalog\.\w+", lost), dict.fromkeys([i for i in good if i.startswith("card.Catalog.")], "fail"))
 
+    def test_filter_of_links(self) -> None:
+        """Отбор связей по виду: в ответе только названный вид."""
+        case = next(e for e in EFFECTS if (e.tool, e.param) == ("graph callees", "edge_kinds"))
+        ask = lambda *kinds: Answer("dump", case.tool, {}, {"kind": "ok", "text": "", "ms": 1, "sc": {"result": {"nodes": [{"id": "mdo/Catalog/Номенклатура"}, *({"id": k} for k in kinds[1:])], "edges": [{"kind": k} for k in kinds]}}}, [])  # noqa: E731
+        everything = ask("query_ref", "call", "manager_access")
+        self.assertTrue(case.test(ask("query_ref"), everything))
+        self.assertFalse(case.test(ask("query_ref", "call"), everything))
+        self.assertFalse(case.test(everything, everything))
+
     def samples(self) -> list[tuple[str, dict, Any, list]]:
         """(инструмент, аргументы, верный ответ, запросы к базе). Ответы записаны вручную: по ним видно, верен ли сам эталон."""
         prices, calls = "CommonModules/Цены/Ext/Module.bsl", "CommonModules/Запуск/Ext/Module.bsl"
@@ -804,16 +841,40 @@ class ExtraRows(unittest.TestCase):
         # дерево: у расширения свой раздел, и заимствованный объект стоит в двух
         names = checks.model_names("CommonModule")
         base = f"## Базовая конфигурация Проверочная\n\n# ОбщиеМодули ({len(names)})\n\n" + "".join(f"- {n} [Сервер]\n" for n in names)
-        more = "\n## Расширение Доработки\n\n# ОбщиеМодули (2)\n\n- ОбщегоНазначения [Сервер] [ObjectBelonging=Adopted]\n- др_Цены [Сервер]\n"
+        more = "\n## Расширение Доработки\n\n# ОбщиеМодули (2)\n\n- ОбщегоНазначения  [ObjectBelonging=Adopted]\n- др_Цены [Сервер]\n"  # признаков у заимствованного нет, пробела два
         ask("metadata tree", {"filter": "ОбщийМодуль"}, base + more, base + more + more, base + more.replace(" [ObjectBelonging=Adopted]", ""), base + more + "- Чужой\n", base + more.replace("- др_Цены [Сервер]\n", ""),
-            base + more.replace("- др_Цены [Сервер]\n", "").replace("(2)", "(1)"), base + more.replace("др_Цены [Сервер]", "др_Цены [Сервер] [ObjectBelonging=Adopted]"), base.replace("- Цены [Сервер]\n", "") + more, base + more.replace("Доработки", "Чужое"), stand="ext")
+            base + more.replace("- др_Цены [Сервер]\n", "").replace("(2)", "(1)"), base + more.replace("др_Цены [Сервер]", "др_Цены [Сервер] [ObjectBelonging=Adopted]"), base.replace("- Цены [Сервер]\n", "") + more, base + more.replace("Доработки", "Чужое"), base + more.replace("(2)", "(3)"), base + more.replace("ОбщиеМодули", "Документы"),
+            *(base + more + again for again in ("\n# ОбщиеМодули (2)\n", "\n## Базовая конфигурация Проверочная\n", "\n## Расширение Доработки\n", "\n## Расширение Чужое\n")), stand="ext")
+        said = self.wrong("metadata tree", {"filter": "ОбщийМодуль"}, None, stand="ext", text=base + more.replace("- др_Цены [Сервер]\n- ", "- ").replace("- ОбщегоНазначения ", "- др_Цены [Сервер]\n- Обще го "))
+        self.assertTrue(said)
+        self.assertEqual(self.wrong("metadata tree", {"filter": "ОбщийМодуль"}, None, stand="ext", text=(base + more).replace(" [Сервер]", " ")), [], "у модуля нет признаков")
+        self.assertEqual([x for x in said if "а в выгрузке" in x], [], "пометка неузнанной строки приписана соседней")
+        for word in ("Общий модуль", "ОбщиеМодули", "CommonModule", "commonmodules"):  # вид можно назвать по-разному
+            ask("metadata tree", {"filter": word}, base + more, base + more + "- Чужой\n", base + more + "- др_Цены [Сервер]\n", stand="ext")
+        found = "## Базовая конфигурация Проверочная\n\n# ОбщиеМодули (1)\n\n- ОбщегоНазначения [Сервер]\n\n## Расширение Доработки\n\n# ОбщиеМодули (1)\n\n- ОбщегоНазначения  [ObjectBelonging=Adopted]\n"
+        ask("metadata tree", {"filter": "Назнач"}, found, found + "- ОбщегоНазначения\n", found + "- Чужой\n", stand="ext")
 
         # граф: метод вызывает задание, перехватчик вызывает исходный метод
         me = "method/common/ОбщегоНазначения/ОкруглитьСумму"
         link = lambda end, kind, way="from", **kw: {"result": {"nodes": [{"id": end}], "edges": [{way: end, "kind": kind, "provenance": "resolved", **kw}], "returned": 1, "total": 1}}  # noqa: E731
-        ask("graph callers", {"id": me, "edge_kinds": ["scheduled_job"]}, link("mdo/ScheduledJob/ЗагрузкаКурсов", "scheduled_job"), link("mdo/ScheduledJob/Чужое", "scheduled_job"), link("mdo/Catalog/Склады", "scheduled_job"))
+        ask("graph callers", {"id": me, "edge_kinds": ["scheduled_job"]}, link("mdo/ScheduledJob/ЗагрузкаКурсов", "scheduled_job"), link("mdo/ScheduledJob/Чужое", "scheduled_job"), link("mdo/Catalog/Склады", "scheduled_job"),
+            *(link("mdo/ScheduledJob/ЗагрузкаКурсов", k) for k in ("query_ref", "event_subscription", "unknown")), but(link("mdo/ScheduledJob/ЗагрузкаКурсов", "scheduled_job"), "result", "edges", 0, provenance="visibility_blocked"))
+        ask("graph callees", {"id": me}, {"result": {"nodes": [], "edges": [], "returned": 0, "total": 0}}, link("mdo/ScheduledJob/ЗагрузкаКурсов", "scheduled_job", "to"))
+        hook = "method/common/ОбщегоНазначения/др_ОкруглитьСумму"
+        ask("graph callers", {"id": me, "edge_kinds": ["weaving"]}, link(hook, "weaving"), link(hook, "query_ref"), link(hook, "unknown"), link("method/common/Цены/Курс", "weaving"), stand="ext")
+        ask("graph callees", {"id": me}, {"result": {"nodes": [], "edges": [], "returned": 0, "total": 0}}, link(hook, "weaving", "to"), stand="ext")
+        for text, line in (("строка 2, позиция 1: Ожидалось", 2), ("2:3 Ожидалось", 2), ("1:2 Ожидалось", 1), ("Ожидалось 2:3", None)):
+            self.assertEqual(checks.told_line(f"Локальная проверка\n  [QueryParseError] {text}\n"), line, text)
+        for query, fits in (("Продажи", True), ("Розн", True), ("Склад", False)):  # у вложенной подсистемы имя может быть полным путём
+            found = rows.candidates({"query": query, "candidates": [{"display": "Продажи.Subsystem.Розница", "match": "prefix"}], "total": 1}, query, rows.worlds()["dump"])
+            self.assertEqual(any("не подходит" in x for x in found), not fits, query)
+        for i, known in (("method/common/Цены/Курс", True), ("routine/common/Цены/Курс", True), ("unknown", False), ("unknown/", False), ("unknown/common/Цены/Курс", False), ("routine/common/Цены/Чужой", False), ("method/common/Цены/Склад", False)):
+            self.assertEqual(bool(rows.worlds()["dump"].there(i)), known, i)
+        for kind, known in (("call", True), ("routine_call", True), ("unknown", False), ("", False), (None, False)):
+            self.assertEqual(bool(rows.worlds()["dump"].linked(kind, PRICE, "method/common/Цены/Курс")), known, kind)
+        self.assertEqual([bool(self.wrong("metadata info", {}, None, text=f"# Конфигурация: Имя\n\n- Поставщик: {x}\n- Всего объектов метаданных: 0\n")) for x in ("Пример & Ко", "", "—", "unknown", "Чужой")], [False, True, True, True, True])
         site = lambda a, b: {"call_sites_total": 1, "call_sites": [{**spot("CommonModules/ОбщегоНазначения/Ext/Module.bsl", 3, a, b, "src/cfe/Доработки")}]}  # noqa: E731
-        hook, line = "method/common/ОбщегоНазначения/др_ОкруглитьСумму", rows.worlds()["ext"].texts["src/cfe/Доработки", "CommonModules/ОбщегоНазначения/Ext/Module.bsl"].split("\n")[3]
+        line = rows.worlds()["ext"].texts["src/cfe/Доработки", "CommonModules/ОбщегоНазначения/Ext/Module.bsl"].split("\n")[3]
         good = site(line.index("ПродолжитьВызов"), line.index(";"))
         ask("graph callees", {"id": hook, "call_sites": True}, link(me, "call", "to", **good), link(me, "call", "to", **site(0, 3)), link(me, "call", "to", **{**good, "call_sites_total": 2}), link("method/common/Цены/Курс", "call", "to", **good), stand="ext")
 
@@ -834,7 +895,16 @@ class ExtraRows(unittest.TestCase):
         self.assertGreater(len(places), 2)
         ask("references", {"symbol": "Документ.Оплата"}, refs(places), refs(places[:-1]), refs(places[1:]), refs([]))
         args, found = next((x[1], x[2]) for x in self.samples() if x[0] == "search search_code")
-        ask("search search_code", args, but(found, "hits", 0, kind="method"), {"hits": [], "total": 0, "shown": 0}, {"hits": found["hits"][:1], "total": 1, "shown": 1})
+        first = found["hits"][0]
+        ask("search search_code", args, found, {"hits": [], "total": 0, "shown": 0}, {"hits": found["hits"][:1], "total": 1, "shown": 1}, *(but(found, "hits", 0, **x) for x in (
+            {"kind": "unknown"}, {"graph_id": "unknown"}, {"graph_id": "unknown/"}, {"graph_id": "routine/common/Нет/Нет"}, {"graph_id": "routine/common/Запуск/Прямо"}, {"snippet": "\n".join(s[:6] for s in first["snippet"].split("\n"))}, {"snippet": re.sub(".+", "", first["snippet"])},
+            {"snippet": re.sub(".+", "…", first["snippet"])}, {"snippet": re.sub("(?m)^(.{6}).*", r"\1…", first["snippet"])})))
+        ask("search search_code", args, but(found, "hits", 0, graph_id=first["graph_id"].replace("method/", "routine/")), but(found, "hits", 0, graph_id="routine/"))
+        long = "\tА = \"" + "слово " * 40 + "\";"
+        for good in (long, long[:90] + "…", long[:90] + "...", "…" + long[50:120] + "…", "…" + long[-90:]):
+            self.assertTrue(rows.excerpt(good, long), good)
+        for bad in ("", "…", long[:90], long[50:120], "…чужое…", long[:90] + "…чужое", long[-90:] + "…" + long[:30]):
+            self.assertFalse(rows.excerpt(bad, long), bad)
 
         # место замечания указывает на названное в нём имя, место находки - на слово в своём методе
         note = lambda code, message, line, a, b: {"results": [{"backend": "workspace_semantics", "diagnostics": [{"code": code, "message": message, "start_line": line, "start_column": a, "end_line": line, "end_column": b}]}]}  # noqa: E731
@@ -851,9 +921,14 @@ class ExtraRows(unittest.TestCase):
         part = "# Документ.Оплата\n\n## Реквизиты (6)\n\n| Имя | Тип |\n|---|---|\n| Сумма | Число(15, 2) |\n| Дата | ДатаВремя |\n| … ещё 4 | |\n"
         card = lambda text, budget=200: self.wrong("metadata object", {"object_type": "Документ", "object_name": "Оплата", "max_output_tokens": budget}, {"object": {"name": "Оплата"}, "truncated": budget < 5000}, text=text)  # noqa: E731
         self.assertEqual(card(part + "\n## Движения (1)\n\n- РегистрНакопления.ТоварыНаСкладах\n"), [])
+        self.assertEqual(card(part.replace("| Сумма |", "|  Сумма  |").replace("Оплата\n", "Оплата \n").replace("Реквизиты (6)", "Реквизиты  (6) ")), [], "лишние пробелы не порча")
         for bad in (part.replace("Сумма", "Чужой"), part.replace("ДатаВремя", "Булево"), part + "\n## Измерения (1)\n\n| Имя | Тип |\n|---|---|\n| Склад | Булево |\n"):
             self.assertNotEqual(card(bad), [])
         self.assertNotEqual(card(part, 50000), [])
+        own = lambda line: card(part.replace("## Реквизиты", line + "\n\n## Реквизиты"))  # noqa: E731
+        self.assertEqual(own("- Новое свойство: значение"), [])
+        for line in ("- Чужой", "- Чужое:", "- : значение", "-", "- Синоним чужого: Оплата"):
+            self.assertNotEqual(own(line), [], line)
 
         # карточка в малый бюджет: одни имена и сколько осталось; тип константы
         brief = "# Документ.Оплата\n\n## Реквизиты (2)\n- Сумма\n- Дата\n\nКарточка усечена под max_output_tokens (реквизитов: показано 2 из 6 (осталось 4))."
@@ -879,6 +954,10 @@ class ExtraRows(unittest.TestCase):
 
         total = {"symbol": "Справочник.Договоры.Сумма", "kind": "attribute", "container": {"kind": "Справочник", "name": "Договоры"}, "return_type": "Number(15, 2)"}
         ask("symbol_info", {"symbol": total["symbol"], "locale": "en"}, total, {**total, "return_type": "String(15)"}, {**total, "return_type": "Number(10, 2)"})
+        course = lambda i: {"symbol": "Цены.Курс", "graph_id": i}  # noqa: E731
+        ask("symbol_info", {"symbol": "Цены.Курс", "include": ["usages"]}, course("routine/common/Цены/Курс"), course("routine/common/Цены/Пересчитать"), course("unknown"))
+        const = lambda x: {"symbol": "Константа.ОсновнойСклад", "kind": "metadata object", "container": {"kind": "Константа", "name": "ОсновнойСклад"}, "return_type": x}  # noqa: E731
+        ask("symbol_info", {"symbol": "Константа.ОсновнойСклад"}, const("Справочник.Склады"), const("Справочник.Номенклатура"), const("Справочник.Чужой"))
         role = lambda i: {"status": "ambiguous", "total": 1, "candidates": [{"id": i, "display": "Менеджер", "match": "exact", "category": "metadata_object", "address": {"graph_id": i}}]}  # noqa: E731
         ask("symbol_info", {"symbol": "Роль.Менеджер"}, role("mdo/Role/Менеджер"), role("mdo/Catalog/Менеджер"))
         table = lambda cell: f"## Результат запроса (3 записей)\n\n| Наименование | Количество | Дата |\n|---|---|---|\n| {cell} | 2 | 2026-07-05T00:00:00 |\n| Стол письменный | 1.5 | 2026-07-06T00:00:00 |\n|  | true | — |\n"  # noqa: E731
@@ -902,6 +981,27 @@ class ExtraRows(unittest.TestCase):
         lab.checks.clear()
         rows.sweep(lab)
         self.assertEqual(lab.checks, [])
+
+    def test_log_dates(self) -> None:
+        """Поддельная база отбирает журнал по датам так же, как расширение: лишнее отбрасывает, невозможную дату отклоняет."""
+        def count(**b: Any) -> int:
+            code, body = fake1c.reply("/event-log", {"limit": 100, **b})
+            return body["total"] if code == 200 else -code
+        for given, want in (({}, 3), ({"date_from": "вчера"}, 3), ({"date_from": "05.07.26"}, 3), ({"date_from": "05.07.2026"}, -400), ({"date_to": "2026-13-01"}, -400),
+                            ({"date_from": "2026-07-05"}, 2), ({"date_from": "2026-07-05T09:00:01"}, 1), ({"date_to": "2026-07-05"}, 1), ({"date_to": "20260705090000"}, 2), ({"date_from": "2026-08-01", "date_to": "2026-07-01"}, 0)):
+            with self.subTest(given):
+                self.assertEqual(count(**given), want)
+
+    def test_refusal_is_not_an_answer(self) -> None:
+        """Общий отказ вместо ответа не проходит ни одной проверки, даже той, что ищет отсутствие или отказ."""
+        lab = Lab(None, [])
+        lab.schema = {u: {"description": "", "params": {}, "required": []} for u in BASE}
+        lab.call = lambda stand, unit, args=None, **_: Answer(stand, unit, args, {"kind": "refusal", "text": "Операция не выполнена. Причина: внутренняя ошибка", "sc": None, "ms": 1},  # type: ignore[method-assign]
+                                                              [{"mode": "ok", "method": "POST", "path": "/query", "body": args, "auth": f"Администратор:{fake1c.PASSWORD}"}])
+        checks.calls(lab)
+        checks.live(lab)
+        mask = r"calls\..*|live\.(auth|log_.*|table|newline|undefined)"
+        self.assertEqual([c["id"] for c in lab.checks if re.fullmatch(mask, c["id"]) and c["status"] == "pass"], [])
 
     def test_editor(self) -> None:
         at = lambda name, line: {"uri": f"file:///p/src/cf/CommonModules/{urllib.parse.quote(name)}/Ext/Module.bsl", "range": {"start": {"line": line, "character": 0}, "end": {"line": line, "character": 5}}}  # noqa: E731

@@ -79,10 +79,19 @@ def kind(s: dict[str, Any]) -> str:
 
 
 def enum(s: dict[str, Any]) -> list[Any]:
-    return s.get("enum") or (s.get("items") or {}).get("enum") or []
+    return [v for v in s.get("enum") or (s.get("items") or {}).get("enum") or [] if v is not None]    # null - параметр можно не задавать
 
 
 # ─────────────────────────── сравнение версий ───────────────────────────────
+
+def picky(checks: dict[str, Any], unit: str, param: str) -> bool:
+    """Чужое значение отклонялось и раньше. Параметр общий на весь инструмент: если у этого действия такой проверки нет, смотрим остальные."""
+    end, tool = f".{param}.bad_value", unit.split(" ")[0]
+    said = {i[:-len(end)]: c["status"] == "pass" for i, c in checks.items() if i.endswith(end) and i[:-len(end)].split(" ")[0] == tool}
+    if param == "action" and f"{tool}.unknown_action" in checks:
+        said[tool] = checks[f"{tool}.unknown_action"]["status"] == "pass"
+    return said.get(unit, bool(said) and all(said.values()))
+
 
 def gone(diff: dict[str, Any]) -> list[tuple[str, str]]:
     """[(id, что не так)] помимо сбоев проверок: схема, поля ответов, проверки, которых не стало."""
@@ -197,8 +206,10 @@ def compare(new: dict[str, Any], old: dict[str, Any]) -> dict[str, Any]:
                 for key, title in (("type", "тип"), ("enum", "список значений"), ("description", "описание")):
                     if m[key] != n[key]:
                         lost = [v for v in m["enum"] if v not in n["enum"]] if key == "enum" and n["enum"] else []
-                        what = "больше не принимает: " + ", ".join(map(str, lost)) if lost else f"изменилось: {title}"
-                        schema.append({"tool": t, "param": p, "what": what, "bad": key == "type" or bool(lost), "old": m[key], "new": n[key]})
+                        # раньше годилось любое значение. Если чужое отклонялось и без списка в схеме, прежние вызовы целы
+                        closed = key == "enum" and not m["enum"] and not picky(a, t, p)
+                        what = "больше не принимает: " + ", ".join(map(str, lost)) if lost else "принимает только значения из списка" if closed else f"изменилось: {title}"
+                        schema.append({"tool": t, "param": p, "what": what, "bad": key == "type" or closed or bool(lost), "old": m[key], "new": n[key]})
         for p in sorted(set(x["required"]) ^ set(y["required"])):
             if p in x["params"] and p in y["params"]:
                 schema.append({"tool": t, "param": p, "what": "стал обязательным" if p in y["required"] else "больше не обязателен", "bad": p in y["required"]})

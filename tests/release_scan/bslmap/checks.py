@@ -293,8 +293,8 @@ def calls(lab: Lab) -> None:
             found[n] = found.get(n, 0) + 1
     for name, (n, strict) in CALLERS.items():
         kw = {"lang": HOW[name], "sev": "major" if strict else "minor"}
-        lab.add(f"calls.{name}.граф", f"Граф: {HOW[name]}", sites.get(name, 0) == n, tool="graph callers", table=G, cause="shadowed-name" if name.startswith("Одно") else "calls-graph", call=g, expected=f"мест вызова: {n}", actual=f"мест вызова: {sites.get(name, 0)}\n\n{g.short(700)}", **kw)
-        lab.add(f"calls.{name}.ссылки", f"references: {HOW[name]}", found.get(name, 0) == n, tool="references", table="Модули BSL", cause="shadowed-name" if name.startswith("Одно") else "calls-references", call=r, expected=f"вхождений: {n}", actual=f"вхождений: {found.get(name, 0)}, total {r.data.get('total')}, полнота {r.data.get('freshness', {}).get('completeness', {}).get('status')}\n\n{r.short(600)}", **kw)
+        lab.add(f"calls.{name}.граф", f"Граф: {HOW[name]}", g.ok and sites.get(name, 0) == n, tool="graph callers", table=G, cause="shadowed-name" if name.startswith("Одно") else "calls-graph", call=g, expected=f"мест вызова: {n}", actual=f"мест вызова: {sites.get(name, 0)}\n\n{g.short(700)}", **kw)
+        lab.add(f"calls.{name}.ссылки", f"references: {HOW[name]}", r.ok and found.get(name, 0) == n, tool="references", table="Модули BSL", cause="shadowed-name" if name.startswith("Одно") else "calls-references", call=r, expected=f"вхождений: {n}", actual=f"вхождений: {found.get(name, 0)}, total {r.data.get('total')}, полнота {r.data.get('freshness', {}).get('completeness', {}).get('status')}\n\n{r.short(600)}", **kw)
     u = lab.call("dump", "symbol_info", {"symbol": "Цены.Пересчитать"})
     count = sum(n for n, _ in CALLERS.values()) + sites.get("ОдноимённыйПараметр", 0)  # про лишний вызов говорит calls.ОдноимённыйПараметр
     lab.add("usages.count", "usages.count равен числу вызовов", (u.data.get("usages") or {}).get("count") == count, tool="symbol_info", table=G, cause="calls-graph", call=u, expected=f"count {count}")
@@ -429,6 +429,12 @@ def snippets(lab: Lab) -> None:
     lab.add("snippet.isolated", "snippet не меняет ответы о файле", before == after, cause="snippet-wrapper", expected="ответ file прежний", actual=after[:600], **kw)
 
 
+def told_line(text: str) -> int | None:
+    """Номер строки у первого замечания: «строка 2, позиция 3» или «2:3»."""
+    at = re.search(r"(?m)^  \[\w+\] (?:строка )?(\d+)(?:, позиция |:)\d+", text)
+    return int(at[1]) if at else None
+
+
 def queries(lab: Lab) -> None:
     kw: dict[str, Any] = {"tool": "query validate", "param": "query", "table": X}
     a = lab.call("dump", "query validate", {"query": "ВЫБРАТЬ Т.НетТакогоПоля КАК П ИЗ Справочник.Номенклатура КАК Т"})
@@ -440,7 +446,7 @@ def queries(lab: Lab) -> None:
     a = lab.call("dump", "query validate", {"query": "ВЫБРАТЬ 1 КАК А\nИЗ"})
     d = [x for r in a.data.get("results", []) for x in r.get("diagnostics", [])]
     line = d[0]["start_line"] if d else None
-    lab.add("query.position_text", "Номера строк в тексте считаются от единицы", line is not None and f"{line}:" not in a.text and f"{line + 1}:" in a.text, sev="minor", cause="position-text", call=a, expected="строка 2: в тексте для людей счёт от единицы, как в Конфигураторе", **kw)
+    lab.add("query.position_text", "Номера строк в тексте считаются от единицы", line is not None and told_line(a.text) == line + 1, sev="minor", cause="position-text", call=a, expected="строка 2: в тексте для людей счёт от единицы, как в Конфигураторе", **kw)
 
 
 # ─────────────────────────── живая база ──────────────────────────────────────
@@ -451,7 +457,7 @@ def live(lab: Lab) -> None:
     widths = {len(re.findall(r"(?<!\\)\|", row)) for row in a.text.split("\n") if row.startswith("|")}
     lab.add("live.table", "Знак | в значении не ломает таблицу", len(widths) == 1, tool="query execute", table="1С: query", cause="table-pipe", call=a, expected="во всех строках таблицы поровну столбцов")
     lab.add("live.newline", "Перевод строки в значении не рвёт строку таблицы", "Стол письменный" in a.text, tool="query execute", table="1С: query", cause="table-pipe", call=a, expected="«Стол письменный» в одной строке")
-    lab.add("live.auth", "Имя и пароль уходят из переменных окружения", bool(a.seen) and a.seen[-1]["auth"] == f"Администратор:{PASSWORD}", tool="query execute", table="1С: query", area="contract", cause="live-contract", call=a, expected="Basic Администратор:пароль", actual="не то имя или пароль")
+    lab.add("live.auth", "Имя и пароль уходят из переменных окружения", a.ok and bool(a.seen) and a.seen[-1]["auth"] == f"Администратор:{PASSWORD}", tool="query execute", table="1С: query", area="contract", cause="live-contract", call=a, expected=f"Basic Администратор:{PASSWORD}", actual="не то имя или пароль")
     a = lab.call("live", "query execute", {"query": "УНИЧТОЖИТЬ ВТ", **ok})
     lab.add("live.only_select", "Запрос не на чтение отклонён до обращения к базе", a.refuses() and not a.seen, tool="query execute", param="query", area="contract", sev="crit", cause="live-contract", call=a, expected="отказ, в базу ничего не ушло")
     a = lab.call("live", "query execute", {"query": "// остатки\n" + SELECT, **ok})
@@ -469,9 +475,9 @@ def live(lab: Lab) -> None:
     lab.add("live.messages", "Сообщения идут в порядке вывода", "Первое" in a.text and a.text.index("Первое") < a.text.index("Второе"), tool="execute run", table="1С: execute", cause="live-contract", call=a, expected="Первое, затем Второе")
     a = lab.call("live", "execute eval", {"code": "Неопределено", **ok})
     lab.add("live.undefined", "Неопределено показано словом", "Результат: Неопределено" in a.text, tool="execute eval", table="1С: eval", sev="minor", cause="undefined-blank", call=a, expected="Результат: Неопределено")
-    for cid, args, want in (("level", {"level": "Критично"}, "отказ со списком уровней"), ("date", {"date_from": "вчера"}, "отказ: дата в формате ISO"), ("date_ru", {"date_from": "05.07.2026"}, "отказ: дата в формате ISO")):
+    for cid, args, want, words in (("level", {"level": "Критично"}, "отказ со списком уровней", ("level", "уров")), ("date", {"date_from": "вчера"}, "отказ: дата в формате ISO", ("date_from", "ISO", "дат"))):
         a = lab.call("live", "event_log", {**args, **ok})
-        lab.add(f"live.log_{cid}", f"Непонятный отбор {next(iter(args))} отклонён", a.refuses(), tool="event_log", param=next(iter(args)), area="contract", table="1С: event-log", cause="log-filter", call=a, expected=want)
+        lab.add(f"live.log_{cid}", f"Непонятный отбор {next(iter(args))} отклонён", a.refuses(*words), tool="event_log", param=next(iter(args)), area="contract", table="1С: event-log", cause="log-filter", call=a, expected=want)
     a = lab.call("live", "event_log", {"date_to": "2026-07-05", **ok})
     eod = lab.facts.get("ext.log_end_of_day")
     lab.add("live.log_date_to", "date_to без времени включает весь день", None if eod is None else eod or str((a.body or {}).get("date_to")) != "2026-07-05", tool="event_log", param="date_to", area="source", table="1С: event-log", cause="log-date-to", call=a, expected="граница 2026-07-05 23:59:59: в описании она включительная", note="" if eod is not None else "нужны исходники")
