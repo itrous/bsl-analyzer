@@ -476,33 +476,37 @@ pub(crate) fn get_metadata_tree(
     max_output_tokens: usize,
 ) -> Result<CallToolResult, McpError> {
     if let Some(ref category) = filter {
+        let has_card = kind_without_card(&normalize_filter_category(category)).is_none();
         if !extensions.is_empty() {
             let mut out = String::new();
             let mut sections = Vec::new();
             for (label, source) in std::iter::once((None, config))
                 .chain(extensions.iter().map(|(name, config)| (Some(name.as_str()), config)))
             {
-                // Uncapped: a section cut on its own would leave its note mid-listing.
-                if let Ok(result) =
-                    format_filtered_tree(db, source, category, usize::MAX, label.is_some())
-                {
+                if let Ok(listing) = format_filtered_tree(db, source, category, label.is_some()) {
                     let scope = label.map_or_else(
                         || format!("Базовая конфигурация {}", source.name()),
                         |name| format!("Расширение {name}"),
                     );
                     let start = out.len();
                     let _ = writeln!(out, "## {scope}\n");
-                    out.push_str(&result.content[0].as_text().expect("text").text);
+                    out.push_str(&listing);
                     sections.push((start, scope));
                 }
             }
             if !out.is_empty() {
-                let has_card = kind_without_card(&normalize_filter_category(category)).is_none();
                 truncate_sections_to_budget(&mut out, &sections, max_output_tokens, has_card);
                 return Ok(CallToolResult::success(vec![ContentBlock::text(out)]));
             }
         }
-        format_filtered_tree(db, config, category, max_output_tokens, false)
+        let mut out = format_filtered_tree(db, config, category, false)?;
+        let note = if has_card {
+            "\n-- список усечён под max_output_tokens; повысьте бюджет или запросите объект действием `object` --\n"
+        } else {
+            "\n-- список усечён под max_output_tokens; повысьте бюджет для полного списка --\n"
+        };
+        truncate_tree_to_wire_budget(&mut out, max_output_tokens, note);
+        Ok(CallToolResult::success(vec![ContentBlock::text(out)]))
     } else {
         let mut result = format_summary_tree(db, config)?;
         if !extensions.is_empty() {
@@ -517,16 +521,24 @@ pub(crate) fn get_metadata_tree(
     }
 }
 
+fn json_byte_len(byte: u8) -> usize {
+    match byte {
+        b'"' | b'\\' | b'\x08' | b'\x0c' | b'\n' | b'\r' | b'\t' => 2,
+        0..0x20 => 6,
+        _ => 1,
+    }
+}
+
 /// Serialized byte length of `text` inside a JSON string literal (matching `serde_json`),
 /// additive across slices so wire-budget cuts stay below `bound_source_response`'s ceiling.
 fn json_string_body_bytes(text: &str) -> usize {
-    text.bytes()
-        .map(|byte| match byte {
-            b'"' | b'\\' | b'\x08' | b'\x0c' | b'\n' | b'\r' | b'\t' => 2,
-            0..0x20 => 6,
-            _ => 1,
-        })
-        .sum()
+    text.bytes().map(json_byte_len).sum()
+}
+
+fn text_wire_budget(max_output_tokens: usize) -> usize {
+    let ceiling = max_output_tokens.saturating_mul(4);
+    let frame = crate::tools::response::serialized_bytes(&[ContentBlock::text("")]);
+    ceiling.saturating_sub(frame)
 }
 
 /// Largest prefix of `out` whose JSON-escaped size fits `max_wire_bytes` without splitting a
@@ -535,11 +547,7 @@ fn cut_within_wire_budget(out: &str, max_wire_bytes: usize) -> usize {
     let mut wire = 0usize;
     let mut cut = 0usize;
     for (offset, byte) in out.bytes().enumerate() {
-        wire += match byte {
-            b'"' | b'\\' | b'\x08' | b'\x0c' | b'\n' | b'\r' | b'\t' => 2,
-            0..0x20 => 6,
-            _ => 1,
-        };
+        wire += json_byte_len(byte);
         if wire > max_wire_bytes {
             break;
         }
@@ -553,6 +561,18 @@ fn cut_within_wire_budget(out: &str, max_wire_bytes: usize) -> usize {
     cut
 }
 
+/// Cut a single-section listing to the wire budget enforced by `bound_source_response`, keeping
+/// two-line records intact and using `note` as the minimum floor.
+fn truncate_tree_to_wire_budget(out: &mut String, max_output_tokens: usize, note: &str) {
+    let wire_budget = text_wire_budget(max_output_tokens);
+    if json_string_body_bytes(out) <= wire_budget {
+        return;
+    }
+    let cut = cut_within_wire_budget(out, wire_budget.saturating_sub(json_string_body_bytes(note)));
+    out.truncate(cut);
+    out.push_str(note);
+}
+
 /// Cut a listing of `(start offset, name)` sections to the wire budget enforced by
 /// `bound_source_response`, naming in the note every section that lost rows: a section dropped
 /// whole otherwise reads as nonexistent. Like `truncate_text_to_budget`, the bare note is the
@@ -563,9 +583,7 @@ fn truncate_sections_to_budget(
     max_output_tokens: usize,
     has_card: bool,
 ) {
-    let ceiling = max_output_tokens.saturating_mul(4);
-    let frame = crate::tools::response::serialized_bytes(&[ContentBlock::text("")]);
-    let wire_budget = ceiling.saturating_sub(frame);
+    let wire_budget = text_wire_budget(max_output_tokens);
     if json_string_body_bytes(out) <= wire_budget {
         return;
     }
@@ -577,28 +595,25 @@ fn truncate_sections_to_budget(
     let mut cut = cut_within_wire_budget(out, wire_budget.saturating_sub(bare_wire + room));
     let mut whole = sections.iter().skip(1).filter(|(start, _)| *start <= cut).count();
     let mut note = cut_sections_note(&sections[whole..], room, has_card);
-    // Give unused name-list bytes back to rows (e.g. when even the first name exceeds `room`).
-    let note_wire = json_string_body_bytes(&note);
-    if note_wire < bare_wire + room {
+    // Give unused name-list bytes back to rows (when a long name did not fit or dropped out of
+    // the note after advancing past another section).
+    loop {
+        let note_wire = json_string_body_bytes(&note);
         let expanded = cut_within_wire_budget(out, wire_budget.saturating_sub(note_wire));
-        if expanded > cut {
-            let expanded_whole =
-                sections.iter().skip(1).filter(|(start, _)| *start <= expanded).count();
-            if expanded_whole == whole {
-                cut = expanded;
-            } else {
-                let expanded_bare = json_string_body_bytes(&cut_sections_note(
-                    &sections[expanded_whole..],
-                    0,
-                    has_card,
-                ));
-                let remaining = wire_budget
-                    .saturating_sub(json_string_body_bytes(&out[..expanded]) + expanded_bare);
-                cut = expanded;
-                whole = expanded_whole;
-                note = cut_sections_note(&sections[whole..], remaining, has_card);
-            }
+        if expanded <= cut {
+            break;
         }
+        cut = expanded;
+        let expanded_whole = sections.iter().skip(1).filter(|(start, _)| *start <= cut).count();
+        if expanded_whole == whole {
+            break;
+        }
+        whole = expanded_whole;
+        let expanded_bare =
+            json_string_body_bytes(&cut_sections_note(&sections[whole..], 0, has_card));
+        let remaining =
+            wire_budget.saturating_sub(json_string_body_bytes(&out[..cut]) + expanded_bare);
+        note = cut_sections_note(&sections[whole..], remaining.min(room), has_card);
     }
     out.truncate(cut);
     out.push_str(&note);
@@ -761,9 +776,8 @@ fn format_filtered_tree(
     db: &ide::RootDatabaseImpl,
     config: &Configuration,
     raw_category: &str,
-    max_output_tokens: usize,
     extension: bool,
-) -> Result<CallToolResult, McpError> {
+) -> Result<String, McpError> {
     let category = normalize_filter_category(raw_category);
     let category = category.as_str();
     let mut out = String::new();
@@ -926,16 +940,7 @@ fn format_filtered_tree(
         ));
     }
 
-    // A category listing on a large config (e.g. every Справочник in ERP) can be thousands of
-    // lines; cap it to the output budget at a line boundary so the response stays bounded.
-    let truncation_note = if kind_without_card(category).is_none() {
-        "\n-- список усечён под max_output_tokens; повысьте бюджет или запросите объект действием `object` --\n"
-    } else {
-        "\n-- список усечён под max_output_tokens; повысьте бюджет для полного списка --\n"
-    };
-    crate::tools::response::truncate_text_to_budget(&mut out, max_output_tokens, truncation_note);
-
-    Ok(CallToolResult::success(vec![ContentBlock::text(out)]))
+    Ok(out)
 }
 
 fn format_common_module_flags(m: &bsl_metadata::CommonModule) -> String {
@@ -3345,6 +3350,33 @@ mod tests {
         let text = extract_text(&result);
         assert!(text.contains("список усечён"), "{text}");
         assert!(!text.contains("действие `object`"), "{text}");
+
+        // Without extensions, the single-section path also preserves its wire-fitted note and
+        // two-line Subsystem records through `bound_source_response`.
+        let plain_ext = &extensions[0].1;
+        let plain_dt =
+            get_metadata_tree(&db, plain_ext, &[], Some("DefinedType".into()), 100).unwrap();
+        let plain_dt = bound_source_response(plain_dt, 100).unwrap();
+        let plain_dt_text = extract_text(&plain_dt);
+        assert!(live_result_payload_bytes(&plain_dt) <= 100 * 4);
+        assert!(plain_dt_text.contains("повысьте бюджет для полного списка"), "{plain_dt_text}");
+        assert!(!plain_dt_text.contains("действие `object`"), "{plain_dt_text}");
+
+        for tokens in 60..200 {
+            let plain_sub =
+                get_metadata_tree(&db, plain_ext, &[], Some("Subsystems".into()), tokens).unwrap();
+            let plain_sub = bound_source_response(plain_sub, tokens).unwrap();
+            let plain_sub_text = extract_text(&plain_sub);
+            assert!(live_result_payload_bytes(&plain_sub) <= tokens * 4);
+            for line_pair in plain_sub_text.lines().collect::<Vec<_>>().windows(2) {
+                if line_pair[0].starts_with("- S") {
+                    assert!(
+                        line_pair[1].starts_with("  ObjectBelonging="),
+                        "plain tokens={tokens}: detached record line in:\n{plain_sub_text}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -3363,6 +3395,28 @@ mod tests {
         let text = extract_text(&result);
         assert!(live_result_payload_bytes(&result) <= 108 * 4);
         assert!(text.contains("- Справочник0\n"), "{text}");
+
+        // When advancing past another section shortens the note, freed bytes return to rows too.
+        let single = |name: &str| {
+            let mut c = Configuration::new("Base");
+            c.add_metadata_object(catalog(name, ObjectBelonging::Own));
+            c
+        };
+        let mut middle = Configuration::new("B");
+        for i in 0..60 {
+            middle.add_metadata_object(catalog(&format!("X{i}"), ObjectBelonging::Own));
+        }
+        let multi = [
+            ("A".repeat(41), single("A")),
+            ("B".to_string(), middle),
+            ("В".repeat(45), single("C")),
+        ];
+        let result =
+            get_metadata_tree(&db, &single("Z"), &multi, Some("Catalog".into()), 168).unwrap();
+        let result = bound_source_response(result, 168).unwrap();
+        let text = extract_text(&result);
+        assert!(live_result_payload_bytes(&result) <= 168 * 4);
+        assert!(text.contains("- X0\n"), "{text}");
     }
 
     #[test]
