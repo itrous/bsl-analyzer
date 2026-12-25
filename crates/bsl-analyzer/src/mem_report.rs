@@ -10,7 +10,7 @@
 pub type SalsaMemoryRow = (&'static str, usize, usize, usize, Option<usize>);
 
 /// Per-ingredient salsa memory rows, sorted by descending live entry count.
-pub fn salsa_memory_rows(db: &ide::RootDatabaseImpl) -> Vec<SalsaMemoryRow> {
+pub fn salsa_memory_rows(db: &mut ide::RootDatabaseImpl) -> Vec<SalsaMemoryRow> {
     let mut rows = db.memory_report();
     rows.sort_by_key(|(_, count, ..)| std::cmp::Reverse(*count));
     rows
@@ -91,7 +91,7 @@ fn task_basic_info() -> Option<libc::mach_task_basic_info> {
 /// Print the salsa memory map (top 40 ingredients by live entry count) under a
 /// caller-supplied `label`, followed by salsa totals and a process RSS/HWM
 /// cross-check. Emitted to stderr so it never pollutes machine-readable stdout.
-pub fn print_salsa_memory_report(db: &ide::RootDatabaseImpl, label: &str) {
+pub fn print_salsa_memory_report(db: &mut ide::RootDatabaseImpl, label: &str) {
     let rows = salsa_memory_rows(db);
 
     let (mut tc, mut tm, mut tf, mut th) = (0usize, 0usize, 0usize, 0usize);

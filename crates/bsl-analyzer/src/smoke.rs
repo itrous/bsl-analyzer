@@ -886,7 +886,7 @@ fn run_session_edit_loop(
 
     // Per-ingredient live-slot counts as (post_warm, max, last).
     let mut counts: std::collections::HashMap<String, (usize, usize, usize)> =
-        crate::mem_report::salsa_memory_rows(state.analysis_host.raw_database())
+        crate::mem_report::salsa_memory_rows(state.analysis_host.raw_database_mut())
             .into_iter()
             .map(|(name, c, ..)| (name.to_string(), (c, c, c)))
             .collect();
@@ -926,7 +926,7 @@ fn run_session_edit_loop(
 
         if (r + 1) % SESSION_EDIT_SNAPSHOT_EVERY == 0 || r + 1 == rounds {
             for (name, c, ..) in
-                crate::mem_report::salsa_memory_rows(state.analysis_host.raw_database())
+                crate::mem_report::salsa_memory_rows(state.analysis_host.raw_database_mut())
             {
                 let entry = counts.entry(name.to_string()).or_insert((0, 0, 0));
                 entry.1 = entry.1.max(c);
@@ -1058,7 +1058,7 @@ fn run_session(args: &SmokeArgs) -> Result<SessionResult, String> {
     // Peak working set: every open file's features computed, nothing evicted yet.
     let rss_warm_bytes = read_rss_bytes();
     let ingredient_counts = {
-        let db = ctx.state.analysis_host.raw_database();
+        let db = ctx.state.analysis_host.raw_database_mut();
         crate::mem_report::print_salsa_memory_report(
             db,
             "session post-warm / peak (working set populated)",
@@ -1086,7 +1086,7 @@ fn run_session(args: &SmokeArgs) -> Result<SessionResult, String> {
     let (edit_rounds, interned_trend) = run_session_edit_loop(&mut ctx.state, &files, &cfg);
     let rss_post_edits_bytes = (edit_rounds > 0).then(read_rss_bytes).flatten();
     if edit_rounds > 0 {
-        let db = ctx.state.analysis_host.raw_database();
+        let db = ctx.state.analysis_host.raw_database_mut();
         let label = format!("session post-edits ({edit_rounds} didChange rounds)");
         crate::mem_report::print_salsa_memory_report(db, &label);
         crate::mem_report::print_salsa_event_report(db, &label);
@@ -1114,7 +1114,7 @@ fn run_session(args: &SmokeArgs) -> Result<SessionResult, String> {
     std::thread::sleep(std::time::Duration::from_secs(2));
     let rss_post_trim_bytes = read_rss_bytes();
     crate::mem_report::print_salsa_memory_report(
-        ctx.state.analysis_host.raw_database(),
+        ctx.state.analysis_host.raw_database_mut(),
         "session post-trim (enforce_lru + green-node cache cleared)",
     );
     crate::mem_report::print_salsa_event_report(

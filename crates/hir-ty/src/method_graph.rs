@@ -112,6 +112,7 @@ pub fn method_result_open_query<'db>(db: &'db dyn HirDatabase, method: MethodIdI
 pub fn method_result_open_initial<'db>(
     _db: &'db dyn HirDatabase,
     _id: salsa::Id,
+    _last_provisional: Option<&bool>,
     _method: MethodIdInput<'db>,
 ) -> bool {
     false
@@ -138,6 +139,7 @@ pub fn method_result_open_cycle<'db>(
 pub fn method_return_type_initial<'db>(
     db: &'db dyn HirDatabase,
     _id: salsa::Id,
+    _last_provisional: Option<&TypeId>,
     _method: MethodIdInput<'db>,
 ) -> TypeId {
     db.unknown()
@@ -240,6 +242,7 @@ pub fn set_infer_method_lru_sweep_mode(db: &mut dyn HirDatabase, sweep: bool) {
 pub fn infer_method_initial<'db>(
     db: &'db dyn HirDatabase,
     _id: salsa::Id,
+    _last_provisional: Option<&Arc<BodyInferenceResult>>,
     method: MethodIdInput<'db>,
 ) -> Arc<BodyInferenceResult> {
     let mid = method.method_id(db);

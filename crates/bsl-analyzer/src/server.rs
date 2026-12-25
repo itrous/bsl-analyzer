@@ -871,7 +871,7 @@ fn handle_idle_tick(state: &mut GlobalState) {
     // Ahead of the trim kill-switch on purpose: measuring raw accumulation with
     // `BSL_IDLE_TRIM=0` still needs the idle snapshot.
     if idle_mem_report_enabled() && state.idle_ticks == 1 {
-        let db = state.analysis_host.raw_database();
+        let db = state.analysis_host.raw_database_mut();
         const LABEL: &str = "idle (first tick after activity)";
         crate::mem_report::print_salsa_memory_report(db, LABEL);
         crate::mem_report::print_salsa_event_report(db, LABEL);
@@ -920,7 +920,7 @@ fn idle_trim(state: &mut GlobalState) {
     profile::purge_allocator();
 
     if idle_mem_report_enabled() {
-        let db = state.analysis_host.raw_database();
+        let db = state.analysis_host.raw_database_mut();
         let label = format!("idle post-trim ({kind:?})");
         crate::mem_report::print_salsa_memory_report(db, &label);
         crate::mem_report::print_salsa_event_report(db, &label);
