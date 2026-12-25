@@ -703,13 +703,6 @@
   ],
   "type_property_corrections": [
     {
-      "type": "SpreadsheetDocumentRange",
-      "name": "Значение",
-      "is_readonly": true,
-      "evidence_source": "ISSUE #230: a runtime probe on platform 8.3.27.2214 — `Область = ТабДок.ТекущаяОбласть; Область.Значение = 5;` is refused at run time with «Поле объекта недоступно для записи (Значение)». The extracted record of ОбластьЯчеекТабличногоДокумента.Значение (property id 12748) carries `is_readonly: false`; the same flag is false in the legacy `platform_data.json` of releases before v0.3.0 (the file left the tree with #312), so this is a data gap and not a regression of the dump.",
-      "rationale": "The help page of ОбластьЯчеекТабличногоДокумента.Значение omits the read-only mark the runtime enforces, so every `Обл.Значение = …` on a range is accepted silently by the analyzer although the assignment can never succeed — the value of a range belongs to the document that computed it. ReadOnlyPropertyAssignment has to answer for this property as it does for Запрос.Параметры."
-    },
-    {
       "type": "FormButton",
       "name": "СочетаниеКлавиш",
       "is_readonly": false,
