@@ -168,6 +168,13 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// Like [`Parser::at_keyword`] for the `n`-th significant token from the current one.
+    pub fn nth_at_keyword(&self, n: usize, text: &str) -> bool {
+        self.input.token(self.pos + n).is_some_and(|t| {
+            t.kind == TokenKind::Ident && stdx::case::eq_ignore_case(&t.text, text)
+        })
+    }
+
     /// Значимых токенов больше не осталось.
     ///
     /// Хвост промежутков за последним словом сюда не входит: грамматике там

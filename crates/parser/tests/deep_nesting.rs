@@ -90,6 +90,7 @@ fn deep_sdbl_nesting_is_reported_not_overflowed() {
             format!("ВЫБРАТЬ 1 ГДЕ {}", nested("А В (ВЫБРАТЬ 1 ИЗ Т ГДЕ ", "1", ")", DEPTH)),
         ),
         ("joins", format!("ВЫБРАТЬ 1 ИЗ А {}", "ЛЕВОЕ СОЕДИНЕНИЕ Б ".repeat(DEPTH))),
+        ("predicate-chain", format!("ВЫБРАТЬ 1 ГДЕ А{}", " = А".repeat(DEPTH))),
     ];
     for (label, input) in cases {
         assert_reported(label, input, parser::parse_sdbl);
