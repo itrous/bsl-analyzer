@@ -233,11 +233,12 @@ struct ReachingDef {
     possible_write: bool,
 }
 
-/// A changed method's return under effective inference: its type, and whether its body may
-/// return a value of no known type.
+/// A changed method's return under effective inference: its body-inferred type (`None` when
+/// explicit documentation decides the type on its own), and whether its body may return a value
+/// of no known type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EffectiveReturn {
-    pub ty: TypeId,
+    pub ty: Option<TypeId>,
     pub open: bool,
 }
 
@@ -1386,6 +1387,11 @@ pub struct InferenceContext<'db> {
     /// such a call is the declared one, or the union of the types the body returns; whether the
     /// call may yield a value outside it is asked of the methods when a verdict needs it.
     user_call_targets: FxHashMap<ExprId, Vec<hir_def::MethodId>>,
+
+    /// Cached executable reaching definitions for open-result walks within this body,
+    /// populated lazily at most once when an open-result check needs executable dataflow.
+    cached_exec_reaching_defs:
+        std::cell::OnceCell<Option<Arc<dataflow::reaching_defs::ReachingDefsResult>>>,
 
     var_types: FxHashMap<NormName, TypeId>,
 
@@ -3109,6 +3115,7 @@ impl<'db> InferenceContext<'db> {
             call_arg_bindings: Vec::new(),
             return_expr_ids: Vec::new(),
             user_call_targets: FxHashMap::default(),
+            cached_exec_reaching_defs: std::cell::OnceCell::new(),
             body_env,
             checked_env: opts.checked_environments,
             in_uncompiled_branch: false,
@@ -3263,9 +3270,7 @@ impl<'db> InferenceContext<'db> {
     /// materialised by the base-keyed `resolve_*` paths (which re-derive the base body).
     /// The declaration's identity, rather than its compilation context, owns that return.
     fn effective_local_return(&self, method_id: hir_def::MethodId) -> Option<TypeId> {
-        self.effective_local_entry(method_id)
-            .map(|entry| entry.ty)
-            .filter(|ret| !self.is_unknown(*ret))
+        self.effective_local_entry(method_id).and_then(|entry| entry.ty)
     }
 
     fn effective_local_entry(&self, method_id: hir_def::MethodId) -> Option<EffectiveReturn> {
@@ -6272,71 +6277,82 @@ impl<'db> InferenceContext<'db> {
         self.expr_types.get(&expr).is_none_or(|ty| self.is_unknown(*ty))
     }
 
-    fn is_inactive_stmt(&self, stmt: StmtId) -> bool {
-        self.uncompiled_stmts.contains(&stmt) || self.dead_stmts.contains(&stmt)
-    }
-
-    fn body_writes_name_norm(&self, name: &hir_def::Name) -> bool {
-        let target = NormName::intern(name.as_str());
-        self.body_declares_binding(name)
-            || self.body.stmts_iter().any(|(_, stmt)| {
-                matches!(stmt, Stmt::Assign { target: lhs, .. }
-                    if matches!(self.body.expr_idx(*lhs), Expr::Path(written)
-                        if NormName::intern(written.as_str()) == target))
-            })
-    }
-
-    fn reaching_assignment_types_at_expr(
+    fn cached_executable_reaching_defs(
         &self,
+    ) -> Option<Arc<dataflow::reaching_defs::ReachingDefsResult>> {
+        if self.reaching_defs_deferred {
+            return None;
+        }
+        self.cached_exec_reaching_defs.get_or_init(|| self.executable_reaching_defs()).clone()
+    }
+
+    fn defs_at_expr(
+        &self,
+        defs: &dataflow::reaching_defs::ReachingDefsResult,
         expr: ExprId,
         var_key: &str,
-    ) -> Option<Vec<ReachingDef>> {
+    ) -> Option<Vec<dataflow::reaching_defs::Definition>> {
         use hir_def::body::events::EvalPoint;
 
         let use_stmt = self.enclosing_stmt_of(expr)?;
-        let body_defs = self.reaching_defs()?;
-        let raw = match body_defs.events().point_of(expr).unwrap_or(EvalPoint::Stmt(use_stmt)) {
-            EvalPoint::Header(header) => body_defs.defs_for_var_at_header(var_key, header)?,
-            EvalPoint::Stmt(_) => body_defs.defs_for_var_at_stmt(var_key, use_stmt)?,
-        };
-        Some(self.reaching_defs_of(raw))
-    }
-
-    fn innermost_enclosing_loop(&self, var_key: &str, use_stmt: StmtIdx) -> Option<StmtIdx> {
-        let target = NormName::intern(var_key);
-        let loops: Vec<StmtIdx> = self
-            .body
-            .stmts_iter()
-            .filter_map(|(id, stmt)| match stmt {
-                Stmt::For { var, .. } | Stmt::ForEach { var, .. }
-                    if NormName::intern(self.body.binding_idx(*var).name.as_str()) == target =>
-                {
-                    Some(id.to_idx())
-                }
-                _ => None,
-            })
-            .collect();
-        let covers = |outer: StmtIdx, inner: StmtIdx| {
-            crate::narrow::stmt_covers_stmt(&self.body, outer, inner)
-        };
-        let enclosing: Vec<StmtIdx> = loops
-            .iter()
-            .copied()
-            .filter(|loop_stmt| *loop_stmt != use_stmt && covers(*loop_stmt, use_stmt))
-            .collect();
-        let innermost = enclosing
-            .iter()
-            .copied()
-            .find(|candidate| enclosing.iter().all(|other| covers(*other, *candidate)))?;
-        if loops.iter().any(|other| *other != innermost && covers(innermost, *other)) {
-            return None;
+        match defs.events().point_of(expr).unwrap_or(EvalPoint::Stmt(use_stmt)) {
+            EvalPoint::Header(header) => defs.defs_for_var_at_header(var_key, header),
+            EvalPoint::Stmt(_) => defs.defs_for_var_at_stmt(var_key, use_stmt),
         }
-        Some(innermost)
     }
 
-    /// Whether the value of `expr` may be one of no known type, following the writes that reach
-    /// a local, a copy of one, a member or an element read from the value, and the arms of a
-    /// conditional expression.
+    fn for_each_collection_of(&self, binding_id: BindingId) -> Option<ExprId> {
+        self.body.stmts_iter().find_map(|(stmt_id, stmt)| match stmt {
+            Stmt::ForEach { var, collection, .. }
+                if BindingId::from_idx(*var) == binding_id
+                    && !self.dead_stmts.contains(&stmt_id) =>
+            {
+                Some(ExprId::from_idx(*collection))
+            }
+            _ => None,
+        })
+    }
+
+    fn body_has_early_exit(&self) -> bool {
+        self.return_expr_ids.len() > 1
+            || self.body.stmts_iter().any(|(_, stmt)| {
+                matches!(
+                    stmt,
+                    Stmt::Return { value: None }
+                        | Stmt::Raise { .. }
+                        | Stmt::Goto(_)
+                        | Stmt::Break
+                        | Stmt::Continue
+                )
+            })
+    }
+
+    fn body_has_unknown_value_source(&self) -> bool {
+        self.return_expr_ids.iter().any(|expr| self.is_expr_unknown(*expr))
+            || self.body.bindings_iter().any(|(binding_id, _)| {
+                self.binding_types.get(&binding_id).is_none_or(|ty| self.is_unknown(*ty))
+            })
+            || self.body.stmts_iter().any(|(stmt_id, stmt)| {
+                if self.dead_stmts.contains(&stmt_id) {
+                    return false;
+                }
+                match stmt {
+                    Stmt::Assign { value, .. } => self.is_expr_unknown(ExprId::from_idx(*value)),
+                    Stmt::ForEach { var, collection, .. } => {
+                        self.is_expr_unknown(ExprId::from_idx(*collection))
+                            || self
+                                .binding_types
+                                .get(&BindingId::from_idx(*var))
+                                .is_none_or(|ty| self.is_unknown(*ty))
+                    }
+                    _ => false,
+                }
+            })
+    }
+
+    /// Whether the value of `expr` may be one of no known type, following the executable writes
+    /// that reach a local, a copy of one, a member or an element read from the value, and the
+    /// arms of a conditional expression.
     ///
     /// A call to a user method is as open as that method (and, for a member call, its receiver),
     /// whatever provisional type it carries during recursion: structural walking before checking
@@ -6348,149 +6364,169 @@ impl<'db> InferenceContext<'db> {
         &mut self,
         expr: ExprId,
         untyped: bool,
-        depth: usize,
-        seen: &mut FxHashSet<ExprId>,
+        visiting: &mut FxHashSet<ExprId>,
+        memo: &mut FxHashMap<ExprId, bool>,
     ) -> bool {
-        const MAX_DEPTH: usize = 16;
-
-        if !untyped {
-            if self.checked_receivers.contains_key(&expr) {
-                return false;
-            }
-            if let Some(ty) = self.expr_types.get(&expr).copied() {
-                if self
-                    .type_checked_receiver(expr)
-                    .is_some_and(|checked| self.confirmed_by_type_check(ty, checked).is_some())
-                {
-                    return false;
-                }
-            }
+        if let Some(&cached) = memo.get(&expr) {
+            return cached;
         }
-
         let node = self.body.expr(expr).clone();
-        match node {
+        let result = match node {
             Expr::Call { callee, .. }
                 if self.user_call_targets.contains_key(&ExprId::from_idx(callee)) =>
             {
                 let callee_id = ExprId::from_idx(callee);
                 if self.call_result_open(callee_id) {
-                    return true;
-                }
-                match self.body.expr(callee_id).clone() {
-                    Expr::Field { base, .. } => {
-                        self.value_may_be_open(ExprId::from_idx(base), untyped, depth, seen)
+                    true
+                } else {
+                    match self.body.expr(callee_id).clone() {
+                        Expr::Field { base, .. } => {
+                            self.value_may_be_open(ExprId::from_idx(base), untyped, visiting, memo)
+                        }
+                        _ => false,
                     }
-                    _ => false,
                 }
             }
             Expr::Field { base, .. } | Expr::Index { base, .. } => {
                 let base_id = ExprId::from_idx(base);
-                self.value_may_be_open(base_id, untyped, depth, seen)
+                self.value_may_be_open(base_id, untyped, visiting, memo)
                     || (untyped && !self.is_expr_unknown(base_id) && self.is_expr_unknown(expr))
             }
             Expr::MethodCall { receiver, .. } => {
                 let recv_id = ExprId::from_idx(receiver);
-                self.value_may_be_open(recv_id, untyped, depth, seen)
+                self.value_may_be_open(recv_id, untyped, visiting, memo)
                     || (untyped && !self.is_expr_unknown(recv_id) && self.is_expr_unknown(expr))
             }
             Expr::Call { callee, .. } => match self.body.expr_idx(callee).clone() {
                 Expr::Field { base, .. } => {
                     let base_id = ExprId::from_idx(base);
-                    self.value_may_be_open(base_id, untyped, depth, seen)
+                    self.value_may_be_open(base_id, untyped, visiting, memo)
                         || (untyped && !self.is_expr_unknown(base_id) && self.is_expr_unknown(expr))
                 }
                 _ => untyped && self.is_expr_unknown(expr),
             },
             Expr::Await { expr: inner } => {
-                self.value_may_be_open(ExprId::from_idx(inner), untyped, depth, seen)
+                self.value_may_be_open(ExprId::from_idx(inner), untyped, visiting, memo)
             }
             Expr::Ternary { then_expr, else_expr, .. } => {
-                self.value_may_be_open(ExprId::from_idx(then_expr), untyped, depth, seen)
-                    || self.value_may_be_open(ExprId::from_idx(else_expr), untyped, depth, seen)
+                let then_id = ExprId::from_idx(then_expr);
+                let else_id = ExprId::from_idx(else_expr);
+                self.value_may_be_open(then_id, untyped, visiting, memo)
+                    || self.value_may_be_open(else_id, untyped, visiting, memo)
+                    || (untyped
+                        && !self.is_expr_unknown(then_id)
+                        && !self.is_expr_unknown(else_id)
+                        && self.is_expr_unknown(expr))
             }
             Expr::Path(name) => {
-                if !self.body_writes_name_norm(&name) {
+                if !self.body_writes_name(&name) {
                     return untyped && self.is_expr_unknown(expr);
                 }
-                if self.reaching_defs_deferred {
-                    return untyped && self.is_expr_unknown(expr);
-                }
-                if depth >= MAX_DEPTH || !seen.insert(expr) {
+                if !visiting.insert(expr) {
                     return false;
                 }
-                let Some(use_stmt) = self.enclosing_stmt_of(expr) else {
-                    return untyped && self.is_expr_unknown(expr);
-                };
-                let Some(mut defs) = self.reaching_assignment_types_at_expr(expr, name.as_str())
-                else {
-                    return untyped && self.is_expr_unknown(expr);
-                };
-                if let Some(innermost) =
-                    self.innermost_enclosing_loop(name.as_str(), use_stmt.to_idx())
+                let solved = self.cached_executable_reaching_defs().or_else(|| {
+                    (!self.reaching_defs_deferred).then(|| self.reaching_defs()).flatten()
+                });
+                let open = match solved
+                    .and_then(|defs| self.defs_at_expr(&defs, expr, name.as_str()))
                 {
-                    if let Stmt::ForEach { collection, .. } = self.body.stmt_idx(innermost).clone()
-                    {
-                        let coll_id = ExprId::from_idx(collection);
-                        if self.value_may_be_open(coll_id, untyped, depth + 1, seen) {
-                            return true;
-                        }
-                        if untyped && !self.is_expr_unknown(coll_id) {
-                            let coll_ty = self
-                                .expr_types
-                                .get(&coll_id)
-                                .copied()
-                                .unwrap_or_else(|| self.db.unknown());
-                            let elem_known = self
-                                .register_records_element_ty(coll_id, coll_ty)
-                                .or_else(|| {
-                                    crate::iteration_lookup::resolve_iter_element_ty(
-                                        self.db, coll_ty,
-                                    )
-                                })
-                                .is_some_and(|ty| !self.is_unknown(ty));
-                            if !elem_known {
-                                return true;
+                    None => untyped && self.is_expr_unknown(expr),
+                    Some(defs) => {
+                        use dataflow::reaching_defs::DefSite;
+                        defs.into_iter().any(|def| match def.def_site {
+                            DefSite::Assignment(stmt_raw) => {
+                                let stmt_id = StmtId::from_raw(stmt_raw);
+                                if self.dead_stmts.contains(&stmt_id) {
+                                    return false;
+                                }
+                                match self.body.stmt(stmt_id).clone() {
+                                    Stmt::Assign { target, value } => {
+                                        if matches!(self.body.expr_idx(target), Expr::Path(_)) {
+                                            self.value_may_be_open(
+                                                ExprId::from_idx(value),
+                                                untyped,
+                                                visiting,
+                                                memo,
+                                            )
+                                        } else if untyped {
+                                            // A partial write (`x[i] = v` or `x.f = v`) kills prior
+                                            // definitions in dataflow without replacing `x` itself.
+                                            self.is_expr_unknown(expr)
+                                                || self.param_names.contains(&NormName::intern(
+                                                    name.as_str(),
+                                                ))
+                                        } else {
+                                            let target_key = NormName::intern(name.as_str());
+                                            let direct_rhs: Vec<ExprId> = self
+                                                .body
+                                                .stmts_iter()
+                                                .filter_map(|(sid, s)| match s {
+                                                    Stmt::Assign { target: t, value: v }
+                                                        if !self.dead_stmts.contains(&sid)
+                                                            && matches!(
+                                                                self.body.expr_idx(*t),
+                                                                Expr::Path(lhs)
+                                                                    if NormName::intern(lhs.as_str())
+                                                                        == target_key
+                                                            ) =>
+                                                    {
+                                                        Some(ExprId::from_idx(*v))
+                                                    }
+                                                    _ => None,
+                                                })
+                                                .collect();
+                                            direct_rhs.into_iter().any(|rhs| {
+                                                self.value_may_be_open(rhs, false, visiting, memo)
+                                            })
+                                        }
+                                    }
+                                    _ => false,
+                                }
                             }
-                        }
+                            DefSite::ForEachLoop(binding_id) => {
+                                let Some(coll_id) = self.for_each_collection_of(binding_id) else {
+                                    return false;
+                                };
+                                if self.value_may_be_open(coll_id, untyped, visiting, memo) {
+                                    return true;
+                                }
+                                if untyped && !self.is_expr_unknown(coll_id) {
+                                    let coll_ty = self
+                                        .expr_types
+                                        .get(&coll_id)
+                                        .copied()
+                                        .unwrap_or_else(|| self.db.unknown());
+                                    let elem_known = self
+                                        .register_records_element_ty(coll_id, coll_ty)
+                                        .or_else(|| {
+                                            crate::iteration_lookup::resolve_iter_element_ty(
+                                                self.db, coll_ty,
+                                            )
+                                        })
+                                        .is_some_and(|ty| !self.is_unknown(ty));
+                                    return !elem_known;
+                                }
+                                false
+                            }
+                            DefSite::Parameter(binding_id) | DefSite::VarDecl(binding_id) => {
+                                untyped
+                                    && self
+                                        .binding_types
+                                        .get(&binding_id)
+                                        .is_none_or(|ty| self.is_unknown(*ty))
+                            }
+                            DefSite::ForLoop(_) | DefSite::Unknown | DefSite::MayWrite(_) => false,
+                        })
                     }
-                    defs.retain(|def| {
-                        def.possible_write
-                            || def.stmt.is_some_and(|stmt| {
-                                crate::narrow::stmt_covers_stmt(
-                                    &self.body,
-                                    innermost,
-                                    stmt.to_idx(),
-                                )
-                            })
-                    });
-                }
-                defs.into_iter().any(|def| match def.stmt {
-                    Some(stmt_id) => {
-                        if self.is_inactive_stmt(stmt_id) {
-                            return false;
-                        }
-                        match self.body.stmt(stmt_id).clone() {
-                            Stmt::Assign { value, .. } => self.value_may_be_open(
-                                ExprId::from_idx(value),
-                                untyped,
-                                depth + 1,
-                                seen,
-                            ),
-                            _ => false,
-                        }
-                    }
-                    // A parameter or a declaration of no known type holds whatever the caller or
-                    // the initializer gave; one that never got a value holds `Неопределено`.
-                    None => {
-                        untyped
-                            && (def.possible_write
-                                || (def.binding.is_some()
-                                    && def.ty.is_none_or(|ty| self.is_unknown(ty))))
-                    }
-                })
+                };
+                visiting.remove(&expr);
+                open
             }
             _ => untyped && self.is_expr_unknown(expr),
-        }
+        };
+        memo.insert(expr, result);
+        result
     }
 
     /// Whether this method may return a value of no known type: its return type is the union of
@@ -6499,18 +6535,31 @@ impl<'db> InferenceContext<'db> {
         if self.return_expr_ids.is_empty() {
             return false;
         }
+        if self.user_call_targets.is_empty() && !self.body_has_unknown_value_source() {
+            return false;
+        }
+        let has_early_exit = self.body_has_early_exit();
         let return_exprs = self.return_expr_ids.clone();
+        let mut visiting = FxHashSet::default();
+        let mut memo = FxHashMap::default();
         return_exprs.into_iter().any(|expr| {
-            if self.enclosing_stmt_of(expr).is_some_and(|stmt| self.is_inactive_stmt(stmt)) {
+            if self.enclosing_stmt_of(expr).is_some_and(|stmt| self.dead_stmts.contains(&stmt)) {
                 return false;
             }
-            if !self.value_may_be_open(expr, true, 0, &mut FxHashSet::default()) {
+            if !has_early_exit && self.user_call_targets.is_empty() && self.is_expr_unknown(expr) {
+                return true;
+            }
+            if !self.value_may_be_open(expr, true, &mut visiting, &mut memo) {
                 return false;
             }
-            !(!self.reaching_defs_deferred
+            if has_early_exit
                 && self
-                    .executable_reaching_defs()
-                    .is_some_and(|defs| defs.proves_unreachable(expr)))
+                    .cached_executable_reaching_defs()
+                    .is_some_and(|defs| defs.proves_unreachable(expr))
+            {
+                return false;
+            }
+            true
         })
     }
 
@@ -6526,7 +6575,12 @@ impl<'db> InferenceContext<'db> {
         {
             return false;
         }
-        self.value_may_be_open(receiver, false, 0, &mut FxHashSet::default())
+        self.value_may_be_open(
+            receiver,
+            false,
+            &mut FxHashSet::default(),
+            &mut FxHashMap::default(),
+        )
     }
 
     /// True when `receiver_expr` holds a metadata description with a closed member list on
@@ -6853,7 +6907,7 @@ impl<'db> InferenceContext<'db> {
     /// whose receiver chain starts at one.
     fn read_through_local(&self, expr: ExprId) -> bool {
         match self.body.expr(expr) {
-            Expr::Path(name) => self.body_writes_name(name, &name.as_str().fold_lower()),
+            Expr::Path(name) => self.body_writes_name(name),
             Expr::Field { base, .. } | Expr::Index { base, .. } => {
                 self.read_through_local(ExprId::from_idx(*base))
             }
@@ -6969,8 +7023,7 @@ impl<'db> InferenceContext<'db> {
                 if walk.active.contains(&expr) || walk.active.len() >= MAX_DEPTH {
                     return None;
                 }
-                let key = name.as_str().fold_lower();
-                if !self.body_writes_name(name, &key) {
+                if !self.body_writes_name(name) {
                     // Not a local: only the configuration root and an attested system
                     // enumeration, which the platform names globally, are the same on every
                     // path, unless the walk trusts the value's own inferred type.
@@ -7106,12 +7159,13 @@ impl<'db> InferenceContext<'db> {
 
     /// Whether the body declares `name` or writes it, i.e. whether it names a local rather
     /// than a global.
-    fn body_writes_name(&self, name: &hir_def::Name, key: &str) -> bool {
+    fn body_writes_name(&self, name: &hir_def::Name) -> bool {
+        let target = NormName::intern(name.as_str());
         self.body_declares_binding(name)
             || self.body.stmts_iter().any(|(_, stmt)| {
-                matches!(stmt, Stmt::Assign { target, .. }
-                    if matches!(self.body.expr_idx(*target), Expr::Path(written)
-                        if written.as_str().fold_lower() == key))
+                matches!(stmt, Stmt::Assign { target: lhs, .. }
+                    if matches!(self.body.expr_idx(*lhs), Expr::Path(written)
+                        if NormName::intern(written.as_str()) == target))
             })
     }
 
@@ -11717,17 +11771,51 @@ fn effective_method_returns_with_query_facts<'db>(
     effective_method_returns_and_incompleteness(db, eid, defer_query_facts, work_limit).0
 }
 
-fn body_calls_any_name(body: &Body, names: &FxHashSet<NormName>) -> bool {
-    body.exprs_iter().any(|(_, expr)| match expr {
-        Expr::Call { callee, .. } => match body.expr_idx(*callee) {
-            Expr::Path(name) | Expr::Field { field: name, .. } => {
-                names.contains(&NormName::intern(name.as_str()))
+fn local_called_names(body: &Body, self_module: Option<NormName>) -> FxHashSet<NormName> {
+    let mut names = FxHashSet::default();
+    for (_, expr) in body.exprs_iter() {
+        let Expr::Call { callee, .. } = expr else {
+            continue;
+        };
+        match body.expr_idx(*callee) {
+            Expr::Path(name) => {
+                names.insert(NormName::intern(name.as_str()));
             }
-            _ => false,
-        },
-        Expr::MethodCall { method, .. } => names.contains(&NormName::intern(method.as_str())),
-        _ => false,
-    })
+            Expr::Field { base, field } => {
+                if let Expr::Path(recv) = body.expr_idx(*base) {
+                    if is_self_name(&recv.as_str().fold_lower())
+                        || self_module.is_some_and(|m| m == NormName::intern(recv.as_str()))
+                    {
+                        names.insert(NormName::intern(field.as_str()));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    names
+}
+
+fn body_returns_value(body: &Body) -> bool {
+    body.stmts_iter().any(|(_, stmt)| matches!(stmt, Stmt::Return { value: Some(_) }))
+}
+
+fn merge_effective_return(
+    db: &dyn HirDatabase,
+    prev: EffectiveReturn,
+    next: EffectiveReturn,
+) -> EffectiveReturn {
+    let unknown = db.unknown();
+    let ty = match (prev.ty, next.ty) {
+        (Some(p), Some(n)) => Some(match (p, n) {
+            (_, v) if v == unknown => p,
+            (l, _) if l == unknown => n,
+            (l, v) if l == v => v,
+            (l, v) => db.union(vec![l, v]),
+        }),
+        (None, other) | (other, None) => other,
+    };
+    EffectiveReturn { ty, open: prev.open || next.open }
 }
 
 fn effective_method_returns_and_incompleteness<'db>(
@@ -11736,24 +11824,107 @@ fn effective_method_returns_and_incompleteness<'db>(
     defer_query_facts: bool,
     work_limit: usize,
 ) -> (Arc<FxHashMap<hir_def::MethodKey, EffectiveReturn>>, bool, usize) {
-    const MAX_WAVES: usize = 4;
-
     let base_file = eid.base_file(db);
     let ext_file = eid.ext_file(db);
     let base_module = hir_def::ModuleId::new(base_file);
     let bodies = hir_def::effective_module::module_bodies_effective(db, eid);
     let interface = hir_def::effective_module::module_interface_effective(db, eid);
     let changed = effective_changed_methods(db, eid);
-    let mut returns = FxHashMap::default();
+
+    let self_module = db
+        .module_metadata(base_module)
+        .common_module
+        .as_ref()
+        .map(|cm| NormName::intern(bsl_metadata::MdObject::name(cm.as_ref())));
+
+    let mut name_to_keys: FxHashMap<NormName, Vec<hir_def::MethodKey>> = FxHashMap::default();
+    let mut body_by_key: FxHashMap<hir_def::MethodKey, &Body> = FxHashMap::default();
+    for (local_id, body) in bodies.iter_bodies() {
+        body_by_key.insert(local_id, body);
+        let method_id = hir_def::MethodId { module: base_module, local_id };
+        if let Some(decl) = interface.find_method_by_id(method_id) {
+            name_to_keys.entry(NormName::intern(decl.name.as_str())).or_default().push(local_id);
+        }
+    }
+
+    let mut callers_of: FxHashMap<hir_def::MethodKey, Vec<hir_def::MethodKey>> =
+        FxHashMap::default();
+    for (&caller_id, &body) in &body_by_key {
+        if !changed.contains(&caller_id) && !body_returns_value(body) {
+            continue;
+        }
+        for callee_name in local_called_names(body, self_module) {
+            if let Some(callees) = name_to_keys.get(&callee_name) {
+                for &callee_id in callees {
+                    callers_of.entry(callee_id).or_default().push(caller_id);
+                }
+            }
+        }
+    }
+
+    let mut returns: FxHashMap<hir_def::MethodKey, EffectiveReturn> = FxHashMap::default();
+    let mut affected: Vec<hir_def::MethodKey> = Vec::new();
+    let mut affected_set: FxHashSet<hir_def::MethodKey> = FxHashSet::default();
+    let mut queue = std::collections::VecDeque::new();
+
+    for (local_id, _) in bodies.iter_bodies() {
+        if !changed.contains(&local_id) {
+            continue;
+        }
+        let method_id = hir_def::MethodId { module: base_module, local_id };
+        if crate::method_resolution::documented_return_decides(db, method_id) {
+            returns.insert(local_id, EffectiveReturn { ty: None, open: false });
+        } else if affected_set.insert(local_id) {
+            affected.push(local_id);
+            queue.push_back(local_id);
+        }
+    }
+
+    while let Some(callee_id) = queue.pop_front() {
+        let Some(callers) = callers_of.get(&callee_id) else {
+            continue;
+        };
+        for &caller_id in callers {
+            if affected_set.contains(&caller_id) {
+                continue;
+            }
+            let method_id = hir_def::MethodId { module: base_module, local_id: caller_id };
+            if crate::method_resolution::documented_return_decides(db, method_id) {
+                continue;
+            }
+            if !body_by_key.get(&caller_id).is_some_and(|body| body_returns_value(body)) {
+                continue;
+            }
+            affected_set.insert(caller_id);
+            affected.push(caller_id);
+            queue.push_back(caller_id);
+        }
+    }
+
+    let unknown = db.unknown();
+    for &local_id in &affected {
+        returns.insert(local_id, EffectiveReturn { ty: Some(unknown), open: false });
+    }
+
+    let has_internal_edges = affected.iter().any(|id| {
+        callers_of
+            .get(id)
+            .is_some_and(|callers| callers.iter().any(|caller| affected_set.contains(caller)))
+    });
+    let max_rounds =
+        if has_internal_edges { affected.len().saturating_mul(2).saturating_add(2) } else { 1 };
+
     let mut incomplete = false;
     let mut spent = 0usize;
     let mut remaining = work_limit;
 
-    let mut infer_one =
-        |local_id: hir_def::MethodKey,
-         body: &Body,
-         current_returns: Option<&Arc<FxHashMap<hir_def::MethodKey, EffectiveReturn>>>|
-         -> EffectiveReturn {
+    for _ in 0..max_rounds {
+        let snapshot = Arc::new(returns.clone());
+        let mut any_changed = false;
+        for &local_id in &affected {
+            let Some(&body) = body_by_key.get(&local_id) else {
+                continue;
+            };
             let mut ctx = InferenceContext::new_effective(
                 db,
                 base_file,
@@ -11762,9 +11933,7 @@ fn effective_method_returns_and_incompleteness<'db>(
                 DefWithBodyId::Method(local_id),
                 &Arc::new(body.clone()),
             );
-            if let Some(map) = current_returns {
-                ctx.set_local_effective_returns(Arc::clone(map));
-            }
+            ctx.set_local_effective_returns(Arc::clone(&snapshot));
             if defer_query_facts {
                 ctx.defer_query_facts();
                 ctx.defer_reaching_definitions_with_limit(remaining);
@@ -11774,49 +11943,20 @@ fn effective_method_returns_and_incompleteness<'db>(
             incomplete |= result.reaching_defs_incomplete;
             spent = spent.saturating_add(result.reaching_defs_work_spent);
             remaining = remaining.saturating_sub(result.reaching_defs_work_spent);
-            let ty = body_return_type(db, &result);
-            let method_id = hir_def::MethodId { module: base_module, local_id };
-            let open = result.open_result
-                && !crate::method_resolution::documented_return_decides(db, method_id);
-            EffectiveReturn { ty, open }
-        };
-
-    let mut frontier: FxHashSet<NormName> = FxHashSet::default();
-    for (local_id, body) in bodies.iter_bodies() {
-        if !changed.contains(&local_id) {
-            continue;
+            let next = EffectiveReturn {
+                ty: Some(body_return_type(db, &result)),
+                open: result.open_result,
+            };
+            let prev = returns[&local_id];
+            let merged = merge_effective_return(db, prev, next);
+            if merged != prev {
+                returns.insert(local_id, merged);
+                any_changed = true;
+            }
         }
-        let entry = infer_one(local_id, body, None);
-        returns.insert(local_id, entry);
-        let method_id = hir_def::MethodId { module: base_module, local_id };
-        if let Some(decl) = interface.find_method_by_id(method_id) {
-            frontier.insert(NormName::intern(decl.name.as_str()));
-        }
-    }
-
-    // Propagate changed returns (both type and openness) to siblings that call them — including
-    // unchanged base wrappers and changed wrappers calling another changed method — so pass 2 does
-    // not fall back to the base body's `method_result_open_query`.
-    for _ in 0..MAX_WAVES {
-        if frontier.is_empty() {
+        if !any_changed {
             break;
         }
-        let snapshot = Arc::new(returns.clone());
-        let mut next_frontier = FxHashSet::default();
-        for (local_id, body) in bodies.iter_bodies() {
-            if !body_calls_any_name(body, &frontier) {
-                continue;
-            }
-            let entry = infer_one(local_id, body, Some(&snapshot));
-            if returns.get(&local_id).copied() != Some(entry) {
-                returns.insert(local_id, entry);
-                let method_id = hir_def::MethodId { module: base_module, local_id };
-                if let Some(decl) = interface.find_method_by_id(method_id) {
-                    next_frontier.insert(NormName::intern(decl.name.as_str()));
-                }
-            }
-        }
-        frontier = next_frontier;
     }
 
     (Arc::new(returns), incomplete, spent)

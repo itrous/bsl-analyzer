@@ -508,11 +508,25 @@ pub(crate) fn has_explicit_documented_return(
     materialise_signature(db, &method_symbol, db.map_key_types_enabled()).ret != db.unknown()
 }
 
+fn drop_missing_documented_objects(
+    db: &dyn HirDatabase,
+    file_id: vfs::FileId,
+    documented: TypeId,
+) -> Option<TypeId> {
+    if db.file_has_visible_config(file_id) {
+        let resolver = crate::object_resolver::DbObjectResolver::new(db, file_id);
+        without_missing_objects(db, &resolver, documented)
+    } else {
+        Some(documented)
+    }
+}
+
 /// Whether documentation on `method_id` decides its return type on its own.
 ///
-/// A documented return that names only metadata objects missing from the visible configuration is
-/// dropped by [`reconcile_documented_metadata_return`], leaving the body to supply the type; in
-/// that case the documentation does not close the result either.
+/// A bare `Структура` delegates its closed key set to the body in [`materialise_signature_enriched`],
+/// and a documented return naming only metadata objects missing from the visible configuration is
+/// dropped by [`reconcile_documented_metadata_return`]; in both cases the body supplies the type,
+/// so the documentation does not close the result either.
 pub(crate) fn documented_return_decides(
     db: &dyn HirDatabase,
     method_id: hir_def::MethodId,
@@ -525,15 +539,13 @@ pub(crate) fn documented_return_decides(
         return false;
     };
     let ret = materialise_signature(db, &method_symbol, db.map_key_types_enabled()).ret;
-    if ret == db.unknown() {
+    if ret == db.unknown() || crate::lower::doc_structure::has_bare_untyped_structure(db, ret) {
         return false;
     }
-    let file_id = method_id.module.file_id;
-    if mentions_metadata_ref(db, ret) && db.file_has_visible_config(file_id) {
-        let resolver = crate::object_resolver::DbObjectResolver::new(db, file_id);
-        if without_missing_objects(db, &resolver, ret).is_none() {
-            return false;
-        }
+    if mentions_metadata_ref(db, ret)
+        && drop_missing_documented_objects(db, method_id.module.file_id, ret).is_none()
+    {
+        return false;
     }
     true
 }
@@ -611,13 +623,7 @@ fn reconcile_documented_metadata_return(
         return documented;
     }
 
-    let file_id = method_id.module.file_id;
-    let kept = if db.file_has_visible_config(file_id) {
-        let resolver = crate::object_resolver::DbObjectResolver::new(db, file_id);
-        without_missing_objects(db, &resolver, documented)
-    } else {
-        Some(documented)
-    };
+    let kept = drop_missing_documented_objects(db, method_id.module.file_id, documented);
     let dropped = kept != Some(documented);
 
     let arms_of = |ty: TypeId| -> Vec<TypeId> {

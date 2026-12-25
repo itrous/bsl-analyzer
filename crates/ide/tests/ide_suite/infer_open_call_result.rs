@@ -761,3 +761,269 @@ fn effective_documented_changed_method_stays_closed() {
         (vec!["НетТакогоРеквизита".to_string()], vec!["НетТакогоМетода".to_string()])
     );
 }
+
+#[test]
+fn heterogeneous_ternary_return_keeps_result_open() {
+    assert_silent(
+        r#"Функция Дать(Режим) Экспорт
+	Если Режим = 0 Тогда
+		Возврат Справочники.Справочник1.ПустаяСсылка();
+	КонецЕсли;
+	Возврат ?(Режим = 1, Новый Структура("Вес", 1), Справочники.Справочник1.ПустаяСсылка());
+КонецФункции
+
+Процедура Тест() Экспорт
+	А = Дать(1).Вес;
+КонецПроцедуры
+"#,
+    );
+}
+
+#[test]
+fn tautological_preproc_branch_in_effective_module_stays_open() {
+    let changed = "&ИзменениеИКонтроль(\"Получить\")\nФункция Расш1_Получить(Объект)\n#Вставка\n\tЕсли Объект <> Неопределено Тогда\n#Если Сервер Или Не Сервер Тогда\n\t\tВозврат Объект;\n#КонецЕсли\n\tКонецЕсли;\n#КонецВставки\n\tВозврат Справочники.Справочник1.ПустаяСсылка();\nКонецФункции\n";
+    let (fields, methods) = effective_misses(
+        &format!("{KNOWN_BASE_BODY}{PRINT_BASE}"),
+        &format!("{changed}\n{CONSUMER}"),
+    );
+    assert!(fields.is_empty(), "fields: {fields:?}");
+    assert!(methods.is_empty(), "methods: {methods:?}");
+}
+
+#[test]
+fn try_except_write_opens_and_unreachable_writes_stay_closed() {
+    assert_silent(
+        r#"Функция Дать(П) Экспорт
+	Х = Справочники.Справочник1.ПустаяСсылка();
+	Попытка
+		Х = П;
+		А = 1 / 0;
+	Исключение
+		Возврат Х;
+	КонецПопытки;
+	Возврат Справочники.Справочник1.ПустаяСсылка();
+КонецФункции
+
+Процедура Тест() Экспорт
+	А = Дать(Новый Структура("Вес", 1)).Вес;
+КонецПроцедуры
+"#,
+    );
+
+    assert_reported(
+        r#"Функция ДатьПослеВозврата(Ф, П) Экспорт
+	Х = Справочники.Справочник1.ПустаяСсылка();
+	Если Ф Тогда
+		Возврат Х;
+		Х = П;
+	КонецЕсли;
+	Возврат Х;
+КонецФункции
+
+Функция ДатьПослеПродолжить(Ф, Параметр) Экспорт
+	Х = Справочники.Справочник1.ПустаяСсылка();
+	Если Ф Тогда
+		Возврат Х;
+	КонецЕсли;
+	Для Инд = 1 По 3 Цикл
+		Продолжить;
+		Х = Параметр;
+	КонецЦикла;
+	Возврат Х;
+КонецФункции
+
+Процедура Тест(П) Экспорт
+	А = ДатьПослеВозврата(Ложь, П).Вес;
+	Б = ДатьПослеПродолжить(Ложь, П).НетТакогоРеквизита;
+КонецПроцедуры
+"#,
+        &["Вес", "НетТакогоРеквизита"],
+        &[],
+    );
+}
+
+#[test]
+fn indexed_write_does_not_close_container_parameter() {
+    assert_silent(
+        r#"Функция Дать(П) Экспорт
+	Если П = Неопределено Тогда
+		Возврат Справочники.Справочник1.ПустаяСсылка();
+	КонецЕсли;
+	П[1] = 0;
+	Возврат П[0];
+КонецФункции
+
+Процедура Тест() Экспорт
+	М = Новый Массив(2);
+	М[0] = Новый Структура("Вес", 1);
+	А = Дать(М).Вес;
+КонецПроцедуры
+"#,
+    );
+}
+
+#[test]
+fn container_type_check_does_not_close_element_read() {
+    assert_silent(
+        r#"// Возвращаемое значение:
+//  Массив из СправочникСсылка.Справочник1 - ссылки.
+Функция Ссылки()
+	Результат = Новый Массив;
+	Результат.Добавить(Справочники.Справочник1.ПустаяСсылка());
+	Возврат Результат;
+КонецФункции
+
+Функция Дать(П) Экспорт
+	Если П = Неопределено Тогда
+		Возврат Ссылки();
+	КонецЕсли;
+	Возврат П;
+КонецФункции
+
+Процедура Тест(П) Экспорт
+	Х = Дать(П);
+	Если ТипЗнч(Х) = Тип("Массив") Тогда
+		А = Х[0].Вес;
+	КонецЕсли;
+КонецПроцедуры
+"#,
+    );
+}
+
+#[test]
+fn loop_variable_overwritten_before_read_and_post_loop_read() {
+    assert_reported(
+        r#"Функция Дать(Список) Экспорт
+	Для Каждого Элем Из Список Цикл
+		Элем = Справочники.Справочник1.ПустаяСсылка();
+		Возврат Элем;
+	КонецЦикла;
+	Возврат Справочники.Справочник1.ПустаяСсылка();
+КонецФункции
+
+Процедура Тест(Список) Экспорт
+	А = Дать(Список).НетПоля;
+КонецПроцедуры
+"#,
+        &["НетПоля"],
+        &[],
+    );
+
+    assert_silent(
+        r#"Функция ПослеЦикла(Коллекция) Экспорт
+	Рез = Справочники.Справочник1.ПустаяСсылка();
+	Для Каждого Рез Из Коллекция Цикл
+	КонецЦикла;
+	Возврат Рез;
+КонецФункции
+
+Процедура Тест(Коллекция) Экспорт
+	А = ПослеЦикла(Коллекция).Вес;
+КонецПроцедуры
+"#,
+    );
+}
+
+#[test]
+fn long_copy_chain_stays_open() {
+    let mut s = String::from(
+        "Функция Дать(П) Экспорт\n\tЕсли П = Неопределено Тогда\n\t\tВозврат Справочники.Справочник1.ПустаяСсылка();\n\tКонецЕсли;\n\tХ0 = П;\n",
+    );
+    for i in 1..=20 {
+        s.push_str(&format!("\tХ{i} = Х{};\n", i - 1));
+    }
+    s.push_str("\tВозврат Х20;\nКонецФункции\n\nПроцедура Тест() Экспорт\n\tА = Дать(Новый Структура(\"Вес\", 1)).Вес;\nКонецПроцедуры\n");
+    assert_silent(&s);
+}
+
+#[test]
+fn bare_documented_structure_stays_open_when_body_has_unknown_arm() {
+    assert_silent(
+        r#"// Возвращаемое значение:
+//  Структура - результат.
+Функция Дать(П) Экспорт
+	Если П = Неопределено Тогда
+		Возврат Новый Структура("А", 1);
+	КонецЕсли;
+	Возврат П;
+КонецФункции
+
+Процедура Тест(П) Экспорт
+	А = Дать(П).Вес;
+КонецПроцедуры
+"#,
+    );
+}
+
+#[test]
+fn effective_deep_wrapper_chain_recursive_and_documented_wrappers() {
+    let mut deep_base = KNOWN_BASE_BODY.to_string();
+    let mut prev = String::from("Получить");
+    for i in 1..=5 {
+        deep_base.push_str(&format!(
+            "\nФункция Шаг{i}(П) Экспорт\n\tВозврат {prev}(П);\nКонецФункции\n"
+        ));
+        prev = format!("Шаг{i}");
+    }
+    deep_base.push_str(PRINT_BASE);
+    let open_get = "&ИзменениеИКонтроль(\"Получить\")\nФункция Расш1_Получить(Объект)\n#Вставка\n\tЕсли Объект <> Неопределено Тогда\n\t\tВозврат Объект;\n\tКонецЕсли;\n#КонецВставки\n\tВозврат Справочники.Справочник1.ПустаяСсылка();\nКонецФункции\n";
+    let step5_consumer = "&ИзменениеИКонтроль(\"Печать\")\nПроцедура Расш1_Печать(Сбор)\n#Вставка\n\tВладелец = Шаг5(Сбор);\n\tВес = Владелец.НетТакогоРеквизита;\n\tВладелец.НетТакогоМетода();\n#КонецВставки\nКонецПроцедуры\n";
+    assert_eq!(
+        effective_misses(&deep_base, &format!("{open_get}\n{step5_consumer}")),
+        (Vec::<String>::new(), Vec::<String>::new())
+    );
+
+    let base_open = format!(
+        "{OPEN_BASE_BODY}Функция Обёртка(Объект) Экспорт\n\tВозврат Получить(Объект);\nКонецФункции\n{PRINT_BASE}"
+    );
+    let rec_close = "&ИзменениеИКонтроль(\"Получить\")\nФункция Расш1_Получить(Объект)\n\tЕсли Объект = Неопределено Тогда\n\t\tВозврат Справочники.Справочник1.ПустаяСсылка();\n\tКонецЕсли;\n#Удаление\n\tВозврат Объект;\n#КонецУдаления\n#Вставка\n\tВозврат Получить(Неопределено);\n#КонецВставки\nКонецФункции\n";
+    let wrapper_consumer = "&ИзменениеИКонтроль(\"Печать\")\nПроцедура Расш1_Печать(Сбор)\n#Вставка\n\tВладелец = Обёртка(Сбор);\n\tВес = Владелец.НетТакогоРеквизита;\n\tВладелец.НетТакогоМетода();\n#КонецВставки\nКонецПроцедуры\n";
+    assert_eq!(
+        effective_misses(&base_open, &format!("{rec_close}\n{wrapper_consumer}")),
+        (vec!["НетТакогоРеквизита".to_string()], vec!["НетТакогоМетода".to_string()])
+    );
+
+    let doc_wrapper_base = format!(
+        "{KNOWN_BASE_BODY}// Возвращаемое значение:\n//  СправочникСсылка.Справочник1, Структура - значение.\nФункция Обёртка(Объект) Экспорт\n\tВозврат Получить(Объект);\nКонецФункции\n{PRINT_BASE}"
+    );
+    let field_only_consumer = wrapper_consumer.replace("\tВладелец.НетТакогоМетода();\n", "");
+    assert_eq!(
+        effective_misses(&doc_wrapper_base, &format!("{open_get}\n{field_only_consumer}")),
+        (Vec::<String>::new(), Vec::<String>::new())
+    );
+
+    // When the extension removes the only concrete return, the stale base type must not leak
+    // through an unchanged wrapper.
+    let replace_with_unknown = "&ИзменениеИКонтроль(\"Получить\")\nФункция Расш1_Получить(Объект)\n#Удаление\n\tВозврат Справочники.Справочник1.ПустаяСсылка();\n#КонецУдаления\n#Вставка\n\tВозврат Объект;\n#КонецВставки\nКонецФункции\n";
+    let base_with_wrapper = format!(
+        "{KNOWN_BASE_BODY}Функция Обёртка(Объект) Экспорт\n\tВозврат Получить(Объект);\nКонецФункции\n{PRINT_BASE}"
+    );
+    let extension_dir = stdx::test_temp::tempdir().unwrap();
+    let extension_root = extension_dir.path().to_path_buf();
+    let base_path = designer_fixture_path().join(COMMON_MODULE);
+    let extension_path = extension_root.join(COMMON_MODULE);
+    let mut db = RootDatabaseImpl::new();
+    db.set_all_config_paths(
+        vec![(None, designer_fixture_path()), (Some("X".to_string()), extension_root)],
+        Some(bsl_metadata::ExtensionScope::InfoBase),
+    );
+    let base_file = FileId::from_raw(1);
+    let extension_file = FileId::from_raw(2);
+    let mut file_set = vfs::FileSet::default();
+    file_set.insert(base_file, VfsPath::new(base_path.to_string_lossy().to_string()));
+    file_set.insert(extension_file, VfsPath::new(extension_path.to_string_lossy().to_string()));
+    db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
+    db.set_file_source_root(base_file, SourceRootId(0));
+    db.set_file_source_root(extension_file, SourceRootId(0));
+    db.set_file_text(base_file, &base_with_wrapper);
+    db.set_file_text(extension_file, &format!("{replace_with_unknown}\n{wrapper_consumer}"));
+    let target = ide_db::effective_target(&db, extension_file).unwrap();
+    let result = hir::infer_effective(&db, target);
+    assert!(
+        !result
+            .var_types
+            .get("владелец")
+            .is_some_and(|ty| matches!(db.lookup_type(*ty), TypeKind::MetadataRef(_))),
+        "stale base catalog type leaked through wrapper"
+    );
+}
