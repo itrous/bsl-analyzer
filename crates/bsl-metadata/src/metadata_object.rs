@@ -109,7 +109,14 @@ impl FromStr for MdoType {
             }
             "подсистема" | "subsystem" => Ok(Self::Subsystem),
             "роль" | "role" => Ok(Self::Role),
-            _ => Err(format!("Unknown MDO type: {}", s)),
+            _ => match Self::from_plural(s) {
+                Some(singular) => Err(format!(
+                    "Unknown MDO type: {s}. Did you mean '{}' (or '{}')?",
+                    singular.russian_name(),
+                    singular.english_name()
+                )),
+                None => Err(format!("Unknown MDO type: {s}")),
+            },
         }
     }
 }

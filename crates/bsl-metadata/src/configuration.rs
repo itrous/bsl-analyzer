@@ -12,7 +12,7 @@ use crate::web_service::WebService;
 use intern::NormName;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use stdx::case::CaseExt;
 use uuid::Uuid;
 
@@ -37,6 +37,18 @@ pub struct Configuration {
 
     #[serde(default)]
     modality_use_mode: Option<String>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    version: Option<String>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vendor: Option<String>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    script_variant: Option<String>,
+
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    declared_child_objects: BTreeMap<String, Vec<String>>,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     default_run_mode: Option<String>,
@@ -169,6 +181,10 @@ impl PartialEq for Configuration {
             && self.name == other.name
             && self.compatibility_mode == other.compatibility_mode
             && self.modality_use_mode == other.modality_use_mode
+            && self.version == other.version
+            && self.vendor == other.vendor
+            && self.script_variant == other.script_variant
+            && self.declared_child_objects == other.declared_child_objects
             && self.default_run_mode == other.default_run_mode
             && self.ordinary_forms_in_managed_app_declared
                 == other.ordinary_forms_in_managed_app_declared
@@ -206,6 +222,10 @@ impl Configuration {
             name: name.into(),
             compatibility_mode: None,
             modality_use_mode: None,
+            version: None,
+            vendor: None,
+            script_variant: None,
+            declared_child_objects: BTreeMap::new(),
             default_run_mode: None,
             ordinary_forms_in_managed_app_declared: None,
             extension_purpose: None,
@@ -266,95 +286,43 @@ impl Configuration {
             ));
         }
 
-        let uuid_str = config_node.attribute("uuid").unwrap_or("");
-        let uuid = uuid_str.parse::<uuid::Uuid>().unwrap_or_else(|_| uuid::Uuid::new_v4());
-
-        let (
-            name,
-            use_managed_form_in_ordinary_application,
-            use_ordinary_form_in_managed_application,
-        ) = if let Some(props) =
-            config_node.children().find(|n| n.is_element() && n.tag_name().name() == "Properties")
-        {
-            let name = props
-                .children()
-                .find(|n| n.is_element() && n.tag_name().name() == "Name")
-                .and_then(|n| n.text())
-                .unwrap_or("")
-                .to_string();
-            let managed = props
-                .children()
-                .find(|n| {
-                    n.is_element() && n.tag_name().name() == "UseManagedFormInOrdinaryApplication"
-                })
-                .and_then(|n| n.text())
-                .is_some_and(|s| s.eq_ignore_ascii_case("true"));
-            let ordinary = props
-                .children()
-                .find(|n| {
-                    n.is_element() && n.tag_name().name() == "UseOrdinaryFormInManagedApplication"
-                })
-                .and_then(|n| n.text())
-                .is_some_and(|s| s.eq_ignore_ascii_case("true"));
-            (name, managed, ordinary)
-        } else {
-            (String::new(), false, false)
+        use crate::xml_parser::helpers::{child_text, find_child, trimmed_child_text};
+        let parse_bool = |v: Option<&str>| match v.map(str::trim) {
+            Some(s) if s.eq_ignore_ascii_case("true") => Some(true),
+            Some(s) if s.eq_ignore_ascii_case("false") => Some(false),
+            _ => None,
         };
-
+        let uuid = config_node
+            .attribute("uuid")
+            .and_then(|s| s.parse::<uuid::Uuid>().ok())
+            .unwrap_or_else(uuid::Uuid::new_v4);
+        let props = find_child(config_node, "Properties");
+        let name = props.and_then(|p| child_text(p, "Name")).unwrap_or("").to_string();
         let mut config = Configuration::new(name);
         config.uuid = uuid;
-        if let Some(props) = crate::xml_parser::helpers::find_child(config_node, "Properties") {
-            config.compatibility_mode =
-                crate::xml_parser::helpers::child_text(props, "CompatibilityMode")
-                    .map(str::to_owned);
-            config.ordinary_forms_in_managed_app_declared = crate::xml_parser::helpers::child_text(
-                props,
-                "UseOrdinaryFormInManagedApplication",
-            )
-            .and_then(|value| {
-                if value.eq_ignore_ascii_case("true") {
-                    Some(true)
-                } else if value.eq_ignore_ascii_case("false") {
-                    Some(false)
-                } else {
-                    None
-                }
-            });
-            config.default_run_mode =
-                crate::xml_parser::helpers::child_text(props, "DefaultRunMode").map(str::to_owned);
+        if let Some(props) = props {
+            config.use_managed_form_in_ordinary_application =
+                parse_bool(child_text(props, "UseManagedFormInOrdinaryApplication")) == Some(true);
+            config.ordinary_forms_in_managed_app_declared =
+                parse_bool(child_text(props, "UseOrdinaryFormInManagedApplication"));
+            config.use_ordinary_form_in_managed_application =
+                config.ordinary_forms_in_managed_app_declared == Some(true);
+            config.compatibility_mode = child_text(props, "CompatibilityMode").map(str::to_owned);
+            config.default_run_mode = child_text(props, "DefaultRunMode").map(str::to_owned);
             config.extension_purpose =
-                crate::xml_parser::helpers::child_text(props, "ConfigurationExtensionPurpose")
-                    .map(str::to_owned);
-            config.name_prefix = crate::xml_parser::helpers::child_text(props, "NamePrefix")
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            config.extension_compatibility_mode = crate::xml_parser::helpers::child_text(
-                props,
-                "ConfigurationExtensionCompatibilityMode",
-            )
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+                child_text(props, "ConfigurationExtensionPurpose").map(str::to_owned);
+            config.name_prefix = trimmed_child_text(props, "NamePrefix");
+            config.extension_compatibility_mode =
+                trimmed_child_text(props, "ConfigurationExtensionCompatibilityMode");
             config.keep_mapping_to_extended_configuration_objects_by_ids =
-                crate::xml_parser::helpers::child_text(
-                    props,
-                    "KeepMappingToExtendedConfigurationObjectsByIDs",
-                )
-                .and_then(|value| {
-                    if value.trim().eq_ignore_ascii_case("true") {
-                        Some(true)
-                    } else if value.trim().eq_ignore_ascii_case("false") {
-                        Some(false)
-                    } else {
-                        None
-                    }
-                });
-            config.modality_use_mode =
-                crate::xml_parser::helpers::child_text(props, "ModalityUseMode").map(str::to_owned);
+                parse_bool(child_text(props, "KeepMappingToExtendedConfigurationObjectsByIDs"));
+            config.modality_use_mode = child_text(props, "ModalityUseMode").map(str::to_owned);
+            config.version = trimmed_child_text(props, "Version");
+            config.vendor = trimmed_child_text(props, "Vendor");
+            config.script_variant = trimmed_child_text(props, "ScriptVariant");
         }
-        config.use_managed_form_in_ordinary_application = use_managed_form_in_ordinary_application;
-        config.use_ordinary_form_in_managed_application = use_ordinary_form_in_managed_application;
+        config.declared_child_objects =
+            crate::xml_parser::helpers::parse_declared_extra_child_objects_designer(config_node);
         Ok(config)
     }
 
@@ -414,6 +382,12 @@ impl Configuration {
             };
         config.modality_use_mode =
             edt_child_text(config_node, "modalityUseMode").map(str::to_owned);
+        config.version = crate::xml_parser::helpers::trimmed_edt_child_text(config_node, "version");
+        config.vendor = crate::xml_parser::helpers::trimmed_edt_child_text(config_node, "vendor");
+        config.script_variant =
+            crate::xml_parser::helpers::trimmed_edt_child_text(config_node, "scriptVariant");
+        config.declared_child_objects =
+            crate::xml_parser::helpers::parse_declared_extra_child_objects_edt(config_node);
         config.use_managed_form_in_ordinary_application = managed;
         config.use_ordinary_form_in_managed_application = ordinary;
         Ok(config)
@@ -462,12 +436,36 @@ impl Configuration {
         self.modality_use_mode.as_deref()
     }
 
+    pub fn version(&self) -> Option<&str> {
+        self.version.as_deref()
+    }
+
+    pub fn vendor(&self) -> Option<&str> {
+        self.vendor.as_deref()
+    }
+
+    pub fn script_variant(&self) -> Option<&str> {
+        self.script_variant.as_deref()
+    }
+
+    pub fn declared_child_objects(&self) -> &BTreeMap<String, Vec<String>> {
+        &self.declared_child_objects
+    }
+
+    pub fn document_journals(&self) -> Option<&[String]> {
+        self.document_journals.as_deref()
+    }
+
     /// Copy only the configuration header; collections keep their own source inputs.
     pub fn apply_source_header(&mut self, header: &Self) {
         self.uuid = header.uuid;
         self.name.clone_from(&header.name);
         self.compatibility_mode.clone_from(&header.compatibility_mode);
         self.modality_use_mode.clone_from(&header.modality_use_mode);
+        self.version.clone_from(&header.version);
+        self.vendor.clone_from(&header.vendor);
+        self.script_variant.clone_from(&header.script_variant);
+        self.declared_child_objects.clone_from(&header.declared_child_objects);
         self.default_run_mode.clone_from(&header.default_run_mode);
         self.ordinary_forms_in_managed_app_declared = header.ordinary_forms_in_managed_app_declared;
         self.extension_purpose.clone_from(&header.extension_purpose);
@@ -808,6 +806,17 @@ impl Configuration {
         self.document_journals = known.then_some(merged);
         self.document_journals_complete = complete;
 
+        for (kind, names) in &extension.declared_child_objects {
+            let entry = self.declared_child_objects.entry(kind.clone()).or_default();
+            let mut seen: std::collections::HashSet<String> =
+                entry.iter().map(|existing| stdx::case::fold_lower_per_char(existing)).collect();
+            for name in names {
+                if seen.insert(stdx::case::fold_lower_per_char(name)) {
+                    entry.push(name.clone());
+                }
+            }
+        }
+
         for object in &extension.read_objects {
             if let Some(base) = self.read_objects.iter_mut().find(|base| object.adopts(base)) {
                 base.apply_overlay(object);
@@ -1147,6 +1156,18 @@ impl Configuration {
             + self.extension_compatibility_mode.as_ref().map_or(0, String::capacity)
             + self.compatibility_mode.as_ref().map_or(0, String::capacity)
             + self.modality_use_mode.as_ref().map_or(0, String::capacity)
+            + self.version.as_ref().map_or(0, String::capacity)
+            + self.vendor.as_ref().map_or(0, String::capacity)
+            + self.script_variant.as_ref().map_or(0, String::capacity)
+            + self
+                .declared_child_objects
+                .iter()
+                .map(|(k, v)| {
+                    k.capacity()
+                        + stdx::heap::vec_bytes::<String>(v.len())
+                        + v.iter().map(String::capacity).sum::<usize>()
+                })
+                .sum::<usize>()
             + stdx::heap::vec_bytes::<crate::read_object::ReadObject>(self.read_objects.len())
             + self
                 .read_objects

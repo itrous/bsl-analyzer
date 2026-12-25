@@ -3,17 +3,22 @@ use bsl_metadata::traits::MdObject;
 use bsl_metadata::{Configuration, ObjectBelonging};
 use rmcp::model::{CallToolResult, ContentBlock};
 use rmcp::ErrorData as McpError;
-use std::collections::BTreeMap;
 use std::fmt::Write;
 
+mod budget;
+mod disk_probe;
 mod inspection_cards;
 mod source_cards;
-pub use inspection_cards::{form_from_db, role_from_db, template_from_db};
-pub use source_cards::bound_source_response;
+mod tree;
+pub use budget::bound_source_response;
+pub(crate) use disk_probe::{object_may_exist_on_disk, resolve_metadata_root};
+pub(crate) use inspection_cards::{form_from_db_in, role_from_db_in, template_from_db_in};
 pub use source_cards::select_predefined_account;
 use source_cards::{
-    append_read_properties, source_metadata_object_response, source_register_response,
+    append_read_properties, is_scheduled_job, source_metadata_object_response,
+    source_register_response,
 };
+use tree::{format_common_module_flags, format_service_listing, normalize_filter_category};
 
 pub async fn get_live_metadata_tree(
     state: &crate::SharedState,
@@ -371,6 +376,9 @@ fn kind_without_card(object_type: &str) -> Option<&'static str> {
     if is_defined_type(object_type) {
         return Some("ОпределяемыйТип");
     }
+    if let Some(extra) = bsl_metadata::xml_parser::extra_child_kind_alias(object_type) {
+        return Some(extra);
+    }
     if object_type.eq_ignore_ascii_case("externaldatasources") {
         return Some(MdoType::ExternalDataSource.russian_name());
     }
@@ -475,50 +483,148 @@ pub(crate) fn get_metadata_tree(
     filter: Option<String>,
     max_output_tokens: usize,
 ) -> Result<CallToolResult, McpError> {
-    if let Some(ref category) = filter {
-        let has_card = kind_without_card(&normalize_filter_category(category)).is_none();
-        if !extensions.is_empty() {
-            let mut out = String::new();
-            let mut sections = Vec::new();
-            for (label, source) in std::iter::once((None, config))
-                .chain(extensions.iter().map(|(name, config)| (Some(name.as_str()), config)))
-            {
-                if let Ok(listing) = format_filtered_tree(db, source, category, label.is_some()) {
-                    let scope = label.map_or_else(
-                        || format!("Базовая конфигурация {}", source.name()),
-                        |name| format!("Расширение {name}"),
-                    );
-                    let start = out.len();
-                    let _ = writeln!(out, "## {scope}\n");
-                    out.push_str(&listing);
-                    sections.push((start, scope));
-                }
-            }
-            if !out.is_empty() {
-                truncate_sections_to_budget(&mut out, &sections, max_output_tokens, has_card);
-                return Ok(CallToolResult::success(vec![ContentBlock::text(out)]));
-            }
-        }
-        let mut out = format_filtered_tree(db, config, category, false)?;
-        let note = if has_card {
+    let Some(ref raw_filter) = filter else {
+        return Ok(tree::build_summary_tree_response(db, config, extensions, max_output_tokens));
+    };
+
+    let has_card = kind_without_card(&normalize_filter_category(raw_filter)).is_none();
+    let note_for = |card_ok: bool| {
+        if card_ok {
             "\n-- список усечён под max_output_tokens; повысьте бюджет или запросите объект действием `object` --\n"
         } else {
             "\n-- список усечён под max_output_tokens; повысьте бюджет для полного списка --\n"
-        };
-        truncate_tree_to_wire_budget(&mut out, max_output_tokens, note);
-        Ok(CallToolResult::success(vec![ContentBlock::text(out)]))
-    } else {
-        let mut result = format_summary_tree(db, config)?;
-        if !extensions.is_empty() {
-            let text = result.content[0].as_text().expect("text").text.clone();
-            let mut out = text;
-            for (name, ext_config) in extensions {
-                out.push_str(&format_extension_summary(db, name, ext_config));
-            }
-            result = CallToolResult::success(vec![ContentBlock::text(out)]);
         }
-        Ok(result)
+    };
+
+    // 1. Try exact/plural category match across base + extensions.
+    if !extensions.is_empty() {
+        let mut out = String::new();
+        let mut sections = Vec::new();
+        let mut all_items = Vec::new();
+        for (label, source) in std::iter::once((None, config))
+            .chain(extensions.iter().map(|(name, config)| (Some(name.as_str()), config)))
+        {
+            if let Ok((listing, mut items)) = format_filtered_tree(db, source, raw_filter, label) {
+                let scope = label.map_or_else(
+                    || format!("Базовая конфигурация {}", source.name()),
+                    |name| format!("Расширение {name}"),
+                );
+                let start = out.len();
+                let _ = writeln!(out, "## {scope}\n");
+                out.push_str(&listing);
+                sections.push((start, scope));
+                all_items.append(&mut items);
+            }
+        }
+        if !out.is_empty() {
+            let before = out.len();
+            truncate_sections_to_budget(&mut out, &sections, max_output_tokens, has_card);
+            let truncated = out.len() != before;
+            if truncated {
+                let kept_rows = out.lines().filter(|line| line.starts_with("- ")).count();
+                all_items.truncate(kept_rows);
+            }
+            return Ok(tree::finalize_filtered_tree_response(
+                out,
+                raw_filter,
+                "category",
+                all_items,
+                truncated,
+                max_output_tokens,
+            ));
+        }
+    } else if let Ok((mut out, mut items)) = format_filtered_tree(db, config, raw_filter, None) {
+        let before = out.len();
+        truncate_tree_to_wire_budget(&mut out, max_output_tokens, note_for(has_card));
+        let truncated = out.len() != before;
+        if truncated {
+            let kept_rows = out.lines().filter(|line| line.starts_with("- ")).count();
+            items.truncate(kept_rows);
+        }
+        return Ok(tree::finalize_filtered_tree_response(
+            out,
+            raw_filter,
+            "category",
+            items,
+            truncated,
+            max_output_tokens,
+        ));
     }
+
+    // 2. Fallback: case-insensitive substring match over object names across base + extensions.
+    let mut sub_out = String::new();
+    let mut sub_sections = Vec::new();
+    let mut sub_items = Vec::new();
+    for (label, source) in std::iter::once((None, config))
+        .chain(extensions.iter().map(|(name, config)| (Some(name.as_str()), config)))
+    {
+        if let Some((listing, mut items)) =
+            tree::format_substring_matches(db, source, raw_filter, label)
+        {
+            if !extensions.is_empty() {
+                let scope = label.map_or_else(
+                    || format!("Базовая конфигурация {}", source.name()),
+                    |name| format!("Расширение {name}"),
+                );
+                let start = sub_out.len();
+                let _ = writeln!(sub_out, "## {scope}\n");
+                sub_out.push_str(&listing);
+                sub_sections.push((start, scope));
+            } else {
+                sub_out.push_str(&listing);
+            }
+            sub_items.append(&mut items);
+        }
+    }
+    if !sub_out.is_empty() {
+        let sub_has_card = sub_items.iter().any(|item| {
+            item.get("category")
+                .and_then(serde_json::Value::as_str)
+                .is_none_or(|cat| kind_without_card(cat).is_none())
+        });
+        let before = sub_out.len();
+        if sub_sections.is_empty() {
+            truncate_tree_to_wire_budget(&mut sub_out, max_output_tokens, note_for(sub_has_card));
+        } else {
+            truncate_sections_to_budget(
+                &mut sub_out,
+                &sub_sections,
+                max_output_tokens,
+                sub_has_card,
+            );
+        }
+        let truncated = sub_out.len() != before;
+        if truncated {
+            let kept_rows = sub_out.lines().filter(|line| line.starts_with("- ")).count();
+            sub_items.truncate(kept_rows);
+        }
+        return Ok(tree::finalize_filtered_tree_response(
+            sub_out,
+            raw_filter,
+            "substring",
+            sub_items,
+            truncated,
+            max_output_tokens,
+        ));
+    }
+
+    let mut available: Vec<String> =
+        tree::configuration_category_counts(Some(db), config).into_keys().collect();
+    for (_, ext) in extensions {
+        for key in tree::configuration_category_counts(Some(db), ext).into_keys() {
+            if !available.contains(&key) {
+                available.push(key);
+            }
+        }
+    }
+    available.sort();
+    Err(McpError::invalid_params(
+        format!(
+            "По фильтру '{raw_filter}' не найдены ни категория, ни объекты. Доступные категории: {}. Вызовите metadata с action=\"tree\" без фильтра для списка категорий.",
+            if available.is_empty() { "нет".to_owned() } else { available.join(", ") }
+        ),
+        None,
+    ))
 }
 
 fn json_byte_len(byte: u8) -> usize {
@@ -648,120 +754,6 @@ fn cut_sections_note(sections: &[(usize, String)], room: usize, has_card: bool) 
     )
 }
 
-/// `db` is here for one reason: these loops enumerate a whole configuration without
-/// running a single salsa query, so a cancelled request is observed at the checkpoint
-/// or not until the last object.
-fn format_summary_tree(
-    db: &ide::RootDatabaseImpl,
-    config: &Configuration,
-) -> Result<CallToolResult, McpError> {
-    let mut categories: BTreeMap<&str, usize> = BTreeMap::new();
-
-    for obj in checkpointed(db, config.metadata_objects()) {
-        let key = obj.mdo_type.russian_name();
-        *categories.entry(key).or_default() += 1;
-    }
-
-    for reg in checkpointed(db, config.registers()) {
-        let key = reg.mdo_type().russian_name();
-        *categories.entry(key).or_default() += 1;
-    }
-
-    let common_modules = config.common_modules().len();
-    if common_modules > 0 {
-        categories.insert("ОбщийМодуль", common_modules);
-    }
-
-    let event_subs = config.event_subscriptions().len();
-    if event_subs > 0 {
-        categories.insert("ПодпискаНаСобытие", event_subs);
-    }
-
-    let defined_types = config.defined_types().len();
-    if defined_types > 0 {
-        categories.insert("ОпределяемыйТип", defined_types);
-    }
-
-    let scheduled_jobs = config.scheduled_jobs().len();
-    if scheduled_jobs > 0 {
-        categories.insert("РегламентноеЗадание", scheduled_jobs);
-    }
-    if !config.subsystems().is_empty() {
-        categories.insert("Подсистема", config.subsystems().len());
-    }
-    for kind in bsl_metadata::read_object::ReadObjectKind::ALL {
-        let count = config.read_objects().iter().filter(|object| object.kind == kind).count();
-        if count > 0 {
-            categories.insert(kind.russian_name(), count);
-        }
-    }
-
-    let roles = config.roles().len();
-    if roles > 0 {
-        categories.insert("Роль", roles);
-    }
-
-    let http_services = config.http_services().len();
-    if http_services > 0 {
-        categories.insert("HTTPСервис", http_services);
-    }
-
-    let web_services = config.web_services().len();
-    if web_services > 0 {
-        categories.insert("WebСервис", web_services);
-    }
-
-    let integration_services = config.integration_services().len();
-    if integration_services > 0 {
-        categories.insert("СервисИнтеграции", integration_services);
-    }
-
-    let total: usize = categories.values().sum();
-    let mut out = format!("# {} — дерево метаданных\n\n", config.name());
-    let _ = writeln!(out, "Всего объектов: {total}\n");
-    let _ = writeln!(out, "| Категория | Количество |");
-    let _ = writeln!(out, "|-----------|------------|");
-    for (category, count) in &categories {
-        let _ = writeln!(out, "| {category} | {count} |");
-    }
-    let _ = writeln!(out, "\nИспользуйте `filter` для получения списка объектов категории.");
-
-    Ok(CallToolResult::success(vec![ContentBlock::text(out)]))
-}
-
-/// Map a user-supplied category filter to a canonical category the tree understands.
-///
-/// The strict [`MdoType`] parser only knows the singular RU/EN names (`Справочник`/`Catalog`),
-/// but an agent naturally tries the on-disk directory / plural forms (`Catalogs`, `Справочники`)
-/// or over-qualifies a category with an object (`Справочник.Пользователи`). Normalise those to
-/// the singular so the filter just works instead of erroring on a reasonable input.
-fn normalize_filter_category(raw: &str) -> String {
-    // `Справочник.Пользователи` — a category over-qualified with an object name; keep the head.
-    let head = raw.split('.').next().unwrap_or(raw).trim();
-    // English plurals ARE the directory names (`Catalogs`, `Documents`); stripping a trailing
-    // ASCII `s` recovers the singular the parser knows, with no per-type table to maintain.
-    let depluralised = head.strip_suffix('s').filter(|s| !s.is_empty());
-    if let Some(en) = depluralised {
-        if en.parse::<MdoType>().is_ok() {
-            return en.to_string();
-        }
-    }
-    // Russian plurals the parser does not enumerate (the few categories an agent commonly asks
-    // for by plural). Anything else passes through unchanged for the parser / special-case match.
-    match head.to_lowercase().as_str() {
-        "справочники" => "Справочник".to_string(),
-        "документы" => "Документ".to_string(),
-        "отчеты" | "отчёты" => "Отчет".to_string(),
-        "обработки" => "Обработка".to_string(),
-        "перечисления" => "Перечисление".to_string(),
-        "задачи" => "Задача".to_string(),
-        "константы" => "Константа".to_string(),
-        "бизнеспроцессы" => "БизнесПроцесс".to_string(),
-        "планыобмена" => "ПланОбмена".to_string(),
-        _ => head.to_string(),
-    }
-}
-
 /// Marks a row of an extension section that is not known to be the extension's own object.
 /// The mark stays on the row itself, so truncation cannot separate it from the name.
 fn belonging_mark(extension: bool, belonging: ObjectBelonging) -> String {
@@ -776,15 +768,18 @@ fn format_filtered_tree(
     db: &ide::RootDatabaseImpl,
     config: &Configuration,
     raw_category: &str,
-    extension: bool,
-) -> Result<String, McpError> {
+    scope: Option<&str>,
+) -> Result<(String, Vec<serde_json::Value>), McpError> {
+    let extension = scope.is_some();
     let category = normalize_filter_category(raw_category);
     let category = category.as_str();
     let mut out = String::new();
+    let mut items = Vec::new();
     let mut found = false;
     // The model does not keep the belonging of services, scheduled jobs, event
     // subscriptions, defined types and roles.
     let unknown = belonging_mark(extension, ObjectBelonging::Unknown);
+    let unknown_belonging = extension.then_some(ObjectBelonging::Unknown);
 
     if let Ok(mdo_type) = category.parse::<MdoType>() {
         // The SELECTION walks the whole configuration too, and for a category with no
@@ -796,14 +791,22 @@ fn format_filtered_tree(
 
         if !objects.is_empty() {
             found = true;
-            let _ = writeln!(out, "# {} ({})\n", mdo_type.russian_name(), objects.len());
+            let kind = mdo_type.russian_name();
+            let _ = writeln!(out, "# {kind} ({})\n", objects.len());
             for obj in checkpointed(db, &objects) {
-                let mark = belonging_mark(extension, obj.object_belonging());
+                let belonging = obj.object_belonging();
+                let mark = belonging_mark(extension, belonging);
                 if let Some(ref name_en) = obj.name_en {
                     let _ = writeln!(out, "- {} ({name_en}){mark}", obj.name);
                 } else {
                     let _ = writeln!(out, "- {}{mark}", obj.name);
                 }
+                items.push(tree::tree_item_json(
+                    kind,
+                    &obj.name,
+                    scope,
+                    extension.then_some(belonging),
+                ));
             }
         }
 
@@ -812,17 +815,25 @@ fn format_filtered_tree(
 
         if !registers.is_empty() {
             found = true;
-            let _ = writeln!(out, "# {} ({})\n", mdo_type.russian_name(), registers.len());
+            let kind = mdo_type.russian_name();
+            let _ = writeln!(out, "# {kind} ({})\n", registers.len());
             for reg in checkpointed(db, &registers) {
-                let mark = belonging_mark(extension, reg.object_belonging());
+                let belonging = reg.object_belonging();
+                let mark = belonging_mark(extension, belonging);
                 let _ = writeln!(out, "- {}{mark}", reg.name());
+                items.push(tree::tree_item_json(
+                    kind,
+                    reg.name(),
+                    scope,
+                    extension.then_some(belonging),
+                ));
             }
         }
     }
 
     if !found {
         if let Some(kind) = parse_service_kind(category) {
-            found = format_service_listing(db, config, kind, &unknown, &mut out);
+            found = format_service_listing(db, config, kind, scope, &unknown, &mut out, &mut items);
         }
     }
     if !found {
@@ -857,6 +868,12 @@ fn format_filtered_tree(
                             .unwrap_or("unknown")
                     );
                 }
+                items.push(tree::tree_item_json(
+                    kind.russian_name(),
+                    &object.name,
+                    scope,
+                    extension.then_some(object.object_belonging),
+                ));
             }
         }
     }
@@ -867,6 +884,12 @@ fn format_filtered_tree(
                 for job in checkpointed(db, config.scheduled_jobs()) {
                     found = true;
                     let _ = writeln!(out, "- {}{unknown}", escape_markdown(job.name()));
+                    items.push(tree::tree_item_json(
+                        "РегламентноеЗадание",
+                        job.name(),
+                        scope,
+                        unknown_belonging,
+                    ));
                 }
             }
             "subsystem" | "subsystems" | "подсистема" | "подсистемы" => {
@@ -884,6 +907,12 @@ fn format_filtered_tree(
                             .as_deref()
                             .unwrap_or("unknown")
                     );
+                    items.push(tree::tree_item_json(
+                        "Подсистема",
+                        subsystem.address(),
+                        scope,
+                        extension.then_some(subsystem.object_belonging),
+                    ));
                 }
             }
             "общиемодули" | "общиймодуль" | "commonmodule" | "commonmodules" =>
@@ -894,8 +923,15 @@ fn format_filtered_tree(
                     let _ = writeln!(out, "# ОбщиеМодули ({})\n", modules.len());
                     for m in checkpointed(db, modules) {
                         let flags = format_common_module_flags(m);
-                        let mark = belonging_mark(extension, m.object_belonging());
+                        let belonging = m.object_belonging();
+                        let mark = belonging_mark(extension, belonging);
                         let _ = writeln!(out, "- {} {flags}{mark}", m.name());
+                        items.push(tree::tree_item_json(
+                            "ОбщийМодуль",
+                            m.name(),
+                            scope,
+                            extension.then_some(belonging),
+                        ));
                     }
                 }
             }
@@ -906,6 +942,12 @@ fn format_filtered_tree(
                     let _ = writeln!(out, "# ПодпискиНаСобытия ({})\n", subs.len());
                     for s in checkpointed(db, subs) {
                         let _ = writeln!(out, "- {}{unknown}", s.name());
+                        items.push(tree::tree_item_json(
+                            "ПодпискаНаСобытие",
+                            s.name(),
+                            scope,
+                            unknown_belonging,
+                        ));
                     }
                 }
             }
@@ -916,6 +958,12 @@ fn format_filtered_tree(
                     let _ = writeln!(out, "# ОпределяемыеТипы ({})\n", types.len());
                     for t in checkpointed(db, types) {
                         let _ = writeln!(out, "- {}{unknown}", t.name());
+                        items.push(tree::tree_item_json(
+                            "ОпределяемыйТип",
+                            t.name(),
+                            scope,
+                            unknown_belonging,
+                        ));
                     }
                 }
             }
@@ -926,10 +974,30 @@ fn format_filtered_tree(
                     let _ = writeln!(out, "# Роли ({})\n", roles.len());
                     for r in checkpointed(db, roles) {
                         let _ = writeln!(out, "- {}{unknown}", r.name());
+                        items.push(tree::tree_item_json(
+                            "Роль",
+                            r.name(),
+                            scope,
+                            unknown_belonging,
+                        ));
                     }
                 }
             }
-            _ => {}
+            _ => {
+                if let Some(canonical_kind) =
+                    bsl_metadata::xml_parser::extra_child_kind_alias(category)
+                {
+                    found = tree::format_extra_child_category(
+                        db,
+                        config,
+                        canonical_kind,
+                        scope,
+                        &unknown,
+                        &mut out,
+                        &mut items,
+                    );
+                }
+            }
         }
     }
 
@@ -940,75 +1008,7 @@ fn format_filtered_tree(
         ));
     }
 
-    Ok(out)
-}
-
-fn format_common_module_flags(m: &bsl_metadata::CommonModule) -> String {
-    let mut flags = Vec::new();
-    if m.is_server() {
-        flags.push("Сервер");
-    }
-    if m.is_client_managed_application() {
-        flags.push("Клиент");
-    }
-    if m.is_global() {
-        flags.push("Глобальный");
-    }
-    if m.is_privileged() {
-        flags.push("Привилегированный");
-    }
-    if m.is_server_call() {
-        flags.push("ВызовСервера");
-    }
-    if flags.is_empty() {
-        String::new()
-    } else {
-        format!("[{}]", flags.join(", "))
-    }
-}
-
-fn format_service_listing(
-    db: &ide::RootDatabaseImpl,
-    config: &Configuration,
-    kind: ServiceKind,
-    mark: &str,
-    out: &mut String,
-) -> bool {
-    match kind {
-        ServiceKind::Http => {
-            let services = config.http_services();
-            if services.is_empty() {
-                return false;
-            }
-            let _ = writeln!(out, "# HTTPСервисы ({})\n", services.len());
-            for service in checkpointed(db, services) {
-                let _ = writeln!(out, "- {}{mark}", service.name());
-            }
-            true
-        }
-        ServiceKind::Web => {
-            let services = config.web_services();
-            if services.is_empty() {
-                return false;
-            }
-            let _ = writeln!(out, "# WebСервисы ({})\n", services.len());
-            for service in checkpointed(db, services) {
-                let _ = writeln!(out, "- {}{mark}", service.name());
-            }
-            true
-        }
-        ServiceKind::Integration => {
-            let services = config.integration_services();
-            if services.is_empty() {
-                return false;
-            }
-            let _ = writeln!(out, "# СервисыИнтеграции ({})\n", services.len());
-            for service in checkpointed(db, services) {
-                let _ = writeln!(out, "- {}{mark}", service.name());
-            }
-            true
-        }
-    }
+    Ok((out, items))
 }
 
 /// The whole-`Configuration` object formatter. Production resolves objects from the
@@ -1241,6 +1241,14 @@ fn format_metadata_object_structure(
         let _ = writeln!(out, "Английское имя: {}\n", escape_markdown(name_en));
     }
 
+    if mdo_type == MdoType::Constant {
+        let _ = writeln!(
+            out,
+            "Тип: {}\n",
+            obj.constant_type.as_ref().map(format_source_type).as_deref().unwrap_or("unknown")
+        );
+    }
+
     append_type_completeness(&mut out, &unresolved);
 
     if !obj.attributes.is_empty() {
@@ -1307,6 +1315,12 @@ fn format_metadata_object_structure(
 
 fn metadata_object_type_reasons(obj: &bsl_metadata::MetadataObject) -> Vec<(String, &'static str)> {
     let mut reasons = Vec::new();
+    if obj.mdo_type == MdoType::Constant {
+        match &obj.constant_type {
+            Some(ty) => collect_type_reasons(ty, "Тип", &mut reasons),
+            None => reasons.push(("Тип".to_owned(), "property_unavailable")),
+        }
+    }
     for attr in &obj.attributes {
         collect_type_reasons(&attr.attr_type, &format!("Реквизиты.{}", attr.name), &mut reasons);
     }
@@ -1477,21 +1491,20 @@ pub fn get_configuration_info(
     config: &Configuration,
     extensions: &[(String, Configuration)],
 ) -> Result<CallToolResult, McpError> {
-    let total_objects = config.metadata_objects().len()
-        + config.registers().len()
-        + config.common_modules().len()
-        + config.event_subscriptions().len()
-        + config.defined_types().len()
-        + config.scheduled_jobs().len()
-        + config.roles().len()
-        + config.http_services().len()
-        + config.web_services().len()
-        + config.integration_services().len()
-        + config.subsystems().len()
-        + config.read_objects().len();
+    let base_categories = tree::configuration_category_counts(None, config);
+    let total_objects: usize = base_categories.values().sum();
 
     let mut out = format!("# Конфигурация: {}\n\n", config.name());
     let _ = writeln!(out, "- UUID: {}", config.uuid());
+    if let Some(version) = config.version() {
+        let _ = writeln!(out, "- Версия: {}", escape_markdown(version));
+    }
+    if let Some(vendor) = config.vendor() {
+        let _ = writeln!(out, "- Поставщик: {}", escape_markdown(vendor));
+    }
+    if let Some(script_variant) = config.script_variant() {
+        let _ = writeln!(out, "- Вариант встроенного языка: {}", escape_markdown(script_variant));
+    }
     let _ = writeln!(out, "- Всего объектов метаданных: {total_objects}");
     let _ = writeln!(out, "- Общие модули: {}", config.common_modules().len());
     let _ = writeln!(out, "- Объекты метаданных: {}", config.metadata_objects().len());
@@ -1512,14 +1525,35 @@ pub fn get_configuration_info(
     let _ = writeln!(out, "- HTTP-сервисы: {}", config.http_services().len());
     let _ = writeln!(out, "- Web-сервисы: {}", config.web_services().len());
     let _ = writeln!(out, "- Сервисы интеграции: {}", config.integration_services().len());
+    for (category, count) in &base_categories {
+        if bsl_metadata::xml_parser::extra_child_kind_alias(category).is_some() {
+            let _ = writeln!(out, "- {category}: {count}");
+        }
+    }
 
+    let mut ext_json = Vec::new();
     if !extensions.is_empty() {
         let _ = writeln!(out, "\n## Расширения ({})\n", extensions.len());
         for (name, ext_config) in extensions {
-            let ext_objects = ext_config.metadata_objects().len()
-                + ext_config.registers().len()
-                + ext_config.common_modules().len();
-            let _ = writeln!(out, "- **{name}**: {ext_objects} объектов");
+            let ext_objects: usize =
+                tree::configuration_category_counts(None, ext_config).values().sum();
+            match ext_config.version() {
+                Some(ver) => {
+                    let _ = writeln!(
+                        out,
+                        "- **{name}** (v{}): {ext_objects} объектов",
+                        escape_markdown(ver)
+                    );
+                }
+                None => {
+                    let _ = writeln!(out, "- **{name}**: {ext_objects} объектов");
+                }
+            }
+            ext_json.push(serde_json::json!({
+                "name": name,
+                "version": ext_config.version(),
+                "total_objects": ext_objects,
+            }));
         }
     }
 
@@ -1542,7 +1576,14 @@ pub fn get_configuration_info(
         out,
         serde_json::json!({
             "schema_version":"2", "source":"source", "configuration": {
-                "name":config.name(),"compatibility_mode":compatibility,"modality_use_mode":modality
+                "name":config.name(),
+                "version":config.version(),
+                "vendor":config.vendor(),
+                "script_variant":config.script_variant(),
+                "total_objects":total_objects,
+                "compatibility_mode":compatibility,
+                "modality_use_mode":modality,
+                "extensions":ext_json,
             }, "completeness":{"status":if reasons.is_empty() {"complete"} else {"partial"},"reasons":reasons},"truncated":false
         }),
     ))
@@ -1723,52 +1764,6 @@ fn format_form(form: &bsl_metadata::Form, requested_name: Option<&str>) -> Strin
     out
 }
 
-fn format_extension_summary(
-    db: &ide::RootDatabaseImpl,
-    name: &str,
-    config: &Configuration,
-) -> String {
-    use std::collections::BTreeMap;
-    let mut out = format!("\n---\n\n# Расширение: {name}\n\n");
-    let mut categories: BTreeMap<&str, usize> = BTreeMap::new();
-
-    for obj in checkpointed(db, config.metadata_objects()) {
-        let key = obj.mdo_type.russian_name();
-        *categories.entry(key).or_default() += 1;
-    }
-    for reg in checkpointed(db, config.registers()) {
-        let key = reg.mdo_type().russian_name();
-        *categories.entry(key).or_default() += 1;
-    }
-    let common_modules = config.common_modules().len();
-    if common_modules > 0 {
-        categories.insert("ОбщийМодуль", common_modules);
-    }
-
-    for (category, count) in [
-        ("РегламентноеЗадание", config.scheduled_jobs().len()),
-        ("Подсистема", config.subsystems().len()),
-    ] {
-        if count > 0 {
-            categories.insert(category, count);
-        }
-    }
-    for kind in bsl_metadata::read_object::ReadObjectKind::ALL {
-        let count = config.read_objects().iter().filter(|object| object.kind == kind).count();
-        if count > 0 {
-            categories.insert(kind.russian_name(), count);
-        }
-    }
-    let total: usize = categories.values().sum();
-    let _ = writeln!(out, "Всего объектов: {total}\n");
-    let _ = writeln!(out, "| Категория | Количество |");
-    let _ = writeln!(out, "|-----------|------------|");
-    for (category, count) in &categories {
-        let _ = writeln!(out, "| {category} | {count} |");
-    }
-    out
-}
-
 /// Whether the `object` action can resolve `object_type`, mirroring [`object_from_db`]'s
 /// dispatch order: a service kind (`parse_service_kind`) FIRST, then an [`MdoType`]. The
 /// force-rescan miss-retry gate uses this so it cannot drift from what the resolver
@@ -1879,13 +1874,19 @@ pub fn object_from_db(
     ))
 }
 
-pub(crate) fn chart_of_accounts_from_db(
+pub(crate) fn chart_of_accounts_from_db_in(
     db: &ide::RootDatabaseImpl,
     root_id: &str,
+    exact_path: Option<&std::path::Path>,
     name: &str,
 ) -> Result<CallToolResult, McpError> {
     let object = db
-        .resolve_metadata_object_for_inspection_root(root_id, MdoType::ChartOfAccounts, name)
+        .resolve_metadata_object_for_inspection_root_path(
+            root_id,
+            exact_path,
+            MdoType::ChartOfAccounts,
+            name,
+        )
         .map_err(|error| McpError::invalid_params(error, None))?
         .ok_or_else(|| McpError::invalid_params(format!("ПланСчетов.{name} не найден"), None))?;
     source_metadata_object_response(&object)
@@ -1933,10 +1934,20 @@ fn service_from_db(
 /// `load_configuration` query (Salsa-cached, invalidated by metadata drift). The `tree`
 /// and `info` enumeration payload — which inherently needs whole-config counts — after
 /// the `MetadataCache` retirement. `object` never calls this (it stays on the substrate).
-pub fn configs_from_db(
+#[cfg(test)]
+pub(crate) fn configs_from_db(
     db: &ide::RootDatabaseImpl,
 ) -> (Configuration, Vec<(String, Configuration)>) {
+    configs_from_db_with_roots(db, None)
+}
+
+pub(crate) fn configs_from_db_with_roots(
+    db: &ide::RootDatabaseImpl,
+    workspace_roots: Option<&bsl_search::WorkspaceRoots>,
+) -> (Configuration, Vec<(String, Configuration)>) {
     let paths = db.designer_config_paths();
+    let snapshot = db.workspace_configs_snapshot();
+    let effective_ids = disk_probe::effective_root_ids(&snapshot, workspace_roots);
     let base = paths
         .iter()
         .find(|(label, _)| label.is_none())
@@ -1944,8 +1955,15 @@ pub fn configs_from_db(
         .unwrap_or_else(|| Configuration::new("Configuration"));
     let extensions = paths
         .iter()
-        .filter_map(|(label, p)| {
-            label.as_ref().map(|name| (name.clone(), (*db.configuration_for_root(p)).clone()))
+        .filter_map(|(label, p)| label.as_deref().map(|name| (name, p)))
+        .map(|(name, p)| {
+            let display = snapshot
+                .paths
+                .iter()
+                .position(|(_, sp)| sp == p)
+                .map(|idx| effective_ids[idx].clone())
+                .unwrap_or_else(|| name.to_owned());
+            (display, (*db.configuration_for_root(p)).clone())
         })
         .collect();
     (base, extensions)
@@ -2268,7 +2286,13 @@ mod tests {
         }
 
         let got = salsa::Cancelled::catch(std::panic::AssertUnwindSafe(|| {
-            format_extension_summary(&db, "Расширение", &config)
+            get_metadata_tree(
+                &db,
+                &Configuration::new("Base"),
+                &[("Расширение".to_owned(), config.clone())],
+                None,
+                usize::MAX,
+            )
         }));
         assert!(
             matches!(got, Err(salsa::Cancelled::Local)),
@@ -3726,7 +3750,11 @@ mod tests {
             db.set_file_text(file, &format!(r#"<MetaDataObject xmlns:xr="http://v8.1c.ru/8.3/xcf/readable"><FunctionalOption uuid="00000000-0000-0000-0000-000000000001"><Properties><Name>UseFeature</Name><Synonym/>{properties}</Properties></FunctionalOption></MetaDataObject>"#));
             db.set_source_root(METADATA_SOURCE_ROOT, SourceRoot::new_metadata(files));
             for kind in ["FunctionalOption", "ФункциональнаяОпция"] {
-                let response = source_cards::bound_source_response(object_from_db(&db, kind, "UseFeature").unwrap(), 512).unwrap();
+                let response = bound_source_response(
+                    object_from_db(&db, kind, "UseFeature").unwrap(),
+                    512,
+                )
+                .unwrap();
                 assert!(live_result_payload_bytes(&response) <= 2048);
                 let text = extract_text(&response);
                 let body = response.structured_content.as_ref().unwrap();
@@ -3980,6 +4008,83 @@ mod tests {
             !is_resolvable_object_type("НеизвестныйТип"),
             "a genuinely unknown type must not be classified resolvable (no wasted force-scan)",
         );
+    }
+
+    #[test]
+    fn tree_items_keep_raw_names_scope_belonging_no_card_hint_and_extra_kinds() {
+        let db = ide::RootDatabaseImpl::new();
+
+        // Raw names (no `<Kind>.` prefix or ` (<NameEn>)` suffix) and distinct scope/belonging.
+        let mut base = Configuration::new("Base");
+        let mut goods = catalog("Товары", ObjectBelonging::Own);
+        goods.name_en = Some("Goods".into());
+        base.add_metadata_object(goods);
+        base.add_read_object(
+            bsl_metadata::read_object::ReadObject::from_xml(
+                "<MetaDataObject><CommonCommand uuid='00000000-0000-0000-0000-000000000001'><Properties><Name>Sample</Name></Properties></CommonCommand></MetaDataObject>",
+                bsl_metadata::read_object::ReadObjectKind::CommonCommand,
+            )
+            .unwrap(),
+        );
+        let mut ext = Configuration::new("Ext");
+        ext.add_metadata_object(catalog("Товары", ObjectBelonging::Adopted));
+
+        let cmd_tree =
+            get_metadata_tree(&db, &base, &[], Some("CommonCommands".into()), 6000).unwrap();
+        assert_eq!(cmd_tree.structured_content.unwrap()["items"][0]["name"], "Sample");
+
+        let cat_tree =
+            get_metadata_tree(&db, &base, &[("Расш".into(), ext)], Some("Catalog".into()), 6000)
+                .unwrap();
+        let items = cat_tree.structured_content.unwrap()["items"].as_array().unwrap().clone();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["name"], "Товары");
+        assert_eq!(items[0]["scope"], "base");
+        assert_eq!(items[1]["name"], "Товары");
+        assert_eq!(items[1]["scope"], "Расш");
+        assert_eq!(items[1]["object_belonging"], "Adopted");
+
+        // DocumentNumerator + Sequence counted in tree and info; no-card substring omits `object` hint.
+        let extra_xml = "<MetaDataObject><Configuration><Properties><Name>C</Name></Properties><ChildObjects><DocumentNumerator>Num</DocumentNumerator><Sequence>Seq</Sequence></ChildObjects></Configuration></MetaDataObject>";
+        let extra_cfg = Configuration::from_xml_str(extra_xml).unwrap();
+        let extra_tree = get_metadata_tree(&db, &extra_cfg, &[], None, 6000).unwrap();
+        assert_eq!(extra_tree.structured_content.unwrap()["total"], 2);
+        let extra_info = get_configuration_info(&extra_cfg, &[]).unwrap();
+        assert_eq!(extra_info.structured_content.unwrap()["configuration"]["total_objects"], 2);
+
+        let forms_xml = format!(
+            "<MetaDataObject><Configuration><ChildObjects>{}</ChildObjects></Configuration></MetaDataObject>",
+            (0..40).map(|i| format!("<CommonForm>Диалог{i}</CommonForm>")).collect::<String>()
+        );
+        let forms_cfg = Configuration::from_xml_str(&forms_xml).unwrap();
+        let sub_forms =
+            get_metadata_tree(&db, &forms_cfg, &[], Some("Диалог".into()), 128).unwrap();
+        assert!(!extract_text(&sub_forms).contains("`object`"), "{}", extract_text(&sub_forms));
+
+        // Constant without <Type> reports partial in both text and structuredContent.
+        let untyped_const = bsl_metadata::parse_metadata_object_from_texts(
+            MdoType::Constant,
+            "<MetaDataObject><Constant><Properties><Name>X</Name></Properties></Constant></MetaDataObject>",
+            None,
+        )
+        .unwrap();
+        let const_card = source_metadata_object_response(&untyped_const).unwrap();
+        assert!(extract_text(&const_card).contains("Полнота типов: partial"));
+        assert_eq!(const_card.structured_content.unwrap()["completeness"]["status"], "partial");
+
+        // Unfiltered tree on tight budget degrades to truncated text (never budget_too_small).
+        let tight = get_metadata_tree(&db, &fixture_config(), &[], None, 128).unwrap();
+        let tight = bound_source_response(tight, 128).unwrap();
+        assert!(live_result_payload_bytes(&tight) <= 512);
+
+        // Cancelled summary stops on declared extra child objects too.
+        let cancelled_db = ide::RootDatabaseImpl::new();
+        let cancel_tok = salsa::Database::cancellation_token(&cancelled_db);
+        cancel_tok.cancel();
+        let got = salsa::Cancelled::catch(std::panic::AssertUnwindSafe(|| {
+            get_metadata_tree(&cancelled_db, &forms_cfg, &[], None, 6000)
+        }));
+        assert!(matches!(got, Err(salsa::Cancelled::Local)));
     }
 }
 

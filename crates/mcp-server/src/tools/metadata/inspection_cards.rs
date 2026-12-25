@@ -44,6 +44,7 @@ fn container(object_type: &str, object_name: Option<&str>, form: bool) -> Result
     ))
 }
 
+#[cfg(test)]
 pub fn form_from_db(
     db: &ide::RootDatabaseImpl,
     root_id: Option<&str>,
@@ -51,7 +52,22 @@ pub fn form_from_db(
     object_name: Option<&str>,
     form_name: Option<&str>,
 ) -> Result<CallToolResult, McpError> {
-    let roots = db.inspection_roots(root_id).map_err(|e| McpError::invalid_params(e, None))?;
+    form_from_db_in(db, None, root_id, None, object_type, object_name, form_name)
+}
+
+pub(crate) fn form_from_db_in(
+    db: &ide::RootDatabaseImpl,
+    workspace_roots: Option<&bsl_search::WorkspaceRoots>,
+    root_id: Option<&str>,
+    exact_path: Option<&std::path::Path>,
+    object_type: &str,
+    object_name: Option<&str>,
+    form_name: Option<&str>,
+) -> Result<CallToolResult, McpError> {
+    let mut roots = db
+        .inspection_roots_resolved(root_id, exact_path)
+        .map_err(|e| McpError::invalid_params(e, None))?;
+    disk_probe::disambiguate_inspection_roots(db, workspace_roots, &mut roots);
     let container = container(object_type, object_name, true)?;
     let Some(name) = form_name else {
         return Ok(listing(db, &roots, &container, "forms"));
@@ -218,6 +234,7 @@ fn listing(
     card(text, json!({"name":category,"items":objects}), reasons)
 }
 
+#[cfg(test)]
 pub fn template_from_db(
     db: &ide::RootDatabaseImpl,
     root_id: Option<&str>,
@@ -225,7 +242,22 @@ pub fn template_from_db(
     object_name: Option<&str>,
     template_name: Option<&str>,
 ) -> Result<CallToolResult, McpError> {
-    let roots = db.inspection_roots(root_id).map_err(|e| McpError::invalid_params(e, None))?;
+    template_from_db_in(db, None, root_id, None, object_type, object_name, template_name)
+}
+
+pub(crate) fn template_from_db_in(
+    db: &ide::RootDatabaseImpl,
+    workspace_roots: Option<&bsl_search::WorkspaceRoots>,
+    root_id: Option<&str>,
+    exact_path: Option<&std::path::Path>,
+    object_type: &str,
+    object_name: Option<&str>,
+    template_name: Option<&str>,
+) -> Result<CallToolResult, McpError> {
+    let mut roots = db
+        .inspection_roots_resolved(root_id, exact_path)
+        .map_err(|e| McpError::invalid_params(e, None))?;
+    disk_probe::disambiguate_inspection_roots(db, workspace_roots, &mut roots);
     let container = container(object_type, object_name, false)?;
     let Some(name) = template_name else {
         return Ok(listing(db, &roots, &container, "templates"));
@@ -442,13 +474,27 @@ pub fn template_from_db(
     ))
 }
 
+#[cfg(test)]
 pub fn role_from_db(
     db: &ide::RootDatabaseImpl,
     root_id: Option<&str>,
     name: &str,
 ) -> Result<CallToolResult, McpError> {
+    role_from_db_in(db, None, root_id, None, name)
+}
+
+pub(crate) fn role_from_db_in(
+    db: &ide::RootDatabaseImpl,
+    workspace_roots: Option<&bsl_search::WorkspaceRoots>,
+    root_id: Option<&str>,
+    exact_path: Option<&std::path::Path>,
+    name: &str,
+) -> Result<CallToolResult, McpError> {
     segment(name)?;
-    let roots = db.inspection_roots(root_id).map_err(|e| McpError::invalid_params(e, None))?;
+    let mut roots = db
+        .inspection_roots_resolved(root_id, exact_path)
+        .map_err(|e| McpError::invalid_params(e, None))?;
+    disk_probe::disambiguate_inspection_roots(db, workspace_roots, &mut roots);
     let selected =
         roots.last().ok_or_else(|| McpError::invalid_params("No metadata roots", None))?;
     let (label, root) = selected;

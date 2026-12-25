@@ -1149,13 +1149,22 @@ fn object_card(
     for ts in &obj.tabular_sections {
         members.push(SymbolMember::metadata(ts.name(), "ТабличнаяЧасть", "tabular_section", None));
     }
-    card.signature = Some(format!(
-        "{}.{} — {} реквизит(ов), {} табличн. част(и)",
-        mdo_type.russian_name(),
-        obj.name,
-        obj.attributes.len(),
-        obj.tabular_sections.len()
-    ));
+    if mdo_type == MdoType::Constant {
+        let constant_ty = register_member_type(obj.constant_type.as_ref(), "");
+        card.return_type = constant_ty.clone();
+        card.signature = Some(match constant_ty {
+            Some(ty) => format!("{}.{}: {ty}", mdo_type.russian_name(), obj.name),
+            None => format!("{}.{}", mdo_type.russian_name(), obj.name),
+        });
+    } else {
+        card.signature = Some(format!(
+            "{}.{} — {} реквизит(ов), {} табличн. част(и)",
+            mdo_type.russian_name(),
+            obj.name,
+            obj.attributes.len(),
+            obj.tabular_sections.len()
+        ));
+    }
     card.members = members;
     Some(card)
 }

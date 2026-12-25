@@ -336,6 +336,23 @@ pub(super) fn source_metadata_object_response(
             );
         }
     }
+    if object.mdo_type == MdoType::Constant {
+        match &object.constant_type {
+            Some(ty) => {
+                let mut unresolved = Vec::new();
+                collect_type_reasons(ty, "/object/constant_type", &mut unresolved);
+                reasons.extend(
+                    unresolved.into_iter().map(|(path, code)| json!({"code":code,"path":path})),
+                );
+            }
+            None => {
+                reasons.push(json!({
+                    "code": "property_unavailable",
+                    "path": "/object/constant_type",
+                }));
+            }
+        }
+    }
     if let Some(ty) = &object.read_properties.characteristic_value_type {
         let mut unresolved = Vec::new();
         collect_type_reasons(
@@ -345,11 +362,11 @@ pub(super) fn source_metadata_object_response(
         );
         reasons.extend(unresolved.into_iter().map(|(path, code)| json!({"code":code,"path":path})));
     }
-    Ok(source_card(
-        format_metadata_object_structure(object, object.mdo_type),
-        json!({"name":object.name,"mdo_type":object.mdo_type,"uuid":object.uuid,"object_belonging":object.object_belonging,"extended_configuration_object":object.extended_configuration_object,"read_properties":object.read_properties,"attributes":object.attributes,"tabular_sections":object.tabular_sections,"enum_values":object.enum_values,"predefined_items":object.predefined_items,"predefined_unread":object.predefined_unread}),
-        reasons,
-    ))
+    let mut payload = json!({"name":object.name,"mdo_type":object.mdo_type,"uuid":object.uuid,"object_belonging":object.object_belonging,"extended_configuration_object":object.extended_configuration_object,"read_properties":object.read_properties,"attributes":object.attributes,"tabular_sections":object.tabular_sections,"enum_values":object.enum_values,"predefined_items":object.predefined_items,"predefined_unread":object.predefined_unread});
+    if object.mdo_type == MdoType::Constant {
+        payload["constant_type"] = json!(object.constant_type);
+    }
+    Ok(source_card(format_metadata_object_structure(object, object.mdo_type), payload, reasons))
 }
 
 pub(super) fn source_register_response(
@@ -396,48 +413,6 @@ fn source_card(text: String, object: Value, reasons: Vec<Value>) -> CallToolResu
             "completeness":{"status":if reasons.is_empty() {"complete"} else {"partial"},"reasons":reasons},"truncated":false
         }),
     )
-}
-
-/// Enforce the combined wire budget. An omitted card stays explicitly unavailable.
-pub fn bound_source_response(
-    mut result: CallToolResult,
-    max_output_tokens: usize,
-) -> Result<CallToolResult, McpError> {
-    let ceiling = max_output_tokens.saturating_mul(4);
-    if live_result_payload_bytes(&result) <= ceiling {
-        return Ok(result);
-    }
-    if let Some(body) = result.structured_content.as_mut() {
-        if let Some(object) = body.get("object") {
-            let identity = object.get("name").cloned().unwrap_or(Value::Null);
-            body["object"] = Value::Null;
-            body["name"] = identity;
-            body["completeness"] =
-                json!({"status":"partial","reasons":[{"code":"output_budget","path":"/object"}]});
-            body["truncated"] = json!(true);
-            result.content = vec![ContentBlock::text(
-                "Карточка не помещается в max_output_tokens; свойства не выданы. Увеличьте бюджет.",
-            )];
-        }
-    } else {
-        let mut text = String::new();
-        for content in &result.content {
-            if let Some(value) = content.as_text() {
-                text.push_str(&value.text);
-            }
-        }
-        crate::tools::response::truncate_text_to_budget(
-            &mut text,
-            max_output_tokens / 2,
-            "\n-- усечено под max_output_tokens --",
-        );
-        result.content = vec![ContentBlock::text(text)];
-    }
-    if live_result_payload_bytes(&result) <= ceiling {
-        Ok(result)
-    } else {
-        Err(metadata_budget_error(live_result_payload_bytes(&result)))
-    }
 }
 
 pub(super) fn is_scheduled_job(raw: &str) -> bool {
@@ -959,7 +934,7 @@ mod tests {
     }
 
     #[test]
-    fn source_card_budget_omits_details_explicitly_and_preserves_valid_json() {
+    fn source_card_budget_trims_progressively_and_omits_only_when_too_small() {
         let mut object = bsl_metadata::MetadataObject::new(MdoType::Catalog, "Catalog");
         for index in 0..100 {
             object.attributes.push(bsl_metadata::Attribute {
@@ -968,14 +943,30 @@ mod tests {
                 attr_type: bsl_metadata::AttributeType::Boolean,
             });
         }
-        let response =
-            bound_source_response(source_metadata_object_response(&object).unwrap(), 300).unwrap();
-        assert!(live_result_payload_bytes(&response) <= 1200);
-        let body = response.structured_content.unwrap();
+        // Moderate budget: keeps a usable prefix of attributes with remaining count and required budget.
+        let trimmed =
+            bound_source_response(source_metadata_object_response(&object).unwrap(), 600).unwrap();
+        assert!(live_result_payload_bytes(&trimmed) <= 2400);
+        let trimmed_body = trimmed.structured_content.as_ref().unwrap();
+        assert_eq!(trimmed_body["truncated"], true);
+        assert!(trimmed_body["object"].is_object(), "partial card must remain structured");
+        let kept_attrs = trimmed_body["object"]["attributes"].as_array().unwrap().len();
+        assert!(kept_attrs > 0 && kept_attrs < 100, "kept_attrs={kept_attrs}");
+        assert_eq!(trimmed_body["omitted_counts"]["attributes"]["total"], 100);
+        assert_eq!(trimmed_body["omitted_counts"]["attributes"]["shown"], kept_attrs);
+        assert_eq!(trimmed_body["omitted_counts"]["attributes"]["remaining"], 100 - kept_attrs);
+        assert!(trimmed_body["required_output_tokens"].as_u64().unwrap() > 600);
+
+        // Tiny budget (128 tokens = 512 bytes): falls back to explicit `object: null` with required budget.
+        let omitted =
+            bound_source_response(source_metadata_object_response(&object).unwrap(), 128).unwrap();
+        assert!(live_result_payload_bytes(&omitted) <= 512);
+        let body = omitted.structured_content.unwrap();
         assert_eq!(body["truncated"], true);
         assert_eq!(body["object"], Value::Null);
         assert_eq!(body["completeness"]["reasons"][0]["code"], "output_budget");
         assert_eq!(body["name"], "Catalog");
+        assert!(body["required_output_tokens"].as_u64().unwrap() > 128);
         assert!(
             bound_source_response(source_metadata_object_response(&object).unwrap(), 1).is_err()
         );
