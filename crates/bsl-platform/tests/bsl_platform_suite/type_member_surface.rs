@@ -241,11 +241,12 @@ fn served_with_curated_sections() -> PlatformData {
     ))
 }
 
-/// The curated entries themselves, on a corpus that carries the corrected
-/// property: the correction reaches it and the attestation of a type this
-/// corpus does not have is dropped rather than rejecting the load.
+/// The curated entries themselves, on a corpus that carries the range value: no
+/// correction marks it read-only (the platform accepts the write depending on the
+/// state of the cell) and the attestation of a type this corpus does not have is
+/// dropped rather than rejecting the load.
 #[test]
-fn the_curated_correction_reaches_a_corpus_that_carries_the_target() {
+fn the_curated_sections_leave_the_range_value_writable_on_a_corpus_that_carries_it() {
     let snapshot =
         PlatformSnapshot::from_corpus_json_with_overlays(&corpus(), &curated_new_sections())
             .unwrap();
@@ -254,7 +255,10 @@ fn the_curated_correction_reaches_a_corpus_that_carries_the_target() {
         .iter()
         .find(|p| p.id == 12748)
         .expect("the fixture property survives decoding");
-    assert!(value.is_readonly, "ОбластьЯчеекТабличногоДокумента.Значение is read-only at run time");
+    assert!(
+        !value.is_readonly,
+        "ОбластьЯчеекТабличногоДокумента.Значение stays writable as extracted"
+    );
     assert_eq!(value.name.as_str(), "Значение");
     let types: Vec<&str> = value.property_types.iter().map(|t| t.as_str()).collect();
     assert_eq!(types, ["Произвольный"], "an untouched property keeps its extracted types");
