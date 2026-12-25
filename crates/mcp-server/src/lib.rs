@@ -505,6 +505,7 @@ struct MetadataParams {
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct LegacySearchQueryParams {
     /// Free-text query.
     #[schemars(length(min = 1))]
@@ -519,6 +520,7 @@ struct LegacySearchQueryParams {
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct LegacySearchStatusParams {}
 
 #[derive(Deserialize, JsonSchema)]
@@ -661,6 +663,7 @@ where
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct SyntaxHelpByNameParams {
     /// Platform member name to look up, e.g. `СтрНайти` or a type method.
     name: String,

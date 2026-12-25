@@ -642,3 +642,154 @@ mod tests {
         "все пять форм видимы, а литерал под #[cfg(test)] исключён"
     );
 }
+
+/// Production-line budget for any non-test `.rs` file outside the ratchet allowlist.
+const DEFAULT_PROD_LINE_BUDGET: usize = 1_000;
+
+/// When an allowlisted file shrinks by more than this many lines below its recorded cap,
+/// the gate asks to lower the cap so the ratchet frontier actually moves down.
+const FILE_BUDGET_RATCHET_SLACK: usize = 100;
+
+/// Count lines in `source` whose byte span is not completely inside any `#[cfg(test)]`
+/// region, so inline unit-test modules never penalize a file's production budget.
+fn prod_line_count(source: &str, regions: &[(usize, usize)]) -> usize {
+    let mut count = 0;
+    let mut offset = 0;
+    for chunk in source.split_inclusive('\n') {
+        let end = offset + chunk.len();
+        let trimmed_end = chunk
+            .strip_suffix('\n')
+            .and_then(|s| s.strip_suffix('\r').or(Some(s)))
+            .map(|s| offset + s.len())
+            .unwrap_or(end);
+        let in_test = regions.iter().any(|&(rs, re)| offset >= rs && trimmed_end <= re);
+        if !in_test {
+            count += 1;
+        }
+        offset = end;
+    }
+    count
+}
+
+fn collect_prod_line_counts(root: &Path) -> BTreeMap<String, usize> {
+    let mut lexed = Vec::new();
+    let mut excluded_files: Vec<PathBuf> = Vec::new();
+    for file in scanned_files(root) {
+        if is_test_named(&file) {
+            continue;
+        }
+        let Ok(source) = fs::read_to_string(&file) else { continue };
+        let (_, masked) = lex(&source);
+        let regions = test_regions(&masked);
+        let dir = file.parent().unwrap();
+        let stem_dir = file.file_stem().map(|s| dir.join(s));
+        for name in test_module_names(&source, &masked, &regions) {
+            excluded_files.push(dir.join(format!("{name}.rs")));
+            excluded_files.push(dir.join(&name));
+            if let Some(stem_dir) = &stem_dir {
+                excluded_files.push(stem_dir.join(format!("{name}.rs")));
+                excluded_files.push(stem_dir.join(&name));
+            }
+        }
+        let prod_lines = prod_line_count(&source, &regions);
+        lexed.push((file, prod_lines));
+    }
+
+    let mut counts = BTreeMap::new();
+    for (file, prod_lines) in lexed {
+        if excluded_files.iter().any(|ex| file == *ex || file.starts_with(ex)) {
+            continue;
+        }
+        let rel = file.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+        counts.insert(rel, prod_lines);
+    }
+    counts
+}
+
+fn load_file_budget_allowlist(path: &Path) -> BTreeMap<String, usize> {
+    let text = fs::read_to_string(path).unwrap_or_default();
+    let mut rows = BTreeMap::new();
+    for line in text.lines() {
+        let line = line.trim_end();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split('\t');
+        let (Some(file), Some(cap)) = (parts.next(), parts.next()) else {
+            panic!("строка file_budget_allowlist не из двух колонок: {line:?}");
+        };
+        let cap: usize = cap.parse().unwrap_or_else(|_| panic!("не число: {line:?}"));
+        assert!(
+            rows.insert(file.to_string(), cap).is_none(),
+            "дубль в file_budget_allowlist: {file}"
+        );
+    }
+    rows
+}
+
+#[test]
+fn production_files_respect_size_budget_ratchet() {
+    let root = workspace_root();
+    let counts = collect_prod_line_counts(&root);
+    let allowlist_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/file_budget_allowlist.tsv");
+    let allowlist = load_file_budget_allowlist(&allowlist_path);
+
+    let mut over_default = Vec::new();
+    let mut over_cap = Vec::new();
+    let mut tighten = Vec::new();
+    for (file, &prod_lines) in &counts {
+        match allowlist.get(file) {
+            None if prod_lines > DEFAULT_PROD_LINE_BUDGET => {
+                over_default.push(format!(
+                    "{file}: {prod_lines} prod-строк (бюджет {DEFAULT_PROD_LINE_BUDGET}) — разбей на модули или вынеси подсистему"
+                ));
+            }
+            Some(&cap) if prod_lines > cap => {
+                over_cap.push(format!(
+                    "{file}: {prod_lines} prod-строк > потолка {cap} — монолит нельзя растить дальше"
+                ));
+            }
+            Some(&cap) if prod_lines <= DEFAULT_PROD_LINE_BUDGET => {
+                tighten.push(format!(
+                    "{file}: {prod_lines} <= {DEFAULT_PROD_LINE_BUDGET} (потолок {cap}) — удали строку из file_budget_allowlist.tsv"
+                ));
+            }
+            Some(&cap) if cap.saturating_sub(prod_lines) > FILE_BUDGET_RATCHET_SLACK => {
+                tighten.push(format!(
+                    "{file}: {prod_lines} prod-строк (потолок {cap}) — снизь потолок в file_budget_allowlist.tsv до {prod_lines}"
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    let stale: Vec<String> = allowlist
+        .keys()
+        .filter(|file| !counts.contains_key(*file))
+        .map(|file| format!("{file} — файл удалён или стал тестовым, удали строку из allowlist"))
+        .collect();
+
+    assert!(
+        over_default.is_empty() && over_cap.is_empty() && tighten.is_empty() && stale.is_empty(),
+        "гейт размера prod-файлов (ratchet) нарушен.\n\
+         \nНовые файлы сверх бюджета ({DEFAULT_PROD_LINE_BUDGET} prod-строк):\n{}\
+         \nРост файлов-монолитов выше потолка:\n{}\
+         \nПора затянуть храповик (обнови file_budget_allowlist.tsv):\n{}\
+         \nПротухшие строки allowlist:\n{}\n",
+        over_default.join("\n"),
+        over_cap.join("\n"),
+        tighten.join("\n"),
+        stale.join("\n"),
+    );
+}
+
+/// The file-budget gate must count production lines accurately and ignore `#[cfg(test)]`
+/// blocks, including inline `mod tests`.
+#[test]
+fn the_file_budget_scanner_counts_only_production_lines() {
+    let source = "pub fn a() {}\npub fn b() {}\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {\n        let x = 1;\n    }\n}\npub fn c() {}\n";
+    let (_, masked) = lex(source);
+    let regions = test_regions(&masked);
+    assert_eq!(prod_line_count(source, &regions), 3);
+}
