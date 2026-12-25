@@ -508,6 +508,20 @@ pub(crate) fn has_explicit_documented_return(
     materialise_signature(db, &method_symbol, db.map_key_types_enabled()).ret != db.unknown()
 }
 
+/// Whether a call's result may hold a value of no known type: the method's type comes from its
+/// body, and the body returns such a value on some path. Documentation that names the result
+/// decides the type on its own and keeps deciding, so a documented method is never open.
+pub(crate) fn result_open_from_body(db: &dyn HirDatabase, method_id: hir_def::MethodId) -> bool {
+    if has_explicit_documented_return(db, method_id) {
+        return false;
+    }
+    let method_input = hir_def::MethodIdInput::new(db, method_id);
+    if crate::doc_see::doc_see_signature_query(db, method_input).ret.is_some() {
+        return false;
+    }
+    crate::method_graph::method_result_open_query(db, method_input)
+}
+
 pub(crate) fn materialise_signature_enriched(
     db: &dyn HirDatabase,
     method_id: hir_def::MethodId,

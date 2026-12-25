@@ -76,6 +76,7 @@ mod infer_module_code;
 mod infer_new_arity;
 mod infer_new_expr;
 mod infer_new_for_method;
+mod infer_open_call_result;
 mod infer_path_lookup;
 mod infer_plural_managers;
 mod infer_query_text_dataflow;

@@ -233,6 +233,14 @@ struct ReachingDef {
     possible_write: bool,
 }
 
+/// A changed method's return under effective inference: its type, and whether its body may
+/// return a value of no known type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EffectiveReturn {
+    pub ty: TypeId,
+    pub open: bool,
+}
+
 /// The state of one [`InferenceContext::types_on_every_path`] query.
 ///
 /// A local read reached through several definitions is resolved once: copying a local
@@ -1327,7 +1335,7 @@ pub struct InferenceContext<'db> {
     /// body's (which `materialise_signature_enriched` would re-derive via the base-keyed
     /// `method_return_type_query`). `None` for ordinary modules and the first effective
     /// pass → byte-identical default behavior.
-    local_effective_returns: Option<Arc<FxHashMap<hir_def::MethodKey, TypeId>>>,
+    local_effective_returns: Option<Arc<FxHashMap<hir_def::MethodKey, EffectiveReturn>>>,
 
     /// Paired base module of a configuration-*extension* module, present only when
     /// inferring an extension module's OWN bodies under weaving (`&Вместо`/`&Перед`/
@@ -1373,6 +1381,11 @@ pub struct InferenceContext<'db> {
     reaching_defs_since_cancel: Cell<usize>,
 
     return_expr_ids: Vec<ExprId>,
+
+    /// The user methods a call resolved to, keyed by the call's callee expression. The type of
+    /// such a call is the declared one, or the union of the types the body returns; whether the
+    /// call may yield a value outside it is asked of the methods when a verdict needs it.
+    user_call_targets: FxHashMap<ExprId, Vec<hir_def::MethodId>>,
 
     var_types: FxHashMap<NormName, TypeId>,
 
@@ -2005,6 +2018,10 @@ pub struct BodyInferenceResult {
     pub reaching_defs_work_spent: usize,
 
     pub(crate) return_expr_ids: Vec<ExprId>,
+    /// Some value the method returns may have no known type. The return type cannot say so: an
+    /// unknown arm is absorbed by the concrete arms of the union, so the result typed as one
+    /// reference may still hold whatever that arm produced.
+    pub(crate) open_result: bool,
 }
 
 impl BodyInferenceResult {
@@ -2031,6 +2048,7 @@ impl BodyInferenceResult {
             reaching_defs_incomplete: false,
             reaching_defs_work_spent: 0,
             return_expr_ids: Vec::new(),
+            open_result: false,
         }
     }
 }
@@ -3090,6 +3108,7 @@ impl<'db> InferenceContext<'db> {
             checked_receivers: FxHashMap::default(),
             call_arg_bindings: Vec::new(),
             return_expr_ids: Vec::new(),
+            user_call_targets: FxHashMap::default(),
             body_env,
             checked_env: opts.checked_environments,
             in_uncompiled_branch: false,
@@ -3192,7 +3211,7 @@ impl<'db> InferenceContext<'db> {
     /// body's return. See [`Self::local_effective_returns`].
     pub fn set_local_effective_returns(
         &mut self,
-        returns: Arc<FxHashMap<hir_def::MethodKey, TypeId>>,
+        returns: Arc<FxHashMap<hir_def::MethodKey, EffectiveReturn>>,
     ) {
         self.local_effective_returns = Some(returns);
     }
@@ -3244,6 +3263,10 @@ impl<'db> InferenceContext<'db> {
     /// materialised by the base-keyed `resolve_*` paths (which re-derive the base body).
     /// The declaration's identity, rather than its compilation context, owns that return.
     fn effective_local_return(&self, method_id: hir_def::MethodId) -> Option<TypeId> {
+        self.effective_local_entry(method_id).map(|entry| entry.ty)
+    }
+
+    fn effective_local_entry(&self, method_id: hir_def::MethodId) -> Option<EffectiveReturn> {
         let local = self
             .local_symbols
             .as_ref()
@@ -3257,7 +3280,7 @@ impl<'db> InferenceContext<'db> {
             .as_ref()?
             .get(&method_id.local_id)
             .copied()
-            .filter(|ret| !self.is_unknown(*ret))
+            .filter(|entry| !self.is_unknown(entry.ty))
     }
 
     /// Lazily build both usage projections of the complete user global surface.
@@ -3473,6 +3496,8 @@ impl<'db> InferenceContext<'db> {
             })
             .collect::<Vec<_>>();
         let (method_id, signature) = signatures.first()?;
+        self.user_call_targets
+            .insert(callee, signatures.iter().map(|(method, _)| *method).collect());
         self.expr_types.insert(callee, self.db.unknown());
 
         // Two branches, and both must be served. The multi-variant one returns before any call
@@ -4635,6 +4660,7 @@ impl<'db> InferenceContext<'db> {
         let query_facts =
             if query_facts_incomplete { Default::default() } else { self.query_facts() };
         let local_writes = self.local_writes();
+        let open_result = self.returns_open_value();
         if self.global_exports.is_none()
             && self
                 .call_arg_bindings
@@ -4689,6 +4715,7 @@ impl<'db> InferenceContext<'db> {
             reaching_defs_incomplete,
             reaching_defs_work_spent,
             return_expr_ids: self.return_expr_ids,
+            open_result,
         }
     }
 
@@ -6224,6 +6251,97 @@ impl<'db> InferenceContext<'db> {
                         == GuardVerdict::Contradicted
             })
         })
+    }
+
+    /// Whether the call whose callee is `callee` may yield a value of no known type: some user
+    /// method it resolved to takes its type from its body, and the body returns such a value on
+    /// some path. The type of the call says nothing of that value, so a receiver read from it is
+    /// no closed receiver.
+    fn call_result_open(&self, callee: ExprId) -> bool {
+        self.user_call_targets
+            .get(&callee)
+            .is_some_and(|targets| targets.iter().any(|method| self.method_result_open(*method)))
+    }
+
+    fn method_result_open(&self, method_id: hir_def::MethodId) -> bool {
+        match self.effective_local_entry(method_id) {
+            Some(entry) => entry.open,
+            None => crate::method_resolution::result_open_from_body(self.db, method_id),
+        }
+    }
+
+    /// Whether the value of `expr` may be one of no known type, following the writes that reach
+    /// a local, a copy of one, a member or an element read from the value, and the arms of a
+    /// conditional expression.
+    ///
+    /// A call to a user method is as open as that method is, whatever type it has at the moment:
+    /// the answer for a recursive method must not rest on the provisional type of its own call.
+    /// With `untyped`, a value inference could not type counts as open too; without it only the
+    /// result of an open call does, which is what a verdict about a typed receiver needs.
+    fn value_may_be_open(&self, expr: ExprId, untyped: bool, seen: &mut FxHashSet<ExprId>) -> bool {
+        if let Expr::Call { callee, .. } = self.body.expr(expr) {
+            let callee = ExprId::from_idx(*callee);
+            if self.user_call_targets.contains_key(&callee) {
+                return self.call_result_open(callee);
+            }
+        }
+        if untyped && self.expr_types.get(&expr).is_none_or(|ty| self.is_unknown(*ty)) {
+            return true;
+        }
+        let opens = |idx: &hir_def::hir::ExprIdx, seen: &mut FxHashSet<ExprId>| {
+            self.value_may_be_open(ExprId::from_idx(*idx), untyped, seen)
+        };
+        match self.body.expr(expr) {
+            Expr::Field { base, .. } | Expr::Index { base, .. } => opens(base, seen),
+            Expr::MethodCall { receiver, .. } => opens(receiver, seen),
+            Expr::Call { callee, .. } => match self.body.expr_idx(*callee) {
+                Expr::Field { base, .. } => opens(base, seen),
+                _ => false,
+            },
+            Expr::Await { expr: inner } => opens(inner, seen),
+            Expr::Ternary { then_expr, else_expr, .. } => {
+                opens(then_expr, seen) || opens(else_expr, seen)
+            }
+            Expr::Path(name) => {
+                if self.reaching_defs_deferred
+                    || !self.body_writes_name(name, &name.as_str().fold_lower())
+                    || !seen.insert(expr)
+                {
+                    return false;
+                }
+                let Some(defs) = self.reaching_assignment_types(expr, name.as_str()) else {
+                    return false;
+                };
+                defs.iter().any(|def| match def.stmt.map(|stmt| self.body.stmt(stmt)) {
+                    Some(Stmt::Assign { value, .. }) => opens(value, seen),
+                    // A parameter or a declaration of no known type holds whatever the caller or
+                    // the initializer gave; one that never got a value holds `Неопределено`.
+                    _ => {
+                        untyped
+                            && (def.possible_write
+                                || (def.binding.is_some()
+                                    && def.ty.is_none_or(|ty| self.is_unknown(ty))))
+                    }
+                })
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether this method may return a value of no known type: its return type is the union of
+    /// the types it returns that are known, and says nothing of the others.
+    fn returns_open_value(&self) -> bool {
+        self.return_expr_ids
+            .iter()
+            .any(|expr| self.value_may_be_open(*expr, true, &mut FxHashSet::default()))
+    }
+
+    /// Whether the receiver of a verdict may hold the result of a call that is open. Such a
+    /// receiver has the type of the values the call is known to give and may be anything else.
+    fn receiver_may_hold_open_result(&self, receiver: ExprId) -> bool {
+        !self.user_call_targets.is_empty()
+            && !self.checked_receivers.contains_key(&receiver)
+            && self.value_may_be_open(receiver, false, &mut FxHashSet::default())
     }
 
     /// True when `receiver_expr` holds a metadata description with a closed member list on
@@ -8065,6 +8183,7 @@ impl<'db> InferenceContext<'db> {
                             || closed_attribute_collection
                             || closed_ordinary_controls
                             || closed_managed_items)
+                        && !self.receiver_may_hold_open_result(base_id)
                     {
                         self.push_inference_diagnostic(InferenceDiagnostic::UnresolvedField {
                             expr: expr_id,
@@ -9263,6 +9382,7 @@ impl<'db> InferenceContext<'db> {
                         );
                     }
                     self.expr_types.insert(callee, self.db.unknown());
+                    self.user_call_targets.insert(callee, vec![resolution.method_id]);
                     let return_ty =
                         self.effective_local_return(resolution.method_id).unwrap_or_else(|| {
                             self.documented_return(resolution.method_id, resolution.return_type)
@@ -9402,7 +9522,8 @@ impl<'db> InferenceContext<'db> {
                             base_id,
                             receiver_ty,
                             &method_name,
-                        ) || self.branch_guard_rules_out_every_reaching_def(base_id))
+                        ) || self.branch_guard_rules_out_every_reaching_def(base_id)
+                            || self.receiver_may_hold_open_result(base_id))
                     {
                         // Inference is sequential, so at this use the variable
                         // carries the type of its textually-last assignment even
@@ -10276,6 +10397,7 @@ impl<'db> InferenceContext<'db> {
         // body's return over the base-keyed query, so inserted code that consumes
         // a changed sibling's result types correctly.
         let effective_ret = self.effective_local_return(method.id);
+        self.user_call_targets.insert(callee, vec![method.id]);
         let sig =
             crate::method_resolution::materialise_signature_enriched(self.db, method.id, &method);
         let return_ty = effective_ret.unwrap_or_else(|| self.documented_return(method.id, sig.ret));
@@ -10444,6 +10566,7 @@ impl<'db> InferenceContext<'db> {
                             self.db,
                             resolution.method_id,
                         ));
+                let mut named_by_argument = false;
                 if uninformative_return
                     && !self.body.is_torn_expression(call_expr)
                     && !args.iter().any(|&arg| self.body.is_torn_expression(arg))
@@ -10454,7 +10577,13 @@ impl<'db> InferenceContext<'db> {
                 {
                     if let Some(ty) = self.common_module_type_from_args(args) {
                         return_ty = ty;
+                        named_by_argument = true;
                     }
+                }
+                // A module named by its argument is a known value, whatever the accessor's body
+                // returns on its other paths.
+                if !named_by_argument {
+                    self.user_call_targets.insert(call_expr, vec![resolution.method_id]);
                 }
                 let Ok(candidates) = crate::user_call_candidates::for_resolved_method(
                     self.db,
@@ -11371,7 +11500,7 @@ pub fn effective_changed_methods<'db>(
 pub fn effective_method_returns<'db>(
     db: &'db dyn HirDatabase,
     eid: EffectiveModuleId<'db>,
-) -> Arc<FxHashMap<hir_def::MethodKey, TypeId>> {
+) -> Arc<FxHashMap<hir_def::MethodKey, EffectiveReturn>> {
     effective_method_returns_with_query_facts(db, eid, false, 0)
 }
 
@@ -11380,7 +11509,7 @@ fn effective_method_returns_with_query_facts<'db>(
     eid: EffectiveModuleId<'db>,
     defer_query_facts: bool,
     work_limit: usize,
-) -> Arc<FxHashMap<hir_def::MethodKey, TypeId>> {
+) -> Arc<FxHashMap<hir_def::MethodKey, EffectiveReturn>> {
     effective_method_returns_and_incompleteness(db, eid, defer_query_facts, work_limit).0
 }
 
@@ -11389,7 +11518,7 @@ fn effective_method_returns_and_incompleteness<'db>(
     eid: EffectiveModuleId<'db>,
     defer_query_facts: bool,
     work_limit: usize,
-) -> (Arc<FxHashMap<hir_def::MethodKey, TypeId>>, bool, usize) {
+) -> (Arc<FxHashMap<hir_def::MethodKey, EffectiveReturn>>, bool, usize) {
     let base_file = eid.base_file(db);
     let ext_file = eid.ext_file(db);
     let bodies = hir_def::effective_module::module_bodies_effective(db, eid);
@@ -11420,9 +11549,9 @@ fn effective_method_returns_and_incompleteness<'db>(
         incomplete |= result.reaching_defs_incomplete;
         spent = spent.saturating_add(result.reaching_defs_work_spent);
         remaining = remaining.saturating_sub(result.reaching_defs_work_spent);
-        let ret = body_return_type(db, &result);
-        if ret != db.unknown() {
-            returns.insert(local_id, ret);
+        let ty = body_return_type(db, &result);
+        if ty != db.unknown() {
+            returns.insert(local_id, EffectiveReturn { ty, open: result.open_result });
         }
     }
     (Arc::new(returns), incomplete, spent)
