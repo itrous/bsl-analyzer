@@ -1695,7 +1695,6 @@ impl McpServer {
 
         let action = p.action.clone();
         let filter = p.filter.clone();
-        let worktree = diag.worktree.is_some();
         let object_type = p.object_type.clone();
         let object_name = p.object_name.clone();
         let predefined_code = p.predefined_code.clone();
@@ -1723,13 +1722,12 @@ impl McpServer {
                             }
                             "tree" => {
                                 let (config, extensions) = tools::metadata::configs_from_db(db);
-                                tools::metadata::tree_for_view(
+                                tools::metadata::get_metadata_tree(
                                     db,
                                     &config,
                                     &extensions,
                                     filter.clone(),
                                     max_output_tokens,
-                                    worktree,
                                 )
                             }
                             "form" => tools::metadata::form_from_db(

@@ -42,6 +42,7 @@ pub const METHOD_KEYED_QUERY_FAMILIES: &[&str] = &[
     "method_body_query",
     "method_sdbl_hir_query",
     "method_return_type_query",
+    "method_result_open_query",
     "proc_signature_query",
     "doc_see_signature_query",
     "structure_param_keys_query",

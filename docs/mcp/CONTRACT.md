@@ -30,7 +30,7 @@ uri: bsl-analyzer://contract
 
 ```jsonc
 {
-  "contract_version": "3.9",
+  "contract_version": "3.10",
   "build_version": "0.2.80",
   "mcp": {
     "profiles": {
@@ -265,6 +265,10 @@ assert major == "3" and int(minor) >= 2
 
 `build_version` остаётся в документе, но для feature-detection он не нужен —
 именно ради этого и введена отдельная версия.
+
+В контракте `3.10` в CLI-поверхность команды `analyze` добавлен повторяемый флаг
+`--target <PATH>` для ограничения прогона диагностик выбранными файлами или каталогами
+в контексте метаданных всего проекта.
 
 В контракте `3.3` инструмент `search` публикует `outputSchema` версии `9` в workspace и `7` в reference:
 hits и `not_ready` используют `schema_version="8"` для `search_code` и `"6"` для справки, `status` обоих профилей —

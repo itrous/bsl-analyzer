@@ -539,7 +539,7 @@ impl Project {
             external_owners.push((resolved_ext, owner));
         }
         let mut candidates_cut = false;
-        let (specs, node_discovery_dirs) = Self::resolve_extension_specs(
+        let (specs, node_discovery_dirs, extra_external_added) = Self::resolve_extension_specs(
             &root,
             &config,
             &exclusions,
@@ -579,7 +579,10 @@ impl Project {
                 || if node.kind().is_external() {
                     let scoped_desc =
                         bsl_metadata::external_object::external_object_xml(node.path(), &scoped);
-                    if config.externals.is_some() {
+                    let is_extra_external = extra_external_added
+                        .as_deref()
+                        .is_some_and(|extra| extra == node.canonical_path());
+                    if config.externals.is_some() && !is_extra_external {
                         // Declared externals were classified against `RealFs`; if their original
                         // descriptor was excluded, drop the node rather than silently switching
                         // to another descriptor (e.g. an EDT `.mdo` of a different kind).
@@ -2178,7 +2181,7 @@ impl Project {
         root: &Path,
         config: &ProjectConfig,
     ) -> Result<Vec<(String, PathBuf)>, TopologyError> {
-        let (specs, _) = Self::resolve_extension_specs(
+        let (specs, _, _) = Self::resolve_extension_specs(
             root,
             config,
             &ExcludedPaths::default(),
@@ -2211,7 +2214,7 @@ impl Project {
         external_discovery_rejections: &mut Vec<ExternalDiscoveryRejection>,
         external_owners: &[(PathBuf, ExternalConfigurationOwner)],
         project_default: Option<&Path>,
-    ) -> Result<(Vec<ExtensionNodeSpec>, NodeDiscoveryDirs), TopologyError> {
+    ) -> Result<(Vec<ExtensionNodeSpec>, NodeDiscoveryDirs, Option<PathBuf>), TopologyError> {
         let mut node_discovery_dirs = NodeDiscoveryDirs::new();
         enum Candidate {
             Legacy { path: PathBuf, extra_dirs: Vec<PathBuf>, respect_exclusions: bool },
@@ -2422,7 +2425,64 @@ impl Project {
                 &mut node_discovery_dirs,
             )?,
         }
-        Ok((specs, node_discovery_dirs))
+        let mut extra_external_added = None;
+        if let Some(extra_dir) = config.extra_external.as_deref() {
+            let scoped = bsl_metadata::ScopedFs::new(exclusions);
+            let (path, kind, object) =
+                classify_external_root(extra_dir, &scoped).map_err(|problem| {
+                    let name = extra_dir
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| extra_dir.display().to_string());
+                    external_problem_into_error(problem, name, extra_dir.to_path_buf())
+                })?;
+            let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if !seen.contains_key(&canonical) {
+                let name = extra_dir
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| object.clone());
+                let object_key = stdx::case::fold_lower_per_char(&object);
+                let existing_tree: &dyn bsl_conventions::DirTree =
+                    if config.externals.is_some() { &bsl_conventions::RealFs } else { &scoped };
+                for existing in specs.iter().filter(|spec| spec.kind == NodeKind::External(kind)) {
+                    if let Ok((_, _, existing_object)) =
+                        classify_external_root(&existing.path, existing_tree)
+                    {
+                        if stdx::case::fold_lower_per_char(&existing_object) == object_key {
+                            return Err(TopologyError::ExternalObjectNameDuplicate {
+                                object: existing_object,
+                                first: existing.name.clone(),
+                                second: name,
+                            });
+                        }
+                    }
+                }
+                let mut dirs = vec![path.clone()];
+                if extra_dir != path {
+                    dirs.push(extra_dir.to_path_buf());
+                }
+                if let Some(desc_path) =
+                    bsl_metadata::external_object::external_object_xml(&path, &scoped)
+                {
+                    push_descriptor_ancestors(&mut dirs, &path, &desc_path);
+                }
+                node_discovery_dirs.insert(canonical.clone(), dirs);
+                extra_external_added = Some(canonical.clone());
+                specs.push(ExtensionNodeSpec {
+                    kind: NodeKind::External(kind),
+                    name,
+                    path,
+                    canonical_path: canonical,
+                    depends_on: None,
+                    structured: true,
+                    scope: None,
+                });
+            }
+        }
+        Ok((specs, node_discovery_dirs, extra_external_added))
     }
 
     fn declare_externals(
@@ -3675,6 +3735,17 @@ fn classify_external_root(
     bsl_metadata::external_object::classify_external_root_in(dir, tree, EXTERNAL_OBJECT_SCAN_CAP)
 }
 
+/// Classifies a directory as one external data processor or report export under the
+/// project's `[source].exclude` / `[source].exclude_globs` rules, using the same
+/// bounded read policy as project loading.
+pub fn classify_external_root_in_scope(
+    dir: &Path,
+    exclusions: &ExcludedPaths,
+) -> Result<(PathBuf, ExternalObjectKind, String), ExternalRootProblem> {
+    let scoped = bsl_metadata::ScopedFs::new(exclusions);
+    classify_external_root(dir, &scoped)
+}
+
 fn configuration_kind_in(root: &Path, tree: &dyn bsl_conventions::DirTree) -> ConfigurationKind {
     match bsl_metadata::source_layout::read_descriptor_settings_in(
         root,
@@ -3981,6 +4052,13 @@ pub struct ProjectConfig {
     #[serde(skip)]
     #[doc(hidden)]
     pub anchored_extension: Option<PathBuf>,
+
+    /// External object root attached by CLI (`analyze -s <epf_dir>`) alongside the
+    /// project's existing `[source].externals` declaration or auto-discovery, without
+    /// replacing auto-discovery or altering exclusion semantics of discovered roots.
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub extra_external: Option<PathBuf>,
 
     /// Parent files merged in through `extends` (TOML only), nearest first. Set by
     /// the loader; read it through [`Self::extends_chain`].
@@ -5872,6 +5950,7 @@ impl From<TomlConfig> for ProjectConfig {
             config_file_path: None,
             source_anchor: None,
             anchored_extension: None,
+            extra_external: None,
             extends_chain: Vec::new(),
             code_lens: toml.code_lens,
             formatting: toml.formatting,
@@ -12445,6 +12524,54 @@ externals = [
         assert!(
             mix_proj.external_roots_with_kind().is_empty(),
             "excluding declared external's Designer descriptor must drop the node instead of mismatching kind with B.mdo"
+        );
+    }
+
+    #[test]
+    fn extra_external_enforces_object_uniqueness_and_does_not_resurrect_excluded_declared_node() {
+        let dup_dir = stdx::test_temp::tempdir().unwrap();
+        let dup_root = dup_dir.path();
+        std::fs::create_dir_all(dup_root.join("src/cf")).unwrap();
+        std::fs::write(dup_root.join("src/cf/Configuration.xml"), "<Configuration/>").unwrap();
+        touch_external(dup_root, "src/epf/A", "Foo", "ExternalDataProcessor");
+        touch_external(dup_root, "managed/B", "FOO", "ExternalDataProcessor");
+        let dup_cfg = ProjectConfig {
+            configuration_root: Some("src/cf".into()),
+            externals: Some(vec![external("A", "src/epf/A")]),
+            extra_external: Some(dup_root.join("managed/B")),
+            ..ProjectConfig::default()
+        };
+        assert!(matches!(
+            Project::with_config(dup_root, dup_cfg),
+            Err(ProjectError::Topology(TopologyError::ExternalObjectNameDuplicate { .. }))
+        ));
+
+        let mix_dir = stdx::test_temp::tempdir().unwrap();
+        let mix_root = mix_dir.path();
+        std::fs::create_dir_all(mix_root.join("src/cf")).unwrap();
+        std::fs::write(mix_root.join("src/cf/Configuration.xml"), "<Configuration/>").unwrap();
+        touch_external(mix_root, "E", "P", "ExternalDataProcessor");
+        std::fs::create_dir_all(mix_root.join("E/ExternalReports/R")).unwrap();
+        std::fs::write(
+            mix_root.join("E/ExternalReports/R/R.mdo"),
+            r#"<mdclass:ExternalReport xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>R</name></mdclass:ExternalReport>"#,
+        )
+        .unwrap();
+        let mut mix_cfg = ProjectConfig {
+            configuration_root: Some("src/cf".into()),
+            externals: Some(vec![external("E", "E")]),
+            source_exclude_globs: vec!["E/P.xml".into()],
+            ..ProjectConfig::default()
+        };
+        assert!(Project::with_config(mix_root, mix_cfg.clone())
+            .unwrap()
+            .external_paths()
+            .is_empty());
+        mix_cfg.extra_external = Some(mix_root.join("E"));
+        let proj = Project::with_config(mix_root, mix_cfg).unwrap();
+        assert!(
+            proj.external_roots_with_kind().is_empty(),
+            "extra_external pointing to an already-declared excluded node must not resurrect it"
         );
     }
 }
