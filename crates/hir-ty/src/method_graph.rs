@@ -95,11 +95,11 @@ pub fn method_result_open_initial<'db>(
 pub fn method_result_open_cycle<'db>(
     _db: &'db dyn HirDatabase,
     _cycle: &salsa::Cycle,
-    _last_provisional: &bool,
+    last_provisional: &bool,
     value: bool,
     _method: MethodIdInput<'db>,
 ) -> bool {
-    value
+    *last_provisional || value
 }
 
 #[allow(

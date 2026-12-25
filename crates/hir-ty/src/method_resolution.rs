@@ -523,10 +523,9 @@ fn drop_missing_documented_objects(
 
 /// Whether documentation on `method_id` decides its return type on its own.
 ///
-/// A bare `Структура` delegates its closed key set to the body in [`materialise_signature_enriched`],
-/// and a documented return naming only metadata objects missing from the visible configuration is
-/// dropped by [`reconcile_documented_metadata_return`]; in both cases the body supplies the type,
-/// so the documentation does not close the result either.
+/// A documented return naming only metadata objects missing from the visible configuration is
+/// dropped by [`reconcile_documented_metadata_return`], leaving the body to supply the type; in
+/// that case the documentation does not close the result either.
 pub(crate) fn documented_return_decides(
     db: &dyn HirDatabase,
     method_id: hir_def::MethodId,
@@ -539,7 +538,7 @@ pub(crate) fn documented_return_decides(
         return false;
     };
     let ret = materialise_signature(db, &method_symbol, db.map_key_types_enabled()).ret;
-    if ret == db.unknown() || crate::lower::doc_structure::has_bare_untyped_structure(db, ret) {
+    if ret == db.unknown() {
         return false;
     }
     if mentions_metadata_ref(db, ret)
