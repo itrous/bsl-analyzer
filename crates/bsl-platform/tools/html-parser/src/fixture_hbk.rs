@@ -25,9 +25,11 @@ const ARRAY_PAGES: &[(&str, &str)] = &[
 
 const SHLANG_PAGES: &[(&str, &str)] = &[("struct_If.st", "fixture")];
 
-/// The analyzer applies its curated overlay to every corpus, and an overlay
-/// whose target is absent rejects the corpus. The archive therefore carries a
-/// page for every overlay target, generated from the overlay itself.
+/// The analyzer applies its curated overlay to every corpus: missing methods of
+/// a present type, property additions, and global `passing` overrides reject
+/// the corpus when their target is absent, and tests exercise the curated
+/// overrides. The archive therefore carries a page for every overlay target,
+/// generated from the overlay itself.
 const OVERLAYS: &str = include_str!("../../../data/platform_overlays.json");
 
 fn version_page(title: &str, version: Option<&str>, params: usize) -> String {

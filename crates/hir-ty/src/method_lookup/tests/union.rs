@@ -185,3 +185,17 @@ fn method_lookup_union_resolution_has_no_first_arm_winner() {
     assert_ne!(resolution.return_ty, candidate_returns[0]);
     assert_ne!(resolution.return_ty, candidate_returns[1]);
 }
+
+#[test]
+fn union_lookup_keeps_unknown_return_when_same_candidate_id_merges_named_and_nameless_refs() {
+    let db = InMemoryDb::new();
+    let recv = db.union(vec![
+        metadata_ref_id(&db, MetadataKind::CatalogRef, "Валюты"),
+        db.any_metadata_ref(bsl_metadata::MdoType::Catalog),
+    ]);
+    let info = lookup(&db, recv, &Name::new("ПолучитьОбъект"))
+        .expect("ПолучитьОбъект must resolve on CatalogRef union");
+    assert_eq!(info.return_ty, db.unknown());
+    let resolution = crate::call_resolution::resolve_candidates(&db, &info.candidates, &[]);
+    assert_eq!(resolution.return_ty, db.unknown());
+}

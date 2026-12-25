@@ -635,3 +635,23 @@ fn a_local_holding_a_collection_is_not_a_spelled_out_root() {
         redundant_three_level(&db, file_id)
     );
 }
+
+#[test]
+fn nullable_find_result_without_xml_metadata_does_not_report_unresolved_field() {
+    let fixture = r#"
+//- /Documents/ПКО/Ext/ManagerModule.bsl
+Процедура Метод() Экспорт
+КонецПроцедуры
+
+//- /test.bsl
+Процедура Тест()
+    Х = Документы.ПКО.НайтиПоНомеру("1").Дата;
+КонецПроцедуры
+"#;
+    let (db, file_id) = setup(fixture);
+    assert!(
+        unresolved_fields(&db, file_id).is_empty(),
+        "without XML metadata, fields of the document ref are open: {:?}",
+        unresolved_fields(&db, file_id)
+    );
+}

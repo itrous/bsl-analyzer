@@ -37,24 +37,63 @@ fn relevant_event_path(path: &Path) -> bool {
     }
 }
 
-/// notify's recursive watcher follows links. Register only the directories
-/// actually reachable from the pinned replacement descriptors.
-fn watch(control: &Arc<Control>, charge: &mut pool::Reservation) -> io::Result<RecommendedWatcher> {
+/// Per-directory watcher overhead accounted against the broker memory pool.
+/// On Windows, notify 9 allocates a 64 KiB `ReadDirectoryChangesW` buffer per watched
+/// directory in addition to the path and control structures.
+#[cfg(windows)]
+const WATCH_DIR_OVERHEAD_BYTES: usize = 65_536 + 1024;
+#[cfg(not(windows))]
+const WATCH_DIR_OVERHEAD_BYTES: usize = 1024;
+
+/// On macOS (FSEvents) and Windows (ReadDirectoryChangesW), a native recursive watch
+/// covers an entire subtree with a single OS root without following symlinks into other
+/// trees, avoiding the per-process FSEvents root limit (`RLIMIT_NOFILE / 12` in notify 9)
+/// and per-directory 64 KiB Windows buffers. On Linux (inotify), register each permitted
+/// directory non-recursively through the pinned replacement reader.
+const NATIVE_RECURSIVE_WATCH: bool = cfg!(any(target_os = "macos", windows));
+
+/// Checks only the raw event path (not the target of a leaf symlink) so events inside an
+/// excluded directory are ignored under native recursive watches while atomically replacing
+/// a non-excluded file with a symlink into an exclusion still reaches refresh and tombstones
+/// the previous file.
+fn path_excluded_in_worktree(control: &Control, path: &Path) -> bool {
+    let exclusions = control.view.project.source_exclusions();
+    if exclusions.is_excluded(path) {
+        return true;
+    }
+    control.view.replacements.iter().any(|root| {
+        root.relative_path(path).is_some_and(|rel| exclusions.is_excluded(&root.original.join(rel)))
+    })
+}
+
+/// Register only permitted directories reachable from the pinned replacement descriptors.
+///
+/// The reservation is held inside the event callback so pool accounting stays live until
+/// the watcher's background thread and in-flight buffers have actually stopped (including
+/// Windows' asynchronous `ReadDirectoryChangesWatcher::drop`).
+fn watch(control: &Arc<Control>, charge: pool::Reservation) -> io::Result<RecommendedWatcher> {
+    let reservation = Arc::new(Mutex::new(charge));
+    let hold_reservation = Arc::clone(&reservation);
     let sink = control.clone();
-    let mut watcher =
-        notify::recommended_watcher(move |event: notify::Result<notify::Event>| match event {
-            Ok(event) if event.need_rescan() || event.paths.is_empty() => sink.rescan(),
-            Ok(event) if matches!(event.kind, EventKind::Access(_)) => {}
-            Ok(event) => {
-                for path in event.paths {
-                    if relevant_event_path(&path) {
-                        sink.send(path);
+    let mut watcher = RecommendedWatcher::new(
+        move |event: notify::Result<notify::Event>| {
+            let _hold = &hold_reservation;
+            match event {
+                Ok(event) if event.need_rescan() || event.paths.is_empty() => sink.rescan(),
+                Ok(event) if matches!(event.kind, EventKind::Access(_)) => {}
+                Ok(event) => {
+                    for path in event.paths {
+                        if relevant_event_path(&path) && !path_excluded_in_worktree(&sink, &path) {
+                            sink.send(path);
+                        }
                     }
                 }
+                Err(_) => sink.rescan(),
             }
-            Err(_) => sink.rescan(),
-        })
-        .map_err(io::Error::other)?;
+        },
+        crate::change_hub::watcher_config(),
+    )
+    .map_err(io::Error::other)?;
     let mut bytes = 0usize;
     for root in &control.view.replacements {
         let exclusions = control.view.project.source_exclusions();
@@ -81,13 +120,21 @@ fn watch(control: &Arc<Control>, charge: &mut pool::Reservation) -> io::Result<R
             if !seen.insert(physical) {
                 continue;
             }
-            bytes = bytes.saturating_add(1024 + path.as_os_str().len() * 4);
-            charge.grow(bytes)?;
-            if let Err(error) = watcher.watch(&path, RecursiveMode::NonRecursive) {
+            let mode = if NATIVE_RECURSIVE_WATCH {
+                RecursiveMode::Recursive
+            } else {
+                RecursiveMode::NonRecursive
+            };
+            bytes = bytes.saturating_add(WATCH_DIR_OVERHEAD_BYTES + path.as_os_str().len() * 4);
+            lock_recover(&reservation).grow(bytes)?;
+            if let Err(error) = watcher.watch(&path, mode) {
                 if !path.try_exists()? {
                     continue;
                 }
                 return Err(io::Error::other(error));
+            }
+            if mode == RecursiveMode::Recursive {
+                continue;
             }
             let entries = match reader.read_dir(&path) {
                 Ok(entries) => entries,
@@ -100,14 +147,14 @@ fn watch(control: &Arc<Control>, charge: &mut pool::Reservation) -> io::Result<R
                     // Reserve the path while it is queued, before visiting a wide tree.
                     bytes = bytes
                         .saturating_add(size_of::<std::path::PathBuf>() + child.as_os_str().len());
-                    charge.grow(bytes)?;
+                    lock_recover(&reservation).grow(bytes)?;
                     pending.push(child);
                 }
             }
         }
         reader.validate_binding()?;
     }
-    charge.resize(bytes)?;
+    lock_recover(&reservation).resize(bytes)?;
     Ok(watcher)
 }
 
@@ -121,7 +168,7 @@ struct Builder<'a> {
     owner: SharedState,
     ticket: &'a mut Ticket,
     search: Option<WorktreeSearchSession>,
-    watcher: Option<(RecommendedWatcher, pool::Reservation)>,
+    watcher: Option<RecommendedWatcher>,
 }
 
 pub(super) fn run(
@@ -402,7 +449,7 @@ impl Builder<'_> {
         let pool = self.ticket.storage.pool.clone();
         let _permit = pool.acquire(cancelled)?;
         let (sequence, pending) = control.take_pending();
-        let full = pending.full;
+        let mut full = pending.full;
         let mut changed = pending.paths;
         self.ticket.opener.validate_binding()?;
         changed.sort();
@@ -424,8 +471,14 @@ impl Builder<'_> {
             || changed.iter().any(|path| path.is_dir())
             || missing_replaces_sources
         {
-            let mut charge = pool.reserve(0)?;
-            self.watcher = Some((watch(control, &mut charge)?, charge));
+            // Release the previous watcher before creating the replacement so FSEvents
+            // roots (capped at RLIMIT_NOFILE / 12 in notify 9) do not overlap; mark
+            // `full` so edits during the brief gap are refreshed below.
+            if self.watcher.take().is_some() {
+                full = true;
+            }
+            let charge = pool.reserve(0)?;
+            self.watcher = Some(watch(control, charge)?);
         }
         let (previous_base, previous, prior) = {
             let p = lock_recover(&control.published);

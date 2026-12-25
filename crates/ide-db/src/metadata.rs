@@ -3301,9 +3301,9 @@ pub(crate) struct SnapshotDirIndex {
     pub(crate) children: rustc_hash::FxHashMap<PathBuf, Vec<std::ffi::OsString>>,
     pub(crate) dirs: rustc_hash::FxHashSet<PathBuf>,
     binaries: rustc_hash::FxHashSet<PathBuf>,
-    /// Canonical target -> logical symlinked directory pairs (longest prefix first)
-    /// so modules registered under a physical canonical path still match metadata
-    /// files enrolled through a symlinked collection/root directory.
+    /// Canonical target -> logical symlinked directory or file pairs (longest prefix first)
+    /// so modules and metadata registered under a physical canonical path still match
+    /// entries enrolled through a symlinked directory or file.
     symlink_aliases: Vec<(PathBuf, PathBuf)>,
 }
 

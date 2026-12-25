@@ -4,6 +4,7 @@ use serde_json::json;
 
 fn base_data() -> Value {
     json!({
+        "types": [{"name": "ДокументDOM", "english_name": "DOMDocument"}],
         "methods": [
             {
                 "id": 1,
@@ -71,16 +72,38 @@ fn applies_curated_dom_append_child_override() {
 }
 
 #[test]
-fn rejects_missing_target_deterministically() {
+fn an_absent_type_leaves_an_older_corpus_unchanged() {
     let mut data = base_data();
+    let before = data.clone();
     let overlay = valid_overlay().replace("DOMDocument", "MissingDocument");
 
-    let error = apply_method_parameter_overlays(&mut data, &overlay).unwrap_err();
+    apply_method_parameter_overlays(&mut data, &overlay).unwrap();
 
-    assert_eq!(
-        error.to_string(),
-        "overlay target MissingDocument.AppendChild is missing or ambiguous"
-    );
+    assert_eq!(data, before);
+}
+
+#[test]
+fn applies_override_when_corpus_type_casing_differs() {
+    let mut data = base_data();
+    data["types"][0]["english_name"] = json!("DomDocument");
+    data["methods"][0]["type_name"] = json!("DomDocument");
+
+    apply_method_parameter_overlays(&mut data, &valid_overlay()).unwrap();
+
+    assert!(data["methods"][0]["parameters"][0]["param_type"]
+        .as_str()
+        .unwrap()
+        .contains("ЭлементHTML"));
+}
+
+#[test]
+fn rejects_missing_method_of_a_present_type_deterministically() {
+    let mut data = base_data();
+    data["methods"] = json!([]);
+
+    let error = apply_method_parameter_overlays(&mut data, &valid_overlay()).unwrap_err();
+
+    assert_eq!(error.to_string(), "overlay target DOMDocument.AppendChild is missing or ambiguous");
 }
 
 #[test]

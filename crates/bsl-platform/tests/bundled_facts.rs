@@ -1264,6 +1264,28 @@ fn every_readonly_correction_changes_a_built_in_property_or_is_listed_for_the_he
     }
 }
 
+/// Every method parameter override must name one method of the built-in facts: an
+/// override of an absent type is skipped at load time (older corpora lack newer
+/// types), so a misspelt or stale entry would otherwise go unnoticed.
+#[test]
+fn every_method_parameter_override_names_a_built_in_method() {
+    let overlays: Value =
+        serde_json::from_str(include_str!("../data/platform_overlays.json")).unwrap();
+    let facts: Value = serde_json::from_str(FACTS).unwrap();
+    let methods = facts["methods"].as_array().unwrap();
+    for entry in overlays["method_parameter_overrides"].as_array().unwrap() {
+        let named = methods
+            .iter()
+            .filter(|method| {
+                method["type_name"] == entry["canonical_type"]
+                    && method["name"] == entry["russian_name"]
+                    && method["english_name"] == entry["english_name"]
+            })
+            .count();
+        assert_eq!(named, 1, "{}.{}", entry["canonical_type"], entry["english_name"]);
+    }
+}
+
 /// Every version correction must resolve to a record of the built-in facts that
 /// is served with the date the entry names: a correction of an absent target is
 /// skipped at load time, so a misspelt or stale entry would otherwise go unnoticed.

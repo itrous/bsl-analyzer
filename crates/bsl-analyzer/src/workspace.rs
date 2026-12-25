@@ -417,7 +417,7 @@ impl GlobalState {
         Ok(())
     }
 
-    fn configure_loader(&mut self) {
+    pub(crate) fn configure_loader(&mut self) {
         let (Some(root), Some(project)) = (&self.workspace_root, &self.project) else { return };
         self.vfs_progress_config_version += 1;
         // A config file inside an excluded directory is not watched either — with
@@ -1260,6 +1260,135 @@ impl GlobalState {
         true
     }
 
+    /// Whether any directory that [`Project`] read or listed to discover the active
+    /// source roots is temporarily unreadable with a non-`NotFound` error (e.g.
+    /// `EACCES` on `000` or `0111`). Used to avoid rebuilding `Project` and pruning
+    /// roots while discovery cannot read their containers, without inspecting unrelated
+    /// directories or unused declarations.
+    pub(crate) fn has_unreadable_source_root(&self) -> bool {
+        let Some(project) = &self.project else { return false };
+        let is_transient_dir_error = |err: &std::io::Error| {
+            !matches!(err.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory)
+        };
+        let unreadable_dir = |dir: &Path| match std::fs::metadata(dir) {
+            Ok(meta) => {
+                meta.is_dir()
+                    && std::fs::read_dir(dir).is_err_and(|err| is_transient_dir_error(&err))
+            }
+            Err(err) => is_transient_dir_error(&err),
+        };
+        project.discovery_dirs().iter().any(|dir| unreadable_dir(dir))
+    }
+
+    /// Reconcile deletions that happened during an unobserved loader window: tombstone
+    /// every closed file in `SourceRoot` that is provably absent (`ErrorKind::NotFound`,
+    /// ignoring transient errors such as `PermissionDenied`), and invalidate stale request
+    /// origins for any open document whose backing file disappeared while preserving its
+    /// authoritative editor buffer.
+    pub(crate) fn prune_missing_closed_files(&mut self) -> bool {
+        use base_db::{SourceDatabase, SourceRootId};
+
+        let open_missing: Vec<_> = self
+            .mem_docs
+            .uris()
+            .into_iter()
+            .filter(|uri| {
+                uri.to_file_path().ok().is_some_and(|path| {
+                    std::fs::metadata(&path)
+                        .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+                })
+            })
+            .collect();
+        for uri in &open_missing {
+            self.mem_docs.invalidate_identity(uri);
+        }
+
+        let preserve_missing = |file_id: FileId, path: &Path| {
+            self.pending_closed_rekeys
+                .iter()
+                .any(|(id, pending, preserve)| *preserve && (*id == file_id || pending == path))
+        };
+
+        let mut missing: Vec<(FileId, VfsPath)> = Vec::new();
+        let mut seen: HashSet<FileId> = HashSet::new();
+        {
+            let db = self.analysis_host.raw_database();
+            let source_root = db.source_root_input(SourceRootId(0)).root(db);
+            let file_set = source_root.file_set();
+            for file_id in file_set.iter() {
+                if self.open_files.contains(&file_id) || !seen.insert(file_id) {
+                    continue;
+                }
+                let Some(vfs_path) = file_set.path_for_file(&file_id) else { continue };
+                if self.is_open_document_path(vfs_path.as_path(), vfs_path)
+                    || preserve_missing(file_id, vfs_path.as_path())
+                {
+                    continue;
+                }
+                if std::fs::metadata(vfs_path.as_path())
+                    .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+                {
+                    missing.push((file_id, vfs_path.clone()));
+                }
+            }
+        }
+        {
+            let vfs = self.vfs.read();
+            for raw_id in 0..vfs.num_file_ids() {
+                let file_id = FileId(raw_id);
+                if self.open_files.contains(&file_id)
+                    || !vfs.exists(file_id)
+                    || !seen.insert(file_id)
+                {
+                    continue;
+                }
+                let vfs_path = vfs.file_path(file_id);
+                if self.is_open_document_path(vfs_path.as_path(), vfs_path)
+                    || preserve_missing(file_id, vfs_path.as_path())
+                {
+                    continue;
+                }
+                if std::fs::metadata(vfs_path.as_path())
+                    .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+                {
+                    missing.push((file_id, vfs_path.clone()));
+                }
+            }
+        }
+
+        if missing.is_empty() {
+            return !open_missing.is_empty();
+        }
+
+        let mut direct_removals: Vec<ide_host_core::SourceBatchChange> = Vec::new();
+        {
+            let mut vfs = self.vfs.write();
+            for (file_id, vfs_path) in &missing {
+                if vfs.exists(*file_id) {
+                    vfs.set_file_contents(vfs_path.clone(), None);
+                } else {
+                    direct_removals
+                        .push(ide_host_core::SourceBatchChange::Remove { file_id: *file_id });
+                }
+            }
+        }
+
+        self.analysis_host.request_cancellation();
+        if !direct_removals.is_empty() {
+            ide_host_core::apply_source_batch(
+                self.analysis_host.raw_database_mut(),
+                SourceRootId(0),
+                direct_removals,
+            );
+        }
+        self.analysis_host
+            .raw_database_mut()
+            .bump_config_for_paths(missing.iter().map(|(_, p)| p.as_path()));
+        self.supersede_call_hierarchy_index(SourceRootId(0));
+        self.process_changes(false);
+        true
+    }
+
     /// Whether `path` is a parent config the workspace config inherits through
     /// `extends`, under any spelling of its directory.
     pub(crate) fn is_config_extends_path(&self, path: &Path) -> bool {
@@ -1274,6 +1403,15 @@ impl GlobalState {
         let Some(root) = self.workspace_root.clone() else {
             return false;
         };
+        if self.has_unreadable_source_root() {
+            // Keep the pending reload so a config edit (such as `extensions = []`) that
+            // arrived while a container was transiently unreadable still takes effect once
+            // access returns.
+            self.pending_paused_config_reload = true;
+            return false;
+        }
+        self.pending_paused_config_reload = false;
+        self.config_reload_attempts += 1;
         tracing::info!("reloading project config");
         if let Err(e) = self.set_workspace_root(root) {
             // Keep serving the last valid project; the config edit that broke
@@ -1362,6 +1500,9 @@ impl GlobalState {
         let Some(project) = self.project.as_ref() else {
             return false;
         };
+        if self.has_unreadable_source_root() {
+            return false;
+        }
         let live = compute_root_layout_signature(self.workspace_root.as_deref(), project);
         if live != self.root_layout_signature {
             return true;
@@ -2957,11 +3098,13 @@ mod compatibility_mode_tests {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             let mut saw_finished = false;
             while std::time::Instant::now() < deadline {
-                let Ok(msg) =
-                    state.loader_receiver.recv_timeout(std::time::Duration::from_millis(200))
-                else {
-                    break;
-                };
+                let msg =
+                    match state.loader_receiver.recv_timeout(std::time::Duration::from_millis(200))
+                    {
+                        Ok(msg) => msg,
+                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+                        Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                    };
                 if matches!(
                     msg,
                     vfs::loader::Message::Progress {

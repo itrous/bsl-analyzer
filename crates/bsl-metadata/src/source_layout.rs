@@ -30,7 +30,7 @@ fn designer_descriptor_in(root: &Path, tree: &dyn DirTree) -> Option<PathBuf> {
         .filter(|path| tree.kind_of(path) == Some(EntryKind::File))
 }
 
-fn edt_descriptor_in(root: &Path, tree: &dyn DirTree) -> Option<PathBuf> {
+pub fn edt_descriptor_in(root: &Path, tree: &dyn DirTree) -> Option<PathBuf> {
     resolve_stored_chain_ci_in(
         tree,
         root,
