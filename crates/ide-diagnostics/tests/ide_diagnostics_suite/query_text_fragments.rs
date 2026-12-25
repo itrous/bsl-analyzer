@@ -163,6 +163,26 @@ fn a_literal_concatenated_with_a_run_time_value_is_a_piece() {
     );
 }
 
+/// An optional join of the data composition is assembled from pieces like the rest of the
+/// query, and a text that is never completed says no more about its braces than one that is.
+#[test]
+fn a_piece_of_an_optional_join_is_not_reported() {
+    for piece in [
+        "{ЛЕВОЕ СОЕДИНЕНИЕ ",
+        "{ЛЕВОЕ СОЕДИНЕНИЕ РегистрСведений.",
+        "{ЛЕВОЕ СОЕДИНЕНИЕ Справочник.Валюты КАК Вал",
+        "{ЛЕВОЕ СОЕДИНЕНИЕ Справочник.Валюты КАК Вал ПО",
+        "{ЛЕВОЕ СОЕДИНЕНИЕ Справочник.Валюты КАК Вал ПО Вал.Ссылка = ",
+        "{ЛЕВОЕ СОЕДИНЕНИЕ Справочник.Валюты КАК Вал ПО Вал.Ссылка = Т.Ссылка",
+        "{ЛЕВОЕ СОЕДИНЕНИЕ РегистрСведений.Курсы КАК К ПО К.Объект ССЫЛКА Документ.",
+        "{ЛЕВОЕ СОЕДИНЕНИЕ (ВЫБРАТЬ Вал.Ссылка ИЗ ",
+    ] {
+        let text = format!("\"ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Валюты КАК Т {piece}\"");
+        assert_silent(&format!("\tВозврат Новый Запрос({text} + Имя + \"}}\");"));
+        assert_silent(&format!("\tВозврат Новый Запрос({text});"));
+    }
+}
+
 #[test]
 fn a_text_completed_by_a_later_concatenation_is_a_piece() {
     assert_silent(

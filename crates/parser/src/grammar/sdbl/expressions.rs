@@ -703,9 +703,7 @@ fn at_predicate_tail(p: &Parser, last: NodeKind) -> bool {
 
 /// One predicate tail after its left operand; `None` when the marker was abandoned.
 fn predicate_tail(p: &mut Parser, m: Marker, chained: bool) -> Option<(CompletedMarker, NodeKind)> {
-    if p.at(T![KwNot]) {
-        p.bump();
-    }
+    let has_not = p.eat(T![KwNot]);
 
     if p.at(T![KwIn]) {
         p.bump();
@@ -776,6 +774,7 @@ fn predicate_tail(p: &mut Parser, m: Marker, chained: bool) -> Option<(Completed
         }
 
         if !p.at_keyword("NULL") {
+            p.fail_attempt();
             m.abandon(p);
             return None;
         }
@@ -791,6 +790,8 @@ fn predicate_tail(p: &mut Parser, m: Marker, chained: bool) -> Option<(Completed
         if !p.at(T![KwAnd]) {
             if chained && !p.has_error_since(checkpoint) {
                 p.error_custom_no_bump("ожидалось 'И' / 'AND' в выражении BETWEEN");
+            } else {
+                p.fail_attempt();
             }
             return Some((m.complete(p, NodeKind::SdblBetweenExpr), NodeKind::SdblBetweenExpr));
         }
@@ -827,6 +828,8 @@ fn predicate_tail(p: &mut Parser, m: Marker, chained: bool) -> Option<(Completed
                     // it is a fragment, is worse than not reporting it here.
                     if at_property_name(p) {
                         report_missing_name(p, "ожидалось имя объекта после '.'");
+                    } else {
+                        p.fail_attempt();
                     }
                     break;
                 }
@@ -848,6 +851,9 @@ fn predicate_tail(p: &mut Parser, m: Marker, chained: bool) -> Option<(Completed
         additive_expr(p);
         Some((m.complete(p, NodeKind::SdblComparisonExpr), NodeKind::SdblComparisonExpr))
     } else {
+        if has_not {
+            p.fail_attempt();
+        }
         m.abandon(p);
         None
     }
@@ -1097,6 +1103,7 @@ fn when_clause(p: &mut Parser) {
     expression(p);
 
     if !p.at_keyword("THEN") && !p.at_keyword("ТОГДА") {
+        p.fail_attempt();
         m.complete(p, NodeKind::SdblWhenClause);
         return;
     }

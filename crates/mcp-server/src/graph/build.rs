@@ -8505,6 +8505,88 @@ extensions = [
         assert!(qr.edges.iter().all(|e| e.kind == "query_ref"), "edges: {:?}", qr.edges);
     }
 
+    /// A query for the data composition writes an optional join in braces. It reads the joined
+    /// table all the same, so the method has the edges it has without the braces.
+    #[test]
+    fn a_table_joined_in_braces_is_read_like_one_joined_without_them() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
+        write_catalog(root, "Номенклатура", 1);
+        write_catalog_with_attributes(root, "Контрагенты", 2);
+        let query = |joined: &str| {
+            format!(
+                "\"ВЫБРАТЬ Н.Код ИЗ Справочник.Номенклатура КАК Н\n\
+                 |{joined}\""
+            )
+        };
+        let join = "ЛЕВОЕ СОЕДИНЕНИЕ Справочник.Контрагенты КАК К ПО К.ИНН = Н.Код";
+        write_common_module(
+            root,
+            "Альфа",
+            true,
+            &format!(
+                "Функция БезСкобок() Экспорт\nВозврат {};\nКонецФункции\n\
+                 Функция ВСкобках() Экспорт\nВозврат {};\nКонецФункции\n\
+                 Функция Незакрытая(Условие) Экспорт\nВозврат {} + Условие + \"}}\";\nКонецФункции\n\
+                 Функция БезСоединения() Экспорт\nВозврат {};\nКонецФункции\n",
+                query(join),
+                query(&format!("{{{join}}}")),
+                query(&format!("{{{join}")),
+                query(""),
+            ),
+        );
+
+        let out = graph_db_path(root);
+        fs::create_dir_all(out.parent().unwrap()).unwrap();
+        build_whole_graph(
+            root,
+            &out,
+            1,
+            &crate::graph_db::GraphMeta {
+                revision: 1,
+                fingerprint: crate::graph_db::GraphFp::default(),
+                files: 0,
+                built_at: "t".to_string(),
+                publication_id: "test-1".to_owned(),
+            },
+        )
+        .expect("graph database builds");
+        let gdb = GraphDb::open(&out).expect("graph database opens");
+        let reads = |method: &str| {
+            let answer = gdb
+                .neighbors(
+                    &ide::NeighborsParams {
+                        id: &format!("method/common/Альфа/{method}"),
+                        dir: ide::Direction::Out,
+                        depth: 1,
+                        max_nodes: 50,
+                        detail: ide::GraphDetail::Names,
+                        provenance_filter: Vec::new(),
+                        edge_kind_filter: vec!["query_ref".to_owned()],
+                        call_sites: false,
+                        max_call_sites: 0,
+                    },
+                    None,
+                )
+                .unwrap()
+                .unwrap();
+            let mut targets: Vec<_> = answer.edges.into_iter().filter_map(|edge| edge.to).collect();
+            targets.sort();
+            targets
+        };
+
+        let joined = [
+            "attribute/Catalog/Контрагенты/ИНН",
+            "mdo/Catalog/Контрагенты",
+            "mdo/Catalog/Номенклатура",
+        ];
+        assert_eq!(reads("БезСкобок"), joined);
+        assert_eq!(reads("ВСкобках"), joined);
+        assert_eq!(reads("Незакрытая"), joined);
+        assert_eq!(reads("БезСоединения"), ["mdo/Catalog/Номенклатура"]);
+    }
+
     /// `node(detail=bodies)` caps its source output at `max_output_tokens`: a tiny budget
     /// truncates the body and flags `budget_exhausted`, a generous budget leaves it whole.
     /// Every node a tool serves says WHERE it is, or why it cannot — silence would read as
