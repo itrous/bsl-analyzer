@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-from . import model as m, stands
+from . import model as m, rows, stands
 from .checks import guard
 from .effects import PRICE
 from .lab import Answer, Lab, clean, panicked
@@ -126,7 +126,11 @@ def one_case(lab: Lab, binary: Path, ws: Path, files: dict[str, str], c: Case, u
         clean = lab.child()
         try:
             ready(clean.start("dump", binary, stands.workspace(root, ws / f"cache_cln_{c.key}"), ws / f"cln_{c.key}_h"))
-            want_all = {title: norm(clean.call("dump", unit, args)) for unit, args, _, title in PROBES}
+            fresh = [clean.call("dump", unit, args) for unit, args, _, title in PROBES]
+            world = rows.World(("", {k: v for k, v in {**files, **c.files}.items() if v is not None}))  # оба ответа даёт одна программа: общую ошибку покажет только эталон
+            bad = [f"{a.tool}: {w}" for a in fresh if not busy(a) for w in rows.wrong(a, world)]
+            lab.add(f"incremental.{c.key}.строки", f"{c.title}: при построении с нуля лишних строк нет", not bad, area="index", table=G, cause="rows", expected="каждая строка из проекта, одна и заполнена", actual="\n".join(bad[:12]))
+            want_all = {title: norm(a) for a, (_, _, _, title) in zip(fresh, PROBES)}
             got_all: dict[str, str] = {}
             left, end = PROBES, time.monotonic() + 5  # сервер может ещё догонять правку, окно общее на все вопросы
             while left:
@@ -189,6 +193,8 @@ def restart(lab: Lab, binary: Path, ws: Path) -> None:
         lab.add("server.exit", "Клиент закрыл ввод: сервер завершается с кодом 0", code == 0, crash=crashed(code), area="tool", cause="server-down", expected="код 0", actual=f"код {code}")
         warm, got = answers(good, "r1", 90, lab.child())
         bad = differs(warm, got, want)
+        lies = [f"{a.tool}: {w}" for a in want if not busy(a) for w in rows.wrong(a, rows.worlds()["dump"])]
+        lab.add("restart.rows", "Первый запуск: лишних строк нет", not lies, area="index", table=G, cause="rows", expected="каждая строка из проекта, одна и заполнена", actual="\n".join(lies[:12]))
         lab.add("restart.same", "Повторный запуск с готовым кэшем: те же ответы", not bad, area="index", table=G, cause="restart-differs", call=bad and bad[0], expected="ответы совпадают с первым запуском", actual=bad[1] if bad else "")
         two, second = answers(good, "r2", 3, Lab(None, []))  # сам он готов не будет: кэш занят
         s, g = second[0], second[1]

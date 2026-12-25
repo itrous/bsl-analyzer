@@ -93,11 +93,11 @@ def unpack(blob: bytes, dest: Path) -> None:
 
 
 def get(version: str, cache: Path) -> tuple[Path, Path]:
-    """(программа, папка исходников) версии; второй раз берётся из cache."""
+    """(программа, папка исходников) версии; второй раз берётся из cache, если это та же сверенная программа."""
     base = cache / f"v{version}"
     name = asset()
-    binary = base / name
-    if not binary.is_file():
+    binary, mark = base / name, base / f"{name}.sha256"
+    if not (binary.is_file() and mark.is_file() and mark.read_bytes() == hashlib.sha256(binary.read_bytes()).hexdigest().encode()):
         want = checksums(version).get(name)
         if not want:
             raise Unavailable(f"К выпуску v{version} не приложен {name}. Выберите другую версию или соберите программу сами (--binary, --source).")
@@ -108,6 +108,7 @@ def get(version: str, cache: Path) -> tuple[Path, Path]:
             raise Unavailable(f"SHA-256 файла {name} не совпал с checksums.txt выпуска v{version}. Файл не сохранён.")
         base.mkdir(parents=True, exist_ok=True)
         binary.write_bytes(data)
+        mark.write_text(want, encoding="utf-8")
         if os.name != "nt":
             binary.chmod(binary.stat().st_mode | stat.S_IXUSR)
     src = base / "src"

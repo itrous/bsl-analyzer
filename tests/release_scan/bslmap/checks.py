@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-from . import effects as fx, model as m
+from . import effects as fx, model as m, rows
 from .bsltext import methods, regions
 from .effects import BASE, EFFECTS, ORDER, PRICE, SELECT, cands, codes, edges, flat, hits, ids, refs
 from .fake1c import FAULTS, PASSWORD
@@ -174,8 +174,8 @@ def kinds(lab: Lab) -> None:
     for en, k in m.KINDS.items():
         names = model_names(en)
         a = lab.call("dump", "metadata tree", {"filter": k.ru, "max_output_tokens": 50000})
-        got = set(re.findall(r"(?m)^\s*- (?:[\w.]+\.)?(\w+)", a.text))
-        lab.add(f"kind.{en}.дерево", f"{k.ru}: объекты есть в дереве", set(names) <= got, tool="metadata tree", param="filter", table=X, lang=k.ru, cause="tree-kinds", call=a, expected=", ".join(names))
+        bad = rows.strict(a)
+        lab.add(f"kind.{en}.дерево", f"{k.ru}: в дереве ровно эти объекты", a.ok and not bad, tool="metadata tree", param="filter", table=X, lang=k.ru, cause="tree-kinds", call=a, expected=", ".join(names), actual="\n".join(bad[:12]) + "\n\n" + a.short() if bad else "")
         a = lab.call("dump", "metadata object", {"object_type": k.ru, "object_name": names[0], "max_output_tokens": 50000})
         named = "не поддерживается" in a.text and "Виды с карточкой" in a.text
         lab.add(f"kind.{en}.карточка", f"{k.ru}: карточка объекта", (a.ok and names[0] in a.text.split("\n")[0]) or named, tool="metadata object", param="object_type", table=X, lang=k.ru, sev="major" if en in ("Constant", "CommonModule") else "minor", cause="card-kinds", call=a,
@@ -191,29 +191,18 @@ def kinds(lab: Lab) -> None:
             lab.add(f"kind.{en}.формы", f"{k.ru}: список форм", all(f in a.text for f in forms), tool="metadata form", param="object_type", table=F, lang=k.ru, cause="form-kinds", call=a, expected=", ".join(forms))
 
 
-def ru_types(types: Any) -> str:
-    """Тип реквизита так, как его пишет карточка."""
-    out = []
-    for t in [types] if isinstance(types, str) else types:
-        ref = re.fullmatch(r"cfg:(\w+)Ref\.(\w+)", t)
-        out.append(f"{m.KINDS[ref[1]].ru}.{ref[2]}" if ref else {m.STR: "Строка(50)", m.NUM: "Число(15, 2)", "xs:boolean": "Булево", "xs:dateTime": "ДатаВремя"}[t])
-    return out[0] if len(out) == 1 else ""
-
-
 def objects(lab: Lab) -> None:
     card = lambda kind, name, stand="dump", **kw: lab.call(stand, "metadata object", {"object_type": m.KINDS[kind].ru, "object_name": name, "max_output_tokens": 50000, **kw}, keep=True)  # noqa: E731
     kw: dict[str, Any] = {"tool": "metadata object", "table": X, "cause": "card-content"}
     for o in m.OBJECTS:
-        rows = [("Attribute", o.attrs), ("Dimension", o.dims), ("Resource", o.res)]
-        if not any(r for _, r in rows) and not o.tabs and not o.values:
+        parts = [("Attribute", o.attrs), ("Dimension", o.dims), ("Resource", o.res)]
+        if not any(r for _, r in parts) and not o.tabs and not o.values:
             continue
         a = card(o.kind, o.name)
         text = a.text
-        miss = [f"{n}: {ru_types(t)}" for _, r in rows for n, s, t in r if not re.search(rf"\| {n} \| {re.escape(ru_types(t))}", text)]
-        miss += [f"{tab}.{n}" for tab, r in o.tabs for n, s, t in r if tab not in text or not re.search(rf"\| {n} \| {re.escape(ru_types(t))}", text)]
-        miss += [n for n, _ in o.values if n not in text]
-        lab.add(f"card.{o.kind}.{o.name}", f"{o.ru}: реквизиты и типы", a.ok and o.ru in text and not miss, call=a, expected="все реквизиты, измерения, ресурсы, части и значения с типами", actual="нет: " + ", ".join(miss) + "\n\n" + a.short() if miss else "", **kw)
-        syn = [s for _, r in rows for n, s, t in r if s != n] + ([o.syn] if o.syn != o.name else [])
+        bad = rows.strict(a)
+        lab.add(f"card.{o.kind}.{o.name}", f"{o.ru}: реквизиты и типы", a.ok and o.ru in text and not bad, call=a, expected="ровно те реквизиты, измерения, ресурсы, части и значения, что в XML, с типами", actual="\n".join(bad[:12]) + "\n\n" + a.short() if bad else "", **kw)
+        syn = [s for _, r in parts for n, s, t in r if s != n] + ([o.syn] if o.syn != o.name else [])
         if syn:
             lab.add(f"card.{o.kind}.{o.name}.синонимы", f"{o.ru}: синонимы", all(s in text for s in syn), call=a, expected=", ".join(syn), **{**kw, "cause": "synonym-lost"})
     a = card("Constant", "ОсновнойСклад")
@@ -229,6 +218,13 @@ def objects(lab: Lab) -> None:
     lab.add("card.role", "Права роли и условие RLS", all(w in a.full() for w in ("Document.ЗаказПокупателя", "Read", "Delete", "ГДЕ Срочный")), call=a, expected="права Read и Delete, условие «ГДЕ Срочный»", **{**kw, "table": F})
     a = card("ExchangePlan", "Филиалы")
     lab.add("card.exchange_plan", "Состав плана обмена", all(w in a.full() for w in ("Catalog.Контрагенты", "Allow", "Deny")), call=a, expected="объекты и режим авторегистрации", **{**kw, "table": F})
+    extra = rows.EXTRA["ExchangePlan"]
+    shown = [n for n in sorted(extra) if f"| {n} |" in a.text or f'"{n}"' in a.full()]
+    lab.add("card.exchange_plan.standard", "В карточке плана обмена только его стандартные реквизиты", "| ЭтотУзел |" in a.text and not shown, call=a, expected="предопределённых данных у планов обмена нет, реквизитов " + ", ".join(sorted(extra)) + " тоже",
+            actual="лишние: " + ", ".join(shown) + "\n\n" + a.short() if shown else "", **kw)
+    a = lab.call("dump", "symbol_info", {"symbol": "ПланОбмена.Филиалы"})
+    names = [x.get("name") for x in a.data.get("members") or []]
+    lab.add("symbol.exchange_plan.standard", "symbol_info: у плана обмена только его стандартные реквизиты", "ЭтотУзел" in names and not extra & set(names), tool="symbol_info", table=X, cause="card-content", call=a, expected="без реквизитов " + ", ".join(sorted(extra)))
     a = card("ChartOfAccounts", "Хозрасчетный")
     lab.add("card.accounts", "Предопределённые счета", all(w in a.full() for w in ("Товары", "Касса", "Active")), call=a, expected="счета 41 и 50 с видом", **{**kw, "table": F})
     a = card("ScheduledJob", "ЗагрузкаКурсов")
@@ -300,7 +296,8 @@ def calls(lab: Lab) -> None:
         lab.add(f"calls.{name}.граф", f"Граф: {HOW[name]}", sites.get(name, 0) == n, tool="graph callers", table=G, cause="shadowed-name" if name.startswith("Одно") else "calls-graph", call=g, expected=f"мест вызова: {n}", actual=f"мест вызова: {sites.get(name, 0)}\n\n{g.short(700)}", **kw)
         lab.add(f"calls.{name}.ссылки", f"references: {HOW[name]}", found.get(name, 0) == n, tool="references", table="Модули BSL", cause="shadowed-name" if name.startswith("Одно") else "calls-references", call=r, expected=f"вхождений: {n}", actual=f"вхождений: {found.get(name, 0)}, total {r.data.get('total')}, полнота {r.data.get('freshness', {}).get('completeness', {}).get('status')}\n\n{r.short(600)}", **kw)
     u = lab.call("dump", "symbol_info", {"symbol": "Цены.Пересчитать"})
-    lab.add("usages.count", "usages.count равен числу мест в графе", (u.data.get("usages") or {}).get("count") == sum(sites.values()), tool="symbol_info", table=G, cause="calls-graph", call=u, expected=f"count {sum(sites.values())}")
+    count = sum(n for n, _ in CALLERS.values()) + sites.get("ОдноимённыйПараметр", 0)  # про лишний вызов говорит calls.ОдноимённыйПараметр
+    lab.add("usages.count", "usages.count равен числу вызовов", (u.data.get("usages") or {}).get("count") == count, tool="symbol_info", table=G, cause="calls-graph", call=u, expected=f"count {count}")
     a = lab.call("dump", "graph callers", {"id": "method/common/Цены/НикемНеВызывается"})
     lab.add("calls.none", "У невызываемого метода вызывающих нет", a.ok and not a.soft and "НикемНеВызывается" in a.text and not edges(a), tool="graph callers", table=G, cause="calls-graph", call=a, expected="пустой список")
     for cid, title, target, src, cause in (
@@ -530,8 +527,12 @@ def extension(lab: Lab) -> None:
     a = lab.call(s, "metadata form", ORDER)
     lab.add("ext.forms", "Форма расширения есть в списке", "др_Форма" in a.text, tool="metadata form", table="Расширения", sev="minor", cause="ext-tree", call=a, expected="др_Форма или пометка, что формы расширений не показаны")
     a = lab.call(s, "metadata form", {**ORDER, "form_name": "др_Форма", "root_id": "Доработки", "max_output_tokens": 50000})
-    kinds_ = [b.get("call_type") for b in (a.data.get("object", {}).get("form") or a.data.get("object") or {}).get("bindings", []) if b["event"] == "OnOpen"]
+    binds = (a.data.get("object", {}).get("form") or a.data.get("object") or {}).get("bindings", [])
+    kinds_ = [b.get("call_type") for b in binds if b["event"] == "OnOpen"]
     lab.add("ext.form_handlers", "Обработчики «до» и «после» показаны оба", sorted(map(str, kinds_)) == ["After", "Before"], tool="metadata form", table="Расширения", cause="form-content", call=a, expected="Before и After")
+    print_ = {b.get("call_type"): b.get("procedure") for b in binds if b.get("owner") == "др_Печать"}
+    lab.add("ext.form_command", "Обработчики команды «до» и «после» показаны оба", print_ == {"Before": "др_ПечатьПеред", "After": "др_ПечатьПосле"}, tool="metadata form", table="Расширения", cause="form-content", call=a, expected="Before → др_ПечатьПеред и After → др_ПечатьПосле",
+            actual=json.dumps(print_, ensure_ascii=False))
     a = lab.call(s, "symbol_info", {"symbol": "ОбщегоНазначения.ОкруглитьСумму"})
     lab.add("ext.weaving", "Перехватчик виден среди определений", {d["role"] for d in a.data.get("definitions", [])} == {"base", "instead"}, tool="symbol_info", table="Расширения", cause="ext-miss", call=a, expected="роли base и instead")
     a = lab.call(s, "graph callers", {"id": "method/common/ОбщегоНазначения/ОкруглитьСумму"})
@@ -549,6 +550,9 @@ def odd(lab: Lab) -> None:
         lab.add(f"layout.{name}", f"Модуль {name}: метод найден", any(h.get("symbol") == method for h in hits(a)), tool="search search_code", table=S, sev="minor" if name == "ДлиннаяСтрока" else "major", cause="search-long-line" if name == "ДлиннаяСтрока" else "search-miss", call=a, expected=method)
         a = lab.call("odd", "symbol_info", {"symbol": f"{name}.{method}"})
         lab.add(f"layout.{name}.сигнатура", f"Модуль {name}: сигнатура без лишних знаков", str(a.data.get("signature", "")).startswith("Функция " + method), tool="symbol_info", table="Модули BSL", sev="minor", cause="bom-signature", call=a, expected=f"Функция {method}(…)")
+        place = [(x.get("location") or {}).get("range") or {} for x in a.data.get("definitions") or []]
+        lab.add(f"layout.{name}.столбцы", f"Модуль {name}: место метода указывает на его имя", [(p.get("start_character"), p.get("end_character")) for p in place] == [(8, 8 + len(method))], tool="symbol_info", table="Модули BSL", sev="minor", cause="bom-signature", call=a,
+                expected=f"символы 8-{8 + len(method)} строки 0", actual=json.dumps(place, ensure_ascii=False))
     p = "CommonModules/Кодировка1251/Ext/Module.bsl"
     for unit, args in (("outline", {"path": p, "root_id": ""}), ("diagnostics file", {"path": p, "root_id": ""}), ("symbol_info", {"symbol": "Кодировка1251.МетодВ1251"}), ("references", {"symbol": "Кодировка1251.МетодВ1251"}), ("graph callers", {"id": "method/common/Кодировка1251/МетодВ1251"}), ("search search_code", {"query": "МетодВ1251"})):
         a = lab.call("odd", unit, args)

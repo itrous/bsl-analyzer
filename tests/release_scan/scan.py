@@ -27,7 +27,7 @@ from pathlib import Path
 if sys.version_info < (3, 9):
     sys.exit("Нужен Python 3.9 или новее.")
 
-from bslmap import checks, debugger, http_checks, index_checks, lsp, release, report, rules, selftest, stands, static_rust
+from bslmap import checks, debugger, http_checks, index_checks, lsp, release, report, rows, rules, selftest, stands, static_rust
 from bslmap.fake1c import Fake1C
 from bslmap.lab import Lab
 from bslmap.server import Server, remove
@@ -76,6 +76,7 @@ def scan(binary: Path, source: Path | None, version: str, keep: bool) -> dict:
             for j in jobs:
                 j.result()
         checks.guard(lab, checks.unchecked)
+        checks.guard(lab, rows.sweep)
         checks.guard(lab, selftest.run, binary, ws)
         if source:
             checks.guard(lab, lambda _: static.update(static_rust.run(lab, source)), area="source")

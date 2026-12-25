@@ -5,9 +5,11 @@ from __future__ import annotations
 import argparse
 import contextlib
 import copy
+import hashlib
 import http.client
 import io
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -15,13 +17,16 @@ import threading
 import time
 import unittest
 import urllib.error
+import urllib.parse
+from collections import Counter
 from pathlib import Path
 from typing import Any
 from unittest import mock
 
 import scan
-from bslmap import checks, debugger, http_checks, index_checks, lsp, release, report, rules
-from bslmap.effects import BASE
+from bslmap import checks, debugger, fake1c, http_checks, index_checks, lsp, model as m, release, report, rows, rules
+from bslmap.bsltext import methods
+from bslmap.effects import BASE, PRICE
 from bslmap.lab import Answer, Lab, fields, panicked
 from bslmap.server import Down, Server, clean_env
 
@@ -40,11 +45,11 @@ DEBUG = ("action", "auto_attach", "condition", "config_root", "direction", "expr
 CRASH = dict(status="fail", cause="scanner-crash", actual="AttributeError")
 
 
-def outcome(old: dict, *runs: dict) -> tuple[int, dict, str]:
+def outcome(old: dict | Exception | None, *runs: dict, keys: tuple[str, ...] = ()) -> tuple[int, dict, str]:
     """Весь путь scan.main без сервера: код, отчёт и напечатанное. Лишний или недостающий прогон - ошибка."""
     out, kept = io.TextIOWrapper(io.BytesIO(), encoding="utf-8"), []
-    with mock.patch.object(sys, "argv", ["scan.py", "--release", "1.1.0"]), mock.patch.object(scan.signal, "signal"), mock.patch.object(release, "get", return_value=(None, None)), \
-            mock.patch.object(scan, "scan", side_effect=[copy.deepcopy(r) for r in runs]) as scans, mock.patch.object(scan, "previous", return_value=copy.deepcopy(old)), \
+    with mock.patch.object(sys, "argv", ["scan.py", "--release", "1.1.0", *keys]), mock.patch.object(scan.signal, "signal"), mock.patch.object(release, "get", return_value=(None, None)), \
+            mock.patch.object(scan, "scan", side_effect=[copy.deepcopy(r) for r in runs]) as scans, mock.patch.object(scan, "previous", side_effect=[copy.deepcopy(old)]), \
             mock.patch.object(scan, "save", side_effect=lambda r, *_: kept.append(r) or []), mock.patch.object(sys, "stdout", out), mock.patch.object(sys, "stderr", io.TextIOWrapper(io.BytesIO())):
         code = scan.main()
     out.flush()
@@ -420,6 +425,18 @@ class SelfCheck(unittest.TestCase):
                 self.assertNotIn("  отвалилось  ", text)
                 self.assertEqual(outcome(old, bad, good)[0], 0)
 
+    def test_without_previous_release(self) -> None:
+        """Сравнивать не с чем: прошлый выпуск не скачался или сравнение выключено. Отчёт всё равно нужен."""
+        lost = release.Unavailable("прошлый выпуск не скачался")
+        for title, bad in (*((cid, self.blind(cid)) for cid in self.IDS), ("проверка сломалась на ответе", check("scanner.crash.calls.calls.9", **CRASH))):
+            good = {**bad, "status": "pass"} if bad["cause"] == "scanner" else check("b")
+            for old, keys, calm in ((lost, (), 3), (None, ("--baseline", "no"), 0)):
+                for second, want in ((bad, 3), (good, calm)):
+                    with self.subTest(title, keys=keys, second=second["status"]):
+                        code, kept, text = outcome(old, rep("1.1.0", check("a"), bad), rep("1.1.0", check("a"), second), keys=keys)
+                        self.assertEqual((code, "Нестабильно" in text, "Сравнить не с чем" in text), (want, second is good, old is lost), text)
+                        self.assertEqual(kept["unstable"], {})
+
     def test_saved_report_is_replaced(self) -> None:
         for cid in self.IDS:
             for again in ([rep("1.0.0", self.blind(cid)), rep("1.0.0", self.blind(cid, "pass"))], [rep("1.0.0", self.blind(cid))] * 2):
@@ -506,6 +523,413 @@ class ForeignAnswer(unittest.TestCase):
         lab.fallen.append("сервер завершился")
         checks.unchecked(lab)
         self.assertEqual(lab.checks, [], "проверка есть, до неё не дошло")
+
+
+class ExtraRows(unittest.TestCase):
+    """Нужное в ответе есть, а рядом лишняя, повторная, чужая или пустая строка: проверка списка обязана её заметить."""
+
+    RULES = {"SelfAssign", "ParseError"}
+    TYPES = {m.STR: "Строка(50)", m.NUM: "Число(15, 2)", "xs:boolean": "Булево", "xs:dateTime": "ДатаВремя"}
+
+    def table(self, title: str, rows: list) -> str:
+        name = lambda t: self.TYPES.get(t) or ("{}.{}".format(m.KINDS[t[4:].split("Ref.")[0]].ru, t.split(".")[1]) if "Ref." in t else t)  # noqa: E731
+        return f"## {title} ({len(rows)})\n\n| Имя | Тип |\n|-----|-----|\n" + "".join(f"| {n} | {'; '.join(map(name, [t] if isinstance(t, str) else t))} |\n" for n, _, t in rows) + "\n" if rows else ""
+
+    def answer(self, unit: str, args: dict) -> str:
+        """Верный ответ из модели в той записи, в какой его присылает программа."""
+        if unit == "metadata tree":
+            k = next((k for k in m.KINDS.values() if k.ru == args.get("filter")), None)
+            if not k:
+                return "нет такого"
+            names = checks.model_names(k.en)
+            if k.en == "Subsystem":  # вложенные названы полным путём
+                names = [p[11:-4].replace("/Subsystems/", ".Subsystem.") for p in m.dump_files() if p.startswith("Subsystems/") and p.endswith(".xml")]
+            return f"# {k.many} ({len(names)})\n" + "".join(f"- {n}\n" for n in names)
+        o = next((o for o in m.OBJECTS if unit == "metadata object" and m.KINDS[o.kind].ru == args["object_type"] and o.name == args["object_name"]), None)
+        if not o:
+            return "нет такого"
+        t = rows.worlds()["dump"].thing(o.kind, o.name)
+
+        def full(head: str, own: list) -> list:
+            """Свои строки раздела и те, что объект получает от платформы."""
+            types = {**rows.STANDARD_TYPES, **t.lengths, "Ссылка": o.ru, "Родитель": o.ru, **t.parts.get(head, {}), **t.tabs.get(head, {})}
+            return [*own, *((n, "", types.get(n) or "Строка") for h, n in sorted(t.must) if h == head and n not in [x[0] for x in own])]
+        tabs = {**dict(o.tabs), **{h: [] for h, _ in t.must if h in t.tabs and h not in dict(o.tabs)}}
+        text = f"# {o.ru}\n\n" + self.table("Реквизиты", full("Реквизиты", o.attrs)) + self.table("Измерения", o.dims) + self.table("Ресурсы", o.res) + (f"## Табличные части ({len(tabs)})\n\n" if tabs else "")
+        text += "".join("#" + re.sub(r" \(\d+\)", "", self.table(h, full(h, own)), count=1) for h, own in tabs.items())
+        return text + (f"## Значения перечисления ({len(o.values)})\n\n" + "".join(f"- {n}\n" for n, _ in o.values) if o.values else "")
+
+    def statuses(self, step: Any, mask: str, damage: Any = lambda text: text) -> dict[str, str]:
+        target = "metadata tree" if step is checks.kinds else "metadata object"
+        lab = Lab(None, [])
+        lab.schema = {u: {"description": "", "params": {}, "required": []} for u in BASE}
+
+        def call(stand: str, unit: str, args: Any = None, **_: Any) -> Answer:
+            text = self.answer(unit, args or {})
+            return Answer(stand, unit, args, {"kind": "ok", "text": damage(text) if unit == target and text.startswith("#") else text, "sc": None, "ms": 1}, [])
+        lab.call = call  # type: ignore[method-assign]
+        step(lab)
+        return {c["id"]: c["status"] for c in lab.checks if re.fullmatch(mask, c["id"])}
+
+    def test_tree(self) -> None:
+        more = lambda text, row: re.sub(r"\((\d+)\)", lambda x: f"({int(x[1]) + 1})", text, count=1) + row  # noqa: E731
+        first = lambda text: re.search(r"(?m)^- .*\n", text)[0]  # noqa: E731
+        good = self.statuses(checks.kinds, r"kind\..*\.дерево")
+        self.assertEqual(set(good.values()), {"pass"})
+        for what, damage in {"лишняя": lambda t: more(t, "- Чужой\n"), "повтор": lambda t: more(t, first(t)), "чужая приставка": lambda t: t.replace("- ", "- Чужой.", 1), "число в заголовке": lambda t: more(t, ""),
+                             "число в заголовке меньше": lambda t: re.sub(r"\(\d+\)", "(0)", t, count=1), "не узнана": lambda t: t + "и ещё что-то\n", "пустое имя": lambda t: more(t, "- \n"), "нет строки": lambda t: t.replace(first(t), "", 1)}.items():
+            with self.subTest(what):
+                self.assertEqual(self.statuses(checks.kinds, r"kind\..*\.дерево", damage), dict.fromkeys(good, "fail"))
+        for kind, was, now in (("Document", "- ЗаказПокупателя", "- Чужой.ЗаказПокупателя"), ("Subsystem", "- Продажи.Subsystem.Розница\n", "- Склад.Розница\n"), ("Catalog", "- Склады", "- Документ.Склады")):
+            with self.subTest(now):
+                got = self.statuses(checks.kinds, r"kind\..*\.дерево", lambda t: t.replace(was, now))
+                self.assertEqual([i for i, s in got.items() if s == "fail"], [f"kind.{kind}.дерево"])
+
+    def test_card(self) -> None:
+        mask = r"card\.[A-Z]\w+\.\w+"
+        good = self.statuses(checks.objects, mask)
+        self.assertEqual(set(good.values()), {"pass"})
+        table = [i for i in good if not i.startswith("card.Enum.")]
+        row = re.compile(r"(?m)(?<=-----\|\n)\| (\w+) \| (.*) \|\n")
+        for what, damage in {"лишняя": lambda t: row.sub(r"\g<0>| Чужой | \2 |\n", t, count=1), "второй тип": lambda t: row.sub(r"\g<0>| \1 | ВидСчета |\n", t, count=1), "повтор": lambda t: row.sub(r"\g<0>\g<0>", t, count=1), "чужой тип": lambda t: row.sub(r"| \1 | Чужой.\2 |\n", t, count=1),
+                             "чужая приставка": lambda t: row.sub(r"| Чужой.\1 | \2 |\n", t, count=1), "пустой тип": lambda t: row.sub(r"| \1 |  |\n", t, count=1), "нет строки": lambda t: row.sub("", t, count=1)}.items():
+            with self.subTest(what):
+                got = self.statuses(checks.objects, mask, damage)
+                self.assertEqual([i for i in table if got[i] != "fail"], [])
+        for what, damage in {"число в заголовке": lambda t: re.sub(r"\((\d+)\)", lambda x: f"({int(x[1]) + 1})", t, count=1), "лишний раздел": lambda t: t + "\n## Операции (1)\n\n| Имя | Тип |\n|---|---|\n| А | Булево |\n"}.items():
+            with self.subTest(what):
+                self.assertEqual(self.statuses(checks.objects, mask, damage), dict.fromkeys(good, "fail"))
+        self.assertEqual(self.statuses(checks.objects, mask, lambda t: t + "\n## Незнакомый раздел (1)\n\n| Имя | Тип |\n|---|---|\n| А | Булево |\n"), good)
+        got = self.statuses(checks.objects, mask, lambda t: t + "- Чужой\n" if "Значения" in t else t)
+        self.assertEqual([i for i, s in got.items() if s == "fail"], [i for i in good if i.startswith("card.Enum.")])
+        for name in ("Ссылка", "ПометкаУдаления", "Наименование"):  # их нет в XML объекта, их даёт платформа
+            lost = lambda t: re.sub(rf"(?s)## Реквизиты \((\d+)\)(.*?)\| {name} \|[^\n]*\n", lambda x: f"## Реквизиты ({int(x[1]) - 1}){x[2]}", t, count=1)  # noqa: B023, E731
+            with self.subTest(name):
+                self.assertEqual(self.statuses(checks.objects, r"card\.Catalog\.\w+", lost), dict.fromkeys([i for i in good if i.startswith("card.Catalog.")], "fail"))
+
+    def samples(self) -> list[tuple[str, dict, Any, list]]:
+        """(инструмент, аргументы, верный ответ, запросы к базе). Ответы записаны вручную: по ним видно, верен ли сам эталон."""
+        prices, calls = "CommonModules/Цены/Ext/Module.bsl", "CommonModules/Запуск/Ext/Module.bsl"
+        span = lambda *at: dict(zip(("start_line", "start_character", "end_line", "end_character"), at))  # noqa: E731
+        spot = lambda path, at, box: {"root_id": "", "path": path, "range": span(*at), "enclosing_range": span(*box)}  # noqa: E731
+        direct, twice, case, run = (0, 0, 2, 14), (4, 0, 7, 14), (19, 0, 21, 14), (10, 0, 12, 12)
+        site = lambda line, box, a=6, b=17: spot(calls, (line, a, line, b), box)  # noqa: E731
+        call = lambda line, box, end=19: site(line, box, 1, end)  # noqa: E731 - в графе место вызова со скобками, в references - одно имя
+        edge = lambda name, *sites: {"from": f"method/common/Запуск/{name}", "kind": "call", "provenance": "resolved", "call_sites_total": len(sites), "call_sites": list(sites)}  # noqa: E731
+        node = lambda name, box: {"id": f"method/common/Запуск/{name}", "kind": "method", "name": name, "module": "ОбщийМодуль.Запуск", "is_export": True, "signature": f"Процедура {name}() Экспорт",  # noqa: E731
+                                  "location": spot(calls, (box[0], 10, box[0], 10 + len(name)), box)}
+        attr = lambda name, shown: {"member_kind": "attribute", "kind": "Реквизит", "name": name, "type": shown, "origin": "metadata", "type_variants": [{"presentation": shown}]}  # noqa: E731
+        part = lambda kind, name, line, box, end, *params: {"name": name, "kind": kind, "export": True, "directives": [], "params": list(params), "range": span(line, 8 + 2 * (kind == "procedure"), line, end), "enclosing_range": span(*box)}  # noqa: E731
+        log = {"mode": "ok", "path": "/query", "body": {"query": "ВЫБРАТЬ 1", "limit": 100}}
+        base = fake1c.reply("/query", log["body"])[1]
+        return [
+            ("graph callers", {"id": PRICE}, {"result": {"nodes": [node("Прямо", direct), node("ДваРаза", twice), node("ДругимРегистром", case)], "edges": [edge("Прямо", call(1, direct)), edge("ДваРаза", call(5, twice), call(6, twice, 32)), edge("ДругимРегистром", call(20, case))],
+                                                         "returned": 3, "total": 3, "in_total": 3, "by_kind": {"call": 3}, "by_provenance": {"resolved": 3}}}, []),
+            ("references", {"symbol": "Цены.Пересчитать"}, {"symbol": "Цены.Пересчитать", "anchor": {"graph_id": "method/common/Цены/Пересчитать"}, "references": [
+                {"kind": "declaration", "location": spot(prices, (10, 8, 10, 19), run)}, *({"kind": "call", "location": site(line, box)} for line, box in ((1, direct), (5, twice), (6, twice), (20, case)))],
+                "files": [{"location": {"root_id": "", "path": prices}, "count": 1}, {"location": {"root_id": "", "path": calls}, "count": 4}], "total": 5}, []),
+            ("graph resolve", {"query": "Пересчитать"}, {"result": {"query": "Пересчитать", "candidates": [{"id": "method/common/Цены/Пересчитать", "display": "Пересчитать", "match": "exact", "category": "module_method", "provider": "module_members",
+                                                                                                         "address": {"graph_id": "method/common/Цены/Пересчитать", "symbol": "Цены.Пересчитать", "location": spot(prices, (10, 8, 10, 19), run)}}],
+                                                                    "providers": [{"provider": "module_members", "state": "ready"}], "total": 1}}, []),
+            ("search search_code", {"query": "Курс"}, {"hits": [{"rank": n, "symbol": name, "kind": "function", "graph_id": f"method/common/Цены/{name}", "root_id": "", "path": prices, "line_start": line + 1, "line_end": line + 3,
+                                                                 "location": {"root_id": "", "path": prices, "enclosing_range": span(line, 0, line + 3, 0)}, "snippet": "\n".join(m.M_PRICES.split("\n")[line:line + 3])} for n, (name, line) in enumerate((("Курс", 15), ("Пересчитать", 10)), 1)],
+                                                       "total": 2, "shown": 2}, []),
+            ("symbol_info", {"symbol": "Документ.Оплата"}, {"symbol": "Документ.Оплата", "kind": "metadata object", "container": {"kind": "Документ", "name": "Оплата"}, "signature": "Документ.Оплата — 6 реквизит(ов), 0 табличн. част(и)",
+                                                            "members": [attr("Дата", "ДатаВремя"), attr("Номер", "Строка(9)"), attr("ПометкаУдаления", "Булево"), attr("Проведен", "Булево"), attr("Ссылка", "Документ.Оплата"), attr("Сумма", "Число(15, 2)")]}, []),
+            ("metadata object", {"object_type": "Документ", "object_name": "Оплата"}, {"object": {"name": "Оплата", "mdo_type": "Document", "object_belonging": "Own", "uuid": "9d0bf672-cea8-2d1a-6335-eb5588efa765", "tabular_sections": [], "attributes": [
+                {"name": "Ссылка", "attr_type": {"Ref": {"mdo_type": "Document", "name": "Оплата"}}}, {"name": "ПометкаУдаления", "attr_type": "Boolean"}, {"name": "Номер", "attr_type": {"String": {"length": 9}}}, {"name": "Дата", "attr_type": "DateTime"},
+                {"name": "Проведен", "attr_type": "Boolean"}, {"name": "Сумма", "attr_type": {"Number": {"precision": 15, "scale": 2}}}], "read_properties": {"synonym": {"ru": "Оплата"}, "members": [{"path": ["Attribute", "Сумма"], "synonym": {"ru": "Сумма"}}]}}}, []),
+            ("outline", {"path": prices}, {"location": {"root_id": "", "path": prices}, "members": [], "regions": [{"name": "ПрограммныйИнтерфейс", "kind": "region", "range": span(0, 9, 0, 29), "enclosing_range": span(0, 0, 22, 13), "regions": [], "members": [
+                part("function", "Пересчитать", 10, run, 19, {"name": "ДатаПересчета", "by_value": False, "default": {"state": "value", "text": "Неопределено"}}),
+                part("function", "Курс", 15, (15, 0, 17, 12), 12, {"name": "Валюта", "by_value": True, "default": {"state": "required"}}), part("procedure", "НикемНеВызывается", 19, (19, 0, 20, 14), 27)]}]}, []),
+            ("diagnostics catalog", {}, {"entries": [{"code": "SelfAssign"}, {"code": "ParseError"}], "count": 2}, []),
+            ("diagnostics snippet", {"code": "А = А;"}, {"result": {"findings": [{"code": "SelfAssign", "message": "м", "severity": "error", "range": {"start_line": 0, "start_column": 0, "end_line": 0, "end_column": 6}}], "counts": {"error": 1}}}, []),
+            ("event_log", {}, {"columns": base["columns"], "rows": base["rows"], "returned": len(base["rows"]), "total": base["total"]}, [log]),
+        ]
+
+    def wrong(self, unit: str, args: dict, data: Any, seen: Any = (), stand: str = "dump", text: str = "") -> list[str]:
+        a = Answer("live" if seen else stand, unit, args, {"kind": "ok", "text": text or json.dumps(data, ensure_ascii=False), "sc": data, "ms": 1}, list(seen))
+        return rows.wrong(a, rows.worlds()[stand], self.RULES)
+
+    def damaged(self, x: Any, at: str = "") -> Any:
+        """(где, что испорчено, испорченная копия) для каждого поля и каждого списка ответа."""
+        def alien(r: list) -> list:
+            new = copy.deepcopy(r[0])
+            key = next((k for k in ("name", "display", "symbol", "code", "path", "from", "provider", "presentation", "procedure") if isinstance(new, dict) and isinstance(new.get(k), str)), None)
+            if key:
+                new[key] = "Чужой" + new[key]
+            elif isinstance(new, dict):
+                new.update({"location": {**new["location"], "path": "Чужой"}} if "location" in new else {"path": ["Чужой"]})
+            return [*r, new if isinstance(new, dict) else ["Чужой", *new[1:]] if isinstance(new, list) else "Чужой"]
+        for k, v in x.items() if isinstance(x, dict) else enumerate(x):
+            put = lambda new: {**x, k: new} if isinstance(x, dict) else [*x[:k], new, *x[k + 1:]]  # noqa: B023, E731
+            if isinstance(v, (dict, list)):
+                yield from ((where, what, put(new)) for where, what, new in self.damaged(v, f"{at}.{k}"))
+            if isinstance(v, list) and v:
+                yield from ((f"{at}.{k}", what, put(new)) for what, new in (("лишняя", alien(v)), ("повтор", [*v, v[0]]), ("пропала", v[:-1]), ("опустел", [])))
+            elif isinstance(v, bool) or isinstance(v, (int, str)) and v != "":
+                yield f"{at}.{k}", "другое значение", put(not v if isinstance(v, bool) else v + 1 if isinstance(v, int) else "Чужой" + v)
+
+    def test_other_lists(self) -> None:
+        """Любая порча любого поля. Чего сверка не видит, перечислено здесь и в README."""
+        blind = {"graph resolve": r"\.state|providers.*", "diagnostics snippet": r"\.message|\.range\..*"}
+        for unit, args, data, seen in self.samples():
+            self.assertEqual(self.wrong(unit, args, data, seen), [], unit)
+            for where, what, bad in self.damaged(data):
+                if not re.search(f"({blind.get(unit, 'нет таких')})$", where):
+                    with self.subTest(unit, where=where, what=what):
+                        self.assertNotEqual(self.wrong(unit, args, bad, seen), [])
+
+    def test_known_defects_do_not_hide_new_ones(self) -> None:
+        """Дефекты 0.4.10 (#1231) названы своими проверками, общая сверка их терпит, а новую порчу того же ответа видит."""
+        extra = "| Предопределенный | Булево |\n| ИмяПредопределенныхДанных | Строка |\n"
+        more = lambda t, row, n: re.sub(r"## Реквизиты \((\d+)\)", lambda x: f"## Реквизиты ({int(x[1]) + n})", t, count=1).replace("| Префикс |", row + "| Префикс |") if "ПланОбмена" in t else t  # noqa: E731
+        ids = r"card\.(ExchangePlan\.Филиалы|exchange_plan\.standard)"
+        for row, n, want in (("", 0, ("pass", "pass")), (extra, 2, ("pass", "fail")), (extra + "| Чужой | Строка(7) |\n", 3, ("fail", "fail"))):
+            got = self.statuses(checks.objects, ids, lambda t: more(t, row, n))  # noqa: B023
+            self.assertEqual((got["card.ExchangePlan.Филиалы"], got["card.exchange_plan.standard"]), want, row)
+
+        attr = lambda name, shown: {"member_kind": "attribute", "kind": "Реквизит", "name": name, "type": shown}  # noqa: E731
+        plan = {"symbol": "ПланОбмена.Филиалы", "container": {"kind": "ПланОбмена", "name": "Филиалы"}, "members": [
+            attr("Ссылка", "ПланОбмена.Филиалы"), attr("ПометкаУдаления", "Булево"), attr("Код", "Строка(9)"), attr("Наименование", "Строка(100)"), attr("ЭтотУзел", "Булево"), attr("Префикс", "Строка(50)"),
+            attr("Предопределенный", "Булево"), attr("ИмяПредопределенныхДанных", "Строка")]}
+        module = {"kind": "ОбщийМодуль", "name": "СBOM"}
+        spot = lambda a, b, start: {"root_id": "", "path": "CommonModules/СBOM/Ext/Module.bsl", "module": module, "range": {"start_line": 0, "start_character": a, "end_line": 0, "end_character": b},  # noqa: E731
+                                    "enclosing_range": {"start_line": 0, "start_character": start, "end_line": 2, "end_character": 12}}
+        mark = {"symbol": "СBOM.МетодСBOM", "graph_id": "method/common/СBOM/МетодСBOM", "container": module, "kind": "function", "signature": "Функция МетодСBOM(Знач А) Экспорт", "definitions": [{"role": "base", "location": spot(9, 18, 1)}]}
+        form = {"object": {"name": "др_Форма", "form": {"elements": [{"name": "ФормаКоманднаяПанель", "kind": "AutoCommandBar", "id": 4294967295}, {"name": "др_Поле", "kind": "InputField", "id": 1, "data_path": "Объект.др_Поле"}], "attributes": [{"path": ["Объект"]}],
+                                                        "bindings": [{"owner": None, "event": "OnOpen", "call_type": k, "procedure": f"др_ПриОткрытии{n}"} for k, n in (("Before", "Перед"), ("After", "После"))] + [{"owner": "др_Печать", "event": "Action", "call_type": "Before", "procedure": "др_ПечатьПеред"}]}}}
+        text = """# Форма: др_Форма\n\n## Реквизиты формы\n- Объект: Документ.ЗаказПокупателя\n\n## Элементы формы\n- ФормаКоманднаяПанель (AutoCommandBar, id=4294967295) DataPath=unknown\n- др_Поле (InputField, id=1) DataPath=Объект.др_Поле
+\n## Привязки\n- form None.OnOpen → др_ПриОткрытииПеред (Before)\n- form None.OnOpen → др_ПриОткрытииПосле (After)\n- command Some("др_Печать").Action → др_ПечатьПеред (Before)\n"""
+        for b, kind in zip(form["object"]["form"]["bindings"], ("form", "form", "command")):
+            b["owner_kind"] = kind
+        both = copy.deepcopy(form)
+        both["object"]["form"]["bindings"].append({"owner": "др_Печать", "owner_kind": "command", "event": "Action", "call_type": "After", "procedure": "др_ПечатьПосле"})
+        of = {"object_type": "Документ", "object_name": "ЗаказПокупателя", "form_name": "др_Форма", "root_id": "Доработки"}
+        with self.subTest("исправленный ответ"):
+            self.assertEqual(self.wrong("symbol_info", {"symbol": "ПланОбмена.Филиалы"}, {**plan, "members": plan["members"][:-2]}), [])
+            self.assertEqual(self.wrong("symbol_info", {"symbol": "СBOM.МетодСBOM"}, {**mark, "definitions": [{"role": "base", "location": spot(8, 17, 0)}]}, stand="odd"), [])
+            self.assertEqual(self.wrong("metadata form", of, both, stand="ext", text=text + '- command Some("др_Печать").Action → др_ПечатьПосле (After)\n'), [])
+        for unit, args, data, stand, shown in (("symbol_info", {"symbol": "ПланОбмена.Филиалы"}, plan, "dump", ""), ("symbol_info", {"symbol": "СBOM.МетодСBOM"}, mark, "odd", ""), ("metadata form", of, form, "ext", text)):
+            self.assertEqual(self.wrong(unit, args, data, stand=stand, text=shown), [], args)
+            for where, what, bad in self.damaged(data):
+                if not (what == "пропала" and where == ".members"):  # последним стоит тот самый лишний реквизит
+                    with self.subTest(args, where=where, what=what):
+                        self.assertNotEqual(self.wrong(unit, args, bad, stand=stand, text=shown), [])
+
+    def test_known_issues_are_not_general_checks(self) -> None:
+        """Красная и в прошлой версии проверка выпуск не останавливает, поэтому общая сверка известным дефектом быть не может."""
+        self.assertEqual([i for e in scan.known() for i in e.get("checks", []) if i.startswith("rows.") or re.match(r"card\.[A-Z]", i)], [])
+
+    def test_new_field_is_fine(self) -> None:
+        def add(x: Any, new: Any) -> Any:
+            if isinstance(x, list):
+                return [add(i, new) for i in x]
+            if not isinstance(x, dict) or x and all(type(v) is int for v in x.values()):  # счётчики by_kind и counts: новое имя в них - новая строка
+                return x
+            return {**{k: add(v, new) for k, v in x.items()}, "new_field": new}
+        for unit, args, data, seen in self.samples():
+            for new in ("", None, "x", 0, [], {}, [""], ["а", "а"], [{"name": ""}]):
+                with self.subTest(unit, new=new):
+                    self.assertEqual(self.wrong(unit, args, add(data, new), seen), [])
+            for old in ("name", "code", "symbol", "display"):  # а известное поле пустым не бывает
+                text = json.dumps(data, ensure_ascii=False)
+                if f'"{old}": "' in text:
+                    self.assertNotEqual(self.wrong(unit, args, json.loads(re.sub(rf'"{old}": "[^"]*"', f'"{old}": ""', text, count=1)), seen), [], (unit, old))
+
+    def test_right_answers_of_the_release(self) -> None:
+        """Верные ответы 0.4.10, которые легко принять за ошибку. Рядом - похожие, но неверные."""
+        good = {unit: (args, data) for unit, args, data, _ in self.samples()}
+        args, refs = good["references"]
+        short = {**refs, "references": refs["references"][:1], "completeness": {"status": "partial", "reasons": [{"code": "output_budget"}]}}
+        self.assertEqual(self.wrong("references", {**args, "max_output_tokens": 150}, short), [])
+        self.assertEqual(self.wrong("references", {**args, "limit": 1}, {**short, "completeness": {"status": "partial", "reasons": [{"code": "result_cap"}]}}), [])
+        self.assertNotEqual(self.wrong("references", args, {**short, "completeness": {"status": "complete", "reasons": []}}), [])
+        tree = lambda text: self.wrong("metadata tree", {"filter": "Документ"}, None, text=text)  # noqa: E731
+        self.assertEqual(tree("# Документы (2)\n- Оплата\n-- усечено под max_output_tokens --\n"), [])
+        self.assertNotEqual(tree("# Документы (2)\n- Оплата\n"), [])
+        self.assertNotEqual(tree("# Документы (2)\n- Чужой\n-- усечено под max_output_tokens --\n"), [])
+
+        modules = len(set(rows.worlds()["odd"].owners.values()))
+        view = lambda n, *why: self.wrong("graph overview", {"top": 1}, {"completeness": {"reasons": [{"code": w} for w in why]}, "result": {"modules": n, "top_by_centrality": [{"id": "method/common/СCRLF/МетодСCRLF"}]}}, stand="odd")  # noqa: E731
+        self.assertEqual(view(modules), [])
+        self.assertEqual(view(modules - 2, "unreadable_files"), [])
+        self.assertNotEqual(view(modules - 2), [])
+        self.assertNotEqual(view(modules + 1, "unreadable_files"), [])
+
+        me, item, attr = "attribute/Document/ЗаказПокупателя/Контрагент", "form_item/Document/ЗаказПокупателя/ФормаДокумента/Контрагент", "mdo/Document/ЗаказПокупателя"
+        bound = lambda a, b="data_binding": {"result": {"edges": [{"from": a, "kind": b, "provenance": "resolved"}, {"from": attr, "kind": "contains", "provenance": "resolved"}], "nodes": [{"id": a}, {"id": attr}], "returned": 2, "total": 2}}  # noqa: E731
+        self.assertEqual(self.wrong("graph callers", {"id": me}, bound(item)), [])
+        self.assertNotEqual(self.wrong("graph callers", {"id": me}, bound(item.replace("Контрагент", "Срочный"))), [])
+        self.assertNotEqual(self.wrong("graph callers", {"id": me}, bound(item, "contains")), [])
+
+        used = lambda n: {"symbol": "ОбщегоНазначения.ПриЗаписиСправочника", "graph_id": "method/common/ОбщегоНазначения/ПриЗаписиСправочника", "kind": "procedure", "signature": "Процедура ПриЗаписиСправочника(Источник, Отказ) Экспорт", "usages": {"count": n, "top_modules": []}}  # noqa: E731
+        self.assertEqual(self.wrong("symbol_info", {"symbol": "ОбщегоНазначения.ПриЗаписиСправочника", "include": ["usages"]}, used(3)), [])  # три подписки, вызовов нет
+        self.assertNotEqual(self.wrong("symbol_info", {"symbol": "ОбщегоНазначения.ПриЗаписиСправочника", "include": ["usages"]}, used(4)), [])
+        self.assertNotEqual(self.wrong("symbol_info", {"symbol": "ОбщегоНазначения.ПриЗаписиСправочника", "include": ["usages"]}, used(0)), [])
+
+        rows_ = [{"kind": "Реквизит", "member_kind": "attribute", "name": n, "type": t} for n, t in (("Количество", "Число(15, 2)"), ("Номенклатура", "Справочник.Номенклатура"), ("Цена", "Число(15, 2)"))]
+        part = {"symbol": "Документ.ЗаказПокупателя.Товары", "kind": "tabular section", "container": {"kind": "Документ", "name": "ЗаказПокупателя"}, "members": rows_}
+        self.assertEqual(self.wrong("symbol_info", {"symbol": part["symbol"]}, part), [])
+        self.assertNotEqual(self.wrong("symbol_info", {"symbol": part["symbol"]}, {**part, "members": rows_[1:]}), [])
+        self.assertNotEqual(self.wrong("symbol_info", {"symbol": part["symbol"]}, {**part, "members": [*rows_, {**rows_[0], "name": "Контрагент"}]}), [])
+
+        code, issue = {"code": "А = = 1;"}, {"compilation_status": "invalid", "issues": [{"message": "м"}]}
+        check = lambda data: self.wrong("execute check", code, data, [{"mode": "ok", "path": "/check-syntax", "body": code}])  # noqa: E731
+        self.assertEqual(check(issue), [])
+        self.assertNotEqual(check({**issue, "issues": []}), [])
+        self.assertNotEqual(check({**issue, "compilation_status": "valid"}), [])
+
+        args, found = good["search search_code"]
+        self.assertEqual(self.wrong("search search_code", {"query": "Функция Курс"}, found), [])
+        self.assertNotEqual(self.wrong("search search_code", {"query": "Подсистема Склад"}, found), [])
+
+    def test_next_release(self) -> None:
+        """Ответы, какими они станут, когда исправят описанное в known_issues.json: общая сверка их принимает, а порчу рядом видит."""
+        def ask(unit: str, args: dict, good: Any, *bad: Any, seen: Any = (), stand: str = "dump", text: str = "") -> None:
+            said = lambda x: self.wrong(unit, args, None if isinstance(x, str) else x, seen, stand, x if isinstance(x, str) else text)  # noqa: E731
+            with self.subTest(unit, **{f"_{k}": v for k, v in args.items()}):
+                self.assertEqual(said(good), [])
+                self.assertEqual([x for x in bad if not said(x)], [])
+
+        def but(x: Any, *path: Any, **new: Any) -> Any:
+            """Копия ответа, где по этому пути поля другие."""
+            out = at = copy.deepcopy(x)
+            for p in path:
+                at = at[p]
+            at.update(new)
+            return out
+        spot = lambda path, line, a, b, root="": {"root_id": root, "path": path, "range": {"start_line": line, "start_character": a, "end_line": line, "end_character": b}}  # noqa: E731
+
+        # дерево: у расширения свой раздел, и заимствованный объект стоит в двух
+        names = checks.model_names("CommonModule")
+        base = f"## Базовая конфигурация Проверочная\n\n# ОбщиеМодули ({len(names)})\n\n" + "".join(f"- {n} [Сервер]\n" for n in names)
+        more = "\n## Расширение Доработки\n\n# ОбщиеМодули (2)\n\n- ОбщегоНазначения [Сервер] [ObjectBelonging=Adopted]\n- др_Цены [Сервер]\n"
+        ask("metadata tree", {"filter": "ОбщийМодуль"}, base + more, base + more + more, base + more.replace(" [ObjectBelonging=Adopted]", ""), base + more + "- Чужой\n", base + more.replace("- др_Цены [Сервер]\n", ""),
+            base + more.replace("- др_Цены [Сервер]\n", "").replace("(2)", "(1)"), base + more.replace("др_Цены [Сервер]", "др_Цены [Сервер] [ObjectBelonging=Adopted]"), base.replace("- Цены [Сервер]\n", "") + more, base + more.replace("Доработки", "Чужое"), stand="ext")
+
+        # граф: метод вызывает задание, перехватчик вызывает исходный метод
+        me = "method/common/ОбщегоНазначения/ОкруглитьСумму"
+        link = lambda end, kind, way="from", **kw: {"result": {"nodes": [{"id": end}], "edges": [{way: end, "kind": kind, "provenance": "resolved", **kw}], "returned": 1, "total": 1}}  # noqa: E731
+        ask("graph callers", {"id": me, "edge_kinds": ["scheduled_job"]}, link("mdo/ScheduledJob/ЗагрузкаКурсов", "scheduled_job"), link("mdo/ScheduledJob/Чужое", "scheduled_job"), link("mdo/Catalog/Склады", "scheduled_job"))
+        site = lambda a, b: {"call_sites_total": 1, "call_sites": [{**spot("CommonModules/ОбщегоНазначения/Ext/Module.bsl", 3, a, b, "src/cfe/Доработки")}]}  # noqa: E731
+        hook, line = "method/common/ОбщегоНазначения/др_ОкруглитьСумму", rows.worlds()["ext"].texts["src/cfe/Доработки", "CommonModules/ОбщегоНазначения/Ext/Module.bsl"].split("\n")[3]
+        good = site(line.index("ПродолжитьВызов"), line.index(";"))
+        ask("graph callees", {"id": hook, "call_sites": True}, link(me, "call", "to", **good), link(me, "call", "to", **site(0, 3)), link(me, "call", "to", **{**good, "call_sites_total": 2}), link("method/common/Цены/Курс", "call", "to", **good), stand="ext")
+
+        usages = lambda count, *top: {"symbol": "ОбщегоНазначения.ОкруглитьСумму", "graph_id": me, "usages": {"graph_id": me, "count": count, "top_modules": list(top)}}  # noqa: E731
+        shop, job = {"module": "ОбщийМодуль.РаботаСЗаказами", "count": 1}, {"module": "РегламентноеЗадание.ЗагрузкаКурсов", "count": 1}
+        for good in (usages(1, shop), usages(2, shop), usages(2, shop, job)):
+            ask("symbol_info", {"symbol": "ОбщегоНазначения.ОкруглитьСумму", "include": ["usages"]}, good, usages(1), usages(0), usages(3, shop, job), usages(2, shop, {**job, "module": "РегламентноеЗадание.Чужое"}))
+
+        # сводка: при большом top показаны все, на кого кто-то указывает
+        w = rows.worlds()["dump"]
+        top = [{"id": b} for b in sorted({b for (kind, _, b), (_, sure) in w.links.items() if sure and kind != "contains"})]
+        ask("graph overview", {"top": 500}, {"result": {"top_by_centrality": top}}, {"result": {"top_by_centrality": top[1:]}}, {"result": {"top_by_centrality": []}})
+
+        # ссылки на объект и слово целиком: пропажа строк вместе со счётчиками
+        places = [(key, at, kind) for key, at, kind, sure in w.mentions(w.thing("Document", "Оплата")) if sure]
+        refs = lambda found: {"symbol": "Документ.Оплата", "references": [{"kind": kind, "location": spot(key[1], *at[:2], at[3])} for key, at, kind in found], "total": len(found),  # noqa: E731
+                              "files": [{"location": {"root_id": "", "path": p}, "count": n} for p, n in Counter(key[1] for key, _, _ in found).items()]}
+        self.assertGreater(len(places), 2)
+        ask("references", {"symbol": "Документ.Оплата"}, refs(places), refs(places[:-1]), refs(places[1:]), refs([]))
+        args, found = next((x[1], x[2]) for x in self.samples() if x[0] == "search search_code")
+        ask("search search_code", args, but(found, "hits", 0, kind="method"), {"hits": [], "total": 0, "shown": 0}, {"hits": found["hits"][:1], "total": 1, "shown": 1})
+
+        # место замечания указывает на названное в нём имя, место находки - на слово в своём методе
+        note = lambda code, message, line, a, b: {"results": [{"backend": "workspace_semantics", "diagnostics": [{"code": code, "message": message, "start_line": line, "start_column": a, "end_line": line, "end_column": b}]}]}  # noqa: E731
+        lost = "Поле «Нет» не найдено"
+        with mock.patch.object(self, "RULES", {"UnknownFieldInQuery", "QueryParseError"}):
+            ask("query validate", {"query": "ВЫБРАТЬ\n\tТ.Нет\nИЗ Справочник.Склады КАК Т"}, note("UnknownFieldInQuery", lost, 1, 3, 6), note("UnknownFieldInQuery", lost, 2, 3, 6), note("UnknownFieldInQuery", lost, 1, 1, 4), note("UnknownFieldInQuery", lost, 7, 3, 6), text="  [UnknownFieldInQuery] м")
+            ask("query validate", {"query": "ВЫБРАТЬ 1 ИЗ"}, note("QueryParseError", "После «ИЗ» нет имени таблицы", 0, 12, 12), note("QueryParseError", "После «ИЗ» нет имени таблицы", 1, 12, 12), text="  [QueryParseError] м")
+        path = "CommonModules/Запуск/Ext/Module.bsl"
+        find = lambda line, a, b: {"result": {"findings": [{"code": "SelfAssign", "message": "м", "severity": "warning", "graph_id": "method/common/Запуск/Прямо", "location": spot(path, line, a, b),  # noqa: E731
+                                                            "range": {"start_line": line, "start_column": a, "end_line": line, "end_column": b}}], "counts": {"warning": 1}}}
+        ask("diagnostics file", {"path": path, "root_id": ""}, find(1, 1, 5), find(5, 1, 5), find(1, 3, 5))
+
+        # карточка: раздел, которого сканер не знает, и часть вместо целого
+        part = "# Документ.Оплата\n\n## Реквизиты (6)\n\n| Имя | Тип |\n|---|---|\n| Сумма | Число(15, 2) |\n| Дата | ДатаВремя |\n| … ещё 4 | |\n"
+        card = lambda text, budget=200: self.wrong("metadata object", {"object_type": "Документ", "object_name": "Оплата", "max_output_tokens": budget}, {"object": {"name": "Оплата"}, "truncated": budget < 5000}, text=text)  # noqa: E731
+        self.assertEqual(card(part + "\n## Движения (1)\n\n- РегистрНакопления.ТоварыНаСкладах\n"), [])
+        for bad in (part.replace("Сумма", "Чужой"), part.replace("ДатаВремя", "Булево"), part + "\n## Измерения (1)\n\n| Имя | Тип |\n|---|---|\n| Склад | Булево |\n"):
+            self.assertNotEqual(card(bad), [])
+        self.assertNotEqual(card(part, 50000), [])
+
+        # карточка в малый бюджет: одни имена и сколько осталось; тип константы
+        brief = "# Документ.Оплата\n\n## Реквизиты (2)\n- Сумма\n- Дата\n\nКарточка усечена под max_output_tokens (реквизитов: показано 2 из 6 (осталось 4))."
+        self.assertEqual(card(brief), [])
+        for bad in (brief.replace("Сумма", "Чужой"), brief.replace("Сумма", "Дата"), brief.replace("(2)", "(1)")):
+            self.assertNotEqual(card(bad), [])
+        less = {"object": {"name": "Оплата", "attributes": [{"name": "Сумма"}, {"name": "Дата"}]}, "truncated": True, "omitted_counts": {"attributes": {"shown": 2, "total": 6, "remaining": 4}}}
+        ask("metadata object", {"object_type": "Документ", "object_name": "Оплата", "max_output_tokens": 200}, less, but(less, "omitted_counts", "attributes", shown=3), but(less, "omitted_counts", "attributes", remaining=3),
+            but(less, "object", attributes=[{"name": "Сумма"}]), but(less, "object", attributes=[{"name": "Сумма"}, {"name": "Проведен"}]), text=brief)
+        const = lambda name: {"object": {"name": "ОсновнойСклад", "mdo_type": "Constant", "constant_type": {"Ref": {"mdo_type": "Catalog", "name": name}}}}  # noqa: E731
+        head = "# Константа.ОсновнойСклад\n\n- Синоним объекта [ru]: Основной склад\n\nТип: Справочник.Склады\n"
+        ask("metadata object", {"object_type": "Константа", "object_name": "ОсновнойСклад"}, const("Склады"), const("Номенклатура"), head.replace("Склады", "Номенклатура"), text=head)
+        self.assertEqual(self.wrong("metadata object", {"object_type": "Константа", "object_name": "ОсновнойСклад"}, None, text=head.replace("Тип: Справочник.Склады\n", "")), [], "0.4.10 типа не показывает")
+
+        # дерево: те же объекты и в structuredContent; вид, которого в 0.4.10 не было
+        rows_ = lambda *names: {"items": [{"category": "ОбщаяФорма", "name": n, "scope": "base"} for n in names], "truncated": False}  # noqa: E731
+        ask("metadata tree", {"filter": "ОбщаяФорма"}, rows_("ФормаВопроса"), rows_("ФормаВопроса", "Чужая"), rows_("Чужая"), rows_(), text="# ОбщаяФорма (1)\n\n- ФормаВопроса\n")
+        part = "# Справочник (1)\n\n- Договоры\n\n# Подсистема (1)\n\n- Продажи.Subsystem.Розница\n"
+        ask("metadata tree", {"filter": "о"}, part, part + "- Чужая\n", part.replace("Договоры", "Догов"), part.replace("- Договоры\n", "- Договоры\n- Договоры\n"))
+        kinds = {k.ru: len(w.names(en)) for en, k in m.KINDS.items() if w.names(en)}
+        whole = f"# Имя - дерево метаданных\n\nВсего объектов: {sum(kinds.values())}\n\n| Категория | Количество |\n|---|---|\n" + "".join(f"| {k} | {n} |\n" for k, n in kinds.items())
+        ask("metadata tree", {}, {"categories": kinds}, {"categories": {**kinds, "Справочник": 1}}, whole.replace("| Справочник | 5 |", "| Справочник | 4 |"), text=whole)
+
+        total = {"symbol": "Справочник.Договоры.Сумма", "kind": "attribute", "container": {"kind": "Справочник", "name": "Договоры"}, "return_type": "Number(15, 2)"}
+        ask("symbol_info", {"symbol": total["symbol"], "locale": "en"}, total, {**total, "return_type": "String(15)"}, {**total, "return_type": "Number(10, 2)"})
+        role = lambda i: {"status": "ambiguous", "total": 1, "candidates": [{"id": i, "display": "Менеджер", "match": "exact", "category": "metadata_object", "address": {"graph_id": i}}]}  # noqa: E731
+        ask("symbol_info", {"symbol": "Роль.Менеджер"}, role("mdo/Role/Менеджер"), role("mdo/Catalog/Менеджер"))
+        table = lambda cell: f"## Результат запроса (3 записей)\n\n| Наименование | Количество | Дата |\n|---|---|---|\n| {cell} | 2 | 2026-07-05T00:00:00 |\n| Стол письменный | 1.5 | 2026-07-06T00:00:00 |\n|  | true | — |\n"  # noqa: E731
+        ask("query execute", {"query": "ВЫБРАТЬ 1"}, table("Кресло \\| офисное"), table("Кресло"), seen=[{"mode": "ok", "path": "/query", "body": {"query": "ВЫБРАТЬ 1", "limit": 100}}])
+        self.assertEqual(self.wrong("query execute", {"query": "ВЫБРАТЬ 1"}, None, [{"mode": "ok", "path": "/query", "body": {"query": "ВЫБРАТЬ 1", "limit": 100}}], text=table("Кресло &#124; офисное")), [])
+
+    def test_sweep(self) -> None:
+        """Обход всех ответов прогона: у каждого инструмента своя проверка, разобранное раньше не повторяется, непонятный ответ - сбой, а не падение."""
+        lab = Lab(None, [])
+        for unit, args, data, seen in self.samples():
+            lab.calls[unit] = Answer("live" if seen else "dump", unit, args, {"kind": "ok", "text": json.dumps(data, ensure_ascii=False), "sc": data, "ms": 1}, seen)
+        rows.sweep(lab)
+        self.assertEqual({c["id"]: c["status"] for c in lab.checks}, {f"rows.{u}.{'live' if s else 'dump'}" + (".Document" if u in ("symbol_info", "metadata object") else ""): "pass" for u, _, _, s in self.samples()})
+        for unit, harm in (("references", lambda d: d["references"].append(d["references"][0])), ("graph callers", lambda d: d["result"]["edges"].append({"kind": 1}))):
+            lab.checks.clear()
+            harm(lab.calls[unit].sc)
+            rows.sweep(lab)
+            self.assertEqual([c["id"] for c in lab.checks if c["status"] == "fail" and unit in c["id"]], [f"rows.{unit}.dump"])
+        for a in lab.calls.values():
+            a.judged = True
+        lab.checks.clear()
+        rows.sweep(lab)
+        self.assertEqual(lab.checks, [])
+
+    def test_editor(self) -> None:
+        at = lambda name, line: {"uri": f"file:///p/src/cf/CommonModules/{urllib.parse.quote(name)}/Ext/Module.bsl", "range": {"start": {"line": line, "character": 0}, "end": {"line": line, "character": 5}}}  # noqa: E731
+        good = {"initialize": {"capabilities": {}}, "textDocument/definition": [at("Цены", 10)], "textDocument/hover": {"contents": "Пересчитывает"}, "textDocument/references": [at("Запуск", n) for n in (1, 5, 6, 20)],
+                "textDocument/documentSymbol": [{"name": "ПрограммныйИнтерфейс", "children": [{"name": x["name"]} for x in methods(m.M_PRICES)]}], "textDocument/completion": {"items": [{"label": x["name"]} for x in methods(m.M_PRICES)]},
+                "workspace/symbol": [{"name": "Пересчитать", "location": at("Цены", 10)}], "textDocument/foldingRange": [{"startLine": a, "endLine": b} for a, b in ((0, 22), (2, 9), (10, 12), (15, 17), (19, 20))], "textDocument/semanticTokens/full": {"data": [0, 0, 8, 7, 0, 2, 0, 22, 6, 0]}}
+
+        def failed(change: Any = None, key: str = "") -> list[str]:
+            answers = copy.deepcopy(good)
+            if change:
+                change(answers[key])
+            lab, s = Lab(None, []), mock.MagicMock(gone=False, late=0, broken="")
+            s.ask.side_effect = lambda method, *_: answers.get(method)
+            s.proc.poll.return_value, s.proc.wait.return_value = None, 0
+            with tempfile.TemporaryDirectory() as ws, mock.patch.object(lsp, "Lsp", return_value=s), mock.patch.object(lsp.time, "sleep"), mock.patch.object(lsp.stands, "project", return_value=Path(ws)):
+                (Path(ws) / "home_lsp").mkdir()
+                (Path(ws) / "home_lsp" / "lsp.txt").write_text("", encoding="utf-8")
+                lsp.run(lab, Path("app"), Path(ws))
+            return [c["id"] for c in lab.checks if c["status"] != "pass"]
+        self.assertEqual(failed(), [])
+        for key, extra in (("definition", at("Запуск", 1)), ("references", at("Цены", 10)), ("documentSymbol", {"name": "Чужой"}), ("foldingRange", {"startLine": 1, "endLine": 3})):
+            for what, change in {"лишняя": lambda r: r.append(extra), "повтор": lambda r: r.append(r[0])}.items():
+                with self.subTest(key, what=what):
+                    self.assertEqual(failed(change, f"textDocument/{key}"), [f"lsp.{key}"])
+        for row in ({"label": "Чужой"}, {"label": "Курс"}, {"label": ""}):
+            self.assertEqual(failed(lambda r: r["items"].append(row), "textDocument/completion"), ["lsp.completion"], row)
+        self.assertEqual(failed(lambda r: r.append({"name": "Пересчитать", "location": at("Запуск", 1)}), "workspace/symbol"), ["lsp.workspaceSymbol"])
+        self.assertEqual(failed(lambda r: r["data"].extend([90, 0, 5, 0, 0]), "textDocument/semanticTokens/full"), ["lsp.semanticTokens"])
 
 
 class Summary(unittest.TestCase):
@@ -670,9 +1094,14 @@ class Processes(unittest.TestCase):
                 self.assertEqual({c["id"]: c["status"] for c in lab.checks}[cid], want)
 
     def test_report_without_findings(self) -> None:
-        for fmt, full, empty in (("sarif", '{"runs": [{"results": [1]}]}', '{"runs": [{"results": []}]}'), ("json", '{"diagnostics": [1]}', '{"diagnostics": []}'),
-                                 ("junit", '<?xml version="1.0" encoding="UTF-8"?><testsuites><testsuite><testcase/></testsuite></testsuites>', "<testsuites/>")):
-            self.assertEqual([rules.listed(fmt, t) for t in (full, empty, "")], [True, False, False], fmt)
+        row = '{"ruleId": "SelfAssign", "locations": [{"physicalLocation": {"artifactLocation": {"uri": "src/cf/А.bsl"}, "region": {"startLine": 3}}}]}'
+        file, case = '{"file": "src\\\\cf\\\\А.bsl", "issues": 1}', '<testcase classname="src/cf/А.bsl" name="SelfAssign [3:1] текст"/>'
+        for fmt, one, full, empty in (("sarif", row, '{"runs": [{"results": [%s]}]}', '{"runs": [{"results": []}]}'), ("json", file, '{"diagnostics": [%s]}', '{"diagnostics": []}'),
+                                      ("junit", case, '<?xml version="1.0" encoding="UTF-8"?><testsuites tests="1"><testsuite tests="1">%s</testsuite></testsuites>', '<testsuites tests="0"/>')):
+            want, comma = "А.bsl" if fmt == "json" else ("А.bsl", "SelfAssign", 2), "" if fmt == "junit" else ", "
+            self.assertEqual([rules.listed(fmt, t) for t in (full % one, empty, "")], [{want: 1}, {}, {}], fmt)
+            self.assertNotEqual(rules.listed(fmt, full % (one + comma + one)), {want: 1}, f"{fmt}: повтор")
+        self.assertEqual(rules.listed("junit", '<testsuites tests="2"><testsuite tests="1">%s</testsuite></testsuites>' % case), {}, "неверное число")
 
     def test_version_is_checked(self) -> None:
         for out, want in ((dict(stdout="bsl-analyzer version 1.2.3\n", stderr="", returncode=0), "pass"), (dict(stdout="", stderr="panicked", returncode=101), "fail"), (dict(stdout="", stderr="", returncode=0), "fail")):
@@ -799,6 +1228,30 @@ class Network(unittest.TestCase):
                 with self.subTest(publish=publish), mock.patch.object(scan, "by_version", side_effect=lambda v, _: v):
                     self.assertEqual(scan.previous(args, "0.4.10"), want, "повтор задачи после публикации не сравнивает выпуск с самим собой")
 
+    def test_cached_program_is_checked(self) -> None:
+        """Программа другой сборки не запускается, подменённая в кэше скачивается заново."""
+        name, blob = release.asset(), b"program"
+        good = {name: hashlib.sha256(blob).hexdigest()}
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(release, "fetch", return_value=blob) as fetch, mock.patch("builtins.print"), \
+                mock.patch.object(release, "checksums", return_value=good) as sums:
+            base = Path(tmp) / "v1.0.0"
+            (base / "src/x").mkdir(parents=True)
+            (base / "src/x/Cargo.toml").touch()
+            (base / "src/.ok").touch()
+            for spoil, downloads in ((lambda: None, 1), (lambda: None, 1), (lambda: (base / name).write_bytes(b"bad"), 2), ((base / f"{name}.sha256").unlink, 3), ((base / name).unlink, 4)):
+                if downloads > 1:
+                    spoil()
+                self.assertEqual(release.get("1.0.0", Path(tmp))[0].read_bytes(), blob)
+                self.assertEqual(fetch.call_count, downloads)
+            for n, mark in enumerate((good[name].encode("utf-16"), b"\xff\xfe\x00", b""), 5):  # отметка записана не так, как пишет сканер
+                (base / f"{name}.sha256").write_bytes(mark)
+                self.assertEqual(release.get("1.0.0", Path(tmp))[0].read_bytes(), blob)
+                self.assertEqual(fetch.call_count, n)
+            sums.return_value = {name: "0" * 64}
+            (base / name).unlink()
+            self.assertRaises(release.Unavailable, release.get, "1.0.0", Path(tmp))
+            self.assertFalse((base / name).exists())
+
 
 
 class PreviousRelease(unittest.TestCase):
@@ -815,8 +1268,8 @@ class PreviousRelease(unittest.TestCase):
         full = rep("1.0.0", check("a"))
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(scan, "scan", return_value=full), mock.patch.object(scan, "save"), mock.patch.object(release, "get", return_value=(None, None)), mock.patch("builtins.print"):
             (Path(tmp) / "1.0.0").mkdir()
-            for text in ('{"checks": [', "{}"):
-                (Path(tmp) / "1.0.0/report.json").write_text(text, encoding="utf-8")
+            for text in (b'{"checks": [', b"{}", b"[]", b"null", b"\xff\xfe\x00"):
+                (Path(tmp) / "1.0.0/report.json").write_bytes(text)
                 self.assertIs(scan.by_version("1.0.0", mock.Mock(out=Path(tmp), fresh=False)), full)
 
     def test_checksums_are_not_text(self) -> None:

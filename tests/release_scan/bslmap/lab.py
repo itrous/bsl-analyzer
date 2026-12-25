@@ -59,6 +59,7 @@ def fields(o: Any, at: str = "") -> set[str]:
 class Answer:
     def __init__(self, stand: str, unit: str, args: Any, raw: dict[str, Any], seen: list[dict]):
         self.stand, self.tool, self.args, self.kind, self.text, self.sc, self.ms, self.seen = stand, unit, args, raw["kind"], raw["text"], raw["sc"], raw["ms"], seen
+        self.judged = False  # строки ответа сверила своя проверка, см. rows.strict
 
     @property
     def ok(self) -> bool:

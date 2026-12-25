@@ -90,10 +90,11 @@ def gone(diff: dict[str, Any]) -> list[tuple[str, str]]:
         + [(c["id"], "проверка раньше проходила, а теперь не выполнилась") for c in diff["vanished"]] + [(c["id"], "проверка раньше проходила, а теперь пропущена") for c in diff["skipped"]]
 
 
-def confirm(rep: dict[str, Any], again: dict[str, Any], old: dict[str, Any]) -> None:
+def confirm(rep: dict[str, Any], again: dict[str, Any], old: dict[str, Any] | None) -> None:
     """Сбоем считается то, что не прошло оба раза, и падение отдельного процесса в любом из них. Остальное помечается как нестабильное:
-    проверка - flaky, а схема, поля ответов и пропавшие проверки перечислены в rep["unstable"]."""
-    one, two = compare(rep, old), compare(again, old)
+    проверка - flaky, а схема, поля ответов и пропавшие проверки перечислены в rep["unstable"]. Без прошлой версии (old = None) пропасть им неоткуда."""
+    nothing: dict[str, Any] = {"schema": [], "fields": [], "vanished": [], "skipped": []}
+    one, two = (compare(r, old) if old else nothing for r in (rep, again))
     mine, other = {c["id"] for c in rep["checks"]}, {c["id"]: c for c in again["checks"]}
     step = lambda c: ".".join(c["id"].split(".")[:3])  # noqa: E731 - дальше в id место в коде, а сломаться проверка могла в разных местах
     broken = [step(c) for c in again["checks"] if c["cause"] == "scanner-crash"]
@@ -126,7 +127,7 @@ def confirm(rep: dict[str, Any], again: dict[str, Any], old: dict[str, Any]) -> 
         a = rep["answers"].setdefault(key, b)
         both = [f for f in (a.get("fields"), b.get("fields")) if f is not None]
         a["fields"] = sorted(set().union(*both)) if both else None
-    stay = {i for i, _ in gone(compare(rep, old))} | {c["id"] for c in rep["checks"] if c["status"] == "fail" or c.get("flaky")}
+    stay = {i for i, _ in gone(compare(rep, old) if old else nothing)} | {c["id"] for c in rep["checks"] if c["status"] == "fail" or c.get("flaky")}
     rep["unstable"] = {i: what for i, what in gone(two) + gone(one) if i not in stay}
 
 

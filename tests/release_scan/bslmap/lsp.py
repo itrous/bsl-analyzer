@@ -9,8 +9,10 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 from . import model as m, stands
+from .bsltext import methods, regions, strip
 from .lab import Lab, panicked
 from .server import Server, clean_env, crashed
 
@@ -91,6 +93,48 @@ class Lsp:
                 self.notes.append(r)
 
 
+def places(r: Any) -> list[tuple[str, int]]:
+    """(модуль, строка) каждого места из ответа."""
+    at = [x.get("location") or x for x in (r if isinstance(r, list) else [r])]
+    return sorted((unquote(x.get("uri") or x["targetUri"]).split("/")[-3], (x.get("range") or x["targetSelectionRange"])["start"]["line"]) for x in at)
+
+
+def names(rows: list[dict]) -> list[str]:
+    return [n for x in rows for n in (x["name"], *names(x.get("children") or []))]
+
+
+def folds(text: str) -> list[tuple[int, int]]:
+    """Что можно свернуть: область, метод, комментарий от двух строк."""
+    lines, out, open_ = text.split("\n"), [], []
+    for i, line in enumerate(lines):
+        word = line.strip().lower()
+        if word.startswith(("#область", "функция", "процедура")):
+            open_.append(i)
+        elif word.startswith(("#конецобласти", "конецфункции", "конецпроцедуры")):
+            out.append((open_.pop(), i))
+        elif word.startswith("//") and lines[i + 1].strip().startswith("//") and not lines[i - 1].strip().startswith("//"):
+            out.append((i, next(n for n in range(i, len(lines)) if not lines[n].strip().startswith("//")) - 1))
+    return sorted(out)
+
+
+def painted(data: list[int], text: str) -> bool:
+    """Раскраска: по пять чисел на слово, слова идут по порядку и не выходят за текст."""
+    lines, line, ch = text.split("\n"), 0, 0
+    for i in range(0, len(data), 5):
+        down, right, size = data[i:i + 3]
+        line, ch = line + down, right if down else ch + right
+        if i and not down and right <= 0 or not size or line >= len(lines) or ch + size > len(lines[line]):
+            return False
+    return bool(data) and len(data) % 5 == 0
+
+
+def fits(test: Any, r: Any) -> bool:
+    try:
+        return bool(test(r))
+    except (KeyError, TypeError, AttributeError, IndexError, ValueError):  # ответа ещё нет или он другой формы
+        return False
+
+
 def run(lab: Lab, binary: Path, ws: Path) -> None:
     root, home = stands.project(ws / "lsp"), ws / "home_lsp"
     home.mkdir(parents=True, exist_ok=True)
@@ -104,19 +148,26 @@ def run(lab: Lab, binary: Path, ws: Path) -> None:
         s.send({"method": "initialized", "params": {}})
         for n, text in (("Запуск", m.M_CALLS), ("Цены", m.M_PRICES)):
             s.send({"method": "textDocument/didOpen", "params": {"textDocument": {"uri": uri(n), "languageId": "bsl", "version": 1, "text": text}}})
-        asks = [("definition", "textDocument/definition", at("Запуск", 1, 8), "%D0%A6%D0%B5%D0%BD%D1%8B/Ext", "переход к Цены.Пересчитать"), ("hover", "textDocument/hover", at("Запуск", 1, 8), "Пересчит", "подсказка с описанием"),
-                ("references", "textDocument/references", {**at("Цены", 10, 12), "context": {"includeDeclaration": False}}, "%D0%97%D0%B0%D0%BF%D1%83%D1%81%D0%BA", "вхождения в модуле Запуск"),
-                ("documentSymbol", "textDocument/documentSymbol", {"textDocument": {"uri": uri("Цены")}}, "НикемНеВызывается", "все методы модуля"), ("completion", "textDocument/completion", at("Запуск", 1, 6), "Курс", "экспортные методы модуля Цены"),
-                ("workspaceSymbol", "workspace/symbol", {"query": "Пересчитать"}, "Пересчитать", "метод Пересчитать"), ("foldingRange", "textDocument/foldingRange", {"textDocument": {"uri": uri("Цены")}}, "startLine", "области сворачивания"),
-                ("semanticTokens", "textDocument/semanticTokens/full", {"textDocument": {"uri": uri("Цены")}}, '"data": [0', "раскраска")]
-        for key, method, params, want, title in asks:
+        price, calls = m.M_PRICES, [("Запуск", i, line) for i, line in enumerate(strip(m.M_CALLS).split("\n")) if ".пересчитать(" in line.lower()]
+        # Модуль в переменной и параметр с именем модуля разбирают calls.ЧерезПеременную и calls.ОдноимённыйПараметр: здесь такие места могут быть, а могут не быть
+        last = max(x["line"] for x in methods(m.M_CALLS) if "Цены" in x["params"])
+        every, sure = [c[:2] for c in calls], [c[:2] for c in calls if "\tцены." in c[2].lower() and c[1] < last]
+        named = [(path.split("/")[-3], x["line"]) for path, text in m.dump_files().items() if path.endswith(".bsl") for x in methods(text) if "пересчитать" in x["name"].lower()]
+        doc = {"textDocument": {"uri": uri("Цены")}}
+        asks = [("definition", "textDocument/definition", at("Запуск", 1, 8), lambda r: places(r) == [("Цены", 10)], "переход к Цены.Пересчитать"), ("hover", "textDocument/hover", at("Запуск", 1, 8), lambda r: "пересчит" in json.dumps(r["contents"], ensure_ascii=False).lower(), "подсказка с описанием"),
+                ("references", "textDocument/references", {**at("Цены", 10, 12), "context": {"includeDeclaration": False}}, lambda r: len(places(r)) == len(set(places(r))) and set(sure) <= set(places(r)) <= set(every), "вхождения в модуле Запуск"),
+                ("documentSymbol", "textDocument/documentSymbol", doc, lambda r: sorted(names(r)) == sorted([x["name"] for x in methods(price)] + [n for n, _ in regions(price)]), "все методы модуля"),
+                ("completion", "textDocument/completion", at("Запуск", 1, 6), lambda r: sorted(x["label"] for x in (r["items"] if isinstance(r, dict) else r)) == sorted(x["name"] for x in methods(price) if x["export"]), "экспортные методы модуля Цены"),
+                ("workspaceSymbol", "workspace/symbol", {"query": "Пересчитать"}, lambda r: places(r) == sorted(named) and all("пересчитать" in x["name"].lower() for x in r), "метод Пересчитать"),
+                ("foldingRange", "textDocument/foldingRange", doc, lambda r: sorted((x["startLine"], x["endLine"]) for x in r) == folds(price), "области сворачивания"), ("semanticTokens", "textDocument/semanticTokens/full", doc, lambda r: painted(r["data"], price), "раскраска")]
+        for key, method, params, test, title in asks:
             r: Any = None
             for _ in range(60):
                 r = s.ask(method, params, 20)
-                if want.lower() in json.dumps(r, ensure_ascii=False).lower() or (isinstance(r, dict) and "завершился" in str(r.get("error"))):
+                if fits(test, r) or (isinstance(r, dict) and "завершился" in str(r.get("error"))):
                     break
                 time.sleep(0.3)
-            lab.add(f"lsp.{key}", f"{method.split('/', 1)[1]}: {title}", want.lower() in json.dumps(r, ensure_ascii=False).lower(), tool="lsp", param=None, expected=title, actual=json.dumps(r, ensure_ascii=False)[:600], **kw)
+            lab.add(f"lsp.{key}", f"{method.split('/', 1)[1]}: {title}", fits(test, r), tool="lsp", param=None, expected=f"{title}, без лишнего и повторов", actual=json.dumps(r, ensure_ascii=False)[:600], **kw)
         if s.gone or s.proc.poll() is not None:  # вывод закрывается чуть раньше, чем завершается процесс
             lab.fallen.append(("lsp: нет ответа. " if s.late else "lsp: ") + s.broken + (home / "lsp.txt").read_text(encoding="utf-8", errors="replace").strip()[-600:])
         s.ask("shutdown", None, 30)

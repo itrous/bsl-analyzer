@@ -10,7 +10,7 @@ import threading
 import time
 from collections import Counter
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 from xml.etree import ElementTree
 
 from . import model as m, stands
@@ -54,7 +54,7 @@ def run(lab: Lab, binary: Path, ws: Path) -> None:
         rules = data["rules"] if isinstance(data, dict) else data
     except (ValueError, KeyError):
         rules = []
-    lab.add("cli.rules_export", "rules export печатает правила", bool(rules) and r.returncode == 0, tool="cli rules", area="tool", cause="cli", expected="код 0 и JSON со списком правил", actual=f"код {r.returncode}\n{r.stderr[-600:]}")
+    lab.add("cli.rules_export", "rules export печатает правила", bool(rules) and r.returncode == 0 and not twice(x["code"] for x in rules), tool="cli rules", area="tool", cause="cli", expected="код 0 и JSON со списком правил, каждое один раз", actual=f"код {r.returncode}, повторы: {twice(x['code'] for x in rules)}\n{r.stderr[-600:]}")
     if not rules:
         return
     toml = stands.TOML + "\n[diagnostics.parameters]\n" + "".join(f"{x['code']} = true\n" for x in rules)
@@ -84,18 +84,35 @@ def run(lab: Lab, binary: Path, ws: Path) -> None:
             lab.add(f"rule.{code}.верный", f"{code}: молчит на примере «Правильно»", not wrong, cause="snippet-wrapper" if code == "ConsecutiveEmptyLines" else "rule-false", sev="minor", call=(wrong or [good[0][1]])[0], expected="находок этого правила нет", **kw)
     lab.add("rules.examples", "В описаниях правил есть примеры", shown * 2 > len(rules), tool="cli rules", area="rule", table="Правила диагностики", cause="cli", expected="пример «Неправильно» хотя бы у половины правил", actual=f"правил {len(rules)}, с примером {shown}")
     catalog = lab.call("rules", "diagnostics catalog", {})
-    lab.add("rules.catalog", "catalog и rules export перечисляют одно и то же", {e["code"] for e in catalog.data.get("entries", [])} == {x["code"] for x in rules}, tool="diagnostics catalog", area="rule", table="Правила диагностики", cause="cli", call=catalog, expected=f"{len(rules)} правил")
+    lab.add("rules.catalog", "catalog и rules export перечисляют одно и то же", named(catalog.data.get("entries", [])) == named(rules), tool="diagnostics catalog", area="rule", table="Правила диагностики", cause="cli", call=catalog, expected=f"{len(rules)} правил")
 
 
-def listed(fmt: str, text: str) -> bool:
-    """Есть ли в отчёте находки: в эталоне они есть всегда."""
+def twice(rows: Iterable[Any]) -> list[Any]:
+    return [k for k, n in Counter(rows).items() if n > 1]
+
+
+def named(rules: list[dict]) -> list[tuple[str, list[str]]]:
+    """Правила с метками, по порядку имён."""
+    return sorted((x["code"], sorted(x.get("tags") or [])) for x in rules)
+
+
+def module(path: str) -> str:
+    return path.replace("\\", "/").split("src/cf/")[-1]
+
+
+def listed(fmt: str, text: str) -> Counter[Any]:
+    """Находки отчёта: (модуль, правило, строка от нуля), а в json их число по модулям. Пусто: файла нет или он не разобрался."""
     try:
         if fmt == "junit":
-            return ElementTree.fromstring(text.encode("utf-8")).find(".//testcase") is not None
+            top = ElementTree.fromstring(text.encode("utf-8"))
+            found = Counter((module(c.attrib["classname"]), *(lambda x: (x[1], int(x[2]) - 1))(re.match(r"(\w+) \[(\d+):", c.attrib["name"]))) for c in top.iter("testcase"))
+            return found if all(int(x.attrib["tests"]) == len(list(x.iter("testcase"))) for x in [top, *top.iter("testsuite")]) else Counter()
         data = json.loads(text)
-        return any(x.get("results") for x in data["runs"]) if fmt == "sarif" else bool(data["diagnostics"])
-    except (ValueError, KeyError, TypeError, AttributeError, ElementTree.ParseError):
-        return False
+        if fmt == "json":
+            return Counter({module(x["file"]): x["issues"] for x in data["diagnostics"]}) if not twice(x["file"] for x in data["diagnostics"]) else Counter()
+        return Counter((module(p["artifactLocation"]["uri"]), x["ruleId"], p["region"]["startLine"] - 1) for run in data["runs"] for x in run["results"] for p in [x["locations"][0]["physicalLocation"]])
+    except (ValueError, KeyError, TypeError, AttributeError, IndexError, ElementTree.ParseError):
+        return Counter()
 
 
 def commands(lab: Lab, binary: Path, ws: Path) -> None:
@@ -119,30 +136,37 @@ def commands(lab: Lab, binary: Path, ws: Path) -> None:
         lab.add("cli.contract.params", "contract и tools/list называют одни параметры", not odd, tool="cli contract", expected="одинаковые списки", actual=json.dumps(odd, ensure_ascii=False), **{**kw, "cause": "contract-differs"})
     r = cli(binary, ["analyze", "-s", str(root), "--format=jsonl"], home)
     found: dict[str, Counter] = {}
-    broken = ""
+    broken, events = "", []
     try:
         for line in r.stdout.splitlines():
             e = json.loads(line)
             if e.get("type") == "file":
-                rel = Path(e["path"]).as_posix().split("/src/cf/")[-1]
+                rel = module(e["path"])
+                events += [rel, *(f"{rel}: {json.dumps(d, ensure_ascii=False, sort_keys=True)}" for d in e["diagnostics"])]
                 found[rel] = Counter((d["code"], d.get("start_line")) for d in e["diagnostics"])
     except (ValueError, KeyError) as x:
         broken = repr(x)
     lab.add("cli.jsonl", "analyze --format jsonl: каждая строка - JSON", not broken, tool="cli analyze", expected="события start, file, done", actual=broken, **kw)
-    lab.add("cli.analyze", "analyze проверяет все модули", r.returncode == 0 and len(found) >= sum(p.endswith(".bsl") for p in m.dump_files()), tool="cli analyze", expected="код 0 и событие на каждый модуль", actual=f"код {r.returncode}, модулей {len(found)}\n{r.stderr[-300:]}", **kw)
+    lab.add("cli.analyze", "analyze проверяет все модули", r.returncode == 0 and found.keys() == {p for p in m.dump_files() if p.endswith(".bsl")} and not twice(events), tool="cli analyze", expected="код 0 и одно событие на каждый модуль, находки без повторов", actual=f"код {r.returncode}, модулей {len(found)}, повторы: {twice(events)[:3]}\n{r.stderr[-300:]}", **kw)
     diff = []
     for rel, want in found.items():
         a = lab.call("dump", "diagnostics file", {"path": rel, "root_id": "", "min_severity": "hint", "max_findings": 10000})
         got = Counter((f["code"], f["location"]["range"]["start_line"]) for f in a.result.get("findings", []))
         if got != want:
             diff.append(f"{rel}: только MCP {sorted((got - want))[:3]}, только analyze {sorted((want - got))[:3]}")
+    total = lab.call("dump", "diagnostics workspace", {})
+    for x in total.result.get("aggregates") or []:  # сводка показывает не все правила, но по показанным числа те же
+        want = [sum(n for c in found.values() for (code, _), n in c.items() if code == x["code"]), sum(any(code == x["code"] for code, _ in c) for c in found.values())]
+        if [x["count"], x["files_affected"]] != want:
+            diff.append(f"сводка, {x['code']}: находок и файлов {[x['count'], x['files_affected']]}, а у analyze {want}")
     lab.add("cli.same_as_mcp", "analyze и diagnostics file находят одно и то же", bool(found) and not diff, tool="diagnostics file", area="answer", table="Правила диагностики", cause="cli-mcp-differ", expected="одинаковые правила и строки в каждом модуле", actual="\n".join(diff[:6]))
     out = ws / "reports"
     for fmt in ("sarif", "json", "junit"):
         r = cli(binary, ["analyze", "-s", str(root), "-r", fmt, "-o", str(out / fmt)], home)
         files = [p for p in (out / fmt).rglob("*") if p.is_file()]
-        good = r.returncode == 0 and bool(files) and listed(fmt, files[0].read_text(encoding="utf-8", errors="replace"))
-        lab.add(f"cli.report.{fmt}", f"Отчёт {fmt} записан", good, tool="cli analyze", param=None, expected="файл отчёта с находками", actual=f"код {r.returncode}, файлов {len(files)}\n{r.stderr[-300:]}", **kw)
+        got = listed(fmt, files[0].read_text(encoding="utf-8", errors="replace")) if files else Counter()
+        want = Counter({rel: sum(c.values()) for rel, c in found.items()}) if fmt == "json" else Counter({(rel, *k): n for rel, c in found.items() for k, n in c.items()})
+        lab.add(f"cli.report.{fmt}", f"Отчёт {fmt} записан", r.returncode == 0 and bool(got) and got == want, tool="cli analyze", param=None, expected="файл отчёта с теми же находками, что в jsonl", actual=f"код {r.returncode}, файлов {len(files)}, лишнее {list((got - want).items())[:3]}, нет {list((want - got).items())[:3]}\n{r.stderr[-300:]}", **kw)
     conf = root / "bsl-analyzer.toml"
     r = cli(binary, ["check-config", "--config", str(conf)], home)
     lab.add("cli.check_config", "check-config принимает верный файл", r.returncode == 0, tool="cli check-config", expected="код 0", actual=(r.stdout + r.stderr)[-400:], **kw)
