@@ -150,8 +150,9 @@ impl PlatformSnapshot {
     }
 
     /// [`Self::from_corpus_json`] with an explicit overlay document. Global function
-    /// corrections skip absent pages in a partial corpus; ambiguous or malformed
-    /// present targets reject the corpus as a whole.
+    /// corrections skip absent pages in a partial corpus, method corrections skip a type
+    /// the corpus lacks; ambiguous or malformed present targets reject the corpus as a
+    /// whole.
     pub fn from_corpus_json_with_overlays(
         bytes: &[u8],
         overlays: &str,

@@ -265,6 +265,23 @@ fn the_fixture_corpus_carries_every_curated_overlay_target() {
     );
 }
 
+/// The help of 8.3.24 has no `BinaryDataStorageDataContent`, which appeared in 8.3.26: the
+/// correction of its method must not take the rest of that help away.
+#[test]
+fn older_corpus_without_a_corrected_type_still_decodes() {
+    let mut older = fixture_value();
+    for (section, name_field) in [("types", "english_name"), ("methods", "type_name")] {
+        let records = older[section].as_array_mut().unwrap();
+        let before = records.len();
+        records.retain(|item| item[name_field] != "BinaryDataStorageDataContent");
+        assert!(records.len() < before, "the fixture carries the type in {section}");
+    }
+
+    let snapshot = decode(&older).expect("a corpus older than the corrected type must decode");
+
+    assert!(snapshot.methods.iter().any(|method| method.english_name == "AppendChild"));
+}
+
 #[test]
 fn older_corpus_without_dated_parameter_still_decodes() {
     let mut older = fixture_value();

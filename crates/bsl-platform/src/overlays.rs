@@ -28,13 +28,26 @@ pub(crate) fn apply_method_parameter_overlays(
     data: &mut Value,
     overlay_source: &str,
 ) -> Result<(), OverlayError> {
-    let overrides = parse_overrides(overlay_source)?;
+    let mut overrides = parse_overrides(overlay_source)?;
     let type_names = extracted_type_names(data);
+    // The help of an older platform lacks a type added later, and nothing in such a corpus
+    // is left to correct. A type present without its method is a broken extract.
+    overrides.retain(|overlay| {
+        overlay.canonical_type.as_deref().is_some_and(|name| has_type(data, name))
+    });
     let methods = data
         .get_mut("methods")
         .and_then(Value::as_array_mut)
         .ok_or_else(|| OverlayError("base platform data has no methods array".to_owned()))?;
     apply_parameter_overrides(methods, overrides, &type_names)
+}
+
+fn has_type(data: &Value, canonical_type: &str) -> bool {
+    data.get("types").and_then(Value::as_array).into_iter().flatten().any(|ty| {
+        ty.get("english_name")
+            .and_then(Value::as_str)
+            .is_some_and(|name| stdx::case::eq_ignore_case(name, canonical_type))
+    })
 }
 
 /// Global-context functions live apart from type methods in the extract, so
@@ -1200,7 +1213,9 @@ fn method_matches(
         .filter_map(|(index, method)| {
             let object = method.as_object()?;
             let owned = match canonical_type {
-                Some(canonical_type) => object.get("type_name")?.as_str()? == canonical_type,
+                Some(canonical_type) => {
+                    stdx::case::eq_ignore_case(object.get("type_name")?.as_str()?, canonical_type)
+                }
                 None => true,
             };
             let method_name = object.get(name_field)?.as_str()?;
