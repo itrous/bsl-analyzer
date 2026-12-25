@@ -77,12 +77,14 @@ impl FromStr for MdoType {
             "регистрбухгалтерии" | "accountingregister" => {
                 Ok(Self::AccountingRegister)
             }
-            "регистррасчета" | "calculationregister" => Ok(Self::CalculationRegister),
+            "регистррасчета" | "регистррасчёта" | "calculationregister" => {
+                Ok(Self::CalculationRegister)
+            }
             "планвидовхарактеристик" | "chartofcharacteristictypes" => {
                 Ok(Self::ChartOfCharacteristicTypes)
             }
             "плансчетов" | "chartofaccounts" => Ok(Self::ChartOfAccounts),
-            "планвидоврасчета" | "chartofcalculationtypes" => {
+            "планвидоврасчета" | "планвидоврасчёта" | "chartofcalculationtypes" => {
                 Ok(Self::ChartOfCalculationTypes)
             }
             "бизнеспроцесс" | "businessprocess" => Ok(Self::BusinessProcess),
@@ -1049,6 +1051,13 @@ impl PlatformValueType {
             Self::ReportBuilder => "ПостроительОтчета",
         }
     }
+
+    pub fn english_name(self) -> String {
+        match self {
+            Self::SettingsComposer => "DataCompositionSettingsComposer".to_string(),
+            other => format!("{other:?}"),
+        }
+    }
 }
 
 impl MetadataObject {
@@ -1639,6 +1648,50 @@ impl MetadataObject {
             .map(crate::common_attribute::CommonAttributeField::estimated_heap_size)
             .sum::<usize>();
         bytes
+    }
+}
+
+impl AttributeType {
+    /// Format this attribute type for display in Russian (`english = false`) or English
+    /// (`english = true`), expanding composite types into `" | "`-separated variants.
+    pub fn format_for_locale(&self, english: bool) -> String {
+        if let Self::Composite { types } = self {
+            return if types.is_empty() {
+                (if english {
+                    "Composite (empty)"
+                } else {
+                    "Составной тип (пусто)"
+                })
+                .to_string()
+            } else {
+                types.iter().map(|t| t.format_for_locale(english)).collect::<Vec<_>>().join(" | ")
+            };
+        }
+        if !english {
+            return self.to_string();
+        }
+        match self {
+            Self::String { length: Some(len) } => format!("String({len})"),
+            Self::String { length: None } => "String".to_string(),
+            Self::Number { precision, scale } => format!("Number({precision}, {scale})"),
+            Self::Boolean => "Boolean".to_string(),
+            Self::Date => "Date".to_string(),
+            Self::DateTime => "DateTime".to_string(),
+            Self::Ref { mdo_type, name } => format!("{}.{name}", mdo_type.english_name()),
+            Self::InformationRegisterRecordManager { name } => {
+                format!("InformationRegisterRecordManager.{name}")
+            }
+            Self::AnyRef => "AnyRef".to_string(),
+            Self::AnyObjectRef { mdo_type } => mdo_type.english_name().to_string(),
+            Self::Uuid => "UUID".to_string(),
+            Self::ValueStorage => "ValueStorage".to_string(),
+            Self::DefinedType { name } => format!("DefinedType.{name}"),
+            Self::CharacteristicValue { name } => format!("ChartOfCharacteristicTypes.{name}"),
+            Self::Platform(pvt) => pvt.english_name(),
+            Self::PlatformNamed(name) | Self::UnknownNamed(name) => name.clone(),
+            Self::Unknown => "Unknown".to_string(),
+            Self::Composite { .. } => unreachable!(),
+        }
     }
 }
 

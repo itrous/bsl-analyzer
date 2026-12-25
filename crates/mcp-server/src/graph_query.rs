@@ -61,6 +61,7 @@ pub(crate) fn signature_in(text: &str, name_offset: u32, sig_end: u32) -> Option
     }
     let start = text[..name].rfind('\n').map_or(0, |i| i + 1);
     let slice = text.get(start..end)?;
+    let slice = if start == 0 { slice.strip_prefix('\u{feff}').unwrap_or(slice) } else { slice };
     Some(slice.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 

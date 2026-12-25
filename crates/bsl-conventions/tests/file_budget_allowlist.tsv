@@ -61,7 +61,7 @@ crates/ide/src/graph.rs	3500
 crates/ide/src/name_lookup.rs	1350
 crates/ide/src/partitioned_diagnostics_baseline.rs	1500
 crates/ide/src/references.rs	1150
-crates/ide/src/symbol_info.rs	1800
+crates/ide/src/symbol_info.rs	1550
 crates/lexer/src/sdbl/mod.rs	1200
 crates/mcp-server/src/baseline.rs	2100
 crates/mcp-server/src/broker/daemon.rs	1300

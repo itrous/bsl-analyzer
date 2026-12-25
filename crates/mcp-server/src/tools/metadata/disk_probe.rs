@@ -86,6 +86,267 @@ pub(crate) fn effective_root_ids(
     ids
 }
 
+/// Resolve visible inspection roots for `root_id`/`exact_path` and disambiguate their labels
+/// using `effective_root_ids`. On error, list the effective (unique, round-trippable) root IDs
+/// instead of raw colliding snapshot labels.
+pub(crate) fn resolve_inspection_roots(
+    db: &ide::RootDatabaseImpl,
+    workspace_roots: Option<&bsl_search::WorkspaceRoots>,
+    root_id: Option<&str>,
+    exact_path: Option<&std::path::Path>,
+) -> Result<Vec<(String, PathBuf)>, rmcp::ErrorData> {
+    match db.inspection_roots_resolved(root_id, exact_path) {
+        Ok(mut roots) => {
+            disambiguate_inspection_roots(db, workspace_roots, &mut roots);
+            Ok(roots)
+        }
+        Err(_) => {
+            let snapshot = db.workspace_configs_snapshot();
+            let available: Vec<String> = effective_root_ids(&snapshot, workspace_roots)
+                .into_iter()
+                .map(|id| format!("\"{id}\""))
+                .collect();
+            Err(rmcp::ErrorData::invalid_params(
+                format!(
+                    "Selected metadata root is absent or ambiguous; specify root_id (available: {})",
+                    available.join(", ")
+                ),
+                None,
+            ))
+        }
+    }
+}
+
+/// Resolve inspection roots for an object-owned `form`/`template` request. When no `root_id`
+/// was specified and the owner is an `ExternalDataProcessor` or `ExternalReport`, look across
+/// external roots so workspaces that have both a base configuration and `externals` still find
+/// the external object's forms and templates without requiring an explicit `root_id`.
+pub(crate) fn resolve_inspection_roots_for_owner(
+    db: &ide::RootDatabaseImpl,
+    workspace_roots: Option<&bsl_search::WorkspaceRoots>,
+    root_id: Option<&str>,
+    exact_path: Option<&std::path::Path>,
+    object_type: &str,
+    object_name: Option<&str>,
+) -> Result<Vec<(String, PathBuf)>, rmcp::ErrorData> {
+    let ext_kind = match object_type.to_lowercase().as_str() {
+        "externaldataprocessor" | "внешняяобработка" => {
+            Some((MdoType::ExternalDataProcessor, bsl_metadata::ExternalObjectKind::DataProcessor))
+        }
+        "externalreport" | "внешнийотчет" | "внешнийотчёт" => {
+            Some((MdoType::ExternalReport, bsl_metadata::ExternalObjectKind::Report))
+        }
+        _ => None,
+    };
+    if let (Some((mdo_type, expected_ext_kind)), Some(owner)) = (ext_kind, object_name) {
+        let snapshot = db.workspace_configs_snapshot();
+        if root_id.is_none() && exact_path.is_none() {
+            let effective = effective_root_ids(&snapshot, workspace_roots);
+            let mut matched = Vec::new();
+            let mut same_kind_externals = Vec::new();
+            for (idx, (_, path)) in snapshot.paths.iter().enumerate() {
+                if snapshot.kinds.get(idx)
+                    != Some(&ide::WorkspaceRootKind::External(expected_ext_kind))
+                {
+                    continue;
+                }
+                let pair = (effective[idx].clone(), path.clone());
+                if let Some(listing) = db.metadata_listing(&path.to_string_lossy()) {
+                    if listing.entries(db).iter().any(|entry| {
+                        entry.kind == mdo_type && stdx::case::eq_ignore_case(&entry.name, owner)
+                    }) {
+                        matched.push(pair.clone());
+                    }
+                }
+                same_kind_externals.push(pair);
+            }
+            if !matched.is_empty() {
+                return Ok(matched);
+            }
+            if !same_kind_externals.is_empty() {
+                return Ok(same_kind_externals);
+            }
+            if snapshot.kinds.iter().any(|kind| matches!(kind, ide::WorkspaceRootKind::External(_)))
+            {
+                return Err(rmcp::ErrorData::invalid_params(
+                    format!(
+                        "Объект {object_type}.{owner} не найден в выбранной области метаданных"
+                    ),
+                    None,
+                ));
+            }
+        } else {
+            let roots = resolve_inspection_roots(db, workspace_roots, root_id, exact_path)?;
+            if let Some((_, selected_path)) = roots.last() {
+                if let Some(idx) = snapshot.paths.iter().position(|(_, p)| p == selected_path) {
+                    if matches!(
+                        snapshot.kinds.get(idx),
+                        Some(ide::WorkspaceRootKind::External(actual)) if *actual != expected_ext_kind
+                    ) {
+                        return Err(rmcp::ErrorData::invalid_params(
+                            format!(
+                                "Объект {object_type}.{owner} не найден в выбранной области метаданных"
+                            ),
+                            None,
+                        ));
+                    }
+                }
+            }
+            return Ok(roots);
+        }
+    }
+    resolve_inspection_roots(db, workspace_roots, root_id, exact_path)
+}
+
+/// Check whether an owner descriptor (or any form/template container) exists in `root`'s
+/// `METADATA_SOURCE_ROOT` snapshot across English and Russian collection aliases, respecting the
+/// root's active format and external object kind.
+fn owner_descriptor_exists_in_root(
+    db: &ide::RootDatabaseImpl,
+    snapshot: &ide::WorkspaceConfigsSnapshot,
+    root: &Path,
+    object_type: &str,
+    owner_name: &str,
+    checked_container: &str,
+) -> bool {
+    let Some(dir) = super::mdo_type_to_dir(object_type) else {
+        return false;
+    };
+    let expected_ext_kind = match object_type.to_lowercase().as_str() {
+        "externaldataprocessor" | "внешняяобработка" => {
+            Some(bsl_metadata::ExternalObjectKind::DataProcessor)
+        }
+        "externalreport" | "внешнийотчет" | "внешнийотчёт" => {
+            Some(bsl_metadata::ExternalObjectKind::Report)
+        }
+        _ => None,
+    };
+    let active_format = db.inspection_root_format(root);
+    let allow_designer = active_format != Some(bsl_metadata::SourceFormat::Edt);
+    let allow_edt = active_format != Some(bsl_metadata::SourceFormat::Designer);
+    let forms_suffix = format!("/{}", bsl_conventions::ConventionalName::Forms.canonical());
+    let container = format!("{dir}/{owner_name}{forms_suffix}");
+    let matching_external_root = expected_ext_kind.is_some_and(|expected| {
+        snapshot.paths.iter().position(|(_, p)| p == root).is_some_and(|idx| {
+            snapshot.kinds.get(idx) == Some(&ide::WorkspaceRootKind::External(expected))
+        })
+    });
+    for alias in inspection_container_aliases(&container) {
+        let Some(owner_dir) = alias.strip_suffix(&forms_suffix) else {
+            continue;
+        };
+        if owner_dir.contains('/') {
+            if allow_designer
+                && db.inspection_file_id(root, &format!("{owner_dir}.{XML_EXTENSION}")).is_some()
+            {
+                return true;
+            }
+            if allow_edt
+                && db
+                    .inspection_file_id(root, &format!("{owner_dir}/{owner_name}.{MDO_EXTENSION}"))
+                    .is_some()
+            {
+                return true;
+            }
+        } else if matching_external_root {
+            if allow_designer
+                && db.inspection_file_id(root, &format!("{owner_name}.{XML_EXTENSION}")).is_some()
+            {
+                return true;
+            }
+            if allow_edt
+                && (db.inspection_file_id(root, &format!("{owner_name}.{MDO_EXTENSION}")).is_some()
+                    || db
+                        .inspection_file_id(
+                            root,
+                            &format!("{owner_name}/{owner_name}.{MDO_EXTENSION}"),
+                        )
+                        .is_some())
+            {
+                return true;
+            }
+        }
+    }
+    for leaf in [bsl_conventions::ConventionalName::Forms.canonical(), "Templates"] {
+        let candidate = format!("{dir}/{owner_name}/{leaf}");
+        if candidate == checked_container {
+            continue;
+        }
+        let (names, incomplete) = db.inspection_names_with_status(root, &candidate);
+        if !names.is_empty() || incomplete.is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Check whether an owner object exists in any of `roots` using bootstrapped metadata listings
+/// and `METADATA_SOURCE_ROOT` owner descriptors (covering localized Russian collection dirs).
+/// Returns `Some(true)` if present (or if completeness of the listing for that kind is unknown),
+/// `Some(false)` when every root has a complete bootstrapped listing and none declare the owner,
+/// and `None` when listings are not bootstrapped (e.g. stripped unit-test databases).
+pub(crate) fn owner_exists_in_roots(
+    db: &ide::RootDatabaseImpl,
+    roots: &[(String, PathBuf)],
+    object_type: &str,
+    owner_name: &str,
+    checked_container: &str,
+) -> Option<bool> {
+    if roots.is_empty() {
+        return Some(false);
+    }
+    let lowered = object_type.to_lowercase();
+    let is_journal = matches!(lowered.as_str(), "documentjournal" | "журналдокументов");
+    let mdo_type = if is_journal { None } else { Some(parse_card_mdo_type(object_type).ok()?) };
+
+    let mut snapshot = None;
+    let mut all_bootstrapped = true;
+    for (_, root) in roots {
+        if let Some(listing) = db.metadata_listing(&root.to_string_lossy()) {
+            let in_listing = if is_journal {
+                *listing.document_journals_incomplete(db)
+                    || listing
+                        .document_journals(db)
+                        .iter()
+                        .any(|entry| stdx::case::eq_ignore_case(&entry.name, owner_name))
+            } else {
+                let mdo = mdo_type?;
+                if mdo == MdoType::EventSubscription {
+                    listing
+                        .event_subscriptions(db)
+                        .iter()
+                        .any(|entry| stdx::case::eq_ignore_case(&entry.name, owner_name))
+                } else {
+                    listing.entries(db).iter().any(|entry| {
+                        entry.kind == mdo && stdx::case::eq_ignore_case(&entry.name, owner_name)
+                    })
+                }
+            };
+            if in_listing {
+                return Some(true);
+            }
+        } else {
+            all_bootstrapped = false;
+        }
+        let snap = snapshot.get_or_insert_with(|| db.workspace_configs_snapshot());
+        if owner_descriptor_exists_in_root(
+            db,
+            snap,
+            root,
+            object_type,
+            owner_name,
+            checked_container,
+        ) {
+            return Some(true);
+        }
+    }
+    if all_bootstrapped {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 /// Disambiguate any colliding extension labels in `roots` using `effective_root_ids` so every
 /// emitted `root_id` (including closure dependencies of an external object) is unique and
 /// round-trippable.

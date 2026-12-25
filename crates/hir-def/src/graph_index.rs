@@ -2003,11 +2003,12 @@ pub fn project_workspace_subsystem_edges<DB: ConfigsDatabase>(
     let mut members: Vec<(String, MdoType, String)> = Vec::new();
     let mut children: Vec<(String, String)> = Vec::new();
     for subsystem in db.enumerate_subsystems(representative) {
+        let sub_addr = subsystem.address();
         for (mdo_type, member_name) in subsystem.content() {
-            members.push((subsystem.name().to_string(), *mdo_type, member_name.clone()));
+            members.push((sub_addr.to_string(), *mdo_type, member_name.clone()));
         }
         for child in subsystem.child_subsystems() {
-            children.push((subsystem.name().to_string(), child.clone()));
+            children.push((sub_addr.to_string(), format!("{sub_addr}.Subsystem.{child}")));
         }
     }
     members.sort();
@@ -2504,6 +2505,28 @@ pub fn form_scope(owner: &Option<(MdoType, crate::name::Name)>) -> String {
     }
 }
 
+/// The human-facing qualified name of an MDO node, translating nested `.Subsystem.`
+/// separators to `.Подсистема.`. Shared with `ide::graph` so build-time and serve-time
+/// `qualified` labels agree.
+pub fn mdo_qualified_name(mdo_type: MdoType, object_name: &str) -> String {
+    if mdo_type == MdoType::Subsystem && object_name.contains('.') {
+        let parts: Vec<&str> = object_name
+            .split('.')
+            .enumerate()
+            .map(|(idx, part)| {
+                if idx % 2 == 1 && part.eq_ignore_ascii_case("Subsystem") {
+                    "Подсистема"
+                } else {
+                    part
+                }
+            })
+            .collect();
+        format!("{}.{}", mdo_type.russian_name(), parts.join("."))
+    } else {
+        format!("{}.{object_name}", mdo_type.russian_name())
+    }
+}
+
 /// The human-facing qualified-name prefix for a form's owner. Shared with
 /// `ide::graph`'s serving path so build-time and serve-time `qualified` agree.
 pub fn form_qualified_prefix(owner: &Option<(MdoType, crate::name::Name)>) -> String {
@@ -2864,7 +2887,7 @@ impl<'a> GraphRowEncoder<'a> {
                 id,
                 kind: "mdo",
                 name: object_name.as_str().to_string(),
-                qualified: format!("{}.{}", mdo_type.russian_name(), object_name.as_str()),
+                qualified: mdo_qualified_name(*mdo_type, object_name.as_str()),
                 module: None,
                 file: self.mdo_file(*mdo_type, object_name),
                 name_offset: None,

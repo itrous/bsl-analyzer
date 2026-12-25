@@ -1487,6 +1487,7 @@ pub fn inspection_container_aliases(container: &str) -> Vec<String> {
         return vec![container.to_string()];
     };
     let mut collections = Vec::new();
+    let mut flat_owner: Option<&str> = None;
     let owner_parts = owner_dir.split_once('/');
     if let Some((col, rest)) = owner_parts {
         collections.push((col.to_string(), rest.to_string()));
@@ -1494,6 +1495,9 @@ pub fn inspection_container_aliases(container: &str) -> Vec<String> {
         if let Some(en) = canonical_en {
             if !en.eq_ignore_ascii_case(col) {
                 collections.push((en.to_string(), rest.to_string()));
+            }
+            if matches!(en, "ExternalDataProcessors" | "ExternalReports") {
+                flat_owner = Some(rest);
             }
         }
         for &ru in russian_collection_aliases(canonical_en.unwrap_or(col)) {
@@ -1513,6 +1517,14 @@ pub fn inspection_container_aliases(container: &str) -> Vec<String> {
             }
         }
     }
+    if let Some(rest) = flat_owner {
+        for &l in leaves {
+            let candidate = format!("{rest}/{l}");
+            if !out.contains(&candidate) {
+                out.push(candidate);
+            }
+        }
+    }
     out
 }
 
@@ -1520,6 +1532,7 @@ const COLLECTION_ALIASES: &[(&str, &[&str])] = &[
     ("Catalogs", &["Справочники"]),
     ("Documents", &["Документы"]),
     ("DocumentJournals", &["ЖурналыДокументов"]),
+    ("EventSubscriptions", &["ПодпискиНаСобытия"]),
     ("Constants", &["Константы"]),
     ("Enums", &["Перечисления"]),
     ("BusinessProcesses", &["БизнесПроцессы"]),

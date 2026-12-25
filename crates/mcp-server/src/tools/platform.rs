@@ -1285,6 +1285,10 @@ fn syntax_help_card(
         ));
     }
 
+    if let Some(pt) = platform.get_type(name) {
+        return Ok(type_card(platform, pt));
+    }
+
     let types = platform.all_types();
     let name_lower = name.to_lowercase();
     if let Some(pt) = types.iter().find(|t| {
@@ -1307,12 +1311,12 @@ fn syntax_help_card(
             let _ = writeln!(out, "Найден у нескольких типов:\n");
         }
         for m in &matches {
-            let _ = writeln!(
-                out,
-                "## {}.{} / {}.{}\n",
-                m.type_name, m.name, m.type_name, m.english_name
-            );
-            format_method_signature(&mut out, &m.name, &m.parameters, m.return_type.as_deref());
+            let owner = display_type_name(&m.type_name);
+            let (m_name, m_en) = bsl_platform::method_display_names(m);
+            let m_name = display_type_name(&m_name);
+            let m_en = display_type_name(&m_en);
+            let _ = writeln!(out, "## {owner}.{m_name} / {owner}.{m_en}\n");
+            format_method_signature(&mut out, &m_name, &m.parameters, m.return_type.as_deref());
             if let Some(docs) = platform.get_method_docs(m.id) {
                 format_docs(&mut out, &docs);
             }
@@ -1347,6 +1351,20 @@ fn syntax_help_card(
         return Ok(property_card(platform, property));
     }
 
+    if let Some((owner, member)) = name.rsplit_once('.') {
+        let (owner, member) = (owner.trim(), member.trim());
+        // Accept `Type.Member` and single-dot template instances like `CatalogManager.<Name>.Member`,
+        // but never drop extra intermediate segments of an unrelated dotted path.
+        let owner_has_valid_shape = platform.get_type(owner).is_some()
+            || (owner.split('.').count() <= 2
+                && owner.split('.').all(|seg| !seg.trim().is_empty()));
+        if owner_has_valid_shape && !owner.is_empty() && !member.is_empty() {
+            if let Ok(found) = search_member_of_type(platform, owner, member) {
+                return Ok(found);
+            }
+        }
+    }
+
     Err(McpError::invalid_params(
         format!(
             "'{name}' не найдено среди типов, методов, свойств, глобальных функций и ключевых \
@@ -1363,8 +1381,8 @@ fn type_card(
     (
         format_type_info(platform, item),
         SyntaxHelpItem::Type {
-            name: item.name.to_string(),
-            english_name: item.english_name.to_string(),
+            name: display_type_name(&item.name),
+            english_name: display_type_name(&item.english_name),
             min_version: item.min_version.as_ref().map(ToString::to_string),
             contexts: context_names(item.context),
             iterable_element_types: item
@@ -1567,7 +1585,7 @@ fn method_card(
 /// A pattern owner as a reader writes it: the catalog keeps the placeholder
 /// HTML-escaped (`AccountingRegisterRecordSet.&lt;Accounting register name&gt;`).
 fn display_type_name(type_name: &str) -> String {
-    type_name.replace("&lt;", "<").replace("&gt;", ">")
+    type_name.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
 }
 
 fn constructor_card(
@@ -1575,8 +1593,9 @@ fn constructor_card(
     constructor: &bsl_platform::PlatformConstructor,
 ) -> (String, SyntaxHelpItem) {
     let callable = callable_from_constructor(platform, constructor);
-    let mut out = format!("# Конструктор: Новый {}\n\n", constructor.type_name);
-    format_constructor_signature(&mut out, &constructor.type_name, &constructor.parameters);
+    let owner = display_type_name(&constructor.type_name);
+    let mut out = format!("# Конструктор: Новый {owner}\n\n");
+    format_constructor_signature(&mut out, &owner, &constructor.parameters);
     if let Some(docs) = platform.get_constructor_docs(constructor.id) {
         format_doc_body(
             &mut out,
@@ -1644,12 +1663,13 @@ fn callable_from_constructor(
     platform: &PlatformDataInner,
     constructor: &bsl_platform::PlatformConstructor,
 ) -> SyntaxCallable {
+    let owner = display_type_name(&constructor.type_name);
     SyntaxCallable {
         name: "Новый".to_owned(),
         english_name: Some("New".to_owned()),
-        owner_type: Some(constructor.type_name.to_string()),
+        owner_type: Some(owner.clone()),
         variant_name: constructor.variant_name.as_ref().map(ToString::to_string),
-        return_type: Some(constructor.type_name.to_string()),
+        return_type: Some(owner),
         parameters: constructor.parameters.iter().map(parameter).collect(),
         variants: Vec::new(),
         min_version: constructor.min_version.as_ref().map(ToString::to_string),
@@ -1751,7 +1771,9 @@ fn format_global_function(
 }
 
 fn format_type_info(platform: &PlatformDataInner, pt: &bsl_platform::PlatformType) -> String {
-    let mut out = format!("# {} / {}\n\n", pt.name, pt.english_name);
+    let display_ru = display_type_name(&pt.name);
+    let display_en = display_type_name(&pt.english_name);
+    let mut out = format!("# {display_ru} / {display_en}\n\n");
 
     format_constructors(&mut out, platform, &pt.name);
 
@@ -1770,7 +1792,7 @@ fn format_type_info(platform: &PlatformDataInner, pt: &bsl_platform::PlatformTyp
             let ret = m.return_type.as_deref().unwrap_or("—");
             let _ = writeln!(out, "| {} | {} | {ret} |", m.name, m.english_name);
         }
-        let _ = writeln!(out, "\nИспользуйте `bsl_syntax_help(name=\"ИмяМетода\", type_name=\"{}\")` для подробной справки.", pt.name);
+        let _ = writeln!(out, "\nИспользуйте `bsl_syntax_help(name=\"ИмяМетода\", type_name=\"{display_ru}\")` для подробной справки.");
     }
 
     out

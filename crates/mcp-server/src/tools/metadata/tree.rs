@@ -49,6 +49,12 @@ pub(super) fn format_common_module_flags(m: &bsl_metadata::CommonModule) -> Stri
     if m.is_client_managed_application() {
         flags.push("Клиент");
     }
+    if m.is_client_ordinary_application() {
+        flags.push("Клиент (обычное приложение)");
+    }
+    if m.is_external_connection() {
+        flags.push("Внешнее соединение");
+    }
     if m.is_global() {
         flags.push("Глобальный");
     }
@@ -57,6 +63,15 @@ pub(super) fn format_common_module_flags(m: &bsl_metadata::CommonModule) -> Stri
     }
     if m.is_server_call() {
         flags.push("ВызовСервера");
+    }
+    match m.return_values_reuse() {
+        bsl_metadata::ReturnValueReuse::DuringRequest => {
+            flags.push("Повторное использование (на время вызова)");
+        }
+        bsl_metadata::ReturnValueReuse::DuringSession => {
+            flags.push("Повторное использование (на время сеанса)");
+        }
+        bsl_metadata::ReturnValueReuse::DontUse | bsl_metadata::ReturnValueReuse::Unknown => {}
     }
     if flags.is_empty() {
         String::new()

@@ -21,9 +21,9 @@ use bsl_metadata::MdoType;
 use code_chunk::{base_chunk_name, ChunkKind, Chunker};
 use hir::call_graph::{EdgeKind, MethodDispatch};
 use hir::graph_index::{
-    display_scope, encode_scope, form_qualified_prefix, form_scope, project_batch_call_edges,
-    project_batch_call_edges_with_query_refs, project_batch_form_edges, project_batch_query_edges,
-    project_collected_batch_query_edges, project_form_binding_edges,
+    display_scope, encode_scope, form_qualified_prefix, form_scope, mdo_qualified_name,
+    project_batch_call_edges, project_batch_call_edges_with_query_refs, project_batch_form_edges,
+    project_batch_query_edges, project_collected_batch_query_edges, project_form_binding_edges,
     project_workspace_catalog_edges, project_workspace_register_records_edges,
     project_workspace_role_edges, project_workspace_subscription_edges,
     project_workspace_subsystem_edges, screen_batch_notify_projection, EdgeRow, GraphBuildState,
@@ -2304,7 +2304,7 @@ impl<'a> GraphCtx<'a> {
         addressable: bool,
     ) -> NodeRef {
         let name = object_name.to_string();
-        let qualified = format!("{}.{name}", mdo_type.russian_name());
+        let qualified = mdo_qualified_name(mdo_type, object_name);
         NodeRef {
             id,
             kind: "mdo",
@@ -3465,7 +3465,9 @@ fn signature_line(
         return None;
     }
     let start = text[..name].rfind('\n').map_or(0, |i| i + 1);
-    Some(text.get(start..end)?.split_whitespace().collect::<Vec<_>>().join(" "))
+    let slice = text.get(start..end)?;
+    let slice = if start == 0 { slice.strip_prefix('\u{feff}').unwrap_or(slice) } else { slice };
+    Some(slice.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
 fn dispatch_labels(d: MethodDispatch) -> Vec<&'static str> {
