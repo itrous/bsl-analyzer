@@ -493,9 +493,7 @@ fn spreadsheet_range_value_write_is_not_reported() {
     assert!(resolves_to_range, "Обл must be the range, got {:?}", db.lookup_type(area));
 }
 
-/// The same property read is not an assignment: only a write is refused, and
-/// nothing else about `ОбластьЯчеекТабличногоДокумента` is affected — its
-/// neighbours stay writable.
+/// Reading the property and writing its writable neighbours stay silent too.
 #[test]
 fn spreadsheet_range_value_read_and_writable_neighbours_stay_silent() {
     let code = "\
@@ -510,7 +508,7 @@ fn spreadsheet_range_value_read_and_writable_neighbours_stay_silent() {
     let diags = readonly_diagnostics(&db, file_id);
     assert!(diags.is_empty(), "reading the value and writing Текст must stay silent: {diags:?}");
 
-    // Control: the receiver really is the corrected type, so the silence above is
+    // Control: the receiver really is the range type, so the silence above is
     // about the operation and not about an unresolved receiver.
     let range = var_ty(&db, file_id, "область").expect("Область must be inferred");
     assert!(
