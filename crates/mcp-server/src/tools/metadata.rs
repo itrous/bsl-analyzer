@@ -497,7 +497,8 @@ pub(crate) fn get_metadata_tree(
                 }
             }
             if !out.is_empty() {
-                truncate_sections_to_budget(&mut out, &sections, max_output_tokens);
+                let has_card = kind_without_card(&normalize_filter_category(category)).is_none();
+                truncate_sections_to_budget(&mut out, &sections, max_output_tokens, has_card);
                 return Ok(CallToolResult::success(vec![ContentBlock::text(out)]));
             }
         }
@@ -516,30 +517,95 @@ pub(crate) fn get_metadata_tree(
     }
 }
 
-/// Cut a listing of `(start offset, name)` sections to the budget, naming in the note every
-/// section that lost rows: a section dropped whole otherwise reads as nonexistent.
+/// Serialized byte length of `text` inside a JSON string literal (matching `serde_json`),
+/// additive across slices so wire-budget cuts stay below `bound_source_response`'s ceiling.
+fn json_string_body_bytes(text: &str) -> usize {
+    text.bytes()
+        .map(|byte| match byte {
+            b'"' | b'\\' | b'\x08' | b'\x0c' | b'\n' | b'\r' | b'\t' => 2,
+            0..0x20 => 6,
+            _ => 1,
+        })
+        .sum()
+}
+
+/// Largest prefix of `out` whose JSON-escaped size fits `max_wire_bytes` without splitting a
+/// line or detaching a two-line record's indented `ObjectBelonging=...` metadata line.
+fn cut_within_wire_budget(out: &str, max_wire_bytes: usize) -> usize {
+    let mut wire = 0usize;
+    let mut cut = 0usize;
+    for (offset, byte) in out.bytes().enumerate() {
+        wire += match byte {
+            b'"' | b'\\' | b'\x08' | b'\x0c' | b'\n' | b'\r' | b'\t' => 2,
+            0..0x20 => 6,
+            _ => 1,
+        };
+        if wire > max_wire_bytes {
+            break;
+        }
+        if byte == b'\n' {
+            let next = offset + 1;
+            if !out[next..].starts_with("  ") {
+                cut = next;
+            }
+        }
+    }
+    cut
+}
+
+/// Cut a listing of `(start offset, name)` sections to the wire budget enforced by
+/// `bound_source_response`, naming in the note every section that lost rows: a section dropped
+/// whole otherwise reads as nonexistent. Like `truncate_text_to_budget`, the bare note is the
+/// floor when the budget is smaller than the note itself.
 fn truncate_sections_to_budget(
     out: &mut String,
     sections: &[(usize, String)],
     max_output_tokens: usize,
+    has_card: bool,
 ) {
-    let budget = max_output_tokens.saturating_mul(4);
-    if out.len() <= budget {
+    let ceiling = max_output_tokens.saturating_mul(4);
+    let frame = crate::tools::response::serialized_bytes(&[ContentBlock::text("")]);
+    let wire_budget = ceiling.saturating_sub(frame);
+    if json_string_body_bytes(out) <= wire_budget {
         return;
     }
-    let bare = cut_sections_note(sections, 0).len();
+    let bare_wire = json_string_body_bytes(&cut_sections_note(sections, 0, has_card));
     // Half of what the bare note leaves, so that the names do not displace all the rows.
-    let every_name = " ()".len() + sections.iter().map(|(_, name)| name.len() + 2).sum::<usize>();
-    let room = (budget.saturating_sub(bare) / 2).min(every_name);
-    let cap = budget.saturating_sub(bare + room);
-    let cut = out.as_bytes()[..cap].iter().rposition(|&byte| byte == b'\n').map_or(0, |i| i + 1);
-    let whole = sections.iter().skip(1).filter(|(start, _)| *start <= cut).count();
+    let every_name = " ()".len()
+        + sections.iter().map(|(_, name)| json_string_body_bytes(name) + 2).sum::<usize>();
+    let room = (wire_budget.saturating_sub(bare_wire) / 2).min(every_name);
+    let mut cut = cut_within_wire_budget(out, wire_budget.saturating_sub(bare_wire + room));
+    let mut whole = sections.iter().skip(1).filter(|(start, _)| *start <= cut).count();
+    let mut note = cut_sections_note(&sections[whole..], room, has_card);
+    // Give unused name-list bytes back to rows (e.g. when even the first name exceeds `room`).
+    let note_wire = json_string_body_bytes(&note);
+    if note_wire < bare_wire + room {
+        let expanded = cut_within_wire_budget(out, wire_budget.saturating_sub(note_wire));
+        if expanded > cut {
+            let expanded_whole =
+                sections.iter().skip(1).filter(|(start, _)| *start <= expanded).count();
+            if expanded_whole == whole {
+                cut = expanded;
+            } else {
+                let expanded_bare = json_string_body_bytes(&cut_sections_note(
+                    &sections[expanded_whole..],
+                    0,
+                    has_card,
+                ));
+                let remaining = wire_budget
+                    .saturating_sub(json_string_body_bytes(&out[..expanded]) + expanded_bare);
+                cut = expanded;
+                whole = expanded_whole;
+                note = cut_sections_note(&sections[whole..], remaining, has_card);
+            }
+        }
+    }
     out.truncate(cut);
-    out.push_str(&cut_sections_note(&sections[whole..], room));
+    out.push_str(&note);
 }
 
-/// The names take at most `room` bytes; those that do not fit are counted.
-fn cut_sections_note(sections: &[(usize, String)], room: usize) -> String {
+/// The names take at most `room` JSON-encoded bytes; those that do not fit are counted.
+fn cut_sections_note(sections: &[(usize, String)], room: usize, has_card: bool) -> String {
     let count = sections.len();
     let mut listed = String::new();
     let mut names = String::new();
@@ -552,13 +618,18 @@ fn cut_sections_note(sections: &[(usize, String)], room: usize) -> String {
             0 => format!(" ({listed})"),
             rest => format!(" ({listed} и ещё {rest})"),
         };
-        if candidate.len() > room {
+        if json_string_body_bytes(&candidate) > room {
             break;
         }
         names = candidate;
     }
+    let tail = if has_card {
+        "полный список даст больший `max_output_tokens`, отдельный объект — действие `object`"
+    } else {
+        "полный список даст больший `max_output_tokens`"
+    };
     format!(
-        "\n-- список усечён под max_output_tokens; разделов показано не полностью или не показано совсем: {count}{names}; полный список даст больший `max_output_tokens`, отдельный объект — действие `object` --\n"
+        "\n-- список усечён под max_output_tokens; разделов показано не полностью или не показано совсем: {count}{names}; {tail} --\n"
     )
 }
 
@@ -713,13 +784,7 @@ fn format_filtered_tree(
             found = true;
             let _ = writeln!(out, "# {} ({})\n", mdo_type.russian_name(), objects.len());
             for obj in checkpointed(db, &objects) {
-                // Some categories are loaded by name alone: no UUID was read there, and
-                // `Own` is only the default.
-                let belonging = match (obj.object_belonging(), obj.uuid()) {
-                    (ObjectBelonging::Own, None) => ObjectBelonging::Unknown,
-                    (belonging, _) => belonging,
-                };
-                let mark = belonging_mark(extension, belonging);
+                let mark = belonging_mark(extension, obj.object_belonging());
                 if let Some(ref name_en) = obj.name_en {
                     let _ = writeln!(out, "- {} ({name_en}){mark}", obj.name);
                 } else {
@@ -863,11 +928,12 @@ fn format_filtered_tree(
 
     // A category listing on a large config (e.g. every Справочник in ERP) can be thousands of
     // lines; cap it to the output budget at a line boundary so the response stays bounded.
-    crate::tools::response::truncate_text_to_budget(
-        &mut out,
-        max_output_tokens,
-        "\n-- список усечён под max_output_tokens; повысьте бюджет или запросите объект действием `object` --\n",
-    );
+    let truncation_note = if kind_without_card(category).is_none() {
+        "\n-- список усечён под max_output_tokens; повысьте бюджет или запросите объект действием `object` --\n"
+    } else {
+        "\n-- список усечён под max_output_tokens; повысьте бюджет для полного списка --\n"
+    };
+    crate::tools::response::truncate_text_to_budget(&mut out, max_output_tokens, truncation_note);
 
     Ok(CallToolResult::success(vec![ContentBlock::text(out)]))
 }
@@ -3085,9 +3151,8 @@ mod tests {
         assert!(error.message.contains("metadata с action=\"tree\""), "{}", error.message);
     }
 
-    fn catalog(name: &str, id: u128, belonging: ObjectBelonging) -> bsl_metadata::MetadataObject {
+    fn catalog(name: &str, belonging: ObjectBelonging) -> bsl_metadata::MetadataObject {
         let mut object = bsl_metadata::MetadataObject::new(MdoType::Catalog, name);
-        object.set_uuid(bsl_metadata::Uuid::from_u128(id));
         object.set_object_belonging(belonging);
         object
     }
@@ -3095,10 +3160,10 @@ mod tests {
     #[test]
     fn metadata_tree_filter_lists_extension_objects_and_marks_adopted_ones() {
         let mut base = Configuration::new("Base");
-        base.add_metadata_object(catalog("Товары", 1, ObjectBelonging::Own));
+        base.add_metadata_object(catalog("Товары", ObjectBelonging::Own));
         let mut extension = Configuration::new("Extension");
-        extension.add_metadata_object(catalog("Товары", 2, ObjectBelonging::Adopted));
-        extension.add_metadata_object(catalog("Расш_Бренды", 3, ObjectBelonging::Own));
+        extension.add_metadata_object(catalog("Товары", ObjectBelonging::Adopted));
+        extension.add_metadata_object(catalog("Расш_Бренды", ObjectBelonging::Own));
         extension.add_common_module(
             bsl_metadata::CommonModule::builder()
                 .name("ОбщегоНазначения")
@@ -3143,16 +3208,27 @@ mod tests {
     fn metadata_tree_filter_does_not_present_unread_belonging_as_own() {
         let mut extension = Configuration::new("Extension");
         extension.add_http_service(bsl_metadata::HTTPService::new("Обмен"));
-        extension.add_metadata_object(bsl_metadata::MetadataObject::new(
-            MdoType::ExternalDataSource,
-            "Склад",
-        ));
+        let mut eds = bsl_metadata::MetadataObject::new(MdoType::ExternalDataSource, "Склад");
+        eds.set_object_belonging(ObjectBelonging::Unknown);
+        extension.add_metadata_object(eds);
+        // A parsed XML object whose root `uuid` is absent still keeps its read `Own` belonging.
+        let native_without_uuid = bsl_metadata::parse_metadata_object_from_texts(
+            MdoType::Constant,
+            "<MetaDataObject><Constant><Properties><Name>Flag</Name><ObjectBelonging>Native</ObjectBelonging></Properties></Constant></MetaDataObject>",
+            None,
+        )
+        .unwrap();
+        assert_eq!(native_without_uuid.uuid(), None);
+        assert_eq!(native_without_uuid.object_belonging(), ObjectBelonging::Own);
+        extension.add_metadata_object(native_without_uuid);
+
         let db = ide::RootDatabaseImpl::new();
         let base = Configuration::new("Base");
         let extensions = [("Расш".to_string(), extension)];
         for (filter, row) in [
             ("HTTPСервис", "- Обмен [ObjectBelonging=Unknown]\n"),
             ("ExternalDataSource", "- Склад [ObjectBelonging=Unknown]\n"),
+            ("Constant", "- Flag\n"),
         ] {
             let result =
                 get_metadata_tree(&db, &base, &extensions, Some(filter.into()), 6000).unwrap();
@@ -3164,19 +3240,20 @@ mod tests {
     #[test]
     fn metadata_tree_filter_bounds_the_listing_across_extensions() {
         let mut base = Configuration::new("Base");
-        base.add_metadata_object(catalog("Товары", 1, ObjectBelonging::Own));
+        base.add_metadata_object(catalog("Товары", ObjectBelonging::Own));
         let mut extension = Configuration::new("Extension");
         for i in 0..200 {
             let name = format!("Расш_Справочник{i}");
-            extension.add_metadata_object(catalog(&name, 100 + i, ObjectBelonging::Adopted));
+            extension.add_metadata_object(catalog(&name, ObjectBelonging::Adopted));
         }
         let db = ide::RootDatabaseImpl::new();
         let extensions = [("Расш".to_string(), extension)];
         let result =
             get_metadata_tree(&db, &base, &extensions, Some("Catalog".into()), 512).unwrap();
+        let result = bound_source_response(result, 512).unwrap();
         let text = extract_text(&result);
 
-        assert!(text.len() <= 512 * 4, "{} bytes", text.len());
+        assert!(live_result_payload_bytes(&result) <= 512 * 4);
         assert!(text.contains("- Расш_Справочник0 [ObjectBelonging=Adopted]\n"), "{text}");
         assert!(text.contains("список усечён"), "{text}");
     }
@@ -3186,27 +3263,30 @@ mod tests {
         let mut base = Configuration::new("Base");
         for i in 0..400 {
             let name = format!("Справочник{i}");
-            base.add_metadata_object(catalog(&name, 1 + i, ObjectBelonging::Own));
+            base.add_metadata_object(catalog(&name, ObjectBelonging::Own));
             base.add_subsystem(bsl_metadata::Subsystem::new(format!("Подсистема{i}")));
         }
-        let extension = |id: u128| {
+        let extension = || {
             let mut extension = Configuration::new("Extension");
-            extension.add_metadata_object(catalog("Расш_Бренды", id, ObjectBelonging::Own));
+            extension.add_metadata_object(catalog("Расш_Бренды", ObjectBelonging::Own));
             extension.add_subsystem(bsl_metadata::Subsystem::new("Расш_Продажи"));
             extension
         };
         let extensions = [
-            ("Первое".to_string(), extension(1001)),
-            ("Второе".to_string(), extension(1002)),
+            ("Первое".to_string(), extension()),
+            ("Второе".to_string(), extension()),
             ("Третье".to_string(), Configuration::new("Extension")),
         ];
         let db = ide::RootDatabaseImpl::new();
         for filter in ["Catalog", "Subsystems"] {
             let result =
                 get_metadata_tree(&db, &base, &extensions, Some(filter.into()), 512).unwrap();
+            // The final MCP response passes through `bound_source_response`, which must not
+            // re-truncate and drop the named sections note.
+            let result = bound_source_response(result, 512).unwrap();
             let text = extract_text(&result);
 
-            assert!(text.len() <= 512 * 4, "{} bytes", text.len());
+            assert!(live_result_payload_bytes(&result) <= 512 * 4);
             assert_eq!(text.matches("список усечён").count(), 1, "{text}");
             assert!(
                 text.contains(
@@ -3219,11 +3299,78 @@ mod tests {
     }
 
     #[test]
+    fn metadata_tree_filter_keeps_two_line_records_intact_and_omits_object_hint_without_card() {
+        let mut ext = Configuration::new("E");
+        for i in 0..5 {
+            let mut s = bsl_metadata::Subsystem::new(format!("S{i}"));
+            s.object_belonging = ObjectBelonging::Adopted;
+            s.uuid = Some(bsl_metadata::Uuid::from_u128(10 + i));
+            s.extended_configuration_object = Some(bsl_metadata::Uuid::from_u128(20 + i));
+            ext.add_subsystem(s);
+        }
+        for i in 0..6 {
+            ext.add_defined_type(
+                bsl_metadata::DefinedType::builder()
+                    .uuid(bsl_metadata::Uuid::from_u128(i + 1))
+                    .name(format!("{}{i}", "А".repeat(60)))
+                    .underlying_type(bsl_metadata::AttributeType::String { length: Some(17) })
+                    .build(),
+            );
+        }
+        let db = ide::RootDatabaseImpl::new();
+        let base = Configuration::new("Base");
+        let extensions = [("E".to_string(), ext)];
+
+        // Subsystem record must never be cut between `- S<n>` and `  ObjectBelonging=...`.
+        for tokens in 80..220 {
+            let result =
+                get_metadata_tree(&db, &base, &extensions, Some("Subsystems".into()), tokens)
+                    .unwrap();
+            let result = bound_source_response(result, tokens).unwrap();
+            let text = extract_text(&result);
+            for line_pair in text.lines().collect::<Vec<_>>().windows(2) {
+                if line_pair[0].starts_with("- S") {
+                    assert!(
+                        line_pair[1].starts_with("  ObjectBelonging="),
+                        "tokens={tokens}: detached record line in:\n{text}"
+                    );
+                }
+            }
+        }
+
+        // DefinedType has no `object` card, so the truncation note must not suggest `object`.
+        let result =
+            get_metadata_tree(&db, &base, &extensions, Some("DefinedType".into()), 155).unwrap();
+        let result = bound_source_response(result, 155).unwrap();
+        let text = extract_text(&result);
+        assert!(text.contains("список усечён"), "{text}");
+        assert!(!text.contains("действие `object`"), "{text}");
+    }
+
+    #[test]
+    fn metadata_tree_filter_reclaims_unused_name_room_for_rows() {
+        let mut base = Configuration::new("Base");
+        for i in 0..20 {
+            base.add_metadata_object(catalog(&format!("Справочник{i}"), ObjectBelonging::Own));
+        }
+        let mut ext = Configuration::new("Extension");
+        ext.add_metadata_object(catalog("Расш_Товары", ObjectBelonging::Own));
+        let db = ide::RootDatabaseImpl::new();
+        let extensions = [("Расш".to_string(), ext)];
+        let result =
+            get_metadata_tree(&db, &base, &extensions, Some("Catalog".into()), 108).unwrap();
+        let result = bound_source_response(result, 108).unwrap();
+        let text = extract_text(&result);
+        assert!(live_result_payload_bytes(&result) <= 108 * 4);
+        assert!(text.contains("- Справочник0\n"), "{text}");
+    }
+
+    #[test]
     fn metadata_tree_filter_adds_no_note_when_every_section_fits() {
         let mut base = Configuration::new("Base");
-        base.add_metadata_object(catalog("Товары", 1, ObjectBelonging::Own));
+        base.add_metadata_object(catalog("Товары", ObjectBelonging::Own));
         let mut extension = Configuration::new("Extension");
-        extension.add_metadata_object(catalog("Расш_Бренды", 2, ObjectBelonging::Own));
+        extension.add_metadata_object(catalog("Расш_Бренды", ObjectBelonging::Own));
         let db = ide::RootDatabaseImpl::new();
         let extensions = [("Расш".to_string(), extension)];
         let result =
@@ -3247,13 +3394,20 @@ mod tests {
             }
             sections.push((start, scope));
         }
-        let bare = cut_sections_note(&sections, 0);
-        for tokens in 0..full.len() / 4 {
+        let frame = crate::tools::response::serialized_bytes(&[ContentBlock::text("")]);
+        let bare = cut_sections_note(&sections, 0, true);
+        let bare_wire = frame + json_string_body_bytes(&bare);
+        let full_wire = frame + json_string_body_bytes(&full);
+        for tokens in 0..full_wire / 4 {
             let mut text = full.clone();
-            truncate_sections_to_budget(&mut text, &sections, tokens);
+            truncate_sections_to_budget(&mut text, &sections, tokens, true);
             let (rows, note) = text.split_once("\n-- ").expect("note");
             assert!(full.starts_with(rows), "{tokens}: {text}");
-            assert!(text.len() <= (tokens * 4).max(bare.len()), "{tokens}: {text}");
+            let wire =
+                live_result_payload_bytes(&CallToolResult::success(vec![ContentBlock::text(
+                    text.clone(),
+                )]));
+            assert!(wire <= (tokens * 4).max(bare_wire), "{tokens}: {wire} bytes:\n{text}");
             let whole = sections.iter().skip(1).filter(|(start, _)| *start <= rows.len()).count();
             assert!(
                 note.contains(&format!("совсем: {}", sections.len() - whole)),
@@ -3263,7 +3417,7 @@ mod tests {
 
         // Names beyond their share of the budget are counted, not listed.
         let sections: Vec<_> = (0..300).map(|i| (i, format!("Расширение Расш{i}"))).collect();
-        let note = cut_sections_note(&sections, 1024);
+        let note = cut_sections_note(&sections, 1024, true);
         assert!(note.len() <= bare.len() + 1024 + 2, "{} bytes", note.len());
         assert!(note.contains("300 (Расширение Расш0, "), "{note}");
         assert!(note.contains(" и ещё "), "{note}");
