@@ -237,7 +237,7 @@ fn runtime_hbk_8_5_4_corpus_loads_cleanly_with_shipped_overlays() {
     assert_eq!(data.help_status_for_target(Some("8.3.27")), PlatformHelpStatus::Available);
     assert_eq!(data.help_status_for_target(Some("8.5.4")), PlatformHelpStatus::Available);
     assert!(data.get_global_function("ПолучитьКонтрольнуюСуммуКонфигурации").is_some());
-    assert!(data.get_property("SpreadsheetDocumentRange", "Значение").unwrap().is_readonly);
+    assert!(!data.get_property("SpreadsheetDocumentRange", "Значение").unwrap().is_readonly);
     let removed = data.get_property("SpreadsheetDocument", "ЦветФонаГруппировки").unwrap();
     assert!(removed.is_removed_in(Some("8.5.4")));
     assert!(!removed.is_removed_in(Some("8.3.27")));
@@ -394,24 +394,26 @@ fn the_curated_overlays_reach_the_built_in_facts() {
     let help = PlatformHelp::without_io(&PlatformHelpRequest::Bundled).unwrap();
     let data = PlatformData::from_help(help);
 
-    // The correction's target exists and carries the corrected fact; the record
-    // keeps its identity, so documentation lookups still find it.
+    // The range value is writable depending on the state of the cell: the platform
+    // refuses the write until `СодержитЗначение` is set, and accepts it at once for a
+    // cell that already holds a value. No static flag fits both, so no correction
+    // marks it read-only and the record keeps the extracted `is_readonly: false`.
     let value = data
         .get_property("SpreadsheetDocumentRange", "Значение")
-        .expect("the correction's target must exist in the built-in facts");
+        .expect("the range value must exist in the built-in facts");
     assert_eq!(value.id, 12229);
-    assert!(value.is_readonly, "ОбластьЯчеекТабличногоДокумента.Значение is read-only at run time");
+    assert!(!value.is_readonly, "ОбластьЯчеекТабличногоДокумента.Значение must stay writable");
     assert_eq!(
         data.get_property("ОбластьЯчеекТабличногоДокумента", "Value").map(|p| p.id),
         Some(12229)
     );
 
-    // Only the named property moved: its neighbours and the identically named
-    // property of the drawing keep their extracted flags.
+    // The neighbours and the identically named property of the drawing keep their
+    // extracted flags too.
     assert!(!data.get_property("SpreadsheetDocumentRange", "Текст").unwrap().is_readonly);
     assert!(
         !data.get_property("SpreadsheetDocumentDrawing", "Значение").unwrap().is_readonly,
-        "the drawing's Значение is not part of the correction"
+        "the drawing's Значение is writable as extracted"
     );
 
     // The attested surfaces, under both spellings of their names.
