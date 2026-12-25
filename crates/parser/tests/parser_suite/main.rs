@@ -15,6 +15,7 @@ mod sdbl_expression_boundaries;
 mod sdbl_independent_corpus;
 mod sdbl_keyword_alias;
 mod sdbl_parser_tests;
+mod sdbl_predicate_chain;
 mod sdbl_recovery_and_allowances;
 mod sdbl_slice10a_backbone;
 mod sdbl_slice10b_predicates;
