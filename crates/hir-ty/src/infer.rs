@@ -3269,7 +3269,9 @@ impl<'db> InferenceContext<'db> {
     /// materialised by the base-keyed `resolve_*` paths (which re-derive the base body).
     /// The declaration's identity, rather than its compilation context, owns that return.
     fn effective_local_return(&self, method_id: hir_def::MethodId) -> Option<TypeId> {
-        self.effective_local_entry(method_id).map(|entry| entry.ty)
+        self.effective_local_entry(method_id)
+            .map(|entry| entry.ty)
+            .filter(|ret| !self.is_unknown(*ret))
     }
 
     fn effective_local_entry(&self, method_id: hir_def::MethodId) -> Option<EffectiveReturn> {
@@ -3282,11 +3284,7 @@ impl<'db> InferenceContext<'db> {
         if !local {
             return None;
         }
-        self.local_effective_returns
-            .as_ref()?
-            .get(&method_id.local_id)
-            .copied()
-            .filter(|entry| !self.is_unknown(entry.ty))
+        self.local_effective_returns.as_ref()?.get(&method_id.local_id).copied()
     }
 
     /// Lazily build both usage projections of the complete user global surface.
@@ -6302,121 +6300,84 @@ impl<'db> InferenceContext<'db> {
         &mut self,
         expr: ExprId,
         untyped: bool,
-        through_index: bool,
-        visiting: &mut FxHashSet<ExprId>,
-        memo: &mut FxHashMap<ExprId, bool>,
-    ) -> (bool, bool) {
-        if !through_index {
-            if let Some(&cached) = memo.get(&expr) {
-                return (cached, false);
-            }
+        member_read: bool,
+        seen: &mut FxHashSet<(ExprId, bool)>,
+    ) -> bool {
+        if !seen.insert((expr, member_read)) {
+            return false;
         }
         let node = self.body.expr(expr).clone();
-        let (open, hit_cycle) = match node {
+        match node {
             Expr::Call { callee, .. }
                 if self.user_call_targets.contains_key(&ExprId::from_idx(callee)) =>
             {
                 let callee_id = ExprId::from_idx(callee);
                 if self.call_result_open(callee_id) {
-                    (true, false)
-                } else {
-                    match self.body.expr(callee_id).clone() {
-                        Expr::Field { base, .. } => self.value_may_be_open(
-                            ExprId::from_idx(base),
-                            untyped,
-                            through_index,
-                            visiting,
-                            memo,
-                        ),
-                        _ => (false, false),
+                    return true;
+                }
+                match self.body.expr(callee_id).clone() {
+                    Expr::Field { base, .. } => {
+                        self.value_may_be_open(ExprId::from_idx(base), untyped, true, seen)
                     }
+                    _ => false,
                 }
             }
-            Expr::Field { base, .. } => {
+            Expr::Field { base, .. } | Expr::Index { base, .. } => {
                 let base_id = ExprId::from_idx(base);
-                let (base_open, cycle) =
-                    self.value_may_be_open(base_id, untyped, through_index, visiting, memo);
-                let open = base_open
-                    || (untyped && !self.is_expr_unknown(base_id) && self.is_expr_unknown(expr));
-                (open, cycle)
-            }
-            Expr::Index { base, .. } => {
-                let base_id = ExprId::from_idx(base);
-                // Checking a container's type (`ТипЗнч(Х) = Тип("Массив")`) does not prove the
-                // element type of `Х[i]`.
-                let (base_open, cycle) =
-                    self.value_may_be_open(base_id, untyped, true, visiting, memo);
-                let open = base_open
-                    || (untyped && !self.is_expr_unknown(base_id) && self.is_expr_unknown(expr));
-                (open, cycle)
+                self.value_may_be_open(base_id, untyped, true, seen)
+                    || (untyped && !self.is_expr_unknown(base_id) && self.is_expr_unknown(expr))
             }
             Expr::MethodCall { receiver, .. } => {
                 let recv_id = ExprId::from_idx(receiver);
-                let (recv_open, cycle) =
-                    self.value_may_be_open(recv_id, untyped, through_index, visiting, memo);
-                let open = recv_open
-                    || (untyped && !self.is_expr_unknown(recv_id) && self.is_expr_unknown(expr));
-                (open, cycle)
+                self.value_may_be_open(recv_id, untyped, true, seen)
+                    || (untyped && !self.is_expr_unknown(recv_id) && self.is_expr_unknown(expr))
             }
             Expr::Call { callee, .. } => match self.body.expr_idx(callee).clone() {
                 Expr::Field { base, .. } => {
                     let base_id = ExprId::from_idx(base);
-                    let (base_open, cycle) =
-                        self.value_may_be_open(base_id, untyped, through_index, visiting, memo);
-                    let open = base_open
-                        || (untyped
-                            && !self.is_expr_unknown(base_id)
-                            && self.is_expr_unknown(expr));
-                    (open, cycle)
+                    self.value_may_be_open(base_id, untyped, true, seen)
+                        || (untyped && !self.is_expr_unknown(base_id) && self.is_expr_unknown(expr))
                 }
-                _ => (untyped && self.is_expr_unknown(expr), false),
+                _ => untyped && self.is_expr_unknown(expr),
             },
-            Expr::Await { expr: inner } => self.value_may_be_open(
-                ExprId::from_idx(inner),
-                untyped,
-                through_index,
-                visiting,
-                memo,
-            ),
+            Expr::Await { expr: inner } => {
+                self.value_may_be_open(ExprId::from_idx(inner), untyped, member_read, seen)
+            }
             Expr::Ternary { then_expr, else_expr, .. } => {
                 let then_id = ExprId::from_idx(then_expr);
                 let else_id = ExprId::from_idx(else_expr);
-                let (then_open, c1) =
-                    self.value_may_be_open(then_id, untyped, through_index, visiting, memo);
-                if then_open {
-                    (true, false)
-                } else {
-                    let (else_open, c2) =
-                        self.value_may_be_open(else_id, untyped, through_index, visiting, memo);
-                    let open = else_open
-                        || (untyped
-                            && !self.is_expr_unknown(then_id)
-                            && !self.is_expr_unknown(else_id)
-                            && self.is_expr_unknown(expr));
-                    (open, c1 || c2)
-                }
+                self.value_may_be_open(then_id, untyped, member_read, seen)
+                    || self.value_may_be_open(else_id, untyped, member_read, seen)
+                    || (untyped
+                        && !self.is_expr_unknown(then_id)
+                        && !self.is_expr_unknown(else_id)
+                        && self.is_expr_unknown(expr))
             }
             Expr::Path(name) => {
-                if !untyped && !through_index {
-                    if self.checked_receivers.contains_key(&expr) {
-                        return (false, false);
+                if !untyped {
+                    // Checking a container's runtime type (`Структура`, `Массив`, `Соответствие`)
+                    // proves the container itself, not the types of its fields or elements.
+                    let closes_checked = |checked: TypeId| {
+                        !member_read
+                            || !matches!(
+                                self.db.lookup_type(checked),
+                                TypeKind::Structure(_) | TypeKind::Array(_) | TypeKind::Map(_)
+                            )
+                    };
+                    if self.checked_receivers.get(&expr).copied().is_some_and(closes_checked) {
+                        return false;
                     }
                     if let Some(ty) = self.expr_types.get(&expr).copied() {
                         if self.type_checked_receiver(expr).is_some_and(|checked| {
-                            self.confirmed_by_type_check(ty, checked).is_some()
+                            closes_checked(checked)
+                                && self.confirmed_by_type_check(ty, checked).is_some()
                         }) {
-                            return (false, false);
+                            return false;
                         }
                     }
                 }
-                if !self.body_writes_name(&name) {
-                    return (untyped && self.is_expr_unknown(expr), false);
-                }
-                if self.reaching_defs_deferred {
-                    return (untyped && self.is_expr_unknown(expr), false);
-                }
-                if !visiting.insert(expr) {
-                    return (false, true);
+                if !self.body_writes_name(&name) || self.reaching_defs_deferred {
+                    return untyped && self.is_expr_unknown(expr);
                 }
                 let use_stmt = self.enclosing_stmt_of(expr);
                 let defs = use_stmt.and_then(|stmt| {
@@ -6433,103 +6394,76 @@ impl<'db> InferenceContext<'db> {
                         };
                     Some(self.reaching_defs_of(raw))
                 });
-                let mut open = false;
-                let mut cycle = false;
-                match (use_stmt, defs) {
-                    (Some(stmt), Some(mut defs)) => {
-                        if let LoopRebind::Inside(innermost) =
-                            self.enclosing_loop_rebind(name.as_str(), stmt.to_idx())
+                let (Some(stmt), Some(mut defs)) = (use_stmt, defs) else {
+                    return untyped && self.is_expr_unknown(expr);
+                };
+                if let LoopRebind::Inside(innermost) =
+                    self.enclosing_loop_rebind(name.as_str(), stmt.to_idx())
+                {
+                    let covers = |s: StmtId| {
+                        crate::narrow::stmt_covers_stmt(&self.body, innermost, s.to_idx())
+                    };
+                    let header_reaches = defs.is_empty()
+                        || defs
+                            .iter()
+                            .any(|def| !def.possible_write && !def.stmt.is_some_and(covers));
+                    defs.retain(|def| def.possible_write || def.stmt.is_some_and(covers));
+                    if header_reaches && !self.is_dead_stmt(StmtId::from_idx(innermost)) {
+                        if let Stmt::ForEach { collection, .. } =
+                            self.body.stmt_idx(innermost).clone()
                         {
-                            let covers = |s: StmtId| {
-                                crate::narrow::stmt_covers_stmt(&self.body, innermost, s.to_idx())
-                            };
-                            let header_reaches = defs
-                                .iter()
-                                .any(|def| !def.possible_write && !def.stmt.is_some_and(covers));
-                            defs.retain(|def| def.possible_write || def.stmt.is_some_and(covers));
-                            if header_reaches && !self.is_dead_stmt(StmtId::from_idx(innermost)) {
-                                if let Stmt::ForEach { collection, .. } =
-                                    self.body.stmt_idx(innermost).clone()
-                                {
-                                    let coll_id = ExprId::from_idx(collection);
-                                    let (coll_open, c) = self
-                                        .value_may_be_open(coll_id, untyped, true, visiting, memo);
-                                    cycle |= c;
-                                    if coll_open {
-                                        open = true;
-                                    } else if untyped && !self.is_expr_unknown(coll_id) {
-                                        let coll_ty = self
-                                            .expr_types
-                                            .get(&coll_id)
-                                            .copied()
-                                            .unwrap_or_else(|| self.db.unknown());
-                                        let elem_known = self
-                                            .register_records_element_ty(coll_id, coll_ty)
-                                            .or_else(|| {
-                                                crate::iteration_lookup::resolve_iter_element_ty(
-                                                    self.db, coll_ty,
-                                                )
-                                            })
-                                            .is_some_and(|ty| !self.is_unknown(ty));
-                                        if !elem_known {
-                                            open = true;
-                                        }
-                                    }
-                                }
+                            let coll_id = ExprId::from_idx(collection);
+                            if self.value_may_be_open(coll_id, untyped, true, seen) {
+                                return true;
                             }
-                        }
-                        if !open {
-                            for def in defs {
-                                match def.stmt {
-                                    Some(stmt_id) => {
-                                        if self.is_dead_stmt(stmt_id) {
-                                            continue;
-                                        }
-                                        if let Stmt::Assign { value, .. } =
-                                            self.body.stmt(stmt_id).clone()
-                                        {
-                                            let (rhs_open, c) = self.value_may_be_open(
-                                                ExprId::from_idx(value),
-                                                untyped,
-                                                through_index,
-                                                visiting,
-                                                memo,
-                                            );
-                                            cycle |= c;
-                                            if rhs_open {
-                                                open = true;
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    // A parameter or a declaration of no known type holds whatever
-                                    // the caller or the initializer gave; one that never got a
-                                    // value holds `Неопределено`.
-                                    None => {
-                                        if untyped
-                                            && (def.possible_write
-                                                || (def.binding.is_some()
-                                                    && def.ty.is_none_or(|ty| self.is_unknown(ty))))
-                                        {
-                                            open = true;
-                                            break;
-                                        }
-                                    }
+                            if untyped && !self.is_expr_unknown(coll_id) {
+                                let coll_ty = self
+                                    .expr_types
+                                    .get(&coll_id)
+                                    .copied()
+                                    .unwrap_or_else(|| self.db.unknown());
+                                let elem_known = self
+                                    .register_records_element_ty(coll_id, coll_ty)
+                                    .or_else(|| {
+                                        crate::iteration_lookup::resolve_iter_element_ty(
+                                            self.db, coll_ty,
+                                        )
+                                    })
+                                    .is_some_and(|ty| !self.is_unknown(ty));
+                                if !elem_known {
+                                    return true;
                                 }
                             }
                         }
                     }
-                    _ => open = untyped && self.is_expr_unknown(expr),
                 }
-                visiting.remove(&expr);
-                (open, cycle)
+                defs.into_iter().any(|def| match def.stmt {
+                    Some(stmt_id) => {
+                        if self.is_dead_stmt(stmt_id) {
+                            return false;
+                        }
+                        match self.body.stmt(stmt_id).clone() {
+                            Stmt::Assign { value, .. } => self.value_may_be_open(
+                                ExprId::from_idx(value),
+                                untyped,
+                                member_read,
+                                seen,
+                            ),
+                            _ => false,
+                        }
+                    }
+                    // A parameter or a declaration of no known type holds whatever the caller or
+                    // the initializer gave; one that never got a value holds `Неопределено`.
+                    None => {
+                        untyped
+                            && (def.possible_write
+                                || (def.binding.is_some()
+                                    && def.ty.is_none_or(|ty| self.is_unknown(ty))))
+                    }
+                })
             }
-            _ => (untyped && self.is_expr_unknown(expr), false),
-        };
-        if !through_index && (open || !hit_cycle) {
-            memo.insert(expr, open);
+            _ => untyped && self.is_expr_unknown(expr),
         }
-        (open, hit_cycle)
     }
 
     /// Whether this method may return a value of no known type: its return type is the union of
@@ -6539,13 +6473,11 @@ impl<'db> InferenceContext<'db> {
             return false;
         }
         let return_exprs = self.return_expr_ids.clone();
-        let mut visiting = FxHashSet::default();
-        let mut memo = FxHashMap::default();
         return_exprs.into_iter().any(|expr| {
             if self.enclosing_stmt_of(expr).is_some_and(|stmt| self.is_dead_stmt(stmt)) {
                 return false;
             }
-            self.value_may_be_open(expr, true, false, &mut visiting, &mut memo).0
+            self.value_may_be_open(expr, true, false, &mut FxHashSet::default())
         })
     }
 
@@ -6553,15 +6485,7 @@ impl<'db> InferenceContext<'db> {
     /// receiver has the type of the values the call is known to give and may be anything else.
     fn receiver_may_hold_open_result(&mut self, receiver: ExprId) -> bool {
         !self.user_call_targets.is_empty()
-            && self
-                .value_may_be_open(
-                    receiver,
-                    false,
-                    false,
-                    &mut FxHashSet::default(),
-                    &mut FxHashMap::default(),
-                )
-                .0
+            && self.value_may_be_open(receiver, false, false, &mut FxHashSet::default())
     }
 
     /// True when `receiver_expr` holds a metadata description with a closed member list on
@@ -11805,10 +11729,10 @@ fn effective_method_returns_and_incompleteness<'db>(
         spent = spent.saturating_add(result.reaching_defs_work_spent);
         remaining = remaining.saturating_sub(result.reaching_defs_work_spent);
         let ty = body_return_type(db, &result);
-        if ty != db.unknown() {
-            let method_id = hir_def::MethodId { module: base_module, local_id };
-            let open = result.open_result
-                && !crate::method_resolution::documented_return_decides(db, method_id);
+        let method_id = hir_def::MethodId { module: base_module, local_id };
+        let open = result.open_result
+            && !crate::method_resolution::documented_return_decides(db, method_id);
+        if ty != db.unknown() || open {
             returns.insert(local_id, EffectiveReturn { ty, open });
         }
     }
