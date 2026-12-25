@@ -171,6 +171,7 @@ pub fn module_effect_summaries_query<'db>(
 pub fn module_effect_summaries_initial<'db>(
     _db: &'db dyn RootDatabase,
     _id: salsa::Id,
+    _last_provisional: Option<&Arc<ModuleEffectSummaries>>,
     _file_id_input: FileIdInput<'db>,
 ) -> Arc<ModuleEffectSummaries> {
     Arc::new(ModuleEffectSummaries::initial_recursive())

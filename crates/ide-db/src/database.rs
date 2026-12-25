@@ -627,9 +627,10 @@ impl RootDatabaseImpl {
     /// `(ingredient name, live entry count, salsa metadata bytes, field stack bytes,
     /// optional heap bytes)`. `heap` is `None` unless the ingredient implements a
     /// `heap_size` hook, so the strongest signal here is `count` (whether LRU is
-    /// actually evicting) rather than absolute bytes.
-    pub fn memory_report(&self) -> Vec<(&'static str, usize, usize, usize, Option<usize>)> {
-        let db: &dyn salsa::Database = self;
+    /// actually evicting) rather than absolute bytes. Requires exclusive `&mut`
+    /// access and cancels/waits for any live snapshot, same as [`Self::enforce_lru`].
+    pub fn memory_report(&mut self) -> Vec<(&'static str, usize, usize, usize, Option<usize>)> {
+        let db: &mut dyn salsa::Database = self;
         let info = db.memory_usage();
         info.structs
             .iter()

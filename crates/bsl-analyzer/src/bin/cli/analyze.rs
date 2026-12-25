@@ -1417,7 +1417,7 @@ fn analyze_salsa(
         // understates the working set by an order of magnitude.
         if report_mem && chunk_idx + 1 == num_chunks {
             bsl_analyzer::mem_report::print_salsa_memory_report(
-                &db,
+                &mut db,
                 "PEAK (last chunk, pre-eviction)",
             );
             bsl_analyzer::mem_report::print_salsa_event_report(
@@ -1462,7 +1462,7 @@ fn analyze_salsa(
     }
 
     if report_mem {
-        bsl_analyzer::mem_report::print_salsa_memory_report(&db, "TROUGH (post-eviction)");
+        bsl_analyzer::mem_report::print_salsa_memory_report(&mut db, "TROUGH (post-eviction)");
         bsl_analyzer::mem_report::print_salsa_event_report(&db, "TROUGH (post-eviction)");
         // No per-key report here: eviction runs no new queries, so the hot keys are
         // identical to PEAK's, and the per-key decode is meaningful only at the peak

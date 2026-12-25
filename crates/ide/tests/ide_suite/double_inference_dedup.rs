@@ -238,7 +238,7 @@ fn projection_tracks_body_edits() {
     );
 }
 
-fn infer_method_cell_count(db: &RootDatabaseImpl) -> usize {
+fn infer_method_cell_count(db: &mut RootDatabaseImpl) -> usize {
     // salsa names tracked-fn ingredients by their output type; `infer_method_query`
     // is the only query returning `Arc<BodyInferenceResult>`. The ingredient is
     // absent from the report until the first call, which counts as zero cells.
@@ -255,7 +255,7 @@ fn infer_method_cell_count(db: &RootDatabaseImpl) -> usize {
 /// `method_return_type_query` would leave this count at zero.
 #[test]
 fn return_type_projects_through_infer_method_cell() {
-    let (db, fid) = setup(
+    let (mut db, fid) = setup(
         r#"
 //- /test.bsl
 Функция F()
@@ -264,7 +264,7 @@ fn return_type_projects_through_infer_method_cell() {
 "#,
     );
     assert_eq!(
-        infer_method_cell_count(&db),
+        infer_method_cell_count(&mut db),
         0,
         "fixture setup must not warm any infer_method cell before the query under test"
     );
@@ -273,7 +273,7 @@ fn return_type_projects_through_infer_method_cell() {
     let _ = method_return_type_query(&db, MethodIdInput::new(&db, mid));
 
     assert!(
-        infer_method_cell_count(&db) >= 1,
+        infer_method_cell_count(&mut db) >= 1,
         "method_return_type_query must project infer_method (populating its cell), \
          not run a private infer_all"
     );

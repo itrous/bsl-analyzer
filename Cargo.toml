@@ -68,8 +68,8 @@ symbol-info = { path = "crates/symbol-info" }
 
 # `salsa_unstable` (already a salsa default feature) gates `Database::memory_usage`,
 # used by `RootDatabaseImpl::memory_report` for per-ingredient memory diagnostics.
-salsa = { version = "0.28", features = ["rayon", "macros", "salsa_unstable"] }
-salsa-macros = "0.28"
+salsa = { version = "0.29", features = ["rayon", "macros", "salsa_unstable"] }
+salsa-macros = "0.29"
 
 lsp-types = "0.95"
 lsp-server = "0.7"
@@ -180,10 +180,10 @@ opt-level = 2
 [profile.dev.package.retired-material-gate]
 opt-level = 3
 
-# Salsa fork (v0.28.0 + fix): an LRU-evicted fixpoint memo re-verified in a later
+# Salsa fork (v0.29.0 + fix): an LRU-evicted fixpoint memo re-verified in a later
 # revision must re-execute instead of being mistaken for a poisoned cycle head
 # (bogus Cancelled::PropagatedPanic that poisons the module until the next write).
-# Not fixed upstream as of 0.28.2; branch rebases the one-commit fix onto the tag.
+# Not fixed upstream as of 0.29.0; branch rebases the one-commit fix onto the tag.
 [patch.crates-io]
-salsa = { git = "https://github.com/itrous/salsa.git", branch = "fix/evicted-cycle-head-false-panic-v0.28" }
-salsa-macros = { git = "https://github.com/itrous/salsa.git", branch = "fix/evicted-cycle-head-false-panic-v0.28" }
+salsa = { git = "https://github.com/itrous/salsa.git", branch = "fix/evicted-cycle-head-false-panic-v0.29" }
+salsa-macros = { git = "https://github.com/itrous/salsa.git", branch = "fix/evicted-cycle-head-false-panic-v0.29" }
