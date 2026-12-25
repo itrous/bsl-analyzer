@@ -6361,7 +6361,12 @@ impl<'db> InferenceContext<'db> {
                         !member_read
                             || !matches!(
                                 self.db.lookup_type(checked),
-                                TypeKind::Structure(_) | TypeKind::Array(_) | TypeKind::Map(_)
+                                TypeKind::Structure(_)
+                                    | TypeKind::Array(_)
+                                    | TypeKind::Map(_)
+                                    | TypeKind::ValueList(_)
+                                    | TypeKind::ValueTable(_)
+                                    | TypeKind::ValueTableRow(_)
                             )
                     };
                     if self.checked_receivers.get(&expr).copied().is_some_and(closes_checked) {
@@ -6403,12 +6408,26 @@ impl<'db> InferenceContext<'db> {
                     let covers = |s: StmtId| {
                         crate::narrow::stmt_covers_stmt(&self.body, innermost, s.to_idx())
                     };
-                    let header_reaches = defs.is_empty()
-                        || defs
-                            .iter()
-                            .any(|def| !def.possible_write && !def.stmt.is_some_and(covers));
+                    let target_name = NormName::intern(name.as_str());
+                    let overwritten_before_read = match self.body.stmt_idx(innermost) {
+                        Stmt::ForEach { body, .. } | Stmt::For { body, .. } => {
+                            let stmt_idx = stmt.to_idx();
+                            body.iter()
+                                .take_while(|&&s| {
+                                    s != stmt_idx
+                                        && !crate::narrow::stmt_covers_stmt(&self.body, s, stmt_idx)
+                                })
+                                .any(|&s| {
+                                    !self.is_dead_stmt(StmtId::from_idx(s))
+                                        && matches!(self.body.stmt_idx(s), Stmt::Assign { target, .. }
+                                            if matches!(self.body.expr_idx(*target), Expr::Path(lhs)
+                                                if NormName::intern(lhs.as_str()) == target_name))
+                                })
+                        }
+                        _ => false,
+                    };
                     defs.retain(|def| def.possible_write || def.stmt.is_some_and(covers));
-                    if header_reaches && !self.is_dead_stmt(StmtId::from_idx(innermost)) {
+                    if !overwritten_before_read && !self.is_dead_stmt(StmtId::from_idx(innermost)) {
                         if let Stmt::ForEach { collection, .. } =
                             self.body.stmt_idx(innermost).clone()
                         {
@@ -6473,11 +6492,12 @@ impl<'db> InferenceContext<'db> {
             return false;
         }
         let return_exprs = self.return_expr_ids.clone();
+        let mut seen = FxHashSet::default();
         return_exprs.into_iter().any(|expr| {
             if self.enclosing_stmt_of(expr).is_some_and(|stmt| self.is_dead_stmt(stmt)) {
                 return false;
             }
-            self.value_may_be_open(expr, true, false, &mut FxHashSet::default())
+            self.value_may_be_open(expr, true, false, &mut seen)
         })
     }
 
