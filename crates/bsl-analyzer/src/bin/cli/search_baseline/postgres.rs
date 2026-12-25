@@ -93,6 +93,7 @@ pub(super) fn embedder_config(
         base_url,
         model,
         dim,
+        native_dim: None,
         api_key: env::var("EMBEDDING_API_KEY").ok(),
         provider: emb.provider.clone().or_else(|| env::var("EMBEDDING_PROVIDER").ok()),
         query_prefix: emb.resolve_query_prefix(env::var("EMBEDDING_QUERY_PREFIX").ok().as_deref()),

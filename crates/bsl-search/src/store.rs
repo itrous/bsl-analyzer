@@ -3661,6 +3661,22 @@ impl Store {
         dim: usize,
         token_layout_claim: Option<&str>,
     ) -> Result<bool, SearchError> {
+        Ok(Self::profile_dimension(conn, model_id, token_layout_claim)? == Some(dim))
+    }
+
+    pub(crate) fn stored_dimension(
+        &self,
+        model_id: &str,
+        token_layout_claim: Option<&str>,
+    ) -> Result<Option<usize>, SearchError> {
+        Self::profile_dimension(&self.conn, model_id, token_layout_claim)
+    }
+
+    fn profile_dimension(
+        conn: &Connection,
+        model_id: &str,
+        token_layout_claim: Option<&str>,
+    ) -> Result<Option<usize>, SearchError> {
         let identity = conn
             .query_row("SELECT value FROM meta WHERE key = ?1", [PROFILE_IDENTITY_KEY], |row| {
                 row.get::<_, String>(0)
@@ -3677,10 +3693,13 @@ impl Store {
             })
             .optional()?;
         let text_version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        Ok(identity.as_deref() == Some(model_id)
-            && dimension.as_deref().and_then(|value| value.parse::<usize>().ok()) == Some(dim)
-            && stored_token_claim.as_deref() == token_layout_claim
-            && text_version == EMBED_TEXT_VERSION)
+        if identity.as_deref() != Some(model_id)
+            || stored_token_claim.as_deref() != token_layout_claim
+            || text_version != EMBED_TEXT_VERSION
+        {
+            return Ok(None);
+        }
+        Ok(dimension.and_then(|value| value.parse().ok()).filter(|dim| *dim > 0))
     }
 
     pub(crate) fn token_layout_claim_matches(

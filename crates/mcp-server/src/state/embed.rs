@@ -1526,6 +1526,7 @@ impl SharedState {
                 // Restore the flight claim on any abnormal exit; a clean release calls
                 // `disarm()` first so this never stomps a later owner that already re-claimed.
                 let mut claim_guard = EmbedClaimGuard::new(Arc::clone(&flight));
+                let mut config = config;
                 let mut progress_pass = progress_pass;
                 // Restore the runtime status on any abnormal exit so it never sticks `Indexing`.
                 let mut status_guard = EmbedStatusGuard::new(Arc::clone(&runtime), worker_record);
@@ -1553,7 +1554,13 @@ impl SharedState {
                     if FORCE_EMBED_PASS_PANIC.load(Ordering::SeqCst) {
                         panic!("forced embedding pass panic");
                     }
-                    let publication_epoch = engine.acquire_for_owner(&stop).ok().and_then(|guard| guard.as_ref().map(|engine| engine.semantic_index_qualification().epoch));
+                    let publication_epoch = engine.acquire_for_owner(&stop).ok().and_then(|guard| {
+                        let engine = guard.as_ref()?;
+                        if config.embedder.dim.is_none() {
+                            config.embedder.native_dim = engine.embedding_dimension();
+                        }
+                        Some(engine.semantic_index_qualification().epoch)
+                    });
                     let mut retry_refusal = false;
                     match SearchEngine::embed_pending_chunks_fenced_retrying_owned(
                         &db_path,

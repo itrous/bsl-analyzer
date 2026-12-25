@@ -603,7 +603,6 @@ impl SearchEngine {
             FenceOutcome::Superseded => return Ok(FenceOutcome::Superseded),
             FenceOutcome::Released => return Ok(FenceOutcome::Released),
         };
-        let dim = embedder_config.dim.unwrap_or(1024);
         let embedder = Embedder::new(embedder_config);
         if let Err(error) = Self::ensure_store_token_layout_claim(&store, &embedder) {
             if Self::is_token_layout_mismatch(&error) {
@@ -613,6 +612,7 @@ impl SearchEngine {
             return Err(error);
         }
 
+        let dim = embedder.index_dimension(&store)?;
         // The label must describe the loaded index, not a publication racing with the
         // load. Read it on both sides of the load and discard the pair if a peer moved it
         // in between; a later replace then rebuilds the index instead of trusting it.
@@ -1179,7 +1179,6 @@ impl SearchEngine {
             FenceOutcome::Superseded => return Ok(FenceOutcome::Superseded),
             FenceOutcome::Released => return Ok(FenceOutcome::Released),
         };
-        let dim = embedder_config.dim.unwrap_or(1024);
         let embedder = Embedder::new(embedder_config);
         if let Err(error) = Self::ensure_store_token_layout_claim(&store, &embedder) {
             if Self::is_token_layout_mismatch(&error) {
@@ -1188,6 +1187,7 @@ impl SearchEngine {
             }
             return Err(error);
         }
+        let dim = embedder.index_dimension(&store)?;
         let index = VectorIndex::new(dim)?;
         let loaded_reference_fingerprint = store.reference_collection_fingerprint("platform")?;
 
@@ -1834,10 +1834,11 @@ impl SearchEngine {
         R: FnMut() -> bool,
     {
         let store = Store::open_existing(db_path)?;
+        let embedder = Embedder::new(config.embedder.clone());
         let (index, completed) = Self::run_embedding_pass_owned(
             &store,
-            &Embedder::new(config.embedder.clone()),
-            config.embedder.dim.unwrap_or(1024),
+            &embedder,
+            embedder.index_dimension(&store)?,
             config.execution.batch_size(),
             config.execution.concurrency(),
             progress,
@@ -1866,8 +1867,8 @@ impl SearchEngine {
             &mut dyn FnMut() -> Result<(), SearchError>,
         ) -> FenceOutcome<Result<(), SearchError>>,
     {
-        let dim = config.embedder.dim.unwrap_or(1024);
         let embedder = Embedder::new(config.embedder.clone());
+        let dim = embedder.index_dimension(store)?;
         // `run_embedding_pass` persists the built index from this background thread (it owns the
         // standalone store), NOT after the caller's `set_vector_index` swap which holds the live
         // engine lock — so the ~1.5s save never blocks concurrent search and the swap is instant.
