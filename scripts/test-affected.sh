@@ -147,11 +147,20 @@ def resolve_affected(changed_files, direct_only=False):
             if parent not in affected:
                 affected.add(parent)
                 stack.append(parent)
+    # Workspace structural gates live in bsl-conventions and scan every crate; run it
+    # after rev_deps expansion so changing one crate does not pull in all rev-deps of
+    # bsl-conventions, while still enforcing dictionary & file-budget gates on every diff.
+    if any(
+        (raw.strip().lstrip("./").startswith(("crates/", "xtask/")) and raw.strip().endswith(".rs"))
+        for raw in changed_files
+    ):
+        affected.add("bsl-conventions")
     return ("crates", sorted(affected))
 
 if mode == "self-test":
     kind, crates = resolve_affected(["crates/mcp-server/src/state/overlay_retry.rs"])
     assert kind == "crates" and "mcp-server" in crates and "bsl-analyzer" in crates, (kind, crates)
+    assert "bsl-conventions" in crates, crates
     assert "ide" not in crates and "hir-ty" not in crates, crates
 
     kind, crates = resolve_affected(["crates/bsl-platform/data/platform_overlays.json"], direct_only=True)
