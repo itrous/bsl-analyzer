@@ -14,7 +14,19 @@
 
 ## Проверка исходников EPF и ERF
 
-Запускайте `analyze --external ... --format jsonl` с полным набором диагностик.
+Чтобы проверять только внешнюю обработку/отчёт в контексте метаданных основной
+конфигурации без полного прогона по всем модулям `src/cf`:
+
+```bash
+# Обработка внутри проекта с bsl-analyzer.toml ([source].root = "src/cf"):
+bsl-analyzer analyze -s src/epf/MyEpf --format jsonl
+
+# Внешняя обработка по произвольному пути (вне корня проекта):
+bsl-analyzer analyze -s . --configuration-root src/cf --no-extensions \
+  --external "MyEpf=/path/to/ext" --target /path/to/ext --format jsonl
+```
+
+Запускайте `analyze` с полным набором диагностик.
 Для блокирующей проверки учитывайте любой `ParseError` и любую находку с
 `severity: "Blocker"`, включая `CodeBlockBeforeSub` и `DuplicateMethodDeclaration`.
 `CodeBlockBeforeSub` указывает на оператор тела модуля перед следующим методом.

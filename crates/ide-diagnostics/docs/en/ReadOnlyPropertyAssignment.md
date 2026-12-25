@@ -2,7 +2,7 @@
 
 Fires on an assignment whose left-hand side is a field access on a platform-type property that is read-only. Examples: `Query.Parameters`, `QueryResult.Columns`.
 
-The read-only fact comes from the platform data. Its main source is the platform help book (`Использование: Только чтение`), but not the only one: where the help page carries no mark while the platform refuses the write, the fact is restored by a correction in `platform_overlays.json` (`type_property_corrections`, see `crates/bsl-platform/data/OVERLAYS.md`). `SpreadsheetDocumentRange.Значение` is fixed that way.
+The read-only fact comes from the platform data. Its main source is the platform help book (`Использование: Только чтение`), adjusted where the help disagrees with the platform runtime by curated entries in `platform_overlays.json` (`type_property_corrections`, see `crates/bsl-platform/data/OVERLAYS.md`).
 
 ## Why this is a problem
 

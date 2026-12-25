@@ -306,7 +306,12 @@ fn load_all_edt_metadata_parallel(
     let external_data_sources =
         edt_mdo_children(scope, &collection_dir(scope, path, "ExternalDataSources"))
             .into_iter()
-            .map(|(name, _)| MetadataObject::new(MdoType::ExternalDataSource, name))
+            .map(|(name, _)| {
+                let mut object = MetadataObject::new(MdoType::ExternalDataSource, name);
+                // Loaded by name without parsing XML, so extension ownership is unread.
+                object.set_object_belonging(crate::ObjectBelonging::Unknown);
+                object
+            })
             .collect();
 
     let all_registers: Vec<crate::register::Register> = discover_register_structure(path, scope)
@@ -2693,7 +2698,10 @@ fn load_simple_metadata_objects_parallel(
             let name = obj_dir.file_name()?.to_str()?;
             probe_sibling_xml(scope, dir, name)?;
 
-            Some(MetadataObject::new(mdo_type, name))
+            let mut object = MetadataObject::new(mdo_type, name);
+            // Loaded by name without parsing XML, so extension ownership is unread.
+            object.set_object_belonging(crate::ObjectBelonging::Unknown);
+            Some(object)
         })
         .collect()
 }
@@ -5811,5 +5819,43 @@ mod tree_source_tests {
         let cm = cfg_prot.find_common_module("Секрет").unwrap();
         assert!(cm.is_protected());
         assert!(cm.uri().is_none());
+    }
+
+    #[test]
+    fn name_only_external_data_sources_report_unknown_belonging_in_designer_and_edt() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+
+        let designer = dir.path().join("designer");
+        std::fs::create_dir_all(designer.join("ExternalDataSources/Склад")).unwrap();
+        std::fs::write(
+            designer.join("Configuration.xml"),
+            "<MetaDataObject xmlns='http://v8.1c.ru/8.3/MDClasses'><Configuration uuid='10000000-0000-0000-0000-000000000000'><Properties><Name>Ext</Name></Properties></Configuration></MetaDataObject>",
+        )
+        .unwrap();
+        std::fs::write(
+            designer.join("ExternalDataSources/Склад.xml"),
+            "<MetaDataObject xmlns='http://v8.1c.ru/8.3/MDClasses'><ExternalDataSource uuid='10000000-0000-0000-0000-000000000010'><Properties><Name>Склад</Name></Properties></ExternalDataSource></MetaDataObject>",
+        )
+        .unwrap();
+        let d_cfg = load_from_directory(&designer).unwrap();
+        let d_eds = d_cfg.find_metadata_object(MdoType::ExternalDataSource, "Склад").unwrap();
+        assert_eq!(d_eds.object_belonging(), crate::ObjectBelonging::Unknown);
+
+        let edt = dir.path().join("edt");
+        std::fs::create_dir_all(edt.join("Configuration")).unwrap();
+        std::fs::create_dir_all(edt.join("ExternalDataSources/Склад")).unwrap();
+        std::fs::write(
+            edt.join("Configuration/Configuration.mdo"),
+            "<mdclass:Configuration xmlns:mdclass='http://g5.1c.ru/v8/dt/metadata/mdclass' uuid='20000000-0000-0000-0000-000000000000'><name>ExtEdt</name></mdclass:Configuration>",
+        )
+        .unwrap();
+        std::fs::write(
+            edt.join("ExternalDataSources/Склад/Склад.mdo"),
+            "<mdclass:ExternalDataSource xmlns:mdclass='http://g5.1c.ru/v8/dt/metadata/mdclass' uuid='20000000-0000-0000-0000-000000000010'><name>Склад</name></mdclass:ExternalDataSource>",
+        )
+        .unwrap();
+        let e_cfg = load_from_directory(&edt).unwrap();
+        let e_eds = e_cfg.find_metadata_object(MdoType::ExternalDataSource, "Склад").unwrap();
+        assert_eq!(e_eds.object_belonging(), crate::ObjectBelonging::Unknown);
     }
 }

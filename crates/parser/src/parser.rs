@@ -168,6 +168,13 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// Like [`Parser::at_keyword`] for the `n`-th significant token from the current one.
+    pub fn nth_at_keyword(&self, n: usize, text: &str) -> bool {
+        self.input.token(self.pos + n).is_some_and(|t| {
+            t.kind == TokenKind::Ident && stdx::case::eq_ignore_case(&t.text, text)
+        })
+    }
+
     /// Значимых токенов больше не осталось.
     ///
     /// Хвост промежутков за последним словом сюда не входит: грамматике там
@@ -1127,6 +1134,18 @@ impl<'a> Parser<'a> {
     pub fn chain_is_too_deep(&mut self) -> bool {
         let depth = self.open_nodes.last().map_or(0, |&(_, depth)| depth);
         if depth < MAX_CHAIN_DEPTH {
+            return false;
+        }
+        self.skip_too_deep();
+        true
+    }
+
+    /// Whether wrapping `left` in one more node would push the CST path through it
+    /// past `max_depth`, counting both open ancestors above `left` and the height
+    /// already completed inside `left`.
+    pub(crate) fn tree_path_is_too_deep(&mut self, left: &CompletedMarker, max_depth: u32) -> bool {
+        let path_depth = left.depth.saturating_add(self.open_nodes.len() as u32);
+        if path_depth < max_depth {
             return false;
         }
         self.skip_too_deep();

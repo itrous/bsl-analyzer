@@ -258,12 +258,12 @@ so documentation lookups do not alias an existing property.
   "method_parameter_overrides": [],
   "type_property_corrections": [
     {
-      "type": "SpreadsheetDocumentRange",
-      "name": "Значение",
-      "is_readonly": true,
-      "property_types": ["Произвольный"],
-      "evidence_source": "runtime probe showing the platform refuses the write",
-      "rationale": "the help page omits the mark the runtime enforces"
+      "type": "FormButton",
+      "name": "СочетаниеКлавиш",
+      "is_readonly": false,
+      "property_types": ["СочетаниеКлавиш"],
+      "evidence_source": "runtime probe showing the platform accepts the write and reads it back",
+      "rationale": "the help page marks a writable property «Только чтение»"
     }
   ]
 }
