@@ -81,7 +81,7 @@ impl LoweringContext<'_> {
                 let has_union_siblings = queries.len() > 1;
 
                 if let Some(main_query) = queries.first() {
-                    let mut saved_diagnostics = std::mem::take(&mut self.diagnostics);
+                    let saved_diagnostics = std::mem::take(&mut self.diagnostics);
                     self.scope.push_frame();
                     let mut main_hir = self.lower_query(main_query, has_union_siblings, true);
                     self.scope.pop_frame();
@@ -93,7 +93,6 @@ impl LoweringContext<'_> {
                         self.scope.pop_frame();
                         union_hirs.push(union_hir);
                     }
-                    saved_diagnostics.append(&mut self.diagnostics);
                     self.diagnostics = saved_diagnostics;
 
                     let mismatches = {

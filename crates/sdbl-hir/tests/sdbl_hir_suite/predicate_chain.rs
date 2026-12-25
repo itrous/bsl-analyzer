@@ -50,12 +50,22 @@ fn deep_predicate_chain_lowers_within_small_stack() {
     std::thread::Builder::new()
         .stack_size(1024 * 1024)
         .spawn(|| {
-            for query in [
-                format!("ВЫБРАТЬ 1 ГДЕ ИСТИНА{}", " = ИСТИНА".repeat(4000)),
-                format!("ВЫБРАТЬ 1 ГДЕ ИСТИНА{}", " В (ИСТИНА)".repeat(4000)),
+            let mut nested_eq = String::from("ИСТИНА");
+            for _ in 0..20 {
+                nested_eq = format!("({nested_eq}){}", " = ИСТИНА".repeat(50));
+            }
+            let mut nested_mixed = String::from("ИСТИНА");
+            for _ in 0..10 {
+                nested_mixed = format!("({nested_mixed}){}", " = ИСТИНА В (ИСТИНА)".repeat(30));
+            }
+            for (label, query) in [
+                ("flat-eq", format!("ВЫБРАТЬ 1 ГДЕ ИСТИНА{}", " = ИСТИНА".repeat(4000))),
+                ("flat-in", format!("ВЫБРАТЬ 1 ГДЕ ИСТИНА{}", " В (ИСТИНА)".repeat(4000))),
+                ("nested-eq", format!("ВЫБРАТЬ 1 ГДЕ {nested_eq}")),
+                ("nested-mixed", format!("ВЫБРАТЬ 1 ГДЕ {nested_mixed}")),
             ] {
                 let parse = parser::parse_sdbl(&query);
-                assert!(parse.has_errors(), "excessive predicate chain must be capped");
+                assert!(parse.has_errors(), "{label}: excessive predicate chain must be capped");
                 let _package = lower_sdbl_to_hir(&parse, None);
             }
         })

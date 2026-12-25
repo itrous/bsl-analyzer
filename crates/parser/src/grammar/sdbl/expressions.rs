@@ -629,6 +629,14 @@ fn comparison_expr(p: &mut Parser) {
     predicate_expr(p);
 }
 
+/// Maximum CST path depth permitted when wrapping a predicate in another tail via `precede`.
+///
+/// Downstream recursive consumers (`sdbl-hir` lowering and `ExprHir` drop) descend one stack
+/// frame per wrapped node, so predicate chains cannot share BSL's 5 000-link concatenation cap
+/// without overflowing a 1 MiB stack in unoptimized builds. Counting both open ancestors and the
+/// completed left operand's height prevents interleaved parentheses and chains from bypassing it.
+const MAX_PREDICATE_TREE_DEPTH: u32 = crate::parser::MAX_NESTING_DEPTH;
+
 fn predicate_expr(p: &mut Parser) {
     let m = p.start();
 
@@ -638,26 +646,18 @@ fn predicate_expr(p: &mut Parser) {
     // `(А = Н) ЕСТЬ NULL` (8.3.27), so tails group to the left: each further tail takes
     // what was completed so far as its left operand. Which tail may follow depends on the
     // node just completed, see `at_predicate_tail`.
-    if let Some((left, kind)) = predicate_tail(p, m, false) {
-        predicate_tails(p, left, kind);
-    }
-}
-
-/// Continues a left-grouped predicate chain within the parser's nesting bound.
-///
-/// Each link wraps the previous node via `precede`, and downstream recursive consumers
-/// (`sdbl-hir` lowering and `ExprHir` drop) descend one frame per link; bounding the chain
-/// with `Parser::nested` keeps the tree within the same depth cap as parenthesised expressions.
-fn predicate_tails(p: &mut Parser, left: CompletedMarker, kind: NodeKind) {
-    if !at_predicate_tail(p, kind) {
-        return;
-    }
-    p.nested(|p| {
-        let wrapper = left.precede(p);
-        if let Some((next_left, next_kind)) = predicate_tail(p, wrapper, true) {
-            predicate_tails(p, next_left, next_kind);
+    let mut done = predicate_tail(p, m, false);
+    while let Some((left, kind)) = done {
+        if !at_predicate_tail(p, kind) {
+            break;
         }
-    });
+        p.check_iteration_limit();
+        if p.tree_path_is_too_deep(&left, MAX_PREDICATE_TREE_DEPTH) {
+            break;
+        }
+        let wrapper = left.precede(p);
+        done = predicate_tail(p, wrapper, true);
+    }
 }
 
 /// Whether a tail that follows a predicate of kind `last` starts here, and

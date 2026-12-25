@@ -1140,6 +1140,18 @@ impl<'a> Parser<'a> {
         true
     }
 
+    /// Whether wrapping `left` in one more node would push the CST path through it
+    /// past `max_depth`, counting both open ancestors above `left` and the height
+    /// already completed inside `left`.
+    pub(crate) fn tree_path_is_too_deep(&mut self, left: &CompletedMarker, max_depth: u32) -> bool {
+        let path_depth = left.depth.saturating_add(self.open_nodes.len() as u32);
+        if path_depth < max_depth {
+            return false;
+        }
+        self.skip_too_deep();
+        true
+    }
+
     /// Closes the innermost open marker and returns the depth of the node it
     /// becomes, or of the deepest node inside it when it is abandoned and its
     /// content hangs from the enclosing node instead.
