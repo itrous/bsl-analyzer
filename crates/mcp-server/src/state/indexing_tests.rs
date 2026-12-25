@@ -105,11 +105,14 @@ async fn indexing_workspace_responses() {
     *state.semantic_runtime.lock().unwrap() = SemanticRuntimeStatus::Indexing;
     let server = McpServer::new(McpProfile::Workspace, state.clone());
     for action in ["status", "search_code"] {
+        let params = if action == "status" {
+            json!({"action": action})
+        } else {
+            json!({"action": action, "query": "needle"})
+        };
         let response = server
             .workspace_search(
-                Parameters(
-                    serde_json::from_value(json!({"action":action,"query":"needle"})).unwrap(),
-                ),
+                Parameters(serde_json::from_value(params).unwrap()),
                 CancellationToken::new(),
             )
             .await
@@ -187,7 +190,11 @@ async fn indexing_reference_responses() {
                 if profile == McpProfile::Workspace && action == "status" {
                     continue;
                 }
-                let params = json!({"action":action,"query":"missing"});
+                let params = if action == "status" {
+                    json!({"action": action})
+                } else {
+                    json!({"action": action, "query": "missing"})
+                };
                 let result = if profile == McpProfile::Workspace {
                     server
                         .workspace_search(
@@ -218,7 +225,11 @@ async fn indexing_reference_responses() {
 }
 
 async fn dispatch(server: &McpServer, profile: McpProfile, action: &str, query: &str) -> Value {
-    let params = json!({"action": action, "query": query});
+    let params = if action == "status" {
+        json!({"action": action})
+    } else {
+        json!({"action": action, "query": query})
+    };
     let response = if profile == McpProfile::Workspace {
         server
             .workspace_search(

@@ -4446,7 +4446,7 @@ mod surface_guards {
     }
 
     #[test]
-    fn profile_search_inputs_are_tagged_and_legacy_branches_stay_permissive() {
+    fn profile_search_inputs_are_tagged_and_reject_unknown_keys() {
         let workspace_schema = tool_input_schema(McpProfile::Workspace, "search");
         let reference_schema = tool_input_schema(McpProfile::Reference, "search");
         assert_eq!(workspace_schema["oneOf"].as_array().map(Vec::len), Some(5));
@@ -4471,11 +4471,11 @@ mod surface_guards {
         assert!(serde_json::from_value::<WorkspaceSearchParams>(serde_json::json!({
             "action": "search_code", "query": "x", "future": true
         }))
-        .is_ok());
+        .is_err());
         assert!(serde_json::from_value::<ReferenceSearchParams>(serde_json::json!({
             "action": "find_docs", "query": "x", "future": true
         }))
-        .is_ok());
+        .is_err());
         assert!(serde_json::from_value::<WorkspaceSearchParams>(serde_json::json!({
             "action": "list_platform", "future": true
         }))
@@ -4616,7 +4616,7 @@ mod surface_guards {
     }
 
     #[test]
-    fn syntax_help_input_is_an_xor_with_a_closed_reference_branch() {
+    fn syntax_help_input_is_an_xor_with_closed_branches() {
         for profile in [McpProfile::Workspace, McpProfile::Reference, McpProfile::Lite] {
             let schema = tool_input_schema(profile, "syntax_help");
             assert_eq!(array_for_key(&schema, "oneOf").map(Vec::len), Some(2), "{schema}");
@@ -4625,9 +4625,8 @@ mod surface_guards {
             assert!(schema.to_string().contains("max_output_tokens"));
             let validator = jsonschema::validator_for(&schema).unwrap();
             assert!(validator.is_valid(&serde_json::json!({"name": "Массив"})));
-            assert_eq!(
-                validator.is_valid(&serde_json::json!({"name": "Массив", "future": true})),
-                !matches!(profile, McpProfile::Lite),
+            assert!(
+                !validator.is_valid(&serde_json::json!({"name": "Массив", "future": true})),
                 "{profile:?}: {schema}"
             );
             assert!(validator.is_valid(&serde_json::json!({"reference_id": "type::x~digest"})));
@@ -4641,7 +4640,7 @@ mod surface_guards {
         assert!(serde_json::from_value::<SyntaxHelpParams>(serde_json::json!({
             "name": "Массив", "future": true
         }))
-        .is_ok());
+        .is_err());
         assert!(serde_json::from_value::<SyntaxHelpParams>(serde_json::json!({
             "reference_id": "type::x~digest", "max_output_tokens": 100
         }))
@@ -4730,7 +4729,7 @@ mod surface_guards {
     }
 
     #[test]
-    fn search_params_keep_valid_calls_parsing_and_legacy_branches_open_to_unknown_keys() {
+    fn search_params_keep_valid_calls_parsing_and_reject_unknown_keys() {
         assert!(serde_json::from_value::<WorkspaceSearchParams>(serde_json::json!({
             "action": "search_code", "query": "needle"
         }))
@@ -4742,7 +4741,7 @@ mod surface_guards {
         assert!(serde_json::from_value::<WorkspaceSearchParams>(serde_json::json!({
             "action": "search_code", "query": "needle", "module_kind": "x"
         }))
-        .is_ok());
+        .is_err());
     }
 
     #[test]
