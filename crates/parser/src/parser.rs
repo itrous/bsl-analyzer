@@ -53,7 +53,12 @@ pub struct Parser<'a> {
     input: Input<'a>,
     /// Позиция среди ЗНАЧИМЫХ токенов, а не среди лексем.
     pos: usize,
+    /// Where the input ends for the rules: nearer than it really does while
+    /// [`Parser::attempt`] reads a part of it.
+    end: usize,
     events: Vec<Event>,
+    /// What is being read may still be taken back by [`Parser::attempt`].
+    attempting: bool,
     iteration_count: usize,
     nesting_depth: u32,
     /// The deepest level at which a rule asked to descend, past the bound or
@@ -93,10 +98,13 @@ pub struct Parser<'a> {
 
 impl<'a> Parser<'a> {
     pub fn new(tokens: &'a [Token]) -> Self {
+        let input = Input::new(tokens);
         Self {
-            input: Input::new(tokens),
+            end: input.len(),
+            input,
             pos: 0,
             events: Vec::new(),
+            attempting: false,
             iteration_count: 0,
             nesting_depth: 0,
             deepest_nesting: 0,
@@ -130,7 +138,12 @@ impl<'a> Parser<'a> {
 
     /// Вид `n`-го значимого токена, считая от текущего.
     pub fn nth(&self, n: usize) -> Option<Sig> {
-        self.input.kind(self.pos + n)
+        let pos = self.pos + n;
+        if pos < self.end {
+            self.input.kind(pos)
+        } else {
+            None
+        }
     }
 
     pub fn at(&self, kind: Sig) -> bool {
@@ -163,9 +176,7 @@ impl<'a> Parser<'a> {
     }
 
     pub fn at_keyword(&self, text: &str) -> bool {
-        self.input.token(self.pos).is_some_and(|t| {
-            t.kind == TokenKind::Ident && stdx::case::eq_ignore_case(&t.text, text)
-        })
+        self.at(T![Ident]) && stdx::case::eq_ignore_case(self.current_text(), text)
     }
 
     /// Значимых токенов больше не осталось.
@@ -173,7 +184,7 @@ impl<'a> Parser<'a> {
     /// Хвост промежутков за последним словом сюда не входит: грамматике там
     /// делать нечего, а до дерева его доводит сток.
     pub fn at_end(&self) -> bool {
-        self.pos >= self.input.len()
+        self.pos >= self.end
     }
 
     pub fn eat(&mut self, kind: Sig) -> bool {
@@ -197,11 +208,12 @@ impl<'a> Parser<'a> {
 
     /// Maintains the open-group count as tokens go by.
     ///
-    /// Kept here because `bump` is the only way a token is consumed and the
-    /// position never rewinds, so this is the one place that sees every
-    /// token exactly once. Counting it anywhere else means counting it twice
-    /// or rescanning, and rescanning a growing prefix on every decision is
-    /// quadratic on a long malformed input.
+    /// Kept here because `bump` is the only way a token is consumed and
+    /// [`Parser::attempt`], the only way back, takes the counts back with it,
+    /// so this is the one place that sees every token exactly once. Counting
+    /// it anywhere else means counting it twice or rescanning, and rescanning
+    /// a growing prefix on every decision is quadratic on a long malformed
+    /// input.
     ///
     /// The two kinds are counted apart so that a closer of one kind cannot
     /// cancel an opener of the other. Parens inside a brace region are not
@@ -930,7 +942,7 @@ impl<'a> Parser<'a> {
 
     fn emit_error_at_marker(&mut self, m: Marker, err: ParseError) {
         debug_assert!(err.recovery() == RecoveryKind::RecoverySpan);
-        self.events.push(Event::ErrorWithSpan { start_token: m.start_token_pos, err });
+        self.push_error(Event::ErrorWithSpan { start_token: m.start_token_pos, err });
         m.complete(self, NodeKind::Error);
     }
 
@@ -1009,20 +1021,29 @@ impl<'a> Parser<'a> {
         self.at_grammar_boundary.is_some_and(|at_boundary| at_boundary(self))
     }
 
+    /// The first complaint settles an attempt, so the rules have no reason to
+    /// read the rest of its text.
+    fn push_error(&mut self, error: Event) {
+        self.events.push(error);
+        if self.attempting {
+            self.pos = self.end;
+        }
+    }
+
     fn emit_error(&mut self, err: ParseError) {
         debug_assert!(matches!(err.recovery(), RecoveryKind::BumpToken | RecoveryKind::Custom));
         let m = self.start();
         if !self.at_end() {
             self.bump();
         }
-        self.events.push(Event::Error(err));
+        self.push_error(Event::Error(err));
         m.complete(self, NodeKind::Error);
     }
 
     fn emit_missing(&mut self, err: ParseError) {
         debug_assert!(err.recovery() == RecoveryKind::MissingToken);
         let m = self.start();
-        self.events.push(Event::Error(err));
+        self.push_error(Event::Error(err));
         m.complete(self, NodeKind::Error);
     }
 
@@ -1040,6 +1061,44 @@ impl<'a> Parser<'a> {
         self.nesting_depth += 1;
         rule(self);
         self.nesting_depth -= 1;
+    }
+
+    /// Runs `rule` over the next `len` tokens as if nothing followed them, and
+    /// keeps what it read only if it took them all and reported nothing.
+    /// Otherwise the parser stands where it stood and the attempt leaves no
+    /// trace.
+    ///
+    /// For text that may hold a construct but does not promise one, where a
+    /// complaint about the construct would be false. What follows is hidden
+    /// because recovery looks for its landing place as far as it can see, and
+    /// each of many failed attempts would look through the rest of the text.
+    /// The rule must not cross the BSL preprocessor, whose bookkeeping is not
+    /// taken back.
+    pub(crate) fn attempt(&mut self, len: usize, rule: impl FnOnce(&mut Self)) -> bool {
+        let pos = self.pos;
+        let checkpoint = self.error_checkpoint();
+        let groups = (self.paren_depth, self.brace_depth);
+        let deepest_nesting = self.deepest_nesting;
+        let innermost_open = self.open_nodes.last().copied();
+
+        let outer_end = std::mem::replace(&mut self.end, pos + len);
+        let within_another = std::mem::replace(&mut self.attempting, true);
+        rule(self);
+        let took_all = self.at_end();
+        self.attempting = within_another;
+        self.end = outer_end;
+        if took_all && !self.has_error_since(checkpoint) {
+            return true;
+        }
+
+        self.pos = pos;
+        self.events.truncate(checkpoint);
+        (self.paren_depth, self.brace_depth) = groups;
+        self.deepest_nesting = deepest_nesting;
+        if let (Some(open), Some(before)) = (self.open_nodes.last_mut(), innermost_open) {
+            *open = before;
+        }
+        false
     }
 
     /// The deepest level at which [`Parser::nested`] was asked to descend.
@@ -1402,5 +1461,67 @@ mod closing_paren_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod attempt_tests {
+    use super::Parser;
+    use crate::event::NodeKind;
+
+    /// Takes one token more in a deeper group and a deeper node, whatever it is.
+    fn dig(p: &mut Parser) {
+        let outer = p.start();
+        p.nested(|p| {
+            let inner = p.start();
+            p.bump();
+            inner.complete(p, NodeKind::SdblParameter);
+        });
+        outer.complete(p, NodeKind::SdblTableRef);
+    }
+
+    /// Everything a query rule can move, as the rules after the attempt see it.
+    fn state(p: &Parser) -> impl PartialEq + std::fmt::Debug {
+        let read = (p.pos, p.end, p.events.len(), p.attempting);
+        (read, p.open_group_count(), p.deepest_nesting, p.open_nodes.clone())
+    }
+
+    #[test]
+    fn only_a_silent_attempt_that_took_everything_moves_the_parser() {
+        let tokens = crate::sdbl_token_converter::convert_sdbl_tokens(&lexer::sdbl::tokenize_sdbl(
+            "( А ( Б",
+        ));
+        let mut p = Parser::new(&tokens);
+        let m = p.start();
+        p.bump();
+        let before = state(&p);
+
+        let unfinished = p.attempt(3, |p| {
+            p.nested(|p| p.nested(dig));
+            p.nested(dig);
+        });
+        assert!(!unfinished);
+        assert_eq!(state(&p), before);
+
+        let complained = p.attempt(3, |p| {
+            p.nested(dig);
+            p.error_custom_no_bump("жалоба");
+            assert!(p.at_end(), "the rest is not read once the attempt is lost");
+        });
+        assert!(!complained);
+        assert_eq!(state(&p), before);
+
+        // A lost attempt inside another costs the outer one nothing.
+        let accepted = p.attempt(2, |p| {
+            assert!(!p.attempt(1, |p| p.error_custom_no_bump("жалоба")));
+            assert!(p.attempting);
+            dig(p);
+            dig(p);
+            assert_eq!((p.current(), p.at_end()), (None, true), "what follows is hidden");
+        });
+        assert!(accepted);
+        assert_eq!((p.pos, p.open_group_count(), p.attempting), (3, 2, false));
+        assert!(!p.has_error_since(0));
+        m.complete(&mut p, NodeKind::SdblQuery);
     }
 }

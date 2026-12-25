@@ -166,6 +166,9 @@ fn properties_hold_on_every_truncation_of_a_real_query() {
         "ВЫБРАТЬ Т.Номенклатура ИЗ РегистрНакопления.Т.Остатки(&Период, \
          Номенклатура В (ВЫБРАТЬ С.Ссылка ИЗ Справочник.Номенклатура КАК С)) КАК Т",
         "ВЫБРАТЬ \"А\"\"Б\" КАК Имя, \"строка\n    |продолжение\" КАК Текст ИЗ Т ГДЕ Т.Код = 1",
+        "ВЫБРАТЬ Т.Код ИЗ Справочник.Товары КАК Т {ЛЕВОЕ СОЕДИНЕНИЕ (ВЫБРАТЬ Ц.Товар \
+         ИЗ РегистрСведений.Цены.СрезПоследних(&Дата, {(Товар).*}) КАК Ц {ГДЕ Ц.Вид}) КАК П \
+         ПО (П.Товар = Т.Ссылка)} ГДЕ Т.Код = 1; ВЫБРАТЬ 1",
     ];
 
     for query in queries {
@@ -193,4 +196,32 @@ fn a_long_malformed_package_does_not_stall() {
     }
 
     assert!(breach(&input).is_none(), "{:?}", breach(&input));
+}
+
+#[test]
+fn malformed_joins_in_braces_do_not_stall() {
+    // An optional join is read on trial and read again verbatim when it is
+    // not whole, and recovery inside the trial looks ahead for its landing
+    // place. Neither may reach past the first error or past the block, or a
+    // long text costs the square of its length. As above, a stall is the
+    // failure.
+    let too_deep = "ЛЕВОЕ СОЕДИНЕНИЕ А ".repeat(127);
+    for (shape, joins) in [
+        (
+            "many broken arguments in one block",
+            format!("{{ЛЕВОЕ СОЕДИНЕНИЕ Р.Ц.Срез({}) КАК Ц ПО Ц.Х = Т.Х}}", "А Б, ".repeat(50_000)),
+        ),
+        ("a broken call in each block", "{ЛЕВОЕ СОЕДИНЕНИЕ А ПО Ф(а 1} ".repeat(50_000)),
+        ("blocks past the nesting bound", format!("{too_deep}{}", "{СОЕДИНЕНИЕ (}".repeat(50_000))),
+        ("blocks inside unclosed blocks", "{ЛЕВОЕ СОЕДИНЕНИЕ А ".repeat(10_000)),
+        ("unclosed blocks after a condition", "{ЛЕВОЕ СОЕДИНЕНИЕ А ПО 1=1 ".repeat(10_000)),
+        (
+            "blocks nested after a condition",
+            "{ЛЕВОЕ СОЕДИНЕНИЕ А ПО 1=1 ".repeat(10_000) + &"}".repeat(10_000),
+        ),
+    ] {
+        let input = format!("ВЫБРАТЬ Т.Х ИЗ Справочник.Т КАК Т {joins}");
+        let covered = usize::from(parse_sdbl(&input).syntax_node().text_range().len());
+        assert_eq!(covered, input.len(), "{shape}");
+    }
 }
