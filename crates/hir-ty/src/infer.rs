@@ -6359,15 +6359,22 @@ impl<'db> InferenceContext<'db> {
                     // proves the container itself, not the types of its fields or elements.
                     let closes_checked = |checked: TypeId| {
                         !member_read
-                            || !matches!(
-                                self.db.lookup_type(checked),
+                            || !match self.db.lookup_type(checked) {
                                 TypeKind::Structure(_)
-                                    | TypeKind::Array(_)
-                                    | TypeKind::Map(_)
-                                    | TypeKind::ValueList(_)
-                                    | TypeKind::ValueTable(_)
-                                    | TypeKind::ValueTableRow(_)
-                            )
+                                | TypeKind::Array(_)
+                                | TypeKind::Map(_)
+                                | TypeKind::ValueList(_)
+                                | TypeKind::ValueTable(_)
+                                | TypeKind::ValueTableRow(_) => true,
+                                TypeKind::PlatformObject(facet) => {
+                                    crate::method_lookup::is_platform_name_str(
+                                        facet.name.as_str(),
+                                        "СтрокаТаблицыЗначений",
+                                        "ValueTableRow",
+                                    )
+                                }
+                                _ => false,
+                            }
                     };
                     if self.checked_receivers.get(&expr).copied().is_some_and(closes_checked) {
                         return false;
@@ -6411,18 +6418,7 @@ impl<'db> InferenceContext<'db> {
                     let target_name = NormName::intern(name.as_str());
                     let overwritten_before_read = match self.body.stmt_idx(innermost) {
                         Stmt::ForEach { body, .. } | Stmt::For { body, .. } => {
-                            let stmt_idx = stmt.to_idx();
-                            body.iter()
-                                .take_while(|&&s| {
-                                    s != stmt_idx
-                                        && !crate::narrow::stmt_covers_stmt(&self.body, s, stmt_idx)
-                                })
-                                .any(|&s| {
-                                    !self.is_dead_stmt(StmtId::from_idx(s))
-                                        && matches!(self.body.stmt_idx(s), Stmt::Assign { target, .. }
-                                            if matches!(self.body.expr_idx(*target), Expr::Path(lhs)
-                                                if NormName::intern(lhs.as_str()) == target_name))
-                                })
+                            self.overwritten_before_read_in_stmts(body, target_name, stmt.to_idx())
                         }
                         _ => false,
                     };
@@ -6483,6 +6479,74 @@ impl<'db> InferenceContext<'db> {
             }
             _ => untyped && self.is_expr_unknown(expr),
         }
+    }
+
+    /// Whether `target_name` is unconditionally assigned in `stmts` (or in the nested branch
+    /// covering `target_stmt`) before reaching `target_stmt` without a label intervening.
+    fn overwritten_before_read_in_stmts(
+        &self,
+        stmts: &[StmtIdx],
+        target_name: NormName,
+        target_stmt: StmtIdx,
+    ) -> bool {
+        let mut overwritten = false;
+        for &s in stmts {
+            if s == target_stmt {
+                return overwritten;
+            }
+            if crate::narrow::stmt_covers_stmt(&self.body, s, target_stmt) {
+                if overwritten {
+                    return true;
+                }
+                let nested: Option<&[StmtIdx]> = match self.body.stmt_idx(s) {
+                    Stmt::If(if_stmt) => [&if_stmt.then_branch[..]]
+                        .into_iter()
+                        .chain(if_stmt.elsif_branches.iter().map(|(_, b)| &b[..]))
+                        .chain(if_stmt.else_branch.as_deref())
+                        .find(|b| {
+                            b.iter().any(|&child| {
+                                crate::narrow::stmt_covers_stmt(&self.body, child, target_stmt)
+                            })
+                        }),
+                    Stmt::PreprocIf(pre) => [&pre.then_branch[..]]
+                        .into_iter()
+                        .chain(pre.elsif_branches.iter().map(|(_, _, b)| &b[..]))
+                        .chain(pre.else_branch.as_deref())
+                        .find(|b| {
+                            b.iter().any(|&child| {
+                                crate::narrow::stmt_covers_stmt(&self.body, child, target_stmt)
+                            })
+                        }),
+                    Stmt::While { body, .. }
+                    | Stmt::For { body, .. }
+                    | Stmt::ForEach { body, .. } => Some(&body[..]),
+                    Stmt::Try { body, except } => [&body[..], &except[..]].into_iter().find(|b| {
+                        b.iter().any(|&child| {
+                            crate::narrow::stmt_covers_stmt(&self.body, child, target_stmt)
+                        })
+                    }),
+                    _ => None,
+                };
+                return nested.is_some_and(|branch| {
+                    self.overwritten_before_read_in_stmts(branch, target_name, target_stmt)
+                });
+            }
+            if matches!(self.body.stmt_idx(s), Stmt::Label(_)) {
+                overwritten = false;
+            } else if !self.is_dead_stmt(StmtId::from_idx(s))
+                && matches!(
+                    self.body.stmt_idx(s),
+                    Stmt::Assign { target, .. }
+                        if matches!(
+                            self.body.expr_idx(*target),
+                            Expr::Path(lhs) if NormName::intern(lhs.as_str()) == target_name
+                        )
+                )
+            {
+                overwritten = true;
+            }
+        }
+        false
     }
 
     /// Whether this method may return a value of no known type: its return type is the union of
