@@ -74,6 +74,24 @@ pub fn validate_edge_kinds(kinds: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// The agent-facing provenance labels accepted by the `provenance` neighbour filter.
+const PROVENANCES: [&str; 5] =
+    ["resolved", "inferred", "visibility_blocked", "unresolved", "string_resolved"];
+
+/// Validate a `provenance` filter: every entry must be a known provenance label, so a
+/// typo fails fast rather than silently returning zero edges.
+pub fn validate_provenance(provenances: &[String]) -> Result<(), String> {
+    for p in provenances {
+        if !PROVENANCES.contains(&p.as_str()) {
+            return Err(format!(
+                "unknown provenance '{p}'; expected one of {}",
+                PROVENANCES.join("|")
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Default and ceiling for `max_call_sites`. The default is a working number of places for
 /// one edge; the ceiling exists because the places of one edge all live in one file, and a
 /// caller asking for thousands is asking to be served that file a line at a time.
@@ -989,5 +1007,14 @@ mod tests {
         let body = loading(None, Some(9)).structured_content.unwrap();
         assert_eq!(body.get("detail"), None);
         assert_eq!(body["eta_seconds"], 9);
+    }
+
+    #[test]
+    fn validate_provenance_accepts_known_values_and_rejects_typos() {
+        let valid: Vec<String> = PROVENANCES.iter().map(|s| (*s).to_owned()).collect();
+        assert!(validate_provenance(&valid).is_ok());
+        assert!(validate_provenance(&[]).is_ok());
+        let err = validate_provenance(&["resolvd".to_owned()]).unwrap_err();
+        assert!(err.contains("resolvd") && err.contains("string_resolved"), "{err}");
     }
 }

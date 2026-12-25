@@ -12097,7 +12097,7 @@ fn weaving_proceed_facts_impl<'db>(
         let required = base_method.params.iter().rposition(|p| !p.has_default).map_or(0, |i| i + 1);
         facts.arities.insert(method.id.local_id, (required, total));
 
-        if defer_inference {
+        if defer_inference || crate::method_graph::return_type_depth_exceeded() {
             continue;
         }
         let base_input = hir_def::MethodIdInput::new(db, base_method.id);

@@ -299,13 +299,28 @@ pub(crate) fn loading(report: &crate::diagnostics_state::StatusReport) -> CallTo
 }
 
 /// Interpret the `include` section filter. An empty filter means "all sections"; unknown
-/// entries are ignored (a superset request never narrows below the named sections).
-pub(crate) fn sections_from(include: &[String]) -> SymbolInfoSections {
+/// values are rejected with `-32602` so a typo (e.g. `signature`) never silently drops
+/// requested card sections.
+pub(crate) fn sections_from(include: &[String]) -> Result<SymbolInfoSections, McpError> {
     if include.is_empty() {
-        return SymbolInfoSections::all();
+        return Ok(SymbolInfoSections::all());
     }
-    let has = |name: &str| include.iter().any(|s| s.eq_ignore_ascii_case(name));
-    SymbolInfoSections { definition: has("definition"), type_: has("type"), doc: has("doc") }
+    let mut sections = SymbolInfoSections { definition: false, type_: false, doc: false };
+    for raw in include {
+        if raw.eq_ignore_ascii_case("definition") {
+            sections.definition = true;
+        } else if raw.eq_ignore_ascii_case("type") {
+            sections.type_ = true;
+        } else if raw.eq_ignore_ascii_case("doc") {
+            sections.doc = true;
+        } else {
+            return Err(McpError::invalid_params(
+                format!("unknown include section '{raw}'; expected one of definition|type|doc"),
+                None,
+            ));
+        }
+    }
+    Ok(sections)
 }
 
 /// Parse the optional locale (`ru`/`en`), defaulting to the project default.
@@ -1146,7 +1161,7 @@ mod tests {
                 Some(SHARED_MODULE_REL),
                 Some(1),
                 Some(8),
-                sections_from(&[]),
+                sections_from(&[]).unwrap(),
                 Locale::default(),
             )
         }) {
@@ -1170,15 +1185,22 @@ mod tests {
 
     #[test]
     fn empty_include_means_all_sections() {
-        let s = sections_from(&[]);
+        let s = sections_from(&[]).unwrap();
         assert!(s.definition && s.type_ && s.doc);
     }
 
     #[test]
     fn include_narrows_to_named_sections() {
-        let s = sections_from(&["doc".to_string(), "type".to_string()]);
+        let s = sections_from(&["doc".to_string(), "type".to_string()]).unwrap();
         assert!(s.doc && s.type_);
         assert!(!s.definition);
+    }
+
+    #[test]
+    fn include_rejects_unknown_section_name() {
+        let err = sections_from(&["signature".to_string()]).unwrap_err();
+        assert!(err.message.contains("signature"), "{err}");
+        assert!(err.message.contains("definition|type|doc"), "{err}");
     }
 
     #[test]

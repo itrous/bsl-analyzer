@@ -556,6 +556,9 @@ pub(crate) fn result_open_from_body(db: &dyn HirDatabase, method_id: hir_def::Me
     if documented_return_decides(db, method_id) {
         return false;
     }
+    if crate::method_graph::return_type_depth_exceeded() {
+        return true;
+    }
     let method_input = hir_def::MethodIdInput::new(db, method_id);
     crate::method_graph::method_result_open_query(db, method_input)
 }
@@ -574,7 +577,9 @@ pub(crate) fn materialise_signature_enriched(
     // The untyped structure may stand alone or in a union arm — `Неопределено, Структура` is how an
     // optional result is written — and both must be filled, or documenting the obvious still costs
     // the caller the keys.
-    if unknown || crate::lower::doc_structure::has_bare_untyped_structure(db, sig.ret) {
+    if (unknown || crate::lower::doc_structure::has_bare_untyped_structure(db, sig.ret))
+        && !crate::method_graph::return_type_depth_exceeded()
+    {
         let method_input = hir_def::MethodIdInput::new(db, method_id);
         let inferred = crate::method_graph::method_return_type_query(db, method_input);
         if unknown {
@@ -631,6 +636,9 @@ fn reconcile_documented_metadata_return(
             _ => vec![ty],
         }
     };
+    if crate::method_graph::return_type_depth_exceeded() {
+        return documented;
+    }
     let inferred = crate::method_graph::method_return_type_query(
         db,
         hir_def::MethodIdInput::new(db, method_id),

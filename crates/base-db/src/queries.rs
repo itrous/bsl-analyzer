@@ -527,6 +527,9 @@ pub fn file_text_unmemoized(db: &dyn SourceDatabase, file_id: FileId) -> Cow<'_,
                 db.note_disk_drift();
                 std::panic::resume_unwind(Box::new(salsa::Cancelled::PendingWrite));
             }
+            if err.kind() == std::io::ErrorKind::NotFound {
+                db.note_disk_missing();
+            }
             panic!("file_text: cannot read {path:?} for {file_id:?}: {err}")
         }
     };

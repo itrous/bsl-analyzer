@@ -1290,7 +1290,10 @@ fn run_mcp_daemon(
     inputs: ServerInputs,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     require_workspace_broker(profile, inputs.source_dir.clone())?;
-    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .thread_stack_size(16 * 1024 * 1024)
+        .enable_all()
+        .build()?;
     let result = rt.block_on(shared::run_daemon(inputs));
     rt.shutdown_timeout(Duration::from_secs(2));
     result?;
@@ -1613,7 +1616,10 @@ fn run_mcp_server(
         "Starting MCP server (stdio)"
     );
 
-    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .thread_stack_size(16 * 1024 * 1024)
+        .enable_all()
+        .build()?;
     // A signal between taking the workspace lease and serving must still run `shutdown`,
     // which releases the lease; otherwise the record looks live to the next process.
     let signal = {
@@ -1665,7 +1671,10 @@ fn run_mcp_http(
     let mut process_record =
         ProcessRecordGuard::acquire(profile, source_dir.clone(), requested_address)?;
 
-    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .thread_stack_size(16 * 1024 * 1024)
+        .enable_all()
+        .build()?;
     let signal = {
         let _runtime = rt.enter();
         shutdown_signal()?

@@ -219,6 +219,19 @@ pub(crate) struct FileFilters {
     pub mention_search_hint: bool,
 }
 
+/// Validate a diagnostic `codes` filter for `file`/`snippet`/`workspace`: reject unknown
+/// code names with `-32602` so a typo (e.g. `SelfAsign`) is never mistaken for zero findings.
+pub(crate) fn validate_codes(codes: &[String]) -> Result<(), String> {
+    for raw in codes {
+        if DiagnosticCode::from_str(raw).is_err() {
+            return Err(format!(
+                "unknown diagnostic code '{raw}'; use diagnostics(action=\"catalog\") to list valid codes"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The static catalog of diagnostic codes in `locale`, optionally narrowed to
 /// `codes`. Unparseable / unknown requested codes are reported back in
 /// `unknown_codes` rather than silently dropped, so the agent can correct itself.
@@ -1947,7 +1960,7 @@ mod tests {
                     path.to_str(),
                     Some(line),
                     Some(10),
-                    crate::tools::symbol_info::sections_from(&[]),
+                    crate::tools::symbol_info::sections_from(&[]).unwrap(),
                     ide::Locale::default(),
                 )
             }) {
