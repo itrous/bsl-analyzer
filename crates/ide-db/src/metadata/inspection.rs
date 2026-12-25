@@ -130,20 +130,54 @@ impl RootDatabaseImpl {
         &self,
         root_id: Option<&str>,
     ) -> Result<Vec<(String, PathBuf)>, String> {
+        self.inspection_roots_resolved(root_id, None)
+    }
+
+    pub fn inspection_roots_resolved(
+        &self,
+        root_id: Option<&str>,
+        exact_path: Option<&std::path::Path>,
+    ) -> Result<Vec<(String, PathBuf)>, String> {
         let db = self;
         let snapshot = db.workspace_configs_snapshot();
-        let selected = match root_id {
-            Some(id) => {
-                snapshot.paths.iter().position(|(label, _)| label.as_deref().unwrap_or("") == id)
-            }
-            None => snapshot
+        let selected = if let Some(target_path) = exact_path {
+            snapshot
                 .paths
                 .iter()
-                .position(|(label, _)| label.is_none())
-                .or_else(|| (snapshot.paths.len() == 1).then_some(0)),
+                .position(|(_, path)| path == target_path)
+                .or_else(|| snapshot.walked_paths.iter().position(|path| path == target_path))
+                .or_else(|| snapshot.canonical_paths.iter().position(|path| path == target_path))
+        } else {
+            match root_id {
+                Some(id) => {
+                    let mut matches = snapshot
+                        .paths
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, (label, _))| label.as_deref().unwrap_or("") == id)
+                        .map(|(i, _)| i);
+                    match (matches.next(), matches.next()) {
+                        (Some(idx), None) => Some(idx),
+                        _ => None,
+                    }
+                }
+                None => snapshot
+                    .paths
+                    .iter()
+                    .position(|(label, _)| label.is_none())
+                    .or_else(|| (snapshot.paths.len() == 1).then_some(0)),
+            }
         }
         .ok_or_else(|| {
-            "Selected metadata root is absent or ambiguous; specify root_id".to_string()
+            let available: Vec<String> = snapshot
+                .paths
+                .iter()
+                .map(|(label, _)| format!("\"{}\"", label.as_deref().unwrap_or("")))
+                .collect();
+            format!(
+                "Selected metadata root is absent or ambiguous; specify root_id (available: {})",
+                available.join(", ")
+            )
         })?;
         let mut visible = Vec::new();
         if let Some(base) = snapshot.paths.iter().position(|(label, _)| label.is_none()) {
@@ -159,11 +193,22 @@ impl RootDatabaseImpl {
         if !visible.contains(&selected) {
             visible.push(selected);
         }
+        let label_count = |target: Option<&str>| {
+            snapshot.paths.iter().filter(|(label, _)| label.as_deref() == target).count()
+        };
         Ok(visible
             .into_iter()
             .map(|index| {
                 let (label, path) = &snapshot.paths[index];
-                (label.clone().unwrap_or_default(), path.clone())
+                let emitted = if index == selected
+                    && exact_path.is_some()
+                    && label_count(label.as_deref()) > 1
+                {
+                    root_id.map(str::to_owned).unwrap_or_else(|| label.clone().unwrap_or_default())
+                } else {
+                    label.clone().unwrap_or_default()
+                };
+                (emitted, path.clone())
             })
             .collect())
     }

@@ -261,6 +261,175 @@ pub fn parse_edt_owner_children_xml(
     Ok(EdtOwnerChildren { forms, commands })
 }
 
+pub(crate) fn trimmed_child_text(node: roxmltree::Node<'_, '_>, tag: &str) -> Option<String> {
+    child_text(node, tag).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
+}
+
+pub(crate) fn trimmed_edt_child_text(node: roxmltree::Node<'_, '_>, tag: &str) -> Option<String> {
+    edt_child_text(node, tag).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
+}
+
+/// Extra configuration child-object kinds declared in `Configuration.xml` / `Configuration.mdo`
+/// that are not held as typed collections on `Configuration` (plus `DocumentJournal` fallback
+/// when the journal directory scan did not run).
+/// Tuple: `(designer_tag, edt_tag, canonical_russian_singular, aliases)`.
+const EXTRA_CHILD_KINDS: &[(&str, &str, &str, &[&str])] = &[
+    (
+        "CommonForm",
+        "commonForms",
+        "ОбщаяФорма",
+        &["commonform", "commonforms", "общаяформа", "общиеформы"],
+    ),
+    (
+        "CommonTemplate",
+        "commonTemplates",
+        "ОбщийМакет",
+        &["commontemplate", "commontemplates", "общиймакет", "общиемакеты"],
+    ),
+    (
+        "DocumentJournal",
+        "documentJournals",
+        "ЖурналДокументов",
+        &["documentjournal", "documentjournals", "журналдокументов", "журналыдокументов"],
+    ),
+    (
+        "SessionParameter",
+        "sessionParameters",
+        "ПараметрСеанса",
+        &["sessionparameter", "sessionparameters", "параметрсеанса", "параметрысеанса"],
+    ),
+    (
+        "CommandGroup",
+        "commandGroups",
+        "ГруппаКоманд",
+        &["commandgroup", "commandgroups", "группакоманд", "группыкоманд"],
+    ),
+    (
+        "CommonAttribute",
+        "commonAttributes",
+        "ОбщийРеквизит",
+        &["commonattribute", "commonattributes", "общийреквизит", "общиереквизиты"],
+    ),
+    (
+        "FilterCriterion",
+        "filterCriteria",
+        "КритерийОтбора",
+        &["filtercriterion", "filtercriteria", "критерийотбора", "критерииотбора"],
+    ),
+    (
+        "SettingsStorage",
+        "settingsStorages",
+        "ХранилищеНастроек",
+        &["settingsstorage", "settingsstorages", "хранилищенастроек", "хранилищанастроек"],
+    ),
+    (
+        "StyleItem",
+        "styleItems",
+        "ЭлементСтиля",
+        &["styleitem", "styleitems", "элементстиля", "элементыстиля"],
+    ),
+    ("Style", "styles", "Стиль", &["style", "styles", "стиль", "стили"]),
+    ("Language", "languages", "Язык", &["language", "languages", "язык", "языки"]),
+    (
+        "XDTOPackage",
+        "xdtoPackages",
+        "ПакетXDTO",
+        &["xdtopackage", "xdtopackages", "пакетxdto", "пакетыxdto"],
+    ),
+    (
+        "WSReference",
+        "wsReferences",
+        "WSСсылка",
+        &["wsreference", "wsreferences", "wsссылка", "wsссылки"],
+    ),
+    (
+        "FunctionalOptionsParameter",
+        "functionalOptionsParameters",
+        "ПараметрФункциональныхОпций",
+        &[
+            "functionaloptionsparameter",
+            "functionaloptionsparameters",
+            "параметрфункциональныхопций",
+            "параметрыфункциональныхопций",
+        ],
+    ),
+    (
+        "DocumentNumerator",
+        "documentNumerators",
+        "НумераторДокументов",
+        &["documentnumerator", "documentnumerators", "нумератордокументов", "нумераторыдокументов"],
+    ),
+    (
+        "Sequence",
+        "sequences",
+        "Последовательность",
+        &["sequence", "sequences", "последовательность", "последовательности"],
+    ),
+    ("Bot", "bots", "Бот", &["bot", "bots", "бот", "боты"]),
+];
+
+/// Map a Russian/English singular or plural name of an extra child-object kind to its
+/// canonical Russian singular category name used in `Configuration::declared_child_objects`.
+pub fn extra_child_kind_alias(raw: &str) -> Option<&'static str> {
+    let lower = stdx::case::CaseExt::fold_lower(raw.trim());
+    EXTRA_CHILD_KINDS
+        .iter()
+        .find(|(_, _, _, aliases)| aliases.contains(&lower.as_str()))
+        .map(|(_, _, ru, _)| *ru)
+}
+
+pub(crate) fn parse_declared_extra_child_objects_designer(
+    config_node: roxmltree::Node<'_, '_>,
+) -> std::collections::BTreeMap<String, Vec<String>> {
+    let mut result: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    let Some(children) = find_child(config_node, "ChildObjects") else {
+        return result;
+    };
+    let mut seen: std::collections::HashMap<&'static str, std::collections::HashSet<String>> =
+        std::collections::HashMap::new();
+    for node in children.children().filter(|n| n.is_element()) {
+        let tag = node.tag_name().name();
+        let Some((_, _, ru, _)) = EXTRA_CHILD_KINDS.iter().find(|(d, _, _, _)| *d == tag) else {
+            continue;
+        };
+        let Some(name) = node.text().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if seen.entry(ru).or_default().insert(stdx::case::fold_lower_per_char(name)) {
+            result.entry((*ru).to_string()).or_default().push(name.to_string());
+        }
+    }
+    result
+}
+
+pub(crate) fn parse_declared_extra_child_objects_edt(
+    config_node: roxmltree::Node<'_, '_>,
+) -> std::collections::BTreeMap<String, Vec<String>> {
+    let mut result: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    let mut seen: std::collections::HashMap<&'static str, std::collections::HashSet<String>> =
+        std::collections::HashMap::new();
+    for node in config_node.children().filter(|n| n.is_element()) {
+        let tag = node.tag_name().name();
+        let Some((_, _, ru, _)) = EXTRA_CHILD_KINDS.iter().find(|(_, e, _, _)| *e == tag) else {
+            continue;
+        };
+        let Some(raw) = node.text().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        // EDT entries look like `CommonForm.Вопрос` or plain `Вопрос`.
+        let name = raw.rsplit_once('.').map_or(raw, |(_, tail)| tail).trim();
+        if name.is_empty() {
+            continue;
+        }
+        if seen.entry(ru).or_default().insert(stdx::case::fold_lower_per_char(name)) {
+            result.entry((*ru).to_string()).or_default().push(name.to_string());
+        }
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -2561,8 +2561,18 @@ impl RootDatabaseImpl {
         mdo_type: bsl_metadata::MdoType,
         name: &str,
     ) -> Result<Option<Arc<bsl_metadata::MetadataObject>>, String> {
+        self.resolve_metadata_object_for_inspection_root_path(root_id, None, mdo_type, name)
+    }
+
+    pub fn resolve_metadata_object_for_inspection_root_path(
+        &self,
+        root_id: &str,
+        exact_path: Option<&std::path::Path>,
+        mdo_type: bsl_metadata::MdoType,
+        name: &str,
+    ) -> Result<Option<Arc<bsl_metadata::MetadataObject>>, String> {
         let roots = self
-            .inspection_roots(Some(root_id))?
+            .inspection_roots_resolved(Some(root_id), exact_path)?
             .into_iter()
             .map(|(_, path)| path.to_string_lossy().into_owned())
             .collect();
