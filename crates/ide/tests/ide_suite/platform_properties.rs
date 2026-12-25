@@ -461,8 +461,8 @@ fn spreadsheet_range_value_write_is_not_reported() {
     Обл = Таб.Область(\"R1C1\");
     Обл.СодержитЗначение = Истина;
     Обл.Значение = 1;
-    Поле = Таб.Области.Поле;
-    Поле.Значение = 5;
+    Текущая = Таб.ТекущаяОбласть;
+    Текущая.Значение = 5;
     Зап = Новый Запрос;
     Зап.Параметры = Новый Структура;
 КонецПроцедуры
@@ -477,7 +477,7 @@ fn spreadsheet_range_value_write_is_not_reported() {
         db.lookup_type(diags[0].1)
     );
 
-    // Control: the receiver resolves to the range (alone or as a union arm), so the
+    // Control: both receivers resolve to the range (alone or as a union arm), so the
     // silence is about the property and not about an unresolved receiver.
     let is_range = |id: TypeId| {
         matches!(
@@ -485,12 +485,14 @@ fn spreadsheet_range_value_write_is_not_reported() {
             TypeKind::PlatformObject(ref facet) if facet.name.as_str() == "ОбластьЯчеекТабличногоДокумента"
         )
     };
-    let area = var_ty(&db, file_id, "обл").expect("Обл must be inferred");
-    let resolves_to_range = match db.lookup_type(area) {
-        TypeKind::Union(arms) => arms.iter().any(|arm| is_range(*arm)),
-        _ => is_range(area),
-    };
-    assert!(resolves_to_range, "Обл must be the range, got {:?}", db.lookup_type(area));
+    for name in ["обл", "текущая"] {
+        let ty = var_ty(&db, file_id, name).unwrap_or_else(|| panic!("{name} must be inferred"));
+        let resolves_to_range = match db.lookup_type(ty) {
+            TypeKind::Union(arms) => arms.iter().any(|arm| is_range(*arm)),
+            _ => is_range(ty),
+        };
+        assert!(resolves_to_range, "{name} must be the range, got {:?}", db.lookup_type(ty));
+    }
 }
 
 /// Reading the property and writing its writable neighbours stay silent too.

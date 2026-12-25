@@ -12,7 +12,7 @@ use serde_json::Value;
 
 const FACTS: &str = include_str!("../data/platform_facts.json");
 
-/// The type the curated property correction and the first attestation name.
+/// The type the first curated member-surface attestation names.
 const RANGE_TYPE: &str = "ОбластьЯчеекТабличногоДокумента";
 const RANGE_EN: &str = "SpreadsheetDocumentRange";
 
