@@ -567,9 +567,10 @@ def odd(lab: Lab) -> None:
         lab.add(f"layout.{name}.столбцы", f"Модуль {name}: место метода указывает на его имя", [(p.get("start_character"), p.get("end_character")) for p in place] == [(8, 8 + len(method))], tool="symbol_info", table="Модули BSL", sev="minor", cause="bom-signature", call=a,
                 expected=f"символы 8-{8 + len(method)} строки 0", actual=json.dumps(place, ensure_ascii=False))
     p = "CommonModules/Кодировка1251/Ext/Module.bsl"
+    read = "МетодВ1251" in lab.call("odd", "outline", {"path": p, "root_id": ""}).text  # 0.4.10 читает только UTF-8
     for unit, args in (("outline", {"path": p, "root_id": ""}), ("diagnostics file", {"path": p, "root_id": ""}), ("symbol_info", {"symbol": "Кодировка1251.МетодВ1251"}), ("references", {"symbol": "Кодировка1251.МетодВ1251"}), ("graph callers", {"id": "method/common/Кодировка1251/МетодВ1251"}), ("search search_code", {"query": "МетодВ1251"})):
         a = lab.call("odd", unit, args)
-        lab.add(f"layout.cp1251.{unit}", f"{unit}: сказано, что часть файлов не прочитана", "unreadable" in a.full(), tool=unit, table="Модули BSL" if unit != "search search_code" else S, cause="unreadable-silent", call=a, expected="причина unreadable_files в completeness")
+        lab.add(f"layout.cp1251.{unit}", f"{unit}: сказано, что часть файлов не прочитана", "unreadable" in a.full() or read and a.ok and not a.soft and ("findings" in a.result or "МетодВ1251" in a.text), tool=unit, table="Модули BSL" if unit != "search search_code" else S, cause="unreadable-silent", call=a, expected="причина unreadable_files в completeness или ответ по самому модулю")
     if lab.has("source_pause"):  # последней: во время паузы ответы этого стенда ждут
         kw: dict[str, Any] = {"tool": "source_pause", "area": "param", "cause": "param-no-effect"}
         on, off = lab.call("odd", "source_pause", {"action": "pause", "seconds": 600}), lab.call("odd", "source_pause", {"action": "resume"})

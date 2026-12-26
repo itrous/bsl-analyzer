@@ -79,6 +79,7 @@ def scan(binary: Path, source: Path | None, version: str, keep: bool) -> dict:
                 j.result()
         checks.guard(lab, checks.unchecked)
         checks.guard(lab, rows.sweep)
+        checks.guard(lab, rows.across)
         checks.guard(lab, selftest.run, binary, ws)
         if source:
             checks.guard(lab, lambda _: static.update(static_rust.run(lab, source)), area="source")

@@ -116,6 +116,11 @@ class Stops(unittest.TestCase):
             for r in (self.old, self.new):
                 r["checks"] = [c for c in r["checks"] if not c["id"].endswith("tz.bad_value")] + [check(f"{u}.tz.bad_value", s, tool="t", param="tz") for u, s in zip(("t", "t a", "t b", "tt"), (own, *others, "pass")) if s]
             self.assertEqual("schema.t.tz" in self.why(), want, f"у действия {own}, у соседних {others}")
+        now["enum"] = ["a", "c"]
+        for unit, given, fields_, want in (("t", "a", [], None), ("t", "b", [], "b"), ("t", ["a", "b"], [], "b"), ("t", "b", None, None), ("t a", "b", [], None), ("t", None, [], None)):
+            self.old["answers"]["t {}"].update(tool=unit, args={"tz": given}, fields=fields_)
+            self.assertEqual(self.why().get("schema.t.tz"), want and f"больше не принимает: {want}", "в новом списке должно быть всё, с чем вызов удавался")
+        self.assertEqual(report.accepted({"answers": {"": {"tool": "t", "args": {"codes": ["нет_такой"]}, "fields": []}}}, "t", "codes"), [], "о чужом значении ответ и говорит")
         for cid, unit, param, want in (("tt.tz.bad_value", "t", "tz", False), ("debug.unknown_action", "debug", "action", True), ("debug.unknown_action", "debug", "tz", False)):
             self.assertEqual(report.picky({cid: check(cid)}, unit, param), want, cid)
             self.assertFalse(report.picky({cid: check(cid, "fail")}, unit, param), cid)
@@ -168,6 +173,13 @@ class Stops(unittest.TestCase):
     def test_failed_answer_has_no_fields(self) -> None:
         self.new["answers"]["t {}"]["fields"] = None
         self.assertEqual(self.why(), {})
+
+    def test_changed_text_is_shown(self) -> None:
+        """Карта показывает, как изменился текст ответа. У вызова, который текста не хранит, сравниваются только поля."""
+        for was, now, shown in (({"answer": "а"}, {"answer": "б"}, 1), ({"answer": "а"}, {"answer": "а"}, 0), ({}, {"answer": "а"}, 0), ({"answer": "а"}, {}, 0)):
+            for r, text in ((self.old, was), (self.new, now)):
+                r["answers"]["t {}"] = {"tool": "t", "args": {}, "stand": "dump", "fields": ["rows"], **text}
+            self.assertEqual(len(report.compare(self.old, self.new)["answers"]), shown)
 
     def test_check_broken_by_answer(self) -> None:
         self.new["checks"].append(check("scanner.crash.f.1", **CRASH))
@@ -249,6 +261,15 @@ class TwoRuns(unittest.TestCase):
         one, two = rep("1.1.0", check("scanner.crash.f.1", **CRASH)), rep("1.1.0", check("a"), check("b"))
         report.confirm(one, two, old)
         self.assertEqual(scan.stops(one, old, report.compare(one, old), [])[1], {})
+
+    def test_previous_version_broke_once(self) -> None:
+        """Сбой самой проверки у прошлой версии не повторился. У новой такой строки нет, и это не потеря, а потеря рядом - потеря."""
+        for order in (1, -1):
+            old, again = [rep("1.0.0", check("a"), check("b"), check("scanner.crash.f.g.1", **CRASH)), rep("1.0.0", check("a"), check("b"))][::order]
+            report.confirm(old, again, None)
+            self.assertEqual(outcome(old, rep("1.1.0", check("a"), check("b")))[0], 0)
+            code, kept, _ = outcome(old, *[rep("1.1.0", check("a"))] * 2)
+            self.assertEqual((code, list(kept["verdict"]["stops"])), (1, ["b"]))
 
     def test_skipped_then_failed(self) -> None:
         """После сбоя шага следующие пропускаются. Шаг, который не прошёл ни в одном прогоне, - сбой."""
@@ -728,6 +749,72 @@ class ExtraRows(unittest.TestCase):
             x["result"]["nodes"][0][key] = None
             self.assertEqual(bool(self.wrong(unit, args, x)), bad, key)
 
+    def test_row_twice_foreign_or_missing(self) -> None:
+        """Числа ответа строку повторили, и видна ошибка только по самой строке. Рядом - верный ответ с лишним полем или строкой."""
+        good = {unit: (args, data) for unit, args, data, _ in self.samples()}
+        args, data = good["graph resolve"]
+        one = data["result"]["candidates"][0]
+        found = lambda *rows_: self.wrong("graph resolve", args, {"result": {**data["result"], "candidates": list(rows_), "total": len(rows_)}})  # noqa: E731
+        other = {"display": "Пересчитать", "match": "exact", "category": "platform", "provider": "module_members", "address": {"syntax_help": {"name": "Пересчитать"}}}
+        self.assertEqual(found({**one, "new": 1}, other), [])
+        for twice in ({**one, "match": "name"}, {**other, "category": "method"}):
+            self.assertRegex(str(found(one, other, twice)), "candidates: повтор")
+        self.assertEqual(found(other), ["нет кандидата method/common/Цены/Пересчитать"])
+
+        args, data = good["graph callers"]
+        sites = [e["call_sites"][0] for e in data["result"]["edges"]]
+        for site, bad in (({**sites[0], "new": 1}, False), (sites[2], True)):
+            x = copy.deepcopy(data)
+            x["result"]["edges"][0]["call_sites"] = [site]
+            self.assertEqual("в другом методе" in str(self.wrong("graph callers", args, x)), bad)
+        x["result"]["nodes"].append({**x["result"]["nodes"][0], "signature": None})
+        self.assertRegex(str(self.wrong("graph callers", args, x)), "nodes: повтор")
+
+    def test_candidates_known_for_sure(self) -> None:
+        """Табличная часть, метод и модуль обязаны найтись. Узлов, которых в графе нет или которые названы по файлу, не требуем."""
+        w = rows.worlds()["dump"]
+        lost = lambda query, *ids, stand="dump", **more: {x.split()[-1] for x in self.wrong("graph resolve", {"query": query}, {"result": {"candidates": [{"id": i, "display": i, "match": "name", "address": {"graph_id": i}} for i in ids], "total": len(ids), **more}}, stand=stand) if "нет кандидата" in x}  # noqa: E731
+        every = {i for i in w.drawn if "видыцен" in i.casefold()}
+        self.assertEqual({i.split("Enum/ВидыЦен")[0] for i in every}, {"module/manager/", "method/manager/"})
+        self.assertEqual([lost("ВидыЦен", *every), lost("ВидыЦен", *every - {"module/manager/Enum/ВидыЦен"}), lost("ВидыЦен", truncated=True, total=99)], [set(), {"module/manager/Enum/ВидыЦен"}, set()])
+        self.assertTrue(any(i.startswith("tabular_section/") for i in lost("ЗаказПокупателя")))
+        self.assertEqual([lost(q, stand=s) for q, s in (("Партии", "dump"), ("ЖурналПродаж", "dump"), ("МетодВ1251", "odd"), ("НетТакого", "dump"))], [set()] * 4)
+
+    def test_cut_needs_a_reason(self) -> None:
+        """Пометка «урезан» прощает пропажу строк. Верим ей, если предел просили, ответ велик или строк столько, сколько приходит по умолчанию."""
+        file = lambda args, **more: any("предела не просили" in x for x in self.wrong("diagnostics file", args, {"result": {"findings": [], "counts": {"error": 1}, "truncated": True, **more}}))  # noqa: E731
+        self.assertEqual([file({}), file({"max_findings": 1}), file({"max_output_tokens": 300}), file({}, new="а" * rows.ROOMY), file({}, truncated=False, preview_truncated=True)], [True, False, False, False, False])
+        some = lambda n: any("предела" in x for x in self.wrong("graph resolve", {"query": "с"}, {"result": {"candidates": [{"id": str(i)} for i in range(n)], "total": 99, "truncated": True}}))  # noqa: E731
+        self.assertEqual([some(19), some(20)], [True, False])
+        names = lambda n, **more: any("предела" in x for x in self.wrong("symbol_info", {"symbol": "С"}, {"candidates": [{"id": str(i)} for i in range(n)], "truncated": True, **more}))  # noqa: E731
+        self.assertEqual([names(19), names(20), names(0, members=[{"name": str(i)} for i in range(20)])], [True, False, True], "предел у кандидатов, а не у состава")
+        nothing = lambda query: any("предела" in x for x in self.wrong("search search_code", {"query": query}, {"hits": [], "total": 1, "shown": 0, "truncated": True}, stand="odd"))  # noqa: E731
+        self.assertEqual([nothing("МетодСДлиннойСтрокой"), nothing("МетодСCRLF")], [False, True])
+        self.assertNotIn("предела", str(self.wrong("syntax_help", {"name": "Добавить"}, {"status": "budget_exhausted", "budget_exhausted": True, "matches": []})))
+        said = {"mode": "ok", "path": "/query", "body": {"query": "ВЫБРАТЬ 1", "limit": 1}}  # усекла сама база
+        self.assertNotIn("предела", str(self.wrong("query execute", {"query": "ВЫБРАТЬ 1"}, None, [said], text="## Результат запроса (1 записей, результат усечён)\n")))
+
+    def test_answers_agree(self) -> None:
+        """Числа одного вопроса при разных пределах и число объектов в сводке и в дереве: по одному ответу такая ошибка не видна."""
+        def fails(*answers: tuple) -> list[str]:
+            lab = Lab(None, [])
+            lab.calls = {str(i): Answer("dump", unit, args, {"kind": "ok", "text": text, "sc": data, "ms": 1}, []) for i, (unit, args, data, text) in enumerate(answers)}
+            rows.across(lab)
+            self.assertEqual(len(lab.checks), len(rows.COMPARED) + 1, "проверка есть всегда: исчезнувшая останавливает выпуск")
+            return [c["id"] for c in lab.checks if c["status"] == "fail"]
+        self.assertEqual(fails(), [])
+        full = {"total": 3, "in_total": 3, "by_kind": {"call": 2, "weaving": 1}, "by_provenance": {"resolved": 3}}
+        ask = lambda more={}, **args: ("graph callers", {"id": PRICE, **args}, {"result": {**full, "returned": 1, **more}}, "")  # noqa: E731, B006
+        self.assertEqual(fails(ask(), ask({"new": 5, "by_kind": {"weaving": 1, "call": 2}}, max_nodes=1), ask({"total": 9}, depth=2)), [], "новое поле и другой вопрос")
+        self.assertEqual([fails(ask(), ask({"total": 2, **mark}, max_nodes=1)) for mark in ({"total_is_lower_bound": True}, {"total_exact": False})], [[], []], "о неточном числе сказано")
+        self.assertEqual([fails(ask(), ask({"total": 2, **mark}, max_nodes=1)) for mark in ({"total_is_lower_bound": False}, {"total_exact": True})], [["rows.graph callers.numbers"]] * 2)
+        for more in ({"total": 4}, {"in_total": 4}, {"by_kind": {"call": 10}}, {"by_provenance": {"inferred": 3}}):
+            self.assertEqual(fails(ask(), ask(more, max_nodes=1)), ["rows.graph callers.numbers"], more)
+        code = lambda n, **args: ("diagnostics snippet", {"code": "А = А;", **args}, {"result": {"counts": {"error": n}}}, "")  # noqa: E731
+        self.assertEqual([fails(code(1), code(n, max_findings=1)) for n in (1, 2)], [[], ["rows.diagnostics snippet.numbers"]])
+        both = lambda n, k: fails(("metadata info", {"action": "info"}, None, f"- Роли: 1\n- Всего объектов метаданных: {n}\n- Новое: 7\n"), ("metadata tree", {}, None, f"| Категория | Количество |\n|---|---|\n| Роль | 1 |\n| Документ | {k} |\n"))  # noqa: E731
+        self.assertEqual([both(3, 2), both(2, 2)], [[], ["rows.metadata.totals"]])
+
     def test_known_defects_do_not_hide_new_ones(self) -> None:
         """Дефекты 0.4.10 (#1231) названы своими проверками, общая сверка их терпит, а новую порчу того же ответа видит."""
         extra = "| Предопределенный | Булево |\n| ИмяПредопределенныхДанных | Строка |\n"
@@ -793,7 +880,7 @@ class ExtraRows(unittest.TestCase):
         self.assertEqual(self.wrong("references", {**args, "max_output_tokens": 150}, short), [])
         self.assertEqual(self.wrong("references", {**args, "limit": 1}, {**short, "completeness": {"status": "partial", "reasons": [{"code": "result_cap"}]}}), [])
         self.assertNotEqual(self.wrong("references", args, {**short, "completeness": {"status": "complete", "reasons": []}}), [])
-        tree = lambda text: self.wrong("metadata tree", {"filter": "Документ"}, None, text=text)  # noqa: E731
+        tree = lambda text: self.wrong("metadata tree", {"filter": "Документ", **({"max_output_tokens": 100} if "усечено" in text else {})}, None, text=text)  # noqa: E731
         self.assertEqual(tree("# Документы (2)\n- Оплата\n-- усечено под max_output_tokens --\n"), [])
         self.assertNotEqual(tree("# Документы (2)\n- Оплата\n"), [])
         self.assertNotEqual(tree("# Документы (2)\n- Чужой\n-- усечено под max_output_tokens --\n"), [])
@@ -1078,7 +1165,8 @@ class Shape(unittest.TestCase):
         self.assertIn("object.uuid", said({"uuid": "1"}))
 
     def test_object_name_is_data(self) -> None:
-        self.assertIn("раздел «*»", self.shape("## Справочник.Склады\n- Продажи"))
+        for head in ("Справочник.Склады", "CatalogManager.&lt;Catalog name&gt;.НайтиПоКоду / FindByCode"):
+            self.assertIn("раздел «*»", self.shape(f"## {head}\n- Продажи"))
 
     def test_emptied_list_is_lost(self) -> None:
         """Форма ответа цела, а содержимого нет."""
@@ -1097,7 +1185,7 @@ class Shape(unittest.TestCase):
         def lost(was: dict, now: dict) -> list[str]:
             old, new = ({"answers": {"t {}": {"tool": "t", "fields": sorted(fields(x))}}} for x in (was, now))
             return [f["field"] for f in report.lost_fields(old, new)]
-        data = {"name": "a", "error": "b", "total": 0, "found": False, "progress_by_file": 1, "counts": {"hint": 1}}
+        data = {"name": "a", "error": "b", "total": 0, "found": False, "progress_by_file": 1, "counts": {"hint": 1}, "completeness": "a", "errors": 1, "codes": ["a"], "string_resolved": 1}
         for mark in ({"reasons": [{"code": "a", "path": "b"}]}, {"reason_code": "a"}, {"dropped": ["a"]}, {"dropped_count": 1}, {"previews_omitted": 6}, {"truncated": True}, {"resolution_incomplete": True}, {"location_unavailable": "a"},
                      {"predefined_unread": True}, {"unsupported_paths": ["a"]}, {"degraded": "a"}, {"stale": False}, {"metadata_issues_total": 1}, {"budget_exhausted": True}, {"budget_hint": "a"},
                      {"progress": {"total": 3}}, {"picture": None}, {"picture": ""}, {"picture": []}, {"picture": {}}):
@@ -1105,9 +1193,22 @@ class Shape(unittest.TestCase):
                 self.assertEqual(lost({**data, **mark}, data), [])
                 self.assertEqual(lost({**data, **mark}, mark), sorted(data))
         self.assertEqual(lost({"counts": {"hint": 1, "error": 1}}, {"counts": {"error": 1}}), ["counts.hint"])
+        links = {"by_provenance": {"resolved": 1, "inferred": 1}}
+        self.assertEqual([lost(links, {"by_provenance": {x: 2}}) for x in links["by_provenance"]], [[], ["by_provenance.resolved"]], "неточные связи стали точными")
         self.assertEqual(lost({"providers": [{"state": "a"}]}, {"providers": []}), ["providers[]"])
-        self.assertEqual(lost({"picture": "a"}, {"picture": None}), [], "поле на месте")
         self.assertEqual(lost({"location": {"root_id": "", "path": "a"}}, {"location": {"path": "a"}}), ["location.root_id"], "пустой root_id - корень базовой конфигурации")
+
+    def test_emptied_value_is_lost(self) -> None:
+        """Поле на месте, а значения в нём больше нет ни в одном ответе. Пустое только в части ответов и пустое из-за индексации - не потеря."""
+        def lost(was: list, now: list) -> list[str]:
+            old, new = ({"answers": {str(i): {"tool": "t", "fields": sorted(fields(x))} for i, x in enumerate(xs)}} for xs in (was, now))
+            return [f["field"] for f in report.lost_fields(old, new)]
+        for empty in (None, "", {}):
+            self.assertEqual(lost([{"picture": "a", "rows": [{"id": 1, "name": "a"}]}], [{"picture": empty, "rows": [{"id": 1, "name": empty}]}]), ["picture", "rows[].name"])
+        self.assertEqual(lost([{"picture": "a"}] * 2, [{"picture": None}, {"picture": "b", "new": None}]), [])
+        self.assertEqual(lost([{"found": True, "total": 3}], [{"found": False, "total": 0}]), [], "ложь и ноль - тоже ответ")
+        self.assertEqual(lost([{"freshness": {"revision": "a"}, "name": "a"}], [{"freshness": {"revision": None}, "name": None}]), ["name"])
+        self.assertEqual([lost([{"root_id": ""}], [{"root_id": x}]) for x in ("", None)], [[], ["root_id"]])
 
 
 class HonestAnswers(unittest.TestCase):
@@ -1141,6 +1242,34 @@ class HonestAnswers(unittest.TestCase):
         for own in ({"total": 2}, {"nodes": [{"id": "b"}]}, {"nodes": []}):
             self.assertNotEqual(make(1), make(1, **own))
         self.assertNotEqual(index_checks.norm(self.answer({"freshness": {"completeness": {"status": "complete"}}})), index_checks.norm(self.answer({"freshness": {"completeness": {"status": "partial"}}})))
+
+    def test_known_variables(self) -> None:
+        """Параметр снимает находку о переменной, а находку в соседней строке оставляет. Новое правило, которое срабатывает в обоих ответах, не мешает."""
+        e = next(e for e in EFFECTS if (e.tool, e.param) == ("diagnostics snippet", "known_variables"))
+        found = lambda *places: self.answer({"result": {"findings": [{"code": c, "range": {"start_line": n}} for c, n in places]}})  # noqa: E731
+        self_, unknown, new = ("SelfAssign", 0), ("UnknownVariable", 1), (("New", 0), ("New", 1))
+        for a, b, want in (((self_,), (self_, unknown), True), ((self_, *new), (self_, unknown, *new), True), ((self_, unknown), (self_, unknown), False), ((), (self_, unknown), False), (new, (self_, unknown, *new), False), ((), (unknown,), False)):
+            self.assertEqual(bool(e.test(found(*a), found(*b))), want, (a, b))
+
+    def test_log_is_cut(self) -> None:
+        """Пометка об усечении журнала может называться иначе, но быть она должна."""
+        e = next(e for e in EFFECTS if (e.tool, e.param) == ("event_log", "max_output_tokens"))
+        log = lambda n, **more: self.answer({"columns": ["Дата"], "rows": [["а"]] * n, "returned": n, "total": 3, "truncated": False, **more})  # noqa: E731
+        for mark in ({"budget_exhausted": True}, {"truncated": True}, {"omitted": 1}, {"completeness": {"reasons": [{"code": "output_budget"}]}}):
+            self.assertEqual([bool(e.test(log(n, **mark), log(3))) for n in (2, 3)], [True, False], mark)
+        self.assertFalse(e.test(log(2), log(3)), "о пропаже записей не сказано")
+        refused = Answer("live", "event_log", {}, {"kind": "refusal", "text": "budget_too_small", "sc": None, "ms": 1}, [])
+        self.assertTrue(e.allow_refusal and e.test(refused, log(3)))
+
+    def test_module_in_old_encoding(self) -> None:
+        """Модуль в cp1251 не прочитан, и об этом сказано, либо прочитан, и тогда ответ - о нём самом."""
+        why, read, empty = {"completeness": {"reasons": [{"code": "unreadable_files"}]}}, {"symbol": "МетодВ1251", "findings": []}, {"total": 0}
+        for outline, other, want in ((why, why, {"pass"}), (read, read, {"pass"}), (read, why, {"pass"}), (read, empty, {"fail"}), (empty, read, {"fail"}), (read, {**read, "error": "not_found"}, {"fail"})):
+            lab = Lab(None, [])
+            lab.schema = {}
+            lab.call = lambda s, u, args, outline=outline, other=other, **_: Answer(s, u, args, {"kind": "ok", "text": json.dumps(x := outline if u == "outline" else other, ensure_ascii=False), "sc": x, "ms": 1}, [])  # type: ignore[method-assign]
+            checks.odd(lab)
+            self.assertEqual({c["status"] for c in lab.checks if c["id"].startswith("layout.cp1251.") and c["id"] != "layout.cp1251.outline"}, want, (outline, other))
 
     def test_snippet_is_isolated(self) -> None:
         for more, status in (0, "pass"), (1, "fail"):
@@ -1277,15 +1406,25 @@ class Processes(unittest.TestCase):
                 self.assertEqual({c["id"]: c["status"] for c in scan.scan(Path("app"), None, "1.2.3", False)["checks"]}["cli.version"], want)
 
     def test_answer_is_kept_whoever_asked_first(self) -> None:
-        """Проверки идут одновременно: первым тот же вызов может сделать та, которой сравнение не нужно."""
+        """Поля помним у каждого удачного ответа, а текст - у опорного вызова, даже если первой тот же вызов сделала проверка, которой текст не нужен."""
         lab, sv = Lab(None, []), mock.Mock()
         sv.call.return_value = {"kind": "ok", "text": "{}", "sc": {"rows": [1]}, "ms": 0}
         lab.stands["dump"], lab.locks["dump"] = sv, threading.Lock()
         lab.call("dump", "outline", {})
-        self.assertEqual(lab.snap, {})
+        said = lambda: [(a["fields"], "answer" in a) for a in lab.snap.values()]  # noqa: E731
+        self.assertEqual(said(), [(["rows", "rows[]"], False)])
         lab.call("dump", "outline", {}, keep=True)
-        self.assertEqual([a["fields"] for a in lab.snap.values()], [["rows", "rows[]"]])
+        self.assertEqual(said(), [(["rows", "rows[]"], True)])
         self.assertEqual(sv.call.call_count, 1)
+        lab.call("dump", "outline", {}, again=True)
+        self.assertEqual(said(), [(["rows", "rows[]"], True)], "повтор опорного вызова не стирает")
+        lab.snap.clear()
+        for kind, want in (("refusal", []), ("ok", [(["rows", "rows[]"], False)]), ("refusal", [(["rows", "rows[]"], False)])):
+            sv.call.return_value = {**sv.call.return_value, "kind": kind}
+            lab.call("dump", "outline", {}, again=True)
+            self.assertEqual(said(), want, kind)
+        old = {"schema": {}, "checks": [], "answers": lab.snap}
+        self.assertEqual(report.compare({**old, "version": "1.1.0"}, {**old, "version": "1.0.0"})["answers"], [], "текста нет, и сравнивать его не с чем")
 
     def test_panic_of_living_server_is_noticed(self) -> None:
         lab = Lab(None, [])

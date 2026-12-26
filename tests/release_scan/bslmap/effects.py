@@ -61,6 +61,11 @@ def codes(a: Any) -> list[str]:
     return [f["code"] for f in a.result.get("findings") or []]
 
 
+def first(a: Any) -> list[str]:
+    """Находки в первой строке кода."""
+    return sorted(f["code"] for f in a.result.get("findings") or [] if f["range"]["start_line"] == 0)
+
+
 def cands(a: Any) -> list[dict]:
     return a.result.get("candidates") or []
 
@@ -96,6 +101,11 @@ def cut(a: Any, b: Any) -> bool:
     marks = re.sub(r'"\w+": ?(?:false|null|0|"")(?=[,}\s])|"\w+": ?\[\s*\]', "", a.full())  # "truncated": false - не пометка
     said = re.search(r"budget_exhausted|budget_hint|output_budget|omitted|truncated|усеч[её]н", marks)
     return budget_refusal(a) or (a.ok and not a.soft and size(a) < size(b) and bool(said))
+
+
+def noted(a: Any) -> dict:
+    """Что сказано в журнале помимо самих записей и их числа: здесь будет и пометка об усечении, как бы она ни называлась."""
+    return {k: v for k, v in a.data.items() if k not in ("rows", "returned", "total")}
 
 
 T = {"id": PRICE}
@@ -224,7 +234,7 @@ EFFECTS: list[P] = [
     P("diagnostics snippet", "path", "dump", {"code": "А = Объект;\nСообщить(А);"}, "src/cf/Documents/ЗаказПокупателя/Forms/ФормаДокумента/Ext/Form/Module.bsl", lambda a, b: "ФормаДокумента" in a.result["context"]["path"], "проверка внутри модуля формы"),
     P("diagnostics snippet", "root_id", "ext", {"code": SELF, "path": "CommonModules/ОбщегоНазначения/Ext/Module.bsl"}, ROOT, lambda a, b: "Доработки" in str(a.result.get("context")), "проверка внутри модуля расширения"),
     P("diagnostics snippet", "environment", "dump", {"code": SELF}, "client", lambda a, b: a.result.get("context", {}).get("environment") == "client" or bool(a.soft) or a.kind == "refusal", "клиентский модуль или сообщение, что его нет", allow_refusal=True),
-    P("diagnostics snippet", "known_variables", "dump", {"code": "Результат.Вставить(\"а\", 1);"}, ["Результат"], lambda a, b: a.ok and len(codes(a)) < len(codes(b)), "Результат не считается неизвестным"),
+    P("diagnostics snippet", "known_variables", "dump", {"code": SELF + "\nРезультат.Вставить(\"а\", 1);"}, ["Результат"], lambda a, b: a.ok and first(a) == first(b) != [] and len(codes(a)) < len(codes(b)), "Результат не считается неизвестным, а находка в первой строке на месте"),
     P("diagnostics snippet", "codes", "dump", {"code": SELF}, ["LineLength"], lambda a, b: a.ok and not codes(a) and codes(b), "других правил нет"),
     P("diagnostics snippet", "min_severity", "dump", {"code": "а=1;Сообщить(а)"}, "hint", lambda a, b: len(codes(a)) > len(codes(b)), "добавились подсказки"),
     P("diagnostics snippet", "max_findings", "dump", {"code": "А = А;\nБ = Б;"}, 1, lambda a, b: len(codes(a)) == 1 < len(codes(b)), "одна находка"),
@@ -266,7 +276,7 @@ EFFECTS: list[P] = [
     P("event_log", "date_from", "live", LIVE, "2026-07-05T00:00:00", lambda a, b: a.body["date_from"] == "2026-07-05T00:00:00" and a.data["returned"] == 2, "записи с 5 июля"),
     P("event_log", "date_to", "live", LIVE, "2026-07-04T23:59:59", lambda a, b: a.body["date_to"] == "2026-07-04T23:59:59" and a.data["returned"] == 1, "записи по 4 июля"),
     P("event_log", "limit", "live", LIVE, 1, lambda a, b: a.body["limit"] == 1 and a.data["returned"] == 1 and a.data["truncated"] is True, "одна запись и truncated"),
-    P("event_log", "max_output_tokens", "live", LIVE, 60, lambda a, b: a.data["returned"] < b.data["returned"] and a.data.get("budget_exhausted") is True, "меньше записей и budget_exhausted"),
+    P("event_log", "max_output_tokens", "live", LIVE, 60, lambda a, b: budget_refusal(a) or a.data["returned"] < b.data["returned"] and noted(a) != noted(b), "меньше записей и пометка об усечении", allow_refusal=True),
 ]
 
 
