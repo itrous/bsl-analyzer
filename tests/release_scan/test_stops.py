@@ -966,6 +966,11 @@ class ExtraRows(unittest.TestCase):
         for query, fits in (("Продажи", True), ("Розн", True), ("Склад", False)):  # у вложенной подсистемы имя может быть полным путём
             found = rows.candidates({"query": query, "candidates": [{"display": "Продажи.Subsystem.Розница", "match": "prefix"}], "total": 1}, query, rows.worlds()["dump"])
             self.assertEqual(any("не подходит" in x for x in found), not fits, query)
+        for query, fits in (("Подсистема.Продажи", True), ("Subsystem.Продажи", True), ("Подсистема.Склад", False), ("Роль.Продажи", False)):  # в запросе есть вид, а в имени его нет
+            for match in ("prefix", "substring"):
+                part = {"id": "mdo/Subsystem/Продажи.Subsystem.Розница", "display": "Продажи.Subsystem.Розница", "match": match, "address": {"graph_id": "mdo/Subsystem/Продажи.Subsystem.Розница"}}
+                found = rows.candidates({"candidates": [part], "total": 1}, query, rows.worlds()["dump"])
+                self.assertEqual(any("не подходит" in x for x in found), not fits, f"{query} {match}")
         for folder, fits in (("DefinedTypes", True), ("HTTPServices", False)):  # объект может быть назван только своим файлом, без номера узла
             place = {"display": "Владелец", "match": "exact", "address": {"location": {"path": f"{folder}/Владелец.xml", "root_id": ""}}}
             found = rows.candidates({"candidates": [place], "total": 1}, "ОпределяемыйТип.Владелец", rows.worlds()["dump"])

@@ -968,7 +968,9 @@ def candidates(x: dict, query: str, w: World) -> list[str]:
     bad, rows, q = [], x.get("candidates") or [], query.casefold()
     for c in rows:
         name, full = str(c.get("display")).casefold(), json.dumps([c.get("id"), c.get("address"), c.get("display")], ensure_ascii=False).casefold()
-        fits = {"exact": name == q or name.split(".")[-1] == q.split(".")[-1] and all(p in full or any(x in full for x in KINDS.get(p, ())) for p in q.split(".")), "prefix": name.startswith(q) or name.split(".")[-1].startswith(q), "substring": q in name or q in full, "name": q.split(".")[-1] in full}.get(c.get("match"), True)
+        kind, _, own = q.partition(".")
+        asked = (q, own) if own and any(x in full for x in KINDS.get(kind, ())) else (q,)  # спросили «Вид.Имя», а имя в ответе без вида
+        fits = {"exact": name == q or name.split(".")[-1] == q.split(".")[-1] and all(p in full or any(x in full for x in KINDS.get(p, ())) for p in q.split(".")), "prefix": name.startswith(asked) or name.split(".")[-1].startswith(asked), "substring": any(x in name or x in full for x in asked), "name": q.split(".")[-1] in full}.get(c.get("match"), True)
         ad = c.get("address") or {}
         same = {str(v).split(".")[-1] for v in (ad.get("symbol"), (ad.get("syntax_help") or {}).get("name")) if v} <= {str(c.get("display")).split(".")[-1]} and ad.get("graph_id") in (None, c.get("id"))
         spot = ad.get("location") or {}
