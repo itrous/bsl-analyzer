@@ -225,7 +225,7 @@ fn parse_type_name(name: &str) -> TypeRef {
     // == Неопределено`), narrowing the param to the `Неопределено` default and flagging
     // every real argument. `Any` dominates the union (`Неопределено | Any == Any`) so the
     // param stays permissive.
-    if is_see_reference(trimmed) {
+    if see_reference_target(trimmed).is_some() {
         return TypeRef::Any;
     }
 
@@ -283,10 +283,16 @@ fn parse_type_name(name: &str) -> TypeRef {
     }
 }
 
-fn is_see_reference(s: &str) -> bool {
+/// The text behind the marker of a `см. Модуль.Метод` / `See Module.Method` reference.
+/// Strips at most one `.` belonging to the marker itself so leading dots in the target remain
+/// visible as empty segments to strict callers.
+pub fn see_reference_target(s: &str) -> Option<&str> {
     let s = s.trim_start();
-    let head_end = s.find([' ', '.']).unwrap_or(s.len());
-    matches!(s[..head_end].fold_lower().as_str(), "см" | "смотри" | "see")
+    let head_end = s.find([' ', '\t', '.']).unwrap_or(s.len());
+    matches!(s[..head_end].fold_lower().as_str(), "см" | "смотри" | "see").then(|| {
+        let tail = &s[head_end..];
+        tail.strip_prefix('.').unwrap_or(tail).trim_start()
+    })
 }
 
 fn is_identifier_like(s: &str) -> bool {
@@ -295,6 +301,23 @@ fn is_identifier_like(s: &str) -> bool {
         return false;
     };
     (first.is_alphabetic() || first == '_') && chars.all(|c| c.is_alphanumeric() || c == '_')
+}
+
+enum DocCollectionKind {
+    Array,
+    Map,
+    Structure,
+}
+
+fn doc_collection_kind(head: &str) -> Option<DocCollectionKind> {
+    match head.fold_lower().as_str() {
+        "массив" | "array" | "фиксированныймассив" | "fixedarray" => {
+            Some(DocCollectionKind::Array)
+        }
+        "соответствие" | "map" => Some(DocCollectionKind::Map),
+        "структура" | "structure" => Some(DocCollectionKind::Structure),
+        _ => None,
+    }
 }
 
 /// Splits `<коллекция> из <Тип>` into its head and tail. The two words are matched independently:
@@ -307,17 +330,22 @@ fn split_collection(name: &str) -> Option<(&str, &str)> {
     })
 }
 
+/// Strips one leading `<коллекция> из ` / `<collection> of ` prefix in O(1) prefix work.
+pub fn strip_doc_collection_prefix(name: &str) -> Option<&str> {
+    let (head, rest) = name.split_once(char::is_whitespace)?;
+    doc_collection_kind(head)?;
+    let (marker, element) = rest.trim_start().split_once(char::is_whitespace)?;
+    matches!(marker.fold_lower().as_str(), "из" | "of").then(|| element.trim_start())
+}
+
 fn parse_collection_of(name: &str) -> Option<TypeRef> {
     let (head, element) = split_collection(name)?;
-    match head.fold_lower().as_str() {
-        "массив" | "array" | "фиксированныймассив" | "fixedarray" => {
-            Some(TypeRef::Array(Some(Box::new(parse_type_name(element)))))
-        }
-        "соответствие" | "map" => Some(TypeRef::Map(None)),
+    match doc_collection_kind(head)? {
+        DocCollectionKind::Array => Some(TypeRef::Array(Some(Box::new(parse_type_name(element))))),
+        DocCollectionKind::Map => Some(TypeRef::Map(None)),
         // The value type of `Структура из КлючИЗначение` has nowhere to go, but the structure
         // itself must still be recognised.
-        "структура" | "structure" => Some(TypeRef::Builtin(BuiltinTypeRef::Structure)),
-        _ => None,
+        DocCollectionKind::Structure => Some(TypeRef::Builtin(BuiltinTypeRef::Structure)),
     }
 }
 

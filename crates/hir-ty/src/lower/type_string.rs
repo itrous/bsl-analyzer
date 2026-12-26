@@ -3,12 +3,13 @@ use bsl_types::builders::Builders;
 use bsl_types::intern::TypeKernelDb;
 use bsl_types::kind::TypeId;
 use hir_def::path::QualifiedName;
+use hir_def::ty::doc_types::{see_reference_target, strip_doc_collection_prefix};
 use hir_def::type_ref::TypeRef;
 use hir_def::Name;
 use stdx::case::CaseExt;
 
 use super::builtin_names::bare_name_to_typeid;
-use super::TyLoweringContext;
+use super::{is_defined_type_prefix, metadata_kind_from_prefix, TyLoweringContext};
 
 pub fn segment_is_valid_type(s: &str) -> bool {
     if s.is_empty() {
@@ -20,6 +21,98 @@ pub fn segment_is_valid_type(s: &str) -> bool {
 pub fn is_arbitrary_type_name(name: &str) -> bool {
     let trimmed = name.trim();
     trimmed.eq_ignore_ascii_case("Arbitrary") || trimmed.fold_lower() == "произвольный"
+}
+
+/// Types named by an ordinary word that a comment is still taken to declare. With nothing but such
+/// words before ` - ` the comment is a remark: `Дата - потом исправить` is about the date.
+const PLAIN_WORD_TYPES: &[&str] = &[
+    "Строка",
+    "Число",
+    "Дата",
+    "Булево",
+    "Неопределено",
+    "Массив",
+    "Структура",
+    "Соответствие",
+    "String",
+    "Number",
+    "Date",
+    "Boolean",
+    "Undefined",
+    "Array",
+    "Structure",
+    "Map",
+];
+
+/// Whether the text of a comment beside a value declares the value's type, in the notation of
+/// documentation comments: `см. Модуль.Метод`, `СправочникОбъект.Валюты`, `Массив из Строка`,
+/// `ТаблицаЗначений - пояснение`. A reference counts when `names_a_value` finds its target.
+/// One word counts when it cannot be read as a remark: a type name of several words written
+/// together, or one of [`PLAIN_WORD_TYPES`]. So `Отбор` and `Файл` are remarks.
+pub fn comment_declares_a_type(
+    comment: &str,
+    names_a_value: &dyn Fn(&QualifiedName) -> bool,
+) -> bool {
+    let (declaration, has_remark) = match comment.split_once(" - ") {
+        Some((declaration, _)) => (declaration, true),
+        None => (comment, false),
+    };
+    let alternatives: Vec<&str> = declaration
+        .split(',')
+        .map(str::trim)
+        // One full stop ends the comment, an ellipsis breaks a thought off.
+        .map(|name| name.strip_suffix('.').unwrap_or(name).trim_end_matches([':', ' ']))
+        .collect();
+    alternatives.iter().all(|name| names_a_type(name, names_a_value))
+        && !(has_remark && alternatives.iter().all(|name| PLAIN_WORD_TYPES.contains(name)))
+}
+
+fn names_a_type(mut name: &str, names_a_value: &dyn Fn(&QualifiedName) -> bool) -> bool {
+    let mut in_collection = false;
+    while let Some(element) = strip_doc_collection_prefix(name) {
+        in_collection = true;
+        name = element;
+    }
+    if let Some(target) = see_reference_target(name) {
+        let segments: Vec<&str> = target.split('.').collect();
+        if !segments.iter().all(|segment| is_identifier_shaped(segment)) {
+            return false;
+        }
+        let path = QualifiedName::from_segments(segments.into_iter().map(Name::new));
+        return names_a_value(&path);
+    }
+    if name.contains('.') {
+        let segments: Vec<&str> = name.split('.').collect();
+        if !segments.iter().all(|segment| is_identifier_shaped(segment)) {
+            return false;
+        }
+        let (prefix, rest) = (segments[0], segments.len() - 1);
+        return crate::platform_type_name::is_metadata_value_type(prefix, rest)
+            || rest == 1
+                && (metadata_kind_from_prefix(prefix).is_some() || is_defined_type_prefix(prefix));
+    }
+    if in_collection {
+        // Behind `Массив из` a type name of one ordinary word is no longer a remark.
+        is_known_type_name(name)
+    } else {
+        PLAIN_WORD_TYPES.contains(&name) || is_compound_word(name) && is_known_type_name(name)
+    }
+}
+
+fn is_known_type_name(name: &str) -> bool {
+    is_identifier_shaped(name)
+        && (TypeRef::from_bare_name(name).is_some()
+            || metadata_kind_from_prefix(name).is_some()
+            || PlatformData::instance().get_type(name).is_some()
+            || crate::platform_type_name::is_known_non_corpus_type_name(name))
+}
+
+/// `ТаблицаЗначений`, `HTTPЗапрос`: several words written together, each from a capital letter.
+fn is_compound_word(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(char::is_uppercase)
+        && chars.clone().any(char::is_uppercase)
+        && chars.any(char::is_lowercase)
 }
 
 pub fn lower_param_type_string_typeid(db: &dyn TypeKernelDb, raw: &str) -> TypeId {
@@ -164,7 +257,7 @@ pub(crate) fn is_identifier_shaped(name: &str) -> bool {
 }
 
 fn is_identifier_start(c: char) -> bool {
-    c == '_' || c.is_alphabetic()
+    c == '_' || lexer::is_identifier_letter(c)
 }
 
 fn is_type_name_shaped(name: &str) -> bool {
@@ -197,6 +290,90 @@ mod tests {
             lower_platform_type_name_typeid(&db, "Запрос"),
             db.platform_object("Запрос".to_string())
         );
+    }
+
+    #[test]
+    fn a_comment_declares_a_type_in_the_notation_of_documentation() {
+        let declares = |comment| {
+            comment_declares_a_type(comment, &|target| {
+                target.last().as_str().fold_lower() == "новаятаблица"
+            })
+        };
+        for comment in [
+            "см. УправлениеДоступом.НоваяТаблица",
+            "См. НоваяТаблица",
+            "см.НоваяТаблица",
+            "see CommonModule.НоваяТаблица.",
+            "СправочникОбъект",
+            "СправочникСсылка.Валюты - основная валюта",
+            "СправочникТабличнаяЧастьСтрока.Валюты.Состав",
+            "УдалениеОбъекта",
+            "Массив из СправочникСсылка.Валюты",
+            "Массив из см. НоваяТаблица",
+            "Соответствие из КлючИЗначение",
+            "Строка, Число",
+            "Строка.",
+            "Structure",
+        ] {
+            assert!(declares(comment), "{comment}");
+        }
+        for comment in [
+            "",
+            ".",
+            "см.",
+            "оставить",
+            "Установка модифицированности.",
+            "АПК:142",
+            "Строка, оставить",
+            "Строка - удалить",
+            "Отбор",
+            "дата",
+            "Таблица.Поле",
+            "СправочникСсылка.Валюты.Код",
+            "Соответствие из старой версии",
+            "см. ниже",
+            "See below",
+            "Массив из см. ДругаяТаблица",
+            "Массив из см. НесуществующийXML",
+            "ОбъектМетаданных не изменять",
+            "Расширение Формы пока не трогать",
+            "Проверить FormExtension",
+            "ОбъектМетаданных...",
+            "СправочникСсылка.Валюты...",
+            "СправочникСсылка..Валюты",
+            "ДокументТабличнаяЧастьСтрока.Заказ..Товары",
+            "Массив из СправочникСсылка.Валюты...",
+            "Массив из задачи",
+            "Массив из роли",
+            "Массив из Расширение формы старой",
+            "РегистрыСведений",
+            "DataProcessors",
+            "РегламентныеЗадания",
+            "Дата; Строка",
+            "Строка;",
+            ", Строка",
+            "Строка, ",
+            "см. ...НоваяТаблица",
+            "Массив из см. .НоваяТаблица",
+            "СправочникСсылка.Валюты\u{2160}",
+        ] {
+            assert!(!declares(comment), "{comment}");
+        }
+    }
+
+    #[test]
+    fn deeply_nested_collection_comment_does_not_overflow_stack() {
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let ru = "Массив из ".repeat(100_000) + "Строка";
+                assert!(comment_declares_a_type(&ru, &|_| false));
+                let en = "Array of ".repeat(100_000) + "String";
+                assert!(comment_declares_a_type(&en, &|_| false));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]

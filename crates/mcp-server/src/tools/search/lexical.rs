@@ -83,7 +83,7 @@ pub(super) fn lexical_code_hits(
         }
     };
 
-    let hits = if let Some(source) = external_baseline {
+    let mut hits = if let Some(source) = external_baseline {
         match guard.as_ref() {
             Some(engine) => {
                 let direct_start = std::time::Instant::now();
@@ -124,10 +124,11 @@ pub(super) fn lexical_code_hits(
                             ));
                         }
                         let fallback_start = std::time::Instant::now();
-                        let hits =
+                        let mut hits =
                             engine.text_search_read_only(query, limit, Some("code")).map_err(
                                 |e| McpError::internal_error(format!("search error: {e}"), None),
                             )?;
+                        prepend_local_dotted_definitions(engine, query, &mut hits, limit)?;
                         tracing::debug!(
                             elapsed_ms = fallback_start.elapsed().as_millis() as u64,
                             query_len = query.len(),
@@ -156,16 +157,156 @@ pub(super) fn lexical_code_hits(
                 "Search index is being built, please try again in a moment.".to_owned(),
             ));
         };
-        engine
+        let mut hits = engine
             .text_search_read_only(query, limit, Some("code"))
-            .map_err(|e| McpError::internal_error(format!("search error: {e}"), None))?
+            .map_err(|e| McpError::internal_error(format!("search error: {e}"), None))?;
+        prepend_local_dotted_definitions(engine, query, &mut hits, limit)?;
+        hits
     };
+    hits.truncate(limit);
 
     let roots = guard.as_ref().and_then(|engine| engine.workspace_roots().cloned());
     let overlay = overlay_debt_for_answer(
         guard.as_ref().and_then(|engine| engine.workspace_overlay_debt().ok()),
     );
     Ok(CodeHits::Ready { hits, roots, overlay })
+}
+
+/// A lone dotted `Module.Method` (or `<Kind>.<Object>.<Method>`) code-search query whose own
+/// definition chunk does not spell the module qualifier in its body text.
+pub(super) struct DottedMethodQuery<'a> {
+    kind: Option<bsl_metadata::MdoType>,
+    object: &'a str,
+    pub(super) method: &'a str,
+}
+
+impl<'a> DottedMethodQuery<'a> {
+    pub(super) fn parse(query: &'a str) -> Option<Self> {
+        let trimmed = query.trim();
+        let trimmed = trimmed.strip_suffix("()").map(str::trim_end).unwrap_or(trimmed);
+        if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+            return None;
+        }
+        let is_ident =
+            |s: &str| !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || c == '_');
+        let mut parts = trimmed.split('.');
+        let p0 = parts.next()?;
+        let p1 = parts.next()?;
+        match (parts.next(), parts.next()) {
+            (None, None) if is_ident(p0) && is_ident(p1) => {
+                Some(Self { kind: None, object: p0, method: p1 })
+            }
+            (Some(p2), None) if is_ident(p0) && is_ident(p1) && is_ident(p2) => {
+                let kind = bsl_metadata::MdoType::from_plural(p0).or_else(|| {
+                    bsl_metadata::MdoType::all().iter().copied().find(|t| {
+                        stdx::case::eq_ignore_case(t.russian_name(), p0)
+                            || stdx::case::eq_ignore_case(t.english_name(), p0)
+                    })
+                })?;
+                Some(Self { kind: Some(kind), object: p1, method: p2 })
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn matches_path(&self, path: &str) -> bool {
+        let Some(scope) = ide::scope_for_path(path) else { return false };
+        match self.kind {
+            None | Some(bsl_metadata::MdoType::CommonModule) => scope
+                .strip_prefix("common/")
+                .is_some_and(|name| stdx::case::eq_ignore_case(name, self.object)),
+            // `<Collection>.<Object>.<Method>()` in BSL always calls the manager module,
+            // never an instance `object/` or `recordset/` module.
+            Some(mdo_type) => {
+                let Some(rest) = scope.strip_prefix("manager/") else {
+                    return false;
+                };
+                let Some((en, name)) = rest.split_once('/') else { return false };
+                en == mdo_type.english_name() && stdx::case::eq_ignore_case(name, self.object)
+            }
+        }
+    }
+
+    pub(super) fn matches_hit(&self, hit: &SearchHit) -> bool {
+        super::render::is_method_kind(&hit.kind)
+            && self.matches_path(&hit.file_path)
+            && bsl_search::is_exact_symbol_definition(
+                &hit.symbol_name,
+                hit.source_span.as_ref(),
+                self.method,
+            )
+    }
+}
+
+fn prepend_unique_definitions(hits: &mut Vec<SearchHit>, defs: Vec<SearchHit>, limit: usize) {
+    if defs.is_empty() {
+        return;
+    }
+    let key = |h: &SearchHit| {
+        (h.root_id.clone(), h.file_path.clone(), h.symbol_name.clone(), h.line_start)
+    };
+    let mut seen: HashSet<_> = HashSet::new();
+    let mut merged = Vec::with_capacity(hits.len() + defs.len());
+    for hit in defs.into_iter().chain(std::mem::take(hits)) {
+        if seen.insert(key(&hit)) {
+            merged.push(hit);
+        }
+    }
+    merged.truncate(limit);
+    *hits = merged;
+}
+
+fn prepend_local_dotted_definitions(
+    engine: &SearchEngine,
+    query: &str,
+    hits: &mut Vec<SearchHit>,
+    limit: usize,
+) -> Result<(), SearchFailure> {
+    let Some(target) = DottedMethodQuery::parse(query) else {
+        return Ok(());
+    };
+    let defs: Vec<SearchHit> = engine
+        .find_code_symbol_definitions_read_only(target.method, |path| target.matches_path(path))
+        .map_err(|e| McpError::internal_error(format!("search error: {e}"), None))?
+        .into_iter()
+        .filter(|h| super::render::is_method_kind(&h.kind))
+        .collect();
+    prepend_unique_definitions(hits, defs, limit);
+    Ok(())
+}
+
+fn baseline_dotted_definitions_for_snapshot(
+    source: &ExternalBaselineService,
+    cancel: &CancellationToken,
+    snapshot_id: &str,
+    target: &DottedMethodQuery<'_>,
+    hidden_paths: &HashSet<bsl_search::FileKey>,
+    limit: usize,
+) -> Result<Vec<SearchHit>, DirectResult> {
+    match source.find_code_definitions(
+        cancel,
+        snapshot_id,
+        target.method,
+        target.object,
+        limit.max(256),
+    ) {
+        Ok(hits) => Ok(hits
+            .iter()
+            .filter(|h| !hidden_paths.contains(&bsl_search::FileKey::new(&h.root_id, &h.path)))
+            .map(SearchHit::from_lexical)
+            .filter(|h| target.matches_hit(h))
+            .collect()),
+        Err(BaselineCall::Withdrawn) => Err(DirectResult::Cancelled),
+        Err(BaselineCall::Failed(e)) => {
+            if e.is_terminal() {
+                warn!("direct lexical dotted lookup: terminal serving query error: {e}");
+                Err(DirectResult::Terminal(e))
+            } else {
+                warn!("direct lexical dotted lookup: serving query failed: {e}");
+                Err(DirectResult::Unavailable)
+            }
+        }
+    }
 }
 
 /// What the answer may state about the overlay's debt, from what the engine reported.
@@ -212,18 +353,35 @@ fn try_direct_lexical_code_no_overlay(
             Ok(snapshot) => snapshot,
             Err(outcome) => return outcome,
         };
-    match source.lexical_search(cancel, snapshot.id.0.as_str(), query, Some("code"), limit) {
-        Ok(hits) => DirectResult::Found(hits.iter().map(SearchHit::from_lexical).collect()),
-        Err(BaselineCall::Withdrawn) => DirectResult::Cancelled,
-        Err(BaselineCall::Failed(e)) => {
-            if e.is_terminal() {
-                warn!("direct lexical (no overlay): terminal serving query error: {e}");
-                return DirectResult::Terminal(e);
+    let mut hits =
+        match source.lexical_search(cancel, snapshot.id.0.as_str(), query, Some("code"), limit) {
+            Ok(hits) => hits.iter().map(SearchHit::from_lexical).collect(),
+            Err(BaselineCall::Withdrawn) => return DirectResult::Cancelled,
+            Err(BaselineCall::Failed(e)) => {
+                if e.is_terminal() {
+                    warn!("direct lexical (no overlay): terminal serving query error: {e}");
+                    return DirectResult::Terminal(e);
+                }
+                warn!("direct lexical (no overlay): serving query failed: {e}");
+                return DirectResult::Unavailable;
             }
-            warn!("direct lexical (no overlay): serving query failed: {e}");
-            DirectResult::Unavailable
-        }
+        };
+    if let Some(target) = DottedMethodQuery::parse(query) {
+        let empty_hidden = HashSet::new();
+        let defs = match baseline_dotted_definitions_for_snapshot(
+            source,
+            cancel,
+            snapshot.id.0.as_str(),
+            &target,
+            &empty_hidden,
+            limit,
+        ) {
+            Ok(defs) => defs,
+            Err(outcome) => return outcome,
+        };
+        prepend_unique_definitions(&mut hits, defs, limit);
     }
+    DirectResult::Found(hits)
 }
 
 fn try_direct_lexical_code(
@@ -246,7 +404,7 @@ fn try_direct_lexical_code(
             }
         };
     let overlay_lexical: Vec<LexicalHit> = overlay_hits.iter().map(SearchHit::to_lexical).collect();
-    merge_direct_lexical_with_refill(
+    let mut hits = match merge_direct_lexical_with_refill(
         &overlay_lexical,
         &hidden_paths,
         cancel,
@@ -254,7 +412,39 @@ fn try_direct_lexical_code(
         |fetch_limit| {
             source.lexical_search(cancel, snapshot.id.0.as_str(), query, Some("code"), fetch_limit)
         },
-    )
+    ) {
+        DirectResult::Found(hits) => hits,
+        other => return other,
+    };
+    if let Some(target) = DottedMethodQuery::parse(query) {
+        let (mut defs, def_hidden) = match engine
+            .workspace_overlay_symbol_definitions_read_only(target.method, |p| {
+                target.matches_path(p)
+            }) {
+            Ok(res) => res,
+            Err(e) => {
+                warn!("direct lexical: overlay dotted lookup failed: {e}");
+                return DirectResult::Unavailable;
+            }
+        };
+        defs.retain(|h| super::render::is_method_kind(&h.kind));
+        let mut all_hidden = hidden_paths;
+        all_hidden.extend(def_hidden);
+        let baseline_defs = match baseline_dotted_definitions_for_snapshot(
+            source,
+            cancel,
+            snapshot.id.0.as_str(),
+            &target,
+            &all_hidden,
+            limit,
+        ) {
+            Ok(defs) => defs,
+            Err(outcome) => return outcome,
+        };
+        defs.extend(baseline_defs);
+        prepend_unique_definitions(&mut hits, defs, limit);
+    }
+    DirectResult::Found(hits)
 }
 
 fn merge_direct_lexical_with_refill<F>(
@@ -598,6 +788,9 @@ mod postgres_lexical_first_tests {
                         hit("Deleted.bsl", "Удалённая", 89.0),
                         hit("Unchanged.bsl", "Неизменная", 88.0),
                     ]));
+                }
+                BaselineRequestKind::FindCodeDefinitions { reply, .. } => {
+                    let _ = reply.send(Ok(vec![]));
                 }
                 BaselineRequestKind::SemanticSearch { reply, .. } => {
                     let _ = reply.send(Ok(vec![]));

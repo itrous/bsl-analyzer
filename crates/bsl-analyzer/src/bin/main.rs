@@ -42,6 +42,12 @@ union MallocConfPtr {
 pub static malloc_conf: Option<&'static core::ffi::c_char> =
     Some(unsafe { MallocConfPtr { bytes: &MALLOC_CONF_BYTES[0] }.cchar });
 
+// Before `cli`: a `macro_rules!` macro is visible only below its definition.
+#[cfg(not(test))]
+#[macro_use]
+#[path = "../stdout.rs"]
+mod stdout;
+
 mod cli;
 
 use std::{
@@ -93,6 +99,7 @@ struct Cli {
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant, reason = "CLI command enum should stay unboxed")]
 enum Commands {
+    /// Run diagnostics over a source tree and report the findings.
     Analyze {
         #[arg(
             short = 's',
@@ -163,6 +170,7 @@ enum Commands {
         source_set: cli::source_set::SourceSetArgs,
     },
 
+    /// Check a config file and print the project settings it resolves to.
     CheckConfig {
         #[arg(short, long)]
         config: std::path::PathBuf,
@@ -183,6 +191,7 @@ enum Commands {
     /// build version. Check compatibility against this instead of grepping `--help`.
     Contract,
 
+    /// Format one BSL file and print the result, or rewrite the file in place.
     Format {
         file: PathBuf,
 
@@ -199,30 +208,37 @@ enum Commands {
         check: bool,
     },
 
+    /// Run the language server for an editor.
     Lsp(cli::lsp::LspArgs),
 
+    /// Run the MCP server or register it with an MCP client.
     Mcp {
         #[command(subcommand)]
         command: McpCommand,
     },
 
+    /// Export the 1C extension that gives the MCP server access to an infobase.
     Extension {
         #[command(subcommand)]
         command: ExtensionCommands,
     },
 
+    /// Run the debug adapter for an editor.
     Dap,
 
+    /// Manage search baselines published to PostgreSQL.
     Search {
         #[command(subcommand)]
         command: SearchCommand,
     },
 
+    /// Manage call graph baselines published to PostgreSQL.
     Graph {
         #[command(subcommand)]
         command: GraphCommand,
     },
 
+    /// List the diagnostic rules or export their descriptions.
     Rules {
         #[command(subcommand)]
         command: RulesCommands,
@@ -234,6 +250,7 @@ enum Commands {
         command: PlatformHelpCommand,
     },
 
+    /// Report how many files sampled modules depend on, level by level.
     Deps {
         #[arg(short = 's', long = "source-dir", default_value = ".")]
         source_dir: PathBuf,
@@ -269,6 +286,7 @@ enum Commands {
         index_workers: Option<usize>,
     },
 
+    /// Run server scenarios on a source tree and check them against budgets.
     Smoke {
         #[arg(short = 's', long = "source-dir", default_value = ".")]
         source_dir: PathBuf,
@@ -283,6 +301,7 @@ enum Commands {
         json: bool,
     },
 
+    /// Measure editor features on a source tree and compare the runs.
     Bench {
         #[command(subcommand)]
         command: BenchCommands,
@@ -580,6 +599,33 @@ mod contract_surface {
             serve.get_arguments().any(|arg| arg.get_long() == Some("config")),
             "mcp serve declares --config as an alternative"
         );
+    }
+
+    /// `mcp` is included in the presence check because its commands flatten the same
+    /// source-set flags as `analyze`; uniqueness is checked across the whole command tree
+    /// so a doc comment on any flattened args struct cannot silently leak onto siblings.
+    #[test]
+    fn help_describes_every_command_in_its_own_words() {
+        let cli = Cli::command();
+        let mcp = cli.find_subcommand("mcp").expect("mcp command");
+        for command in cli.get_subcommands().chain(mcp.get_subcommands()) {
+            let name = command.get_name();
+            command.get_about().unwrap_or_else(|| panic!("'{name}' has no description"));
+        }
+
+        let mut described = std::collections::BTreeMap::new();
+        let mut stack: Vec<(String, &clap::Command)> =
+            cli.get_subcommands().map(|sub| (sub.get_name().to_owned(), sub)).collect();
+        while let Some((path, command)) = stack.pop() {
+            if let Some(about) = command.get_about() {
+                if let Some(other) = described.insert(about.to_string(), path.clone()) {
+                    panic!("'{other}' and '{path}' share the description: {about}");
+                }
+            }
+            for sub in command.get_subcommands() {
+                stack.push((format!("{path} {}", sub.get_name()), sub));
+            }
+        }
     }
 
     #[test]

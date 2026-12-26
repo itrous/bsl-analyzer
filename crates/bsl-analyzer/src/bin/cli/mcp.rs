@@ -140,8 +140,10 @@ impl CheckExecutorConfig {
 
 #[derive(Subcommand)]
 pub enum McpCommand {
+    /// Run the MCP server.
     Serve(McpServeArgs),
 
+    /// Add the MCP server to the configuration of an MCP client.
     Install(McpInstallArgs),
 }
 

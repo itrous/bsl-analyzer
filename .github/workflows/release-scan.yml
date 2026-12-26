@@ -1,17 +1,16 @@
 name: Release scan
 
-# Один и тот же прогон для двух случаев: выпуск вызывает его до публикации
-# (release.yml), а вручную он строит карту любой версии. Карта прикладывается
-# к прогону и тогда, когда нашлась поломка.
+# Выпуск вызывает этот прогон до публикации (release.yml). Кнопка проверяет ветку,
+# из которой запущена, либо готовый выпуск. Карта остаётся в прогоне и после поломки.
 on:
   workflow_dispatch:
     inputs:
       release:
-        description: "Проверить версию (X.Y.Z), пусто - последнюю"
+        description: "Проверить готовый выпуск (X.Y.Z), пусто - собрать выбранную ветку"
         required: false
         type: string
       baseline:
-        description: "Сравнить с версией (X.Y.Z), пусто - с предыдущей"
+        description: "С чем сравнить (X.Y.Z), пусто - с прошлым выпуском"
         required: false
         type: string
   workflow_call:
@@ -28,11 +27,17 @@ on:
 permissions:
   contents: read
 
+# Полная карта прикладывается к каждому прогону, это около 1,7 МБ.
+# Не нужна - поставьте false: проверки и сводка останутся прежними.
+env:
+  SCAN_MAP: true
+
 jobs:
   scan:
     name: Scan
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # Сборка ветки без кэша занимает больше времени, чем сама сверка.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
 
@@ -42,6 +47,14 @@ jobs:
         with:
           name: ${{ inputs.artifact }}
           path: build
+
+      - uses: dtolnay/rust-toolchain@stable
+        if: ${{ !inputs.artifact && !inputs.release }}
+      - uses: Swatinem/rust-cache@v2
+        if: ${{ !inputs.artifact && !inputs.release }}
+      - name: Build the branch
+        if: ${{ !inputs.artifact && !inputs.release }}
+        run: cargo build --locked --release -p bsl-analyzer --bin bsl-analyzer-app
 
       - name: Scan
         shell: bash
@@ -60,12 +73,19 @@ jobs:
             fi
           elif [ -n "$RELEASE" ]; then
             args+=(--release "$RELEASE")
+          else
+            args+=(--binary target/release/bsl-analyzer-app --source .)
           fi
           if [ -n "$BASELINE" ]; then
             args+=(--baseline "$BASELINE")
           fi
+          if [ "$SCAN_MAP" != true ]; then
+            args+=(--no-map)
+          fi
           code=0
           python3 tests/release_scan/scan.py "${args[@]}" 2>&1 | tee scan.log || code=$?
+          map=$(sed -n 's/^Карта: //p' scan.log | tail -1)
+          [ ! -f "$map" ] || cp "$map" map.html
           # 3 - программа не упала, но проверено не всё: чаще всего не с чем сравнить,
           # например, не скачался прошлый выпуск.
           if [ "$code" = 3 ]; then
@@ -76,7 +96,7 @@ jobs:
           # последнего выпуска. Её останавливает только падение или зависание (2).
           if [ -n "$ARTIFACT" ] && [ "$STRICT" != true ] && [ "$code" != 0 ] && [ "$code" != 2 ]; then
             if [ "$code" = 1 ]; then
-              echo "::warning::Есть отличия от прошлого выпуска: они в карте release-map"
+              echo "::warning::Есть отличия от прошлого выпуска: перечень в сводке прогона"
             else
               echo "::warning::Сбой сканера, сборка не проверена: причина в журнале шага"
             fi
@@ -84,13 +104,18 @@ jobs:
           fi
           exit "$code"
 
-      - name: Show the summary
-        if: always()
-        shell: bash
-        run: |
-          [ ! -f scan.log ] || { echo '```text'; cat scan.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-
+      # Без архива GitHub показывает страницу прямо в браузере.
       - name: Upload the map
+        id: map
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          path: map.html
+          archive: false
+          if-no-files-found: ignore
+          overwrite: true
+
+      - name: Upload the reports
         if: always()
         uses: actions/upload-artifact@v7
         with:
@@ -98,3 +123,14 @@ jobs:
           path: scan
           if-no-files-found: ignore
           overwrite: true
+
+      - name: Show the summary
+        if: always()
+        shell: bash
+        env:
+          MAP: ${{ steps.map.outputs.artifact-url }}
+        run: |
+          {
+            [ -z "$MAP" ] || printf '### [Открыть карту](%s)\n\n' "$MAP"
+            [ ! -f scan.log ] || { echo '```text'; awk '!/^(Карта:|Проверяю|  ставлю|  скачиваю) / && (n || NF) { n = 1; print }' scan.log; echo '```'; }
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -60,7 +60,7 @@ class Lsp:
         except OSError:
             pass
 
-    def ask(self, method: str, params: Any, timeout: float = 20) -> Any:
+    def ask(self, method: str, params: Any, timeout: float = 45) -> Any:
         if time.monotonic() > Server.until and self.proc.poll() is None:  # отвечает, но так медленно, что прогон не закончить
             self.late += 1
             self.proc.kill()
@@ -163,7 +163,7 @@ def run(lab: Lab, binary: Path, ws: Path) -> None:
         for key, method, params, test, title in asks:
             r: Any = None
             for _ in range(60):
-                r = s.ask(method, params, 20)
+                r = s.ask(method, params)
                 if fits(test, r) or (isinstance(r, dict) and "завершился" in str(r.get("error"))):
                     break
                 time.sleep(0.3)

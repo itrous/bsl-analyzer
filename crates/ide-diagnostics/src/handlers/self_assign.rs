@@ -27,10 +27,19 @@ pub fn from_hir(range: LocalRange, ctx: &BodyContext) -> Option<Diagnostic<Local
         ctx,
     )?;
 
+    let text = ctx.root().text().to_string();
+    // `Контекст = Контекст; // см. НовыйКонтекст` is written for the comment: this is how a
+    // variable that has no declaration of its own is given a type.
+    let names_a_value = |target: &hir::QualifiedName| ctx.reference_names_a_value(target);
+    if comment_after(&text, range.in_root())
+        .is_some_and(|comment| hir::comment_declares_a_type(&comment, &names_a_value))
+    {
+        return None;
+    }
+
     // A self-assignment is a no-op, so the fix removes its whole line — but only when the
     // line holds nothing else (no trailing comment or statement to preserve). Deletion is
     // opt-in, never an unattended `source.fixAll` edit.
-    let text = ctx.root().text().to_string();
     if let Some(line) = self_assign_line_to_delete(&text, range.in_root()) {
         diagnostic.fixes = vec![Fix::manual(
             "Удалить самоприсваивание",
@@ -39,6 +48,23 @@ pub fn from_hir(range: LocalRange, ctx: &BodyContext) -> Option<Diagnostic<Local
     }
 
     Some(diagnostic)
+}
+
+pub(crate) fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
+    for body_diag in &ctx.lower().diagnostics {
+        if let hir::BodyDiagnostic::SelfAssign { range } = body_diag {
+            if let Some(diag) = from_hir(*range, ctx) {
+                acc.push(diag);
+            }
+        }
+    }
+}
+
+/// The text of the comment that follows the statement on its line.
+fn comment_after(text: &str, range: TextRange) -> Option<String> {
+    let rest = text[usize::from(range.end())..].trim_start_matches([' ', '\t', '\u{00A0}']);
+    let rest = rest.strip_prefix(';').unwrap_or(rest);
+    syntax::ast_utils::trailing_comment(text, text.len() - rest.len())
 }
 
 /// The full line to delete for a self-assignment: from its indentation through the
@@ -74,7 +100,10 @@ fn self_assign_line_to_delete(text: &str, range: TextRange) -> Option<TextRange>
 
 #[cfg(test)]
 mod tests {
-    use crate::test_utils::{check_diagnostics_snapshot_for, check_fix_snapshot_for};
+    use crate::test_utils::{
+        check_config_files_with_unreadable, check_diagnostics_for, check_diagnostics_snapshot_for,
+        check_fix_snapshot_for,
+    };
     use crate::DiagnosticCode;
     use expect_test::expect;
 
@@ -120,6 +149,427 @@ mod tests {
             	Итог = 0; Резерв = Резерв;
             КонецПроцедуры
         "#]],
+        );
+    }
+
+    #[test]
+    fn test_a_type_declared_for_the_variable_is_silent() {
+        let code = r#"Процедура ОбновитьТаблицу(Контекст, Объект, Таблицы, Остаток)
+	Контекст = Контекст; // см. НовыйКонтекст
+	Объект = Объект; // СправочникОбъект.Валюты
+	Таблицы = Таблицы; // Массив из ТаблицаЗначений
+	Остаток = Остаток; // пока не считаем
+	Остаток = Остаток;
+КонецПроцедуры
+
+Функция НовыйКонтекст()
+	Возврат Новый Структура;
+КонецФункции
+"#;
+        check_diagnostics_snapshot_for(
+            code,
+            DiagnosticCode::SelfAssign,
+            expect![[r#"
+            SelfAssign @ 5:2..5:19
+              message: Присваивание переменной самой себе
+              severity: Major
+            SelfAssign @ 6:2..6:19
+              message: Присваивание переменной самой себе
+              severity: Major"#]],
+        );
+    }
+
+    /// The comments that leave `Значение = Значение;` reported, in a module that has the function
+    /// `НовыйКонтекст` and the procedure `МестноеДействие` beside a common module and a catalog
+    /// manager module.
+    fn reported<'a>(comments: &[&'a str]) -> Vec<&'a str> {
+        let lines: String =
+            comments.iter().map(|text| format!("\tЗначение = Значение; // {text}\n")).collect();
+        let source = format!(
+            "Процедура Проверить(Значение)\n{lines}КонецПроцедуры\n\n\
+             Функция НовыйКонтекст()\n\tВозврат Новый Структура;\nКонецФункции\n\n\
+             Процедура МестноеДействие()\nКонецПроцедуры\n"
+        );
+        let object = |kind: &str, name: &str, uuid: u8| {
+            format!(
+                r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.10">
+    <{kind} uuid="00000000-0000-0000-0000-00000000000{uuid}">
+        <Properties><Name>{name}</Name></Properties>
+        <ChildObjects>
+            <CommonModule>ОбщийКонтекст</CommonModule>
+            <CommonModule>Закрытый</CommonModule>
+            <CommonModule>Проверяемый</CommonModule>
+            <Catalog>Валюты</Catalog>
+        </ChildObjects>
+    </{kind}>
+</MetaDataObject>"#
+            )
+        };
+        let checked = "CommonModules/Проверяемый/Ext/Module.bsl";
+        let unreadable = "CommonModules/Закрытый/Ext/Module.bsl";
+        let files = [
+            ("Configuration.xml", object("Configuration", "Проверка", 1)),
+            ("CommonModules/ОбщийКонтекст.xml", object("CommonModule", "ОбщийКонтекст", 2)),
+            ("CommonModules/Закрытый.xml", object("CommonModule", "Закрытый", 3)),
+            ("CommonModules/Проверяемый.xml", object("CommonModule", "Проверяемый", 4)),
+            ("Catalogs/Валюты.xml", object("Catalog", "Валюты", 5)),
+            (
+                "CommonModules/ОбщийКонтекст/Ext/Module.bsl",
+                "Функция НовыйКонтекст(Знач Отборы) Экспорт\nКонецФункции\n\n\
+                 Процедура Действие(Знач Отборы) Экспорт\nКонецПроцедуры\n"
+                    .to_owned(),
+            ),
+            (
+                "Catalogs/Валюты/Ext/ManagerModule.bsl",
+                "Функция НоваяВалюта() Экспорт\nКонецФункции\n\n\
+                 Процедура Действие() Экспорт\nКонецПроцедуры\n"
+                    .to_owned(),
+            ),
+            (unreadable, String::new()),
+            (checked, source.clone()),
+        ];
+        let files = files.each_ref().map(|(path, text)| (*path, text.as_str()));
+        let mut found: Vec<usize> =
+            check_config_files_with_unreadable(&files, checked, &[unreadable])
+                .into_iter()
+                .filter(|diagnostic| diagnostic.code == DiagnosticCode::SelfAssign)
+                .map(|diagnostic| {
+                    source[..usize::from(diagnostic.range.start())].matches('\n').count() - 1
+                })
+                .collect();
+        found.sort_unstable();
+        found.into_iter().map(|line| comments[line]).collect()
+    }
+
+    const NOTHING: [&str; 0] = [];
+
+    #[test]
+    fn test_a_reference_counts_only_when_the_project_has_the_method() {
+        let missing = [
+            "см. README.md",
+            "см. т.д.",
+            "см. п.п",
+            "see example.com",
+            "см. ТЗ.docx",
+            "см. Модуль.Метод",
+            "см. ОбщийКонтекст.ДругойКонтекст",
+            "см. ОбщийКонтекст.НовыйКонтекст.Другое",
+            "см. Справочники.Валюты.ДругаяВалюта",
+            "см. Справочники.Страны.НоваяВалюта",
+            "см. ниже",
+            "см.ниже",
+            "см. НовыйКонтекст ниже",
+            "Массив из см. ДругойКонтекст",
+            "Массив из см. НесуществующийXML",
+            "см. Закрытый.НовыйКонтекст ниже",
+            "см. Закрытый..Отборы",
+            "см. ...Закрытый.Отборы",
+            "Массив из см. .НовыйКонтекст",
+            "см. Закрытый.\u{2160}",
+        ];
+        assert_eq!(reported(&missing), missing);
+        assert_eq!(
+            reported(&[
+                "см. НовыйКонтекст",
+                "See НовыйКонтекст.",
+                "см. ОбщийКонтекст.НовыйКонтекст - пояснение",
+                "см. ОбщийКонтекст.НовыйКонтекст.Отборы",
+                "см. Справочники.Валюты.НоваяВалюта",
+                "Массив из см. НовыйКонтекст",
+                // Nobody could read this module, so nobody can say it lacks the method.
+                "см. Закрытый.НовыйКонтекст",
+            ]),
+            NOTHING
+        );
+    }
+
+    #[test]
+    fn test_a_reference_to_a_procedure_names_no_type() {
+        let procedures = [
+            "см. МестноеДействие",
+            "см. ОбщийКонтекст.Действие",
+            "см. Справочники.Валюты.Действие",
+            "см. ОбщийКонтекст.Действие - пояснение",
+            "Массив из см. МестноеДействие",
+        ];
+        assert_eq!(reported(&procedures), procedures);
+        // A procedure returns nothing, but its parameter has a type.
+        assert_eq!(reported(&["см. ОбщийКонтекст.Действие.Отборы"]), NOTHING);
+    }
+
+    #[test]
+    fn test_a_reference_without_a_space_is_read() {
+        assert_eq!(reported(&["см.НовыйКонтекст", "см.ОбщийКонтекст.НовыйКонтекст"]), NOTHING);
+    }
+
+    #[test]
+    fn test_an_ordinary_word_is_no_type() {
+        let words = [
+            "Отбор",
+            "Документы",
+            "Запрос",
+            "Файл",
+            "Форма",
+            "Блокировка",
+            "Соединение",
+            "Действие",
+            "Задачи",
+            "Цвет",
+            "Тип",
+            "дата",
+            "ДАТА",
+            "ФАЙЛ",
+            "таблицазначений",
+            "Дата - потом исправить",
+            "Строка - удалить",
+            "Строка, Число - разобраться",
+            "отбор; дата",
+            "Дата; Отбор",
+            "Дата...",
+            "ТаблицаЗначений...",
+            "ПростоПояснение",
+            "ОбъектМетаданных не изменять",
+            "Расширение Формы пока не трогать",
+            "РегистрыСведений",
+            "DataProcessors",
+            "Дата; Строка",
+            "Строка;",
+        ];
+        assert_eq!(reported(&words), words);
+        assert_eq!(
+            reported(&[
+                "Строка",
+                "Число",
+                "Дата",
+                "Булево",
+                "Строка, Число",
+                "Массив",
+                "Структура:",
+                "Соответствие",
+                "ТаблицаЗначений",
+                "ValueTable",
+                "ТаблицаЗначений - остатки",
+                "УдалениеОбъекта",
+                "СправочникСсылка",
+                "СправочникСсылка.Валюты, Неопределено - основная валюта",
+            ]),
+            NOTHING
+        );
+    }
+
+    #[test]
+    fn test_a_collection_names_the_type_of_its_element() {
+        assert_eq!(
+            reported(&[
+                "Соответствие из КлючИЗначение",
+                "ФиксированныйМассив из Строка",
+                "Структура из КлючИЗначение",
+                "Массив из Файл",
+                "Массив из СправочникСсылка.Валюты - валюты",
+                "Array of String",
+            ]),
+            NOTHING
+        );
+        let prose = [
+            "Соответствие из старой версии",
+            "Структура из запроса",
+            "Массив из формы",
+            "Данные из Строка",
+            "Массив из задачи",
+            "Массив из роли",
+            "Массив из Расширение формы старой",
+        ];
+        assert_eq!(reported(&prose), prose);
+    }
+
+    #[test]
+    fn test_every_kind_of_metadata_value_is_a_type() {
+        assert_eq!(
+            reported(&[
+                "СправочникТабличнаяЧастьСтрока.Валюты.Состав",
+                "СправочникТабличнаяЧасть.Валюты.Состав",
+                "ДокументТабличнаяЧастьСтрока.Заказ.Товары",
+                "CatalogTabularSectionRow.Currencies.Items",
+                "СправочникМенеджер.Валюты",
+                "СправочникВыборка.Валюты",
+                "СправочникСписок.Валюты",
+                "РегистрСведенийВыборка.Курсы",
+                "РегистрСведенийЗапись.Курсы",
+                "РегистрНакопленияЗапись.Остатки",
+                "КонстантаМенеджерЗначения.Валюта",
+                "ПеречислениеМенеджер.Виды",
+                "ПеречислениеСсылка.Виды",
+                "ОбработкаМенеджер.Загрузка",
+                "ОпределяемыйТип.Сумма",
+            ]),
+            NOTHING
+        );
+    }
+
+    #[test]
+    fn test_a_dotted_name_of_no_metadata_kind_is_no_type() {
+        let prose = [
+            "Таблица.Поле",
+            "Справочник.Валюты",
+            "СправочникСсылка.Валюты.Код",
+            "СправочникТабличнаяЧастьСтрока.Валюты",
+            "СправочникВыборка.Валюты устарела",
+            "СправочникСсылка.Валюты...",
+            "СправочникСсылка..Валюты",
+            "ДокументТабличнаяЧастьСтрока.Заказ..Товары",
+            "СправочникСсылка.Валюты\u{2160}",
+        ];
+        assert_eq!(reported(&prose), prose);
+    }
+
+    #[test]
+    fn test_a_type_declared_for_a_property_or_an_element_is_silent() {
+        let code = r#"Процедура Проверить(А)
+	А.Б = А.Б; // Дата
+	А[0] = А[0]; // Строка
+КонецПроцедуры
+"#;
+        check_diagnostics_snapshot_for(code, DiagnosticCode::SelfAssign, expect![[r#""#]]);
+    }
+
+    #[test]
+    fn test_only_a_comment_on_the_same_line_counts() {
+        for newline in ["\n", "\r\n", "\r"] {
+            let code =
+                format!("Процедура Проверить(А)\n\tА = А;{newline}\t// Дата\nКонецПроцедуры\n");
+            let found = check_diagnostics_for(&code, DiagnosticCode::SelfAssign);
+            assert_eq!(found.len(), 1, "{newline:?}");
+        }
+    }
+
+    #[test]
+    fn test_comment_boundaries_follow_bsl_lexer_cr_and_nbsp() {
+        let code = "Процедура Проверить(А)\n\tА = А; // Дата\r\tБ = 1;\n\tА = А;\u{a0}// Дата\nКонецПроцедуры\n";
+        assert!(check_diagnostics_for(code, DiagnosticCode::SelfAssign).is_empty());
+    }
+
+    #[test]
+    fn test_conditional_same_name_declarations_resolve_function() {
+        let code = r#"#Если Клиент Тогда
+Процедура Контекст()
+КонецПроцедуры
+#Иначе
+Функция Контекст()
+	Возврат Новый Структура;
+КонецФункции
+Процедура Проверить(А)
+	А = А; // см. Контекст
+КонецПроцедуры
+#КонецЕсли
+"#;
+        assert!(check_diagnostics_for(code, DiagnosticCode::SelfAssign).is_empty());
+    }
+
+    #[test]
+    fn test_extension_sees_base_module_function_in_see_reference() {
+        let mut builder = test_fixture::CfeFixtureBuilder::new("");
+        builder.add_base_module(
+            "Сервер",
+            "Процедура Цель(А) Экспорт\n\tБ = 1;\nКонецПроцедуры\n\n\
+             Функция НовыйКонтекст()\n\tВозврат Новый Структура;\nКонецФункции\n",
+        );
+        builder.add_extension("Расш", "");
+        let ext = "&ИзменениеИКонтроль(\"Цель\")\n\
+                   Процедура Расш_Цель(А)\n\
+                   \tБ = 1;\n\
+                   #Вставка\n\
+                   \tА = А; // см. НовыйКонтекст\n\
+                   \tА = А; // см. Расш_НовыйКонтекст\n\
+                   \tВ = В;\n\
+                   #КонецВставки\n\
+                   КонецПроцедуры\n\n\
+                   &После(\"Цель\")\n\
+                   Процедура Расш_После(А)\n\
+                   \tА = А; // см. НовыйКонтекст\n\
+                   КонецПроцедуры\n\n\
+                   Функция Расш_НовыйКонтекст()\n\
+                   \tВозврат Новый Структура;\n\
+                   КонецФункции\n";
+        let diags = crate::test_utils::check_cfe_at_with_db(
+            "CommonModules/Сервер/Ext/Module.bsl",
+            ext,
+            builder.build(),
+            &[],
+            crate::DiagnosticsConfig::all_enabled(),
+            |_| {},
+            |db, ctx| crate::file_diagnostics(db, ctx.file_id, ctx.config),
+        );
+        let self_assigns: Vec<_> =
+            diags.iter().filter(|d| d.code == DiagnosticCode::SelfAssign).collect();
+        assert_eq!(
+            self_assigns.len(),
+            1,
+            "only the unannotated `В = В;` inside `#Вставка` must be reported: {self_assigns:#?}"
+        );
+        let reported_slice = &ext
+            [usize::from(self_assigns[0].range.start())..usize::from(self_assigns[0].range.end())];
+        assert_eq!(reported_slice, "В = В");
+        assert_eq!(self_assigns[0].fixes.len(), 1);
+        let edit_range = self_assigns[0].fixes[0].edits[0].range;
+        assert_eq!(
+            &ext[usize::from(edit_range.start())..usize::from(edit_range.end())],
+            "\tВ = В;\n"
+        );
+    }
+
+    #[test]
+    fn test_extension_keeps_self_assign_when_base_module_is_unreadable() {
+        let mut builder = test_fixture::CfeFixtureBuilder::new("");
+        builder.add_base_module("Сервер", "Процедура Цель(А) Экспорт\n\tБ = 1;\nКонецПроцедуры\n");
+        builder.add_extension("Расш", "");
+        let ext = "&ИзменениеИКонтроль(\"Цель\")\n\
+                   Процедура Расш_Цель(А)\n\
+                   \tБ = Б;\n\
+                   #Вставка\n\
+                   \tА = 1;\n\
+                   #КонецВставки\n\
+                   КонецПроцедуры\n";
+        let diags = crate::test_utils::check_cfe_at_with_db(
+            "CommonModules/Сервер/Ext/Module.bsl",
+            ext,
+            builder.build(),
+            &["CommonModules/Сервер/Ext/Module.bsl"],
+            crate::DiagnosticsConfig::all_enabled(),
+            |_| {},
+            |db, ctx| crate::file_diagnostics(db, ctx.file_id, ctx.config),
+        );
+        assert_eq!(
+            diags.iter().filter(|d| d.code == DiagnosticCode::SelfAssign).count(),
+            1,
+            "SelfAssign inside an unspliced `&ИзменениеИКонтроль` body must survive: {diags:#?}"
+        );
+    }
+
+    #[test]
+    fn test_a_reference_to_no_method_of_the_module_is_reported() {
+        let code = r#"Процедура ОбновитьТаблицу(Контекст, Остаток)
+	Остаток = Остаток; // см. ниже
+	Остаток = Остаток; // см. выше
+	Остаток = Остаток; // see below
+	Контекст = Контекст; // см. НовыйКонтекст
+КонецПроцедуры
+"#;
+        check_diagnostics_snapshot_for(
+            code,
+            DiagnosticCode::SelfAssign,
+            expect![[r#"
+            SelfAssign @ 2:2..2:19
+              message: Присваивание переменной самой себе
+              severity: Major
+            SelfAssign @ 3:2..3:19
+              message: Присваивание переменной самой себе
+              severity: Major
+            SelfAssign @ 4:2..4:19
+              message: Присваивание переменной самой себе
+              severity: Major
+            SelfAssign @ 5:2..5:21
+              message: Присваивание переменной самой себе
+              severity: Major"#]],
         );
     }
 

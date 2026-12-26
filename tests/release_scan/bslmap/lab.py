@@ -24,9 +24,12 @@ SOURCES = {
     "1С: metadata": "POST /metadata-list и /metadata-structure",
 }
 VOLATILE = {"build", "revision", "topology_fingerprint", "generation", "elapsed_ms", "request_id", "duration_ms", "result_id", "progress", "pass_id", "events_seen", "retry_after_ms", "schema_version", "build_version", "indexing"}
+VOLATILE_RE = re.compile(r"(?:^|_)(?:ms|us|ns|millis|micros|nanos|elapsed|duration|latency|timestamp)$|^(?:elapsed|duration|latency|queued|wait)_")
 
 
-SHORTAGE = re.compile(r"(reasons|dropped|omitted_\w+|providers)$")  # списки того, чего не хватило: пустой - хороший знак
+# Поля о том, чего в ответе не хватило, о неточных связях и о ходе индексации: опустели или пропали - значит, теперь всего хватает
+SHORTAGE = re.compile(r"(reasons?|dropped|omitted|truncated|incomplete|unavailable|unread|unsupported|degraded|stale|issues_total|budget_exhausted|budget_hint|progress|inferred)(_[a-z]+)?$")
+EMPTY = " (пусто)"
 
 
 def panicked(text: str) -> list[str]:
@@ -35,24 +38,35 @@ def panicked(text: str) -> list[str]:
     return [x for x in re.findall(r"(?m)^.*panicked at.*(?:\n.*)?", text) if "file_text: cannot read" not in x][:2]
 
 
+def same_json(a: Any, b: Any) -> bool:
+    """Равенство значений JSON: bool не равен int/float."""
+    if isinstance(a, bool) != isinstance(b, bool):
+        return False
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(same_json(a[k], b[k]) for k in a)
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(same_json(x, y) for x, y in zip(a, b))
+    return a == b
+
+
 def clean(x: Any) -> Any:
     """Ответ без номеров сборок, поколений, времени и хода индексации."""
     if isinstance(x, dict):
-        return {k: clean(v) for k, v in x.items() if k not in VOLATILE}
+        return {k: clean(v) for k, v in x.items() if k not in VOLATILE and not VOLATILE_RE.search(k)}
     return [clean(v) for v in x] if isinstance(x, list) else x
 
 
 def fields(o: Any, at: str = "") -> set[str]:
     """Пути полей JSON: nodes[].id. Ключ, который сам данные (имя объекта или параметра), записан как «*».
 
-    Непустой список отмечен как nodes[]: список, который опустел везде, - такая же пропажа, как пропавшее поле."""
+    Непустой список отмечен как nodes[]: список, который опустел везде, - такая же пропажа, как пропавшее поле. У пустого поля стоит отметка «пусто». `root_id: ""` не пустое: это корень базовой конфигурации."""
     if isinstance(o, list):
-        return {p for v in o for p in fields(v, at + "[]")} | ({at + "[]"} if o and at and not SHORTAGE.search(at) else set())
+        return {p for v in o for p in fields(v, at + "[]")} | ({at + "[]"} if o and at else set())
     out: set[str] = set()
     if isinstance(o, dict):
         for k, v in o.items():
             p = (at + "." if at else "") + (k if re.fullmatch(r"[a-z_][a-z0-9_]*", k) else "*")
-            out |= {p} | fields(v, p)
+            out |= {p + EMPTY if v in (None, "", [], {}) and (k, v) != ("root_id", "") else p} | fields(v, p)
     return out
 
 
@@ -91,7 +105,7 @@ class Answer:
         """Код отказа внутри успешного ответа: not_found, bad_id, unknown_root…"""
         r = self.result
         e = r.get("error") or r.get("outcome") or r.get("status") or ""
-        return e if isinstance(e, str) and re.fullmatch(r"[a-z_]+", e) and e not in ("ok", "resolved", "ready", "valid") else ""
+        return e if isinstance(e, str) and re.fullmatch(r"[a-z_]+", e) and e not in ("ok", "resolved", "ready", "valid", "partial") else ""
 
     def full(self) -> str:
         return self.text + ("\n" + json.dumps(self.sc, ensure_ascii=False, sort_keys=True) if self.sc is not None else "")
@@ -104,7 +118,7 @@ class Answer:
         if self.text.lstrip()[:1] != "{":
             text = re.sub(r"^```.*?^```", "", self.text, flags=re.S | re.M)
             heads = [t.strip() for t in re.findall(r"^#{2,6} ([^`\n:(]+)(?:\([^`\n]*\))?$", text, re.M)]
-            out |= {"раздел «*»" if re.fullmatch(r"\w+\.\w+", t) else f"раздел «{t}»" for t in heads}
+            out |= {"раздел «*»" if re.search(r"\w\.\S", t) else f"раздел «{t}»" for t in heads}
             for row in re.findall(r"^\|(.+)\|\n\|[ :|-]+\|$", text, re.M):
                 out |= {f"столбец «{t.strip()}»" for t in row.split("|")}
             # и само содержимое: заголовки на месте, а под ними пусто
@@ -134,21 +148,24 @@ class Lab:
         self.stands: dict[str, Server] = {}
         self.schema: dict[str, dict] = {}
         self.served: dict[str, dict] = {}
+        self.tools: dict[str, dict[str, dict]] = {}  # стенд → его tools/list: у справки свои схемы
         self.facts: dict[str, bool] = {}
         self.cli_contract: dict = {}
         self.checks: list[dict[str, Any]] = []
         self.calls: dict[str, Answer] = {}
+        self.seen: list[Answer] = []  # перезаписанные again=True и пачки parallel для проверки утечек и таймаутов
         self.snap: dict[str, dict[str, Any]] = {}
         self.locks: dict[str, threading.Lock] = {}
         self.lock = threading.Lock()
         self.base = threading.Lock()  # журнал поддельной базы общий: стенды live и faults обращаются к ней по очереди
         self.fallen: list[str] = []
         self.panics: dict[str, list[str]] = {}
+        self._closed = False
 
     def child(self) -> "Lab":
         """Серверы на время одной проверки. Если такой сервер завершится сам или не ответит на последний вызов, это увидит server.alive."""
         own = Lab(None, [])
-        own.fallen, own.panics = self.fallen, self.panics
+        own.fallen, own.panics, own.seen = self.fallen, self.panics, self.seen
         return own
 
     def start(self, name: str, binary: Path, args: list[str], ws: Path, env: dict[str, str] | None = None) -> Server:
@@ -161,6 +178,7 @@ class Lab:
         """Схема инструментов стенда, разложенная по действиям."""
         for t in self.stands[stand].tools():
             self.served.setdefault(t["name"], t)
+            self.tools.setdefault(stand, {})[t["name"]] = t
             for unit, sch in params_of(t).items():
                 self.schema.setdefault(unit, sch)
 
@@ -174,7 +192,7 @@ class Lab:
         return self.schema[unit]["required"]
 
     def call(self, stand: str, unit: str, args: Any = None, keep: bool = False, again: bool = False, timeout: float = 30) -> Answer:
-        """Вызов на стенде. Одинаковые вызовы повторно не выполняются, если не просить again."""
+        """Вызов на стенде. Одинаковые вызовы повторно не выполняются, если не просить again. keep: опорный вызов, на карте видно, как изменился его текст."""
         tool, action = UNITS.get(unit, (unit, None))
         sent = args if action is None or args is None else {"action": action, **args}
         key = f"{stand}: {unit} {json.dumps(args, ensure_ascii=False, sort_keys=True)}"
@@ -182,25 +200,27 @@ class Lab:
             with self.lock:
                 cached = None if again else self.calls.get(key)
             if cached is not None:
-                if keep and key not in self.snap:  # первым этот вызов сделала проверка, которой сравнение версий не нужно
-                    self.save(key, cached, unit)
+                if keep and "answer" not in self.snap.get(key, {}):  # первым этот вызов сделала проверка, которой текст не нужен
+                    self.save(key, cached, unit, keep)
                 return cached
             start = len(self.fake.log) if self.fake else 0
             raw = self.stands[stand].call(tool, sent, timeout)
             seen = self.fake.log[start:] if self.fake and stand in ("live", "faults") else []
             a = Answer(stand, unit, sent, raw, seen)
             with self.lock:
+                if key in self.calls:
+                    self.seen.append(self.calls[key])
                 self.calls[key] = a
-        if keep:
-            self.save(key, a, unit)
+        self.save(key, a, unit, keep)
         return a
 
-    def save(self, key: str, a: Answer, unit: str) -> None:
-        """Запомнить ответ для сравнения с другой версией."""
+    def save(self, key: str, a: Answer, unit: str, keep: bool) -> None:
+        """Запомнить ответ для сравнения с другой версией: поля каждого удачного, а текст - только у опорного вызова."""
         if a.kind != "timeout":
-            snap = {"tool": unit, "args": a.args, "stand": a.stand, "answer": a.norm()[:6000], "fields": a.shape()}
+            snap = {"tool": unit, "args": a.args, "stand": a.stand, **({"answer": a.norm()[:6000]} if keep else {}), "fields": a.shape()}
             with self.lock:
-                self.snap[key] = snap
+                if keep or snap["fields"] is not None and key not in self.snap:
+                    self.snap[key] = snap
 
     def add(self, cid: str, title: str, ok: bool | None, *, tool: str | None = None, param: str | None = None, area: str = "answer", sev: str = "major",
             cause: str = "", call: Any = None, expected: str = "", actual: str = "", note: str = "", table: str | None = None, lang: str | None = None, at: str | None = None, crash: bool = False) -> bool | None:
@@ -234,6 +254,9 @@ class Lab:
         return ok
 
     def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            self.seen.extend(self.calls.values())
         for sv in self.stands.values():
             if not sv.closed and (sv.late or not sv.alive):
                 self.fallen.append(f"{sv.home.name}: {'нет ответа на последний вызов. ' if sv.late else ''}{sv.tail()}")

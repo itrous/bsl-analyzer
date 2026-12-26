@@ -12,6 +12,7 @@ fn request_name(kind: &BaselineRequestKind) -> &'static str {
     match kind {
         BaselineRequestKind::ResolveSnapshot { .. } => "resolve_snapshot",
         BaselineRequestKind::LexicalSearch { .. } => "lexical",
+        BaselineRequestKind::FindCodeDefinitions { .. } => "find_code_definitions",
         BaselineRequestKind::SemanticSearch { .. } => "semantic",
         BaselineRequestKind::LoadReferenceSnapshotDocuments { .. } => "load_reference_documents",
         BaselineRequestKind::LoadBaselineManifest { .. } => "load_manifest",
@@ -79,7 +80,8 @@ pub(super) fn latched_service(
                     Snapshot::new("snap-1", CorpusId::WorkspaceCode),
                 ))));
             }
-            BaselineRequestKind::LexicalSearch { reply, .. } => {
+            BaselineRequestKind::LexicalSearch { reply, .. }
+            | BaselineRequestKind::FindCodeDefinitions { reply, .. } => {
                 let _ = reply.send(Ok(vec![]));
             }
             BaselineRequestKind::SemanticSearch { reply, .. } => {

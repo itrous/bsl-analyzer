@@ -26,12 +26,15 @@ use std::sync::Arc;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use bsl_metadata::MdoType;
 use bsl_types::builders::Builders;
 use bsl_types::intern::TypeKernelDb;
 use bsl_types::kind::TypeId;
 use hir_def::docs::{parse_type_expr, DocTypeExpr, TypeDoc};
+use hir_def::effective_module::{module_interface_effective, EffectiveModuleId};
 use hir_def::module_interface::MethodDecl;
-use hir_def::resolver::Resolver;
+use hir_def::resolver::{QualifiedMethodDeclarations, QualifiedMethodError, Resolver};
+use hir_def::weaving::WeavingModuleId;
 use hir_def::{MethodId, MethodIdInput, ModuleId, Name, QualifiedName};
 use stdx::case::CaseExt;
 
@@ -115,6 +118,90 @@ impl SeeTargets for WorkspaceTargets<'_> {
         }
         let symbol = self.db.interface_method(resolution.method_id)?;
         Some((resolution.method_id, symbol))
+    }
+}
+
+/// Whether a reference standing in `from` names a value the project has: the result of a function
+/// in this module (`Функция`), a common module (`Модуль.Функция`) or an object's manager module
+/// (`Справочники.Валюты.Функция`), or a parameter of a common module's method
+/// (`Модуль.Метод.Параметр`). A procedure alone returns nothing, so there is no type to name.
+/// The method need not be exported: the reference points a reader at it, not a call. A module
+/// nobody could read may hold the method, so it counts as named.
+pub fn reference_names_a_value<'db>(
+    db: &'db dyn HirDatabase,
+    from: ModuleId,
+    target: &QualifiedName,
+    effective: Option<EffectiveModuleId<'db>>,
+    weaving: Option<WeavingModuleId<'db>>,
+) -> bool {
+    if target.is_empty()
+        || !target
+            .segments()
+            .iter()
+            .all(|segment| crate::lower::type_string::is_identifier_shaped(segment.as_str()))
+    {
+        return false;
+    }
+    if let [method] = target.segments() {
+        let has_function = |module| {
+            db.module_interface_ref(module)
+                .find_methods(method)
+                .into_iter()
+                .any(|symbol| symbol.is_function)
+        };
+        // Own declarations stay visible inside `#Вставка` and weaving bodies alike; an
+        // extension's effective or weaving pairing adds the base module's functions.
+        if has_function(from) {
+            return true;
+        }
+        if let Some(eid) = effective {
+            if module_interface_effective(db, eid)
+                .find_methods(method)
+                .into_iter()
+                .any(|symbol| symbol.is_function)
+            {
+                return true;
+            }
+        }
+        if let Some(wid) = weaving {
+            if has_function(ModuleId::new(wid.base_file(db))) {
+                return true;
+            }
+        }
+        return false;
+    }
+    let resolver = Resolver::with_workspace_scope(from);
+    let (resolution, param) = match target.segments() {
+        [module, method] => {
+            (resolver.resolve_qualified_method_declarations(db, module, method), None)
+        }
+        [kind, object, method] if MdoType::from_plural(kind.as_str()).is_some() => {
+            (resolver.resolve_three_level_method_declarations(db, kind, object, method), None)
+        }
+        [module, method, param] => {
+            (resolver.resolve_qualified_method_declarations(db, module, method), Some(param))
+        }
+        _ => return false,
+    };
+    declarations_name_a_value(db, resolution, param)
+}
+
+fn declarations_name_a_value(
+    db: &dyn HirDatabase,
+    resolution: Result<QualifiedMethodDeclarations, QualifiedMethodError>,
+    param: Option<&Name>,
+) -> bool {
+    match resolution {
+        Ok(found) => {
+            let matched = found.bodies.into_iter().flatten().any(|method_id| {
+                db.interface_method(method_id).is_some_and(|symbol| match param {
+                    Some(param) => param_index(&symbol, param).is_some(),
+                    None => symbol.is_function,
+                })
+            });
+            matched || found.incomplete_tail
+        }
+        Err(error) => error == QualifiedMethodError::BodyUnread,
     }
 }
 

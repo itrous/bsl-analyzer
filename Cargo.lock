@@ -2132,6 +2132,7 @@ dependencies = [
  "hir-def",
  "intern",
  "la-arena",
+ "lexer",
  "once_cell",
  "parser",
  "rustc-hash 2.1.2",

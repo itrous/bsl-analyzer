@@ -81,6 +81,7 @@ pub use graph_baseline::{
 };
 pub use hybrid::{fuse_smart, FusedHit, Modality};
 pub use index::{SearchResult, VectorIndex};
+pub use lexical::is_exact_symbol_definition;
 pub use local_baseline::LocalStoreBaselineAdapter;
 pub use merge::{
     build_merge_context, merge_context_for_collection, merge_lexical, merge_semantic, HitSource,

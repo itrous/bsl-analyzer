@@ -644,17 +644,11 @@ impl Resolver {
         ))
     }
 
-    /// Every declaration of `method_name` across the readable bodies of a common module,
-    /// kept in body priority order. Unlike [`Self::resolve_qualified_method`], this does not
-    /// select the first declaration: conditional declarations may cover different runtime
-    /// environments, and a later body may supply the method where an earlier one does not.
-    pub fn resolve_qualified_method_declarations(
-        &self,
+    fn collect_method_declarations(
         db: &dyn ConfigsDatabase,
-        module_name: &Name,
+        candidates: &CommonModuleCandidates,
         method_name: &Name,
     ) -> Result<QualifiedMethodDeclarations, QualifiedMethodError> {
-        let candidates = self.locate_common_module_candidates(db, module_name)?;
         let mut bodies = Vec::new();
         let incomplete_prefix = candidates.missing_body();
         let mut incomplete_tail = false;
@@ -685,6 +679,20 @@ impl Resolver {
             incomplete_tail = true;
         }
         Ok(QualifiedMethodDeclarations { bodies, incomplete_tail })
+    }
+
+    /// Every declaration of `method_name` across the readable bodies of a common module,
+    /// kept in body priority order. Unlike [`Self::resolve_qualified_method`], this does not
+    /// select the first declaration: conditional declarations may cover different runtime
+    /// environments, and a later body may supply the method where an earlier one does not.
+    pub fn resolve_qualified_method_declarations(
+        &self,
+        db: &dyn ConfigsDatabase,
+        module_name: &Name,
+        method_name: &Name,
+    ) -> Result<QualifiedMethodDeclarations, QualifiedMethodError> {
+        let candidates = self.locate_common_module_candidates(db, module_name)?;
+        Self::collect_method_declarations(db, &candidates, method_name)
     }
 
     pub fn resolve_qualified_method(
@@ -746,6 +754,23 @@ impl Resolver {
         })?;
 
         self.resolve_manager_method(db, manager_type, mdo_name, method_name)
+    }
+
+    /// Every declaration of `method_name` across the readable bodies of an object's manager
+    /// module, kept in body priority order.
+    pub fn resolve_three_level_method_declarations(
+        &self,
+        db: &dyn ConfigsDatabase,
+        mdo_type_plural: &Name,
+        mdo_name: &Name,
+        method_name: &Name,
+    ) -> Result<QualifiedMethodDeclarations, QualifiedMethodError> {
+        let mdo_type = bsl_metadata::MdoType::from_plural(mdo_type_plural.as_str())
+            .ok_or(QualifiedMethodError::NotFound)?;
+        let manager_type = crate::body::ManagerType::from_mdo_type(mdo_type)
+            .ok_or(QualifiedMethodError::NotFound)?;
+        let candidates = self.locate_manager_module(db, manager_type, mdo_name)?;
+        Self::collect_method_declarations(db, &candidates, method_name)
     }
 
     /// Resolve a user-defined method on the manager module of a metadata object,

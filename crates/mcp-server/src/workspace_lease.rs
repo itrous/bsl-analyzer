@@ -377,6 +377,13 @@ impl Drop for LockHeldByThisThread {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LeaseScopeCheck {
+    Matches,
+    Stopped,
+    Mismatch,
+}
+
 impl WorkspaceLease {
     /// Claim `workspace_root`'s derived caches for this process, taking the generation above
     /// whatever the last owner recorded. A fixture whose lease directory cannot be prepared
@@ -1115,12 +1122,29 @@ impl WorkspaceLease {
     /// Re-read the declared Project against this lease's frozen cache scope.
     /// Unmanaged/reference leases preserve their existing no-scope behavior.
     pub(crate) fn scope_matches_project(&self) -> bool {
-        let Some(cache) = self.inner.cache.as_ref() else { return true };
-        let Some(root) = cache.workspace() else { return true };
-        crate::project::at(root).is_ok_and(|project| {
-            self.report_external_discovery(&project);
-            cache.verify_project(&project).is_ok()
-        })
+        matches!(self.verify_scope_with_stop(None), LeaseScopeCheck::Matches)
+    }
+
+    pub(crate) fn verify_scope_with_stop(
+        &self,
+        stop: Option<&crate::state::OwnerStop>,
+    ) -> LeaseScopeCheck {
+        let Some(cache) = self.inner.cache.as_ref() else { return LeaseScopeCheck::Matches };
+        let Some(root) = cache.workspace() else { return LeaseScopeCheck::Matches };
+        match crate::project::verify_project_with_grace(root, Some(cache), stop, None) {
+            crate::project::ScopeVerification::Valid(project) => {
+                self.report_external_discovery(&project);
+                LeaseScopeCheck::Matches
+            }
+            crate::project::ScopeVerification::Deferred => LeaseScopeCheck::Matches,
+            crate::project::ScopeVerification::Stopped => LeaseScopeCheck::Stopped,
+            crate::project::ScopeVerification::Mismatch { project, .. } => {
+                if let Some(project) = project {
+                    self.report_external_discovery(&project);
+                }
+                LeaseScopeCheck::Mismatch
+            }
+        }
     }
 
     /// Report changed discovery facts on this workspace's existing log boundary.

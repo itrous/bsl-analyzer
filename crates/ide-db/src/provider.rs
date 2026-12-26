@@ -521,6 +521,20 @@ pub trait AnalysisProvider {
             .cloned()
     }
 
+    /// Whether a `см.` reference standing in the file names the result of a function or a
+    /// parameter of a method. A provider that knows no other module resolves only same-module
+    /// functions.
+    fn reference_names_a_value(&self, file_id: FileId, target: &hir::QualifiedName) -> bool {
+        match target.segments() {
+            [method] => self
+                .module_interface(ModuleId::new(file_id))
+                .find_methods(method)
+                .into_iter()
+                .any(|m| m.is_function),
+            _ => false,
+        }
+    }
+
     /// The first module variable named `name`.
     fn interface_variable_named(
         &self,

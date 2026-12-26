@@ -1422,6 +1422,7 @@ impl SharedState {
             std::thread::Builder::new().name("workspace-cache-scope".to_owned()).spawn(move || {
                 let _live = thread_owners.enter();
                 let cursor = hub.subscribe();
+                let mut pending_scope_check = false;
                 loop {
                     if thread_owners.is_stopped() {
                         break;
@@ -1479,37 +1480,31 @@ impl SharedState {
                                 &entry.raw,
                             )
                         });
-                    if project_input_changed {
-                        let still_same_scope = crate::project::at(&root)
-                            .map_err(|error| error.to_string())
-                            .and_then(|project| {
-                                lease.report_external_discovery(&project);
-                                cache.verify_project(&project).map_err(|error| error.to_string())
-                            });
-                        if still_same_scope.is_err() {
-                            tracing::warn!("workspace project inputs could not be accepted");
-                            thread_owners.stop_for_scope_change();
-                            if thread_owners.is_stopped() {
-                                break;
+                    drop(disk_read);
+                    pending_scope_check |= project_input_changed;
+                    if pending_scope_check {
+                        let gate = hub.disk_gate();
+                        match crate::project::run_scope_guard_step(
+                            &root,
+                            &cache,
+                            &lease,
+                            &thread_owners,
+                            &gate,
+                        ) {
+                            crate::project::GuardStep::Deferred => {
+                                if thread_owners.sleep(std::time::Duration::from_millis(25)) {
+                                    break;
+                                }
+                                continue;
                             }
-                        } else if thread_owners.holds_invalid_configuration()
-                            || !thread_owners.backend_identity_matches()
-                        {
-                            // The predicate may compare private configuration values. Keep
-                            // both its inputs and any failure details out of logs.
-                            tracing::warn!(
-                                "workspace backend identity changed; stopping this backend"
-                            );
-                            thread_owners.stop_for_scope_change();
-                            if thread_owners.is_stopped() {
-                                break;
-                            }
+                            crate::project::GuardStep::Break => break,
+                            crate::project::GuardStep::Continue => pending_scope_check = false,
                         }
                     }
                     if let Some(diagnostics) = &disk_updates {
-                        diagnostics.poll_pending_drift();
+                        let _ =
+                            hub.disk_gate().try_read().map(|_| diagnostics.poll_pending_drift());
                     }
-                    drop(disk_read);
                     hub.wait_for_change_or(
                         generation,
                         std::time::Duration::from_secs(24 * 60 * 60),

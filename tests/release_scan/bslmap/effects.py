@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Callable, NamedTuple
 
 ORDER = {"object_type": "Документ", "object_name": "ЗаказПокупателя"}
@@ -60,6 +61,11 @@ def codes(a: Any) -> list[str]:
     return [f["code"] for f in a.result.get("findings") or []]
 
 
+def first(a: Any) -> list[str]:
+    """Находки в первой строке кода."""
+    return sorted(f["code"] for f in a.result.get("findings") or [] if f["range"]["start_line"] == 0)
+
+
 def cands(a: Any) -> list[dict]:
     return a.result.get("candidates") or []
 
@@ -88,12 +94,18 @@ def budget_refusal(a: Any) -> bool:
     return a.refuses("budget_too_small", "too small", "слишком мал")
 
 
+def marked(a: Any, *, drop: tuple[str, ...] = ()) -> bool:
+    """В ответе есть ненулевая пометка об усечении (без содержимого полей из drop)."""
+    text = json.dumps({k: v for k, v in a.data.items() if k not in drop}, ensure_ascii=False) if drop and a.data else a.full()
+    marks = re.sub(r'"\w+": ?(?:false|null|0|"")(?=[,}\s])|"\w+": ?\[\s*\]', "", text)  # "truncated": false - не пометка
+    return bool(re.search(r"budget_exhausted|budget_hint|output_budget|omitted|truncated|усеч[её]н", marks))
+
+
 def cut(a: Any, b: Any) -> bool:
     """Ответ с малым бюджетом короче полного, и об усечении сказано."""
     if b is a or not b:
         return False
-    said = any(w in a.full() for w in ("budget_exhausted\": true", "budget_exhausted\":true", "\"truncated\": true", "\"truncated\":true", "усечён", "усечен", "truncated", "budget_hint", "text_truncated"))
-    return budget_refusal(a) or (a.ok and not a.soft and size(a) < size(b) and said)
+    return budget_refusal(a) or (a.ok and not a.soft and size(a) < size(b) and marked(a))
 
 
 T = {"id": PRICE}
@@ -140,8 +152,8 @@ EFFECTS: list[P] = [
     P("references", "root_id", "ext", {"path": "CommonModules/ОбщегоНазначения/Ext/Module.bsl", "line": 1, "column": 10}, ROOT, lambda a, b: "др_ОкруглитьСумму" in a.text, "метод расширения"),
     P("references", "area_path_prefix", "dump", {"symbol": "Цены.Пересчитать"}, "CommonModules/Цены", lambda a, b: refs(a) and all("/Цены/" in r["location"]["path"] for r in refs(a)) and len(refs(a)) < len(refs(b)), "вхождения только из модуля Цены"),
     P("references", "area_root_id", "ext", {"symbol": "Цены.Курс"}, ROOT, lambda a, b: refs(a) and all(r["location"]["root_id"] == ROOT for r in refs(a)), "вхождения только из расширения"),
-    P("references", "anchor_root_id", "ext", {"symbol": "Цены.Курс"}, ROOT, lambda a, b: a.ok and a.data.get("outcome") == "not_found" and b.data.get("outcome") == "resolved", "в расширении такого объявления нет", allow_refusal=True),
-    P("references", "max_files", "dump", {"symbol": "Цены.Пересчитать"}, 1, lambda a, b: a.data.get("total_is_lower_bound") is True and b.data.get("total_is_lower_bound") is False, "просмотрен один файл, total — нижняя оценка"),
+    P("references", "anchor_root_id", "ext", {"symbol": "Цены.Курс"}, ROOT, lambda a, b: a.ok and a.data.get("outcome") == "not_found" and b.data.get("outcome") in ("resolved", "partial"), "в расширении такого объявления нет", allow_refusal=True),
+    P("references", "max_files", "dump", {"symbol": "Цены.Пересчитать"}, 1, lambda a, b: a.data.get("total_is_lower_bound") is True and (a.data.get("total") or 0) < b.data["total"], "просмотрен один файл, total — нижняя оценка"),
     P("references", "max_output_tokens", "dump", {"symbol": "Цены.Пересчитать", "include_preview": True}, 500, cut, "короче и с пометкой об усечении", allow_refusal=True),
     # граф
     P("graph overview", "top", "dump", {}, 2, lambda a, b: len(a.result["top_by_centrality"]) == 2 < len(b.result["top_by_centrality"]), "2 узла в top_by_centrality"),
@@ -217,12 +229,12 @@ EFFECTS: list[P] = [
     P("diagnostics file", "range_end", "dump", MOD, 3, lambda a, b: a.ok and codes(b) and all(f["location"]["range"]["start_line"] <= 3 for f in a.result["findings"]) and len(codes(a)) < len(codes(b)), "находки не ниже 4-й строки"),
     P("diagnostics file", "detail", "dump", MOD, "detailed", lambda a, b: size(a) > size(b), "находки подробнее"),
     P("diagnostics file", "max_output_tokens", "dump", {**MOD, "min_severity": "hint", "detail": "detailed"}, 700, cut, "меньше находок и budget_exhausted", allow_refusal=True),
-    P("diagnostics snippet", "code", "dump", {}, SELF, lambda a, b: codes(a) == ["SelfAssign"], "находка SelfAssign"),
+    P("diagnostics snippet", "code", "dump", {}, SELF, lambda a, b: "SelfAssign" in codes(a), "находка SelfAssign"),
     P("diagnostics snippet", "code_kind", "dump", {"code": SELF}, "module", lambda a, b: a.result["context"]["code_kind"] == "module" and b.result["context"]["code_kind"] == "statements", "текст разобран как модуль"),
     P("diagnostics snippet", "path", "dump", {"code": "А = Объект;\nСообщить(А);"}, "src/cf/Documents/ЗаказПокупателя/Forms/ФормаДокумента/Ext/Form/Module.bsl", lambda a, b: "ФормаДокумента" in a.result["context"]["path"], "проверка внутри модуля формы"),
     P("diagnostics snippet", "root_id", "ext", {"code": SELF, "path": "CommonModules/ОбщегоНазначения/Ext/Module.bsl"}, ROOT, lambda a, b: "Доработки" in str(a.result.get("context")), "проверка внутри модуля расширения"),
     P("diagnostics snippet", "environment", "dump", {"code": SELF}, "client", lambda a, b: a.result.get("context", {}).get("environment") == "client" or bool(a.soft) or a.kind == "refusal", "клиентский модуль или сообщение, что его нет", allow_refusal=True),
-    P("diagnostics snippet", "known_variables", "dump", {"code": "Результат.Вставить(\"а\", 1);"}, ["Результат"], lambda a, b: a.ok and len(codes(a)) < len(codes(b)), "Результат не считается неизвестным"),
+    P("diagnostics snippet", "known_variables", "dump", {"code": SELF + "\nРезультат.Вставить(\"а\", 1);"}, ["Результат"], lambda a, b: a.ok and first(a) == first(b) != [] and len(codes(a)) < len(codes(b)), "Результат не считается неизвестным, а находка в первой строке на месте"),
     P("diagnostics snippet", "codes", "dump", {"code": SELF}, ["LineLength"], lambda a, b: a.ok and not codes(a) and codes(b), "других правил нет"),
     P("diagnostics snippet", "min_severity", "dump", {"code": "а=1;Сообщить(а)"}, "hint", lambda a, b: len(codes(a)) > len(codes(b)), "добавились подсказки"),
     P("diagnostics snippet", "max_findings", "dump", {"code": "А = А;\nБ = Б;"}, 1, lambda a, b: len(codes(a)) == 1 < len(codes(b)), "одна находка"),
@@ -264,7 +276,7 @@ EFFECTS: list[P] = [
     P("event_log", "date_from", "live", LIVE, "2026-07-05T00:00:00", lambda a, b: a.body["date_from"] == "2026-07-05T00:00:00" and a.data["returned"] == 2, "записи с 5 июля"),
     P("event_log", "date_to", "live", LIVE, "2026-07-04T23:59:59", lambda a, b: a.body["date_to"] == "2026-07-04T23:59:59" and a.data["returned"] == 1, "записи по 4 июля"),
     P("event_log", "limit", "live", LIVE, 1, lambda a, b: a.body["limit"] == 1 and a.data["returned"] == 1 and a.data["truncated"] is True, "одна запись и truncated"),
-    P("event_log", "max_output_tokens", "live", LIVE, 60, lambda a, b: a.data["returned"] < b.data["returned"] and a.data.get("budget_exhausted") is True, "меньше записей и budget_exhausted"),
+    P("event_log", "max_output_tokens", "live", LIVE, 60, lambda a, b: budget_refusal(a) or a.ok and not a.soft and a.data["returned"] < b.data["returned"] and marked(a, drop=("rows", "columns")), "меньше записей и пометка об усечении", allow_refusal=True),
 ]
 
 

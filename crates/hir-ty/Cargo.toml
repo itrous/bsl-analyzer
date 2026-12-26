@@ -18,6 +18,7 @@ bsl-platform = { path = "../bsl-platform" }
 bsl-types.workspace = true
 sdbl-hir = { path = "../sdbl-hir" }
 syntax = { path = "../syntax" }
+lexer.workspace = true
 intern = { path = "../intern" }
 stdx = { path = "../stdx" }
 vfs = { path = "../vfs" }

@@ -493,6 +493,16 @@ impl AnalysisProvider for SalsaProvider<'_> {
         }
     }
 
+    fn reference_names_a_value(&self, file_id: FileId, target: &hir::QualifiedName) -> bool {
+        hir::reference_names_a_value(
+            self.db,
+            ModuleId::new(file_id),
+            target,
+            self.effective_for(file_id),
+            self.weaving_for(file_id),
+        )
+    }
+
     fn interface_variable_named(
         &self,
         module_id: ModuleId,

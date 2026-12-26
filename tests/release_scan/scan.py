@@ -27,7 +27,7 @@ from pathlib import Path
 if sys.version_info < (3, 9):
     sys.exit("Нужен Python 3.9 или новее.")
 
-from bslmap import checks, debugger, http_checks, index_checks, lsp, release, report, rows, rules, selftest, stands, static_rust
+from bslmap import checks, contract, debugger, http_checks, index_checks, lsp, release, report, rows, rules, selftest, stands, static_rust
 from bslmap.fake1c import Fake1C
 from bslmap.lab import Lab
 from bslmap.server import Server, remove
@@ -77,9 +77,13 @@ def scan(binary: Path, source: Path | None, version: str, keep: bool) -> dict:
             checks.run(lab)
             for j in jobs:
                 j.result()
+        checks.guard(lab, contract.numbers)
         checks.guard(lab, checks.unchecked)
         checks.guard(lab, rows.sweep)
+        checks.guard(lab, rows.across)
+        checks.guard(lab, contract.parallel)
         checks.guard(lab, selftest.run, binary, ws)
+        checks.guard(lab, contract.promises)
         if source:
             checks.guard(lab, lambda _: static.update(static_rust.run(lab, source)), area="source")
         checks.guard(lab, index_checks.protocol)
@@ -99,7 +103,7 @@ def by_version(version: str, args: argparse.Namespace) -> dict:
     if path.is_file() and not args.fresh:
         try:
             rep = json.loads(path.read_text(encoding="utf-8"))
-            if not report.cut(rep):  # оборванный отчёт не годится: сравнивать пришлось бы с пустотой
+            if isinstance(rep, dict) and rep.get("format") == report.FORMAT and not report.cut(rep):  # старый или оборванный отчёт не годится
                 return rep
         except (ValueError, KeyError, TypeError):  # недописан: прогон прервали
             print(f"Отчёт {path} не читается, проверяю версию {version} заново.")
@@ -108,15 +112,18 @@ def by_version(version: str, args: argparse.Namespace) -> dict:
     rep = scan(binary, source, version, args.keep)
     if report.cut(rep) and time.monotonic() - started < LIMIT / 4:  # сбой бывает разовым; зависшую версию второй раз не ждём
         rep = scan(binary, source, version, args.keep)
-    save(rep, None, args.out / version)
+    save(rep, None, args.out / version, not args.no_map)
     return rep
 
 
-def save(rep: dict, diff: dict | None, folder: Path) -> list[Path]:
+def save(rep: dict, diff: dict | None, folder: Path, page: bool = True) -> list[Path]:
     folder.mkdir(parents=True, exist_ok=True)
     (folder / "report.json").write_text(json.dumps(rep, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
     (folder / "summary.txt").write_text(report.summary(rep, diff) + "\n", encoding="utf-8")
-    report.html(rep, diff, folder / "map.html")
+    if page:
+        report.html(rep, diff, folder / "map.html")
+    else:
+        (folder / "map.html").unlink(missing_ok=True)  # карта прошлого прогона не подходит к новому отчёту
     return report.drafts(rep, diff, folder / "new_issues")
 
 
@@ -154,6 +161,8 @@ def previous(args: argparse.Namespace, number: str) -> dict:
             raise SystemExit(f"Неверный файл отчёта {args.baseline}: {exc}") from exc
         if not (isinstance(rep, dict) and isinstance(rep.get("version"), str) and isinstance(rep.get("checks"), list) and rep["checks"] and isinstance(rep.get("schema"), dict) and isinstance(rep.get("answers"), dict)):
             raise SystemExit(f"Неверный файл отчёта {args.baseline}: нужны version, непустой список checks, schema и answers")
+        if rep.get("format") != report.FORMAT:
+            raise SystemExit(f"Отчёт {args.baseline} старого формата ({rep.get('format')}, нужен {report.FORMAT}): постройте его заново текущей версией сканера")
         return rep
     prev = (args.baseline or "").lstrip("v") or release.published(number or None, same=bool(args.binary) and not args.publish)
     return by_version(prev, args)
@@ -176,6 +185,7 @@ def main() -> int:
     ap.add_argument("--baseline", metavar="X.Y.Z|report.json|no", help="с чем сравнить; по умолчанию предыдущий выпуск с готовыми программами, no - не сравнивать")
     ap.add_argument("--out", type=Path, default=HERE / "results", help="папка отчётов")
     ap.add_argument("--cache", type=Path, default=HERE / "cache", help="папка скачанных выпусков")
+    ap.add_argument("--no-map", action="store_true", help="не делать карту: останутся отчёт, сводка и код возврата")
     ap.add_argument("--fresh", action="store_true", help="прогнать прошлую версию заново, даже если её отчёт уже есть")
     ap.add_argument("--keep", action="store_true", help="не удалять временную папку")
     args = ap.parse_args()
@@ -233,10 +243,10 @@ def main() -> int:
     if base and not down and not broken and (same := report.blocked(rep)):  # новый сбой остановил бы выпуск сам
         gaps.append(f"Не прошло и в прошлой версии, поэтому часть проверок ничего не значит: {'; '.join(same)}")
     rep["gaps"] = gaps
-    new = save(rep, diff, args.out / version)
+    new = save(rep, diff, args.out / version, not args.no_map)
     print()
     print(report.summary(rep, diff))
-    print(f"\nКарта: {args.out / version / 'map.html'}")
+    print("" if args.no_map else f"\nКарта: {args.out / version / 'map.html'}")
     if new:
         print(f"Черновики issue по новым причинам ({len(new)}): {args.out / version / 'new_issues'}")
     return 2 if down else 1 if broken else 3 if gaps else 0

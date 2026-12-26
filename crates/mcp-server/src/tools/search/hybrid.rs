@@ -1,4 +1,4 @@
-use super::lexical::lexical_code_hits;
+use super::lexical::{lexical_code_hits, DottedMethodQuery};
 use super::render::{
     code_hit_blocks, failure_hits_response, format_code_hits, hits_response, no_hits_response,
     not_ready_with_failure, Envelope, WorkspaceFacts,
@@ -145,20 +145,25 @@ pub fn hybrid_code_cancellable(
         )?
     };
 
-    let (mut hits, note): (Vec<FusedHit>, Option<String>) = match semantic {
-        CodeHits::Ready { hits: sem_hits, .. } => {
-            (fuse_smart(&lex_hits, &sem_hits, query, limit), None)
-        }
-        // Semantic could not serve — degrade to lexical-only by fusing against an empty semantic
-        // list, so the exact-symbol tier still floats. Surface the precise upstream pending reason
-        // (overlay warmup, local RAG indexing, or index build) verbatim rather than collapsing
-        // them to one generic note.
-        CodeHits::Pending(message) => (fuse_smart(&lex_hits, &[], query, limit), Some(message)),
-        CodeHits::Unavailable(reason) => {
-            failure = failure.or(reason.embedding_failure());
-            (fuse_smart(&lex_hits, &[], query, limit), Some(reason.note()))
-        }
-    };
+    let (mut hits, sem_hits, note): (Vec<FusedHit>, Vec<bsl_search::SearchHit>, Option<String>) =
+        match semantic {
+            CodeHits::Ready { hits: sem_hits, .. } => {
+                let fused = fuse_smart(&lex_hits, &sem_hits, query, limit);
+                (fused, sem_hits, None)
+            }
+            // Semantic could not serve — degrade to lexical-only by fusing against an empty semantic
+            // list, so the exact-symbol tier still floats. Surface the precise upstream pending reason
+            // (overlay warmup, local RAG indexing, or index build) verbatim rather than collapsing
+            // them to one generic note.
+            CodeHits::Pending(message) => {
+                (fuse_smart(&lex_hits, &[], query, limit), Vec::new(), Some(message))
+            }
+            CodeHits::Unavailable(reason) => {
+                failure = failure.or(reason.embedding_failure());
+                (fuse_smart(&lex_hits, &[], query, limit), Vec::new(), Some(reason.note()))
+            }
+        };
+    promote_dotted_method_definitions(query, &lex_hits, &sem_hits, &mut hits, limit);
     hits.truncate(limit);
     let (pending, unread) = overlay.unwrap_or_default();
     // Unknown is not zero: an answer served past the overlay cannot vouch for what it owes.
@@ -186,6 +191,57 @@ pub fn hybrid_code_cancellable(
     }
 
     Ok(assemble_code_response(&hits, roots.as_ref(), note.as_deref(), max_output_tokens, &facts))
+}
+
+/// Promote exact method definitions for a lone dotted `Module.Method` query to the top of
+/// fused `search_code` hits, checking the full pre-truncation `sem_hits` list so `Both`
+/// modality is preserved even when `limit` is smaller than the semantic rank.
+fn promote_dotted_method_definitions(
+    query: &str,
+    lex_hits: &[bsl_search::SearchHit],
+    sem_hits: &[bsl_search::SearchHit],
+    fused: &mut Vec<FusedHit>,
+    limit: usize,
+) {
+    let Some(target) = DottedMethodQuery::parse(query) else {
+        return;
+    };
+    let defs: Vec<&bsl_search::SearchHit> =
+        lex_hits.iter().filter(|h| target.matches_hit(h)).collect();
+    if defs.is_empty() {
+        return;
+    }
+    let key = |h: &bsl_search::SearchHit| {
+        (
+            h.collection.clone(),
+            h.root_id.clone(),
+            h.file_path.clone(),
+            h.symbol_name.clone(),
+            h.line_start,
+            h.line_end,
+        )
+    };
+    let semantic_keys: std::collections::HashSet<_> = sem_hits.iter().map(key).collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut ordered = Vec::with_capacity(fused.len() + defs.len());
+    for def in defs {
+        let k = key(def);
+        if seen.insert(k.clone()) {
+            let modality = if semantic_keys.contains(&k) {
+                bsl_search::Modality::Both
+            } else {
+                bsl_search::Modality::Lexical
+            };
+            ordered.push(FusedHit { hit: def.clone(), modality });
+        }
+    }
+    for item in std::mem::take(fused) {
+        if seen.insert(key(&item.hit)) {
+            ordered.push(item);
+        }
+    }
+    ordered.truncate(limit);
+    *fused = ordered;
 }
 
 /// The served response: the legend, the hits sized against what the wrapping will spend, the
@@ -817,5 +873,20 @@ pub(super) mod tests {
                 .and_then(|value| value.as_str()),
             Some("refresh_retry_exhausted")
         );
+    }
+
+    #[test]
+    fn promote_dotted_method_definitions_does_not_mark_different_line_end_as_both() {
+        let a = code_hit("CommonModules/Rates/Ext/Module.bsl", "GetRate", "function");
+        let mut b = a.clone();
+        b.line_end += 1;
+        let lex = [a];
+        let sem = [code_hit("Other.bsl", "Other", "procedure"), b];
+        let mut fused = bsl_search::fuse_smart(&lex, &sem, "Rates.GetRate", 1);
+
+        super::promote_dotted_method_definitions("Rates.GetRate", &lex, &sem, &mut fused, 1);
+
+        assert_eq!(fused.len(), 1);
+        assert_eq!(fused[0].modality, Modality::Lexical);
     }
 }

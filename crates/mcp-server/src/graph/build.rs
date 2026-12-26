@@ -2464,6 +2464,8 @@ fn build_candidate(
             Err(error) => {
                 if error.reason == LoadFailureReason::TransientRefusal && pending.resumable {
                     *lock_recover(&graph.pending_candidate) = Some(pending);
+                } else if !pending.resumable {
+                    remove_candidate_files(candidate);
                 }
                 return Err(error);
             }
@@ -2914,6 +2916,7 @@ fn catch_up_straddled_candidate(
     };
     let original_topology = initial_project.portable_topology;
     let mut latest_frontier = pending.frontier;
+    let mut committed_steps = 0usize;
 
     for pass in 0..2 {
         if graph.lease_is_terminal() {
@@ -2973,6 +2976,9 @@ fn catch_up_straddled_candidate(
             return Ok(None);
         }
         if std::time::Instant::now() >= deadline {
+            if committed_steps == 0 {
+                pending.resumable = false;
+            }
             return Ok(None);
         }
         let Some(fingerprint) = super::scan::fingerprint_of_project(&universe.stats, &project)
@@ -3101,6 +3107,9 @@ fn catch_up_straddled_candidate(
         )
         .map_err(LoadFailure::operation)?;
         if std::time::Instant::now() >= deadline {
+            if committed_steps == 0 {
+                pending.resumable = false;
+            }
             return Ok(None);
         }
         let mut sig_changed = Vec::new();
@@ -3165,11 +3174,14 @@ fn catch_up_straddled_candidate(
             GRAPH_BUILD_BATCH,
         )
         .map_err(LoadFailure::operation)?;
-        if std::time::Instant::now() >= deadline {
-            return Ok(None);
-        }
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
+            if committed_steps == 0 {
+                // Exhausted the whole catch-up budget without committing any step; retrying
+                // the same bounded pass from scratch would fail identically. Drop resumable
+                // so the next reload falls through to the unbounded build/patch path.
+                pending.resumable = false;
+            }
             return Ok(None);
         }
         let meta = crate::graph_db::GraphMeta {
@@ -3179,10 +3191,19 @@ fn catch_up_straddled_candidate(
             built_at: chrono::Utc::now().to_rfc3339(),
             publication_id: graph.next_publication_id(),
         };
-        let transaction = crate::graph_db::begin_body_patch(
+        #[cfg(test)]
+        let patch_result = if graph.inject_patch_budget_once.swap(false, Ordering::SeqCst) {
+            Err(crate::graph_db::PatchError::Budget)
+        } else {
+            crate::graph_db::begin_body_patch(
+                candidate, &project, &universe, &patch, &meta, false, remaining,
+            )
+        };
+        #[cfg(not(test))]
+        let patch_result = crate::graph_db::begin_body_patch(
             candidate, &project, &universe, &patch, &meta, false, remaining,
-        )
-        .map_err(|error| match error {
+        );
+        let transaction = patch_result.map_err(|error| match error {
             crate::graph_db::PatchError::Busy => {
                 record_retry_busy(
                     "catchup_sql_lock",
@@ -3194,11 +3215,15 @@ fn catch_up_straddled_candidate(
                 LoadFailure::refused("private graph catch-up candidate is busy")
             }
             crate::graph_db::PatchError::Budget => {
+                if committed_steps == 0 {
+                    pending.resumable = false;
+                }
                 LoadFailure::refused("graph catch-up reached its 60-second deadline")
             }
             crate::graph_db::PatchError::Failed(error) => LoadFailure::operation(error),
         })?;
         transaction.commit().map_err(LoadFailure::operation)?;
+        committed_steps += 1;
         if std::time::Instant::now() >= deadline {
             return Ok(None);
         }
@@ -6732,6 +6757,80 @@ mod tests {
             ),
             CandidateState::Reusable { revision: 2, .. }
         ));
+        hub.shutdown();
+    }
+
+    #[test]
+    fn budget_exhaustion_without_committed_progress_drops_resumable_to_avoid_infinite_retry() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        sample_workspace(root);
+        let hub = crate::graph::test_support::workspace_hub(root);
+        assert!(hub.wait_until_watching());
+        let edit_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let edit_once_for_hook = edit_once.clone();
+        let hook_hub = hub.clone();
+        let hook_root = root.to_path_buf();
+        let graph = GraphState::for_workspace(root.to_path_buf()).with_change_hub(hub.clone());
+        graph.yield_next_catchup_step_for_test();
+        graph.set_build_candidate_hook_for_test(Arc::new(move |graph| {
+            if edit_once_for_hook.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let before = graph.observation();
+            write(
+                &hook_root,
+                "CommonModules/Сервер/Ext/Module.bsl",
+                "&НаСервере\nФункция Считать() Экспорт\nВозврат 7;\nКонецФункции",
+            );
+            crate::graph::test_support::wait_for_hub_seq_above(&hook_hub, before);
+        }));
+        assert!(build_and_publish_graph_file(root, 1, &graph, None).is_err());
+        assert!(lock_recover(&graph.pending_candidate).is_some());
+
+        // Edit again so the next catch-up pass has real work, then give a budget too short
+        // to complete that pass — simulating a 16k-module config exceeding 60s on a single pass.
+        let before = graph.observation();
+        write(
+            root,
+            "CommonModules/Сервер/Ext/Module.bsl",
+            "&НаСервере\nФункция Считать() Экспорт\nВозврат 9;\nКонецФункции",
+        );
+        crate::graph::test_support::wait_for_hub_seq_above(&hub, before);
+
+        let project =
+            crate::graph::ProjectSnapshot::load_excluding(root, &graph.cache_exclusions());
+        let candidate = graph.cache().unwrap().graph_candidate_path();
+        graph.inject_next_patch_budget_for_test();
+        {
+            let mut pending_guard = lock_recover(&graph.pending_candidate);
+            let pending = pending_guard.as_mut().unwrap();
+            let result = catch_up_straddled_candidate(
+                root,
+                &graph,
+                &candidate,
+                &project,
+                2,
+                None,
+                pending,
+                std::time::Instant::now() + INCREMENTAL_CANDIDATE_BUDGET,
+            );
+            assert!(
+                result.is_err(),
+                "injected budget exhaustion inside pass 0 must fail catch-up: {result:?}"
+            );
+            assert!(
+                !pending.resumable,
+                "zero-progress budget exhaustion must clear resumable so next reload falls back",
+            );
+        }
+        assert!(resume_pending_full_candidate(root, &graph, &project, 2, None).unwrap().is_none());
+        assert!(lock_recover(&graph.pending_candidate).is_none());
+        build_and_publish_graph_file(root, 2, &graph, None)
+            .expect("normal build succeeds after non-advancing pending candidate is discarded");
+        let cold = root.join("cold-after-budget-drop.db");
+        build_cold_graph(root, &cold);
+        assert_eq!(graph_projection(&graph.graph_db_path().unwrap()), graph_projection(&cold));
         hub.shutdown();
     }
 

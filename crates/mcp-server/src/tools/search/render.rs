@@ -25,19 +25,19 @@ use std::path::Path;
 /// root-blind in the graph itself, which this cannot fix from here: the graph keys a common
 /// module by name, so a configuration module and an extension module of the same name share one
 /// id whatever path they were anchored with.)
+/// Whether a search hit `kind` denotes a BSL procedure/function definition.
+pub(super) fn is_method_kind(kind: &str) -> bool {
+    let kind = kind.to_lowercase();
+    ["proc", "func", "процед", "функц", "метод"].iter().any(|marker| kind.contains(marker))
+}
+
 pub(super) fn graph_id_for_hit(
     hit: &SearchHit,
     roots: Option<&bsl_search::WorkspaceRoots>,
     graph_root: Option<&ide::StripRoot>,
 ) -> Option<String> {
     let symbol = original_symbol(hit);
-    if symbol.is_empty() {
-        return None;
-    }
-    let kind = hit.kind.to_lowercase();
-    let is_method =
-        ["proc", "func", "процед", "функц", "метод"].iter().any(|marker| kind.contains(marker));
-    if !is_method {
+    if symbol.is_empty() || !is_method_kind(&hit.kind) {
         return None;
     }
     if Path::new(&hit.file_path).is_absolute() {
@@ -52,11 +52,15 @@ pub(super) fn graph_id_for_hit(
     // The root's WALKED spelling anchors it, not its declared one. Both halves of an id are
     // facts about the generation that registered this table, and the declared spelling is the
     // one that can still move under a link afterwards.
-    let anchored = roots.and_then(|roots| {
-        roots.resolve_walked(&bsl_search::FileKey::new(&hit.root_id, &hit.file_path))
-    });
+    let key = bsl_search::FileKey::new(&hit.root_id, &hit.file_path);
+    let anchored = roots.and_then(|roots| roots.resolve_walked(&key));
     match anchored {
-        Some(abs) => ide::method_graph_id(&abs.to_string_lossy(), symbol, graph_root),
+        Some(abs) => {
+            ide::method_graph_id(&abs.to_string_lossy(), symbol, graph_root).or_else(|| {
+                let rel = roots.and_then(|r| r.declared_rel_from_workspace(&key))?;
+                ide::method_graph_id(&rel, symbol, None)
+            })
+        }
         None => ide::method_graph_id(&hit.file_path, symbol, None)
             .filter(|id| !id.starts_with("method/file/")),
     }
@@ -1640,6 +1644,43 @@ mod tests {
                 None,
             ),
             Some("method/common/Утилиты/ПроверитьИНН".to_owned()),
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn form_hit_keeps_graph_id_when_source_root_is_a_symlink_outside_workspace() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let workspace = dir.path().join("proj");
+        let external_cf = dir.path().join("cf-files");
+        let form = "Catalogs/Товары/Forms/ФормаЭлемента/Ext/Form/Module.bsl";
+        std::fs::create_dir_all(workspace.join("src")).unwrap();
+        std::fs::create_dir_all(external_cf.join(Path::new(form).parent().unwrap())).unwrap();
+        std::fs::write(external_cf.join(form), "").unwrap();
+        std::os::unix::fs::symlink(&external_cf, workspace.join("src/cf")).unwrap();
+
+        let (roots, rejected) =
+            bsl_search::WorkspaceRoots::build(&workspace, &workspace.join("src/cf"), &[]);
+        assert!(rejected.is_empty());
+        let hits = vec![FusedHit {
+            hit: code_hit(form, "ОбновитьИтогСкидки", "procedure"),
+            modality: Modality::Lexical,
+        }];
+        let rendered = format_code_hits(&hits, Some(&roots), usize::MAX);
+        assert_eq!(
+            rendered.hits[0]["graph_id"],
+            format!("method/file/src/cf/{form}::ОбновитьИтогСкидки"),
+        );
+
+        // A parent-dir root (`../cf-files`) outside the workspace must NOT strip `..` into a
+        // bogus `method/file/cf-files/...` address.
+        let (outside_roots, _) =
+            bsl_search::WorkspaceRoots::build(&workspace, &workspace.join("../cf-files"), &[]);
+        let outside = format_code_hits(&hits, Some(&outside_roots), usize::MAX);
+        assert!(
+            outside.hits[0].get("graph_id").is_none(),
+            "parent-dir root outside workspace must not mint a bogus graph_id: {:?}",
+            outside.hits[0]
         );
     }
 }

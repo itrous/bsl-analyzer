@@ -11,11 +11,13 @@ from typing import Any
 
 from . import model
 from .causes import cause
+from .checks import BAD_VALUES, NO_LEVEL
 from .fake1c import FAULTS
-from .lab import AREAS, SOURCES, Lab
+from .lab import AREAS, EMPTY, SHORTAGE, SOURCES, Lab, same_json
 from .stands import TITLES
 from .units import GROUPS
 
+FORMAT = 2
 HERE = Path(__file__).resolve().parent
 SEV = {"crit": 0, "major": 1, "minor": 2}
 SERVER = ("server.start", "server.alive")
@@ -51,7 +53,7 @@ def build(lab: Lab, static: dict[str, Any], version: str, version_line: str, sec
         c["at"] = c.get("at") or default_at(c, static)
         if not c["at"]:
             del c["at"]
-    return {"format": 1, "version": version, "version_line": version_line, "platform": f"{platform.system()} {platform.machine()}",
+    return {"format": FORMAT, "version": version, "version_line": version_line, "platform": f"{platform.system()} {platform.machine()}",
             "date": datetime.datetime.now().astimezone().isoformat(timespec="minutes"), "seconds": round(seconds, 1), "calls": len(lab.calls),
             "schema": {n: {"description": t.get("description") or "", "params": {p: {"type": kind(s), "description": s.get("description") or "", "enum": enum(s)} for p, s in lab.params(n).items()},
                            "required": lab.required(n)} for n, t in sorted(lab.schema.items())},
@@ -92,9 +94,21 @@ def picky(checks: dict[str, Any], unit: str, param: str) -> bool:
     return said.get(unit, bool(said) and all(said.values()))
 
 
+def accepted(old: dict[str, Any], unit: str, param: str) -> list[Any]:
+    """Значения, с которыми вызов прошлой версии удался. Чужое, о котором сказано в самом ответе, не в счёт."""
+    alien = [v for _, p, v, _ in BAD_VALUES if p == param] + [NO_LEVEL] * (param == "level")
+    given = [(x["args"] or {}).get(param) for x in old["answers"].values() if x["tool"] == unit and x["fields"] is not None]
+    vals = [x for v in given if not any(same_json(v, a) for a in alien) for x in (v if isinstance(v, list) else [v]) if isinstance(x, (str, int, float, bool))]
+    out: list[Any] = []
+    for x in sorted(vals, key=lambda v: (type(v).__name__, str(v))):
+        if not any(same_json(x, y) for y in out):
+            out.append(x)
+    return out
+
+
 def gone(diff: dict[str, Any]) -> list[tuple[str, str]]:
     """[(id, что не так)] помимо сбоев проверок: схема, поля ответов, проверки, которых не стало."""
-    return [(s["id"], s["what"]) for s in diff["schema"] if s["bad"]] + [(f["id"], "больше нет ни в одном ответе") for f in diff["fields"]] \
+    return [(s["id"], s["what"]) for s in diff["schema"] if s["bad"]] + [(f["id"], "теперь нет или пусто в каждом ответе") for f in diff["fields"]] \
         + [(c["id"], "проверка раньше проходила, а теперь не выполнилась") for c in diff["vanished"]] + [(c["id"], "проверка раньше проходила, а теперь пропущена") for c in diff["skipped"]]
 
 
@@ -147,7 +161,7 @@ def crashed(rep: dict[str, Any], again: dict[str, Any]) -> None:
 
 
 def lost_fields(old: dict[str, Any], new: dict[str, Any]) -> list[dict[str, str]]:
-    """Поля, которых больше нет ни в одном ответе инструмента. Сравниваются одинаковые вызовы, удачные в обеих версиях."""
+    """Поля, которых больше нет ни в одном ответе инструмента или которые везде пусты. Сравниваются одинаковые вызовы, удачные в обеих версиях."""
     have: dict[str, tuple[set[str], set[str]]] = {}
     for key in set(old["answers"]) & set(new["answers"]):
         x, y = old["answers"][key].get("fields"), new["answers"][key].get("fields")
@@ -157,7 +171,10 @@ def lost_fields(old: dict[str, Any], new: dict[str, Any]) -> list[dict[str, str]
             now.update(y)
     out = []
     for tool, (was, now) in sorted(have.items()):
-        lost = was - now
+        # у опустевшего списка пропала отметка [], она и названа; во freshness - ход индексации
+        now |= {g for f in now if (g := f.removesuffix(EMPTY)) + "[]" in was or "freshness." in g}
+        # поле, которое и раньше везде было пустым, ничего не сообщало
+        lost = {f for f in was - now if not f.endswith(EMPTY) and not any(map(SHORTAGE.search, re.split(r"[.\[]", f)))}
         # вместе с полем пропадает и всё вложенное: называем только верхнее
         out += [{"id": f"field.{tool}.{f}", "tool": tool, "field": f} for f in sorted(lost) if not any(f.startswith((p + ".", p + "[]")) for p in lost)]
     return out
@@ -203,10 +220,10 @@ def compare(new: dict[str, Any], old: dict[str, Any]) -> dict[str, Any]:
                 schema.append({"tool": t, "param": p, "what": "новый параметр" if n else "параметр убран", "bad": not n or p in y["required"]})
             else:
                 for key, title in (("type", "тип"), ("enum", "список значений"), ("description", "описание")):
-                    if m[key] != n[key]:
-                        lost = [v for v in m["enum"] if v not in n["enum"]] if key == "enum" and n["enum"] else []
-                        # раньше годилось любое значение. Если чужое отклонялось и без списка в схеме, прежние вызовы целы
+                    if not same_json(m[key], n[key]):
+                        # раньше годилось любое значение. Если чужое отклонялось и без списка в схеме, прежние вызовы целы, пока в списке есть всё, что принималось
                         closed = key == "enum" and not m["enum"] and not picky(a, t, p)
+                        lost = [v for v in m["enum"] or accepted(old, t, p) if not any(same_json(v, e) for e in n["enum"])] if key == "enum" and n["enum"] else []
                         what = "больше не принимает: " + ", ".join(map(str, lost)) if lost else "принимает только значения из списка" if closed else f"изменилось: {title}"
                         schema.append({"tool": t, "param": p, "what": what, "bad": key == "type" or closed or bool(lost), "old": m[key], "new": n[key]})
         for p in sorted(set(x["required"]) ^ set(y["required"])):
@@ -224,7 +241,8 @@ def compare(new: dict[str, Any], old: dict[str, Any]) -> dict[str, Any]:
     named = lambda c: c.get("tool") in whole or (c.get("tool"), c.get("param")) in changed  # noqa: E731
     brief = lambda c: {k: c.get(k) for k in ("id", "title", "tool", "table")}  # noqa: E731
     eased = {f"{t}.{p}.required" for t, x in old["schema"].items() if t in new["schema"] for p in x["required"] if p not in new["schema"][t]["required"]}
-    vanished = [brief(c) for i, c in a.items() if c["status"] == "pass" and c["area"] not in QUIET and i not in b and i not in eased and not named(c)]
+    # сбой самой проверки, который у прошлой версии не повторился, остался в её отчёте пройденным: такой строки у новой быть и не должно
+    vanished = [brief(c) for i, c in a.items() if c["status"] == "pass" and c["cause"] != "scanner-crash" and c["area"] not in QUIET and i not in b and i not in eased and not named(c)]
     # Правила без примера не в счёт: для них своя мера в lost_rules, а названы они в out["unchecked"].
     skipped = [brief(c) for i, c in b.items() if c["status"] == "skip" and c["area"] not in (*QUIET, "rule") and a.get(i, {}).get("status") == "pass" and not named(c)]
     # от убранного правила пропадают и проверки его примеров: называем только само правило
@@ -233,7 +251,7 @@ def compare(new: dict[str, Any], old: dict[str, Any]) -> dict[str, Any]:
     answers = []
     for key in sorted(set(old["answers"]) & set(new["answers"])):
         x, y = old["answers"][key], new["answers"][key]
-        if x["answer"] == y["answer"]:
+        if "answer" not in x or "answer" not in y or x["answer"] == y["answer"]:
             continue
         answers.append({"tool": y["tool"], "args": y["args"], "old": x["answer"][:2500], "new": y["answer"][:2500], "stand": y["stand"], "delta": delta(x["answer"], y["answer"])})
     out.update(schema=schema, unchecked=unchecked, vanished=vanished, skipped=skipped, fields=lost_fields(old, new), answers=answers)

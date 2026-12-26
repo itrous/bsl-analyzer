@@ -31,14 +31,20 @@ PROBES: list[tuple[str, dict[str, Any], str, str]] = [
 ]
 
 
+def order(x: Any, keep: bool = False) -> Any:
+    """Списки в одном порядке, без служебных полей. В таблицах (columns и ячейки rows) порядок позиционный."""
+    if isinstance(x, dict):
+        return {k: order(v, keep or k == "columns") for k, v in x.items() if k not in ("rank", "drift_watch", "reload", "stale", "elapsed_ms", "events_seen", "providers", "indexing")}
+    if isinstance(x, list):
+        if keep:
+            return [order(v, True) for v in x]
+        items = [order(v, isinstance(v, list)) for v in x]
+        return sorted(items, key=lambda v: json.dumps(v, ensure_ascii=False, sort_keys=True))
+    return x
+
+
 def norm(a: Answer) -> str:
-    """Ответ без порядка: одинаковые наборы связей и кандидатов считаются равными."""
-    def order(x: Any) -> Any:
-        if isinstance(x, dict):
-            return {k: order(v) for k, v in x.items() if k not in ("rank", "drift_watch", "reload", "stale", "elapsed_ms", "events_seen", "providers", "indexing")}
-        if isinstance(x, list):
-            return sorted((order(v) for v in x), key=lambda v: json.dumps(v, ensure_ascii=False, sort_keys=True))
-        return x
+    """Ответ без порядка и волатильных полей: одинаковые наборы данных считаются равными."""
     if not a.data:
         return a.norm()
     root = r"[^\s`\"]*bslmap-[a-z0-9_]+[\\/]+\w+"
@@ -165,9 +171,9 @@ def one_case(lab: Lab, binary: Path, ws: Path, files: dict[str, str], c: Case, u
         own.close()
 
 
-def first_diff(want: str, got: str) -> str:
+def first_diff(want: str, got: str, one: str = "с нуля", two: str = "после правки") -> str:
     i = next((n for n, (x, y) in enumerate(zip(want, got)) if x != y), min(len(want), len(got)))
-    return f"с нуля: …{want[max(0, i - 160):i + 300]}…\n\nпосле правки: …{got[max(0, i - 160):i + 300]}…"
+    return f"{one}: …{want[max(0, i - 160):i + 300]}…\n\n{two}: …{got[max(0, i - 160):i + 300]}…"
 
 
 def restart(lab: Lab, binary: Path, ws: Path) -> None:
@@ -287,7 +293,7 @@ def protocol(lab: Lab) -> None:
     panics = {k: v for k, v in {**panics, **lab.panics}.items() if v}  # второе - LSP, HTTP и временные серверы
     lab.add("server.panics", "В журнале нет внутренних сбоев", not panics, area="tool", cause="server-down", expected="нет строк panicked", actual=str(panics)[:900])
     slow = sorted(((a.ms, a) for a in lab.calls.values() if a.kind != "timeout"), key=lambda x: -x[0])
-    late = [a for a in lab.calls.values() if a.kind == "timeout"]
+    late = [a for a in [*lab.calls.values(), *lab.seen] if a.kind == "timeout"]
     lab.add("server.timeouts", "Каждый вызов получил ответ", not late, area="tool", sev="crit", cause="server-down", call=late[0] if late else None, expected="ответ за 30 с")
     missing = [a for ms, a in slow if ms > 200 and ("не найден" in a.text or "not_found" in a.text)]
     lab.add("speed.missing", "Ответ «нет такого» приходит сразу", len(missing) < 3, area="speed", sev="minor", cause="slow-miss", tool=missing[0].tool if missing else None, call=missing[0] if missing else None, expected="как у найденного объекта, миллисекунды", actual="; ".join(f"{a.tool} {a.ms} мс" for a in missing[:6]))

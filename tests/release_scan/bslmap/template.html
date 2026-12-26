@@ -82,7 +82,7 @@ li,code,summary span,h2,h3{overflow-wrap:anywhere;min-width:0}
 </style>
 </head>
 <body>
-<header class="band"><h1 id="title">Карта bsl-analyzer</h1><p class="verdict" id="verdict"></p><div class="gaps" id="gaps" hidden></div><p class="meta" id="meta"></p></header>
+<header class="band"><h1 id="title">Карта bsl-analyzer</h1><p class="verdict" id="verdict">Карта загружается, это может занять до полуминуты.</p><div class="gaps" id="gaps" hidden></div><p class="meta" id="meta"></p></header>
 <nav class="band" aria-label="Разделы"><div role="tablist" id="tabs"></div></nav>
 <div class="band tools" id="filters"></div>
 <main class="band" id="main"></main>
@@ -208,7 +208,7 @@ function diffView(){
     for(const[k,cs]of Object.entries(by).sort((a,b)=>b[1].length-a[1].length)){const d=h('details',{},h('summary',{},glyph(worst(cs)),h('span',{},k),h('small',{},plural(cs.length,'проверка','проверки','проверок'))));d.addEventListener('toggle',()=>{if(d.open&&!d.dataset.done){d.dataset.done=1;d.append(h('div',{cls:'body'},cs.map(c=>card(c))))}});out.push(d)}};
   sec(`Отвалилось с версии ${diff.old}`,diff.regressed,D.gaps.length?'Не найдено, но сравнение неполное.':'Ничего не отвалилось.');if(diff.appeared.length)sec('Сбои новых проверок',diff.appeared,'');
   const gone=(t,note,list,text)=>{if(list.length)out.push(h('h2',{},t+': '+list.length),h('p',{cls:'desc'},note),...list.map(x=>h('details',{},h('summary',{},glyph('bad'),h('span',{},x.tool||x.table||'прочее'),h('small',{},text(x))),h('div',{cls:'body'},h('code',{},x.id)))))};
-  gone('Проверки пропали','В прошлой версии они проходили, а теперь не выполнились.',diff.vanished,x=>x.title);gone('Проверки пропущены','В прошлой версии они проходили, а теперь для них нет проверки.',diff.skipped||[],x=>x.title);gone('Правила остались без примера','В описании правила больше нет примера, поэтому проверить его нечем. Выпуск останавливается, если таких правил больше десяти.',(diff.unchecked||[]).map(id=>({id,tool:id})),()=>'');gone('Части ответа пропали','Этих полей, разделов или столбцов больше нет ни в одном ответе инструмента.',diff.fields,x=>x.field);
+  gone('Проверки пропали','В прошлой версии они проходили, а теперь не выполнились.',diff.vanished,x=>x.title);gone('Проверки пропущены','В прошлой версии они проходили, а теперь для них нет проверки.',diff.skipped||[],x=>x.title);gone('Правила остались без примера','В описании правила больше нет примера, поэтому проверить его нечем. Выпуск останавливается, если таких правил больше десяти.',(diff.unchecked||[]).map(id=>({id,tool:id})),()=>'');gone('Части ответа пропали','Этих полей, разделов или столбцов теперь нет ни в одном ответе инструмента, или они везде пусты.',diff.fields,x=>x.field);
   gone('Нестабильно','Случилось только в одном прогоне из двух, выпуск это не останавливает.',[...Object.entries(D.unstable||{}).map(([id,what])=>({id,tool:what})),...D.checks.filter(c=>c.flaky)],x=>x.title||x.id);
   sec('Исправлено',diff.fixed,'Исправлений проверки не заметили.');
   out.push(h('h2',{},'Схема инструментов: '+diff.schema.length));if(!diff.schema.length)out.push(h('p',{cls:'empty'},'Инструменты и параметры не менялись.'));

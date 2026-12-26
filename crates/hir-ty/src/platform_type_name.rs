@@ -286,6 +286,52 @@ const RECORD_SUFFIXES: &[(&str, &str)] = &[
     ("МенеджерЗаписи", "RecordManager"),
 ];
 
+/// Metadata kinds with values of their own beyond [`MANAGER_NAMES`] that have [`MdoType`] variants.
+const EXTRA_VALUE_MDO_TYPES: &[MdoType] =
+    &[MdoType::Constant, MdoType::ExternalDataProcessor, MdoType::ExternalReport];
+
+/// What a metadata kind's name is followed by in the types of its values (pre-folded lowercase),
+/// and how many names come after the dot: the object, and the section too when the value belongs
+/// to one.
+const VALUE_SUFFIXES: &[(&str, &str, usize)] = &[
+    ("ссылка", "ref", 1),
+    ("объект", "object", 1),
+    ("менеджер", "manager", 1),
+    ("менеджерзначения", "valuemanager", 1),
+    ("выборка", "selection", 1),
+    ("список", "list", 1),
+    ("табличнаячасть", "tabularsection", 2),
+    ("табличнаячастьстрока", "tabularsectionrow", 2),
+];
+
+/// Whether `prefix`, followed by `names` more names, spells the type of a metadata object's
+/// value: `СправочникВыборка.Валюты`, `ДокументТабличнаяЧастьСтрока.Заказ.Товары`. The product
+/// of kinds and suffixes holds names the platform lacks, which is harmless in a doc comment.
+pub(crate) fn is_metadata_value_type(prefix: &str, names: usize) -> bool {
+    if names == 1 && is_register_record_family(prefix) {
+        return true;
+    }
+    let lc = prefix.fold_lower();
+    VALUE_SUFFIXES.iter().any(|&(ru_suf, en_suf, expected)| {
+        if names != expected {
+            return false;
+        }
+        let mut kinds = MANAGER_NAMES
+            .iter()
+            .map(|(mdo, _, _)| *mdo)
+            .chain(EXTRA_VALUE_MDO_TYPES.iter().copied())
+            .map(|mdo| (mdo.russian_name(), mdo.english_name()))
+            .chain(std::iter::once(("ЖурналДокументов", "DocumentJournal")));
+        if let Some(stem) = lc.strip_suffix(ru_suf) {
+            kinds.any(|(kind_ru, _)| stem == kind_ru.fold_lower())
+        } else if let Some(stem) = lc.strip_suffix(en_suf) {
+            kinds.any(|(_, kind_en)| stem.eq_ignore_ascii_case(kind_en))
+        } else {
+            false
+        }
+    })
+}
+
 /// True when `lc` (already lower-cased) ends in a latin XDTO/XML/DOM tag that is
 /// glued to a Cyrillic root — the shape of the platform serialisation/DOM types.
 fn has_cyrillic_rooted_suffix(lc: &str) -> bool {

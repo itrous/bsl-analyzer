@@ -159,6 +159,12 @@ impl<'a> AnalysisContext<'a> {
         self.query(|p| p.interface_method_named(module_id, name))
     }
 
+    /// Whether a `см.` reference written in this file names a value: one name is the result of
+    /// this module's function, several name one of another module of the project.
+    pub fn reference_names_a_value(&self, target: &hir::QualifiedName) -> bool {
+        self.query(|p| p.reference_names_a_value(self.file_id, target))
+    }
+
     /// The first module variable of this file's module named `name`.
     pub fn interface_variable_named(&self, name: &hir::Name) -> Option<Arc<hir::VariableDecl>> {
         let module_id = hir::ModuleId::new(self.file_id);

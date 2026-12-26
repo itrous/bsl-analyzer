@@ -113,6 +113,7 @@ BAD_VALUES: list[tuple[str, str, Any, dict]] = [
     ("references", "area_root_id", "нет_такой", {"symbol": "Цены.Пересчитать"}), ("references", "anchor_root_id", "нет_такой", {"symbol": "Цены.Пересчитать"}), ("query validate", "root_id", "нет_такой", {"query": SELECT}), ("query validate", "connection", "нет_такой", {"query": SELECT}),
     ("diagnostics file", "range_end", 0, {**fx.MOD, "range_start": 10}),
 ]
+NO_LEVEL = "Критично"  # такого уровня в журнале 1С нет
 
 
 def told(a: Answer, value: Any) -> bool:
@@ -145,13 +146,18 @@ def negative(lab: Lab) -> None:
             lab.add(f"{unit}.{p}.bad_value", f"{p}: о неверном значении сказано", told(a, bad), tool=unit, param=p, area="param", cause="bad-value", call=a, expected=f"отказ или пометка, где названо {bad}")
             if p in ("form_name", "template_name", "object_name"):
                 lab.add(f"{unit}.{p}.bad_value.text", f"{p}: в ответе названо искомое имя", BOGUS in a.full(), tool=unit, param=p, sev="minor", cause="refusal-vague", call=a, expected=f"ответ называет {BOGUS}")
+    def raw_call(tool: str, args: Any) -> dict[str, Any]:
+        r = lab.stands["dump"].call(tool, args)
+        lab.seen.append(Answer("dump", tool, args, r, []))
+        return r
+
     for tool, acts in ACTIONS.items():
-        raw = lab.stands["dump"].call(tool, {"action": "нет_такого", **({"code": "1"} if tool == "execute" else {"query": "1"} if tool == "search" else {})})
+        raw = raw_call(tool, {"action": "нет_такого", **({"code": "1"} if tool == "execute" else {"query": "1"} if tool == "search" else {})})
         ok = raw["kind"] in ("refusal", "protocol") and sum(x in raw["text"] for x in acts) >= len(acts) - 1
         lab.add(f"{tool}.unknown_action", "Неизвестное действие: перечислены допустимые", ok, tool=next(u for u in UNITS if UNITS[u][0] == tool), param="action", area="param", cause="bad-value", call={"tool": tool, "args": {"action": "нет_такого"}}, expected="отказ со списком действий", actual=raw["text"][:900])
-        raw = lab.stands["dump"].call(tool, None)
+        raw = raw_call(tool, None)
         lab.add(f"{tool}.no_arguments", "Вызов без arguments понятен", raw["kind"] in ("refusal", "protocol") and "action" in raw["text"], tool=next(u for u in UNITS if UNITS[u][0] == tool), area="param", cause="refusal-silent", call={"tool": tool, "args": None}, expected="отказ, где назван action", actual=raw["text"][:900])
-    raw = lab.stands["dump"].call("нет_такого_инструмента", {})
+    raw = raw_call("нет_такого_инструмента", {})
     lab.add("server.unknown_tool", "Неизвестный инструмент: отказ, сервер жив", raw["kind"] == "protocol" and lab.stands["dump"].alive, area="tool", cause="bad-value", call={"tool": "нет_такого_инструмента", "args": {}}, expected="ошибка протокола", actual=raw["text"])
 
 
@@ -421,10 +427,12 @@ def snippets(lab: Lab) -> None:
     lab.add("snippet.range", "Строки считаются от начала кода", bool(f) and f[0]["range"]["start_line"] == 1, cause="position-wrong", call=a, expected="находка во второй строке (1 от нуля)", **kw)
     a = lab.call("dump", "diagnostics snippet", {"code": "Если А Тогда"})
     lab.add("snippet.parse", "Незакрытое условие — ParseError", "ParseError" in codes(a), cause="rule-lost", call=a, expected="ParseError", **kw)
-    before = lab.call("dump", "diagnostics file", {"path": "CommonModules/ОбщегоНазначения/Ext/Module.bsl", "root_id": ""}, again=True).norm()
+    file = lambda: lab.call("dump", "diagnostics file", {"path": "CommonModules/ОбщегоНазначения/Ext/Module.bsl", "root_id": ""}, again=True).result  # noqa: E731
+    before = file()
     lab.call("dump", "diagnostics snippet", {"code": "Процедура Временная() Экспорт\nКонецПроцедуры", "path": "CommonModules/ОбщегоНазначения/Ext/Module.bsl", "root_id": ""}, again=True)
-    after = lab.call("dump", "diagnostics file", {"path": "CommonModules/ОбщегоНазначения/Ext/Module.bsl", "root_id": ""}, again=True).norm()
-    lab.add("snippet.isolated", "snippet не меняет ответы о файле", before == after, cause="snippet-wrapper", expected="ответ file прежний", actual=after[:600], **kw)
+    after = file()
+    same = all(before.get(k) == after.get(k) for k in ("error", "counts", "findings"))  # прочее - о самом ответе: у нового поля вроде времени работы значения будут разными
+    lab.add("snippet.isolated", "snippet не меняет ответы о файле", same, cause="snippet-wrapper", expected="ответ file прежний", actual=json.dumps(after, ensure_ascii=False)[:600], **kw)
 
 
 def told_line(text: str) -> int | None:
@@ -473,7 +481,7 @@ def live(lab: Lab) -> None:
     lab.add("live.messages", "Сообщения идут в порядке вывода", "Первое" in a.text and a.text.index("Первое") < a.text.index("Второе"), tool="execute run", table="1С: execute", cause="live-contract", call=a, expected="Первое, затем Второе")
     a = lab.call("live", "execute eval", {"code": "Неопределено", **ok})
     lab.add("live.undefined", "Неопределено показано словом", "Результат: Неопределено" in a.text, tool="execute eval", table="1С: eval", sev="minor", cause="undefined-blank", call=a, expected="Результат: Неопределено")
-    for cid, args, want, words in (("level", {"level": "Критично"}, "отказ со списком уровней", ("level", "уров")), ("date", {"date_from": "вчера"}, "отказ: дата в формате ISO", ("date_from", "ISO", "дат"))):
+    for cid, args, want, words in (("level", {"level": NO_LEVEL}, "отказ со списком уровней", ("level", "уров")), ("date", {"date_from": "вчера"}, "отказ: дата в формате ISO", ("date_from", "ISO", "дат"))):
         a = lab.call("live", "event_log", {**args, **ok})
         lab.add(f"live.log_{cid}", f"Непонятный отбор {next(iter(args))} отклонён", a.refuses(*words), tool="event_log", param=next(iter(args)), area="contract", table="1С: event-log", cause="log-filter", call=a, expected=want)
     a = lab.call("live", "event_log", {"date_to": "2026-07-05", **ok})
@@ -565,9 +573,10 @@ def odd(lab: Lab) -> None:
         lab.add(f"layout.{name}.столбцы", f"Модуль {name}: место метода указывает на его имя", [(p.get("start_character"), p.get("end_character")) for p in place] == [(8, 8 + len(method))], tool="symbol_info", table="Модули BSL", sev="minor", cause="bom-signature", call=a,
                 expected=f"символы 8-{8 + len(method)} строки 0", actual=json.dumps(place, ensure_ascii=False))
     p = "CommonModules/Кодировка1251/Ext/Module.bsl"
+    read = "МетодВ1251" in lab.call("odd", "outline", {"path": p, "root_id": ""}).text  # 0.4.10 читает только UTF-8
     for unit, args in (("outline", {"path": p, "root_id": ""}), ("diagnostics file", {"path": p, "root_id": ""}), ("symbol_info", {"symbol": "Кодировка1251.МетодВ1251"}), ("references", {"symbol": "Кодировка1251.МетодВ1251"}), ("graph callers", {"id": "method/common/Кодировка1251/МетодВ1251"}), ("search search_code", {"query": "МетодВ1251"})):
         a = lab.call("odd", unit, args)
-        lab.add(f"layout.cp1251.{unit}", f"{unit}: сказано, что часть файлов не прочитана", "unreadable" in a.full(), tool=unit, table="Модули BSL" if unit != "search search_code" else S, cause="unreadable-silent", call=a, expected="причина unreadable_files в completeness")
+        lab.add(f"layout.cp1251.{unit}", f"{unit}: сказано, что часть файлов не прочитана", "unreadable" in a.full() or read and a.ok and not a.soft and ("findings" in a.result or "МетодВ1251" in a.text), tool=unit, table="Модули BSL" if unit != "search search_code" else S, cause="unreadable-silent", call=a, expected="причина unreadable_files в completeness или ответ по самому модулю")
     if lab.has("source_pause"):  # последней: во время паузы ответы этого стенда ждут
         kw: dict[str, Any] = {"tool": "source_pause", "area": "param", "cause": "param-no-effect"}
         on, off = lab.call("odd", "source_pause", {"action": "pause", "seconds": 600}), lab.call("odd", "source_pause", {"action": "resume"})

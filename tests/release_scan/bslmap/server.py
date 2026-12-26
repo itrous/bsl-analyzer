@@ -165,7 +165,39 @@ class Server:
     def call(self, tool: str, args: Any = None, timeout: float = 30) -> dict[str, Any]:
         t = time.monotonic()
         r = self.request("tools/call", {"name": tool, **({"arguments": args} if args is not None else {})}, timeout)
-        ms = round((time.monotonic() - t) * 1000)
+        return self.said(r, round((time.monotonic() - t) * 1000))
+
+    def burst(self, calls: list[tuple[str, Any]], timeout: float = 60) -> list[dict[str, Any]]:
+        """Вызовы уходят все сразу, не дожидаясь ответов, а ответы приходят в любом порядке."""
+        with self.lock:
+            first, got, end, lost = self.n + 1, {}, min(time.monotonic() + timeout, Server.until), {"timeout": timeout}
+            self.n += len(calls)
+            mine = range(first, self.n + 1)
+            msgs = [{"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": {"name": tool, "arguments": args}} for i, (tool, args) in zip(mine, calls)]
+            threading.Thread(target=lambda: [self.send(x) for x in msgs], daemon=True).start()
+            while len(got) < len(calls) and time.monotonic() < end:
+                try:
+                    r = self.inbox.get(timeout=max(0.01, end - time.monotonic()))
+                except queue.Empty:
+                    break
+                if r is None:
+                    self.inbox.put(None)
+                    lost = {"dead": self.proc.poll()}
+                    break
+                if r.get("id") in mine:
+                    got[r["id"]] = r
+            if len(got) == len(calls):
+                self.late = 0
+            elif "timeout" in lost:
+                self.late += 1
+                over = time.monotonic() > Server.until
+                if (self.late > 1 or over) and self.alive:
+                    self.halt("время прогона вышло, сервер отвечает слишком долго" if over else "сервер дважды подряд не ответил")
+            return [self.said(got.get(i, lost), 0) for i in mine]
+
+    @staticmethod
+    def said(r: dict, ms: int) -> dict[str, Any]:
+        """Сообщение протокола → вид ответа, текст и structuredContent."""
         if "result" in r:
             x = r["result"]
             return {"kind": "refusal" if x.get("isError") else "ok", "text": "\n".join(c.get("text", "") for c in x.get("content", [])), "sc": x.get("structuredContent"), "ms": ms}

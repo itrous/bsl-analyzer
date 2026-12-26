@@ -396,7 +396,10 @@ pub fn apply_extension_merge<'db>(
         let mut w_base_sensitive =
             safe_collect("merge:weaving_base_sensitive", || collect_base_sensitive(&w_ctx));
         w_base_sensitive.retain(|d| {
-            if d.code == DiagnosticCode::IncorrectUseLikeInQuery {
+            if matches!(
+                d.code,
+                DiagnosticCode::IncorrectUseLikeInQuery | DiagnosticCode::SelfAssign
+            ) {
                 !effective::range_inside_any(d.range, &spliced_cav_bodies)
             } else {
                 !effective::range_inside_any(d.range, &cav_bodies)
@@ -528,6 +531,11 @@ fn collect_base_sensitive(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
             ctx,
             handlers::type_name_compared_as_text::check_body,
         ));
+    }
+    // A type comment `// см. Функция` in an extension body can reference a function defined only
+    // in the paired base module.
+    if !ctx.is_disabled_with_metadata(DiagnosticCode::SelfAssign) {
+        result.extend(body::for_each_body_context(ctx, handlers::self_assign::check_body));
     }
     result.extend(handlers::incorrect_use_like_in_query::check(ctx));
     result

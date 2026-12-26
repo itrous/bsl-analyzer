@@ -50,21 +50,22 @@ struct AdvisoryOwner(Option<AdvisorySlot>);
 
 impl AdvisoryOwner {
     fn refresh(&self, graph: &GraphState, stop: &OwnerStop) {
-        let Ok(_disk_read) = graph.disk_gate.try_read() else { return };
         let Some((root, slot)) = self.0.as_ref() else { return };
-        let project = match crate::project::at(root) {
-            Ok(project) => project,
-            Err(error) => {
+        let project = match crate::project::verify_project_with_grace(
+            root,
+            graph.cache(),
+            Some(stop),
+            Some(&graph.disk_gate),
+        ) {
+            crate::project::ScopeVerification::Valid(project) => project,
+            crate::project::ScopeVerification::Deferred
+            | crate::project::ScopeVerification::Stopped => return,
+            crate::project::ScopeVerification::Mismatch { reason: error, .. } => {
                 tracing::error!(%error, "workspace cache scope changed before advisory refresh");
                 stop.stop_for_scope_change();
                 return;
             }
         };
-        if let Some(error) = graph.cache().and_then(|cache| cache.verify_project(&project).err()) {
-            tracing::error!(%error, "workspace cache scope changed before advisory refresh");
-            stop.stop_for_scope_change();
-            return;
-        }
         let notice = crate::state::standalone_notice_of(&project);
         *slot.lock().unwrap_or_else(|poison| poison.into_inner()) =
             StandaloneNotice::tracked(notice);

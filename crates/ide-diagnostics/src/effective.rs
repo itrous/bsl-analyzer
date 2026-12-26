@@ -35,6 +35,19 @@ pub(crate) fn remap_inserted(diags: Vec<Diagnostic>, segments: &[Segment]) -> Ve
             let start = seg.ext.start() + offset;
             let len: TextSize = diag.range.len();
             diag.range = TextRange::at(start, len);
+            // Remap fix edits into extension coordinates too; drop a fix if any edit escapes the
+            // inserted segment so a quick fix can never edit outside `#Вставка`.
+            for fix in &mut diag.fixes {
+                if fix.edits.iter().all(|edit| seg.effective.contains_range(edit.range)) {
+                    for edit in &mut fix.edits {
+                        let edit_offset = edit.range.start() - seg.effective.start();
+                        edit.range = TextRange::at(seg.ext.start() + edit_offset, edit.range.len());
+                    }
+                } else {
+                    fix.edits.clear();
+                }
+            }
+            diag.fixes.retain(|fix| !fix.edits.is_empty());
             Some(diag)
         })
         .collect()
@@ -119,5 +132,29 @@ mod tests {
         // segment → dropped.
         let kept = remap_inserted(vec![diag(r(95, 105))], &segments);
         assert!(kept.is_empty(), "boundary-spanning diagnostics are dropped");
+    }
+
+    #[test]
+    fn remap_inserted_shifts_fix_edits_and_drops_escaping_fixes() {
+        let segments = vec![
+            Segment { effective: r(0, 100), ext: r(0, 40), origin: Origin::Copied },
+            Segment { effective: r(100, 120), ext: r(40, 60), origin: Origin::Inserted },
+        ];
+        let mut d = diag(r(104, 110));
+        d.fixes = vec![
+            crate::Fix::manual(
+                "inside",
+                vec![crate::TextEdit { range: r(102, 112), new_text: String::new() }],
+            ),
+            crate::Fix::manual(
+                "escaping",
+                vec![crate::TextEdit { range: r(98, 112), new_text: String::new() }],
+            ),
+        ];
+        let kept = remap_inserted(vec![d], &segments);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].fixes.len(), 1);
+        assert_eq!(kept[0].fixes[0].label, "inside");
+        assert_eq!(kept[0].fixes[0].edits[0].range, r(42, 52));
     }
 }

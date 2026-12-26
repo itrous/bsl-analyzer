@@ -1687,17 +1687,20 @@ impl GraphState {
 
     /// Revalidate the immutable namespace before an on-disk graph preparation or publication.
     pub(crate) fn validate_workspace_scope(&self) -> bool {
-        let Ok(_disk_read) = self.disk_gate.try_read() else { return true };
         let (Some(root), Some(cache)) = (self.workspace_root.as_deref(), self.cache.as_ref())
         else {
             return true;
         };
-        let validation = crate::project::at(root)
-            .map_err(|error| error.to_string())
-            .and_then(|project| cache.verify_project(&project).map_err(|error| error.to_string()));
-        match validation {
-            Ok(()) => true,
-            Err(error) => {
+        match crate::project::verify_project_with_grace(
+            root,
+            Some(cache),
+            Some(&self.stop),
+            Some(&self.disk_gate),
+        ) {
+            crate::project::ScopeVerification::Valid(_)
+            | crate::project::ScopeVerification::Deferred => true,
+            crate::project::ScopeVerification::Stopped => false,
+            crate::project::ScopeVerification::Mismatch { reason: error, .. } => {
                 tracing::error!(%error, "workspace cache scope changed before graph publication");
                 self.stop.stop_for_scope_change();
                 if let Some(stop) = &self.scope_transport_stop {

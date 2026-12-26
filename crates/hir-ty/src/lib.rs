@@ -80,6 +80,7 @@ pub use infer::{
     ImplicitLocalInfo, InferOwnerResult, InferenceContext, InferenceDiagnostic, InferenceResult,
     ModuleCodeInferenceResult, RefPresentationCause, UninitializedPath, UnresolvedMethodKind,
 };
+pub use lower::type_string::comment_declares_a_type;
 pub use lower::TyLoweringContext;
 pub use manager_lookup::{lookup_manager_field, ManagerMemberInfo};
 pub use method_environment::{

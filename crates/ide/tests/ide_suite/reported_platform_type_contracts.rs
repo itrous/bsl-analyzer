@@ -73,6 +73,30 @@ fn configuration_and_reference_metadata_are_accepted_by_access_right() {
 }
 
 #[test]
+fn write_log_event_takes_a_reference_as_its_data_and_no_object_or_collection() {
+    let source = r#"&НаСервере
+Процедура Записать()
+    Ссылка = Справочники.Справочник1.ПустаяСсылка();
+    ЗаписьЖурналаРегистрации("Событие", УровеньЖурналаРегистрации.Ошибка, Ссылка.Метаданные(), Ссылка);
+    WriteLogEvent("Event", EventLogLevel.Error, , Документы.Документ1.ПустаяСсылка());
+    ЗаписьЖурналаРегистрации("Событие", УровеньЖурналаРегистрации.Ошибка, 42, Ссылка);
+    ЗаписьЖурналаРегистрации("Событие", УровеньЖурналаРегистрации.Ошибка, , Новый Массив);
+    ЗаписьЖурналаРегистрации("Событие", УровеньЖурналаРегистрации.Ошибка, , Справочники.Справочник1.СоздатьЭлемент());
+    ЗаписьЖурналаРегистрации("Событие", УровеньЖурналаРегистрации.Ошибка, , Новый(Тип("РегистрСведенийКлючЗаписи.РегистрСведений1")));
+КонецПроцедуры"#;
+    let (db, file) = setup(source);
+    let lines: Vec<usize> = reports(&db, file, DiagnosticCode::TypeMismatch)
+        .iter()
+        .map(|found| source[..usize::from(found.range.start())].lines().count())
+        .collect();
+    assert_eq!(
+        lines,
+        [6, 7, 8, 9],
+        "the number given as metadata, the array, the object and the register record key"
+    );
+}
+
+#[test]
 fn access_right_keeps_non_metadata_arguments_incompatible() {
     let source = "Процедура Проверить()\nПравоДоступа(\"Вывод\", 42);\nAccessRight(\"Output\", \"Metadata\");\nКонецПроцедуры";
     let (db, file) = setup(source);
