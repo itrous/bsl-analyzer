@@ -18,9 +18,9 @@ import urllib.request
 import zlib
 from pathlib import Path
 
+from .server import crashed
+
 REPO = "https://github.com/itrous/bsl-analyzer"
-# Из исходников нужны только сервер MCP, клиент 1С, расширение и документация.
-PARTS = ("crates/mcp-server/", "crates/onec-client/", "extension/", "docs/mcp/", "Cargo.toml")
 
 
 class Unavailable(Exception):
@@ -128,11 +128,16 @@ def get(version: str, cache: Path) -> tuple[Path, Path]:
     return binary, source
 
 
-def binary_version(binary: Path) -> str:
+def binary_version_info(binary: Path) -> tuple[str, bool]:
+    """(строка версии или ошибки, упала/зависла ли команда --version)."""
     try:
         r = subprocess.run([str(binary), "--version"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.TimeoutExpired) as exc:
-        return f"программа не запускается: {exc}"
+        return f"программа не запускается: {exc}", True
     if r.returncode:
-        return f"--version завершилась с кодом {r.returncode}: {(r.stderr or r.stdout).strip()[-300:]}"
-    return (r.stdout or r.stderr).strip().replace("version ", "")
+        return f"--version завершилась с кодом {r.returncode}: {(r.stderr or r.stdout).strip()[-300:]}", crashed(r.returncode)
+    return (r.stdout or r.stderr).strip().replace("version ", ""), False
+
+
+def binary_version(binary: Path) -> str:
+    return binary_version_info(binary)[0]

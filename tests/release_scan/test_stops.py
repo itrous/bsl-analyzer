@@ -26,7 +26,7 @@ from unittest import mock
 import scan
 from bslmap import checks, debugger, fake1c, http_checks, index_checks, lsp, model as m, release, report, rows, rules, units
 from bslmap.bsltext import methods
-from bslmap.effects import BASE, EFFECTS, PRICE
+from bslmap.effects import BASE, EFFECTS, PRICE, cut
 from bslmap.lab import Answer, Lab, fields, panicked
 from bslmap.server import Down, Server, clean_env
 
@@ -1168,7 +1168,7 @@ class Processes(unittest.TestCase):
                 self.assertTrue(low <= time.monotonic() - begin < high)
 
     def test_cancelled(self) -> None:
-        with mock.patch.object(Server, "until", 0), mock.patch.object(Server, "cancelled", False):
+        with mock.patch.object(Server, "until", float("inf")), mock.patch.object(Server, "cancelled", False):
             with Server(Path(sys.executable), self.program(self.ANSWER), self.ws / "home") as sv:
                 Server.cancel()
                 sv.proc.wait(5)
@@ -1379,6 +1379,118 @@ class PreviousRelease(unittest.TestCase):
     def test_wrong_checksum_is_unavailable(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(release, "checksums", return_value={release.asset(): "0"}), mock.patch.object(release, "fetch", return_value=b"x"), mock.patch("builtins.print"):
             self.assertRaisesRegex(release.Unavailable, "SHA-256", release.get, "1.0.0", Path(tmp))
+
+
+class ScannerContracts(unittest.TestCase):
+    def test_query_validate_fault_requires_platform_error(self) -> None:
+        lab = Lab(None, [])
+        lab.stands["faults"] = mock.Mock(alive=True)
+        lab.call = lambda s, u, args: Answer(s, u, args, {"kind": "ok", "text": "HTTP 500: проверка успешна", "sc": {"results": [{"backend": "platform", "valid": True}]}, "ms": 1}, [])  # type: ignore[method-assign]
+        checks.faults(lab)
+        self.assertEqual({c["id"]: c["status"] for c in lab.checks}["fault.e500.query validate"], "fail")
+
+    def test_removed_actions_are_not_resurrected(self) -> None:
+        make = lambda xs: units.params_of({"name": "query", "inputSchema": {"properties": {"action": {"type": "string", "enum": xs}, "query": {"type": "string"}}, "required": ["action"]}})  # noqa: E731
+        self.assertNotIn("query execute", make(["validate", "schema"]))
+        self.assertEqual(set(units.params_of({"name": "search", "inputSchema": {"oneOf": [{"properties": {"action": {"const": "status"}}}]}})), {"search status"})
+        self.assertIn("execute run", units.params_of({"name": "execute", "inputSchema": {"properties": {"action": {"type": "string", "description": "check | run | eval."}}}}))
+
+    def test_protocol_error_is_not_valid_effect_or_deletion(self) -> None:
+        e = next(e for e in EFFECTS if (e.tool, e.param) == ("graph callers", "edge_kinds"))
+        bad = Answer("dump", e.tool, {}, {"kind": "protocol", "text": "internal error", "sc": None, "ms": 0}, [])
+        good = Answer("dump", e.tool, {}, {"kind": "ok", "text": "", "sc": {"result": {"edges": [{"kind": "call"}]}}, "ms": 0}, [])
+        self.assertFalse(e.test(bad, good))
+        self.assertFalse(cut(bad, good))
+        self.assertFalse(index_checks.seen(bad, '!"status": "ok"'))
+
+    def test_shape_keeps_volatile_keys_and_valid_status(self) -> None:
+        a = Answer("dump", "search search_code", {}, {"kind": "ok", "text": "", "sc": {"hits": [], "schema_version": "10"}, "ms": 0}, [])
+        self.assertIn("schema_version", a.shape() or [])
+        chk = Answer("live", "execute check", {}, {"kind": "ok", "text": "BSL check: Valid.", "sc": {"status": "valid", "valid": True, "contexts_checked": ["server"]}, "ms": 0}, [])
+        self.assertIn("contexts_checked", chk.shape() or [])
+
+    def test_live_object_key_order_and_event_log_column_order(self) -> None:
+        log = {"mode": "ok", "path": "/metadata-structure", "body": {"meta_type": "Справочники", "name": "Договоры"}}
+        obj = fake1c.reply(log["path"], log["body"])[1]
+        obj["Реквизиты"] = [dict(reversed(list(r.items()))) for r in obj["Реквизиты"]]
+        self.assertEqual(ExtraRows().wrong("metadata object", {}, {"object": obj}, [log]), [])
+        elog = {"mode": "ok", "path": "/event-log", "body": {"limit": 100}}
+        d = fake1c.reply(elog["path"], elog["body"])[1]
+        d.update(returned=len(d["rows"]), columns=list(reversed(d["columns"])))
+        self.assertTrue(ExtraRows().wrong("event_log", {}, d, [elog]))
+
+    def test_rules_good_example_refusal_and_jsonl_framing(self) -> None:
+        lab, sv = Lab(None, []), mock.Mock()
+        sv.call.side_effect = [{"kind": "ok", "text": "", "sc": {"findings": [{"code": "R"}]}, "ms": 0}, {"kind": "refusal", "text": "err", "sc": None, "ms": 0}, {"kind": "ok", "text": "", "sc": {"entries": [{"code": "R"}]}, "ms": 0}]
+        lab.start = lambda *a: lab.stands.update(rules=sv) or lab.locks.update(rules=threading.Lock()) or sv  # type: ignore[method-assign]
+        out = mock.Mock(stdout='{"rules": [{"code": "R", "description": "<p>Неправильно:</p><pre><code>А</code></pre><p>Правильно:</p><pre><code>Б</code></pre>"}]}', stderr="", returncode=0)
+        with tempfile.TemporaryDirectory() as ws, mock.patch.object(rules, "cli", return_value=out), mock.patch.object(rules, "ready"), mock.patch.object(rules.stands, "project"), mock.patch.object(rules.stands, "workspace"):
+            rules.run(lab, Path("app"), Path(ws))
+        self.assertEqual({c["id"]: c["status"] for c in lab.checks}["rule.R.верный"], "fail")
+        lab2 = Lab(None, [])
+        lab2.call = lambda *a, **kw: Answer("dump", "diagnostics file", {}, {"kind": "ok", "text": "", "sc": {"findings": [], "aggregates": []}, "ms": 0}, [])  # type: ignore[method-assign]
+        only_files = "\n".join(json.dumps({"type": "file", "path": p, "diagnostics": []}) for p in m.dump_files() if p.endswith(".bsl"))
+        calls = iter([mock.Mock(stdout="{}", stderr="", returncode=0), mock.Mock(stdout=only_files, stderr="", returncode=0)])
+        with tempfile.TemporaryDirectory() as ws, mock.patch.object(rules, "cli", side_effect=lambda *a, **kw: next(calls, mock.Mock(stdout="", stderr="", returncode=0))), mock.patch.object(rules.subprocess, "Popen") as popen:
+            popen.return_value = mock.Mock(stdout=mock.Mock(), stderr=mock.Mock(read=lambda: b""), wait=lambda: 0)
+            rules.commands(lab2, Path("app"), Path(ws))
+        self.assertEqual({c["id"]: c["status"] for c in lab2.checks}["cli.jsonl"], "fail")
+
+    def test_refusal_names_runs_after_late_calls_and_concurrent_call_is_cached(self) -> None:
+        lab, sv = Lab(None, []), mock.Mock()
+        sv.call.return_value = {"kind": "ok", "text": "", "sc": {}, "ms": 1}
+        lab.stands["dump"], lock = sv, threading.Lock()
+        lab.locks["dump"] = lock
+        lock.acquire()
+        got: list[Answer] = []
+        ts = [threading.Thread(target=lambda: got.append(lab.call("dump", "metadata object", {"object_type": "Перечисление"}))) for _ in range(2)]
+        for t in ts:
+            t.start()
+        time.sleep(0.05)
+        lock.release()
+        for t in ts:
+            t.join()
+        self.assertEqual(sv.call.call_count, 1)
+        self.assertIs(got[0], got[1])
+        lab.calls["late"] = Answer("live", "event_log", {}, {"kind": "refusal", "text": "use get_old_tool", "sc": None, "ms": 0}, [])
+        checks.unchecked(lab)
+        self.assertEqual({c["id"]: c["status"] for c in lab.checks}["refusal.names"], "fail")
+
+    def test_summary_lists_regressed_id_and_invalid_baseline_json_fails(self) -> None:
+        old, new = rep("1.0.0", check("t.tz.effect", tool="t")), rep("1.1.0", check("t.tz.effect", "fail", tool="t"))
+        diff = report.compare(new, old)
+        scan.stops(new, old, diff, [])
+        self.assertIn("t.tz.effect", report.summary(new, diff))
+        with tempfile.TemporaryDirectory() as ws:
+            bad = Path(ws) / "empty.json"
+            bad.write_text("{}", encoding="utf-8")
+            self.assertRaises(SystemExit, scan.previous, argparse.Namespace(baseline=str(bad), binary=None, publish=False), "")
+
+    def test_version_crash_stops_without_baseline_and_lsp_folds_comments(self) -> None:
+        with mock.patch.object(release.subprocess, "run", return_value=mock.Mock(stdout="", stderr="panicked", returncode=101)):
+            line, crashed_flag = release.binary_version_info(Path("app"))
+        self.assertTrue(crashed_flag)
+        r = rep("1.1.0", check("cli.version", "fail", actual=line, crash=True))
+        self.assertEqual(outcome(None, r, rep("1.1.0", check("cli.version")), keys=("--baseline", "no"))[0], 2)
+        self.assertEqual(lsp.folds("Код\n// конец"), [])
+        self.assertEqual(lsp.folds("// а\n// б"), [(0, 1)])
+        self.assertEqual(lsp.folds("// а\n// б\nКод\n// в"), [(0, 1)])
+
+    def test_initialize_error_and_stdin_write_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as ws:
+            p = Path(ws) / "init_err.py"
+            p.write_text("import json,sys\nfor line in sys.stdin:\n m=json.loads(line)\n if 'id' in m: print(json.dumps({'id':m['id'],'error':{'code':-32603,'message':'no'}}),flush=True)\n", encoding="utf-8")
+            self.assertRaises(Down, Server, Path(sys.executable), [str(p)], Path(ws) / "h1")
+            p2 = Path(ws) / "hang_stdin.py"
+            p2.write_text("import json,sys,time\nm=json.loads(sys.stdin.readline());print(json.dumps({'id':m['id'],'result':{}}),flush=True);time.sleep(5)\n", encoding="utf-8")
+            sv = Server(Path(sys.executable), [str(p2)], Path(ws) / "h2")
+            try:
+                t0 = time.monotonic()
+                res = sv.call("diagnostics", {"action": "snippet", "code": "a" * 1048576}, 0.25)
+                self.assertEqual(res["kind"], "timeout")
+                self.assertLess(time.monotonic() - t0, 2.0)
+            finally:
+                sv.close()
 
 
 if __name__ == "__main__":

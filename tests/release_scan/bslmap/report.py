@@ -42,7 +42,7 @@ def blind(c: dict[str, Any]) -> bool:
     return c["cause"] == "scanner"
 
 
-def build(lab: Lab, static: dict[str, Any], ws: Path, version: str, version_line: str, seconds: float) -> dict[str, Any]:
+def build(lab: Lab, static: dict[str, Any], version: str, version_line: str, seconds: float) -> dict[str, Any]:
     seen: dict[str, int] = {}
     for c in lab.checks:
         n = seen[c["id"]] = seen.get(c["id"], 0) + 1
@@ -62,10 +62,7 @@ def default_at(c: dict[str, Any], static: dict[str, Any]) -> str | None:
     t = static.get("tools", {}).get(c.get("tool") or "")
     if t:
         p = t["params"].get(c.get("param") or "", {})
-        return p.get("at") or p.get("declared") or f"{t['handler']['file']}:{t['handler']['line']}"
-    t = static.get("tables", {}).get(c.get("table") or "")
-    if t and t["writers"]:
-        return f"{t['writers'][0]['file']}:{t['writers'][0]['line']}"
+        return p.get("at") or f"{t['handler']['file']}:{t['handler']['line']}"
     return None
 
 
@@ -143,7 +140,7 @@ def confirm(rep: dict[str, Any], again: dict[str, Any], old: dict[str, Any] | No
 def crashed(rep: dict[str, Any], again: dict[str, Any]) -> None:
     """Падение сервера повтором не снимается: переносим его в rep из другого прогона."""
     mine = {c["id"] for c in rep["checks"] if c["status"] == "fail"}
-    bad = {c["id"]: {**c, "note": "Случилось в одном из двух прогонов."} for c in again["checks"] if c["id"] in SERVER and c["status"] == "fail" and c["id"] not in mine}
+    bad = {c["id"]: {**c, "note": "Случилось в одном из двух прогонов."} for c in again["checks"] if (c["id"] in SERVER or c["id"] == "cli.version" and c.get("crash")) and c["status"] == "fail" and c["id"] not in mine}
     rep["checks"] = sorted([c for c in rep["checks"] if c["id"] not in bad] + list(bad.values()), key=lambda c: c["id"])
 
 
@@ -282,10 +279,10 @@ def summary(rep: dict[str, Any], diff: dict[str, Any] | None) -> str:
     for i in verdict["down"]:
         lines.append(f"  сервер упал  {by[i]['title']}. {by[i].get('note', '')}".rstrip())
         lines += [f"    {x}" for x in by[i].get("actual", "")[-600:].splitlines()[-8:]]
-    other = [(i, why) for i, why in verdict["stops"].items() if not diff or i not in diff["regressed"]]
-    if other:
-        lines.append(f"Кроме того, выпуск останавливают: {len(other)}. Если изменение намеренное, впишите id в accepted_changes.json.")
-        lines += [f"  {i}: {why}" for i, why in other[:20]] + ([f"  и ещё {len(other) - 20}, все в report.json"] if len(other) > 20 else [])
+    stop_list = list(verdict["stops"].items())
+    if stop_list:
+        lines.append(f"Выпуск останавливают: {len(stop_list)}. Если изменение намеренное, впишите id в accepted_changes.json.")
+        lines += [f"  {i}: {why}" for i, why in stop_list[:20]] + ([f"  и ещё {len(stop_list) - 20}, все в report.json"] if len(stop_list) > 20 else [])
     lines += [f"Принято намеренно  {i}: {why}" for i, why in verdict["accepted"].items()]
     flaky = [f"{i} ({what})" for i, what in rep.get("unstable", {}).items()] + [c["id"] for c in rep["checks"] if c.get("flaky")]
     if flaky:
@@ -345,8 +342,7 @@ def drafts(rep: dict[str, Any], diff: dict[str, Any] | None, out: Path) -> list[
 def html(rep: dict[str, Any], diff: dict[str, Any] | None, out: Path) -> None:
     data = {k: rep[k] for k in ("version", "version_line", "platform", "date", "seconds", "calls", "schema", "checks")}
     st = rep["static"]
-    data["static"] = {"tools": {n: {k: t[k] for k in ("origin", "handler", "chain", "tables", "params", "tests", "ext_tests", "docs")} for n, t in st.get("tools", {}).items()},
-                      "tables": st.get("tables", {})}
+    data["static"] = {"tools": {n: {k: t[k] for k in ("handler", "chain", "tables", "params", "tests", "docs")} for n, t in st.get("tools", {}).items()}}
     data["stands"], data["faults"] = TITLES, FAULTS
     data["sources"], data["groups_of"], data["kinds"] = SOURCES, GROUPS, [[k.en, k.ru] for k in model.KINDS.values()]
     data["areas"], data["groups"], data["diff"], data["verdict"], data["unstable"] = AREAS, groups(rep, diff), diff, rep.get("verdict"), rep.get("unstable")

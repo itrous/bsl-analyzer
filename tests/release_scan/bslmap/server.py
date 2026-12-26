@@ -79,7 +79,11 @@ class Server:
         self.lock = threading.RLock()
         self.reader = threading.Thread(target=self._read, daemon=True)
         self.reader.start()
-        self.info = self.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "bsl-map", "version": "1"}}, start_timeout).get("result") or {}
+        init = self.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "bsl-map", "version": "1"}}, start_timeout)
+        if "result" not in init or not isinstance(init["result"], dict):
+            self.close()
+            raise Down(f"initialize не удался: {json.dumps(init, ensure_ascii=False)[:400]}")
+        self.info = init["result"]
         self.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
 
     def _read(self) -> None:
@@ -121,7 +125,17 @@ class Server:
                 return {"timeout": timeout}
             self.n += 1
             i = self.n
-            self.send({"jsonrpc": "2.0", "id": i, "method": method, **({"params": params} if params is not None else {})})
+            limit = min(timeout, max(Server.until - time.monotonic(), 1))
+            hung = threading.Event()
+            guard = threading.Timer(limit, lambda: (hung.set(), self.halt("запись запроса в stdin зависла")))
+            guard.start()
+            try:
+                self.send({"jsonrpc": "2.0", "id": i, "method": method, **({"params": params} if params is not None else {})})
+            finally:
+                guard.cancel()
+            if hung.is_set():
+                self.late += 1
+                return {"timeout": timeout}
             end = time.monotonic() + min(timeout, max(Server.until - time.monotonic(), 1))
             while True:
                 try:

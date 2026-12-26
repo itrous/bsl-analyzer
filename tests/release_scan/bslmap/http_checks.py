@@ -45,7 +45,8 @@ def run(lab: Lab, binary: Path, ws: Path) -> None:
                         raise TimeoutError(f"нет ответа за {limit:.0f} с")
                 return r.status, r.headers.get("Mcp-Session-Id"), data.decode("utf-8", "replace")
         except urllib.error.HTTPError as x:
-            return x.code, None, x.read(300).decode("utf-8", "replace")
+            with x:
+                return x.code, None, x.read(300).decode("utf-8", "replace")
         except (OSError, http.client.HTTPException) as x:  # второе - ответ оборван на середине
             why = getattr(x, "reason", x)
             return 0, None, f"{'нет ответа' if isinstance(why, (TimeoutError, socket.timeout)) else 'соединение разорвано'}: {x!r}"

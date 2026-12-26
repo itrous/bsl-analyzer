@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-from typing import Any
 
 ACTIONS = {
     "search": ["search_code", "find_docs", "search_docs", "list_platform", "status"], "graph": ["overview", "node", "source", "neighbors", "callers", "callees", "resolve", "schema", "status"],
@@ -83,7 +82,7 @@ def params_of(tool: dict) -> dict[str, dict]:
         req = [k for k in params if all(k in s["required"] for s in vs)]
         return {name: {"description": text, "params": params, "required": req}}
     out = {}
-    for act in ACTIONS[name] + [a for a in actions_in(tool) if a not in ACTIONS[name]]:
+    for act in dict.fromkeys(actions_in(tool)):
         own = next((s for s in vs if s["properties"].get("action", {}).get("const") == act), None)
         s = own or vs[0]
         params = {}
@@ -105,8 +104,15 @@ def named(text: str, actions: list[str]) -> list[str]:
 
 
 def actions_in(tool: dict) -> list[str]:
-    """Действия из описания параметра action или из вариантов схемы: так находятся новые."""
+    """Действия из схемы параметра action (oneOf/const, enum или описание): так видны и новые, и удалённые."""
     vs = variants(tool["inputSchema"])
     out = [s["properties"]["action"]["const"] for s in vs if "const" in s["properties"].get("action", {})]
-    text = tool["inputSchema"].get("properties", {}).get("action", {}).get("description") or ""
-    return out or re.findall(r"[a-z_]{4,}", re.sub(r"\([^)]*\)", "", text.split(".")[0]))
+    if out:
+        return out
+    defs = tool["inputSchema"].get("$defs", {})
+    act = plain(tool["inputSchema"].get("properties", {}).get("action", {}), defs)
+    if act.get("enum"):
+        return [v for v in act["enum"] if isinstance(v, str)]
+    first = re.sub(r"\([^)]*\)", "", (act.get("description") or "").split(".")[0])
+    found = [m[-1] for part in first.split("|") if (m := re.findall(r"\b[a-z][a-z0-9_]{2,}\b", part))] if "|" in first else re.findall(r"\b[a-z][a-z0-9_]{2,}\b", first)
+    return found or ACTIONS.get(tool["name"], [])

@@ -112,8 +112,8 @@ def folds(text: str) -> list[tuple[int, int]]:
             open_.append(i)
         elif word.startswith(("#конецобласти", "конецфункции", "конецпроцедуры")):
             out.append((open_.pop(), i))
-        elif word.startswith("//") and lines[i + 1].strip().startswith("//") and not lines[i - 1].strip().startswith("//"):
-            out.append((i, next(n for n in range(i, len(lines)) if not lines[n].strip().startswith("//")) - 1))
+        elif word.startswith("//") and i + 1 < len(lines) and lines[i + 1].strip().startswith("//") and (i == 0 or not lines[i - 1].strip().startswith("//")):
+            out.append((i, next((n for n in range(i, len(lines)) if not lines[n].strip().startswith("//")), len(lines)) - 1))
     return sorted(out)
 
 

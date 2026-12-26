@@ -18,7 +18,6 @@ TITLES = {
 }
 SRC = "src/cf"
 TOML = '[source]\nroot = "src/cf"\n'
-RULES_PROJECT = {"catalog": "Товары"}
 
 
 def project(root: Path, files: dict[str, str | bytes] | None = None, toml: str = TOML, more: dict[str, str | bytes] | None = None) -> Path:

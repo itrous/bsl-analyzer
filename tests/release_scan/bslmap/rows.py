@@ -246,9 +246,9 @@ class World:
             for o in kids(top, "object"):
                 self.link("role_reference", f"mdo/{kind}/{name}", "mdo/" + value(o, "name").replace(".", "/"))
         elif re.fullmatch(r"\w+/\w+\.xml", path) or kind == "Subsystem":
-            self.object(t, top[0], path)
+            self.object(t, top[0])
 
-    def object(self, t: Thing, x: ElementTree.Element, path: str) -> None:
+    def object(self, t: Thing, x: ElementTree.Element) -> None:
         t.uuid = x.get("uuid", "")
         t.synonyms |= {"": value(x, "Properties", "Synonym", "item", "content")}
         t.lengths = {n: f"Строка({value(x, 'Properties', p + 'Length')})" for n, p in (("Код", "Code"), ("Номер", "Number"), ("Наименование", "Description")) if value(x, "Properties", p + "Length") and value(x, "Properties", p + "Type") in ("", "String")}
@@ -568,10 +568,14 @@ def say(ok: Any, text: str) -> list[str]:
     return [] if ok else [text]
 
 
+def _key(x: Any) -> str:
+    return json.dumps(x, ensure_ascii=False, sort_keys=True) if isinstance(x, (dict, list)) else str(x)
+
+
 def equal(title: str, got: Iterable, want: Iterable, whole: bool = True, also: Iterable = ()) -> list[str]:
     """Полное сравнение списков. whole=False: ответ урезан, недостающее не считается. also: строки, которые могут быть, а могут и не быть."""
-    g, n = Counter(map(str, got)), Counter(map(str, want))
-    return [f"{title}: лишнее «{k}»" for k in g - n - Counter(map(str, also))] + ([f"{title}: нет «{k}»" for k in n - g] if whole else [])
+    g, n = Counter(map(_key, got)), Counter(map(_key, want))
+    return [f"{title}: лишнее «{k}»" for k in g - n - Counter(map(_key, also))] + ([f"{title}: нет «{k}»" for k in n - g] if whole else [])
 
 
 def tables(text: str) -> list[tuple[str, int | None, list[list[str]], list[str]]]:
@@ -1294,7 +1298,7 @@ def base(a: Answer, w: World) -> list[str]:
         return odds + say(fine, f"compilation_status {d.get('compilation_status')}, замечаний {len(d.get('issues') or [])}, а база ответила {sent.get('valid')}")
     whole = not (d.get("budget_exhausted") or d.get("budget_hint") or "вывод усеч" in a.text or "max_output_tokens" in a.args)
     if "rows" in sent and "rows" in d:
-        return equal("столбцы", d.get("columns") or [], sent["columns"]) + equal("записи", d["rows"], sent["rows"], whole) + say(d.get("returned") == len(d["rows"]) and d.get("total", 0) >= len(d["rows"]), f"returned {d.get('returned')}, total {d.get('total')}, а записей {len(d['rows'])}")
+        return say(d.get("columns") == sent["columns"], f"столбцы {d.get('columns')}, а база ответила {sent['columns']}") + equal("записи", d["rows"], sent["rows"], whole) + say(d.get("returned") == len(d["rows"]) and d.get("total", 0) >= len(d["rows"]), f"returned {d.get('returned')}, total {d.get('total')}, а записей {len(d['rows'])}")
     if "items" in sent:
         return equal("объекты", [{k: x.get(k) for k in ("name", "full_name", "synonym")} for x in d.get("items") or []], [{k: x[k] for k in ("name", "full_name", "synonym")} for x in sent["items"]], whole) + say(d.get("returned") == len(d.get("items") or []), f"returned {d.get('returned')}, а объектов {len(d.get('items') or [])}")
     if "Реквизиты" in sent:

@@ -164,7 +164,7 @@ def steps(lab: Lab, fake: FakeDebug, root: Path) -> None:
     effect("expression", "выражение ушло серверу, значение показано", b, "Сумма * 2 на уровне 0" in b.text, one(sent.get("evalExpr", ""), "expression") == "Сумма * 2", sent=sent.get("evalExpr", ""))
     long, _ = ask("eval", expression="ДлинноеЗначение")
     b, _ = ask("eval", expression="ДлинноеЗначение", max_output_tokens=100)
-    effect("max_output_tokens", "короче и с пометкой об усечении", b, cut(100)(b, long))
+    effect("max_output_tokens", "короче и с пометкой об усечении", b, cut(b, long))
     b, sent = ask("step", direction="out", target=CLIENT)
     body = sent.get("step", "")
     effect("direction", "серверу ушёл шаг StepOut", b, one(body, "action") == "StepOut", sent=body)

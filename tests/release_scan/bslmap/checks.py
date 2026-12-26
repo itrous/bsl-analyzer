@@ -69,14 +69,14 @@ def params(lab: Lab) -> None:
         a = lab.call(e.stand, e.tool, {**e.rest, e.param: fx.value(lab, e)}, keep=True)
         b = None if e.param in lab.required(e.tool) else lab.call(e.stand, e.tool, e.rest)
         try:
-            ok = bool(e.test(a, b))
+            ok = a.kind not in ("dead", "timeout") and (a.ok or e.allow_refusal) and bool(e.test(a, b))
         except Exception:  # noqa: BLE001 - ответ не той формы, что ожидалась
             ok = False
         lab.add(f"{e.tool}.{e.param}.effect", f"{e.param} действует", ok, tool=e.tool, param=e.param, area="param", sev=e.sev, cause="param-no-effect", call=a, expected=e.want)
 
 
 def unchecked(lab: Lab) -> None:
-    """Параметры из схемы, действие которых никто не проверил. Вызывается, когда остальные проверки закончены."""
+    """Общие проверки по итогам всех вызовов: непроверенные параметры и имена инструментов в отказах."""
     if lab.fallen:  # после падения не выполнилось почти всё: проверки параметров есть, до них не дошло
         return
     seen = {c["id"] for c in lab.checks}
@@ -86,6 +86,14 @@ def unchecked(lab: Lab) -> None:
             if f"{unit}.{p}.effect" not in seen:
                 note = abroad.get(unit, "добавьте строку в effects.py")
                 lab.add(f"{unit}.{p}.effect", f"{p}: проверки нет", None, tool=unit, param=p, area="param", cause="no-check", note=note)
+    names = set(lab.served) | {"status"}
+    stray: dict[str, Answer] = {}
+    for a in list(lab.calls.values()):
+        if a.kind in ("refusal", "protocol"):
+            for w in re.findall(r"\b(?:get|find|list|search|check|run)_[a-z_]+\b", a.text):
+                if w not in names and not any(w in acts for acts in ACTIONS.values()) and w not in str(lab.served):
+                    stray.setdefault(w, a)
+    lab.add("refusal.names", "Отказы советуют только существующие инструменты", not stray, cause="stale-name", tool=next(iter(stray.values())).tool if stray else None, call=next(iter(stray.values())) if stray else None, expected="имена из tools/list", actual="; ".join(f"{w}: {a.short(200)}" for w, a in stray.items()))
 
 
 # ─────────────────────────── отказы ─────────────────────────────────────────
@@ -121,7 +129,6 @@ def negative(lab: Lab) -> None:
     for unit, (stand, args, _) in BASE.items():
         if not lab.has(unit):
             continue
-        tool = UNITS[unit][0]
         if unit not in ("search status", "graph status", "metadata status", "diagnostics status"):
             a = lab.call(stand, unit, {**args, "проба_параметр": 1})
             lab.add(f"{unit}.unknown_param", "О лишнем параметре сказано", "проба_параметр" in a.text, tool=unit, area="param", cause="extra-param", call=a, expected="ошибка, где назван проба_параметр")
@@ -146,15 +153,6 @@ def negative(lab: Lab) -> None:
         lab.add(f"{tool}.no_arguments", "Вызов без arguments понятен", raw["kind"] in ("refusal", "protocol") and "action" in raw["text"], tool=next(u for u in UNITS if UNITS[u][0] == tool), area="param", cause="refusal-silent", call={"tool": tool, "args": None}, expected="отказ, где назван action", actual=raw["text"][:900])
     raw = lab.stands["dump"].call("нет_такого_инструмента", {})
     lab.add("server.unknown_tool", "Неизвестный инструмент: отказ, сервер жив", raw["kind"] == "protocol" and lab.stands["dump"].alive, area="tool", cause="bad-value", call={"tool": "нет_такого_инструмента", "args": {}}, expected="ошибка протокола", actual=raw["text"])
-    # отказы не должны посылать к несуществующим инструментам
-    names = set(lab.served) | {"status"}
-    stray: dict[str, Answer] = {}
-    for a in list(lab.calls.values()):
-        if a.kind in ("refusal", "protocol"):
-            for w in re.findall(r"\b(?:get|find|list|search|check|run)_[a-z_]+\b", a.text):
-                if w not in names and not any(w in acts for acts in ACTIONS.values()) and w not in str(lab.served):
-                    stray.setdefault(w, a)
-    lab.add("refusal.names", "Отказы советуют только существующие инструменты", not stray, cause="stale-name", tool=next(iter(stray.values())).tool if stray else None, call=next(iter(stray.values())) if stray else None, expected="имена из tools/list", actual="; ".join(f"{w}: {a.short(200)}" for w, a in stray.items()))
 
 
 # ─────────────────────────── метаданные ──────────────────────────────────────
@@ -500,7 +498,9 @@ def faults(lab: Lab) -> None:
             if mode == "slow" and unit != "execute run":
                 continue
             a = lab.call("faults", unit, {**args, "connection": mode})
-            refused = a.kind in ("refusal", "protocol") or (unit == "query validate" and "✗" in a.full() + "✗" and "принят платформой" not in a.text)
+            plat = next((r for r in (a.data.get("results") or ()) if isinstance(r, dict) and r.get("backend") == "platform"), None)
+            plat_err = bool(plat.get("error")) and plat.get("valid") is not True if plat is not None else ("проверка не выполнена" in a.text or "✗" in a.text) and "принят платформой" not in a.text
+            refused = a.kind in ("refusal", "protocol") or (unit == "query validate" and a.ok and plat_err)
             t = a.full()
             clear = {"e401": "401" in t, "e403": "403" in t, "e404": "404" in t, "e500": "500" in t, "slow": "timeout" in t or "unknown_execution_state" in t}.get(mode, "JSON" in t or "HTML" in t)
             advice = {"e401": ("парол", "password", "учётн", "учетн", "user_env"), "e403": ("прав", "роль", "role", "permission"), "e404": ("публик", "publish", "service"), "html": ("HTML", "адрес", "hs/")}.get(mode, ("",))

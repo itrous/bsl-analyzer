@@ -67,21 +67,23 @@ def run(lab: Lab, binary: Path, ws: Path) -> None:
         shown += any(BAD.search(label) for label, _ in pairs)
         lab.add(f"rule.{code}.есть", f"{code}: правило есть", True, area="rule", expected="правило в rules export")
 
-        def fires(text: str) -> tuple[bool, Any]:
+        def fires(text: str) -> tuple[bool, bool, Any]:
             a = lab.call("rules", "diagnostics snippet", {"code": text, "codes": [code], "min_severity": "hint"})
-            return bool(a.result.get("findings")), a
+            ok = a.ok and isinstance(a.result.get("findings"), list)
+            return ok, bool(a.result.get("findings")) if ok else False, a
         bad = [fires(c) for label, c in pairs if BAD.search(label)]
         good = [fires(c) for label, c in pairs if GOOD.search(label)]
         if not bad:
             lab.add(f"rule.{code}.пример", f"{code}: примера нет", None, cause="rule-lost", note="в описании правила нет примера «Неправильно»", **kw)
         else:
-            hit = any(f for f, _ in bad)
-            lab.add(f"rule.{code}.пример", f"{code}: срабатывает на своём примере", True if hit else None, cause="rule-lost", sev="major", call=bad[0][1], expected=f"находка {code} на примере «Неправильно» из описания правила", note="" if hit else "на отдельном фрагменте не срабатывает: возможно, нужны метаданные или форма", **kw)
-        wrong = [a for f, a in good if f]
+            hit = any(f for _, f, _ in bad)
+            answered = any(ok for ok, _, _ in bad)
+            lab.add(f"rule.{code}.пример", f"{code}: срабатывает на своём примере", True if hit else (False if not answered else None), cause="rule-lost", sev="major", call=bad[0][2], expected=f"находка {code} на примере «Неправильно» из описания правила", note="" if hit or not answered else "на отдельном фрагменте не срабатывает: возможно, нужны метаданные или форма", **kw)
+        wrong = [a for ok, f, a in good if not ok or f]
         if not good or code in NEEDS_OBJECTS:
             lab.add(f"rule.{code}.верный", f"{code}: примера нет", None, cause="rule-false", sev="minor", note="в описании правила нет подходящего примера «Правильно»", **kw)
         else:
-            lab.add(f"rule.{code}.верный", f"{code}: молчит на примере «Правильно»", not wrong, cause="snippet-wrapper" if code == "ConsecutiveEmptyLines" else "rule-false", sev="minor", call=(wrong or [good[0][1]])[0], expected="находок этого правила нет", **kw)
+            lab.add(f"rule.{code}.верный", f"{code}: молчит на примере «Правильно»", not wrong, cause="snippet-wrapper" if code == "ConsecutiveEmptyLines" else "rule-false", sev="minor", call=(wrong or [good[0][2]])[0], expected="находок этого правила нет", **kw)
     lab.add("rules.examples", "В описаниях правил есть примеры", shown * 2 > len(rules), tool="cli rules", area="rule", table="Правила диагностики", cause="cli", expected="пример «Неправильно» хотя бы у половины правил", actual=f"правил {len(rules)}, с примером {shown}")
     catalog = lab.call("rules", "diagnostics catalog", {})
     lab.add("rules.catalog", "catalog и rules export перечисляют одно и то же", named(catalog.data.get("entries", [])) == named(rules), tool="diagnostics catalog", area="rule", table="Правила диагностики", cause="cli", call=catalog, expected=f"{len(rules)} правил")
@@ -136,15 +138,19 @@ def commands(lab: Lab, binary: Path, ws: Path) -> None:
         lab.add("cli.contract.params", "contract и tools/list называют одни параметры", not odd, tool="cli contract", expected="одинаковые списки", actual=json.dumps(odd, ensure_ascii=False), **{**kw, "cause": "contract-differs"})
     r = cli(binary, ["analyze", "-s", str(root), "--format=jsonl"], home)
     found: dict[str, Counter] = {}
-    broken, events = "", []
+    broken, events, kinds = "", [], []
     try:
         for line in r.stdout.splitlines():
             e = json.loads(line)
-            if e.get("type") == "file":
+            kind = e.get("type")
+            kinds.append(kind)
+            if kind == "file":
                 rel = module(e["path"])
                 events += [rel, *(f"{rel}: {json.dumps(d, ensure_ascii=False, sort_keys=True)}" for d in e["diagnostics"])]
                 found[rel] = Counter((d["code"], d.get("start_line")) for d in e["diagnostics"])
-    except (ValueError, KeyError) as x:
+        if not (len(kinds) >= 2 and kinds[0] == "start" and kinds[-1] == "done" and all(k == "file" for k in kinds[1:-1])):
+            broken = f"порядок событий: {kinds[:4]} … {kinds[-2:]}"
+    except (ValueError, KeyError, TypeError, AttributeError) as x:
         broken = repr(x)
     lab.add("cli.jsonl", "analyze --format jsonl: каждая строка - JSON", not broken, tool="cli analyze", expected="события start, file, done", actual=broken, **kw)
     lab.add("cli.analyze", "analyze проверяет все модули", r.returncode == 0 and found.keys() == {p for p in m.dump_files() if p.endswith(".bsl")} and not twice(events), tool="cli analyze", expected="код 0 и одно событие на каждый модуль, находки без повторов", actual=f"код {r.returncode}, модулей {len(found)}, повторы: {twice(events)[:3]}\n{r.stderr[-300:]}", **kw)

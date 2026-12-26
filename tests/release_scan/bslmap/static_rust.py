@@ -127,7 +127,7 @@ def run(lab: Lab, root: Path) -> dict[str, Any]:
     code = Code(root)
     tests = "\n".join(p.read_text(encoding="utf-8", errors="replace") for d in ("tests", "src") for p in (root / "crates/mcp-server" / d).rglob("*.rs") if d == "tests" or "test" in p.stem)
     docs = {p.relative_to(root).as_posix(): p.read_text(encoding="utf-8", errors="replace") for p in (root / "docs/mcp").glob("*.md")}
-    out: dict[str, Any] = {"tools": {}, "tables": {}}
+    out: dict[str, Any] = {"tools": {}}
     for unit in lab.schema:
         tool, action = UNITS.get(unit, (unit, None))
         f = code.entry(tool)
@@ -143,10 +143,10 @@ def run(lab: Lab, root: Path) -> dict[str, Any]:
         params = {}
         for p in lab.params(unit):
             at = next(((c["file"], n) for c in links for n, row in enumerate(code.body(c), c["line"]) if re.search(rf"\b{p}\b", row)), None)
-            params[p] = {"at": f"{at[0]}:{at[1]}" if at else None, "read": bool(at), "declared": None}
+            params[p] = {"at": f"{at[0]}:{at[1]}" if at else None, "read": bool(at)}
         first = links[1] if len(links) > 1 else links[0]
-        out["tools"][unit] = {"origin": "mcp-server", "handler": {"file": first["file"], "line": first["line"]}, "chain": links, "tables": {t: {"at": f"{links[-1]['file']}:{links[-1]['line']}"} for t in READS.get(unit, [])},
-                              "params": params, "tests": len(re.findall(rf'"{action or tool}"', tests)), "ext_tests": 0, "docs": sorted(Path(n).name for n, t in docs.items() if (f"action={action}" in t or f'"action":"{action}"' in t or f"`{action}`" in t if action else f"`{tool}`" in t))[:6]}
+        out["tools"][unit] = {"handler": {"file": first["file"], "line": first["line"]}, "chain": links, "tables": {t: {"at": f"{links[-1]['file']}:{links[-1]['line']}"} for t in READS.get(unit, [])},
+                              "params": params, "tests": len(re.findall(rf'"{action or tool}"', tests)), "docs": sorted(Path(n).name for n, t in docs.items() if (f"action={action}" in t or f'"action":"{action}"' in t or f"`{action}`" in t if action else f"`{tool}`" in t))[:6]}
     contract(lab, root)
     flags(lab, docs)
     return out

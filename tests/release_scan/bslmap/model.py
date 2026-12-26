@@ -551,11 +551,6 @@ def dump_files() -> dict[str, str]:
     return out
 
 
-def ru_name(full: str) -> str:
-    kind, _, name = full.partition(".")
-    return f"{KINDS[kind].ru}.{name}"
-
-
 TYPE_RU = {STR: "Строка", NUM: "Число", "xs:boolean": "Булево", "xs:dateTime": "Дата"}
 
 

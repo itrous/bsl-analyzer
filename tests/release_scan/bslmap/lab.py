@@ -30,8 +30,8 @@ SHORTAGE = re.compile(r"(reasons|dropped|omitted_\w+|providers)$")  # списк
 
 
 def panicked(text: str) -> list[str]:
-    """Строки журнала о внутреннем сбое: поток упал, а процесс мог и остаться. Чтение файла, удалённого
-    во время ответа, не в счёт: 0.4.10 падает на нём в одном прогоне из трёх, и выпуск останавливался бы наугад."""
+    """Строки журнала о внутреннем сбое: поток упал, а процесс мог и остаться."""
+    # shortcut: 0.4.10 panics on concurrent file removal without disk_file_opener (crates/base-db/src/queries.rs:533), remove when baseline > 0.4.10
     return [x for x in re.findall(r"(?m)^.*panicked at.*(?:\n.*)?", text) if "file_text: cannot read" not in x][:2]
 
 
@@ -91,7 +91,7 @@ class Answer:
         """Код отказа внутри успешного ответа: not_found, bad_id, unknown_root…"""
         r = self.result
         e = r.get("error") or r.get("outcome") or r.get("status") or ""
-        return e if isinstance(e, str) and re.fullmatch(r"[a-z_]+", e) and e not in ("ok", "resolved", "ready") else ""
+        return e if isinstance(e, str) and re.fullmatch(r"[a-z_]+", e) and e not in ("ok", "resolved", "ready", "valid") else ""
 
     def full(self) -> str:
         return self.text + ("\n" + json.dumps(self.sc, ensure_ascii=False, sort_keys=True) if self.sc is not None else "")
@@ -100,7 +100,7 @@ class Answer:
         """Из чего состоит удачный ответ: поля JSON, а в тексте заголовки разделов и столбцы таблиц."""
         if not self.ok or self.soft or self.data.get("truncated") and self.data.get("object", self) is None:  # не поместилось ничего
             return None
-        out = fields(clean(self.data))
+        out = fields(self.data)
         if self.text.lstrip()[:1] != "{":
             text = re.sub(r"^```.*?^```", "", self.text, flags=re.S | re.M)
             heads = [t.strip() for t in re.findall(r"^#{2,6} ([^`\n:(]+)(?:\([^`\n]*\))?$", text, re.M)]
@@ -132,8 +132,6 @@ class Lab:
     def __init__(self, fake: Fake1C | None, known: list[dict[str, Any]]):
         self.fake, self.known = fake, known
         self.stands: dict[str, Server] = {}
-        self.args: dict[str, list[str]] = {}
-        self.env: dict[str, dict[str, str]] = {}
         self.schema: dict[str, dict] = {}
         self.served: dict[str, dict] = {}
         self.facts: dict[str, bool] = {}
@@ -156,7 +154,7 @@ class Lab:
     def start(self, name: str, binary: Path, args: list[str], ws: Path, env: dict[str, str] | None = None) -> Server:
         sv = Server(binary, args, ws / ("home_" + name), env)
         with self.lock:
-            self.stands[name], self.args[name], self.env[name], self.locks[name] = sv, args, env or {}, self.base if name in ("live", "faults") else threading.Lock()
+            self.stands[name], self.locks[name] = sv, self.base if name in ("live", "faults") else threading.Lock()
         return sv
 
     def learn(self, stand: str) -> None:
@@ -180,17 +178,19 @@ class Lab:
         tool, action = UNITS.get(unit, (unit, None))
         sent = args if action is None or args is None else {"action": action, **args}
         key = f"{stand}: {unit} {json.dumps(args, ensure_ascii=False, sort_keys=True)}"
-        if key in self.calls and not again:
-            if keep and key not in self.snap:  # первым этот вызов сделала проверка, которой сравнение версий не нужно
-                self.save(key, self.calls[key], unit)
-            return self.calls[key]
         with self.locks[stand]:
+            with self.lock:
+                cached = None if again else self.calls.get(key)
+            if cached is not None:
+                if keep and key not in self.snap:  # первым этот вызов сделала проверка, которой сравнение версий не нужно
+                    self.save(key, cached, unit)
+                return cached
             start = len(self.fake.log) if self.fake else 0
             raw = self.stands[stand].call(tool, sent, timeout)
             seen = self.fake.log[start:] if self.fake and stand in ("live", "faults") else []
-        a = Answer(stand, unit, sent, raw, seen)
-        with self.lock:
-            self.calls[key] = a
+            a = Answer(stand, unit, sent, raw, seen)
+            with self.lock:
+                self.calls[key] = a
         if keep:
             self.save(key, a, unit)
         return a

@@ -70,8 +70,10 @@ def cases(files: dict[str, str]) -> list[Case]:
 
 
 def seen(a: Answer, want: str) -> bool:
+    if not a.ok:
+        return False
     text = json.dumps(a.sc, ensure_ascii=False) if a.sc is not None else a.text
-    return want[1:] not in text if want[:1] == "!" else want in text
+    return bool(text.strip()) and want[1:] not in text if want[:1] == "!" else want in text
 
 
 def busy(a: Answer) -> bool:

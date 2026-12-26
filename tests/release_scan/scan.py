@@ -53,21 +53,23 @@ def scan(binary: Path, source: Path | None, version: str, keep: bool) -> dict:
     started = time.monotonic()
     Server.until = started + LIMIT
     ws = Path(tempfile.mkdtemp(prefix="bslmap-")).resolve()
-    line = release.binary_version(binary)
+    line, ver_down = release.binary_version_info(binary)
     print(f"Проверяю {line} ({binary})", flush=True)
     fake = Fake1C()
     lab = Lab(fake, known())
-    static: dict = {"tools": {}, "tables": {}}
-    lab.add("cli.version", "Программа называет свою версию", bool(re.match(r"bsl-analyzer\S* \d+\.\d+\.\d+", line)), tool="cli version", area="tool", cause="cli", expected="bsl-analyzer X.Y.Z и код 0", actual=line)
+    static: dict = {"tools": {}}
+    if ver_down:
+        lab.fallen.append(f"--version: {line}")
+    lab.add("cli.version", "Программа называет свою версию", bool(re.match(r"bsl-analyzer\S* \d+\.\d+\.\d+", line)), crash=ver_down, tool="cli version", area="tool", cause="cli", expected="bsl-analyzer X.Y.Z и код 0", actual=line)
     try:
         try:
             stands.build(lab, binary, ws, fake)
         except Exception as exc:  # noqa: BLE001 - не запустился или прислал ответ не той формы
             lab.add("server.start", "Сервер запускается", False, area="tool", sev="crit", cause="server-down", expected="процесс отвечает на initialize", actual=f"{type(exc).__name__}: {exc}")
-            return report.build(lab, static, ws, version, line, time.monotonic() - started)
+            return report.build(lab, static, version, line, time.monotonic() - started)
         lab.add("server.start", "Сервер запускается", bool(lab.schema), area="tool", sev="crit", cause="server-down", expected="список инструментов в ответе tools/list", actual="\n".join(f"{n}: {s.tail(400)}" for n, s in lab.stands.items())[:1500])
         if not lab.schema:
-            return report.build(lab, static, ws, version, line, time.monotonic() - started)
+            return report.build(lab, static, version, line, time.monotonic() - started)
         if source:
             checks.guard(lab, lambda _: lab.facts.update(static_rust.facts(source)), area="source")
         with ThreadPoolExecutor(8) as pool:
@@ -81,7 +83,7 @@ def scan(binary: Path, source: Path | None, version: str, keep: bool) -> dict:
         if source:
             checks.guard(lab, lambda _: static.update(static_rust.run(lab, source)), area="source")
         checks.guard(lab, index_checks.protocol)
-        return report.build(lab, static, ws, version, line, time.monotonic() - started)
+        return report.build(lab, static, version, line, time.monotonic() - started)
     finally:
         lab.close()
         fake.close()
@@ -125,6 +127,8 @@ def stops(rep: dict, base: dict | None, diff: dict | None, accept: list[dict]) -
     was = {c["id"]: c["status"] for c in base["checks"]} if base else {}
     by = {c["id"]: c for c in rep["checks"]}
     down = [i for i in report.SERVER if by.get(i, {}).get("status") == "fail"]  # и если прошлая версия упала так же: проверить сборку не вышло
+    if by.get("cli.version", {}).get("status") == "fail" and by["cli.version"].get("crash"):
+        down.append("cli.version")
     found = [(c["id"], f"проверка сломалась на ответе, {c['actual']}") for c in rep["checks"] if base  # не с чем сравнить: сломаться она могла и раньше
              if c["cause"] == "scanner-crash" and c["status"] == "fail" and c["area"] not in report.QUIET and c["id"] not in was]
     if diff and "server.start" not in down:  # не запустился: остальное только следствие
@@ -144,7 +148,10 @@ def stops(rep: dict, base: dict | None, diff: dict | None, accept: list[dict]) -
 def previous(args: argparse.Namespace, number: str) -> dict:
     """Отчёт версии, с которой сравниваем."""
     if args.baseline and args.baseline.endswith(".json"):
-        return json.loads(Path(args.baseline).read_text(encoding="utf-8"))
+        rep = json.loads(Path(args.baseline).read_text(encoding="utf-8"))
+        if not isinstance(rep, dict) or not {"version", "checks", "schema", "answers"} <= rep.keys():
+            raise SystemExit(f"Неверный файл отчёта {args.baseline}: нужны version, checks, schema и answers")
+        return rep
     prev = (args.baseline or "").lstrip("v") or release.published(number or None, same=bool(args.binary) and not args.publish)
     return by_version(prev, args)
 

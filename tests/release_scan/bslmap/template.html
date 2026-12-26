@@ -173,7 +173,6 @@ function mapView(){
   }else{for(const n of names)if(connectedTables(n).includes(sel))links.push(['t:'+n,'d:'+sel,worst(toolChecks[n])])}
   let raf=0;const draw=()=>{raf=0;const box=map.getBoundingClientRect();if(!box.width||getComputedStyle(svg).display==='none')return;svg.replaceChildren();
     const pt=(k,side)=>{const e=el[k];if(!e)return null;const r=e.getBoundingClientRect(),c=e.closest('.col').getBoundingClientRect();const y=r.top+r.height/2;if(y<c.top-2||y>c.bottom+2)return null;return[(side?c.right:c.left)-box.left,y-box.top]};
-    const lanes={};
     links.sort((a,b)=>ORDER.indexOf(b[2])-ORDER.indexOf(a[2]));
     for(const[a,b,s]of links){const p=pt(a,1),n=pt(b,0);if(!p||!n)continue;const far=n[0]-p[0]>90;const path=document.createElementNS(svg.namespaceURI,'path');const dy=n[1]-p[1],gap=n[0]-p[0];const bend=Math.min(Math.abs(dy)/2,far?22:gap/2-8),x=far?p[0]+30:p[0]+gap/2;const s1=Math.sign(dy);
       path.setAttribute('d',Math.abs(dy)<1?`M${p[0]} ${p[1]}H${n[0]}`:`M${p[0]} ${p[1]}H${x-bend}L${x} ${p[1]+s1*bend}V${n[1]-s1*bend}L${x+bend} ${n[1]}H${n[0]}`);path.setAttribute('fill','none');path.setAttribute('stroke',COLOR[s]);path.setAttribute('stroke-width',s==='ok'||s==='none'?2:3.5);path.setAttribute('stroke-linejoin','round');svg.append(path)}
