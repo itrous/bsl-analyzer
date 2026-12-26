@@ -10,9 +10,14 @@ use rmcp::service::RunningService;
 use rmcp::{RoleClient, ServiceExt};
 use serde_json::{json, Map, Value};
 
-/// The waits below poll every 25 ms; this is how many polls the shared ceiling allows.
+/// The waits below poll every 25 ms; bound them with `hang_guard` so an unreachable state
+/// fails with the last observed status instead of stalling CI until the job timeout.
+fn wait_budget() -> Duration {
+    test_utils::wait::hang_guard(Duration::from_secs(60))
+}
+
 fn patience() -> common::Patience {
-    common::Patience::new(common::STATE_CEILING, Duration::from_millis(25))
+    common::Patience::new(wait_budget(), Duration::from_millis(25))
 }
 
 async fn client(server: McpServer) -> RunningService<RoleClient, ()> {
@@ -26,12 +31,15 @@ fn arguments(action: &str) -> Map<String, Value> {
 }
 
 async fn graph_status(client: &RunningService<RoleClient, ()>) -> Value {
-    client
-        .call_tool(CallToolRequestParams::new("graph").with_arguments(arguments("status")))
-        .await
-        .expect("graph status transport")
-        .structured_content
-        .expect("graph status is structured")
+    tokio::time::timeout(
+        wait_budget(),
+        client.call_tool(CallToolRequestParams::new("graph").with_arguments(arguments("status"))),
+    )
+    .await
+    .expect("graph status RPC timed out under hang_guard")
+    .expect("graph status transport")
+    .structured_content
+    .expect("graph status is structured")
 }
 
 async fn wait_current_graph(client: &RunningService<RoleClient, ()>, previous: Option<u64>) -> u64 {
@@ -135,7 +143,9 @@ async fn superseded_daemon_lifecycle() {
     )
     .unwrap();
 
-    write_workspace(&root, 2);
+    // Use a different byte length (`200` vs `1`) so a coarse filesystem mtime tick never
+    // makes the updated module look stat-identical to the cached generation.
+    write_workspace(&root, 200);
     let new_server = McpServer::new(
         McpProfile::Workspace,
         SharedState::workspace_with_cache(root.clone(), cache.clone()).unwrap(),
@@ -168,7 +178,7 @@ async fn superseded_daemon_lifecycle() {
     assert!(cache.search_db_path().exists(), "workspace search store was initialized");
     new_client.cancel().await.ok();
     // Waits for the owner's background work to leave, so nothing of it writes after the stamps.
-    new_server.shutdown_within(common::STATE_CEILING);
+    new_server.shutdown_within(wait_budget());
     if cfg!(timing_contract) {
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
