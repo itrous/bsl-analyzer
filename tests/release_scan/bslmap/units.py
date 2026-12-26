@@ -53,7 +53,7 @@ def variants(schema: dict) -> list[dict]:
     defs = schema.get("$defs", {})
 
     def full(s: dict) -> dict:
-        base = defs.get(s["$ref"].rsplit("/", 1)[1], {}) if "$ref" in s else {}
+        base = defs.get(s["$ref"].rsplit("/", 1)[-1], {}) if "$ref" in s else {}
         return {"properties": {k: v for k, v in {**base.get("properties", {}), **s.get("properties", {})}.items() if v is not False}, "required": sorted({*base.get("required", []), *s.get("required", [])})}
     return [full(s) for s in schema.get("oneOf", [])] or [{"properties": schema.get("properties", {}), "required": schema.get("required", [])}]
 
@@ -63,7 +63,7 @@ def plain(s: dict, defs: dict, deep: int = 6) -> dict:
     if not isinstance(s, dict) or not deep:
         return s if isinstance(s, dict) else {}
     if "$ref" in s:
-        return plain({**defs.get(s["$ref"].rsplit("/", 1)[1], {}), **{k: v for k, v in s.items() if k != "$ref"}}, defs, deep - 1)
+        return plain({**defs.get(s["$ref"].rsplit("/", 1)[-1], {}), **{k: v for k, v in s.items() if k != "$ref"}}, defs, deep - 1)
     if "items" in s:
         s = {**s, "items": plain(s["items"], defs, deep - 1)}
     if "allOf" in s:

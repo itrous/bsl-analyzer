@@ -991,8 +991,13 @@ def resolve(a: Answer, w: World) -> list[str]:
     if "candidates" not in x:
         return []
     ids = {bare(str(c.get("id"))) for c in x["candidates"]}
-    said = json.dumps(x["candidates"], ensure_ascii=False)
-    lost = [i for i in sorted(w.drawn - ids) if q in i.casefold() and not ("/file/" in i and "/".join(i.split("::")[0].split("/")[-4:]) in said)] if entire(a) else []  # модуль, названный по файлу, могут назвать и иначе
+    strange = [(str(c.get("id")).split("/")[0], json.dumps(c, ensure_ascii=False), str(c.get("display"))) for c in x["candidates"] if bare(str(c.get("id"))) not in w.drawn]
+
+    def renamed(i: str) -> bool:
+        """Модуль или метод, названный по файлу, могут назвать и иначе: тот же вид, тот же файл, а у метода и то же имя."""
+        path, _, name = i.partition("::")
+        return "/file/" in i and any(kind == i.split("/")[0] and "/".join(path.split("/")[-4:]) in said and name in ("", re.split("::|[./]", shown)[-1]) for kind, said, shown in strange)
+    lost = [i for i in sorted(w.drawn - ids) if q in i.casefold() and not renamed(i)] if entire(a) else []
     return candidates(x, a.args["query"], w) + [f"нет кандидата {i}" for i in lost]
 
 
@@ -1360,8 +1365,10 @@ def info(a: Answer, w: World) -> list[str]:
     if len(w.roots) > 1:
         return bad
     plain = {re.sub(r"[\s-]", "", t).casefold(): n for t, n in count.items()}  # «HTTP-сервисы» и «Общие модули» - те же виды
+    known = {t.casefold() for k in m.KINDS.values() for t in (k.ru, k.many)} | {"объектыметаданных", "регистры"}
     bad += [f"{k.many}: {plain[t]}, а их {len(w.names(k.en))}" for k in m.KINDS.values() for t in {k.ru.casefold(), k.many.casefold()} & plain.keys() if plain[t] != len(w.names(k.en))]
-    return bad + say(total == sum(count.values()) <= main, f"всего {total}, по видам {sum(count.values())}, в проекте {main}")
+    strange, named = plain.keys() - known, sum(n for t, n in plain.items() if t in known)  # что считает незнакомая строка, неизвестно: входит ли она в общее число, тоже
+    return bad + say(named == total <= main or bool(strange) and named <= total <= main, f"всего {total}, по видам {named}, в проекте {main}" + (f", незнакомые строки: {', '.join(sorted(strange))}" if strange else ""))
 
 
 UNITS = {"metadata status": status, "graph status": status, "diagnostics status": status, "metadata info": info, "metadata form": form, "metadata template": template, "graph callers": graph, "graph callees": graph, "graph neighbors": graph, "graph node": graph_node, "graph source": graph_source, "graph overview": overview, "graph resolve": resolve,
