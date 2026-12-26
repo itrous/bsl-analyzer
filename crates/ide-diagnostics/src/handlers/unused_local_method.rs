@@ -158,7 +158,8 @@ pub(crate) fn collect_called_methods(
             // ultimately runs `Форма.ПодключитьОбработчикОжидания("ОбновитьЗависимости…")`
             // — so the local procedure sharing its name remains reachable despite there
             // being no bare call to it.
-            hir::call_graph::CallTarget::QualifiedModule { method_name, .. } => {
+            hir::call_graph::CallTarget::QualifiedModule { method_name, .. }
+            | hir::call_graph::CallTarget::DynamicMethod { method_name, bare_receiver: true } => {
                 if member_calls_count {
                     called_methods.insert(NormName::intern(method_name.as_str()));
                 }
@@ -175,7 +176,7 @@ pub(crate) fn collect_called_methods(
             }
             hir::call_graph::CallTarget::ManagerAccess { method_name: None, .. }
             | hir::call_graph::CallTarget::RegisterMovement { .. }
-            | hir::call_graph::CallTarget::DynamicMethod { .. }
+            | hir::call_graph::CallTarget::DynamicMethod { bare_receiver: false, .. }
             | hir::call_graph::CallTarget::Unresolved => {}
         }
     }
@@ -1415,6 +1416,29 @@ mod tests {
 "#;
 
         check_diagnostics_snapshot_for(code, DiagnosticCode::UnusedLocalMethod, expect![[r#""#]]);
+    }
+
+    #[test]
+    fn test_chained_dynamic_member_call_does_not_suppress_unused_local() {
+        let code = r#"
+Процедура Удалить()
+КонецПроцедуры
+
+Процедура Тест(Таблица)
+    Таблица.Строки.Удалить(0);
+КонецПроцедуры
+
+Тест(Неопределено);
+"#;
+
+        check_diagnostics_snapshot_for(
+            code,
+            DiagnosticCode::UnusedLocalMethod,
+            expect![[r#"
+UnusedLocalMethod @ 2:11..2:18
+  message: Неиспользуемый локальный метод "Удалить"
+  severity: Warning"#]],
+        );
     }
 
     #[test]

@@ -58,7 +58,7 @@ crates/ide-host-core/src/diagnostics_baseline.rs	1050
 crates/ide-host-core/src/metadata.rs	1700
 crates/ide-host-core/src/workspace.rs	1100
 crates/ide/src/graph.rs	3500
-crates/ide/src/name_lookup.rs	1350
+crates/ide/src/name_lookup.rs	1236
 crates/ide/src/partitioned_diagnostics_baseline.rs	1500
 crates/ide/src/references.rs	1150
 crates/ide/src/symbol_info.rs	1550

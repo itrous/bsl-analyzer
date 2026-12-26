@@ -9,6 +9,7 @@ mod contract;
 mod diagnostics_snippet_action;
 mod diagnostics_workspace_action;
 mod doc_examples;
+mod graph_and_refs_accuracy;
 mod graph_completeness_gate;
 mod handshake;
 mod location_contract;

@@ -403,6 +403,16 @@ pub trait ConfigsDatabase: DefDatabase {
     /// subscription handler metadata, not just a single hot lookup.
     fn enumerate_event_subscriptions(&self, file_id: FileId) -> Vec<Arc<EventSubscription>>;
 
+    /// Same as [`Self::enumerate_event_subscriptions`], paired with the owning config root
+    /// index (`Some(idx)` in `workspace_configs_snapshot().paths`, or `None` for an
+    /// unregistered single-root config) for visibility-scoped handler resolution.
+    fn enumerate_event_subscriptions_with_root(
+        &self,
+        file_id: FileId,
+    ) -> Vec<(Option<usize>, Arc<EventSubscription>)> {
+        self.enumerate_event_subscriptions(file_id).into_iter().map(|s| (None, s)).collect()
+    }
+
     /// Resolve the role `name` visible to `file_id` at per-role Salsa granularity.
     /// This follows the same main-listing single-name parity as [`role_names`]:
     /// a single-name lookup resolves against the roles recorded for the file's
@@ -430,6 +440,32 @@ pub trait ConfigsDatabase: DefDatabase {
     /// Names of scheduled jobs visible to `file_id`, for completion/member
     /// enumeration. File-scoped like [`resolve_scheduled_job`].
     fn scheduled_job_names(&self, file_id: FileId) -> Vec<String>;
+
+    /// Explicit project/config enumeration for graph-style consumers that need
+    /// scheduled-job handler metadata across all configured roots.
+    fn enumerate_scheduled_jobs(&self, file_id: FileId) -> Vec<Arc<ScheduledJob>>;
+
+    /// Same as [`Self::enumerate_scheduled_jobs`], paired with the owning config root
+    /// index (`Some(idx)` in `workspace_configs_snapshot().paths`, or `None` for an
+    /// unregistered single-root config) for visibility-scoped handler resolution.
+    fn enumerate_scheduled_jobs_with_root(
+        &self,
+        file_id: FileId,
+    ) -> Vec<(Option<usize>, Arc<ScheduledJob>)> {
+        self.enumerate_scheduled_jobs(file_id).into_iter().map(|j| (None, j)).collect()
+    }
+
+    /// Common-module body files visible from the configuration root at `root_index`
+    /// (`Some(idx)` = registered root with its `dependsOn` closure, `None` = fallback),
+    /// ordered base-first. Does not depend on whether that root contains any `.bsl` file.
+    fn resolve_common_module_file_candidates_for_root(
+        &self,
+        representative: FileId,
+        _root_index: Option<usize>,
+        name: &str,
+    ) -> Option<CommonModuleBodies> {
+        self.resolve_common_module_file_candidates(representative, name)
+    }
 
     /// Resolve the HTTP service `name` visible to `file_id` at per-service Salsa
     /// granularity. Wave 2d keeps main-listing parity with the current whole-config

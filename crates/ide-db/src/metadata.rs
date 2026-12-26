@@ -3972,7 +3972,7 @@ pub fn build_module_metadata_in(
 
     tracing::debug!(uri = %uri, module_type = ?module_type, "build_module_metadata");
 
-    let mut execution_context = None;
+    let mut execution_context = hir::default_execution_context(module_type);
     let mut common_module = None;
     let mut mdo = None;
     let mut register = None;

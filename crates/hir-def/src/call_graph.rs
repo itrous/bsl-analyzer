@@ -16,7 +16,8 @@ use intern::NormName;
 
 mod field_callee;
 
-use field_callee::{field_callee_to_edge, resolve_inline_common_module_calls, DeadExprFilter};
+pub use field_callee::shadowed_field_bases;
+use field_callee::{resolve_inline_common_module_calls, DeadExprFilter};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModuleCallSummary {
@@ -385,6 +386,9 @@ pub enum EdgeKind {
     /// subscription's [`GraphNode::Mdo`] to the handler [`GraphNode::Method`]. Derived
     /// from configuration metadata, not from code.
     EventSubscriptionRef,
+    /// A `РегламентноеЗадание` metadata object links to its exported handler method.
+    /// From the scheduled job's [`GraphNode::Mdo`] to the handler [`GraphNode::Method`].
+    ScheduledJobRef,
     /// A document touches register records through a `Движения.<Регистр>.<метод>()` call
     /// (`Добавить`/`Записать`/`Очистить`/`Загрузить`/`Выгрузить`). From the writing
     /// `Method`/`ModuleCode` node to the touched register's [`GraphNode::Mdo`]. The
@@ -459,9 +463,13 @@ pub enum CallTarget {
         register_name: Name,
     },
     /// A method call through a receiver expression that cannot be statically mapped to a
-    /// module or manager (`ПолучитьОбъект().Метод()`, `Объект.Поле.Метод()`, `Массив[0].Метод()`).
+    /// module or manager (`ПолучитьОбъект().Метод()`, `Объект.Поле.Метод()`, `Массив[0].Метод()`,
+    /// or a shadowed bare identifier `Переменная.Метод()`).
     DynamicMethod {
         method_name: Name,
+        /// `true` when the receiver was a bare identifier shadowed by a local/parameter/member
+        /// binding; `false` for chained or computed receivers (`А.Б.Метод()`, `Ф().Метод()`).
+        bare_receiver: bool,
     },
     Unresolved,
 }
@@ -993,6 +1001,8 @@ pub(crate) fn extract_call_summary_with_cancellation(
     let module_var_scopes = module_bodies.module_var_scopes();
     let (module_manager_scopes, form_manager_scopes) =
         merge_implicit_manager_shadows(module_var_scopes, &methods, module_bodies, module_metadata);
+    let (module_member_scopes, form_member_scopes) =
+        field_callee::merge_implicit_member_shadows(module_var_scopes, module_metadata);
     let is_form_module =
         module_metadata.is_some_and(|m| m.module_type == bsl_metadata::ModuleType::FormModule);
     let no_context_methods: FxHashSet<MethodKey> = if is_form_module {
@@ -1015,13 +1025,18 @@ pub(crate) fn extract_call_summary_with_cancellation(
 
     // Bodies come in item order, which is deterministic.
     for (local_id, lower_result) in module_bodies.iter_lower_results() {
+        let no_context = no_context_methods.contains(&local_id);
+        let member_scopes = match &form_member_scopes {
+            Some(form_scopes) if !no_context => form_scopes,
+            _ => module_member_scopes.as_ref(),
+        };
         extract_from_body(
             lower_result.body(),
             lower_result.source_map(),
             CallerId::Method(local_id),
             &local_method_ids,
             module_bodies.method_env_scope(local_id),
-            module_var_scopes,
+            member_scopes,
             &mut call_edges,
             &mut notify_candidates,
             &mut notify_signature_handlers,
@@ -1037,7 +1052,6 @@ pub(crate) fn extract_call_summary_with_cancellation(
             &mut binds_computed_callback,
             cancel,
         );
-        let no_context = no_context_methods.contains(&local_id);
         let manager_scopes = match &form_manager_scopes {
             Some(form_scopes) if !no_context => form_scopes,
             _ => module_manager_scopes.as_ref(),
@@ -1054,13 +1068,14 @@ pub(crate) fn extract_call_summary_with_cancellation(
     }
 
     if let Some(module_code) = module_bodies.module_code_result() {
+        let member_scopes = form_member_scopes.as_ref().unwrap_or(module_member_scopes.as_ref());
         extract_from_body(
             module_code.body(),
             module_code.source_map(),
             CallerId::ModuleCode,
             &local_method_ids,
             crate::common_module_ref::EnvScope::all(),
-            module_var_scopes,
+            member_scopes,
             &mut call_edges,
             &mut notify_candidates,
             &mut notify_signature_handlers,
@@ -1431,41 +1446,20 @@ fn extract_from_body(
                                 set_action_regs.push(reg);
                             }
                         }
-                        if let Some(edge) = field_callee_to_edge(
+                        let field_ctx = field_callee::FieldCallCtx {
                             body,
                             caller,
+                            local_method_ids,
+                            common_bindings: &common_bindings,
+                        };
+                        field_callee::push_field_call_edge(
+                            &field_ctx,
                             *field_base,
                             field,
                             range,
-                            local_method_ids,
-                            &common_bindings,
-                        ) {
-                            call_edges.push(edge);
-                        } else if !method_env.is_dead() {
-                            if let Some((owner_expr, owner_name, module_name)) =
-                                crate::common_module_ref::common_module_call_owner_and_target(
-                                    body,
-                                    *field_base,
-                                )
-                            {
-                                inline_cm_calls.push((
-                                    owner_expr,
-                                    owner_name,
-                                    module_name,
-                                    field.clone(),
-                                    range,
-                                ));
-                            } else {
-                                call_edges.push(CallEdge {
-                                    caller,
-                                    target: CallTarget::DynamicMethod {
-                                        method_name: field.clone(),
-                                    },
-                                    kind: EdgeKind::DirectQualifiedModule,
-                                    range,
-                                });
-                            }
-                        }
+                            call_edges,
+                            &mut inline_cm_calls,
+                        );
                     }
                     _ => {}
                 }

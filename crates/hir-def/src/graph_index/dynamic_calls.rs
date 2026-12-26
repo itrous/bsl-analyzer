@@ -53,7 +53,7 @@ pub(super) fn extract_dynamic_calls(
     let mut counts: FxHashMap<(GraphNode, String), u32> = FxHashMap::default();
     for edge in &summary.call_edges {
         let method_name = match &edge.target {
-            CallTarget::DynamicMethod { method_name } => method_name,
+            CallTarget::DynamicMethod { method_name, .. } => method_name,
             CallTarget::QualifiedModule { module_name, method_name } => {
                 match resolver.locate_common_module_candidates(db, module_name) {
                     Ok(candidates) => {

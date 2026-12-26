@@ -25,6 +25,12 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use bsl_metadata::MdoType;
 
 mod dynamic_calls;
+mod handler_edges;
+pub use handler_edges::{
+    project_workspace_scheduled_job_edges, project_workspace_scheduled_job_edges_with_unresolved,
+    project_workspace_subscription_edges, project_workspace_subscription_edges_with_unresolved,
+    UnresolvedMetadataHandler,
+};
 
 use dynamic_calls::{extract_dynamic_calls, extract_missing_common_module_refs};
 use vfs::FileId;
@@ -1789,9 +1795,12 @@ pub fn project_workspace_catalog_edges<DB: ConfigsDatabase>(
     // Platform standard attributes (Ссылка/Код/Наименование/…) are synthesised onto
     // every object and carry no configuration-specific structure; exclude them so the
     // catalog covers exactly the user-declared attributes (the same standard-field
-    // exclusion the query-ref pass applies). `is_standard_attribute_name` is derived
-    // from `StandardAttributeKind`, the enum the synthesiser builds them from.
-    let is_standard = bsl_metadata::is_standard_attribute_name;
+    // exclusion the query-ref pass applies). Per-MDO check preserves user attributes
+    // that share a name with another kind's standard field (e.g. Document.Код).
+    let is_standard = |mdo_type: MdoType, name: &str, name_en: Option<&str>| {
+        bsl_metadata::is_standard_attribute_for(mdo_type, name)
+            || name_en.is_some_and(|en| bsl_metadata::is_standard_attribute_for(mdo_type, en))
+    };
 
     let mut objects: Vec<CatalogObject> = Vec::new();
     for visible in db.configurations_inventory() {
@@ -1803,8 +1812,8 @@ pub fn project_workspace_catalog_edges<DB: ConfigsDatabase>(
                 attrs: mdo
                     .attributes
                     .iter()
+                    .filter(|a| !is_standard(mdo.mdo_type, &a.name, a.name_en.as_deref()))
                     .map(|a| a.name.clone())
-                    .filter(|n| !is_standard(n))
                     .collect(),
                 sections: mdo
                     .tabular_sections
@@ -1820,15 +1829,19 @@ pub fn project_workspace_catalog_edges<DB: ConfigsDatabase>(
         }
         for reg in config.registers() {
             let mut attrs = Vec::new();
+            let reg_type = reg.mdo_type();
             // Dimensions and resources are always user-declared; only the register's
             // `attributes` bucket can hold synthesised standard fields (Период, …).
             attrs.extend(reg.dimensions().iter().map(|d| d.name().to_string()));
             attrs.extend(reg.resources().iter().map(|r| r.name().to_string()));
             attrs.extend(
-                reg.attributes().iter().map(|a| a.name().to_string()).filter(|n| !is_standard(n)),
+                reg.attributes()
+                    .iter()
+                    .filter(|a| !is_standard(reg_type, a.name(), a.name_en()))
+                    .map(|a| a.name().to_string()),
             );
             objects.push(CatalogObject {
-                mdo_type: reg.mdo_type(),
+                mdo_type: reg_type,
                 name: reg.name().to_string(),
                 attrs,
                 sections: Vec::new(),
@@ -1918,71 +1931,6 @@ pub fn project_workspace_catalog_edges<DB: ConfigsDatabase>(
                     ));
                 }
             }
-        }
-    }
-    edges
-}
-
-/// Project event-subscription handler edges: each `ПодпискаНаСобытие` links its
-/// subscription node (`Mdo{EventSubscription, name}`) to the exported common-module
-/// method named in its handler. Config-level and full-build only, like the catalog
-/// pass — the only edits that can invalidate such an edge (the handler method being
-/// added, removed, renamed, or its `Экспорт` toggled) all change the handler module's
-/// [`GraphIndex::module_sig_hash`], which fails the body-only precondition and forces a
-/// full rebuild rather than a body-only reproject. A handler that does not resolve to an
-/// exported method yields no edge (and hence no subscription node), mirroring every
-/// other unresolved target.
-pub fn project_workspace_subscription_edges<DB: ConfigsDatabase>(
-    db: &DB,
-    representative: FileId,
-    index: &GraphIndex,
-    state: &mut GraphBuildState,
-) -> Vec<WorkspaceCallEdge> {
-    // Resolve the handler's common module by name through the source-root module index,
-    // not the visibility-gated resolver: a subscription's handler is named by
-    // configuration metadata and is referenced regardless of code-visibility scoping,
-    // matching the `MissingEventSubscriptionHandler` diagnostic's "anywhere" lookup.
-    let source_root_id = db.file_source_root_input(representative).source_root_id(db);
-    let module_index = db.module_index(source_root_id);
-
-    // Collect (subscription, handler module, handler method) deterministically so the
-    // shared canonicalization sees a load-order-independent first-seen spelling.
-    let mut subs: Vec<(String, crate::name::Name, crate::name::Name)> = Vec::new();
-    for sub in db.enumerate_event_subscriptions(representative) {
-        let Some(handler) = sub.parse_handler() else { continue };
-        if handler.method_name.is_empty() {
-            continue;
-        }
-        subs.push((
-            sub.name().to_string(),
-            crate::name::Name::new(&handler.module_name),
-            crate::name::Name::new(&handler.method_name),
-        ));
-    }
-    subs.sort();
-    subs.dedup();
-
-    let mut edges = Vec::new();
-    let mut seen: FxHashSet<(GraphNode, GraphNode)> = FxHashSet::default();
-    for (sub_name, module_name, method_name) in &subs {
-        let Some(handler_file) = module_index.resolve_common_module(module_name) else { continue };
-        let module_id = ModuleId::new(handler_file);
-        let Some(m) = index.find_method(module_id, method_name) else { continue };
-        if !m.is_export {
-            continue;
-        }
-        let object_name = state.mdo_canonical.canonical(MdoType::EventSubscription, sub_name);
-        let from = GraphNode::Mdo { mdo_type: MdoType::EventSubscription, object_name };
-        let to = GraphNode::Method(MethodId { module: module_id, local_id: m.local_id });
-        if seen.insert((from.clone(), to.clone())) {
-            edges.push(WorkspaceCallEdge {
-                from,
-                to,
-                kind: EdgeKind::EventSubscriptionRef,
-                provenance: EdgeProvenance::StringResolved,
-                call_site: CallSite::Structural,
-                crosses_client_to_server: false,
-            });
         }
     }
     edges
@@ -2485,6 +2433,7 @@ fn edge_kind_label(kind: EdgeKind) -> &'static str {
         EdgeKind::NotifyRef => "notify_ref",
         EdgeKind::IdleHandler => "idle_handler",
         EdgeKind::EventSubscriptionRef => "event_subscription",
+        EdgeKind::ScheduledJobRef => "scheduled_job",
         EdgeKind::RegisterMovement => "register_movement",
         EdgeKind::SubsystemMembership => "subsystem_membership",
         EdgeKind::RoleReference => "role_reference",
