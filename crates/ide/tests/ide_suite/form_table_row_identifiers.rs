@@ -2,17 +2,17 @@
 //! are row identifiers: passing them to `НайтиПоИдентификатору` and assigning
 //! `ПолучитьИдентификатор()` to the current row is correct code.
 
-use hir::{HirDatabase, InferenceDiagnostic};
 use ide_db::base_db::{SourceDatabase, SourceRoot, SourceRootId};
 use ide_db::RootDatabaseImpl;
+use ide_diagnostics::{Diagnostic, DiagnosticCode, DiagnosticsConfig};
 use vfs::{FileId, FileSet, VfsPath};
 
 const NS: &str = r#"xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:cfg="http://v8.1c.ru/8.1/data/enterprise/current-config" version="2.10""#;
 
 const FORM_MODULE: &str = "Catalogs/Справочник1/Forms/Форма/Ext/Form/Module.bsl";
 
-/// `(actual, expected)` of every `TypeMismatch` of a form module with `body`.
-fn mismatches(body: &str) -> Vec<String> {
+/// All diagnostics reported for a form module with `body`.
+fn diagnostics(body: &str) -> Vec<Diagnostic> {
     let temp = stdx::test_temp::tempdir().expect("tempdir");
     let write = |rel: &str, text: &str| {
         let path = temp.path().join(rel);
@@ -80,18 +80,16 @@ fn mismatches(body: &str) -> Vec<String> {
     db.set_file_text(file_id, &text);
     db.set_all_config_paths(vec![(None, temp.path().to_path_buf())], None);
 
-    db.infer(file_id)
-        .diagnostics
-        .iter()
-        .chain(db.arg_diagnostics(file_id).iter())
-        .filter(|(_, d)| matches!(d, InferenceDiagnostic::TypeMismatch { .. }))
-        .map(|(_, d)| format!("{d:?}"))
-        .collect()
+    ide_diagnostics::file_diagnostics(&db, file_id, &DiagnosticsConfig::default())
+}
+
+fn by_code(diags: &[Diagnostic], code: DiagnosticCode) -> Vec<&str> {
+    diags.iter().filter(|d| d.code == code).map(|d| d.message.as_str()).collect()
 }
 
 #[test]
 fn row_identifiers_of_a_bound_table_are_not_reported() {
-    let found = mismatches(
+    let diags = diagnostics(
         "    СтрокаТЧ = Объект.Товары.Добавить();
     Элементы.Товары.ТекущаяСтрока = СтрокаТЧ.ПолучитьИдентификатор();
     Для Каждого Идентификатор Из Элементы.Товары.ВыделенныеСтроки Цикл
@@ -102,5 +100,32 @@ fn row_identifiers_of_a_bound_table_are_not_reported() {
     Элементы.Товары.ТекущаяСтрока = Неопределено;
 ",
     );
-    assert_eq!(found, Vec::<String>::new());
+    assert_eq!(by_code(&diags, DiagnosticCode::TypeMismatch), Vec::<&str>::new());
+    // Unguarded `CurrentRow` may be `Undefined` when no row is selected, so the
+    // two direct `НайтиПоИдентификатору` calls emit only the weak hint.
+    assert_eq!(by_code(&diags, DiagnosticCode::PossiblyUndefinedValue).len(), 2);
+}
+
+#[test]
+fn guarded_current_row_local_has_no_possibly_undefined_hint() {
+    let diags = diagnostics(
+        "    Идентификатор = Элементы.Товары.ТекущаяСтрока;
+    Если Идентификатор <> Неопределено Тогда
+        СтрокаТЧ = Объект.Товары.НайтиПоИдентификатору(Идентификатор);
+    КонецЕсли;
+",
+    );
+    assert_eq!(by_code(&diags, DiagnosticCode::TypeMismatch), Vec::<&str>::new());
+    assert_eq!(by_code(&diags, DiagnosticCode::PossiblyUndefinedValue), Vec::<&str>::new());
+}
+
+#[test]
+fn incompatible_assignment_to_current_row_reports_type_mismatch() {
+    let diags = diagnostics(
+        "    СтрокаТЧ = Объект.Товары.Добавить();
+    Элементы.Товары.ТекущаяСтрока = СтрокаТЧ;
+    Элементы.Товары.ТекущаяСтрока = \"не идентификатор\";
+",
+    );
+    assert_eq!(by_code(&diags, DiagnosticCode::TypeMismatch).len(), 2);
 }

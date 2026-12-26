@@ -384,14 +384,15 @@ pub(crate) fn refine_form_control_property(
     let current_data_en = Name::new("CurrentData");
 
     // `CurrentRow` and `SelectedRows` hold row identifiers, not the rows: only
-    // `CurrentData` is the data of a row.
+    // `CurrentData` is the data of a row. `CurrentRow` is `Undefined` when no
+    // row is selected, and assigning `Undefined` clears the selection.
     let row_id = db.number(None, None);
 
     let (canonical_ru, canonical_en, ty, is_readonly) =
         if field.eq_ignore_case(&selected_rows_ru) || field.eq_ignore_case(&selected_rows_en) {
             (selected_rows_ru, selected_rows_en, db.array(Some(row_id)), true)
         } else if field.eq_ignore_case(&current_row_ru) || field.eq_ignore_case(&current_row_en) {
-            (current_row_ru, current_row_en, row_id, false)
+            (current_row_ru, current_row_en, db.union(vec![row_id, db.undefined()]), false)
         } else if field.eq_ignore_case(&current_data_ru) || field.eq_ignore_case(&current_data_en) {
             (current_data_ru, current_data_en, row, true)
         } else {
@@ -777,7 +778,7 @@ mod tests {
         );
         let info = refine_form_control_property(&db, receiver, &Name::new("ТекущаяСтрока"))
             .expect("refined ТекущаяСтрока");
-        assert!(matches!(db.lookup_type(info.ty), TypeKind::Number(_)));
+        assert_eq!(info.ty, db.union(vec![db.number(None, None), db.undefined()]));
         assert_eq!(info.name_en.as_ref().unwrap().as_str(), "CurrentRow");
     }
 
