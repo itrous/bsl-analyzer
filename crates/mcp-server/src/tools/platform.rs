@@ -1301,7 +1301,13 @@ fn syntax_help_card(
     let matches: Vec<_> = all_methods
         .iter()
         .filter(|m| {
-            m.name.to_lowercase() == name_lower || m.english_name.to_lowercase() == name_lower
+            // A pattern type's method keeps its owner here (`&lt;Catalog name&gt;.FindByCode`), so
+            // the displayed name counts too. It ends the field, and building it is not free.
+            let english_name = m.english_name.to_lowercase();
+            m.name.to_lowercase() == name_lower
+                || (english_name.ends_with(&name_lower)
+                    && (english_name == name_lower
+                        || bsl_platform::method_display_names(m).1.to_lowercase() == name_lower))
         })
         .collect();
 
@@ -2477,7 +2483,10 @@ mod tests {
             let mut owners: Vec<_> = platform
                 .all_methods()
                 .iter()
-                .filter(|method| method.name == name || method.english_name == name)
+                .filter(|method| {
+                    let (russian, english) = bsl_platform::method_display_names(method);
+                    russian == name || english == name
+                })
                 .map(|method| display_type_name(&method.type_name))
                 .collect();
             let mut opened: Vec<_> = listed_types(text)
@@ -2876,6 +2885,67 @@ mod tests {
             Some("AccountingRegisterRecordSet.<Accounting register name>")
         );
         assert!(!text.contains("&lt;"), "the card shows the placeholder as written: {text}");
+    }
+
+    /// Without a type, both names of a method have to reach the same types. The catalog writes
+    /// the owner into the English name of a pattern type's method, so such types are the ones
+    /// that go missing; `Add` checks that they are not lost behind the ordinary ones.
+    #[test]
+    fn a_method_without_a_type_is_found_by_either_name() {
+        let ask = |name: &str| {
+            let (text, item) = syntax_help_card(name, None)
+                .unwrap_or_else(|error| panic!("{name}: {}", error.message));
+            let SyntaxHelpItem::Method { matches } = item else {
+                panic!("{name} is not a method card")
+            };
+            (text, matches)
+        };
+        // One Russian name can stand for several English ones: `СоздатьЭлемент` is `CreateItem`
+        // of a catalog and `CreateElement` of a DOM document.
+        let owners = |matches: &[SyntaxCallable], english: &str| {
+            let named = matches.iter().filter(|m| m.english_name.as_deref() == Some(english));
+            named.filter_map(|method| method.owner_type.clone()).collect::<Vec<_>>()
+        };
+        for (russian, english, owner) in [
+            ("НайтиПоКоду", "FindByCode", "CatalogManager.<Catalog name>"),
+            ("НайтиПоНаименованию", "FindByDescription", "CatalogManager.<Catalog name>"),
+            ("СоздатьЭлемент", "CreateItem", "CatalogManager.<Catalog name>"),
+            (
+                "ДобавитьПриход",
+                "AddReceipt",
+                "AccumulationRegisterRecordSet.<Accumulation register name>",
+            ),
+            ("Добавить", "Add", "AccumulationRegisterRecordSet.<Accumulation register name>"),
+        ] {
+            let (text, matches) = ask(english);
+            let found = owners(&matches, english);
+
+            assert_eq!(found.len(), matches.len(), "{english}: a method of another name");
+            assert_eq!(found, owners(&ask(russian).1, english), "{english}");
+            assert!(found.iter().any(|found| found == owner), "{english}: {found:?}");
+            assert_eq!(owners(&ask(&english.to_uppercase()).1, english), found, "{english}");
+            let title = format!("## {owner}.{russian} / {owner}.{english}\n");
+            assert!(text.contains(&title), "{english}: no `{title}`");
+        }
+    }
+
+    /// `list_platform` publishes a pattern type's method under the English name the catalog
+    /// keeps, owner included, so that spelling has to open here too. A part of a name does not.
+    #[test]
+    fn a_published_english_name_opens_and_a_part_of_one_does_not() {
+        let published = PlatformDataInner::instance()
+            .all_methods()
+            .iter()
+            .find(|method| method.english_name.ends_with(".FindByCode"))
+            .expect("the catalog has a pattern type's method");
+        let (_, item) = syntax_help_card(&published.english_name, None)
+            .unwrap_or_else(|error| panic!("{}: {}", published.english_name, error.message));
+        let SyntaxHelpItem::Method { matches } = item else { panic!("not a method card") };
+        assert_eq!(matches[0].owner_type, Some(display_type_name(&published.type_name)));
+
+        for part in ["ByCode", ".FindByCode", "FindByCod", "&lt;Catalog name&gt;"] {
+            assert!(syntax_help_card(part, None).is_err(), "{part}");
+        }
     }
 
     /// The pattern is no licence to answer anything: a member the record set does not
