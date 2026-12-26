@@ -648,6 +648,7 @@ exclude_globs = [
 --external <NAME=PATH>                   внешняя обработка/отчёт, повторяемый
 --external-depends-on <NAME=DEP[,DEP…]>  повторяемый; NAME= — только база
 --no-externals                           анализировать без внешних обработок
+--only-externals                         анализировать только активные внешние обработки/отчёты в контексте конфигурации (только `analyze`, конфликтует с `--target` и `--no-externals`)
 --target <PATH>                          ограничить прогон диагностик указанными путями (только `analyze`, повторяемый)
 ```
 
@@ -685,6 +686,15 @@ bsl-analyzer-app analyze -s /проект \
   подключится к базовой конфигурации проекта. Посторонний каталог вне корней
   проекта (или исключённый в `[source].exclude`) завершается явной ошибкой
   конфликта вместо молчаливого сканирования всей конфигурации.
+
+- **Все активные внешние обработки/отчёты в контексте конфигурации** — передайте
+  флаг `--only-externals` (конфликтует с `--target` и `--no-externals`):
+
+  ```bash
+  bsl-analyzer analyze -s . --configuration-root src/cf --no-extensions \
+    --external "ПроверкаПослеМиграции=/tmp/ext_ppm" \
+    --only-externals --format console
+  ```
 
 - **Внешняя обработка вне репозитория или явный набор целей** — передайте
   повторяемый флаг `--target <PATH>` (каталог или отдельный `.bsl`-файл;
@@ -796,7 +806,14 @@ bsl-analyzer-app analyze -s /проект \
 [analysis]
 diff_base = "vendor"
 ignored_authors = ["Фирма 1С"]
+workers = 6
 ```
+
+- `workers` — число рабочих потоков Rayon для CLI `analyze` по умолчанию
+  (приоритет: `--workers` > `[analysis].workers` > `RAYON_NUM_THREADS` >
+  платформенное значение по умолчанию: число P-ядер `hw.perflevel0.logicalcpu`
+  на Apple Silicon macOS и все логические ядра на остальных платформах).
+  Наследуется через `extends`. В JSON-конфигах ключ пишется как `analysis.workers`.
 
 - `diff_base` — git-ref, относительно которого считается diff
   (`merge-base(diff_base, HEAD)` против рабочей копии, включая

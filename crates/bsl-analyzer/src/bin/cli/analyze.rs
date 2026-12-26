@@ -201,6 +201,20 @@ impl std::fmt::Debug for AnalyzeArgError {
 
 impl Error for AnalyzeArgError {}
 
+enum TargetFilter {
+    Paths(PathTargetFilter),
+    OnlyExternals,
+}
+
+impl TargetFilter {
+    fn narrows_project(&self, has_non_external_roots: bool) -> bool {
+        match self {
+            Self::Paths(filter) => filter.narrows_project,
+            Self::OnlyExternals => has_non_external_roots,
+        }
+    }
+}
+
 /// Path-based filter selecting which files of the resolved project receive diagnostics
 /// (`--target <PATH>` or `-s <subdir>` under a discovered config that declares a root).
 /// Full project metadata and disk-backed files stay loaded so cross-module resolution works.
@@ -355,9 +369,10 @@ fn resolve_target_filter(
     discovered_with_declared_root: bool,
     no_externals: bool,
     raw_targets: &[PathBuf],
+    only_externals: bool,
     proj_config: &mut project_model::ProjectConfig,
     project: &mut project_model::Project,
-) -> Result<Option<PathTargetFilter>, Box<dyn Error + Send + Sync>> {
+) -> Result<Option<TargetFilter>, Box<dyn Error + Send + Sync>> {
     // Normalize through `stdx::path_exclusion::resolve` so Windows paths drop the `\\?\`
     // verbatim prefix and match `resolve_as_far_as_it_goes` on source roots.
     let resolved_source_dir =
@@ -369,7 +384,7 @@ fn resolve_target_filter(
         let walked_exclusions = project.source_exclusions().respelled_under(&source_roots);
         let source_entries = walk_entries_for_resolved(&resolved_source_dir, &pairs);
         if is_target_excluded(&resolved_source_dir, &source_entries, &walked_exclusions) {
-            if raw_targets.is_empty() {
+            if raw_targets.is_empty() && !only_externals {
                 return Err(Box::new(AnalyzeArgError(format!(
                     "source directory {} is excluded by [source].exclude / [source].exclude_globs in {}",
                     source_dir.display(),
@@ -383,7 +398,7 @@ fn resolve_target_filter(
             ) {
                 Ok(_) => {
                     if no_externals {
-                        if raw_targets.is_empty() {
+                        if raw_targets.is_empty() && !only_externals {
                             return Err(Box::new(AnalyzeArgError(format!(
                                 "source directory {} is an external data processor/report, which conflicts with --no-externals",
                                 source_dir.display(),
@@ -396,7 +411,7 @@ fn resolve_target_filter(
                     }
                 }
                 Err(problem) => {
-                    if raw_targets.is_empty() {
+                    if raw_targets.is_empty() && !only_externals {
                         return Err(Box::new(AnalyzeArgError(source_dir_conflict_error(
                             source_dir,
                             discovered_config_path,
@@ -413,6 +428,27 @@ fn resolve_target_filter(
 
     let source_roots = project.source_roots();
     let pairs = resolve_root_pairs(&source_roots);
+    if only_externals {
+        if project.external_roots_with_kind().is_empty() {
+            project.warn_about_external_discovery_rejections();
+            let summary = project.external_discovery_summary();
+            let rejected_detail = if summary.rejected_count > 0 {
+                let items: Vec<String> = summary
+                    .examples
+                    .iter()
+                    .map(|r| format!("{} ({})", r.relative_path.display(), r.reason.code()))
+                    .collect();
+                format!(" Auto-discovered candidates rejected: {}.", items.join(", "))
+            } else {
+                String::new()
+            };
+            return Err(Box::new(AnalyzeArgError(format!(
+                "--only-externals: no active external data processors or reports found.{rejected_detail} \
+                 Declare them with --external NAME=PATH or [source].externals."
+            ))));
+        }
+        return Ok(Some(TargetFilter::OnlyExternals));
+    }
     if !raw_targets.is_empty() {
         let walked_exclusions = project.source_exclusions().respelled_under(&source_roots);
         let mut resolved_targets = Vec::with_capacity(raw_targets.len());
@@ -451,7 +487,7 @@ fn resolve_target_filter(
             }
             resolved_targets.push(resolved_target);
         }
-        return Ok(Some(build_path_target_filter(&resolved_targets, &pairs)));
+        return Ok(Some(TargetFilter::Paths(build_path_target_filter(&resolved_targets, &pairs))));
     }
 
     if discovered_with_declared_root {
@@ -463,7 +499,10 @@ fn resolve_target_filter(
                 config_label(discovered_config_path, project_root),
             ))));
         }
-        return Ok(Some(build_path_target_filter(&[resolved_source_dir], &pairs)));
+        return Ok(Some(TargetFilter::Paths(build_path_target_filter(
+            &[resolved_source_dir],
+            &pairs,
+        ))));
     }
 
     Ok(None)
@@ -486,6 +525,7 @@ pub fn analyze(
     diff_filter_path: Option<PathBuf>,
     ignored_authors: Vec<String>,
     targets: Vec<PathBuf>,
+    only_externals: bool,
     source_set: super::source_set::SourceSetArgs,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     analyze_salsa(
@@ -501,6 +541,7 @@ pub fn analyze(
         ScopeCliArgs { incremental, changed_files, git_diff, diff_filter: diff_filter_path },
         ignored_authors,
         targets,
+        only_externals,
         source_set,
         None,
     )
@@ -523,6 +564,7 @@ pub fn diagnostics_baseline(
         ScopeCliArgs { incremental: false, changed_files: None, git_diff: None, diff_filter: None },
         Vec::new(),
         Vec::new(),
+        false,
         super::source_set::SourceSetArgs::default(),
         Some(command),
     )
@@ -694,6 +736,55 @@ fn scope_from_git(
     ))
 }
 
+/// Default Rayon worker count when neither `--workers` nor `[analysis].workers` is set.
+///
+/// On Apple Silicon Macs, spawning Rayon workers across all P+E cores schedules large
+/// straggler modules onto slower E-cores and inflates CPU time with little wall-time gain,
+/// so default to the performance core count (`hw.perflevel0.logicalcpu`). Falls back to
+/// Rayon's default (all logical CPUs) when the sysctl is unavailable (e.g. Intel Macs) or
+/// on non-macOS platforms.
+#[cfg(target_os = "macos")]
+fn default_analysis_workers() -> Option<usize> {
+    let mut count: u32 = 0;
+    let mut size = std::mem::size_of::<u32>();
+    // SAFETY: `hw.perflevel0.logicalcpu` is a standard Darwin sysctl returning a `u32`
+    // performance-core count; `size` matches the destination buffer.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"hw.perflevel0.logicalcpu".as_ptr(),
+            (&mut count as *mut u32).cast::<libc::c_void>(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (rc == 0 && size == std::mem::size_of::<u32>() && count > 0).then_some(count as usize)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn default_analysis_workers() -> Option<usize> {
+    None
+}
+
+fn rayon_env_workers() -> Option<usize> {
+    std::env::var("RAYON_NUM_THREADS").ok()?.parse::<usize>().ok().filter(|w| *w > 0)
+}
+
+fn resolve_analysis_workers(
+    cli_workers: Option<usize>,
+    config_workers: Option<usize>,
+    env_workers: Option<usize>,
+    platform_default: Option<usize>,
+) -> Option<usize> {
+    cli_workers.filter(|w| *w > 0).or_else(|| config_workers.filter(|w| *w > 0)).or_else(|| {
+        if env_workers.is_some() {
+            None
+        } else {
+            platform_default.filter(|w| *w > 0)
+        }
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn analyze_salsa(
     source_dir: PathBuf,
@@ -708,6 +799,7 @@ fn analyze_salsa(
     scope_args: ScopeCliArgs,
     ignored_authors: Vec<String>,
     targets: Vec<PathBuf>,
+    only_externals: bool,
     source_set: super::source_set::SourceSetArgs,
     baseline_command: Option<super::diagnostics_baseline::DiagnosticsBaselineCommand>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
@@ -733,19 +825,6 @@ fn analyze_salsa(
 
     let profiling_enabled = only_diagnostic.is_some();
     let jsonl = matches!(format, OutputFormat::Jsonl);
-
-    // Configure the global rayon pool before any rayon use (metadata load and the
-    // per-chunk `par_iter` both draw from it): its workers analyse the files, so they
-    // get the same stack as the thread `run` executes on, and `--workers` sizes it.
-    // Must run before `load_metadata`, which initialises the pool on first parallel
-    // read; best-effort because the pool can only be built once per process.
-    let mut pool = rayon::ThreadPoolBuilder::new().stack_size(crate::ANALYSIS_STACK_BYTES);
-    if let Some(w) = workers.filter(|w| *w > 0) {
-        pool = pool.num_threads(w);
-    }
-    if let Err(e) = pool.build_global() {
-        tracing::warn!("Failed to configure the analysis thread pool: {e}");
-    }
 
     tracing::info!("Analyzing project: {:?}", source_dir);
     tracing::info!("Reporters: {:?}", reporters);
@@ -785,6 +864,23 @@ fn analyze_salsa(
         }
     };
 
+    // Configure the global rayon pool before any rayon use (metadata bootstrap and the
+    // per-chunk `par_iter` both draw from it): its workers analyse the files, so they
+    // get the same stack as the thread `run` executes on, and `--workers` /
+    // `[analysis].workers` / `RAYON_NUM_THREADS` / platform default sizes it.
+    let mut pool = rayon::ThreadPoolBuilder::new().stack_size(crate::ANALYSIS_STACK_BYTES);
+    if let Some(w) = resolve_analysis_workers(
+        workers,
+        proj_config.analysis.workers,
+        rayon_env_workers(),
+        default_analysis_workers(),
+    ) {
+        pool = pool.num_threads(w);
+    }
+    if let Err(e) = pool.build_global() {
+        return Err(format!("failed to configure the analysis thread pool: {e}").into());
+    }
+
     // A discovered config's relative paths mean "relative to the config file", wherever `-s` points.
     let project_root = discovered_config_path
         .as_deref()
@@ -800,8 +896,8 @@ fn analyze_salsa(
         && (proj_config.configuration_root.is_some()
             || proj_config.configuration_dependency.is_some());
 
-    // Applied before anything reads the config: `configuration_path` and
-    // `load_metadata` below run on this value, and the path the first produces
+    // Applied before anything reads the config: `resolve_configuration_path` and
+    // database setup below run on this value, and the path the first produces
     // becomes the interned configuration input the diagnostics resolve through.
     super::source_set::rebase_override(
         source_set.resolve(&source_dir)?,
@@ -849,9 +945,8 @@ fn analyze_salsa(
 
     // Scope the file walk to the configuration source root (+ extension/external roots)
     // instead of the raw `-s` dir, so vendored/build copies such as `.build/vendor` are
-    // not analyzed as a duplicate configuration. Built and validated before `load_metadata`
-    // so a conflicting `-s` or mistyped `--target` fails fast without parsing the full
-    // configuration metadata tree.
+    // not analyzed as a duplicate configuration. Built and validated before walking files
+    // and loading metadata so a conflicting `-s` or mistyped `--target` fails fast.
     let mut project = project_model::Project::with_config(&project_root, proj_config.clone())?;
     let target_filter = resolve_target_filter(
         &source_dir,
@@ -860,6 +955,7 @@ fn analyze_salsa(
         discovered_with_declared_root,
         source_set.no_externals,
         &targets,
+        only_externals,
         &mut proj_config,
         &mut project,
     )?;
@@ -870,7 +966,6 @@ fn analyze_salsa(
     let author_filter =
         build_author_filter(&source_dir, &ignored_authors, &proj_config.analysis.ignored_authors)?;
 
-    let _metadata = proj_config.load_metadata(&project_root)?;
     let configuration_path = proj_config.resolve_configuration_path(&project_root)?;
 
     project.warn_about_external_discovery_rejections();
@@ -919,9 +1014,10 @@ fn analyze_salsa(
     // merge (`effective_target` → `pair_base_module_path`) — can pair an extension
     // module to its base. Mirrors the LSP workspace loader; without this
     // `all_config_paths` is empty and extension merging silently never activates.
-    db.set_workspace_configs_snapshot(ide_db::metadata::WorkspaceConfigsSnapshot::from_project(
-        &project,
-    ));
+    let workspace_configs = ide_db::metadata::WorkspaceConfigsSnapshot::from_project(&project);
+    let has_non_external_roots =
+        workspace_configs.has_base() || !project.extension_paths().is_empty();
+    db.set_workspace_configs_snapshot(workspace_configs);
 
     tracing::info!("Finding BSL files in {:?}", source_roots);
     let bsl_files = collect_bsl_files_with_roots(&source_roots, project.source_exclusions())?;
@@ -943,22 +1039,101 @@ fn analyze_salsa(
         file_root_indices.push(*root_idx);
     }
 
-    let mut file_ids: Vec<(FileId, PathBuf)> = if let Some(ref target_filter) = target_filter {
-        let filtered: Vec<_> = all_file_ids
-            .iter()
-            .zip(file_root_indices.iter())
-            .filter(|((_, path), &root_idx)| target_filter.matches(root_idx, path))
-            .map(|(entry, _)| entry.clone())
-            .collect();
-        if target_filter.narrows_project {
-            tracing::info!("Target scope: {} of {} files", filtered.len(), all_file_ids.len());
-            if !quiet && !jsonl {
-                println!("Target scope: {} of {} files", filtered.len(), all_file_ids.len());
+    let narrowed_by_target =
+        target_filter.as_ref().is_some_and(|filter| filter.narrows_project(has_non_external_roots));
+    let mut file_ids: Vec<(FileId, PathBuf)> = match target_filter.as_ref() {
+        Some(TargetFilter::Paths(filter)) => {
+            let filtered: Vec<_> = all_file_ids
+                .iter()
+                .zip(file_root_indices.iter())
+                .filter(|((_, path), &root_idx)| filter.matches(root_idx, path))
+                .map(|(entry, _)| entry.clone())
+                .collect();
+            if narrowed_by_target {
+                tracing::info!("Target scope: {} of {} files", filtered.len(), all_file_ids.len());
+                if !quiet && !jsonl {
+                    println!("Target scope: {} of {} files", filtered.len(), all_file_ids.len());
+                }
             }
+            filtered
         }
-        filtered
-    } else {
-        all_file_ids.clone()
+        Some(TargetFilter::OnlyExternals) => {
+            let external_resolved: rustc_hash::FxHashSet<PathBuf> = project
+                .external_roots_with_kind()
+                .into_iter()
+                .filter_map(|(root, _)| stdx::path_exclusion::resolve_as_far_as_it_goes(&root))
+                .collect();
+            let mut resolved_roots: Vec<(PathBuf, usize, bool)> =
+                Vec::with_capacity(source_roots.len());
+            let mut external_root_indices: rustc_hash::FxHashSet<usize> =
+                rustc_hash::FxHashSet::default();
+            for (idx, root) in source_roots.iter().enumerate() {
+                let Some(resolved) = stdx::path_exclusion::resolve_as_far_as_it_goes(root) else {
+                    continue;
+                };
+                let is_external = external_resolved.contains(&resolved);
+                if is_external {
+                    external_root_indices.insert(idx);
+                }
+                let depth = resolved.components().count();
+                resolved_roots.push((resolved, depth, is_external));
+            }
+            let owner_in_resolved = |candidate: &Path| -> Option<bool> {
+                resolved_roots
+                    .iter()
+                    .filter(|(root, _, _)| {
+                        stdx::path_exclusion::strip_within(candidate, root).is_some()
+                    })
+                    .max_by_key(|(_, depth, is_external)| (*depth, *is_external))
+                    .map(|(_, _, is_external)| *is_external)
+            };
+
+            let mut filtered: Vec<(FileId, PathBuf)> = Vec::new();
+            let mut seen_resolved: rustc_hash::FxHashMap<PathBuf, (usize, (bool, bool))> =
+                rustc_hash::FxHashMap::default();
+            for (entry, &root_idx) in all_file_ids.iter().zip(file_root_indices.iter()) {
+                let resolved =
+                    stdx::path_exclusion::resolve(&entry.1).unwrap_or_else(|_| entry.1.clone());
+                let from_external_root = external_root_indices.contains(&root_idx);
+                let owner_is_external = owner_in_resolved(&resolved)
+                    .or_else(|| {
+                        entry.1.ancestors().skip(1).find_map(|ancestor| {
+                            let resolved_ancestor = stdx::path_exclusion::resolve(ancestor).ok()?;
+                            owner_in_resolved(&resolved_ancestor)
+                        })
+                    })
+                    .unwrap_or(from_external_root);
+                if !owner_is_external {
+                    continue;
+                }
+                let rank = (
+                    scope.as_ref().is_some_and(|s| s.is_file_in_scope(&entry.1)),
+                    from_external_root,
+                );
+                match seen_resolved.entry(resolved) {
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        let idx = filtered.len();
+                        filtered.push(entry.clone());
+                        slot.insert((idx, rank));
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut slot) => {
+                        let (idx, best_rank) = slot.get_mut();
+                        if rank > *best_rank {
+                            filtered[*idx] = entry.clone();
+                            *best_rank = rank;
+                        }
+                    }
+                }
+            }
+            if narrowed_by_target {
+                tracing::info!("Target scope: {} of {} files", filtered.len(), all_file_ids.len());
+                if !quiet && !jsonl {
+                    println!("Target scope: {} of {} files", filtered.len(), all_file_ids.len());
+                }
+            }
+            filtered
+        }
+        None => all_file_ids.clone(),
     };
 
     if let Some(ref scope) = scope {
@@ -1154,8 +1329,18 @@ fn analyze_salsa(
     // its per-file work spreads over the pool. The candidates' trees fit the interactive
     // parse window, so only a deep trim drops them before the first chunk grows its own
     // working set.
-    let prime_bindings = config.any_enabled(ide::FOREIGN_HANDLER_BINDINGS_READERS);
-    let prime_notify_module_names = config.any_enabled(&[ide::DiagnosticCode::UnusedParameters]);
+    let has_form_target = file_ids.iter().any(|(_, path)| {
+        metadata::get_module_type_from_uri(&path.to_string_lossy())
+            == Some(bsl_metadata::ModuleType::FormModule)
+    });
+    let has_common_module_target = file_ids.iter().any(|(_, path)| {
+        metadata::get_module_type_from_uri(&path.to_string_lossy())
+            == Some(bsl_metadata::ModuleType::CommonModule)
+    });
+    let prime_bindings =
+        has_form_target && config.any_enabled(ide::FOREIGN_HANDLER_BINDINGS_READERS);
+    let prime_notify_module_names =
+        has_common_module_target && config.any_enabled(&[ide::DiagnosticCode::UnusedParameters]);
     // A panic here (a file changed under the run) resurfaces in the chunk, where the
     // asking file's own boundary reports it, as it would without the warm-up.
     if !file_ids.is_empty()
@@ -1514,7 +1699,6 @@ fn analyze_salsa(
         }
     }
 
-    let narrowed_by_target = target_filter.as_ref().is_some_and(|filter| filter.narrows_project);
     let scope_active = scope.is_some() || narrowed_by_target;
 
     let baseline_summary = if baseline_command.is_none() {
@@ -1922,5 +2106,17 @@ mod analyze_walk_tests {
         assert_eq!(files.len(), 2, "{files:?}");
         assert!(files.iter().all(|path| !path.starts_with(root.join(".tmp"))));
         assert!(files.iter().any(|path| path.ends_with(".tmp2/Visible.bsl")));
+    }
+
+    #[test]
+    fn resolve_analysis_workers_prefers_cli_then_config_then_env_then_platform_default() {
+        assert_eq!(super::resolve_analysis_workers(Some(3), Some(5), Some(2), Some(4)), Some(3));
+        assert_eq!(super::resolve_analysis_workers(None, Some(5), Some(2), Some(4)), Some(5));
+        assert_eq!(super::resolve_analysis_workers(Some(0), Some(5), Some(2), Some(4)), Some(5));
+        assert_eq!(super::resolve_analysis_workers(None, Some(0), Some(2), Some(4)), None);
+        assert_eq!(super::resolve_analysis_workers(None, None, Some(1), Some(4)), None);
+        assert_eq!(super::resolve_analysis_workers(None, Some(0), None, Some(4)), Some(4));
+        assert_eq!(super::resolve_analysis_workers(None, None, None, Some(4)), Some(4));
+        assert_eq!(super::resolve_analysis_workers(None, None, None, None), None);
     }
 }

@@ -408,7 +408,7 @@ async fn lite_cli_gates_and_format_startup_and_creates_no_workspace_cache() {
             panic!("expected contract text");
         };
         let doc: Value = serde_json::from_str(text).unwrap();
-        assert_eq!(doc["contract_version"], "3.10");
+        assert_eq!(doc["contract_version"], "3.11");
         assert!(doc["mcp"]["profiles"]["lite"]["tools"].is_array());
 
         let status = wait_diagnostics_status(&mut session).await;
