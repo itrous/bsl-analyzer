@@ -39,6 +39,7 @@ mod external_object_inventory;
 mod folding_method_after_annotation;
 mod form_items_add_type_arg;
 mod form_property_assignment;
+mod form_table_row_identifiers;
 mod global_common_module;
 mod highlight_directives_and_declarations;
 mod hover_baseline;
