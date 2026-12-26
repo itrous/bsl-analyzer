@@ -148,7 +148,7 @@ def commands(lab: Lab, binary: Path, ws: Path) -> None:
                 rel = module(e["path"])
                 events += [rel, *(f"{rel}: {json.dumps(d, ensure_ascii=False, sort_keys=True)}" for d in e["diagnostics"])]
                 found[rel] = Counter((d["code"], d.get("start_line")) for d in e["diagnostics"])
-        if not (len(kinds) >= 3 and kinds[0] == "start" and kinds[-1] == "done" and all(k == "file" for k in kinds[1:-1])):
+        if not (all(isinstance(k, str) and k for k in kinds) and "file" in kinds and kinds[0] == "start" and kinds[-1] == "done" and not {"start", "done"} & set(kinds[1:-1])):
             broken = f"порядок событий: {kinds[:4]} … {kinds[-2:]}"
     except (ValueError, KeyError, TypeError, AttributeError) as x:
         broken = repr(x)

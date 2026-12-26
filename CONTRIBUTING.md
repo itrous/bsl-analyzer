@@ -58,6 +58,17 @@ cargo test --all
 git push -u origin feature/my-change
 ```
 
+Меняете ответ, параметр или инструмент MCP, правило диагностики или индекс - сверьте
+сборку с прошлым выпуском:
+
+```bash
+cargo build --release --bin bsl-analyzer-app
+python tests/release_scan/scan.py --binary target/release/bsl-analyzer-app --source .
+```
+
+Что значит результат и как открыть карту сбоев:
+[tests/release_scan/README.md](tests/release_scan/README.md).
+
 ## Что считается хорошим вкладом
 
 - изменение сопровождается тестами или понятным объяснением, почему тест не нужен;
