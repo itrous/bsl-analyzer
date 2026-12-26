@@ -1411,6 +1411,7 @@ class ScannerContracts(unittest.TestCase):
         self.assertEqual(units.actions_in({"name": "query", "inputSchema": {"properties": {"action": {"type": "string", "description": "validate | execute | schema.", "not": {"const": "execute"}}}}}), ["validate", "schema"])
         self.assertEqual(units.actions_in({"name": "query", "inputSchema": {"properties": {"action": {"type": "integer"}}}}), [])
         self.assertEqual(report.enum(units.params_of({"name": "outline", "inputSchema": {"properties": {"mode": {"type": "string", "allOf": [{"enum": ["a"]}]}}}})["outline"]["params"]["mode"]), ["a"])
+        self.assertEqual(report.enum(units.plain({"type": "string", "const": "a"}, {})), report.enum(units.plain({"type": "string", "allOf": [{"const": "a"}]}, {})))
         for act_schema in ({"const": "explain"}, {"oneOf": [{"const": "explain"}]}):
             single = units.params_of({"name": "query", "inputSchema": {"oneOf": [{"properties": {"action": act_schema, "plan": {"type": "string"}}, "required": ["action", "plan"]}]}})
             self.assertEqual(single["query explain"]["required"], ["plan"])

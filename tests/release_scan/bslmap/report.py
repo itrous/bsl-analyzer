@@ -76,7 +76,9 @@ def kind(s: dict[str, Any]) -> str:
 
 
 def enum(s: dict[str, Any]) -> list[Any]:
-    return [v for v in s.get("enum") or (s.get("items") or {}).get("enum") or [] if v is not None]    # null - параметр можно не задавать
+    items = s.get("items") or {}
+    raw = s.get("enum") or ([s["const"]] if "const" in s else items.get("enum") or ([items["const"]] if "const" in items else []))
+    return [v for v in raw if v is not None]    # null - параметр можно не задавать
 
 
 # ─────────────────────────── сравнение версий ───────────────────────────────
