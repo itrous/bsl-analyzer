@@ -389,7 +389,7 @@ async fn synthetic_broker(
             let _ = child.wait().await;
             let stderr = stderr_reader.await.expect("join synthetic stderr capture");
             // The proxy can lose the connection before the first owner marker.
-            let log = std::fs::read(runtime.join("shared-daemon.log")).unwrap_or_default();
+            let log = read_all_daemon_logs(runtime).unwrap_or_default();
             let tail = String::from_utf8_lossy(&log[log.len().saturating_sub(4096)..]);
             panic!("MCP initialize failed on synthetic fixture: {error}; stderr:\n{stderr}\ndaemon:\n{tail}");
         }
@@ -436,7 +436,9 @@ fn isolated_backend_env(cache: &Path, runtime: &Path) -> EnvGuard {
     // precedence, so the daemon would write its markers to that machine-wide file and
     // backend_markers() below would always read an empty log.
     env.remove("BSL_LOG_FILE");
-    env.set("BSL_MCP_DAEMON_LOG", runtime.join("shared-daemon.log"));
+    // Give each daemon candidate its own log file so competing startup/rebind processes
+    // never drop marker lines on BoundedLog's non-blocking cross-process file lock.
+    env.set("BSL_MCP_DAEMON_LOG", runtime.join("shared-daemon-{pid}.log"));
     // A backend no proxy has reached within its grace gives up, so a grace of a second turns a
     // slow machine into a missing backend. The guard stops the daemons the log names when the
     // test ends; only one launched for a proxy that died first is never named, and it is the
@@ -643,24 +645,60 @@ fn backend_markers(runtime: &Path) -> Vec<String> {
     }
 }
 
+fn daemon_log_paths(runtime: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    match std::fs::read_dir(runtime) {
+        Ok(entries) => {
+            for entry in entries {
+                let path = entry?.path();
+                let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                    continue;
+                };
+                if name == "shared-daemon.log"
+                    || (name.starts_with("shared-daemon-") && name.ends_with(".log"))
+                {
+                    paths.push(path);
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(paths),
+        Err(error) => return Err(error),
+    }
+    paths.sort();
+    Ok(paths)
+}
+
+fn read_all_daemon_logs(runtime: &Path) -> std::io::Result<Vec<u8>> {
+    let mut combined = Vec::new();
+    for path in daemon_log_paths(runtime)? {
+        combined.extend_from_slice(&read_live_daemon_log(&path)?);
+    }
+    Ok(combined)
+}
+
 fn read_backend_markers(runtime: &Path) -> std::io::Result<Vec<String>> {
-    let log = read_live_daemon_log(&runtime.join("shared-daemon.log"))?;
-    // A read can catch the last line half-written: only finished lines count.
-    let finished = log.iter().rposition(|byte| *byte == b'\n').map_or(0, |last| last + 1);
-    let log = String::from_utf8_lossy(&log[..finished]);
-    Ok(log
-        .lines()
-        .filter(|line| {
-            line.contains("owner_init_start")
-                || line.contains("owner_init_complete")
-                || line.contains("resident_bootstrap_start")
-                || line.contains("resident_bootstrap_complete")
-                || line.contains("resident_bootstrap_failed")
-                || line.contains("workspace_ingress_created")
-                || line.contains("session_attached")
-        })
-        .map(str::to_owned)
-        .collect())
+    let mut markers = Vec::new();
+    for path in daemon_log_paths(runtime)? {
+        let log = read_live_daemon_log(&path)?;
+        // A read can catch the last line half-written: only finished lines count.
+        let finished = log.iter().rposition(|byte| *byte == b'\n').map_or(0, |last| last + 1);
+        let log = String::from_utf8_lossy(&log[..finished]);
+        markers.extend(
+            log.lines()
+                .filter(|line| {
+                    line.contains("owner_init_start")
+                        || line.contains("owner_init_complete")
+                        || line.contains("resident_bootstrap_start")
+                        || line.contains("resident_bootstrap_complete")
+                        || line.contains("resident_bootstrap_failed")
+                        || line.contains("workspace_ingress_created")
+                        || line.contains("session_attached")
+                })
+                .map(str::to_owned),
+        );
+    }
+    markers.sort();
+    Ok(markers)
 }
 
 /// The Windows log writer locks the whole file for every write, and a read that lands in that
@@ -696,6 +734,12 @@ fn backend_markers_skip_a_half_written_line_and_a_missing_log() {
     log.push("Я".as_bytes()[0]);
     std::fs::write(runtime.path().join("shared-daemon.log"), log).unwrap();
     assert_eq!(backend_markers(runtime.path()), ["event=\"owner_init_start\" owner_epoch=1"]);
+    std::fs::write(
+        runtime.path().join("shared-daemon-4242.log"),
+        "2026-01-01T00:00:01Z INFO event=\"session_attached\" owner_epoch=1\n",
+    )
+    .unwrap();
+    assert_eq!(backend_markers(runtime.path()).len(), 2);
 }
 
 #[cfg(windows)]
@@ -2729,7 +2773,8 @@ async fn wait_for_broker_markers(
     phase: &str,
     ready: impl Fn(&[String]) -> bool,
 ) -> Vec<String> {
-    let deadline = tokio::time::Instant::now() + BROKER_MARKER_WAIT;
+    let budget = test_utils::wait::hang_guard(BROKER_MARKER_WAIT);
+    let deadline = tokio::time::Instant::now() + budget;
     loop {
         let markers = backend_markers(runtime);
         if ready(&markers) {
@@ -2737,11 +2782,26 @@ async fn wait_for_broker_markers(
         }
         if tokio::time::Instant::now() >= deadline {
             panic!(
-                "{phase}: broker markers did not reach the expected state within {BROKER_MARKER_WAIT:?}: {markers:#?}"
+                "{phase}: broker markers did not reach the expected state within {budget:?}: {markers:#?}"
             );
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+}
+
+async fn wait_for_owner_markers(
+    runtime: &Path,
+    phase: &str,
+    mcp_count: usize,
+    lsp_count: usize,
+) -> Vec<String> {
+    wait_for_broker_markers(runtime, phase, |markers| {
+        owner_starts(markers) >= 1
+            && attached_sessions(markers) >= mcp_count + lsp_count
+            && markers.iter().any(|line| line.contains("owner_init_complete"))
+            && markers.iter().any(|line| line.contains("resident_bootstrap_complete"))
+    })
+    .await
 }
 
 /// The external patch participates in the broker identity end to end: a different file

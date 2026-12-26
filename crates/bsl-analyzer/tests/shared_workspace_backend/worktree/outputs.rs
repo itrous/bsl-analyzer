@@ -52,7 +52,10 @@ async fn worktree_external_help_rejects_cache_overlap_before_fetch_cold_and_warm
     let (client, child) = mcp_client(root).await;
     assert!(requests.load(Ordering::SeqCst) > 0, "safe cache reached the help endpoint");
     reject();
-    assert_eq!(owner_starts(&backend_markers(runtime.path())), 1);
+    let markers =
+        wait_for_broker_markers(runtime.path(), "external help overlap", |m| owner_starts(m) >= 1)
+            .await;
+    assert_eq!(owner_starts(&markers), 1);
     check_target(
         &card(&client, &root.join(CALLER_PATH), CONSUMER, "ДатьСтроку").await,
         "Строка",

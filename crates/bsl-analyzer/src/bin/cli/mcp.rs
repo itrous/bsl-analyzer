@@ -324,7 +324,9 @@ impl McpCommand {
         let opt_in = match opt_in.map(str::trim) {
             None | Some("" | "0" | "false" | "no" | "off") => return None,
             Some("1" | "true" | "yes" | "on") => None,
-            Some(path) => Some(PathBuf::from(path)),
+            Some(path) => {
+                Some(super::logging::expand_log_file_path(PathBuf::from(path), std::process::id()))
+            }
         };
         // Both the cache log and a caller-selected log are prepared only after
         // the same frozen Project/scope gate. Install source selection first so
@@ -3992,6 +3994,16 @@ mod tests {
             .expect("missing parent directories are created, not fatal");
         assert_eq!(path, custom);
         assert!(path.parent().unwrap().is_dir());
+    }
+
+    #[test]
+    fn daemon_log_explicit_path_expands_pid_placeholder() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let template = dir.path().join("daemon-{pid}.log");
+        let path = serve_command(McpServeMode::Daemon, dir.path())
+            .daemon_log_file_for(Some(template.to_str().unwrap()))
+            .unwrap();
+        assert_eq!(path, dir.path().join(format!("daemon-{}.log", std::process::id())));
     }
 
     #[test]
