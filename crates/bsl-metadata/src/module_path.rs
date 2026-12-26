@@ -125,9 +125,12 @@ pub fn is_known_collection_dir(segment: &str) -> bool {
 /// path is the only evidence.
 pub fn is_settings_storage_manager_module(normalized_path: &str) -> bool {
     split_module_path_with_edt_ext(normalized_path, |segment| {
-        matches!(segment.fold_lower().as_str(), "settingsstorages" | "хранилищанастроек")
+        crate::source_layout::english_collection_for_alias(segment) == Some("SettingsStorages")
     })
-    .is_some_and(|split| conventional_of(split.module_file) == Some(Conv::ManagerModule))
+    .is_some_and(|split| {
+        !matches!(split.object_name, "" | "." | "..")
+            && conventional_of(split.module_file) == Some(Conv::ManagerModule)
+    })
 }
 
 /// A parsed form module path (Designer `…/Ext/Form/Module.bsl` or EDT `…/Module.bsl`).
@@ -948,5 +951,30 @@ mod tests {
                 module_file: "RecordSetModule.bsl",
             })
         );
+    }
+
+    #[test]
+    fn settings_storage_manager_module_path_matching() {
+        for valid in [
+            "/test/SettingsStorages/Хранилище/Ext/ManagerModule.bsl",
+            "/test/ХранилищаНастроек/Хранилище/Ext/ManagerModule.bsl",
+            "/test/src/SettingsStorages/Хранилище/ManagerModule.bsl",
+            "/test/src/ХранилищаНастроек/Хранилище/ManagerModule.bsl",
+            "/test/src/SettingsStorages/Ext/ManagerModule.bsl",
+        ] {
+            assert!(is_settings_storage_manager_module(valid), "expected match: {valid}");
+        }
+
+        for invalid in [
+            "/test/Catalogs/SettingsStorages/Ext/ManagerModule.bsl",
+            "/test/Catalogs/SettingsStorages//Ext/ManagerModule.bsl",
+            "/test/Catalogs/SettingsStorages/./Ext/ManagerModule.bsl",
+            "/test/Catalogs/SettingsStorages/../Ext/ManagerModule.bsl",
+            "/test/SettingsStorages/Catalogs/Товары/Ext/ManagerModule.bsl",
+            "/test/SettingsStorages/Хранилище/Ext/ObjectModule.bsl",
+            "/test/SettingsStorages//Ext/ManagerModule.bsl",
+        ] {
+            assert!(!is_settings_storage_manager_module(invalid), "expected no match: {invalid}");
+        }
     }
 }

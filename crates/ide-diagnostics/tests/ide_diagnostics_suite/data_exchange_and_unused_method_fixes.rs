@@ -271,13 +271,21 @@ fn settings_storage_handlers_and_their_parameters_are_used_by_the_platform() {
 
 #[test]
 fn settings_storage_handler_names_are_ordinary_in_another_manager_module() {
-    let messages = unused_in_settings_storage_module("/test/Catalogs/Товары/Ext/ManagerModule.bsl");
-    for name in SETTINGS_STORAGE_HANDLERS {
-        let expected = format!("Неиспользуемый локальный метод \"{name}\"");
-        assert!(messages.contains(&expected), "{name}: {messages:?}");
+    for path in [
+        "/test/Catalogs/Товары/Ext/ManagerModule.bsl",
+        "/test/Catalogs/SettingsStorages/Ext/ManagerModule.bsl",
+        "/test/Catalogs/SettingsStorages//Ext/ManagerModule.bsl",
+        "/test/Catalogs/SettingsStorages/./Ext/ManagerModule.bsl",
+    ] {
+        let messages = unused_in_settings_storage_module(path);
+        for name in SETTINGS_STORAGE_HANDLERS {
+            let expected = format!("Неиспользуемый локальный метод \"{name}\"");
+            assert!(messages.contains(&expected), "{path} / {name}: {messages:?}");
+        }
+        let parameters =
+            messages.iter().filter(|message| message.contains("\"КлючОбъекта\"")).count();
+        assert_eq!(parameters, SETTINGS_STORAGE_HANDLERS.len(), "{path}: {messages:?}");
     }
-    let parameters = messages.iter().filter(|message| message.contains("\"КлючОбъекта\"")).count();
-    assert_eq!(parameters, SETTINGS_STORAGE_HANDLERS.len(), "{messages:?}");
 }
 
 #[test]

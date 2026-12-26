@@ -93,6 +93,7 @@ pub struct ModuleOwner {
     pub mdo_type: Option<bsl_metadata::MdoType>,
     /// A settings storage has no `MdoType`, so `mdo_type` cannot tell it from an owner that
     /// was not found.
+    // shortcut: path-based while SettingsStorage has no MdoType; drop once ModuleMetadata carries it
     pub is_settings_storage: bool,
 }
 
@@ -156,7 +157,7 @@ pub fn is_report_object_module_event_handler(name: &str, owner: ModuleOwner) -> 
 }
 
 pub fn is_settings_storage_manager_module_event_handler(name: &str, owner: ModuleOwner) -> bool {
-    if !owner.is_settings_storage {
+    if owner.module_type != bsl_metadata::ModuleType::ManagerModule || !owner.is_settings_storage {
         return false;
     }
 
@@ -250,6 +251,36 @@ mod tests {
         for other in [catalog, unknown_owner, common, external_processor] {
             assert!(!is_report_object_module_event_handler("ПриКомпоновкеРезультата", other));
             assert!(!is_report_object_module_event_handler("OnComposeResult", other));
+        }
+    }
+
+    #[test]
+    fn test_settings_storage_manager_module_handlers() {
+        let storage_manager = ModuleOwner {
+            module_type: bsl_metadata::ModuleType::ManagerModule,
+            mdo_type: None,
+            is_settings_storage: true,
+        };
+        for name in [
+            "ОбработкаЗагрузки",
+            "обработкасохранения",
+            "ОБРАБОТКАПОЛУЧЕНИЯОПИСАНИЯ",
+            "ОбработкаУстановкиОписания",
+        ] {
+            assert!(is_settings_storage_manager_module_event_handler(name, storage_manager));
+        }
+        assert!(!is_settings_storage_manager_module_event_handler("МойМетод", storage_manager));
+
+        let catalog_manager =
+            owner(bsl_metadata::ModuleType::ManagerModule, Some(bsl_metadata::MdoType::Catalog));
+        let unknown_manager = owner(bsl_metadata::ModuleType::ManagerModule, None);
+        let wrong_module_kind = ModuleOwner {
+            module_type: bsl_metadata::ModuleType::ObjectModule,
+            mdo_type: None,
+            is_settings_storage: true,
+        };
+        for other in [catalog_manager, unknown_manager, wrong_module_kind] {
+            assert!(!is_settings_storage_manager_module_event_handler("ОбработкаЗагрузки", other));
         }
     }
 
