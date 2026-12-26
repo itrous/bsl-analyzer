@@ -524,7 +524,7 @@ impl DiagnosticsState {
     }
 
     #[cfg(test)]
-    pub(super) fn forced_rescans(&self) -> usize {
+    pub(crate) fn forced_rescans(&self) -> usize {
         self.forced_rescans.load(Ordering::SeqCst)
     }
 
