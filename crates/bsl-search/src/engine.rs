@@ -1,3 +1,5 @@
+mod native_dim;
+
 use crate::document::Document;
 use crate::embedder::{Embedder, EmbedderConfig};
 use crate::error::SearchError;
@@ -603,16 +605,17 @@ impl SearchEngine {
             FenceOutcome::Superseded => return Ok(FenceOutcome::Superseded),
             FenceOutcome::Released => return Ok(FenceOutcome::Released),
         };
-        let dim = embedder_config.dim.unwrap_or(1024);
         let embedder = Embedder::new(embedder_config);
-        if let Err(error) = Self::ensure_store_token_layout_claim(&store, &embedder) {
-            if Self::is_token_layout_mismatch(&error) {
+        let dim = match Self::resolve_open_dimension(&store, &embedder, &mut apply)? {
+            FenceOutcome::Applied(Some(dim)) => dim,
+            FenceOutcome::Applied(None) => {
                 drop(store);
                 return Self::fts_only_fenced(db_path, &mut apply);
             }
-            return Err(error);
-        }
-
+            FenceOutcome::TransientRefusal => return Ok(FenceOutcome::TransientRefusal),
+            FenceOutcome::Superseded => return Ok(FenceOutcome::Superseded),
+            FenceOutcome::Released => return Ok(FenceOutcome::Released),
+        };
         // The label must describe the loaded index, not a publication racing with the
         // load. Read it on both sides of the load and discard the pair if a peer moved it
         // in between; a later replace then rebuilds the index instead of trusting it.
@@ -915,20 +918,6 @@ impl SearchEngine {
         }
     }
 
-    fn ensure_store_token_layout_claim(
-        store: &Store,
-        embedder: &Embedder,
-    ) -> Result<(), SearchError> {
-        if let Some(claim) = embedder.token_layout_claim() {
-            store.ensure_token_layout_claim(crate::token_policy::SEGMENTATION_VERSION, claim)?;
-        }
-        Ok(())
-    }
-
-    fn is_token_layout_mismatch(error: &SearchError) -> bool {
-        matches!(error, SearchError::Index(message) if message == "token layout mismatch")
-    }
-
     fn load_embeddings_for_profile(
         store: &Store,
         embedder: &Embedder,
@@ -1179,15 +1168,17 @@ impl SearchEngine {
             FenceOutcome::Superseded => return Ok(FenceOutcome::Superseded),
             FenceOutcome::Released => return Ok(FenceOutcome::Released),
         };
-        let dim = embedder_config.dim.unwrap_or(1024);
         let embedder = Embedder::new(embedder_config);
-        if let Err(error) = Self::ensure_store_token_layout_claim(&store, &embedder) {
-            if Self::is_token_layout_mismatch(&error) {
+        let dim = match Self::resolve_open_dimension(&store, &embedder, &mut apply)? {
+            FenceOutcome::Applied(Some(dim)) => dim,
+            FenceOutcome::Applied(None) => {
                 drop(store);
                 return Self::fts_only_fenced(db_path, &mut apply);
             }
-            return Err(error);
-        }
+            FenceOutcome::TransientRefusal => return Ok(FenceOutcome::TransientRefusal),
+            FenceOutcome::Superseded => return Ok(FenceOutcome::Superseded),
+            FenceOutcome::Released => return Ok(FenceOutcome::Released),
+        };
         let index = VectorIndex::new(dim)?;
         let loaded_reference_fingerprint = store.reference_collection_fingerprint("platform")?;
 
@@ -1834,10 +1825,23 @@ impl SearchEngine {
         R: FnMut() -> bool,
     {
         let store = Store::open_existing(db_path)?;
+        let embedder = Embedder::new(config.embedder.clone());
+        let dim = match Self::resolve_pass_dimension(
+            &store,
+            &embedder,
+            should_continue,
+            &mut apply,
+            Some(&mut retry_transient),
+        )? {
+            FenceOutcome::Applied(dim) => dim,
+            FenceOutcome::TransientRefusal => return Ok(FenceOutcome::TransientRefusal),
+            FenceOutcome::Superseded => return Ok(FenceOutcome::Superseded),
+            FenceOutcome::Released => return Ok(FenceOutcome::Released),
+        };
         let (index, completed) = Self::run_embedding_pass_owned(
             &store,
-            &Embedder::new(config.embedder.clone()),
-            config.embedder.dim.unwrap_or(1024),
+            &embedder,
+            dim,
             config.execution.batch_size(),
             config.execution.concurrency(),
             progress,
@@ -1859,29 +1863,46 @@ impl SearchEngine {
         progress: Option<&Arc<IndexProgress>>,
         should_continue: Option<&(dyn Fn() -> bool + Sync)>,
         mut apply: F,
-        retry_transient: Option<&mut dyn FnMut() -> bool>,
+        mut retry_transient: Option<&mut dyn FnMut() -> bool>,
     ) -> Result<(VectorIndex, FenceOutcome<()>), SearchError>
     where
         F: FnMut(
             &mut dyn FnMut() -> Result<(), SearchError>,
         ) -> FenceOutcome<Result<(), SearchError>>,
     {
-        let dim = config.embedder.dim.unwrap_or(1024);
+        let mut pass = progress.map(IndexProgress::begin_pass);
+        let token = pass.as_ref().map(ActivePass::token);
         let embedder = Embedder::new(config.embedder.clone());
-        // `run_embedding_pass` persists the built index from this background thread (it owns the
-        // standalone store), NOT after the caller's `set_vector_index` swap which holds the live
-        // engine lock — so the ~1.5s save never blocks concurrent search and the swap is instant.
-        Self::run_embedding_pass(
+        let result = match Self::resolve_pass_dimension(
             store,
             &embedder,
-            dim,
-            config.execution.batch_size(),
-            config.execution.concurrency(),
-            progress,
             should_continue,
             &mut apply,
-            retry_transient,
-        )
+            retry_transient.as_mut().map(|retry| &mut **retry as &mut dyn FnMut() -> bool),
+        ) {
+            Ok(FenceOutcome::Applied(dim)) => Self::run_embedding_pass_owned(
+                store,
+                &embedder,
+                dim,
+                config.execution.batch_size(),
+                config.execution.concurrency(),
+                token.as_ref(),
+                should_continue,
+                &mut apply,
+                retry_transient,
+            ),
+            Ok(other) => Self::cancelled_pass_index(store, &embedder, other),
+            Err(error) => Err(error),
+        };
+        if let Some(pass) = pass.as_mut() {
+            pass.finish(match &result {
+                Ok((_, FenceOutcome::Applied(()))) => IndexPassState::Ready,
+                Ok((_, FenceOutcome::Superseded)) => IndexPassState::Superseded,
+                Ok((_, FenceOutcome::Released)) => IndexPassState::Cancelled,
+                _ => IndexPassState::Failed,
+            });
+        }
+        result
     }
 
     /// Atomically swap the in-memory vector index of a live engine. Brief operation
@@ -2027,6 +2048,7 @@ impl SearchEngine {
     /// run against either `self.store` or a standalone connection. Reads the `code`
     /// chunks still missing an embedding, embeds their semantic text concurrently,
     /// updates each row, then builds and returns the vector index.
+    #[cfg(test)]
     #[allow(
         clippy::too_many_arguments,
         reason = "the pass takes distinct execution controls plus the publish fence; bundling them only renames the same call contract"
@@ -5654,6 +5676,7 @@ impl SearchEngine {
                 config.validate()?;
                 let embedder = Embedder::new(config);
                 Self::ensure_store_token_layout_claim(&store, &embedder)?;
+                embedder.seed_stored_dimension_no_http(&store)?;
                 Some(embedder)
             }
             None => None,
@@ -15054,5 +15077,301 @@ mod indexing_local_qualification {
         assert!(matches!(outcome, ControlFlow::Continue(Ok(_))));
         assert!(engine.semantic_index_qualification().coverage_complete);
         assert!(engine.semantic_index_qualification().context_pending);
+    }
+
+    #[test]
+    fn native_width_pass_checks_cancel_and_fence_before_probing() {
+        use crate::embedder::payload_tests::PayloadServer;
+
+        let server = PayloadServer::new(|_, _| (413, String::new()));
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let db = dir.path().join("search.db");
+        {
+            let mut store = Store::open(&db).unwrap();
+            seed(&mut store, None);
+        }
+        let mut cfg = SearchConfig { embedder: server.config(4096), ..Default::default() };
+        cfg.embedder.dim = None;
+
+        let refused = SearchEngine::embed_pending_chunks_fenced_retrying_owned(
+            &db,
+            &cfg,
+            None,
+            None,
+            |_| FenceOutcome::TransientRefusal,
+            || false,
+        )
+        .unwrap();
+        assert!(matches!(refused, FenceOutcome::TransientRefusal));
+
+        let released = SearchEngine::embed_pending_chunks_fenced_retrying_owned(
+            &db,
+            &cfg,
+            None,
+            Some(&|| false),
+            |operation| FenceOutcome::Applied(operation()),
+            || false,
+        )
+        .unwrap();
+        assert!(matches!(released, FenceOutcome::Released));
+        assert!(
+            server.requests().is_empty(),
+            "refused or stopped pass must not send a dimension probe"
+        );
+
+        let keep_running = std::sync::atomic::AtomicBool::new(true);
+        let mut first = true;
+        let stopped_during_wait = SearchEngine::embed_pending_chunks_fenced_retrying_owned(
+            &db,
+            &cfg,
+            None,
+            Some(&|| keep_running.load(std::sync::atomic::Ordering::SeqCst)),
+            |op| {
+                if std::mem::take(&mut first) {
+                    FenceOutcome::TransientRefusal
+                } else {
+                    FenceOutcome::Applied(op())
+                }
+            },
+            || {
+                keep_running.store(false, std::sync::atomic::Ordering::SeqCst);
+                true
+            },
+        )
+        .unwrap();
+        assert!(matches!(stopped_during_wait, FenceOutcome::Released));
+        assert!(
+            server.requests().is_empty(),
+            "cancellation during fence retry must prevent the dimension probe"
+        );
+    }
+
+    #[test]
+    fn cancelled_standalone_pass_with_unset_dim_keeps_stored_vectors_and_marks_cancelled() {
+        use crate::embedder::payload_tests::PayloadServer;
+
+        let server = PayloadServer::new(|_, _| (413, String::new()));
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let db = dir.path().join("search.db");
+        let mut cfg = SearchConfig { embedder: server.config(4096), ..Default::default() };
+        cfg.embedder.dim = None;
+        {
+            let mut store = Store::open(&db).unwrap();
+            let chunk = crate::Chunk {
+                kind: crate::ChunkKind::Procedure,
+                name: "One".into(),
+                is_export: false,
+                annotations: Vec::new(),
+                line_start: 1,
+                line_end: 2,
+                text: "Процедура One()\nКонецПроцедуры".into(),
+            };
+            store
+                .reindex_file_with_identity_and_source_spans(
+                    "",
+                    "M.bsl",
+                    b"hash",
+                    &[chunk],
+                    Some(&[vec![1.0, 0.0, 0.0]]),
+                    None,
+                    "fixture",
+                    3,
+                    None,
+                    &[None],
+                )
+                .unwrap();
+        }
+        let progress = IndexProgress::new();
+        let idx = SearchEngine::embed_pending_chunks_standalone(
+            &db,
+            &cfg,
+            Some(&progress),
+            Some(&|| false),
+        )
+        .unwrap();
+        assert_eq!(idx.len(), 1);
+        assert_eq!(progress.snapshot().unwrap().state, IndexPassState::Cancelled);
+        assert!(server.requests().is_empty());
+
+        // Cancelling during a failing probe still returns the partial index and Cancelled.
+        let progress_during_err = IndexProgress::new();
+        let idx_during_err = SearchEngine::embed_pending_chunks_standalone(
+            &db,
+            &cfg,
+            Some(&progress_during_err),
+            Some(&|| server.requests().is_empty()),
+        )
+        .unwrap();
+        assert_eq!(idx_during_err.len(), 1);
+        assert_eq!(progress_during_err.snapshot().unwrap().state, IndexPassState::Cancelled);
+
+        // Once a probe succeeds with a different width (5 vs stored 3), cancelling afterwards
+        // must enforce profile mismatch instead of returning incompatible 3-d vectors.
+        let mismatch_server = PayloadServer::new(|_, _| {
+            (200, r#"{"data":[{"index":0,"embedding":[1,2,3,4,5]}]}"#.into())
+        });
+        let mut mismatch_cfg =
+            SearchConfig { embedder: mismatch_server.config(4096), ..Default::default() };
+        mismatch_cfg.embedder.dim = None;
+        let mismatch = SearchEngine::embed_pending_chunks_standalone(
+            &db,
+            &mismatch_cfg,
+            None,
+            Some(&|| mismatch_server.requests().is_empty()),
+        );
+        assert!(
+            matches!(mismatch, Err(SearchError::Index(ref msg)) if msg == "embedding profile mismatch"),
+            "measured width mismatch must not return incompatible stored vectors"
+        );
+
+        // Superseded fence outcome must not be overwritten by Released when should_continue flips.
+        let live = std::sync::atomic::AtomicBool::new(true);
+        let sup_progress = IndexProgress::new();
+        let sup_outcome = SearchEngine::embed_pending_chunks_fenced(
+            &db,
+            &cfg,
+            Some(&sup_progress),
+            Some(&|| live.load(std::sync::atomic::Ordering::SeqCst)),
+            |_| {
+                live.store(false, std::sync::atomic::Ordering::SeqCst);
+                FenceOutcome::Superseded
+            },
+        )
+        .unwrap();
+        assert!(matches!(sup_outcome, FenceOutcome::Superseded));
+        assert_eq!(sup_progress.snapshot().unwrap().state, IndexPassState::Superseded);
+
+        // A cancelled pass must not steal a newer owner's progress generation.
+        let shared_progress = IndexProgress::new();
+        let newer = std::sync::Mutex::new(None);
+        let _ = SearchEngine::embed_pending_chunks_standalone(
+            &db,
+            &cfg,
+            Some(&shared_progress),
+            Some(&|| {
+                *newer.lock().unwrap() = Some(shared_progress.begin_pass());
+                false
+            }),
+        )
+        .unwrap();
+        assert!(newer.lock().unwrap().as_ref().unwrap().token().is_running());
+        assert!(shared_progress.is_active());
+    }
+
+    #[test]
+    fn open_fenced_does_not_write_token_layout_claim_when_superseded_during_probe() {
+        use crate::embedder::payload_tests::{success, PayloadServer};
+        use crate::TokenPolicy;
+
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let tokenizer = dir.path().join("tokenizer.json");
+        std::fs::write(
+            &tokenizer,
+            r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":{"type":"Whitespace"},"post_processor":null,"decoder":null,"model":{"type":"WordLevel","vocab":{"[UNK]":0,"document":1,"query":2},"unk_token":"[UNK]"}}"#,
+        )
+        .unwrap();
+        let sha = "0140e7cf55bacdcb49a072e767dd1bc0114c690d6796d3729a0f2cb41cc27bc5";
+        let policy = TokenPolicy::load(&tokenizer, sha, 128).unwrap();
+
+        let lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server_lost = Arc::clone(&lost);
+        let server = PayloadServer::new(move |i, body| {
+            server_lost.store(true, std::sync::atomic::Ordering::SeqCst);
+            success(i, body)
+        });
+        let mut embedder = server.config(4096);
+        embedder.dim = None;
+        embedder.token_policy = Some(policy);
+        let db = dir.path().join("search.db");
+
+        let outcome = SearchEngine::semantic_overlay_only_fenced(
+            &db,
+            SearchConfig { embedder, ..Default::default() },
+            |op| {
+                if lost.load(std::sync::atomic::Ordering::SeqCst) {
+                    FenceOutcome::Superseded
+                } else {
+                    SearchEngine::permit_checkpointed_apply(op)
+                }
+            },
+        )
+        .unwrap();
+        assert!(matches!(outcome, FenceOutcome::Superseded));
+
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let claim_rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM meta WHERE key = 'token_layout_claim_v1'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(claim_rows, 0, "superseded owner must not write token_layout_claim_v1");
+    }
+
+    #[test]
+    fn standalone_overlay_plan_reuses_stored_dimension_when_dim_is_unset() {
+        let unreachable = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let explicit = EmbedderConfig {
+            base_url: format!("http://{unreachable}"),
+            model: "test".to_owned(),
+            dim: Some(1024),
+            api_key: None,
+            provider: None,
+            ..Default::default()
+        };
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let db_path = dir.path().join("search.db");
+        std::fs::write(
+            dir.path().join("Module.bsl"),
+            "Процедура Первая()\n    Сообщить(1);\nКонецПроцедуры\n",
+        )
+        .unwrap();
+        let store = Store::open(&db_path).unwrap();
+        store
+            .save_baseline_manifest(&crate::WorkspaceBaselineManifest {
+                snapshot_id: "baseline".to_owned(),
+                snapshot_fingerprint: None,
+                files: Vec::new(),
+            })
+            .unwrap();
+        let roots = WorkspaceRoots::build(dir.path(), dir.path(), &[]).0;
+        let embedder = Embedder::new(explicit.clone());
+        let keys: Vec<String> = SearchEngine::plan_workspace_overlay_standalone(
+            &db_path,
+            Some(explicit.clone()),
+            &roots,
+            true,
+            BaselineHashMode::NormalizedChunks,
+            HashMap::new(),
+            None,
+            &HashSet::new(),
+        )
+        .unwrap()
+        .plan()
+        .missing_embeddings()
+        .keys()
+        .cloned()
+        .collect();
+        assert!(!keys.is_empty());
+        let on_disk: HashMap<String, Vec<f32>> =
+            keys.into_iter().map(|key| (key, vec![1.0_f32; 1024])).collect();
+        store.save_overlay_embedding_cache(embedder.model_id(), 1024, &on_disk).unwrap();
+        drop(store);
+
+        let unset = EmbedderConfig { dim: None, native_dim: None, ..explicit };
+        let planned = SearchEngine::plan_workspace_overlay_standalone(
+            &db_path,
+            Some(unset),
+            &roots,
+            true,
+            BaselineHashMode::NormalizedChunks,
+            HashMap::new(),
+            None,
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert!(
+            planned.plan().missing_embeddings().is_empty(),
+            "HTTP-free overlay plan must reuse compatible on-disk vectors when dim is unset"
+        );
     }
 }

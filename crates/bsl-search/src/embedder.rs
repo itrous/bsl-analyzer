@@ -1,3 +1,5 @@
+mod native_dim;
+
 use crate::error::{EmbeddingFailure, EmbeddingFailureCode, SearchError};
 use crate::ports::EmbeddingGenerator;
 use serde::{Deserialize, Serialize};
@@ -5,7 +7,7 @@ use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use ureq::config::Config as UreqConfig;
 use ureq::http::Uri;
 use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
@@ -19,6 +21,8 @@ pub struct EmbedderConfig {
     pub base_url: String,
     pub model: String,
     pub dim: Option<usize>,
+    /// Width learned by the live engine. Never sent as a request parameter.
+    pub native_dim: Option<usize>,
     pub api_key: Option<String>,
     pub provider: Option<String>,
     pub query_prefix: String,
@@ -34,6 +38,7 @@ impl Default for EmbedderConfig {
             base_url: "http://localhost:11434".to_owned(),
             model: "qwen3-embedding".to_owned(),
             dim: Some(1024),
+            native_dim: None,
             api_key: None,
             provider: None,
             query_prefix: String::new(),
@@ -86,7 +91,7 @@ impl EmbedderConfig {
     }
 
     pub fn validate(&self) -> Result<(), SearchError> {
-        if self.max_request_bytes == 0 {
+        if self.max_request_bytes == 0 || self.dim == Some(0) || self.native_dim == Some(0) {
             Err(invalid_config())
         } else {
             Ok(())
@@ -132,6 +137,7 @@ impl BatchFailure {
 
 pub struct Embedder {
     config: EmbedderConfig,
+    width: Arc<OnceLock<usize>>,
     storage_identity: String,
     /// Resilient agent for the unattended batch indexing pass: a long global timeout, paired
     /// with [`Self::MAX_RETRIES`] in [`Self::embed_batch`].
@@ -148,7 +154,7 @@ pub struct Embedder {
 
 impl Clone for Embedder {
     fn clone(&self) -> Self {
-        Self::new(self.config.clone())
+        Self { width: self.width.clone(), ..Self::new(self.config.clone()) }
     }
 }
 
@@ -172,6 +178,9 @@ impl Embedder {
             .build()
             .new_agent();
         Self {
+            width: Arc::new(
+                config.dim.or(config.native_dim).map(OnceLock::from).unwrap_or_default(),
+            ),
             config,
             storage_identity,
             agent,
@@ -180,8 +189,9 @@ impl Embedder {
         }
     }
 
+    /// Zero until the first valid response when the model chooses the width.
     pub fn dim(&self) -> usize {
-        self.config.dim.unwrap_or(1024)
+        self.width.get().copied().unwrap_or_default()
     }
 
     pub fn model(&self) -> &str {
@@ -199,7 +209,11 @@ impl Embedder {
     /// A clone of this embedder's configuration, so a caller can rebuild a standalone embedder
     /// (e.g. the off-lock overlay warmup) without reaching into private fields.
     pub fn config(&self) -> EmbedderConfig {
-        self.config.clone()
+        let mut config = self.config.clone();
+        if config.dim.is_none() {
+            config.native_dim = self.width.get().copied();
+        }
+        config
     }
 
     /// Identity of the vectors produced by this input profile. Empty prefixes retain the
@@ -442,7 +456,7 @@ impl Embedder {
             let agent = self.pooled_agent(base);
             return Self::send_request_with_config(
                 &self.config,
-                self.dim(),
+                &self.width,
                 &agent,
                 body,
                 input_count,
@@ -455,7 +469,7 @@ impl Embedder {
         let stop = Arc::new(AtomicBool::new(false));
         let agent = self.make_cancellable_agent(base, Arc::clone(&stop));
         let config = self.config.clone();
-        let dim = self.dim();
+        let width = self.width.clone();
         let body = body.to_vec();
         let context = crate::lifecycle::Context::current();
         let (sender, receiver) = std::sync::mpsc::channel();
@@ -463,7 +477,7 @@ impl Embedder {
             let run = || {
                 Self::send_request_with_config(
                     &config,
-                    dim,
+                    &width,
                     &agent,
                     &body,
                     input_count,
@@ -513,7 +527,7 @@ impl Embedder {
     ) -> Result<Vec<Vec<f32>>, BatchFailure> {
         Self::send_request_with_config(
             &self.config,
-            self.dim(),
+            &self.width,
             agent,
             body,
             input_count,
@@ -523,7 +537,7 @@ impl Embedder {
 
     fn send_request_with_config(
         config: &EmbedderConfig,
-        dim: usize,
+        width: &OnceLock<usize>,
         agent: &ureq::Agent,
         body: &[u8],
         input_count: usize,
@@ -576,13 +590,16 @@ impl Embedder {
             })?
             .data;
         data.sort_by_key(|d| d.index);
-        if data.len() != input_count
+        let dim = data.first().map_or(0, |d| d.embedding.len());
+        if dim == 0
+            || data.len() != input_count
             || data.iter().enumerate().any(|(index, d)| {
                 d.index != index
                     || d.embedding.len() != dim
                     || d.embedding.iter().any(|v| !v.is_finite())
                     || d.embedding.iter().all(|v| *v == 0.0)
             })
+            || *width.get_or_init(|| dim) != dim
         {
             // A parsed answer of the wrong shape — count, order, dimension or non-finite
             // values — is the provider's settled reply to this request, not a passing state:
@@ -649,6 +666,7 @@ impl Embedder {
             && self.config.base_url == other.config.base_url
             && self.config.provider == other.config.provider
             && self.config.dim == other.config.dim
+            && self.width.get() == other.width.get()
             && self.config.query_prefix == other.config.query_prefix
             && self.config.document_prefix == other.config.document_prefix
     }
@@ -1117,6 +1135,14 @@ fn cancelled_io_error() -> ureq::Error {
 }
 
 impl EmbeddingGenerator for Embedder {
+    fn resolve_dimension(&self) -> Result<usize, SearchError> {
+        // The vector index needs its width before it can load any stored vectors.
+        if self.width.get().is_none() {
+            self.embed("dimension")?;
+        }
+        Ok(self.dim())
+    }
+
     fn model_id(&self) -> &str {
         self.storage_identity()
     }

@@ -131,19 +131,169 @@ fn payload_transport_omits_an_undeclared_dimension() {
     assert!(value.get("dimensions").is_none(), "an unset width must not be sent: {value}");
 }
 
-/// The width the client resolves for itself is still checked: an undeclared one
-/// resolves to the historical 1024, so a response of another width is a settled
-/// invalid answer — never vectors indexed under a contract nobody declared.
 #[test]
-fn payload_transport_refuses_a_response_of_an_undeclared_other_width() {
-    let server = PayloadServer::new(|_, _| {
-        (200, json!({"data":[{"index":0,"embedding":[1,2,3]}]}).to_string())
+fn native_width_is_shared_by_clones_and_checked_after_discovery() {
+    let server = PayloadServer::new(|_, body| {
+        let request: Value = serde_json::from_slice(body).unwrap();
+        assert!(request.get("dimensions").is_none());
+        let width = if request["input"][0] == "changed" { 2 } else { 4096 };
+        (200, json!({"data":[{"index":0,"embedding":vec![1; width]}]}).to_string())
     });
     let mut config = server.config(4096);
     config.dim = None;
-    let error = Embedder::new(config).embed_batch(&["a"]).unwrap_err();
+    let embedder = Embedder::new(config);
+    let other = embedder.clone();
+    assert_eq!(embedder.embed_batch(&["a"]).unwrap()[0].len(), 4096);
+    assert_eq!(other.dimension(), 4096);
+    let error = other.embed("changed").unwrap_err();
     assert_eq!(error.to_string(), "embedding_invalid_response");
-    assert_eq!(server.requests().len(), 1, "a settled wrong width is not retried");
+    assert_eq!(server.requests().len(), 2);
+}
+
+#[test]
+fn malformed_first_batch_does_not_pin_the_native_width() {
+    let server = PayloadServer::new(|i, body| {
+        if i == 0 {
+            return (
+                200,
+                json!({"data":[{"index":0,"embedding":[1,2]},
+                {"index":1,"embedding":[1,2,3]}]})
+                .to_string(),
+            );
+        }
+        success(i, body)
+    });
+    let mut config = server.config(4096);
+    config.dim = None;
+    let embedder = Embedder::new(config);
+    assert!(embedder.embed_batch(&["a", "b"]).is_err());
+    assert_eq!(embedder.embed("ok").unwrap().len(), 3);
+}
+
+#[test]
+fn native_width_is_used_when_opening_and_reopening_the_index() {
+    let server = PayloadServer::new(success);
+    let mut config = server.config(4096);
+    config.dim = None;
+    let dir = stdx::test_temp::tempdir().unwrap();
+    for pass in 0..2 {
+        let engine = crate::SearchEngine::new(
+            &dir.path().join("search.db"),
+            crate::SearchConfig { embedder: config.clone(), ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(engine.embedding_dimension(), Some(3));
+        let worker = Embedder::new(engine.embedder_config().unwrap());
+        assert_eq!(worker.resolve_dimension().unwrap(), 3);
+        assert_eq!(server.requests().len(), 1 + pass);
+        assert_eq!(engine.embed_query("test").unwrap().len(), 3);
+        engine
+            .store()
+            .save_overlay_embedding_cache(
+                "fixture",
+                3,
+                &std::collections::HashMap::from([("test".into(), vector("test"))]),
+            )
+            .unwrap();
+    }
+}
+
+#[test]
+fn unsetting_dim_probes_native_width_instead_of_pinning_prior_explicit_meta() {
+    let server = PayloadServer::new(|_, body| {
+        let req: Value = serde_json::from_slice(body).unwrap();
+        let width = if req.get("dimensions").and_then(|d| d.as_u64()) == Some(3) { 3 } else { 5 };
+        (200, json!({"data":[{"index":0,"embedding":vec![1; width]}]}).to_string())
+    });
+    let dir = stdx::test_temp::tempdir().unwrap();
+    let db = dir.path().join("search.db");
+
+    let mut explicit = server.config(4096);
+    explicit.dim = Some(3);
+    let engine = crate::SearchEngine::new(
+        &db,
+        crate::SearchConfig { embedder: explicit, ..Default::default() },
+    )
+    .unwrap();
+    engine
+        .store()
+        .save_overlay_embedding_cache(
+            "fixture",
+            3,
+            &std::collections::HashMap::from([("k".into(), vec![1.0_f32; 3])]),
+        )
+        .unwrap();
+    drop(engine);
+
+    let mut native = server.config(4096);
+    native.dim = None;
+    let reopened = crate::SearchEngine::new(
+        &db,
+        crate::SearchConfig { embedder: native.clone(), ..Default::default() },
+    )
+    .unwrap();
+    assert_eq!(reopened.embedding_dimension(), Some(5));
+    assert_eq!(reopened.embed_query("probe").unwrap().len(), 5);
+    assert_eq!(server.requests().len(), 2);
+    drop(reopened);
+
+    // Reopening on the same native endpoint reuses the recorded native width without probing.
+    let reopened_again = crate::SearchEngine::new(
+        &db,
+        crate::SearchConfig { embedder: native, ..Default::default() },
+    )
+    .unwrap();
+    assert_eq!(reopened_again.embedding_dimension(), Some(5));
+    assert_eq!(server.requests().len(), 2);
+    drop(reopened_again);
+
+    // Switching to another endpoint serving the same model name re-probes native width.
+    let other_server = PayloadServer::new(|_, _| {
+        (200, json!({"data":[{"index":0,"embedding":vec![1; 7]}]}).to_string())
+    });
+    let mut switched = other_server.config(4096);
+    switched.dim = None;
+    let switched_engine = crate::SearchEngine::new(
+        &db,
+        crate::SearchConfig { embedder: switched, ..Default::default() },
+    )
+    .unwrap();
+    assert_eq!(switched_engine.embedding_dimension(), Some(7));
+    assert_eq!(switched_engine.embed_query("probe").unwrap().len(), 7);
+}
+
+#[test]
+fn native_source_key_distinguishes_absent_and_empty_provider() {
+    let server = PayloadServer::new(|_, body| {
+        let req: Value = serde_json::from_slice(body).unwrap();
+        let n = if req.get("provider").is_some() { 5 } else { 3 };
+        (200, json!({"data":[{"index":0,"embedding":vec![1; n]}]}).to_string())
+    });
+    let dir = stdx::test_temp::tempdir().unwrap();
+    let db = dir.path().join("search.db");
+
+    let mut without_provider = server.config(4096);
+    without_provider.dim = None;
+    without_provider.provider = None;
+    let first = crate::SearchEngine::new(
+        &db,
+        crate::SearchConfig { embedder: without_provider, ..Default::default() },
+    )
+    .unwrap();
+    assert_eq!(first.embedding_dimension(), Some(3));
+    drop(first);
+
+    let mut empty_provider = server.config(4096);
+    empty_provider.dim = None;
+    empty_provider.provider = Some(String::new());
+    let second = crate::SearchEngine::new(
+        &db,
+        crate::SearchConfig { embedder: empty_provider, ..Default::default() },
+    )
+    .unwrap();
+    assert_eq!(second.embedding_dimension(), Some(5));
+    assert_eq!(second.embed_query("x").unwrap().len(), 5);
+    assert_eq!(server.requests().len(), 3);
 }
 
 #[test]

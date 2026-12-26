@@ -55,6 +55,7 @@ fn main() {
             base_url,
             model: model.clone(),
             dim: Some(dim),
+            native_dim: None,
             api_key: api_key.clone(),
             provider: std::env::var("EMBEDDING_PROVIDER").ok(),
             query_prefix: String::new(),

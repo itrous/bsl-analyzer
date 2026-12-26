@@ -1383,6 +1383,7 @@ fn vector_lifecycle_full_index_that_skipped_a_rejected_file_is_failed() {
                 base_url: format!("http://{address}"),
                 model: "fixture".into(),
                 dim: Some(3),
+                native_dim: None,
                 api_key: None,
                 provider: None,
                 query_prefix: String::new(),
