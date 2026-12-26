@@ -91,7 +91,7 @@ impl EmbedderConfig {
     }
 
     pub fn validate(&self) -> Result<(), SearchError> {
-        if self.max_request_bytes == 0 || self.native_dim == Some(0) {
+        if self.max_request_bytes == 0 || self.dim == Some(0) || self.native_dim == Some(0) {
             Err(invalid_config())
         } else {
             Ok(())

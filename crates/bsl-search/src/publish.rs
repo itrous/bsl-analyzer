@@ -90,32 +90,40 @@ impl SharedEmbeddingPublisher {
     {
         preflight_publish_inputs(embedder, documents, self.policy.batch_size())?;
         let model_id = embedder.model_id().to_owned();
-        let resolved = resolve_publish_dimension(store, embedder, documents)?;
+        let plan = resolve_publish_plan(store, embedder, documents)?;
         if let Some(claim) = embedder.token_layout_claim() {
             store.ensure_token_layout_claim(crate::token_policy::SEGMENTATION_VERSION, claim)?;
         }
-        let dimension = match resolved {
-            Some(dimension) => {
-                store.ensure_embedding_identity(&model_id, dimension)?;
-                dimension
+        let Some(plan) = plan else {
+            if let Some(on_progress) = progress {
+                on_progress(EmbeddingProgress::Plan { total_unique: 0, cached: 0, to_compute: 0 });
             }
-            None => {
-                if let Some(on_progress) = progress {
-                    on_progress(EmbeddingProgress::Plan {
-                        total_unique: 0,
-                        cached: 0,
-                        to_compute: 0,
-                    });
-                }
-                return Ok(SharedEmbeddingPublishStats {
-                    model_id,
-                    dimension: 0,
-                    reused: 0,
-                    stored: 0,
-                    total_unique: 0,
-                });
-            }
+            return Ok(SharedEmbeddingPublishStats {
+                model_id,
+                dimension: 0,
+                reused: 0,
+                stored: 0,
+                total_unique: 0,
+            });
         };
+        store.ensure_embedding_identity(&model_id, plan.dimension)?;
+        self.publish_resolved(store, embedder, documents, progress, plan)
+    }
+
+    fn publish_resolved<S, E>(
+        &self,
+        store: &S,
+        embedder: &E,
+        documents: &[IndexedDocument],
+        progress: Option<&dyn Fn(EmbeddingProgress)>,
+        plan: ResolvedPublishPlan,
+    ) -> Result<SharedEmbeddingPublishStats, SearchError>
+    where
+        S: EmbeddingStore,
+        E: EmbeddingGenerator + Clone + Send + 'static,
+    {
+        let model_id = embedder.model_id().to_owned();
+        let dimension = plan.dimension;
         if documents.is_empty() {
             if let Some(on_progress) = progress {
                 on_progress(EmbeddingProgress::Plan { total_unique: 0, cached: 0, to_compute: 0 });
@@ -139,13 +147,18 @@ impl SharedEmbeddingPublisher {
             })
             .collect::<BTreeMap<_, _>>();
         let total_unique = unique_documents.len();
-        let embedding_keys = unique_documents.keys().cloned().collect::<Vec<_>>();
-        let existing = store.load_embeddings(&embedding_keys, &model_id, dimension)?;
-        let reused = existing.len();
+        let existing_keys: std::collections::HashSet<String> = match plan.existing_keys {
+            Some(keys) => keys,
+            None => {
+                let embedding_keys = unique_documents.keys().cloned().collect::<Vec<_>>();
+                store.load_embeddings(&embedding_keys, &model_id, dimension)?.into_keys().collect()
+            }
+        };
+        let reused = existing_keys.len();
 
         let missing = unique_documents
             .into_iter()
-            .filter(|(key, _)| !existing.contains_key(key))
+            .filter(|(key, _)| !existing_keys.contains(key))
             .collect::<Vec<_>>();
 
         if let Some(on_progress) = progress {
@@ -336,51 +349,82 @@ impl BaselinePublisher {
         S: SnapshotPublisher + EmbeddingStore,
         E: EmbeddingGenerator + Clone + Send + 'static,
     {
-        if let Some(embedder) = embedder {
-            // Snapshot publication mutates lexical rows and invalidates semantic completion;
-            // refuse a foreign profile before making either change.
-            preflight_publish_inputs(
-                embedder,
-                documents,
-                self.shared_embeddings.policy.batch_size(),
-            )?;
-            let resolved = resolve_publish_dimension(store, embedder, documents)?;
-            if let Some(claim) = embedder.token_layout_claim() {
-                store
-                    .ensure_token_layout_claim(crate::token_policy::SEGMENTATION_VERSION, claim)?;
+        let resolved_plan = match embedder {
+            Some(embedder) => {
+                // Snapshot publication mutates lexical rows and invalidates semantic completion;
+                // refuse a foreign profile before making either change.
+                preflight_publish_inputs(
+                    embedder,
+                    documents,
+                    self.shared_embeddings.policy.batch_size(),
+                )?;
+                let plan = resolve_publish_plan(store, embedder, documents)?;
+                if let Some(claim) = embedder.token_layout_claim() {
+                    store.ensure_token_layout_claim(
+                        crate::token_policy::SEGMENTATION_VERSION,
+                        claim,
+                    )?;
+                }
+                if let Some(ref plan) = plan {
+                    store.ensure_embedding_identity(embedder.model_id(), plan.dimension)?;
+                }
+                Some(plan)
             }
-            if let Some(dimension) = resolved {
-                store.ensure_embedding_identity(embedder.model_id(), dimension)?;
-            }
-        }
+            None => None,
+        };
         let snapshot_stats = store.publish_snapshot(snapshot, metadata, documents)?;
-        let embeddings = match embedder {
-            Some(embedder) => Some(self.shared_embeddings.publish(
+        let embeddings = match (embedder, resolved_plan) {
+            (Some(embedder), Some(Some(plan))) => Some(self.shared_embeddings.publish_resolved(
                 store,
                 embedder,
                 documents,
                 embedding_progress,
+                plan,
             )?),
-            None => None,
+            (Some(embedder), Some(None)) => {
+                if let Some(on_progress) = embedding_progress {
+                    on_progress(EmbeddingProgress::Plan {
+                        total_unique: 0,
+                        cached: 0,
+                        to_compute: 0,
+                    });
+                }
+                Some(SharedEmbeddingPublishStats {
+                    model_id: embedder.model_id().to_owned(),
+                    dimension: 0,
+                    reused: 0,
+                    stored: 0,
+                    total_unique: 0,
+                })
+            }
+            _ => None,
         };
         Ok(BaselinePublishReport { snapshot: snapshot_stats, embeddings })
     }
 }
 
-fn resolve_publish_dimension<S: EmbeddingStore, E: EmbeddingGenerator>(
+struct ResolvedPublishPlan {
+    dimension: usize,
+    existing_keys: Option<std::collections::HashSet<String>>,
+}
+
+fn resolve_publish_plan<S: EmbeddingStore, E: EmbeddingGenerator>(
     store: &S,
     embedder: &E,
     documents: &[IndexedDocument],
-) -> Result<Option<usize>, SearchError> {
+) -> Result<Option<ResolvedPublishPlan>, SearchError> {
     let declared = embedder.dimension();
     if declared > 0 {
-        return Ok(Some(declared));
+        return Ok(Some(ResolvedPublishPlan { dimension: declared, existing_keys: None }));
     }
     let model_id = embedder.model_id();
     if let Some((stored_model, stored_dim)) = store.read_embedding_identity()? {
         if stored_dim > 0 {
             if stored_model != model_id || documents.is_empty() {
-                return Ok(Some(stored_dim));
+                return Ok(Some(ResolvedPublishPlan {
+                    dimension: stored_dim,
+                    existing_keys: None,
+                }));
             }
             let keys = documents
                 .iter()
@@ -388,16 +432,25 @@ fn resolve_publish_dimension<S: EmbeddingStore, E: EmbeddingGenerator>(
                 .collect::<std::collections::BTreeSet<_>>()
                 .into_iter()
                 .collect::<Vec<_>>();
-            let existing = store.load_embeddings(&keys, model_id, stored_dim)?;
-            if existing.len() == keys.len() {
-                return Ok(Some(stored_dim));
+            let existing_keys: std::collections::HashSet<String> =
+                store.load_embeddings(&keys, model_id, stored_dim)?.into_keys().collect();
+            if existing_keys.len() == keys.len() {
+                return Ok(Some(ResolvedPublishPlan {
+                    dimension: stored_dim,
+                    existing_keys: Some(existing_keys),
+                }));
             }
+            let actual_dim = embedder.resolve_dimension()?;
+            return Ok(Some(ResolvedPublishPlan {
+                dimension: actual_dim,
+                existing_keys: (actual_dim == stored_dim).then_some(existing_keys),
+            }));
         }
     }
     if documents.is_empty() {
         return Ok(None);
     }
-    embedder.resolve_dimension().map(Some)
+    Ok(Some(ResolvedPublishPlan { dimension: embedder.resolve_dimension()?, existing_keys: None }))
 }
 
 /// Check the complete publication input before an opt-in store can pin a layout or write any
@@ -1297,5 +1350,107 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("probe failed"));
         assert!(!*claim_store.claim_written.lock().unwrap());
+
+        // Non-memoizing generator with dimension()==0 must be probed at most once, and
+        // load_embeddings must be called at most once across BaselinePublisher::publish.
+        #[derive(Default)]
+        struct CountingStore {
+            inner: FakeEmbeddingStore,
+            expected: Option<(String, usize)>,
+            load_calls: std::sync::atomic::AtomicUsize,
+        }
+        impl EmbeddingStore for CountingStore {
+            fn read_embedding_identity(&self) -> Result<Option<(String, usize)>, SearchError> {
+                Ok(self.expected.clone())
+            }
+            fn load_embeddings(
+                &self,
+                embedding_keys: &[String],
+                model_id: &str,
+                dimension: usize,
+            ) -> Result<HashMap<String, Vec<f32>>, SearchError> {
+                self.load_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.inner.load_embeddings(embedding_keys, model_id, dimension)
+            }
+            fn store_embeddings(
+                &self,
+                model_id: &str,
+                dimension: usize,
+                embeddings: &[(String, Vec<f32>)],
+            ) -> Result<BaselineEmbeddingStats, SearchError> {
+                self.inner.store_embeddings(model_id, dimension, embeddings)
+            }
+        }
+        impl SnapshotPublisher for CountingStore {
+            fn publish_snapshot(
+                &self,
+                snapshot: &Snapshot,
+                metadata: &SnapshotPublishMetadata,
+                documents: &[IndexedDocument],
+            ) -> Result<SnapshotPublishStats, SearchError> {
+                self.inner.publish_snapshot(snapshot, metadata, documents)
+            }
+        }
+        #[derive(Clone, Default)]
+        struct SingleProbeGenerator {
+            probes: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl EmbeddingGenerator for SingleProbeGenerator {
+            fn model_id(&self) -> &str {
+                "fixture"
+            }
+            fn dimension(&self) -> usize {
+                0
+            }
+            fn resolve_dimension(&self) -> Result<usize, SearchError> {
+                if self.probes.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    Ok(3)
+                } else {
+                    Err(SearchError::Index("second probe".into()))
+                }
+            }
+            fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, SearchError> {
+                Ok(vec![vec![1.0; 3]; texts.len()])
+            }
+        }
+
+        let miss_store =
+            CountingStore { expected: Some(("fixture".into(), 3)), ..Default::default() };
+        let generator = SingleProbeGenerator::default();
+        let report = BaselinePublisher::new(EmbeddingExecutionPolicy::default())
+            .publish(
+                &miss_store,
+                &Snapshot::new("single-probe", CorpusId::WorkspaceCode),
+                &SnapshotPublishMetadata::default(),
+                &[indexed_document("M.bsl", "new")],
+                Some(&generator),
+                None,
+            )
+            .unwrap();
+        assert_eq!(report.embeddings.unwrap().stored, 1);
+        assert_eq!(generator.probes.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(miss_store.load_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let cached_doc = indexed_document("Cached.bsl", "cached");
+        let cached_store =
+            CountingStore { expected: Some(("fixture".into(), 3)), ..Default::default() };
+        cached_store.inner.embeddings.lock().unwrap().insert(
+            (crate::semantic_key_for_indexed_document(&cached_doc), "fixture".into(), 3),
+            vec![1.0; 3],
+        );
+        let cached_gen = SingleProbeGenerator::default();
+        let cached_report = BaselinePublisher::new(EmbeddingExecutionPolicy::default())
+            .publish(
+                &cached_store,
+                &Snapshot::new("cached-once", CorpusId::WorkspaceCode),
+                &SnapshotPublishMetadata::default(),
+                &[cached_doc],
+                Some(&cached_gen),
+                None,
+            )
+            .unwrap();
+        assert_eq!(cached_report.embeddings.unwrap().reused, 1);
+        assert_eq!(cached_gen.probes.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(cached_store.load_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

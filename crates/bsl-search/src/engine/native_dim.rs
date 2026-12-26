@@ -1,9 +1,6 @@
-use super::{
-    Embedder, FenceOutcome, IndexPassState, IndexProgress, SearchEngine, Store, VectorIndex,
-};
+use super::{Embedder, FenceOutcome, SearchEngine, Store, VectorIndex};
 use crate::error::SearchError;
 use std::ops::ControlFlow;
-use std::sync::Arc;
 
 impl SearchEngine {
     pub(super) fn check_store_token_layout_claim_compatible(
@@ -34,9 +31,10 @@ impl SearchEngine {
     }
 
     /// Resolve width for opening a semantic engine and persist any required token layout claim
-    /// or learned native width strictly under `apply`. Returns `Ok(FenceOutcome::Applied(None))`
-    /// when the store has an incompatible token layout claim and the caller should fall back to
-    /// FTS-only.
+    /// or learned native width strictly under `apply`, using short busy-timeout admissions so
+    /// a contending SQLite writer never pins the workspace lease. Returns
+    /// `Ok(FenceOutcome::Applied(None))` when the store has an incompatible token layout claim
+    /// and the caller should fall back to FTS-only.
     pub(super) fn resolve_open_dimension<F>(
         store: &Store,
         embedder: &Embedder,
@@ -55,42 +53,65 @@ impl SearchEngine {
             }
             return Err(error);
         }
-        let already_stored_native =
-            embedder.is_native_dim() && embedder.load_stored_native_dimension(store)?.is_some();
+        let native_source_key = embedder.is_native_dim().then(|| embedder.native_source_key());
+        let already_stored_native = match native_source_key.as_deref() {
+            Some(key) => store.stored_native_dimension(key)?.is_some(),
+            None => true,
+        };
         let dim = embedder.index_dimension(store)?;
-        let needs_claim = embedder.token_layout_claim().is_some();
-        let needs_save_native = embedder.is_native_dim() && !already_stored_native;
-        if needs_claim || needs_save_native {
-            let mut mismatch = false;
-            let persisted = Self::fenced_checkpointed_value(apply, |_| {
-                if let Err(error) = Self::ensure_store_token_layout_claim(store, embedder) {
-                    if Self::is_token_layout_mismatch(&error) {
-                        mismatch = true;
-                        return ControlFlow::Continue(Ok(()));
+        let token_layout_to_write = match embedder.token_layout_claim() {
+            Some(claim) if !store.token_layout_claim_matches(claim)? => {
+                Some((crate::token_policy::SEGMENTATION_VERSION, claim))
+            }
+            _ => None,
+        };
+        let native_width_to_write =
+            native_source_key.as_deref().filter(|_| !already_stored_native).map(|key| (key, dim));
+        if token_layout_to_write.is_none() && native_width_to_write.is_none() {
+            return Ok(FenceOutcome::Applied(Some(dim)));
+        }
+
+        enum CommitAttempt {
+            Committed,
+            Mismatch,
+            Retry(SearchError),
+        }
+        let deadline = std::time::Instant::now() + crate::store::DEFAULT_BUSY_TIMEOUT;
+        loop {
+            let persisted = Self::fenced_checkpointed_value(&mut *apply, |_| {
+                match store.commit_open_metadata_with_busy_timeout(
+                    token_layout_to_write,
+                    native_width_to_write,
+                    crate::store::FENCED_OPEN_BUSY_TIMEOUT,
+                ) {
+                    Ok(()) => ControlFlow::Continue(Ok(CommitAttempt::Committed)),
+                    Err(error) if Self::is_token_layout_mismatch(&error) => {
+                        ControlFlow::Continue(Ok(CommitAttempt::Mismatch))
                     }
-                    return ControlFlow::Continue(Err(error));
-                }
-                if needs_save_native {
-                    if let Err(error) =
-                        store.save_native_dimension(&embedder.native_source_key(), dim)
-                    {
-                        return ControlFlow::Continue(Err(error));
+                    Err(error) if crate::store::sqlite_bootstrap_retryable(&error) => {
+                        ControlFlow::Continue(Ok(CommitAttempt::Retry(error)))
                     }
+                    Err(error) => ControlFlow::Continue(Err(error)),
                 }
-                ControlFlow::Continue(Ok(()))
             })?;
             match persisted {
-                FenceOutcome::Applied(()) => {
-                    if mismatch {
-                        return Ok(FenceOutcome::Applied(None));
+                FenceOutcome::Applied(CommitAttempt::Committed) => {
+                    return Ok(FenceOutcome::Applied(Some(dim)));
+                }
+                FenceOutcome::Applied(CommitAttempt::Mismatch) => {
+                    return Ok(FenceOutcome::Applied(None));
+                }
+                FenceOutcome::Applied(CommitAttempt::Retry(error)) => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(error);
                     }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
                 }
                 FenceOutcome::TransientRefusal => return Ok(FenceOutcome::TransientRefusal),
                 FenceOutcome::Superseded => return Ok(FenceOutcome::Superseded),
                 FenceOutcome::Released => return Ok(FenceOutcome::Released),
             }
         }
-        Ok(FenceOutcome::Applied(Some(dim)))
     }
 
     pub(super) fn resolve_pass_dimension<F>(
@@ -114,45 +135,69 @@ impl SearchEngine {
         if stopped() {
             return Ok(FenceOutcome::Released);
         }
+        let mut stopped_during_retry = false;
         let admitted = match retry_transient.as_deref_mut() {
             Some(retry) => {
-                let mut retry_if_running = || !stopped() && retry();
+                let mut retry_if_running = || {
+                    if stopped() || !retry() || stopped() {
+                        stopped_during_retry = stopped();
+                        return false;
+                    }
+                    true
+                };
                 Self::fenced_value_retrying(apply, || Ok(()), &mut retry_if_running)?
             }
             None => Self::fenced_value(apply, || Ok(()))?,
         };
-        if stopped() {
-            return Ok(FenceOutcome::Released);
-        }
         match admitted {
+            FenceOutcome::Applied(()) if stopped() => return Ok(FenceOutcome::Released),
             FenceOutcome::Applied(()) => {}
+            FenceOutcome::TransientRefusal if stopped_during_retry => {
+                return Ok(FenceOutcome::Released);
+            }
             FenceOutcome::TransientRefusal => return Ok(FenceOutcome::TransientRefusal),
             FenceOutcome::Superseded => return Ok(FenceOutcome::Superseded),
             FenceOutcome::Released => return Ok(FenceOutcome::Released),
         }
-        let dim = crate::ports::EmbeddingGenerator::resolve_dimension(embedder)?;
+        let dim = match crate::ports::EmbeddingGenerator::resolve_dimension(embedder) {
+            Ok(dim) => dim,
+            Err(_) if stopped() => return Ok(FenceOutcome::Released),
+            Err(error) => return Err(error),
+        };
         if stopped() {
             return Ok(FenceOutcome::Released);
         }
         if embedder.is_native_dim() {
+            let mut skipped_on_stop = false;
+            let mut persist = || {
+                if stopped() {
+                    skipped_on_stop = true;
+                    return Ok(());
+                }
+                store.save_native_dimension(&embedder.native_source_key(), dim)
+            };
+            let mut save_stopped_during_retry = false;
             let saved = match retry_transient {
                 Some(retry) => {
-                    let mut retry_if_running = || !stopped() && retry();
-                    Self::fenced_value_retrying(
-                        apply,
-                        || store.save_native_dimension(&embedder.native_source_key(), dim),
-                        &mut retry_if_running,
-                    )?
+                    let mut retry_if_running = || {
+                        if stopped() || !retry() || stopped() {
+                            save_stopped_during_retry = stopped();
+                            return false;
+                        }
+                        true
+                    };
+                    Self::fenced_value_retrying(apply, &mut persist, &mut retry_if_running)?
                 }
-                None => Self::fenced_value(apply, || {
-                    store.save_native_dimension(&embedder.native_source_key(), dim)
-                })?,
+                None => Self::fenced_value(apply, &mut persist)?,
             };
-            if stopped() {
-                return Ok(FenceOutcome::Released);
-            }
             match saved {
+                FenceOutcome::Applied(()) if skipped_on_stop || stopped() => {
+                    return Ok(FenceOutcome::Released);
+                }
                 FenceOutcome::Applied(()) => {}
+                FenceOutcome::TransientRefusal if save_stopped_during_retry => {
+                    return Ok(FenceOutcome::Released);
+                }
                 FenceOutcome::TransientRefusal => return Ok(FenceOutcome::TransientRefusal),
                 FenceOutcome::Superseded => return Ok(FenceOutcome::Superseded),
                 FenceOutcome::Released => return Ok(FenceOutcome::Released),
@@ -161,32 +206,31 @@ impl SearchEngine {
         Ok(FenceOutcome::Applied(dim))
     }
 
+    /// Build the fallback `VectorIndex` when a standalone pass exits before entering
+    /// `run_embedding_pass_owned`. If the embedder already measured its width, enforce the
+    /// profile against that measured width instead of blindly trusting the DB's stored width.
     pub(super) fn cancelled_pass_index(
         store: &Store,
         embedder: &Embedder,
-        progress: Option<&Arc<IndexProgress>>,
         outcome: FenceOutcome<usize>,
     ) -> Result<(VectorIndex, FenceOutcome<()>), SearchError> {
-        let (state, unit) = match outcome {
-            FenceOutcome::TransientRefusal => {
-                (IndexPassState::Failed, FenceOutcome::TransientRefusal)
-            }
-            FenceOutcome::Superseded => (IndexPassState::Superseded, FenceOutcome::Superseded),
-            FenceOutcome::Released => (IndexPassState::Cancelled, FenceOutcome::Released),
+        let unit = match outcome {
+            FenceOutcome::TransientRefusal => FenceOutcome::TransientRefusal,
+            FenceOutcome::Superseded => FenceOutcome::Superseded,
+            FenceOutcome::Released => FenceOutcome::Released,
             FenceOutcome::Applied(_) => unreachable!(),
         };
-        if let Some(progress) = progress {
-            let mut pass = progress.begin_pass();
-            pass.finish(state);
-        }
-        let index =
-            match store.stored_dimension(embedder.model_id(), embedder.token_layout_claim())? {
-                Some(dim) => {
-                    let (_, data) = Self::load_embeddings_for_profile(store, embedder, dim)?;
-                    VectorIndex::build(dim, &data)?
-                }
-                None => VectorIndex::new(1)?,
-            };
+        let known_dim = match embedder.dim() {
+            0 => store.stored_dimension(embedder.model_id(), embedder.token_layout_claim())?,
+            dim => Some(dim),
+        };
+        let index = match known_dim {
+            Some(dim) => {
+                let (_, data) = Self::load_embeddings_for_profile(store, embedder, dim)?;
+                VectorIndex::build(dim, &data)?
+            }
+            None => VectorIndex::new(1)?,
+        };
         Ok((index, unit))
     }
 }

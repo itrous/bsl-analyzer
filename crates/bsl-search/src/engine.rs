@@ -1870,31 +1870,39 @@ impl SearchEngine {
             &mut dyn FnMut() -> Result<(), SearchError>,
         ) -> FenceOutcome<Result<(), SearchError>>,
     {
+        let mut pass = progress.map(IndexProgress::begin_pass);
+        let token = pass.as_ref().map(ActivePass::token);
         let embedder = Embedder::new(config.embedder.clone());
-        let dim = match Self::resolve_pass_dimension(
+        let result = match Self::resolve_pass_dimension(
             store,
             &embedder,
             should_continue,
             &mut apply,
             retry_transient.as_mut().map(|retry| &mut **retry as &mut dyn FnMut() -> bool),
-        )? {
-            FenceOutcome::Applied(dim) => dim,
-            other => return Self::cancelled_pass_index(store, &embedder, progress, other),
+        ) {
+            Ok(FenceOutcome::Applied(dim)) => Self::run_embedding_pass_owned(
+                store,
+                &embedder,
+                dim,
+                config.execution.batch_size(),
+                config.execution.concurrency(),
+                token.as_ref(),
+                should_continue,
+                &mut apply,
+                retry_transient,
+            ),
+            Ok(other) => Self::cancelled_pass_index(store, &embedder, other),
+            Err(error) => Err(error),
         };
-        // `run_embedding_pass` persists the built index from this background thread (it owns the
-        // standalone store), NOT after the caller's `set_vector_index` swap which holds the live
-        // engine lock — so the ~1.5s save never blocks concurrent search and the swap is instant.
-        Self::run_embedding_pass(
-            store,
-            &embedder,
-            dim,
-            config.execution.batch_size(),
-            config.execution.concurrency(),
-            progress,
-            should_continue,
-            &mut apply,
-            retry_transient,
-        )
+        if let Some(pass) = pass.as_mut() {
+            pass.finish(match &result {
+                Ok((_, FenceOutcome::Applied(()))) => IndexPassState::Ready,
+                Ok((_, FenceOutcome::Superseded)) => IndexPassState::Superseded,
+                Ok((_, FenceOutcome::Released)) => IndexPassState::Cancelled,
+                _ => IndexPassState::Failed,
+            });
+        }
+        result
     }
 
     /// Atomically swap the in-memory vector index of a live engine. Brief operation
@@ -2040,6 +2048,7 @@ impl SearchEngine {
     /// run against either `self.store` or a standalone connection. Reads the `code`
     /// chunks still missing an embedding, embeds their semantic text concurrently,
     /// updates each row, then builds and returns the vector index.
+    #[cfg(test)]
     #[allow(
         clippy::too_many_arguments,
         reason = "the pass takes distinct execution controls plus the publish fence; bundling them only renames the same call contract"
@@ -15183,6 +15192,70 @@ mod indexing_local_qualification {
         assert_eq!(idx.len(), 1);
         assert_eq!(progress.snapshot().unwrap().state, IndexPassState::Cancelled);
         assert!(server.requests().is_empty());
+
+        // Cancelling during a failing probe still returns the partial index and Cancelled.
+        let progress_during_err = IndexProgress::new();
+        let idx_during_err = SearchEngine::embed_pending_chunks_standalone(
+            &db,
+            &cfg,
+            Some(&progress_during_err),
+            Some(&|| server.requests().is_empty()),
+        )
+        .unwrap();
+        assert_eq!(idx_during_err.len(), 1);
+        assert_eq!(progress_during_err.snapshot().unwrap().state, IndexPassState::Cancelled);
+
+        // Once a probe succeeds with a different width (5 vs stored 3), cancelling afterwards
+        // must enforce profile mismatch instead of returning incompatible 3-d vectors.
+        let mismatch_server = PayloadServer::new(|_, _| {
+            (200, r#"{"data":[{"index":0,"embedding":[1,2,3,4,5]}]}"#.into())
+        });
+        let mut mismatch_cfg =
+            SearchConfig { embedder: mismatch_server.config(4096), ..Default::default() };
+        mismatch_cfg.embedder.dim = None;
+        let mismatch = SearchEngine::embed_pending_chunks_standalone(
+            &db,
+            &mismatch_cfg,
+            None,
+            Some(&|| mismatch_server.requests().is_empty()),
+        );
+        assert!(
+            matches!(mismatch, Err(SearchError::Index(ref msg)) if msg == "embedding profile mismatch"),
+            "measured width mismatch must not return incompatible stored vectors"
+        );
+
+        // Superseded fence outcome must not be overwritten by Released when should_continue flips.
+        let live = std::sync::atomic::AtomicBool::new(true);
+        let sup_progress = IndexProgress::new();
+        let sup_outcome = SearchEngine::embed_pending_chunks_fenced(
+            &db,
+            &cfg,
+            Some(&sup_progress),
+            Some(&|| live.load(std::sync::atomic::Ordering::SeqCst)),
+            |_| {
+                live.store(false, std::sync::atomic::Ordering::SeqCst);
+                FenceOutcome::Superseded
+            },
+        )
+        .unwrap();
+        assert!(matches!(sup_outcome, FenceOutcome::Superseded));
+        assert_eq!(sup_progress.snapshot().unwrap().state, IndexPassState::Superseded);
+
+        // A cancelled pass must not steal a newer owner's progress generation.
+        let shared_progress = IndexProgress::new();
+        let newer = std::sync::Mutex::new(None);
+        let _ = SearchEngine::embed_pending_chunks_standalone(
+            &db,
+            &cfg,
+            Some(&shared_progress),
+            Some(&|| {
+                *newer.lock().unwrap() = Some(shared_progress.begin_pass());
+                false
+            }),
+        )
+        .unwrap();
+        assert!(newer.lock().unwrap().as_ref().unwrap().token().is_running());
+        assert!(shared_progress.is_active());
     }
 
     #[test]
