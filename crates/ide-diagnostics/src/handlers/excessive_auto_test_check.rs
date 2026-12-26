@@ -6,6 +6,7 @@ use hir::{
     StmtId, StmtIdx,
 };
 use stdx::case::eq_ignore_case;
+use syntax::ast_utils::significant_tokens;
 use syntax::{SyntaxKind, SyntaxNode};
 
 pub const METADATA: DiagnosticMetadata = define_metadata! {
@@ -126,7 +127,15 @@ fn branch_has_extension_insert(
     else {
         return false;
     };
-    stmt_list.children().any(|child| child.kind() == SyntaxKind::PRE_INSERT_DIR)
+    stmt_list.children().any(|child| {
+        child.kind() == SyntaxKind::PRE_INSERT_DIR
+            && significant_tokens(&child).any(|tok| {
+                !matches!(
+                    tok.kind(),
+                    SyntaxKind::PRE_INSERT | SyntaxKind::PRE_END_INSERT | SyntaxKind::SEMICOLON
+                )
+            })
+    })
 }
 
 pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
@@ -386,6 +395,27 @@ mod tests {
 КонецПроцедуры
 "#;
         check(code, expect![[r#""#]]);
+    }
+
+    #[test]
+    fn test_branch_with_comment_only_extension_insert_is_found() {
+        let code = r#"&ИзменениеИКонтроль("Проверить")
+Процедура Расш_Проверить(Параметры)
+	Если Параметры.Свойство("АвтоТест") Тогда
+		#Вставка
+		// Причина раннего выхода
+		#КонецВставки
+		Возврат;
+	КонецЕсли;
+КонецПроцедуры
+"#;
+        check(
+            code,
+            expect![[r#"
+            ExcessiveAutoTestCheck @ 3:2..8:12
+              message: Избыточная проверка устаревшего параметра 'АвтоТест'
+              severity: Information"#]],
+        );
     }
 
     #[test]
