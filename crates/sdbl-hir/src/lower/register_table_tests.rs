@@ -325,6 +325,32 @@ fn a_period_adjustment_follows_its_length() {
             "[{source}]"
         );
     }
+
+    // When length is omitted, a provisional period-adjustment entry must not shadow an explicitly
+    // declared register member with the same name or hide its ambiguity across joined sources.
+    let xml = ACCOUNTING_REGISTER.replace("Реквизит1", "PeriodAdjustment");
+    let mut config = Configuration::new("Тест");
+    config.add_metadata_object(parse_chart_of_accounts_xml(CHART_OF_ACCOUNTS).unwrap());
+    config.add_register(parse_accounting_register_xml(&xml).unwrap());
+    let config = Arc::new(config);
+    assert_eq!(
+        ambiguous_in(
+            config.clone(),
+            "ВЫБРАТЬ PeriodAdjustment ИЗ РегистрБухгалтерии.Бухгалтерия1 КАК А \
+             ЛЕВОЕ СОЕДИНЕНИЕ РегистрБухгалтерии.Бухгалтерия1 КАК Б ПО ИСТИНА",
+        ),
+        vec!["PeriodAdjustment"],
+    );
+    assert_eq!(
+        unknown_fields_in(
+            config,
+            &select_from(
+                "РегистрБухгалтерии.Бухгалтерия1",
+                &["PeriodAdjustment", "УточнениеПериода", "НетТакогоПоля123"],
+            ),
+        ),
+        vec!["НетТакогоПоля123"],
+    );
 }
 
 /// Without the chart of accounts the `Субконто<N>` family cannot be bounded; listing too few

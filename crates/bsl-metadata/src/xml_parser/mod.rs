@@ -1391,6 +1391,7 @@ mod tests {
     <AccumulationRegister uuid="44444444-4444-4444-4444-444444444444">
         <Properties>
             <Name>Остатки1</Name>
+            <PeriodAdjustmentLength>1</PeriodAdjustmentLength>
         </Properties>
     </AccumulationRegister>
 </MetaDataObject>"#;
