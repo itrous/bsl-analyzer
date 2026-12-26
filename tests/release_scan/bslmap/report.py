@@ -11,7 +11,7 @@ from typing import Any
 
 from . import model
 from .causes import cause
-from .checks import BAD_VALUES
+from .checks import BAD_VALUES, NO_LEVEL
 from .fake1c import FAULTS
 from .lab import AREAS, EMPTY, SHORTAGE, SOURCES, Lab
 from .stands import TITLES
@@ -95,7 +95,7 @@ def picky(checks: dict[str, Any], unit: str, param: str) -> bool:
 
 def accepted(old: dict[str, Any], unit: str, param: str) -> list[str]:
     """Значения, с которыми вызов прошлой версии удался. Чужое, о котором сказано в самом ответе, не в счёт."""
-    alien = [v for _, p, v, _ in BAD_VALUES if p == param]
+    alien = [v for _, p, v, _ in BAD_VALUES if p == param] + [NO_LEVEL] * (param == "level")
     given = [(x["args"] or {}).get(param) for x in old["answers"].values() if x["tool"] == unit and x["fields"] is not None]
     return sorted({x for v in given if v not in alien for x in (v if isinstance(v, list) else [v]) if isinstance(x, str)})
 

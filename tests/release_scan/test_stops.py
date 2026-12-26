@@ -24,7 +24,7 @@ from typing import Any
 from unittest import mock
 
 import scan
-from bslmap import checks, debugger, fake1c, http_checks, index_checks, lsp, model as m, release, report, rows, rules, units
+from bslmap import checks, contract, debugger, fake1c, http_checks, index_checks, lsp, model as m, release, report, rows, rules, units
 from bslmap.bsltext import methods
 from bslmap.effects import BASE, EFFECTS, PRICE, cut
 from bslmap.lab import Answer, Lab, fields, panicked
@@ -71,6 +71,18 @@ class Stops(unittest.TestCase):
 
     def test_same(self) -> None:
         self.assertEqual(self.why(), {})
+
+    def test_map_can_be_switched_off(self) -> None:
+        """Без карты код возврата, отчёт и сводка те же, а карта прошлого прогона не остаётся."""
+        self.new["checks"][1] = check("a", "fail")
+        usual, short = outcome(self.old, self.new, self.new), outcome(self.old, self.new, self.new, keys=("--no-map",))
+        self.assertEqual((usual[2].count("\nКарта: "), short[2].count("Карта: ")), (1, 0))
+        self.assertEqual((*usual[:2], [x for x in usual[2].splitlines() if x and not x.startswith("Карта: ")]), (*short[:2], [x for x in short[2].splitlines() if x]))
+        for page in (True, False):
+            with self.subTest(page), tempfile.TemporaryDirectory() as tmp, mock.patch.object(report, "html", side_effect=lambda r, d, path: path.write_text("новая", encoding="utf-8")):
+                Path(tmp, "map.html").write_text("прошлая", encoding="utf-8")
+                scan.save(self.old, None, Path(tmp), page)
+                self.assertEqual([p.read_text(encoding="utf-8") for p in Path(tmp).glob("map.html")], ["новая"] if page else [])
 
     def test_regressed(self) -> None:
         self.new["checks"][1]["status"] = "fail"
@@ -121,6 +133,7 @@ class Stops(unittest.TestCase):
             self.old["answers"]["t {}"].update(tool=unit, args={"tz": given}, fields=fields_)
             self.assertEqual(self.why().get("schema.t.tz"), want and f"больше не принимает: {want}", "в новом списке должно быть всё, с чем вызов удавался")
         self.assertEqual(report.accepted({"answers": {"": {"tool": "t", "args": {"codes": ["нет_такой"]}, "fields": []}}}, "t", "codes"), [], "о чужом значении ответ и говорит")
+        self.assertEqual(report.accepted({"answers": {"": {"tool": "event_log", "args": {"level": checks.NO_LEVEL}, "fields": []}}}, "event_log", "level"), [], "такого уровня нет, и новый список вправе его отклонить")
         for cid, unit, param, want in (("tt.tz.bad_value", "t", "tz", False), ("debug.unknown_action", "debug", "action", True), ("debug.unknown_action", "debug", "tz", False)):
             self.assertEqual(report.picky({cid: check(cid)}, unit, param), want, cid)
             self.assertFalse(report.picky({cid: check(cid, "fail")}, unit, param), cid)
@@ -771,14 +784,29 @@ class ExtraRows(unittest.TestCase):
         self.assertRegex(str(self.wrong("graph callers", args, x)), "nodes: повтор")
 
     def test_candidates_known_for_sure(self) -> None:
-        """Табличная часть, метод и модуль обязаны найтись. Узлов, которых в графе нет или которые названы по файлу, не требуем."""
+        """Табличная часть, метод и модуль обязаны найтись. Узлов, которых в графе нет, не требуем. Модуль, названный по файлу, вправе называться и иначе."""
         w = rows.worlds()["dump"]
         lost = lambda query, *ids, stand="dump", **more: {x.split()[-1] for x in self.wrong("graph resolve", {"query": query}, {"result": {"candidates": [{"id": i, "display": i, "match": "name", "address": {"graph_id": i}} for i in ids], "total": len(ids), **more}}, stand=stand) if "нет кандидата" in x}  # noqa: E731
         every = {i for i in w.drawn if "видыцен" in i.casefold()}
         self.assertEqual({i.split("Enum/ВидыЦен")[0] for i in every}, {"module/manager/", "method/manager/"})
         self.assertEqual([lost("ВидыЦен", *every), lost("ВидыЦен", *every - {"module/manager/Enum/ВидыЦен"}), lost("ВидыЦен", truncated=True, total=99)], [set(), {"module/manager/Enum/ВидыЦен"}, set()])
         self.assertTrue(any(i.startswith("tabular_section/") for i in lost("ЗаказПокупателя")))
+        for query, part in (("ФормаСписка", "Forms/ФормаСписка"), ("ОткрытьДосье", "Commands/ОткрытьДосье"), ("Обмен/", "HTTPServices/Обмен"), ("Помощник", "Bots/Помощник")):
+            self.assertTrue(any(i.startswith("module/file/") and part in i for i in lost(query)), query)
+            self.assertFalse(any("/file/" in i for i in lost(query, *(f"module/new/{i.partition('/src/cf/')[2].split('::')[0]}" for i in w.drawn))), query)
         self.assertEqual([lost(q, stand=s) for q, s in (("Партии", "dump"), ("ЖурналПродаж", "dump"), ("МетодВ1251", "odd"), ("НетТакого", "dump"))], [set()] * 4)
+
+    def test_attribute_of_another_object(self) -> None:
+        """Спросили «Вид.Имя»: реквизит с таким именем у другого объекта того же вида не подходит."""
+        ask = lambda query, node, name, how: any("не подходит" in x for x in self.wrong("symbol_info", {"symbol": query}, {"candidates": [{"id": node, "display": name, "match": how, "address": {"graph_id": node}}]}))  # noqa: E731
+        for how in ("exact", "prefix", "substring"):
+            self.assertEqual([ask("Справочник.Склады", "mdo/Catalog/Склады", "Склады", how), ask("Справочник.Склады", "attribute/Catalog/Договоры/Склады", "Склады", how)], [False, True], how)
+        self.assertEqual([ask("Справочник.Склад", "mdo/Catalog/Склады", "Склады", "prefix"), ask("Справочник.Договоры.Номер", "attribute/Catalog/Договоры/Номер", "Номер", "exact")], [False, False])
+
+    def test_words_of_the_project_are_not_a_mark(self) -> None:
+        """«Обрезаны» и «урезаны» в самом исходнике или тексте ошибки не значат, что ответ неполон."""
+        whole = lambda text: rows.entire(Answer("dump", "query execute", {}, {"kind": "ok", "text": text, "sc": None, "ms": 1}, []))  # noqa: E731
+        self.assertEqual([whole(x) for x in ("Строки обрезаны справа", "Права урезаны", "Ответ урезан под max_output_tokens=300", "-- ответ усечён", "3 строки не помещаются")], [True, True, False, False, False])
 
     def test_cut_needs_a_reason(self) -> None:
         """Пометка «урезан» прощает пропажу строк. Верим ей, если предел просили, ответ велик или строк столько, сколько приходит по умолчанию."""
@@ -980,6 +1008,8 @@ class ExtraRows(unittest.TestCase):
         for kind, known in (("call", True), ("routine_call", True), ("unknown", False), ("", False), (None, False)):
             self.assertEqual(bool(rows.worlds()["dump"].linked(kind, PRICE, "method/common/Цены/Курс")), known, kind)
         self.assertEqual([bool(self.wrong("metadata info", {}, None, text=f"# Конфигурация: Имя\n\n- Поставщик: {x}\n- Всего объектов метаданных: 0\n")) for x in ("Пример & Ко", "", "—", "unknown", "Чужой")], [False, True, True, True, True])
+        counted = lambda name, n: any("а их" in x for x in self.wrong("metadata info", {}, None, text=f"- {name}: {n}\n- Всего объектов метаданных: {n}\n"))  # noqa: E731
+        self.assertEqual([counted(k, n) for k, n in (("Общие модули", 6), ("Общие модули", 5), ("HTTP-сервисы", 1), ("HTTP-сервисы", 2), ("Новое", 5))], [False, True, False, True, False])
         site = lambda a, b: {"call_sites_total": 1, "call_sites": [{**spot("CommonModules/ОбщегоНазначения/Ext/Module.bsl", 3, a, b, "src/cfe/Доработки")}]}  # noqa: E731
         line = rows.worlds()["ext"].texts["src/cfe/Доработки", "CommonModules/ОбщегоНазначения/Ext/Module.bsl"].split("\n")[3]
         good = site(line.index("ПродолжитьВызов"), line.index(";"))
@@ -1137,6 +1167,67 @@ class ExtraRows(unittest.TestCase):
             self.assertEqual(failed(lambda r: r["items"].append(row), "textDocument/completion"), ["lsp.completion"], row)
         self.assertEqual(failed(lambda r: r.append({"name": "Пересчитать", "location": at("Запуск", 1)}), "workspace/symbol"), ["lsp.workspaceSymbol"])
         self.assertEqual(failed(lambda r: r["data"].extend([90, 0, 5, 0, 0]), "textDocument/semanticTokens/full"), ["lsp.semanticTokens"])
+
+
+class Contract(unittest.TestCase):
+    """Обещания из tools/list. Верный ответ и верная схема замечаний не дают, а каждая порча видна."""
+
+    SCHEMA = {"type": "object", "properties": {"action": {"enum": ["a", "b"]}, "limit": {"type": ["integer", "null"], "minimum": 0, "default": None}, "at": {"$ref": "#/$defs/At"}}, "required": ["action"],
+              "oneOf": [{"properties": {"action": {"const": "a"}}, "required": ["limit"]}, {"required": ["at"]}], "$defs": {"At": {"type": "object", "properties": {"line": {"type": "integer"}}, "required": ["line"], "additionalProperties": False}}}
+
+    def lab(self, tool: str, schema: dict, *answers: tuple) -> Lab:
+        """answers: (вид, текст, structuredContent)."""
+        lab = Lab(None, [])
+        lab.tools = {"dump": {tool: schema}}
+        lab.calls = {str(n): Answer("dump", tool, {}, {"kind": kind, "text": text, "sc": sc, "ms": 1}, []) for n, (kind, text, sc) in enumerate(answers)}
+        contract.promises(lab)
+        return lab
+
+    def test_schema(self) -> None:
+        def flaws(**more: Any) -> bool:
+            lab = self.lab("outline", {"inputSchema": {**self.SCHEMA, **more}, "outputSchema": self.SCHEMA})
+            return {c["id"]: c["status"] for c in lab.checks}["outline.schema"] == "fail"
+        props = self.SCHEMA["properties"]
+        self.assertFalse(flaws())
+        for more in ({"required": ["action", "нет"]}, {"properties": {**props, "x": {"type": "int"}}}, {"properties": {**props, "x": {"$ref": "#/$defs/Нет"}}}, {"properties": {**props, "x": {"enum": []}}},
+                     {"properties": {**props, "x": {"type": "integer", "default": "1"}}}, {"oneOf": [{"properties": {"y": {}}, "required": ["нет"]}]}, {"properties": {**props, "x": {"type": "array", "items": {"type": "строка"}}}}):
+            with self.subTest(more):
+                self.assertTrue(flaws(**more))
+
+    def test_answer_fits_the_schema(self) -> None:
+        def bad(sc: Any, kind: str = "ok", schema: Any = self.SCHEMA) -> bool:
+            lab = self.lab("outline", {"inputSchema": {}, **({"outputSchema": schema} if schema else {})}, ("ok", "", {"action": "a", "limit": 1}), (kind, "", sc))
+            return {c["id"]: c["status"] for c in lab.checks}["outline.output"] == "fail"
+        for sc in ({"action": "a", "limit": 0}, {"action": "b", "at": {"line": 1}}, {"action": "a", "limit": None, "новое": 1}):
+            self.assertFalse(bad(sc), sc)
+        for sc in (None, {"limit": 1}, {"action": "c", "at": {"line": 1}}, {"action": "a", "limit": "1"}, {"action": "a", "limit": True}, {"action": "a", "limit": -1}, {"action": "a"}, {"action": "b", "at": {"line": 1, "col": 2}}, {"action": "b", "at": {"line": "1"}}):
+            self.assertTrue(bad(sc), sc)
+        self.assertEqual([bad(None, kind="refusal"), bad(None, schema=None)], [False, False], "отказ и инструмент без outputSchema ничего не обещают")
+
+    def test_insides_are_not_shown(self) -> None:
+        shown = lambda text, kind="refusal": {c["id"]: c["status"] for c in self.lab("outline", {}, (kind, text, None)).checks}["refusal.trace"] == "fail"  # noqa: E731
+        for text in ("thread 'main' panicked at crates/mcp/src/lib.rs:10:5", "called `Option::unwrap()` on a `None` value", "ошибка в crates\\mcp\\src\\lib.rs:120", "stack backtrace:\n 0: rust_begin_unwind"):
+            self.assertTrue(shown(text) and shown(text, "ok"), text)
+        for text in ("budget_too_small: minimum_output_tokens 418", "нет файла CommonModules/Цены/Ext/Module.bsl:12", "Паника = Истина; // thread main", "нет такого правила: panic"):
+            self.assertFalse(shown(text), text)
+
+    def test_least_numbers(self) -> None:
+        """limit = 0: отказ или пусто, но не «без предела». Меньше minimum: только отказ, пока minimum объявлен."""
+        def red(answer: Any, low: int | None = 0) -> list[str]:
+            lab = Lab(None, [])
+            lab.schema = {"search search_code": {"params": {"limit": {"type": "integer", **({"minimum": low} if low is not None else {})}, "query": {"type": "string"}}, "required": []}}
+            lab.call = lambda stand, unit, args: Answer(stand, unit, args, dict(zip(("kind", "text", "sc", "ms"), (*answer(args["limit"]), None, 1))), [])  # type: ignore[method-assign]
+            contract.numbers(lab)
+            self.assertEqual(len(lab.checks), 2)
+            return [c["id"].split(".")[-1] for c in lab.checks if c["status"] == "fail"]
+        rows_ = lambda n: ("ok", "строка\n" * n)  # noqa: E731
+        refuse = ("refusal", "limit")
+        self.assertEqual(red(lambda n: refuse if n < 0 else rows_(n)), [])
+        self.assertEqual(red(lambda n: refuse if n < 1 else rows_(n)), [])
+        self.assertEqual(red(lambda n: refuse if n < 1 else rows_(n), low=1), [])
+        self.assertEqual(red(lambda n: refuse if n < 0 else rows_(n or 10)), ["least"], "ноль понят как «по умолчанию»")
+        self.assertEqual(red(lambda n: rows_(max(n, 0))), ["below"], "отрицательное принято молча")
+        self.assertEqual(red(lambda n: rows_(max(n, 0)), low=None), [], "minimum не объявлен, и отказ не обещан")
 
 
 class Summary(unittest.TestCase):
@@ -1309,6 +1400,25 @@ class Processes(unittest.TestCase):
             sv.proc.wait(5)
             self.assertEqual(sv.call("t", {}, 30)["kind"], "dead")
 
+    def test_calls_at_once(self) -> None:
+        """Программа отвечает на пачку в обратном порядке. Верная - каждому своё, испорченная - всем ответ на последний вопрос или только первому."""
+        body = ("import queue, threading\nbox = queue.Queue()\ndef read():\n    for line in sys.stdin: box.put(json.loads(line))\n    box.put(None)\nthreading.Thread(target=read, daemon=True).start()\n"
+                "while (m := box.get()):\n    time.sleep(0.1); some = [m]\n    while not box.empty(): some.append(box.get())\n    some = [x for x in some if x and 'id' in x]\n"
+                "    for x in PICK:\n        print(json.dumps({'id': x['id'], 'result': {'content': [{'text': json.dumps({'status': 'ok', 'name': (WHOSE).get('params', {}).get('arguments')})}]}}), flush=True)\n")
+        for pick, whose, want in (("some[::-1]", "x", "pass"), ("some[::-1]", "some[-1]", "fail"), ("some[:1]", "x", "fail")):
+            lab, burst = Lab(None, []), Server.burst
+            with self.subTest(pick + whose), mock.patch.object(Server, "burst", lambda sv, calls: burst(sv, calls, 2)):
+                with lab.start("dump", Path(sys.executable), self.program(body.replace("PICK", pick).replace("WHOSE", whose)), self.ws / f"{len(pick)}{whose[:4]}"):
+                    for n in range(3):
+                        lab.call("dump", "outline", {"path": str(n)})
+                    contract.parallel(lab)
+                self.assertEqual([(c["id"], c["status"]) for c in lab.checks], [("outline.parallel", want)])
+
+    def test_server_died_among_calls(self) -> None:
+        with Server(Path(sys.executable), self.program(self.ANSWER + "    else: sys.exit(3)\n"), self.ws / "home") as sv:
+            sv.proc.stdin.flush()
+            self.assertEqual({x["kind"] for x in sv.burst([("t", {})] * 3, 20)}, {"dead"})
+
     def test_no_answer_to_last_call(self) -> None:
         lab = Lab(None, [])
         own = lab.child()
@@ -1463,6 +1573,20 @@ class Processes(unittest.TestCase):
                 lsp.run(lab, Path("app"), self.ws / word.split()[0])
             self.assertIn(word, lab.fallen[0])
             self.assertLess(time.monotonic() - begin, 30)
+
+    def test_hung_editor_is_stopped(self) -> None:
+        """Один долгий ответ ещё не зависание, два подряд - зависание."""
+        popen = subprocess.Popen
+        with mock.patch.object(lsp.subprocess, "Popen", lambda a, **kw: popen([sys.executable, *self.program("time.sleep(60)")], **kw)):
+            s = lsp.Lsp(Path("app"), self.ws, self.ws)
+        try:
+            self.assertEqual([(s.ask("m", {}, 0.2), s.proc.poll() is None)[1] for _ in range(2)], [True, False])
+        finally:
+            s.proc.kill()
+            s.proc.wait()
+            s.reader.join(5)
+            for f in (s.proc.stdin, s.proc.stdout):
+                f.close()
 
     def test_editor_answers_but_the_run_is_too_long(self) -> None:
         body = ("while True:\n    n = 0\n    while (s := sys.stdin.buffer.readline().strip()): n = int(s.split()[-1])\n    m = json.loads(sys.stdin.buffer.read(n)) if n else sys.exit()\n"

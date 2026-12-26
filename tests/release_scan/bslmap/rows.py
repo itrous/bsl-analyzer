@@ -69,7 +69,7 @@ PROCEED = "ПродолжитьВызов|ProceedWithCall"
 PROVENANCE = {"resolved", "inferred", "string_resolved", "visibility_blocked", "unresolved"}
 PREFIXES = {"module", "method", "mdo", "attribute", "ts_attr", "tabular_section", "form", "form_item", "form_attr"}
 FIRST = {"search search_code": 10, "search find_docs": 10, "graph overview": 20, "graph resolve": 20, "references": 50, "symbol_info": 20}  # сколько строк приходит, если предела не просили
-SHORTENED, ROOMY = "(?i)усеч|урезан|обрезан|не (помещ|вошл|вместил)", 8000  # столько знаков помещается в ответ и без max_output_tokens: по умолчанию предел 6000 токенов
+SHORTENED, ROOMY = "(?i)усеч|(урезан|обрезан)(?=.*(max_|limit))|не (помещ|вошл|вместил)", 8000  # столько знаков помещается в ответ и без max_output_tokens: по умолчанию предел 6000 токенов
 HOOKED = {"mdo": {"call", "scheduled_job"}, "method": {"call", "weaving", "intercept"}}  # как может быть названа связь задания и перехватчика с их методом
 HEADS = {"Реквизиты", "Измерения", "Ресурсы", "Значения перечисления", "Предопределённые элементы", "Операции", "Каналы"}  # разделы карточки, состав которых известен
 ENGLISH = {"Number": "Число", "String": "Строка", "Boolean": YES, "Date": "ДатаВремя", "DateTime": "ДатаВремя", "ValueTable": "ТаблицаЗначений", **{e: k.ru for k in m.KINDS.values() for e in (k.en, k.en + "Ref")}}
@@ -221,7 +221,7 @@ class World:
         self.links = {(k, a, b): v for (k, a, b), v in self.links.items() if {a, b} <= self.ids}
         # Узлы, которые в графе есть наверняка. Остальных в нём нет, или они названы по файлу
         sure = {i for (_, *ends), (_, must) in self.links.items() if must for i in ends} | {i for key, own in self.owners.items() for i in ["module/" + own, *(method(own, x["name"]) for x in self.methods[key])]}
-        self.drawn = {i for i in sure if "1251" not in i and not re.match(r"\w+/(Report|Sequence)/|mdo/CommonModule/|(module|method)/(file/|\w+/(DocumentJournal|SettingsStorage|FilterCriterion|Sequence)/)", i)}
+        self.drawn = {i for i in sure if "1251" not in i and not re.match(r"\w+/(Report|Sequence)/|mdo/CommonModule/|(module|method)/(file/(?!.*/(Forms|Commands|Common(Forms|Commands)|\w+Services|Bots)/)|\w+/(DocumentJournal|SettingsStorage|FilterCriterion|Sequence)/)", i)}
 
     def xml(self, root: str, path: str, text: str) -> None:
         top = ElementTree.fromstring(text.encode("utf-8"))
@@ -953,7 +953,7 @@ def overview(a: Answer, w: World) -> list[str]:
     # Показаны только узлы, на которые кто-то указывает. Из состава объекта так считаются не все, поэтому обязательны остальные связи
     top, shown = a.args.get("top"), [bare(str(x.get("id"))) for x in r.get("top_by_centrality") or []]
     must = {b for (kind, _, b), (_, sure) in w.links.items() if sure and kind != "contains"}
-    bad = say(min(top or 1, len(must)) <= len(shown) <= (top or 10**6) or cut(r), f"узлов {len(shown)}, а просили {top}")
+    bad = say(min(1 if top is None else top, len(must)) <= len(shown) <= (10**6 if top is None else top) or cut(r), f"узлов {len(shown)}, а просили {top}")
     bad += [f"нет узла {i}" for i in sorted(must - set(shown))] if top and len(shown) < top and not cut(r) and not fewer else []
     return bad + [f"{k}: {r[k]}, в проекте {v}" for k, v in want.items() if k in r and not (r[k] == v or k in fewer and r[k] < v)]
 
@@ -969,8 +969,9 @@ def candidates(x: dict, query: str, w: World) -> list[str]:
     for c in rows:
         name, full = str(c.get("display")).casefold(), json.dumps([c.get("id"), c.get("address"), c.get("display")], ensure_ascii=False).casefold()
         kind, _, own = q.partition(".")
-        asked = (q, own) if own and any(x in full for x in KINDS.get(kind, ())) else (q,)  # спросили «Вид.Имя», а имя в ответе без вида
-        fits = {"exact": name == q or name.split(".")[-1] == q.split(".")[-1] and all(p in full or any(x in full for x in KINDS.get(p, ())) for p in q.split(".")), "prefix": name.startswith(asked) or name.split(".")[-1].startswith(asked), "substring": any(x in name or x in full for x in asked), "name": q.split(".")[-1] in full}.get(c.get("match"), True)
+        near = bool(own) and any(re.search(re.escape(x) + r'[^/".]*' + re.escape(own).replace(r"\.", "[/.]"), full) for x in KINDS.get(kind, ()))
+        asked = (q, own) if near else (q,)  # спросили «Вид.Имя», а имя в ответе без вида. Имя обязано стоять сразу за видом: у другого объекта может быть такой же реквизит
+        fits = {"exact": name == q or name.split(".")[-1] == q.split(".")[-1] and (near if own and kind in KINDS else all(p in full for p in q.split("."))), "prefix": name.startswith(asked) or name.split(".")[-1].startswith(asked), "substring": any(x in name or x in full for x in asked), "name": q.split(".")[-1] in full}.get(c.get("match"), True)
         ad = c.get("address") or {}
         same = {str(v).split(".")[-1] for v in (ad.get("symbol"), (ad.get("syntax_help") or {}).get("name")) if v} <= {str(c.get("display")).split(".")[-1]} and ad.get("graph_id") in (None, c.get("id"))
         spot = ad.get("location") or {}
@@ -990,7 +991,8 @@ def resolve(a: Answer, w: World) -> list[str]:
     if "candidates" not in x:
         return []
     ids = {bare(str(c.get("id"))) for c in x["candidates"]}
-    lost = [i for i in sorted(w.drawn - ids) if q in i.casefold()] if entire(a) else []
+    said = json.dumps(x["candidates"], ensure_ascii=False)
+    lost = [i for i in sorted(w.drawn - ids) if q in i.casefold() and not ("/file/" in i and "/".join(i.split("::")[0].split("/")[-4:]) in said)] if entire(a) else []  # модуль, названный по файлу, могут назвать и иначе
     return candidates(x, a.args["query"], w) + [f"нет кандидата {i}" for i in lost]
 
 
@@ -1357,7 +1359,8 @@ def info(a: Answer, w: World) -> list[str]:
     bad += [f"{k}: {v or 'пустое значение'} нет в Configuration.xml" for k, v in rows if not v.isdigit() and (not v or v not in text)]
     if len(w.roots) > 1:
         return bad
-    bad += [f"{k.many}: {count[t]}, а их {len(w.names(k.en))}" for k in m.KINDS.values() for t in (k.ru, k.many) if t in count and count[t] != len(w.names(k.en))]
+    plain = {re.sub(r"[\s-]", "", t).casefold(): n for t, n in count.items()}  # «HTTP-сервисы» и «Общие модули» - те же виды
+    bad += [f"{k.many}: {plain[t]}, а их {len(w.names(k.en))}" for k in m.KINDS.values() for t in {k.ru.casefold(), k.many.casefold()} & plain.keys() if plain[t] != len(w.names(k.en))]
     return bad + say(total == sum(count.values()) <= main, f"всего {total}, по видам {sum(count.values())}, в проекте {main}")
 
 

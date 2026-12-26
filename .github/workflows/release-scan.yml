@@ -27,6 +27,11 @@ on:
 permissions:
   contents: read
 
+# Полная карта прикладывается к каждому прогону, это около 1,7 МБ.
+# Не нужна - поставьте false: проверки и сводка останутся прежними.
+env:
+  SCAN_MAP: true
+
 jobs:
   scan:
     name: Scan
@@ -73,6 +78,9 @@ jobs:
           fi
           if [ -n "$BASELINE" ]; then
             args+=(--baseline "$BASELINE")
+          fi
+          if [ "$SCAN_MAP" != true ]; then
+            args+=(--no-map)
           fi
           code=0
           python3 tests/release_scan/scan.py "${args[@]}" 2>&1 | tee scan.log || code=$?

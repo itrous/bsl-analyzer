@@ -38,17 +38,19 @@ KNOWN = set("action aggregates anchor area attributes baseline budget_exhausted 
             "signature source source_roots status symbol tabular_sections top_by_centrality total total_exact total_is_lower_bound truncated usages".split())
 
 
+def order(x: Any) -> Any:
+    """Списки в одном порядке, без служебных полей."""
+    if isinstance(x, dict):
+        return {k: order(v) for k, v in x.items() if k not in ("rank", "drift_watch", "reload", "stale", "elapsed_ms", "events_seen", "providers", "indexing")}
+    if isinstance(x, list):
+        return sorted((order(v) for v in x), key=lambda v: json.dumps(v, ensure_ascii=False, sort_keys=True))
+    return x
+
+
 def norm(a: Answer) -> str:
     """Ответ без порядка: одинаковые наборы связей и кандидатов считаются равными."""
     def known(x: dict) -> dict:
         return {k: known(v) if k in ("result", "freshness") and isinstance(v, dict) else v for k, v in x.items() if k in KNOWN}
-
-    def order(x: Any) -> Any:
-        if isinstance(x, dict):
-            return {k: order(v) for k, v in x.items() if k not in ("rank", "drift_watch", "reload", "stale", "elapsed_ms", "events_seen", "providers", "indexing")}
-        if isinstance(x, list):
-            return sorted((order(v) for v in x), key=lambda v: json.dumps(v, ensure_ascii=False, sort_keys=True))
-        return x
     if not a.data:
         return a.norm()
     root = r"[^\s`\"]*bslmap-[a-z0-9_]+[\\/]+\w+"
@@ -175,9 +177,9 @@ def one_case(lab: Lab, binary: Path, ws: Path, files: dict[str, str], c: Case, u
         own.close()
 
 
-def first_diff(want: str, got: str) -> str:
+def first_diff(want: str, got: str, one: str = "с нуля", two: str = "после правки") -> str:
     i = next((n for n, (x, y) in enumerate(zip(want, got)) if x != y), min(len(want), len(got)))
-    return f"с нуля: …{want[max(0, i - 160):i + 300]}…\n\nпосле правки: …{got[max(0, i - 160):i + 300]}…"
+    return f"{one}: …{want[max(0, i - 160):i + 300]}…\n\n{two}: …{got[max(0, i - 160):i + 300]}…"
 
 
 def restart(lab: Lab, binary: Path, ws: Path) -> None:

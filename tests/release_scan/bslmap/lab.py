@@ -136,6 +136,7 @@ class Lab:
         self.stands: dict[str, Server] = {}
         self.schema: dict[str, dict] = {}
         self.served: dict[str, dict] = {}
+        self.tools: dict[str, dict[str, dict]] = {}  # стенд → его tools/list: у справки свои схемы
         self.facts: dict[str, bool] = {}
         self.cli_contract: dict = {}
         self.checks: list[dict[str, Any]] = []
@@ -163,6 +164,7 @@ class Lab:
         """Схема инструментов стенда, разложенная по действиям."""
         for t in self.stands[stand].tools():
             self.served.setdefault(t["name"], t)
+            self.tools.setdefault(stand, {})[t["name"]] = t
             for unit, sch in params_of(t).items():
                 self.schema.setdefault(unit, sch)
 

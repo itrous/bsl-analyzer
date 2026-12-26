@@ -113,6 +113,7 @@ BAD_VALUES: list[tuple[str, str, Any, dict]] = [
     ("references", "area_root_id", "нет_такой", {"symbol": "Цены.Пересчитать"}), ("references", "anchor_root_id", "нет_такой", {"symbol": "Цены.Пересчитать"}), ("query validate", "root_id", "нет_такой", {"query": SELECT}), ("query validate", "connection", "нет_такой", {"query": SELECT}),
     ("diagnostics file", "range_end", 0, {**fx.MOD, "range_start": 10}),
 ]
+NO_LEVEL = "Критично"  # такого уровня в журнале 1С нет
 
 
 def told(a: Answer, value: Any) -> bool:
@@ -475,7 +476,7 @@ def live(lab: Lab) -> None:
     lab.add("live.messages", "Сообщения идут в порядке вывода", "Первое" in a.text and a.text.index("Первое") < a.text.index("Второе"), tool="execute run", table="1С: execute", cause="live-contract", call=a, expected="Первое, затем Второе")
     a = lab.call("live", "execute eval", {"code": "Неопределено", **ok})
     lab.add("live.undefined", "Неопределено показано словом", "Результат: Неопределено" in a.text, tool="execute eval", table="1С: eval", sev="minor", cause="undefined-blank", call=a, expected="Результат: Неопределено")
-    for cid, args, want, words in (("level", {"level": "Критично"}, "отказ со списком уровней", ("level", "уров")), ("date", {"date_from": "вчера"}, "отказ: дата в формате ISO", ("date_from", "ISO", "дат"))):
+    for cid, args, want, words in (("level", {"level": NO_LEVEL}, "отказ со списком уровней", ("level", "уров")), ("date", {"date_from": "вчера"}, "отказ: дата в формате ISO", ("date_from", "ISO", "дат"))):
         a = lab.call("live", "event_log", {**args, **ok})
         lab.add(f"live.log_{cid}", f"Непонятный отбор {next(iter(args))} отклонён", a.refuses(*words), tool="event_log", param=next(iter(args)), area="contract", table="1С: event-log", cause="log-filter", call=a, expected=want)
     a = lab.call("live", "event_log", {"date_to": "2026-07-05", **ok})
