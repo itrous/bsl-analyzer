@@ -187,6 +187,57 @@ mod tests {
     }
 
     #[test]
+    fn a_type_list_before_omitted_added_and_removed_types_is_silent() {
+        if !built_in_facts_are_served() {
+            return;
+        }
+        let code = r#"
+Процедура Тест()
+    Типы = Новый Массив;
+    Типы.Добавить(Тип("Строка"));
+    О1 = Новый ОписаниеТипов("Строка", , , , Новый КвалификаторыСтроки(50));
+    О2 = Новый ОписаниеТипов(Типы, , , , Новый КвалификаторыСтроки(50));
+    О3 = Новый ОписаниеТипов("Дата", , , , , Новый КвалификаторыДаты(ЧастиДаты.Дата));
+    О4 = New TypeDescription("String", , , , New StringQualifiers(50));
+    О5 = Новый ОписаниеТипов(О1, , , , Новый КвалификаторыСтроки(50));
+КонецПроцедуры
+"#;
+        check_diagnostics_snapshot_for(code, DiagnosticCode::TypeMismatch, expect![[""]]);
+    }
+
+    #[test]
+    fn a_type_list_before_added_or_removed_types_is_reported() {
+        if !built_in_facts_are_served() {
+            return;
+        }
+        let code = r#"
+Процедура Тест()
+    О1 = Новый ОписаниеТипов("Строка", "Число");
+    О2 = Новый ОписаниеТипов("Строка", , "Число");
+    О3 = Новый ОписаниеТипов("Строка", "Число", , , Новый КвалификаторыСтроки(50));
+    О4 = Новый ОписаниеТипов("Строка", , , , "50");
+КонецПроцедуры
+"#;
+        check_diagnostics_snapshot_for(
+            code,
+            DiagnosticCode::TypeMismatch,
+            expect![[r#"
+                TypeMismatch @ 3:30..3:38
+                  message: Несоответствие типов: ожидалось 'ОписаниеТипов', получено 'Строка'
+                  severity: Major
+                TypeMismatch @ 4:30..4:38
+                  message: Несоответствие типов: ожидалось 'ОписаниеТипов', получено 'Строка'
+                  severity: Major
+                TypeMismatch @ 5:30..5:38
+                  message: Несоответствие типов: ожидалось 'ОписаниеТипов', получено 'Строка'
+                  severity: Major
+                TypeMismatch @ 6:46..6:50
+                  message: Несоответствие типов: ожидалось 'КвалификаторыСтроки', получено 'Строка'
+                  severity: Major"#]],
+        );
+    }
+
+    #[test]
     fn overlapping_unions_sharing_a_member_are_silent() {
         // `УстановитьБезопасныйРежим(Булево | Строка)` against `Строка | Неопределено`:
         // neither set contains the other, they meet in `Строка`.
