@@ -173,12 +173,10 @@ def parse_method(
     stem_to_ru: dict[str, str],
     *,
     mark_variadic: bool = True,
-    english_prefix: str | None = None,
     concat_variants: bool = False,
 ) -> dict[str, Any]:
     en = m.get("name") or ""
     ru = m.get("nameRu") or en
-    full_en = f"{english_prefix}.{en}" if english_prefix else en
     ctx = parse_context(m.get("environments"))
 
     ret_types: list[str] = []
@@ -220,7 +218,7 @@ def parse_method(
 
     out: dict[str, Any] = {
         "name": ru,
-        "english_name": full_en,
+        "english_name": en,
         "return_type": return_type,
         "parameters": flat_params,
         "context": ctx,
@@ -381,12 +379,6 @@ def load_jar_version(
                     seen_p.add(k)
                     p_elems.append(ev)
 
-        template_placeholder = None
-        if ".&lt;" in en:
-            template_placeholder = en.split(".", 1)[1]
-        elif ".<" in en:
-            template_placeholder = en.split(".", 1)[1]
-
         for m in m_elems:
             men = m.get("name") or ""
             if not men or men == "?":
@@ -395,7 +387,6 @@ def load_jar_version(
                 m,
                 stem_to_ru,
                 mark_variadic=False,
-                english_prefix=template_placeholder,
             )
             # Match HBK semantics: `Map.Get` leaves `return_type` unset so
             # map-key refinement is not blocked by sticky `Any`,

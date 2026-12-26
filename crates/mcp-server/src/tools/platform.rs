@@ -1301,13 +1301,7 @@ fn syntax_help_card(
     let matches: Vec<_> = all_methods
         .iter()
         .filter(|m| {
-            // A pattern type's method keeps its owner here (`&lt;Catalog name&gt;.FindByCode`), so
-            // the displayed name counts too. It ends the field, and building it is not free.
-            let english_name = m.english_name.to_lowercase();
-            m.name.to_lowercase() == name_lower
-                || (english_name.ends_with(&name_lower)
-                    && (english_name == name_lower
-                        || bsl_platform::method_display_names(m).1.to_lowercase() == name_lower))
+            m.name.to_lowercase() == name_lower || m.english_name.to_lowercase() == name_lower
         })
         .collect();
 
@@ -2483,10 +2477,7 @@ mod tests {
             let mut owners: Vec<_> = platform
                 .all_methods()
                 .iter()
-                .filter(|method| {
-                    let (russian, english) = bsl_platform::method_display_names(method);
-                    russian == name || english == name
-                })
+                .filter(|method| method.name == name || method.english_name == name)
                 .map(|method| display_type_name(&method.type_name))
                 .collect();
             let mut opened: Vec<_> = listed_types(text)
@@ -2929,21 +2920,31 @@ mod tests {
         }
     }
 
-    /// `list_platform` publishes a pattern type's method under the English name the catalog
-    /// keeps, owner included, so that spelling has to open here too. A part of a name does not.
+    /// `list_platform` publishes bare English method names even for pattern types; partial names
+    /// and legacy placeholder-prefixed spellings are refused while a full `Owner.Member` opens.
     #[test]
-    fn a_published_english_name_opens_and_a_part_of_one_does_not() {
-        let published = PlatformDataInner::instance()
-            .all_methods()
-            .iter()
-            .find(|method| method.english_name.ends_with(".FindByCode"))
-            .expect("the catalog has a pattern type's method");
-        let (_, item) = syntax_help_card(&published.english_name, None)
-            .unwrap_or_else(|error| panic!("{}: {}", published.english_name, error.message));
-        let SyntaxHelpItem::Method { matches } = item else { panic!("not a method card") };
-        assert_eq!(matches[0].owner_type, Some(display_type_name(&published.type_name)));
+    fn list_platform_publishes_bare_english_method_names_and_parts_are_refused() {
+        let listed = list_platform(Some(PlatformReferenceKind::Method), Some("FindByCode"), 6000)
+            .expect("list_platform for FindByCode");
+        let items = structured(&listed)["items"].as_array().expect("items array");
+        assert!(!items.is_empty(), "FindByCode must appear in list_platform");
+        assert!(
+            items.iter().all(|item| item["english_name"] == "FindByCode"),
+            "list_platform must publish bare english_name without owner placeholder: {items:?}"
+        );
 
-        for part in ["ByCode", ".FindByCode", "FindByCod", "&lt;Catalog name&gt;"] {
+        let (_, item) = syntax_help_card("CatalogManager.<Catalog name>.FindByCode", None)
+            .expect("full Owner.Member spelling opens");
+        let SyntaxHelpItem::Method { matches } = item else { panic!("not a method card") };
+        assert_eq!(matches[0].owner_type.as_deref(), Some("CatalogManager.<Catalog name>"));
+
+        for part in [
+            "ByCode",
+            ".FindByCode",
+            "FindByCod",
+            "&lt;Catalog name&gt;",
+            "&lt;Catalog name&gt;.FindByCode",
+        ] {
             assert!(syntax_help_card(part, None).is_err(), "{part}");
         }
     }
