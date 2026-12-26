@@ -45,8 +45,13 @@ struct OpenedSearchEngine {
     semantic_failure: Option<EmbeddingFailure>,
 }
 
-fn is_token_layout_refusal(error: &SearchError) -> bool {
+fn is_semantic_open_failure(
+    error: &SearchError,
+    prefixes: &super::types::EmbeddingPrefixes,
+) -> bool {
     matches!(error, SearchError::Index(message) if message == "token layout mismatch")
+        || is_invalid_token_profile_only(error, prefixes)
+        || (error.embedding_failure().is_some() && !is_invalid_embedding_config(error))
 }
 
 fn is_invalid_embedding_config(error: &SearchError) -> bool {
@@ -2083,6 +2088,7 @@ impl SharedState {
                 base_url,
                 model,
                 dim,
+                native_dim: None,
                 api_key: std::env::var("EMBEDDING_API_KEY").ok(),
                 provider: std::env::var("EMBEDDING_PROVIDER").ok(),
                 query_prefix: prefixes.map_or_else(
@@ -2531,10 +2537,7 @@ impl SharedState {
                 Self::startup_apply_checkpointed(lease, stop, apply)
             }) {
                 Ok(opened) => Ok(opened),
-                Err(error)
-                    if is_token_layout_refusal(&error)
-                        || is_invalid_token_profile_only(&error, embedding_prefixes) =>
-                {
+                Err(error) if is_semantic_open_failure(&error, embedding_prefixes) => {
                     semantic_failure = Some(error.embedding_failure().unwrap_or_else(|| {
                         EmbeddingFailure::new(
                             bsl_search::EmbeddingFailureCode::EmbeddingInvalidConfig,
@@ -2590,10 +2593,7 @@ impl SharedState {
                     Self::startup_apply_checkpointed(lease, stop, apply)
                 }) {
                     Ok(opened) => Ok(opened),
-                    Err(error)
-                        if is_token_layout_refusal(&error)
-                            || is_invalid_token_profile_only(&error, embedding_prefixes) =>
-                    {
+                    Err(error) if is_semantic_open_failure(&error, embedding_prefixes) => {
                         semantic_failure = Some(error.embedding_failure().unwrap_or_else(|| {
                             EmbeddingFailure::new(
                                 bsl_search::EmbeddingFailureCode::EmbeddingInvalidConfig,
@@ -3959,6 +3959,27 @@ mod tests {
             !unopened.exists(),
             "invalid legacy byte limit must still fail before storage opens"
         );
+    }
+
+    #[test]
+    fn unavailable_native_width_keeps_lexical_search_available() {
+        let _lock = env_lock();
+        let _enabled = EnvVarGuard::set("BSL_TEST_EMBEDDING", "1");
+        let _url = EnvVarGuard::set("EMBEDDING_URL", "http://127.0.0.1:9");
+        let _model = EnvVarGuard::set("EMBEDDING_MODEL", "test-model");
+        let _dim = EnvVarGuard::unset("EMBEDDING_DIM");
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let opened = SharedState::open_search_engine_fenced(
+            &dir.path().join("search.db"),
+            &crate::workspace_lease::WorkspaceLease::unmanaged(),
+            &super::super::OwnerStop::default(),
+            &Default::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(opened.semantic_failure.is_some());
+        assert!(!opened.engine.has_semantic());
+        assert!(opened.engine.text_search("probe", 1, Some("code")).is_ok());
     }
 
     #[test]

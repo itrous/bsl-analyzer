@@ -60,6 +60,10 @@ pub trait EmbeddingGenerator {
 
     fn dimension(&self) -> usize;
 
+    fn resolve_dimension(&self) -> Result<usize, SearchError> {
+        Ok(self.dimension())
+    }
+
     fn batch_ranges(
         &self,
         texts: &[&str],

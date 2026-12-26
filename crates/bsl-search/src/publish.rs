@@ -89,7 +89,7 @@ impl SharedEmbeddingPublisher {
         E: EmbeddingGenerator + Clone + Send + 'static,
     {
         preflight_publish_inputs(embedder, documents, self.policy.batch_size())?;
-        let dimension = embedder.dimension();
+        let dimension = embedder.resolve_dimension()?;
         let model_id = embedder.model_id().to_owned();
         if let Some(claim) = embedder.token_layout_claim() {
             store.ensure_token_layout_claim(crate::token_policy::SEGMENTATION_VERSION, claim)?;
@@ -327,7 +327,7 @@ impl BaselinePublisher {
                 store
                     .ensure_token_layout_claim(crate::token_policy::SEGMENTATION_VERSION, claim)?;
             }
-            store.ensure_embedding_identity(embedder.model_id(), embedder.dimension())?;
+            store.ensure_embedding_identity(embedder.model_id(), embedder.resolve_dimension()?)?;
         }
         let snapshot_stats = store.publish_snapshot(snapshot, metadata, documents)?;
         let embeddings = match embedder {
