@@ -479,11 +479,11 @@ impl<'a> Scope<'a> {
         }
 
         let Some(table) = self.find_table(table_alias) else {
-            tracing::warn!(alias = %table_alias, "table not found in scope");
+            tracing::debug!(alias = %table_alias, "table not found in scope");
             return SdblType::Unknown;
         };
 
-        tracing::info!(alias = %table_alias, table_name = %table.full_name, "found table");
+        tracing::debug!(alias = %table_alias, table_name = %table.full_name, "found table");
 
         self.field_chain_type(table, field_chain)
     }
@@ -511,13 +511,13 @@ impl<'a> Scope<'a> {
 
     fn field_chain_type(&self, table: &TableRef, field_chain: &[String]) -> SdblType {
         let Some(metadata) = &table.metadata else {
-            tracing::warn!(table_name = %table.full_name, "table has no metadata");
+            tracing::debug!(table_name = %table.full_name, "table has no metadata");
             return SdblType::Unknown;
         };
 
         let fields = metadata.fields().to_vec();
 
-        tracing::info!(
+        tracing::debug!(
             table_name = %table.full_name,
             initial_fields_count = fields.len(),
             "starting field resolution"
@@ -552,7 +552,7 @@ impl<'a> Scope<'a> {
         let mut current_type = SdblType::Unknown;
 
         for (i, field_name) in field_chain.iter().enumerate() {
-            tracing::info!(
+            tracing::debug!(
                 step = i + 1,
                 field = %field_name,
                 available_fields = current_fields.len(),
@@ -560,15 +560,15 @@ impl<'a> Scope<'a> {
             );
 
             let Some(field) = current_fields.iter().find(|f| f.matches_name(field_name)) else {
-                tracing::warn!(
+                tracing::debug!(
                     field = %field_name,
-                    available_fields = ?current_fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
+                    available_fields_count = current_fields.len(),
                     "field not found"
                 );
                 return SdblType::Unknown;
             };
 
-            tracing::info!(
+            tracing::debug!(
                 field = %field_name,
                 field_type = ?field.ty,
                 "found field"
@@ -586,20 +586,20 @@ impl<'a> Scope<'a> {
 
             match &current_type {
                 SdblType::Ref(mdo_ref) => {
-                    tracing::info!(
+                    tracing::debug!(
                         mdo_ref = ?mdo_ref,
                         "following reference"
                     );
                     match self.resolve_ref_fields(mdo_ref) {
                         Some(fields) => {
-                            tracing::info!(
+                            tracing::debug!(
                                 fields_count = fields.len(),
                                 "resolved reference fields"
                             );
                             current_fields = fields;
                         }
                         None => {
-                            tracing::warn!(
+                            tracing::debug!(
                                 mdo_ref = ?mdo_ref,
                                 has_metadata = self.metadata.is_some(),
                                 "failed to resolve reference fields"

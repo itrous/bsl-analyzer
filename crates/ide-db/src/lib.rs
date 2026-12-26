@@ -28,8 +28,8 @@ pub use hir::CommonModuleBodies;
 pub use types::SymbolKind;
 
 pub use database::{
-    EffectiveMetadataMember, EffectiveMetadataMemberValue, GraphConfigCache, RootDatabaseImpl,
-    VisibleRoots,
+    DirConfigRootCache, EffectiveMetadataMember, EffectiveMetadataMemberValue, GraphConfigCache,
+    RootDatabaseImpl, VisibleRoots,
 };
 pub use metadata_symbol::EffectiveFormComposition;
 pub use root_db::RootDatabase;

@@ -47,7 +47,7 @@ impl Drop for ReturnTypeDepthGuard {
 // cross-module call enters a recursive return-type SCC first; the union below is
 // the fixpoint that resolves mutually recursive return types.
 #[salsa::tracked(
-    lru = 262144,
+    eviction(policy = sieve, capacity = 262144),
     heap_size = stdx::heap::zero,
     cycle_fn = method_return_type_cycle,
     cycle_initial = method_return_type_initial,
@@ -95,7 +95,7 @@ pub fn method_return_type_query<'db>(
 // The recursion floor is `false`, so a recursive method is open only through a return that is
 // open on its own: its provisional value never makes the next round open.
 #[salsa::tracked(
-    lru = 262144,
+    eviction(policy = sieve, capacity = 262144),
     heap_size = stdx::heap::zero,
     cycle_fn = method_result_open_cycle,
     cycle_initial = method_result_open_initial,

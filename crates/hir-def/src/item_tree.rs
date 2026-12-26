@@ -390,7 +390,7 @@ pub(crate) fn item_tree_heap(v: &Arc<ItemTree>) -> usize {
 // across modules. The cap holds a whole workspace: a resident that trims after every
 // request, or a sweep that trims between chunks, must not re-lower a callee's index
 // from a re-parse each time a request reaches into it.
-#[salsa::tracked(lru = 65536, heap_size = crate::item_tree::item_tree_heap, returns(ref))]
+#[salsa::tracked(eviction(policy = sieve, capacity = 65536), heap_size = crate::item_tree::item_tree_heap, returns(ref))]
 pub fn item_tree_query<'db>(
     db: &'db dyn base_db::RootQueryDb,
     file_id_input: base_db::FileIdInput<'db>,

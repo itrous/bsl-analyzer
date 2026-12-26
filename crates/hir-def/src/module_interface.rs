@@ -533,7 +533,7 @@ pub(crate) fn module_interface_heap(v: &Arc<ModuleInterface>) -> usize {
 
 /// A declaration by key — the memo a method-keyed query reads for its own
 /// declaration and, once resolved, for a callee's.
-#[salsa::tracked(lru = 65536, heap_size = method_decl_heap, returns(clone))]
+#[salsa::tracked(eviction(policy = sieve, capacity = 65536), heap_size = method_decl_heap, returns(clone))]
 pub fn interface_method_query<'db>(
     db: &'db dyn crate::DefDatabase,
     method: crate::MethodIdInput<'db>,
@@ -688,7 +688,7 @@ pub fn interface_variable_named(
 // Position-free declarations on the per-method inference path. The cap holds a
 // whole workspace for the same reason as `item_tree`: a request resolving a call into
 // this module must not re-derive it from a re-parse after a trim.
-#[salsa::tracked(lru = 65536, heap_size = module_interface_heap, returns(ref))]
+#[salsa::tracked(eviction(policy = sieve, capacity = 65536), heap_size = module_interface_heap, returns(ref))]
 pub fn module_interface_query<'db>(
     db: &'db dyn crate::DefDatabase,
     file_id_input: base_db::FileIdInput<'db>,

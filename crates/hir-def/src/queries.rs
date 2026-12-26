@@ -214,7 +214,7 @@ pub fn module_call_summary_heap(summary: &Arc<crate::call_graph::ModuleCallSumma
 // so a trim never costs a later request a re-derivation. (`module_bodies` below
 // stays low — it is the heavy lowered HIR, needed only while a module's own file is
 // analyzed.)
-#[salsa::tracked(lru = 65536, heap_size = heap_estimate::module_data_heap, returns(ref))]
+#[salsa::tracked(eviction(policy = sieve, capacity = 65536), heap_size = heap_estimate::module_data_heap, returns(ref))]
 pub fn module_data_query<'db>(
     db: &'db dyn DefDatabase,
     file_id_input: FileIdInput<'db>,

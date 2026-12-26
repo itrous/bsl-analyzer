@@ -227,6 +227,67 @@ fn notification_on_an_unproven_receiver_does_not_keep_local_handler_alive() {
     assert_eq!(delete_fix(source), "UnusedLocalMethod @ 6:11 no fix");
 }
 
+const SETTINGS_STORAGE_HANDLERS: [&str; 4] = [
+    "ОбработкаЗагрузки",
+    "ОбработкаСохранения",
+    "ОбработкаПолученияОписания",
+    "ОбработкаУстановкиОписания",
+];
+
+/// Messages of the two "unused" rules over the settings storage handlers and one dead method.
+fn unused_in_settings_storage_module(path: &str) -> Vec<String> {
+    let mut source: String = SETTINGS_STORAGE_HANDLERS
+        .iter()
+        .map(|name| format!("Процедура {name}(КлючОбъекта)\n\tА = 1;\nКонецПроцедуры\n\n"))
+        .collect();
+    source.push_str("Процедура Забытая(Лишний)\n\tА = 1;\nКонецПроцедуры\n");
+    let mut messages: Vec<String> = diagnostics_at(path, &source)
+        .into_iter()
+        .filter(|d| {
+            matches!(d.code, DiagnosticCode::UnusedLocalMethod | DiagnosticCode::UnusedParameters)
+        })
+        .map(|d| d.message)
+        .collect();
+    messages.sort();
+    messages
+}
+
+#[test]
+fn settings_storage_handlers_and_their_parameters_are_used_by_the_platform() {
+    for path in [
+        "/test/SettingsStorages/Хранилище/Ext/ManagerModule.bsl",
+        "/test/src/SettingsStorages/Хранилище/ManagerModule.bsl",
+    ] {
+        assert_eq!(
+            unused_in_settings_storage_module(path),
+            [
+                "Неиспользуемый локальный метод \"Забытая\"",
+                "Уберите неиспользуемый параметр \"Лишний\"",
+            ],
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn settings_storage_handler_names_are_ordinary_in_another_manager_module() {
+    for path in [
+        "/test/Catalogs/Товары/Ext/ManagerModule.bsl",
+        "/test/Catalogs/SettingsStorages/Ext/ManagerModule.bsl",
+        "/test/Catalogs/SettingsStorages//Ext/ManagerModule.bsl",
+        "/test/Catalogs/SettingsStorages/./Ext/ManagerModule.bsl",
+    ] {
+        let messages = unused_in_settings_storage_module(path);
+        for name in SETTINGS_STORAGE_HANDLERS {
+            let expected = format!("Неиспользуемый локальный метод \"{name}\"");
+            assert!(messages.contains(&expected), "{path} / {name}: {messages:?}");
+        }
+        let parameters =
+            messages.iter().filter(|message| message.contains("\"КлючОбъекта\"")).count();
+        assert_eq!(parameters, SETTINGS_STORAGE_HANDLERS.len(), "{path}: {messages:?}");
+    }
+}
+
 #[test]
 fn guard_goes_after_local_variables_inside_a_leading_region() {
     let source =

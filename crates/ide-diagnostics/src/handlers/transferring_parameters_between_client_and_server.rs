@@ -100,7 +100,7 @@ pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
                 continue;
             };
 
-            // The server method fills the argument for the caller (#271): `Знач` would silently
+            // The server method fills the argument for the caller: `Знач` would silently
             // drop that data on the way back, so the finding names the std 487 p.12 remedy -
             // return the data from a function - and offers no quick fix.
             if mutated_params.is_some_and(|mutated| mutated.contains(&param_name_lower)) {

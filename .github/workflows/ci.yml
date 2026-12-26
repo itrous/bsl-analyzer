@@ -1173,6 +1173,7 @@ jobs:
             watch_only_config_deduplicates_stored_src_and_respects_source_root_casing
             partitioned_baseline_transaction
             selective_baseline_transaction
+            rescan_required_prunes_missing_closed_files_respects_pause_and_reloads_config
           )
           run_tests -p bsl-analyzer --test shared_workspace_backend --test shared_workspace_backpressure
           run_tests -p bsl-analyzer --lib -- "${lib_filters[@]}"

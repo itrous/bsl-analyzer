@@ -3,7 +3,8 @@ use std::sync::Arc;
 use crate::define_metadata;
 use crate::metadata::*;
 use crate::utils::platform_event_handlers::{
-    is_platform_event_handler, is_report_object_module_event_handler, ModuleOwner,
+    is_platform_event_handler, is_report_object_module_event_handler,
+    is_settings_storage_manager_module_event_handler, ModuleOwner,
 };
 use crate::{Diagnostic, DiagnosticCode, DiagnosticsContext};
 use bsl_metadata::traits::MdObject;
@@ -181,10 +182,7 @@ pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
 
     let exemptions = SignatureExemptions {
         fixed_handlers: &fixed_signature_handlers,
-        owner: ModuleOwner {
-            module_type: metadata.module_type,
-            mdo_type: metadata.mdo.as_ref().map(|mdo| mdo.mdo_type),
-        },
+        owner: ModuleOwner::new(ctx, &metadata),
     };
 
     let common_module = metadata.module_type == bsl_metadata::ModuleType::CommonModule;
@@ -288,8 +286,10 @@ fn check_method(
         return diagnostics;
     }
 
-    if method_name.is_some_and(|name| is_report_object_module_event_handler(name, exemptions.owner))
-    {
+    if method_name.is_some_and(|name| {
+        is_report_object_module_event_handler(name, exemptions.owner)
+            || is_settings_storage_manager_module_event_handler(name, exemptions.owner)
+    }) {
         return diagnostics;
     }
 

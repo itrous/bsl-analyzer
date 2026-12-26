@@ -29,6 +29,62 @@ fn fold_char_fast(c: char) -> Option<char> {
 
 /// Unicode-aware case-insensitive comparison without allocating.
 pub fn eq_ignore_case(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let mut ia = 0;
+    let mut ib = 0;
+    while ia < ab.len() && ib < bb.len() {
+        let x = ab[ia];
+        let y = bb[ib];
+        if x < 0x80 && y < 0x80 {
+            if !x.eq_ignore_ascii_case(&y) {
+                return false;
+            }
+            ia += 1;
+            ib += 1;
+            continue;
+        }
+        if x < 0x80 || y < 0x80 {
+            // An ASCII byte can still match a multi-byte char under Unicode case folding
+            // (e.g. `K` U+212A), so defer to the char walk.
+            return eq_ignore_case_chars(&a[ia..], &b[ib..]);
+        }
+        let Some(fx) = fold_cyrillic_utf8_pair(x, ab[ia + 1]) else {
+            return eq_ignore_case_chars(&a[ia..], &b[ib..]);
+        };
+        let Some(fy) = fold_cyrillic_utf8_pair(y, bb[ib + 1]) else {
+            return eq_ignore_case_chars(&a[ia..], &b[ib..]);
+        };
+        if fx != fy {
+            return false;
+        }
+        ia += 2;
+        ib += 2;
+    }
+    ia == ab.len() && ib == bb.len()
+}
+
+/// Folds a 2-byte UTF-8 Russian Cyrillic pair (`А-Я`, `а-я`, `Ё`, `ё`) directly to its
+/// lowercase UTF-8 byte pair without decoding to `char`.
+#[inline]
+fn fold_cyrillic_utf8_pair(b0: u8, b1: u8) -> Option<[u8; 2]> {
+    match b0 {
+        0xD0 => match b1 {
+            0x90..=0x9F => Some([0xD0, b1 | 0x20]), // А..П -> а..п
+            0xA0..=0xAF => Some([0xD1, b1 - 0x20]), // Р..Я -> р..я
+            0xB0..=0xBF => Some([0xD0, b1]),        // а..п
+            0x81 => Some([0xD1, 0x91]),             // Ё -> ё
+            _ => None,
+        },
+        0xD1 => match b1 {
+            0x80..=0x8F | 0x91 => Some([0xD1, b1]), // р..я, ё
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn eq_ignore_case_chars(a: &str, b: &str) -> bool {
     let mut a_chars = a.chars();
     let mut b_chars = b.chars();
     loop {
@@ -135,15 +191,25 @@ impl CaseExt for str {
 /// [`CaseExt::fold_lower`] (and `str::to_lowercase`).
 pub fn fold_lower_into(s: &str, out: &mut String) {
     out.clear();
-    out.reserve(s.len());
-    for c in s.chars() {
-        match fold_char_fast(c) {
-            Some(folded) => out.push(folded),
-            None => {
-                out.clear();
-                out.push_str(&s.to_lowercase());
-                return;
-            }
+    let bytes = s.as_bytes();
+    out.reserve(bytes.len());
+    // SAFETY: Every byte pushed in the fast path is either ASCII (< 0x80) or a valid
+    // 2-byte UTF-8 sequence for lowercase Russian Cyrillic (`а..я`, `ё`). On any other
+    // leading byte the vector is cleared and populated via `str::to_lowercase`.
+    let dst = unsafe { out.as_mut_vec() };
+    let mut i = 0;
+    while i < bytes.len() {
+        let b0 = bytes[i];
+        if b0 < 0x80 {
+            dst.push(b0.to_ascii_lowercase());
+            i += 1;
+        } else if let Some(pair) = fold_cyrillic_utf8_pair(b0, bytes[i + 1]) {
+            dst.extend_from_slice(&pair);
+            i += 2;
+        } else {
+            dst.clear();
+            out.push_str(&s.to_lowercase());
+            return;
         }
     }
 }
