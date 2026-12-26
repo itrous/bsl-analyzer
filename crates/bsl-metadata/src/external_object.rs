@@ -242,11 +242,16 @@ pub fn classify_external_root_in(
             .ok_or(ExternalRootProblem::ObjectElementMissing)?;
         let kind = ExternalObjectKind::from_element(&tag)
             .ok_or(ExternalRootProblem::NotAnExternalObject { tag })?;
-        let object = main.file_stem().and_then(|stem| stem.to_str()).unwrap_or_default().to_owned();
-        if tree.kind_of(&dir.join(&object)) != Some(EntryKind::Dir) {
-            return Err(ExternalRootProblem::ObjectDirMissing { object });
+        let object = main.file_stem().and_then(|stem| stem.to_str()).unwrap_or_default();
+        if bsl_conventions::find_stored_child_exact_in(tree, dir, object)
+            .and_then(|p| tree.kind_of(&p))
+            != Some(EntryKind::Dir)
+        {
+            return Err(ExternalRootProblem::ObjectDirMissing {
+                object: stdx::unicode::normalize_nfc(object).into_owned(),
+            });
         }
-        return Ok((dir.to_path_buf(), kind, object));
+        return Ok((dir.to_path_buf(), kind, stdx::unicode::normalize_nfc(object).into_owned()));
     }
 
     let direct_mdos = edt_external_mdos_in(dir, tree);
@@ -295,7 +300,11 @@ fn classify_edt_external_mdos(
     if collection_kind != Some(kind) {
         return Err(ExternalRootProblem::NotAnExternalObject { tag });
     }
-    let object = main.file_stem().and_then(|stem| stem.to_str()).unwrap_or_default().to_owned();
+    let object = main
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .map(|s| stdx::unicode::normalize_nfc(s).into_owned())
+        .unwrap_or_default();
     Ok((resolved_root.to_path_buf(), kind, object))
 }
 
@@ -407,7 +416,7 @@ pub fn is_edt_external_descriptor_path(path: &Path) -> bool {
     let Some(obj_name) = obj_dir.file_name().and_then(|s| s.to_str()) else {
         return false;
     };
-    if stem != obj_name {
+    if !stdx::unicode::eq_nfc(stem, obj_name) {
         return false;
     }
     obj_dir
@@ -513,7 +522,20 @@ pub fn external_object_module_matches_descriptor_with(
             return false;
         }
         let expected_obj_dir = descriptor.with_extension("");
-        ext_dir.parent().is_some_and(|actual| same_dir(actual, &expected_obj_dir))
+        ext_dir.parent().is_some_and(|actual| {
+            same_dir(actual, &expected_obj_dir)
+                || match (
+                    actual.parent(),
+                    expected_obj_dir.parent(),
+                    actual.file_name().and_then(|n| n.to_str()),
+                    expected_obj_dir.file_name().and_then(|n| n.to_str()),
+                ) {
+                    (Some(ap), Some(ep), Some(an), Some(en)) => {
+                        same_dir(ap, ep) && stdx::unicode::eq_nfc(an, en)
+                    }
+                    _ => false,
+                }
+        })
     }
 }
 
@@ -535,7 +557,7 @@ pub fn external_object_module_path_from_descriptor(
             main.with_extension("")
                 .join(ConventionalName::Ext.canonical())
                 .join(ConventionalName::ObjectModule.canonical()),
-            &[M::Ci, M::Ci][..],
+            &[M::Exact, M::Ci, M::Ci][..],
         ))
     }
 }
@@ -590,7 +612,7 @@ pub fn discover_external_object_structure(
     if has_extension(&main, MDO_EXTENSION) && edt_mdo_collection_kind(&main) != Some(kind) {
         return None;
     }
-    let name = main.file_stem()?.to_str()?.to_string();
+    let name = stdx::unicode::normalize_nfc(main.file_stem()?.to_str()?).into_owned();
     Some(DiscoveredMdo { mdo_type: kind.mdo_type(), name, main, predefined: None })
 }
 

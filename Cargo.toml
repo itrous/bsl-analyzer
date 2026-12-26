@@ -130,6 +130,7 @@ jod-thread = "0.1"
 libc = "0.2"
 regex = "1.10"
 unicase = "2.7"
+unicode-normalization = "0.1"
 fixedbitset = "0.5"
 ordered-float = "5.1"
 strum = { version = "0.26", features = ["derive"] }

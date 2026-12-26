@@ -686,7 +686,8 @@ JSON-экранирование, модель, dimensions и provider routing. �
 
 ## Совместимость indexing
 
-Текущий machine contract — `3.10`: добавлен повторяемый флаг `analyze --target <PATH>`;
+Текущий machine contract — `3.11`: добавлен флаг `analyze --only-externals`;
+в `3.10` добавлен повторяемый флаг `analyze --target <PATH>`;
 в `3.9` добавлены `--worktree-extension` и
 `--worktree-vector-budget` (подробнее в [WORKTREE_EXTENSIONS.md](WORKTREE_EXTENSIONS.md));
 в `3.8` добавлен профиль `lite` (3 инструмента), общие версии

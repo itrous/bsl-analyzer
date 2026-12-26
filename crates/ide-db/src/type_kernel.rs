@@ -1,14 +1,16 @@
 use bsl_types::intern::{canonicalise, TypeKernelDb};
 use bsl_types::kind::{TypeId, TypeKind};
+use dashmap::DashMap;
 use elsa::sync::FrozenVec;
-use parking_lot::{RwLock, RwLockUpgradableReadGuard};
-use rustc_hash::FxHashMap;
+use parking_lot::Mutex;
+use rustc_hash::FxBuildHasher;
 
 use crate::database::RootDatabaseImpl;
 
 pub struct TypeKernelInner {
     table: FrozenVec<Box<TypeKind>>,
-    intern: RwLock<FxHashMap<TypeKind, u64>>,
+    intern: DashMap<TypeKind, u64, FxBuildHasher>,
+    insert_lock: Mutex<()>,
     sentinels: Sentinels,
 }
 
@@ -31,12 +33,11 @@ impl Default for TypeKernelInner {
 impl TypeKernelInner {
     pub fn new() -> Self {
         let table = FrozenVec::new();
-        let mut intern = FxHashMap::default();
+        let intern = DashMap::with_hasher(FxBuildHasher);
 
-        let mut seed = |kind: TypeKind| -> u64 {
+        let seed = |kind: TypeKind| -> u64 {
             let id = table.len() as u64;
-            table.push(Box::new(kind.clone()));
-            intern.insert(kind, id);
+            table.push(Box::new(kind));
             id
         };
 
@@ -49,7 +50,7 @@ impl TypeKernelInner {
             boolean: seed(TypeKind::Boolean),
         };
 
-        Self { table, intern: RwLock::new(intern), sentinels }
+        Self { table, intern, insert_lock: Mutex::new(()), sentinels }
     }
 
     pub fn unknown(&self) -> TypeId {
@@ -75,25 +76,43 @@ impl TypeKernelInner {
     pub fn boolean(&self) -> TypeId {
         TypeId::from_raw(self.sentinels.boolean)
     }
+
+    #[inline]
+    fn sentinel_id(&self, kind: &TypeKind) -> Option<TypeId> {
+        match kind {
+            TypeKind::Unknown => Some(self.unknown()),
+            TypeKind::Never => Some(self.never()),
+            TypeKind::Any => Some(self.any()),
+            TypeKind::Null => Some(self.null()),
+            TypeKind::Undefined => Some(self.undefined()),
+            TypeKind::Boolean => Some(self.boolean()),
+            _ => None,
+        }
+    }
 }
 
 impl TypeKernelDb for TypeKernelInner {
     fn intern_type(&self, kind: TypeKind) -> TypeId {
+        if let Some(id) = self.sentinel_id(&kind) {
+            return id;
+        }
         let canonical = canonicalise(self, kind);
-
-        let guard = self.intern.upgradable_read();
-        if let Some(&id) = guard.get(&canonical) {
-            return TypeId::from_raw(id);
+        if let Some(id) = self.sentinel_id(&canonical) {
+            return id;
         }
 
-        let mut guard = RwLockUpgradableReadGuard::upgrade(guard);
-        if let Some(&id) = guard.get(&canonical) {
-            return TypeId::from_raw(id);
+        if let Some(id) = self.intern.get(&canonical) {
+            return TypeId::from_raw(*id);
+        }
+
+        let _guard = self.insert_lock.lock();
+        if let Some(id) = self.intern.get(&canonical) {
+            return TypeId::from_raw(*id);
         }
 
         let raw = self.table.len() as u64;
         self.table.push(Box::new(canonical.clone()));
-        guard.insert(canonical, raw);
+        self.intern.insert(canonical, raw);
 
         TypeId::from_raw(raw)
     }

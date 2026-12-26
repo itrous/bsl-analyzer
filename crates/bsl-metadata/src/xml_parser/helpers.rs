@@ -197,13 +197,13 @@ pub struct EdtOwnerChildren {
 
 impl EdtOwnerChildren {
     pub(crate) fn find_form(&self, name: &str) -> Option<&EdtInlineFormEntry> {
-        self.forms.get(&stdx::case::CaseExt::fold_lower(name))
+        let key = stdx::case::CaseExt::fold_lower(stdx::unicode::normalize_nfc(name).as_ref());
+        self.forms.get(&key)
     }
 
     pub(crate) fn find_command(&self, name: &str) -> Option<(&str, Uuid)> {
-        self.commands
-            .get(&stdx::case::CaseExt::fold_lower(name))
-            .map(|(resolved, uuid)| (resolved.as_str(), *uuid))
+        let key = stdx::case::CaseExt::fold_lower(stdx::unicode::normalize_nfc(name).as_ref());
+        self.commands.get(&key).map(|(resolved, uuid)| (resolved.as_str(), *uuid))
     }
 
     pub fn estimated_heap_size(&self) -> usize {
@@ -239,7 +239,9 @@ pub fn parse_edt_owner_children_xml(
                     .filter(|s| !s.is_empty())
                     .map(crate::enums::FormType::from_name)
                     .unwrap_or(crate::enums::FormType::Managed);
-                forms.entry(stdx::case::CaseExt::fold_lower(name)).or_insert(EdtInlineFormEntry {
+                let key =
+                    stdx::case::CaseExt::fold_lower(stdx::unicode::normalize_nfc(name).as_ref());
+                forms.entry(key).or_insert(EdtInlineFormEntry {
                     name: name.to_string(),
                     form_type,
                     uuid: mdo_uuid(child),
@@ -250,9 +252,9 @@ pub fn parse_edt_owner_children_xml(
                 else {
                     continue;
                 };
-                commands
-                    .entry(stdx::case::CaseExt::fold_lower(name))
-                    .or_insert((name.to_string(), mdo_uuid(child)));
+                let key =
+                    stdx::case::CaseExt::fold_lower(stdx::unicode::normalize_nfc(name).as_ref());
+                commands.entry(key).or_insert((name.to_string(), mdo_uuid(child)));
             }
             _ => {}
         }

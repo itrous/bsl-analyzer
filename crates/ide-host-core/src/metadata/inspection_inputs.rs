@@ -123,7 +123,7 @@ pub(super) fn refresh_fingerprints_for_roots(
                 if let Some(obj) =
                     bsl_metadata::discover_external_object_structure(root, tree, *external)
                 {
-                    if let Some(dir) = super::external_object_dir(&obj.main) {
+                    if let Some(dir) = super::external_object_dir(&obj.main, tree) {
                         files.extend(bsl_metadata::inspection_sources::discover_object_dir(
                             &dir, tree,
                         ));

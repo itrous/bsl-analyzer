@@ -265,7 +265,11 @@ fn walked_prefix_alias_for_file(
     Some((canonical_prefix, walked_prefix))
 }
 
-#[salsa::tracked(lru = 128, heap_size = heap_estimate::module_metadata_heap, returns(clone))]
+#[salsa::tracked(
+    eviction(policy = sieve, capacity = 512),
+    heap_size = heap_estimate::module_metadata_heap,
+    returns(clone)
+)]
 pub fn module_metadata_query<'db>(
     db: &'db dyn RootDatabase,
     file_id_input: FileIdInput<'db>,
@@ -536,7 +540,7 @@ fn form_dialog_exists(
     crate::metadata::managed_form_dialog_exists(db, module_path)
 }
 
-#[salsa::tracked(lru = 512, returns(clone))]
+#[salsa::tracked(eviction(policy = sieve, capacity = 512), returns(clone))]
 pub fn application_module_files_query<'db>(
     db: &'db dyn RootDatabase,
     file_id_input: base_db::FileIdInput<'db>,

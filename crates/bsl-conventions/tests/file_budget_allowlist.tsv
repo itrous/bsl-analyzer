@@ -3,7 +3,7 @@
 # Files outside this table must stay <= 1000 production lines (outside #[cfg(test)]).
 # Existing monoliths get a small rounded ceiling (never grow past it); shrink by >100 lines and lower or remove the row.
 crates/bsl-analyzer/src/bench/runner.rs	1500
-crates/bsl-analyzer/src/bin/cli/analyze.rs	1850
+crates/bsl-analyzer/src/bin/cli/analyze.rs	1650
 crates/bsl-analyzer/src/bin/cli/diagnostics_baseline.rs	1450
 crates/bsl-analyzer/src/bin/cli/mcp.rs	2100
 crates/bsl-analyzer/src/global_state.rs	1750
@@ -18,7 +18,7 @@ crates/bsl-check-executor/src/native_check/compiler.rs	1250
 crates/bsl-check-executor/src/native_check/profile.rs	4000
 crates/bsl-debug/src/session.rs	1400
 crates/bsl-metadata/src/configuration.rs	1300
-crates/bsl-metadata/src/loader.rs	2750
+crates/bsl-metadata/src/loader.rs	2600
 crates/bsl-metadata/src/metadata_object.rs	1750
 crates/bsl-metadata/src/rename_xml.rs	1500
 crates/bsl-metadata/src/source_layout.rs	2150
@@ -51,7 +51,7 @@ crates/hir-ty/src/notify_targets.rs	2300
 crates/hir-ty/src/query_text_dataflow.rs	2850
 crates/hir-ty/src/value_origin.rs	1100
 crates/ide-db/src/database.rs	5150
-crates/ide-db/src/metadata.rs	4200
+crates/ide-db/src/metadata.rs	3950
 crates/ide-db/src/queries.rs	1250
 crates/ide-diagnostics/src/sdbl_utils.rs	1150
 crates/ide-host-core/src/diagnostics_baseline.rs	1050

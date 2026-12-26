@@ -934,3 +934,257 @@ fn target_through_in_root_symlink_does_not_analyze_same_file_twice() {
     assert_eq!(start["total_files"], 1, "symlink target must not duplicate Real/M.bsl: {files:?}");
     assert!(files[0]["path"].as_str().unwrap().contains("Real/M.bsl"), "{files:?}");
 }
+
+#[test]
+fn only_externals_analyzes_external_objects_in_configuration_context() {
+    let dir = stdx::test_temp::tempdir().unwrap();
+    let root = dir.path();
+    write(&root.join("bsl-analyzer.toml"), "[source]\nroot = \"src/cf\"\n");
+    write_configuration_with_modules(
+        &root.join("src/cf"),
+        &[("ОбщийМодульБазы", "Процедура Привет() Экспорт\nКонецПроцедуры\n")],
+    );
+    let epf_dir = root.join("ext/МояОбработка");
+    write_external_processor(
+        &epf_dir,
+        "МояОбработка",
+        "Процедура Выполнить() Экспорт\n\tОбщийМодульБазы.Привет();\nКонецПроцедуры\n",
+    );
+
+    let external_arg = format!("МояОбработка={}", epf_dir.display());
+    let (start, files, _) =
+        run_jsonl(root, &["--external", &external_arg, "--only-externals", "--workers", "1"]);
+    assert_eq!(start["total_files"], 1, "only external files should be analyzed: {files:?}");
+    assert!(files[0]["error"].is_null(), "unexpected file error: {files:?}");
+    assert!(files[0]["path"].as_str().unwrap().contains("МояОбработка"), "{files:?}");
+    let unresolved: Vec<_> = files[0]["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| matches!(d["code"].as_str(), Some("UnresolvedMethodCall" | "UnresolvedField")))
+        .collect();
+    assert!(
+        unresolved.is_empty(),
+        "base configuration metadata must stay available under --only-externals: {unresolved:?}"
+    );
+}
+
+#[test]
+fn only_externals_respects_nested_root_owner_and_deduplicates_paths() {
+    // 1. Base configuration nested inside an external root must remain owned by base.
+    let dir1 = stdx::test_temp::tempdir().unwrap();
+    let root1 = dir1.path();
+    fixture(root1);
+    write_external_processor(root1, "E", "Процедура П()\nКонецПроцедуры\n");
+    let (start1, files1, _) = run_jsonl(
+        root1,
+        &["--configuration-root", "src/cf", "--external", "E=.", "--only-externals"],
+    );
+    assert_eq!(start1["total_files"], 1, "nested base root must be excluded: {files1:?}");
+    assert!(files1[0]["error"].is_null(), "{files1:?}");
+    assert!(files1[0]["path"].as_str().unwrap().contains("ObjectModule.bsl"), "{files1:?}");
+
+    // 2. External nested inside base via `..` spelling must not be analyzed twice.
+    let dir2 = stdx::test_temp::tempdir().unwrap();
+    let root2 = dir2.path();
+    fixture(root2);
+    write_external_processor(
+        &root2.join("src/cf/epf/E"),
+        "E",
+        "Процедура П()\n\tА = 1;\nКонецПроцедуры\n",
+    );
+    let (start2, files2, _) = run_jsonl(
+        root2,
+        &[
+            "--configuration-root",
+            "src/cf",
+            "--external",
+            "E=src/cf/epf/../epf/E",
+            "--only-externals",
+        ],
+    );
+    assert_eq!(start2["total_files"], 1, "duplicate spelling must be deduplicated: {files2:?}");
+    assert!(files2[0]["error"].is_null(), "{files2:?}");
+
+    // 3. Redundant `./` and trailing `/` on base root must not outrank nested external root.
+    let dir3 = stdx::test_temp::tempdir().unwrap();
+    let root3 = dir3.path();
+    fixture(root3);
+    write_external_processor(&root3.join("src/cf/E"), "E", "Процедура П()\nКонецПроцедуры\n");
+    let (start3, files3, _) = run_jsonl(
+        root3,
+        &["--configuration-root", "./src/cf/", "--external", "E=src/cf/E", "--only-externals"],
+    );
+    assert_eq!(start3["total_files"], 1, "canonical depth must choose nested external: {files3:?}");
+    assert!(files3[0]["error"].is_null(), "{files3:?}");
+
+    // 4. Symlink alias inside base must not shadow the real external path for --changed-files.
+    #[cfg(unix)]
+    {
+        let dir4 = stdx::test_temp::tempdir().unwrap();
+        let root4 = dir4.path();
+        fixture(root4);
+        write_external_processor(&root4.join("ext/E"), "E", "Процедура П()\nКонецПроцедуры\n");
+        std::os::unix::fs::symlink(root4.join("ext/E"), root4.join("src/cf/Alias")).unwrap();
+        let (start4, files4, _) = run_jsonl(
+            root4,
+            &[
+                "--configuration-root",
+                "src/cf",
+                "--external",
+                "E=ext/E",
+                "--only-externals",
+                "--incremental",
+                "--changed-files",
+                "ext/E/E/Ext/ObjectModule.bsl",
+            ],
+        );
+        assert_eq!(
+            start4["total_files"], 1,
+            "symlink alias in base must not drop changed external path: {files4:?}"
+        );
+        assert!(files4[0]["error"].is_null(), "{files4:?}");
+        assert!(files4[0]["path"].as_str().unwrap().contains("ext/E"), "{files4:?}");
+
+        // 5. Symlinked nested external root whose module is also symlinked outside all roots.
+        let dir5 = stdx::test_temp::tempdir().unwrap();
+        let root5 = dir5.path();
+        fixture(root5);
+        write_external_processor(&root5.join("ext/E"), "E", "Процедура П()\nКонецПроцедуры\n");
+        let module = root5.join("ext/E/E/Ext/ObjectModule.bsl");
+        let shared = root5.join("shared.bsl");
+        std::fs::rename(&module, &shared).unwrap();
+        std::os::unix::fs::symlink(&shared, &module).unwrap();
+        std::os::unix::fs::symlink(root5.join("ext/E"), root5.join("src/cf/E")).unwrap();
+        let (start5, files5, _) = run_jsonl(
+            root5,
+            &[
+                "--configuration-root",
+                "src/cf",
+                "--external",
+                "E=src/cf/E",
+                "--only-externals",
+                "--incremental",
+                "--changed-files",
+                "src/cf/E/E/Ext/ObjectModule.bsl",
+            ],
+        );
+        assert_eq!(
+            start5["total_files"], 1,
+            "symlinked nested external root with external module symlink must stay included: {files5:?}"
+        );
+        assert!(files5[0]["error"].is_null(), "{files5:?}");
+
+        // 6. Symlinked base physically inside external root with symlinked module stays excluded.
+        let dir6 = stdx::test_temp::tempdir().unwrap();
+        let root6 = dir6.path();
+        write_external_processor(&root6.join("ext/E"), "E", "Процедура П()\nКонецПроцедуры\n");
+        fixture_at(&root6.join("ext/E/cf"));
+        let base_mod = root6.join("ext/E/cf/CommonModules/СерверныйМодуль/Ext/Module.bsl");
+        let shared6 = root6.join("shared6.bsl");
+        std::fs::rename(&base_mod, &shared6).unwrap();
+        std::os::unix::fs::symlink(&shared6, &base_mod).unwrap();
+        std::os::unix::fs::symlink(root6.join("ext/E/cf"), root6.join("base")).unwrap();
+        let (start6, files6, _) = run_jsonl(
+            root6,
+            &["--configuration-root", "base", "--external", "E=ext/E", "--only-externals"],
+        );
+        assert_eq!(
+            start6["total_files"], 1,
+            "symlinked base physically inside external must stay excluded: {files6:?}"
+        );
+        assert!(files6[0]["path"].as_str().unwrap().contains("ObjectModule.bsl"), "{files6:?}");
+    }
+}
+
+#[test]
+fn only_externals_without_any_externals_fails_clearly() {
+    let dir = stdx::test_temp::tempdir().unwrap();
+    let root = dir.path();
+    write(&root.join("bsl-analyzer.toml"), "[source]\nroot = \"src/cf\"\n");
+    write_configuration_with_modules(
+        &root.join("src/cf"),
+        &[("МодульА", "Процедура П()\nКонецПроцедуры\n")],
+    );
+
+    let out = Command::new(env!("CARGO_BIN_EXE_bsl-analyzer-app"))
+        .arg("analyze")
+        .arg("-s")
+        .arg(root)
+        .args(["--only-externals", "--format", "jsonl"])
+        .env_remove("ONEC_CONFIGURATIONS_ROOT")
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "--only-externals without externals must fail");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--only-externals"));
+
+    // When auto-discovery rejects all external candidates, report why.
+    write(&root.join("src/epf/Bad/Bad.xml"), "<x/>");
+    write(&root.join("src/epf/Bad/stale.xml"), "<x/>");
+    let rejected_out = Command::new(env!("CARGO_BIN_EXE_bsl-analyzer-app"))
+        .arg("analyze")
+        .arg("-s")
+        .arg(root)
+        .args(["--only-externals", "--format", "jsonl"])
+        .env_remove("ONEC_CONFIGURATIONS_ROOT")
+        .output()
+        .unwrap();
+    assert!(!rejected_out.status.success());
+    let rejected_stderr = String::from_utf8_lossy(&rejected_out.stderr);
+    assert!(
+        rejected_stderr.contains("ambiguous_object_xml") && rejected_stderr.contains("Bad"),
+        "expected rejection reason in stderr:\n{rejected_stderr}"
+    );
+}
+
+#[test]
+fn analysis_workers_in_config_and_extends_sizes_rayon_pool() {
+    let dir = stdx::test_temp::tempdir().unwrap();
+    let root = dir.path();
+    write(&root.join("shared/base.toml"), "[analysis]\nworkers = 2\n");
+    write(
+        &root.join("project/bsl-analyzer.toml"),
+        "extends = \"../shared/base.toml\"\n[source]\nroot = \"src/cf\"\n",
+    );
+    write_configuration_with_modules(
+        &root.join("project/src/cf"),
+        &[("МодульА", "Процедура П()\nКонецПроцедуры\n")],
+    );
+
+    let out = Command::new(env!("CARGO_BIN_EXE_bsl-analyzer-app"))
+        .arg("analyze")
+        .arg("-s")
+        .arg(root.join("project"))
+        .args(["--format", "jsonl"])
+        .env("BSL_LOG", "info")
+        .env_remove("BSL_LOG_FILE")
+        .env_remove("RAYON_NUM_THREADS")
+        .env_remove("ONEC_CONFIGURATIONS_ROOT")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("starting parallel diagnostics (threads: 2)"),
+        "expected [analysis].workers inherited via extends to set rayon threads=2:\n{stderr}"
+    );
+
+    // Explicit CLI --workers overrides config [analysis].workers.
+    let override_out = Command::new(env!("CARGO_BIN_EXE_bsl-analyzer-app"))
+        .arg("analyze")
+        .arg("-s")
+        .arg(root.join("project"))
+        .args(["--workers", "1", "--format", "jsonl"])
+        .env("BSL_LOG", "info")
+        .env_remove("BSL_LOG_FILE")
+        .env_remove("RAYON_NUM_THREADS")
+        .env_remove("ONEC_CONFIGURATIONS_ROOT")
+        .output()
+        .unwrap();
+    let override_stderr = String::from_utf8_lossy(&override_out.stderr);
+    assert!(override_out.status.success(), "{override_stderr}");
+    assert!(
+        override_stderr.contains("starting parallel diagnostics (threads: 1)"),
+        "expected CLI --workers to override [analysis].workers:\n{override_stderr}"
+    );
+}

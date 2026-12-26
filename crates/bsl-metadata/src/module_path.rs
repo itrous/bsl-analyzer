@@ -66,20 +66,11 @@ pub fn collection_directory(segment: &str) -> Option<MdoType> {
         ("планывидоврасчёта", "планывидоврасчета"),
     ];
 
-    // Case first, composition second: a decomposed CAPITAL `Ё` only looks like the
-    // lowercase sequence after folding, and composing before that misses it.
-    // Russian has exactly two composed letters — `ё` and `й` — so handling both
-    // makes the normalization complete for every name this table can hold.
-    let folded = segment.fold_lower();
-    let composed = if folded.contains('\u{0308}') || folded.contains('\u{0306}') {
-        folded.replace("е\u{0308}", "ё").replace("и\u{0306}", "й")
-    } else {
-        folded
-    };
+    let folded = stdx::unicode::normalize_nfc(segment).fold_lower();
     let canonical = YO_SPELLINGS
         .iter()
-        .find(|(yo, _)| *yo == composed)
-        .map_or(composed.as_str(), |(_, plain)| *plain);
+        .find(|(yo, _)| *yo == folded)
+        .map_or(folded.as_str(), |(_, plain)| *plain);
 
     MdoType::from_plural(canonical)
 }
@@ -91,12 +82,7 @@ pub fn is_known_collection_dir(segment: &str) -> bool {
     if collection_directory(segment).is_some() {
         return true;
     }
-    let folded = segment.fold_lower();
-    let composed = if folded.contains('\u{0308}') || folded.contains('\u{0306}') {
-        folded.replace("е\u{0308}", "ё").replace("и\u{0306}", "й")
-    } else {
-        folded
-    };
+    let composed = stdx::unicode::normalize_nfc(segment).fold_lower();
     matches!(
         composed.as_str(),
         "documentjournals"

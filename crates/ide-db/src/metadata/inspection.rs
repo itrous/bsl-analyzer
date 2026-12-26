@@ -235,7 +235,7 @@ fn resolve_ci_in_snapshot_index(
         }
         let children = index.children.get(dir)?;
         for child in children {
-            if child.to_str().is_some_and(|s| stdx::case::eq_ignore_case(s, head)) {
+            if child.to_str().is_some_and(|s| stdx::unicode::eq_ignore_case_nfc(s, head)) {
                 if let Some(id) = super::active_file_in_root(source_root, &dir.join(child)) {
                     return Some(id);
                 }
@@ -250,7 +250,7 @@ fn resolve_ci_in_snapshot_index(
     }
     let children = index.children.get(dir)?;
     for child in children {
-        if child.to_str().is_some_and(|s| s != head && stdx::case::eq_ignore_case(s, head)) {
+        if child.to_str().is_some_and(|s| s != head && stdx::unicode::eq_ignore_case_nfc(s, head)) {
             let next = dir.join(child);
             if index.dirs.contains(&next) {
                 if let Some(id) = resolve_ci_in_snapshot_index(source_root, index, &next, tail) {

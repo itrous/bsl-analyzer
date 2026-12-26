@@ -519,7 +519,9 @@ impl Configuration {
             if let Some(uri) = module.uri() {
                 self.uri_to_module.insert(uri.to_string(), idx);
                 // First occurrence wins, matching the replaced `.iter().find()` scan.
-                self.uri_lower_to_common_module.entry(uri.fold_lower()).or_insert(idx);
+                self.uri_lower_to_common_module
+                    .entry(stdx::unicode::normalize_nfc(uri).fold_lower())
+                    .or_insert(idx);
             }
             self.name_to_common_module.insert(NormName::intern(module.name()), idx);
         }
@@ -604,7 +606,9 @@ impl Configuration {
         for (idx, module) in self.common_modules.iter().enumerate() {
             if let Some(u) = module.uri() {
                 self.uri_to_module.insert(u.to_string(), idx);
-                self.uri_lower_to_common_module.entry(u.fold_lower()).or_insert(idx);
+                self.uri_lower_to_common_module
+                    .entry(stdx::unicode::normalize_nfc(u).fold_lower())
+                    .or_insert(idx);
             }
         }
     }
@@ -618,7 +622,9 @@ impl Configuration {
     /// Case-insensitive lookup by root-relative URI. `uri_lower` must already be
     /// lowercased by the caller (the relative path of the module body file).
     pub fn find_common_module_by_uri_lower(&self, uri_lower: &str) -> Option<&CommonModule> {
-        self.uri_lower_to_common_module.get(uri_lower).and_then(|&idx| self.common_modules.get(idx))
+        self.uri_lower_to_common_module
+            .get(stdx::unicode::normalize_nfc(uri_lower).as_ref())
+            .and_then(|&idx| self.common_modules.get(idx))
     }
 
     pub fn find_module_by_uri(&self, uri: &str) -> Option<&dyn Module> {
@@ -641,7 +647,9 @@ impl Configuration {
         if let Some(uri) = module.uri() {
             self.uri_to_module.insert(uri.to_string(), idx);
             // First occurrence wins, matching the replaced `.iter().find()` scan.
-            self.uri_lower_to_common_module.entry(uri.fold_lower()).or_insert(idx);
+            self.uri_lower_to_common_module
+                .entry(stdx::unicode::normalize_nfc(uri).fold_lower())
+                .or_insert(idx);
         }
         self.name_to_common_module.insert(NormName::intern(module.name()), idx);
 
@@ -2879,5 +2887,22 @@ mod tests {
         cfg_heap.name_prefix = Some("ABC_".to_owned());
         cfg_heap.extension_compatibility_mode = Some("8.3.27".to_owned());
         assert_eq!(cfg_heap.estimated_heap_size() - before_heap, 10);
+    }
+
+    #[test]
+    fn add_common_module_normalizes_uri_cache_key_to_nfc() {
+        let mut config = Configuration::new("T");
+        config.add_common_module(
+            CommonModule::builder()
+                .name("КассовыйОрдер")
+                .uri(Some("CommonModules/Кассовыи\u{0306}Ордер/Ext/Module.bsl".to_string()))
+                .build(),
+        );
+        assert!(config
+            .find_common_module_by_uri_lower("commonmodules/кассовыи\u{0306}ордер/ext/module.bsl")
+            .is_some());
+        assert!(config
+            .find_common_module_by_uri_lower("commonmodules/кассовыйордер/ext/module.bsl")
+            .is_some());
     }
 }
