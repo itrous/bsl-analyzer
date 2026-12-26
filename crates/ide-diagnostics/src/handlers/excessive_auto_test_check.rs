@@ -3,8 +3,10 @@ use crate::metadata::*;
 use crate::{BodyContext, Diagnostic, DiagnosticCode};
 use hir::{
     BinaryOp, Body, BodySourceMap, Expr, ExprId, ExprIdx, IdConversion, Literal, LocalRange, Stmt,
+    StmtId, StmtIdx,
 };
 use stdx::case::eq_ignore_case;
+use syntax::{SyntaxKind, SyntaxNode};
 
 pub const METADATA: DiagnosticMetadata = define_metadata! {
     diagnostic_type: DiagnosticType::CodeSmell,
@@ -102,8 +104,29 @@ fn contains_autotest_check(body: &Body, source_map: &BodySourceMap, expr: ExprId
     }
 }
 
-fn is_only_return(body: &Body, stmts: &[hir::StmtIdx]) -> bool {
+fn is_only_return(body: &Body, stmts: &[StmtIdx]) -> bool {
     matches!(stmts, [only] if matches!(body.stmt_idx(*only), Stmt::Return { .. }))
+}
+
+/// Extension `#Вставка` blocks between statements are skipped by HIR lowering, so a
+/// branch holding `#Вставка ... #КонецВставки Возврат;` still looks like a lone return
+/// in HIR; check the branch's `STMT_LIST` directly.
+fn branch_has_extension_insert(
+    root: &SyntaxNode,
+    source_map: &BodySourceMap,
+    return_stmt: StmtIdx,
+) -> bool {
+    let Some(range) = source_map.stmt_range(StmtId::from_idx(return_stmt)) else {
+        return false;
+    };
+    let Some(stmt_list) = root
+        .token_at_offset(range.in_root().start())
+        .right_biased()
+        .and_then(|tok| tok.parent_ancestors().find(|n| n.kind() == SyntaxKind::STMT_LIST))
+    else {
+        return false;
+    };
+    stmt_list.children().any(|child| child.kind() == SyntaxKind::PRE_INSERT_DIR)
 }
 
 pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
@@ -115,6 +138,7 @@ pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
 
     let body = ctx.body();
     let source_map = ctx.source_map();
+    let root = ctx.root();
 
     for (stmt_id, stmt) in body.stmts_iter() {
         let Stmt::If(if_stmt) = stmt else {
@@ -124,7 +148,10 @@ pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
             std::iter::once((if_stmt.condition, if_stmt.then_branch.as_ref()))
                 .chain(if_stmt.elsif_branches.iter().map(|(cond, branch)| (*cond, branch.as_ref())))
                 .any(|(cond, branch)| {
-                    is_only_return(body, branch) && contains_autotest_check(body, source_map, cond)
+                    is_only_return(body, branch)
+                        && !body.is_torn_expression(ExprId::from_idx(cond))
+                        && contains_autotest_check(body, source_map, cond)
+                        && !branch_has_extension_insert(root, source_map, branch[0])
                 });
         if !has_excessive_branch {
             continue;
@@ -343,6 +370,41 @@ mod tests {
     #[test]
     fn test_torn_adjacent_string_literal_is_silent() {
         let code = "&ИзменениеИКонтроль(\"Проверить\")\nПроцедура Расш_Проверить(Режим)\n\tЕсли \"АвтоТест\" \"Архив\n#Вставка\n|Копия\n#КонецВставки\n|Хвост\" = Режим Тогда\n\t\tВозврат;\n\tКонецЕсли;\nКонецПроцедуры\n";
+        check(code, expect![[r#""#]]);
+    }
+
+    #[test]
+    fn test_branch_with_extension_insert_before_return_is_silent() {
+        let code = r#"&ИзменениеИКонтроль("Проверить")
+Процедура Расш_Проверить(Параметры)
+	Если Параметры.Свойство("АвтоТест") Тогда
+		#Вставка
+		Сообщить("Запуск теста");
+		#КонецВставки
+		Возврат;
+	КонецЕсли;
+КонецПроцедуры
+"#;
+        check(code, expect![[r#""#]]);
+    }
+
+    #[test]
+    fn test_torn_conditional_condition_is_silent() {
+        let code = r#"Процедура Проверить(Параметры, Значение)
+	Если Параметры.Свойство(
+#Если Сервер Тогда
+		"АвтоТест"
+#Иначе
+		"Архив"
+#КонецЕсли
+#Если Не ТонкийКлиент Тогда
+		, Значение
+#КонецЕсли
+	) Тогда
+		Возврат;
+	КонецЕсли;
+КонецПроцедуры
+"#;
         check(code, expect![[r#""#]]);
     }
 
