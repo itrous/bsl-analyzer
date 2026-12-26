@@ -76,6 +76,22 @@ pub fn find_stored_child_ci_with_names(
     tree.kind_of(&exact).map(|_| exact)
 }
 
+/// A walker's lookup for a child whose name is an OBJECT name (exact case,
+/// Unicode NFC-equivalent): the listing decides — byte-exact first, else the
+/// first NFC-equivalent spelling — and only a name absent from the listing is
+/// probed directly so traversable unreadable directories keep working.
+pub fn find_stored_child_exact_in(tree: &dyn DirTree, dir: &Path, name: &str) -> Option<PathBuf> {
+    let names = tree.child_names(dir);
+    let listed = names.iter().find(|child| child.as_os_str() == name).or_else(|| {
+        names.iter().find(|child| child.to_str().is_some_and(|s| stdx::unicode::eq_nfc(s, name)))
+    });
+    if let Some(found) = listed {
+        return Some(dir.join(found));
+    }
+    let exact = dir.join(name);
+    tree.kind_of(&exact).map(|_| exact)
+}
+
 fn is_spelling_of(name: &OsStr, conventional: &str) -> bool {
     name.to_str().is_some_and(|n| n.eq_ignore_ascii_case(conventional))
 }
@@ -105,7 +121,8 @@ pub fn find_child_stem_exact_in(
 
 /// [`find_child_stem_exact`] answered from a listing of `dir` the caller
 /// already holds: `{stem}.{ext}` byte-exactly first, else the first name whose
-/// stem matches exactly and whose extension matches case-insensitively.
+/// stem matches under Unicode NFC equivalence (exact case) and whose extension
+/// matches case-insensitively. Always returns the stored on-disk filename.
 pub fn find_listed_child_stem_exact<'a>(
     dir: &Path,
     names: impl IntoIterator<Item = &'a OsStr>,
@@ -117,11 +134,12 @@ pub fn find_listed_child_stem_exact<'a>(
     let listed = names.iter().find(|name| **name == OsStr::new(&exact)).or_else(|| {
         names.iter().find(|name| {
             let path = Path::new(name);
-            path.file_stem().is_some_and(|s| s == OsStr::new(stem))
-                && path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case(ext))
+            path.file_stem().is_some_and(|s| {
+                s == OsStr::new(stem) || s.to_str().is_some_and(|s| stdx::unicode::eq_nfc(s, stem))
+            }) && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case(ext))
         })
     })?;
     Some(dir.join(listed))
@@ -636,5 +654,29 @@ mod tests {
         let dir = stdx::test_temp::tempdir().unwrap();
         fs::create_dir_all(dir.path().join("EXT")).unwrap();
         assert_eq!(resolve_chain_ci(dir.path(), &["Ext", "Module.bsl"]), None);
+    }
+
+    #[test]
+    fn nfd_stem_and_directory_match_nfc_while_returning_stored_spelling() {
+        let nfd_xml = "Кассовыи\u{0306}Ордер.xml";
+        let nfd_dir = "Кассовыи\u{0306}Ордер";
+        let tree = crate::PathSetTree::from_files([
+            PathBuf::from(format!("/ws/Documents/{nfd_xml}")),
+            PathBuf::from(format!("/ws/Documents/{nfd_dir}/Ext/ManagerModule.bsl")),
+        ]);
+        let docs = Path::new("/ws/Documents");
+        let names = tree.child_names(docs);
+        let found_xml = find_listed_child_stem_exact(
+            docs,
+            names.iter().map(OsString::as_os_str),
+            "КассовыйОрдер",
+            "xml",
+        )
+        .expect("NFC stem must match NFD XML");
+        assert_eq!(found_xml.file_name().unwrap(), OsStr::new(nfd_xml));
+
+        let found_dir = find_stored_child_exact_in(&tree, docs, "КассовыйОрдер")
+            .expect("NFC name must match NFD directory");
+        assert_eq!(found_dir.file_name().unwrap(), OsStr::new(nfd_dir));
     }
 }
