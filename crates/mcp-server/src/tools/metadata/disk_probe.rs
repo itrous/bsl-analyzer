@@ -316,6 +316,11 @@ pub(crate) fn owner_exists_in_roots(
                         .event_subscriptions(db)
                         .iter()
                         .any(|entry| stdx::case::eq_ignore_case(&entry.name, owner_name))
+                } else if mdo == MdoType::ScheduledJob {
+                    listing
+                        .scheduled_jobs(db)
+                        .iter()
+                        .any(|entry| stdx::case::eq_ignore_case(&entry.name, owner_name))
                 } else {
                     listing.entries(db).iter().any(|entry| {
                         entry.kind == mdo && stdx::case::eq_ignore_case(&entry.name, owner_name)
@@ -441,6 +446,7 @@ fn mdo_type_disk_dir(mdo_type: MdoType) -> Option<&'static str> {
         MdoType::Report => Some("Reports"),
         MdoType::CommonModule => Some("CommonModules"),
         MdoType::EventSubscription => Some("EventSubscriptions"),
+        MdoType::ScheduledJob => Some("ScheduledJobs"),
         MdoType::Subsystem => Some("Subsystems"),
         MdoType::Role => Some("Roles"),
         MdoType::ExternalDataProcessor => Some("ExternalDataProcessors"),

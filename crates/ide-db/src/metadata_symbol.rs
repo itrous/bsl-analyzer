@@ -49,6 +49,9 @@ fn named_listing_index(
     for e in listing.event_subscriptions(db).iter() {
         insert(bsl_metadata::MdoType::EventSubscription, &e.name, e.main);
     }
+    for e in listing.scheduled_jobs(db).iter() {
+        insert(bsl_metadata::MdoType::ScheduledJob, &e.name, e.main);
+    }
     Arc::new(map)
 }
 

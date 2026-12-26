@@ -436,32 +436,7 @@ fn resolve_single(
     req: &SymbolInfoRequest,
 ) -> Option<SymbolInfoCard> {
     let module_index = db.module_index(CONFIG_SOURCE_ROOT);
-    // The body ranked FIRST by config root, not the one the path-derived index happened to
-    // answer with. A whole-module card names a place like any other card, and taking it from
-    // an earlier-sorting extension makes the card say the module is declared by the extension
-    // — root_id and `source_extension` both.
-    if let Some(file_id) = ranked_module_body(db, &module_index, &Name::new(name)) {
-        let display =
-            module_index.canonical_common_module_name(&Name::new(name)).unwrap_or(name).to_string();
-        let mut card = SymbolInfoCard::empty(symbol.to_string(), "common module");
-        card.definition_path = file_path(db, file_id);
-        card.container = Some(SymbolContainer {
-            kind: "ОбщийМодуль".to_string(),
-            name: display,
-            context: module_context(db, ModuleId::new(file_id)),
-        });
-        // A module card is anchored at the file start: the module has no declaration
-        // node of its own, so there is no range to publish.
-        card.set_base_definition(
-            def_from_file_line(
-                db,
-                file_id,
-                syntax::TextSize::from(0u32),
-                DefinitionRanges::default(),
-                req.sections.definition,
-            ),
-            root_label(db, file_id),
-        );
+    if let Some(card) = common_module_card(db, &module_index, symbol, name, req) {
         return Some(card);
     }
 
@@ -470,6 +445,42 @@ fn resolve_single(
     let sigs = build_signature(db, FileId(0), &callee)?;
     let sig = sigs.first()?;
     Some(card_from_platform_sig(symbol, sig, req))
+}
+
+fn common_module_card(
+    db: &RootDatabaseImpl,
+    module_index: &hir::ModuleIndex,
+    symbol: &str,
+    name: &str,
+    req: &SymbolInfoRequest,
+) -> Option<SymbolInfoCard> {
+    // The body ranked FIRST by config root, not the one the path-derived index happened to
+    // answer with. A whole-module card names a place like any other card, and taking it from
+    // an earlier-sorting extension makes the card say the module is declared by the extension
+    // — root_id and `source_extension` both.
+    let file_id = ranked_module_body(db, module_index, &Name::new(name))?;
+    let display =
+        module_index.canonical_common_module_name(&Name::new(name)).unwrap_or(name).to_string();
+    let mut card = SymbolInfoCard::empty(symbol.to_string(), "common module");
+    card.definition_path = file_path(db, file_id);
+    card.container = Some(SymbolContainer {
+        kind: "ОбщийМодуль".to_string(),
+        name: display,
+        context: module_context(db, ModuleId::new(file_id)),
+    });
+    // A module card is anchored at the file start: the module has no declaration
+    // node of its own, so there is no range to publish.
+    card.set_base_definition(
+        def_from_file_line(
+            db,
+            file_id,
+            syntax::TextSize::from(0u32),
+            DefinitionRanges::default(),
+            req.sections.definition,
+        ),
+        root_label(db, file_id),
+    );
+    Some(card)
 }
 
 /// `<A>.<B>`: a common-module method, a whole metadata object, or a platform type method.
@@ -511,8 +522,13 @@ fn resolve_pair(
         return applied_facet_card(db, symbol, facet, b, req);
     }
 
-    // Whole metadata object (`Справочник.Товары`).
+    // Whole metadata object (`Справочник.Товары`, `ОбщийМодуль.Цены`).
     if let Some(mdo_type) = parse_mdo_type(a) {
+        if mdo_type == MdoType::CommonModule {
+            if let Some(card) = common_module_card(db, &module_index, symbol, b, req) {
+                return Some(card);
+            }
+        }
         if let Some(card) = object_card(db, symbol, mdo_type, b, req) {
             return Some(card);
         }

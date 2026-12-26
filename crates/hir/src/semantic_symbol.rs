@@ -153,6 +153,8 @@ pub struct FileSymbolCtx<'db, DB: HirDatabase + base_db::RootQueryDb> {
     /// resolving it per path token is quadratic in the body size; the paired
     /// index replaces `containing_vertex`'s per-lookup CFG scan.
     narrow_cache: RefCell<FxHashMap<DefWithBodyId, NarrowEntry>>,
+    shadowed_field_bases:
+        RefCell<FxHashMap<Option<MethodKey>, rustc_hash::FxHashSet<hir_def::ExprId>>>,
 }
 
 type NarrowEntry = Option<(Arc<NarrowSolution>, Arc<NarrowExprIndex>)>;
@@ -191,6 +193,7 @@ impl<'db, DB: HirDatabase + base_db::RootQueryDb> FileSymbolCtx<'db, DB> {
             module_vars: RefCell::new(FxHashMap::default()),
             global_exports: OnceCell::new(),
             narrow_cache: RefCell::new(FxHashMap::default()),
+            shadowed_field_bases: RefCell::new(FxHashMap::default()),
         }
     }
 
@@ -386,9 +389,11 @@ impl<'db, DB: HirDatabase + base_db::RootQueryDb> FileSymbolCtx<'db, DB> {
         let token_text = token.text();
         let name = Name::new(token_text);
 
-        if let Some(def) = self.sema.try_resolve_qualified_name_for_token(self.file_id, token) {
-            tracing::debug!(?def, "resolved as qualified name");
-            return Some(def);
+        if !self.is_field_expr_root_shadowed(token) {
+            if let Some(def) = self.sema.try_resolve_qualified_name_for_token(self.file_id, token) {
+                tracing::debug!(?def, "resolved as qualified name");
+                return Some(def);
+            }
         }
 
         if crate::field_name_receiver(token).is_some() {
@@ -489,6 +494,28 @@ impl<'db, DB: HirDatabase + base_db::RootQueryDb> FileSymbolCtx<'db, DB> {
         self.resolve_local_to_definition(token).is_some()
             || self.module_method(&name).is_some()
             || self.module_variable(&name).is_some()
+    }
+
+    fn is_field_expr_root_shadowed(&self, token: &syntax::SyntaxToken) -> bool {
+        let Some(root) = field_expr_root_name_token(token) else { return false };
+        let owner = self.enclosing_method(&root).map(|(_, lid)| lid);
+        let bodies = self.db().module_bodies_ref(self.module_id);
+        let expr_id = match owner {
+            Some(lid) => bodies.source_map(lid).and_then(|sm| sm.expr_at_range(root.text_range())),
+            None => bodies
+                .module_code_result()
+                .and_then(|r| r.source_map().expr_at_range(root.text_range())),
+        };
+        let Some(expr_id) = expr_id else { return false };
+        let mut cache = self.shadowed_field_bases.borrow_mut();
+        cache
+            .entry(owner)
+            .or_insert_with(|| {
+                let meta = self.db().module_metadata(self.module_id);
+                let tree = self.db().item_tree(self.file_id);
+                hir_def::shadowed_field_bases(bodies, &tree, owner, Some(meta.as_ref()))
+            })
+            .contains(&expr_id)
     }
 
     fn global_export_definition(&self, token: &syntax::SyntaxToken) -> Option<Definition> {
@@ -934,6 +961,34 @@ fn definition_source_range(
     method_id: MethodId,
 ) -> Option<TextRange> {
     Definition::Method(method_id).source_range(db)
+}
+
+fn field_expr_root_name_token(token: &syntax::SyntaxToken) -> Option<syntax::SyntaxToken> {
+    for ancestor in token.parent()?.ancestors() {
+        if let Some(field_expr) = syntax::ast::FieldExpr::cast(ancestor.clone()) {
+            let mut cur = field_expr.syntax().children().next()?;
+            while cur.kind() == SyntaxKind::FIELD_EXPR {
+                cur = cur.children().next()?;
+            }
+            return matches!(cur.kind(), SyntaxKind::IDENT | SyntaxKind::EXPR)
+                .then(|| {
+                    cur.children_with_tokens()
+                        .filter_map(|it| it.into_token())
+                        .find(|it| it.kind().is_name_token())
+                })
+                .flatten();
+        }
+        if matches!(
+            ancestor.kind(),
+            SyntaxKind::STMT_LIST
+                | SyntaxKind::SOURCE_FILE
+                | SyntaxKind::PROCEDURE_DEF
+                | SyntaxKind::FUNCTION_DEF
+        ) {
+            break;
+        }
+    }
+    None
 }
 
 #[cfg(test)]

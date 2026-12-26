@@ -1211,7 +1211,14 @@ pub(crate) fn build_pg_graph_overlay(
                 &added_method_lowers,
             )
             .map_err(|e| anyhow::anyhow!("querying PG affected callers: {e}"))?;
+        let bsl_ext = bsl_conventions::BSL_EXTENSION;
         for c in callers {
+            if !bsl_conventions::has_extension(std::path::Path::new(&c.1), bsl_ext) {
+                return Ok(PgOverlayOutcome::Fallback(format!(
+                    "sig-changed module affects non-BSL metadata caller {}",
+                    c.1
+                )));
+            }
             if key_to_canonical.contains_key(&c) {
                 affected_caller_keys.insert(c);
             }
@@ -1221,6 +1228,12 @@ pub(crate) fn build_pg_graph_overlay(
                 .unresolved_callers_for_scopes(&snapshot.snapshot_id, &healed_scopes)
                 .map_err(|e| anyhow::anyhow!("querying PG healed unresolved callers: {e}"))?;
             for c in healed_callers {
+                if !bsl_conventions::has_extension(std::path::Path::new(&c.1), bsl_ext) {
+                    return Ok(PgOverlayOutcome::Fallback(format!(
+                        "healed module affects non-BSL metadata caller {}",
+                        c.1
+                    )));
+                }
                 if key_to_canonical.contains_key(&c) {
                     affected_caller_keys.insert(c);
                 }

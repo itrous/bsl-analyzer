@@ -372,6 +372,7 @@ pub(crate) fn edge_kind(kind: &str) -> &'static str {
         "notify_ref" => "notify_ref",
         "idle_handler" => "idle_handler",
         "event_subscription" => "event_subscription",
+        "scheduled_job" => "scheduled_job",
         "register_movement" => "register_movement",
         "subsystem_membership" => "subsystem_membership",
         "role_reference" => "role_reference",

@@ -432,7 +432,7 @@ impl ModuleMetadata {
     pub fn unknown(module_type: bsl_metadata::ModuleType) -> Self {
         Self {
             module_type,
-            execution_context: None,
+            execution_context: default_execution_context(module_type),
             common_module: None,
             mdo: None,
             register: None,
@@ -818,6 +818,24 @@ fn external_ref_name_heap(ext: &body::ExternalRef) -> usize {
 impl Default for ModuleBodies {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+pub use call_graph::shadowed_field_bases;
+
+/// Fixed execution context for module kinds whose platform execution environment
+/// is determined solely by module type (no metadata flags to inspect).
+pub fn default_execution_context(
+    module_type: bsl_metadata::ModuleType,
+) -> Option<ExecutionContext> {
+    use bsl_metadata::ModuleType;
+    match module_type {
+        ModuleType::SessionModule
+        | ModuleType::HTTPServiceModule
+        | ModuleType::WebServiceModule
+        | ModuleType::IntegrationServiceModule => Some(ExecutionContext::Server),
+        ModuleType::ExternalConnectionModule => Some(ExecutionContext::ExternalConnection),
+        _ => None,
     }
 }
 

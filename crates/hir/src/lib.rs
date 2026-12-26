@@ -177,7 +177,6 @@ pub mod dataflow {
     }
 }
 
-pub use hir_def::compute_execution_context;
 pub use hir_def::method_slab::{
     method_slab_query, module_slab_layout_query, slab_of, LeadingContext, MethodSlab,
     RemainderBlock, Rules, SlabLayout, SlabSpan,
@@ -190,6 +189,7 @@ pub use hir_def::name_usage_index::{
 pub use hir_def::region_tree::lower_regions;
 pub use hir_def::resolver::Resolution;
 pub use hir_def::workspace_index::WorkspaceIndex;
+pub use hir_def::{compute_execution_context, default_execution_context};
 pub use hir_def::{
     interface_method_named, interface_variable_named, module_declares_method_query,
     module_method_names_query, module_misses_read_name_set_query, module_variable_names_query,
