@@ -137,7 +137,7 @@ pub struct MetadataResourceRename {
 pub enum MetadataPlanProblem {
     Reference(MetadataPreviewIssue),
     Xml { file_id: FileId, reason: bsl_metadata::rename_xml::XmlReferenceProblem },
-    UnindexedSource,
+    UnindexedSource(PathBuf),
     InvalidPath,
     Symlink,
     NamespaceIncomplete,
@@ -191,10 +191,12 @@ fn relative_path(path: &Path, allow_root: bool) -> bool {
 pub fn validate_metadata_rename_roster(
     snapshot: &PreparedMetadataRenameSnapshot,
 ) -> Vec<MetadataPlanProblem> {
-    let mut problems = Vec::new();
-    if !snapshot.unindexed_paths.is_empty() {
-        problems.push(MetadataPlanProblem::UnindexedSource);
-    }
+    let mut problems: Vec<_> = snapshot
+        .unindexed_paths
+        .iter()
+        .cloned()
+        .map(MetadataPlanProblem::UnindexedSource)
+        .collect();
     for (index, root) in snapshot.roots.iter().enumerate() {
         if !root.source_path.is_absolute()
             || !root.canonical_path.is_absolute()
