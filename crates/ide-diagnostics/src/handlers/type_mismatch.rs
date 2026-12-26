@@ -305,6 +305,52 @@ mod tests {
     }
 
     #[test]
+    fn undefined_instead_of_a_message_box_notification_is_silent_and_a_string_is_reported() {
+        if !built_in_facts_are_served() {
+            return;
+        }
+        let code = r#"
+&НаКлиенте
+Процедура Тест()
+    ПоказатьПредупреждение(Неопределено, "Готово");
+    ПоказатьПредупреждение(, "Готово");
+    ПоказатьПредупреждение("Готово", "Готово");
+КонецПроцедуры
+"#;
+        check_diagnostics_snapshot_for(
+            code,
+            DiagnosticCode::TypeMismatch,
+            expect![[r#"
+                TypeMismatch @ 6:28..6:36
+                  message: Несоответствие типов: ожидалось 'ОписаниеОповещения | Неопределено', получено 'Строка'
+                  severity: Major"#]],
+        );
+    }
+
+    #[test]
+    fn undefined_instead_of_a_show_value_notification_is_silent_and_a_string_is_reported() {
+        if !built_in_facts_are_served() {
+            return;
+        }
+        let code = r#"
+&НаКлиенте
+Процедура Тест(Ссылка)
+    ПоказатьЗначение(Неопределено, Ссылка);
+    ПоказатьЗначение(, Ссылка);
+    ПоказатьЗначение("Готово", Ссылка);
+КонецПроцедуры
+"#;
+        check_diagnostics_snapshot_for(
+            code,
+            DiagnosticCode::TypeMismatch,
+            expect![[r#"
+                TypeMismatch @ 6:22..6:30
+                  message: Несоответствие типов: ожидалось 'ОписаниеОповещения | Неопределено', получено 'Строка'
+                  severity: Major"#]],
+        );
+    }
+
+    #[test]
     fn expected_number_actual_disjoint_union_is_reported() {
         let code = r#"
 Процедура Тест(Условие)

@@ -303,3 +303,30 @@ fn older_corpus_without_dated_parameter_still_decodes() {
     assert_eq!(attach.parameters.len(), 4);
     assert_eq!(attach.variants[1].parameters.len(), 3);
 }
+
+#[test]
+fn undated_show_message_box_and_show_value_still_decode() {
+    let mut corpus = fixture_value();
+    for target in ["ShowMessageBox", "ShowValue"] {
+        let func = corpus["global_functions"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|item| item["english_name"] == target)
+            .unwrap_or_else(|| panic!("{target} in fixture"));
+        func.as_object_mut().unwrap().remove("min_version");
+    }
+
+    let snapshot = decode(&corpus).expect("undated ShowMessageBox and ShowValue must decode");
+    for target in ["ShowMessageBox", "ShowValue"] {
+        let func = snapshot
+            .global_functions
+            .iter()
+            .find(|item| item.english_name == target)
+            .unwrap_or_else(|| panic!("{target} decoded"));
+        assert_eq!(
+            func.parameters[0].param_type.as_deref(),
+            Some("ОписаниеОповещения, Неопределено")
+        );
+    }
+}

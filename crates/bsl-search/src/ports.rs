@@ -60,6 +60,10 @@ pub trait EmbeddingGenerator {
 
     fn dimension(&self) -> usize;
 
+    fn resolve_dimension(&self) -> Result<usize, SearchError> {
+        Ok(self.dimension())
+    }
+
     fn batch_ranges(
         &self,
         texts: &[&str],
@@ -152,6 +156,11 @@ pub trait EmbeddingStore {
         dimension: usize,
         embeddings: &[(String, Vec<f32>)],
     ) -> Result<BaselineEmbeddingStats, SearchError>;
+
+    /// Read the baseline's recorded embedding identity `(model_id, dimension)`, if claimed.
+    fn read_embedding_identity(&self) -> Result<Option<(String, usize)>, SearchError> {
+        Ok(None)
+    }
 
     /// Pin or validate this baseline's embedding identity (model + dimension).
     /// The first semantic publish records it; later publishes must match, so a
