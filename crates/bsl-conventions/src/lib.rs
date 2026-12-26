@@ -22,7 +22,7 @@ mod tree;
 pub use probe::{
     find_child_ci, find_child_ci_in, find_child_stem_exact, find_child_stem_exact_in,
     find_listed_child_stem_exact, find_stored_child_ci_in, find_stored_child_ci_with_names,
-    resolve_chain_ci, resolve_stored_chain_ci_in,
+    find_stored_child_exact_in, resolve_chain_ci, resolve_stored_chain_ci_in,
 };
 pub use tree::{DirTree, EntryKind, PathSetTree, RealFs, TreeEntry};
 
@@ -262,14 +262,15 @@ impl SegmentMatch {
     /// constructed candidate component.
     pub fn matches(self, real: &str, candidate: &str) -> bool {
         match self {
-            SegmentMatch::Exact => real == candidate,
+            SegmentMatch::Exact => stdx::unicode::eq_nfc(real, candidate),
             SegmentMatch::Ci => real.eq_ignore_ascii_case(candidate),
             SegmentMatch::StemExactExtCi => {
                 match (real.rsplit_once('.'), candidate.rsplit_once('.')) {
                     (Some((real_stem, real_ext)), Some((cand_stem, cand_ext))) => {
-                        real_stem == cand_stem && real_ext.eq_ignore_ascii_case(cand_ext)
+                        stdx::unicode::eq_nfc(real_stem, cand_stem)
+                            && real_ext.eq_ignore_ascii_case(cand_ext)
                     }
-                    (None, None) => real == candidate,
+                    (None, None) => stdx::unicode::eq_nfc(real, candidate),
                     _ => false,
                 }
             }

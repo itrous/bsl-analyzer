@@ -31,6 +31,7 @@ mod lsp_semantic_tokens_refresh;
 mod mcp_install_cli;
 mod method_declaration_diagnostics_cli;
 mod missing_form_event_handler_cli;
+mod nfd_paths_cli;
 mod object_modules_managed_thick_client_cli;
 mod only_diagnostic_strict_cli;
 mod ordinary_app_support_cli;

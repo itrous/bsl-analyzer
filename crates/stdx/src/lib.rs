@@ -7,6 +7,7 @@ pub mod path_exclusion;
 pub mod read_gate;
 pub mod test_temp;
 pub mod thread;
+pub mod unicode;
 
 pub use itertools::Itertools;
 

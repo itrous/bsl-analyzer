@@ -172,7 +172,7 @@ fn bootstrap_metadata_substrate_inner(
                 let external_mdos =
                     bsl_metadata::discover_external_object_structure(root_path, &tree, *external);
                 if let Some(obj) = &external_mdos {
-                    if let Some(dir) = external_object_dir(&obj.main) {
+                    if let Some(dir) = external_object_dir(&obj.main, &tree) {
                         read_metadata.extend(
                             bsl_metadata::inspection_sources::discover_object_dir(&dir, &tree),
                         );
@@ -869,7 +869,7 @@ pub(crate) fn refresh_metadata_roots(
                 if let Some(obj) =
                     bsl_metadata::discover_external_object_structure(root, tree, *external)
                 {
-                    if let Some(dir) = external_object_dir(&obj.main) {
+                    if let Some(dir) = external_object_dir(&obj.main, tree) {
                         read_files.extend(bsl_metadata::inspection_sources::discover_object_dir(
                             &dir, tree,
                         ));
@@ -1618,9 +1618,17 @@ fn expand_changed_via_symlink_aliases(
     expanded
 }
 
-pub(super) fn external_object_dir(main: &Path) -> Option<PathBuf> {
+pub(super) fn external_object_dir(
+    main: &Path,
+    tree: &dyn bsl_conventions::DirTree,
+) -> Option<PathBuf> {
     if bsl_conventions::has_extension(main, bsl_conventions::MDO_EXTENSION) {
         main.parent().map(Path::to_path_buf)
+    } else if let (Some(parent), Some(stem)) =
+        (main.parent(), main.file_stem().and_then(|s| s.to_str()))
+    {
+        bsl_conventions::find_stored_child_exact_in(tree, parent, stem)
+            .or_else(|| Some(main.with_extension("")))
     } else {
         Some(main.with_extension(""))
     }

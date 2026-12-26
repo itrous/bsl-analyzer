@@ -822,7 +822,13 @@ pub fn matches_read_object_rel_path(relative: &Path, format: SourceFormat) -> bo
         }
         (SourceFormat::Edt, Some(third), None) => {
             bsl_conventions::has_extension(third.as_ref(), bsl_conventions::MDO_EXTENSION)
-                && Path::new(third).file_stem() == Some(second)
+                && Path::new(third).file_stem().is_some_and(|stem| {
+                    stem == second
+                        || stem
+                            .to_str()
+                            .zip(second.to_str())
+                            .is_some_and(|(a, b)| stdx::unicode::eq_nfc(a, b))
+                })
         }
         _ => false,
     }
@@ -902,7 +908,7 @@ fn resolve_chain_pairs_in(
                         let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                             continue;
                         };
-                        if !stdx::case::eq_ignore_case(stem, name) {
+                        if !stdx::unicode::eq_ignore_case_nfc(stem, name) {
                             continue;
                         }
                         let full = col_dir.join(&child);
@@ -923,7 +929,7 @@ fn resolve_chain_pairs_in(
 
                 for obj_name in tree.child_names(&col_dir) {
                     let Some(obj_text) = obj_name.to_str() else { continue };
-                    if !stdx::case::eq_ignore_case(obj_text, name) {
+                    if !stdx::unicode::eq_ignore_case_nfc(obj_text, name) {
                         continue;
                     }
                     let obj_dir = col_dir.join(&obj_name);
@@ -945,7 +951,7 @@ fn resolve_chain_pairs_in(
                             let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                                 continue;
                             };
-                            if stem != obj_text {
+                            if !stdx::unicode::eq_nfc(stem, obj_text) {
                                 continue;
                             }
                             let full = obj_dir.join(&child);

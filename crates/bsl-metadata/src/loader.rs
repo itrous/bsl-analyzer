@@ -179,6 +179,50 @@ fn collection_dir(tree: &dyn DirTree, root: &Path, name: &str) -> std::path::Pat
     bsl_conventions::find_stored_child_ci_in(tree, root, name).unwrap_or_else(|| root.join(name))
 }
 
+/// O(1) companion-directory resolver for one collection directory.
+/// Matches byte-exact names first, then Unicode NFC-equivalent stored names,
+/// and falls back to the caller's raw stem so excluded directories keep their
+/// original on-disk path for `is_excluded` checks.
+struct ChildDirIndex {
+    exact: rustc_hash::FxHashSet<std::ffi::OsString>,
+    nfc: rustc_hash::FxHashMap<String, std::ffi::OsString>,
+}
+
+impl ChildDirIndex {
+    fn from_dir(tree: &dyn DirTree, dir: &Path) -> Self {
+        let mut exact = rustc_hash::FxHashSet::default();
+        let mut nfc = rustc_hash::FxHashMap::default();
+        for name in tree.child_names(dir) {
+            if let Some(s) = name.to_str() {
+                if !stdx::unicode::is_nfc(s) {
+                    nfc.entry(stdx::unicode::normalize_nfc(s).into_owned())
+                        .or_insert_with(|| name.clone());
+                }
+            }
+            exact.insert(name);
+        }
+        Self { exact, nfc }
+    }
+
+    fn resolve(&self, dir: &Path, raw_name: &str) -> std::path::PathBuf {
+        let raw_os = std::ffi::OsStr::new(raw_name);
+        if self.exact.contains(raw_os) {
+            return dir.join(raw_os);
+        }
+        let nfc_name = stdx::unicode::normalize_nfc(raw_name);
+        if let Some(stored) = self.nfc.get(nfc_name.as_ref()) {
+            return dir.join(stored);
+        }
+        if !stdx::unicode::is_nfc(raw_name) {
+            let nfc_os = std::ffi::OsStr::new(nfc_name.as_ref());
+            if self.exact.contains(nfc_os) {
+                return dir.join(nfc_os);
+            }
+        }
+        dir.join(raw_os)
+    }
+}
+
 fn off_exclusive_pool<T: Send>(f: impl FnOnce() -> T + Send) -> T {
     if !stdx::par_guard::no_nested_parallelism() {
         return f();
@@ -307,7 +351,10 @@ fn load_all_edt_metadata_parallel(
         edt_mdo_children(scope, &collection_dir(scope, path, "ExternalDataSources"))
             .into_iter()
             .map(|(name, _)| {
-                let mut object = MetadataObject::new(MdoType::ExternalDataSource, name);
+                let mut object = MetadataObject::new(
+                    MdoType::ExternalDataSource,
+                    stdx::unicode::normalize_nfc(&name).into_owned(),
+                );
                 // Loaded by name without parsing XML, so extension ownership is unread.
                 object.set_object_belonging(crate::ObjectBelonging::Unknown);
                 object
@@ -976,12 +1023,17 @@ fn load_common_modules_parallel(
     // The XML declares the module and the directory only accompanies a body, the
     // rule `discover_common_module_structure` keys the structure listing on: a
     // module checked out without its directory is still a module of the configuration.
+    let child_dirs = ChildDirIndex::from_dir(scope, dir);
     loose_xml_children(scope, dir)
         .into_par_iter()
         .filter_map(|(name, xml_path)| {
             let name = name.as_str();
-            let module_dir = dir.join(name);
-            // Excluding the module's directory from the sources excludes the module.
+            // Check exclusion on the descriptor's exact companion path BEFORE falling back to
+            // an NFC-equivalent sibling so an excluded directory cannot be bypassed.
+            if scope.is_excluded(&dir.join(name)) {
+                return None;
+            }
+            let module_dir = child_dirs.resolve(dir, name);
             if scope.is_excluded(&module_dir) {
                 return None;
             }
@@ -1005,11 +1057,11 @@ fn load_common_modules_parallel(
                     .unwrap_or(found.as_path())
                     .to_string_lossy()
                     .replace('\\', "/");
-                // Сегмент коллекции — тоже реальное написание: `dir` пришёл из
-                // пробы каталога коллекции.
+                // Сегмент коллекции и имя каталога — реальное написание с диска.
                 let collection =
                     dir.file_name().and_then(|n| n.to_str()).unwrap_or("CommonModules");
-                let uri = format!("{}/{}/{}", collection, name, suffix);
+                let dir_name = module_dir.file_name().and_then(|n| n.to_str()).unwrap_or(name);
+                let uri = format!("{}/{}/{}", collection, dir_name, suffix);
                 module.set_uri(Some(uri));
                 module.set_protected(false);
             } else if is_protected {
@@ -1062,7 +1114,7 @@ where
         .filter_map(|entry| {
             let path = entry.path();
             if path.is_dir() {
-                path.file_name()?.to_str().map(|s| s.to_string())
+                path.file_name()?.to_str().map(|s| stdx::unicode::normalize_nfc(s).into_owned())
             } else {
                 None
             }
@@ -1119,7 +1171,7 @@ where
             } else if bsl_conventions::has_extension(&path, bsl_conventions::XML_EXTENSION) {
                 let file_stem = path.file_stem()?.to_str()?;
 
-                if dir_names.contains(file_stem) {
+                if dir_names.contains(stdx::unicode::normalize_nfc(file_stem).as_ref()) {
                     return None;
                 }
 
@@ -1320,14 +1372,24 @@ pub fn discover_metadata_structure(root: &Path, tree: &dyn DirTree) -> Vec<Disco
             }
             for (subdir, mdo_type) in SIMPLE_XML_DIRS {
                 for (name, main) in loose_xml_children(tree, &collection_dir(tree, root, subdir)) {
-                    out.push(DiscoveredMdo { mdo_type: *mdo_type, name, main, predefined: None });
+                    out.push(DiscoveredMdo {
+                        mdo_type: *mdo_type,
+                        name: stdx::unicode::normalize_nfc(&name).into_owned(),
+                        main,
+                        predefined: None,
+                    });
                 }
             }
         }
         crate::source_layout::SourceFormat::Edt => {
             for (subdir, mdo_type) in METADATA_OBJECT_DIRS.iter().chain(SIMPLE_XML_DIRS.iter()) {
                 for (name, main) in edt_mdo_children(tree, &collection_dir(tree, root, subdir)) {
-                    out.push(DiscoveredMdo { mdo_type: *mdo_type, name, main, predefined: None });
+                    out.push(DiscoveredMdo {
+                        mdo_type: *mdo_type,
+                        name: stdx::unicode::normalize_nfc(&name).into_owned(),
+                        main,
+                        predefined: None,
+                    });
                 }
             }
         }
@@ -1357,7 +1419,9 @@ fn discover_dir_with_predefined(
     let dir_names: std::collections::HashSet<String> = entries
         .iter()
         .filter(|entry| entry.is_dir())
-        .filter_map(|entry| entry.path.file_name()?.to_str().map(|s| s.to_string()))
+        .filter_map(|entry| {
+            entry.path.file_name()?.to_str().map(|s| stdx::unicode::normalize_nfc(s).into_owned())
+        })
         .collect();
 
     for entry in &entries {
@@ -1374,15 +1438,21 @@ fn discover_dir_with_predefined(
             };
             let predefined =
                 probe_ext_child(tree, path, bsl_conventions::ConventionalName::PredefinedXml);
-            out.push(DiscoveredMdo { mdo_type, name: name.to_string(), main, predefined });
+            out.push(DiscoveredMdo {
+                mdo_type,
+                name: stdx::unicode::normalize_nfc(name).into_owned(),
+                main,
+                predefined,
+            });
         } else if bsl_conventions::has_extension(path, bsl_conventions::XML_EXTENSION) {
             let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else { continue };
-            if dir_names.contains(stem) {
+            let nfc_stem = stdx::unicode::normalize_nfc(stem);
+            if dir_names.contains(nfc_stem.as_ref()) {
                 continue;
             }
             out.push(DiscoveredMdo {
                 mdo_type,
-                name: stem.to_string(),
+                name: nfc_stem.into_owned(),
                 main: path.clone(),
                 predefined: None,
             });
@@ -1390,8 +1460,9 @@ fn discover_dir_with_predefined(
     }
 }
 
-/// The `<name>.xml` files directly under a collection directory, each with the
-/// stem that names its object. The shape every loose-XML family shares.
+/// The `<name>.xml` files directly under a collection directory, each with its
+/// raw on-disk stem. Callers that emit logical names normalize to NFC while
+/// keeping the raw stem for companion-directory lookup and exclusion checks.
 fn loose_xml_children(tree: &dyn DirTree, dir: &Path) -> Vec<(String, PathBuf)> {
     tree.entries(dir)
         .into_iter()
@@ -1419,15 +1490,16 @@ fn find_stored_mdo_file(tree: &dyn DirTree, obj_dir: &Path, name: &str) -> Optio
     (tree.kind_of(&path) == Some(bsl_conventions::EntryKind::File)).then_some(path)
 }
 
-/// The `<name>/<name>.mdo` entries under an EDT collection directory.
+/// The `<name>/<name>.mdo` entries under an EDT collection directory, carrying
+/// each object's raw on-disk directory name alongside the stored `.mdo` path.
 fn edt_mdo_children(tree: &dyn DirTree, dir: &Path) -> Vec<(String, PathBuf)> {
     tree.entries(dir)
         .into_iter()
         .filter(|entry| entry.is_dir())
         .filter_map(|entry| {
-            let name = entry.path.file_name()?.to_str()?.to_string();
-            let main = find_stored_mdo_file(tree, &entry.path, &name)?;
-            Some((name, main))
+            let raw_name = entry.path.file_name()?.to_str()?;
+            let main = find_stored_mdo_file(tree, &entry.path, raw_name)?;
+            Some((raw_name.to_string(), main))
         })
         .collect()
 }
@@ -1480,7 +1552,12 @@ pub fn discover_register_structure(root: &Path, tree: &dyn DirTree) -> Vec<Disco
     let mut out = Vec::new();
     for (subdir, mdo_type) in REGISTER_DIRS {
         for (name, main) in collection_items(format, tree, &collection_dir(tree, root, subdir)) {
-            out.push(DiscoveredMdo { mdo_type: *mdo_type, name, main, predefined: None });
+            out.push(DiscoveredMdo {
+                mdo_type: *mdo_type,
+                name: stdx::unicode::normalize_nfc(&name).into_owned(),
+                main,
+                predefined: None,
+            });
         }
     }
     out.sort_by(|a, b| {
@@ -1582,7 +1659,10 @@ pub fn discover_defined_type_structure(
     let dir = collection_dir(tree, root, "DefinedTypes");
     let mut out: Vec<DiscoveredDefinedType> = collection_items(format, tree, &dir)
         .into_iter()
-        .map(|(name, main)| DiscoveredDefinedType { name, main })
+        .map(|(name, main)| DiscoveredDefinedType {
+            name: stdx::unicode::normalize_nfc(&name).into_owned(),
+            main,
+        })
         .collect();
     // Stable order so a structure listing built from this compares equal across
     // watch events on an unchanged filesystem (see `discover_metadata_structure`).
@@ -1601,7 +1681,10 @@ pub fn discover_event_subscription_structure(
     let dir = collection_dir(tree, root, "EventSubscriptions");
     let mut out: Vec<DiscoveredEventSubscription> = collection_items(format, tree, &dir)
         .into_iter()
-        .map(|(name, main)| DiscoveredEventSubscription { name, main })
+        .map(|(name, main)| DiscoveredEventSubscription {
+            name: stdx::unicode::normalize_nfc(&name).into_owned(),
+            main,
+        })
         .collect();
     out.sort_by(|a, b| (a.name.fold_lower(), &a.main).cmp(&(b.name.fold_lower(), &b.main)));
     out
@@ -1618,7 +1701,10 @@ pub fn discover_scheduled_job_structure(
     let dir = collection_dir(tree, root, "ScheduledJobs");
     let mut out: Vec<DiscoveredScheduledJob> = collection_items(format, tree, &dir)
         .into_iter()
-        .map(|(name, main)| DiscoveredScheduledJob { name, main })
+        .map(|(name, main)| DiscoveredScheduledJob {
+            name: stdx::unicode::normalize_nfc(&name).into_owned(),
+            main,
+        })
         .collect();
     out.sort_by(|a, b| (a.name.fold_lower(), &a.main).cmp(&(b.name.fold_lower(), &b.main)));
     out
@@ -1648,11 +1734,13 @@ pub fn discover_read_object_structure(
         if tree.kind_of(&dir_path) != Some(bsl_conventions::EntryKind::Dir) {
             continue;
         }
-        objects.extend(
-            collection_items(format, tree, &dir_path)
-                .into_iter()
-                .map(|(name, main)| DiscoveredReadObject { kind, name, main }),
-        );
+        objects.extend(collection_items(format, tree, &dir_path).into_iter().map(
+            |(name, main)| DiscoveredReadObject {
+                kind,
+                name: stdx::unicode::normalize_nfc(&name).into_owned(),
+                main,
+            },
+        ));
     }
     objects.sort_by(|a, b| a.main.cmp(&b.main));
     objects.dedup_by(|a, b| a.main == b.main);
@@ -1731,10 +1819,12 @@ pub fn discover_read_metadata_files(root: &Path, tree: &dyn DirTree) -> Vec<Path
         discover_read_object_structure(root, tree).into_iter().map(|value| value.main).collect();
     if format == crate::source_layout::SourceFormat::Designer {
         let directory = collection_dir(tree, root, "ExchangePlans");
+        let ep_dirs = ChildDirIndex::from_dir(tree, &directory);
         for (name, _) in loose_xml_children(tree, &directory) {
+            let ep_dir = ep_dirs.resolve(&directory, &name);
             if let Some(file) = bsl_conventions::resolve_stored_chain_ci_in(
                 tree,
-                &directory.join(name),
+                &ep_dir,
                 &[
                     bsl_conventions::ConventionalName::Ext.canonical(),
                     bsl_conventions::ConventionalName::ContentXml.canonical(),
@@ -1993,7 +2083,10 @@ fn collect_edt_subsystem_structure(
             let path = entry.path;
             let Some(name) = path.file_name().and_then(|s| s.to_str()) else { continue };
             if let Some(mdo) = find_stored_mdo_file(tree, &path, name) {
-                out.push(DiscoveredSubsystem { name: name.to_string(), main: mdo });
+                out.push(DiscoveredSubsystem {
+                    name: stdx::unicode::normalize_nfc(name).into_owned(),
+                    main: mdo,
+                });
             }
             let nested = collection_dir(tree, &path, "Subsystems");
             if tree.kind_of(&nested) == Some(bsl_conventions::EntryKind::Dir) {
@@ -2012,7 +2105,10 @@ fn collect_subsystem_structure(tree: &dyn DirTree, dir: &Path, out: &mut Vec<Dis
                 && bsl_conventions::has_extension(&path, bsl_conventions::XML_EXTENSION)
             {
                 let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else { continue };
-                out.push(DiscoveredSubsystem { name: stem.to_string(), main: path });
+                out.push(DiscoveredSubsystem {
+                    name: stdx::unicode::normalize_nfc(stem).into_owned(),
+                    main: path,
+                });
             } else if entry.kind == bsl_conventions::EntryKind::Dir {
                 stack.push(collection_dir(tree, &path, "Subsystems"));
             }
@@ -2076,12 +2172,20 @@ pub fn discover_common_module_structure(
 ) -> Vec<DiscoveredCommonModule> {
     let format = crate::source_layout::detect_root_format_in(root, tree);
     let dir = collection_dir(tree, root, "CommonModules");
+    let child_dirs = ChildDirIndex::from_dir(tree, &dir);
     let mut out: Vec<DiscoveredCommonModule> = collection_items(format, tree, &dir)
         .into_iter()
-        .filter(|(name, _)| !tree.is_excluded(&dir.join(name)))
-        .map(|(name, main)| {
-            let module_file = probe_module_body(format, tree, &dir.join(&name));
-            DiscoveredCommonModule { name, main, module_file }
+        .filter_map(|(raw_name, main)| {
+            if tree.is_excluded(&dir.join(&raw_name)) {
+                return None;
+            }
+            let obj_dir = child_dirs.resolve(&dir, &raw_name);
+            if tree.is_excluded(&obj_dir) {
+                return None;
+            }
+            let module_file = probe_module_body(format, tree, &obj_dir);
+            let name = stdx::unicode::normalize_nfc(&raw_name).into_owned();
+            Some(DiscoveredCommonModule { name, main, module_file })
         })
         .collect();
     // Stable order so a structure listing built from this compares equal across
@@ -2096,10 +2200,13 @@ pub fn discover_http_service_structure(
 ) -> Vec<DiscoveredHTTPService> {
     let format = crate::source_layout::detect_root_format_in(root, tree);
     let dir = collection_dir(tree, root, "HTTPServices");
+    let child_dirs = ChildDirIndex::from_dir(tree, &dir);
     let mut out: Vec<DiscoveredHTTPService> = collection_items(format, tree, &dir)
         .into_iter()
-        .map(|(name, main)| {
-            let module_file = probe_module_body(format, tree, &dir.join(&name));
+        .map(|(raw_name, main)| {
+            let obj_dir = child_dirs.resolve(&dir, &raw_name);
+            let module_file = probe_module_body(format, tree, &obj_dir);
+            let name = stdx::unicode::normalize_nfc(&raw_name).into_owned();
             DiscoveredHTTPService { name, main, module_file }
         })
         .collect();
@@ -2114,10 +2221,13 @@ pub fn discover_web_service_structure(
 ) -> Vec<DiscoveredWebService> {
     let format = crate::source_layout::detect_root_format_in(root, tree);
     let dir = collection_dir(tree, root, "WebServices");
+    let child_dirs = ChildDirIndex::from_dir(tree, &dir);
     let mut out: Vec<DiscoveredWebService> = collection_items(format, tree, &dir)
         .into_iter()
-        .map(|(name, main)| {
-            let module_file = probe_module_body(format, tree, &dir.join(&name));
+        .map(|(raw_name, main)| {
+            let obj_dir = child_dirs.resolve(&dir, &raw_name);
+            let module_file = probe_module_body(format, tree, &obj_dir);
+            let name = stdx::unicode::normalize_nfc(&raw_name).into_owned();
             DiscoveredWebService { name, main, module_file }
         })
         .collect();
@@ -2132,10 +2242,13 @@ pub fn discover_integration_service_structure(
 ) -> Vec<DiscoveredIntegrationService> {
     let format = crate::source_layout::detect_root_format_in(root, tree);
     let dir = collection_dir(tree, root, "IntegrationServices");
+    let child_dirs = ChildDirIndex::from_dir(tree, &dir);
     let mut out: Vec<DiscoveredIntegrationService> = collection_items(format, tree, &dir)
         .into_iter()
-        .map(|(name, main)| {
-            let module_file = probe_module_body(format, tree, &dir.join(&name));
+        .map(|(raw_name, main)| {
+            let obj_dir = child_dirs.resolve(&dir, &raw_name);
+            let module_file = probe_module_body(format, tree, &obj_dir);
+            let name = stdx::unicode::normalize_nfc(&raw_name).into_owned();
             DiscoveredIntegrationService { name, main, module_file }
         })
         .collect();
@@ -2180,7 +2293,10 @@ pub fn discover_common_attribute_structure(
     let dir = collection_dir(tree, root, "CommonAttributes");
     let mut out: Vec<DiscoveredCommonAttribute> = collection_items(format, tree, &dir)
         .into_iter()
-        .map(|(name, main)| DiscoveredCommonAttribute { name, main })
+        .map(|(name, main)| DiscoveredCommonAttribute {
+            name: stdx::unicode::normalize_nfc(&name).into_owned(),
+            main,
+        })
         .collect();
     out.sort_by(|a, b| (a.name.fold_lower(), &a.main).cmp(&(b.name.fold_lower(), &b.main)));
     out
@@ -2192,8 +2308,10 @@ pub fn discover_common_attribute_structure(
 pub fn discover_document_journal_structure(root: &Path, tree: &dyn DirTree) -> Vec<String> {
     let format = crate::source_layout::detect_root_format_in(root, tree);
     let dir = collection_dir(tree, root, "DocumentJournals");
-    let mut names: Vec<String> =
-        collection_items(format, tree, &dir).into_iter().map(|(name, _)| name).collect();
+    let mut names: Vec<String> = collection_items(format, tree, &dir)
+        .into_iter()
+        .map(|(name, _)| stdx::unicode::normalize_nfc(&name).into_owned())
+        .collect();
     names.sort_by(|a, b| (a.fold_lower(), a.as_str()).cmp(&(b.fold_lower(), b.as_str())));
     let mut unique: Vec<String> = Vec::with_capacity(names.len());
     for name in names {
@@ -2287,13 +2405,15 @@ pub fn discover_role_structure(root: &Path, tree: &dyn DirTree) -> Vec<Discovere
         if tree.kind_of(&dir) != Some(bsl_conventions::EntryKind::Dir) {
             continue;
         }
-        for (name, main) in collection_items(format, tree, &dir) {
+        let child_dirs = ChildDirIndex::from_dir(tree, &dir);
+        for (raw_name, main) in collection_items(format, tree, &dir) {
+            let name = stdx::unicode::normalize_nfc(&raw_name).into_owned();
             if dir_idx == 0 {
                 en_names.insert(name.fold_lower());
             } else if en_names.contains(&name.fold_lower()) {
                 continue;
             }
-            let role_dir = dir.join(&name);
+            let role_dir = child_dirs.resolve(&dir, &raw_name);
             let rights = match format {
                 crate::source_layout::SourceFormat::Designer => {
                     probe_ext_child(tree, &role_dir, bsl_conventions::ConventionalName::RightsXml)
@@ -2505,6 +2625,7 @@ fn load_roles_parallel(scope: &ScopedFs<'_>, dir: &Path) -> Vec<crate::role::Rol
         Err(_) => return Vec::new(),
     };
 
+    let child_dirs = ChildDirIndex::from_dir(scope, dir);
     entries
         .into_par_iter()
         .filter_map(|entry| {
@@ -2519,11 +2640,9 @@ fn load_roles_parallel(scope: &ScopedFs<'_>, dir: &Path) -> Vec<crate::role::Rol
             let xml = stdx::read_gate::read_to_string(&path).ok()?;
             let mut role = xml_parser::parse_role_xml(&xml).ok()?;
 
-            let rights_path = probe_ext_child(
-                scope,
-                &dir.join(name),
-                bsl_conventions::ConventionalName::RightsXml,
-            );
+            let role_dir = child_dirs.resolve(dir, name);
+            let rights_path =
+                probe_ext_child(scope, &role_dir, bsl_conventions::ConventionalName::RightsXml);
             if let Some(rights_path) = rights_path {
                 if let Ok(rights_xml) = stdx::read_gate::read_to_string(&rights_path) {
                     if let Ok(rights_data) = xml_parser::parse_rights_xml(&rights_xml) {
@@ -2709,7 +2828,8 @@ fn load_simple_metadata_objects_parallel(
             let name = obj_dir.file_name()?.to_str()?;
             probe_sibling_xml(scope, dir, name)?;
 
-            let mut object = MetadataObject::new(mdo_type, name);
+            let mut object =
+                MetadataObject::new(mdo_type, stdx::unicode::normalize_nfc(name).into_owned());
             // Loaded by name without parsing XML, so extension ownership is unread.
             object.set_object_belonging(crate::ObjectBelonging::Unknown);
             Some(object)

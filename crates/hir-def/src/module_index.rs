@@ -161,14 +161,13 @@ impl ModuleIndex {
             let normalized = path.replace('\\', "/");
 
             if let Some(form_key) = parse_form_module_path(&normalized) {
-                let owner = form_key
-                    .owner
-                    .map(|(mdo_type, object)| (mdo_type, object.as_str().fold_lower()));
-                index
-                    .forms
-                    .entry((owner.clone(), form_key.form_name.as_str().fold_lower()))
-                    .or_insert(file_id);
-                let key = (owner, form_key.form_name.as_str().fold_lower());
+                let owner = form_key.owner.map(|(mdo_type, object)| {
+                    (mdo_type, stdx::unicode::normalize_nfc(object.as_str()).fold_lower())
+                });
+                let form_lower =
+                    stdx::unicode::normalize_nfc(form_key.form_name.as_str()).fold_lower();
+                index.forms.entry((owner.clone(), form_lower.clone())).or_insert(file_id);
+                let key = (owner, form_lower);
                 index.form_candidates.entry(key.clone()).or_default().push(file_id);
                 index.group_of_file.insert(file_id, BodyGroup::Form(key));
                 continue;
@@ -177,14 +176,15 @@ impl ModuleIndex {
             let Some((module_type, name, file_kind)) = parse_module_path(&normalized) else {
                 continue;
             };
-            let lower = name.fold_lower();
+            let nfc_name = stdx::unicode::normalize_nfc(&name);
+            let lower = nfc_name.fold_lower();
 
             match file_kind {
                 ModuleFileKind::Common => {
                     index
                         .common_modules_display
                         .entry(lower.clone())
-                        .or_insert_with(|| name.to_string());
+                        .or_insert_with(|| nfc_name.into_owned());
                     index.common_modules.entry(lower.clone()).or_insert(file_id);
                     index.common_module_candidates.entry(lower.clone()).or_default().push(file_id);
                     index.group_of_file.insert(file_id, BodyGroup::Common(lower));
@@ -243,7 +243,7 @@ impl ModuleIndex {
     }
 
     pub fn resolve_common_module(&self, name: &Name) -> Option<FileId> {
-        self.common_modules.get(&name.as_str().fold_lower()).copied()
+        self.common_modules.get(&norm_key(name.as_str())).copied()
     }
 
     /// EVERY body declaring this common module name, in path order.
@@ -255,7 +255,7 @@ impl ModuleIndex {
     /// by config-root rank itself, which this path-derived index does not know.
     pub fn common_module_candidates(&self, name: &Name) -> &[FileId] {
         self.common_module_candidates
-            .get(&name.as_str().fold_lower())
+            .get(&norm_key(name.as_str()))
             .map(Vec::as_slice)
             .unwrap_or_default()
     }
@@ -264,27 +264,27 @@ impl ModuleIndex {
     /// is known. Used to give `ОбщийМодуль("имя")` a `TypeKind::CommonModule` whose name
     /// is case-stable, so the same module never interns to two distinct types.
     pub fn canonical_common_module_name(&self, name: &Name) -> Option<&str> {
-        self.common_modules_display.get(&name.as_str().fold_lower()).map(String::as_str)
+        self.common_modules_display.get(&norm_key(name.as_str())).map(String::as_str)
     }
 
     pub fn resolve_manager(&self, manager_type: ManagerType, name: &Name) -> Option<FileId> {
-        self.managers.get(&(manager_type, name.as_str().fold_lower())).copied()
+        self.managers.get(&(manager_type, norm_key(name.as_str()))).copied()
     }
 
     pub fn manager_candidates(&self, manager_type: ManagerType, name: &Name) -> &[FileId] {
         self.manager_candidates
-            .get(&(manager_type, name.as_str().fold_lower()))
+            .get(&(manager_type, norm_key(name.as_str())))
             .map(Vec::as_slice)
             .unwrap_or_default()
     }
 
     pub fn resolve_object_module(&self, mdo_type: MdoType, name: &Name) -> Option<FileId> {
-        self.object_modules.get(&(mdo_type, name.as_str().fold_lower())).copied()
+        self.object_modules.get(&(mdo_type, norm_key(name.as_str()))).copied()
     }
 
     pub fn object_module_candidates(&self, mdo_type: MdoType, name: &Name) -> &[FileId] {
         self.object_module_candidates
-            .get(&(mdo_type, name.as_str().fold_lower()))
+            .get(&(mdo_type, norm_key(name.as_str())))
             .map(Vec::as_slice)
             .unwrap_or_default()
     }
@@ -329,13 +329,13 @@ impl ModuleIndex {
     /// taking the single answer.
     pub fn record_set_candidates(&self, mdo_type: MdoType, name: &Name) -> &[FileId] {
         self.record_set_candidates
-            .get(&(mdo_type, name.as_str().fold_lower()))
+            .get(&(mdo_type, norm_key(name.as_str())))
             .map(Vec::as_slice)
             .unwrap_or_default()
     }
 
     pub fn resolve_record_set_module(&self, mdo_type: MdoType, name: &Name) -> Option<FileId> {
-        self.record_set_modules.get(&(mdo_type, name.as_str().fold_lower())).copied()
+        self.record_set_modules.get(&(mdo_type, norm_key(name.as_str()))).copied()
     }
 
     pub fn resolve_form_module(
@@ -343,8 +343,8 @@ impl ModuleIndex {
         owner: Option<(MdoType, &Name)>,
         form_name: &Name,
     ) -> Option<FileId> {
-        let owner_key = owner.map(|(mdo_type, name)| (mdo_type, name.as_str().fold_lower()));
-        self.forms.get(&(owner_key, form_name.as_str().fold_lower())).copied()
+        let owner_key = owner.map(|(mdo_type, name)| (mdo_type, norm_key(name.as_str())));
+        self.forms.get(&(owner_key, norm_key(form_name.as_str()))).copied()
     }
 
     pub fn form_module_candidates(
@@ -352,9 +352,9 @@ impl ModuleIndex {
         owner: Option<(MdoType, &Name)>,
         form_name: &Name,
     ) -> &[FileId] {
-        let owner_key = owner.map(|(mdo_type, name)| (mdo_type, name.as_str().fold_lower()));
+        let owner_key = owner.map(|(mdo_type, name)| (mdo_type, norm_key(name.as_str())));
         self.form_candidates
-            .get(&(owner_key, form_name.as_str().fold_lower()))
+            .get(&(owner_key, norm_key(form_name.as_str())))
             .map(Vec::as_slice)
             .unwrap_or_default()
     }
@@ -448,6 +448,7 @@ impl ModuleKey {
 pub fn module_key_for_path(path: &str) -> Option<ModuleKey> {
     let normalized = path.replace('\\', "/");
     let (module_type, name, file_kind) = parse_module_path(&normalized)?;
+    let name = stdx::unicode::normalize_nfc(&name).into_owned();
     Some(match file_kind {
         ModuleFileKind::Common => ModuleKey::Common { name },
         ModuleFileKind::Manager => {
@@ -458,6 +459,10 @@ pub fn module_key_for_path(path: &str) -> Option<ModuleKey> {
             ModuleKey::RecordSet { mdo_type: module_type.to_mdo_type()?, name }
         }
     })
+}
+
+fn norm_key(s: &str) -> String {
+    stdx::unicode::normalize_nfc(s).fold_lower()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1220,5 +1225,16 @@ mod common_module_candidate_order_tests {
             Some(extension),
             "and the single-answer lookup hands back that same extension body",
         );
+    }
+
+    #[test]
+    fn nfd_module_path_round_trips_through_module_key_and_nfc_or_nfd_lookups() {
+        let nfd_path = "CommonModules/Мои\u{0306}/Ext/Module.bsl";
+        let index = ModuleIndex::build_from_paths([(FileId(7), nfd_path)].into_iter());
+        let key = module_key_for_path(nfd_path).unwrap();
+        assert_eq!(key.name(), "Мой");
+        assert_eq!(index.resolve_module_key(&key), Some(FileId(7)));
+        assert_eq!(index.resolve_common_module(&Name::new("Мой")), Some(FileId(7)));
+        assert_eq!(index.resolve_common_module(&Name::new("Мои\u{0306}")), Some(FileId(7)));
     }
 }

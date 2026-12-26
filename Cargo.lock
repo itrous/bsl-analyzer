@@ -5135,6 +5135,7 @@ dependencies = [
  "jod-thread",
  "libc",
  "tempfile",
+ "unicode-normalization",
 ]
 
 [[package]]

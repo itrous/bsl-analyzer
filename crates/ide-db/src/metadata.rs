@@ -1140,12 +1140,24 @@ pub fn load_configuration_from_prepared_inputs<'db>(
     }
     for entry in listing.http_services(db).iter() {
         if let Some(value) = parse_http_service_query(db, HTTPServiceFile::new(db, entry.main)) {
-            config.add_http_service((*value).clone());
+            let mut service = (*value).clone();
+            if let Some(uri) =
+                entry.module_file.and_then(|id| service_relative_uri(db, &source_root_path, id))
+            {
+                service.set_uri(uri);
+            }
+            config.add_http_service(service);
         }
     }
     for entry in listing.web_services(db).iter() {
         if let Some(value) = parse_web_service_query(db, WebServiceFile::new(db, entry.main)) {
-            config.add_web_service((*value).clone());
+            let mut service = (*value).clone();
+            if let Some(uri) =
+                entry.module_file.and_then(|id| service_relative_uri(db, &source_root_path, id))
+            {
+                service.set_uri(uri);
+            }
+            config.add_web_service(service);
         }
     }
     for entry in listing.integration_services(db).iter() {
@@ -1416,7 +1428,11 @@ pub fn parse_mdo_query<'db>(
                     db,
                     source,
                     candidate,
-                    &[bsl_conventions::SegmentMatch::Ci, bsl_conventions::SegmentMatch::Ci],
+                    &[
+                        bsl_conventions::SegmentMatch::Exact,
+                        bsl_conventions::SegmentMatch::Ci,
+                        bsl_conventions::SegmentMatch::Ci,
+                    ],
                 ) {
                     object.read_properties.exchange_plan_content =
                         bsl_metadata::source_content::parse_exchange_plan_content(
@@ -2355,10 +2371,28 @@ pub fn resolve_common_module_by_file(
     Some(with_body_protection(db, module, Some(module_file)))
 }
 
+fn service_relative_uri(
+    db: &dyn crate::RootDatabase,
+    root: &Path,
+    module_file: vfs::FileId,
+) -> Option<String> {
+    let body_path = crate::vfs_helpers::get_file_path(db, module_file)?;
+    let rel = body_path.strip_prefix(root).ok()?;
+    Some(rel.to_string_lossy().replace('\\', "/"))
+}
+
 fn service_name_from_main_file(db: &dyn crate::RootDatabase, main: vfs::FileId) -> String {
-    crate::vfs_helpers::get_file_path(db, main)
-        .and_then(|path| path.file_stem().map(|stem| stem.to_string_lossy().into_owned()))
-        .unwrap_or_default()
+    let Some(path) = crate::vfs_helpers::get_file_path(db, main) else {
+        return String::new();
+    };
+    if bsl_conventions::has_extension(&path, bsl_conventions::MDO_EXTENSION) {
+        if let Some(dir_name) =
+            path.parent().and_then(Path::file_name).map(|s| s.to_string_lossy().into_owned())
+        {
+            return dir_name;
+        }
+    }
+    path.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
 #[salsa::interned(debug, heap_size = stdx::heap::zero)]
@@ -2422,6 +2456,52 @@ pub fn http_service_index(
     Arc::new(HTTPServiceIndex { by_name, by_module_file, module_file_by_name })
 }
 
+fn service_relative_uri_from_main(
+    db: &dyn crate::RootDatabase,
+    main: vfs::FileId,
+    module_file: vfs::FileId,
+) -> Option<String> {
+    let main_path = crate::vfs_helpers::get_file_path(db, main)?;
+    let root = if bsl_conventions::has_extension(&main_path, bsl_conventions::MDO_EXTENSION) {
+        main_path.parent()?.parent()?.parent()?
+    } else {
+        main_path.parent()?.parent()?
+    };
+    service_relative_uri(db, root, module_file)
+}
+
+fn with_http_service_uri(
+    db: &dyn crate::RootDatabase,
+    main: vfs::FileId,
+    module_file: Option<vfs::FileId>,
+    service: Arc<bsl_metadata::HTTPService>,
+) -> Arc<bsl_metadata::HTTPService> {
+    if let Some(uri) = module_file.and_then(|body| service_relative_uri_from_main(db, main, body)) {
+        if service.uri() != Some(uri.as_str()) {
+            let mut updated = (*service).clone();
+            updated.set_uri(uri);
+            return Arc::new(updated);
+        }
+    }
+    service
+}
+
+fn with_web_service_uri(
+    db: &dyn crate::RootDatabase,
+    main: vfs::FileId,
+    module_file: Option<vfs::FileId>,
+    service: Arc<bsl_metadata::WebService>,
+) -> Arc<bsl_metadata::WebService> {
+    if let Some(uri) = module_file.and_then(|body| service_relative_uri_from_main(db, main, body)) {
+        if service.uri() != Some(uri.as_str()) {
+            let mut updated = (*service).clone();
+            updated.set_uri(uri);
+            return Arc::new(updated);
+        }
+    }
+    service
+}
+
 #[salsa::tracked(heap_size = heap_estimate::shared_http_service_heap, returns(clone))]
 pub fn resolve_http_service(
     db: &dyn crate::RootDatabase,
@@ -2433,7 +2513,8 @@ pub fn resolve_http_service(
     let index = http_service_index(db, listing);
     let main = index.lookup(&name)?;
     let file = HTTPServiceFile::new(db, main);
-    parse_http_service_query(db, file)
+    let service = parse_http_service_query(db, file)?;
+    Some(with_http_service_uri(db, main, index.lookup_module_file(&name), service))
 }
 
 #[salsa::tracked(heap_size = heap_estimate::shared_http_service_heap, returns(clone))]
@@ -2448,7 +2529,8 @@ pub fn resolve_http_service_by_file(
     let name = index.name_for_module_file(module_file)?;
     let main = index.lookup(name)?;
     let file = HTTPServiceFile::new(db, main);
-    parse_http_service_query(db, file)
+    let service = parse_http_service_query(db, file)?;
+    Some(with_http_service_uri(db, main, Some(module_file), service))
 }
 
 #[salsa::interned(debug, heap_size = stdx::heap::zero)]
@@ -2523,7 +2605,8 @@ pub fn resolve_web_service(
     let index = web_service_index(db, listing);
     let main = index.lookup(&name)?;
     let file = WebServiceFile::new(db, main);
-    parse_web_service_query(db, file)
+    let service = parse_web_service_query(db, file)?;
+    Some(with_web_service_uri(db, main, index.lookup_module_file(&name), service))
 }
 
 #[salsa::tracked(heap_size = heap_estimate::shared_web_service_heap, returns(clone))]
@@ -2538,7 +2621,8 @@ pub fn resolve_web_service_by_file(
     let name = index.name_for_module_file(module_file)?;
     let main = index.lookup(name)?;
     let file = WebServiceFile::new(db, main);
-    parse_web_service_query(db, file)
+    let service = parse_web_service_query(db, file)?;
+    Some(with_web_service_uri(db, main, Some(module_file), service))
 }
 
 #[salsa::interned(debug, heap_size = stdx::heap::zero)]
@@ -3194,7 +3278,11 @@ pub fn parse_module_path(file_uri: &str) -> Option<ModulePathInfo> {
     let module_type = collection_module_type(collection, split.module_file)
         .unwrap_or(bsl_metadata::ModuleType::Unknown);
 
-    Some(ModulePathInfo { mdo_type, name: Some(split.object_name.to_string()), module_type })
+    Some(ModulePathInfo {
+        mdo_type,
+        name: Some(stdx::unicode::normalize_nfc(split.object_name).into_owned()),
+        module_type,
+    })
 }
 
 pub fn find_metadata_object<DB: MetadataDb>(
@@ -3252,7 +3340,7 @@ pub(crate) fn find_common_module_by_path(
         matches!(module_collection(segment), Some(ModuleCollection::CommonModules))
     })?;
 
-    configuration.find_common_module(split.object_name).cloned()
+    configuration.find_common_module(&stdx::unicode::normalize_nfc(split.object_name)).cloned()
 }
 
 #[salsa::tracked(heap_size = heap_estimate::edt_owner_children_heap, returns(clone))]
@@ -3290,7 +3378,8 @@ fn resolve_edt_owner_children(
                 .map(bsl_metadata::ExternalObjectKind::mdo_type)
         })
     })?;
-    let owner_file = config_index(db, listing).lookup(mdo_type, object_name)?.main;
+    let object_name = stdx::unicode::normalize_nfc(object_name);
+    let owner_file = config_index(db, listing).lookup(mdo_type, &object_name)?.main;
     let meta_root = db.try_source_root_input(base_db::METADATA_SOURCE_ROOT)?;
     let owner_path = meta_root.root(db).file_set().path_for_file(&owner_file)?.as_path();
     let owner_dir = owner_path.parent()?;
@@ -3788,16 +3877,17 @@ pub(crate) fn source_module_metadata(
                 _ => ModuleCollection::IntegrationServices,
             };
             if let Some(name) = service_object_name(&path, collection) {
+                let name = stdx::unicode::normalize_nfc(name).into_owned();
                 match metadata.module_type {
                     ModuleType::HTTPServiceModule => {
-                        metadata.http_service = resolve_http_service(db, listing, name.to_owned());
+                        metadata.http_service = resolve_http_service(db, listing, name);
                     }
                     ModuleType::WebServiceModule => {
-                        metadata.web_service = resolve_web_service(db, listing, name.to_owned());
+                        metadata.web_service = resolve_web_service(db, listing, name);
                     }
                     _ => {
                         metadata.integration_service =
-                            resolve_integration_service(db, listing, name.to_owned());
+                            resolve_integration_service(db, listing, name);
                     }
                 }
             }
@@ -3865,9 +3955,13 @@ pub(crate) fn source_module_metadata(
                         },
                     );
                 if matches {
-                    desc.file_stem()
-                        .and_then(|s| s.to_str())
-                        .and_then(|name| db.source_metadata_object(file_id, kind.mdo_type(), name))
+                    desc.file_stem().and_then(|s| s.to_str()).and_then(|name| {
+                        db.source_metadata_object(
+                            file_id,
+                            kind.mdo_type(),
+                            &stdx::unicode::normalize_nfc(name),
+                        )
+                    })
                 } else {
                     None
                 }
@@ -3876,7 +3970,13 @@ pub(crate) fn source_module_metadata(
                     file_path, &root, &canonical, kind, None,
                 )
                 .into_iter()
-                .find_map(|name| db.source_metadata_object(file_id, kind.mdo_type(), name))
+                .find_map(|name| {
+                    db.source_metadata_object(
+                        file_id,
+                        kind.mdo_type(),
+                        &stdx::unicode::normalize_nfc(name),
+                    )
+                })
             };
         }
     }
@@ -4071,30 +4171,36 @@ pub fn attach_external_owner(
     if metadata.module_type != bsl_metadata::ModuleType::ObjectModule {
         return;
     }
-    metadata.mdo =
-        if let Some(desc) = bsl_metadata::external_object::external_object_xml(root, tree) {
-            if bsl_metadata::external_object::external_object_module_matches_descriptor(
-                file_path, &desc,
-            ) {
-                desc.file_stem()
-                    .and_then(|s| s.to_str())
-                    .and_then(|name| configuration.find_metadata_object(kind.mdo_type(), name))
-                    .map(|object| Arc::new(object.clone()))
-            } else {
-                None
-            }
+    metadata.mdo = if let Some(desc) =
+        bsl_metadata::external_object::external_object_xml(root, tree)
+    {
+        if bsl_metadata::external_object::external_object_module_matches_descriptor(
+            file_path, &desc,
+        ) {
+            desc.file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(|name| {
+                    configuration
+                        .find_metadata_object(kind.mdo_type(), &stdx::unicode::normalize_nfc(name))
+                })
+                .map(|object| Arc::new(object.clone()))
         } else {
-            bsl_metadata::external_object::external_object_owner_name_candidates(
-                file_path,
-                root,
-                canonical_root,
-                kind,
-                None,
-            )
-            .into_iter()
-            .find_map(|name| configuration.find_metadata_object(kind.mdo_type(), name))
-            .map(|object| Arc::new(object.clone()))
-        };
+            None
+        }
+    } else {
+        bsl_metadata::external_object::external_object_owner_name_candidates(
+            file_path,
+            root,
+            canonical_root,
+            kind,
+            None,
+        )
+        .into_iter()
+        .find_map(|name| {
+            configuration.find_metadata_object(kind.mdo_type(), &stdx::unicode::normalize_nfc(name))
+        })
+        .map(|object| Arc::new(object.clone()))
+    };
 }
 
 /// The object segment of a service module path, taken from the shared
@@ -4115,7 +4221,9 @@ pub(crate) fn find_http_service_by_path(
     let file_str = file_path.to_string_lossy().replace('\\', "/");
     let name = service_object_name(&file_str, ModuleCollection::HttpServices)?;
 
-    configuration.find_http_service(name).map(|hs| Arc::new(hs.clone()))
+    configuration
+        .find_http_service(&stdx::unicode::normalize_nfc(name))
+        .map(|hs| Arc::new(hs.clone()))
 }
 
 pub(crate) fn find_web_service_by_path(
@@ -4125,7 +4233,9 @@ pub(crate) fn find_web_service_by_path(
     let file_str = file_path.to_string_lossy().replace('\\', "/");
     let name = service_object_name(&file_str, ModuleCollection::WebServices)?;
 
-    configuration.find_web_service(name).map(|ws| Arc::new(ws.clone()))
+    configuration
+        .find_web_service(&stdx::unicode::normalize_nfc(name))
+        .map(|ws| Arc::new(ws.clone()))
 }
 
 pub(crate) fn find_integration_service_by_path(
@@ -4135,7 +4245,9 @@ pub(crate) fn find_integration_service_by_path(
     let file_str = file_path.to_string_lossy().replace('\\', "/");
     let name = service_object_name(&file_str, ModuleCollection::IntegrationServices)?;
 
-    configuration.find_integration_service(name).map(|svc| Arc::new(svc.clone()))
+    configuration
+        .find_integration_service(&stdx::unicode::normalize_nfc(name))
+        .map(|svc| Arc::new(svc.clone()))
 }
 
 pub(crate) fn load_command_from_path_in(

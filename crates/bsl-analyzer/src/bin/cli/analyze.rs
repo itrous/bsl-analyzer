@@ -1025,6 +1025,15 @@ fn analyze_salsa(
 
         Arc::new(db.source_root_input(source_root_id).root(&db).file_set().clone())
     };
+    let has_nfd_paths = file_set_arc.has_non_nfc_paths()
+        || db
+            .try_source_root_input(base_db::METADATA_SOURCE_ROOT)
+            .is_some_and(|root| root.root(&db).file_set().has_non_nfc_paths());
+    if has_nfd_paths {
+        let notice = "project contains file or directory names in non-NFC Unicode (e.g. NFD on macOS APFS); names are matched in NFC while preserving on-disk paths";
+        tracing::warn!("{notice}");
+        eprintln!("warning: {notice}");
+    }
     ide::warm_batch_config_roots(&db, &file_ids);
 
     tracing::info!(
