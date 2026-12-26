@@ -1,3 +1,4 @@
+mod native_dim;
 mod worktree;
 
 use crate::document::Document;
@@ -66,6 +67,7 @@ type OverlayEmbeddingPublication<'a> = (&'a str, usize, &'a HashMap<String, Vec<
 const PROFILE_IDENTITY_PREFIX: &str = "profile-v1:";
 const PROFILE_IDENTITY_KEY: &str = "embedding_profile_identity";
 const PROFILE_DIMENSION_KEY: &str = "embedding_profile_dimension";
+const PROFILE_NATIVE_WIDTH_KEY: &str = "embedding_profile_native_width";
 const TOKEN_LAYOUT_CLAIM_KEY: &str = "token_layout_claim_v1";
 const HAS_STORED_EMBEDDINGS_SQL: &str =
     "SELECT EXISTS(SELECT 1 FROM chunks WHERE embedding IS NOT NULL
@@ -3814,6 +3816,15 @@ impl Store {
         token_layout_claim: Option<&str>,
         source_spans: &[Option<SourceSpan>],
     ) -> Result<(), SearchError> {
+        Self::check_token_layout_claim_with_persist(conn, token_layout_claim, source_spans, true)
+    }
+
+    fn check_token_layout_claim_with_persist(
+        conn: &Connection,
+        token_layout_claim: Option<&str>,
+        source_spans: &[Option<SourceSpan>],
+        persist: bool,
+    ) -> Result<(), SearchError> {
         let stored = conn
             .query_row("SELECT value FROM meta WHERE key = ?1", [TOKEN_LAYOUT_CLAIM_KEY], |row| {
                 row.get::<_, String>(0)
@@ -3840,10 +3851,12 @@ impl Store {
                 if rows != 0 {
                     return Err(token_layout_error());
                 }
-                conn.execute(
-                    "INSERT INTO meta (key, value) VALUES (?1, ?2)",
-                    params![TOKEN_LAYOUT_CLAIM_KEY, requested],
-                )?;
+                if persist {
+                    conn.execute(
+                        "INSERT INTO meta (key, value) VALUES (?1, ?2)",
+                        params![TOKEN_LAYOUT_CLAIM_KEY, requested],
+                    )?;
+                }
                 Ok(())
             }
         }

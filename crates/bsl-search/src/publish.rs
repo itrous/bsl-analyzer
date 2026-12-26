@@ -89,12 +89,32 @@ impl SharedEmbeddingPublisher {
         E: EmbeddingGenerator + Clone + Send + 'static,
     {
         preflight_publish_inputs(embedder, documents, self.policy.batch_size())?;
-        let dimension = embedder.resolve_dimension()?;
         let model_id = embedder.model_id().to_owned();
         if let Some(claim) = embedder.token_layout_claim() {
             store.ensure_token_layout_claim(crate::token_policy::SEGMENTATION_VERSION, claim)?;
         }
-        store.ensure_embedding_identity(&model_id, dimension)?;
+        let dimension = match resolve_publish_dimension(store, embedder, documents.is_empty())? {
+            Some(dimension) => {
+                store.ensure_embedding_identity(&model_id, dimension)?;
+                dimension
+            }
+            None => {
+                if let Some(on_progress) = progress {
+                    on_progress(EmbeddingProgress::Plan {
+                        total_unique: 0,
+                        cached: 0,
+                        to_compute: 0,
+                    });
+                }
+                return Ok(SharedEmbeddingPublishStats {
+                    model_id,
+                    dimension: 0,
+                    reused: 0,
+                    stored: 0,
+                    total_unique: 0,
+                });
+            }
+        };
         if documents.is_empty() {
             if let Some(on_progress) = progress {
                 on_progress(EmbeddingProgress::Plan { total_unique: 0, cached: 0, to_compute: 0 });
@@ -167,7 +187,7 @@ impl SharedEmbeddingPublisher {
                         let result = emb.embed_batch(&texts).and_then(|vectors| {
                             if vectors.len() != batch.len()
                                 || vectors.iter().any(|vector| {
-                                    vector.len() != emb.dimension()
+                                    vector.len() != dimension
                                         || vector.iter().any(|value| !value.is_finite())
                                 })
                             {
@@ -327,7 +347,11 @@ impl BaselinePublisher {
                 store
                     .ensure_token_layout_claim(crate::token_policy::SEGMENTATION_VERSION, claim)?;
             }
-            store.ensure_embedding_identity(embedder.model_id(), embedder.resolve_dimension()?)?;
+            if let Some(dimension) =
+                resolve_publish_dimension(store, embedder, documents.is_empty())?
+            {
+                store.ensure_embedding_identity(embedder.model_id(), dimension)?;
+            }
         }
         let snapshot_stats = store.publish_snapshot(snapshot, metadata, documents)?;
         let embeddings = match embedder {
@@ -341,6 +365,26 @@ impl BaselinePublisher {
         };
         Ok(BaselinePublishReport { snapshot: snapshot_stats, embeddings })
     }
+}
+
+fn resolve_publish_dimension<S: EmbeddingStore, E: EmbeddingGenerator>(
+    store: &S,
+    embedder: &E,
+    empty_documents: bool,
+) -> Result<Option<usize>, SearchError> {
+    let declared = embedder.dimension();
+    if declared > 0 {
+        return Ok(Some(declared));
+    }
+    if let Some((_stored_model, stored_dim)) = store.read_embedding_identity()? {
+        if stored_dim > 0 {
+            return Ok(Some(stored_dim));
+        }
+    }
+    if empty_documents {
+        return Ok(None);
+    }
+    embedder.resolve_dimension().map(Some)
 }
 
 /// Check the complete publication input before an opt-in store can pin a layout or write any
@@ -476,6 +520,19 @@ mod tests {
     }
 
     impl EmbeddingStore for FakeEmbeddingStore {
+        fn read_embedding_identity(&self) -> Result<Option<(String, usize)>, SearchError> {
+            let embeddings = self.embeddings.lock().unwrap();
+            let mut found: Option<(String, usize)> = None;
+            for (_, model, dim) in embeddings.keys() {
+                match &found {
+                    None => found = Some((model.clone(), *dim)),
+                    Some((prev_model, prev_dim)) if prev_model == model && *prev_dim == *dim => {}
+                    Some(_) => return Ok(None),
+                }
+            }
+            Ok(found)
+        }
+
         fn load_embeddings(
             &self,
             embedding_keys: &[String],
@@ -631,6 +688,10 @@ mod tests {
     }
 
     impl EmbeddingStore for RejectingIdentityStore {
+        fn read_embedding_identity(&self) -> Result<Option<(String, usize)>, SearchError> {
+            self.inner.read_embedding_identity()
+        }
+
         fn load_embeddings(
             &self,
             embedding_keys: &[String],
@@ -1048,5 +1109,48 @@ mod tests {
         }
         assert_eq!(worker.join().unwrap().unwrap().stored, 4);
         assert_eq!(peak.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn unset_dim_publish_skips_probe_for_empty_and_fully_cached_inputs() {
+        use crate::embedder::payload_tests::PayloadServer;
+
+        let server = PayloadServer::new(|_, _| (413, String::new()));
+        let mut cfg = server.config(4096);
+        cfg.dim = None;
+        let embedder = crate::Embedder::new(cfg);
+
+        let empty_store = FakeEmbeddingStore::default();
+        let publisher = SharedEmbeddingPublisher::new(EmbeddingExecutionPolicy::default());
+        let empty_stats = publisher.publish(&empty_store, &embedder, &[], None).unwrap();
+        assert_eq!((empty_stats.reused, empty_stats.stored, empty_stats.total_unique), (0, 0, 0));
+
+        let baseline_report = BaselinePublisher::new(EmbeddingExecutionPolicy::default())
+            .publish(
+                &empty_store,
+                &Snapshot::new("empty", CorpusId::WorkspaceCode),
+                &SnapshotPublishMetadata { branch: None, commit: None },
+                &[],
+                Some(&embedder),
+                None,
+            )
+            .unwrap();
+        assert_eq!(baseline_report.embeddings.unwrap().stored, 0);
+
+        let cached_store = FakeEmbeddingStore::default();
+        let documents = [indexed_document("Cached.bsl", "cached input")];
+        cached_store.embeddings.lock().unwrap().insert(
+            (crate::semantic_key_for_indexed_document(&documents[0]), "fixture".into(), 1024),
+            vec![1.0_f32; 1024],
+        );
+        let cached_stats = publisher.publish(&cached_store, &embedder, &documents, None).unwrap();
+        assert_eq!(
+            (cached_stats.dimension, cached_stats.reused, cached_stats.stored),
+            (1024, 1, 0)
+        );
+        assert!(
+            server.requests().is_empty(),
+            "empty and fully cached publishes with dim=None must not send a probe"
+        );
     }
 }

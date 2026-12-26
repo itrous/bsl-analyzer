@@ -1,3 +1,5 @@
+mod native_dim;
+
 use crate::error::{EmbeddingFailure, EmbeddingFailureCode, SearchError};
 use crate::ports::EmbeddingGenerator;
 use serde::{Deserialize, Serialize};
@@ -190,15 +192,6 @@ impl Embedder {
     /// Zero until the first valid response when the model chooses the width.
     pub fn dim(&self) -> usize {
         self.width.get().copied().unwrap_or_default()
-    }
-
-    pub(crate) fn index_dimension(&self, store: &crate::Store) -> Result<usize, SearchError> {
-        if self.width.get().is_none() {
-            if let Some(dim) = store.stored_dimension(self.model_id(), self.token_layout_claim())? {
-                self.width.get_or_init(|| dim);
-            }
-        }
-        self.resolve_dimension()
     }
 
     pub fn model(&self) -> &str {

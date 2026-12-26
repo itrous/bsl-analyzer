@@ -589,6 +589,10 @@ impl EmbeddingStore for ExternalBaselineAdapter {
         ExternalBaselineAdapter::store_embeddings(self, model_id, dimension, embeddings)
     }
 
+    fn read_embedding_identity(&self) -> Result<Option<(String, usize)>, SearchError> {
+        ExternalBaselineAdapter::read_embedding_identity(self)
+    }
+
     fn ensure_embedding_identity(
         &self,
         model_id: &str,

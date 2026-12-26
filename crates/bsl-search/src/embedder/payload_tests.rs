@@ -199,6 +199,70 @@ fn native_width_is_used_when_opening_and_reopening_the_index() {
 }
 
 #[test]
+fn unsetting_dim_probes_native_width_instead_of_pinning_prior_explicit_meta() {
+    let server = PayloadServer::new(|_, body| {
+        let req: Value = serde_json::from_slice(body).unwrap();
+        let width = if req.get("dimensions").and_then(|d| d.as_u64()) == Some(3) { 3 } else { 5 };
+        (200, json!({"data":[{"index":0,"embedding":vec![1; width]}]}).to_string())
+    });
+    let dir = stdx::test_temp::tempdir().unwrap();
+    let db = dir.path().join("search.db");
+
+    let mut explicit = server.config(4096);
+    explicit.dim = Some(3);
+    let engine = crate::SearchEngine::new(
+        &db,
+        crate::SearchConfig { embedder: explicit, ..Default::default() },
+    )
+    .unwrap();
+    engine
+        .store()
+        .save_overlay_embedding_cache(
+            "fixture",
+            3,
+            &std::collections::HashMap::from([("k".into(), vec![1.0_f32; 3])]),
+        )
+        .unwrap();
+    drop(engine);
+
+    let mut native = server.config(4096);
+    native.dim = None;
+    let reopened = crate::SearchEngine::new(
+        &db,
+        crate::SearchConfig { embedder: native.clone(), ..Default::default() },
+    )
+    .unwrap();
+    assert_eq!(reopened.embedding_dimension(), Some(5));
+    assert_eq!(reopened.embed_query("probe").unwrap().len(), 5);
+    assert_eq!(server.requests().len(), 2);
+    drop(reopened);
+
+    // Reopening on the same native endpoint reuses the recorded native width without probing.
+    let reopened_again = crate::SearchEngine::new(
+        &db,
+        crate::SearchConfig { embedder: native, ..Default::default() },
+    )
+    .unwrap();
+    assert_eq!(reopened_again.embedding_dimension(), Some(5));
+    assert_eq!(server.requests().len(), 2);
+    drop(reopened_again);
+
+    // Switching to another endpoint serving the same model name re-probes native width.
+    let other_server = PayloadServer::new(|_, _| {
+        (200, json!({"data":[{"index":0,"embedding":vec![1; 7]}]}).to_string())
+    });
+    let mut switched = other_server.config(4096);
+    switched.dim = None;
+    let switched_engine = crate::SearchEngine::new(
+        &db,
+        crate::SearchConfig { embedder: switched, ..Default::default() },
+    )
+    .unwrap();
+    assert_eq!(switched_engine.embedding_dimension(), Some(7));
+    assert_eq!(switched_engine.embed_query("probe").unwrap().len(), 7);
+}
+
+#[test]
 fn payload_transport_serialized_ranges_and_exact_boundary() {
     let server = PayloadServer::new(success);
     let mut config = server.config(4096);
