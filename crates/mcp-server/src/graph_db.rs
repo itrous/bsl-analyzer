@@ -26,7 +26,10 @@ use rusqlite::{params, Connection, OptionalExtension};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use stdx::batch::BatchBudget;
+use stdx::case::CaseExt;
 use vfs::FileId;
+
+mod completeness;
 
 #[cfg(test)]
 use crate::graph::input::build_source_root;
@@ -111,7 +114,15 @@ use crate::graph::input::{db_for_files_in_snapshot, GraphBatchSnapshot};
 // 31: an incremental patch left a common module's row on the file that defined it before its
 // `Module.bsl` appeared or went. A version-30 graph can hold such a row while every source
 // fingerprint matches, so it must be rebuilt before serving.
-pub(crate) const SCHEMA_VERSION: u32 = 31;
+// 32: a join written in braces (`{ЛЕВОЕ СОЕДИНЕНИЕ …}`) now yields the same `query_ref` edges
+// as one written without them. Version-31 graphs lack those edges while the sources they were
+// built from still match, so they must be rebuilt before serving.
+// 33: nested subsystems use qualified node IDs (`Parent.Subsystem.Child`) and `.Подсистема.`
+// qualified labels, so version-32 graphs with leaf-only subsystem IDs must be rebuilt.
+// 34: adds `nodes.name_lower`, `dynamic_calls`, and `dynamic_queries` tables (plus inline
+// `ОбщийМодуль("Имя").Метод()`, SDBL `REFS`/`ССЫЛКА`, and config-less register `query_ref`
+// edges) so `graph` reports honest completeness for dynamic calls and query text.
+pub(crate) const SCHEMA_VERSION: u32 = 35;
 
 /// One file's persisted identity in the `files` table: its complete content hash,
 /// a compact projection retained for the existing drift API, and (for `.bsl`) its
@@ -312,6 +323,7 @@ impl GraphDbWriter {
                 id          TEXT PRIMARY KEY,
                 kind        TEXT NOT NULL,
                 name        TEXT NOT NULL,
+                name_lower  TEXT NOT NULL DEFAULT '',
                 qualified   TEXT NOT NULL,
                 module      TEXT,
                 file_root_id TEXT,
@@ -371,6 +383,8 @@ impl GraphDbWriter {
             ",
         )
         .context("initialising graph schema")?;
+        conn.execute_batch(completeness::DYNAMIC_TABLES_DDL)
+            .context("initialising dynamic completeness tables")?;
 
         Ok(Self { conn, roots: None, file_key_aliases: FxHashMap::default() })
     }
@@ -397,9 +411,9 @@ impl GraphDbWriter {
         {
             let mut stmt = tx.prepare_cached(
                 "INSERT OR IGNORE INTO nodes \
-                 (id, kind, name, qualified, module, file_root_id, file_path, name_offset, sig_end, src_start, \
+                 (id, kind, name, name_lower, qualified, module, file_root_id, file_path, name_offset, sig_end, src_start, \
                   src_end, dispatch, is_export, addressable) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             )?;
             for row in rows {
                 let dispatch =
@@ -415,10 +429,12 @@ impl GraphDbWriter {
                         row.file.as_deref().unwrap_or_default()
                     );
                 }
+                let name_lower = row.name.fold_lower();
                 stmt.execute(params![
                     row.id,
                     row.kind,
                     row.name,
+                    name_lower,
                     row.qualified,
                     row.module,
                     file_root_id,
@@ -515,28 +531,36 @@ impl GraphDbWriter {
         &mut self,
         rows: &[(String, String, String)],
     ) -> anyhow::Result<()> {
-        let roots = self.roots.clone();
-        let aliases = &self.file_key_aliases;
-        let tx = self.conn.transaction().context("begin unresolved_calls batch")?;
-        {
-            let mut stmt = tx.prepare_cached(
-                "INSERT OR IGNORE INTO unresolved_calls \
-                 (target_scope, method_lower, caller_root_id, caller_path) \
-                 VALUES (?1, ?2, ?3, ?4)",
-            )?;
-            for (target_scope, method_lower, caller_file) in rows {
-                let (root_id, path) =
-                    durable_file_key_with_aliases(roots.as_ref(), Some(caller_file), aliases);
-                let (Some(root_id), Some(path)) = (root_id, path) else {
-                    anyhow::bail!(
-                        "unresolved call caller is outside registered workspace roots: {caller_file}"
-                    );
-                };
-                stmt.execute(params![target_scope, method_lower, root_id, path])?;
-            }
-        }
-        tx.commit().context("commit unresolved_calls batch")?;
-        Ok(())
+        completeness::write_unresolved_calls(
+            &mut self.conn,
+            self.roots.as_ref(),
+            &self.file_key_aliases,
+            rows,
+        )
+    }
+
+    pub(crate) fn write_dynamic_calls(
+        &mut self,
+        rows: &[(String, String, String, u32)],
+    ) -> anyhow::Result<()> {
+        completeness::write_dynamic_calls(
+            &mut self.conn,
+            self.roots.as_ref(),
+            &self.file_key_aliases,
+            rows,
+        )
+    }
+
+    pub(crate) fn write_dynamic_queries(
+        &mut self,
+        rows: &[(String, String)],
+    ) -> anyhow::Result<()> {
+        completeness::write_dynamic_queries(
+            &mut self.conn,
+            self.roots.as_ref(),
+            &self.file_key_aliases,
+            rows,
+        )
     }
 
     /// Build secondary indexes, materialise the in-degree table from the bulk
@@ -555,6 +579,9 @@ impl GraphDbWriter {
                 ",
             )
             .context("finalising graph indexes")?;
+        self.conn
+            .execute_batch(completeness::DYNAMIC_INDEXES_DDL)
+            .context("finalising dynamic completeness indexes")?;
 
         let nodes: i64 = self.conn.query_row("SELECT COUNT(*) FROM nodes", [], |r| r.get(0))?;
         let edges: i64 = self.conn.query_row("SELECT COUNT(*) FROM edges", [], |r| r.get(0))?;
@@ -1357,6 +1384,8 @@ pub(crate) fn build_graph_database_inner(
     writer.write_files(&file_rows)?;
     writer.write_casing_variants(&summary.casing_variant_objects)?;
     writer.write_unresolved_calls(&summary.unresolved_calls)?;
+    writer.write_dynamic_calls(&summary.dynamic_calls)?;
+    writer.write_dynamic_queries(&summary.dynamic_queries)?;
 
     writer.finalize(meta)?;
     // Written by the BUILDER, not by whoever calls it. `finalize` stamps
@@ -1561,16 +1590,18 @@ fn insert_node_row(
             row.file.as_deref().unwrap_or_default()
         );
     }
+    let name_lower = row.name.fold_lower();
     tx.prepare_cached(
         "INSERT OR IGNORE INTO nodes \
-         (id, kind, name, qualified, module, file_root_id, file_path, name_offset, sig_end, src_start, \
+         (id, kind, name, name_lower, qualified, module, file_root_id, file_path, name_offset, sig_end, src_start, \
           src_end, dispatch, is_export, addressable) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
     )?
     .execute(params![
         id,
         row.kind,
         row.name,
+        name_lower,
         row.qualified,
         row.module,
         file_root_id,
@@ -1878,6 +1909,8 @@ pub(crate) fn compute_body_patch_with_metadata(
                 sig_hashes: FxHashMap::default(),
                 casing_variant_objects: Vec::new(),
                 unresolved_calls: Vec::new(),
+                dynamic_calls: Vec::new(),
+                dynamic_queries: Vec::new(),
             },
             changed_modules: Vec::new(),
             changed_paths: Vec::new(),
@@ -1959,6 +1992,8 @@ pub(crate) fn compute_body_patch_with_metadata(
             sig_hashes: summary.module_sig_hashes,
             casing_variant_objects: summary.casing_variant_objects,
             unresolved_calls: summary.unresolved_calls,
+            dynamic_calls: summary.dynamic_calls,
+            dynamic_queries: summary.dynamic_queries,
         }
     } else if changed_modules.is_empty() {
         ide::ReprojectedRows {
@@ -1967,6 +2002,8 @@ pub(crate) fn compute_body_patch_with_metadata(
             sig_hashes: FxHashMap::default(),
             casing_variant_objects: Vec::new(),
             unresolved_calls: Vec::new(),
+            dynamic_calls: Vec::new(),
+            dynamic_queries: Vec::new(),
         }
     } else {
         ide::reproject_changed_modules(
@@ -2387,7 +2424,9 @@ fn write_body_patch(
         // lets a later first-module patch repopulate the complete projection.
         if *clear_graph {
             tx.execute("INSERT OR IGNORE INTO affected_degree SELECT to_id FROM edges", [])?;
-            tx.execute_batch("DELETE FROM edges; DELETE FROM nodes;")?;
+            tx.execute_batch(
+                "DELETE FROM edges; DELETE FROM nodes; DELETE FROM dynamic_calls; DELETE FROM dynamic_queries;",
+            )?;
         }
 
         if !metadata_node_prefixes.is_empty() {
@@ -2685,33 +2724,14 @@ fn write_body_patch(
             write_unread_keys(tx, &carried)?;
         }
 
-        // Refresh the reverse index of unresolved calls for the reprojected modules:
-        // drop their old rows, insert their fresh ones. Unchanged modules' rows stay.
-        tx.execute(
-            "DELETE FROM unresolved_calls WHERE EXISTS (
-                 SELECT 1 FROM changed_file_keys changed
-                 WHERE changed.root_id = unresolved_calls.caller_root_id
-                   AND changed.path = unresolved_calls.caller_path
-             )",
-            [],
+        // Refresh the reverse index of unresolved calls and dynamic completeness tables.
+        completeness::refresh_auxiliary_tables_in_patch(
+            tx,
+            project.search_roots.as_ref(),
+            &rows.unresolved_calls,
+            &rows.dynamic_calls,
+            &rows.dynamic_queries,
         )?;
-        {
-            let mut stmt = tx.prepare_cached(
-                "INSERT OR IGNORE INTO unresolved_calls \
-                 (target_scope, method_lower, caller_root_id, caller_path) \
-                 VALUES (?1, ?2, ?3, ?4)",
-            )?;
-            for (target_scope, method_lower, caller_file) in &rows.unresolved_calls {
-                let (Some(root_id), Some(path)) =
-                    durable_file_key(project.search_roots.as_ref(), Some(caller_file))
-                else {
-                    anyhow::bail!(
-                        "incremental unresolved call caller is outside registered workspace roots: {caller_file}"
-                    );
-                };
-                stmt.execute(params![target_scope, method_lower, root_id, path])?;
-            }
-        }
 
         // Refresh build metadata + derived counts; a clean incremental snapshot is
         // never force-stale.
@@ -2749,6 +2769,8 @@ fn write_body_patch(
         casing_variant_objects: rows.casing_variant_objects.clone(),
         // The reprojected modules' unresolved refs were refreshed in the patch above.
         unresolved_calls: rows.unresolved_calls.clone(),
+        dynamic_calls: rows.dynamic_calls.clone(),
+        dynamic_queries: rows.dynamic_queries.clone(),
     })
 }
 
@@ -4175,8 +4197,16 @@ mod tests {
         .join("\n")
     }
 
-    const GRAPH_TABLES: [&str; 6] =
-        ["nodes", "edges", "in_degree", "meta", "files", "unresolved_calls"];
+    const GRAPH_TABLES: [&str; 8] = [
+        "nodes",
+        "edges",
+        "in_degree",
+        "meta",
+        "files",
+        "unresolved_calls",
+        "dynamic_calls",
+        "dynamic_queries",
+    ];
 
     #[test]
     fn a_table_dump_tells_apart_what_a_projection_would_merge() {

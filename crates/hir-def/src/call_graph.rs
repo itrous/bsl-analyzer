@@ -14,6 +14,10 @@ use crate::{
 };
 use intern::NormName;
 
+mod field_callee;
+
+use field_callee::{field_callee_to_edge, resolve_inline_common_module_calls, DeadExprFilter};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModuleCallSummary {
     pub methods: Vec<MethodSummary>,
@@ -453,6 +457,11 @@ pub enum CallTarget {
     /// type is resolved later from configuration (see `Resolver::resolve_register_by_name`).
     RegisterMovement {
         register_name: Name,
+    },
+    /// A method call through a receiver expression that cannot be statically mapped to a
+    /// module or manager (`ПолучитьОбъект().Метод()`, `Объект.Поле.Метод()`, `Массив[0].Метод()`).
+    DynamicMethod {
+        method_name: Name,
     },
     Unresolved,
 }
@@ -1364,6 +1373,8 @@ fn extract_from_body(
         }
     }
 
+    let dead_filter = DeadExprFilter::new(body, method_env);
+    let mut inline_cm_calls = Vec::new();
     for (expr_id, expr) in body.exprs_iter() {
         match expr {
             Expr::Literal(Literal::String(s)) if is_identifier_like(s) => {
@@ -1400,6 +1411,9 @@ fn extract_from_body(
                         }
                     }
                     Expr::Field { base: field_base, field } => {
+                        if dead_filter.is_dead(expr_id) {
+                            continue;
+                        }
                         let set_action = is_set_action(&field.as_str().fold_lower());
                         if set_action {
                             let computed = args.get(1).is_some_and(|&arg| {
@@ -1427,6 +1441,30 @@ fn extract_from_body(
                             &common_bindings,
                         ) {
                             call_edges.push(edge);
+                        } else if !method_env.is_dead() {
+                            if let Some((owner_expr, owner_name, module_name)) =
+                                crate::common_module_ref::common_module_call_owner_and_target(
+                                    body,
+                                    *field_base,
+                                )
+                            {
+                                inline_cm_calls.push((
+                                    owner_expr,
+                                    owner_name,
+                                    module_name,
+                                    field.clone(),
+                                    range,
+                                ));
+                            } else {
+                                call_edges.push(CallEdge {
+                                    caller,
+                                    target: CallTarget::DynamicMethod {
+                                        method_name: field.clone(),
+                                    },
+                                    kind: EdgeKind::DirectQualifiedModule,
+                                    range,
+                                });
+                            }
                         }
                     }
                     _ => {}
@@ -1452,6 +1490,14 @@ fn extract_from_body(
             _ => {}
         }
     }
+    resolve_inline_common_module_calls(
+        body,
+        caller,
+        method_env,
+        module_var_scopes,
+        inline_cm_calls,
+        call_edges,
+    );
 }
 
 fn is_additional_callback_description_type_name(name: &str) -> bool {
@@ -3108,7 +3154,7 @@ fn collect_bare_manager_refs(
     if refs.is_empty() {
         return;
     }
-    let shadowed = crate::common_module_ref::shadowed_reads(
+    let states = crate::common_module_ref::classify_global_reads(
         body,
         method_env,
         module_var_scopes,
@@ -3116,7 +3162,8 @@ fn collect_bare_manager_refs(
     );
 
     for (expr_id, collection, manager_type, object_name) in refs {
-        if shadowed.contains(&expr_id) {
+        if states.get(&expr_id) != Some(&crate::common_module_ref::GlobalReadState::LiveUnshadowed)
+        {
             continue;
         }
         call_edges.push(CallEdge {
@@ -3131,136 +3178,6 @@ fn collect_bare_manager_refs(
             range: source_map.expr_range(expr_id).unwrap_or(TextRange::empty(0.into())),
         });
     }
-}
-
-fn field_callee_to_edge(
-    body: &Body,
-    caller: CallerId,
-    field_base: ExprIdx,
-    field: &Name,
-    range: TextRange,
-    local_method_ids: &FxHashMap<NormName, MethodKey>,
-    common_bindings: &crate::common_module_ref::CommonModuleBindings,
-) -> Option<CallEdge> {
-    match body.expr_idx(field_base) {
-        Expr::Path(module_name) => {
-            let module_name_lower = module_name.as_str().fold_lower();
-            if is_this_object(&module_name_lower) {
-                let target = if let Some(&callee_local_id) =
-                    local_method_ids.get(&NormName::intern(field.as_str()))
-                {
-                    CallTarget::Local { callee_local_id }
-                } else {
-                    tracing::debug!(
-                        method_name = field.as_str(),
-                        "Unresolved this-object method call in call graph extraction"
-                    );
-                    CallTarget::ThisObjectMethod { method_name: field.clone() }
-                };
-                Some(CallEdge { caller, target, kind: EdgeKind::DirectLocal, range })
-            } else {
-                // A receiver bound to `ОбщегоНазначения.ОбщийМодуль("Имя")` is the named
-                // common module, not the (meaningless) variable name it is held in.
-                let resolved_module = common_bindings.resolve(field_base).unwrap_or(module_name);
-                Some(CallEdge {
-                    caller,
-                    target: CallTarget::QualifiedModule {
-                        module_name: resolved_module.clone(),
-                        method_name: field.clone(),
-                    },
-                    kind: EdgeKind::DirectQualifiedModule,
-                    range,
-                })
-            }
-        }
-        Expr::Field { base: inner_base, field: inner_field } => {
-            let inner = body.expr_idx(*inner_base);
-            // `[получатель.]Движения.<Регистр>.<метод>()` — a document movement write/read.
-            // The `Движения` collection is reached either bare (implicit `ЭтотОбъект`) or
-            // through a receiver (`Об.Движения`, `ЭтотОбъект.Движения`); either way the
-            // register name is `inner_field`. Its metadata type is resolved from config later.
-            if is_register_records(inner) {
-                return Some(CallEdge {
-                    caller,
-                    target: CallTarget::RegisterMovement { register_name: inner_field.clone() },
-                    kind: EdgeKind::RegisterMovement,
-                    range,
-                });
-            }
-            if let Expr::Path(mdo_type_name) = inner {
-                let target =
-                    if let Some(manager_type) = ManagerType::from_name(mdo_type_name.as_str()) {
-                        CallTarget::ManagerAccess {
-                            manager_type,
-                            object_name: inner_field.clone(),
-                            method_name: Some(field.clone()),
-                            collection_name: None,
-                        }
-                    } else {
-                        CallTarget::Unresolved
-                    };
-                Some(CallEdge { caller, target, kind: EdgeKind::DirectQualifiedModule, range })
-            } else {
-                None
-            }
-        }
-        Expr::Index { base, index } => {
-            // `[получатель.]Движения[<имя>].<метод>()` — a document movement touch addressed by
-            // a dynamic index rather than a literal path segment. Same relation as the literal
-            // `Движения.<Регистр>.<метод>()` (the register's metadata type is resolved later), so
-            // it reuses `RegisterMovement`. Only a locally-literal index resolves: a string
-            // literal register name or a `Метаданные.<РегистрыКоллекция>.<X>.Имя` chain. A
-            // variable index needs value flow and is left to a later tier.
-            if is_register_records(body.expr_idx(*base)) {
-                if let Some(register_name) = extract_literal_register_name(body, *index) {
-                    return Some(CallEdge {
-                        caller,
-                        target: CallTarget::RegisterMovement { register_name },
-                        kind: EdgeKind::RegisterMovement,
-                        range,
-                    });
-                }
-            }
-            None
-        }
-        _ => None,
-    }
-}
-
-/// Extract a locally-literal register name from a `Движения[<expr>]` index: a string literal
-/// (`Движения["ТоварыНаСкладах"]`) or a `Метаданные.<РегистрыКоллекция>.<X>.Имя` chain
-/// (`Движения[Метаданные.РегистрыНакопления.СебестоимостьТоваров.Имя]`). Any other expression —
-/// notably a variable — yields `None`; resolving it needs value flow (a later tier).
-fn extract_literal_register_name(body: &Body, idx: ExprIdx) -> Option<Name> {
-    match body.expr_idx(idx) {
-        Expr::Literal(Literal::String(s)) => Some(Name::new(s)),
-        Expr::Field { base, field } if is_name_property(field) => {
-            let Expr::Field { base: coll_base, field: register_name } = body.expr_idx(*base) else {
-                return None;
-            };
-            let Expr::Field { base: meta_base, field: collection } = body.expr_idx(*coll_base)
-            else {
-                return None;
-            };
-            let is_register_collection =
-                ManagerType::from_name(collection.as_str()).is_some_and(ManagerType::is_register);
-            (is_register_collection && is_metadata_root(body.expr_idx(*meta_base)))
-                .then(|| register_name.clone())
-        }
-        _ => None,
-    }
-}
-
-fn is_name_property(field: &Name) -> bool {
-    let lower = field.as_str().fold_lower();
-    lower == "имя" || lower == "name"
-}
-
-fn is_metadata_root(expr: &Expr) -> bool {
-    matches!(expr, Expr::Path(name) if {
-        let lower = name.as_str().fold_lower();
-        lower == "метаданные" || lower == "metadata"
-    })
 }
 
 fn extract_string_literal(body: &Body, idx: ExprIdx) -> Option<String> {

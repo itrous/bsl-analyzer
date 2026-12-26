@@ -472,6 +472,10 @@ impl DiagnosticsResident {
         self.db.analysis()
     }
 
+    pub(super) fn disk_missing_counter(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
+        base_db::SourceDatabase::disk_missing_counter(self.db.analysis().database())
+    }
+
     /// Run `f` while `file_id` reads as `text`, and put the file back afterwards.
     ///
     /// The text is an in-memory overlay on the master handle: nothing touches the disk,
@@ -521,6 +525,11 @@ impl DiagnosticsResident {
     #[cfg(test)]
     pub(crate) fn db(&self) -> &RootDatabaseImpl {
         &self.db
+    }
+
+    #[cfg(test)]
+    pub(crate) fn db_mut(&mut self) -> &mut RootDatabaseImpl {
+        &mut self.db
     }
 
     /// Every served file, with the absolute path it was indexed under.
@@ -896,6 +905,16 @@ impl DiagnosticsResident {
         files: &[FileId],
         job: impl Fn(&Analysis, FileId) -> T,
     ) -> Vec<T> {
+        self.walk_files_in_chunks_with_probe(cancel, files, job, |_| {})
+    }
+
+    fn walk_files_in_chunks_with_probe<T>(
+        &mut self,
+        cancel: &RequestCancel,
+        files: &[FileId],
+        job: impl Fn(&Analysis, FileId) -> T,
+        mut before_trim: impl FnMut(&mut RootDatabaseImpl),
+    ) -> Vec<T> {
         let weighed: Vec<(FileId, u64)> = {
             let path_of: HashMap<FileId, &str> =
                 self.by_path.iter().map(|(path, id)| (*id, path.as_str())).collect();
@@ -919,6 +938,7 @@ impl DiagnosticsResident {
                     out.push(job(analysis, *file_id));
                 }
             });
+            before_trim(&mut self.db);
             self.trim_between_chunks();
             if multi_chunk {
                 profile::purge_allocator();
@@ -1602,11 +1622,16 @@ const SWEEP_THREAD_PREFIX: &str = "bsl-diag-fanout-";
 /// Named so a test can tell a dedicated worker from a shared one, and so a stack in a
 /// report names the pool that owns the frame. Sized BELOW the core count: the sweep is a
 /// batch job and must leave a core for the interactive requests it runs beside.
+/// Stack reservation for diagnostics fan-out workers; virtual headroom so deep AST/type
+/// walks on a workspace sweep do not abort on the default 2 MiB stack (#1174).
+const SWEEP_STACK_BYTES: usize = 16 * 1024 * 1024;
+
 fn build_sweep_pool() -> rayon::ThreadPool {
     let threads =
         std::thread::available_parallelism().map(|n| n.get().saturating_sub(1).max(1)).unwrap_or(1);
     rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
+        .stack_size(SWEEP_STACK_BYTES)
         .thread_name(|i| format!("{SWEEP_THREAD_PREFIX}{i}"))
         .build()
         .expect("a rayon pool with an explicit thread count")
@@ -2618,9 +2643,9 @@ mod tests {
         // The memo of one file's share of the fold, kept for the files that bind a handler.
         const FILE_BINDINGS: &str = "[hir_def::call_graph::ForeignHandlerBinding]";
         let file_shares = |state: &DiagnosticsState| {
-            let shares = state.read(|resident, _| {
+            let shares = state.read_mut(|resident, _| {
                 resident
-                    .db()
+                    .db_mut()
                     .memory_report()
                     .into_iter()
                     .filter(|(name, ..)| name.contains(FILE_BINDINGS))
@@ -4163,9 +4188,9 @@ mod trim_tests {
 
     /// Live memos of the ingredient whose output type name contains `output`: salsa
     /// names an ingredient's row by its output type, not by the query.
-    fn memos(resident: &DiagnosticsResident, output: &str) -> usize {
+    fn memos(resident: &mut DiagnosticsResident, output: &str) -> usize {
         resident
-            .db()
+            .db_mut()
             .memory_report()
             .into_iter()
             .filter(|(name, ..)| name.contains(output))
@@ -4175,13 +4200,12 @@ mod trim_tests {
 
     /// Heap bytes the resident's syntax trees hold. Eviction drops a memo's value and
     /// keeps its slot, so the live count never moves; the trees' heap does.
-    fn syntax_tree_bytes(resident: &DiagnosticsResident) -> usize {
-        heap_bytes(resident.db(), "syntax::Parse<")
+    fn syntax_tree_bytes(resident: &mut DiagnosticsResident) -> usize {
+        heap_bytes(resident.db_mut(), "syntax::Parse<")
     }
 
-    /// Heap bytes the memos of the ingredient named by `output` hold, read through any
-    /// handle: a clone shares the storage the report walks.
-    fn heap_bytes(db: &ide::RootDatabaseImpl, output: &str) -> usize {
+    /// Heap bytes the memos of the ingredient named by `output` hold.
+    fn heap_bytes(db: &mut ide::RootDatabaseImpl, output: &str) -> usize {
         db.memory_report()
             .into_iter()
             .filter(|(name, ..)| name.contains(output))
@@ -4219,10 +4243,9 @@ mod trim_tests {
                 file_id.map(|file_id| analysis.diagnostics(file_id, &config).len())
             });
         }
-        let before =
-            ready(state.read(|resident, _| {
-                (memos(resident, "syntax::Parse<"), syntax_tree_bytes(resident))
-            }));
+        let before = ready(state.read_mut(|resident, _| {
+            (memos(resident, "syntax::Parse<"), syntax_tree_bytes(resident))
+        }));
         assert_eq!(before.0, MODULES, "the control: every module was parsed");
         assert!(before.1 > 0, "the control: the trees hold heap");
 
@@ -4251,10 +4274,9 @@ mod trim_tests {
         workspace_with_modules(dir.path());
         let state = ready_state(dir.path());
 
-        let before =
-            ready(state.read(|resident, _| {
-                (memos(resident, "ItemTree>"), memos(resident, "FileNameUsage>"))
-            }));
+        let before = ready(state.read_mut(|resident, _| {
+            (memos(resident, "ItemTree>"), memos(resident, "FileNameUsage>"))
+        }));
         assert_eq!(before, (0, 0), "the control: a fresh resident holds neither index");
 
         let after = ready(state.read_mut(|resident, _| {
@@ -4283,10 +4305,9 @@ mod trim_tests {
         workspace_with_modules(dir.path());
         let state = joined_state(dir.path());
 
-        let before =
-            ready(state.read(|resident, _| {
-                (memos(resident, "ItemTree>"), memos(resident, "FileNameUsage>"))
-            }));
+        let before = ready(state.read_mut(|resident, _| {
+            (memos(resident, "ItemTree>"), memos(resident, "FileNameUsage>"))
+        }));
         assert_eq!(before, (0, 0), "the control: a fresh resident holds neither index");
 
         let after = ready(state.read_mut(|resident, _| {
@@ -4320,7 +4341,7 @@ mod trim_tests {
 
         // The control: one unchunked warm-up inside one read holds every tree.
         let state = joined_state(dir.path());
-        let (all, bytes_all) = ready(state.read(|resident, _| {
+        let (all, bytes_all) = ready(state.read_mut(|resident, _| {
             let all = module_ids(resident, dir.path(), WIDE);
             resident.analysis().warm_module_members(&all);
             (memos(resident, "syntax::Parse<"), syntax_tree_bytes(resident))
@@ -4468,13 +4489,13 @@ mod trim_tests {
         }))
     }
 
-    /// The chunked walk's three steps on one resident, with `sample` taken on the walk's
-    /// own handle after every file.
+    /// The chunked walk's three steps on one resident, with `sample` taken right after
+    /// each chunk's handle drops and before the inter-chunk trim.
     fn chunked_walk<T>(
         resident: &mut DiagnosticsResident,
         cancel: &RequestCancel,
         request: &ide::ReferencesRequest,
-        sample: impl Fn(&ide::RootDatabaseImpl) -> T,
+        mut sample: impl FnMut(&mut ide::RootDatabaseImpl) -> T,
     ) -> (ide::ReferencesResult, Vec<T>) {
         let ide::Anchored::Walk(walk) = resident.with_request_handle(cancel, |_, analysis| {
             ide::anchor_references(analysis.database(), request, &[])
@@ -4482,11 +4503,15 @@ mod trim_tests {
             panic!("the declared name anchors a walk");
         };
         let scanned = walk.scanned().to_vec();
-        let walked = resident.walk_files_in_chunks(cancel, &scanned, |analysis, file_id| {
-            let db = analysis.database();
-            (ide::walk_reference_file(db, file_id, walk.symbol(), request), sample(db))
-        });
-        let (per_file, samples): (Vec<_>, Vec<T>) = walked.into_iter().unzip();
+        let mut samples = Vec::new();
+        let per_file = resident.walk_files_in_chunks_with_probe(
+            cancel,
+            &scanned,
+            |analysis, file_id| {
+                ide::walk_reference_file(analysis.database(), file_id, walk.symbol(), request)
+            },
+            |db| samples.push(sample(db)),
+        );
         let result = resident.with_request_handle(cancel, |_, analysis| {
             ide::finish_references(
                 analysis.database(),
@@ -4499,9 +4524,9 @@ mod trim_tests {
 
     /// Inside the chunked walk, never more than the interactive window plus one chunk of
     /// syntax trees is held, and the trim comes once per chunk, not oftener. Sampled
-    /// INSIDE the walk, after every file: the walk trims after its last chunk too, and a
-    /// reading taken after it could not tell a trim between chunks from one trim at the
-    /// end — or from one chunk.
+    /// at the end of every chunk before its trim: the walk trims after its last chunk
+    /// too, and a reading taken after it could not tell a trim between chunks from one
+    /// trim at the end — or from one chunk.
     #[test]
     #[cfg_attr(
         windows,
@@ -4519,11 +4544,11 @@ mod trim_tests {
         // The control: the serial walk inside one read holds every tree until the read
         // ends.
         let state = joined_state(dir.path());
-        let (scanned, parse_all) = ready(state.read(|resident, _| {
+        let (scanned, parse_all) = ready(state.read_mut(|resident, _| {
             let result = resident.analysis().attached(|analysis| {
                 ide::find_references_by_name(analysis.database(), &request, &[])
             });
-            (result.files_scanned, heap_bytes(resident.db(), "syntax::Parse<"))
+            (result.files_scanned, heap_bytes(resident.db_mut(), "syntax::Parse<"))
         }));
         assert_eq!(scanned, CANDIDATES, "the control: every caller and the declaration");
         assert!(parse_all > 0, "the control: the trees hold heap");
@@ -4539,7 +4564,7 @@ mod trim_tests {
             chunked_walk(resident, &cancel, &request, |db| heap_bytes(db, "syntax::Parse<"))
         }));
         assert_eq!(result.files_scanned, CANDIDATES);
-        assert_eq!(samples.len(), CANDIDATES, "one sample per file entered");
+        assert_eq!(samples.len(), CANDIDATES.div_ceil(CHUNK), "one pre-trim sample per chunk");
         let parse_peak = samples.iter().copied().max().unwrap();
         // The modules are alike, so the memos weigh alike: the peak stands at the end
         // of a chunk, when the window kept by the previous trim and the whole chunk are
@@ -4554,7 +4579,7 @@ mod trim_tests {
         // the request pays for them again. The peak alone cannot tell them apart — it
         // stands at the end of the first chunk, before any trim — but the end of the
         // second chunk holds the window the first trim kept plus that whole chunk.
-        let after_two_chunks = samples[2 * CHUNK - 1];
+        let after_two_chunks = samples[1];
         assert!(
             after_two_chunks >= parse_all * (PARSE_WINDOW + CHUNK - CHUNK / 10) / CANDIDATES,
             "the walk trims once per sweep chunk, on the interactive caps: \
@@ -4703,9 +4728,9 @@ mod trim_tests {
         let state = joined_state(dir.path());
         let (inferred, inference_all, inference_kept) = ready(state.read_mut(|resident, _| {
             let inferred = infer_all(resident);
-            let inference_all = heap_bytes(resident.db(), INFERENCE);
+            let inference_all = heap_bytes(resident.db_mut(), INFERENCE);
             resident.trim_between_chunks();
-            (inferred, inference_all, heap_bytes(resident.db(), INFERENCE))
+            (inferred, inference_all, heap_bytes(resident.db_mut(), INFERENCE))
         }));
         assert_eq!(inferred, METHODS, "the control: every method of the stand is inferred");
         assert!(inference_all > 0, "the control: the inference holds heap");
@@ -4718,11 +4743,11 @@ mod trim_tests {
         let (inference_swept, inference_again) = ready(state.read_mut(|resident, _| {
             infer_all(resident);
             resident.trim_swept();
-            let inference_swept = heap_bytes(resident.db(), INFERENCE);
+            let inference_swept = heap_bytes(resident.db_mut(), INFERENCE);
 
             infer_all(resident);
             resident.trim_between_chunks();
-            (inference_swept, heap_bytes(resident.db(), INFERENCE))
+            (inference_swept, heap_bytes(resident.db_mut(), INFERENCE))
         }));
         // The methods are alike, so their inference weighs alike — within one of slack.
         assert!(
@@ -4814,7 +4839,7 @@ mod trim_tests {
         let state = joined_state(dir.path());
         let params = callers_params();
 
-        let before = ready(state.read(|resident, _| memos(resident, "syntax::Parse<")));
+        let before = ready(state.read_mut(|resident, _| memos(resident, "syntax::Parse<")));
         let cancelled = RequestCancel::default();
         cancelled.cancel_all();
         let unwound = salsa::Cancelled::catch(AssertUnwindSafe(|| {
@@ -4827,7 +4852,7 @@ mod trim_tests {
             matches!(unwound, Err(salsa::Cancelled::Local)),
             "a pre-cancelled call unwinds with the request's own cancellation"
         );
-        let after = ready(state.read(|resident, _| memos(resident, "syntax::Parse<")));
+        let after = ready(state.read_mut(|resident, _| memos(resident, "syntax::Parse<")));
         assert_eq!(after, before, "a pre-cancelled walk memoises no syntax tree");
 
         let answer = ready(state.read_mut(|resident, _| {

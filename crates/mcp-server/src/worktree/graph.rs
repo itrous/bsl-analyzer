@@ -1150,7 +1150,8 @@ EndProcedure";
             )
             .unwrap();
             conn.execute(
-                "INSERT INTO nodes VALUES (?1,'method',?2,?2,NULL,?3,?4,10,?5,0,?6,NULL,1,1)",
+                "INSERT INTO nodes (id, kind, name, qualified, module, file_root_id, file_path, name_offset, sig_end, src_start, src_end, dispatch, is_export, addressable) \
+                 VALUES (?1,'method',?2,?2,NULL,?3,?4,10,?5,0,?6,NULL,1,1)",
                 rusqlite::params![
                     id,
                     name,

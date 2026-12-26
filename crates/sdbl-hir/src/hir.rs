@@ -345,6 +345,12 @@ fn collect_expr_objects(expr: &ExprHir, out: &mut Vec<(MdoType, String)>) {
         ExprHir::UnaryOp { expr: inner, .. } | ExprHir::IsNull { expr: inner, .. } => {
             collect_expr_objects(inner, out)
         }
+        ExprHir::Refs { expr: inner, target, .. } => {
+            if let Some(target) = target {
+                out.push((target.mdo_type, target.name.clone()));
+            }
+            collect_expr_objects(inner, out);
+        }
         ExprHir::Case { operand, when_clauses, else_expr, .. } => {
             if let Some(op) = operand {
                 collect_expr_objects(op, out);
@@ -500,7 +506,9 @@ fn walk_level_expr<'a>(
                 walk_level_expr(esc, cols, subqueries);
             }
         }
-        ExprHir::IsNull { expr: inner, .. } => walk_level_expr(inner, cols, subqueries),
+        ExprHir::IsNull { expr: inner, .. } | ExprHir::Refs { expr: inner, .. } => {
+            walk_level_expr(inner, cols, subqueries)
+        }
         ExprHir::Tuple { elements, .. } => {
             for elem in elements {
                 walk_level_expr(elem, cols, subqueries);
@@ -560,7 +568,9 @@ fn collect_expr_tables<'a>(expr: &'a ExprHir, out: &mut Vec<&'a ResolvedTable>) 
                 collect_expr_tables(esc, out);
             }
         }
-        ExprHir::IsNull { expr: inner, .. } => collect_expr_tables(inner, out),
+        ExprHir::IsNull { expr: inner, .. } | ExprHir::Refs { expr: inner, .. } => {
+            collect_expr_tables(inner, out)
+        }
         ExprHir::Tuple { elements, .. } => {
             for elem in elements {
                 collect_expr_tables(elem, out);
@@ -1050,6 +1060,13 @@ pub enum ExprHir {
         range: TextRange,
     },
 
+    Refs {
+        expr: Box<ExprHir>,
+        target: Option<MdoRef>,
+        ty: SdblType,
+        range: TextRange,
+    },
+
     Tuple {
         elements: Vec<ExprHir>,
         range: TextRange,
@@ -1075,6 +1092,7 @@ impl ExprHir {
             Self::Between { ty, .. } => ty,
             Self::Like { ty, .. } => ty,
             Self::IsNull { ty, .. } => ty,
+            Self::Refs { ty, .. } => ty,
             Self::Tuple { .. } => &SdblType::Unknown,
             Self::Missing { .. } => &SdblType::Error,
         }
@@ -1094,7 +1112,8 @@ impl ExprHir {
             | Self::In { ty, .. }
             | Self::Between { ty, .. }
             | Self::Like { ty, .. }
-            | Self::IsNull { ty, .. } => *ty = new_ty,
+            | Self::IsNull { ty, .. }
+            | Self::Refs { ty, .. } => *ty = new_ty,
             Self::Tuple { .. } | Self::Missing { .. } => {}
         }
         self
@@ -1114,6 +1133,7 @@ impl ExprHir {
             Self::Between { range, .. } => *range,
             Self::Like { range, .. } => *range,
             Self::IsNull { range, .. } => *range,
+            Self::Refs { range, .. } => *range,
             Self::Tuple { range, .. } => *range,
             Self::Missing { range } => *range,
         }
@@ -1452,7 +1472,7 @@ impl SdblPackage {
                     Self::collect_expr_diagnostics(esc, diagnostics);
                 }
             }
-            ExprHir::IsNull { expr: inner, .. } => {
+            ExprHir::IsNull { expr: inner, .. } | ExprHir::Refs { expr: inner, .. } => {
                 Self::collect_expr_diagnostics(inner, diagnostics);
             }
             ExprHir::Tuple { elements, .. } => {

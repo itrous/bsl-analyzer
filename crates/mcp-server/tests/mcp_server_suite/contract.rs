@@ -2,7 +2,7 @@
 //! and read it with the standard `resources/list` + `resources/read` calls, without
 //! knowing anything build-specific beforehand.
 
-use mcp_server::{contract, serve_stream, McpProfile, McpServer, SharedState};
+use mcp_server::{contract, serve_stream, McpProfile, McpServer, SharedState, ToolGate};
 use rmcp::model::{CallToolRequestParams, ReadResourceRequestParams, ResourceContents};
 use rmcp::{ServiceError, ServiceExt};
 use serde_json::{json, Map, Value};
@@ -475,6 +475,7 @@ async fn syntax_help_refuses_mixed_missing_and_closed_branch_arguments_with_inva
             "unknown key in reference branch",
             json!({"reference_id": "type::x~digest", "future": true}),
         ),
+        ("unknown key in name branch", json!({"name": "Массив", "type": "Массив"})),
     ] {
         let result = client
             .call_tool(
@@ -531,4 +532,317 @@ async fn reference_tools_need_nothing_the_contract_omits() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reference_tools_enforce_their_declared_required_params() {
     assert_required_params_are_enforced(reference_server(), "reference").await;
+}
+
+const UNKNOWN_CONTRACT_FIELD: &str = "__unknown_contract_field__";
+
+/// Build one base argument map per tool/action (and per input branch for action-less
+/// tools) so the unknown-field gate reaches every serde input struct in a profile.
+fn unknown_field_probes(profile: &Value) -> Vec<(String, Map<String, Value>)> {
+    let mut out = Vec::new();
+    let tools = profile["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .chain(profile.get("opt_in_tools").and_then(Value::as_array).into_iter().flatten());
+    for tool in tools {
+        let name = tool["name"].as_str().unwrap();
+        let types: std::collections::HashMap<&str, &str> = tool["params"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| (p["name"].as_str().unwrap(), p["type"].as_str().unwrap()))
+            .collect();
+        let actions = tool["actions"].as_array().unwrap();
+        if actions.is_empty() {
+            let branches: Vec<(&str, Value)> = match name {
+                "syntax_help" => vec![
+                    ("by_name", json!({"name": "Массив"})),
+                    ("by_reference_id", json!({"reference_id": "type::x~digest"})),
+                ],
+                "symbol_info" => vec![("by_symbol", json!({"symbol": "Массив"}))],
+                "references" => vec![("by_symbol", json!({"symbol": "Массив"}))],
+                "outline" => vec![("default", json!({"path": "x.bsl"}))],
+                "its_help" => vec![("default", json!({"query": "x"}))],
+                "event_log" => vec![("default", json!({}))],
+                "source_pause" => vec![("default", json!({}))],
+                other => panic!(
+                    "action-less tool '{other}' has no probe branch in unknown_field_probes; add one"
+                ),
+            };
+            for (branch, base) in branches {
+                let mut args = base.as_object().unwrap().clone();
+                args.insert(UNKNOWN_CONTRACT_FIELD.into(), json!(1));
+                out.push((format!("{name}/{branch}"), args));
+            }
+            continue;
+        }
+        for action in actions {
+            let action_name = action["name"].as_str().unwrap();
+            let mut args = Map::new();
+            args.insert("action".into(), json!(action_name));
+            for required in action["required"].as_array().unwrap() {
+                let required = required.as_str().unwrap();
+                args.insert(required.into(), dummy_for(types[required]));
+            }
+            for param in tool["params"].as_array().unwrap() {
+                let param_name = param["name"].as_str().unwrap();
+                if param["required"] == json!(true) && param_name != "action" {
+                    args.insert(param_name.into(), dummy_for(types[param_name]));
+                }
+            }
+            args.insert(UNKNOWN_CONTRACT_FIELD.into(), json!(1));
+            out.push((format!("{name}/{action_name}"), args));
+        }
+    }
+    out
+}
+
+/// Every MCP tool and action in a profile must refuse undeclared parameter keys instead of
+/// silently ignoring typos (e.g. `limti=1` or `type=` instead of `type_name=`). Serde runs
+/// before tool dispatch, so this also covers tools behind the readiness gate or out-of-process
+/// transports without touching external state.
+async fn assert_unknown_fields_are_rejected(server: McpServer, profile_key: &str) {
+    let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
+    tokio::spawn(serve_stream(server, server_io));
+    let client = ().serve(client_io).await.expect("session initialized");
+
+    let doc = contract::document();
+    let profile = &doc["mcp"]["profiles"][profile_key];
+    let probes = unknown_field_probes(profile);
+    assert!(!probes.is_empty(), "no unknown-field probes built for profile {profile_key}");
+
+    let listed: std::collections::BTreeSet<String> = client
+        .list_tools(Default::default())
+        .await
+        .expect("tools/list")
+        .tools
+        .into_iter()
+        .map(|t| t.name.to_string())
+        .collect();
+    let probed: std::collections::BTreeSet<String> =
+        probes.iter().map(|(label, _)| label.split('/').next().unwrap().to_string()).collect();
+    for tool_name in &listed {
+        assert!(
+            probed.contains(tool_name),
+            "listed tool '{tool_name}' in profile '{profile_key}' was not covered by unknown-field gate"
+        );
+    }
+
+    for (label, arguments) in probes {
+        let tool_name = label.split('/').next().unwrap();
+        let call = client
+            .call_tool(CallToolRequestParams::new(tool_name.to_owned()).with_arguments(arguments));
+        let rejection = match call.await {
+            Err(ServiceError::McpError(err)) => {
+                assert_eq!(err.code.0, -32602, "{label}: expected -32602, got {err}");
+                err.message.to_string()
+            }
+            Err(other) => panic!("{label}: unexpected transport error {other:?}"),
+            Ok(result) => {
+                assert_eq!(
+                    result.is_error,
+                    Some(true),
+                    "{label} silently accepted unknown field '{UNKNOWN_CONTRACT_FIELD}'"
+                );
+                result
+                    .content
+                    .iter()
+                    .filter_map(|block| block.as_text())
+                    .map(|text| text.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+        };
+        assert!(
+            rejection.contains("unknown field") && rejection.contains(UNKNOWN_CONTRACT_FIELD),
+            "{label} rejected call for another reason instead of unknown field: {rejection}"
+        );
+    }
+
+    client.cancel().await.expect("session closed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workspace_tools_reject_unknown_fields() {
+    let ws = stdx::test_temp::tempdir().unwrap();
+    let state = SharedState::workspace(ws.path().to_path_buf()).expect("valid workspace project");
+    let server = McpServer::with_gate(
+        McpProfile::Workspace,
+        state,
+        &ToolGate::for_launch(McpProfile::Workspace, &["references".to_owned()]),
+    );
+    assert_unknown_fields_are_rejected(server, "workspace").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reference_tools_reject_unknown_fields() {
+    assert_unknown_fields_are_rejected(catalog_server(McpProfile::Reference), "reference").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lite_tools_reject_unknown_fields() {
+    assert_unknown_fields_are_rejected(catalog_server(McpProfile::Lite), "lite").await;
+}
+
+/// Enum and filter parameters across `graph`, `symbol_info`, and `diagnostics` must refuse
+/// unrecognized values with JSON-RPC `-32602` instead of silently returning empty results.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn enum_filter_typos_are_rejected_with_invalid_params() {
+    let ws = stdx::test_temp::tempdir().unwrap();
+    let module_dir = ws.path().join("CommonModules/Модуль/Ext");
+    std::fs::create_dir_all(&module_dir).unwrap();
+    std::fs::write(ws.path().join("bsl-analyzer.toml"), "[source]\nroot = \".\"\n").unwrap();
+    std::fs::write(
+        module_dir.join("Module.bsl"),
+        "&НаСервере\nФункция П() Экспорт\n    Возврат 1;\nКонецФункции\n",
+    )
+    .unwrap();
+
+    let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
+    tokio::spawn(serve_stream(workspace_server(&ws), server_io));
+    let client = ().serve(client_io).await.expect("session initialized");
+
+    // Wait for the tiny 1-file graph to finish building so `graph` reaches parameter validation.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let resp = client
+            .call_tool(
+                CallToolRequestParams::new("graph")
+                    .with_arguments(Map::from_iter([("action".to_owned(), json!("overview"))])),
+            )
+            .await
+            .expect("graph overview call");
+        let is_loading = resp
+            .structured_content
+            .as_ref()
+            .is_some_and(|v| v.get("status") == Some(&json!("loading")));
+        if !is_loading {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "1-file graph did not become ready within 30s"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    let cases: &[(&str, &str, Value, &str)] = &[
+        (
+            "graph/callers provenance typo",
+            "graph",
+            json!({"action": "callers", "id": "m", "provenance": ["resolvd"]}),
+            "provenance",
+        ),
+        (
+            "graph/callers edge_kinds typo",
+            "graph",
+            json!({"action": "callers", "id": "m", "edge_kinds": ["cal"]}),
+            "edge_kind",
+        ),
+        (
+            "graph/callers detail typo",
+            "graph",
+            json!({"action": "callers", "id": "m", "detail": "verbose"}),
+            "detail",
+        ),
+        (
+            "graph/neighbors dir typo",
+            "graph",
+            json!({"action": "neighbors", "id": "m", "dir": "sideways"}),
+            "dir",
+        ),
+        (
+            "symbol_info include typo",
+            "symbol_info",
+            json!({"symbol": "Массив", "include": ["signature"]}),
+            "include",
+        ),
+        (
+            "symbol_info locale typo",
+            "symbol_info",
+            json!({"symbol": "Массив", "locale": "de"}),
+            "locale",
+        ),
+        (
+            "diagnostics/file codes typo",
+            "diagnostics",
+            json!({"action": "file", "path": "CommonModules/Модуль/Ext/Module.bsl", "codes": ["SelfAsign"]}),
+            "SelfAsign",
+        ),
+        (
+            "diagnostics/file min_severity typo",
+            "diagnostics",
+            json!({"action": "file", "path": "CommonModules/Модуль/Ext/Module.bsl", "min_severity": "bogus"}),
+            "min_severity",
+        ),
+        (
+            "diagnostics/file detail typo",
+            "diagnostics",
+            json!({"action": "file", "path": "CommonModules/Модуль/Ext/Module.bsl", "detail": "verbose"}),
+            "detail",
+        ),
+        (
+            "diagnostics/snippet codes typo",
+            "diagnostics",
+            json!({"action": "snippet", "code": "А = 1;", "codes": ["SelfAsign"]}),
+            "SelfAsign",
+        ),
+        (
+            "diagnostics/snippet min_severity typo",
+            "diagnostics",
+            json!({"action": "snippet", "code": "А = 1;", "min_severity": "bogus"}),
+            "min_severity",
+        ),
+        (
+            "diagnostics/snippet detail typo",
+            "diagnostics",
+            json!({"action": "snippet", "code": "А = 1;", "detail": "verbose"}),
+            "detail",
+        ),
+        (
+            "diagnostics/workspace codes typo",
+            "diagnostics",
+            json!({"action": "workspace", "codes": ["SelfAsign"]}),
+            "SelfAsign",
+        ),
+        (
+            "diagnostics/workspace min_severity typo",
+            "diagnostics",
+            json!({"action": "workspace", "min_severity": "bogus"}),
+            "min_severity",
+        ),
+    ];
+
+    for (label, tool, arguments, expected_fragment) in cases {
+        let result = client
+            .call_tool(
+                CallToolRequestParams::new((*tool).to_owned())
+                    .with_arguments(arguments.as_object().unwrap().clone()),
+            )
+            .await;
+        match result {
+            Err(ServiceError::McpError(err)) => {
+                assert_eq!(err.code.0, -32602, "{label}: expected -32602, got {err}");
+                assert!(
+                    err.message.contains(expected_fragment),
+                    "{label}: expected error mentioning '{expected_fragment}', got '{}'",
+                    err.message
+                );
+            }
+            other => panic!("{label} must be refused with -32602, got {other:?}"),
+        }
+    }
+
+    // Positive control: `diagnostics catalog` keeps its lookup-table `unknown_codes` contract.
+    let catalog = client
+        .call_tool(CallToolRequestParams::new("diagnostics").with_arguments(
+            json!({"action": "catalog", "codes": ["SelfAsign"]}).as_object().unwrap().clone(),
+        ))
+        .await
+        .expect("diagnostics catalog reports unknown_codes rather than failing");
+    let body = catalog.structured_content.expect("catalog structuredContent");
+    assert_eq!(body["unknown_codes"], json!(["SelfAsign"]));
+
+    client.cancel().await.expect("session closed");
 }

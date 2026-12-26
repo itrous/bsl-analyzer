@@ -143,6 +143,12 @@ enum Commands {
         #[arg(long = "ignored-author", alias = "ignored-authors", value_delimiter = ',')]
         ignored_authors: Vec<String>,
 
+        /// Restrict diagnostics to files or directories under the given path(s)
+        /// while keeping the full project configuration and metadata for resolution.
+        /// Repeatable; relative paths resolve against `--source-dir`.
+        #[arg(long = "target", value_name = "PATH")]
+        targets: Vec<PathBuf>,
+
         #[command(flatten)]
         source_set: cli::source_set::SourceSetArgs,
     },
@@ -405,6 +411,7 @@ fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
             only_diagnostic,
             diff_filter,
             ignored_authors,
+            targets,
             source_set,
         }) => analyze(
             source_dir,
@@ -421,6 +428,7 @@ fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
             only_diagnostic,
             diff_filter,
             ignored_authors,
+            targets,
             source_set,
         ),
         Some(Commands::CheckConfig { config, source_set }) => {
@@ -636,6 +644,7 @@ mod contract_surface {
                 quiet (-q) [silent]
                 reporters (-r) [reporter]
                 source-dir (-s) [srcDir, src, project]
+                target
                 workers
                 workspace-dir (-w) [workspaceDir]
               check-config

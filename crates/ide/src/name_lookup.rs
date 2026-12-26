@@ -1180,11 +1180,36 @@ fn from_metadata_listing(db: &RootDatabaseImpl, merge: &Merge<'_>) -> Vec<NameCa
 
         // Objects with no BSL-addressable spelling: found by name and opened by
         // location, but never handed to `symbol_info`, which would refuse them.
+        let metadata_file_set = db
+            .try_source_root_input(ide_db::base_db::METADATA_SOURCE_ROOT)
+            .map(|source| source.root(db));
+        for entry in listing.subsystems(db).iter() {
+            db.unwind_if_revision_cancelled();
+            let qualified = metadata_file_set
+                .as_ref()
+                .and_then(|sr| sr.file_set().path_for_file(&entry.main))
+                .and_then(|vfs_path| {
+                    bsl_metadata::subsystem_address_from_path(
+                        std::path::Path::new(root.as_ref()),
+                        vfs_path.as_path(),
+                    )
+                });
+            let display = qualified.as_deref().unwrap_or(&entry.name);
+            let Some(tier) = merge.best_tier(&[display, &entry.name]) else { continue };
+            out.push(
+                NameCandidate::new(
+                    display,
+                    NameCategory::MetadataObject,
+                    tier,
+                    ProviderId::MetadataListing,
+                )
+                .with_place(NamePlace::whole_file(entry.main)),
+            );
+        }
         for (name, file_id) in listing
             .roles(db)
             .iter()
             .map(|e| (&e.name, e.main))
-            .chain(listing.subsystems(db).iter().map(|e| (&e.name, e.main)))
             .chain(listing.event_subscriptions(db).iter().map(|e| (&e.name, e.main)))
             .chain(listing.scheduled_jobs(db).iter().map(|e| (&e.name, e.main)))
             .chain(listing.defined_types(db).iter().map(|e| (&e.name, e.main)))

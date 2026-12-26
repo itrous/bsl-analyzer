@@ -44,6 +44,7 @@ fn container(object_type: &str, object_name: Option<&str>, form: bool) -> Result
     ))
 }
 
+#[cfg(test)]
 pub fn form_from_db(
     db: &ide::RootDatabaseImpl,
     root_id: Option<&str>,
@@ -51,12 +52,36 @@ pub fn form_from_db(
     object_name: Option<&str>,
     form_name: Option<&str>,
 ) -> Result<CallToolResult, McpError> {
-    let roots = db.inspection_roots(root_id).map_err(|e| McpError::invalid_params(e, None))?;
+    form_from_db_in(db, None, root_id, None, object_type, object_name, form_name)
+}
+
+pub(crate) fn form_from_db_in(
+    db: &ide::RootDatabaseImpl,
+    workspace_roots: Option<&bsl_search::WorkspaceRoots>,
+    root_id: Option<&str>,
+    exact_path: Option<&std::path::Path>,
+    object_type: &str,
+    object_name: Option<&str>,
+    form_name: Option<&str>,
+) -> Result<CallToolResult, McpError> {
+    let roots = disk_probe::resolve_inspection_roots_for_owner(
+        db,
+        workspace_roots,
+        root_id,
+        exact_path,
+        object_type,
+        object_name,
+    )?;
     let container = container(object_type, object_name, true)?;
     let Some(name) = form_name else {
-        return Ok(listing(db, &roots, &container, "forms"));
+        return listing_for_owner(db, &roots, &container, "forms", object_type, object_name);
     };
     let name = segment(name)?;
+    let fallback_root_id = root_id
+        .map(str::to_owned)
+        .or_else(|| (roots.len() == 1).then(|| roots[0].0.clone()))
+        .unwrap_or_default();
+    let origin_suffix = format!(":{container}/{name}");
     let composition = db
         .metadata_inspect_form(roots, &container, name)
         .map_err(|error| McpError::internal_error(error, None))?;
@@ -74,12 +99,31 @@ pub fn form_from_db(
                 None,
             ));
         }
+        let reason_root_id = root_id
+            .map(str::to_owned)
+            .or_else(|| {
+                composition
+                    .inspection_reasons()
+                    .last()
+                    .and_then(|(_, origin, _)| origin.strip_suffix(&origin_suffix))
+                    .map(str::to_owned)
+            })
+            .unwrap_or(fallback_root_id);
         return Ok(card(
             format!("# Форма: {name}\n\nСодержимое недоступно."),
-            json!({"name":name,"form":null,"root_id":root_id.unwrap_or("")}),
+            json!({"name":name,"form":null,"root_id":reason_root_id}),
             reasons,
         ));
     };
+    let effective_root_id = root_id
+        .map(str::to_owned)
+        .or_else(|| {
+            view.origins
+                .last()
+                .and_then(|origin| origin.strip_suffix(&origin_suffix))
+                .map(str::to_owned)
+        })
+        .unwrap_or(fallback_root_id);
     if view.parameters.is_none() {
         reasons.push(json!({"code":"form_parameters_unread","path":"/object/form/parameters"}));
     }
@@ -191,17 +235,19 @@ pub fn form_from_db(
     }
     Ok(card(
         text,
-        json!({"name":name,"identity":identity,"form":view,"root_id":root_id.unwrap_or("")}),
+        json!({"name":name,"identity":identity,"form":view,"root_id":effective_root_id}),
         reasons,
     ))
 }
 
-fn listing(
+fn listing_for_owner(
     db: &ide::RootDatabaseImpl,
     roots: &[(String, std::path::PathBuf)],
     container: &str,
     category: &str,
-) -> CallToolResult {
+    object_type: &str,
+    object_name: Option<&str>,
+) -> Result<CallToolResult, McpError> {
     let mut objects = Vec::new();
     let mut reasons = Vec::new();
     let mut text = format!("# {category}\n\n");
@@ -215,9 +261,24 @@ fn listing(
             reasons.push(json!({"code":code,"origin":format!("{label}:{container}")}));
         }
     }
-    card(text, json!({"name":category,"items":objects}), reasons)
+    if objects.is_empty() && reasons.is_empty() {
+        if let Some(owner) = object_name {
+            if disk_probe::owner_exists_in_roots(db, roots, object_type, owner, container)
+                == Some(false)
+            {
+                return Err(McpError::invalid_params(
+                    format!(
+                        "Объект {object_type}.{owner} не найден в выбранной области метаданных"
+                    ),
+                    None,
+                ));
+            }
+        }
+    }
+    Ok(card(text, json!({"name":category,"items":objects}), reasons))
 }
 
+#[cfg(test)]
 pub fn template_from_db(
     db: &ide::RootDatabaseImpl,
     root_id: Option<&str>,
@@ -225,10 +286,29 @@ pub fn template_from_db(
     object_name: Option<&str>,
     template_name: Option<&str>,
 ) -> Result<CallToolResult, McpError> {
-    let roots = db.inspection_roots(root_id).map_err(|e| McpError::invalid_params(e, None))?;
+    template_from_db_in(db, None, root_id, None, object_type, object_name, template_name)
+}
+
+pub(crate) fn template_from_db_in(
+    db: &ide::RootDatabaseImpl,
+    workspace_roots: Option<&bsl_search::WorkspaceRoots>,
+    root_id: Option<&str>,
+    exact_path: Option<&std::path::Path>,
+    object_type: &str,
+    object_name: Option<&str>,
+    template_name: Option<&str>,
+) -> Result<CallToolResult, McpError> {
+    let roots = disk_probe::resolve_inspection_roots_for_owner(
+        db,
+        workspace_roots,
+        root_id,
+        exact_path,
+        object_type,
+        object_name,
+    )?;
     let container = container(object_type, object_name, false)?;
     let Some(name) = template_name else {
-        return Ok(listing(db, &roots, &container, "templates"));
+        return listing_for_owner(db, &roots, &container, "templates", object_type, object_name);
     };
     let name = segment(name)?;
     type TemplateCard = (String, Value, Vec<Value>);
@@ -442,13 +522,24 @@ pub fn template_from_db(
     ))
 }
 
+#[cfg(test)]
 pub fn role_from_db(
     db: &ide::RootDatabaseImpl,
     root_id: Option<&str>,
     name: &str,
 ) -> Result<CallToolResult, McpError> {
+    role_from_db_in(db, None, root_id, None, name)
+}
+
+pub(crate) fn role_from_db_in(
+    db: &ide::RootDatabaseImpl,
+    workspace_roots: Option<&bsl_search::WorkspaceRoots>,
+    root_id: Option<&str>,
+    exact_path: Option<&std::path::Path>,
+    name: &str,
+) -> Result<CallToolResult, McpError> {
     segment(name)?;
-    let roots = db.inspection_roots(root_id).map_err(|e| McpError::invalid_params(e, None))?;
+    let roots = disk_probe::resolve_inspection_roots(db, workspace_roots, root_id, exact_path)?;
     let selected =
         roots.last().ok_or_else(|| McpError::invalid_params("No metadata roots", None))?;
     let (label, root) = selected;
@@ -478,6 +569,8 @@ pub fn role_from_db(
             None,
         ));
     }
+    // The lookup ignores case, so the request's spelling is not a fact about the role.
+    let name = if identity.name.is_empty() { name } else { identity.name.as_str() };
     let origin = format!("{label}:Roles/{name}");
     let mut reasons = Vec::new();
     let rights_text = db
@@ -1768,6 +1861,42 @@ mod tests {
         assert!(bounded["object"].is_null());
         assert_eq!(bounded["completeness"]["reasons"][0]["code"], "output_budget");
     }
+
+    #[test]
+    fn source_role_is_named_as_the_configuration_spells_it() {
+        let identity = descriptor("Role", "Товары", "10000000-0000-0000-0000-000000000021", "");
+        let edt_role = r#"<mdclass:Role xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="10000000-0000-0000-0000-000000000021"><name>Товары</name></mdclass:Role>"#;
+        let rights = "<Rights xmlns='http://v8.1c.ru/8.2/roles'><unknownSection/></Rights>";
+        let designer = database(&[
+            ("base/Roles/Товары.xml", &identity),
+            ("base/Roles/Товары/Ext/Rights.xml", rights),
+            ("ext/Roles/Товары.xml", &identity),
+            ("ext/Roles/Товары/Ext/Rights.xml", rights),
+        ]);
+        let edt = database(&[
+            ("base/Roles/Товары/Товары.mdo", edt_role),
+            ("base/Roles/Товары/Rights.rights", rights),
+        ]);
+        for (db, root, origin) in [
+            (&designer, "", ":Roles/Товары"),
+            (&designer, "Extension", "Extension:Roles/Товары"),
+            (&edt, "", ":Roles/Товары"),
+        ] {
+            for requested in ["Товары", "товары", "ТОВАРЫ"] {
+                let result = role_from_db(db, Some(root), requested).unwrap();
+                let text = &result.content[0].as_text().unwrap().text;
+                assert!(text.starts_with("# Роль: Товары\n"), "{requested}: {text}");
+                assert!(text.contains(&format!("Источник: {origin}\n")), "{requested}: {text}");
+                let body = result.structured_content.as_ref().unwrap();
+                assert_eq!(body["object"]["name"], "Товары", "{requested}");
+                assert_eq!(body["object"]["origin"], origin, "{requested}");
+                assert_eq!(body["object"]["rights"]["origin"], origin, "{requested}");
+                assert_eq!(body["completeness"]["reasons"][0]["origin"], origin, "{requested}");
+            }
+            assert!(role_from_db(db, Some(root), "Товар").is_err());
+        }
+    }
+
     #[test]
     fn own_ordinary_form_without_representation_does_not_return_managed_base() {
         let base = descriptor(

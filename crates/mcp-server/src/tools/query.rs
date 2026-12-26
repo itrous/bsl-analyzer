@@ -317,8 +317,13 @@ fn render_validation(
         .diagnostics
         .iter()
         .map(|d| {
-            let line =
-                format!("  [{}] {}:{} {}\n", d.code, d.start_line, d.start_column, d.message);
+            let line = format!(
+                "  [{}] строка {}, позиция {}: {}\n",
+                d.code,
+                d.start_line + 1,
+                d.start_column + 1,
+                d.message
+            );
             (serde_json::to_value(d).unwrap_or(serde_json::Value::Null), line)
         })
         .collect();

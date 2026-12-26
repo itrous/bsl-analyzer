@@ -8505,6 +8505,88 @@ extensions = [
         assert!(qr.edges.iter().all(|e| e.kind == "query_ref"), "edges: {:?}", qr.edges);
     }
 
+    /// A query for the data composition writes an optional join in braces. It reads the joined
+    /// table all the same, so the method has the edges it has without the braces.
+    #[test]
+    fn a_table_joined_in_braces_is_read_like_one_joined_without_them() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
+        write_catalog(root, "Номенклатура", 1);
+        write_catalog_with_attributes(root, "Контрагенты", 2);
+        let query = |joined: &str| {
+            format!(
+                "\"ВЫБРАТЬ Н.Код ИЗ Справочник.Номенклатура КАК Н\n\
+                 |{joined}\""
+            )
+        };
+        let join = "ЛЕВОЕ СОЕДИНЕНИЕ Справочник.Контрагенты КАК К ПО К.ИНН = Н.Код";
+        write_common_module(
+            root,
+            "Альфа",
+            true,
+            &format!(
+                "Функция БезСкобок() Экспорт\nВозврат {};\nКонецФункции\n\
+                 Функция ВСкобках() Экспорт\nВозврат {};\nКонецФункции\n\
+                 Функция Незакрытая(Условие) Экспорт\nВозврат {} + Условие + \"}}\";\nКонецФункции\n\
+                 Функция БезСоединения() Экспорт\nВозврат {};\nКонецФункции\n",
+                query(join),
+                query(&format!("{{{join}}}")),
+                query(&format!("{{{join}")),
+                query(""),
+            ),
+        );
+
+        let out = graph_db_path(root);
+        fs::create_dir_all(out.parent().unwrap()).unwrap();
+        build_whole_graph(
+            root,
+            &out,
+            1,
+            &crate::graph_db::GraphMeta {
+                revision: 1,
+                fingerprint: crate::graph_db::GraphFp::default(),
+                files: 0,
+                built_at: "t".to_string(),
+                publication_id: "test-1".to_owned(),
+            },
+        )
+        .expect("graph database builds");
+        let gdb = GraphDb::open(&out).expect("graph database opens");
+        let reads = |method: &str| {
+            let answer = gdb
+                .neighbors(
+                    &ide::NeighborsParams {
+                        id: &format!("method/common/Альфа/{method}"),
+                        dir: ide::Direction::Out,
+                        depth: 1,
+                        max_nodes: 50,
+                        detail: ide::GraphDetail::Names,
+                        provenance_filter: Vec::new(),
+                        edge_kind_filter: vec!["query_ref".to_owned()],
+                        call_sites: false,
+                        max_call_sites: 0,
+                    },
+                    None,
+                )
+                .unwrap()
+                .unwrap();
+            let mut targets: Vec<_> = answer.edges.into_iter().filter_map(|edge| edge.to).collect();
+            targets.sort();
+            targets
+        };
+
+        let joined = [
+            "attribute/Catalog/Контрагенты/ИНН",
+            "mdo/Catalog/Контрагенты",
+            "mdo/Catalog/Номенклатура",
+        ];
+        assert_eq!(reads("БезСкобок"), joined);
+        assert_eq!(reads("ВСкобках"), joined);
+        assert_eq!(reads("Незакрытая"), joined);
+        assert_eq!(reads("БезСоединения"), ["mdo/Catalog/Номенклатура"]);
+    }
+
     /// `node(detail=bodies)` caps its source output at `max_output_tokens`: a tiny budget
     /// truncates the body and flags `budget_exhausted`, a generous budget leaves it whole.
     /// Every node a tool serves says WHERE it is, or why it cannot — silence would read as
@@ -12010,6 +12092,79 @@ extensions = [
             !unread.iter().any(|e| e.contains("method/common/Сервер/П")),
             "a body behind an unread one must not answer for it, whatever the batching: {unread:?}"
         );
+    }
+
+    #[test]
+    fn incremental_patch_preserves_sibling_root_dynamic_completeness_rows() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
+        let body = "&НаСервере\nПроцедура П(Х, Имя) Экспорт\n    Х.Вызвать();\n    Т = \"ВЫБРАТЬ * ИЗ \" + Имя;\nКонецПроцедуры\n";
+        write_common_module(root, "Сервер", true, body);
+
+        let ext = root.join("cfe/Расш");
+        std::fs::create_dir_all(&ext).unwrap();
+        std::fs::write(ext.join("Configuration.xml"), "<Configuration/>").unwrap();
+        declare_scoped_extension(root, "Расш", "cfe/Расш");
+        write_common_module(&ext, "Сервер", true, body);
+
+        let meta = crate::graph_db::GraphMeta {
+            revision: 1,
+            fingerprint: crate::graph_db::GraphFp::default(),
+            files: 0,
+            built_at: "t".to_string(),
+            publication_id: "test-1".to_owned(),
+        };
+        let db = root.join(".build/graph.db");
+        fs::create_dir_all(db.parent().unwrap()).unwrap();
+        build_whole_graph(root, &db, 4, &meta).expect("build");
+
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let dq_before: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM dynamic_queries WHERE node_id = 'method/common/Сервер/П'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let dc_before: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM dynamic_calls WHERE caller_id = 'method/common/Сервер/П'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            dq_before, 2,
+            "both base and extension roots must keep their dynamic_queries row"
+        );
+        assert_eq!(dc_before, 2, "both base and extension roots must keep their dynamic_calls row");
+        drop(conn);
+
+        // Clear only the base root's body while keeping the signature identical.
+        let base_file = root.join("CommonModules/Сервер/Ext/Module.bsl");
+        fs::write(&base_file, "&НаСервере\nПроцедура П(Х, Имя) Экспорт\nКонецПроцедуры\n").unwrap();
+        let patched = root.join(".build/graph-patched.db");
+        update_bodies_for_test(root, &db, &patched, &[base_file], 4, &meta)
+            .expect("incremental patch");
+
+        let conn = rusqlite::Connection::open(&patched).unwrap();
+        let dq_after: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM dynamic_queries WHERE node_id = 'method/common/Сервер/П'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let dc_after: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM dynamic_calls WHERE caller_id = 'method/common/Сервер/П'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(dq_after, 1, "extension root's dynamic_queries row must survive base patch");
+        assert_eq!(dc_after, 1, "extension root's dynamic_calls row must survive base patch");
     }
 
     /// A body crossing the readable↔unread barrier changes how OTHER modules' calls

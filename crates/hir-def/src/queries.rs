@@ -93,7 +93,8 @@ mod heap_estimate {
             CallTarget::ManagerAccess { object_name, method_name, .. } => {
                 name_bytes(object_name) + method_name.as_ref().map_or(0, name_bytes)
             }
-            CallTarget::ThisObjectMethod { method_name } => name_bytes(method_name),
+            CallTarget::ThisObjectMethod { method_name }
+            | CallTarget::DynamicMethod { method_name } => name_bytes(method_name),
             CallTarget::RegisterMovement { register_name } => name_bytes(register_name),
             CallTarget::Local { .. } | CallTarget::Unresolved => 0,
         }
@@ -933,7 +934,9 @@ pub fn resolved_module_summary_query<'db>(
             }
             // A `ЭтотОбъект` call that reached here is a platform object method
             // (local user methods were already resolved at extraction time).
-            CallTarget::ThisObjectMethod { .. } | CallTarget::Unresolved => (
+            CallTarget::ThisObjectMethod { .. }
+            | CallTarget::DynamicMethod { .. }
+            | CallTarget::Unresolved => (
                 ResolvedTarget::Unresolved(edge.target.clone()),
                 EdgeProvenance::Unresolved,
                 edge.kind,
@@ -1249,6 +1252,7 @@ pub(crate) fn project_module_query_edges(
 /// `Mdo`/`Attribute` spellings in a deterministic order.
 pub(crate) struct ModuleQueryRefs {
     sites: Vec<QueryRefSite>,
+    pub(crate) dynamic_query_nodes: Vec<GraphNode>,
 }
 
 struct QueryRefSite {
@@ -1259,14 +1263,20 @@ struct QueryRefSite {
     attrs: Vec<(MdoType, String, String)>,
 }
 
-/// Whether a BSL source slice can possibly contain an SDBL query literal.
+/// Whether a BSL source slice can possibly contain an SDBL query literal or a dynamic
+/// `Query` / `Запрос` construction.
 ///
 /// [`crate::body::lower::utils::looks_like_sdbl`] only accepts string literals whose
-/// first word is `ВЫБРАТЬ`, `SELECT`, `УНИЧТОЖИТЬ`, or `DROP`. A slice without `"` holds
-/// no string literal at all; a slice with neither `+` (string concatenation that could
-/// split a keyword) nor `#` (preprocessor tearing a literal) cannot match unless one of
-/// those four keywords appears in its text.
+/// first word is `ВЫБРАТЬ`, `SELECT`, `УНИЧТОЖИТЬ`, or `DROP`, while
+/// [`crate::dynamic_query::body_has_dynamic_query`] also inspects `Запрос`/`Query`
+/// constructors and `.Текст`/`.Text` assignments. Any slice naming `запрос`/`query`, or
+/// holding `"` alongside `+`/`#`/one of the four SDBL verbs, passes through.
 fn slice_may_contain_sdbl(slice: &str) -> bool {
+    if stdx::case::contains_ignore_case(slice, "запрос")
+        || stdx::case::contains_ignore_case(slice, "query")
+    {
+        return true;
+    }
     if !slice.contains('"') {
         return false;
     }
@@ -1297,11 +1307,16 @@ fn push_package_query_refs(
         query.hir.collect_referenced_objects(&mut referenced);
     }
     let dereferenced = resolve_dereference_chains(db, module.file_id, chains, &mut attrs);
-    // An object named by `ЗНАЧЕНИЕ`/`ВЫРАЗИТЬ` is a read only when the configuration
-    // declares it; the declared spelling joins the FROM tables below.
+    let has_config = db.file_has_visible_config(module.file_id);
+    // An object named by `ЗНАЧЕНИЕ`/`ВЫРАЗИТЬ`/`ССЫЛКА` is a read when the configuration
+    // declares it, or directly when analysing an external object with no visible configuration.
     let named = referenced.into_iter().filter_map(|(mdo_type, name)| {
-        db.resolve_metadata_object(module.file_id, mdo_type, &name)
-            .map(|object| (mdo_type, object.name.clone()))
+        if has_config {
+            db.resolve_metadata_object(module.file_id, mdo_type, &name)
+                .map(|object| (mdo_type, object.name.clone()))
+        } else {
+            Some((mdo_type, name))
+        }
     });
     let tables = resolved
         .into_iter()
@@ -1332,12 +1347,13 @@ pub(crate) fn collect_module_query_refs(
     let file_id = module.file_id;
     let text = base_db::file_text_unmemoized(db, file_id);
     if !slice_may_contain_sdbl(&text) {
-        return ModuleQueryRefs { sites: Vec::new() };
+        return ModuleQueryRefs { sites: Vec::new(), dynamic_query_nodes: Vec::new() };
     }
 
     let item_tree = db.item_tree_ref(file_id);
     let mut method_spans: Vec<(usize, usize)> = Vec::new();
     let mut sites = Vec::new();
+    let mut dynamic_query_nodes = Vec::new();
 
     for item in item_tree.methods() {
         let range = item.source_range();
@@ -1351,11 +1367,17 @@ pub(crate) fn collect_module_query_refs(
         let method_input =
             crate::MethodIdInput::new(db, crate::MethodId { module, local_id: item.key() });
         let body = db.method_body_ref(method_input);
+        let from = GraphNode::Method(crate::MethodId { module, local_id: item.key() });
+        if crate::dynamic_query::body_has_dynamic_query(
+            body,
+            crate::common_module_ref::EnvScope::all(),
+        ) {
+            dynamic_query_nodes.push(from.clone());
+        }
         let packages = crate::sdbl_cache::lower_body_queries_for_graph(db, file_id, body);
         if packages.is_empty() {
             continue;
         }
-        let from = GraphNode::Method(crate::MethodId { module, local_id: item.key() });
         for package in &packages {
             push_package_query_refs(db, module, from.clone(), package, &mut sites);
         }
@@ -1381,13 +1403,19 @@ pub(crate) fn collect_module_query_refs(
     if module_code_may_have_sdbl {
         let file_id_input = base_db::FileIdInput::new(db, file_id);
         let lower = module_code_lower_query(db, file_id_input);
+        if crate::dynamic_query::body_has_dynamic_query(
+            &lower.body,
+            crate::common_module_ref::EnvScope::all(),
+        ) {
+            dynamic_query_nodes.push(GraphNode::ModuleCode(module));
+        }
         let packages = crate::sdbl_cache::lower_body_queries_for_graph(db, file_id, &lower.body);
         for package in &packages {
             push_package_query_refs(db, module, GraphNode::ModuleCode(module), package, &mut sites);
         }
     }
 
-    ModuleQueryRefs { sites }
+    ModuleQueryRefs { sites, dynamic_query_nodes }
 }
 
 /// Collect a module's query reads directly from its already-lowered `module_bodies_ref`
@@ -1400,7 +1428,15 @@ pub(crate) fn collect_module_query_refs_from_loaded_bodies(
     let file_id = module.file_id;
     let module_bodies = db.module_bodies_ref(module);
     let mut sites = Vec::new();
+    let mut dynamic_query_nodes = Vec::new();
     for (local_id, body) in module_bodies.iter_bodies() {
+        let from = GraphNode::Method(crate::MethodId { module, local_id });
+        if crate::dynamic_query::body_has_dynamic_query(
+            body,
+            module_bodies.method_env_scope(local_id),
+        ) {
+            dynamic_query_nodes.push(from.clone());
+        }
         if body.sdbl_exprs().next().is_none() {
             continue;
         }
@@ -1408,12 +1444,17 @@ pub(crate) fn collect_module_query_refs_from_loaded_bodies(
         if packages.is_empty() {
             continue;
         }
-        let from = GraphNode::Method(crate::MethodId { module, local_id });
         for package in &packages {
             push_package_query_refs(db, module, from.clone(), package, &mut sites);
         }
     }
     if let Some(module_code) = module_bodies.module_code() {
+        if crate::dynamic_query::body_has_dynamic_query(
+            module_code,
+            crate::common_module_ref::EnvScope::all(),
+        ) {
+            dynamic_query_nodes.push(GraphNode::ModuleCode(module));
+        }
         if module_code.sdbl_exprs().next().is_some() {
             let packages =
                 crate::sdbl_cache::lower_body_queries_for_graph(db, file_id, module_code);
@@ -1428,7 +1469,7 @@ pub(crate) fn collect_module_query_refs_from_loaded_bodies(
             }
         }
     }
-    ModuleQueryRefs { sites }
+    ModuleQueryRefs { sites, dynamic_query_nodes }
 }
 
 /// Follow each dereference chain through the configuration: every object it passes is

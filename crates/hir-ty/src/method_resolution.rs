@@ -245,6 +245,7 @@ pub enum UserCallRoute {
     ObjectModule,
     RecordSetModule,
     ManagerModule,
+    CommonModule,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -382,6 +383,16 @@ pub fn resolve_user_call(
                 return UserCallTarget::Method(UserCall { route, resolution, mdo_name });
             }
         }
+        TypeKind::CommonModule(facet) => {
+            let mdo_name = Name::new(&facet.name);
+            if let Some((route, resolution)) = consider(
+                resolve_qualified_call(db, &mdo_name, method_name, resolver),
+                UserCallRoute::CommonModule,
+                "resolve_qualified_call",
+            ) {
+                return UserCallTarget::Method(UserCall { route, resolution, mdo_name });
+            }
+        }
         _ => {}
     }
 
@@ -508,6 +519,61 @@ pub(crate) fn has_explicit_documented_return(
     materialise_signature(db, &method_symbol, db.map_key_types_enabled()).ret != db.unknown()
 }
 
+fn drop_missing_documented_objects(
+    db: &dyn HirDatabase,
+    file_id: vfs::FileId,
+    documented: TypeId,
+) -> Option<TypeId> {
+    if db.file_has_visible_config(file_id) {
+        let resolver = crate::object_resolver::DbObjectResolver::new(db, file_id);
+        without_missing_objects(db, &resolver, documented)
+    } else {
+        Some(documented)
+    }
+}
+
+/// Whether documentation on `method_id` decides its return type on its own.
+///
+/// A documented return naming only metadata objects missing from the visible configuration is
+/// dropped by [`reconcile_documented_metadata_return`], leaving the body to supply the type; in
+/// that case the documentation does not close the result either.
+pub(crate) fn documented_return_decides(
+    db: &dyn HirDatabase,
+    method_id: hir_def::MethodId,
+) -> bool {
+    let method_input = hir_def::MethodIdInput::new(db, method_id);
+    if crate::doc_see::doc_see_signature_query(db, method_input).ret.is_some() {
+        return true;
+    }
+    let Some(method_symbol) = db.interface_method(method_id) else {
+        return false;
+    };
+    let ret = materialise_signature(db, &method_symbol, db.map_key_types_enabled()).ret;
+    if ret == db.unknown() {
+        return false;
+    }
+    if mentions_metadata_ref(db, ret)
+        && drop_missing_documented_objects(db, method_id.module.file_id, ret).is_none()
+    {
+        return false;
+    }
+    true
+}
+
+/// Whether a call's result may hold a value of no known type: the method's type comes from its
+/// body, and the body returns such a value on some path. Documentation that names the result
+/// decides the type on its own and keeps deciding, so a documented method is never open.
+pub(crate) fn result_open_from_body(db: &dyn HirDatabase, method_id: hir_def::MethodId) -> bool {
+    if documented_return_decides(db, method_id) {
+        return false;
+    }
+    if crate::method_graph::return_type_depth_exceeded() {
+        return true;
+    }
+    let method_input = hir_def::MethodIdInput::new(db, method_id);
+    crate::method_graph::method_result_open_query(db, method_input)
+}
+
 pub(crate) fn materialise_signature_enriched(
     db: &dyn HirDatabase,
     method_id: hir_def::MethodId,
@@ -522,7 +588,9 @@ pub(crate) fn materialise_signature_enriched(
     // The untyped structure may stand alone or in a union arm — `Неопределено, Структура` is how an
     // optional result is written — and both must be filled, or documenting the obvious still costs
     // the caller the keys.
-    if unknown || crate::lower::doc_structure::has_bare_untyped_structure(db, sig.ret) {
+    if (unknown || crate::lower::doc_structure::has_bare_untyped_structure(db, sig.ret))
+        && !crate::method_graph::return_type_depth_exceeded()
+    {
         let method_input = hir_def::MethodIdInput::new(db, method_id);
         let inferred = crate::method_graph::method_return_type_query(db, method_input);
         if unknown {
@@ -570,13 +638,7 @@ fn reconcile_documented_metadata_return(
         return documented;
     }
 
-    let file_id = method_id.module.file_id;
-    let kept = if db.file_has_visible_config(file_id) {
-        let resolver = crate::object_resolver::DbObjectResolver::new(db, file_id);
-        without_missing_objects(db, &resolver, documented)
-    } else {
-        Some(documented)
-    };
+    let kept = drop_missing_documented_objects(db, method_id.module.file_id, documented);
     let dropped = kept != Some(documented);
 
     let arms_of = |ty: TypeId| -> Vec<TypeId> {
@@ -585,6 +647,9 @@ fn reconcile_documented_metadata_return(
             _ => vec![ty],
         }
     };
+    if crate::method_graph::return_type_depth_exceeded() {
+        return documented;
+    }
     let inferred = crate::method_graph::method_return_type_query(
         db,
         hir_def::MethodIdInput::new(db, method_id),

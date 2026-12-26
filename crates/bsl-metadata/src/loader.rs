@@ -306,7 +306,12 @@ fn load_all_edt_metadata_parallel(
     let external_data_sources =
         edt_mdo_children(scope, &collection_dir(scope, path, "ExternalDataSources"))
             .into_iter()
-            .map(|(name, _)| MetadataObject::new(MdoType::ExternalDataSource, name))
+            .map(|(name, _)| {
+                let mut object = MetadataObject::new(MdoType::ExternalDataSource, name);
+                // Loaded by name without parsing XML, so extension ownership is unread.
+                object.set_object_belonging(crate::ObjectBelonging::Unknown);
+                object
+            })
             .collect();
 
     let all_registers: Vec<crate::register::Register> = discover_register_structure(path, scope)
@@ -1703,6 +1708,22 @@ fn collect_designer_object_commands(
 /// Designer collections no listing reads, enrolled because a rename needs the whole dump.
 const RENAME_ONLY_COLLECTIONS: &[&str] = &["Languages", "SessionParameters"];
 
+/// Main discovery (`discover_metadata_structure` / `discover_register_structure`) only walks
+/// English collection directories; Russian-named directories (e.g. `Справочники`) and non-`MdoType`
+/// or external collections must be enrolled by `discover_read_metadata_files`.
+fn is_enrolled_by_main_discovery(dir_name: &str) -> bool {
+    dir_name.is_ascii()
+        && (dir_name.eq_ignore_ascii_case("EventSubscriptions")
+            || crate::module_path::collection_directory(dir_name).is_some_and(|mdo| {
+                !matches!(
+                    mdo,
+                    MdoType::ExternalDataSource
+                        | MdoType::ExternalDataProcessor
+                        | MdoType::ExternalReport
+                )
+            }))
+}
+
 /// Additional read-only metadata inputs stored in the same versioned source root.
 pub fn discover_read_metadata_files(root: &Path, tree: &dyn DirTree) -> Vec<PathBuf> {
     let format = crate::source_layout::detect_root_format_in(root, tree);
@@ -1749,6 +1770,11 @@ pub fn discover_read_metadata_files(root: &Path, tree: &dyn DirTree) -> Vec<Path
                 if tree.kind_of(&dir_path) != Some(bsl_conventions::EntryKind::Dir) {
                     continue;
                 }
+                if !is_enrolled_by_main_discovery(dir_name) {
+                    files.extend(
+                        loose_xml_children(tree, &dir_path).into_iter().map(|(_, file)| file),
+                    );
+                }
                 for object in tree
                     .entries(&dir_path)
                     .into_iter()
@@ -1788,19 +1814,7 @@ pub fn discover_read_metadata_files(root: &Path, tree: &dyn DirTree) -> Vec<Path
                 if !crate::inspection_sources::is_owner_collection_dir(dir_name) {
                     continue;
                 }
-                // Main discovery (`discover_metadata_structure` / `discover_register_structure`)
-                // only walks English collection directory names; Russian-named directories
-                // (e.g. `Справочники`) and non-MdoType collections must be enrolled here.
-                let already_enrolled = dir_name.is_ascii()
-                    && crate::module_path::collection_directory(dir_name).is_some_and(|mdo| {
-                        !matches!(
-                            mdo,
-                            MdoType::ExternalDataSource
-                                | MdoType::ExternalDataProcessor
-                                | MdoType::ExternalReport
-                        )
-                    });
-                if already_enrolled {
+                if is_enrolled_by_main_discovery(dir_name) {
                     continue;
                 }
                 let dir_path = root.join(&dir_os);
@@ -1894,7 +1908,9 @@ pub fn is_read_metadata_file(root: &Path, path: &Path) -> bool {
         }
         [collection, file] => {
             (crate::read_object::ReadObjectKind::parse(collection).is_some()
-                || RENAME_ONLY_COLLECTIONS.iter().any(|c| c.eq_ignore_ascii_case(collection)))
+                || RENAME_ONLY_COLLECTIONS.iter().any(|c| c.eq_ignore_ascii_case(collection))
+                || (crate::inspection_sources::is_owner_collection_dir(collection)
+                    && !is_enrolled_by_main_discovery(collection)))
                 && bsl_conventions::has_extension(Path::new(file), bsl_conventions::XML_EXTENSION)
         }
         [collection, name, file] => {
@@ -2693,7 +2709,10 @@ fn load_simple_metadata_objects_parallel(
             let name = obj_dir.file_name()?.to_str()?;
             probe_sibling_xml(scope, dir, name)?;
 
-            Some(MetadataObject::new(mdo_type, name))
+            let mut object = MetadataObject::new(mdo_type, name);
+            // Loaded by name without parsing XML, so extension ownership is unread.
+            object.set_object_belonging(crate::ObjectBelonging::Unknown);
+            Some(object)
         })
         .collect()
 }
@@ -5811,5 +5830,43 @@ mod tree_source_tests {
         let cm = cfg_prot.find_common_module("Секрет").unwrap();
         assert!(cm.is_protected());
         assert!(cm.uri().is_none());
+    }
+
+    #[test]
+    fn name_only_external_data_sources_report_unknown_belonging_in_designer_and_edt() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+
+        let designer = dir.path().join("designer");
+        std::fs::create_dir_all(designer.join("ExternalDataSources/Склад")).unwrap();
+        std::fs::write(
+            designer.join("Configuration.xml"),
+            "<MetaDataObject xmlns='http://v8.1c.ru/8.3/MDClasses'><Configuration uuid='10000000-0000-0000-0000-000000000000'><Properties><Name>Ext</Name></Properties></Configuration></MetaDataObject>",
+        )
+        .unwrap();
+        std::fs::write(
+            designer.join("ExternalDataSources/Склад.xml"),
+            "<MetaDataObject xmlns='http://v8.1c.ru/8.3/MDClasses'><ExternalDataSource uuid='10000000-0000-0000-0000-000000000010'><Properties><Name>Склад</Name></Properties></ExternalDataSource></MetaDataObject>",
+        )
+        .unwrap();
+        let d_cfg = load_from_directory(&designer).unwrap();
+        let d_eds = d_cfg.find_metadata_object(MdoType::ExternalDataSource, "Склад").unwrap();
+        assert_eq!(d_eds.object_belonging(), crate::ObjectBelonging::Unknown);
+
+        let edt = dir.path().join("edt");
+        std::fs::create_dir_all(edt.join("Configuration")).unwrap();
+        std::fs::create_dir_all(edt.join("ExternalDataSources/Склад")).unwrap();
+        std::fs::write(
+            edt.join("Configuration/Configuration.mdo"),
+            "<mdclass:Configuration xmlns:mdclass='http://g5.1c.ru/v8/dt/metadata/mdclass' uuid='20000000-0000-0000-0000-000000000000'><name>ExtEdt</name></mdclass:Configuration>",
+        )
+        .unwrap();
+        std::fs::write(
+            edt.join("ExternalDataSources/Склад/Склад.mdo"),
+            "<mdclass:ExternalDataSource xmlns:mdclass='http://g5.1c.ru/v8/dt/metadata/mdclass' uuid='20000000-0000-0000-0000-000000000010'><name>Склад</name></mdclass:ExternalDataSource>",
+        )
+        .unwrap();
+        let e_cfg = load_from_directory(&edt).unwrap();
+        let e_eds = e_cfg.find_metadata_object(MdoType::ExternalDataSource, "Склад").unwrap();
+        assert_eq!(e_eds.object_belonging(), crate::ObjectBelonging::Unknown);
     }
 }

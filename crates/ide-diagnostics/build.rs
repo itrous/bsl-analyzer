@@ -122,7 +122,9 @@ fn main() {
     generated.push_str("];\n");
 
     let dest_path = Path::new(&out_dir).join("docs_generated.rs");
-    fs::write(&dest_path, generated).unwrap();
+    if fs::read_to_string(&dest_path).ok().as_deref() != Some(generated.as_str()) {
+        fs::write(&dest_path, generated).unwrap();
+    }
 
     println!("cargo:rerun-if-changed=docs/");
     println!("cargo:rerun-if-changed=src/code.rs");

@@ -622,12 +622,21 @@ impl LoweringContext<'_> {
         );
 
         if is_register {
-            let resolved = self.build_register_resolved(
-                mdo_type,
-                object_name,
-                &full_name_for_logging,
-                register_table,
-            );
+            let resolved = if self.resolver.is_some() {
+                self.build_register_resolved(
+                    mdo_type,
+                    object_name,
+                    &full_name_for_logging,
+                    register_table,
+                )
+            } else {
+                Some(ResolvedTable::Metadata {
+                    mdo_type,
+                    name: object_name.clone(),
+                    fields: Vec::new(),
+                    field_model_complete: false,
+                })
+            };
             return (Some(mdo_type), resolved);
         }
 

@@ -654,7 +654,7 @@ impl LoweringContext<'_> {
                 }
             }
 
-            ExprHir::IsNull { expr: inner, .. } => {
+            ExprHir::IsNull { expr: inner, .. } | ExprHir::Refs { expr: inner, .. } => {
                 self.check_expr_for_ref_overuse(inner);
             }
 
@@ -842,7 +842,7 @@ impl LoweringContext<'_> {
                 }
             }
 
-            ExprHir::IsNull { expr: inner, .. } => {
+            ExprHir::IsNull { expr: inner, .. } | ExprHir::Refs { expr: inner, .. } => {
                 self.check_expr_for_unlimited_string(inner);
             }
 
@@ -911,7 +911,9 @@ pub(super) fn expanded(ty: &SdblType) -> &SdblType {
 fn direct_operands(expr: &ExprHir) -> Vec<&ExprHir> {
     match expr {
         ExprHir::BinaryOp { lhs, rhs, .. } => vec![lhs, rhs],
-        ExprHir::UnaryOp { expr, .. } | ExprHir::IsNull { expr, .. } => vec![expr],
+        ExprHir::UnaryOp { expr, .. }
+        | ExprHir::IsNull { expr, .. }
+        | ExprHir::Refs { expr, .. } => vec![expr],
         ExprHir::FunctionCall { args, .. } => args.iter().collect(),
         ExprHir::Case { operand, when_clauses, else_expr, .. } => {
             let mut operands: Vec<&ExprHir> = operand.iter().map(|op| &**op).collect();

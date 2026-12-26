@@ -178,6 +178,7 @@ pub(crate) fn collect_called_methods(
             }
             hir::call_graph::CallTarget::ManagerAccess { method_name: None, .. }
             | hir::call_graph::CallTarget::RegisterMovement { .. }
+            | hir::call_graph::CallTarget::DynamicMethod { .. }
             | hir::call_graph::CallTarget::Unresolved => {}
         }
     }

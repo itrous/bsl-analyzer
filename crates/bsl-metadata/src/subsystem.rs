@@ -7,6 +7,43 @@ use crate::metadata_object::{MdoType, Name};
 /// metadata objects belonging to it and its directly-nested child subsystems. Subsystems
 /// are not data-bearing objects (no manager, ref type, or attributes); they exist here so
 /// the call graph can answer "which subsystems contain this object" for impact analysis.
+/// Derive the canonical nested subsystem address (`Parent.Subsystem.Child`, or bare `Name` for
+/// top-level subsystems) from its descriptor path relative to `root` (both Designer and EDT).
+pub fn subsystem_address_from_path(
+    root: &std::path::Path,
+    path: &std::path::Path,
+) -> Option<String> {
+    subsystem_chain_from_path(root, path).map(|names| names.join(".Subsystem."))
+}
+
+fn subsystem_chain_from_path(
+    root: &std::path::Path,
+    path: &std::path::Path,
+) -> Option<Vec<String>> {
+    let relative = path.strip_prefix(root).ok()?;
+    let parts: Vec<_> = relative.iter().filter_map(|part| part.to_str()).collect();
+    let stem = path.file_stem().and_then(|part| part.to_str())?;
+    let chain = if parts.len() >= 3
+        && !parts.len().is_multiple_of(2)
+        && bsl_conventions::has_extension(path, bsl_conventions::MDO_EXTENSION)
+        && parts[parts.len() - 2] == stem
+    {
+        &parts[..parts.len() - 1]
+    } else {
+        &parts[..]
+    };
+    if chain.len() < 2
+        || !chain.len().is_multiple_of(2)
+        || !chain.iter().step_by(2).all(|part| part.eq_ignore_ascii_case("Subsystems"))
+    {
+        return None;
+    }
+    let mut names: Vec<String> =
+        chain.iter().skip(1).step_by(2).map(|part| part.to_string()).collect();
+    *names.last_mut()? = stem.to_string();
+    Some(names)
+}
+
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Subsystem {
     name: String,
@@ -68,34 +105,9 @@ impl Subsystem {
 
     /// The source path identifies same-named children under different parents.
     pub fn set_source_identity(&mut self, root: &std::path::Path, path: &std::path::Path) {
-        let Ok(relative) = path.strip_prefix(root) else {
+        let Some(names) = subsystem_chain_from_path(root, path) else {
             return;
         };
-        let parts: Vec<_> = relative.iter().filter_map(|part| part.to_str()).collect();
-        let Some(stem) = path.file_stem().and_then(|part| part.to_str()) else {
-            return;
-        };
-        // EDT stores each subsystem as `Subsystems/<P>/Subsystems/<C>/<C>.mdo` (odd segment count,
-        // final file `<Name>.mdo` inside directory `<Name>`). Strip the final `<Name>.mdo` segment
-        // so both Designer and EDT share the exact same alternating `Subsystems/<Name>` chain check.
-        let chain = if parts.len() >= 3
-            && !parts.len().is_multiple_of(2)
-            && bsl_conventions::has_extension(path, bsl_conventions::MDO_EXTENSION)
-            && parts[parts.len() - 2] == stem
-        {
-            &parts[..parts.len() - 1]
-        } else {
-            &parts[..]
-        };
-        if chain.len() < 2
-            || !chain.len().is_multiple_of(2)
-            || !chain.iter().step_by(2).all(|part| part.eq_ignore_ascii_case("Subsystems"))
-        {
-            return;
-        }
-        let mut names: Vec<String> =
-            chain.iter().skip(1).step_by(2).map(|part| part.to_string()).collect();
-        *names.last_mut().expect("a source identity has at least one name") = stem.to_string();
         self.parent = (names.len() > 1).then(|| names[..names.len() - 1].join(".Subsystem."));
         self.qualified_name = Some(names.join(".Subsystem."));
         self.source_roots = vec![root.to_string_lossy().into_owned()];

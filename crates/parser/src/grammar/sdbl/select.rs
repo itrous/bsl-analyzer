@@ -297,6 +297,8 @@ pub(super) fn selected_fields(p: &mut Parser) {
         // stays quiet: that is a query being typed, not one missing a
         // selection.
         p.error_custom_no_bump("ожидался список полей выборки после 'ВЫБРАТЬ' / 'SELECT'");
+    } else {
+        p.fail_attempt();
     }
 
     m.complete(p, NodeKind::SdblFieldList);
@@ -592,10 +594,10 @@ fn data_source(p: &mut Parser) {
         source_alias(p, named);
     }
 
-    eat_query_extensions(p);
+    eat_source_extensions(p);
     while is_join_keyword(p) {
         join_clause(p);
-        eat_query_extensions(p);
+        eat_source_extensions(p);
     }
 
     m.complete(p, NodeKind::SdblDataSource);
@@ -791,47 +793,71 @@ fn query_body_clauses(p: &mut Parser) {
 /// `{ХАРАКТЕРИСТИКИ …}`, and configurations also contain undocumented forms
 /// such as `{УПОРЯДОЧИТЬ ПО …}`. Their inner text is taken verbatim, so the
 /// surrounding query parses and keeps its diagnostics whichever element
-/// appears.
+/// appears. The one element with a structure of its own, a join, may stand
+/// only after a source: see [`eat_source_extensions`].
 pub(super) fn eat_query_extensions(p: &mut Parser) {
     while p.at(T![LBrace]) {
         query_extension(p);
     }
 }
 
-fn query_extension(p: &mut Parser) {
+/// Consumes the extension blocks after a source, reading `{ЛЕВОЕ СОЕДИНЕНИЕ …}`
+/// as the joins it holds.
+///
+/// Such a join is an ordinary one that the data composition leaves out when
+/// nothing asks for its fields, so its table is read by the query like any
+/// other. A block that is not made of whole joins stays verbatim.
+fn eat_source_extensions(p: &mut Parser) {
+    while p.at(T![LBrace]) {
+        if !p.attempt(extension_len(p), joins_in_braces) {
+            query_extension(p);
+        }
+    }
+}
+
+fn joins_in_braces(p: &mut Parser) {
     let m = p.start();
     p.bump(); // consume '{'
 
-    let mut depth = 1i32;
-    loop {
+    while is_join_keyword(p) {
         p.check_iteration_limit();
-
-        if p.at_end() {
-            break;
-        }
-
-        // An unclosed `{` is tolerated, but tolerating it must not cost the
-        // rest of the package: a separator ends the region whether or not
-        // its brace was ever closed.
-        if p.at(T![Semicolon]) {
-            break;
-        }
-
+        join_clause(p);
+        // The joined source has its own blocks before `ПО`; these follow the condition.
         if p.at(T![LBrace]) {
-            depth += 1;
-            p.bump();
-            continue;
+            p.nested(eat_source_extensions);
         }
+    }
 
-        if p.at(T![RBrace]) {
-            depth -= 1;
-            p.bump();
-            if depth == 0 {
-                break;
-            }
-            continue;
+    p.eat(T![RBrace]);
+    m.complete(p, NodeKind::SdblQueryExtension);
+}
+
+/// The number of tokens in the block opened by the `{` at the cursor.
+///
+/// An unclosed `{` is tolerated, but tolerating it must not cost the rest of
+/// the package: a separator ends the block whether or not its brace was ever
+/// closed.
+fn extension_len(p: &Parser) -> usize {
+    let mut depth = 0u32;
+    let mut len = 0;
+    while let Some(kind) = p.nth(len) {
+        match kind {
+            T![Semicolon] => break,
+            T![LBrace] => depth += 1,
+            T![RBrace] => depth -= 1,
+            _ => {}
         }
+        len += 1;
+        if depth == 0 {
+            break;
+        }
+    }
+    len
+}
 
+fn query_extension(p: &mut Parser) {
+    let m = p.start();
+    for _ in 0..extension_len(p) {
         p.bump();
     }
 
@@ -915,6 +941,7 @@ fn group_by_clause(p: &mut Parser) {
     eat_sdbl_keyword(p, "GROUP", "СГРУППИРОВАТЬ");
 
     if !at_sdbl_keyword(p, "BY", "ПО") {
+        p.fail_attempt();
         m.complete(p, NodeKind::SdblGroupClause);
         return;
     }
@@ -936,6 +963,7 @@ fn order_by_clause(p: &mut Parser) {
     eat_sdbl_keyword(p, "ORDER", "УПОРЯДОЧИТЬ");
 
     if !at_sdbl_keyword(p, "BY", "ПО") {
+        p.fail_attempt();
         m.complete(p, NodeKind::SdblOrderClause);
         return;
     }
@@ -1018,7 +1046,9 @@ fn for_update_clause(p: &mut Parser) {
 
     eat_sdbl_keyword(p, "FOR", "ДЛЯ");
 
-    eat_sdbl_keyword(p, "UPDATE", "ИЗМЕНЕНИЯ");
+    if !eat_sdbl_keyword(p, "UPDATE", "ИЗМЕНЕНИЯ") {
+        p.fail_attempt();
+    }
 
     if super::at_field_name(p) {
         p.bump();
@@ -1035,6 +1065,8 @@ fn for_update_clause(p: &mut Parser) {
                 // `для` reads as `ДЛЯ` and whose full stop reads as a dot.
                 if !p.at_end() && !p.at_error() {
                     report_the_component_the_dot_promised(p);
+                } else {
+                    p.fail_attempt();
                 }
                 break;
             }
@@ -1072,6 +1104,7 @@ fn index_by_clause(p: &mut Parser) {
     eat_sdbl_keyword(p, "INDEX", "ИНДЕКСИРОВАТЬ");
 
     if !at_sdbl_keyword(p, "BY", "ПО") {
+        p.fail_attempt();
         m.complete(p, NodeKind::SdblIndexBy);
         return;
     }

@@ -81,6 +81,7 @@ impl LoweringContext<'_> {
                 let has_union_siblings = queries.len() > 1;
 
                 if let Some(main_query) = queries.first() {
+                    let saved_diagnostics = std::mem::take(&mut self.diagnostics);
                     self.scope.push_frame();
                     let mut main_hir = self.lower_query(main_query, has_union_siblings, true);
                     self.scope.pop_frame();
@@ -92,6 +93,7 @@ impl LoweringContext<'_> {
                         self.scope.pop_frame();
                         union_hirs.push(union_hir);
                     }
+                    self.diagnostics = saved_diagnostics;
 
                     let mismatches = {
                         let members: Vec<&SdblHir> =
@@ -145,7 +147,7 @@ impl LoweringContext<'_> {
 
         let negated = has_direct_token(node, syntax::SyntaxKind::KW_NOT);
 
-        self.record_keyword_by_text(
+        self.record_own_keyword(
             node,
             "IS",
             "ЕСТЬ",
@@ -153,10 +155,14 @@ impl LoweringContext<'_> {
         );
 
         if negated {
-            self.record_direct_token(node, syntax::SyntaxKind::KW_NOT);
+            self.record_direct_token(
+                node,
+                syntax::SyntaxKind::KW_NOT,
+                crate::source_map::TokenCategory::Operator,
+            );
         }
 
-        self.record_keyword_by_text(
+        self.record_own_keyword(
             node,
             "NULL",
             "NULL",
@@ -183,17 +189,18 @@ impl LoweringContext<'_> {
         let negated = has_direct_token(node, syntax::SyntaxKind::KW_NOT);
 
         if negated {
-            self.record_direct_token(node, syntax::SyntaxKind::KW_NOT);
+            self.record_direct_token(
+                node,
+                syntax::SyntaxKind::KW_NOT,
+                crate::source_map::TokenCategory::Operator,
+            );
         }
 
-        for element in node.descendants_with_tokens() {
-            if let Some(token) = element.as_token() {
-                if token.kind() == syntax::SyntaxKind::KW_IN {
-                    self.record_token(token, crate::source_map::TokenCategory::SpecialKeyword);
-                    break;
-                }
-            }
-        }
+        self.record_direct_token(
+            node,
+            syntax::SyntaxKind::KW_IN,
+            crate::source_map::TokenCategory::SpecialKeyword,
+        );
 
         let mut children = node.children().skip(1);
         let values = if let Some(child) = children.next() {
@@ -252,19 +259,20 @@ impl LoweringContext<'_> {
 
         let negated = has_direct_token(node, syntax::SyntaxKind::KW_NOT);
         if negated {
-            self.record_direct_token(node, syntax::SyntaxKind::KW_NOT);
+            self.record_direct_token(
+                node,
+                syntax::SyntaxKind::KW_NOT,
+                crate::source_map::TokenCategory::Operator,
+            );
         }
 
-        for element in node.descendants_with_tokens() {
-            if let Some(token) = element.as_token() {
-                if token.kind() == syntax::SyntaxKind::KW_IN {
-                    self.record_token(token, crate::source_map::TokenCategory::SpecialKeyword);
-                    break;
-                }
-            }
-        }
+        self.record_direct_token(
+            node,
+            syntax::SyntaxKind::KW_IN,
+            crate::source_map::TokenCategory::SpecialKeyword,
+        );
 
-        self.record_keyword_by_text(
+        self.record_own_keyword(
             node,
             "HIERARCHY",
             "ИЕРАРХИИ",
@@ -345,12 +353,20 @@ impl LoweringContext<'_> {
         let negated = has_direct_token(node, syntax::SyntaxKind::KW_NOT);
 
         if negated {
-            self.record_direct_token(node, syntax::SyntaxKind::KW_NOT);
+            self.record_direct_token(
+                node,
+                syntax::SyntaxKind::KW_NOT,
+                crate::source_map::TokenCategory::Operator,
+            );
         }
 
-        self.record_direct_token(node, syntax::SyntaxKind::KW_AND);
+        self.record_direct_token(
+            node,
+            syntax::SyntaxKind::KW_AND,
+            crate::source_map::TokenCategory::Operator,
+        );
 
-        self.record_keyword_by_text(
+        self.record_own_keyword(
             node,
             "BETWEEN",
             "МЕЖДУ",
@@ -388,10 +404,14 @@ impl LoweringContext<'_> {
         let negated = has_direct_token(node, syntax::SyntaxKind::KW_NOT);
 
         if negated {
-            self.record_direct_token(node, syntax::SyntaxKind::KW_NOT);
+            self.record_direct_token(
+                node,
+                syntax::SyntaxKind::KW_NOT,
+                crate::source_map::TokenCategory::Operator,
+            );
         }
 
-        self.record_keyword_by_text(
+        self.record_own_keyword(
             node,
             "LIKE",
             "ПОДОБНО",
@@ -408,7 +428,7 @@ impl LoweringContext<'_> {
         let escape = escape_child.as_ref().map(|n| Box::new(self.lower_expr(n)));
 
         if escape.is_some() {
-            self.record_keyword_by_text(
+            self.record_own_keyword(
                 node,
                 "ESCAPE",
                 "СПЕЦСИМВОЛ",
@@ -445,7 +465,7 @@ impl LoweringContext<'_> {
             .map(|n| self.lower_expr(&n))
             .unwrap_or_else(|| ExprHir::Missing { range: node.text_range() });
 
-        self.record_keyword_by_text(
+        self.record_own_keyword(
             node,
             "REFS",
             "ССЫЛКА",
@@ -458,6 +478,7 @@ impl LoweringContext<'_> {
                     && !stdx::case::eq_ignore_case(token.text(), "ССЫЛКА")
             })
             .skip(1);
+        let mut target = None;
         if let (Some(kind_token), Some(object_token), None) =
             (target_tokens.next(), target_tokens.next(), target_tokens.next())
         {
@@ -467,25 +488,52 @@ impl LoweringContext<'_> {
                     object_token.text(),
                     object_token.text_range(),
                 );
+                target = Some(crate::types::MdoRef::new(mdo_type, object_token.text()));
             }
         }
 
-        ExprHir::BinaryOp {
-            lhs: Box::new(expr),
-            op: crate::hir::BinaryOp::Eq,
-            rhs: Box::new(ExprHir::Missing { range: node.text_range() }),
+        ExprHir::Refs {
+            expr: Box::new(expr),
+            target,
             ty: SdblType::Boolean,
             range: node.text_range(),
         }
     }
 
-    fn record_direct_token(&mut self, node: &syntax::SyntaxNode, kind: syntax::SyntaxKind) {
+    /// Like `record_keyword_by_text`, over the node's own tokens only: `NULL` or a column
+    /// spelled like a keyword inside the left operand must not be taken for the predicate's.
+    fn record_own_keyword(
+        &mut self,
+        node: &syntax::SyntaxNode,
+        en_text: &str,
+        ru_text: &str,
+        category: crate::source_map::TokenCategory,
+    ) {
+        let token =
+            node.children_with_tokens().filter_map(|element| element.into_token()).find(|token| {
+                token.kind() == syntax::SyntaxKind::IDENT
+                    && (stdx::case::eq_ignore_case(token.text(), en_text)
+                        || stdx::case::eq_ignore_case(token.text(), ru_text))
+            });
+        if let Some(token) = token {
+            self.record_token(&token, category);
+        }
+    }
+
+    /// The first token of `kind` directly under the node: its left operand may be a
+    /// predicate of its own, and that one's tokens come earlier in the text.
+    fn record_direct_token(
+        &mut self,
+        node: &syntax::SyntaxNode,
+        kind: syntax::SyntaxKind,
+        category: crate::source_map::TokenCategory,
+    ) {
         if let Some(token) = node
             .children_with_tokens()
             .filter_map(|element| element.into_token())
             .find(|token| token.kind() == kind)
         {
-            self.record_token(&token, crate::source_map::TokenCategory::Operator);
+            self.record_token(&token, category);
         }
     }
 }

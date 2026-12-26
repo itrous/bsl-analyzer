@@ -286,6 +286,30 @@ impl ResidentSession {
     }
 }
 
+/// Handle a superseded resident read (disk drift or vanished file) uniformly.
+fn handle_superseded<T>(session: &ResidentSession) -> CallOutcome<T> {
+    if session.diag.freeze_if_invalid_or_frozen() {
+        CallOutcome::Frozen(super::lifecycle::LAST_GOOD_INVALID_PROJECT.to_owned())
+    } else {
+        if !session.diag.reload_running() {
+            session.force_rescan_after_drift();
+        }
+        CallOutcome::Superseded
+    }
+}
+
+/// Snapshot the resident's shared `NotFound` disk-read counter without blocking normal reads.
+fn disk_missing_snapshot(
+    diag: &DiagnosticsState,
+) -> Option<(Arc<std::sync::atomic::AtomicU64>, u64)> {
+    let guard = diag.inner.lock();
+    guard.resident.as_ref().map(|resident| {
+        let counter = resident.disk_missing_counter();
+        let value = counter.load(std::sync::atomic::Ordering::SeqCst);
+        (counter, value)
+    })
+}
+
 /// Run one resident-reading call under the rmcp per-request cancellation token.
 ///
 /// The body runs on a blocking thread. When the token fires, this returns
@@ -321,35 +345,44 @@ where
                 gate_cancel.is_cancelled() || gate_cancel.disk_superseded()
             })
         });
-        match salsa::Cancelled::catch(AssertUnwindSafe(|| body(&session))) {
-            Ok(_) if session.cancel.disk_superseded() => CallOutcome::Superseded,
-            Ok(value) => CallOutcome::Ready(value),
+        let missing_before = disk_missing_snapshot(&session.diag);
+        match std::panic::catch_unwind(AssertUnwindSafe(|| {
+            salsa::Cancelled::catch(AssertUnwindSafe(|| body(&session)))
+        })) {
+            Ok(Ok(_)) if session.cancel.disk_superseded() => CallOutcome::Superseded,
+            Ok(Ok(value)) => CallOutcome::Ready(value),
             // This request's own token. Everything else that arrives as an unwind is
             // somebody else's event and must not be dressed up as the client's cancel.
-            Err(salsa::Cancelled::Local)
+            Ok(Err(salsa::Cancelled::Local))
                 if !session.cancel.is_cancelled() && session.cancel.disk_superseded() =>
             {
                 CallOutcome::Superseded
             }
-            Err(salsa::Cancelled::Local) => CallOutcome::Cancelled,
+            Ok(Err(salsa::Cancelled::Local)) => CallOutcome::Cancelled,
             // The retry comes from the client, and its poll must apply the disk even when
             // the watcher has not delivered the change yet. A frozen owner applies nothing,
             // so a retry would read the same drift forever: it answers with its refusal.
             // While a full reload runs no poll applies drift either, and the resident it
             // publishes is read from disk: a walk per retry would cure nothing.
-            Err(salsa::Cancelled::PendingWrite) => {
-                if session.diag.freeze_if_invalid_or_frozen() {
-                    CallOutcome::Frozen(super::lifecycle::LAST_GOOD_INVALID_PROJECT.to_owned())
-                } else {
-                    if !session.diag.reload_running() {
-                        session.force_rescan_after_drift();
-                    }
-                    CallOutcome::Superseded
-                }
-            }
-            Err(other) => {
+            Ok(Err(salsa::Cancelled::PendingWrite)) => handle_superseded(&session),
+            Ok(Err(other)) => {
                 tracing::error!(?other, "resident call unwound on a salsa variant it cannot name");
                 CallOutcome::Panicked
+            }
+            Err(payload) => {
+                let missing_moved = match &missing_before {
+                    Some((counter, before)) => {
+                        counter.load(std::sync::atomic::Ordering::SeqCst) > *before
+                    }
+                    None => {
+                        disk_missing_snapshot(&session.diag).is_some_and(|(_, after)| after > 0)
+                    }
+                };
+                if missing_moved {
+                    handle_superseded(&session)
+                } else {
+                    std::panic::resume_unwind(payload);
+                }
             }
         }
     });
@@ -1612,7 +1645,7 @@ mod tests {
                     None,
                     None,
                     None,
-                    crate::tools::symbol_info::sections_from(&[]),
+                    crate::tools::symbol_info::sections_from(&[]).unwrap(),
                     crate::tools::symbol_info::locale_from(None).expect("the default locale"),
                 )
             })
@@ -1760,6 +1793,47 @@ mod tests {
             walks + 1,
             "control: and it really walked — a miss nothing re-scanned says nothing about \
              what a walk finds"
+        );
+    }
+
+    /// A disk file unlinked between cloning the resident analysis and reading its text
+    /// must unwind as `Superseded` (triggering a rescan), never as `Panicked` ("internal
+    /// handler panic"), and the subsequent resident read must recover cleanly.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn vanished_disk_file_mid_request_is_superseded_not_panicked() {
+        use crate::diagnostics_state::test_support::module_path;
+
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        let path = module_path(root, "Сервер");
+        write_common_module(root, "Сервер", true, APPLIED_TEXT);
+        write(root, "bsl-analyzer.toml", "[source]\nroot = \".\"\n");
+        let state = ready_state(root);
+        let file_id = resident_file_id(&state, &path);
+        let forces_before = state.forced_rescans();
+
+        let outcome = text_read_with_edit_under_it(&state, file_id, || {
+            std::fs::remove_file(&path).unwrap();
+        })
+        .await;
+
+        assert!(
+            matches!(outcome, CallOutcome::Superseded),
+            "unlinking a file mid-request must classify as Superseded, not Panicked"
+        );
+        assert!(
+            state.forced_rescans() > forces_before,
+            "a vanished-file unwind must schedule a forced rescan"
+        );
+
+        let after =
+            resident_call(state.clone(), tokio_util::sync::CancellationToken::new(), |session| {
+                session.read(|resident, _, _| resident.file_count())
+            })
+            .await;
+        assert!(
+            matches!(after, CallOutcome::Ready(ResidentOutcome::Ready(_, _))),
+            "resident must recover cleanly after a vanished file"
         );
     }
 }

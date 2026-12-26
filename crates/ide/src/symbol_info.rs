@@ -8,8 +8,9 @@
 //! whenever the resident host is `Ready`, independent of the call graph.
 
 pub(crate) mod form;
+mod metadata_cards;
 
-use bsl_metadata::{AttributeType, MdoType};
+use bsl_metadata::MdoType;
 use bsl_platform::{PlatformCatalogStatus, PlatformGlobalCatalog};
 use hir::execution_env::EnvFlags;
 use hir::{
@@ -24,6 +25,7 @@ use ide_db::{
     RootDatabaseImpl,
 };
 use line_index::{LineColRange, LineIndex};
+use metadata_cards::{attribute_card, join_type_refs, object_card, static_metadata_member};
 use symbol_info::{build_signature, render_declaration, CalleeKind, MethodKind, SymbolSignature};
 use syntax::TextRange;
 use vfs::FileId;
@@ -628,6 +630,7 @@ fn applied_object_members(
                     "Реквизит",
                     "attribute",
                     &attribute.attr_type,
+                    req.locale,
                 ),
                 EffectiveMetadataMemberValue::TabularSection(section) => SymbolMember::metadata(
                     section.name(),
@@ -684,6 +687,7 @@ fn applied_reference_members(
                 "Реквизит",
                 "attribute",
                 &attribute.attr_type,
+                req.locale,
             );
             member.source_extension = candidate.source_extension.clone();
             Some(member)
@@ -696,59 +700,6 @@ fn applied_reference_members(
         members.extend(platform_receiver_members(db, file_id, type_id, req));
     }
     members
-}
-
-fn static_metadata_member(
-    db: &RootDatabaseImpl,
-    name: impl Into<String>,
-    kind: impl Into<String>,
-    member_kind: &'static str,
-    attr_type: &AttributeType,
-) -> SymbolMember {
-    let mut member = SymbolMember::metadata(name, kind, member_kind, Some(attr_type.to_string()));
-    member.type_variants = static_type_variants(db, attr_type);
-    member
-}
-
-fn static_type_variants(
-    db: &RootDatabaseImpl,
-    attr_type: &AttributeType,
-) -> Vec<SymbolTypeVariant> {
-    if let AttributeType::Composite { types } = attr_type {
-        return types.iter().flat_map(|ty| static_type_variants(db, ty)).collect();
-    }
-
-    let technical_name = match attr_type {
-        AttributeType::String { .. } => Some("Строка".to_string()),
-        AttributeType::Number { .. } => Some("Число".to_string()),
-        AttributeType::Boolean => Some("Булево".to_string()),
-        AttributeType::Date | AttributeType::DateTime => Some("Дата".to_string()),
-        AttributeType::Ref { mdo_type, name } => root_metadata_ref_type(db, *mdo_type, name)
-            .map(|type_id| kernel_type_label(db, type_id, Locale::Ru, false)),
-        AttributeType::CharacteristicValue { name } => {
-            root_metadata_ref_type(db, MdoType::ChartOfCharacteristicTypes, name)
-                .map(|type_id| kernel_type_label(db, type_id, Locale::Ru, false))
-        }
-        AttributeType::InformationRegisterRecordManager { .. } => Some(attr_type.to_string()),
-        AttributeType::AnyRef => Some("ЛюбаяСсылка".to_string()),
-        AttributeType::Uuid => Some("УникальныйИдентификатор".to_string()),
-        AttributeType::ValueStorage => Some("ХранилищеЗначения".to_string()),
-        AttributeType::DefinedType { name } => Some(format!("ОпределяемыйТип.{name}")),
-        AttributeType::Platform(kind) => Some(kind.russian_name().to_string()),
-        AttributeType::PlatformNamed(name) if !name.is_empty() => Some(name.clone()),
-        AttributeType::AnyObjectRef { .. }
-        | AttributeType::PlatformNamed(_)
-        | AttributeType::UnknownNamed(_)
-        | AttributeType::Unknown
-        | AttributeType::Composite { .. } => None,
-    };
-    let resolution = if technical_name.is_some() { "static" } else { "unresolved" };
-    vec![SymbolTypeVariant {
-        presentation: attr_type.to_string(),
-        technical_name,
-        resolution,
-        reason: (resolution == "unresolved").then(|| "static_type_unresolved".to_string()),
-    }]
 }
 
 fn applied_manager_members(
@@ -1045,7 +996,7 @@ fn resolve_triple(
     let mdo_type = parse_mdo_type(a)?;
 
     // Attribute / tabular field on the metadata object (type + ownership).
-    if let Some(card) = attribute_card(db, symbol, mdo_type, b, c) {
+    if let Some(card) = attribute_card(db, symbol, mdo_type, b, c, req.locale) {
         return Some(card);
     }
 
@@ -1109,213 +1060,6 @@ fn resolve_triple(
                 };
                 return Some(card_from_method_sig(db, symbol, sig, Some(container), req));
             }
-        }
-    }
-
-    None
-}
-
-// --- metadata object / attribute cards --------------------------------------------------
-
-fn object_card(
-    db: &RootDatabaseImpl,
-    symbol: &str,
-    mdo_type: MdoType,
-    name: &str,
-    _req: &SymbolInfoRequest,
-) -> Option<SymbolInfoCard> {
-    // Registers live in a separate substrate (`Register`, not `MetadataObject`) with
-    // dimensions/resources/attributes rather than plain attributes + tabular sections.
-    if mdo_type.is_register() {
-        return register_card(db, symbol, mdo_type, name);
-    }
-    let obj = db.resolve_metadata_object_across_roots(mdo_type, name)?;
-    let mut card = SymbolInfoCard::empty(symbol.to_string(), "metadata object");
-    card.container = Some(SymbolContainer {
-        kind: mdo_type.russian_name().to_string(),
-        name: obj.name.clone(),
-        context: None,
-    });
-    let mut members = Vec::new();
-    for attr in &obj.attributes {
-        members.push(static_metadata_member(
-            db,
-            attr.name.clone(),
-            "Реквизит",
-            "attribute",
-            &attr.attr_type,
-        ));
-    }
-    for ts in &obj.tabular_sections {
-        members.push(SymbolMember::metadata(ts.name(), "ТабличнаяЧасть", "tabular_section", None));
-    }
-    card.signature = Some(format!(
-        "{}.{} — {} реквизит(ов), {} табличн. част(и)",
-        mdo_type.russian_name(),
-        obj.name,
-        obj.attributes.len(),
-        obj.tabular_sections.len()
-    ));
-    card.members = members;
-    Some(card)
-}
-
-/// A whole-register card: dimensions, resources, and attributes as members.
-fn register_card(
-    db: &RootDatabaseImpl,
-    symbol: &str,
-    mdo_type: MdoType,
-    name: &str,
-) -> Option<SymbolInfoCard> {
-    let reg = db.resolve_register_across_roots(mdo_type, name)?;
-    let mut card = SymbolInfoCard::empty(symbol.to_string(), "metadata object");
-    card.container = Some(SymbolContainer {
-        kind: mdo_type.russian_name().to_string(),
-        name: reg.name().to_string(),
-        context: None,
-    });
-    let mut members = Vec::new();
-    for d in reg.dimensions() {
-        members.push(register_symbol_member(
-            db,
-            d.name(),
-            "Измерение",
-            d.attr_type(),
-            d.type_str(),
-        ));
-    }
-    for r in reg.resources() {
-        members.push(register_symbol_member(db, r.name(), "Ресурс", r.attr_type(), r.type_str()));
-    }
-    for a in reg.attributes() {
-        members.push(register_symbol_member(db, a.name(), "Реквизит", a.attr_type(), a.type_str()));
-    }
-    card.signature = Some(format!(
-        "{}.{} — {} измерен., {} ресурс., {} реквизит.",
-        mdo_type.russian_name(),
-        reg.name(),
-        reg.dimensions().len(),
-        reg.resources().len(),
-        reg.attributes().len()
-    ));
-    card.members = members;
-    Some(card)
-}
-
-/// A single register member (dimension/resource/attribute): its type + owning register.
-fn register_member_card(
-    db: &RootDatabaseImpl,
-    symbol: &str,
-    mdo_type: MdoType,
-    object: &str,
-    member: &str,
-) -> Option<SymbolInfoCard> {
-    let reg = db.resolve_register_across_roots(mdo_type, object)?;
-    let found = reg
-        .dimensions()
-        .iter()
-        .find(|d| name_eq(d.name(), member))
-        .map(|d| ("Измерение", register_member_type(d.attr_type(), d.type_str())))
-        .or_else(|| {
-            reg.resources()
-                .iter()
-                .find(|r| name_eq(r.name(), member))
-                .map(|r| ("Ресурс", register_member_type(r.attr_type(), r.type_str())))
-        })
-        .or_else(|| {
-            reg.attributes()
-                .iter()
-                .find(|a| name_eq(a.name(), member))
-                .map(|a| ("Реквизит", register_member_type(a.attr_type(), a.type_str())))
-        })?;
-    let mut card = SymbolInfoCard::empty(symbol.to_string(), "attribute");
-    card.return_type = found.1;
-    card.container = Some(SymbolContainer {
-        kind: format!("{} ({})", mdo_type.russian_name(), found.0),
-        name: reg.name().to_string(),
-        context: None,
-    });
-    Some(card)
-}
-
-/// The displayable type of a register member: the structured `ОписаниеТипов` when parsed,
-/// otherwise the raw type string, dropping the empty case.
-fn register_member_type(
-    attr_type: Option<&bsl_metadata::AttributeType>,
-    type_str: &str,
-) -> Option<String> {
-    match attr_type {
-        Some(AttributeType::Composite { types }) if !types.is_empty() => Some(
-            types
-                .iter()
-                .filter_map(|ty| register_member_type(Some(ty), ""))
-                .collect::<Vec<_>>()
-                .join(" | "),
-        ),
-        Some(ty) => Some(ty.to_string()),
-        None => (!type_str.is_empty()).then(|| type_str.to_string()),
-    }
-}
-
-fn register_symbol_member(
-    db: &RootDatabaseImpl,
-    name: &str,
-    kind: &str,
-    attr_type: Option<&AttributeType>,
-    type_str: &str,
-) -> SymbolMember {
-    attr_type.map_or_else(
-        || SymbolMember::metadata(name, kind, "attribute", register_member_type(None, type_str)),
-        |attr_type| {
-            let mut member = static_metadata_member(db, name, kind, "attribute", attr_type);
-            if matches!(attr_type, AttributeType::Composite { .. }) {
-                member.ty = register_member_type(Some(attr_type), type_str);
-            }
-            member
-        },
-    )
-}
-
-fn attribute_card(
-    db: &RootDatabaseImpl,
-    symbol: &str,
-    mdo_type: MdoType,
-    object: &str,
-    member: &str,
-) -> Option<SymbolInfoCard> {
-    if mdo_type.is_register() {
-        return register_member_card(db, symbol, mdo_type, object, member);
-    }
-    let obj = db.resolve_metadata_object_across_roots(mdo_type, object)?;
-
-    if let Some(attr) = obj.attributes.iter().find(|a| name_eq(&a.name, member)) {
-        let mut card = SymbolInfoCard::empty(symbol.to_string(), "attribute");
-        card.return_type = Some(attr.attr_type.to_string());
-        card.container = Some(SymbolContainer {
-            kind: mdo_type.russian_name().to_string(),
-            name: obj.name.clone(),
-            context: None,
-        });
-        return Some(card);
-    }
-
-    // A tabular-section name, or a `TabularSection.Field` under this object.
-    for ts in &obj.tabular_sections {
-        if name_eq(ts.name(), member) {
-            let mut card = SymbolInfoCard::empty(symbol.to_string(), "tabular section");
-            card.container = Some(SymbolContainer {
-                kind: mdo_type.russian_name().to_string(),
-                name: obj.name.clone(),
-                context: None,
-            });
-            card.members = ts
-                .attributes()
-                .iter()
-                .map(|a| {
-                    static_metadata_member(db, a.name(), "Реквизит", "attribute", a.attr_type())
-                })
-                .collect();
-            return Some(card);
         }
     }
 
@@ -1510,7 +1254,7 @@ fn card_from_platform_sig(
             .or_else(|| Some("Полная справка → syntax_help".to_string()));
     }
     if req.sections.type_ && !sig.returns.is_empty() {
-        card.return_type = Some(join_type_refs(&sig.returns));
+        card.return_type = Some(join_type_refs(&sig.returns, req.locale));
     }
     card
 }
@@ -1527,7 +1271,7 @@ fn return_type_label(
     locale: Locale,
 ) -> Option<String> {
     if !sig.returns.is_empty() {
-        return Some(join_type_refs(&sig.returns));
+        return Some(join_type_refs(&sig.returns, locale));
     }
     let method_id = sig.method_id?;
     method_return_type_label(db, method_id, locale)
@@ -1545,10 +1289,6 @@ fn method_return_type_label(
 fn type_label(db: &RootDatabaseImpl, ty: hir::TypeId, locale: Locale) -> Option<String> {
     let label = kernel_type_label(db, ty, locale, false);
     (!label.is_empty()).then_some(label)
-}
-
-fn join_type_refs(returns: &[symbol_info::TypeRef]) -> String {
-    returns.iter().map(|t| t.russian.as_str()).collect::<Vec<_>>().join(" | ")
 }
 
 // --- helpers ----------------------------------------------------------------------------
@@ -1733,8 +1473,15 @@ fn def_from_file_line(
     let text = db.file_text(file_id);
     let line_index = LineIndex::new(&text);
     let line_col = line_index.line_col(offset);
-    let snippet = crate::name_lookup::line_text(db, file_id, line_col.line)
-        .map(|line| line.trim_end().to_owned());
+    let snippet = crate::name_lookup::line_text(db, file_id, line_col.line).map(|line| {
+        let trimmed = line.trim_end();
+        let trimmed = if line_col.line == 0 {
+            trimmed.strip_prefix('\u{feff}').unwrap_or(trimmed)
+        } else {
+            trimmed
+        };
+        trimmed.to_owned()
+    });
     let to_line_col = |range: Option<TextRange>| {
         range.and_then(|range| line_index.utf16_line_col_range(&text, range))
     };
@@ -1813,8 +1560,9 @@ mod applied_member_collector_tests {
 
     #[test]
     fn composite_static_type_keeps_each_machine_variant() {
+        use bsl_metadata::AttributeType;
         let db = RootDatabaseImpl::new();
-        let variants = static_type_variants(
+        let variants = metadata_cards::static_type_variants(
             &db,
             &AttributeType::Composite {
                 types: vec![
@@ -1825,6 +1573,7 @@ mod applied_member_collector_tests {
                     },
                 ],
             },
+            Locale::Ru,
         );
 
         assert_eq!(variants.len(), 2);
@@ -1838,14 +1587,19 @@ mod applied_member_collector_tests {
 
     #[test]
     fn register_member_type_shows_each_recorder_document() {
+        use bsl_metadata::AttributeType;
         let ty = AttributeType::Composite {
             types: ["BaseWriter", "ExtensionWriter"]
                 .map(|name| AttributeType::Ref { mdo_type: MdoType::Document, name: name.into() })
                 .to_vec(),
         };
         assert_eq!(
-            register_member_type(Some(&ty), "").as_deref(),
+            metadata_cards::register_member_type(Some(&ty), "", Locale::Ru).as_deref(),
             Some("Документ.BaseWriter | Документ.ExtensionWriter"),
+        );
+        assert_eq!(
+            metadata_cards::register_member_type(Some(&ty), "", Locale::En).as_deref(),
+            Some("Document.BaseWriter | Document.ExtensionWriter"),
         );
     }
 

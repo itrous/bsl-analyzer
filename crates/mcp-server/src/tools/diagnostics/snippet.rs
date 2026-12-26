@@ -186,6 +186,8 @@ pub(crate) struct SnippetFilters {
 pub(crate) struct Prepared {
     /// Byte span of the snippet in the overlaid host text.
     snippet: TextRange,
+    /// True when no host text follows the snippet's end offset.
+    host_tail_empty: bool,
     /// Where the host's own parse errors after the insertion point land in the overlaid
     /// text: any other parse error past the snippet is the snippet's (an unclosed block).
     host_parse_errors: Vec<TextSize>,
@@ -283,9 +285,32 @@ pub(crate) fn plan(
     };
 
     let host_text = analysis.file_text(file_id);
-    let insert_at = insertion_offset(&host_text);
+    let mut insert_at = insertion_offset(&host_text);
+    if request.code_kind == CodeKind::Module && insert_at > 0 {
+        if host_text[insert_at..].starts_with("\r\n") {
+            insert_at += 2;
+        } else if host_text[insert_at..].starts_with('\n') {
+            insert_at += 1;
+        }
+    }
     let (prefix, suffix, wrapper) = match request.code_kind {
-        CodeKind::Module => ("\n".to_owned(), "\n".to_owned(), "none"),
+        CodeKind::Module => {
+            let prefix = if insert_at == 0 || host_text[..insert_at].ends_with('\n') {
+                String::new()
+            } else {
+                "\n".to_owned()
+            };
+            let suffix = if request.code.ends_with('\n')
+                || host_text[insert_at..].is_empty()
+                || host_text[insert_at..].starts_with('\n')
+                || host_text[insert_at..].starts_with("\r\n")
+            {
+                String::new()
+            } else {
+                "\n".to_owned()
+            };
+            (prefix, suffix, "none")
+        }
         CodeKind::Statements => {
             let name = wrapper_name(&host_text, &request.code);
             let returns_value = returns_value(&request.code);
@@ -349,6 +374,7 @@ pub(crate) fn plan(
         text,
         Prepared {
             snippet: TextRange::new(offset(snippet_start), offset(snippet_end)),
+            host_tail_empty: host_text[insert_at..].is_empty(),
             host_parse_errors,
             context,
         },
@@ -383,7 +409,9 @@ pub(crate) fn findings(
     let mut structure_omitted_codes = std::collections::BTreeSet::new();
 
     for diag in diagnostics {
-        let Some(range) = snippet_range(&diag, snippet, &prepared.host_parse_errors) else {
+        let Some(range) =
+            snippet_range(&diag, snippet, prepared.host_tail_empty, &prepared.host_parse_errors)
+        else {
             continue;
         };
         if MODULE_STRUCTURE_CODES.contains(&diag.code) && !explicitly_asked(diag.code) {
@@ -465,14 +493,18 @@ fn invalid(detail: &str, max_output_tokens: Option<usize>) -> Refusal {
 fn snippet_range(
     diag: &ide::Diagnostic,
     snippet: TextRange,
+    host_tail_empty: bool,
     host_parse_errors: &[TextSize],
 ) -> Option<TextRange> {
     let start = diag.range.start();
     let end = diag.range.end();
-    let (start, end) = if snippet.contains_inclusive(start) {
+    let in_snippet = start >= snippet.start()
+        && (start < snippet.end()
+            || (start == snippet.end() && end == snippet.end() && host_tail_empty));
+    let (start, end) = if in_snippet {
         (start, end.min(snippet.end()).max(start))
     } else if diag.code == DiagnosticCode::ParseError
-        && start > snippet.end()
+        && start >= snippet.end()
         && !host_parse_errors.contains(&start)
     {
         (snippet.end(), snippet.end())

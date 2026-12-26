@@ -6780,8 +6780,8 @@ fn subsystem_membership_from_listed_substrate() {
         "extension-added content must produce a membership edge after the overlay merge"
     );
     assert!(
-        membership_to(MdoType::Subsystem, "Дочерняя"),
-        "child subsystem membership must produce a subsystem→subsystem edge"
+        membership_to(MdoType::Subsystem, "МояПодсистема.Subsystem.Дочерняя"),
+        "child subsystem membership must produce a qualified subsystem→subsystem edge"
     );
 }
 

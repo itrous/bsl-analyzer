@@ -42,6 +42,7 @@ pub const METHOD_KEYED_QUERY_FAMILIES: &[&str] = &[
     "method_body_query",
     "method_sdbl_hir_query",
     "method_return_type_query",
+    "method_result_open_query",
     "proc_signature_query",
     "doc_see_signature_query",
     "structure_param_keys_query",
@@ -626,9 +627,10 @@ impl RootDatabaseImpl {
     /// `(ingredient name, live entry count, salsa metadata bytes, field stack bytes,
     /// optional heap bytes)`. `heap` is `None` unless the ingredient implements a
     /// `heap_size` hook, so the strongest signal here is `count` (whether LRU is
-    /// actually evicting) rather than absolute bytes.
-    pub fn memory_report(&self) -> Vec<(&'static str, usize, usize, usize, Option<usize>)> {
-        let db: &dyn salsa::Database = self;
+    /// actually evicting) rather than absolute bytes. Requires exclusive `&mut`
+    /// access and cancels/waits for any live snapshot, same as [`Self::enforce_lru`].
+    pub fn memory_report(&mut self) -> Vec<(&'static str, usize, usize, usize, Option<usize>)> {
+        let db: &mut dyn salsa::Database = self;
         let info = db.memory_usage();
         info.structs
             .iter()
@@ -2393,12 +2395,12 @@ impl RootDatabaseImpl {
                     std::collections::HashMap::new();
                 let mut order: Vec<String> = Vec::new();
                 for listing in listings {
-                    let names: Vec<String> =
-                        listing.subsystems(self).iter().map(|entry| entry.name.clone()).collect();
-                    for name in names {
-                        if let Some(sub) = metadata::resolve_subsystem(self, listing, name.clone())
-                        {
-                            let key = name.fold_lower();
+                    let entries: Vec<vfs::FileId> =
+                        listing.subsystems(self).iter().map(|entry| entry.main).collect();
+                    for main in entries {
+                        let file = metadata::SubsystemFile::new(self, main);
+                        if let Some(sub) = metadata::parse_subsystem_query(self, file) {
+                            let key = sub.address().fold_lower();
                             match acc.get_mut(&key) {
                                 Some(existing) => {
                                     let mut merged = (**existing).clone();
@@ -2559,8 +2561,18 @@ impl RootDatabaseImpl {
         mdo_type: bsl_metadata::MdoType,
         name: &str,
     ) -> Result<Option<Arc<bsl_metadata::MetadataObject>>, String> {
+        self.resolve_metadata_object_for_inspection_root_path(root_id, None, mdo_type, name)
+    }
+
+    pub fn resolve_metadata_object_for_inspection_root_path(
+        &self,
+        root_id: &str,
+        exact_path: Option<&std::path::Path>,
+        mdo_type: bsl_metadata::MdoType,
+        name: &str,
+    ) -> Result<Option<Arc<bsl_metadata::MetadataObject>>, String> {
         let roots = self
-            .inspection_roots(Some(root_id))?
+            .inspection_roots_resolved(Some(root_id), exact_path)?
             .into_iter()
             .map(|(_, path)| path.to_string_lossy().into_owned())
             .collect();
@@ -3919,6 +3931,14 @@ impl SourceDatabase for RootDatabaseImpl {
 
     fn disk_drift_count(&self) -> u64 {
         self.files.disk_drift_count()
+    }
+
+    fn note_disk_missing(&self) {
+        self.files.note_disk_missing();
+    }
+
+    fn disk_missing_counter(&self) -> Arc<std::sync::atomic::AtomicU64> {
+        self.files.disk_missing_counter()
     }
 
     fn set_file_source_root(&mut self, file_id: FileId, source_root_id: SourceRootId) {

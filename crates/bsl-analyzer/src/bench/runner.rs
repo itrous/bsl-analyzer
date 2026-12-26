@@ -484,7 +484,7 @@ fn run_memory_point(
     let (ns, obs) = result?;
     let rss_after = read_rss_checked()?;
     let ingredient_counts: Vec<(String, usize)> =
-        crate::mem_report::salsa_memory_rows(env.state.analysis_host.raw_database())
+        crate::mem_report::salsa_memory_rows(env.state.analysis_host.raw_database_mut())
             .into_iter()
             .take(20)
             .map(|(name, count, ..)| (name.to_string(), count))
@@ -525,7 +525,7 @@ fn run_call_hierarchy_index_memory_point(
     let (ns, observation) = result?;
     let post_build_rss_bytes = read_rss_checked()?;
     let ingredient_counts: Vec<(String, usize)> =
-        crate::mem_report::salsa_memory_rows(env.state.analysis_host.raw_database())
+        crate::mem_report::salsa_memory_rows(env.state.analysis_host.raw_database_mut())
             .into_iter()
             .take(20)
             .map(|(name, count, ..)| (name.to_string(), count))

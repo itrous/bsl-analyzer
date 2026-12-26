@@ -74,6 +74,24 @@ pub fn validate_edge_kinds(kinds: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// The agent-facing provenance labels accepted by the `provenance` neighbour filter.
+const PROVENANCES: [&str; 5] =
+    ["resolved", "inferred", "visibility_blocked", "unresolved", "string_resolved"];
+
+/// Validate a `provenance` filter: every entry must be a known provenance label, so a
+/// typo fails fast rather than silently returning zero edges.
+pub fn validate_provenance(provenances: &[String]) -> Result<(), String> {
+    for p in provenances {
+        if !PROVENANCES.contains(&p.as_str()) {
+            return Err(format!(
+                "unknown provenance '{p}'; expected one of {}",
+                PROVENANCES.join("|")
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Default and ceiling for `max_call_sites`. The default is a working number of places for
 /// one edge; the ceiling exists because the places of one edge all live in one file, and a
 /// caller asking for thousands is asking to be served that file a line at a time.
@@ -251,8 +269,8 @@ pub fn neighbors(
     max_output_tokens: usize,
     roots: Option<&bsl_search::WorkspaceRoots>,
 ) -> (Value, loc::Completeness) {
-    match graph.neighbors(params, roots) {
-        Ok(Ok(mut result)) => {
+    match graph.neighbors_with_completeness(params, roots) {
+        Ok(Ok((mut result, hints))) => {
             redact_opt(&mut result.root.source);
             for node in &mut result.nodes {
                 redact_opt(&mut node.source);
@@ -281,6 +299,28 @@ pub fn neighbors(
             // `max_output_tokens` alone does not bring the dropped neighbours back. The same
             // split applies to the places of an edge, and for the same reason the two are
             // named apart.
+            let in_call_detail = match (hints.unresolved_in_methods, &hints.unresolved_in_method) {
+                (1, Some(name)) => format!(
+                    "{} unresolved call(s) to '{name}' through variable or dynamic receivers are omitted from the static call graph; use `references` to inspect them",
+                    hints.unresolved_in_calls
+                ),
+                (n, _) if n > 1 => format!(
+                    "{} unresolved call(s) to {n} traversed methods through variable or dynamic receivers are omitted from the static call graph; use `references` to inspect them",
+                    hints.unresolved_in_calls
+                ),
+                _ => format!(
+                    "{} unresolved call(s) through variable or dynamic receivers are omitted from the static call graph; use `references` to inspect them",
+                    hints.unresolved_in_calls
+                ),
+            };
+            let out_call_detail = format!(
+                "{} call(s) from traversed node(s) through variable or dynamic receivers could not be resolved statically",
+                hints.unresolved_out_calls
+            );
+            let in_query_detail = format!(
+                "{} method(s) assemble query text dynamically and may reference this object without a static query_ref edge",
+                hints.dynamic_in_queries
+            );
             let completeness = budget_completeness(truncated)
                 .when(
                     result.dropped_count > 0,
@@ -296,6 +336,26 @@ pub fn neighbors(
                     budget_cut_sites,
                     loc::ReasonCode::OutputBudget,
                     "call sites trimmed to fit max_output_tokens",
+                )
+                .when(
+                    hints.unresolved_in_calls > 0,
+                    loc::ReasonCode::UnresolvedDynamicCalls,
+                    in_call_detail,
+                )
+                .when(
+                    hints.unresolved_out_calls > 0,
+                    loc::ReasonCode::UnresolvedDynamicCalls,
+                    out_call_detail,
+                )
+                .when(
+                    hints.dynamic_out_queries > 0,
+                    loc::ReasonCode::DynamicQueryText,
+                    "query text is assembled dynamically (placeholders, StrReplace, or separate-statement concatenation), so query_ref edges may be incomplete",
+                )
+                .when(
+                    hints.dynamic_in_queries > 0,
+                    loc::ReasonCode::DynamicQueryText,
+                    in_query_detail,
                 );
             (value, completeness)
         }
@@ -989,5 +1049,14 @@ mod tests {
         let body = loading(None, Some(9)).structured_content.unwrap();
         assert_eq!(body.get("detail"), None);
         assert_eq!(body["eta_seconds"], 9);
+    }
+
+    #[test]
+    fn validate_provenance_accepts_known_values_and_rejects_typos() {
+        let valid: Vec<String> = PROVENANCES.iter().map(|s| (*s).to_owned()).collect();
+        assert!(validate_provenance(&valid).is_ok());
+        assert!(validate_provenance(&[]).is_ok());
+        let err = validate_provenance(&["resolvd".to_owned()]).unwrap_err();
+        assert!(err.contains("resolvd") && err.contains("string_resolved"), "{err}");
     }
 }

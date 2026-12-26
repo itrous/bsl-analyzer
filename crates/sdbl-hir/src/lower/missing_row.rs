@@ -211,6 +211,10 @@ impl MissingRowConditions<'_> {
                 Value::Constant(_) => Outcomes::of(*negated),
                 Value::Unknown => Outcomes::ANY,
             },
+            ExprHir::Refs { expr, .. } => match self.value(expr) {
+                Value::Null => Outcomes::UNDEFINED,
+                _ => Outcomes::ANY,
+            },
             ExprHir::In { expr, negated, values, .. } => {
                 let items = match values {
                     InValues::List(items) => items.as_slice(),

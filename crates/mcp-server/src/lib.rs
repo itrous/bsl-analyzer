@@ -505,6 +505,7 @@ struct MetadataParams {
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct LegacySearchQueryParams {
     /// Free-text query.
     #[schemars(length(min = 1))]
@@ -519,6 +520,7 @@ struct LegacySearchQueryParams {
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct LegacySearchStatusParams {}
 
 #[derive(Deserialize, JsonSchema)]
@@ -661,6 +663,7 @@ where
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct SyntaxHelpByNameParams {
     /// Platform member name to look up, e.g. `СтрНайти` or a type method.
     name: String,
@@ -1695,7 +1698,6 @@ impl McpServer {
 
         let action = p.action.clone();
         let filter = p.filter.clone();
-        let worktree = diag.worktree.is_some();
         let object_type = p.object_type.clone();
         let object_name = p.object_name.clone();
         let predefined_code = p.predefined_code.clone();
@@ -1714,34 +1716,44 @@ impl McpServer {
             move |session| {
                 let read = || {
                     session.read(|resident, analysis, _generation| {
-                        let _ = resident;
                         let db = analysis.database();
-                        match action.as_str() {
+                        let ws_roots = resident.workspace_roots();
+                        let resolved_root = tools::metadata::resolve_metadata_root(
+                            resident,
+                            db,
+                            root_id.as_deref(),
+                        );
+                        let result: Result<CallToolResult, McpError> = (|| match action.as_str() {
                             "info" => {
-                                let (config, extensions) = tools::metadata::configs_from_db(db);
+                                let (config, extensions) =
+                                    tools::metadata::configs_from_db_with_roots(db, Some(ws_roots));
                                 tools::metadata::get_configuration_info(&config, &extensions)
                             }
                             "tree" => {
-                                let (config, extensions) = tools::metadata::configs_from_db(db);
-                                tools::metadata::tree_for_view(
+                                let (config, extensions) =
+                                    tools::metadata::configs_from_db_with_roots(db, Some(ws_roots));
+                                tools::metadata::get_metadata_tree(
                                     db,
                                     &config,
                                     &extensions,
                                     filter.clone(),
                                     max_output_tokens,
-                                    worktree,
                                 )
                             }
-                            "form" => tools::metadata::form_from_db(
+                            "form" => tools::metadata::form_from_db_in(
                                 db,
-                                root_id.as_deref(),
+                                Some(ws_roots),
+                                resolved_root.display_id.as_deref(),
+                                resolved_root.exact_path.as_deref(),
                                 &require(object_type.clone(), "object_type", "form")?,
                                 object_name.as_deref(),
                                 form_name.as_deref(),
                             ),
-                            "template" => tools::metadata::template_from_db(
+                            "template" => tools::metadata::template_from_db_in(
                                 db,
-                                root_id.as_deref(),
+                                Some(ws_roots),
+                                resolved_root.display_id.as_deref(),
+                                resolved_root.exact_path.as_deref(),
                                 &require(object_type.clone(), "object_type", "template")?,
                                 object_name.as_deref(),
                                 template_name.as_deref(),
@@ -1753,26 +1765,36 @@ impl McpServer {
                                     require(object_name.clone(), "object_name", "object")?;
                                 if matches!(object_type.to_lowercase().as_str(), "role" | "роль")
                                 {
-                                    return tools::metadata::role_from_db(
+                                    tools::metadata::role_from_db_in(
                                         db,
-                                        root_id.as_deref(),
+                                        Some(ws_roots),
+                                        resolved_root.display_id.as_deref(),
+                                        resolved_root.exact_path.as_deref(),
                                         &object_name,
-                                    );
-                                }
-                                let result = if let Some(root_id) = root_id.as_deref() {
-                                    tools::metadata::chart_of_accounts_from_db(
-                                        db,
-                                        root_id,
-                                        &object_name,
-                                    )?
+                                    )
                                 } else {
-                                    tools::metadata::object_from_db(db, &object_type, &object_name)?
-                                };
-                                match predefined_code.as_deref() {
-                                    Some(code) => {
-                                        tools::metadata::select_predefined_account(result, code)
+                                    let result = if let Some(root_id) =
+                                        resolved_root.display_id.as_deref()
+                                    {
+                                        tools::metadata::chart_of_accounts_from_db_in(
+                                            db,
+                                            root_id,
+                                            resolved_root.exact_path.as_deref(),
+                                            &object_name,
+                                        )?
+                                    } else {
+                                        tools::metadata::object_from_db(
+                                            db,
+                                            &object_type,
+                                            &object_name,
+                                        )?
+                                    };
+                                    match predefined_code.as_deref() {
+                                        Some(code) => {
+                                            tools::metadata::select_predefined_account(result, code)
+                                        }
+                                        None => Ok(result),
                                     }
-                                    None => Ok(result),
                                 }
                             }
                             other => Err(contract::unknown_action(
@@ -1780,23 +1802,31 @@ impl McpServer {
                                 "metadata",
                                 other,
                             )),
-                        }
+                        })();
+                        let may_exist = action == "object"
+                            && result.is_err()
+                            && object_type
+                                .as_deref()
+                                .is_some_and(tools::metadata::is_resolvable_object_type)
+                            && object_name.as_deref().is_some_and(|name| {
+                                tools::metadata::object_may_exist_on_disk(
+                                    db,
+                                    &resolved_root,
+                                    object_type.as_deref().unwrap_or_default(),
+                                    name,
+                                )
+                            });
+                        (result, may_exist)
                     })
                 };
 
-                // This tool's miss is an error from an object lookup whose type CAN resolve.
-                // A bad object type is returned as-is: no re-scan can turn it into a type,
-                // and asking for one would let a typo walk the tree.
-                let outcome = session.read_retrying_a_stale_miss(read, |answer| {
-                    action == "object"
-                        && answer.is_err()
-                        && object_type
-                            .as_deref()
-                            .is_some_and(tools::metadata::is_resolvable_object_type)
-                });
+                // Only trigger a full workspace rescan on an object miss when the targeted
+                // disk probe indicates a matching descriptor may exist on disk (#1106, #1127).
+                let outcome =
+                    session.read_retrying_a_stale_miss(read, |(_answer, may_exist)| *may_exist);
 
                 match outcome {
-                    ResidentOutcome::Ready(result, _freshness) => result.and_then(|result| {
+                    ResidentOutcome::Ready((result, _), _freshness) => result.and_then(|result| {
                         tools::metadata::bound_source_response(result, max_output_tokens)
                     }),
                     ResidentOutcome::Loading => {
@@ -2727,6 +2757,8 @@ impl McpServer {
                             .map_err(|e| McpError::invalid_params(e, None))?;
                         tools::graph::validate_edge_kinds(&p.edge_kinds)
                             .map_err(|e| McpError::invalid_params(e, None))?;
+                        tools::graph::validate_provenance(&p.provenance)
+                            .map_err(|e| McpError::invalid_params(e, None))?;
                         let max_call_sites = tools::graph::call_site_cap(p.max_call_sites)
                             .map_err(|e| McpError::invalid_params(e, None))?;
                         let neighbors = ide::NeighborsParams {
@@ -2838,7 +2870,7 @@ impl McpServer {
         let diag = self.state.diagnostics().clone();
         diag.ensure_loading();
 
-        let sections = tools::symbol_info::sections_from(&p.include);
+        let sections = tools::symbol_info::sections_from(&p.include)?;
         let locale = tools::symbol_info::locale_from(p.locale.as_deref())?;
         let max_output_tokens =
             p.max_output_tokens.unwrap_or(tools::response::DEFAULT_OUTPUT_BUDGET_TOKENS);
@@ -3343,6 +3375,8 @@ impl McpServer {
             .map_err(|e| McpError::invalid_params(e, None))?;
         let detailed =
             parse_detail(p.detail.as_deref()).map_err(|e| McpError::invalid_params(e, None))?;
+        tools::diagnostics::validate_codes(&p.codes)
+            .map_err(|e| McpError::invalid_params(e, None))?;
         let range = match (p.range_start, p.range_end) {
             (Some(s), Some(e)) => Some((s, e)),
             (Some(s), None) => Some((s, usize::MAX)),
@@ -3448,6 +3482,7 @@ impl McpServer {
         )
         .map_err(invalid)?
         .with_search_hint(matches!(profile, McpProfile::Workspace));
+        tools::diagnostics::validate_codes(&p.codes).map_err(invalid)?;
         let filters = SnippetFilters {
             min_severity: parse_min_severity(p.min_severity.as_deref()).map_err(invalid)?,
             codes: p.codes,
@@ -3543,6 +3578,8 @@ impl McpServer {
         diag.ensure_loading();
 
         let min_severity = parse_min_severity(p.min_severity.as_deref())
+            .map_err(|e| McpError::invalid_params(e, None))?;
+        tools::diagnostics::validate_codes(&p.codes)
             .map_err(|e| McpError::invalid_params(e, None))?;
         let max_output_tokens = p.max_output_tokens;
         let opts = SweepOptions {
@@ -4445,7 +4482,7 @@ mod surface_guards {
     }
 
     #[test]
-    fn profile_search_inputs_are_tagged_and_legacy_branches_stay_permissive() {
+    fn profile_search_inputs_are_tagged_and_reject_unknown_keys() {
         let workspace_schema = tool_input_schema(McpProfile::Workspace, "search");
         let reference_schema = tool_input_schema(McpProfile::Reference, "search");
         assert_eq!(workspace_schema["oneOf"].as_array().map(Vec::len), Some(5));
@@ -4470,11 +4507,11 @@ mod surface_guards {
         assert!(serde_json::from_value::<WorkspaceSearchParams>(serde_json::json!({
             "action": "search_code", "query": "x", "future": true
         }))
-        .is_ok());
+        .is_err());
         assert!(serde_json::from_value::<ReferenceSearchParams>(serde_json::json!({
             "action": "find_docs", "query": "x", "future": true
         }))
-        .is_ok());
+        .is_err());
         assert!(serde_json::from_value::<WorkspaceSearchParams>(serde_json::json!({
             "action": "list_platform", "future": true
         }))
@@ -4615,7 +4652,7 @@ mod surface_guards {
     }
 
     #[test]
-    fn syntax_help_input_is_an_xor_with_a_closed_reference_branch() {
+    fn syntax_help_input_is_an_xor_with_closed_branches() {
         for profile in [McpProfile::Workspace, McpProfile::Reference, McpProfile::Lite] {
             let schema = tool_input_schema(profile, "syntax_help");
             assert_eq!(array_for_key(&schema, "oneOf").map(Vec::len), Some(2), "{schema}");
@@ -4624,9 +4661,8 @@ mod surface_guards {
             assert!(schema.to_string().contains("max_output_tokens"));
             let validator = jsonschema::validator_for(&schema).unwrap();
             assert!(validator.is_valid(&serde_json::json!({"name": "Массив"})));
-            assert_eq!(
-                validator.is_valid(&serde_json::json!({"name": "Массив", "future": true})),
-                !matches!(profile, McpProfile::Lite),
+            assert!(
+                !validator.is_valid(&serde_json::json!({"name": "Массив", "future": true})),
                 "{profile:?}: {schema}"
             );
             assert!(validator.is_valid(&serde_json::json!({"reference_id": "type::x~digest"})));
@@ -4640,7 +4676,7 @@ mod surface_guards {
         assert!(serde_json::from_value::<SyntaxHelpParams>(serde_json::json!({
             "name": "Массив", "future": true
         }))
-        .is_ok());
+        .is_err());
         assert!(serde_json::from_value::<SyntaxHelpParams>(serde_json::json!({
             "reference_id": "type::x~digest", "max_output_tokens": 100
         }))
@@ -4729,7 +4765,7 @@ mod surface_guards {
     }
 
     #[test]
-    fn search_params_keep_valid_calls_parsing_and_legacy_branches_open_to_unknown_keys() {
+    fn search_params_keep_valid_calls_parsing_and_reject_unknown_keys() {
         assert!(serde_json::from_value::<WorkspaceSearchParams>(serde_json::json!({
             "action": "search_code", "query": "needle"
         }))
@@ -4741,7 +4777,7 @@ mod surface_guards {
         assert!(serde_json::from_value::<WorkspaceSearchParams>(serde_json::json!({
             "action": "search_code", "query": "needle", "module_kind": "x"
         }))
-        .is_ok());
+        .is_err());
     }
 
     #[test]
@@ -7176,14 +7212,14 @@ mod rescan_hatch_consultations {
         })
     }
 
-    /// A miss for a type that CAN resolve is a candidate for an object added since the
-    /// last walk. A type that cannot resolve is not: no walk turns a typo into a type,
-    /// and asking for one would let a bad parameter stat the workspace.
+    /// An absent object on disk must NOT trigger a full workspace tree walk (#1106, #1127),
+    /// whereas a newly created descriptor on disk MUST trigger the rescan hatch and resolve.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn metadata_object_consults_the_rescan_hatch_on_a_resolvable_type_miss() {
-        let (_dir, server, diag) = stand();
+        let (dir, server, diag) = stand();
 
-        let before = diag.stale_miss_consultations();
+        let before_consult = diag.stale_miss_consultations();
+        let before_scans = diag.scan_count();
         let _ = server
             .metadata(
                 metadata_params("Справочник", "НетТакогоОбъекта"),
@@ -7191,7 +7227,16 @@ mod rescan_hatch_consultations {
                 tasks::TaskCapable(false),
             )
             .await;
-        assert_hatch_consulted(&diag, before, "a resolvable type miss");
+        assert_eq!(
+            diag.stale_miss_consultations(),
+            before_consult,
+            "absent descriptor on disk must skip the full rescan"
+        );
+        assert_eq!(
+            diag.scan_count(),
+            before_scans,
+            "absent descriptor on disk must not walk the workspace tree"
+        );
 
         let before = diag.stale_miss_consultations();
         let _ = server
@@ -7206,6 +7251,30 @@ mod rescan_hatch_consultations {
             before,
             "control: an unresolvable type does not"
         );
+
+        // Positive control: adding a catalog descriptor on disk after ready must be detected
+        // by the targeted probe, trigger the rescan hatch, and return the object card.
+        let catalogs = dir.path().join("Catalogs");
+        std::fs::create_dir_all(&catalogs).unwrap();
+        std::fs::write(
+            catalogs.join("ПозднийСправочник.xml"),
+            "<MetaDataObject xmlns='http://v8.1c.ru/8.3/MDClasses'><Catalog uuid='00000000-0000-0000-0000-000000000099'><Properties><Name>ПозднийСправочник</Name></Properties></Catalog></MetaDataObject>",
+        )
+        .unwrap();
+        let before = diag.stale_miss_consultations();
+        let found = server
+            .metadata(
+                metadata_params("Справочник", "ПозднийСправочник"),
+                token(),
+                tasks::TaskCapable(false),
+            )
+            .await
+            .expect("newly created descriptor must be found after targeted rescan");
+        assert_hatch_consulted(&diag, before, "a descriptor present on disk");
+        let rmcp::model::CallToolResponse::Complete(result) = found else {
+            panic!("inline response expected");
+        };
+        assert_eq!(result.structured_content.unwrap()["object"]["name"], "ПозднийСправочник");
 
         server.shutdown();
     }

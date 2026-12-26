@@ -11,6 +11,7 @@ mod form;
 pub mod form_inspection;
 mod form_sidecar;
 pub(crate) mod helpers;
+pub use helpers::extra_child_kind_alias;
 mod http_service;
 mod integration_service;
 mod predefined_parser;

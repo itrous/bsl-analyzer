@@ -3712,6 +3712,170 @@ fn test_query_extension_unbalanced_brace_is_tolerated() {
     assert!(!parse.has_errors(), "unbalanced extension brace should be tolerated");
 }
 
+/// The kinds a query's sources are made of, in the order the tree holds them.
+fn source_structure(parse: &syntax::Parse<syntax::SyntaxNode>) -> Vec<syntax::SyntaxKind> {
+    use syntax::SyntaxKind::*;
+    parse
+        .syntax_node()
+        .descendants()
+        .map(|node| node.kind())
+        .filter(|kind| {
+            matches!(
+                kind,
+                SDBL_DATA_SOURCE
+                    | SDBL_TABLE_REF
+                    | SDBL_SUBQUERY
+                    | SDBL_JOIN_CLAUSE
+                    | SDBL_COMPARISON_EXPR
+                    | SDBL_COLUMN_REF
+            )
+        })
+        .collect()
+}
+
+/// Braces make a join optional and say nothing else about it, so the tree
+/// holds the same joins with them as without.
+#[test]
+fn test_query_extension_holding_joins_reads_them_as_joins() {
+    for joins in [
+        "{ЛЕВОЕ СОЕДИНЕНИЕ РегистрСведений.Цены КАК Ц ПО (Ц.Товар = Т.Ссылка)}",
+        "{LEFT JOIN InformationRegister.Цены AS Ц ON Ц.Товар = Т.Ссылка}",
+        "{СОЕДИНЕНИЕ РегистрСведений.Цены КАК Ц ПО Ц.Товар = Т.Ссылка}",
+        "{ПОЛНОЕ ВНЕШНЕЕ СОЕДИНЕНИЕ РегистрСведений.Цены КАК Ц ПО Ц.Товар = Т.Ссылка}",
+        // Several joins, in one block and in a block each, optional and not.
+        "{ЛЕВОЕ СОЕДИНЕНИЕ Справочник.А КАК А ПО А.Х = Т.Х \
+          ВНУТРЕННЕЕ СОЕДИНЕНИЕ Справочник.Б КАК Б ПО Б.Х = А.Х}",
+        "{ЛЕВОЕ СОЕДИНЕНИЕ Справочник.А КАК А ПО А.Х = Т.Х} \
+         {ЛЕВОЕ СОЕДИНЕНИЕ Справочник.Б КАК Б ПО Б.Х = Т.Х}",
+        "{ЛЕВОЕ СОЕДИНЕНИЕ Справочник.А КАК А ПО А.Х = Т.Х} \
+         ЛЕВОЕ СОЕДИНЕНИЕ Справочник.Б КАК Б ПО Б.Х = Т.Х",
+        "ЛЕВОЕ СОЕДИНЕНИЕ Справочник.А КАК А ПО А.Х = Т.Х \
+         {ЛЕВОЕ СОЕДИНЕНИЕ Справочник.Б КАК Б ПО Б.Х = Т.Х}",
+        // A join that is optional inside an optional one, after its condition.
+        "{ЛЕВОЕ СОЕДИНЕНИЕ Справочник.А КАК А ПО А.Х = Т.Х \
+          {ЛЕВОЕ СОЕДИНЕНИЕ Справочник.Б КАК Б ПО Б.Х = А.Х \
+           {ЛЕВОЕ СОЕДИНЕНИЕ Справочник.Д КАК Д ПО Д.Х = Б.Х}} \
+          ЛЕВОЕ СОЕДИНЕНИЕ Справочник.Г КАК Г ПО Г.Х = Т.Х}",
+        // A join of the joined source, optional on its own or with its owner.
+        "{ЛЕВОЕ СОЕДИНЕНИЕ Справочник.А КАК А \
+             ЛЕВОЕ СОЕДИНЕНИЕ Справочник.Б КАК Б ПО Б.Х = А.Х \
+          ПО А.Х = Т.Х}",
+        "ЛЕВОЕ СОЕДИНЕНИЕ Справочник.А КАК А \
+             {ЛЕВОЕ СОЕДИНЕНИЕ Справочник.Б КАК Б ПО Б.Х = А.Х} \
+         ПО А.Х = Т.Х",
+        "{ЛЕВОЕ СОЕДИНЕНИЕ (ВЫБРАТЬ Б.Х КАК Х ИЗ Справочник.Б КАК Б) КАК А ПО А.Х = Т.Х}",
+    ] {
+        let query = |joins: &str| format!("ВЫБРАТЬ Т.Х ИЗ Справочник.Т КАК Т {joins} ГДЕ Т.Х = 1");
+        let braced = parse_sdbl(&query(joins));
+        assert!(!braced.has_errors(), "{joins}: {:#?}", braced.errors());
+        let plain = parse_sdbl(&query(&joins.replace(['{', '}'], "")));
+        assert!(!plain.has_errors(), "{joins}: {:#?}", plain.errors());
+        assert_eq!(source_structure(&braced), source_structure(&plain), "{joins}");
+    }
+}
+
+/// The other extension blocks inside an optional join keep their own reading.
+#[test]
+fn test_query_extension_holding_joins_may_hold_other_extensions() {
+    let input = "ВЫБРАТЬ Т.Х ИЗ Справочник.Т КАК Т \
+                 {ЛЕВОЕ СОЕДИНЕНИЕ РегистрСведений.Цены.СрезПоследних(&Дата, {(Товар).*}) КАК Ц \
+                  {ГДЕ Ц.Цена} \
+                  ПО Ц.Товар = Т.Ссылка}";
+    let parse = parse_sdbl(input);
+    assert!(!parse.has_errors(), "unexpected errors: {:#?}", parse.errors());
+    let count = |kind| parse.syntax_node().descendants().filter(|node| node.kind() == kind).count();
+    assert_eq!(count(syntax::SyntaxKind::SDBL_JOIN_CLAUSE), 1);
+    assert_eq!(count(syntax::SyntaxKind::SDBL_QUERY_EXTENSION), 3);
+}
+
+/// A block after the condition that holds no join stays verbatim and does not
+/// take the join before it along.
+#[test]
+fn test_query_extension_after_a_condition_in_braces_keeps_the_join() {
+    for inner in ["{И Ц.Вид = 1}", "{ГДЕ Ц.Цена}", "{ЛЕВОЕ СОЕДИНЕНИЕ Справочник.Б КАК Б}"]
+    {
+        let parse = parse_sdbl(&format!(
+            "ВЫБРАТЬ Т.Х ИЗ Справочник.Т КАК Т \
+             {{ЛЕВОЕ СОЕДИНЕНИЕ РегистрСведений.Цены КАК Ц ПО Ц.Товар = Т.Ссылка {inner}}}"
+        ));
+        assert!(!parse.has_errors(), "{inner}: {:#?}", parse.errors());
+        let root = parse.syntax_node();
+        let count = |kind| root.descendants().filter(|node| node.kind() == kind).count();
+        assert_eq!(count(syntax::SyntaxKind::SDBL_JOIN_CLAUSE), 1, "{inner}: {root:#?}");
+        assert_eq!(count(syntax::SyntaxKind::SDBL_QUERY_EXTENSION), 2, "{inner}: {root:#?}");
+    }
+}
+
+/// Queries are assembled from pieces, so a literal may hold a part of an
+/// optional join. Nothing is said about such a part, and what stands around
+/// it reads as it did.
+#[test]
+fn test_query_extension_that_is_not_whole_joins_stays_verbatim() {
+    for block in [
+        "{ЛЕВОЕ СОЕДИНЕНИЕ",
+        "{ЛЕВОЕ СОЕДИНЕНИЕ }",
+        "{ЛЕВОЕ СОЕДИНЕНИЕ  КАК Ц ПО Ц.Товар = Т.Ссылка}",
+        "{ЛЕВОЕ СОЕДИНЕНИЕ РегистрСведений. КАК Ц ПО Ц.Товар = Т.Ссылка}",
+        "{ЛЕВОЕ СОЕДИНЕНИЕ РегистрСведений.Цены КАК",
+        "{ЛЕВОЕ СОЕДИНЕНИЕ РегистрСведений.Цены КАК Ц",
+        "{ЛЕВОЕ СОЕДИНЕНИЕ РегистрСведений.Цены КАК Ц ПО",
+        "{ЛЕВОЕ СОЕДИНЕНИЕ РегистрСведений.Цены КАК Ц ПО Ц.Товар = Т.",
+        "{ЛЕВОЕ СОЕДИНЕНИЕ РегистрСведений.Цены КАК Ц ПО Ц.Товар = Т.Ссылка И}",
+        "{ЛЕВОЕ СОЕДИНЕНИЕ РегистрСведений.Цены.СрезПоследних(&Дата, КАК Ц ПО Ц.Товар = Т.Ссылка}",
+        "{ЛЕВОЕ СОЕДИНЕНИЕ (ВЫБРАТЬ Ц.Товар ИЗ",
+        "{ЛЕВОЕ СОЕДИНЕНИЕ РегистрСведений.Цены КАК Ц ПО Ц.Товар = Т.Ссылка ГДЕ Т.Х}",
+        "{ЛЕВОЕ СОЕДИНЕНИЕ РегистрСведений.Цены КАК Ц ПО Ц.Товар = Т.Ссылка , Справочник.В}",
+        "{ЛЕВОЕ СОЕДИНЕНИЕ РегистрСведений.Цены КАК Ц ПО Ц.Товар ССЫЛКА Документ.",
+        "{ЛЕВОЕ СОЕДИНЕНИЕ РегистрСведений.Цены КАК Ц ПО Ц.Товар ССЫЛКА Документ.}",
+        "{ЛЕВОЕ СОЕДИНЕНИЕ РегистрСведений.Цены КАК Ц ПО Ц.Товар ЕСТЬ",
+        "{ЛЕВОЕ СОЕДИНЕНИЕ РегистрСведений.Цены КАК Ц ПО Ц.Товар ЕСТЬ НЕ",
+        "{ЛЕВОЕ СОЕДИНЕНИЕ РегистрСведений.Цены КАК Ц ПО Ц.Товар МЕЖДУ 1",
+        "{ЛЕВОЕ СОЕДИНЕНИЕ РегистрСведений.Цены КАК Ц ПО Ц.Товар НЕ",
+        "{ЛЕВОЕ СОЕДИНЕНИЕ (ВЫБРАТЬ Б.Х ИЗ Справочник.Б КАК Б ДЛЯ) КАК П ПО П.Х = Т.Х}",
+        "{ЛЕВОЕ РегистрСведений.Цены}",
+    ] {
+        let input = format!("ВЫБРАТЬ Т.Х ИЗ Справочник.Т КАК Т {block}");
+        let parse = parse_sdbl(&input);
+        assert!(!parse.has_errors(), "{block}: {:#?}", parse.errors());
+        let root = parse.syntax_node();
+        assert_eq!(root.text(), input.as_str(), "{block}");
+        let extensions: Vec<_> = root
+            .descendants()
+            .filter(|node| node.kind() == syntax::SyntaxKind::SDBL_QUERY_EXTENSION)
+            .collect();
+        assert_eq!(extensions.len(), 1, "{block}: {root:#?}");
+        assert_eq!(extensions[0].children().count(), 0, "{block}: {root:#?}");
+    }
+}
+
+/// A block left open ends with its statement, as every other one does, and
+/// the joins written before that point are whole.
+#[test]
+fn test_unclosed_query_extension_keeps_whole_joins_and_the_next_query() {
+    let input = "ВЫБРАТЬ Т.Х ИЗ Справочник.Т КАК Т \
+                 {ЛЕВОЕ СОЕДИНЕНИЕ РегистрСведений.Цены КАК Ц ПО Ц.Товар = Т.Ссылка; ВЫБРАТЬ 1";
+    let parse = parse_sdbl(input);
+    assert!(!parse.has_errors(), "unexpected errors: {:#?}", parse.errors());
+    let count = |kind| parse.syntax_node().descendants().filter(|node| node.kind() == kind).count();
+    assert_eq!(count(syntax::SyntaxKind::SDBL_JOIN_CLAUSE), 1);
+    assert_eq!(count(syntax::SyntaxKind::SDBL_SELECT_QUERY), 2);
+}
+
+/// The braces of a block read twice are counted once: what follows it is at
+/// the top level again, so a query standing there without a separator is
+/// reported, whichever way the block was read.
+#[test]
+fn test_query_extension_read_twice_leaves_no_open_group() {
+    let errors = |block: &str| {
+        let parse = parse_sdbl(&format!("ВЫБРАТЬ Т.Х ИЗ Справочник.Т КАК Т {block} ВЫБРАТЬ 1"));
+        parse.errors().iter().map(|error| error.message().to_string()).collect::<Vec<_>>()
+    };
+    let expected = errors("{ГДЕ Т.Х}");
+    assert_eq!(expected.len(), 1, "{expected:#?}");
+    assert_eq!(errors("{ЛЕВОЕ СОЕДИНЕНИЕ (А}"), expected);
+    assert_eq!(errors("{ЛЕВОЕ СОЕДИНЕНИЕ А ПО А.Х = Т.Х}"), expected);
+}
+
 #[test]
 fn test_query_extension_inside_virtual_table_args_no_errors() {
     check_no_errors(

@@ -230,7 +230,9 @@ fn collect_expr(expr: &ExprHir, out: &mut Refs) {
             collect_expr(lhs, out);
             collect_expr(rhs, out);
         }
-        ExprHir::UnaryOp { expr, .. } | ExprHir::IsNull { expr, .. } => collect_expr(expr, out),
+        ExprHir::UnaryOp { expr, .. }
+        | ExprHir::IsNull { expr, .. }
+        | ExprHir::Refs { expr, .. } => collect_expr(expr, out),
         ExprHir::FunctionCall { args, .. } => args.iter().for_each(|arg| collect_expr(arg, out)),
         ExprHir::Case { operand, when_clauses, else_expr, .. } => {
             operand.iter().for_each(|expr| collect_expr(expr, out));

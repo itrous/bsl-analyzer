@@ -1405,9 +1405,23 @@ impl SdblDataSource {
         self.0.children().find_map(SdblAlias::cast)
     }
 
+    /// The joins of this source in the order written, the optional ones of
+    /// `{ЛЕВОЕ СОЕДИНЕНИЕ …}` included.
     pub fn join_clauses(&self) -> impl Iterator<Item = SdblJoinClause> + '_ {
-        self.0.children().filter_map(SdblJoinClause::cast)
+        joins_written_in(&self.0)
     }
+}
+
+/// An optional join may hold another one after its condition, so the blocks are read to any
+/// depth. The parser bounds that depth.
+fn joins_written_in(node: &SyntaxNode) -> Box<dyn Iterator<Item = SdblJoinClause>> {
+    Box::new(node.children().flat_map(|child| {
+        if child.kind() == SyntaxKind::SDBL_QUERY_EXTENSION {
+            joins_written_in(&child)
+        } else {
+            Box::new(SdblJoinClause::cast(child).into_iter())
+        }
+    }))
 }
 
 #[derive(Debug, Clone)]
@@ -1458,37 +1472,30 @@ impl SdblJoinClause {
     }
 
     pub fn join_type(&self) -> JoinType {
-        let own_tokens: String = self
+        for token in self
             .0
             .children_with_tokens()
-            .filter_map(|child| child.into_token().map(|t| t.text().to_string()))
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_uppercase();
-
-        let parent_tokens: String = self
-            .0
-            .parent()
-            .map(|p| {
-                p.children_with_tokens()
-                    .filter_map(|child| child.into_token().map(|t| t.text().to_string()))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .to_uppercase()
-            })
-            .unwrap_or_default();
-
-        let combined = format!("{} {}", parent_tokens, own_tokens);
-
-        if combined.contains("LEFT") || combined.contains("ЛЕВОЕ") {
-            JoinType::Left
-        } else if combined.contains("RIGHT") || combined.contains("ПРАВОЕ") {
-            JoinType::Right
-        } else if combined.contains("FULL") || combined.contains("ПОЛНОЕ") {
-            JoinType::Full
-        } else {
-            JoinType::Inner
+            .filter_map(|child| child.into_token())
+            .filter(|token| !token.kind().is_trivia())
+        {
+            let text = token.text();
+            if text.eq_ignore_ascii_case("JOIN") || stdx::case::eq_ignore_case(text, "СОЕДИНЕНИЕ")
+            {
+                break;
+            }
+            if text.eq_ignore_ascii_case("LEFT") || stdx::case::eq_ignore_case(text, "ЛЕВОЕ") {
+                return JoinType::Left;
+            }
+            if text.eq_ignore_ascii_case("RIGHT") || stdx::case::eq_ignore_case(text, "ПРАВОЕ")
+            {
+                return JoinType::Right;
+            }
+            if text.eq_ignore_ascii_case("FULL") || stdx::case::eq_ignore_case(text, "ПОЛНОЕ")
+            {
+                return JoinType::Full;
+            }
         }
+        JoinType::Inner
     }
 }
 

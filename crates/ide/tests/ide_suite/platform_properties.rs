@@ -448,36 +448,54 @@ fn query_selection_field_assignment_still_emits_diagnostic() {
     );
 }
 
-/// The range value is read-only at run time — the platform refuses
-/// `Обл.Значение = …` with «Поле объекта недоступно для записи (Значение)» — while its
-/// help page omits the mark. The curated property correction of
-/// `platform_overlays.json` restores the fact, so the assignment is reported.
+/// Whether the platform accepts a write into the range value depends on the state of the
+/// cell, which the code need not show: it is refused until `СодержитЗначение` is set, and
+/// accepted at once for a cell that already holds a value (a document read from a saved
+/// layout). No static flag is right for both, so the write is not reported; the
+/// read-only `Запрос.Параметры` next to it keeps its finding.
 #[test]
-fn spreadsheet_range_value_assignment_emits_diagnostic() {
+fn spreadsheet_range_value_write_is_not_reported() {
     let code = "\
 Процедура Тест()
-    ТабДок = Новый ТабличныйДокумент;
-    Область = ТабДок.ТекущаяОбласть;
-    Область.Значение = 5;
+    Таб = Новый ТабличныйДокумент;
+    Обл = Таб.Область(\"R1C1\");
+    Обл.СодержитЗначение = Истина;
+    Обл.Значение = 1;
+    Текущая = Таб.ТекущаяОбласть;
+    Текущая.Значение = 5;
+    Зап = Новый Запрос;
+    Зап.Параметры = Новый Структура;
 КонецПроцедуры
 ";
     let (db, file_id) = setup_inline(code);
     let diags = readonly_diagnostics(&db, file_id);
-    assert_eq!(diags.len(), 1, "expected exactly one ReadOnlyPropertyAssignment, got: {diags:?}");
-    assert_eq!(diags[0].0.as_str(), "Значение");
+    assert_eq!(diags.len(), 1, "only the query parameters must be reported, got: {diags:?}");
+    assert_eq!(diags[0].0.as_str(), "Параметры");
     assert!(
-        matches!(
-            db.lookup_type(diags[0].1),
-            TypeKind::PlatformObject(ref facet) if facet.name.as_str() == "ОбластьЯчеекТабличногоДокумента"
-        ),
-        "receiver must be the range, got {:?}",
+        matches!(db.lookup_type(diags[0].1), TypeKind::Query { .. }),
+        "the finding must be the query's, got {:?}",
         db.lookup_type(diags[0].1)
     );
+
+    // Control: both receivers resolve to the range (alone or as a union arm), so the
+    // silence is about the property and not about an unresolved receiver.
+    let is_range = |id: TypeId| {
+        matches!(
+            db.lookup_type(id),
+            TypeKind::PlatformObject(ref facet) if facet.name.as_str() == "ОбластьЯчеекТабличногоДокумента"
+        )
+    };
+    for name in ["обл", "текущая"] {
+        let ty = var_ty(&db, file_id, name).unwrap_or_else(|| panic!("{name} must be inferred"));
+        let resolves_to_range = match db.lookup_type(ty) {
+            TypeKind::Union(arms) => arms.iter().any(|arm| is_range(*arm)),
+            _ => is_range(ty),
+        };
+        assert!(resolves_to_range, "{name} must be the range, got {:?}", db.lookup_type(ty));
+    }
 }
 
-/// The same property read is not an assignment: only a write is refused, and
-/// nothing else about `ОбластьЯчеекТабличногоДокумента` is affected by the
-/// correction — its neighbours stay writable.
+/// Reading the property and writing its writable neighbours stay silent too.
 #[test]
 fn spreadsheet_range_value_read_and_writable_neighbours_stay_silent() {
     let code = "\
@@ -492,7 +510,7 @@ fn spreadsheet_range_value_read_and_writable_neighbours_stay_silent() {
     let diags = readonly_diagnostics(&db, file_id);
     assert!(diags.is_empty(), "reading the value and writing Текст must stay silent: {diags:?}");
 
-    // Control: the receiver really is the corrected type, so the silence above is
+    // Control: the receiver really is the range type, so the silence above is
     // about the operation and not about an unresolved receiver.
     let range = var_ty(&db, file_id, "область").expect("Область must be inferred");
     assert!(
