@@ -5,6 +5,10 @@ use rustc_hash::{FxBuildHasher, FxHashMap};
 
 use crate::{FileId, VfsPath};
 
+fn is_non_nfc_path(path: &VfsPath) -> bool {
+    path.as_path().to_str().is_some_and(|s| !stdx::unicode::is_nfc(s))
+}
+
 /// A bidirectional file-id ↔ path map. The two indices are held behind `Arc` so a
 /// clone is O(1): the same map can be shared across many Salsa databases (e.g. one
 /// per graph-build batch) without re-cloning every path. Mutation copies on write
@@ -13,6 +17,7 @@ use crate::{FileId, VfsPath};
 pub struct FileSet {
     files: Arc<FxHashMap<VfsPath, FileId>>,
     paths: Arc<IndexMap<FileId, VfsPath, FxBuildHasher>>,
+    non_nfc_count: usize,
 }
 
 impl FileSet {
@@ -28,9 +33,20 @@ impl FileSet {
         self.files.is_empty()
     }
 
+    pub fn has_non_nfc_paths(&self) -> bool {
+        self.non_nfc_count > 0
+    }
+
     pub fn insert(&mut self, file_id: FileId, path: VfsPath) {
+        if is_non_nfc_path(&path) {
+            self.non_nfc_count += 1;
+        }
         Arc::make_mut(&mut self.files).insert(path.clone(), file_id);
-        Arc::make_mut(&mut self.paths).insert(file_id, path);
+        if let Some(prev) = Arc::make_mut(&mut self.paths).insert(file_id, path) {
+            if is_non_nfc_path(&prev) {
+                self.non_nfc_count = self.non_nfc_count.saturating_sub(1);
+            }
+        }
     }
 
     pub fn file_for_path(&self, path: &VfsPath) -> Option<&FileId> {
@@ -48,6 +64,9 @@ impl FileSet {
     pub fn remove(&mut self, file_id: FileId) -> Option<VfsPath> {
         let path = Arc::make_mut(&mut self.paths).shift_remove(&file_id)?;
         Arc::make_mut(&mut self.files).remove(&path);
+        if is_non_nfc_path(&path) {
+            self.non_nfc_count = self.non_nfc_count.saturating_sub(1);
+        }
         Some(path)
     }
 
@@ -191,5 +210,26 @@ mod tests {
         let set2 = set1.clone();
         assert_eq!(set2.len(), 1);
         assert_eq!(set2.file_for_path(&path), Some(&id));
+    }
+
+    #[test]
+    fn non_nfc_path_flag_tracks_insert_overwrite_and_remove_without_blurring_physical_identity() {
+        let mut set = FileSet::new();
+        let nfd_a = VfsPath::from(PathBuf::from("/И\u{0306}/ё.bsl"));
+        let nfd_b = VfsPath::from(PathBuf::from("/Й/е\u{0308}.bsl"));
+        let nfc = VfsPath::from(PathBuf::from("/Й/ё.bsl"));
+
+        set.insert(FileId(0), nfd_a.clone());
+        set.insert(FileId(1), nfd_b.clone());
+        assert!(set.has_non_nfc_paths());
+        assert_eq!(set.file_for_path(&nfd_a), Some(&FileId(0)));
+        assert_eq!(set.file_for_path(&nfd_b), Some(&FileId(1)));
+        assert_eq!(set.file_for_path(&nfc), None, "physical lookup must remain byte-exact");
+
+        assert_eq!(set.remove(FileId(1)), Some(nfd_b));
+        assert!(set.has_non_nfc_paths(), "one non-NFC path still remains");
+
+        assert_eq!(set.remove(FileId(0)), Some(nfd_a));
+        assert!(!set.has_non_nfc_paths());
     }
 }

@@ -26,7 +26,7 @@ fn subsystem_chain_from_path(
     let chain = if parts.len() >= 3
         && !parts.len().is_multiple_of(2)
         && bsl_conventions::has_extension(path, bsl_conventions::MDO_EXTENSION)
-        && parts[parts.len() - 2] == stem
+        && stdx::unicode::eq_nfc(parts[parts.len() - 2], stem)
     {
         &parts[..parts.len() - 1]
     } else {
@@ -38,9 +38,13 @@ fn subsystem_chain_from_path(
     {
         return None;
     }
-    let mut names: Vec<String> =
-        chain.iter().skip(1).step_by(2).map(|part| part.to_string()).collect();
-    *names.last_mut()? = stem.to_string();
+    let mut names: Vec<String> = chain
+        .iter()
+        .skip(1)
+        .step_by(2)
+        .map(|part| stdx::unicode::normalize_nfc(part).into_owned())
+        .collect();
+    *names.last_mut()? = stdx::unicode::normalize_nfc(stem).into_owned();
     Some(names)
 }
 
@@ -192,5 +196,21 @@ impl Subsystem {
             + self.content.iter().map(|(_, name)| name.capacity()).sum::<usize>()
             + stdx::heap::vec_bytes::<Name>(self.child_subsystems.len())
             + self.child_subsystems.iter().map(String::capacity).sum::<usize>()
+    }
+}
+
+#[cfg(test)]
+mod nfd_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn edt_subsystem_address_matches_mixed_nfc_nfd_stem_and_normalizes_segments() {
+        let root = Path::new("/ws");
+        let path = root.join("Subsystems/Родитель/Subsystems/Мои\u{0306}/Мой.mdo");
+        assert_eq!(
+            subsystem_address_from_path(root, &path).as_deref(),
+            Some("Родитель.Subsystem.Мой")
+        );
     }
 }

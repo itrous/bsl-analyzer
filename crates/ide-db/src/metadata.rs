@@ -7,6 +7,8 @@ use std::sync::Arc;
 use stdx::case::CaseExt;
 
 pub mod inspection;
+mod services;
+pub use services::*;
 
 fn inspection_origin(db: &dyn base_db::SourceDatabase, id: vfs::FileId) -> String {
     inspection_origin_query(db, base_db::FileIdInput::new(db, id))
@@ -1140,12 +1142,24 @@ pub fn load_configuration_from_prepared_inputs<'db>(
     }
     for entry in listing.http_services(db).iter() {
         if let Some(value) = parse_http_service_query(db, HTTPServiceFile::new(db, entry.main)) {
-            config.add_http_service((*value).clone());
+            let mut service = (*value).clone();
+            if let Some(uri) =
+                entry.module_file.and_then(|id| service_relative_uri(db, &source_root_path, id))
+            {
+                service.set_uri(uri);
+            }
+            config.add_http_service(service);
         }
     }
     for entry in listing.web_services(db).iter() {
         if let Some(value) = parse_web_service_query(db, WebServiceFile::new(db, entry.main)) {
-            config.add_web_service((*value).clone());
+            let mut service = (*value).clone();
+            if let Some(uri) =
+                entry.module_file.and_then(|id| service_relative_uri(db, &source_root_path, id))
+            {
+                service.set_uri(uri);
+            }
+            config.add_web_service(service);
         }
     }
     for entry in listing.integration_services(db).iter() {
@@ -1416,7 +1430,11 @@ pub fn parse_mdo_query<'db>(
                     db,
                     source,
                     candidate,
-                    &[bsl_conventions::SegmentMatch::Ci, bsl_conventions::SegmentMatch::Ci],
+                    &[
+                        bsl_conventions::SegmentMatch::Exact,
+                        bsl_conventions::SegmentMatch::Ci,
+                        bsl_conventions::SegmentMatch::Ci,
+                    ],
                 ) {
                     object.read_properties.exchange_plan_content =
                         bsl_metadata::source_content::parse_exchange_plan_content(
@@ -2355,282 +2373,6 @@ pub fn resolve_common_module_by_file(
     Some(with_body_protection(db, module, Some(module_file)))
 }
 
-fn service_name_from_main_file(db: &dyn crate::RootDatabase, main: vfs::FileId) -> String {
-    crate::vfs_helpers::get_file_path(db, main)
-        .and_then(|path| path.file_stem().map(|stem| stem.to_string_lossy().into_owned()))
-        .unwrap_or_default()
-}
-
-#[salsa::interned(debug, heap_size = stdx::heap::zero)]
-pub struct HTTPServiceFile<'db> {
-    #[returns(copy)]
-    pub main: vfs::FileId,
-}
-
-#[salsa::tracked(eviction(policy = sieve, capacity = 8192), heap_size = heap_estimate::http_service_heap, returns(clone))]
-pub fn parse_http_service_query(
-    db: &dyn crate::RootDatabase,
-    file: HTTPServiceFile<'_>,
-) -> Option<Arc<bsl_metadata::HTTPService>> {
-    let _span = tracing::info_span!("parse_http_service").entered();
-
-    let main = file.main(db);
-    let main_text = db.file_text_ref(main);
-    let name = service_name_from_main_file(db, main);
-    bsl_metadata::parse_http_service_from_text(main_text, &name).map(Arc::new)
-}
-
-#[derive(Default, PartialEq, Eq, Debug)]
-pub struct HTTPServiceIndex {
-    by_name: std::collections::HashMap<String, vfs::FileId>,
-    by_module_file: std::collections::HashMap<vfs::FileId, String>,
-    module_file_by_name: std::collections::HashMap<String, vfs::FileId>,
-}
-
-impl HTTPServiceIndex {
-    pub fn lookup(&self, name: &str) -> Option<vfs::FileId> {
-        self.by_name.get(&name.fold_lower()).copied()
-    }
-
-    pub fn lookup_module_file(&self, name: &str) -> Option<vfs::FileId> {
-        self.module_file_by_name.get(&name.fold_lower()).copied()
-    }
-
-    pub fn name_for_module_file(&self, module_file: vfs::FileId) -> Option<&str> {
-        self.by_module_file.get(&module_file).map(String::as_str)
-    }
-}
-
-#[salsa::tracked(heap_size = heap_estimate::http_service_index_heap, returns(ref))]
-pub fn http_service_index(
-    db: &dyn base_db::SourceDatabase,
-    listing: MetadataListingInput,
-) -> Arc<HTTPServiceIndex> {
-    let _span = tracing::info_span!("http_service_index").entered();
-
-    let entries = listing.http_services(db);
-    let mut by_name = std::collections::HashMap::with_capacity(entries.len());
-    let mut by_module_file = std::collections::HashMap::new();
-    let mut module_file_by_name = std::collections::HashMap::new();
-    for entry in entries.iter() {
-        by_name.insert(entry.name.fold_lower(), entry.main);
-        if let Some(module_file) = entry.module_file {
-            by_module_file.insert(module_file, entry.name.fold_lower());
-            module_file_by_name.insert(entry.name.fold_lower(), module_file);
-        }
-    }
-    Arc::new(HTTPServiceIndex { by_name, by_module_file, module_file_by_name })
-}
-
-#[salsa::tracked(heap_size = heap_estimate::shared_http_service_heap, returns(clone))]
-pub fn resolve_http_service(
-    db: &dyn crate::RootDatabase,
-    listing: MetadataListingInput,
-    name: String,
-) -> Option<Arc<bsl_metadata::HTTPService>> {
-    let _span = tracing::info_span!("resolve_http_service").entered();
-
-    let index = http_service_index(db, listing);
-    let main = index.lookup(&name)?;
-    let file = HTTPServiceFile::new(db, main);
-    parse_http_service_query(db, file)
-}
-
-#[salsa::tracked(heap_size = heap_estimate::shared_http_service_heap, returns(clone))]
-pub fn resolve_http_service_by_file(
-    db: &dyn crate::RootDatabase,
-    listing: MetadataListingInput,
-    module_file: vfs::FileId,
-) -> Option<Arc<bsl_metadata::HTTPService>> {
-    let _span = tracing::info_span!("resolve_http_service_by_file").entered();
-
-    let index = http_service_index(db, listing);
-    let name = index.name_for_module_file(module_file)?;
-    let main = index.lookup(name)?;
-    let file = HTTPServiceFile::new(db, main);
-    parse_http_service_query(db, file)
-}
-
-#[salsa::interned(debug, heap_size = stdx::heap::zero)]
-pub struct WebServiceFile<'db> {
-    #[returns(copy)]
-    pub main: vfs::FileId,
-}
-
-#[salsa::tracked(eviction(policy = sieve, capacity = 8192), heap_size = heap_estimate::web_service_heap, returns(clone))]
-pub fn parse_web_service_query(
-    db: &dyn crate::RootDatabase,
-    file: WebServiceFile<'_>,
-) -> Option<Arc<bsl_metadata::WebService>> {
-    let _span = tracing::info_span!("parse_web_service").entered();
-
-    let main = file.main(db);
-    let main_text = db.file_text_ref(main);
-    let name = service_name_from_main_file(db, main);
-    bsl_metadata::parse_web_service_from_text(main_text, &name).map(Arc::new)
-}
-
-#[derive(Default, PartialEq, Eq, Debug)]
-pub struct WebServiceIndex {
-    by_name: std::collections::HashMap<String, vfs::FileId>,
-    by_module_file: std::collections::HashMap<vfs::FileId, String>,
-    module_file_by_name: std::collections::HashMap<String, vfs::FileId>,
-}
-
-impl WebServiceIndex {
-    pub fn lookup(&self, name: &str) -> Option<vfs::FileId> {
-        self.by_name.get(&name.fold_lower()).copied()
-    }
-
-    pub fn lookup_module_file(&self, name: &str) -> Option<vfs::FileId> {
-        self.module_file_by_name.get(&name.fold_lower()).copied()
-    }
-
-    pub fn name_for_module_file(&self, module_file: vfs::FileId) -> Option<&str> {
-        self.by_module_file.get(&module_file).map(String::as_str)
-    }
-}
-
-#[salsa::tracked(heap_size = heap_estimate::web_service_index_heap, returns(ref))]
-pub fn web_service_index(
-    db: &dyn base_db::SourceDatabase,
-    listing: MetadataListingInput,
-) -> Arc<WebServiceIndex> {
-    let _span = tracing::info_span!("web_service_index").entered();
-
-    let entries = listing.web_services(db);
-    let mut by_name = std::collections::HashMap::with_capacity(entries.len());
-    let mut by_module_file = std::collections::HashMap::new();
-    let mut module_file_by_name = std::collections::HashMap::new();
-    for entry in entries.iter() {
-        by_name.insert(entry.name.fold_lower(), entry.main);
-        if let Some(module_file) = entry.module_file {
-            by_module_file.insert(module_file, entry.name.fold_lower());
-            module_file_by_name.insert(entry.name.fold_lower(), module_file);
-        }
-    }
-    Arc::new(WebServiceIndex { by_name, by_module_file, module_file_by_name })
-}
-
-#[salsa::tracked(heap_size = heap_estimate::shared_web_service_heap, returns(clone))]
-pub fn resolve_web_service(
-    db: &dyn crate::RootDatabase,
-    listing: MetadataListingInput,
-    name: String,
-) -> Option<Arc<bsl_metadata::WebService>> {
-    let _span = tracing::info_span!("resolve_web_service").entered();
-
-    let index = web_service_index(db, listing);
-    let main = index.lookup(&name)?;
-    let file = WebServiceFile::new(db, main);
-    parse_web_service_query(db, file)
-}
-
-#[salsa::tracked(heap_size = heap_estimate::shared_web_service_heap, returns(clone))]
-pub fn resolve_web_service_by_file(
-    db: &dyn crate::RootDatabase,
-    listing: MetadataListingInput,
-    module_file: vfs::FileId,
-) -> Option<Arc<bsl_metadata::WebService>> {
-    let _span = tracing::info_span!("resolve_web_service_by_file").entered();
-
-    let index = web_service_index(db, listing);
-    let name = index.name_for_module_file(module_file)?;
-    let main = index.lookup(name)?;
-    let file = WebServiceFile::new(db, main);
-    parse_web_service_query(db, file)
-}
-
-#[salsa::interned(debug, heap_size = stdx::heap::zero)]
-pub struct IntegrationServiceFile<'db> {
-    #[returns(copy)]
-    pub main: vfs::FileId,
-}
-
-#[salsa::tracked(eviction(policy = sieve, capacity = 8192), heap_size = heap_estimate::integration_service_heap, returns(clone))]
-pub fn parse_integration_service_query(
-    db: &dyn crate::RootDatabase,
-    file: IntegrationServiceFile<'_>,
-) -> Option<Arc<bsl_metadata::IntegrationService>> {
-    let _span = tracing::info_span!("parse_integration_service").entered();
-
-    let main = file.main(db);
-    let main_text = db.file_text_ref(main);
-    let name = service_name_from_main_file(db, main);
-    bsl_metadata::parse_integration_service_from_text(main_text, &name).map(Arc::new)
-}
-
-#[derive(Default, PartialEq, Eq, Debug)]
-pub struct IntegrationServiceIndex {
-    by_name: std::collections::HashMap<String, vfs::FileId>,
-    by_module_file: std::collections::HashMap<vfs::FileId, String>,
-    module_file_by_name: std::collections::HashMap<String, vfs::FileId>,
-}
-
-impl IntegrationServiceIndex {
-    pub fn lookup(&self, name: &str) -> Option<vfs::FileId> {
-        self.by_name.get(&name.fold_lower()).copied()
-    }
-
-    pub fn lookup_module_file(&self, name: &str) -> Option<vfs::FileId> {
-        self.module_file_by_name.get(&name.fold_lower()).copied()
-    }
-
-    pub fn name_for_module_file(&self, module_file: vfs::FileId) -> Option<&str> {
-        self.by_module_file.get(&module_file).map(String::as_str)
-    }
-}
-
-#[salsa::tracked(heap_size = heap_estimate::integration_service_index_heap, returns(ref))]
-pub fn integration_service_index(
-    db: &dyn base_db::SourceDatabase,
-    listing: MetadataListingInput,
-) -> Arc<IntegrationServiceIndex> {
-    let _span = tracing::info_span!("integration_service_index").entered();
-
-    let entries = listing.integration_services(db);
-    let mut by_name = std::collections::HashMap::with_capacity(entries.len());
-    let mut by_module_file = std::collections::HashMap::new();
-    let mut module_file_by_name = std::collections::HashMap::new();
-    for entry in entries.iter() {
-        by_name.insert(entry.name.fold_lower(), entry.main);
-        if let Some(module_file) = entry.module_file {
-            by_module_file.insert(module_file, entry.name.fold_lower());
-            module_file_by_name.insert(entry.name.fold_lower(), module_file);
-        }
-    }
-    Arc::new(IntegrationServiceIndex { by_name, by_module_file, module_file_by_name })
-}
-
-#[salsa::tracked(heap_size = heap_estimate::shared_integration_service_heap, returns(clone))]
-pub fn resolve_integration_service(
-    db: &dyn crate::RootDatabase,
-    listing: MetadataListingInput,
-    name: String,
-) -> Option<Arc<bsl_metadata::IntegrationService>> {
-    let _span = tracing::info_span!("resolve_integration_service").entered();
-
-    let index = integration_service_index(db, listing);
-    let main = index.lookup(&name)?;
-    let file = IntegrationServiceFile::new(db, main);
-    parse_integration_service_query(db, file)
-}
-
-#[salsa::tracked(heap_size = heap_estimate::shared_integration_service_heap, returns(clone))]
-pub fn resolve_integration_service_by_file(
-    db: &dyn crate::RootDatabase,
-    listing: MetadataListingInput,
-    module_file: vfs::FileId,
-) -> Option<Arc<bsl_metadata::IntegrationService>> {
-    let _span = tracing::info_span!("resolve_integration_service_by_file").entered();
-
-    let index = integration_service_index(db, listing);
-    let name = index.name_for_module_file(module_file)?;
-    let main = index.lookup(name)?;
-    let file = IntegrationServiceFile::new(db, main);
-    parse_integration_service_query(db, file)
-}
-
 /// The main XML file of a single event subscription, interned so
 /// [`parse_event_subscription_query`] keys on the file identity; its content
 /// revision drives invalidation, so editing one subscription re-parses only it.
@@ -3194,7 +2936,11 @@ pub fn parse_module_path(file_uri: &str) -> Option<ModulePathInfo> {
     let module_type = collection_module_type(collection, split.module_file)
         .unwrap_or(bsl_metadata::ModuleType::Unknown);
 
-    Some(ModulePathInfo { mdo_type, name: Some(split.object_name.to_string()), module_type })
+    Some(ModulePathInfo {
+        mdo_type,
+        name: Some(stdx::unicode::normalize_nfc(split.object_name).into_owned()),
+        module_type,
+    })
 }
 
 pub fn find_metadata_object<DB: MetadataDb>(
@@ -3252,7 +2998,7 @@ pub(crate) fn find_common_module_by_path(
         matches!(module_collection(segment), Some(ModuleCollection::CommonModules))
     })?;
 
-    configuration.find_common_module(split.object_name).cloned()
+    configuration.find_common_module(&stdx::unicode::normalize_nfc(split.object_name)).cloned()
 }
 
 #[salsa::tracked(heap_size = heap_estimate::edt_owner_children_heap, returns(clone))]
@@ -3290,7 +3036,8 @@ fn resolve_edt_owner_children(
                 .map(bsl_metadata::ExternalObjectKind::mdo_type)
         })
     })?;
-    let owner_file = config_index(db, listing).lookup(mdo_type, object_name)?.main;
+    let object_name = stdx::unicode::normalize_nfc(object_name);
+    let owner_file = config_index(db, listing).lookup(mdo_type, &object_name)?.main;
     let meta_root = db.try_source_root_input(base_db::METADATA_SOURCE_ROOT)?;
     let owner_path = meta_root.root(db).file_set().path_for_file(&owner_file)?.as_path();
     let owner_dir = owner_path.parent()?;
@@ -3788,16 +3535,17 @@ pub(crate) fn source_module_metadata(
                 _ => ModuleCollection::IntegrationServices,
             };
             if let Some(name) = service_object_name(&path, collection) {
+                let name = stdx::unicode::normalize_nfc(name).into_owned();
                 match metadata.module_type {
                     ModuleType::HTTPServiceModule => {
-                        metadata.http_service = resolve_http_service(db, listing, name.to_owned());
+                        metadata.http_service = resolve_http_service(db, listing, name);
                     }
                     ModuleType::WebServiceModule => {
-                        metadata.web_service = resolve_web_service(db, listing, name.to_owned());
+                        metadata.web_service = resolve_web_service(db, listing, name);
                     }
                     _ => {
                         metadata.integration_service =
-                            resolve_integration_service(db, listing, name.to_owned());
+                            resolve_integration_service(db, listing, name);
                     }
                 }
             }
@@ -3865,9 +3613,13 @@ pub(crate) fn source_module_metadata(
                         },
                     );
                 if matches {
-                    desc.file_stem()
-                        .and_then(|s| s.to_str())
-                        .and_then(|name| db.source_metadata_object(file_id, kind.mdo_type(), name))
+                    desc.file_stem().and_then(|s| s.to_str()).and_then(|name| {
+                        db.source_metadata_object(
+                            file_id,
+                            kind.mdo_type(),
+                            &stdx::unicode::normalize_nfc(name),
+                        )
+                    })
                 } else {
                     None
                 }
@@ -3876,7 +3628,13 @@ pub(crate) fn source_module_metadata(
                     file_path, &root, &canonical, kind, None,
                 )
                 .into_iter()
-                .find_map(|name| db.source_metadata_object(file_id, kind.mdo_type(), name))
+                .find_map(|name| {
+                    db.source_metadata_object(
+                        file_id,
+                        kind.mdo_type(),
+                        &stdx::unicode::normalize_nfc(name),
+                    )
+                })
             };
         }
     }
@@ -4071,30 +3829,36 @@ pub fn attach_external_owner(
     if metadata.module_type != bsl_metadata::ModuleType::ObjectModule {
         return;
     }
-    metadata.mdo =
-        if let Some(desc) = bsl_metadata::external_object::external_object_xml(root, tree) {
-            if bsl_metadata::external_object::external_object_module_matches_descriptor(
-                file_path, &desc,
-            ) {
-                desc.file_stem()
-                    .and_then(|s| s.to_str())
-                    .and_then(|name| configuration.find_metadata_object(kind.mdo_type(), name))
-                    .map(|object| Arc::new(object.clone()))
-            } else {
-                None
-            }
+    metadata.mdo = if let Some(desc) =
+        bsl_metadata::external_object::external_object_xml(root, tree)
+    {
+        if bsl_metadata::external_object::external_object_module_matches_descriptor(
+            file_path, &desc,
+        ) {
+            desc.file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(|name| {
+                    configuration
+                        .find_metadata_object(kind.mdo_type(), &stdx::unicode::normalize_nfc(name))
+                })
+                .map(|object| Arc::new(object.clone()))
         } else {
-            bsl_metadata::external_object::external_object_owner_name_candidates(
-                file_path,
-                root,
-                canonical_root,
-                kind,
-                None,
-            )
-            .into_iter()
-            .find_map(|name| configuration.find_metadata_object(kind.mdo_type(), name))
-            .map(|object| Arc::new(object.clone()))
-        };
+            None
+        }
+    } else {
+        bsl_metadata::external_object::external_object_owner_name_candidates(
+            file_path,
+            root,
+            canonical_root,
+            kind,
+            None,
+        )
+        .into_iter()
+        .find_map(|name| {
+            configuration.find_metadata_object(kind.mdo_type(), &stdx::unicode::normalize_nfc(name))
+        })
+        .map(|object| Arc::new(object.clone()))
+    };
 }
 
 /// The object segment of a service module path, taken from the shared
@@ -4115,7 +3879,9 @@ pub(crate) fn find_http_service_by_path(
     let file_str = file_path.to_string_lossy().replace('\\', "/");
     let name = service_object_name(&file_str, ModuleCollection::HttpServices)?;
 
-    configuration.find_http_service(name).map(|hs| Arc::new(hs.clone()))
+    configuration
+        .find_http_service(&stdx::unicode::normalize_nfc(name))
+        .map(|hs| Arc::new(hs.clone()))
 }
 
 pub(crate) fn find_web_service_by_path(
@@ -4125,7 +3891,9 @@ pub(crate) fn find_web_service_by_path(
     let file_str = file_path.to_string_lossy().replace('\\', "/");
     let name = service_object_name(&file_str, ModuleCollection::WebServices)?;
 
-    configuration.find_web_service(name).map(|ws| Arc::new(ws.clone()))
+    configuration
+        .find_web_service(&stdx::unicode::normalize_nfc(name))
+        .map(|ws| Arc::new(ws.clone()))
 }
 
 pub(crate) fn find_integration_service_by_path(
@@ -4135,7 +3903,9 @@ pub(crate) fn find_integration_service_by_path(
     let file_str = file_path.to_string_lossy().replace('\\', "/");
     let name = service_object_name(&file_str, ModuleCollection::IntegrationServices)?;
 
-    configuration.find_integration_service(name).map(|svc| Arc::new(svc.clone()))
+    configuration
+        .find_integration_service(&stdx::unicode::normalize_nfc(name))
+        .map(|svc| Arc::new(svc.clone()))
 }
 
 pub(crate) fn load_command_from_path_in(
