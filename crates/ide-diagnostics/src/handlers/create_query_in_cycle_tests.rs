@@ -469,7 +469,6 @@ const HELPER_OUTSIDE_LOOP: &str =
     include_str!("fixtures/create_query_in_cycle/helper_outside_loop.bsl");
 
 /// The text of each direct finding's range, in file order.
-#[allow(dead_code)]
 fn reported(source: &str) -> Vec<String> {
     let mut diags: Vec<_> =
         check_file_diagnostics_with_config(source, DiagnosticsConfig::default())
