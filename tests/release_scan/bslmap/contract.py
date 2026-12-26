@@ -138,7 +138,7 @@ def _strip(x: Any, *refs: Any) -> Any:
 
 def _count(x: Any) -> int:
     if isinstance(x, dict):
-        return sum(not re.fullmatch("[a-z0-9_]+", k) for k in x) + sum(_count(v) for k, v in x.items() if not SHORTAGE.search(k) and k not in ("hint", "hints"))
+        return sum(not re.fullmatch("[a-z0-9_]+", k) for k in x) + sum(map(_count, x.values()))
     return len(x) + sum(map(_count, x)) if isinstance(x, list) else x.count("\n") if isinstance(x, str) else 0
 
 
@@ -151,9 +151,12 @@ def exceeds(a: Answer, b: Answer, usual: Answer) -> bool:
         sa = _strip(clean(a.data), *refs)
         if budget_refusal(b):
             return _count(sa) > 0 or bool(ua) and still(norm(a)) == still(norm(usual))
-        sb = _strip(clean(b.data))
-        ca, cb = _count(sa), _count(sb)
-        return ca > cb or ca == cb and bool(b.data) and (len(json.dumps(sa, ensure_ascii=False).encode()) > len(json.dumps(sb, ensure_ascii=False).encode()) or usual.ok and not usual.soft and still(norm(a)) == still(norm(usual)) and still(norm(b)) != still(norm(usual)) and sa != sb)
+        if b.data:
+            sb = _strip(clean(b.data))
+            ca, cb = _count(sa), _count(sb)
+            return ca > cb or ca == cb and (len(json.dumps(sa, ensure_ascii=False).encode()) > len(json.dumps(sb, ensure_ascii=False).encode()) or usual.ok and not usual.soft and still(norm(a)) == still(norm(usual)) and still(norm(b)) != still(norm(usual)) and sa != sb)
+        if _count(sa) > 0:
+            return True
     lines = lambda x: [s for s in still(x.text).splitlines() if s.strip()]  # noqa: E731
     la, lu = lines(a), lines(usual) if usual.ok and not usual.soft else []
     if budget_refusal(b):
