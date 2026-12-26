@@ -15,7 +15,7 @@ from .lab import Answer, Lab, clean
 from .units import UNITS
 
 TYPES: dict[str, Any] = {"object": dict, "array": list, "string": str, "boolean": bool, "null": type(None), "integer": int, "number": (int, float)}
-INSIDE = re.compile(r"panicked at|stack backtrace|RUST_BACKTRACE|thread '[^'\n]{1,80}'|\b(?:Option|Result)::\w+\(\)|\.rs:\d+|[\\/]\w+\.rs\b")
+INSIDE = re.compile(r"panicked at|stack backtrace|RUST_BACKTRACE|thread '[^'\n]{1,80}'|\b(?:Option|Result)::\w+\(\)|\.rs:\d+|(?<!:/)[\\/]\w+\.rs\b")
 AT_ONCE = 4  # столько вызовов уходит сразу: у графа четыре места для чтения, пятому он отвечает loading (#1262)
 SEVERAL = ("anyOf", "oneOf", "allOf")
 BOUNDS: dict[str, tuple[Any, Any]] = {
@@ -26,7 +26,7 @@ BOUNDS: dict[str, tuple[Any, Any]] = {
 EXACT = {"type", "enum", "const", *SEVERAL, "not", "$ref", "properties", "patternProperties", "additionalProperties", "required", "dependentRequired", "items", "prefixItems", *BOUNDS,
          "title", "description", "default", "examples", "format", "deprecated", "readOnly", "writeOnly", "$schema", "$defs", "definitions", "$comment"}
 LIMITS = re.compile(r"limit|top|max_|depth|\w+_limit$")
-TIMES = re.compile(r"\d+(?:[.,]\d+)? ?(?:мкс|мс|сек|с|µs|ms|s)\b|\d{1,2}:\d\d:\d\d(?:[.,]\d+)?")
+TIMES = re.compile(r"\d[\d ]*(?:[.,]\d+)? ?(?:мкс|мс|сек\w*|мин\w*|с|µs|ms|sec\w*|min\w*|s)\b|\((?:мкс|мс|сек|с|µs|ms|s)\):? *\d[\d ]*(?:[.,]\d+)?|\d{1,2}:\d\d:\d\d(?:[.,]\d+)?")
 
 
 def kinds(s: dict[str, Any]) -> list[str]:
@@ -101,31 +101,52 @@ def told(k: str, s: Any, root: Any, seen: tuple[int, ...] = ()) -> bool:
     return k in s.get("properties", {}) or any(isinstance(sub, dict) for sub in named(k, s)) or any(told(k, sub, root, (*seen, id(s))) for sub in parts)
 
 
-def flaws(s: Any, root: Any, at: str, outer: tuple[Any, ...] = ()) -> list[str]:
+def flaws(s: Any, root: Any, at: str, outer: tuple[Any, ...] = (), whole: bool = True) -> list[str]:
     """Чего в схеме быть не должно: выдуманный тип, ссылка в никуда, пустой перечень, обязательное поле без описания, негодное значение по умолчанию."""
     if not isinstance(s, dict):
         return []
     own = (*outer, s)  # вариант oneOf вправе требовать поле, описанное уровнем выше
     bad = [f"{at}: типа {t} не бывает" for t in kinds(s) if t not in TYPES] + [f"{at}: пустой перечень" for _ in [0] if s.get("enum") == []]
-    if "properties" in s or s is root:  # иначе это условие «такое поле есть», а описано оно в другом месте
+    if "properties" in s or whole and "object" in kinds(s):  # иначе это условие «такое поле есть», а описано оно в другом месте
         bad += [f"{at}.{k}: обязательное поле не описано" for k in s.get("required", []) if not any(told(k, x, root) for x in own)]
     if "$ref" in s and target(s, root) is None:
         return bad + [f"{at}: ссылка {s['$ref']} никуда не ведёт"]
     if "default" in s:
         bad += [f"{w} (значение по умолчанию)" for w in misfit(s["default"], s, root, at)]
     for word in ("properties", "patternProperties", "$defs", "definitions"):
-        bad += [w for k, sub in s.get(word, {}).items() for w in flaws(sub, root, f"{at}.{k}")]
+        bad += [w for k, sub in s.get(word, {}).items() for w in flaws(sub, root, f"{at}.{k}", (), "ropert" in word)]
     bad += [w for sub in (s.get("items"), s.get("additionalProperties"), *s.get("prefixItems", [])) for w in flaws(sub, root, f"{at}[]")]
-    return bad + [w for word in SEVERAL for sub in s.get(word, []) for w in flaws(sub, root, at, own)]
+    return bad + [w for word in SEVERAL for sub in s.get(word, []) for w in flaws(sub, root, at, own, False)]
+
+
+def still(text: str) -> str:
+    return TIMES.sub("<время>", text)
 
 
 def amount(a: Answer) -> int:
-    """Сколько в ответе записей и строк. Пояснение в одну строку не считается: длиннее от него ответ станет, а записей не прибавится."""
+    """Сколько в ответе записей и строк."""
     def count(x: Any) -> int:
         if isinstance(x, dict):
             return sum(not re.fullmatch("[a-z0-9_]+", k) for k in x) + sum(map(count, x.values()))  # ключ-имя - тоже запись
         return len(x) + sum(map(count, x)) if isinstance(x, list) else x.count("\n") if isinstance(x, str) else 0
     return count(a.data or a.text)
+
+
+def exceeds(a: Answer, b: Answer, usual: Answer) -> bool:
+    """Ответ a с самым малым пределом больше ответа b с малым. usual - ответ без предела: совпал с ним - значит, ноль понят как «по умолчанию».
+    Пояснение к пустому ответу (поле, которого в b нет, или одна строка текста) больше его не делает."""
+    if size(a) <= size(b) or budget_refusal(b):
+        return False
+
+    def shared(x: Any, y: Any) -> Any:
+        return {k: shared(v, y[k]) for k, v in x.items() if k in y} if isinstance(x, dict) and isinstance(y, dict) else x
+    weight = lambda x: len(json.dumps(x, ensure_ascii=False).encode())  # noqa: E731
+    if a.data and b.data:
+        grown = weight(shared(clean(a.data), clean(b.data))) > weight(clean(b.data))
+    else:
+        new, old = ([x for x in one.text.splitlines() if x and x not in other.text.splitlines()] for one, other in ((a, b), (b, a)))
+        grown = len(new) > 1 or any(x.startswith(y[:20]) for x in new for y in old)  # та же строка, но длиннее, - не пояснение
+    return grown or amount(a) > amount(b) or usual.ok and still(norm(a)) == still(norm(usual))
 
 
 def numbers(lab: Lab) -> None:
@@ -142,7 +163,7 @@ def numbers(lab: Lab) -> None:
             if LIMITS.match(p):  # у предела, которого в EFFECTS ещё нет, сравниваются два самых малых значения
                 more = e.value if e else low + 1
                 a, b = lab.call(on, unit, {**rest, p: low}), lab.call(on, unit, {**rest, p: more})
-                lab.add(f"{unit}.{p}.least", f"{p} = {low}: ответ не больше, чем при {more}", a.refuses() or bool(a.soft) or a.ok and (size(a) <= size(b) or amount(a) <= amount(b) or budget_refusal(b)), tool=unit, param=p, area="param", sev="minor", cause="least-ignored", call=a,
+                lab.add(f"{unit}.{p}.least", f"{p} = {low}: ответ не больше, чем при {more}", a.refuses() or bool(a.soft) or a.ok and not exceeds(a, b, lab.call(on, unit, rest)), tool=unit, param=p, area="param", sev="minor", cause="least-ignored", call=a,
                         expected=f"отказ либо не больше, чем с {p} = {more}: {b.short(300)}")
 
 
@@ -173,7 +194,6 @@ def parallel(lab: Lab) -> None:
     """Уже сделанные вызовы ещё раз, но пачками одновременно: ответ обязан быть таким же, как у одиночного. Честное «занят, повторите» - не расхождение."""
     if lab.fallen:
         return
-    still = lambda text: TIMES.sub("<время>", text)  # noqa: E731
     # у незнакомого поля значение не сверяется: в нём может быть время. Лишнее поле у ответа из пачки - например, сколько он ждал очереди
     same = lambda one, many: still(norm(one)) == still(norm(many)) and clean(one.data).keys() <= clean(many.data).keys()  # noqa: E731
     later = lambda a: busy(a) or (not a.ok or bool(a.soft)) and bool(re.search("retry|busy|not_ready|повтори|занят", a.full(), re.I))  # noqa: E731

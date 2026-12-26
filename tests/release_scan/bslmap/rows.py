@@ -221,6 +221,7 @@ class World:
         self.links = {(k, a, b): v for (k, a, b), v in self.links.items() if {a, b} <= self.ids}
         # Узлы, которые в графе есть наверняка. Остальных в нём нет, или они названы по файлу
         sure = {i for (_, *ends), (_, must) in self.links.items() if must for i in ends} | {i for key, own in self.owners.items() for i in ["module/" + own, *(method(own, x["name"]) for x in self.methods[key])]}
+        self.sorts = {"/".join(i.split("/")[:2]) for i in self.ids} | {f"{p}/{k}" for p in ("module", "method") for k in MODULES.values()}
         self.drawn = {i for i in sure if "1251" not in i and not re.match(r"\w+/(Report|Sequence)/|mdo/CommonModule/|(module|method)/(file/(?!.*/(Forms|Commands|Common(Forms|Commands)|\w+Services|Bots)/)|\w+/(DocumentJournal|SettingsStorage|FilterCriterion|Sequence)/)", i)}
 
     def xml(self, root: str, path: str, text: str) -> None:
@@ -351,10 +352,13 @@ class World:
         return [n for k, n in self.things if k == kind]
 
     def there(self, i: str) -> bool:
-        """Есть ли такой узел. У вида узлов, которого сканер не знает, сверяется, что имена в его пути взяты из проекта."""
+        """Есть ли такой узел. У вида узлов, которого сканер не знает (первое слово или первые два: module/form), сверяется, что имена в его пути взяты из проекта."""
         prefix, _, path = i.partition("/")
+        sort, new = prefix, prefix not in PREFIXES
+        if not new and re.fullmatch("[a-z_]+", kind := path.partition("/")[0]) and f"{prefix}/{kind}" not in self.sorts:
+            sort, new, path = kind, True, path.partition("/")[2]
         words = re.findall(r"\w+", PART.sub("", path))
-        return i in self.ids or bool(words) and (bare(i) in self.ids or prefix not in {*PREFIXES, "unknown"} and re.fullmatch("[a-z_]+", prefix)) and set(words) <= self.words
+        return i in self.ids or bool(words) and (bare(i) in self.ids or new and sort != "unknown" and re.fullmatch("[a-z_]+", sort)) and set(words) <= self.words
 
     def key(self, where: dict) -> tuple[str, str]:
         return where.get("root_id") or "", where.get("path") or ""
@@ -1367,8 +1371,10 @@ def info(a: Answer, w: World) -> list[str]:
     plain = {re.sub(r"[\s-]", "", t).casefold(): n for t, n in count.items()}  # «HTTP-сервисы» и «Общие модули» - те же виды
     known = {t.casefold() for k in m.KINDS.values() for t in (k.ru, k.many)} | {"объектыметаданных", "регистры"}
     bad += [f"{k.many}: {plain[t]}, а их {len(w.names(k.en))}" for k in m.KINDS.values() for t in {k.ru.casefold(), k.many.casefold()} & plain.keys() if plain[t] != len(w.names(k.en))]
-    strange, named = plain.keys() - known, sum(n for t, n in plain.items() if t in known)  # что считает незнакомая строка, неизвестно: входит ли она в общее число, тоже
-    return bad + say(named == total <= main or bool(strange) and named <= total <= main, f"всего {total}, по видам {named}, в проекте {main}" + (f", незнакомые строки: {', '.join(sorted(strange))}" if strange else ""))
+    strange, named, sums = {t: n for t, n in plain.items() if t not in known}, sum(n for t, n in plain.items() if t in known), {0}
+    for n in strange.values():  # входит ли незнакомая строка в общее число, неизвестно: годится и так, и так
+        sums |= {x + n for x in sums if x + n <= main}
+    return bad + say(total - named in sums and total <= main, f"всего {total}, по видам {named}, в проекте {main}" + (f", незнакомые строки: {', '.join(sorted(strange))}" if strange else ""))
 
 
 UNITS = {"metadata status": status, "graph status": status, "diagnostics status": status, "metadata info": info, "metadata form": form, "metadata template": template, "graph callers": graph, "graph callees": graph, "graph neighbors": graph, "graph node": graph_node, "graph source": graph_source, "graph overview": overview, "graph resolve": resolve,

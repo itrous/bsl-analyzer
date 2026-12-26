@@ -794,6 +794,13 @@ class ExtraRows(unittest.TestCase):
         for query, part in (("ФормаСписка", "Forms/ФормаСписка"), ("ОткрытьДосье", "Commands/ОткрытьДосье"), ("Обмен/", "HTTPServices/Обмен"), ("Помощник", "Bots/Помощник")):
             self.assertTrue(any(i.startswith("module/file/") and part in i for i in lost(query)), query)
             self.assertFalse(any("/file/" in i for i in lost(query, *(i.replace("/file/src/cf/", "/new/") for i in w.drawn))), query)
+        named = lambda i, path: {"id": i, "display": i.split("/")[-1], "match": "substring", "address": {"graph_id": i, "location": {"root_id": "", "path": path}}}  # noqa: E731
+        path = "Catalogs/Контрагенты/Commands/ОткрытьДосье/Ext/CommandModule.bsl"
+        method = next(i for i in w.drawn if i.startswith("method/file/") and path in i).split("::")[1]
+        for sort, clean in (("command", True), ("form", True), ("unknown", False), ("common", False)):
+            both = [named(f"module/{sort}/Catalog/Контрагенты/ОткрытьДосье", path), named(f"method/{sort}/Catalog/Контрагенты/ОткрытьДосье/{method}", path)]
+            said = self.wrong("graph resolve", {"query": "ОткрытьДосье"}, {"result": {"candidates": both, "total": 2}})
+            self.assertEqual(not [x for x in said if "/file/" in x or "узла" in x], clean, said)
         own = {i for i in w.drawn if "/file/" in i and "открытьдосье" in i.casefold()}
         self.assertEqual({i.split("/")[0] for i in own}, {"module", "method"})
         for i in own:
@@ -1015,7 +1022,7 @@ class ExtraRows(unittest.TestCase):
         counted = lambda name, n: any("а их" in x for x in self.wrong("metadata info", {}, None, text=f"- {name}: {n}\n- Всего объектов метаданных: {n}\n"))  # noqa: E731
         self.assertEqual([counted(k, n) for k, n in (("Общие модули", 6), ("Общие модули", 5), ("HTTP-сервисы", 1), ("HTTP-сервисы", 2), ("Новое", 5))], [False, True, False, True, False])
         summed = lambda n, more="": any("по видам" in x for x in self.wrong("metadata info", {}, None, text=f"- Роли: 1\n- Регистры: 4\n- Всего объектов метаданных: {n}\n{more}"))  # noqa: E731
-        self.assertEqual([summed(5), summed(6), summed(5, "- Подсистем верхнего уровня: 1\n"), summed(4, "- Подсистем верхнего уровня: 1\n")], [False, True, False, True], "новая строка с числом - не вид объектов")
+        self.assertEqual([summed(5), summed(6), summed(5, "- Подсистем верхнего уровня: 1\n"), summed(4, "- Подсистем верхнего уровня: 1\n"), summed(6, "- Форм: 7\n"), summed(6, "- Боты: 1\n")], [False, True, False, True, True, False], "новая строка с числом - не вид объектов либо как раз недостающий")
         site = lambda a, b: {"call_sites_total": 1, "call_sites": [{**spot("CommonModules/ОбщегоНазначения/Ext/Module.bsl", 3, a, b, "src/cfe/Доработки")}]}  # noqa: E731
         line = rows.worlds()["ext"].texts["src/cfe/Доработки", "CommonModules/ОбщегоНазначения/Ext/Module.bsl"].split("\n")[3]
         good = site(line.index("ПродолжитьВызов"), line.index(";"))
@@ -1199,6 +1206,7 @@ class Contract(unittest.TestCase):
                      {"properties": {**props, "x": {"type": "integer", "default": "1"}}}, {"oneOf": [{"properties": {"y": {}}, "required": ["нет"]}]}, {"properties": {**props, "x": {"type": "array", "items": {"type": "строка"}}}}):
             with self.subTest(more):
                 self.assertTrue(flaws(**more))
+        self.assertTrue(flaws(properties={**props, "x": {"type": "object", "required": ["line"]}}), "описание полей пропало у вложенного объекта")
         base = {"type": "object", "properties": {"line": {"type": "integer"}}}
         for good in ({**base, "properties": {**base["properties"], "sub": {"type": "array", "items": {"$ref": "#"}}}}, {**base, "properties": {**base["properties"], "end": {"$ref": "#/properties/line"}}},
                      {"type": "object", "properties": {"at": {"$ref": "#/definitions/At"}}, "definitions": {"At": base}}, {"properties": {}, "$ref": "#/$defs/At", "required": ["line"], "$defs": {"At": base}},
@@ -1236,7 +1244,7 @@ class Contract(unittest.TestCase):
         shown = lambda text, kind="refusal": {c["id"]: c["status"] for c in self.lab("outline", {}, (kind, text, None)).checks}["refusal.trace"] == "fail"  # noqa: E731
         for text in ("thread 'main' panicked at crates/mcp/src/lib.rs:10:5", "called `Option::unwrap()` on a `None` value", "ошибка в crates\\mcp\\src\\lib.rs:120", "нет доступа: crates/mcp-server/src/lib.rs", "stack backtrace:\n 0: rust_begin_unwind"):
             self.assertTrue(shown(text) and shown(text, "ok"), text)
-        for text in ("budget_too_small: minimum_output_tokens 418", "нет файла CommonModules/Цены/Ext/Module.bsl:12", "Паника = Истина; // thread main", "нет такого правила: panic"):
+        for text in ("budget_too_small: minimum_output_tokens 418", "нет файла CommonModules/Цены/Ext/Module.bsl:12", "Паника = Истина; // thread main", "нет такого правила: panic", "справка: https://docs.rs/regex/"):
             self.assertFalse(shown(text), text)
 
     def test_least_numbers(self) -> None:
@@ -1244,7 +1252,7 @@ class Contract(unittest.TestCase):
         def red(answer: Any, low: int | None = 0, unit: str = "search search_code", p: str = "limit") -> list[str]:
             lab = Lab(None, [])
             lab.schema = {unit: {"params": {p: {"type": "integer", **({"minimum": low} if low is not None else {})}, "query": {"type": "string"}}, "required": []}}
-            lab.call = lambda stand, unit, args: Answer(stand, unit, args, dict(zip(("kind", "text", "sc", "ms"), (*answer(args[p]), None, 1))), [])  # type: ignore[method-assign]
+            lab.call = lambda stand, unit, args: Answer(stand, unit, args, dict(zip(("kind", "text", "sc", "ms"), (*answer(args.get(p, 10)), None, 1))), [])  # type: ignore[method-assign]
             contract.numbers(lab)
             self.assertEqual(len(lab.checks), 2)
             return [c["id"].split(".")[-1] for c in lab.checks if c["status"] == "fail"]
@@ -1258,6 +1266,8 @@ class Contract(unittest.TestCase):
         self.assertEqual(red(lambda n: rows_(max(n, 0)), low=None), [], "minimum не объявлен, и отказ не обещан")
         self.assertEqual(red(lambda n: refuse if n < 0 else rows_(n) if n else ("ok", "Просмотрено 0 строк: предел limit = 0. " + "Увеличьте его. " * 9)), [], "пояснение длиннее ответа, но это не строки")
         new = lambda n: refuse if n < 0 else rows_(n or 10)  # noqa: E731
+        long = lambda n: refuse if n < 0 else ("ok", "Код\n" + "а" * (n * 100 or 5000))  # noqa: E731
+        self.assertEqual(red(long), ["least"], "записей столько же, а текст весь")
         self.assertEqual([red(new, unit="symbol_info", p="max_usages"), red(lambda n: refuse if n < 0 else rows_(n), unit="symbol_info", p="max_usages")], [["least"], []], "предела в EFFECTS ещё нет")
 
 
@@ -1456,6 +1466,8 @@ class Processes(unittest.TestCase):
             return lab.checks[0]["status"]
         table = lambda ms, row="Кресло": ("ok", f"## Результат\n- {row}\n\nВремя: {ms} мс", None)  # noqa: E731
         fine = ("ok", "{}", {"status": "ok", "name": "а"})
+        for text in ("Время (мс): {}", "за {} секунды", "{} 234 мс", "took {} min"):
+            self.assertEqual(verdict(("ok", text.format(1), None), ("ok", text.format(27), None)), "pass", text)
         for alone, many, want in ((table(1), table(27), "pass"), (table(1), table(1, "Стол"), "fail"), (fine, ("ok", "{}", {**fine[2], "queued_ms": 7}), "pass"), (fine, ("ok", "{}", {"status": "ok"}), "fail"),
                                   (fine, ("ok", "{}", {"status": "not_ready", "retry_after_ms": 1500}), "pass"), (table(1), ("refusal", "Сервер занят, повторите", None), "pass"), (table(1), ("refusal", "нет такого файла", None), "fail")):
             with self.subTest(many):
