@@ -24,6 +24,7 @@ pub(crate) fn build_alias_fix(
     field_name: &Option<String>,
     raw_name: &Option<String>,
     bsl_range: TextRange,
+    alias_insert: Option<line_index::TextSize>,
 ) -> Vec<Fix> {
     match (field_name, raw_name) {
         (None, Some(name)) => {
@@ -37,8 +38,9 @@ pub(crate) fn build_alias_fix(
             )]
         }
         (Some(name), _) => {
-            let alias_byte_len = name.len() as u32;
-            let insert = bsl_range.end() - line_index::TextSize::from(alias_byte_len);
+            let Some(insert) = alias_insert else {
+                return vec![];
+            };
             vec![Fix::safe(
                 format!("Добавить ключевое слово КАК перед '{}'", name),
                 vec![TextEdit {
@@ -80,7 +82,12 @@ pub(crate) fn dispatch(
         } else {
             "Поле в подзапросе должно иметь псевдоним с ключевым словом AS/КАК".to_string()
         };
-        let fixes = build_alias_fix(field_name, raw_name, bsl_range);
+        let alias_insert = field_name.as_ref().and_then(|name| {
+            let alias_start =
+                range.end().checked_sub(line_index::TextSize::from(name.len() as u32))?;
+            Some(mapper.map_range(TextRange::empty(alias_start), query_text).start())
+        });
+        let fixes = build_alias_fix(field_name, raw_name, bsl_range, alias_insert);
         diagnostics.push(Diagnostic {
             code,
             message,
@@ -700,5 +707,19 @@ mod tests {
     #[test]
     fn an_english_query_over_a_temp_table_is_knowingly_skipped() {
         assert_eq!(finding_count("SELECT Field1, Field2 FROM VT_Data"), 0);
+    }
+
+    #[test]
+    fn alias_fix_inserts_before_alias_split_across_adjacent_string_segments() {
+        let src =
+            "Процедура Т()\nТекст = \"SELECT Shelf Sh\" \"elfCode FROM Catalog.Library\";\nКонецПроцедуры";
+        let ds =
+            crate::test_utils::check_diagnostics_for(src, DiagnosticCode::AssignAliasFieldsInQuery);
+        assert_eq!(ds.len(), 1);
+        let fix = &ds[0].fixes[0];
+        assert!(fix.safe_for_fix_all);
+        let edit = &fix.edits[0];
+        assert_eq!(usize::from(edit.range.start()), src.find("Sh\"").unwrap());
+        assert_eq!(edit.range.start(), edit.range.end());
     }
 }

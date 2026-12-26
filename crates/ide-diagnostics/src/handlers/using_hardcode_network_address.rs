@@ -142,18 +142,30 @@ fn find_statement_ancestor(token: &SyntaxToken) -> Option<SyntaxNode> {
     None
 }
 
+fn active_text(node: &SyntaxNode) -> String {
+    fn push(node: &SyntaxNode, out: &mut String) {
+        for child in syntax::ast_utils::active_children_with_tokens(node) {
+            match child {
+                syntax::NodeOrToken::Node(n) => push(&n, out),
+                syntax::NodeOrToken::Token(t) => out.push_str(t.text()),
+            }
+        }
+    }
+    let mut out = String::new();
+    push(node, &mut out);
+    out
+}
+
 fn skip_statement_context(token: &SyntaxToken, config: &Config) -> bool {
     if let Some(stmt) = find_statement_ancestor(token) {
-        let text = stmt.text().to_string();
-        return config.search_words_exclusion.is_match(&text);
+        return config.search_words_exclusion.is_match(&active_text(&stmt));
     }
     false
 }
 
 fn skip_param_context(token: &SyntaxToken, config: &Config) -> bool {
     if let Some(param) = find_ancestor_by_kind(token, SyntaxKind::PARAM) {
-        let text = param.text().to_string();
-        return config.search_words_exclusion.is_match(&text);
+        return config.search_words_exclusion.is_match(&active_text(&param));
     }
     false
 }
@@ -161,8 +173,7 @@ fn skip_param_context(token: &SyntaxToken, config: &Config) -> bool {
 fn is_version_return(token: &SyntaxToken, config: &Config) -> bool {
     if find_ancestor_by_kind(token, SyntaxKind::RETURN_STMT).is_some() {
         if let Some(func) = find_ancestor_by_kind(token, SyntaxKind::FUNCTION_DEF) {
-            let text = func.text().to_string();
-            return config.search_words_exclusion.is_match(&text);
+            return config.search_words_exclusion.is_match(&active_text(&func));
         }
     }
     false
@@ -783,5 +794,26 @@ FoundedElement = HTMLDocument.evaluate(".//img[ancestor::div[@aria-hidden=""Fals
             .map(|d| &code[usize::from(d.range.start())..usize::from(d.range.end())])
             .collect();
         assert_eq!(spans, ["192.168.1.1"]);
+    }
+
+    #[test]
+    fn test_multiline_blank_line_and_deleted_extension_word_preserve_span_and_finding() {
+        let with_blank_line =
+            "Процедура Т()\nАдрес = \"head\n\n|ip: 192.168.1.1\";\nКонецПроцедуры";
+        let ds = check_body_diagnostic(with_blank_line, check_body);
+        assert_eq!(ds.len(), 1);
+        assert_eq!(
+            &with_blank_line[usize::from(ds[0].range.start())..usize::from(ds[0].range.end())],
+            "192.168.1.1",
+        );
+
+        let with_deleted_exclusion = "&ИзменениеИКонтроль(\"Т\")\nПроцедура Расш_Т()\nАдрес = \"ip: 192.168.1.1\n#Удаление\n|Версия\n#КонецУдаления\n#Вставка\n|Сервер\n#КонецВставки\n|Конец\";\nКонецПроцедуры";
+        let ds = check_body_diagnostic(with_deleted_exclusion, check_body);
+        assert_eq!(ds.len(), 1);
+        assert_eq!(
+            &with_deleted_exclusion
+                [usize::from(ds[0].range.start())..usize::from(ds[0].range.end())],
+            "192.168.1.1",
+        );
     }
 }

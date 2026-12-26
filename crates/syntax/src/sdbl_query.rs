@@ -425,8 +425,8 @@ fn push_unescaped_bsl_string(out: &mut String, raw: &str) {
 /// including `|`-multiline continuations, adjacent BSL 4.3.6 segments, and
 /// extension `#Удаление`/`#Вставка` markers.
 pub fn extract_string_content(node: &SyntaxNode) -> Option<String> {
-    if let Some((text, _)) = extract_torn_literal(node) {
-        return Some(text);
+    if is_torn_literal(node) || has_multiple_string_segments(node) {
+        return extract_literal_with_map(node).map(|(text, _)| text);
     }
     let mut result = String::new();
     let mut saw_string = false;
@@ -438,9 +438,6 @@ pub fn extract_string_content(node: &SyntaxNode) -> Option<String> {
                 let text = token.text();
                 if text.len() < 2 {
                     return None;
-                }
-                if in_multiline {
-                    result.push('\n');
                 }
                 push_unescaped_bsl_string(&mut result, &text[1..text.len() - 1]);
                 saw_string = true;
@@ -455,8 +452,10 @@ pub fn extract_string_content(node: &SyntaxNode) -> Option<String> {
                 saw_string = true;
                 in_multiline = true;
             }
-            SyntaxKind::STRING_PART | SyntaxKind::STRING_TAIL if in_multiline => {
+            SyntaxKind::NEWLINE if in_multiline => {
                 result.push('\n');
+            }
+            SyntaxKind::STRING_PART | SyntaxKind::STRING_TAIL if in_multiline => {
                 if let Some(content) = token.text().strip_prefix('|') {
                     let content = if token.kind() == SyntaxKind::STRING_TAIL {
                         content.strip_suffix('"').unwrap_or(content)

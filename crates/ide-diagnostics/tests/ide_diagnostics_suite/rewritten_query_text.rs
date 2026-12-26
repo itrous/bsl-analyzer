@@ -208,3 +208,10 @@ fn dynamic_concat_suppresses_union_and_truncated_section_but_keeps_complete_miss
 КонецПроцедуры"#;
     assert!(codes(complete_missing).contains(&DiagnosticCode::QueryToMissingMetadata));
 }
+
+#[test]
+fn rewrite_template_with_comment_between_multiline_segments_matches_query_text() {
+    let after = "\tЗапрос.Текст = СтрЗаменить(Запрос.Текст, \"ГДЕ\n// блок\n|\tТ.ПолеОтбора\", \"ГДЕ Т.Ссылка\");\n";
+    let code = method(after).replacen("|ГДЕ\n", "|ГДЕ\n// блок\n", 1);
+    assert_eq!(unknown_field_count(&code), 0);
+}

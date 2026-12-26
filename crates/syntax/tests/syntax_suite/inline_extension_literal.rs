@@ -199,11 +199,7 @@ fn extract_string_content_and_map_agree_on_adjacent_multiline_and_torn_literals(
             "АвтоТестКопия",
             true,
         ),
-        (
-            "Процедура Т()\nХ = \"Строка1\n// коммент\n|Строка2\";\nКонецПроцедуры",
-            "Строка1\nСтрока2",
-            false,
-        ),
+        ("Процедура Т()\nХ = \"Строка1\n|Строка2\";\nКонецПроцедуры", "Строка1\nСтрока2", false),
         (r#"Процедура Т() Х = "А""" """Б"; КонецПроцедуры"#, r#"А""Б"#, true),
         (
             "&ИзменениеИКонтроль(\"Т\")\nПроцедура Расш_Т()\nХ = \"АвтоТест\" \"Архив\n#Вставка\n|Копия\n#КонецВставки\n|Хвост\";\nКонецПроцедуры",
@@ -223,4 +219,13 @@ fn extract_string_content_and_map_agree_on_adjacent_multiline_and_torn_literals(
         let (mapped_text, _) = extract_literal_with_map(&lit).expect("literal with map");
         assert_eq!(mapped_text, expected, "{code}");
     }
+
+    let with_comment =
+        parser::parse("Процедура Т()\nХ = \"Строка1\n// коммент\n|Строка2\";\nКонецПроцедуры")
+            .syntax_node()
+            .descendants()
+            .find(|n| n.kind() == SyntaxKind::LITERAL)
+            .expect("literal node");
+    assert!(!has_multiple_string_segments(&with_comment));
+    assert_eq!(extract_string_content(&with_comment).as_deref(), Some("Строка1\n\nСтрока2"));
 }
