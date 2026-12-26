@@ -1299,9 +1299,17 @@ class Contract(unittest.TestCase):
         refused_budget = Answer("dump", "diagnostics file", {}, {"kind": "refusal", "text": "budget_too_small", "sc": None, "ms": 1}, [])
         self.assertFalse(contract.exceeds(note_empty, one_big, one_big), "служебные пояснения не считаются выданными записями")
         self.assertFalse(contract.exceeds(note_empty, refused_budget, one_big), "пояснения не считаются записями и при отказе по бюджету")
+        one_big_hints = Answer("dump", "diagnostics file", {}, {"kind": "ok", "text": "", "sc": {"findings": [{"message": "x" * 200}], "hints": []}, "ms": 1}, [])
+        self.assertFalse(contract.exceeds(note_empty, refused_budget, one_big_hints), "пустой hints в эталоне не делает hints данными")
+        hit = lambda sc: Answer("dump", "search search_code", {}, {"kind": "ok", "text": "", "sc": sc, "ms": 1}, [])  # noqa: E731
+        self.assertTrue(contract.exceeds(hit({"hits": [{"id": "m"}]}), refused_budget, hit({"status": "not_ready"})), "not_ready эталон не прячет выдачу при отказе по бюджету")
         mk_exec = lambda sc: Answer("live", "execute run", {}, {"kind": "ok", "text": "", "sc": sc, "ms": 1}, [])  # noqa: E731
         floor = {"success": True, "truncated": True}
         self.assertTrue(contract.exceeds(mk_exec({**floor, "messages": [{"text": "Первое"}]}), mk_exec(floor), mk_exec({"success": True, "truncated": False, "messages": [{"text": "Первое"}, {"text": "Второе"}]})))
+        self.assertTrue(contract.exceeds(mk_exec({**floor, "messages": [{"text": "Первое"}]}), mk_exec({**floor, "messages": [{"text": "Пер"}]}), mk_exec({"success": True, "messages": [{"text": "Первое"}, {"text": "Второе"}]})))
+        self.assertEqual(red(lambda n: refuse if n < 1 else ("ok", f"Кресло\nВремя: {2 if n == 2 else 1} мс"), low=1), [], "время не считается ростом выдачи")
+        mk_txt = lambda t: Answer("dump", "search search_code", {}, {"kind": "ok", "text": t, "sc": None, "ms": 1}, [])  # noqa: E731
+        self.assertFalse(contract.exceeds(mk_txt("Просмотрено 0 строк: предел limit = 0. Увеличьте его."), mk_txt(""), mk_txt("")), "одна строка-пояснение над пустым не рост")
         self.assertEqual([red(new, unit="symbol_info", p="max_usages"), red(lambda n: refuse if n < 0 else rows_(n), unit="symbol_info", p="max_usages")], [["least"], []], "предела в EFFECTS ещё нет")
         self.assertTrue(contract.misfit({"valid": 1}, {"properties": {"valid": {"const": True}}}, {}))
         self.assertEqual(contract.misfit(True, {"oneOf": [{"const": True}, {"const": 1}]}, {}), [])

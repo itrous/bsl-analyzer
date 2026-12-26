@@ -127,46 +127,41 @@ def still(text: str) -> str:
     return TIMES.sub("<время>", text)
 
 
-def _project(x: Any, *refs: Any) -> Any:
-    """Оставить в словаре x только поля, встречающиеся хотя бы в одном из refs (кроме SHORTAGE)."""
+def _strip(x: Any, *refs: Any) -> Any:
+    """Оставить в словаре x поля данных (без SHORTAGE и hints); при непустых refs — только поля из refs."""
     if isinstance(x, dict):
         dicts = [r for r in refs if isinstance(r, dict)]
-        keys = {k for d in dicts for k in d}
-        return {k: _project(v, *(d[k] for d in dicts if k in d)) for k, v in x.items() if k in keys and not SHORTAGE.search(k)}
+        keys = {k for d in dicts for k in d} if dicts else None
+        return {k: _strip(v, *(d[k] for d in dicts if k in d)) for k, v in x.items() if (keys is None or k in keys) and not SHORTAGE.search(k) and k not in ("hint", "hints")}
     return x
 
 
 def _count(x: Any) -> int:
     if isinstance(x, dict):
-        return sum(not re.fullmatch("[a-z0-9_]+", k) for k in x) + sum(_count(v) for k, v in x.items() if not SHORTAGE.search(k))  # ключ-имя - тоже запись
+        return sum(not re.fullmatch("[a-z0-9_]+", k) for k in x) + sum(_count(v) for k, v in x.items() if not SHORTAGE.search(k) and k not in ("hint", "hints"))
     return len(x) + sum(map(_count, x)) if isinstance(x, list) else x.count("\n") if isinstance(x, str) else 0
-
-
-def amount(a: Answer) -> int:
-    """Сколько в ответе записей и строк."""
-    return _count(a.data or a.text)
 
 
 def exceeds(a: Answer, b: Answer, usual: Answer) -> bool:
     """Ответ a с самым малым пределом больше ответа b с малым. usual - ответ без предела: совпал с ним - значит, ноль понят как «по умолчанию».
     Пояснение к пустому ответу (поле, которого нет ни в b, ни в usual, или одна строка текста) больше его не делает."""
-    ua = clean(usual.data) if usual.ok and usual.data else None
-    if a.data and (b.data or ua):
+    ua = clean(usual.data) if usual.ok and not usual.soft and usual.data else None
+    if a.data and (b.data or budget_refusal(b)):
         refs = [r for r in (clean(b.data) if b.data else None, ua) if r]
-        sa = _project(clean(a.data), *refs)
+        sa = _strip(clean(a.data), *refs)
         if budget_refusal(b):
             return _count(sa) > 0 or bool(ua) and still(norm(a)) == still(norm(usual))
-        sb = clean(b.data)
+        sb = _strip(clean(b.data))
         ca, cb = _count(sa), _count(sb)
-        return ca > cb or ca == cb and (len(json.dumps(sa, ensure_ascii=False).encode()) > len(json.dumps(sb, ensure_ascii=False).encode()) or usual.ok and still(norm(a)) == still(norm(usual)) and still(norm(b)) != still(norm(usual)) and sa != sb)
-    la = [s for s in a.text.splitlines() if s.strip()]
-    lu = [s for s in usual.text.splitlines() if s.strip()] if usual.ok else []
+        return ca > cb or ca == cb and (len(json.dumps(sa, ensure_ascii=False).encode()) > len(json.dumps(sb, ensure_ascii=False).encode()) or usual.ok and not usual.soft and still(norm(a)) == still(norm(usual)) and still(norm(b)) != still(norm(usual)) and sa != sb)
+    lines = lambda x: [s for s in still(x.text).splitlines() if s.strip()]  # noqa: E731
+    la, lu = lines(a), lines(usual) if usual.ok and not usual.soft else []
     if budget_refusal(b):
-        return len(la) > 1 or bool(la) and any(s in lu for s in la) or usual.ok and still(norm(a)) == still(norm(usual))
-    lb = [s for s in b.text.splitlines() if s.strip()]
+        return len(la) > 1 or bool(la) and any(s in lu for s in la) or usual.ok and not usual.soft and still(norm(a)) == still(norm(usual))
+    lb = lines(b)
     if lu and sum((Counter(la) & Counter(lu)).values()) > sum((Counter(lb) & Counter(lu)).values()):
         return True
-    if len(la) > len(lb):
+    if len(la) > max(len(lb), 1):
         return True
     new, old = ([s for s in one if s not in other] for one, other in ((la, lb), (lb, la)))
     return size(a) > size(b) and (len(new) > 1 or any(x.startswith(y[:20]) for x in new for y in old))  # та же строка, но длиннее, - не пояснение
