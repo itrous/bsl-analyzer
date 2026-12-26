@@ -134,6 +134,9 @@ fn own_expressions(node: &SyntaxNode) -> impl Iterator<Item = SyntaxNode> {
                     | SyntaxKind::PAREN_EXPR
                     | SyntaxKind::UNARY_EXPR
                     | SyntaxKind::BINARY_EXPR
+                    // `Ждать` parses the entire following expression, so `Не (Ждать Ф() <> Y)`
+                    // places the `BINARY_EXPR` inside `AWAIT_EXPR`.
+                    | SyntaxKind::AWAIT_EXPR
             )
         }));
         Some(next)
@@ -228,6 +231,7 @@ mod tests {
             "А = Не Проверить(Новый Условие(Не Б));",
             "А = Не Флаги[Не Б];",
             "А = Не ?(Не Б, В, Г);",
+            "А = Не Ждать Проверить(Не Б);",
         ] {
             let diagnostics = check_diagnostics_for(code, DiagnosticCode::DoubleNegatives);
             assert_eq!(diagnostics.len(), 0, "{code}");
@@ -240,6 +244,11 @@ mod tests {
             "А = Не (Не Проверить(Не Б));",
             "А = Не Найти(Б) <> Неопределено;",
             "А = Не ((Найти(Б) <> Неопределено));",
+            "Асинх Процедура Тест()\n    А = Не (Ждать ВопросАсинх(\"Продолжить?\", РежимДиалогаВопрос.ДаНет) <> КодВозвратаДиалога.Да);\nКонецПроцедуры",
+            "Асинх Процедура Тест()\n    А = Не Ждать ВопросАсинх(\"Продолжить?\") <> КодВозвратаДиалога.Да;\nКонецПроцедуры",
+            "А = Не Ждать Не Б;",
+            "А = Не Ждать (Отказ <> Ложь);",
+            "Async Procedure Test()\n    A = Not (Await QuestionAsync(\"Continue?\") <> DialogReturnCode.Yes);\nEndProcedure",
         ] {
             let diagnostics = check_diagnostics_for(code, DiagnosticCode::DoubleNegatives);
             assert_eq!(diagnostics.len(), 1, "{code}");
