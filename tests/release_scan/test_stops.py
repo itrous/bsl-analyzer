@@ -1314,6 +1314,7 @@ class Contract(unittest.TestCase):
         info_full = mk_info("# Конфигурация: C\n- UUID: 123\n- Всего объектов метаданных: 5\n- Общие модули: 2", {"source": "source", "configuration": {"name": "C", "total_objects": 5, "extensions": []}, "truncated": False})
         info_small = mk_info("# Конфигурация: C\n-- усечено под max_output_tokens --", None)
         self.assertTrue(contract.exceeds(info_full, info_small, info_full), "подмена нуля обычной сводкой видна и когда b потерял structuredContent")
+        self.assertFalse(contract.exceeds(mk_info("Ответ усечён по max_output_tokens=0", {"truncated": True}), mk_info("Ответ усечён по max_output_tokens=60", None), info_full), "служебный structuredContent не раздувает размер текста")
         mk_exec = lambda sc: Answer("live", "execute run", {}, {"kind": "ok", "text": "", "sc": sc, "ms": 1}, [])  # noqa: E731
         floor = {"success": True, "truncated": True}
         self.assertTrue(contract.exceeds(mk_exec({**floor, "messages": [{"text": "Первое"}]}), mk_exec(floor), mk_exec({"success": True, "truncated": False, "messages": [{"text": "Первое"}, {"text": "Второе"}]})))

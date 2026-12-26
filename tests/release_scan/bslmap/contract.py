@@ -10,7 +10,7 @@ import re
 from typing import Any
 from urllib.parse import unquote
 
-from .effects import BASE, EFFECTS, budget_refusal, size
+from .effects import BASE, EFFECTS, budget_refusal
 from .index_checks import busy, first_diff, norm
 from .lab import SHORTAGE, Answer, Lab, clean, same_json
 from .units import UNITS
@@ -167,7 +167,7 @@ def exceeds(a: Answer, b: Answer, usual: Answer) -> bool:
     if len(la) > max(len(lb), 1):
         return True
     new, old = ([s for s in one if s not in other] for one, other in ((la, lb), (lb, la)))
-    return size(a) > size(b) and (len(new) > 1 or any(x.startswith(y[:20]) for x in new for y in old))  # та же строка, но длиннее, - не пояснение
+    return len(still(a.text).encode()) > len(still(b.text).encode()) and (len(new) > 1 or any(x.startswith(y[:20]) for x in new for y in old))  # та же строка, но длиннее, - не пояснение
 
 
 def numbers(lab: Lab) -> None:
