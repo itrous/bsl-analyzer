@@ -550,6 +550,12 @@ static TASK_OBJECT: &[StandardAttrSpec] = &[
         is_readonly: false,
     },
     StandardAttrSpec {
+        kind: StandardKind::Description,
+        value: AttrValueKind::StringCodeOrDescription,
+        condition: PresenceCondition::HasDescription,
+        is_readonly: false,
+    },
+    StandardAttrSpec {
         kind: StandardKind::Date,
         value: AttrValueKind::DateTime,
         condition: PresenceCondition::Always,

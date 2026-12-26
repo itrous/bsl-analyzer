@@ -1191,6 +1191,31 @@ mod tests {
     }
 
     #[test]
+    fn a_task_has_a_description_unless_its_length_is_zero() {
+        let task = |length: u32| {
+            parse_task_xml(&format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+    <Task uuid="...">
+        <Properties>
+            <Name>ЗадачаИсполнителя</Name>
+            <DescriptionLength>{length}</DescriptionLength>
+        </Properties>
+    </Task>
+</MetaDataObject>"#
+            ))
+            .unwrap()
+        };
+
+        let described = task(150);
+        let description = described.find_attribute("Наименование").expect("Наименование");
+        assert_eq!(description.name_en.as_deref(), Some("Description"));
+        assert_eq!(description.attr_type, crate::AttributeType::String { length: Some(150) });
+
+        assert!(task(0).find_attribute("Наименование").is_none());
+    }
+
+    #[test]
     fn test_exchange_plan_standard_attributes() {
         let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
 <MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
