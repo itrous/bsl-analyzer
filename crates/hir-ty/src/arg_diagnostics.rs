@@ -18,8 +18,8 @@ use bsl_types::kind::TypeId;
 use crate::body_flow::BodyFlow;
 use crate::call_resolution::{
     resolve_candidates, ArgumentApplicability, ArgumentEvaluation, ArgumentParameter,
-    CallRejection, CallResolution, CallSelection, CandidateDisposition, CandidateId,
-    CandidateProvenance, CandidateRejection,
+    CallRejection, CallResolution, CallSelection, CandidateDisposition, CandidateProvenance,
+    CandidateRejection,
 };
 use crate::db::HirDatabase;
 use crate::infer::{ArgCountVersionLimit, CallArgBinding, InferenceDiagnostic};
@@ -537,30 +537,73 @@ fn relieved_by_documentation(
     })
 }
 
-/// A call reports one argument, and an argument whose set overlaps the slot is not a mismatch
-/// the analyzer can state. Reporting the first incompatible one regardless would let it hide a
-/// plainly wrong argument after it.
-fn first_disjoint_argument(
+fn is_disjoint_argument(db: &dyn TypeKernelDb, argument: &ArgumentEvaluation) -> bool {
+    match argument.parameter {
+        ArgumentParameter::Declared { ty, .. } => {
+            !crate::subtype::type_sets_overlap(db, ty, argument.argument_ty)
+        }
+        ArgumentParameter::MissingMetadata => false,
+    }
+}
+
+/// Among type-rejected candidates, picks the one with the fewest disjoint mismatches
+/// (ties broken by total incompatible arguments, then stable candidate identity) and
+/// returns its first disjoint argument — or its first incompatible argument when every
+/// incompatibility overlaps its slot. A candidate whose incompatibilities all overlap
+/// its slots can succeed on some runtime branch and must not lose a tie to one with a
+/// plainly disjoint argument; within one candidate, an overlapping argument must not
+/// hide a plainly wrong argument after it. Doc-derived signatures treat every
+/// incompatible argument as disjoint because `TypeMismatchByDocComment` does not
+/// silence overlapping unions.
+fn type_diagnostic_target(
     db: &dyn TypeKernelDb,
+    binding: &CallArgBinding,
     resolution: &CallResolution,
-    candidate: CandidateId,
-) -> Option<ArgumentEvaluation> {
-    let fact = resolution.candidates.iter().find(|fact| fact.id == candidate)?;
-    let CandidateDisposition::Rejected(CandidateRejection::TypeIncompatible { arguments }) =
-        &fact.disposition
-    else {
-        return None;
-    };
-    arguments
+) -> Option<(ArgumentEvaluation, bool)> {
+    let signatures = binding.candidate.candidates.as_slice();
+    resolution
+        .candidates
         .iter()
-        .filter(|argument| argument.applicability == ArgumentApplicability::Incompatible)
-        .find(|argument| match argument.parameter {
-            ArgumentParameter::Declared { ty, .. } => {
-                !crate::subtype::type_sets_overlap(db, ty, argument.argument_ty)
+        .enumerate()
+        .filter_map(|(index, fact)| {
+            let CandidateDisposition::Rejected(CandidateRejection::TypeIncompatible { arguments }) =
+                &fact.disposition
+            else {
+                return None;
+            };
+            let signature = signatures
+                .get(index)
+                .filter(|candidate| candidate.id == fact.id)
+                .or_else(|| {
+                    signatures
+                        .binary_search_by_key(&fact.id, |candidate| candidate.id)
+                        .ok()
+                        .map(|pos| &signatures[pos])
+                })?;
+            let mut incompatible_count = 0usize;
+            let mut first_incompatible = None;
+            let mut disjoint_count = 0usize;
+            let mut first_disjoint = None;
+            for &argument in arguments.iter() {
+                if argument.applicability != ArgumentApplicability::Incompatible {
+                    continue;
+                }
+                incompatible_count += 1;
+                first_incompatible.get_or_insert(argument);
+                if signature.from_doc_comment || is_disjoint_argument(db, &argument) {
+                    disjoint_count += 1;
+                    first_disjoint.get_or_insert(argument);
+                }
             }
-            ArgumentParameter::MissingMetadata => false,
+            let reported = first_disjoint.or(first_incompatible)?;
+            Some((
+                (disjoint_count, incompatible_count, fact.id),
+                reported,
+                signature.from_doc_comment,
+            ))
         })
-        .copied()
+        .min_by_key(|(key, _, _)| *key)
+        .map(|(_, argument, from_doc_comment)| (argument, from_doc_comment))
 }
 
 fn diagnostic_for_binding(
@@ -610,19 +653,7 @@ fn diagnostic_for_binding(
             if relieved_by_documentation(db, &resolution, documented) {
                 return None;
             }
-            let fallback = resolution.type_fallback()?;
-            let signature = binding
-                .candidate
-                .candidates
-                .as_slice()
-                .iter()
-                .find(|candidate| candidate.id == fallback.candidate)?;
-            let argument = if signature.from_doc_comment {
-                fallback.argument
-            } else {
-                first_disjoint_argument(db, &resolution, fallback.candidate)
-                    .unwrap_or(fallback.argument)
-            };
+            let (argument, from_doc_comment) = type_diagnostic_target(db, binding, &resolution)?;
             let ArgumentParameter::Declared { ty: expected, .. } = argument.parameter else {
                 return None;
             };
@@ -630,7 +661,7 @@ fn diagnostic_for_binding(
                 expr: *binding.args.get(argument.index)?,
                 expected,
                 actual: argument.argument_ty,
-                from_doc_comment: signature.from_doc_comment,
+                from_doc_comment,
             })
         }
     }
