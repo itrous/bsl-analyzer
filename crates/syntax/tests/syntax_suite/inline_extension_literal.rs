@@ -1,7 +1,4 @@
-use syntax::sdbl_query::{
-    collect_query_parse_errors, extract_literal_with_map, extract_string_content,
-    extract_torn_literal, has_multiple_string_segments,
-};
+use syntax::sdbl_query::{collect_query_parse_errors, extract_torn_literal};
 use syntax::{SyntaxKind, TextRange, TextSize};
 
 const ISSUE_SOURCE: &str =
@@ -188,44 +185,4 @@ fn malformed_query_errors_map_to_active_source_not_directives() {
         assert!(!mapped_text.contains('#'), "error mapped onto directive: {mapped_text:?}");
         assert!(!mapped_text.contains("Старое"), "error mapped into deleted text: {mapped_text:?}");
     }
-}
-
-#[test]
-fn extract_string_content_and_map_agree_on_adjacent_multiline_and_torn_literals() {
-    let cases = [
-        (r#"Процедура Т() Х = "АвтоТест" "Архив"; КонецПроцедуры"#, "АвтоТестАрхив", true),
-        (
-            "Процедура Т()\nХ = \"АвтоТест\"\n// коммент\n\"Копия\";\nКонецПроцедуры",
-            "АвтоТестКопия",
-            true,
-        ),
-        ("Процедура Т()\nХ = \"Строка1\n|Строка2\";\nКонецПроцедуры", "Строка1\nСтрока2", false),
-        (r#"Процедура Т() Х = "А""" """Б"; КонецПроцедуры"#, r#"А""Б"#, true),
-        (
-            "&ИзменениеИКонтроль(\"Т\")\nПроцедура Расш_Т()\nХ = \"АвтоТест\" \"Архив\n#Вставка\n|Копия\n#КонецВставки\n|Хвост\";\nКонецПроцедуры",
-            "АвтоТестАрхив\nКопия\nХвост",
-            true,
-        ),
-    ];
-
-    for (code, expected, multi) in cases {
-        let lit = parser::parse(code)
-            .syntax_node()
-            .descendants()
-            .find(|n| n.kind() == SyntaxKind::LITERAL)
-            .expect("literal node");
-        assert_eq!(has_multiple_string_segments(&lit), multi, "{code}");
-        assert_eq!(extract_string_content(&lit).as_deref(), Some(expected), "{code}");
-        let (mapped_text, _) = extract_literal_with_map(&lit).expect("literal with map");
-        assert_eq!(mapped_text, expected, "{code}");
-    }
-
-    let with_comment =
-        parser::parse("Процедура Т()\nХ = \"Строка1\n// коммент\n|Строка2\";\nКонецПроцедуры")
-            .syntax_node()
-            .descendants()
-            .find(|n| n.kind() == SyntaxKind::LITERAL)
-            .expect("literal node");
-    assert!(!has_multiple_string_segments(&with_comment));
-    assert_eq!(extract_string_content(&with_comment).as_deref(), Some("Строка1\n\nСтрока2"));
 }

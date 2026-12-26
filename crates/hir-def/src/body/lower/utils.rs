@@ -1,3 +1,5 @@
+use syntax::{SyntaxKind, SyntaxNode};
+
 pub(crate) fn looks_like_sdbl(s: &str) -> bool {
     if s.len() < 6 {
         return false;
@@ -94,4 +96,58 @@ fn split_first_significant_word(s: &str) -> (&str, &str) {
         .unwrap_or(remaining.len());
 
     remaining.split_at(word_end)
+}
+
+pub(crate) fn extract_string_content(node: &SyntaxNode) -> Option<String> {
+    let mut result = String::new();
+    let mut tokens = node.children_with_tokens().filter_map(|it| it.into_token());
+
+    let first_token = tokens.next()?;
+
+    match first_token.kind() {
+        SyntaxKind::STRING => {
+            let text = first_token.text();
+            if text.len() < 2 {
+                return None;
+            }
+            let inner = &text[1..text.len() - 1];
+            result = inner.replace("\"\"", "\"");
+        }
+        SyntaxKind::STRING_START => {
+            let text = first_token.text();
+            if text.is_empty() {
+                return None;
+            }
+            result.push_str(&text[1..]);
+
+            for token in tokens {
+                match token.kind() {
+                    SyntaxKind::NEWLINE => {
+                        result.push('\n');
+                    }
+                    SyntaxKind::STRING_PART => {
+                        let text = token.text();
+                        if let Some(content) = text.strip_prefix('|') {
+                            result.push_str(content);
+                        }
+                    }
+                    SyntaxKind::STRING_TAIL => {
+                        let text = token.text();
+                        if let Some(content) = text.strip_prefix('|') {
+                            if let Some(content) = content.strip_suffix('"') {
+                                result.push_str(content);
+                            }
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+
+            result = result.replace("\"\"", "\"");
+        }
+        _ => return None,
+    }
+
+    Some(result)
 }

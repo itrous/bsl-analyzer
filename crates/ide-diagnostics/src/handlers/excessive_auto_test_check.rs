@@ -1,7 +1,9 @@
 use crate::define_metadata;
 use crate::metadata::*;
 use crate::{BodyContext, Diagnostic, DiagnosticCode};
-use hir::{BinaryOp, Body, Expr, ExprIdx, Literal, LocalRange, Stmt};
+use hir::{
+    BinaryOp, Body, BodySourceMap, Expr, ExprId, ExprIdx, IdConversion, Literal, LocalRange, Stmt,
+};
 use stdx::case::eq_ignore_case;
 
 pub const METADATA: DiagnosticMetadata = define_metadata! {
@@ -25,15 +27,25 @@ pub const METADATA: DiagnosticMetadata = define_metadata! {
 
 const PROPERTY_CHECKS: [(&str, &str); 2] = [("Свойство", "АвтоТест"), ("Property", "AutoTest")];
 
-fn autotest_literal(body: &Body, expr: ExprIdx) -> Option<&'static str> {
+fn autotest_literal(
+    body: &Body,
+    source_map: &BodySourceMap,
+    expr: ExprIdx,
+) -> Option<&'static str> {
     let Expr::Literal(Literal::String(value)) = body.expr_idx(expr) else {
         return None;
     };
-    PROPERTY_CHECKS.iter().map(|(_, literal)| *literal).find(|literal| value == literal)
+    let literal =
+        PROPERTY_CHECKS.iter().map(|(_, literal)| *literal).find(|literal| value == literal)?;
+    // shortcut: HIR lowering still reads only the first token of adjacent BSL 4.3.6
+    // string segments, so reject multi-segment literals by source byte length;
+    // remove once #1270 unifies adjacent string literal decoding in syntax/hir-def.
+    let range = source_map.expr_range(ExprId::from_idx(expr))?;
+    (usize::from(range.in_root().len()) == literal.len() + 2).then_some(literal)
 }
 
-fn is_property_check(body: &Body, method: &str, arg: ExprIdx) -> bool {
-    let Some(literal) = autotest_literal(body, arg) else {
+fn is_property_check(body: &Body, source_map: &BodySourceMap, method: &str, arg: ExprIdx) -> bool {
+    let Some(literal) = autotest_literal(body, source_map, arg) else {
         return false;
     };
     PROPERTY_CHECKS
@@ -41,47 +53,50 @@ fn is_property_check(body: &Body, method: &str, arg: ExprIdx) -> bool {
         .any(|(name, expected)| *expected == literal && eq_ignore_case(method, name))
 }
 
-fn contains_autotest_check(body: &Body, expr: ExprIdx) -> bool {
+fn contains_autotest_check(body: &Body, source_map: &BodySourceMap, expr: ExprIdx) -> bool {
     match body.expr_idx(expr) {
         Expr::BinaryOp { lhs, rhs, op } => {
             (*op == BinaryOp::Eq
-                && (autotest_literal(body, *lhs).is_some()
-                    || autotest_literal(body, *rhs).is_some()))
-                || contains_autotest_check(body, *lhs)
-                || contains_autotest_check(body, *rhs)
+                && (autotest_literal(body, source_map, *lhs).is_some()
+                    || autotest_literal(body, source_map, *rhs).is_some()))
+                || contains_autotest_check(body, source_map, *lhs)
+                || contains_autotest_check(body, source_map, *rhs)
         }
         Expr::Call { callee, args } => {
             if let [arg] = args.as_ref() {
                 if let Expr::Field { field, .. } = body.expr_idx(*callee) {
-                    if is_property_check(body, field.as_str(), *arg) {
+                    if is_property_check(body, source_map, field.as_str(), *arg) {
                         return true;
                     }
                 }
             }
-            contains_autotest_check(body, *callee)
-                || args.iter().any(|&arg| contains_autotest_check(body, arg))
+            contains_autotest_check(body, source_map, *callee)
+                || args.iter().any(|&arg| contains_autotest_check(body, source_map, arg))
         }
         Expr::MethodCall { receiver, method, args } => {
             if let [arg] = args.as_ref() {
-                if is_property_check(body, method.as_str(), *arg) {
+                if is_property_check(body, source_map, method.as_str(), *arg) {
                     return true;
                 }
             }
-            contains_autotest_check(body, *receiver)
-                || args.iter().any(|&arg| contains_autotest_check(body, arg))
+            contains_autotest_check(body, source_map, *receiver)
+                || args.iter().any(|&arg| contains_autotest_check(body, source_map, arg))
         }
-        Expr::UnaryOp { expr, .. } | Expr::Await { expr } => contains_autotest_check(body, *expr),
+        Expr::UnaryOp { expr, .. } | Expr::Await { expr } => {
+            contains_autotest_check(body, source_map, *expr)
+        }
         Expr::Ternary { condition, then_expr, else_expr } => {
-            contains_autotest_check(body, *condition)
-                || contains_autotest_check(body, *then_expr)
-                || contains_autotest_check(body, *else_expr)
+            contains_autotest_check(body, source_map, *condition)
+                || contains_autotest_check(body, source_map, *then_expr)
+                || contains_autotest_check(body, source_map, *else_expr)
         }
         Expr::Index { base, index } => {
-            contains_autotest_check(body, *base) || contains_autotest_check(body, *index)
+            contains_autotest_check(body, source_map, *base)
+                || contains_autotest_check(body, source_map, *index)
         }
-        Expr::Field { base, .. } => contains_autotest_check(body, *base),
+        Expr::Field { base, .. } => contains_autotest_check(body, source_map, *base),
         Expr::New { args, .. } | Expr::Array(args) => {
-            args.iter().any(|&arg| contains_autotest_check(body, arg))
+            args.iter().any(|&arg| contains_autotest_check(body, source_map, arg))
         }
         Expr::Missing | Expr::Literal(_) | Expr::Path(_) => false,
     }
@@ -109,7 +124,7 @@ pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
             std::iter::once((if_stmt.condition, if_stmt.then_branch.as_ref()))
                 .chain(if_stmt.elsif_branches.iter().map(|(cond, branch)| (*cond, branch.as_ref())))
                 .any(|(cond, branch)| {
-                    is_only_return(body, branch) && contains_autotest_check(body, cond)
+                    is_only_return(body, branch) && contains_autotest_check(body, source_map, cond)
                 });
         if !has_excessive_branch {
             continue;

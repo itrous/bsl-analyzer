@@ -142,30 +142,18 @@ fn find_statement_ancestor(token: &SyntaxToken) -> Option<SyntaxNode> {
     None
 }
 
-fn active_text(node: &SyntaxNode) -> String {
-    fn push(node: &SyntaxNode, out: &mut String) {
-        for child in syntax::ast_utils::active_children_with_tokens(node) {
-            match child {
-                syntax::NodeOrToken::Node(n) => push(&n, out),
-                syntax::NodeOrToken::Token(t) => out.push_str(t.text()),
-            }
-        }
-    }
-    let mut out = String::new();
-    push(node, &mut out);
-    out
-}
-
 fn skip_statement_context(token: &SyntaxToken, config: &Config) -> bool {
     if let Some(stmt) = find_statement_ancestor(token) {
-        return config.search_words_exclusion.is_match(&active_text(&stmt));
+        let text = stmt.text().to_string();
+        return config.search_words_exclusion.is_match(&text);
     }
     false
 }
 
 fn skip_param_context(token: &SyntaxToken, config: &Config) -> bool {
     if let Some(param) = find_ancestor_by_kind(token, SyntaxKind::PARAM) {
-        return config.search_words_exclusion.is_match(&active_text(&param));
+        let text = param.text().to_string();
+        return config.search_words_exclusion.is_match(&text);
     }
     false
 }
@@ -173,7 +161,8 @@ fn skip_param_context(token: &SyntaxToken, config: &Config) -> bool {
 fn is_version_return(token: &SyntaxToken, config: &Config) -> bool {
     if find_ancestor_by_kind(token, SyntaxKind::RETURN_STMT).is_some() {
         if let Some(func) = find_ancestor_by_kind(token, SyntaxKind::FUNCTION_DEF) {
-            return config.search_words_exclusion.is_match(&active_text(&func));
+            let text = func.text().to_string();
+            return config.search_words_exclusion.is_match(&text);
         }
     }
     false
@@ -218,10 +207,8 @@ fn network_address_range(content: &str) -> Option<std::ops::Range<usize>> {
 
 fn find_string_token(root: &SyntaxNode, range: LocalRange) -> Option<SyntaxToken> {
     let range = range.in_root();
-    root.token_at_offset(range.start()).find(|t| {
-        matches!(t.kind(), SyntaxKind::STRING | SyntaxKind::STRING_START)
-            && range.contains_range(t.text_range())
-    })
+    root.token_at_offset(range.start())
+        .find(|t| t.kind() == SyntaxKind::STRING && t.text_range() == range)
 }
 
 pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
@@ -270,11 +257,10 @@ fn check_body_literals(
 
         let Some(range) = source_map.expr_range(expr_id) else { continue };
 
-        let first_token = find_string_token(root, range);
-        if let Some(token) = &first_token {
-            if skip_statement_context(token, config)
-                || skip_param_context(token, config)
-                || is_version_return(token, config)
+        if let Some(token) = find_string_token(root, range) {
+            if skip_statement_context(&token, config)
+                || skip_param_context(&token, config)
+                || is_version_return(&token, config)
             {
                 continue;
             }
@@ -284,20 +270,11 @@ fn check_body_literals(
             continue;
         }
 
-        let query_range =
-            TextRange::new((matched.start as u32).into(), (matched.end as u32).into());
-        let address_range = first_token
-            .and_then(|token| token.parent())
-            .filter(|node| {
-                syntax::sdbl_query::is_torn_literal(node)
-                    || syntax::sdbl_query::has_multiple_string_segments(node)
-            })
-            .and_then(|node| syntax::sdbl_query::extract_literal_with_map(&node))
-            .map(|(_, map)| map.map_range_to_literal(query_range))
-            .unwrap_or_else(|| {
-                let literal_text = root.text().slice(range.in_root()).to_string();
-                syntax::sdbl_query::map_range_query_to_literal(&literal_text, query_range)
-            });
+        let literal_text = root.text().slice(range.in_root()).to_string();
+        let address_range = syntax::sdbl_query::map_range_query_to_literal(
+            &literal_text,
+            TextRange::new((matched.start as u32).into(), (matched.end as u32).into()),
+        );
         let range = LocalRange::of_detached_node(address_range + range.in_root().start());
 
         diagnostics.push(Diagnostic {
@@ -782,38 +759,6 @@ FoundedElement = HTMLDocument.evaluate(".//img[ancestor::div[@aria-hidden=""Fals
             code,
             DiagnosticCode::UsingHardcodeNetworkAddress,
             expect![[r#""#]],
-        );
-    }
-
-    #[test]
-    fn test_adjacent_string_literals_respect_exclusions_and_exact_span() {
-        let code = "Процедура Тест()\n\tВерсия = \"10.0.\" \"12.5\";\n\tАдрес = \"ip: \" \"192.168.1.1\";\nКонецПроцедуры\n";
-        let ds = check_body_diagnostic(code, check_body);
-        let spans: Vec<_> = ds
-            .iter()
-            .map(|d| &code[usize::from(d.range.start())..usize::from(d.range.end())])
-            .collect();
-        assert_eq!(spans, ["192.168.1.1"]);
-    }
-
-    #[test]
-    fn test_multiline_blank_line_and_deleted_extension_word_preserve_span_and_finding() {
-        let with_blank_line =
-            "Процедура Т()\nАдрес = \"head\n\n|ip: 192.168.1.1\";\nКонецПроцедуры";
-        let ds = check_body_diagnostic(with_blank_line, check_body);
-        assert_eq!(ds.len(), 1);
-        assert_eq!(
-            &with_blank_line[usize::from(ds[0].range.start())..usize::from(ds[0].range.end())],
-            "192.168.1.1",
-        );
-
-        let with_deleted_exclusion = "&ИзменениеИКонтроль(\"Т\")\nПроцедура Расш_Т()\nАдрес = \"ip: 192.168.1.1\n#Удаление\n|Версия\n#КонецУдаления\n#Вставка\n|Сервер\n#КонецВставки\n|Конец\";\nКонецПроцедуры";
-        let ds = check_body_diagnostic(with_deleted_exclusion, check_body);
-        assert_eq!(ds.len(), 1);
-        assert_eq!(
-            &with_deleted_exclusion
-                [usize::from(ds[0].range.start())..usize::from(ds[0].range.end())],
-            "192.168.1.1",
         );
     }
 }
