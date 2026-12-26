@@ -133,7 +133,7 @@ def _strip(x: Any, *refs: Any) -> Any:
         dicts = [r for r in refs if isinstance(r, dict)]
         keys = {k for d in dicts for k in d} if dicts else None
         return {k: _strip(v, *(d[k] for d in dicts if k in d)) for k, v in x.items() if (keys is None or k in keys) and not SHORTAGE.search(k) and k not in ("hint", "hints")}
-    return x
+    return [_strip(v) for v in x] if isinstance(x, list) else x
 
 
 def _count(x: Any) -> int:
@@ -146,14 +146,14 @@ def exceeds(a: Answer, b: Answer, usual: Answer) -> bool:
     """Ответ a с самым малым пределом больше ответа b с малым. usual - ответ без предела: совпал с ним - значит, ноль понят как «по умолчанию».
     Пояснение к пустому ответу (поле, которого нет ни в b, ни в usual, или одна строка текста) больше его не делает."""
     ua = clean(usual.data) if usual.ok and not usual.soft and usual.data else None
-    if a.data and (b.data or budget_refusal(b)):
-        refs = [r for r in (clean(b.data) if b.data else None, ua) if r]
+    if a.data and (b.data or ua or budget_refusal(b)):
+        refs = [r for r in (None if budget_refusal(b) else clean(b.data) or None, ua) if r]
         sa = _strip(clean(a.data), *refs)
         if budget_refusal(b):
             return _count(sa) > 0 or bool(ua) and still(norm(a)) == still(norm(usual))
         sb = _strip(clean(b.data))
         ca, cb = _count(sa), _count(sb)
-        return ca > cb or ca == cb and (len(json.dumps(sa, ensure_ascii=False).encode()) > len(json.dumps(sb, ensure_ascii=False).encode()) or usual.ok and not usual.soft and still(norm(a)) == still(norm(usual)) and still(norm(b)) != still(norm(usual)) and sa != sb)
+        return ca > cb or ca == cb and bool(b.data) and (len(json.dumps(sa, ensure_ascii=False).encode()) > len(json.dumps(sb, ensure_ascii=False).encode()) or usual.ok and not usual.soft and still(norm(a)) == still(norm(usual)) and still(norm(b)) != still(norm(usual)) and sa != sb)
     lines = lambda x: [s for s in still(x.text).splitlines() if s.strip()]  # noqa: E731
     la, lu = lines(a), lines(usual) if usual.ok and not usual.soft else []
     if budget_refusal(b):

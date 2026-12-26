@@ -1303,6 +1303,13 @@ class Contract(unittest.TestCase):
         self.assertFalse(contract.exceeds(note_empty, refused_budget, one_big_hints), "пустой hints в эталоне не делает hints данными")
         hit = lambda sc: Answer("dump", "search search_code", {}, {"kind": "ok", "text": "", "sc": sc, "ms": 1}, [])  # noqa: E731
         self.assertTrue(contract.exceeds(hit({"hits": [{"id": "m"}]}), refused_budget, hit({"status": "not_ready"})), "not_ready эталон не прячет выдачу при отказе по бюджету")
+        refused_json = Answer("dump", "search search_code", {}, {"kind": "refusal", "text": '{"reason":"budget_too_small"}', "sc": None, "ms": 1}, [])
+        self.assertTrue(contract.exceeds(hit({"hits": [{"id": "m"}]}), refused_json, hit({"status": "not_ready"})), "JSON отказа по бюджету не служит эталоном полей")
+        full_hits = hit({"hits": [{"id": "m"}, {"id": "n"}]})
+        self.assertTrue(contract.exceeds(full_hits, hit({}), full_hits), "пустой b.data не прячет structuredContent")
+        self.assertFalse(contract.exceeds(hit({"hits": []}), hit({}), full_hits), "пустые данные при пустом b.data не рост")
+        refs_ = lambda *xs: hit({"references": list(xs)})  # noqa: E731
+        self.assertTrue(contract.exceeds(refs_({"snippet": "Пересчитать"}), refs_({"snippet": "Пер", "snippet_truncated": True}), refs_({"snippet": "Пересчитать"}, {"snippet": "Курс"})), "служебные поля внутри списков тоже очищаются")
         mk_exec = lambda sc: Answer("live", "execute run", {}, {"kind": "ok", "text": "", "sc": sc, "ms": 1}, [])  # noqa: E731
         floor = {"success": True, "truncated": True}
         self.assertTrue(contract.exceeds(mk_exec({**floor, "messages": [{"text": "Первое"}]}), mk_exec(floor), mk_exec({"success": True, "truncated": False, "messages": [{"text": "Первое"}, {"text": "Второе"}]})))
