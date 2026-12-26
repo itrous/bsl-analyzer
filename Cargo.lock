@@ -3215,6 +3215,7 @@ dependencies = [
  "postgres",
  "profile",
  "project-model",
+ "quick-xml",
  "rayon",
  "reqwest",
  "rmcp",

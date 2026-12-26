@@ -69,7 +69,8 @@ pub use ide_db::metadata::{
 pub use ide_db::query_resolver::AcrossRootsQueryResolver;
 pub use ide_db::FairMutex;
 pub use ide_db::{
-    CommonModuleBodies, GraphConfigCache, RootDatabase, RootDatabaseImpl, SymbolKind, TextRange,
+    CommonModuleBodies, DirConfigRootCache, GraphConfigCache, RootDatabase, RootDatabaseImpl,
+    SymbolKind, TextRange,
 };
 pub use ide_diagnostics::{
     all_diagnostic_codes, apply_extension_merge, diagnostic_in_scope,

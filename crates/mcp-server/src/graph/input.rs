@@ -261,6 +261,8 @@ pub(crate) struct GraphBatchSnapshot {
     /// The walked spelling of each scanned canonical path, kept so a batch read honours
     /// a pause covering the root the scan reached the link through.
     walked: FxHashMap<PathBuf, PathBuf>,
+    /// Shared directory-to-configuration-root cache across all batches of one build.
+    dir_config_root_cache: Arc<ide::DirConfigRootCache>,
 }
 
 impl GraphBatchSnapshot {
@@ -348,7 +350,12 @@ impl GraphBatchSnapshot {
             .with_unreadable_files(unreadable)
             .with_disk_aliases(walked.clone()),
         );
-        Self { source_root: build_source_root(&universe.files), file_content, walked }
+        Self {
+            source_root: build_source_root(&universe.files),
+            file_content,
+            walked,
+            dir_config_root_cache: Arc::new(ide::DirConfigRootCache::default()),
+        }
     }
 
     #[cfg(test)]
@@ -373,7 +380,12 @@ impl GraphBatchSnapshot {
             )
             .with_unreadable_files(unreadable),
         );
-        Self { source_root: build_source_root(files), file_content, walked: FxHashMap::default() }
+        Self {
+            source_root: build_source_root(files),
+            file_content,
+            walked: FxHashMap::default(),
+            dir_config_root_cache: Arc::new(ide::DirConfigRootCache::default()),
+        }
     }
 
     fn install(&self, db: &mut RootDatabaseImpl) {
@@ -518,6 +530,9 @@ fn db_for_files_inner(
         }
     }
     db.set_workspace_configs_snapshot(configs.clone());
+    if let Some(snapshot) = snapshot {
+        db.set_dir_config_root_cache(Arc::clone(&snapshot.dir_config_root_cache));
+    }
     ide::warm_batch_config_roots(&db, batch_files);
     BatchLoad { db, unread }
 }

@@ -318,6 +318,7 @@ impl GraphDbWriter {
             PRAGMA synchronous = OFF;
             PRAGMA temp_store = MEMORY;
             PRAGMA cache_size = -65536;
+            PRAGMA threads = 4;
 
             CREATE TABLE nodes (
                 id          TEXT PRIMARY KEY,
@@ -563,10 +564,10 @@ impl GraphDbWriter {
         )
     }
 
-    /// Build secondary indexes, materialise the in-degree table from the bulk
-    /// edges, and record build metadata (including derived node/edge counts).
-    /// Consumes the writer — no further rows may be appended.
-    pub(crate) fn finalize(mut self, meta: &GraphMeta) -> anyhow::Result<()> {
+    /// Build secondary indexes and materialise the in-degree table from the bulk
+    /// edges. Independent of the `files`, `unresolved_calls`, and `meta` tables so
+    /// the caller can overlap it with parallel XML hashing.
+    pub(crate) fn build_indexes_and_in_degree(&mut self) -> anyhow::Result<()> {
         self.conn
             .execute_batch(
                 "
@@ -582,7 +583,12 @@ impl GraphDbWriter {
         self.conn
             .execute_batch(completeness::DYNAMIC_INDEXES_DDL)
             .context("finalising dynamic completeness indexes")?;
+        Ok(())
+    }
 
+    /// Record build metadata (including derived node/edge counts) and run `ANALYZE`
+    /// after secondary indexes and tail tables have been written.
+    pub(crate) fn finalize_meta_and_analyze(mut self, meta: &GraphMeta) -> anyhow::Result<()> {
         let nodes: i64 = self.conn.query_row("SELECT COUNT(*) FROM nodes", [], |r| r.get(0))?;
         let edges: i64 = self.conn.query_row("SELECT COUNT(*) FROM edges", [], |r| r.get(0))?;
 
@@ -608,6 +614,15 @@ impl GraphDbWriter {
         tx.commit().context("commit meta write")?;
         self.conn.execute_batch("ANALYZE;").context("analyse graph database")?;
         Ok(())
+    }
+
+    /// Build secondary indexes, materialise the in-degree table from the bulk
+    /// edges, and record build metadata (including derived node/edge counts).
+    /// Consumes the writer — no further rows may be appended.
+    #[cfg(test)]
+    pub(crate) fn finalize(mut self, meta: &GraphMeta) -> anyhow::Result<()> {
+        self.build_indexes_and_in_degree()?;
+        self.finalize_meta_and_analyze(meta)
     }
 }
 
@@ -1351,7 +1366,17 @@ pub(crate) fn build_graph_database_inner(
             file_paths.get(&m.file_id).map(|p| (p.to_string_lossy().into_owned(), h))
         })
         .collect();
-    let xml_sig_hashes = crate::graph::scan::xml_sig_hashes(&universe.stats);
+    // SQLite index creation + in_degree materialisation only read `nodes`/`edges`,
+    // so run them concurrently with parallel XML semantic hashing.
+    let (index_result, xml_sig_hashes) = std::thread::scope(|scope| {
+        let writer_handle = scope.spawn(|| writer.build_indexes_and_in_degree());
+        let hashes = crate::graph::scan::xml_sig_hashes(&universe.stats);
+        let idx = writer_handle
+            .join()
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("graph index builder thread panicked")));
+        (idx, hashes)
+    });
+    index_result?;
     let file_rows: anyhow::Result<Vec<FileFingerprint>> = universe
         .stats
         .iter()
@@ -1387,7 +1412,7 @@ pub(crate) fn build_graph_database_inner(
     writer.write_dynamic_calls(&summary.dynamic_calls)?;
     writer.write_dynamic_queries(&summary.dynamic_queries)?;
 
-    writer.finalize(meta)?;
+    writer.finalize_meta_and_analyze(meta)?;
     // Written by the BUILDER, not by whoever calls it. `finalize` stamps
     // `schema_version`, and the contract that an absent key means "nothing was
     // unread" rests on that version gating out older artefacts — so any caller who

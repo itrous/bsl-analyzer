@@ -1,10 +1,7 @@
 use std::hash::{Hash, Hasher};
 
 use bsl_metadata::MdoType;
-use bsl_platform::{
-    platform_method_query, prefixed_method_query, MethodLookupInput, PlatformMethod,
-    PrefixedMethodLookupInput,
-};
+use bsl_platform::{prefixed_method_query, PlatformMethod, PrefixedMethodLookupInput};
 use bsl_types::builders::Builders;
 use bsl_types::intern::TypeKernelDb;
 use bsl_types::kind::{MetadataKind, TypeId, TypeKind};
@@ -284,12 +281,13 @@ fn resolve_metadata_ref(
 }
 
 fn lookup_scalar<'db>(
-    db: &'db dyn salsa::Database,
+    _db: &'db dyn salsa::Database,
     type_name: &str,
     method_name: &str,
 ) -> Option<&'db PlatformMethod> {
-    let input = MethodLookupInput::new(db, type_name.to_string(), method_name.to_string());
-    platform_method_query(db, input)
+    // Platform method metadata lives in a static read-only map; direct lookup avoids
+    // String allocations, Salsa interning, and LRU lock contention per method call.
+    bsl_platform::PlatformDataInner::instance().get_method(type_name, method_name)
 }
 
 fn lookup_prefixed<'db>(
