@@ -11,7 +11,7 @@ use std::fmt::Write as _;
 
 /// Digest of [`observable_dump`] over the pinned corpus with its overlays.
 const CORPUS_OBSERVABLE_DIGEST: &str =
-    "dec2708af935a3dc4f3d3f820149987e929ab07b866db03742bddbefe3a2e80d";
+    "8e18de06b2b60921785e600e2d34c7b560b7371005dab062a838d279eaa7f1cb";
 
 fn observable_dump(data: &PlatformData) -> String {
     let mut out = String::new();

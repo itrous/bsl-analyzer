@@ -562,6 +562,13 @@ pub(crate) enum BaselineRequestKind {
         limit: usize,
         reply: mpsc::Sender<Result<Vec<bsl_search::LexicalHit>, bsl_search::SearchError>>,
     },
+    FindCodeDefinitions {
+        snapshot_id: String,
+        symbol_name: String,
+        path_segment: String,
+        limit: usize,
+        reply: mpsc::Sender<Result<Vec<bsl_search::LexicalHit>, bsl_search::SearchError>>,
+    },
     SemanticSearch {
         snapshot_id: String,
         query_embedding: Vec<f32>,
@@ -867,6 +874,22 @@ impl ExternalBaselineService {
                     source.lexical_search(&snapshot_id, &query, collection.as_deref(), limit);
                 let _ = reply.send(result);
             }
+            BaselineRequestKind::FindCodeDefinitions {
+                snapshot_id,
+                symbol_name,
+                path_segment,
+                limit,
+                reply,
+            } => {
+                let _ = reply.send(source.delegate(|s| {
+                    s.adapter.find_code_definitions_baseline(
+                        &snapshot_id,
+                        &symbol_name,
+                        &path_segment,
+                        limit,
+                    )
+                }));
+            }
             BaselineRequestKind::SemanticSearch {
                 snapshot_id,
                 query_embedding,
@@ -993,6 +1016,23 @@ impl ExternalBaselineService {
             snapshot_id: snapshot_id.to_owned(),
             query: query.to_owned(),
             collection: collection.map(ToOwned::to_owned),
+            limit,
+            reply,
+        }))
+    }
+
+    pub(crate) fn find_code_definitions(
+        &self,
+        cancel: &tokio_util::sync::CancellationToken,
+        snapshot_id: &str,
+        symbol_name: &str,
+        path_segment: &str,
+        limit: usize,
+    ) -> Result<Vec<bsl_search::LexicalHit>, BaselineCall> {
+        Self::answered(self.request(cancel, |reply| BaselineRequestKind::FindCodeDefinitions {
+            snapshot_id: snapshot_id.to_owned(),
+            symbol_name: symbol_name.to_owned(),
+            path_segment: path_segment.to_owned(),
             limit,
             reply,
         }))

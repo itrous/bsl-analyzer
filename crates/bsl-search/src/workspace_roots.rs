@@ -404,6 +404,36 @@ impl WorkspaceRoots {
         Some(join_key_path(&root.canonical, &key.path))
     }
 
+    /// Workspace-relative `/`-separated path for `key` using the root's declared spelling
+    /// (without re-canonicalizing symlinks/junctions), matching the path-fallback graph id
+    /// minted when a configured root is a symlink/junction pointing outside the workspace.
+    pub fn declared_rel_from_workspace(&self, key: &FileKey) -> Option<String> {
+        let root = self.roots.iter().find(|root| root.id == key.root_id)?;
+        validate_relative_key_path(&key.path)?;
+        let prefix =
+            stdx::path_exclusion::strip_within(&root.declared, &self.workspace).or_else(|| {
+                stdx::path_exclusion::strip_within(&root.declared, &self.workspace_canonical)
+            })?;
+        let mut rel = String::new();
+        for comp in prefix.components() {
+            match comp {
+                std::path::Component::Normal(seg) => {
+                    if !rel.is_empty() {
+                        rel.push('/');
+                    }
+                    rel.push_str(&seg.to_string_lossy());
+                }
+                std::path::Component::CurDir => {}
+                _ => return None,
+            }
+        }
+        if !rel.is_empty() {
+            rel.push('/');
+        }
+        rel.push_str(&key.path);
+        Some(rel)
+    }
+
     pub fn workspace(&self) -> &Path {
         &self.workspace
     }

@@ -24,7 +24,8 @@ use project_model::{
 };
 use stdx::case::fold_lower_per_char;
 
-/// Source-set flags shared by every command that builds a project from argv.
+// Source-set flags shared by every command that builds a project from argv. Not a doc
+// comment: clap would make it the description of each command that flattens this struct.
 #[derive(Debug, Clone, Default, Args)]
 pub struct SourceSetArgs {
     /// Root of the main configuration, relative to the project root (the
