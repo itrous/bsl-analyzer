@@ -387,6 +387,95 @@ pub fn is_torn_literal(literal: &SyntaxNode) -> bool {
             .any(|child| crate::ast_utils::is_extension_directive(&child))
 }
 
+/// Whether `literal` joins more than one BSL 4.3.6 string segment
+/// (`"a" "b"`, `"a"\n"b"`, or a multiline segment adjacent to another).
+pub fn has_multiple_string_segments(literal: &SyntaxNode) -> bool {
+    literal.kind() == SyntaxKind::LITERAL
+        && literal
+            .children_with_tokens()
+            .filter_map(|it| it.into_token())
+            .filter(|t| matches!(t.kind(), SyntaxKind::STRING | SyntaxKind::STRING_START))
+            .nth(1)
+            .is_some()
+}
+
+/// Extracts the active decoded text of a string `LITERAL` node along with its
+/// per-character source offset map (handles single, multiline, adjacent, and
+/// extension-torn literals).
+pub fn extract_literal_with_map(literal: &SyntaxNode) -> Option<(String, LiteralTextMap)> {
+    if literal.kind() != SyntaxKind::LITERAL {
+        return None;
+    }
+    let mut builder = TornLiteralBuilder::default();
+    push_literal_text(&mut builder, literal, literal.text_range().start()).then(|| builder.finish())
+}
+
+fn push_unescaped_bsl_string(out: &mut String, raw: &str) {
+    let mut parts = raw.split("\"\"");
+    if let Some(first) = parts.next() {
+        out.push_str(first);
+        for part in parts {
+            out.push('"');
+            out.push_str(part);
+        }
+    }
+}
+
+/// Extracts the decoded string value of a `SyntaxKind::LITERAL` node,
+/// including `|`-multiline continuations, adjacent BSL 4.3.6 segments, and
+/// extension `#Удаление`/`#Вставка` markers.
+pub fn extract_string_content(node: &SyntaxNode) -> Option<String> {
+    if let Some((text, _)) = extract_torn_literal(node) {
+        return Some(text);
+    }
+    let mut result = String::new();
+    let mut saw_string = false;
+    let mut in_multiline = false;
+
+    for token in node.children_with_tokens().filter_map(|it| it.into_token()) {
+        match token.kind() {
+            SyntaxKind::STRING => {
+                let text = token.text();
+                if text.len() < 2 {
+                    return None;
+                }
+                if in_multiline {
+                    result.push('\n');
+                }
+                push_unescaped_bsl_string(&mut result, &text[1..text.len() - 1]);
+                saw_string = true;
+                in_multiline = false;
+            }
+            SyntaxKind::STRING_START => {
+                let text = token.text();
+                if text.is_empty() {
+                    return None;
+                }
+                push_unescaped_bsl_string(&mut result, &text[1..]);
+                saw_string = true;
+                in_multiline = true;
+            }
+            SyntaxKind::STRING_PART | SyntaxKind::STRING_TAIL if in_multiline => {
+                result.push('\n');
+                if let Some(content) = token.text().strip_prefix('|') {
+                    let content = if token.kind() == SyntaxKind::STRING_TAIL {
+                        content.strip_suffix('"').unwrap_or(content)
+                    } else {
+                        content
+                    };
+                    push_unescaped_bsl_string(&mut result, content);
+                }
+                if token.kind() == SyntaxKind::STRING_TAIL {
+                    in_multiline = false;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    saw_string.then_some(result)
+}
+
 /// The active text of a literal torn by extension markers, with its map; `None`
 /// for any other literal.
 ///
@@ -395,11 +484,7 @@ pub fn is_torn_literal(literal: &SyntaxNode) -> bool {
 /// marker inside a line of the literal is its text: the lexer takes a line of a
 /// literal whole.
 pub fn extract_torn_literal(literal: &SyntaxNode) -> Option<(String, LiteralTextMap)> {
-    if !is_torn_literal(literal) {
-        return None;
-    }
-    let mut builder = TornLiteralBuilder::default();
-    push_literal_text(&mut builder, literal, literal.text_range().start()).then(|| builder.finish())
+    is_torn_literal(literal).then(|| extract_literal_with_map(literal)).flatten()
 }
 
 /// One operand of a constant string concatenation: a string literal, or a
@@ -451,7 +536,8 @@ fn push_literal_text(
     base: TextSize,
 ) -> bool {
     let relative = |offset: TextSize| u32::from(offset - base);
-    let mut started = false;
+    let mut saw_string = false;
+    let mut in_multiline = false;
     let mut line_break_start = None;
 
     for child in literal.children_with_tokens() {
@@ -464,21 +550,36 @@ fn push_literal_text(
         };
         let start = relative(token.text_range().start());
         match token.kind() {
-            SyntaxKind::STRING if !started => {
+            SyntaxKind::STRING => {
                 let text = token.text();
-                let content = text[1..].strip_suffix('"').unwrap_or(&text[1..]);
+                if text.len() < 2 {
+                    continue;
+                }
+                if in_multiline {
+                    let break_start = line_break_start.take().unwrap_or(start);
+                    builder.push_unit('\n', break_start, start - break_start);
+                }
+                let content = &text[1..text.len() - 1];
                 builder.push_content(content, start + 1);
-                return true;
+                saw_string = true;
+                in_multiline = false;
+                line_break_start = None;
             }
-            SyntaxKind::STRING_START if !started => {
-                started = true;
-                builder.push_content(&token.text()[1..], start + 1);
+            SyntaxKind::STRING_START => {
+                let text = token.text();
+                if text.is_empty() {
+                    continue;
+                }
+                saw_string = true;
+                in_multiline = true;
+                line_break_start = None;
+                builder.push_content(&text[1..], start + 1);
             }
-            SyntaxKind::STRING_PART | SyntaxKind::STRING_TAIL if started => {
+            SyntaxKind::STRING_PART | SyntaxKind::STRING_TAIL if in_multiline => {
                 let text = token.text();
                 let break_start = line_break_start.take().unwrap_or(start);
                 builder.push_unit('\n', break_start, start + 1 - break_start);
-                let content = &text[1..];
+                let content = text.strip_prefix('|').unwrap_or(text);
                 let content = if token.kind() == SyntaxKind::STRING_TAIL {
                     content.strip_suffix('"').unwrap_or(content)
                 } else {
@@ -486,17 +587,17 @@ fn push_literal_text(
                 };
                 builder.push_content(content, start + 1);
                 if token.kind() == SyntaxKind::STRING_TAIL {
-                    break;
+                    in_multiline = false;
                 }
             }
-            SyntaxKind::NEWLINE => line_break_start = Some(start),
+            SyntaxKind::NEWLINE if in_multiline => line_break_start = Some(start),
             SyntaxKind::PRE_INSERT | SyntaxKind::PRE_END_INSERT => line_break_start = None,
             kind if kind.is_trivia() => {}
             _ => break,
         }
     }
 
-    started
+    saw_string
 }
 
 #[derive(Default)]

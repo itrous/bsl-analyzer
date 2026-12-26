@@ -87,6 +87,10 @@ fn contains_autotest_check(body: &Body, expr: ExprIdx) -> bool {
     }
 }
 
+fn is_only_return(body: &Body, stmts: &[hir::StmtIdx]) -> bool {
+    matches!(stmts, [only] if matches!(body.stmt_idx(*only), Stmt::Return { .. }))
+}
+
 pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
     let code = DiagnosticCode::ExcessiveAutoTestCheck;
 
@@ -101,13 +105,13 @@ pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
         let Stmt::If(if_stmt) = stmt else {
             continue;
         };
-        let [only] = if_stmt.then_branch.as_ref() else {
-            continue;
-        };
-        if !matches!(body.stmt_idx(*only), Stmt::Return { .. }) {
-            continue;
-        }
-        if !contains_autotest_check(body, if_stmt.condition) {
+        let has_excessive_branch =
+            std::iter::once((if_stmt.condition, if_stmt.then_branch.as_ref()))
+                .chain(if_stmt.elsif_branches.iter().map(|(cond, branch)| (*cond, branch.as_ref())))
+                .any(|(cond, branch)| {
+                    is_only_return(body, branch) && contains_autotest_check(body, cond)
+                });
+        if !has_excessive_branch {
             continue;
         }
         let Some(range) = source_map.stmt_range(stmt_id) else {
@@ -300,6 +304,31 @@ mod tests {
               message: Избыточная проверка устаревшего параметра 'АвтоТест'
               severity: Information"#]],
         );
+    }
+
+    #[test]
+    fn test_elsif_branch_with_own_check_and_return_is_found() {
+        let code = r#"Процедура ОбработкаЗаполнения(Параметры, Отказ)
+	Если Отказ Тогда
+		Возврат;
+	ИначеЕсли Параметры.Свойство("АвтоТест") Тогда
+		Возврат;
+	КонецЕсли;
+КонецПроцедуры
+"#;
+        check(
+            code,
+            expect![[r#"
+            ExcessiveAutoTestCheck @ 2:2..6:12
+              message: Избыточная проверка устаревшего параметра 'АвтоТест'
+              severity: Information"#]],
+        );
+    }
+
+    #[test]
+    fn test_torn_adjacent_string_literal_is_silent() {
+        let code = "&ИзменениеИКонтроль(\"Проверить\")\nПроцедура Расш_Проверить(Режим)\n\tЕсли \"АвтоТест\" \"Архив\n#Вставка\n|Копия\n#КонецВставки\n|Хвост\" = Режим Тогда\n\t\tВозврат;\n\tКонецЕсли;\nКонецПроцедуры\n";
+        check(code, expect![[r#""#]]);
     }
 
     #[test]

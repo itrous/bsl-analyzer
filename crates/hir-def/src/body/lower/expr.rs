@@ -14,7 +14,7 @@ use crate::Name;
 
 use super::diagnostics::{is_deprecated_method, is_followed_by_loop_exit};
 use super::query_fragment::{self, ConcatRole};
-use super::utils::{extract_string_content, looks_like_sdbl};
+use super::utils::looks_like_sdbl;
 use super::LoweringCtx;
 
 fn field_name_token(node: &SyntaxNode) -> Option<SyntaxToken> {
@@ -180,7 +180,7 @@ fn lower_literal(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
             let torn = syntax::sdbl_query::extract_torn_literal(node);
             let value = match &torn {
                 Some((text, _)) => text.clone(),
-                None => extract_string_content(node).unwrap_or_default(),
+                None => syntax::sdbl_query::extract_string_content(node).unwrap_or_default(),
             };
 
             let role = query_fragment::concat_role(node);
@@ -194,6 +194,11 @@ fn lower_literal(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
                     let dynamic = matches!(role, ConcatRole::Dynamic);
                     match torn {
                         Some((text, map)) => (text, Vec::new(), Some(map), dynamic),
+                        None if syntax::sdbl_query::has_multiple_string_segments(node) => {
+                            syntax::sdbl_query::extract_literal_with_map(node)
+                                .map(|(text, map)| (text, Vec::new(), Some(map), dynamic))
+                                .unwrap_or_else(|| (value.clone(), vec![], None, dynamic))
+                        }
                         None => {
                             let (text, corrections) = syntax::extract_sdbl_with_corrections(node)
                                 .unwrap_or_else(|| (value.clone(), vec![]));

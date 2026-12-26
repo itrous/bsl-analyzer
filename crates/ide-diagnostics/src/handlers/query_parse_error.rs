@@ -617,4 +617,29 @@ mod tests {
                   severity: Warning"#]],
         );
     }
+
+    #[test]
+    fn adjacent_string_literal_sdbl_parses_full_query_and_maps_error_in_tail() {
+        let valid = r#"
+Процедура Тест()
+    Текст1 = "УНИЧТОЖИТЬ" " ВТ";
+    Текст2 = "ВЫБРАТЬ " "1 КАК Поле ИЗ Справочник.Договоры";
+КонецПроцедуры
+"#;
+        check_diagnostics_snapshot_for(valid, DiagnosticCode::QueryParseError, expect![[r#""#]]);
+
+        let invalid = r#"
+Процедура Тест()
+    Текст = "ВЫБРАТЬ " "1 КАК Поле ИЗ";
+КонецПроцедуры
+"#;
+        check_diagnostics_snapshot_for(
+            invalid,
+            DiagnosticCode::QueryParseError,
+            expect![[r#"
+                QueryParseError @ 3:38..3:38
+                  message: Ожидалось 'идентификатор', встречено конец файла
+                  severity: Warning"#]],
+        );
+    }
 }

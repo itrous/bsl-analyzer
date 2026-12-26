@@ -207,8 +207,10 @@ fn network_address_range(content: &str) -> Option<std::ops::Range<usize>> {
 
 fn find_string_token(root: &SyntaxNode, range: LocalRange) -> Option<SyntaxToken> {
     let range = range.in_root();
-    root.token_at_offset(range.start())
-        .find(|t| t.kind() == SyntaxKind::STRING && t.text_range() == range)
+    root.token_at_offset(range.start()).find(|t| {
+        matches!(t.kind(), SyntaxKind::STRING | SyntaxKind::STRING_START)
+            && range.contains_range(t.text_range())
+    })
 }
 
 pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
@@ -257,10 +259,11 @@ fn check_body_literals(
 
         let Some(range) = source_map.expr_range(expr_id) else { continue };
 
-        if let Some(token) = find_string_token(root, range) {
-            if skip_statement_context(&token, config)
-                || skip_param_context(&token, config)
-                || is_version_return(&token, config)
+        let first_token = find_string_token(root, range);
+        if let Some(token) = &first_token {
+            if skip_statement_context(token, config)
+                || skip_param_context(token, config)
+                || is_version_return(token, config)
             {
                 continue;
             }
@@ -270,11 +273,20 @@ fn check_body_literals(
             continue;
         }
 
-        let literal_text = root.text().slice(range.in_root()).to_string();
-        let address_range = syntax::sdbl_query::map_range_query_to_literal(
-            &literal_text,
-            TextRange::new((matched.start as u32).into(), (matched.end as u32).into()),
-        );
+        let query_range =
+            TextRange::new((matched.start as u32).into(), (matched.end as u32).into());
+        let address_range = first_token
+            .and_then(|token| token.parent())
+            .filter(|node| {
+                syntax::sdbl_query::is_torn_literal(node)
+                    || syntax::sdbl_query::has_multiple_string_segments(node)
+            })
+            .and_then(|node| syntax::sdbl_query::extract_literal_with_map(&node))
+            .map(|(_, map)| map.map_range_to_literal(query_range))
+            .unwrap_or_else(|| {
+                let literal_text = root.text().slice(range.in_root()).to_string();
+                syntax::sdbl_query::map_range_query_to_literal(&literal_text, query_range)
+            });
         let range = LocalRange::of_detached_node(address_range + range.in_root().start());
 
         diagnostics.push(Diagnostic {
@@ -760,5 +772,16 @@ FoundedElement = HTMLDocument.evaluate(".//img[ancestor::div[@aria-hidden=""Fals
             DiagnosticCode::UsingHardcodeNetworkAddress,
             expect![[r#""#]],
         );
+    }
+
+    #[test]
+    fn test_adjacent_string_literals_respect_exclusions_and_exact_span() {
+        let code = "Процедура Тест()\n\tВерсия = \"10.0.\" \"12.5\";\n\tАдрес = \"ip: \" \"192.168.1.1\";\nКонецПроцедуры\n";
+        let ds = check_body_diagnostic(code, check_body);
+        let spans: Vec<_> = ds
+            .iter()
+            .map(|d| &code[usize::from(d.range.start())..usize::from(d.range.end())])
+            .collect();
+        assert_eq!(spans, ["192.168.1.1"]);
     }
 }
