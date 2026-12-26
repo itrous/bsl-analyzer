@@ -1323,10 +1323,10 @@ mod tests {
         assert_eq!(register.chart_of_accounts(), Some("План1"));
     }
 
-    /// The shape of an accounting register's query tables follows from four properties — the
-    /// correspondence flag, the chart of accounts, and each dimension's and resource's balance
-    /// flag — so all four must survive the parse. Other register kinds have none of them and
-    /// must report "unknown", not "false".
+    /// The shape of an accounting register's query tables follows from five properties — the
+    /// correspondence flag, the chart of accounts, the period adjustment length, and each
+    /// dimension's and resource's balance flag — so all five must survive the parse. Other
+    /// register kinds have none of them and must report "unknown", not "false".
     #[test]
     fn accounting_register_reads_the_properties_its_query_tables_depend_on() {
         let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -1336,6 +1336,7 @@ mod tests {
             <Name>План1</Name>
             <ChartOfAccounts>ChartOfAccounts.План1</ChartOfAccounts>
             <Correspondence>true</Correspondence>
+            <PeriodAdjustmentLength>1</PeriodAdjustmentLength>
         </Properties>
         <ChildObjects>
             <Dimension uuid="33333333-3333-3333-3333-333333333331">
@@ -1373,6 +1374,7 @@ mod tests {
         let register = parse_accounting_register_xml(xml).unwrap();
         assert_eq!(register.correspondence(), Some(true));
         assert_eq!(register.chart_of_accounts(), Some("План1"));
+        assert_eq!(register.period_adjustment_length(), Some(1));
         let balance = |name: &str| {
             register.dimensions().iter().find(|d| d.name() == name).and_then(|d| d.balance())
         };
@@ -1395,5 +1397,6 @@ mod tests {
         let register = parse_accumulation_register_xml(xml).unwrap();
         assert_eq!(register.correspondence(), None);
         assert_eq!(register.chart_of_accounts(), None);
+        assert_eq!(register.period_adjustment_length(), None);
     }
 }

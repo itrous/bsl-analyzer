@@ -6,7 +6,7 @@ use crate::register::{
 };
 
 use super::helpers::{
-    child_bool, child_text, find_child, find_mdo_element, is_edt_mdclass_root,
+    child_bool, child_text, child_u32, find_child, find_mdo_element, is_edt_mdclass_root,
     parse_edt_extension_ownership, parse_extension_ownership, parse_uuid, parse_xml,
 };
 use super::standard_attributes::{
@@ -103,6 +103,15 @@ pub(crate) fn parse_register_xml_with_options(
             (corr, coa)
         } else {
             (None, None)
+        };
+        let period_adjustment_length = match edt_find_child(root, "periodAdjustmentLength") {
+            Some(length) => length.text().and_then(|s| s.trim().parse().ok()),
+            None if prop_active("periodAdjustmentLength")
+                && mdo_type == MdoType::AccountingRegister =>
+            {
+                Some(0)
+            }
+            None => None,
         };
 
         let mut dimensions = Vec::new();
@@ -236,6 +245,7 @@ pub(crate) fn parse_register_xml_with_options(
             .enable_totals_slice_last(enable_totals_slice_last)
             .correspondence(correspondence)
             .chart_of_accounts(chart_of_accounts)
+            .period_adjustment_length(period_adjustment_length)
             .build();
         if include_read_properties {
             register.set_read_properties(super::read_properties::parse_edt_read_properties(root));
@@ -345,6 +355,7 @@ pub(crate) fn parse_register_xml_with_options(
         .enable_totals_slice_last(enable_totals_slice_last)
         .correspondence(correspondence)
         .chart_of_accounts(chart_of_accounts)
+        .period_adjustment_length(child_u32(props, "PeriodAdjustmentLength"))
         .build();
     if include_read_properties {
         register.set_read_properties(super::read_properties::parse_read_properties(mdo));
@@ -498,6 +509,7 @@ mod tests {
             <name>Хозрасчетный</name>
             <chartOfAccounts>ChartOfAccounts.Хозрасчетный</chartOfAccounts>
             <correspondence>true</correspondence>
+            <periodAdjustmentLength>1</periodAdjustmentLength>
             <dimensions uuid="00000000-0000-0000-0000-000000000002">
                 <name>Организация</name>
                 <type><types>CatalogRef.Организации</types></type>
@@ -514,6 +526,7 @@ mod tests {
             </resources>
         </mdclass:AccountingRegister>"#;
         let reg = parse_accounting_register_xml(xml).unwrap();
+        assert_eq!(reg.period_adjustment_length(), Some(1));
         assert_eq!(reg.dimensions()[0].balance(), Some(true));
         assert_eq!(reg.dimensions()[1].balance(), Some(false));
         assert!(!reg.dimensions()[0].type_str().is_empty());
@@ -687,6 +700,29 @@ mod tests {
         ));
         assert!(year_reg.attributes().iter().any(|a| a.name() == "Период"));
         assert!(!year_reg.attributes().iter().any(|a| a.name() == "Регистратор"));
+    }
+
+    #[test]
+    fn edt_omitted_period_adjustment_length_is_zero_unless_left_to_the_base() {
+        let length = |properties: &str| {
+            let xml = format!(
+                r#"<mdclass:AccountingRegister xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000001">
+            <name>Хозрасчетный</name>
+            {properties}
+        </mdclass:AccountingRegister>"#
+            );
+            parse_accounting_register_xml(&xml).unwrap().period_adjustment_length()
+        };
+
+        assert_eq!(length("<periodAdjustmentLength>1</periodAdjustmentLength>"), Some(1));
+        assert_eq!(length(""), Some(0));
+        assert_eq!(length("<objectBelonging>Adopted</objectBelonging>"), None);
+        assert_eq!(
+            length(
+                "<objectBelonging>Adopted</objectBelonging><extension><periodAdjustmentLength>Checked</periodAdjustmentLength></extension>"
+            ),
+            Some(0)
+        );
     }
 
     #[test]

@@ -280,6 +280,15 @@ impl LoweringContext<'_> {
                 fields.push(FieldDef::standard("НомерСтроки", "LineNumber", SdblType::number()));
                 fields.push(FieldDef::standard("Активность", "Active", SdblType::Boolean));
                 fields.push(FieldDef::standard("МоментВремени", "PointInTime", SdblType::DateTime));
+                let adjustment_length = register.period_adjustment_length();
+                if adjustment_length != Some(0) {
+                    fields.push(standard(
+                        "УточнениеПериода",
+                        "PeriodAdjustment",
+                        SdblType::number(),
+                        adjustment_length.is_none(),
+                    ));
+                }
                 if has_corr {
                     for (ru, en) in [("СчетДт", "AccountDr"), ("СчетКт", "AccountCr")] {
                         fields.push(standard(ru, en, account_ty.clone(), corr_provisional));
