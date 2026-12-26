@@ -12,7 +12,7 @@ from typing import Any
 from . import model
 from .causes import cause
 from .fake1c import FAULTS
-from .lab import AREAS, SOURCES, Lab
+from .lab import AREAS, EMPTY, SHORTAGE, SOURCES, Lab
 from .stands import TITLES
 from .units import GROUPS
 
@@ -157,7 +157,9 @@ def lost_fields(old: dict[str, Any], new: dict[str, Any]) -> list[dict[str, str]
             now.update(y)
     out = []
     for tool, (was, now) in sorted(have.items()):
-        lost = was - now
+        now |= {f.removesuffix(EMPTY) for f in now}
+        # поле, которое и раньше везде было пустым, ничего не сообщало
+        lost = {f for f in was - now if not f.endswith(EMPTY) and not any(map(SHORTAGE.search, re.split(r"[.\[]", f)))}
         # вместе с полем пропадает и всё вложенное: называем только верхнее
         out += [{"id": f"field.{tool}.{f}", "tool": tool, "field": f} for f in sorted(lost) if not any(f.startswith((p + ".", p + "[]")) for p in lost)]
     return out

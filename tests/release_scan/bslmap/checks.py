@@ -421,10 +421,12 @@ def snippets(lab: Lab) -> None:
     lab.add("snippet.range", "Строки считаются от начала кода", bool(f) and f[0]["range"]["start_line"] == 1, cause="position-wrong", call=a, expected="находка во второй строке (1 от нуля)", **kw)
     a = lab.call("dump", "diagnostics snippet", {"code": "Если А Тогда"})
     lab.add("snippet.parse", "Незакрытое условие — ParseError", "ParseError" in codes(a), cause="rule-lost", call=a, expected="ParseError", **kw)
-    before = lab.call("dump", "diagnostics file", {"path": "CommonModules/ОбщегоНазначения/Ext/Module.bsl", "root_id": ""}, again=True).norm()
+    file = lambda: lab.call("dump", "diagnostics file", {"path": "CommonModules/ОбщегоНазначения/Ext/Module.bsl", "root_id": ""}, again=True).result  # noqa: E731
+    before = file()
     lab.call("dump", "diagnostics snippet", {"code": "Процедура Временная() Экспорт\nКонецПроцедуры", "path": "CommonModules/ОбщегоНазначения/Ext/Module.bsl", "root_id": ""}, again=True)
-    after = lab.call("dump", "diagnostics file", {"path": "CommonModules/ОбщегоНазначения/Ext/Module.bsl", "root_id": ""}, again=True).norm()
-    lab.add("snippet.isolated", "snippet не меняет ответы о файле", before == after, cause="snippet-wrapper", expected="ответ file прежний", actual=after[:600], **kw)
+    after = file()
+    same = all(before.get(k) == after.get(k) for k in ("error", "counts", "findings"))  # прочее - о самом ответе: у нового поля вроде времени работы значения будут разными
+    lab.add("snippet.isolated", "snippet не меняет ответы о файле", same, cause="snippet-wrapper", expected="ответ file прежний", actual=json.dumps(after, ensure_ascii=False)[:600], **kw)
 
 
 def told_line(text: str) -> int | None:

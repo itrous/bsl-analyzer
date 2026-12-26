@@ -26,7 +26,9 @@ SOURCES = {
 VOLATILE = {"build", "revision", "topology_fingerprint", "generation", "elapsed_ms", "request_id", "duration_ms", "result_id", "progress", "pass_id", "events_seen", "retry_after_ms", "schema_version", "build_version", "indexing"}
 
 
-SHORTAGE = re.compile(r"(reasons|dropped|omitted_\w+|providers)$")  # списки того, чего не хватило: пустой - хороший знак
+# Поля о том, чего в ответе не хватило, и о ходе индексации: опустели или пропали - значит, теперь всего хватает
+SHORTAGE = re.compile(r"(reasons?|dropped|omitted|truncated|incomplete|unavailable|unread|unsupported|degraded|stale|issues_total|budget_exhausted|budget_hint|progress)(_[a-z]+)?$")
+EMPTY = " (пусто)"
 
 
 def panicked(text: str) -> list[str]:
@@ -45,14 +47,14 @@ def clean(x: Any) -> Any:
 def fields(o: Any, at: str = "") -> set[str]:
     """Пути полей JSON: nodes[].id. Ключ, который сам данные (имя объекта или параметра), записан как «*».
 
-    Непустой список отмечен как nodes[]: список, который опустел везде, - такая же пропажа, как пропавшее поле."""
+    Непустой список отмечен как nodes[]: список, который опустел везде, - такая же пропажа, как пропавшее поле. У пустого поля стоит отметка «пусто». `root_id: ""` не пустое: это корень базовой конфигурации."""
     if isinstance(o, list):
-        return {p for v in o for p in fields(v, at + "[]")} | ({at + "[]"} if o and at and not SHORTAGE.search(at) else set())
+        return {p for v in o for p in fields(v, at + "[]")} | ({at + "[]"} if o and at else set())
     out: set[str] = set()
     if isinstance(o, dict):
         for k, v in o.items():
             p = (at + "." if at else "") + (k if re.fullmatch(r"[a-z_][a-z0-9_]*", k) else "*")
-            out |= {p} | fields(v, p)
+            out |= {p + EMPTY if v in (None, "", [], {}) and (k, v) != ("root_id", "") else p} | fields(v, p)
     return out
 
 
@@ -91,7 +93,7 @@ class Answer:
         """Код отказа внутри успешного ответа: not_found, bad_id, unknown_root…"""
         r = self.result
         e = r.get("error") or r.get("outcome") or r.get("status") or ""
-        return e if isinstance(e, str) and re.fullmatch(r"[a-z_]+", e) and e not in ("ok", "resolved", "ready", "valid") else ""
+        return e if isinstance(e, str) and re.fullmatch(r"[a-z_]+", e) and e not in ("ok", "resolved", "ready", "valid", "partial") else ""
 
     def full(self) -> str:
         return self.text + ("\n" + json.dumps(self.sc, ensure_ascii=False, sort_keys=True) if self.sc is not None else "")

@@ -23,7 +23,7 @@ from .effects import ROOT
 from .lab import Answer, Lab
 
 # Известные списки и объекты ответов и поля, которые в них пустыми не бывают
-_NODE = "id kind name module qualified signature location_unavailable"
+_NODE = "id kind name module qualified signature"
 FILLED: dict[str, set[str]] = {k: set(v.split()) for k, v in {
     **dict.fromkeys("result object form read_properties rights usages lookup range location container default completeness directives dispatch tags roots source_roots origins source_origins".split(), ""),
     **dict.fromkeys("child_subsystems content dropped unknown_codes module_structure_omitted_codes metadata_incomplete_reasons incomplete_reasons property_types".split(), ""),
@@ -1242,7 +1242,7 @@ def findings(a: Answer, w: World, rules: set[str]) -> list[str]:
             bad += say(0 <= f["range"]["start_line"] <= len(text), f"находка {f.get('code')} за концом кода: строка {f['range']['start_line']}")
     low = {"error": 0, "warning": 1, "info": 2, "hint": 3}  # счётчики называют и то, что скрыто по min_severity
     said = {k: v for k, v in (r.get("counts") or {}).items() if v and low.get(k, 0) <= low.get(a.args.get("min_severity") or "warning", 3)}
-    return bad + say(said == counts or cut(r) and all(said.get(k, 0) >= v for k, v in counts.items()), f"counts {said}, а находок {dict(counts)}")
+    return bad + say(said == counts or cut(a.data) and all(said.get(k, 0) >= v for k, v in counts.items()), f"counts {said}, а находок {dict(counts)}")
 
 
 def aggregates(a: Answer, w: World, rules: set[str]) -> list[str]:

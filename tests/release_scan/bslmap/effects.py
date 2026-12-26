@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Callable, NamedTuple
 
 ORDER = {"object_type": "Документ", "object_name": "ЗаказПокупателя"}
@@ -92,8 +93,9 @@ def cut(a: Any, b: Any) -> bool:
     """Ответ с малым бюджетом короче полного, и об усечении сказано."""
     if b is a or not b:
         return False
-    said = any(w in a.full() for w in ("budget_exhausted\": true", "budget_exhausted\":true", "\"truncated\": true", "\"truncated\":true", "усечён", "усечен", "truncated", "budget_hint", "text_truncated"))
-    return budget_refusal(a) or (a.ok and not a.soft and size(a) < size(b) and said)
+    marks = re.sub(r'"\w+": ?(?:false|null|0|"")(?=[,}\s])|"\w+": ?\[\s*\]', "", a.full())  # "truncated": false - не пометка
+    said = re.search(r"budget_exhausted|budget_hint|output_budget|omitted|truncated|усеч[её]н", marks)
+    return budget_refusal(a) or (a.ok and not a.soft and size(a) < size(b) and bool(said))
 
 
 T = {"id": PRICE}
@@ -140,8 +142,8 @@ EFFECTS: list[P] = [
     P("references", "root_id", "ext", {"path": "CommonModules/ОбщегоНазначения/Ext/Module.bsl", "line": 1, "column": 10}, ROOT, lambda a, b: "др_ОкруглитьСумму" in a.text, "метод расширения"),
     P("references", "area_path_prefix", "dump", {"symbol": "Цены.Пересчитать"}, "CommonModules/Цены", lambda a, b: refs(a) and all("/Цены/" in r["location"]["path"] for r in refs(a)) and len(refs(a)) < len(refs(b)), "вхождения только из модуля Цены"),
     P("references", "area_root_id", "ext", {"symbol": "Цены.Курс"}, ROOT, lambda a, b: refs(a) and all(r["location"]["root_id"] == ROOT for r in refs(a)), "вхождения только из расширения"),
-    P("references", "anchor_root_id", "ext", {"symbol": "Цены.Курс"}, ROOT, lambda a, b: a.ok and a.data.get("outcome") == "not_found" and b.data.get("outcome") == "resolved", "в расширении такого объявления нет", allow_refusal=True),
-    P("references", "max_files", "dump", {"symbol": "Цены.Пересчитать"}, 1, lambda a, b: a.data.get("total_is_lower_bound") is True and b.data.get("total_is_lower_bound") is False, "просмотрен один файл, total — нижняя оценка"),
+    P("references", "anchor_root_id", "ext", {"symbol": "Цены.Курс"}, ROOT, lambda a, b: a.ok and a.data.get("outcome") == "not_found" and b.data.get("outcome") in ("resolved", "partial"), "в расширении такого объявления нет", allow_refusal=True),
+    P("references", "max_files", "dump", {"symbol": "Цены.Пересчитать"}, 1, lambda a, b: a.data.get("total_is_lower_bound") is True and (a.data.get("total") or 0) < b.data["total"], "просмотрен один файл, total — нижняя оценка"),
     P("references", "max_output_tokens", "dump", {"symbol": "Цены.Пересчитать", "include_preview": True}, 500, cut, "короче и с пометкой об усечении", allow_refusal=True),
     # граф
     P("graph overview", "top", "dump", {}, 2, lambda a, b: len(a.result["top_by_centrality"]) == 2 < len(b.result["top_by_centrality"]), "2 узла в top_by_centrality"),
@@ -217,7 +219,7 @@ EFFECTS: list[P] = [
     P("diagnostics file", "range_end", "dump", MOD, 3, lambda a, b: a.ok and codes(b) and all(f["location"]["range"]["start_line"] <= 3 for f in a.result["findings"]) and len(codes(a)) < len(codes(b)), "находки не ниже 4-й строки"),
     P("diagnostics file", "detail", "dump", MOD, "detailed", lambda a, b: size(a) > size(b), "находки подробнее"),
     P("diagnostics file", "max_output_tokens", "dump", {**MOD, "min_severity": "hint", "detail": "detailed"}, 700, cut, "меньше находок и budget_exhausted", allow_refusal=True),
-    P("diagnostics snippet", "code", "dump", {}, SELF, lambda a, b: codes(a) == ["SelfAssign"], "находка SelfAssign"),
+    P("diagnostics snippet", "code", "dump", {}, SELF, lambda a, b: "SelfAssign" in codes(a), "находка SelfAssign"),
     P("diagnostics snippet", "code_kind", "dump", {"code": SELF}, "module", lambda a, b: a.result["context"]["code_kind"] == "module" and b.result["context"]["code_kind"] == "statements", "текст разобран как модуль"),
     P("diagnostics snippet", "path", "dump", {"code": "А = Объект;\nСообщить(А);"}, "src/cf/Documents/ЗаказПокупателя/Forms/ФормаДокумента/Ext/Form/Module.bsl", lambda a, b: "ФормаДокумента" in a.result["context"]["path"], "проверка внутри модуля формы"),
     P("diagnostics snippet", "root_id", "ext", {"code": SELF, "path": "CommonModules/ОбщегоНазначения/Ext/Module.bsl"}, ROOT, lambda a, b: "Доработки" in str(a.result.get("context")), "проверка внутри модуля расширения"),

@@ -717,6 +717,17 @@ class ExtraRows(unittest.TestCase):
                     with self.subTest(unit, where=where, what=what):
                         self.assertNotEqual(self.wrong(unit, args, bad, seen), [])
 
+    def test_unusual_but_true(self) -> None:
+        """Об усечении сказано только причиной, а причины, почему у узла нет места, нет. Без причины и без имени - ошибка."""
+        cut_ = lambda *codes: {"result": {"findings": [], "counts": {"error": 4}}, "freshness": {"completeness": {"status": "partial" if codes else "complete", "reasons": [{"code": c} for c in codes]}}}  # noqa: E731
+        self.assertEqual(self.wrong("diagnostics snippet", {"code": "А = А;"}, cut_("output_budget")), [])
+        self.assertNotEqual(self.wrong("diagnostics snippet", {"code": "А = А;"}, cut_()), [])
+        unit, args, data, _ = self.samples()[0]
+        for key, bad in (("location_unavailable", False), ("name", True)):
+            x = copy.deepcopy(data)
+            x["result"]["nodes"][0][key] = None
+            self.assertEqual(bool(self.wrong(unit, args, x)), bad, key)
+
     def test_known_defects_do_not_hide_new_ones(self) -> None:
         """Дефекты 0.4.10 (#1231) названы своими проверками, общая сверка их терпит, а новую порчу того же ответа видит."""
         extra = "| Предопределенный | Булево |\n| ИмяПредопределенныхДанных | Строка |\n"
@@ -1050,7 +1061,7 @@ class Shape(unittest.TestCase):
         return Answer("dump", "t", {}, {"kind": kind, "text": text, "sc": None, "ms": 0}, []).shape()
 
     def test_json(self) -> None:
-        self.assertEqual(fields({"forms": ["a"], "rows": [{"a": 1}, {"b": {"c": None}}], "Имя склада": 1}), {"forms", "forms[]", "rows", "rows[]", "rows[].a", "rows[].b", "rows[].b.c", "*"})
+        self.assertEqual(fields({"forms": ["a"], "rows": [{"a": 1}, {"b": {"c": None}}], "Имя склада": 1}), {"forms", "forms[]", "rows", "rows[]", "rows[].a", "rows[].b", "rows[].b.c (пусто)", "*"})
         self.assertEqual(self.shape('{"name": "x"}'), ["name"])
 
     def test_markdown(self) -> None:
@@ -1080,6 +1091,63 @@ class Shape(unittest.TestCase):
         self.assertEqual(lost("| Имя |\n|---|\n| Код |", "| Имя |\n|---|\n"), ["строки таблиц"])
         self.assertEqual(lost("# Итог\n- Код", "# Итог"), ["пункты списков", "текст после первой строки"])
         self.assertEqual(lost('{"incomplete_reasons": ["a"], "dropped": ["b"]}', '{"incomplete_reasons": [], "dropped": []}'), [], "стало полнее")
+
+    def test_fuller_answer_is_not_a_loss(self) -> None:
+        """Пропали пометка о нехватке, ход индексации или поле, всегда пустое, - не потеря. Пропали данные рядом - потеря."""
+        def lost(was: dict, now: dict) -> list[str]:
+            old, new = ({"answers": {"t {}": {"tool": "t", "fields": sorted(fields(x))}}} for x in (was, now))
+            return [f["field"] for f in report.lost_fields(old, new)]
+        data = {"name": "a", "error": "b", "total": 0, "found": False, "progress_by_file": 1, "counts": {"hint": 1}}
+        for mark in ({"reasons": [{"code": "a", "path": "b"}]}, {"reason_code": "a"}, {"dropped": ["a"]}, {"dropped_count": 1}, {"previews_omitted": 6}, {"truncated": True}, {"resolution_incomplete": True}, {"location_unavailable": "a"},
+                     {"predefined_unread": True}, {"unsupported_paths": ["a"]}, {"degraded": "a"}, {"stale": False}, {"metadata_issues_total": 1}, {"budget_exhausted": True}, {"budget_hint": "a"},
+                     {"progress": {"total": 3}}, {"picture": None}, {"picture": ""}, {"picture": []}, {"picture": {}}):
+            with self.subTest(mark):
+                self.assertEqual(lost({**data, **mark}, data), [])
+                self.assertEqual(lost({**data, **mark}, mark), sorted(data))
+        self.assertEqual(lost({"counts": {"hint": 1, "error": 1}}, {"counts": {"error": 1}}), ["counts.hint"])
+        self.assertEqual(lost({"providers": [{"state": "a"}]}, {"providers": []}), ["providers[]"])
+        self.assertEqual(lost({"picture": "a"}, {"picture": None}), [], "поле на месте")
+        self.assertEqual(lost({"location": {"root_id": "", "path": "a"}}, {"location": {"path": "a"}}), ["location.root_id"], "пустой root_id - корень базовой конфигурации")
+
+
+class HonestAnswers(unittest.TestCase):
+    """Верный ответ новой версии проверку проходит, а настоящая потеря рядом - нет."""
+
+    def answer(self, sc: dict, tool: str = "t") -> Answer:
+        return Answer("dump", tool, {}, {"kind": "ok", "text": "", "sc": sc, "ms": 1}, [])
+
+    def test_effects(self) -> None:
+        full, found = {"outcome": "resolved", "total": 5, "total_is_lower_bound": False}, lambda *cs: {"result": {"findings": [{"code": c} for c in cs]}}
+        partial, rows_ = {**full, "outcome": "partial", "total_is_lower_bound": True}, {"rows": ["а"] * 50}
+        for tool, param, a, b, want in (
+            ("references", "max_files", {**partial, "total": 2}, partial, True), ("references", "max_files", {**partial, "total": 2}, full, True), ("references", "max_files", {**partial, "total": 2}, {"total": 5}, True), ("references", "max_files", {**partial, "total": None}, full, True),
+            ("references", "max_files", partial, partial, False), ("references", "max_files", {**full, "total": 2}, full, False),
+            ("references", "anchor_root_id", {"outcome": "not_found"}, partial, True), ("references", "anchor_root_id", {"outcome": "not_found"}, full, True), ("references", "anchor_root_id", partial, partial, False),
+            ("references", "anchor_root_id", {"outcome": "not_found"}, {"outcome": "not_found"}, False),
+            ("diagnostics snippet", "code", found("SelfAssign", "New"), found(), True), ("diagnostics snippet", "code", found("New"), found(), False),
+            ("outline", "max_output_tokens", {"completeness": {"reasons": [{"code": "output_budget"}]}}, rows_, True), ("references", "max_output_tokens", {"previews_omitted": 6}, rows_, True), ("outline", "max_output_tokens", {"rows": ["а"]}, rows_, False),
+            ("outline", "max_output_tokens", {"rows": ["а"], "truncated": False, "budget_exhausted": False, "budget_hint": None, "omitted": 0, "completeness": {"status": "complete", "reasons": []}}, rows_, False),
+            ("outline", "max_output_tokens", {"rows": ["а"], "truncated": True}, rows_, True),
+        ):
+            with self.subTest(tool, param=param, a=a):
+                e = next(e for e in EFFECTS if (e.tool, e.param) == (tool, param))
+                self.assertEqual(bool(e.test(self.answer(a), self.answer(b))), want)
+        self.assertEqual([self.answer({"outcome": x}).soft for x in ("partial", "not_found")], ["", "not_found"])
+
+    def test_two_servers(self) -> None:
+        """Нового поля о самом ответе сверка не видит, а разницу в прежних видит."""
+        make = lambda n, **own: index_checks.norm(self.answer({"new": n, "result": {"new": n, "total": 1, "nodes": [{"id": "a"}], **own}, "freshness": {"new": n, "completeness": {"status": "complete"}}}))  # noqa: E731
+        self.assertEqual(make(1), make(2))
+        for own in ({"total": 2}, {"nodes": [{"id": "b"}]}, {"nodes": []}):
+            self.assertNotEqual(make(1), make(1, **own))
+        self.assertNotEqual(index_checks.norm(self.answer({"freshness": {"completeness": {"status": "complete"}}})), index_checks.norm(self.answer({"freshness": {"completeness": {"status": "partial"}}})))
+
+    def test_snippet_is_isolated(self) -> None:
+        for more, status in (0, "pass"), (1, "fail"):
+            lab, n = Lab(None, []), iter(range(999))
+            lab.call = lambda s, u, args, n=n, more=more, **_: self.answer({"result": {"new": (i := next(n)), "counts": {}, "findings": [{"code": "R", "range": {"start_line": i * more}}]}}, u)  # type: ignore[method-assign]
+            checks.snippets(lab)
+            self.assertEqual({c["id"]: c["status"] for c in lab.checks}["snippet.isolated"], status)
 
 
 class Processes(unittest.TestCase):
@@ -1473,9 +1541,15 @@ class ScannerContracts(unittest.TestCase):
         with tempfile.TemporaryDirectory() as ws, mock.patch.object(rules, "cli", return_value=out), mock.patch.object(rules, "ready"), mock.patch.object(rules.stands, "project"), mock.patch.object(rules.stands, "workspace"):
             rules.run(lab, Path("app"), Path(ws))
         self.assertEqual({c["id"]: c["status"] for c in lab.checks}["rule.R.верный"], "fail")
-        for stream in (
-            "\n".join(json.dumps({"type": "file", "path": p, "diagnostics": []}) for p in m.dump_files() if p.endswith(".bsl")),
-            '{"type": "start"}\n{"type": "done"}',
+        files = "\n".join(json.dumps({"type": "file", "path": p, "diagnostics": []}) for p in m.dump_files() if p.endswith(".bsl"))
+        for stream, want in (
+            (files, "fail"),
+            ('{"type": "start"}\n{"type": "done"}', "fail"),
+            ('{"type": "start"}\n' + files, "fail"),
+            (files + '\n{"type": "done"}', "fail"),
+            ('{"type": "start"}\n' + files + '\n{"type": "done"}\n{"type": "done"}', "fail"),
+            ('{"type": "start"}\n{"type": "new"}\n' + files + '\n{"type": "done"}', "pass"),  # событие, о котором сканер ещё не знает
+            ('{"type": "start"}\n{"new": 1}\n' + files + '\n{"type": "done"}', "fail"),
         ):
             lab2 = Lab(None, [])
             lab2.call = lambda *a, **kw: Answer("dump", "diagnostics file", {}, {"kind": "ok", "text": "", "sc": {"findings": [], "aggregates": []}, "ms": 0}, [])  # type: ignore[method-assign]
@@ -1483,7 +1557,7 @@ class ScannerContracts(unittest.TestCase):
             with tempfile.TemporaryDirectory() as ws, mock.patch.object(rules, "cli", side_effect=lambda *a, **kw: next(calls, mock.Mock(stdout="", stderr="", returncode=0))), mock.patch.object(rules.subprocess, "Popen") as popen:
                 popen.return_value = mock.Mock(stdout=mock.Mock(), stderr=mock.Mock(read=lambda: b""), wait=lambda: 0)
                 rules.commands(lab2, Path("app"), Path(ws))
-            self.assertEqual({c["id"]: c["status"] for c in lab2.checks}["cli.jsonl"], "fail")
+            self.assertEqual({c["id"]: c["status"] for c in lab2.checks}["cli.jsonl"], want)
 
     def test_refusal_names_runs_after_late_calls_and_concurrent_call_is_cached(self) -> None:
         lab, sv = Lab(None, []), mock.Mock()
@@ -1546,7 +1620,7 @@ class ScannerContracts(unittest.TestCase):
             p.write_text("import json,sys\nfor line in sys.stdin:\n m=json.loads(line)\n if 'id' in m: print(json.dumps({'id':m['id'],'error':{'code':-32603,'message':'no'}}),flush=True)\n", encoding="utf-8")
             self.assertRaises(Down, Server, Path(sys.executable), [str(p)], Path(ws) / "h1")
             p2 = Path(ws) / "hang_stdin.py"
-            p2.write_text("import json,sys,time,subprocess\nm=json.loads(sys.stdin.readline());subprocess.Popen([sys.executable,'-c','import time;time.sleep(5)'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL);print(json.dumps({'id':m['id'],'result':{}}),flush=True);time.sleep(5)\n", encoding="utf-8")
+            p2.write_text("import json,sys,time,subprocess\nm=json.loads(sys.stdin.readline());subprocess.Popen([sys.executable,'-c','import time;time.sleep(5)'],cwd=sys.prefix,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL);print(json.dumps({'id':m['id'],'result':{}}),flush=True);time.sleep(5)\n", encoding="utf-8")
             sv = Server(Path(sys.executable), [str(p2)], Path(ws) / "h2")
             t0 = time.monotonic()
             try:
