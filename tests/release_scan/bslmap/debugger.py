@@ -165,6 +165,9 @@ def steps(lab: Lab, fake: FakeDebug, root: Path) -> None:
     long, _ = ask("eval", expression="ДлинноеЗначение")
     b, _ = ask("eval", expression="ДлинноеЗначение", max_output_tokens=100)
     effect("max_output_tokens", "короче и с пометкой об усечении", b, cut(b, long))
+    if lab.has("debug", "direction"):
+        b, _ = ask("step", direction="боком", target=CLIENT)
+        lab.add("debug.direction.bad_value", "direction: о неверном значении сказано", b.refuses("боком", "direction", "next"), tool="debug", param="direction", area="param", cause="bad-value", call=b, expected="отказ, где названо «боком», direction или верные значения")
     b, sent = ask("step", direction="out", target=CLIENT)
     body = sent.get("step", "")
     effect("direction", "серверу ушёл шаг StepOut", b, one(body, "action") == "StepOut", sent=body)

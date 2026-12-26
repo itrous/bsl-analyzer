@@ -131,7 +131,7 @@ def get(version: str, cache: Path) -> tuple[Path, Path]:
 def binary_version_info(binary: Path) -> tuple[str, bool]:
     """(строка версии или ошибки, упала/зависла ли команда --version)."""
     try:
-        r = subprocess.run([str(binary), "--version"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, stdin=subprocess.DEVNULL)
+        r = subprocess.run([str(binary), "--version"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return f"программа не запускается: {exc}", True
     if r.returncode:

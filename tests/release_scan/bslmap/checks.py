@@ -421,10 +421,12 @@ def snippets(lab: Lab) -> None:
     lab.add("snippet.range", "Строки считаются от начала кода", bool(f) and f[0]["range"]["start_line"] == 1, cause="position-wrong", call=a, expected="находка во второй строке (1 от нуля)", **kw)
     a = lab.call("dump", "diagnostics snippet", {"code": "Если А Тогда"})
     lab.add("snippet.parse", "Незакрытое условие — ParseError", "ParseError" in codes(a), cause="rule-lost", call=a, expected="ParseError", **kw)
-    before = lab.call("dump", "diagnostics file", {"path": "CommonModules/ОбщегоНазначения/Ext/Module.bsl", "root_id": ""}, again=True).norm()
+    file = lambda: lab.call("dump", "diagnostics file", {"path": "CommonModules/ОбщегоНазначения/Ext/Module.bsl", "root_id": ""}, again=True).result  # noqa: E731
+    before = file()
     lab.call("dump", "diagnostics snippet", {"code": "Процедура Временная() Экспорт\nКонецПроцедуры", "path": "CommonModules/ОбщегоНазначения/Ext/Module.bsl", "root_id": ""}, again=True)
-    after = lab.call("dump", "diagnostics file", {"path": "CommonModules/ОбщегоНазначения/Ext/Module.bsl", "root_id": ""}, again=True).norm()
-    lab.add("snippet.isolated", "snippet не меняет ответы о файле", before == after, cause="snippet-wrapper", expected="ответ file прежний", actual=after[:600], **kw)
+    after = file()
+    same = all(before.get(k) == after.get(k) for k in ("error", "counts", "findings"))  # прочее - о самом ответе: у нового поля вроде времени работы значения будут разными
+    lab.add("snippet.isolated", "snippet не меняет ответы о файле", same, cause="snippet-wrapper", expected="ответ file прежний", actual=json.dumps(after, ensure_ascii=False)[:600], **kw)
 
 
 def told_line(text: str) -> int | None:
@@ -565,9 +567,10 @@ def odd(lab: Lab) -> None:
         lab.add(f"layout.{name}.столбцы", f"Модуль {name}: место метода указывает на его имя", [(p.get("start_character"), p.get("end_character")) for p in place] == [(8, 8 + len(method))], tool="symbol_info", table="Модули BSL", sev="minor", cause="bom-signature", call=a,
                 expected=f"символы 8-{8 + len(method)} строки 0", actual=json.dumps(place, ensure_ascii=False))
     p = "CommonModules/Кодировка1251/Ext/Module.bsl"
+    read = "МетодВ1251" in lab.call("odd", "outline", {"path": p, "root_id": ""}).text  # 0.4.10 читает только UTF-8
     for unit, args in (("outline", {"path": p, "root_id": ""}), ("diagnostics file", {"path": p, "root_id": ""}), ("symbol_info", {"symbol": "Кодировка1251.МетодВ1251"}), ("references", {"symbol": "Кодировка1251.МетодВ1251"}), ("graph callers", {"id": "method/common/Кодировка1251/МетодВ1251"}), ("search search_code", {"query": "МетодВ1251"})):
         a = lab.call("odd", unit, args)
-        lab.add(f"layout.cp1251.{unit}", f"{unit}: сказано, что часть файлов не прочитана", "unreadable" in a.full(), tool=unit, table="Модули BSL" if unit != "search search_code" else S, cause="unreadable-silent", call=a, expected="причина unreadable_files в completeness")
+        lab.add(f"layout.cp1251.{unit}", f"{unit}: сказано, что часть файлов не прочитана", "unreadable" in a.full() or read and a.ok and not a.soft and ("findings" in a.result or "МетодВ1251" in a.text), tool=unit, table="Модули BSL" if unit != "search search_code" else S, cause="unreadable-silent", call=a, expected="причина unreadable_files в completeness или ответ по самому модулю")
     if lab.has("source_pause"):  # последней: во время паузы ответы этого стенда ждут
         kw: dict[str, Any] = {"tool": "source_pause", "area": "param", "cause": "param-no-effect"}
         on, off = lab.call("odd", "source_pause", {"action": "pause", "seconds": 600}), lab.call("odd", "source_pause", {"action": "resume"})
