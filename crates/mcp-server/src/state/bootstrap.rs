@@ -36,6 +36,19 @@ static EMBEDDING_PUBLISH_RETRY_BUDGET_WARNINGS: std::sync::atomic::AtomicUsize =
 thread_local! {
     static BOOT_GRAPH_RETRY_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    static USE_MANUAL_HUB: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn start_workspace_change_hub(
+    targets: Vec<crate::change_hub::WatchTarget>,
+    excluded: Vec<PathBuf>,
+    user_excluded: project_model::ExcludedPaths,
+) -> WorkspaceChangeHub {
+    #[cfg(test)]
+    if USE_MANUAL_HUB.with(std::cell::Cell::get) {
+        return WorkspaceChangeHub::start_manual(targets, excluded, user_excluded);
+    }
+    WorkspaceChangeHub::start_targets_scoped(targets, excluded, user_excluded)
 }
 
 type ReferenceInitError = (String, String, Option<EmbeddingFailure>);
@@ -916,6 +929,23 @@ impl SharedState {
         Self::workspace_with_cache(root, cache)
     }
 
+    /// Construct workspace state with a manual change hub (no OS watcher thread),
+    /// for tests verifying stale-miss rescan behavior without racing live file events.
+    #[cfg(test)]
+    pub(crate) fn workspace_with_manual_hub(
+        source_dir: PathBuf,
+    ) -> Result<Self, WorkspaceInitError> {
+        struct Reset(bool);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                USE_MANUAL_HUB.with(|flag| flag.set(self.0));
+            }
+        }
+        let previous = USE_MANUAL_HUB.with(|flag| flag.replace(true));
+        let _reset = Reset(previous);
+        Self::workspace(source_dir)
+    }
+
     /// Construct workspace state with all rebuildable derived files rooted in `cache`.
     pub fn workspace_with_cache(
         source_dir: PathBuf,
@@ -1093,7 +1123,7 @@ impl SharedState {
         // about the tree being analyzed — and the service directories of the workspace root.
         // The user's `[source].exclude` is kept apart from that list: it follows the
         // project on every re-declaration, and nothing declared inside it is carved out.
-        let change_hub = WorkspaceChangeHub::start_targets_scoped(
+        let change_hub = start_workspace_change_hub(
             crate::change_hub::watch_targets_for_scoped(
                 &project.root,
                 &watch_roots,
