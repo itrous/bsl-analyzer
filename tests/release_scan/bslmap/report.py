@@ -95,7 +95,13 @@ def picky(checks: dict[str, Any], unit: str, param: str) -> bool:
 
 
 def _same_val(a: Any, b: Any) -> bool:
-    return isinstance(a, bool) == isinstance(b, bool) and a == b
+    if isinstance(a, bool) != isinstance(b, bool):
+        return False
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(_same_val(x, y) for x, y in zip(a, b))
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(_same_val(a[k], b[k]) for k in a)
+    return a == b
 
 
 def accepted(old: dict[str, Any], unit: str, param: str) -> list[Any]:
@@ -224,7 +230,7 @@ def compare(new: dict[str, Any], old: dict[str, Any]) -> dict[str, Any]:
                 schema.append({"tool": t, "param": p, "what": "новый параметр" if n else "параметр убран", "bad": not n or p in y["required"]})
             else:
                 for key, title in (("type", "тип"), ("enum", "список значений"), ("description", "описание")):
-                    if m[key] != n[key]:
+                    if not _same_val(m[key], n[key]):
                         # раньше годилось любое значение. Если чужое отклонялось и без списка в схеме, прежние вызовы целы, пока в списке есть всё, что принималось
                         closed = key == "enum" and not m["enum"] and not picky(a, t, p)
                         lost = [v for v in m["enum"] or accepted(old, t, p) if not any(_same_val(v, e) for e in n["enum"])] if key == "enum" and n["enum"] else []

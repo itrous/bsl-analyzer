@@ -168,7 +168,7 @@ class Server:
         return self.said(r, round((time.monotonic() - t) * 1000))
 
     def burst(self, calls: list[tuple[str, Any]], timeout: float = 60) -> list[dict[str, Any]]:
-        """Вызовы уходят все сразу, не дожидаясь ответов, а ответы приходят в любом порядке. Завис ли сервер, решает следующий одиночный вызов."""
+        """Вызовы уходят все сразу, не дожидаясь ответов, а ответы приходят в любом порядке."""
         with self.lock:
             first, got, end, lost = self.n + 1, {}, min(time.monotonic() + timeout, Server.until), {"timeout": timeout}
             self.n += len(calls)

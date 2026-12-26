@@ -454,10 +454,17 @@ def elements(x: ElementTree.Element) -> dict[str, tuple[str, str | None]]:
 # ─────────────────────────── общие правила ───────────────────────────────────
 
 def cut(x: Any) -> bool:
-    """Сказано, что ответ урезан: тогда строк может быть меньше, чем в счётчиках."""
-    if isinstance(x, dict):
-        return any(v is True and (k in ("truncated", "budget_exhausted") or k.endswith("_budget_exhausted")) or cut(v) for k, v in x.items())
-    return any(map(cut, x)) if isinstance(x, list) else x in ("output_budget", "result_cap")
+    """Сказано, что ответ урезан: флаги в корне/result/completeness или коды output_budget/result_cap в reasons."""
+    if not isinstance(x, dict):
+        return False
+    if any(x.get(k) is True for k in ("truncated", "budget_exhausted")) or any(k.endswith("_budget_exhausted") and v is True for k, v in x.items()):
+        return True
+    for k, v in x.items():
+        if k in ("result", "lookup", "freshness", "completeness") and cut(v):
+            return True
+        if "reasons" in k and isinstance(v, list) and any((e.get("code") if isinstance(e, dict) else e) in ("output_budget", "result_cap") for e in v):
+            return True
+    return False
 
 
 def entire(a: Answer) -> bool:
@@ -1365,13 +1372,12 @@ def info(a: Answer, w: World) -> list[str]:
     """Сводка конфигурации: счётчики по видам складываются в общее число, остальное есть в Configuration.xml."""
     rows, text = re.findall(r"(?m)^- (\w.*?):(?: (.*))?$", a.text), html.unescape(w.texts["", "Configuration.xml"])
     count, main = {k: int(v) for k, v in rows if v.isdigit()}, len({(k, n) for k, n in w.things if (k, n) in w.main})
+    norm_key = lambda t: re.sub(r"[\s-]", "", t).casefold()  # noqa: E731
     total = count.pop("Всего объектов метаданных", 0)
-    bad = scalars("конфигурация", a.data.get("configuration"), text) + [f"повтор «{k}»" for k, n in Counter(k for k, _ in rows).items() if n > 1]
+    bad = scalars("конфигурация", a.data.get("configuration"), text) + [f"повтор «{k}»" for k, n in Counter(norm_key(k) for k, _ in rows).items() if n > 1]
     bad += [f"{k}: {v or 'пустое значение'} нет в Configuration.xml" for k, v in rows if not v.isdigit() and (not v or v not in text)]
     if len(w.roots) > 1:
         return bad
-    norm_key = lambda t: re.sub(r"[\s-]", "", t).casefold()  # noqa: E731
-    bad += [f"повтор «{k}»" for k, n in Counter(norm_key(t) for t in count).items() if n > 1]
     plain = {norm_key(t): n for t, n in count.items()}  # «HTTP-сервисы» и «Общие модули» - те же виды
     known = {t.casefold() for k in m.KINDS.values() for t in (k.ru, k.many)} | {"объектыметаданных", "регистры"}
     bad += [f"{k.many}: {plain[t]}, а их {len(w.names(k.en))}" for k in m.KINDS.values() for t in {k.ru.casefold(), k.many.casefold()} & plain.keys() if plain[t] != len(w.names(k.en))]

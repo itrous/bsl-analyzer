@@ -11,7 +11,7 @@ from urllib.parse import unquote
 
 from .effects import BASE, EFFECTS, budget_refusal, size
 from .index_checks import busy, first_diff, norm
-from .lab import Answer, Lab, clean
+from .lab import SHORTAGE, Answer, Lab, clean
 from .units import UNITS
 
 TYPES: dict[str, Any] = {"object": dict, "array": list, "string": str, "boolean": bool, "null": type(None), "integer": int, "number": (int, float)}
@@ -137,34 +137,37 @@ def still(text: str) -> str:
     return TIMES.sub("<время>", text)
 
 
+def _count(x: Any) -> int:
+    if isinstance(x, dict):
+        return sum(not re.fullmatch("[a-z0-9_]+", k) for k in x) + sum(_count(v) for k, v in x.items() if not SHORTAGE.search(k))  # ключ-имя - тоже запись
+    return len(x) + sum(map(_count, x)) if isinstance(x, list) else x.count("\n") if isinstance(x, str) else 0
+
+
 def amount(a: Answer) -> int:
     """Сколько в ответе записей и строк."""
-    def count(x: Any) -> int:
-        if isinstance(x, dict):
-            return sum(not re.fullmatch("[a-z0-9_]+", k) for k in x) + sum(map(count, x.values()))  # ключ-имя - тоже запись
-        return len(x) + sum(map(count, x)) if isinstance(x, list) else x.count("\n") if isinstance(x, str) else 0
-    return count(a.data or a.text)
+    return _count(a.data or a.text)
 
 
 def exceeds(a: Answer, b: Answer, usual: Answer) -> bool:
     """Ответ a с самым малым пределом больше ответа b с малым. usual - ответ без предела: совпал с ним - значит, ноль понят как «по умолчанию».
     Пояснение к пустому ответу (поле, которого в b нет, или одна строка текста) больше его не делает."""
-    if usual.ok and still(norm(a)) == still(norm(usual)) and still(norm(b)) != still(norm(usual)):
-        return True
     if budget_refusal(b):
-        return False
-    if amount(a) > amount(b):
-        return True
-    if size(a) <= size(b):
-        return False
+        return amount(a) > 0 or usual.ok and still(norm(a)) == still(norm(usual)) and still(norm(b)) != still(norm(usual))
 
     def shared(x: Any, y: Any) -> Any:
         return {k: shared(v, y[k]) for k, v in x.items() if k in y} if isinstance(x, dict) and isinstance(y, dict) else x
     weight = lambda x: len(json.dumps(x, ensure_ascii=False).encode())  # noqa: E731
     if a.data and b.data:
-        return weight(shared(clean(a.data), clean(b.data))) > weight(clean(b.data))
+        sa, sb = shared(clean(a.data), clean(b.data)), clean(b.data)
+        ca, cb = _count(sa), _count(sb)
+        return ca > cb or ca == cb and (weight(sa) > weight(sb) or usual.ok and still(norm(a)) == still(norm(usual)) and still(norm(b)) != still(norm(usual)) and sa != sb)
+    ca, cb = amount(a), amount(b)
+    if ca > cb:
+        return True
     new, old = ([x for x in one.text.splitlines() if x and x not in other.text.splitlines()] for one, other in ((a, b), (b, a)))
-    return len(new) > 1 or any(x.startswith(y[:20]) for x in new for y in old)  # та же строка, но длиннее, - не пояснение
+    if ca == cb and usual.ok and still(norm(a)) == still(norm(usual)) and still(norm(b)) != still(norm(usual)) and bool(new):
+        return True
+    return size(a) > size(b) and (len(new) > 1 or any(x.startswith(y[:20]) for x in new for y in old))  # та же строка, но длиннее, - не пояснение
 
 
 def numbers(lab: Lab) -> None:
@@ -214,8 +217,8 @@ def parallel(lab: Lab) -> None:
     """Уже сделанные вызовы ещё раз, но пачками одновременно: ответ обязан быть таким же, как у одиночного. Честное «занят, повторите» - не расхождение."""
     if lab.fallen:
         return
-    # волатильные поля времени не сверяются; лишнее неволатильное поле у ответа из пачки по-прежнему видно
-    same = lambda one, many: still(norm(one)) == still(norm(many)) and clean(one.data).keys() <= clean(many.data).keys()  # noqa: E731
+    # волатильные поля времени не сверяются; остальные поля и их значения обязаны совпадать
+    same = lambda one, many: still(norm(one)) == still(norm(many))  # noqa: E731
     later = lambda a: busy(a) or (not a.ok or bool(a.soft)) and bool(re.search("retry|busy|not_ready|повтори|занят", a.full(), re.I))  # noqa: E731
     per: dict[str, list[Answer]] = {}
     for a in list(lab.calls.values()):

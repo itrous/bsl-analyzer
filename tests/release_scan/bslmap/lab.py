@@ -153,7 +153,7 @@ class Lab:
     def child(self) -> "Lab":
         """Серверы на время одной проверки. Если такой сервер завершится сам или не ответит на последний вызов, это увидит server.alive."""
         own = Lab(None, [])
-        own.fallen, own.panics = self.fallen, self.panics
+        own.fallen, own.panics, own.seen = self.fallen, self.panics, self.seen
         return own
 
     def start(self, name: str, binary: Path, args: list[str], ws: Path, env: dict[str, str] | None = None) -> Server:
@@ -242,6 +242,7 @@ class Lab:
         return ok
 
     def close(self) -> None:
+        self.seen.extend(self.calls.values())
         for sv in self.stands.values():
             if not sv.closed and (sv.late or not sv.alive):
                 self.fallen.append(f"{sv.home.name}: {'нет ответа на последний вызов. ' if sv.late else ''}{sv.tail()}")

@@ -31,12 +31,15 @@ PROBES: list[tuple[str, dict[str, Any], str, str]] = [
 ]
 
 
-def order(x: Any) -> Any:
-    """Списки в одном порядке, без служебных полей."""
+def order(x: Any, keep: bool = False) -> Any:
+    """Списки в одном порядке, без служебных полей. В таблицах (columns и ячейки rows) порядок позиционный."""
     if isinstance(x, dict):
-        return {k: order(v) for k, v in x.items() if k not in ("rank", "drift_watch", "reload", "stale", "elapsed_ms", "events_seen", "providers", "indexing")}
+        return {k: order(v, keep or k == "columns") for k, v in x.items() if k not in ("rank", "drift_watch", "reload", "stale", "elapsed_ms", "events_seen", "providers", "indexing")}
     if isinstance(x, list):
-        return sorted((order(v) for v in x), key=lambda v: json.dumps(v, ensure_ascii=False, sort_keys=True))
+        if keep:
+            return [order(v, True) for v in x]
+        items = [order(v, isinstance(v, list)) for v in x]
+        return sorted(items, key=lambda v: json.dumps(v, ensure_ascii=False, sort_keys=True))
     return x
 
 

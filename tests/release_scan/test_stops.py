@@ -137,7 +137,11 @@ class Stops(unittest.TestCase):
         self.assertEqual(self.why().get("schema.t.tz"), "больше не принимает: 3", "нестроковые значения тоже учитываются")
         self.old["answers"]["t {}"].update(tool="t", args={"tz": True}, fields=[])
         self.assertEqual(self.why().get("schema.t.tz"), "больше не принимает: True", "True не равен 1")
-        now["enum"] = ["a", "c"]
+        self.old["schema"]["t"]["params"]["tz"].update(type="любой", enum=[True])
+        self.new["schema"]["t"]["params"]["tz"].update(type="любой", enum=[1])
+        self.assertEqual(self.why().get("schema.t.tz"), "больше не принимает: True", "замена [True] на [1] в enum видна")
+        self.old["schema"]["t"]["params"]["tz"].update(type="string", enum=[])
+        self.new["schema"]["t"]["params"]["tz"].update(type="string", enum=["a", "c"])
         self.assertEqual(report.accepted({"answers": {"": {"tool": "t", "args": {"codes": ["нет_такой"]}, "fields": []}}}, "t", "codes"), [], "о чужом значении ответ и говорит")
         self.assertEqual(report.accepted({"answers": {"": {"tool": "event_log", "args": {"level": checks.NO_LEVEL}, "fields": []}}}, "event_log", "level"), [], "такого уровня нет, и новый список вправе его отклонить")
         for cid, unit, param, want in (("tt.tz.bad_value", "t", "tz", False), ("debug.unknown_action", "debug", "action", True), ("debug.unknown_action", "debug", "tz", False)):
@@ -770,8 +774,11 @@ class ExtraRows(unittest.TestCase):
             self.assertEqual(bool(self.wrong(unit, args, x)), bad, key)
         missing_list = self.wrong("graph resolve", {"query": "Менеджер", "top": 12}, {"result": {"query": "Менеджер", "total": 0}})
         self.assertTrue(any("mdo/Role/Менеджер" in x for x in missing_list), missing_list)
+        self.assertEqual(self.wrong("graph resolve", {"query": "result_cap"}, {"result": {"query": "result_cap", "total": 0, "candidates": [], "truncated": False}}), [])
+        self.assertTrue(self.wrong("graph resolve", {"query": "Менеджер", "top": 12}, {"result": {"query": "Менеджер", "total": 0, "preview": {"truncated": True}}}))
         n_mods = len(rows.worlds()["dump"].names("CommonModule"))
         self.assertTrue(self.wrong("metadata info", {}, {}, text=f"- Всего объектов метаданных: {n_mods}\n- Общие модули: 999\n- ОбщиеМодули: {n_mods}\n"))
+        self.assertTrue(self.wrong("metadata info", {}, {}, text=f"- Всего объектов метаданных: {n_mods}\n- ВсегоОбъектовМетаданных: 999\n- Общие модули: {n_mods}\n"))
 
     def test_row_twice_foreign_or_missing(self) -> None:
         """Числа ответа строку повторили, и видна ошибка только по самой строке. Рядом - верный ответ с лишним полем или строкой."""
@@ -1281,6 +1288,14 @@ class Contract(unittest.TestCase):
         self.assertEqual(red(long), ["least"], "записей столько же, а текст весь")
         self.assertEqual(red(lambda n: refuse if n < 0 else ("ok", "а\nб\n-- ответ усечён по limit" if n == 2 else "а\nб\nв\n")), ["least"], "подмена нуля даже если ответ с пределом длиннее")
         self.assertEqual(red(lambda n: refuse if n < 0 else ("refusal", "budget_too_small") if n == 2 else ("ok", "а\nб\nв\n")), ["least"], "подмена нуля когда малый предел отклонён")
+        self.assertEqual(red(lambda n: refuse if n < 0 else ("refusal", "budget_too_small") if n == 900 else rows_(3 if n == 0 else 10), p="max_output_tokens"), ["least"], "малый бюджет отклонён, а ноль вернул записи")
+        self.assertEqual(red(lambda n: refuse if n < 1 else rows_(1 if n == 10 else n), low=1, unit="graph neighbors", p="depth"), [], "depth=1 совпадает с default и меньше depth=2")
+        one_node = Answer("dump", "graph neighbors", {}, {"kind": "ok", "text": "", "sc": {"result": {"nodes": [{"id": "m"}], "total": 1}}, "ms": 1}, [])
+        two_nodes = Answer("dump", "graph neighbors", {}, {"kind": "ok", "text": "", "sc": {"result": {"nodes": [{"id": "m"}, {"id": "n"}], "total": 2}}, "ms": 1}, [])
+        self.assertFalse(contract.exceeds(one_node, two_nodes, one_node), "depth=0 -> 1 узел меньше depth=2 -> 2 узла")
+        note_empty = Answer("dump", "diagnostics file", {}, {"kind": "ok", "text": "", "sc": {"findings": [], "reasons": ["result_cap"], "hints": ["raise limit"]}, "ms": 1}, [])
+        one_big = Answer("dump", "diagnostics file", {}, {"kind": "ok", "text": "", "sc": {"findings": [{"message": "x" * 200}]}, "ms": 1}, [])
+        self.assertFalse(contract.exceeds(note_empty, one_big, one_big), "служебные пояснения не считаются выданными записями")
         self.assertEqual([red(new, unit="symbol_info", p="max_usages"), red(lambda n: refuse if n < 0 else rows_(n), unit="symbol_info", p="max_usages")], [["least"], []], "предела в EFFECTS ещё нет")
         self.assertTrue(contract.misfit({"valid": 1}, {"properties": {"valid": {"const": True}}}, {}))
         self.assertEqual(contract.misfit(True, {"oneOf": [{"const": True}, {"const": 1}]}, {}), [])
@@ -1422,6 +1437,7 @@ class HonestAnswers(unittest.TestCase):
             self.assertEqual([bool(e.test(log(n, **mark), log(3))) for n in (2, 3)], [True, False], mark)
         self.assertFalse(e.test(log(2), log(3)), "о пропаже записей не сказано")
         self.assertFalse(e.test(log(2, elapsed_ms=1), log(3, elapsed_ms=2)), "изменение времени не пометка об усечении")
+        self.assertFalse(e.test(self.answer({"columns": ["Комментарий"], "rows": [["connection truncated"], ["b"]], "returned": 2, "total": 3, "truncated": False}), self.answer({"columns": ["Комментарий"], "rows": [["connection truncated"], ["b"], ["c"]], "returned": 3, "total": 3, "truncated": False})), "слово в ячейке не пометка об усечении")
         refused = Answer("live", "event_log", {}, {"kind": "refusal", "text": "budget_too_small", "sc": None, "ms": 1}, [])
         self.assertTrue(e.allow_refusal and e.test(refused, log(3)))
 
@@ -1493,9 +1509,25 @@ class Processes(unittest.TestCase):
             self.assertEqual(verdict(("ok", text.format(1), None), ("ok", text.format(27), None)), "pass", text)
         for alone, many, want in ((table(1), table(27), "pass"), (table(1), table(1, "Стол"), "fail"), (fine, ("ok", "{}", {**fine[2], "queued_ms": 7}), "pass"), (fine, ("ok", "{}", {"status": "ok"}), "fail"),
                                   (("ok", "{}", {"result": {"findings": [{"code": "A"}], "counts": {"error": 1}}}), ("ok", "{}", {"result": {"findings": [], "counts": {"error": 0}}}), "fail"),
+                                  (("ok", "", {"columns": ["ИмяПользователя", "Событие"], "rows": [["Кассир", "Обмен.Ошибка"]], "returned": 1, "total": 1}), ("ok", "", {"columns": ["ИмяПользователя", "Событие"], "rows": [["Обмен.Ошибка", "Кассир"]], "returned": 1, "total": 1}), "fail"),
                                   (fine, ("ok", "{}", {"status": "not_ready", "retry_after_ms": 1500}), "pass"), (table(1), ("refusal", "Сервер занят, повторите", None), "pass"), (table(1), ("refusal", "нет такого файла", None), "fail")):
             with self.subTest(many):
                 self.assertEqual(verdict(alone, many), want)
+
+    def test_child_lab_seen_propagates(self) -> None:
+        lab = Lab(None, [])
+        x = lab.child()
+        x.locks["dump"] = lab.lock
+        x.stands["dump"] = mock.Mock(alive=True, late=0, closed=False)  # type: ignore[assignment]
+        x.stands["dump"].tail.return_value = ""
+        x.stands["dump"].call.side_effect = [{"kind": k, "text": t, "sc": None, "ms": 1} for k, t in (("refusal", "panicked at src/lib.rs:4"), ("timeout", "timeout"), ("ok", "ok"))]
+        for _ in range(3):
+            x.call("dump", "graph status", {}, again=True)
+        x.close()
+        contract.promises(lab)
+        index_checks.protocol(lab)
+        st = {c["id"]: c["status"] for c in lab.checks}
+        self.assertEqual((st["refusal.trace"], st["server.timeouts"]), ("fail", "fail"))
 
     def test_hung_server_in_parallel_is_stopped(self) -> None:
         lab = Lab(None, [])
