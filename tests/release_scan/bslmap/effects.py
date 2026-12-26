@@ -140,7 +140,7 @@ EFFECTS: list[P] = [
     P("references", "root_id", "ext", {"path": "CommonModules/ОбщегоНазначения/Ext/Module.bsl", "line": 1, "column": 10}, ROOT, lambda a, b: "др_ОкруглитьСумму" in a.text, "метод расширения"),
     P("references", "area_path_prefix", "dump", {"symbol": "Цены.Пересчитать"}, "CommonModules/Цены", lambda a, b: refs(a) and all("/Цены/" in r["location"]["path"] for r in refs(a)) and len(refs(a)) < len(refs(b)), "вхождения только из модуля Цены"),
     P("references", "area_root_id", "ext", {"symbol": "Цены.Курс"}, ROOT, lambda a, b: refs(a) and all(r["location"]["root_id"] == ROOT for r in refs(a)), "вхождения только из расширения"),
-    P("references", "anchor_root_id", "ext", {"symbol": "Цены.Курс"}, ROOT, lambda a, b: a.ok and a.data.get("outcome") not in (None, "resolved") and b.data.get("outcome") == "resolved", "в расширении такого объявления нет", allow_refusal=True),
+    P("references", "anchor_root_id", "ext", {"symbol": "Цены.Курс"}, ROOT, lambda a, b: a.ok and a.data.get("outcome") == "not_found" and b.data.get("outcome") == "resolved", "в расширении такого объявления нет", allow_refusal=True),
     P("references", "max_files", "dump", {"symbol": "Цены.Пересчитать"}, 1, lambda a, b: a.data.get("total_is_lower_bound") is True and b.data.get("total_is_lower_bound") is False, "просмотрен один файл, total — нижняя оценка"),
     P("references", "max_output_tokens", "dump", {"symbol": "Цены.Пересчитать", "include_preview": True}, 500, cut, "короче и с пометкой об усечении", allow_refusal=True),
     # граф
