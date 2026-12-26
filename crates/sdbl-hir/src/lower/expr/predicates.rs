@@ -478,6 +478,7 @@ impl LoweringContext<'_> {
                     && !stdx::case::eq_ignore_case(token.text(), "ССЫЛКА")
             })
             .skip(1);
+        let mut target = None;
         if let (Some(kind_token), Some(object_token), None) =
             (target_tokens.next(), target_tokens.next(), target_tokens.next())
         {
@@ -487,13 +488,13 @@ impl LoweringContext<'_> {
                     object_token.text(),
                     object_token.text_range(),
                 );
+                target = Some(crate::types::MdoRef::new(mdo_type, object_token.text()));
             }
         }
 
-        ExprHir::BinaryOp {
-            lhs: Box::new(expr),
-            op: crate::hir::BinaryOp::Eq,
-            rhs: Box::new(ExprHir::Missing { range: node.text_range() }),
+        ExprHir::Refs {
+            expr: Box::new(expr),
+            target,
             ty: SdblType::Boolean,
             range: node.text_range(),
         }

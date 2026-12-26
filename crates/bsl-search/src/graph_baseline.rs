@@ -5,6 +5,8 @@
 //! `_schema_metadata_` table, `credential_helper` (`bsl-analyzer.postgres-helper.v1`),
 //! and `root_id` portability rules as `central-postgres-search`.
 
+mod completeness;
+
 use crate::error::SearchError;
 use crate::external_baseline::ensure_root_ids_portable;
 use postgres::{GenericClient, NoTls, Row};
@@ -12,8 +14,9 @@ use r2d2_postgres::{r2d2::Pool, PostgresConnectionManager};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::time::Duration;
+use stdx::case::CaseExt;
 
-pub const GRAPH_PG_SCHEMA_VERSION: u32 = 1;
+pub const GRAPH_PG_SCHEMA_VERSION: u32 = 2;
 const SCHEMA_METADATA_TABLE: &str = "_schema_metadata_";
 const GRAPH_SCHEMA_VERSION_SETTING: &str = "graph_schema_version";
 const DEFAULT_POOL_MAX: u32 = 2;
@@ -93,6 +96,22 @@ pub struct GraphUnresolvedCallRecord {
     pub caller_path: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GraphDynamicCallRecord {
+    pub caller_id: String,
+    pub method_lower: String,
+    pub caller_root_id: String,
+    pub caller_path: String,
+    pub count: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GraphDynamicQueryRecord {
+    pub node_id: String,
+    pub file_root_id: String,
+    pub file_path: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GraphOverviewCounts {
     pub nodes: usize,
@@ -127,6 +146,8 @@ pub struct GraphPublishInput<'a> {
     pub in_degrees: &'a [(String, usize)],
     pub files: &'a [GraphFileRecord],
     pub unresolved_calls: &'a [GraphUnresolvedCallRecord],
+    pub dynamic_calls: &'a [GraphDynamicCallRecord],
+    pub dynamic_queries: &'a [GraphDynamicQueryRecord],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -318,6 +339,7 @@ impl PostgresGraphBaselineAdapter {
         );
         tx.batch_execute(&ddl)
             .map_err(|e| pg_err("creating graph baseline tables and btree indexes", e))?;
+        completeness::migrate_completeness_tables(self, &mut tx)?;
 
         // pg_trgm GIN indexes for fast server-side `resolve()` without scanning 2M+ rows.
         // Uses `public.gin_trgm_ops` (or unqualified `gin_trgm_ops` via search_path).
@@ -441,7 +463,7 @@ impl PostgresGraphBaselineAdapter {
         if !input.nodes.is_empty() {
             let mut writer = tx
                 .copy_in(&format!(
-                    "COPY {nodes} (snapshot_id, id, kind, name, qualified, module, file_root_id, file_path, \
+                    "COPY {nodes} (snapshot_id, id, kind, name, name_lower, qualified, module, file_root_id, file_path, \
                      name_offset, sig_end, src_start, src_end, dispatch, is_export, addressable) FROM STDIN"
                 ))
                 .map_err(|e| pg_err("starting COPY graph_nodes", e))?;
@@ -455,6 +477,8 @@ impl PostgresGraphBaselineAdapter {
                 push_copy_text(&mut line, &n.kind);
                 line.push('\t');
                 push_copy_text(&mut line, &n.name);
+                line.push('\t');
+                push_copy_text(&mut line, &n.name.fold_lower());
                 line.push('\t');
                 push_copy_text(&mut line, &n.qualified);
                 line.push('\t');
@@ -601,6 +625,14 @@ impl PostgresGraphBaselineAdapter {
             }
             writer.finish().map_err(|e| pg_err("finishing COPY graph_unresolved_calls", e))?;
         }
+
+        completeness::copy_completeness_tables(
+            self,
+            &mut tx,
+            input.snapshot_id,
+            input.dynamic_calls,
+            input.dynamic_queries,
+        )?;
 
         if let Some(branch) = input.branch.map(str::trim).filter(|b| !b.is_empty()) {
             tx.execute(

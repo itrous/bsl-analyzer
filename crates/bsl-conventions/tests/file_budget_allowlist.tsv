@@ -37,7 +37,7 @@ crates/dataflow/src/reaching_defs.rs	1750
 crates/hir-def/src/body.rs	1600
 crates/hir-def/src/body/lower/expr.rs	2150
 crates/hir-def/src/body/lower/stmt.rs	1250
-crates/hir-def/src/call_graph.rs	3300
+crates/hir-def/src/call_graph.rs	3200
 crates/hir-def/src/common_module_ref.rs	1700
 crates/hir-def/src/docs.rs	1250
 crates/hir-def/src/graph_index.rs	3000

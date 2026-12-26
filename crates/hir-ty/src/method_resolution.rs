@@ -245,6 +245,7 @@ pub enum UserCallRoute {
     ObjectModule,
     RecordSetModule,
     ManagerModule,
+    CommonModule,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -378,6 +379,16 @@ pub fn resolve_user_call(
                 resolve_aliased_manager_call(db, facet.mdo, &mdo_name, method_name, resolver),
                 UserCallRoute::ManagerModule,
                 "resolve_aliased_manager_call",
+            ) {
+                return UserCallTarget::Method(UserCall { route, resolution, mdo_name });
+            }
+        }
+        TypeKind::CommonModule(facet) => {
+            let mdo_name = Name::new(&facet.name);
+            if let Some((route, resolution)) = consider(
+                resolve_qualified_call(db, &mdo_name, method_name, resolver),
+                UserCallRoute::CommonModule,
+                "resolve_qualified_call",
             ) {
                 return UserCallTarget::Method(UserCall { route, resolution, mdo_name });
             }

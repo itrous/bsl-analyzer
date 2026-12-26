@@ -74,9 +74,10 @@ pub use external_baseline::{
 };
 pub use fingerprint::{fingerprint_documents, fingerprint_indexed_documents};
 pub use graph_baseline::{
-    GraphEdgeRecord, GraphFileRecord, GraphGcReport, GraphHeadRecord, GraphNodeRecord,
-    GraphOverviewCounts, GraphPublishInput, GraphPublishReport, GraphSnapshotRecord,
-    GraphUnresolvedCallRecord, PostgresGraphBaselineAdapter, GRAPH_PG_SCHEMA_VERSION,
+    GraphDynamicCallRecord, GraphDynamicQueryRecord, GraphEdgeRecord, GraphFileRecord,
+    GraphGcReport, GraphHeadRecord, GraphNodeRecord, GraphOverviewCounts, GraphPublishInput,
+    GraphPublishReport, GraphSnapshotRecord, GraphUnresolvedCallRecord,
+    PostgresGraphBaselineAdapter, GRAPH_PG_SCHEMA_VERSION,
 };
 pub use hybrid::{fuse_smart, FusedHit, Modality};
 pub use index::{SearchResult, VectorIndex};

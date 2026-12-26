@@ -269,8 +269,8 @@ pub fn neighbors(
     max_output_tokens: usize,
     roots: Option<&bsl_search::WorkspaceRoots>,
 ) -> (Value, loc::Completeness) {
-    match graph.neighbors(params, roots) {
-        Ok(Ok(mut result)) => {
+    match graph.neighbors_with_completeness(params, roots) {
+        Ok(Ok((mut result, hints))) => {
             redact_opt(&mut result.root.source);
             for node in &mut result.nodes {
                 redact_opt(&mut node.source);
@@ -299,6 +299,28 @@ pub fn neighbors(
             // `max_output_tokens` alone does not bring the dropped neighbours back. The same
             // split applies to the places of an edge, and for the same reason the two are
             // named apart.
+            let in_call_detail = match (hints.unresolved_in_methods, &hints.unresolved_in_method) {
+                (1, Some(name)) => format!(
+                    "{} unresolved call(s) to '{name}' through variable or dynamic receivers are omitted from the static call graph; use `references` to inspect them",
+                    hints.unresolved_in_calls
+                ),
+                (n, _) if n > 1 => format!(
+                    "{} unresolved call(s) to {n} traversed methods through variable or dynamic receivers are omitted from the static call graph; use `references` to inspect them",
+                    hints.unresolved_in_calls
+                ),
+                _ => format!(
+                    "{} unresolved call(s) through variable or dynamic receivers are omitted from the static call graph; use `references` to inspect them",
+                    hints.unresolved_in_calls
+                ),
+            };
+            let out_call_detail = format!(
+                "{} call(s) from traversed node(s) through variable or dynamic receivers could not be resolved statically",
+                hints.unresolved_out_calls
+            );
+            let in_query_detail = format!(
+                "{} method(s) assemble query text dynamically and may reference this object without a static query_ref edge",
+                hints.dynamic_in_queries
+            );
             let completeness = budget_completeness(truncated)
                 .when(
                     result.dropped_count > 0,
@@ -314,6 +336,26 @@ pub fn neighbors(
                     budget_cut_sites,
                     loc::ReasonCode::OutputBudget,
                     "call sites trimmed to fit max_output_tokens",
+                )
+                .when(
+                    hints.unresolved_in_calls > 0,
+                    loc::ReasonCode::UnresolvedDynamicCalls,
+                    in_call_detail,
+                )
+                .when(
+                    hints.unresolved_out_calls > 0,
+                    loc::ReasonCode::UnresolvedDynamicCalls,
+                    out_call_detail,
+                )
+                .when(
+                    hints.dynamic_out_queries > 0,
+                    loc::ReasonCode::DynamicQueryText,
+                    "query text is assembled dynamically (placeholders, StrReplace, or separate-statement concatenation), so query_ref edges may be incomplete",
+                )
+                .when(
+                    hints.dynamic_in_queries > 0,
+                    loc::ReasonCode::DynamicQueryText,
+                    in_query_detail,
                 );
             (value, completeness)
         }

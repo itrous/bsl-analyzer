@@ -25,6 +25,9 @@ use crate::graph_pg_overlay::PgGraphBackend;
 use crate::tools::location as loc;
 use bsl_search::FileKey;
 
+mod completeness;
+pub(crate) use completeness::GraphCompletenessHints;
+
 #[cfg(test)]
 thread_local! {
     static GRAPH_CONTEXT_SOURCE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -1608,6 +1611,14 @@ impl GraphDb {
         params: &NeighborsParams<'_>,
         roots: Option<&bsl_search::WorkspaceRoots>,
     ) -> anyhow::Result<Result<NeighborsResult, GraphError>> {
+        Ok(self.neighbors_with_completeness(params, roots)?.map(|(result, _)| result))
+    }
+
+    pub(crate) fn neighbors_with_completeness(
+        &self,
+        params: &NeighborsParams<'_>,
+        roots: Option<&bsl_search::WorkspaceRoots>,
+    ) -> anyhow::Result<Result<(NeighborsResult, GraphCompletenessHints), GraphError>> {
         let root = match self.resolve_stored(params.id)? {
             Ok(n) => n,
             Err(err) => return Ok(Err(err)),
@@ -1618,6 +1629,8 @@ impl GraphDb {
         seen.insert(root.id.clone());
         let mut discovered: Vec<String> = Vec::new();
         let mut out_edges: Vec<StoredEdge> = Vec::new();
+        let mut out_expanded: Vec<String> = Vec::new();
+        let mut in_expanded: Vec<String> = Vec::new();
         // Distinct non-root nodes reached downstream vs upstream (mirrors the in-memory
         // path) so a `Both` traversal reports each direction's fan-out.
         let mut out_reached: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -1625,6 +1638,12 @@ impl GraphDb {
         let mut frontier = vec![root.id.clone()];
 
         for _ in 0..depth {
+            if matches!(params.dir, Direction::Out | Direction::Both) {
+                out_expanded.extend(frontier.iter().cloned());
+            }
+            if matches!(params.dir, Direction::In | Direction::Both) {
+                in_expanded.extend(frontier.iter().cloned());
+            }
             let mut next = Vec::new();
             let frontier_set: std::collections::HashSet<&str> =
                 frontier.iter().map(String::as_str).collect();
@@ -1772,24 +1791,34 @@ impl GraphDb {
             });
         }
 
+        let hints = completeness::completeness_hints_for_neighbors(
+            self,
+            &root,
+            params,
+            &in_expanded,
+            &out_expanded,
+        )?;
         let returned = nodes.len();
         let confidence = (!by_provenance.is_empty()).then(|| ide::confidence_label(&by_provenance));
-        Ok(Ok(NeighborsResult {
-            root: self.node_ref(&root, params.detail, roots),
-            nodes,
-            edges,
-            incomplete: false,
-            total,
-            returned,
-            dropped_count: total - returned,
-            dropped,
-            by_kind,
-            by_provenance,
-            confidence,
-            connectors_dropped,
-            out_total,
-            in_total,
-        }))
+        Ok(Ok((
+            NeighborsResult {
+                root: self.node_ref(&root, params.detail, roots),
+                nodes,
+                edges,
+                incomplete: hints.is_incomplete(),
+                total,
+                returned,
+                dropped_count: total - returned,
+                dropped,
+                by_kind,
+                by_provenance,
+                confidence,
+                connectors_dropped,
+                out_total,
+                in_total,
+            },
+            hints,
+        )))
     }
 
     /// Render a method's outbound graph context (dispatch, signature, calls, metadata

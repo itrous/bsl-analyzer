@@ -7,6 +7,7 @@ pub mod compilation_context;
 pub mod conditional_tree;
 pub mod configs;
 pub mod docs;
+pub(crate) mod dynamic_query;
 pub mod effective_module;
 pub mod execution_env;
 pub mod extension_merge;
