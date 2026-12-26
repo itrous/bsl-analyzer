@@ -238,6 +238,43 @@ mod tests {
     }
 
     #[test]
+    fn an_overlapping_qualifier_union_stays_silent_for_both_type_description_forms() {
+        if !built_in_facts_are_served() {
+            return;
+        }
+        let code = r#"
+Функция ПодобратьКвалификатор(ДляДаты)
+    Если ДляДаты Тогда
+        Возврат Новый КвалификаторыДаты(ЧастиДаты.Дата);
+    КонецЕсли;
+    Возврат Новый КвалификаторыСтроки(50);
+КонецФункции
+
+Функция ПодобратьКвалификаторДаты(Условие)
+    Если Условие Тогда
+        Возврат Новый КвалификаторыДаты(ЧастиДаты.Дата);
+    КонецЕсли;
+    Возврат Неопределено;
+КонецФункции
+
+Процедура Тест(Условие)
+    Р1 = Новый ОписаниеТипов("Дата", , , ПодобратьКвалификатор(Истина));
+    Р2 = Новый ОписаниеТипов("Строка", , , , ПодобратьКвалификатор(Ложь));
+    Р3 = Новый ОписаниеТипов("Дата", , , ПодобратьКвалификаторДаты(Условие));
+КонецПроцедуры
+"#;
+        check_diagnostics_snapshot_for(code, DiagnosticCode::TypeMismatch, expect![[""]]);
+        check_diagnostics_snapshot_for(
+            code,
+            DiagnosticCode::PossiblyUndefinedValue,
+            expect![[r#"
+                PossiblyUndefinedValue @ 19:42..19:76
+                  message: Значение может быть 'Неопределено': ожидалось 'КвалификаторыДаты', получено 'КвалификаторыДаты | Неопределено'
+                  severity: Hint"#]],
+        );
+    }
+
+    #[test]
     fn overlapping_unions_sharing_a_member_are_silent() {
         // `УстановитьБезопасныйРежим(Булево | Строка)` against `Строка | Неопределено`:
         // neither set contains the other, they meet in `Строка`.

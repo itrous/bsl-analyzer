@@ -212,6 +212,26 @@ fn every_incompatible_argument_must_be_relieved() {
 }
 
 #[test]
+fn overlapping_overload_wins_over_earlier_disjoint_overload() {
+    let db = InMemoryDb::new();
+    let number = db.number(None, None);
+    let date = db.date(bsl_types::facet::DateComponent::DateTime);
+    let string = db.string(None, false);
+    let date_or_string = db.union(vec![date, string]);
+    let binding = binding(&db, &[&[string, number], &[string, date]], &[string, date_or_string]);
+
+    assert_eq!(
+        diagnostic_for_binding(&db, &binding, &[string, date_or_string], &mut |_| false),
+        Some(InferenceDiagnostic::TypeMismatch {
+            expr: expr(2),
+            expected: date,
+            actual: date_or_string,
+            from_doc_comment: false,
+        })
+    );
+}
+
+#[test]
 fn shortfall_reports_version_capped_total_without_version_clause() {
     let db = InMemoryDb::new();
     let number = db.number(None, None);
