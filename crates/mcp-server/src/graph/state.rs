@@ -1700,7 +1700,7 @@ impl GraphState {
             crate::project::ScopeVerification::Valid(_)
             | crate::project::ScopeVerification::Deferred => true,
             crate::project::ScopeVerification::Stopped => false,
-            crate::project::ScopeVerification::Mismatch(error) => {
+            crate::project::ScopeVerification::Mismatch { reason: error, .. } => {
                 tracing::error!(%error, "workspace cache scope changed before graph publication");
                 self.stop.stop_for_scope_change();
                 if let Some(stop) = &self.scope_transport_stop {

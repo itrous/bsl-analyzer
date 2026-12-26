@@ -104,7 +104,7 @@ pub fn is_assignable(db: &dyn TypeKernelDb, from: TypeId, to: TypeId) -> bool {
         return true;
     }
 
-    if matches!(to_kind, TypeKind::AnyRef) && is_ref_kind(from_kind) {
+    if matches!(to_kind, TypeKind::AnyRef) && is_any_ref_member(from_kind) {
         return true;
     }
     if let TypeKind::AnyMetadataRef { mdo_type } = to_kind {
@@ -178,6 +178,34 @@ pub fn is_assignable(db: &dyn TypeKernelDb, from: TypeId, to: TypeId) -> bool {
     }
 
     false
+}
+
+/// Metadata kinds that belong to `ЛюбаяСсылка` / `AnyRef`.
+/// Registers carry record keys (`*КлючЗаписи`), not references, even though
+/// `MetadataKind` uses `*RegisterRef` for uniform metadata lookup.
+fn is_any_ref_mdo_type(mdo: bsl_metadata::MdoType) -> bool {
+    use bsl_metadata::MdoType;
+    matches!(
+        mdo,
+        MdoType::Catalog
+            | MdoType::Document
+            | MdoType::Enum
+            | MdoType::Task
+            | MdoType::BusinessProcess
+            | MdoType::ExchangePlan
+            | MdoType::ChartOfAccounts
+            | MdoType::ChartOfCharacteristicTypes
+            | MdoType::ChartOfCalculationTypes
+    )
+}
+
+fn is_any_ref_member(kind: &TypeKind) -> bool {
+    match kind {
+        TypeKind::MetadataRef(facet) => facet.kind.ref_mdo_type().is_some_and(is_any_ref_mdo_type),
+        TypeKind::AnyMetadataRef { mdo_type } => is_any_ref_mdo_type(*mdo_type),
+        TypeKind::AnyRef => true,
+        _ => false,
+    }
 }
 
 fn is_ref_kind(kind: &TypeKind) -> bool {
@@ -1058,6 +1086,27 @@ mod tests {
         let db = InMemoryDb::new();
         assert!(!is_assignable(&db, db.number(None, None), db.any_ref()));
         assert!(!is_assignable(&db, db.string(None, false), db.any_ref()));
+    }
+
+    #[test]
+    fn register_record_keys_not_assignable_to_any_ref() {
+        let db = InMemoryDb::new();
+        for kind in [
+            MetadataKind::InformationRegisterRef,
+            MetadataKind::AccumulationRegisterRef,
+            MetadataKind::AccountingRegisterRef,
+            MetadataKind::CalculationRegisterRef,
+        ] {
+            let key = metadata_ref_id(&db, kind, "Регистр1");
+            assert!(!is_assignable(&db, key, db.any_ref()), "{kind:?} is a record key, not a ref");
+        }
+        assert!(!is_assignable(
+            &db,
+            db.any_metadata_ref(bsl_metadata::MdoType::InformationRegister),
+            db.any_ref()
+        ));
+        let enum_ref = metadata_ref_id(&db, MetadataKind::EnumRef, "ВидыОпераций");
+        assert!(is_assignable(&db, enum_ref, db.any_ref()));
     }
 
     #[test]

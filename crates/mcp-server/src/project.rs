@@ -217,12 +217,50 @@ pub(crate) enum ScopeVerification {
     Deferred,
     /// Interrupted by an ordinary owner stop/supersession (not a scope change).
     Stopped,
-    Mismatch(String),
+    Mismatch {
+        reason: String,
+        project: Option<Box<Project>>,
+    },
 }
 
-/// Re-validate `root` against `cache`, retrying through [`SCOPE_MISMATCH_GRACE_TOTAL`] on
-/// mismatch so transient atomic file replacements do not kill a live session. Releases
-/// `disk_gate` between probes so a concurrent disk transaction never waits on the grace pause.
+fn may_be_transient_missing_config(project: Option<&Project>) -> bool {
+    match project {
+        // Unreadable/half-written bsl-analyzer.toml or missing configured root.
+        None => true,
+        // Configuration descriptor transiently vanished (e.g. git switch / checkout).
+        Some(project) => match project.configuration_path() {
+            None => true,
+            Some(cfg_dir) => {
+                let has_xml = bsl_conventions::find_child_ci_in(
+                    &bsl_conventions::RealFs,
+                    cfg_dir,
+                    bsl_conventions::ConventionalName::ConfigurationXml.canonical(),
+                )
+                .is_some();
+                let has_edt = bsl_conventions::find_child_ci_in(
+                    &bsl_conventions::RealFs,
+                    cfg_dir,
+                    bsl_conventions::ConventionalName::Configuration.canonical(),
+                )
+                .is_some_and(|dir| {
+                    bsl_conventions::find_child_ci_in(
+                        &bsl_conventions::RealFs,
+                        &dir,
+                        bsl_conventions::ConventionalName::ConfigurationMdo.canonical(),
+                    )
+                    .is_some()
+                });
+                !(has_xml || has_edt)
+            }
+        },
+    }
+}
+
+/// Re-validate `root` against `cache`, retrying through [`SCOPE_MISMATCH_GRACE_TOTAL`] when
+/// `Configuration.xml` or `bsl-analyzer.toml` is transiently missing/unreadable so atomic VCS
+/// checkouts do not kill a live session. Valid scope edits (e.g. changing `[source].exclude`)
+/// report mismatch immediately without stalling rebind. Releases `disk_gate` between probes so
+/// a concurrent disk transaction never waits on the grace pause.
 pub(crate) fn verify_project_with_grace(
     root: &Path,
     cache: Option<&crate::cache::WorkspaceCacheLayout>,
@@ -239,24 +277,35 @@ pub(crate) fn verify_project_with_grace(
         };
         let project = match at(root) {
             Ok(project) => project,
-            Err(error) => return ScopeVerification::Mismatch(error.to_string()),
+            Err(error) => {
+                return ScopeVerification::Mismatch { reason: error.to_string(), project: None };
+            }
         };
         if let Some(cache) = cache {
             if let Err(error) = cache.verify_project(&project) {
-                return ScopeVerification::Mismatch(error.to_string());
+                return ScopeVerification::Mismatch {
+                    reason: error.to_string(),
+                    project: Some(Box::new(project)),
+                };
             }
         }
         ScopeVerification::Valid(Box::new(project))
     };
-    let mut last_error = match probe() {
-        ScopeVerification::Mismatch(error) => error,
+    if stop.is_some_and(crate::state::OwnerStop::is_stopped) {
+        return ScopeVerification::Stopped;
+    }
+    let (mut last_error, mut last_project) = match probe() {
+        ScopeVerification::Mismatch { reason, project } => (reason, project),
         other => return other,
     };
+    if !may_be_transient_missing_config(last_project.as_deref()) {
+        return ScopeVerification::Mismatch { reason: last_error, project: last_project };
+    }
     let deadline = std::time::Instant::now() + SCOPE_MISMATCH_GRACE_TOTAL;
     loop {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
-            return ScopeVerification::Mismatch(last_error);
+            return ScopeVerification::Mismatch { reason: last_error, project: last_project };
         }
         let pause = remaining.min(SCOPE_MISMATCH_GRACE_STEP);
         if let Some(stop) = stop {
@@ -267,7 +316,16 @@ pub(crate) fn verify_project_with_grace(
             std::thread::sleep(pause);
         }
         match probe() {
-            ScopeVerification::Mismatch(error) => last_error = error,
+            ScopeVerification::Mismatch { reason, project } => {
+                last_error = reason;
+                last_project = project;
+                if !may_be_transient_missing_config(last_project.as_deref()) {
+                    return ScopeVerification::Mismatch {
+                        reason: last_error,
+                        project: last_project,
+                    };
+                }
+            }
             other => return other,
         }
     }
@@ -291,7 +349,10 @@ pub(crate) fn run_scope_guard_step(
     match verify_project_with_grace(root, Some(cache), Some(owners), Some(gate)) {
         ScopeVerification::Deferred => GuardStep::Deferred,
         ScopeVerification::Stopped => GuardStep::Break,
-        ScopeVerification::Mismatch(_) => {
+        ScopeVerification::Mismatch { project, .. } => {
+            if let Some(project) = project {
+                lease.report_external_discovery(&project);
+            }
             tracing::warn!("workspace project inputs could not be accepted");
             owners.stop_for_scope_change();
             if owners.is_stopped() {
@@ -422,7 +483,7 @@ mod tests {
         assert!(
             matches!(
                 verify_project_with_grace(root, Some(&cache), None, None),
-                ScopeVerification::Mismatch(_)
+                ScopeVerification::Mismatch { .. }
             ),
             "permanent scope change must still fail after grace window"
         );

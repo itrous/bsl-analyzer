@@ -63,7 +63,10 @@ method IDs and method ordering remain those of the extracted data.
 
 An entry of the form `"Семейство: *"` in `replacement_type_list` (in either
 section) stands for every extracted type whose name starts with `Семейство: `,
-in extract order — `"ОбъектМетаданных: *"` is each `ОбъектМетаданных: <Вид>`.
+in extract order — `"ОбъектМетаданных: *"` is each `ОбъектМетаданных: <Вид>` —
+and, where the extract has such a type, for the bare `Семейство` after them: a
+value of the family whose kind is not known, as `Метаданные.НайтиПоПолномуИмени()`
+returns it in the built-in facts.
 It is meant for a parameter documented as a whole family: listing some seventy
 kinds by hand in each override would repeat them and drift from the extract when
 it is regenerated. A wildcard that matches no extracted type is rejected.

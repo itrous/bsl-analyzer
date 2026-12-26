@@ -86,7 +86,9 @@ fn extracted_type_names(data: &Value) -> Vec<String> {
 }
 
 /// A `Семейство: *` entry stands for every extracted type of that family
-/// (`ОбъектМетаданных: Справочник`, `ОбъектМетаданных: Документ`, …). A
+/// (`ОбъектМетаданных: Справочник`, `ОбъектМетаданных: Документ`, …) and for the
+/// bare `Семейство`, a member of the family whose kind is not known, where the
+/// extract has such a type: a name it lacks would leave the parameter unchecked. A
 /// parameter documented as any metadata object admits some seventy kinds;
 /// spelling them out in each override would repeat the list and drift from the
 /// extract once it is regenerated with new kinds.
@@ -103,8 +105,13 @@ fn expand_replacement(
             }
             continue;
         };
-        let members: Vec<&String> =
+        let mut members: Vec<&String> =
             type_names.iter().filter(|name| name.starts_with(family)).collect();
+        if let Some(bare) =
+            family.strip_suffix(": ").and_then(|bare| type_names.iter().find(|name| *name == bare))
+        {
+            members.push(bare);
+        }
         if members.is_empty() {
             return Err(OverlayError(format!(
                 "overlay target {} replacement {entry} names no extracted type",

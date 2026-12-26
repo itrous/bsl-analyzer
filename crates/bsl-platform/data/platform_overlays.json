@@ -219,6 +219,24 @@
       "rationale": "The extract keeps only the first five entries of a parameter's type list. Here the help lists every metadata-object kind (the parameter description repeats the list up to its own cut), so the five kinds that survive read as a narrowing the platform does not make, and a description of any other kind — the usual `Метаданные.НайтиПоТипу(...)` or `Ссылка.Метаданные()` argument — is reported as a type mismatch. `ОбъектМетаданных: *` restores the whole family as the extracted types name it; types that are not metadata objects keep their place."
     },
     {
+      "russian_name": "ЗаписьЖурналаРегистрации",
+      "english_name": "WriteLogEvent",
+      "min_version": "8.0",
+      "parameter_index": 3,
+      "replacement_type_list": [
+        "ЛюбаяСсылка",
+        "Число",
+        "Строка",
+        "Дата",
+        "Булево",
+        "Неопределено",
+        "Null",
+        "Тип"
+      ],
+      "evidence_source": "platform_data.json: WriteLogEvent (global function id 430), parameter «Данные»: the description lists «Любая ссылка, Число, Строка, Дата, Булево, Неопределено, Null, Тип» and recommends references to data objects. platform_facts.json (id 59) has the same list without «Любая ссылка»: «Число, Строка, Дата, Булево, Неопределено, Null, Тип».",
+      "rationale": "The facts lose «Любая ссылка», so the call the help recommends, a reference to the object the event is about, is reported as a type mismatch. The replacement is the list the description gives, with «Любая ссылка» under the name of the type, `ЛюбаяСсылка`: the argument stays checked. The check is worth keeping, since the platform takes any other value without an error and writes no data for it (run on 8.3.24.1528: an array, a structure, a value table and a catalog object all give an entry with empty data, a reference is written)."
+    },
+    {
       "russian_name": "ОткрытьСправку",
       "english_name": "OpenHelp",
       "min_version": "8.0",

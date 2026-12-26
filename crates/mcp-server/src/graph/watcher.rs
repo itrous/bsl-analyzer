@@ -60,7 +60,7 @@ impl AdvisoryOwner {
             crate::project::ScopeVerification::Valid(project) => project,
             crate::project::ScopeVerification::Deferred
             | crate::project::ScopeVerification::Stopped => return,
-            crate::project::ScopeVerification::Mismatch(error) => {
+            crate::project::ScopeVerification::Mismatch { reason: error, .. } => {
                 tracing::error!(%error, "workspace cache scope changed before advisory refresh");
                 stop.stop_for_scope_change();
                 return;

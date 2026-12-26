@@ -1138,7 +1138,12 @@ impl WorkspaceLease {
             }
             crate::project::ScopeVerification::Deferred => LeaseScopeCheck::Matches,
             crate::project::ScopeVerification::Stopped => LeaseScopeCheck::Stopped,
-            crate::project::ScopeVerification::Mismatch(_) => LeaseScopeCheck::Mismatch,
+            crate::project::ScopeVerification::Mismatch { project, .. } => {
+                if let Some(project) = project {
+                    self.report_external_discovery(&project);
+                }
+                LeaseScopeCheck::Mismatch
+            }
         }
     }
 
