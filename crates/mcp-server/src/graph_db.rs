@@ -119,10 +119,8 @@ use crate::graph::input::{db_for_files_in_snapshot, GraphBatchSnapshot};
 // built from still match, so they must be rebuilt before serving.
 // 33: nested subsystems use qualified node IDs (`Parent.Subsystem.Child`) and `.Подсистема.`
 // qualified labels, so version-32 graphs with leaf-only subsystem IDs must be rebuilt.
-// 34: adds `nodes.name_lower`, `dynamic_calls`, and `dynamic_queries` tables (plus inline
-// `ОбщийМодуль("Имя").Метод()`, SDBL `REFS`/`ССЫЛКА`, and config-less register `query_ref`
-// edges) so `graph` reports honest completeness for dynamic calls and query text.
-pub(crate) const SCHEMA_VERSION: u32 = 35;
+// 34..36: `nodes.name_lower`, `dynamic_calls`/`dynamic_queries`, `scheduled_job` edges, per-MDO standard-attr filter, `SessionModule` server dispatch, shadowed-receiver guard.
+pub(crate) const SCHEMA_VERSION: u32 = 36;
 
 /// One file's persisted identity in the `files` table: its complete content hash,
 /// a compact projection retained for the existing drift API, and (for `.bsl`) its
@@ -1724,35 +1722,25 @@ pub(crate) fn local_metadata_delta(
                 found_owner = true;
             }
         }
-        if current_owner.is_some() || !previous_mdo_owners.is_empty() {
-            // The local MDO path proves a stable owner identity. Adding, deleting,
-            // or renaming the object can introduce consumers that have no persisted
-            // incoming edge yet, so keep those topology edits on the full-build path.
-            if previous_mdo_owners.len() != 1
-                || current_owner
-                    .is_none_or(|current| !previous_mdo_owners[0].eq_ignore_ascii_case(current))
-            {
-                return Ok(None);
-            }
+        if (current_owner.is_some() || !previous_mdo_owners.is_empty())
+            && (current_owner.is_some_and(|o| completeness::is_full_rebuild_only_mdo_owner(o))
+                || previous_mdo_owners
+                    .iter()
+                    .any(|o| completeness::is_full_rebuild_only_mdo_owner(o))
+                || previous_mdo_owners.len() != 1
+                || current_owner.is_none_or(|c| !previous_mdo_owners[0].eq_ignore_ascii_case(c)))
+        {
+            return Ok(None);
         }
-        // An MDO's forms can bind directly to its attributes. Reproject every form
-        // module owned by that object together with the catalog rows so data_binding
-        // edges are rebuilt from the same metadata generation.
-        let mdo_owners: Vec<_> =
-            owners.iter().filter(|owner| owner.starts_with("mdo/")).cloned().collect();
-        for (_file_id, module_path) in &universe.files {
-            let text = module_path.to_string_lossy().replace('\\', "/");
-            let Some((Some((kind, object)), form_name)) = ide::form_key_for_path(&text) else {
-                continue;
-            };
-            let owner_id = format!("mdo/{}/{}", kind.english_name(), object);
-            if !mdo_owners.iter().any(|owner| owner.eq_ignore_ascii_case(&owner_id)) {
-                continue;
-            }
-            owners.push(format!("form/{}/{form_name}", owner_id.trim_start_matches("mdo/")));
-            forms.push(module_path.clone());
-            found_owner = true;
-        }
+        // An MDO's forms can bind directly to its attributes; reproject forms owned
+        // by this XML's object together with its metadata rows.
+        completeness::collect_mdo_owned_forms(
+            &universe.files,
+            current_owner,
+            &previous_mdo_owners,
+            &mut owners,
+            &mut forms,
+        );
         let mut matched_form_keys = Vec::new();
         for (_file_id, module_path) in &universe.files {
             let Some(xml_candidate) = form_xml_for_module(module_path) else { continue };
@@ -1879,11 +1867,11 @@ pub(crate) fn compute_body_patch_with_metadata(
         ),
     );
 
-    // Map changed canonical paths → ModuleIds, preserving file-id order so a new aux
-    // object's first-seen spelling matches a full build's.
+    // Map changed canonical paths → ModuleIds, preserving file-id order.
     let mut effective_changed_paths = changed_paths.to_vec();
-    let changed_mdo_owners: Vec<_> =
-        owner_ids.iter().filter(|owner| owner.starts_with("mdo/")).collect();
+    let changed_mdo_owners: Vec<_> = owner_ids.iter().filter(|o| o.starts_with("mdo/")).collect();
+    let owned = (&files, &changed_mdo_owners, form_paths);
+    completeness::append_owned_bsl_modules(owned.0, owned.1, owned.2, &mut effective_changed_paths);
     if !changed_mdo_owners.is_empty() {
         let conn =
             Connection::open_with_flags(src_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
@@ -3058,8 +3046,12 @@ fn plan_caller_delta(
                 let rows = stmt.query_map(params![scope, folded_scope, name], |r| {
                     Ok(bsl_search::FileKey::new(r.get::<_, String>(0)?, r.get::<_, String>(1)?))
                 })?;
+                let bsl = bsl_conventions::BSL_EXTENSION;
                 for row in rows {
                     let key = row?;
+                    if !bsl_conventions::has_extension(Path::new(&key.path), bsl) {
+                        return Ok(None);
+                    }
                     let Some(path) = roots.and_then(|roots| roots.resolve_walked(&key)) else {
                         return Ok(None);
                     };
@@ -3073,18 +3065,13 @@ fn plan_caller_delta(
     let changed_files: std::collections::BTreeSet<&str> =
         sig_changed.iter().map(|(f, _)| *f).collect();
 
-    // A signature change in an event-subscription handler module can invalidate its
-    // config-level `mdo -> method` subscription edge — but that edge's source is an
-    // `mdo` node, which the resolved-caller fan-out below never selects (it asks for
-    // BSL source by kind), and the body-only reproject never re-derives Phase F.
-    // Bail to a full rebuild so a removed/unexported/renamed handler cannot leave a
-    // dangling subscription edge.
+    // `mdo` rows can change if a subscription or scheduled job handler signature changes.
     {
         let mut stmt = conn.prepare(
             "SELECT 1 FROM edges e JOIN nodes n1 ON e.to_id = n1.id \
              JOIN changed_file_keys changed ON changed.root_id = n1.file_root_id \
                  AND changed.path = n1.file_path \
-             WHERE n1.kind = 'method' AND e.kind = 'event_subscription' LIMIT 1",
+             WHERE n1.kind = 'method' AND e.kind IN ('event_subscription', 'scheduled_job') LIMIT 1",
         )?;
         if stmt.exists([])? {
             return Ok(None);

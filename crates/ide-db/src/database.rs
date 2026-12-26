@@ -1,3 +1,5 @@
+mod enumerate;
+
 use std::collections::HashSet;
 use std::hash::BuildHasherDefault;
 use std::path::{Path, PathBuf};
@@ -2150,57 +2152,6 @@ impl RootDatabaseImpl {
                 config.event_subscriptions().iter().map(|entry| entry.name().to_string()).collect()
             })
             .unwrap_or_default()
-    }
-
-    pub fn enumerate_event_subscriptions_for_file(
-        &self,
-        file_id: FileId,
-    ) -> Vec<Arc<bsl_metadata::EventSubscription>> {
-        let paths = RootDatabaseImpl::all_config_paths(self);
-        if !paths.is_empty() {
-            let mut listings = Vec::with_capacity(paths.len());
-            for (_, path) in &paths {
-                let Some(listing) = self.metadata_listing(&path.to_string_lossy()) else {
-                    listings.clear();
-                    break;
-                };
-                listings.push(listing);
-            }
-            if !listings.is_empty() {
-                let mut out = Vec::new();
-                for listing in listings {
-                    let names: Vec<String> = listing
-                        .event_subscriptions(self)
-                        .iter()
-                        .map(|entry| entry.name.clone())
-                        .collect();
-                    for name in names {
-                        if let Some(subscription) =
-                            metadata::resolve_event_subscription(self, listing, name)
-                        {
-                            out.push(subscription);
-                        }
-                    }
-                }
-                return out;
-            }
-        }
-
-        // With no configured roots (single-file mode) the inventory is empty;
-        // fall back to the file's own discovered configuration like the per-file
-        // resolvers do.
-        let inventory = RootDatabase::all_configurations_inventory(self);
-        let configs: Vec<Arc<bsl_metadata::Configuration>> = if inventory.is_empty() {
-            self.get_configuration(file_id).into_iter().collect()
-        } else {
-            inventory.into_iter().map(|(_, config)| config).collect()
-        };
-        configs
-            .into_iter()
-            .flat_map(|config| {
-                config.event_subscriptions().iter().cloned().map(Arc::new).collect::<Vec<_>>()
-            })
-            .collect()
     }
 
     /// Resolve the scheduled job `name` visible to `file_id` at per-scheduled-job
@@ -4372,6 +4323,13 @@ impl hir::ConfigsDatabase for RootDatabaseImpl {
         RootDatabaseImpl::enumerate_event_subscriptions_for_file(self, file_id)
     }
 
+    fn enumerate_event_subscriptions_with_root(
+        &self,
+        file_id: FileId,
+    ) -> Vec<(Option<usize>, Arc<bsl_metadata::EventSubscription>)> {
+        RootDatabaseImpl::enumerate_event_subscriptions_with_root_for_file(self, file_id)
+    }
+
     fn resolve_scheduled_job(
         &self,
         file_id: FileId,
@@ -4382,6 +4340,31 @@ impl hir::ConfigsDatabase for RootDatabaseImpl {
 
     fn scheduled_job_names(&self, file_id: FileId) -> Vec<String> {
         RootDatabaseImpl::scheduled_job_names_for_file(self, file_id)
+    }
+
+    fn enumerate_scheduled_jobs(&self, file_id: FileId) -> Vec<Arc<bsl_metadata::ScheduledJob>> {
+        RootDatabaseImpl::enumerate_scheduled_jobs_for_file(self, file_id)
+    }
+
+    fn enumerate_scheduled_jobs_with_root(
+        &self,
+        file_id: FileId,
+    ) -> Vec<(Option<usize>, Arc<bsl_metadata::ScheduledJob>)> {
+        RootDatabaseImpl::enumerate_scheduled_jobs_with_root_for_file(self, file_id)
+    }
+
+    fn resolve_common_module_file_candidates_for_root(
+        &self,
+        representative: FileId,
+        root_index: Option<usize>,
+        name: &str,
+    ) -> Option<hir::CommonModuleBodies> {
+        Some(RootDatabaseImpl::resolve_common_module_files_for_root(
+            self,
+            representative,
+            root_index,
+            name,
+        ))
     }
 
     fn resolve_http_service(

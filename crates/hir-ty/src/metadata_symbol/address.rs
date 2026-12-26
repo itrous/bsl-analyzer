@@ -41,7 +41,13 @@ pub fn metadata_path_for_address(
         });
     }
     if parts.len() == 2
-        && matches!(kind, MdoType::Role | MdoType::CommonModule | MdoType::EventSubscription)
+        && matches!(
+            kind,
+            MdoType::Role
+                | MdoType::CommonModule
+                | MdoType::EventSubscription
+                | MdoType::ScheduledJob
+        )
     {
         return MetadataPathResolution::Resolved(MetadataSymbolPath {
             owner_kind: kind,

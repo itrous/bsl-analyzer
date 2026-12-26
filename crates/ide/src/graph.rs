@@ -27,9 +27,9 @@ use hir::graph_index::{
     project_batch_call_edges_with_query_refs, project_batch_form_edges,
     project_collected_batch_query_edges, project_form_binding_edges,
     project_workspace_catalog_edges, project_workspace_register_records_edges,
-    project_workspace_role_edges, project_workspace_subscription_edges,
-    project_workspace_subsystem_edges, screen_batch_notify_projection, EdgeRow, GraphBuildState,
-    GraphIndex, GraphRowEncoder, NodeRow,
+    project_workspace_role_edges, project_workspace_scheduled_job_edges_with_unresolved,
+    project_workspace_subscription_edges_with_unresolved, project_workspace_subsystem_edges,
+    screen_batch_notify_projection, EdgeRow, GraphBuildState, GraphIndex, GraphRowEncoder, NodeRow,
 };
 #[cfg(test)]
 use hir::graph_index::{project_batch_call_edges, project_batch_query_edges};
@@ -1449,17 +1449,24 @@ pub fn build_workspace_graph_rows(
     let binding_edges = project_form_binding_edges(&state);
     emit(&binding_edges, &mut summary, &mut seen_aux, sink)?;
 
-    // Phase F — `event_subscription` edges: each `ПодпискаНаСобытие` → its exported
-    // handler method. Config-level, resolved through the resident index, sharing `state`
-    // so the subscription's `Mdo` node is first-seen here (its `EventSubscription` type
-    // never collides with the data objects above). Full-build only: a handler change that
-    // could invalidate the edge moves the handler module's signature hash, forcing a full
-    // rebuild rather than a body-only reproject.
+    // Phase F — `event_subscription` and `scheduled_job` metadata-to-handler edges (full-build only).
     if let Some(&first) = batches.first() {
         mark("subscription_edges");
         let db = open_batch(first);
-        let edges = project_workspace_subscription_edges(&db, first[0].file_id, &index, &mut state);
+        let rep = first[0].file_id;
+        let (edges, unres_subs) =
+            project_workspace_subscription_edges_with_unresolved(&db, rep, &index, &mut state);
         emit(&edges, &mut summary, &mut seen_aux, sink)?;
+        let (job_edges, unres_jobs) =
+            project_workspace_scheduled_job_edges_with_unresolved(&db, rep, &index, &mut state);
+        emit(&job_edges, &mut summary, &mut seen_aux, sink)?;
+        for u in unres_subs.into_iter().chain(unres_jobs) {
+            if let Some(xml) =
+                mdo_files.get(&hir::graph_index::mdo_files_key(u.mdo_type, &u.owner_name))
+            {
+                summary.unresolved_calls.push((u.target_scope, u.method_lower, xml.clone()));
+            }
+        }
     }
 
     // Phase G — `subsystem_membership` edges: each subsystem → its member objects and
@@ -3153,23 +3160,18 @@ impl ResolveRanker {
         if self.query.is_empty() {
             return None;
         }
-        let symbol = if self.query_has_dot && id.starts_with("method/") {
-            match classify_graph_id(id) {
-                Ok(GraphIdKind::Method { scope, name }) => {
-                    Some(crate::name_lookup::method_symbol(&scope, &name))
-                }
-                _ => None,
-            }
+        let aliases = if self.query_has_dot {
+            crate::name_lookup::qualified_id_aliases(id)
         } else {
-            None
+            [None, None]
         };
-        if id == self.query || symbol.as_deref() == Some(self.query.as_str()) {
+        if id == self.query || aliases.iter().flatten().any(|a| a == &self.query) {
             return Some((0, "exact"));
         }
         stdx::case::fold_lower_into(id, &mut self.lower_buf);
         if self.lower_buf == self.q_lower
-            || symbol.as_deref().is_some_and(|sym| {
-                stdx::case::fold_lower_into(sym, &mut self.sym_lower_buf);
+            || aliases.iter().flatten().any(|a| {
+                stdx::case::fold_lower_into(a, &mut self.sym_lower_buf);
                 self.sym_lower_buf == self.q_lower
             })
         {
@@ -3549,6 +3551,7 @@ fn edge_kind_label(kind: EdgeKind) -> &'static str {
         EdgeKind::NotifyRef => "notify_ref",
         EdgeKind::IdleHandler => "idle_handler",
         EdgeKind::EventSubscriptionRef => "event_subscription",
+        EdgeKind::ScheduledJobRef => "scheduled_job",
         EdgeKind::RegisterMovement => "register_movement",
         EdgeKind::SubsystemMembership => "subsystem_membership",
         EdgeKind::RoleReference => "role_reference",

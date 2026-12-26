@@ -1,8 +1,83 @@
 use anyhow::Context;
 use rusqlite::{params, Connection};
 use rustc_hash::FxHashMap;
+use std::path::PathBuf;
+use vfs::FileId;
 
 use super::{durable_file_key, durable_file_key_with_aliases};
+
+/// Owners whose XML defines non-BSL handler edges or standalone external-object scopes
+/// that incremental `local_metadata_delta` cannot reproject without a full rebuild.
+pub(super) fn is_full_rebuild_only_mdo_owner(owner: &str) -> bool {
+    owner.starts_with("mdo/EventSubscription/")
+        || owner.starts_with("mdo/ScheduledJob/")
+        || owner.starts_with("mdo/ExternalDataProcessor/")
+        || owner.starts_with("mdo/ExternalReport/")
+}
+
+/// Collect form owners and BSL paths owned by the MDO owners of a single XML file.
+pub(super) fn collect_mdo_owned_forms(
+    files: &[(FileId, PathBuf)],
+    current_owner: Option<&String>,
+    previous_mdo_owners: &[String],
+    owners: &mut Vec<String>,
+    forms: &mut Vec<PathBuf>,
+) {
+    let xml_mdo_owners: Vec<&str> = current_owner
+        .into_iter()
+        .chain(previous_mdo_owners)
+        .map(String::as_str)
+        .filter(|o| o.starts_with("mdo/"))
+        .collect();
+    if xml_mdo_owners.is_empty() {
+        return;
+    }
+    for (_, module_path) in files {
+        let text = module_path.to_string_lossy().replace('\\', "/");
+        let Some((Some((kind, object)), form_name)) = ide::form_key_for_path(&text) else {
+            continue;
+        };
+        let owner_id = format!("mdo/{}/{}", kind.english_name(), object);
+        if !xml_mdo_owners.iter().any(|o| stdx::case::eq_ignore_case(o, &owner_id)) {
+            continue;
+        }
+        owners.push(format!("form/{}/{form_name}", owner_id.trim_start_matches("mdo/")));
+        forms.push(module_path.clone());
+    }
+}
+
+/// Append BSL modules owned by modified MDOs/forms (object, record-set, value-manager,
+/// and form modules) so XML edits adding/renaming implicit members reproject their calls.
+pub(super) fn append_owned_bsl_modules(
+    files: &[(FileId, PathBuf)],
+    changed_mdo_owners: &[&String],
+    form_paths: &[PathBuf],
+    out: &mut Vec<PathBuf>,
+) {
+    for path in form_paths {
+        if files.iter().any(|(_, scanned)| scanned == path) && !out.contains(path) {
+            out.push(path.clone());
+        }
+    }
+    if changed_mdo_owners.is_empty() {
+        return;
+    }
+    for (_, path) in files {
+        if out.contains(path) {
+            continue;
+        }
+        let norm = path.to_string_lossy().replace('\\', "/");
+        let Some(scope) = ide::scope_for_path(&norm) else { continue };
+        let Some(rest) = scope.strip_prefix("object/").or_else(|| scope.strip_prefix("recordset/"))
+        else {
+            continue;
+        };
+        let owner_id = format!("mdo/{rest}");
+        if changed_mdo_owners.iter().any(|o| stdx::case::eq_ignore_case(o, &owner_id)) {
+            out.push(path.clone());
+        }
+    }
+}
 
 pub(super) const DYNAMIC_TABLES_DDL: &str = "
     CREATE TABLE dynamic_calls (

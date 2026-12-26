@@ -1,5 +1,4 @@
 use bsl_platform::{standard_attributes_for, MdoTemplateKind, ObjectView, StandardKind};
-use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 use std::sync::OnceLock;
@@ -59,6 +58,11 @@ pub enum MdoType {
     /// mapping yields `None`. It exists so the call graph can carry role → object reference
     /// edges to a role node.
     Role,
+    /// A scheduled job (`РегламентноеЗадание`) — binds a schedule to an exported common-module
+    /// handler method. Like [`MdoType::EventSubscription`] it is excluded from [`MdoType::all`]
+    /// and carries no manager/ref type; it exists so the call graph can carry `scheduled_job`
+    /// edges from the job to its handler.
+    ScheduledJob,
 }
 
 impl FromStr for MdoType {
@@ -111,6 +115,7 @@ impl FromStr for MdoType {
             }
             "подсистема" | "subsystem" => Ok(Self::Subsystem),
             "роль" | "role" => Ok(Self::Role),
+            "регламентноезадание" | "scheduledjob" => Ok(Self::ScheduledJob),
             _ => match Self::from_plural(s) {
                 Some(singular) => Err(format!(
                     "Unknown MDO type: {s}. Did you mean '{}' (or '{}')?",
@@ -164,6 +169,7 @@ impl MdoType {
             Self::EventSubscription => "ПодпискаНаСобытие",
             Self::Subsystem => "Подсистема",
             Self::Role => "Роль",
+            Self::ScheduledJob => "РегламентноеЗадание",
         }
     }
 
@@ -194,6 +200,7 @@ impl MdoType {
             Self::EventSubscription => "EventSubscription",
             Self::Subsystem => "Subsystem",
             Self::Role => "Role",
+            Self::ScheduledJob => "ScheduledJob",
         }
     }
 
@@ -230,7 +237,8 @@ impl MdoType {
             | Self::CommonModule
             | Self::EventSubscription
             | Self::Subsystem
-            | Self::Role => return None,
+            | Self::Role
+            | Self::ScheduledJob => return None,
         })
     }
 
@@ -297,7 +305,7 @@ impl MdoType {
             }
             "константы" | "constants" => Some(Self::Constant),
             "обработки" | "dataprocessors" => Some(Self::DataProcessor),
-            "отчеты" | "reports" => Some(Self::Report),
+            "отчеты" | "отчёты" | "reports" => Some(Self::Report),
             "очереди" | "queues" => Some(Self::Queue),
             "цветапалитры" | "palettecolors" => Some(Self::PaletteColor),
             "общиемодули" | "commonmodules" => Some(Self::CommonModule),
@@ -355,7 +363,8 @@ impl MdoType {
             | Self::CommonModule
             | Self::EventSubscription
             | Self::Subsystem
-            | Self::Role => None,
+            | Self::Role
+            | Self::ScheduledJob => None,
         }
     }
 
@@ -385,7 +394,8 @@ impl MdoType {
             | Self::CommonModule
             | Self::EventSubscription
             | Self::Subsystem
-            | Self::Role => None,
+            | Self::Role
+            | Self::ScheduledJob => None,
         }
     }
 
@@ -417,7 +427,8 @@ impl MdoType {
             | Self::CommonModule
             | Self::EventSubscription
             | Self::Subsystem
-            | Self::Role => None,
+            | Self::Role
+            | Self::ScheduledJob => None,
         }
     }
 
@@ -444,55 +455,7 @@ impl MdoType {
     }
 
     pub fn is_plural_form(s: &str) -> bool {
-        static PLURAL_FORMS: OnceLock<FxHashSet<String>> = OnceLock::new();
-
-        let set = PLURAL_FORMS.get_or_init(|| {
-            let mut set = FxHashSet::default();
-            set.insert("документы".to_string());
-            set.insert("documents".to_string());
-            set.insert("справочники".to_string());
-            set.insert("catalogs".to_string());
-            set.insert("регистрысведений".to_string());
-            set.insert("informationregisters".to_string());
-            set.insert("регистрынакопления".to_string());
-            set.insert("accumulationregisters".to_string());
-            set.insert("регистрыбухгалтерии".to_string());
-            set.insert("accountingregisters".to_string());
-            set.insert("регистрырасчета".to_string());
-            set.insert("calculationregisters".to_string());
-            set.insert("планывидовхарактеристик".to_string());
-            set.insert("chartsofcharacteristictypes".to_string());
-            set.insert("планысчетов".to_string());
-            set.insert("chartsofaccounts".to_string());
-            set.insert("планывидоврасчета".to_string());
-            set.insert("chartsofcalculationtypes".to_string());
-            set.insert("бизнеспроцессы".to_string());
-            set.insert("businessprocesses".to_string());
-            set.insert("задачи".to_string());
-            set.insert("tasks".to_string());
-            set.insert("перечисления".to_string());
-            set.insert("enums".to_string());
-            set.insert("планыобмена".to_string());
-            set.insert("exchangeplans".to_string());
-            set.insert("внешниеисточникиданных".to_string());
-            set.insert("externaldatasources".to_string());
-            set.insert("константы".to_string());
-            set.insert("constants".to_string());
-            set.insert("обработки".to_string());
-            set.insert("dataprocessors".to_string());
-            set.insert("отчеты".to_string());
-            set.insert("отчёты".to_string());
-            set.insert("reports".to_string());
-            set.insert("очереди".to_string());
-            set.insert("queues".to_string());
-            set.insert("цветапалитры".to_string());
-            set.insert("palettecolors".to_string());
-            set.insert("общиемодули".to_string());
-            set.insert("commonmodules".to_string());
-            set
-        });
-
-        set.contains(&s.fold_lower())
+        Self::from_plural(s).is_some()
     }
 }
 
@@ -870,19 +833,28 @@ pub fn is_standard_attribute_for(mdo_type: MdoType, name: &str) -> bool {
     if in_template {
         return true;
     }
+    let any_eq = |names: &[&str]| names.iter().any(|n| stdx::case::eq_ignore_case(name, n));
     match mdo_type {
-        MdoType::ChartOfAccounts => {
-            stdx::case::eq_ignore_case(name, "Вид")
-                || stdx::case::eq_ignore_case(name, "Type")
-                || stdx::case::eq_ignore_case(name, "Забалансовый")
-                || stdx::case::eq_ignore_case(name, "OffBalance")
-        }
-        MdoType::Queue => {
-            stdx::case::eq_ignore_case(name, "Позиция")
-                || stdx::case::eq_ignore_case(name, "Position")
-                || stdx::case::eq_ignore_case(name, "КоличествоПопыток")
-                || stdx::case::eq_ignore_case(name, "AttemptCount")
-        }
+        MdoType::ChartOfAccounts => any_eq(&["Вид", "Type", "Забалансовый", "OffBalance"]),
+        MdoType::Queue => any_eq(&["Позиция", "Position", "КоличествоПопыток", "AttemptCount"]),
+        MdoType::InformationRegister | MdoType::AccumulationRegister => any_eq(&[
+            "Активность",
+            "Active",
+            "НомерСтроки",
+            "LineNumber",
+            "Регистратор",
+            "Recorder",
+            "Период",
+            "Period",
+        ]),
+        MdoType::AccountingRegister | MdoType::CalculationRegister => any_eq(&[
+            "Активность",
+            "Active",
+            "НомерСтроки",
+            "LineNumber",
+            "Регистратор",
+            "Recorder",
+        ]),
         _ => false,
     }
 }
@@ -2058,6 +2030,28 @@ mod tests {
         assert_eq!(MdoType::EventSubscription.manager_type_prefix(), None);
         // Excluded from the enumerated set so it never surfaces in MDO completion.
         assert!(!MdoType::all().contains(&MdoType::EventSubscription));
+    }
+
+    #[test]
+    fn test_scheduled_job_parses_and_names_but_is_typeless() {
+        assert_eq!("РегламентноеЗадание".parse::<MdoType>().ok(), Some(MdoType::ScheduledJob));
+        assert_eq!("ScheduledJob".parse::<MdoType>().ok(), Some(MdoType::ScheduledJob));
+        assert_eq!(MdoType::ScheduledJob.russian_name(), "РегламентноеЗадание");
+        assert_eq!(MdoType::ScheduledJob.english_name(), "ScheduledJob");
+        assert_eq!(MdoType::ScheduledJob.manager_type_prefix(), None);
+        assert!(!MdoType::all().contains(&MdoType::ScheduledJob));
+    }
+
+    #[test]
+    fn is_standard_attribute_for_respects_mdo_kind_and_register_fields() {
+        assert!(!is_standard_attribute_for(MdoType::Document, "Код"));
+        assert!(is_standard_attribute_for(MdoType::Catalog, "Код"));
+        assert!(is_standard_attribute_for(MdoType::Document, "Номер"));
+        assert!(is_standard_attribute_for(MdoType::AccumulationRegister, "Период"));
+        assert!(is_standard_attribute_for(MdoType::AccumulationRegister, "Регистратор"));
+        assert!(is_standard_attribute_for(MdoType::AccountingRegister, "Активность"));
+        assert!(!is_standard_attribute_for(MdoType::AccountingRegister, "Период"));
+        assert!(!is_standard_attribute_for(MdoType::AccumulationRegister, "Количество"));
     }
 
     #[test]

@@ -94,7 +94,7 @@ mod heap_estimate {
                 name_bytes(object_name) + method_name.as_ref().map_or(0, name_bytes)
             }
             CallTarget::ThisObjectMethod { method_name }
-            | CallTarget::DynamicMethod { method_name } => name_bytes(method_name),
+            | CallTarget::DynamicMethod { method_name, .. } => name_bytes(method_name),
             CallTarget::RegisterMovement { register_name } => name_bytes(register_name),
             CallTarget::Local { .. } | CallTarget::Unresolved => 0,
         }
@@ -1485,7 +1485,7 @@ fn resolve_dereference_chains(
     chains: Vec<(MdoType, String, Vec<String>)>,
     attrs: &mut Vec<(MdoType, String, String)>,
 ) -> Vec<(MdoType, String)> {
-    use bsl_metadata::{is_standard_attribute_name, AttributeType};
+    use bsl_metadata::{is_standard_attribute_for, AttributeType};
 
     let resolver = crate::sdbl_cache::DbSdblResolver::new(db, file_id);
     let mut tables = Vec::new();
@@ -1504,8 +1504,11 @@ fn resolve_dereference_chains(
             }) else {
                 break;
             };
-            let is_standard = is_standard_attribute_name(&attribute.name)
-                || attribute.name_en.as_deref().is_some_and(is_standard_attribute_name);
+            let is_standard = is_standard_attribute_for(mdo_type, &attribute.name)
+                || attribute
+                    .name_en
+                    .as_deref()
+                    .is_some_and(|name_en| is_standard_attribute_for(mdo_type, name_en));
             if !is_standard {
                 attrs.push((mdo_type, object.name.clone(), attribute.name.clone()));
             }

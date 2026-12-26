@@ -42,15 +42,226 @@ impl DeadExprFilter {
     }
 }
 
-pub(super) fn field_callee_to_edge(
-    body: &Body,
+/// Collect all `Expr::Path` root receivers of `Expr::Field` expressions inside `owner`
+/// (a method or module code) that are shadowed by a parameter, local variable, or
+/// `#Если`-compatible module `Перем` in their active compilation environment.
+/// Computed once per body so callers (highlighting, references) stay O(1) per token.
+pub fn shadowed_field_bases(
+    module_bodies: &ModuleBodies,
+    item_tree: &ItemTree,
+    owner: Option<MethodKey>,
+    module_metadata: Option<&crate::ModuleMetadata>,
+) -> FxHashSet<ExprId> {
+    use cfg_types::IdConversion;
+    let (body, method_env) = match owner {
+        Some(local_id) => match module_bodies.body(local_id) {
+            Some(body) => (body, module_bodies.method_env_scope(local_id)),
+            None => return FxHashSet::default(),
+        },
+        None => match module_bodies.module_code_result() {
+            Some(result) => (result.body(), crate::common_module_ref::EnvScope::all()),
+            None => return FxHashSet::default(),
+        },
+    };
+    let mut reads = Vec::new();
+    for (_, expr) in body.exprs_iter() {
+        let Expr::Field { base, .. } = expr else { continue };
+        let mut base = *base;
+        while let Expr::Field { base: inner, .. } = body.expr_idx(base) {
+            base = *inner;
+        }
+        if let Expr::Path(name) = body.expr_idx(base) {
+            reads.push((ExprId::from_idx(base), name));
+        }
+    }
+    if reads.is_empty() {
+        return FxHashSet::default();
+    }
+    let no_context = module_metadata
+        .is_some_and(|m| m.module_type == bsl_metadata::ModuleType::FormModule)
+        && owner.is_some_and(|lid| {
+            item_tree.method(lid).is_some_and(|m| {
+                m.annotations().iter().any(|a| {
+                    matches!(
+                        a.kind,
+                        crate::item_tree::AnnotationKind::AtServerNoContext
+                            | crate::item_tree::AnnotationKind::AtClientAtServerNoContext
+                    )
+                })
+            })
+        });
+    let (module_member_scopes, form_member_scopes) =
+        merge_implicit_member_shadows(module_bodies.module_var_scopes(), module_metadata);
+    let member_scopes = match &form_member_scopes {
+        Some(form_scopes) if !no_context => form_scopes,
+        _ => module_member_scopes.as_ref(),
+    };
+    let states = crate::common_module_ref::classify_global_reads(
+        body,
+        method_env,
+        member_scopes,
+        reads.into_iter(),
+    );
+    states
+        .into_iter()
+        .filter_map(|(expr, state)| {
+            (!matches!(state, crate::common_module_ref::GlobalReadState::LiveUnshadowed))
+                .then_some(expr)
+        })
+        .collect()
+}
+
+pub(super) struct FieldCallCtx<'a> {
+    pub(super) body: &'a Body,
+    pub(super) caller: CallerId,
+    pub(super) local_method_ids: &'a FxHashMap<NormName, MethodKey>,
+    pub(super) common_bindings: &'a crate::common_module_ref::CommonModuleBindings,
+}
+
+pub(super) struct DeferredCommonModuleCall<'a> {
+    pub(super) owner_expr: ExprId,
+    pub(super) owner_name: &'a Name,
+    pub(super) module_name: Name,
+    pub(super) method_name: Name,
+    pub(super) range: TextRange,
+    pub(super) bare_receiver: bool,
+}
+
+pub(super) fn push_field_call_edge<'a>(
+    ctx: &FieldCallCtx<'a>,
+    field_base: ExprIdx,
+    field: &Name,
+    range: TextRange,
+    call_edges: &mut Vec<CallEdge>,
+    deferred_cm_calls: &mut Vec<DeferredCommonModuleCall<'a>>,
+) {
+    match field_callee_to_edge(
+        ctx.body,
+        ctx.caller,
+        field_base,
+        field,
+        range,
+        ctx.local_method_ids,
+        ctx.common_bindings,
+    ) {
+        FieldCalleeOutcome::Edge(edge) => call_edges.push(edge),
+        FieldCalleeOutcome::DeferredCommonModule { owner_expr, owner_name, module_name } => {
+            deferred_cm_calls.push(DeferredCommonModuleCall {
+                owner_expr,
+                owner_name,
+                module_name,
+                method_name: field.clone(),
+                range,
+                bare_receiver: true,
+            });
+        }
+        FieldCalleeOutcome::Unhandled => {
+            if let Some((owner_expr, owner_name, module_name)) =
+                crate::common_module_ref::common_module_call_owner_and_target(ctx.body, field_base)
+            {
+                deferred_cm_calls.push(DeferredCommonModuleCall {
+                    owner_expr,
+                    owner_name,
+                    module_name,
+                    method_name: field.clone(),
+                    range,
+                    bare_receiver: false,
+                });
+            } else {
+                call_edges.push(CallEdge {
+                    caller: ctx.caller,
+                    target: CallTarget::DynamicMethod {
+                        method_name: field.clone(),
+                        bare_receiver: false,
+                    },
+                    kind: EdgeKind::DirectQualifiedModule,
+                    range,
+                });
+            }
+        }
+    }
+}
+
+/// Augment module-level `Перем` scopes with implicit value members of the module's
+/// owning metadata object (attributes, tabular sections, common attributes, form
+/// attributes, register fields). In 1C BSL these members shadow global common modules
+/// of the same name (`Цены.Очистить()` on a document tabular section `Цены`).
+pub(super) fn merge_implicit_member_shadows<'a>(
+    module_var_scopes: &'a VarScopeMap,
+    module_metadata: Option<&crate::ModuleMetadata>,
+) -> (std::borrow::Cow<'a, VarScopeMap>, Option<VarScopeMap>) {
+    use crate::common_module_ref::EnvScope;
+
+    let Some(meta) = module_metadata else {
+        return (std::borrow::Cow::Borrowed(module_var_scopes), None);
+    };
+    let mut module_scopes = std::borrow::Cow::Borrowed(module_var_scopes);
+    let record_into = |map: &mut FxHashMap<NormName, EnvScope>, name: &str| {
+        map.insert(NormName::intern(name), EnvScope::all());
+    };
+    let mut form_scopes: Option<FxHashMap<NormName, EnvScope>> = None;
+    match meta.module_type {
+        bsl_metadata::ModuleType::FormModule => {
+            let map = form_scopes.get_or_insert_with(|| module_scopes.as_ref().clone());
+            if meta.is_ordinary_form_module() {
+                record_into(map, "ЭлементыФормы");
+                record_into(map, "Controls");
+            } else {
+                record_into(map, "Элементы");
+                record_into(map, "Items");
+            }
+            if let Some(form) = &meta.form {
+                for attr in &form.attributes {
+                    record_into(map, &attr.name);
+                }
+            }
+        }
+        bsl_metadata::ModuleType::ObjectModule => {
+            if let Some(mdo) = &meta.mdo {
+                for_each_mdo_member_name(mdo, true, |name| {
+                    record_into(module_scopes.to_mut(), name);
+                });
+            }
+        }
+        bsl_metadata::ModuleType::ValueManagerModule => {
+            if let Some(mdo) = &meta.mdo {
+                for ca in &mdo.common_attributes {
+                    record_into(module_scopes.to_mut(), &ca.name);
+                }
+                for sep in &mdo.independent_separators {
+                    record_into(module_scopes.to_mut(), &sep.name);
+                }
+            }
+        }
+        bsl_metadata::ModuleType::RecordSetModule => {
+            record_into(module_scopes.to_mut(), "Отбор");
+            record_into(module_scopes.to_mut(), "Filter");
+            if let Some(register) = &meta.register {
+                for_each_register_member_name(register, |name| {
+                    record_into(module_scopes.to_mut(), name);
+                });
+            }
+        }
+        _ => {}
+    }
+    (module_scopes, form_scopes)
+}
+
+pub(super) enum FieldCalleeOutcome<'a> {
+    Edge(CallEdge),
+    DeferredCommonModule { owner_expr: ExprId, owner_name: &'a Name, module_name: Name },
+    Unhandled,
+}
+
+pub(super) fn field_callee_to_edge<'a>(
+    body: &'a Body,
     caller: CallerId,
     field_base: ExprIdx,
     field: &Name,
     range: TextRange,
     local_method_ids: &FxHashMap<NormName, MethodKey>,
     common_bindings: &crate::common_module_ref::CommonModuleBindings,
-) -> Option<CallEdge> {
+) -> FieldCalleeOutcome<'a> {
     match body.expr_idx(field_base) {
         Expr::Path(module_name) => {
             let module_name_lower = module_name.as_str().fold_lower();
@@ -66,12 +277,16 @@ pub(super) fn field_callee_to_edge(
                     );
                     CallTarget::ThisObjectMethod { method_name: field.clone() }
                 };
-                Some(CallEdge { caller, target, kind: EdgeKind::DirectLocal, range })
-            } else {
+                FieldCalleeOutcome::Edge(CallEdge {
+                    caller,
+                    target,
+                    kind: EdgeKind::DirectLocal,
+                    range,
+                })
+            } else if let Some(resolved_module) = common_bindings.resolve(field_base) {
                 // A receiver bound to `ОбщегоНазначения.ОбщийМодуль("Имя")` is the named
                 // common module, not the (meaningless) variable name it is held in.
-                let resolved_module = common_bindings.resolve(field_base).unwrap_or(module_name);
-                Some(CallEdge {
+                FieldCalleeOutcome::Edge(CallEdge {
                     caller,
                     target: CallTarget::QualifiedModule {
                         module_name: resolved_module.clone(),
@@ -80,12 +295,21 @@ pub(super) fn field_callee_to_edge(
                     kind: EdgeKind::DirectQualifiedModule,
                     range,
                 })
+            } else {
+                // Defer to `classify_global_reads` so a parameter, local variable, or
+                // module `Перем` that shadows a common module name emits `DynamicMethod`
+                // rather than fabricating a `QualifiedModule` edge.
+                FieldCalleeOutcome::DeferredCommonModule {
+                    owner_expr: ExprId::from_idx(field_base),
+                    owner_name: module_name,
+                    module_name: module_name.clone(),
+                }
             }
         }
         Expr::Field { base: inner_base, field: inner_field } => {
             let inner = body.expr_idx(*inner_base);
             if is_register_records(inner) {
-                return Some(CallEdge {
+                return FieldCalleeOutcome::Edge(CallEdge {
                     caller,
                     target: CallTarget::RegisterMovement { register_name: inner_field.clone() },
                     kind: EdgeKind::RegisterMovement,
@@ -93,26 +317,32 @@ pub(super) fn field_callee_to_edge(
                 });
             }
             if let Expr::Path(mdo_type_name) = inner {
-                let target =
-                    if let Some(manager_type) = ManagerType::from_name(mdo_type_name.as_str()) {
-                        CallTarget::ManagerAccess {
-                            manager_type,
-                            object_name: inner_field.clone(),
-                            method_name: Some(field.clone()),
-                            collection_name: None,
-                        }
-                    } else {
-                        CallTarget::DynamicMethod { method_name: field.clone() }
-                    };
-                Some(CallEdge { caller, target, kind: EdgeKind::DirectQualifiedModule, range })
+                let target = if let Some(manager_type) =
+                    ManagerType::from_name(mdo_type_name.as_str())
+                {
+                    CallTarget::ManagerAccess {
+                        manager_type,
+                        object_name: inner_field.clone(),
+                        method_name: Some(field.clone()),
+                        collection_name: None,
+                    }
+                } else {
+                    CallTarget::DynamicMethod { method_name: field.clone(), bare_receiver: false }
+                };
+                FieldCalleeOutcome::Edge(CallEdge {
+                    caller,
+                    target,
+                    kind: EdgeKind::DirectQualifiedModule,
+                    range,
+                })
             } else {
-                None
+                FieldCalleeOutcome::Unhandled
             }
         }
         Expr::Index { base, index } => {
             if is_register_records(body.expr_idx(*base)) {
                 if let Some(register_name) = extract_literal_register_name(body, *index) {
-                    return Some(CallEdge {
+                    return FieldCalleeOutcome::Edge(CallEdge {
                         caller,
                         target: CallTarget::RegisterMovement { register_name },
                         kind: EdgeKind::RegisterMovement,
@@ -120,9 +350,9 @@ pub(super) fn field_callee_to_edge(
                     });
                 }
             }
-            None
+            FieldCalleeOutcome::Unhandled
         }
-        _ => None,
+        _ => FieldCalleeOutcome::Unhandled,
     }
 }
 
@@ -131,7 +361,7 @@ pub(super) fn resolve_inline_common_module_calls(
     caller: CallerId,
     method_env: crate::common_module_ref::EnvScope,
     module_var_scopes: &FxHashMap<NormName, crate::common_module_ref::EnvScope>,
-    inline_cm_calls: Vec<(ExprId, &Name, Name, Name, TextRange)>,
+    inline_cm_calls: Vec<DeferredCommonModuleCall<'_>>,
     call_edges: &mut Vec<CallEdge>,
 ) {
     if inline_cm_calls.is_empty() {
@@ -141,19 +371,30 @@ pub(super) fn resolve_inline_common_module_calls(
         body,
         method_env,
         module_var_scopes,
-        inline_cm_calls.iter().map(|&(owner_expr, owner_name, ..)| (owner_expr, owner_name)),
+        inline_cm_calls.iter().map(|c| (c.owner_expr, c.owner_name)),
     );
-    for (owner_expr, _, module_name, method_name, range) in inline_cm_calls {
-        let target = match states.get(&owner_expr).copied() {
+    for call in inline_cm_calls {
+        let target = match states.get(&call.owner_expr).copied() {
             Some(crate::common_module_ref::GlobalReadState::Dead) => continue,
             Some(crate::common_module_ref::GlobalReadState::LiveShadowed) => {
-                CallTarget::DynamicMethod { method_name }
+                CallTarget::DynamicMethod {
+                    method_name: call.method_name,
+                    bare_receiver: call.bare_receiver,
+                }
             }
             Some(crate::common_module_ref::GlobalReadState::LiveUnshadowed) | None => {
-                CallTarget::QualifiedModule { module_name, method_name }
+                CallTarget::QualifiedModule {
+                    module_name: call.module_name,
+                    method_name: call.method_name,
+                }
             }
         };
-        call_edges.push(CallEdge { caller, target, kind: EdgeKind::DirectQualifiedModule, range });
+        call_edges.push(CallEdge {
+            caller,
+            target,
+            kind: EdgeKind::DirectQualifiedModule,
+            range: call.range,
+        });
     }
 }
 
