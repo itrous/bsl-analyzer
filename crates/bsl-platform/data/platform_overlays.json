@@ -426,7 +426,6 @@
     {
       "russian_name": "ПоказатьПредупреждение",
       "english_name": "ShowMessageBox",
-      "min_version": "8.3",
       "parameter_index": 0,
       "replacement_type_list": [
         "ОписаниеОповещения",
@@ -438,7 +437,6 @@
     {
       "russian_name": "ПоказатьЗначение",
       "english_name": "ShowValue",
-      "min_version": "8.3",
       "parameter_index": 0,
       "replacement_type_list": [
         "ОписаниеОповещения",
