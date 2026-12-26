@@ -7141,7 +7141,10 @@ mod rescan_hatch_consultations {
         let root = dir.path();
         crate::graph::test_support::sample_workspace(root);
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
-        let state = SharedState::workspace(root.to_path_buf()).expect("valid workspace project");
+        // Use a manual hub so post-ready disk writes do not race a live OS watcher
+        // before the metadata miss exercises the rescan hatch.
+        let state = SharedState::workspace_with_manual_hub(root.to_path_buf())
+            .expect("valid workspace project");
         state.diagnostics().ensure_loading();
         crate::diagnostics_state::test_support::wait_ready(state.diagnostics());
         let diag = state.diagnostics().clone();
