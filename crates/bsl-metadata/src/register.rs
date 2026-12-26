@@ -235,6 +235,11 @@ pub struct Register {
     /// fields the register's query tables have.
     #[serde(rename = "chartOfAccounts", default)]
     chart_of_accounts: Option<String>,
+
+    /// `ДлинаУточненияПериода` of an accounting register; `None` when the metadata does not
+    /// state it. Zero means the records carry no `УточнениеПериода`.
+    #[serde(rename = "periodAdjustmentLength", default)]
+    period_adjustment_length: Option<u32>,
 }
 
 impl Register {
@@ -403,6 +408,10 @@ impl Register {
         self.chart_of_accounts.as_deref()
     }
 
+    pub fn period_adjustment_length(&self) -> Option<u32> {
+        self.period_adjustment_length
+    }
+
     /// Overlay an extension's adopted copy of this register onto the base: merge
     /// dimensions, resources, and attributes by name (1C lets an extension add new
     /// measurements/resources/attributes to a borrowed register, or replace a
@@ -545,6 +554,9 @@ impl Register {
         if overlay.chart_of_accounts.is_some() {
             self.chart_of_accounts.clone_from(&overlay.chart_of_accounts);
         }
+        if overlay.period_adjustment_length.is_some() {
+            self.period_adjustment_length = overlay.period_adjustment_length;
+        }
         crate::common_attribute::merge_common_attribute_fields(
             &mut self.common_attributes,
             &overlay.common_attributes,
@@ -648,6 +660,7 @@ pub struct RegisterBuilder {
     enable_totals_slice_last: bool,
     correspondence: Option<bool>,
     chart_of_accounts: Option<String>,
+    period_adjustment_length: Option<u32>,
 }
 
 impl RegisterBuilder {
@@ -738,6 +751,11 @@ impl RegisterBuilder {
         self
     }
 
+    pub fn period_adjustment_length(mut self, length: Option<u32>) -> Self {
+        self.period_adjustment_length = length;
+        self
+    }
+
     pub fn build(self) -> Register {
         Register {
             read_properties: Default::default(),
@@ -758,6 +776,7 @@ impl RegisterBuilder {
             common_attributes_open: false,
             correspondence: self.correspondence,
             chart_of_accounts: self.chart_of_accounts,
+            period_adjustment_length: self.period_adjustment_length,
         }
     }
 }
@@ -893,28 +912,32 @@ mod tests {
     }
 
     #[test]
-    fn extension_overlay_takes_correspondence_and_chart_when_specified() {
+    fn extension_overlay_takes_accounting_scalars_when_specified() {
         let mut base = Register::builder()
             .name("Бухгалтерия1")
             .mdo_type(MdoType::AccountingRegister)
             .correspondence(Some(false))
             .chart_of_accounts(Some("План1".to_string()))
+            .period_adjustment_length(Some(0))
             .build();
         let overlay = Register::builder()
             .name("Бухгалтерия1")
             .mdo_type(MdoType::AccountingRegister)
             .correspondence(Some(true))
             .chart_of_accounts(Some("План2".to_string()))
+            .period_adjustment_length(Some(1))
             .build();
         base.apply_extension_overlay(&overlay);
         assert_eq!(base.correspondence(), Some(true));
         assert_eq!(base.chart_of_accounts(), Some("План2"));
+        assert_eq!(base.period_adjustment_length(), Some(1));
 
         let silent =
             Register::builder().name("Бухгалтерия1").mdo_type(MdoType::AccountingRegister).build();
         base.apply_extension_overlay(&silent);
         assert_eq!(base.correspondence(), Some(true), "an omitted scalar stays with the base");
         assert_eq!(base.chart_of_accounts(), Some("План2"));
+        assert_eq!(base.period_adjustment_length(), Some(1));
     }
 
     #[test]

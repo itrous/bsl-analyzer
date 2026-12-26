@@ -280,6 +280,14 @@ impl LoweringContext<'_> {
                 fields.push(FieldDef::standard("НомерСтроки", "LineNumber", SdblType::number()));
                 fields.push(FieldDef::standard("Активность", "Active", SdblType::Boolean));
                 fields.push(FieldDef::standard("МоментВремени", "PointInTime", SdblType::DateTime));
+                let adjustment_length = register.period_adjustment_length();
+                if matches!(adjustment_length, Some(1..)) {
+                    fields.push(FieldDef::standard(
+                        "УточнениеПериода",
+                        "PeriodAdjustment",
+                        SdblType::number(),
+                    ));
+                }
                 if has_corr {
                     for (ru, en) in [("СчетДт", "AccountDr"), ("СчетКт", "AccountCr")] {
                         fields.push(standard(ru, en, account_ty.clone(), corr_provisional));
@@ -306,6 +314,38 @@ impl LoweringContext<'_> {
                     member.sided(sides(correspondence, member.balance), &mut table_resources);
                 }
                 fields.extend(attributes.iter().cloned());
+                if adjustment_length.is_none() {
+                    let has = |name: &str| {
+                        fields.iter().chain(&table_resources).any(|f| f.matches_name(name))
+                    };
+                    match (has("УточнениеПериода"), has("PeriodAdjustment")) {
+                        (false, false) => fields.push(standard(
+                            "УточнениеПериода",
+                            "PeriodAdjustment",
+                            SdblType::number(),
+                            true,
+                        )),
+                        (false, true) => fields.push(FieldDef {
+                            provisional: true,
+                            ..FieldDef::new_with_names(
+                                "УточнениеПериода".to_string(),
+                                None,
+                                SdblType::number(),
+                                true,
+                            )
+                        }),
+                        (true, false) => fields.push(FieldDef {
+                            provisional: true,
+                            ..FieldDef::new_with_names(
+                                "PeriodAdjustment".to_string(),
+                                None,
+                                SdblType::number(),
+                                true,
+                            )
+                        }),
+                        (true, true) => {}
+                    }
+                }
 
                 // The records table joins the ext-dimension values in; whether the main table
                 // offers them too is not settled by the reference, so there they stay

@@ -2685,10 +2685,19 @@ mod tests {
             }
         )));
         let mut missing = snapshot;
-        missing.files.pop();
+        let removed = missing.files.pop().unwrap();
         let plan =
             prepare_metadata_rename_plan(&db, BASE, &target(), "Heading", &missing, 64).unwrap();
-        assert!(plan.problems.contains(&MetadataPlanProblem::UnindexedSource));
+        let unindexed: Vec<_> = plan
+            .problems
+            .iter()
+            .filter_map(|problem| match problem {
+                MetadataPlanProblem::UnindexedSource(path) => Some(path),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(unindexed.len(), 1, "{:?}", plan.problems);
+        assert!(unindexed[0].ends_with(&removed.relative_path), "{unindexed:?}");
         let original = db.file_text(DECLARATION);
         db.set_file_text(
             DECLARATION,
@@ -2707,6 +2716,30 @@ mod tests {
                 reason: bsl_metadata::rename_xml::XmlReferenceProblem::UnknownReferenceContract
             }
         )));
+    }
+
+    #[test]
+    fn metadata_xml_plan_refuses_missing_resident_files_when_max_files_is_zero() {
+        use crate::metadata_rename_plan::*;
+        let mut db = database("", "", "<ObjectBelonging>Own</ObjectBelonging>", "");
+        db.set_source_root(BSL_SOURCE_ROOT, SourceRoot::new_local(FileSet::new()));
+        let mut snapshot = plan_snapshot(&db);
+        snapshot.files.clear();
+        snapshot.directories.retain(|dir| dir.relative_path.as_os_str().is_empty());
+        for dir in &mut snapshot.directories {
+            dir.entries.clear();
+        }
+        let plan =
+            prepare_metadata_rename_plan(&db, DECLARATION, &target(), "Heading", &snapshot, 0)
+                .unwrap();
+        assert!(!plan.can_apply(), "{:?}", plan.problems);
+        assert!(
+            plan.problems
+                .iter()
+                .any(|problem| matches!(problem, MetadataPlanProblem::UnindexedSource(_))),
+            "{:?}",
+            plan.problems
+        );
     }
 
     #[test]

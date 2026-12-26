@@ -75,15 +75,19 @@ pub fn prepare_metadata_rename_plan(
     );
     let mut prepared_ids = Vec::new();
     for source_root in [BSL_SOURCE_ROOT, METADATA_SOURCE_ROOT] {
-        if let Some(input) = db.try_source_root_input(source_root) {
-            prepared_ids.extend(input.root(db).iter());
-        }
-    }
-    if prepared_ids
-        .iter()
-        .any(|file_id| !snapshot.files.iter().any(|file| file.file_id == Some(*file_id)))
-    {
-        plan.problems.push(MetadataPlanProblem::UnindexedSource);
+        let Some(input) = db.try_source_root_input(source_root) else { continue };
+        let resident_root = input.root(db);
+        let missing = resident_root
+            .iter()
+            .filter(|file_id| !snapshot.files.iter().any(|file| file.file_id == Some(*file_id)))
+            .take(max_files.max(1));
+        plan.problems.extend(missing.map(|file_id| {
+            let path = resident_root.file_set().path_for_file(&file_id);
+            MetadataPlanProblem::UnindexedSource(
+                path.map(|path| path.as_path().to_path_buf()).unwrap_or_default(),
+            )
+        }));
+        prepared_ids.extend(resident_root.iter());
     }
     let owner_path = MetadataSymbolPath {
         owner_kind: plan.path.owner_kind,
@@ -113,11 +117,13 @@ pub fn prepare_metadata_rename_plan(
         ) {
             continue;
         }
-        let Some(file_id) = file.file_id.filter(|id| prepared_ids.contains(id)) else {
-            plan.problems.push(MetadataPlanProblem::UnindexedSource);
+        let Some(root) = snapshot.roots.iter().find(|root| root.id == file.root_id) else {
             continue;
         };
-        let Some(root) = snapshot.roots.iter().find(|root| root.id == file.root_id) else {
+        let Some(file_id) = file.file_id.filter(|id| prepared_ids.contains(id)) else {
+            plan.problems.push(MetadataPlanProblem::UnindexedSource(
+                root.source_path.join(&file.relative_path),
+            ));
             continue;
         };
         let context = db.metadata_symbol_roots_for_file(file_id, plan.path.owner_kind);

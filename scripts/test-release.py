@@ -33,7 +33,9 @@ for index, match in enumerate(job_starts):
     end = job_starts[index + 1].start() if index + 1 < len(job_starts) else len(jobs_text)
     jobs[match.group(1)] = jobs_text[match.start():end]
 
-assert set(jobs) == {"prepare", "build", "verify-linux-compat", "release"}, list(jobs)
+assert set(jobs) == {"prepare", "build", "verify-linux-compat", "scan", "release"}, list(jobs)
+# The scan lives in a reusable workflow, so its job has no steps of its own.
+scan = jobs.pop("scan")
 assert workflow.count("strategy:") == 1, "expected one build matrix"
 assert "always()" not in workflow, "publication must not use always()"
 
@@ -260,8 +262,19 @@ assert "defaults:" not in workflow, "workflow defaults must not override the she
 assert not re.search(r"^        shell:", smoke, re.MULTILINE), \
     "Run on Debian 12 must keep the Actions default shell with errexit"
 
+# The scan compares the built Linux binary with the previous release. A stable tag stops on
+# any answer that used to work; a nightly stops only when the server crashes.
+assert re.search(r"^    needs: build$", scan, re.MULTILINE)
+assert re.search(r"^    uses: \./\.github/workflows/release-scan\.yml$", scan, re.MULTILINE)
+assert "artifact: binaries-linux-amd64" in scan
+assert "strict: ${{ github.event_name == 'push' }}" in scan
+assert not re.search(r"^    if:", scan, re.MULTILINE), "the scan must run for every build"
+scan_workflow = (root / ".github/workflows/release-scan.yml").read_text(encoding="utf-8")
+assert "continue-on-error" not in scan_workflow, "no gate may ignore failures"
+assert re.search(r"^permissions:\n  contents: read$", scan_workflow, re.MULTILINE)
+
 release = jobs["release"]
-assert re.search(r"^    needs: \[build, verify-linux-compat\]$", release, re.MULTILINE)
+assert re.search(r"^    needs: \[build, verify-linux-compat, scan\]$", release, re.MULTILINE)
 for permission in ("contents: write", "id-token: write", "attestations: write"):
     assert permission in release
 
@@ -356,6 +369,7 @@ assert len(release_downloads) == 1, "release must download all matrix artifacts"
 release_download = release_downloads[0]
 assert "path: artifacts" in release_download and "merge-multiple: true" in release_download
 assert "name:" not in release_download
+assert "pattern: binaries-*" in release_download, "the scan map must not become a release file"
 assert verify_steps.index(smoke_downloads[0]) < verify_steps.index(smoke)
 assert release_steps.index(release_download) < release_steps.index(checksums)
 for step in uploads + smoke_downloads + release_downloads:
