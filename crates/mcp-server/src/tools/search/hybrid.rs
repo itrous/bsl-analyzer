@@ -1,16 +1,20 @@
-use super::lexical::{lexical_code_hits, DottedMethodQuery};
+use super::lexical::{lexical_code_hits, DottedMethodQuery, BASELINE_UNAVAILABLE};
 use super::render::{
     code_hit_blocks, failure_hits_response, format_code_hits, hits_response, no_hits_response,
     not_ready_with_failure, Envelope, WorkspaceFacts,
 };
 use super::semantic::semantic_code_hits;
 use super::status::search_not_ready;
-use super::types::{CodeHits, SearchFailure, SemanticUnavailable, HYBRID_FETCH_MULTIPLIER};
+use super::types::{
+    CodeHits, IndexRefusal, SearchFailure, SemanticUnavailable, HYBRID_FETCH_MULTIPLIER,
+    INDEX_BUILDING,
+};
 use crate::baseline::{ConfiguredBaselineStatus, ExternalBaselineService};
 use crate::state::{SemanticRuntimeStatus, WorkspaceSearchMode};
 use bsl_search::{fuse_smart, EmbeddingFailure, FusedHit, IndexProgress};
 use rmcp::model::CallToolResult;
 use rmcp::ErrorData as McpError;
+use serde_json::json;
 use std::fmt::Write;
 use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
@@ -64,6 +68,7 @@ pub fn hybrid_code(
         limit,
         max_output_tokens,
         WorkspaceFacts::default(),
+        None,
     )
     .map_err(|failure| match failure {
         SearchFailure::Error(error) => error,
@@ -85,6 +90,7 @@ pub fn hybrid_code_cancellable(
     limit: usize,
     max_output_tokens: usize,
     watch: WorkspaceFacts,
+    refusal: Option<IndexRefusal>,
 ) -> Result<CallToolResult, SearchFailure> {
     let mut failure = overlay_failure.or_else(|| semantic_runtime.lock().ok()?.embedding_failure());
     // Over-fetch each modality so a hit ranked just outside `limit` in one but boosted by the
@@ -112,14 +118,22 @@ pub fn hybrid_code_cancellable(
             ));
         }
         // Lexical search is always available, so it never reports a semantic shortfall; treat
-        // it defensively as "still building".
-        CodeHits::Unavailable(_) => {
+        // it defensively as an empty slot.
+        CodeHits::NoIndex | CodeHits::Unavailable(_) => {
+            let detail = match refusal {
+                None => INDEX_BUILDING,
+                // The baseline serves without a local index, so here waiting is still worth it.
+                Some(_) if external_baseline.is_some() => BASELINE_UNAVAILABLE,
+                Some(refusal) => {
+                    let mut data = json!({"reasonCode": refusal.reason_code});
+                    if let Some(failure) = failure {
+                        data["semantic_failure"] = json!(failure);
+                    }
+                    return Err(McpError::internal_error(refusal.message, Some(data)).into());
+                }
+            };
             return Ok(not_ready_with_failure(
-                search_not_ready(
-                    "Search index is being built, please try again in a moment.",
-                    index_progress,
-                    "search_code",
-                ),
+                search_not_ready(detail, index_progress, "search_code"),
                 failure,
             ));
         }
@@ -157,6 +171,10 @@ pub fn hybrid_code_cancellable(
             // them to one generic note.
             CodeHits::Pending(message) => {
                 (fuse_smart(&lex_hits, &[], query, limit), Vec::new(), Some(message))
+            }
+            CodeHits::NoIndex => {
+                let note = refusal.map_or_else(|| INDEX_BUILDING.to_owned(), |r| r.message);
+                (fuse_smart(&lex_hits, &[], query, limit), Vec::new(), Some(note))
             }
             CodeHits::Unavailable(reason) => {
                 failure = failure.or(reason.embedding_failure());

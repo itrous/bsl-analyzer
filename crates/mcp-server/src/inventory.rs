@@ -896,10 +896,12 @@ fn the_gate_window_never_splits_a_character() {
 #[test]
 fn the_reason_codes_clients_see_are_the_frozen_set() {
     // Exactly the set reachable at the base of this delta, verified against it file by file.
-    const FROZEN: [&str; 6] = [
+    const FROZEN: [&str; 8] = [
         "baseline_required",
         "baseline_unavailable",
+        "cache_unavailable",
         "expired_branch",
+        "native_failure",
         "project_config_error",
         "worker_gone",
         "worker_spawn_failed",

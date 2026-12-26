@@ -2017,6 +2017,7 @@ impl McpServer {
                 self.state.request_overlay_refresh();
                 let retry_progress = index_progress.clone();
                 let watch = self.state.search_watch();
+                let refusal = self.state.search_refusal();
                 let outcome = tools::search::search_call(ct, move |cancel| {
                     tools::search::hybrid_code_cancellable(
                         &engine,
@@ -2031,6 +2032,7 @@ impl McpServer {
                         limit,
                         max_output_tokens,
                         watch,
+                        refusal,
                     )
                 })
                 .await;
@@ -5141,6 +5143,28 @@ mod graph_supersession_contract {
         assert_eq!(body["state"], "failed");
         assert!(body["error"].as_str().unwrap_or_default().contains("graph busy"), "{body}");
         assert!(!cache.graph_db_path().exists(), "the graph file was neither opened nor built");
+
+        // The search index lives in the same directory and is refused in the same words.
+        let refused_search = server
+            .workspace_search(
+                Parameters(
+                    serde_json::from_value(
+                        serde_json::json!({"action": "search_code", "query": "x"}),
+                    )
+                    .unwrap(),
+                ),
+                token(),
+            )
+            .await
+            .expect_err("a search whose index this process may not build is refused");
+        let data = refused_search.data.expect("the refusal is machine-readable");
+        assert_eq!(data["reasonCode"], "cache_unavailable");
+        assert!(data.get("retry_after_ms").is_none(), "{data}");
+        assert_eq!(
+            refused_search.message,
+            refused.message.replacen("graph", "search index", 1),
+            "one refusal, worded for each"
+        );
         server.shutdown();
     }
 

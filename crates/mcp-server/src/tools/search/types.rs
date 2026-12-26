@@ -298,10 +298,44 @@ pub(super) enum CodeHits {
         /// as the hits, when the answer came from the engine at all.
         overlay: Option<(usize, usize)>,
     },
+    /// No engine is published. The slot looks the same while an index is being built and after
+    /// a build that gave up, so whether to wait is for [`IndexRefusal`] to say.
+    NoIndex,
     /// The index/overlay is still warming or building — no hits yet, emit `message`.
     Pending(String),
     /// The semantic modality cannot serve this request; `hybrid_code` degrades to lexical.
     Unavailable(SemanticUnavailable),
+}
+
+/// What an empty engine slot is answered with while an index is on its way.
+pub(super) const INDEX_BUILDING: &str =
+    "Search index is being built, please try again in a moment.";
+
+/// Why this process will publish no workspace index, so waiting for one is futile.
+#[derive(Debug)]
+pub(crate) struct IndexRefusal {
+    /// The `reasonCode` of the answer: `native_failure`, as `indexing` names it, or
+    /// `cache_unavailable`.
+    pub(crate) reason_code: &'static str,
+    pub(crate) message: String,
+}
+
+impl IndexRefusal {
+    /// The cache directory is not this process's to use.
+    pub(crate) fn cache(message: String) -> Self {
+        Self { reason_code: "cache_unavailable", message }
+    }
+
+    /// The initialization ended without an index, and nothing starts it again.
+    pub(crate) fn failed(failure: impl std::fmt::Display) -> Self {
+        Self {
+            reason_code: "native_failure",
+            message: format!(
+                "workspace search initialization failed: {failure}; this process will not try \
+                 again, so waiting will not help"
+            ),
+        }
+    }
 }
 
 /// Why semantic search could not serve a request — carried so `hybrid_code` can name the

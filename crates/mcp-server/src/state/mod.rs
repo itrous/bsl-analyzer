@@ -924,6 +924,32 @@ impl SharedState {
         self.workspace_search_initializing.load(Ordering::Relaxed)
     }
 
+    /// Why this process will publish no workspace index, once that is settled; `None` while one
+    /// is being built or already serves.
+    ///
+    /// Read BEFORE the engine slot. The boot lowers its flag only after the slot has its final
+    /// content, so a slot found empty after a refusal is the slot the refusal speaks of.
+    pub(crate) fn search_refusal(&self) -> Option<crate::tools::search::IndexRefusal> {
+        use crate::tools::search::IndexRefusal;
+        // Ahead of the flag: a boot that meets a foreign owner waits for it to leave, and
+        // nothing says when it will.
+        if let Some(message) = self.graph.cache_refusal("search index") {
+            return Some(IndexRefusal::cache(message));
+        }
+        if self.search_initializing() {
+            return None;
+        }
+        match &*self.semantic_runtime.lock().ok()? {
+            SemanticRuntimeStatus::Failed(error) => Some(IndexRefusal::failed(error)),
+            SemanticRuntimeStatus::EmbeddingFailed(failure) => Some(IndexRefusal::failed(failure)),
+            _ => self.workspace_lease.is_superseded().then(|| {
+                let message = "another daemon generation superseded this search index; reconnect \
+                               to use the current cache";
+                IndexRefusal::cache(message.to_owned())
+            }),
+        }
+    }
+
     /// Hold the boot's initialization flag up, for a test that must stand in the window between
     /// "the engine slot is empty" and "the boot's thread has gone". That window is real but not
     /// constructible: the thread lowers the flag as it leaves, so a test that built a state and

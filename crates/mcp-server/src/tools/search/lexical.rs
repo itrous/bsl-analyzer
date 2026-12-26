@@ -18,6 +18,10 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
+/// The shared baseline did not answer; it may the next time, whatever became of the local index.
+pub(super) const BASELINE_UNAVAILABLE: &str =
+    "Baseline lexical serving is temporarily unavailable; please retry shortly.";
+
 #[allow(
     clippy::too_many_arguments,
     reason = "the lexical modality takes the tool-dispatch inputs plus the request's cancellation; a one-use context struct would only rename them"
@@ -117,11 +121,7 @@ pub(super) fn lexical_code_hits(
                             workspace_search_mode,
                             WorkspaceSearchMode::PostgresRemoteOverlay
                         ) {
-                            return Ok(CodeHits::Pending(
-                                "Baseline lexical serving is temporarily unavailable; \
-                                 please retry shortly."
-                                    .to_owned(),
-                            ));
+                            return Ok(CodeHits::Pending(BASELINE_UNAVAILABLE.to_owned()));
                         }
                         let fallback_start = std::time::Instant::now();
                         let mut hits =
@@ -144,18 +144,12 @@ pub(super) fn lexical_code_hits(
                     return Err(external_baseline_mcp_error(&error).into());
                 }
                 DirectResult::Cancelled => return Err(SearchFailure::Cancelled),
-                DirectResult::Unavailable => {
-                    return Ok(CodeHits::Pending(
-                        "Search index is being built, please try again in a moment.".to_owned(),
-                    ));
-                }
+                DirectResult::Unavailable => return Ok(CodeHits::NoIndex),
             },
         }
     } else {
         let Some(engine) = guard.as_ref() else {
-            return Ok(CodeHits::Pending(
-                "Search index is being built, please try again in a moment.".to_owned(),
-            ));
+            return Ok(CodeHits::NoIndex);
         };
         let mut hits = engine
             .text_search_read_only(query, limit, Some("code"))
@@ -810,6 +804,63 @@ mod postgres_lexical_first_tests {
         })
     }
 
+    /// With a shared baseline an empty engine slot is not the end of the search: the baseline
+    /// serves without it, and a refusal of the local index only explains what is missing.
+    #[test]
+    fn a_refused_local_index_leaves_the_baseline_serving() {
+        use crate::tools::search::hybrid::hybrid_code_cancellable;
+        use crate::tools::search::types::IndexRefusal;
+        use crate::tools::search::WorkspaceFacts;
+
+        let silent = ExternalBaselineService::with_worker_for_test(|kind| {
+            if let BaselineRequestKind::ResolveSnapshot { reply } = kind {
+                let _ = reply.send(Ok(None));
+            }
+            std::ops::ControlFlow::Continue(())
+        });
+        let configured = crate::baseline::ConfiguredBaselineStatus {
+            backend: "sqlite",
+            selection: "workspace".to_owned(),
+            issue: None,
+            support: None,
+        };
+        let ask = |service: &std::sync::Arc<ExternalBaselineService>, refused: bool| {
+            hybrid_code_cancellable(
+                &crate::state::shared_engine(None),
+                &CancellationToken::new(),
+                &std::sync::Arc::new(std::sync::Mutex::new(
+                    crate::state::SemanticRuntimeStatus::Failed("boot".to_owned()),
+                )),
+                None,
+                WorkspaceSearchMode::PostgresRemoteOverlay,
+                Some(&configured),
+                Some(std::sync::Arc::clone(service)),
+                &bsl_search::IndexProgress::new(),
+                "Процедура",
+                10,
+                usize::MAX,
+                WorkspaceFacts::default(),
+                refused.then(|| IndexRefusal {
+                    reason_code: "native_failure",
+                    message: "the local index is refused".to_owned(),
+                }),
+            )
+            .expect("a baseline that may answer the next time is worth a retry")
+            .structured_content
+            .unwrap()
+        };
+
+        let building = ask(&silent, false);
+        assert_eq!(building["detail"], crate::tools::search::types::INDEX_BUILDING);
+        let refused = ask(&silent, true);
+        assert_eq!(refused["detail"], super::BASELINE_UNAVAILABLE);
+        assert!(refused["retry_after_ms"].is_u64(), "{refused}");
+
+        let served = ask(&stale_baseline(), true);
+        assert!(served["total"].as_u64().unwrap() > 0, "{served}");
+        assert_eq!(served["degraded"], "the local index is refused", "not a build in progress");
+    }
+
     /// The card's acceptance fixture, through the production init and the real lexical dispatch:
     /// with no embedder at all, an added, a changed and a deleted local `.bsl` are visible in
     /// `search_code` after the startup Phase A, the stale baseline rows are hidden, and an
@@ -1025,6 +1076,7 @@ mod postgres_lexical_first_tests {
                 20,
                 usize::MAX,
                 WorkspaceFacts::default(),
+                None,
             );
             let _ = answer_tx.send(answer);
         });
