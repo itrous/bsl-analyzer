@@ -38,6 +38,11 @@ A value of a system enumeration carries no execution contexts of its own: it is
 available wherever its enumeration is, as in the platform help. The EDT model
 lists environments on every value and leaves some of them out.
 
+`min_version` follows the Russian name: an element EDT renamed in English only
+keeps the version it first appeared in, and 8.3.8, the oldest jar, stands for
+every earlier release. With `--verify-against` the extractor refuses an element
+dated later than in the previous facts.
+
 Because EDT model jars contain zero descriptive prose, `description`,
 `param_descriptions`, `examples`, `notes`, `see_also` and `keywords` never
 enter the pipeline. The file describes platform 8.5.1 (12.3 MB; 2 526 types,

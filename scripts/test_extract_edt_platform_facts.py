@@ -1,0 +1,193 @@
+"""Contract checks of the EDT facts extractor on authored archives."""
+
+import contextlib
+import importlib.util
+import io
+import json
+from pathlib import Path
+import tempfile
+import unittest
+import zipfile
+
+SCRIPT = Path(__file__).with_name("extract-edt-platform-facts.py")
+SPEC = importlib.util.spec_from_file_location("extract_edt_platform_facts", SCRIPT)
+extractor = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(extractor)
+
+ENVIRONMENTS = 'environments="[SERVER]"'
+
+
+def member(tag, en, ru):
+    return f'<{tag} name="{en}" nameRu="{ru}" {ENVIRONMENTS}/>'
+
+
+def constructor(*names):
+    params = "".join(f'<params name="{name}" nameRu="{name}"/>' for name in names)
+    return f'<ctors minParams="0">{params}</ctors>'
+
+
+def platform_type(en, ru, members="", constructors=""):
+    return en, (
+        f'<Type name="{en}" nameRu="{ru}" {ENVIRONMENTS}>'
+        f"<contextDef>{members}</contextDef>{constructors}</Type>"
+    )
+
+
+class DatesOfRenamedElements(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+
+    def facts(self, *versions, global_context=None):
+        jars = []
+        for version, types in versions:
+            path = self.root / f"com._1c.g5.v8.dt.platform_v{version}_1.jar"
+            with zipfile.ZipFile(path, "w") as archive:
+                for stem, xml in types:
+                    archive.writestr(f"resources/v{version}/types/{stem}.type", xml)
+                if global_context:
+                    archive.writestr(
+                        f"resources/v{version}/GlobalContext.type",
+                        f"<Context>{global_context[version]}</Context>",
+                    )
+            jars.append((extractor.parse_version(path), path))
+        return extractor.merge_versions(jars, {})
+
+    def date(self, facts, section, **wanted):
+        found = [
+            record["min_version"]
+            for record in facts[section]
+            if all(record[key] == value for key, value in wanted.items())
+        ]
+        self.assertEqual(len(found), 1, f"{section} {wanted}: {found}")
+        return found[0]
+
+    def test_a_member_renamed_in_english_keeps_its_first_version(self):
+        facts = self.facts(
+            ("8.3.8", [platform_type("File", "Файл", member("methods", "Exist", "Существует"))]),
+            (
+                "8.3.27",
+                [
+                    platform_type(
+                        "File",
+                        "Файл",
+                        member("methods", "Exists", "Существует")
+                        + member("methods", "ExistsAsync", "СуществуетАсинх"),
+                    )
+                ],
+            ),
+        )
+        self.assertEqual(self.date(facts, "methods", name="Существует"), "8.3.8")
+        self.assertEqual(self.date(facts, "methods", name="СуществуетАсинх"), "8.3.27")
+
+    def test_the_former_name_of_the_callback_type_dates_it_and_is_not_written(self):
+        def callback(en):
+            return platform_type(
+                en,
+                "ОписаниеОповещения",
+                member("properties", "Module", "Модуль"),
+                constructor("ИмяПроцедуры", "Модуль"),
+            )
+
+        facts = self.facts(
+            ("8.3.8", [callback("NotifyDescription")]),
+            ("8.3.22", [callback("NotifyDescription"), callback("CallbackDescription")]),
+            ("8.3.27", [callback("NotifyDescription"), callback("CallbackDescription")]),
+        )
+        self.assertEqual([t["english_name"] for t in facts["types"]], ["CallbackDescription"])
+        for section in ("types", "properties", "constructors"):
+            self.assertEqual([r["min_version"] for r in facts[section]], ["8.3.8"], section)
+
+    def test_a_type_renamed_in_russian_too_is_a_new_type(self):
+        title = member("properties", "Title", "Заголовок")
+        facts = self.facts(
+            ("8.3.8", [platform_type("ManagedForm", "УправляемаяФорма", title)]),
+            ("8.3.27", [platform_type("ClientForm", "ФормаКлиента", title)]),
+        )
+        self.assertEqual(self.date(facts, "types", english_name="ClientForm"), "8.3.27")
+        self.assertEqual(self.date(facts, "properties", type_name="ClientForm"), "8.3.27")
+
+    def test_two_types_of_one_russian_name_do_not_share_dates(self):
+        find = member("methods", "Find", "Найти")
+        facts = self.facts(
+            (
+                "8.3.8",
+                [
+                    platform_type("Controls", "ЭлементыФормы", find),
+                    platform_type("FormItems", "ЭлементыФормы"),
+                ],
+            ),
+            (
+                "8.3.27",
+                [
+                    platform_type("Controls", "ЭлементыФормы", find),
+                    platform_type("FormItems", "ЭлементыФормы", find),
+                ],
+            ),
+        )
+        self.assertEqual(self.date(facts, "methods", type_name="Controls"), "8.3.8")
+        self.assertEqual(self.date(facts, "methods", type_name="FormItems"), "8.3.27")
+
+    def test_a_constructor_that_gained_parameters_keeps_its_first_version(self):
+        facts = self.facts(
+            ("8.3.8", [platform_type("Secure", "Защита", constructors=constructor("Клиент"))]),
+            (
+                "8.3.27",
+                [platform_type("Secure", "Защита", constructors=constructor("Клиент", "Проверка"))],
+            ),
+        )
+        self.assertEqual(self.date(facts, "constructors", type_name="Secure"), "8.3.8")
+
+    def test_a_constructor_added_beside_another_is_new(self):
+        old = constructor("Имя")
+        facts = self.facts(
+            ("8.3.8", [platform_type("Key", "Ключ", constructors=old)]),
+            (
+                "8.3.27",
+                [platform_type("Key", "Ключ", constructors=old + constructor("Имя", "Вид"))],
+            ),
+        )
+        dates = {len(c["parameters"]): c["min_version"] for c in facts["constructors"]}
+        self.assertEqual(dates, {1: "8.3.8", 2: "8.3.27"})
+
+    def test_a_global_property_renamed_in_english_keeps_its_first_version(self):
+        facts = self.facts(
+            ("8.3.8", []),
+            ("8.3.27", []),
+            global_context={
+                "8.3.8": member("properties", "Old", "Свойство"),
+                "8.3.27": member("properties", "New", "Свойство"),
+            },
+        )
+        self.assertEqual(self.date(facts, "properties", english_name="New"), "8.3.8")
+
+    def test_the_gate_refuses_an_element_that_became_newer(self):
+        facts = self.facts(
+            ("8.3.8", [platform_type("File", "Файл")]),
+            (
+                "8.3.27",
+                [platform_type("File", "Файл", member("methods", "Exists", "Существует"))],
+            ),
+        )
+        overlays = self.root / "overlays.json"
+        overlays.write_text("{}", encoding="utf-8")
+
+        def verify(date_of_method, date_of_type="8.0"):
+            previous = json.loads(json.dumps(facts))
+            previous["types"][0]["min_version"] = date_of_type
+            previous["methods"][0]["min_version"] = date_of_method
+            path = self.root / "previous.json"
+            path.write_text(json.dumps(previous, ensure_ascii=False), encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()):
+                extractor.verify_equivalence(facts, path, overlays)
+
+        # A date before the oldest archive cannot be reproduced and is no failure.
+        verify("8.3.27")
+        with self.assertRaises(SystemExit) as failure:
+            verify("8.3.18")
+        self.assertIn("methods: Файл.Существует moved from 8.3.18 to 8.3.27", str(failure.exception))
+
+
+if __name__ == "__main__":
+    unittest.main()
