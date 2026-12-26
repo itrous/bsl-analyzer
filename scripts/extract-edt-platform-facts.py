@@ -25,9 +25,10 @@ from typing import Any
 VERSION_RE = re.compile(r"com\._1c\.g5\.v8\.dt\.platform_v(\d+)\.(\d+)\.(\d+)(?:_|\.jar)")
 TYPE_REF_RE = re.compile(r"/types/([^/#]+)\.type")
 
-# Former English names of a type that EDT ships next to the current one. Their
-# records only date the current type and never reach the output.
+# Former English names that EDT keeps next to the current one. Their records only
+# date the current element and never reach the output.
 FORMER_TYPE_NAMES = {"NotifyDescription"}
+FORMER_PROPERTY_KEYS = {("FileDialog", "checkfileexist")}
 CALLBACK_TYPE_NAMES = {"CallbackDescription", *FORMER_TYPE_NAMES}
 
 
@@ -443,10 +444,6 @@ def load_jar_version(
                 or en == "StandardAttributeDescriptions"
             ):
                 continue
-            # EDT keeps legacy English spelling `CheckFileExist` alongside
-            # `CheckFileExistence` for the same Russian property.
-            if en == "FileDialog" and pen == "CheckFileExist":
-                continue
             parsed = parse_property(p, stem_to_ru)
             # An enumeration value is available wherever its enumeration is: neither
             # 1C:Enterprise nor HBK narrows it, while EDT omits environments on some values.
@@ -557,13 +554,18 @@ def type_identities(models: list[tuple[str, dict[str, Any]]]) -> dict[str, str]:
 
     It is the Russian name, except where one version gives it to two types
     (`ЭлементыФормы` is both `Controls` and `FormItems`): those stay apart.
+
+    Once a type is renamed, EDT leaves the Russian name of the former one empty
+    (`NotifyDescription` since 8.3.22), and the record repeats the English name
+    instead. That says nothing about the type, so the known name stays.
     """
     russian: dict[str, str] = {}
     shared: set[str] = set()
     for _, model in models:
         holders: dict[str, str] = {}
         for en, rec in model["types"].items():
-            russian[en] = rec["name"]
+            if rec["name"] != en or en not in russian:
+                russian[en] = rec["name"]
             if en not in FORMER_TYPE_NAMES and holders.setdefault(rec["name"], en) != en:
                 shared.add(rec["name"])
     return {en: en if ru in shared else ru for en, ru in russian.items()}
@@ -582,7 +584,8 @@ def introduced_versions(
 
     A constructor has no name of its own: it is dated by its type and parameter
     names. One that replaces a shorter list by appending parameters is the same
-    constructor and keeps the date of the list it replaced.
+    constructor and keeps the date of the list it replaced. A list that only the
+    former name of the type still has counts as replaced.
     """
     identity = type_identities(models)
     by_name: dict[Any, str] = {}
@@ -590,15 +593,18 @@ def introduced_versions(
     previous: dict[str, set[tuple[str, ...]]] = {}
     for vs, model in models:
         current: dict[str, set[tuple[str, ...]]] = {}
+        kept: dict[str, set[tuple[str, ...]]] = {}
         names: dict[Any, tuple[str, Any]] = {}
         for key, rec in model[section].items():
             if section == "types":
                 names[key] = (identity[key], None)
                 continue
-            owner = rec.get("type_name", "")
-            owner = identity.get(owner, owner)
+            owner_en = rec.get("type_name", "")
+            owner = identity.get(owner_en, owner_en)
             if section == "constructors":
                 current.setdefault(owner, set()).add(key[1])
+                if owner_en not in FORMER_TYPE_NAMES:
+                    kept.setdefault(owner, set()).add(key[1])
                 names[key] = (owner, key[1])
             else:
                 names[key] = (owner, rec["name"].lower())
@@ -606,7 +612,7 @@ def introduced_versions(
             if name not in by_name:
                 extended = [
                     by_name[name[0], old]
-                    for old in previous.get(name[0], set()) - current.get(name[0], set())
+                    for old in previous.get(name[0], set()) - kept.get(name[0], set())
                     if name[1][: len(old)] == old
                 ]
                 by_name[name] = min(extended, key=version_tuple, default=vs)
@@ -646,7 +652,8 @@ def merge_versions(
                 latest_rec[k] = rec
         out: list[dict[str, Any]] = []
         for k in sorted(latest_rec.keys(), key=lambda x: str(x).lower()):
-            if latest_rec[k].get("type_name", k) in FORMER_TYPE_NAMES:
+            former_type = latest_rec[k].get("type_name", k) in FORMER_TYPE_NAMES
+            if former_type or (section == "properties" and k in FORMER_PROPERTY_KEYS):
                 continue
             ls = last_seen[k]
             keep_ordinary = (

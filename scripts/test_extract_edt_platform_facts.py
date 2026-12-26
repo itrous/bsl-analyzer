@@ -82,22 +82,46 @@ class DatesOfRenamedElements(unittest.TestCase):
         self.assertEqual(self.date(facts, "methods", name="СуществуетАсинх"), "8.3.27")
 
     def test_the_former_name_of_the_callback_type_dates_it_and_is_not_written(self):
-        def callback(en):
+        def callback(en, ru="ОписаниеОповещения", *added):
             return platform_type(
                 en,
-                "ОписаниеОповещения",
+                ru,
                 member("properties", "Module", "Модуль"),
-                constructor("ИмяПроцедуры", "Модуль"),
+                constructor("ИмяПроцедуры", "Модуль", *added),
             )
 
+        # Since the rename the former type has no Russian name in the archives.
+        renamed = [
+            callback("NotifyDescription", ""),
+            callback("CallbackDescription", "ОписаниеОповещения", "ДополнительныеПараметры"),
+        ]
         facts = self.facts(
             ("8.3.8", [callback("NotifyDescription")]),
-            ("8.3.22", [callback("NotifyDescription"), callback("CallbackDescription")]),
-            ("8.3.27", [callback("NotifyDescription"), callback("CallbackDescription")]),
+            ("8.3.22", renamed),
+            ("8.3.27", renamed),
         )
         self.assertEqual([t["english_name"] for t in facts["types"]], ["CallbackDescription"])
         for section in ("types", "properties", "constructors"):
             self.assertEqual([r["min_version"] for r in facts[section]], ["8.3.8"], section)
+
+    def test_the_former_name_of_a_property_dates_it_and_is_not_written(self):
+        former = member("properties", "CheckFileExist", "ПроверятьСуществованиеФайла")
+        current = member("properties", "CheckFileExistence", "ПроверятьСуществованиеФайла")
+
+        def dialog(members):
+            return [platform_type("FileDialog", "ДиалогВыбораФайла", members)]
+
+        facts = self.facts(
+            ("8.3.8", dialog(former)),
+            ("8.3.18", dialog(current)),
+            ("8.3.19", dialog(former)),
+            ("8.3.24", dialog(former + current)),
+            ("8.3.27", dialog(former + current)),
+        )
+        self.assertEqual(
+            [(p["english_name"], p["min_version"]) for p in facts["properties"]],
+            [("CheckFileExistence", "8.3.8")],
+        )
 
     def test_a_type_renamed_in_russian_too_is_a_new_type(self):
         title = member("properties", "Title", "Заголовок")
