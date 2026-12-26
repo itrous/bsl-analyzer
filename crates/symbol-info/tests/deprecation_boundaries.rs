@@ -29,7 +29,12 @@ fn platform_method_adapter_keeps_deprecation_outside_source_docs() {
     // When: symbol-info builds a platform method signature.first().expect("at least one signature").
     let signature = from_platform_method(&method, Some(&docs));
 
-    // Then: platform prose stays descriptive; source-doc deprecation remains absent.
+    // Then: platform prose stays descriptive; source-doc deprecation remains absent,
+    // and direct adapter calls still expose the bare English member name.
+    assert_eq!(
+        symbol_info::render_completion_detail(&signature[0]).filter_text.as_deref(),
+        Some("УстаревшийМетод DeprecatedMethod")
+    );
     assert_eq!(
         signature.first().expect("at least one signature").source,
         SignatureSource::Platform

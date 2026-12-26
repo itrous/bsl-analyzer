@@ -383,11 +383,16 @@ pub(crate) fn refine_form_control_property(
     let current_data_ru = Name::new("ТекущиеДанные");
     let current_data_en = Name::new("CurrentData");
 
+    // `CurrentRow` and `SelectedRows` hold row identifiers, not the rows: only
+    // `CurrentData` is the data of a row. `CurrentRow` is `Undefined` when no
+    // row is selected, and assigning `Undefined` clears the selection.
+    let row_id = db.number(None, None);
+
     let (canonical_ru, canonical_en, ty, is_readonly) =
         if field.eq_ignore_case(&selected_rows_ru) || field.eq_ignore_case(&selected_rows_en) {
-            (selected_rows_ru, selected_rows_en, db.array(Some(row)), true)
+            (selected_rows_ru, selected_rows_en, db.array(Some(row_id)), true)
         } else if field.eq_ignore_case(&current_row_ru) || field.eq_ignore_case(&current_row_en) {
-            (current_row_ru, current_row_en, row, false)
+            (current_row_ru, current_row_en, db.union(vec![row_id, db.undefined()]), false)
         } else if field.eq_ignore_case(&current_data_ru) || field.eq_ignore_case(&current_data_en) {
             (current_data_ru, current_data_en, row, true)
         } else {
@@ -744,7 +749,7 @@ mod tests {
     }
 
     #[test]
-    fn refine_selected_rows_returns_typed_array_of_row() {
+    fn refine_selected_rows_returns_array_of_row_ids() {
         let db = InMemoryDb::new();
         let receiver = db.mk_form_control(
             FormElementKind::Table,
@@ -753,20 +758,11 @@ mod tests {
         let info = refine_form_control_property(&db, receiver, &Name::new("ВыделенныеСтроки"))
             .expect("refined property");
         match db.lookup_type(info.ty) {
-            TypeKind::Array(facet) => match facet.element {
-                Some(elem) => match db.lookup_type(elem) {
-                    TypeKind::MetadataRef(facet) => {
-                        assert_eq!(
-                            facet.kind,
-                            MetadataKind::TabularSectionRow { parent: MdoType::Document }
-                        );
-                        assert_eq!(facet.name.as_str(), "ПКО.Переприемка");
-                    }
-                    other => panic!("expected row MetadataRef inside TypedArray, got {other:?}"),
-                },
-                None => panic!("expected typed Array(row), got untyped Array"),
-            },
-            other => panic!("expected TypedArray(row), got {other:?}"),
+            TypeKind::Array(facet) => {
+                let element = facet.element.expect("typed array of row identifiers");
+                assert!(matches!(db.lookup_type(element), TypeKind::Number(_)));
+            }
+            other => panic!("expected TypedArray(Number), got {other:?}"),
         }
         assert!(info.is_readonly);
         assert_eq!(info.name.as_str(), "ВыделенныеСтроки");
@@ -774,7 +770,7 @@ mod tests {
     }
 
     #[test]
-    fn refine_current_row_returns_row_ty() {
+    fn refine_current_row_returns_row_id() {
         let db = InMemoryDb::new();
         let receiver = db.mk_form_control(
             FormElementKind::Table,
@@ -782,16 +778,7 @@ mod tests {
         );
         let info = refine_form_control_property(&db, receiver, &Name::new("ТекущаяСтрока"))
             .expect("refined ТекущаяСтрока");
-        match db.lookup_type(info.ty) {
-            TypeKind::MetadataRef(facet) => {
-                assert_eq!(
-                    facet.kind,
-                    MetadataKind::TabularSectionRow { parent: MdoType::Catalog }
-                );
-                assert_eq!(facet.name.as_str(), "Номенклатура.ЕдиницыИзмерения");
-            }
-            other => panic!("expected row Ty, got {other:?}"),
-        }
+        assert_eq!(info.ty, db.union(vec![db.number(None, None), db.undefined()]));
         assert_eq!(info.name_en.as_ref().unwrap().as_str(), "CurrentRow");
     }
 

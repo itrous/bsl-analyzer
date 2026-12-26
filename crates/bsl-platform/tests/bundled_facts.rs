@@ -149,6 +149,16 @@ fn the_built_in_corpus_holds_interface_facts_and_no_texts() {
         for (index, record) in records.iter().enumerate() {
             let where_ = format!("{section}[{index}]");
             only_keys(&where_, record, allowed, &mut problems);
+            if *section == "methods" {
+                let ru = record.get("name").and_then(Value::as_str).unwrap_or_default();
+                let en = record.get("english_name").and_then(Value::as_str).unwrap_or_default();
+                if ru.starts_with("&lt;") || ru.starts_with('<') {
+                    problems.push(format!("{where_}.name carries a template placeholder: {ru}"));
+                }
+                if en.contains('.') || en.starts_with("&lt;") || en.starts_with('<') {
+                    problems.push(format!("{where_}.english_name is not a bare method name: {en}"));
+                }
+            }
             if let Some(documentation) = record.get("documentation") {
                 only_keys(
                     &format!("{where_}.documentation"),
