@@ -139,8 +139,15 @@ impl SearchEngine {
         let admitted = match retry_transient.as_deref_mut() {
             Some(retry) => {
                 let mut retry_if_running = || {
-                    if stopped() || !retry() || stopped() {
-                        stopped_during_retry = stopped();
+                    if stopped() {
+                        stopped_during_retry = true;
+                        return false;
+                    }
+                    if !retry() {
+                        return false;
+                    }
+                    if stopped() {
+                        stopped_during_retry = true;
                         return false;
                     }
                     true
@@ -168,30 +175,30 @@ impl SearchEngine {
             return Ok(FenceOutcome::Released);
         }
         if embedder.is_native_dim() {
-            let mut skipped_on_stop = false;
-            let mut persist = || {
-                if stopped() {
-                    skipped_on_stop = true;
-                    return Ok(());
-                }
-                store.save_native_dimension(&embedder.native_source_key(), dim)
-            };
+            let persist = || store.save_native_dimension(&embedder.native_source_key(), dim);
             let mut save_stopped_during_retry = false;
             let saved = match retry_transient {
                 Some(retry) => {
                     let mut retry_if_running = || {
-                        if stopped() || !retry() || stopped() {
-                            save_stopped_during_retry = stopped();
+                        if stopped() {
+                            save_stopped_during_retry = true;
+                            return false;
+                        }
+                        if !retry() {
+                            return false;
+                        }
+                        if stopped() {
+                            save_stopped_during_retry = true;
                             return false;
                         }
                         true
                     };
-                    Self::fenced_value_retrying(apply, &mut persist, &mut retry_if_running)?
+                    Self::fenced_value_retrying(apply, persist, &mut retry_if_running)?
                 }
-                None => Self::fenced_value(apply, &mut persist)?,
+                None => Self::fenced_value(apply, persist)?,
             };
             match saved {
-                FenceOutcome::Applied(()) if skipped_on_stop || stopped() => {
+                FenceOutcome::Applied(()) if stopped() => {
                     return Ok(FenceOutcome::Released);
                 }
                 FenceOutcome::Applied(()) => {}
@@ -226,8 +233,16 @@ impl SearchEngine {
         };
         let index = match known_dim {
             Some(dim) => {
-                let (_, data) = Self::load_embeddings_for_profile(store, embedder, dim)?;
-                VectorIndex::build(dim, &data)?
+                let unclaimed_empty = embedder
+                    .token_layout_claim()
+                    .is_some_and(|claim| !store.token_layout_claim_matches(claim).unwrap_or(false))
+                    && store.stored_embedding_count()? == 0;
+                if unclaimed_empty {
+                    VectorIndex::new(dim)?
+                } else {
+                    let (_, data) = Self::load_embeddings_for_profile(store, embedder, dim)?;
+                    VectorIndex::build(dim, &data)?
+                }
             }
             None => VectorIndex::new(1)?,
         };
