@@ -1407,7 +1407,10 @@ class ScannerContracts(unittest.TestCase):
         allof_rev = {"name": "query", "inputSchema": {"properties": {"action": {"allOf": [{"enum": ["validate", "execute"]}, {"enum": ["validate"]}]}}, "required": ["action"]}}
         self.assertEqual(set(units.params_of(allof_rev)), {"query validate"})
         self.assertEqual(units.actions_in({"name": "query", "inputSchema": {"properties": {"action": {"type": "string", "description": "validate | execute | schema.", "pattern": "^[a-z_]+$"}}}}), ["validate", "execute", "schema"])
+        self.assertEqual(units.actions_in({"name": "query", "inputSchema": {"properties": {"action": {"type": ["string", "null"], "description": "validate | execute | schema."}}}}), ["validate", "execute", "schema"])
+        self.assertEqual(units.actions_in({"name": "query", "inputSchema": {"properties": {"action": {"type": "string", "description": "validate | execute | schema.", "not": {"const": "execute"}}}}}), ["validate", "schema"])
         self.assertEqual(units.actions_in({"name": "query", "inputSchema": {"properties": {"action": {"type": "integer"}}}}), [])
+        self.assertEqual(report.enum(units.params_of({"name": "outline", "inputSchema": {"properties": {"mode": {"type": "string", "allOf": [{"enum": ["a"]}]}}}})["outline"]["params"]["mode"]), ["a"])
         for act_schema in ({"const": "explain"}, {"oneOf": [{"const": "explain"}]}):
             single = units.params_of({"name": "query", "inputSchema": {"oneOf": [{"properties": {"action": act_schema, "plan": {"type": "string"}}, "required": ["action", "plan"]}]}})
             self.assertEqual(single["query explain"]["required"], ["plan"])

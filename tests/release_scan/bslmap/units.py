@@ -72,8 +72,7 @@ def plain(s: dict, defs: dict, deep: int = 6) -> dict:
         merged = {k: v for sub in (*subs, rest) for k, v in sub.items() if k not in ("enum", "const")}
         sets = [[sub["const"]] if "const" in sub else sub["enum"] for sub in (*subs, rest) if "const" in sub or "enum" in sub]
         if sets:
-            common = [v for v in sets[0] if all(v in other for other in sets[1:])]
-            merged["const" if len(common) == 1 else "enum"] = common[0] if len(common) == 1 else common
+            merged["enum"] = [v for v in sets[0] if all(v in other for other in sets[1:])]
         return plain(merged, defs, deep - 1)
     key = next((k for k in ("anyOf", "oneOf") if s.get(k)), None)
     some = [x for x in (plain(x, defs, deep - 1) for x in s.get(key, [])) if x.get("type") != "null"] if key else []
@@ -128,8 +127,11 @@ def actions_in(tool: dict, vs: list[dict] | None = None) -> list[str]:
             explicit.extend(v for v in act["enum"] if isinstance(v, str))
     if explicit:
         return explicit
-    if any("const" in act or "enum" in act or act.get("type") not in (None, "string") for act in acts):
+    if any("const" in act or "enum" in act or not (act.get("type") in (None, "string") or isinstance(act.get("type"), list) and "string" in act["type"]) for act in acts):
         return []
     desc = next((act.get("description") or "" for act in acts if act.get("description")), "")
     first = re.sub(r"\([^)]*\)", "", desc.split(".")[0])
-    return [m[-1] for part in first.split("|") if (m := re.findall(r"\b[a-z][a-z0-9_]{2,}\b", part))] if "|" in first else re.findall(r"\b[a-z][a-z0-9_]{2,}\b", first)
+    found = [m[-1] for part in first.split("|") if (m := re.findall(r"\b[a-z][a-z0-9_]{2,}\b", part))] if "|" in first else re.findall(r"\b[a-z][a-z0-9_]{2,}\b", first)
+    pat = next((a["pattern"] for a in acts if isinstance(a.get("pattern"), str)), None)
+    banned = {v for a in acts if isinstance(a.get("not"), dict) for v in (([a["not"]["const"]] if "const" in a["not"] else []) + list(a["not"].get("enum") or ()))}
+    return [x for x in found if x not in banned and (not pat or re.search(pat, x))]
