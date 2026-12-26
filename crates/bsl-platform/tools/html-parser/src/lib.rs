@@ -278,7 +278,7 @@ pub fn parse_help_dirs(shlang_dir: &Path, shcntx_dir: &Path) -> Result<PlatformD
 
 /// Version of the HBK extraction and HTML→JSON rules; part of every cache key
 /// derived from extracted corpora.
-pub const EXTRACTOR_VERSION: &str = concat!("html-parser/", env!("CARGO_PKG_VERSION"), "+hbk1");
+pub const EXTRACTOR_VERSION: &str = concat!("html-parser/", env!("CARGO_PKG_VERSION"), "+hbk2");
 
 /// Extracts the help corpus from the two help archives of a platform, entirely
 /// in-process. Pages are unpacked into a new directory of their own created
@@ -620,6 +620,33 @@ fn parse_type_methods(
     Ok(methods)
 }
 
+/// Extracts the Russian and English member names from an HBK page's `<h1>` title,
+/// using the rightmost dot on each half so templated owners (`Type.&lt;Name&gt;.Member`)
+/// do not leak into the member name.
+fn parse_member_title(html_content: &str) -> Option<(String, String)> {
+    let title_start = html_content.find(r#"<h1 class="V8SH_pagetitle">"#)?;
+    let after_title = &html_content[title_start + r#"<h1 class="V8SH_pagetitle">"#.len()..];
+    let title_end = after_title.find("</h1>")?;
+    let title = &after_title[..title_end];
+
+    let paren_start = title.find('(')?;
+    let russian_half = title[..paren_start].trim_end();
+    let last_dot_ru = russian_half.rfind('.')?;
+    let russian = russian_half[last_dot_ru + 1..].trim();
+
+    let after_paren = &title[paren_start + 1..];
+    let paren_end = after_paren.find(')')?;
+    let english_half = after_paren[..paren_end].trim();
+    let last_dot_en = english_half.rfind('.')?;
+    let english = english_half[last_dot_en + 1..].trim();
+
+    if russian.is_empty() || english.is_empty() {
+        return None;
+    }
+
+    Some((russian.to_owned(), english.to_owned()))
+}
+
 fn parse_method_html(
     html_path: &Path,
     type_name: &str,
@@ -627,71 +654,42 @@ fn parse_method_html(
 ) -> Result<Option<MethodInfo>> {
     let html_content = fs::read_to_string(html_path)?;
 
-    if let Some(title_start) = html_content.find(r#"<h1 class="V8SH_pagetitle">"#) {
-        let after_title = &html_content[title_start + r#"<h1 class="V8SH_pagetitle">"#.len()..];
-        if let Some(title_end) = after_title.find("</h1>") {
-            let title = &after_title[..title_end];
+    let Some((russian_method, english_method)) = parse_member_title(&html_content) else {
+        return Ok(None);
+    };
 
-            if let Some(dot_pos) = title.find('.') {
-                let after_dot = &title[dot_pos + 1..];
+    let id = *method_id_counter;
+    *method_id_counter += 1;
 
-                let russian_method = if let Some(space_pos) = after_dot.find(' ') {
-                    after_dot[..space_pos].trim().to_string()
-                } else {
-                    return Ok(None);
-                };
-
-                if let Some(paren_start) = title.find('(') {
-                    let after_paren = &title[paren_start + 1..];
-                    if let Some(dot_in_paren) = after_paren.find('.') {
-                        let after_paren_dot = &after_paren[dot_in_paren + 1..];
-                        if let Some(paren_end) = after_paren_dot.find(')') {
-                            let english_method = after_paren_dot[..paren_end].trim().to_string();
-
-                            let id = *method_id_counter;
-                            *method_id_counter += 1;
-
-                            let return_type = scraper_parser::extract_return_type(&html_content);
-                            let mut parameters = scraper_parser::extract_parameters(&html_content);
-                            mark_trailing_variadic_from_syntax(&mut parameters, &html_content);
-                            let raw_variants =
-                                scraper_parser::extract_parameter_variants(&html_content);
-                            let mut variants: Vec<MethodVariantInfo> = if raw_variants.len() > 1 {
-                                raw_variants.into_iter().map(Into::into).collect()
-                            } else {
-                                Vec::new()
-                            };
-                            for variant in variants.iter_mut() {
-                                mark_trailing_variadic_from_syntax(
-                                    &mut variant.parameters,
-                                    &html_content,
-                                );
-                            }
-                            let min_version = scraper_parser::extract_version(&html_content);
-                            let context = scraper_parser::extract_context(&html_content);
-
-                            let documentation = extract_method_documentation(&html_content);
-
-                            return Ok(Some(MethodInfo {
-                                id,
-                                type_name: type_name.to_string(),
-                                name: russian_method,
-                                english_name: english_method,
-                                return_type,
-                                parameters,
-                                variants,
-                                min_version,
-                                context,
-                                documentation,
-                            }));
-                        }
-                    }
-                }
-            }
-        }
+    let return_type = scraper_parser::extract_return_type(&html_content);
+    let mut parameters = scraper_parser::extract_parameters(&html_content);
+    mark_trailing_variadic_from_syntax(&mut parameters, &html_content);
+    let raw_variants = scraper_parser::extract_parameter_variants(&html_content);
+    let mut variants: Vec<MethodVariantInfo> = if raw_variants.len() > 1 {
+        raw_variants.into_iter().map(Into::into).collect()
+    } else {
+        Vec::new()
+    };
+    for variant in variants.iter_mut() {
+        mark_trailing_variadic_from_syntax(&mut variant.parameters, &html_content);
     }
+    let min_version = scraper_parser::extract_version(&html_content);
+    let context = scraper_parser::extract_context(&html_content);
 
-    Ok(None)
+    let documentation = extract_method_documentation(&html_content);
+
+    Ok(Some(MethodInfo {
+        id,
+        type_name: type_name.to_string(),
+        name: russian_method,
+        english_name: english_method,
+        return_type,
+        parameters,
+        variants,
+        min_version,
+        context,
+        documentation,
+    }))
 }
 
 fn extract_method_documentation(html_content: &str) -> Option<MethodDocumentation> {
@@ -819,37 +817,9 @@ fn parse_property_html(
 ) -> Result<Option<PropertyInfo>> {
     let html_content = fs::read_to_string(html_path)?;
 
-    let Some(title_start) = html_content.find(r#"<h1 class="V8SH_pagetitle">"#) else {
+    let Some((russian_prop, english_prop)) = parse_member_title(&html_content) else {
         return Ok(None);
     };
-    let after_title = &html_content[title_start + r#"<h1 class="V8SH_pagetitle">"#.len()..];
-    let Some(title_end) = after_title.find("</h1>") else {
-        return Ok(None);
-    };
-    let title = &after_title[..title_end];
-
-    let Some(paren_start) = title.find('(') else {
-        return Ok(None);
-    };
-    let russian_half = title[..paren_start].trim_end();
-    let Some(last_dot_ru) = russian_half.rfind('.') else {
-        return Ok(None);
-    };
-    let russian_prop = russian_half[last_dot_ru + 1..].trim().to_string();
-
-    let after_paren = &title[paren_start + 1..];
-    let Some(paren_end) = after_paren.rfind(')') else {
-        return Ok(None);
-    };
-    let english_half = after_paren[..paren_end].trim();
-    let Some(last_dot_en) = english_half.rfind('.') else {
-        return Ok(None);
-    };
-    let english_prop = english_half[last_dot_en + 1..].trim().to_string();
-
-    if russian_prop.is_empty() || english_prop.is_empty() {
-        return Ok(None);
-    }
 
     let looks_like_placeholder = |s: &str| s.starts_with('<') || s.starts_with("&lt;");
     if looks_like_placeholder(&russian_prop) || looks_like_placeholder(&english_prop) {
@@ -1384,6 +1354,45 @@ mod property_tests {
         .expect("composite property with bracketed qualifier must parse");
         assert_eq!(info.name, "Отбор");
         assert_eq!(info.english_name, "Filter");
+    }
+
+    #[test]
+    fn composite_method_with_placeholder_segments_extracts_bare_names() {
+        let dir = unique_tmpdir("method-title-parse");
+        let path = dir.join("Method.html");
+        let mut counter: u32 = 0;
+
+        for (title, type_name_en, expected_ru, expected_en) in [
+            (
+                "СправочникМенеджер.&lt;Имя справочника&gt;.НайтиПоКоду \
+                 (CatalogManager.&lt;Catalog name&gt;.FindByCode)",
+                "CatalogManager.&lt;Catalog name&gt;",
+                "НайтиПоКоду",
+                "FindByCode",
+            ),
+            (
+                "ВнешнийИсточникДанныхКубТаблицаИзмеренияМенеджер.&lt;Имя внешнего источника&gt;.&lt;Имя куба&gt;.&lt;Имя таблицы измерения&gt;.ПустаяСсылка \
+                 (ExternalDataSourceCubeDimensionTableManager.&lt;External source name&gt;.&lt;Cube name&gt;.&lt;Dimension table name&gt;.EmptyRef)",
+                "ExternalDataSourceCubeDimensionTableManager.&lt;External source name&gt;.&lt;Cube name&gt;.&lt;Dimension table name&gt;",
+                "ПустаяСсылка",
+                "EmptyRef",
+            ),
+            (
+                "Массив.Добавить (Array.Add) (устаревшее)",
+                "Array",
+                "Добавить",
+                "Add",
+            ),
+        ] {
+            fs::write(&path, synthetic_property_page(title)).unwrap();
+            let info = parse_method_html(&path, type_name_en, &mut counter)
+                .unwrap()
+                .expect("pattern method page must parse");
+            assert_eq!(info.name, expected_ru);
+            assert_eq!(info.english_name, expected_en);
+            assert_eq!(info.type_name, type_name_en);
+        }
+        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

@@ -2394,6 +2394,19 @@ mod tests {
         assert_eq!(en.match_tier, NameMatchTier::CaseInsensitive);
     }
 
+    #[test]
+    fn pattern_type_method_resolves_by_bare_english_name_as_exact() {
+        let db = build(&[]);
+        let query =
+            NameQuery::new("FindByCode", 50).with_categories(&[NameCategory::PlatformMember]);
+        let found = look(&db, &query)
+            .candidates
+            .into_iter()
+            .find(|c| c.display == "НайтиПоКоду")
+            .expect("`FindByCode` must resolve to НайтиПоКоду");
+        assert_eq!(found.match_tier, NameMatchTier::Exact);
+    }
+
     /// Same as `the_platform_answers_on_a_host_that_has_built_nothing`, which asks the help
     /// corpus: the name it asks for is held by the built-in catalog.
     #[test]
