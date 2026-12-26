@@ -8,15 +8,17 @@
 //! and merge local overlay nodes, edges, file masks, and `in_degree` deltas so
 //! responses match a cold local SQLite build.
 
+mod completeness;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::Context;
 use bsl_search::{
-    FileKey, GraphEdgeRecord, GraphFileRecord, GraphNodeRecord, GraphPublishInput,
-    GraphPublishReport, GraphSnapshotRecord, GraphUnresolvedCallRecord,
-    PostgresGraphBaselineAdapter,
+    FileKey, GraphDynamicCallRecord, GraphDynamicQueryRecord, GraphEdgeRecord, GraphFileRecord,
+    GraphNodeRecord, GraphPublishInput, GraphPublishReport, GraphSnapshotRecord,
+    GraphUnresolvedCallRecord, PostgresGraphBaselineAdapter,
 };
 use ide::Direction;
 use rusqlite::{Connection, OpenFlags};
@@ -54,6 +56,10 @@ pub struct PgGraphOverlay {
     pub crosses_delta: i64,
     /// Provenance edge count delta.
     pub provenance_delta: HashMap<String, i64>,
+    /// Reprojected dynamic calls for masked files.
+    pub(crate) dynamic_calls: Vec<GraphDynamicCallRecord>,
+    /// Reprojected dynamic query nodes for masked files.
+    pub(crate) dynamic_queries: Vec<GraphDynamicQueryRecord>,
 }
 
 impl PgGraphOverlay {
@@ -66,6 +72,8 @@ impl PgGraphOverlay {
             && self.masked_node_ids.is_empty()
             && self.nodes.is_empty()
             && self.edges_by_from.is_empty()
+            && self.dynamic_calls.is_empty()
+            && self.dynamic_queries.is_empty()
     }
 
     /// Construct an overlay from the masked PG subset and freshly reprojected local rows.
@@ -144,6 +152,8 @@ impl PgGraphOverlay {
             edge_count_delta,
             crosses_delta,
             provenance_delta,
+            dynamic_calls: Vec::new(),
+            dynamic_queries: Vec::new(),
         }
     }
 
@@ -177,6 +187,10 @@ impl PgGraphBackend {
 
     pub fn snapshot(&self) -> &GraphSnapshotRecord {
         &self.snapshot
+    }
+
+    pub fn adapter(&self) -> &PostgresGraphBaselineAdapter {
+        &self.adapter
     }
 
     pub fn overlay(&self) -> &PgGraphOverlay {
@@ -837,6 +851,8 @@ pub fn publish_sqlite_graph_to_postgres(
         rows.collect::<rusqlite::Result<_>>()?
     };
 
+    let (dynamic_calls, dynamic_queries) = completeness::read_sqlite_completeness(&conn)?;
+
     let input = GraphPublishInput {
         snapshot_id,
         sqlite_schema_version,
@@ -853,6 +869,8 @@ pub fn publish_sqlite_graph_to_postgres(
         in_degrees: &in_degrees,
         files: &files,
         unresolved_calls: &unresolved_calls,
+        dynamic_calls: &dynamic_calls,
+        dynamic_queries: &dynamic_queries,
     };
 
     adapter
@@ -1247,6 +1265,8 @@ pub(crate) fn build_pg_graph_overlay(
     // Reproject `reproject_keys` locally using Salsa (identical to `compute_body_patch_with_metadata`).
     let mut new_nodes: Vec<StoredNode> = Vec::new();
     let mut new_edges: Vec<StoredEdge> = Vec::new();
+    let mut new_dynamic_calls: Vec<GraphDynamicCallRecord> = Vec::new();
+    let mut new_dynamic_queries: Vec<GraphDynamicQueryRecord> = Vec::new();
 
     if !reproject_keys.is_empty() {
         let reproject_paths: HashSet<&Path> = reproject_keys
@@ -1377,51 +1397,32 @@ pub(crate) fn build_pg_graph_overlay(
                 crosses: edge.crosses,
             });
         }
+        match completeness::collect_overlay_completeness(
+            roots,
+            &rows.dynamic_calls,
+            &rows.dynamic_queries,
+        ) {
+            Ok((calls, queries)) => {
+                new_dynamic_calls = calls;
+                new_dynamic_queries = queries;
+            }
+            Err(reason) => return Ok(PgOverlayOutcome::Fallback(reason)),
+        }
     }
 
-    let overlay = PgGraphOverlay::from_reprojected(
+    let mut overlay = PgGraphOverlay::from_reprojected(
         masked_files,
         &masked_pg_nodes,
         &masked_pg_edges,
         new_nodes,
         new_edges,
     );
+    overlay.dynamic_calls = new_dynamic_calls;
+    overlay.dynamic_queries = new_dynamic_queries;
     Ok(PgOverlayOutcome::Ready(Box::new(overlay)))
 }
 
-/// Build a portable SQLite call-graph database for `workspace_root` at `out_path` for CLI
-/// baseline publishing (`bsl-analyzer graph baseline publish`). Returns the number of `.bsl`
-/// modules indexed.
-pub fn build_sqlite_graph_for_cli(workspace_root: &Path, out_path: &Path) -> anyhow::Result<usize> {
-    let exclusions = crate::project::at(workspace_root)
-        .ok()
-        .and_then(|proj| {
-            crate::cache::WorkspaceCacheLayout::for_project(&proj, None, workspace_root, None).ok()
-        })
-        .map(|layout| layout.exclusions(workspace_root))
-        .unwrap_or_default();
-    let project = crate::graph::ProjectSnapshot::load_excluding(workspace_root, &exclusions);
-    let universe = crate::graph::universe::ScannedUniverse::scan_project(&project);
-    let fp = crate::graph::scan::fingerprint_of_project(&universe.stats, &project)
-        .ok_or_else(|| anyhow::anyhow!("incomplete portable workspace fingerprint"))?;
-    let meta = crate::graph_db::GraphMeta {
-        revision: 1,
-        fingerprint: fp,
-        files: universe.files.len(),
-        built_at: chrono::Utc::now().to_rfc3339(),
-        publication_id: format!("cli-publish-{}", std::process::id()),
-    };
-    let summary = crate::graph_db::build_graph_database_inner(
-        &project,
-        &universe,
-        out_path,
-        crate::graph::build::GRAPH_BUILD_BATCH,
-        &meta,
-        None,
-        None,
-    )?;
-    Ok(summary.modules)
-}
+pub use completeness::build_sqlite_graph_for_cli;
 
 #[cfg(test)]
 mod tests {
@@ -1715,14 +1716,20 @@ mod tests {
                     call_sites: false,
                     max_call_sites: 0,
                 };
-                let pg_res = pg_db.neighbors(&params, Some(roots)).unwrap().ok();
-                let sq_res = sqlite_db.neighbors(&params, Some(roots)).unwrap().ok();
+                let pg_res = pg_db.neighbors_with_completeness(&params, Some(roots)).unwrap().ok();
+                let sq_res =
+                    sqlite_db.neighbors_with_completeness(&params, Some(roots)).unwrap().ok();
                 assert_eq!(
                     pg_res.is_some(),
                     sq_res.is_some(),
                     "neighbors existence mismatch for {id}"
                 );
-                if let (Some(pg_r), Some(sq_r)) = (pg_res, sq_res) {
+                if let (Some((pg_r, pg_h)), Some((sq_r, sq_h))) = (pg_res, sq_res) {
+                    assert_eq!(
+                        pg_r.incomplete, sq_r.incomplete,
+                        "neighbors.incomplete({id}, {dir:?}) mismatch"
+                    );
+                    assert_eq!(pg_h, sq_h, "neighbors.completeness_hints({id}, {dir:?}) mismatch");
                     let mut pg_nodes: Vec<String> = pg_r.nodes.into_iter().map(|n| n.id).collect();
                     let mut sq_nodes: Vec<String> = sq_r.nodes.into_iter().map(|n| n.id).collect();
                     pg_nodes.sort();
@@ -1796,7 +1803,7 @@ mod tests {
         write_test_module(
             root,
             "МодульБ",
-            "Процедура Запуск() Экспорт\n    МодульА.Метод1();\n    МодульА.НовыйМетод();\nКонецПроцедуры\n",
+            "Процедура Запуск(Х, Источник) Экспорт\n    МодульА.Метод1();\n    МодульА.НовыйМетод();\n    Х.Метод1();\n    Т = \"ВЫБРАТЬ * \" + Источник;\nКонецПроцедуры\n",
         );
         write_test_module(
             root,
@@ -1863,19 +1870,43 @@ mod tests {
                 &cold_db,
                 &roots,
                 &[
-                    "method/CommonModule/МодульА/Метод1",
-                    "method/CommonModule/МодульА/Метод2",
-                    "method/CommonModule/МодульБ/Запуск",
+                    "method/common/МодульА/Метод1",
+                    "method/common/МодульА/Метод2",
+                    "method/common/МодульБ/Запуск",
                 ],
                 &["Метод1", "Запуск", "МодульА"],
             );
+            let out_params = ide::NeighborsParams {
+                id: "method/common/МодульБ/Запуск",
+                dir: Direction::Out,
+                depth: 1,
+                max_nodes: 100,
+                detail: ide::GraphDetail::Signatures,
+                provenance_filter: Vec::new(),
+                edge_kind_filter: Vec::new(),
+                call_sites: false,
+                max_call_sites: 0,
+            };
+            let (pg_r, pg_h) = pg_db
+                .neighbors_with_completeness(&out_params, Some(&roots))
+                .unwrap()
+                .expect("МодульБ.Запуск must resolve in PG baseline");
+            assert!(
+                pg_r.incomplete,
+                "dynamic call + dynamic query must mark PG response incomplete"
+            );
+            assert!(
+                pg_h.unresolved_out_calls > 0,
+                "expected PG unresolved_out_calls > 0: {pg_h:?}"
+            );
+            assert!(pg_h.dynamic_out_queries > 0, "expected PG dynamic_out_queries > 0: {pg_h:?}");
         }
 
         // Scenario B: body-only edit in МодульБ -> only МодульБ masked, 100% parity.
         write_test_module(
             root,
             "МодульБ",
-            "Процедура Запуск() Экспорт\n    МодульА.Метод1();\n    МодульА.Метод2();\n    МодульА.НовыйМетод();\nКонецПроцедуры\n",
+            "Процедура Запуск(Х, Источник) Экспорт\n    МодульА.Метод1();\n    МодульА.Метод2();\n    МодульА.НовыйМетод();\n    Х.Метод2();\nКонецПроцедуры\n",
         );
         {
             let (outcome, cold_db, roots) = build_both("body");
@@ -1893,9 +1924,9 @@ mod tests {
                 &cold_db,
                 &roots,
                 &[
-                    "method/CommonModule/МодульА/Метод1",
-                    "method/CommonModule/МодульА/Метод2",
-                    "method/CommonModule/МодульБ/Запуск",
+                    "method/common/МодульА/Метод1",
+                    "method/common/МодульА/Метод2",
+                    "method/common/МодульБ/Запуск",
                 ],
                 &["Метод2", "Запуск"],
             );
@@ -1928,11 +1959,11 @@ mod tests {
                 &cold_db,
                 &roots,
                 &[
-                    "method/CommonModule/МодульА/Метод1",
-                    "method/CommonModule/МодульА/Метод2",
-                    "method/CommonModule/МодульА/НовыйМетод",
-                    "method/CommonModule/МодульБ/Запуск",
-                    "method/CommonModule/МодульВ/Служебная",
+                    "method/common/МодульА/Метод1",
+                    "method/common/МодульА/Метод2",
+                    "method/common/МодульА/НовыйМетод",
+                    "method/common/МодульБ/Запуск",
+                    "method/common/МодульВ/Служебная",
                 ],
                 &["НовыйМетод", "Метод1", "Метод2"],
             );
@@ -1955,9 +1986,9 @@ mod tests {
                 &cold_db,
                 &roots,
                 &[
-                    "method/CommonModule/МодульА/НовыйМетод",
-                    "method/CommonModule/МодульБ/Запуск",
-                    "method/CommonModule/МодульВ/Служебная",
+                    "method/common/МодульА/НовыйМетод",
+                    "method/common/МодульБ/Запуск",
+                    "method/common/МодульВ/Служебная",
                 ],
                 &["Служебная", "НовыйМетод"],
             );

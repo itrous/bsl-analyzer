@@ -255,11 +255,14 @@ fn assignment_target_base(body: &Body, mut target: ExprIdx) -> Option<(bool, &Na
 /// This matches the call syntax alone; local/module shadowing of the owner name is enforced
 /// by [`common_module_var_bindings`] and [`CommonModuleBindings::for_body`].
 pub fn common_module_call_target(body: &Body, value: ExprIdx) -> Option<Name> {
-    let (_, target) = common_module_call_owner_and_target(body, value)?;
+    let (_, _, target) = common_module_call_owner_and_target(body, value)?;
     Some(target)
 }
 
-fn common_module_call_owner_and_target(body: &Body, value: ExprIdx) -> Option<(&Name, Name)> {
+pub(crate) fn common_module_call_owner_and_target(
+    body: &Body,
+    value: ExprIdx,
+) -> Option<(ExprId, &Name, Name)> {
     if body.is_torn_expression(ExprId::from_idx(value)) || body.is_await_expression(value) {
         return None;
     }
@@ -279,7 +282,8 @@ fn common_module_call_owner_and_target(body: &Body, value: ExprIdx) -> Option<(&
     let Expr::Field { base, field } = body.expr_idx(*callee) else {
         return None;
     };
-    if body.is_torn_expression(ExprId::from_idx(*base)) || body.is_await_expression(*base) {
+    let owner_expr = ExprId::from_idx(*base);
+    if body.is_torn_expression(owner_expr) || body.is_await_expression(*base) {
         return None;
     }
     let Expr::Path(base_name) = body.expr_idx(*base) else {
@@ -294,7 +298,7 @@ fn common_module_call_owner_and_target(body: &Body, value: ExprIdx) -> Option<(&
     if name_lit.is_empty() || name_lit.contains('.') {
         return None;
     }
-    Some((base_name, Name::new(name_lit)))
+    Some((owner_expr, base_name, Name::new(name_lit)))
 }
 
 /// Recursive prefix-trie shadow accumulator for one identifier.
@@ -805,16 +809,32 @@ fn name_shadow_env(
     shadowed
 }
 
-/// Those of `reads` - expressions that read a global `name` - where a binding of the same
-/// name may take over in some environment compiling the read, or where the read lies in a
-/// dead `#Если` branch (`scope.env.is_dead()`) that compiles in no environment at all.
-/// A binding in a `#Если` branch that never compiles together with a live read does not count.
-pub(crate) fn shadowed_reads<'a>(
+pub(crate) fn dead_stmts(body: &Body, method_env: EnvScope) -> FxHashSet<StmtIdx> {
+    let base_scope = PreprocScope::from_env(method_env);
+    let mut scan = BodyScan { stmt_scopes: Some(FxHashMap::default()), ..BodyScan::default() };
+    scan_stmts(body, body.body_stmts_typed(), &base_scope, &mut scan);
+    scan.stmt_scopes
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(stmt, scope)| scope.env.is_dead().then_some(stmt))
+        .collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GlobalReadState {
+    LiveUnshadowed,
+    LiveShadowed,
+    Dead,
+}
+
+/// Classify each global `name` read in `reads` as live-unshadowed, live-shadowed, or dead
+/// (`scope.env.is_dead()`).
+pub(crate) fn classify_global_reads<'a>(
     body: &Body,
     method_env: EnvScope,
     module_var_scopes: &FxHashMap<NormName, EnvScope>,
     reads: impl Iterator<Item = (ExprId, &'a Name)>,
-) -> FxHashSet<ExprId> {
+) -> FxHashMap<ExprId, GlobalReadState> {
     let base_scope = PreprocScope::from_env(method_env);
     let mut scan = BodyScan { stmt_scopes: Some(FxHashMap::default()), ..BodyScan::default() };
     scan_stmts(body, body.body_stmts_typed(), &base_scope, &mut scan);
@@ -825,18 +845,28 @@ pub(crate) fn shadowed_reads<'a>(
     let enclosing_stmts = body.build_enclosing_stmt_index();
 
     reads
-        .filter(|&(expr, name)| {
+        .map(|(expr, name)| {
             let scope = enclosing_stmts[expr.into_raw().into_u32() as usize]
                 .and_then(|stmt| stmt_scopes.get::<StmtIdx>(&stmt.to_idx()))
                 .unwrap_or(&base_scope);
-            if scope.env.is_dead() {
-                return true;
-            }
-            let shadowed =
-                name_shadow_env(name, scope, &param_shadows, module_var_scopes, &local_shadows);
-            !shadowed.intersect(scope.env).is_dead()
+            let state = if scope.env.is_dead() {
+                GlobalReadState::Dead
+            } else if name_shadow_env(
+                name,
+                scope,
+                &param_shadows,
+                module_var_scopes,
+                &local_shadows,
+            )
+            .intersect(scope.env)
+            .is_dead()
+            {
+                GlobalReadState::LiveUnshadowed
+            } else {
+                GlobalReadState::LiveShadowed
+            };
+            (expr, state)
         })
-        .map(|(expr, _)| expr)
         .collect()
 }
 
@@ -1194,7 +1224,7 @@ impl<'a> FlowContext<'a> {
                             if self.param_shadows.contains(&key) {
                                 continue;
                             }
-                            if let Some((owner, target_module)) =
+                            if let Some((_, owner, target_module)) =
                                 common_module_call_owner_and_target(self.body, *value)
                             {
                                 let cur_scope = scope.with_env(live_env);
@@ -1604,7 +1634,7 @@ pub fn common_module_var_bindings(body: &Body) -> FxHashMap<String, Name> {
             let resolved = if indexed {
                 None
             } else {
-                common_module_call_owner_and_target(body, value).and_then(|(owner, target)| {
+                common_module_call_owner_and_target(body, value).and_then(|(_, owner, target)| {
                     let shadowed = owner_shadow_env(owner, &scope);
                     (!shadowed.may_overlap(scope.env)).then_some(target)
                 })
@@ -1645,7 +1675,7 @@ pub fn common_module_var_bindings(body: &Body) -> FxHashMap<String, Name> {
             insert_scoped_assign(map, scope, None);
             continue;
         }
-        let Some((owner, target)) = common_module_call_owner_and_target(body, value) else {
+        let Some((_, owner, target)) = common_module_call_owner_and_target(body, value) else {
             insert_scoped_assign(map, scope, None);
             continue;
         };

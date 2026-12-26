@@ -12094,6 +12094,79 @@ extensions = [
         );
     }
 
+    #[test]
+    fn incremental_patch_preserves_sibling_root_dynamic_completeness_rows() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
+        let body = "&НаСервере\nПроцедура П(Х, Имя) Экспорт\n    Х.Вызвать();\n    Т = \"ВЫБРАТЬ * ИЗ \" + Имя;\nКонецПроцедуры\n";
+        write_common_module(root, "Сервер", true, body);
+
+        let ext = root.join("cfe/Расш");
+        std::fs::create_dir_all(&ext).unwrap();
+        std::fs::write(ext.join("Configuration.xml"), "<Configuration/>").unwrap();
+        declare_scoped_extension(root, "Расш", "cfe/Расш");
+        write_common_module(&ext, "Сервер", true, body);
+
+        let meta = crate::graph_db::GraphMeta {
+            revision: 1,
+            fingerprint: crate::graph_db::GraphFp::default(),
+            files: 0,
+            built_at: "t".to_string(),
+            publication_id: "test-1".to_owned(),
+        };
+        let db = root.join(".build/graph.db");
+        fs::create_dir_all(db.parent().unwrap()).unwrap();
+        build_whole_graph(root, &db, 4, &meta).expect("build");
+
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let dq_before: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM dynamic_queries WHERE node_id = 'method/common/Сервер/П'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let dc_before: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM dynamic_calls WHERE caller_id = 'method/common/Сервер/П'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            dq_before, 2,
+            "both base and extension roots must keep their dynamic_queries row"
+        );
+        assert_eq!(dc_before, 2, "both base and extension roots must keep their dynamic_calls row");
+        drop(conn);
+
+        // Clear only the base root's body while keeping the signature identical.
+        let base_file = root.join("CommonModules/Сервер/Ext/Module.bsl");
+        fs::write(&base_file, "&НаСервере\nПроцедура П(Х, Имя) Экспорт\nКонецПроцедуры\n").unwrap();
+        let patched = root.join(".build/graph-patched.db");
+        update_bodies_for_test(root, &db, &patched, &[base_file], 4, &meta)
+            .expect("incremental patch");
+
+        let conn = rusqlite::Connection::open(&patched).unwrap();
+        let dq_after: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM dynamic_queries WHERE node_id = 'method/common/Сервер/П'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let dc_after: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM dynamic_calls WHERE caller_id = 'method/common/Сервер/П'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(dq_after, 1, "extension root's dynamic_queries row must survive base patch");
+        assert_eq!(dc_after, 1, "extension root's dynamic_calls row must survive base patch");
+    }
+
     /// A body crossing the readable↔unread barrier changes how OTHER modules' calls
     /// resolve — calls that resolve into a SIBLING body of the same common module, in
     /// another file entirely. Nothing in the stored graph ties those callers to this

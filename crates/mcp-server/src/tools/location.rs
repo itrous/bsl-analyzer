@@ -286,6 +286,12 @@ reason_code! {
     /// the configuration it was written for: its calls into that configuration
     /// are reported as unresolved.
     OwningConfigurationMissing => "owning_configuration_missing";
+    /// Unresolved calls through variable or dynamic receivers are omitted from
+    /// the static call graph; callers/callees may be incomplete.
+    UnresolvedDynamicCalls => "unresolved_dynamic_calls";
+    /// SDBL query text is assembled dynamically (placeholders, `СтрЗаменить`, or
+    /// separate-statement concatenation), so static `query_ref` edges may be incomplete.
+    DynamicQueryText => "dynamic_query_text";
 }
 
 /// The accepted values of one field, `a | b | c`, for a tool's `schema` action to publish.

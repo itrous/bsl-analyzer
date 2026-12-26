@@ -18,17 +18,21 @@ use std::sync::Arc;
 use stdx::case::CaseExt;
 
 use bsl_metadata::MdoType;
+
+mod completeness;
 use code_chunk::{base_chunk_name, ChunkKind, Chunker};
 use hir::call_graph::{EdgeKind, MethodDispatch};
 use hir::graph_index::{
     display_scope, encode_scope, form_qualified_prefix, form_scope, mdo_qualified_name,
-    project_batch_call_edges, project_batch_call_edges_with_query_refs, project_batch_form_edges,
-    project_batch_query_edges, project_collected_batch_query_edges, project_form_binding_edges,
+    project_batch_call_edges_with_query_refs, project_batch_form_edges,
+    project_collected_batch_query_edges, project_form_binding_edges,
     project_workspace_catalog_edges, project_workspace_register_records_edges,
     project_workspace_role_edges, project_workspace_subscription_edges,
     project_workspace_subsystem_edges, screen_batch_notify_projection, EdgeRow, GraphBuildState,
     GraphIndex, GraphRowEncoder, NodeRow,
 };
+#[cfg(test)]
+use hir::graph_index::{project_batch_call_edges, project_batch_query_edges};
 use hir::{
     module_key_for_path, ConfigsDatabase, DefDatabase, GraphNode, MethodId, ModuleId, ModuleIndex,
     ModuleKey, Semantics, WorkspaceCallEdge, WorkspaceCallGraph,
@@ -593,6 +597,12 @@ pub struct GraphBuildSummary {
     /// reverse index that lets an incremental rebuild find callers that would newly
     /// resolve when a target module gains (or exports) a method.
     pub unresolved_calls: Vec<(String, String, String)>,
+    /// Unresolved calls through variable or dynamic receivers, as
+    /// `(caller_node_id, method_lower, caller_file, count)`.
+    pub dynamic_calls: Vec<(String, String, String, u32)>,
+    /// Nodes whose SDBL query text is dynamically assembled (`#placeholder`, `СтрЗаменить`,
+    /// or separate-statement concatenation), as `(node_id, file)`.
+    pub dynamic_queries: Vec<(String, String)>,
 }
 
 /// A per-batch persistence sink: it receives one batch's freshly-encoded node and
@@ -1327,12 +1337,6 @@ pub fn build_workspace_graph_rows(
         sink(&aux_nodes, &edge_rows)
     };
 
-    // `paths`-derived scope/file for an unresolved-call ref's target/caller modules.
-    let scope_of = |m: ModuleId| -> Option<String> {
-        paths.get(&m.file_id).and_then(|p| module_key_for_path(p)).map(|k| encode_scope(&k))
-    };
-    let file_of = |m: ModuleId| -> Option<String> { paths.get(&m.file_id).cloned() };
-
     // Per-method outbound facts for the fused chunk context, accumulated from the
     // SAME projected edges the graph persists (so the rendered context is byte-
     // identical to the stored-graph renderer). Lightweight — names and read strings,
@@ -1341,6 +1345,8 @@ pub fn build_workspace_graph_rows(
     let mut method_edge_facts: FxHashMap<MethodId, MethodEdgeFacts> = FxHashMap::default();
 
     let mut unresolved_calls: Vec<(String, String, String)> = Vec::new();
+    let mut dynamic_calls: Vec<(String, String, String, u32)> = Vec::new();
+    let mut dynamic_queries: Vec<(String, String)> = Vec::new();
     let mut collected_query_refs = Vec::with_capacity(batches.len());
     for (i, &batch) in batches.iter().enumerate() {
         note("call_edges", i, batch);
@@ -1359,21 +1365,19 @@ pub fn build_workspace_graph_rows(
                 format!("notify projection incomplete for module {module:?}; refusing persistent graph build"),
             )));
         }
+        completeness::encode_dynamic_queries(&query_refs, &encoder, paths, &mut dynamic_queries);
         collected_query_refs.push(query_refs);
         if fused.is_some() {
             accumulate_method_edges(&proj.edges, &mut method_edge_facts, &index);
         }
         emit(&proj.edges, &mut summary, &mut seen_aux, sink)?;
-        for (caller, target, method_lower) in proj.unresolved {
-            if let (Some(scope), Some(file)) = (scope_of(target), file_of(caller)) {
-                unresolved_calls.push((scope, method_lower, file));
-            }
-        }
-        for (caller, scope, method_lower) in proj.unresolved_declared_common {
-            if let Some(file) = file_of(caller) {
-                unresolved_calls.push((scope, method_lower, file));
-            }
-        }
+        completeness::encode_unresolved_calls(
+            proj.unresolved,
+            proj.unresolved_declared_common,
+            paths,
+            &mut unresolved_calls,
+        );
+        completeness::encode_dynamic_calls(proj.dynamic_calls, &encoder, paths, &mut dynamic_calls);
         dropper.send(db)?;
         clear_node_caches(&pool);
     }
@@ -1400,6 +1404,8 @@ pub fn build_workspace_graph_rows(
         }
     }
     summary.unresolved_calls = unresolved_calls;
+    summary.dynamic_calls = dynamic_calls;
+    summary.dynamic_queries = dynamic_queries;
 
     // Phase C — `contains` edges from form metadata: `mdo → form` (object forms) and
     // `form → form_item` per element. Runs after the call/query passes (sharing the
@@ -1548,6 +1554,11 @@ pub struct ReprojectedRows {
     /// `(target scope, lowercased method, caller file)`. The patch replaces these
     /// modules' rows in the persisted reverse index, keeping it accurate.
     pub unresolved_calls: Vec<(String, String, String)>,
+    /// Reprojected unresolved variable/dynamic-receiver calls
+    /// `(caller_node_id, method_lower, caller_file, count)`.
+    pub dynamic_calls: Vec<(String, String, String, u32)>,
+    /// Reprojected nodes with dynamically assembled query text `(node_id, file)`.
+    pub dynamic_queries: Vec<(String, String)>,
 }
 
 /// Reproject ONLY `changed` modules for a body-only incremental update. Builds the
@@ -1631,16 +1642,24 @@ pub fn reproject_changed_modules(
     note("reproject_edges", 0, changed);
     let db = open_batch(changed);
     let mut state = GraphBuildState::new();
-    let call_proj =
-        project_batch_call_edges(&pool, &db, changed, &index, &mut state, &Default::default());
+    let (call_proj, query_refs) = project_batch_call_edges_with_query_refs(
+        &pool,
+        &db,
+        changed,
+        &index,
+        &mut state,
+        &Default::default(),
+    );
     if let Some(module) = call_proj.notify_projection_incomplete.first() {
         return Err(Box::new(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("notify projection incomplete for module {module:?}; refusing persistent graph update"),
         )));
     }
+    let mut dynamic_queries = Vec::new();
+    completeness::encode_dynamic_queries(&query_refs, &encoder, paths, &mut dynamic_queries);
     let mut projected = call_proj.edges;
-    projected.extend(project_batch_query_edges(&pool, &db, changed, &mut state));
+    projected.extend(project_collected_batch_query_edges(&query_refs, &mut state));
 
     let mut seen_aux: FxHashSet<String> = FxHashSet::default();
     let mut edges: Vec<EdgeRow> = Vec::with_capacity(projected.len());
@@ -1669,24 +1688,31 @@ pub fn reproject_changed_modules(
     casing_variant_objects.sort();
     casing_variant_objects.dedup();
 
-    // The reprojected modules' unresolved-call refs, for refreshing the reverse index.
-    let scope_of = |m: ModuleId| -> Option<String> {
-        paths.get(&m.file_id).and_then(|p| module_key_for_path(p)).map(|k| encode_scope(&k))
-    };
-    let mut unresolved_calls: Vec<(String, String, String)> = call_proj
-        .unresolved
-        .into_iter()
-        .filter_map(|(caller, target, method_lower)| {
-            Some((scope_of(target)?, method_lower, paths.get(&caller.file_id)?.clone()))
-        })
-        .collect();
-    unresolved_calls.extend(call_proj.unresolved_declared_common.into_iter().filter_map(
-        |(caller, scope, method_lower)| {
-            Some((scope, method_lower, paths.get(&caller.file_id)?.clone()))
-        },
-    ));
+    let mut unresolved_calls = Vec::new();
+    completeness::encode_unresolved_calls(
+        call_proj.unresolved,
+        call_proj.unresolved_declared_common,
+        paths,
+        &mut unresolved_calls,
+    );
 
-    Ok(ReprojectedRows { nodes, edges, sig_hashes, casing_variant_objects, unresolved_calls })
+    let mut dynamic_calls = Vec::new();
+    completeness::encode_dynamic_calls(
+        call_proj.dynamic_calls,
+        &encoder,
+        paths,
+        &mut dynamic_calls,
+    );
+
+    Ok(ReprojectedRows {
+        nodes,
+        edges,
+        sig_hashes,
+        casing_variant_objects,
+        unresolved_calls,
+        dynamic_calls,
+        dynamic_queries,
+    })
 }
 
 /// Project only graph rows owned by the changed metadata objects and form modules.
