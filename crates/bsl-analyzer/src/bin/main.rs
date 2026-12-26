@@ -149,6 +149,16 @@ enum Commands {
         #[arg(long = "target", value_name = "PATH")]
         targets: Vec<PathBuf>,
 
+        /// Restrict diagnostics to all active external data processors/reports
+        /// (`--external` or `[source].externals`) while keeping the full project
+        /// configuration and metadata for resolution.
+        #[arg(
+            long = "only-externals",
+            conflicts_with = "targets",
+            conflicts_with = "no_externals"
+        )]
+        only_externals: bool,
+
         #[command(flatten)]
         source_set: cli::source_set::SourceSetArgs,
     },
@@ -412,6 +422,7 @@ fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
             diff_filter,
             ignored_authors,
             targets,
+            only_externals,
             source_set,
         }) => analyze(
             source_dir,
@@ -429,6 +440,7 @@ fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
             diff_filter,
             ignored_authors,
             targets,
+            only_externals,
             source_set,
         ),
         Some(Commands::CheckConfig { config, source_set }) => {
@@ -638,13 +650,14 @@ mod contract_surface {
                 ignored-author [ignored-authors]
                 incremental
                 no-extensions !extension
-                no-externals !external
+                no-externals !external !only-externals
                 only-diagnostic
+                only-externals !no-externals !target
                 output-dir (-o) [outputDir]
                 quiet (-q) [silent]
                 reporters (-r) [reporter]
                 source-dir (-s) [srcDir, src, project]
-                target
+                target !only-externals
                 workers
                 workspace-dir (-w) [workspaceDir]
               check-config

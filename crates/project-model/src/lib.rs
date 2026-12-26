@@ -4199,6 +4199,12 @@ pub struct AnalysisConfig {
     /// not apply it yet and warns when it is configured.
     #[serde(default)]
     pub ignored_authors: Vec<String>,
+
+    /// Default Rayon worker count for CLI `analyze` when `--workers` is not passed.
+    /// `None` (or `Some(0)`) falls back to the platform default (performance cores on
+    /// Apple Silicon, all logical CPUs elsewhere).
+    #[serde(default)]
+    pub workers: Option<usize>,
 }
 
 /// The conventional project-config file names at a workspace root, in load
@@ -5896,6 +5902,8 @@ struct TomlAnalysisConfig {
     diff_base: Option<String>,
     #[serde(default)]
     ignored_authors: Vec<String>,
+    #[serde(default)]
+    workers: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -5968,6 +5976,7 @@ impl From<TomlConfig> for ProjectConfig {
             analysis: AnalysisConfig {
                 diff_base: toml.analysis.diff_base,
                 ignored_authors: toml.analysis.ignored_authors,
+                workers: toml.analysis.workers,
             },
             search: SearchConfig {
                 baseline: SearchBaselineConfig {
@@ -7495,6 +7504,16 @@ extensions = ["src/cfe/BMS_RU_UT", "src/cfe/YAxUnit"]
         let json = r#"{ "analysis": { "ignoredAuthors": ["Фирма 1С"] } }"#;
         let project: ProjectConfig = serde_json::from_str(json).unwrap();
         assert_eq!(project.analysis.ignored_authors, ["Фирма 1С"]);
+    }
+
+    #[test]
+    fn toml_and_json_config_read_analysis_workers() {
+        let toml_cfg: super::TomlConfig = toml::from_str("[analysis]\nworkers = 6\n").unwrap();
+        assert_eq!(ProjectConfig::from(toml_cfg).analysis.workers, Some(6));
+
+        let json_cfg: ProjectConfig =
+            serde_json::from_str(r#"{ "analysis": { "workers": 4 } }"#).unwrap();
+        assert_eq!(json_cfg.analysis.workers, Some(4));
     }
 
     #[test]
