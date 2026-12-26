@@ -64,7 +64,7 @@ fn check_double_not_simple(node: &SyntaxNode) -> Option<TextRange> {
         return None;
     }
 
-    for descendant in node.descendants().skip(1) {
+    for descendant in own_expressions(node).skip(1) {
         if descendant.kind() == SyntaxKind::UNARY_EXPR && has_not_token(&descendant) {
             if contains_logical_operators(node) {
                 return None;
@@ -87,7 +87,7 @@ fn check_not_wrapping_neq_simple(node: &SyntaxNode) -> Option<TextRange> {
         return None;
     }
 
-    for descendant in node.descendants().skip(1) {
+    for descendant in own_expressions(node).skip(1) {
         if descendant.kind() == SyntaxKind::BINARY_EXPR && has_neq_token(&descendant) {
             if contains_logical_operators(node) {
                 return None;
@@ -116,6 +116,31 @@ fn check_not_on_left_neq_simple(node: &SyntaxNode) -> Option<TextRange> {
     }
 
     None
+}
+
+/// `node` and the operators its value is built of, parentheses included.
+///
+/// A call argument, an index or a ternary branch is an expression of its own: the negation in
+/// `Не ЭтоПолноправныйПользователь(, Не РазделениеВключено)` is the value of a parameter and
+/// does not negate the result of the call.
+fn own_expressions(node: &SyntaxNode) -> impl Iterator<Item = SyntaxNode> {
+    let mut pending = vec![node.clone()];
+    std::iter::from_fn(move || {
+        let next = pending.pop()?;
+        pending.extend(next.children().filter(|child| {
+            matches!(
+                child.kind(),
+                SyntaxKind::EXPR
+                    | SyntaxKind::PAREN_EXPR
+                    | SyntaxKind::UNARY_EXPR
+                    | SyntaxKind::BINARY_EXPR
+                    // `Ждать` parses the entire following expression, so `Не (Ждать Ф() <> Y)`
+                    // places the `BINARY_EXPR` inside `AWAIT_EXPR`.
+                    | SyntaxKind::AWAIT_EXPR
+            )
+        }));
+        Some(next)
+    })
 }
 
 fn has_not_token(node: &SyntaxNode) -> bool {
@@ -195,6 +220,39 @@ mod tests {
         let code = "Б = Не (Не Значение И ДругоеЗначение);";
         let diagnostics = check_diagnostics_for(code, DiagnosticCode::DoubleNegatives);
         assert_eq!(diagnostics.len(), 0);
+    }
+
+    #[test]
+    fn negation_inside_a_nested_expression_is_not_a_double_negative() {
+        for code in [
+            "А = Не ЭтоПолноправныйПользователь(, Не РазделениеВключено);",
+            "А = Не Модуль.Проверить(Б <> Неопределено);",
+            "А = Не (Проверить(Не Б));",
+            "А = Не Проверить(Новый Условие(Не Б));",
+            "А = Не Флаги[Не Б];",
+            "А = Не ?(Не Б, В, Г);",
+            "А = Не Ждать Проверить(Не Б);",
+        ] {
+            let diagnostics = check_diagnostics_for(code, DiagnosticCode::DoubleNegatives);
+            assert_eq!(diagnostics.len(), 0, "{code}");
+        }
+    }
+
+    #[test]
+    fn double_negative_around_a_call_is_detected() {
+        for code in [
+            "А = Не (Не Проверить(Не Б));",
+            "А = Не Найти(Б) <> Неопределено;",
+            "А = Не ((Найти(Б) <> Неопределено));",
+            "Асинх Процедура Тест()\n    А = Не (Ждать ВопросАсинх(\"Продолжить?\", РежимДиалогаВопрос.ДаНет) <> КодВозвратаДиалога.Да);\nКонецПроцедуры",
+            "Асинх Процедура Тест()\n    А = Не Ждать ВопросАсинх(\"Продолжить?\") <> КодВозвратаДиалога.Да;\nКонецПроцедуры",
+            "А = Не Ждать Не Б;",
+            "А = Не Ждать (Отказ <> Ложь);",
+            "Async Procedure Test()\n    A = Not (Await QuestionAsync(\"Continue?\") <> DialogReturnCode.Yes);\nEndProcedure",
+        ] {
+            let diagnostics = check_diagnostics_for(code, DiagnosticCode::DoubleNegatives);
+            assert_eq!(diagnostics.len(), 1, "{code}");
+        }
     }
 
     #[test]
