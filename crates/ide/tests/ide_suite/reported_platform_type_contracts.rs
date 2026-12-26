@@ -82,13 +82,18 @@ fn write_log_event_takes_a_reference_as_its_data_and_no_object_or_collection() {
     ЗаписьЖурналаРегистрации("Событие", УровеньЖурналаРегистрации.Ошибка, 42, Ссылка);
     ЗаписьЖурналаРегистрации("Событие", УровеньЖурналаРегистрации.Ошибка, , Новый Массив);
     ЗаписьЖурналаРегистрации("Событие", УровеньЖурналаРегистрации.Ошибка, , Справочники.Справочник1.СоздатьЭлемент());
+    ЗаписьЖурналаРегистрации("Событие", УровеньЖурналаРегистрации.Ошибка, , Новый(Тип("РегистрСведенийКлючЗаписи.РегистрСведений1")));
 КонецПроцедуры"#;
     let (db, file) = setup(source);
     let lines: Vec<usize> = reports(&db, file, DiagnosticCode::TypeMismatch)
         .iter()
         .map(|found| source[..usize::from(found.range.start())].lines().count())
         .collect();
-    assert_eq!(lines, [6, 7, 8], "the number given as metadata, the array and the object");
+    assert_eq!(
+        lines,
+        [6, 7, 8, 9],
+        "the number given as metadata, the array, the object and the register record key"
+    );
 }
 
 #[test]

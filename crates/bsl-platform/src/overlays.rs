@@ -105,16 +105,20 @@ fn expand_replacement(
             }
             continue;
         };
-        let members: Vec<&String> =
+        let mut members: Vec<&String> =
             type_names.iter().filter(|name| name.starts_with(family)).collect();
+        if let Some(bare) =
+            family.strip_suffix(": ").and_then(|bare| type_names.iter().find(|name| *name == bare))
+        {
+            members.push(bare);
+        }
         if members.is_empty() {
             return Err(OverlayError(format!(
                 "overlay target {} replacement {entry} names no extracted type",
                 overlay.target()
             )));
         }
-        let bare = type_names.iter().find(|name| *name == family.trim_end_matches(": "));
-        for member in members.into_iter().chain(bare) {
+        for member in members {
             if !expanded.contains(member) {
                 expanded.push(member.clone());
             }
