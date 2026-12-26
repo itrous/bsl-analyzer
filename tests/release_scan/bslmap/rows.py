@@ -60,7 +60,7 @@ FOLDERS = {k.folder: k for k in m.KINDS.values()}
 MODULES = {"ObjectModule": "object", "ValueManagerModule": "object", "ManagerModule": "manager", "RecordSetModule": "recordset"}
 TITLES = {"ObjectModule": "МодульОбъекта", "ValueManagerModule": "МодульМенеджераЗначения", "ManagerModule": "МодульМенеджера", "RecordSetModule": "МодульНабораЗаписей"}
 NODES = {"form_attr": "form_attribute", "ts_attr": "attribute"}  # приставка узла → его вид, если они разные
-KINDS = {str(n).casefold(): k.en.casefold() for k in m.KINDS.values() for n in (k.ru, k.many, k.en)}
+KINDS = {str(n).casefold(): (f"/{k.en}/".casefold(), f"{k.folder}/".casefold()) for k in m.KINDS.values() for n in (k.ru, k.many, k.en)}  # как вид назван в id и в пути файла
 CATEGORIES = {"method": "module_method", "mdo": "metadata_object", "form_item": "form", "form_attr": "form", **dict.fromkeys(("attribute", "ts_attr", "tabular_section"), "metadata_member")}
 DRAWN, UNDRAWN = {"Document", "CommonForm"}, {"Bot", "ScheduledJob"}  # формы 0.4.10 рисует в графе только у этих видов, а этих объектов в нём нет: такие связи могут быть, а могут не быть
 SURE_LINKS = {"contains", "data_binding", "event_subscription", "subsystem_membership", "register_records", "role_reference"}  # эти связи следуют из XML, других быть не может
@@ -968,7 +968,7 @@ def candidates(x: dict, query: str, w: World) -> list[str]:
     bad, rows, q = [], x.get("candidates") or [], query.casefold()
     for c in rows:
         name, full = str(c.get("display")).casefold(), json.dumps([c.get("id"), c.get("address"), c.get("display")], ensure_ascii=False).casefold()
-        fits = {"exact": name == q or name.split(".")[-1] == q.split(".")[-1] and all(p in full or f"/{KINDS.get(p)}/" in full for p in q.split(".")), "prefix": name.startswith(q) or name.split(".")[-1].startswith(q), "substring": q in name or q in full, "name": q.split(".")[-1] in full}.get(c.get("match"), True)
+        fits = {"exact": name == q or name.split(".")[-1] == q.split(".")[-1] and all(p in full or any(x in full for x in KINDS.get(p, ())) for p in q.split(".")), "prefix": name.startswith(q) or name.split(".")[-1].startswith(q), "substring": q in name or q in full, "name": q.split(".")[-1] in full}.get(c.get("match"), True)
         ad = c.get("address") or {}
         same = {str(v).split(".")[-1] for v in (ad.get("symbol"), (ad.get("syntax_help") or {}).get("name")) if v} <= {str(c.get("display")).split(".")[-1]} and ad.get("graph_id") in (None, c.get("id"))
         spot = ad.get("location") or {}

@@ -966,6 +966,10 @@ class ExtraRows(unittest.TestCase):
         for query, fits in (("Продажи", True), ("Розн", True), ("Склад", False)):  # у вложенной подсистемы имя может быть полным путём
             found = rows.candidates({"query": query, "candidates": [{"display": "Продажи.Subsystem.Розница", "match": "prefix"}], "total": 1}, query, rows.worlds()["dump"])
             self.assertEqual(any("не подходит" in x for x in found), not fits, query)
+        for folder, fits in (("DefinedTypes", True), ("HTTPServices", False)):  # объект может быть назван только своим файлом, без номера узла
+            place = {"display": "Владелец", "match": "exact", "address": {"location": {"path": f"{folder}/Владелец.xml", "root_id": ""}}}
+            found = rows.candidates({"candidates": [place], "total": 1}, "ОпределяемыйТип.Владелец", rows.worlds()["dump"])
+            self.assertEqual(any("не подходит" in x for x in found), not fits, folder)
         for i, known in (("method/common/Цены/Курс", True), ("routine/common/Цены/Курс", True), ("unknown", False), ("unknown/", False), ("unknown/common/Цены/Курс", False), ("routine/common/Цены/Чужой", False), ("method/common/Цены/Склад", False)):
             self.assertEqual(bool(rows.worlds()["dump"].there(i)), known, i)
         for kind, known in (("call", True), ("routine_call", True), ("unknown", False), ("", False), (None, False)):

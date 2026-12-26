@@ -80,6 +80,13 @@ Detailed reference: `docs/architecture/ARCHITECTURE.md`, `docs/contributing/DEVE
    - `git commit --no-verify` / `git push --no-verify` are forbidden — fix the hook failure.
    - `#[allow(...)]` requires a written rationale right next to it.
 
+7. **Compare with the previous release** when an MCP answer, parameter or tool, a diagnostic rule or the index changes:
+   ```bash
+   cargo build --release --bin bsl-analyzer-app
+   python tests/release_scan/scan.py --binary target/release/bsl-analyzer-app --source .
+   ```
+   Code `1` means that something that worked has stopped working: fix it. If the change is intended, record it as `tests/release_scan/README.md` says. The other codes are described there too.
+
 ## BSL language
 
 - **Bilingual** identifiers and keywords are case-insensitive: `Процедура` ≡ `Procedure`.
