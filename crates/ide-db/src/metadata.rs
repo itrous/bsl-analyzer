@@ -684,23 +684,47 @@ impl WorkspaceConfigsSnapshot {
         ))
     }
 
+    /// Visit every prepared root `(index, kind, configured, canonical)` without
+    /// allocating a `Vec` or cloning `PathBuf`s. Indices `0..self.paths.len()` match
+    /// `self.paths`; indices `>= self.paths.len()` are distinct external compilation owners.
+    pub(crate) fn for_each_prepared_root(
+        &self,
+        mut f: impl FnMut(usize, RootKind, &std::path::Path, &std::path::Path),
+    ) {
+        for (index, (_, path)) in self.paths.iter().enumerate() {
+            f(index, self.kinds[index], path, &self.canonical_paths[index]);
+        }
+        if self.external_owners.is_empty() {
+            return;
+        }
+        let mut next_index = self.paths.len();
+        for (owner_pos, (_, owner)) in self.external_owners.iter().enumerate() {
+            let Some(root) = owner.compilation_root() else {
+                continue;
+            };
+            let seen_in_paths =
+                self.canonical_paths.iter().any(|canonical| canonical == &root.canonical_path);
+            if seen_in_paths {
+                continue;
+            }
+            let seen_earlier = self.external_owners[..owner_pos].iter().any(|(_, prev)| {
+                prev.compilation_root()
+                    .is_some_and(|prev_root| prev_root.canonical_path == root.canonical_path)
+            });
+            if seen_earlier {
+                continue;
+            }
+            f(next_index, RootKind::Base, &root.path, &root.canonical_path);
+            next_index += 1;
+        }
+    }
+
     /// Roots whose declarations must be prepared, with additional owners kept out of topology.
     pub fn prepared_roots(&self) -> Vec<(RootKind, PathBuf, PathBuf)> {
-        let mut roots = self
-            .paths
-            .iter()
-            .enumerate()
-            .map(|(index, (_, path))| {
-                (self.kinds[index], path.clone(), self.canonical_paths[index].clone())
-            })
-            .collect::<Vec<_>>();
-        for (_, owner) in &self.external_owners {
-            if let Some(root) = owner.compilation_root() {
-                if !roots.iter().any(|(_, _, canonical)| canonical == &root.canonical_path) {
-                    roots.push((RootKind::Base, root.path.clone(), root.canonical_path.clone()));
-                }
-            }
-        }
+        let mut roots = Vec::with_capacity(self.paths.len() + self.external_owners.len());
+        self.for_each_prepared_root(|_, kind, configured, canonical| {
+            roots.push((kind, configured.to_path_buf(), canonical.to_path_buf()));
+        });
         roots
     }
 
@@ -720,20 +744,19 @@ impl WorkspaceConfigsSnapshot {
     /// The slot of the root owning `path`: the longest registered root — by its
     /// configured or its canonical spelling — that is a prefix of it.
     pub fn owner_of_path(&self, path: &std::path::Path) -> Option<usize> {
-        self.paths
-            .iter()
-            .zip(&self.canonical_paths)
-            .enumerate()
-            .filter_map(|(idx, ((_, configured), canonical))| {
-                [configured, canonical]
-                    .into_iter()
-                    .filter(|root| path.starts_with(root))
-                    .map(|root| root.as_os_str().len())
-                    .max()
-                    .map(|len| (len, idx))
-            })
-            .max_by_key(|&(len, _)| len)
-            .map(|(_, idx)| idx)
+        let mut best: Option<(usize, usize)> = None;
+        for (idx, ((_, configured), canonical)) in
+            self.paths.iter().zip(&self.canonical_paths).enumerate()
+        {
+            if let Some(len) =
+                crate::vfs_helpers::match_root_prefix_len(path, configured, canonical)
+            {
+                if best.is_none_or(|(best_len, _)| len >= best_len) {
+                    best = Some((len, idx));
+                }
+            }
+        }
+        best.map(|(_, idx)| idx)
     }
 
     pub fn owner_kind_of_path(&self, path: &std::path::Path) -> Option<RootKind> {
@@ -816,7 +839,7 @@ pub struct WorkspaceLoadStateInput {
 // under the cap would let that load run in parallel and break the build's concurrency
 // invariant. 1024 is far above any real extension count while still bounded.
 #[salsa::tracked(
-    lru = 1024,
+    eviction(policy = sieve, capacity = 1024),
     heap_size = heap_estimate::configuration_heap,
     returns(clone)
 )]
@@ -1026,7 +1049,7 @@ fn load_configuration_from_disk<'db>(
 /// storage's source-file inputs. This path intentionally has no filesystem walk;
 /// every parser below consumes a FileId accepted by the shared owner.
 #[salsa::tracked(
-    lru = 1024,
+    eviction(policy = sieve, capacity = 1024),
     heap_size = heap_estimate::configuration_heap,
     returns(clone)
 )]
@@ -1219,7 +1242,7 @@ pub(crate) fn configuration_context(
 /// revisions), so the merge runs once per extension and re-runs only when a config
 /// actually changes. The result is identical to the inline merge, just shared.
 #[salsa::tracked(
-    lru = 1024,
+    eviction(policy = sieve, capacity = 1024),
     heap_size = heap_estimate::configuration_heap,
     returns(clone)
 )]
@@ -1260,7 +1283,7 @@ pub struct ConfigChainInput<'db> {
 /// entries are bounded by the number of unique prefixes: at most the sum of
 /// all chain lengths, far below the LRU cap for realistic extension counts.
 #[salsa::tracked(
-    lru = 1024,
+    eviction(policy = sieve, capacity = 1024),
     heap_size = heap_estimate::configuration_heap,
     returns(clone)
 )]
@@ -1417,7 +1440,7 @@ pub fn parse_mdo_query<'db>(
 /// `ObjectReadProperties` (member synonyms, choice trees, fill values, property origins,
 /// exchange-plan content, predefined accounts) so hot type-inference, SDBL, and
 /// diagnostics sweeps do not pin hundreds of MiB of inspection payloads.
-#[salsa::tracked(lru = 8192, heap_size = heap_estimate::mdo_heap, returns(clone))]
+#[salsa::tracked(eviction(policy = sieve, capacity = 8192), heap_size = heap_estimate::mdo_heap, returns(clone))]
 pub fn parse_mdo_semantic_query<'db>(
     db: &'db dyn base_db::SourceDatabase,
     files: MdoFiles<'db>,
@@ -1966,7 +1989,7 @@ pub fn resolve_register_by_name(
 /// Semantic counterpart of [`parse_register_query`]: keeps `write_mode` for
 /// [`bsl_metadata::Register::recorder_subordination`] while omitting inspection-only
 /// `ObjectReadProperties`.
-#[salsa::tracked(lru = 8192, heap_size = heap_estimate::register_heap, returns(clone))]
+#[salsa::tracked(eviction(policy = sieve, capacity = 8192), heap_size = heap_estimate::register_heap, returns(clone))]
 pub fn parse_register_semantic_query(
     db: &dyn base_db::SourceDatabase,
     files: MdoFiles<'_>,
@@ -2031,7 +2054,7 @@ pub struct DefinedTypeFile<'db> {
 /// so [`resolve_defined_type`] can flag a stem-vs-`<Name>` divergence, then projects
 /// to the underlying type (the resolution unit; an extension overlay replaces it
 /// wholesale). Backdates on an unchanged defined type.
-#[salsa::tracked(lru = 8192, heap_size = heap_estimate::defined_type_heap, returns(clone))]
+#[salsa::tracked(eviction(policy = sieve, capacity = 8192), heap_size = heap_estimate::defined_type_heap, returns(clone))]
 pub fn parse_defined_type_query(
     db: &dyn base_db::SourceDatabase,
     file: DefinedTypeFile<'_>,
@@ -2116,7 +2139,7 @@ pub struct CommonModuleFile<'db> {
 /// VFS. The common-module counterpart of [`parse_defined_type_query`]; only metadata
 /// (flags + name) is read — the module body is resolved through the symbol tree.
 /// Backdates on unchanged metadata.
-#[salsa::tracked(lru = 8192, heap_size = heap_estimate::common_module_heap, returns(clone))]
+#[salsa::tracked(eviction(policy = sieve, capacity = 8192), heap_size = heap_estimate::common_module_heap, returns(clone))]
 pub fn parse_common_module_query(
     db: &dyn base_db::SourceDatabase,
     file: CommonModuleFile<'_>,
@@ -2344,7 +2367,7 @@ pub struct HTTPServiceFile<'db> {
     pub main: vfs::FileId,
 }
 
-#[salsa::tracked(lru = 8192, heap_size = heap_estimate::http_service_heap, returns(clone))]
+#[salsa::tracked(eviction(policy = sieve, capacity = 8192), heap_size = heap_estimate::http_service_heap, returns(clone))]
 pub fn parse_http_service_query(
     db: &dyn crate::RootDatabase,
     file: HTTPServiceFile<'_>,
@@ -2434,7 +2457,7 @@ pub struct WebServiceFile<'db> {
     pub main: vfs::FileId,
 }
 
-#[salsa::tracked(lru = 8192, heap_size = heap_estimate::web_service_heap, returns(clone))]
+#[salsa::tracked(eviction(policy = sieve, capacity = 8192), heap_size = heap_estimate::web_service_heap, returns(clone))]
 pub fn parse_web_service_query(
     db: &dyn crate::RootDatabase,
     file: WebServiceFile<'_>,
@@ -2524,7 +2547,7 @@ pub struct IntegrationServiceFile<'db> {
     pub main: vfs::FileId,
 }
 
-#[salsa::tracked(lru = 8192, heap_size = heap_estimate::integration_service_heap, returns(clone))]
+#[salsa::tracked(eviction(policy = sieve, capacity = 8192), heap_size = heap_estimate::integration_service_heap, returns(clone))]
 pub fn parse_integration_service_query(
     db: &dyn crate::RootDatabase,
     file: IntegrationServiceFile<'_>,
@@ -2619,7 +2642,7 @@ pub struct EventSubscriptionFile<'db> {
 
 /// Parse one event subscription from its main XML, read through the versioned VFS.
 /// Backdates on unchanged metadata.
-#[salsa::tracked(lru = 8192, heap_size = heap_estimate::event_subscription_heap, returns(clone))]
+#[salsa::tracked(eviction(policy = sieve, capacity = 8192), heap_size = heap_estimate::event_subscription_heap, returns(clone))]
 pub fn parse_event_subscription_query(
     db: &dyn base_db::SourceDatabase,
     file: EventSubscriptionFile<'_>,
@@ -2692,7 +2715,7 @@ pub struct ScheduledJobFile<'db> {
 /// Parse one scheduled job from its main XML, read through the versioned VFS. The
 /// scheduled-job counterpart of [`parse_event_subscription_query`]; backdates on
 /// unchanged metadata.
-#[salsa::tracked(lru = 8192, heap_size = heap_estimate::scheduled_job_heap, returns(clone))]
+#[salsa::tracked(eviction(policy = sieve, capacity = 8192), heap_size = heap_estimate::scheduled_job_heap, returns(clone))]
 pub fn parse_scheduled_job_query(
     db: &dyn base_db::SourceDatabase,
     file: ScheduledJobFile<'_>,
@@ -2762,7 +2785,7 @@ pub struct RoleFiles<'db> {
     pub rights: Option<vfs::FileId>,
 }
 
-#[salsa::tracked(lru = 8192, heap_size = heap_estimate::role_heap, returns(clone))]
+#[salsa::tracked(eviction(policy = sieve, capacity = 8192), heap_size = heap_estimate::role_heap, returns(clone))]
 pub fn parse_role_query(
     db: &dyn base_db::SourceDatabase,
     files: RoleFiles<'_>,
@@ -2838,7 +2861,7 @@ pub struct SubsystemFile<'db> {
 /// Parse one subsystem from its main XML, read through the versioned VFS. The
 /// subsystem counterpart of [`parse_scheduled_job_query`]; backdates on
 /// unchanged metadata.
-#[salsa::tracked(lru = 8192, heap_size = heap_estimate::subsystem_heap, returns(clone))]
+#[salsa::tracked(eviction(policy = sieve, capacity = 8192), heap_size = heap_estimate::subsystem_heap, returns(clone))]
 pub fn parse_subsystem_query(
     db: &dyn base_db::SourceDatabase,
     file: SubsystemFile<'_>,

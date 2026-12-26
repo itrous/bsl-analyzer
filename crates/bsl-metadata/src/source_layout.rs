@@ -7,8 +7,8 @@
 use std::path::{Path, PathBuf};
 
 use bsl_conventions::{
-    conventional_of, find_stored_child_ci_in, resolve_stored_chain_ci_in, ConventionalName,
-    DirTree, EntryKind, RealFs, SegmentMatch,
+    conventional_of, find_stored_child_ci_in, find_stored_child_ci_with_names,
+    resolve_stored_chain_ci_in, ConventionalName, DirTree, EntryKind, RealFs, SegmentMatch,
 };
 
 /// On-disk storage format of a single configuration root.
@@ -47,11 +47,33 @@ pub fn edt_descriptor_in(root: &Path, tree: &dyn DirTree) -> Option<PathBuf> {
 /// Designer (`Configuration.xml`) always takes precedence over EDT
 /// (`Configuration/Configuration.mdo`) when both markers coexist in the same root.
 pub fn configuration_descriptor_in(root: &Path, tree: &dyn DirTree) -> Option<RootDescriptor> {
-    if let Some(path) = designer_descriptor_in(root, tree) {
+    // List `root` once and probe both Designer and EDT markers against the shared names.
+    let names = tree.child_names(root);
+    if let Some(path) = find_stored_child_ci_with_names(
+        tree,
+        root,
+        ConventionalName::ConfigurationXml.canonical(),
+        &names,
+    )
+    .filter(|path| tree.kind_of(path) == Some(EntryKind::File))
+    {
         return Some(RootDescriptor { format: SourceFormat::Designer, path });
     }
-    if let Some(path) = edt_descriptor_in(root, tree) {
-        return Some(RootDescriptor { format: SourceFormat::Edt, path });
+    if let Some(config_dir) = find_stored_child_ci_with_names(
+        tree,
+        root,
+        ConventionalName::Configuration.canonical(),
+        &names,
+    ) {
+        if let Some(path) = find_stored_child_ci_in(
+            tree,
+            &config_dir,
+            ConventionalName::ConfigurationMdo.canonical(),
+        )
+        .filter(|path| tree.kind_of(path) == Some(EntryKind::File))
+        {
+            return Some(RootDescriptor { format: SourceFormat::Edt, path });
+        }
     }
     None
 }
@@ -385,10 +407,12 @@ pub fn inspect_configuration_root_in(
 ) -> Option<Option<DescriptorSettings>> {
     use std::io::Read as _;
 
-    let desc = configuration_descriptor_in(dir, tree)?;
+    // Reject collection directories before listing `dir`: collection folders can hold
+    // thousands of objects whereas their parent root has only a few dozen entries.
     if is_collection_dir_under_config_root(dir, tree) {
         return None;
     }
+    let desc = configuration_descriptor_in(dir, tree)?;
     if desc.format == SourceFormat::Edt {
         let Ok(file) = stdx::read_gate::open(&desc.path) else {
             return Some(None);
@@ -439,12 +463,12 @@ pub fn inspect_configuration_root_in(
 }
 
 pub fn is_configuration_root_dir_in(dir: &Path, tree: &dyn DirTree) -> bool {
-    let Some(desc) = configuration_descriptor_in(dir, tree) else {
-        return false;
-    };
     if is_collection_dir_under_config_root(dir, tree) {
         return false;
     }
+    let Some(desc) = configuration_descriptor_in(dir, tree) else {
+        return false;
+    };
     if desc.format == SourceFormat::Designer {
         // Designer marker presence is sufficient without opening `Configuration.xml`
         // (avoids blocking on `read_gate::open` during source pauses).

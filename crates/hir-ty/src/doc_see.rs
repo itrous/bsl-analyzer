@@ -293,7 +293,7 @@ fn lower_alternatives(
 /// Memoised per referring method. Keyed by the method that holds the reference rather than by the
 /// target: a query keyed by target would have to call itself, and a pair of methods referring to
 /// each other would become a salsa cycle instead of a walk that stops.
-#[salsa::tracked(lru = 262144, heap_size = doc_see_signature_heap, returns(ref))]
+#[salsa::tracked(eviction(policy = sieve, capacity = 262144), heap_size = doc_see_signature_heap, returns(ref))]
 pub fn doc_see_signature_query<'db>(
     db: &'db dyn HirDatabase,
     method: MethodIdInput<'db>,
