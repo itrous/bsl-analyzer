@@ -17,6 +17,7 @@ from .lab import AREAS, EMPTY, SHORTAGE, SOURCES, Lab
 from .stands import TITLES
 from .units import GROUPS
 
+FORMAT = 2
 HERE = Path(__file__).resolve().parent
 SEV = {"crit": 0, "major": 1, "minor": 2}
 SERVER = ("server.start", "server.alive")
@@ -52,7 +53,7 @@ def build(lab: Lab, static: dict[str, Any], version: str, version_line: str, sec
         c["at"] = c.get("at") or default_at(c, static)
         if not c["at"]:
             del c["at"]
-    return {"format": 1, "version": version, "version_line": version_line, "platform": f"{platform.system()} {platform.machine()}",
+    return {"format": FORMAT, "version": version, "version_line": version_line, "platform": f"{platform.system()} {platform.machine()}",
             "date": datetime.datetime.now().astimezone().isoformat(timespec="minutes"), "seconds": round(seconds, 1), "calls": len(lab.calls),
             "schema": {n: {"description": t.get("description") or "", "params": {p: {"type": kind(s), "description": s.get("description") or "", "enum": enum(s)} for p, s in lab.params(n).items()},
                            "required": lab.required(n)} for n, t in sorted(lab.schema.items())},
@@ -93,11 +94,20 @@ def picky(checks: dict[str, Any], unit: str, param: str) -> bool:
     return said.get(unit, bool(said) and all(said.values()))
 
 
-def accepted(old: dict[str, Any], unit: str, param: str) -> list[str]:
+def _same_val(a: Any, b: Any) -> bool:
+    return isinstance(a, bool) == isinstance(b, bool) and a == b
+
+
+def accepted(old: dict[str, Any], unit: str, param: str) -> list[Any]:
     """Значения, с которыми вызов прошлой версии удался. Чужое, о котором сказано в самом ответе, не в счёт."""
     alien = [v for _, p, v, _ in BAD_VALUES if p == param] + [NO_LEVEL] * (param == "level")
     given = [(x["args"] or {}).get(param) for x in old["answers"].values() if x["tool"] == unit and x["fields"] is not None]
-    return sorted({x for v in given if v not in alien for x in (v if isinstance(v, list) else [v]) if isinstance(x, str)})
+    vals = [x for v in given if not any(_same_val(v, a) for a in alien) for x in (v if isinstance(v, list) else [v]) if isinstance(x, (str, int, float, bool))]
+    out: list[Any] = []
+    for x in sorted(vals, key=lambda v: (type(v).__name__, str(v))):
+        if not any(_same_val(x, y) for y in out):
+            out.append(x)
+    return out
 
 
 def gone(diff: dict[str, Any]) -> list[tuple[str, str]]:
@@ -217,7 +227,7 @@ def compare(new: dict[str, Any], old: dict[str, Any]) -> dict[str, Any]:
                     if m[key] != n[key]:
                         # раньше годилось любое значение. Если чужое отклонялось и без списка в схеме, прежние вызовы целы, пока в списке есть всё, что принималось
                         closed = key == "enum" and not m["enum"] and not picky(a, t, p)
-                        lost = [v for v in m["enum"] or accepted(old, t, p) if v not in n["enum"]] if key == "enum" and n["enum"] else []
+                        lost = [v for v in m["enum"] or accepted(old, t, p) if not any(_same_val(v, e) for e in n["enum"])] if key == "enum" and n["enum"] else []
                         what = "больше не принимает: " + ", ".join(map(str, lost)) if lost else "принимает только значения из списка" if closed else f"изменилось: {title}"
                         schema.append({"tool": t, "param": p, "what": what, "bad": key == "type" or closed or bool(lost), "old": m[key], "new": n[key]})
         for p in sorted(set(x["required"]) ^ set(y["required"])):

@@ -24,6 +24,7 @@ SOURCES = {
     "1С: metadata": "POST /metadata-list и /metadata-structure",
 }
 VOLATILE = {"build", "revision", "topology_fingerprint", "generation", "elapsed_ms", "request_id", "duration_ms", "result_id", "progress", "pass_id", "events_seen", "retry_after_ms", "schema_version", "build_version", "indexing"}
+VOLATILE_RE = re.compile(r"(?:^|_)(?:ms|us|ns|millis|micros|nanos|elapsed|duration|latency|timestamp)$|^(?:elapsed|duration|latency|queued|wait)_")
 
 
 # Поля о том, чего в ответе не хватило, о неточных связях и о ходе индексации: опустели или пропали - значит, теперь всего хватает
@@ -40,7 +41,7 @@ def panicked(text: str) -> list[str]:
 def clean(x: Any) -> Any:
     """Ответ без номеров сборок, поколений, времени и хода индексации."""
     if isinstance(x, dict):
-        return {k: clean(v) for k, v in x.items() if k not in VOLATILE}
+        return {k: clean(v) for k, v in x.items() if k not in VOLATILE and not VOLATILE_RE.search(k)}
     return [clean(v) for v in x] if isinstance(x, list) else x
 
 
@@ -141,6 +142,7 @@ class Lab:
         self.cli_contract: dict = {}
         self.checks: list[dict[str, Any]] = []
         self.calls: dict[str, Answer] = {}
+        self.seen: list[Answer] = []  # перезаписанные again=True и пачки parallel для проверки утечек и таймаутов
         self.snap: dict[str, dict[str, Any]] = {}
         self.locks: dict[str, threading.Lock] = {}
         self.lock = threading.Lock()
@@ -194,6 +196,8 @@ class Lab:
             seen = self.fake.log[start:] if self.fake and stand in ("live", "faults") else []
             a = Answer(stand, unit, sent, raw, seen)
             with self.lock:
+                if key in self.calls:
+                    self.seen.append(self.calls[key])
                 self.calls[key] = a
         self.save(key, a, unit, keep)
         return a

@@ -16,7 +16,8 @@ from .units import UNITS
 
 TYPES: dict[str, Any] = {"object": dict, "array": list, "string": str, "boolean": bool, "null": type(None), "integer": int, "number": (int, float)}
 INSIDE = re.compile(r"panicked at|stack backtrace|RUST_BACKTRACE|thread '[^'\n]{1,80}'|\b(?:Option|Result)::\w+\(\)|\.rs:\d+|(?<!:/)[\\/]\w+\.rs\b")
-AT_ONCE = 4  # столько вызовов уходит сразу: у графа четыре места для чтения, пятому он отвечает loading (#1262)
+# shortcut: у графа 4 слота чтения, пятому он отвечает loading (#1262); поднять после снятия ограничения
+AT_ONCE = 4
 SEVERAL = ("anyOf", "oneOf", "allOf")
 BOUNDS: dict[str, tuple[Any, Any]] = {
     "minimum": ((int, float), operator.ge), "maximum": ((int, float), operator.le), "exclusiveMinimum": ((int, float), operator.gt), "exclusiveMaximum": ((int, float), operator.lt),
@@ -62,8 +63,21 @@ def named(k: str, s: dict[str, Any]) -> list[Any]:
 def exact(s: Any, root: Any, deep: int = 8) -> bool:
     if not isinstance(s, dict):
         return True
+    if "$ref" in s and not re.match("#(/|$)", s["$ref"]):
+        return False
     subs = [v for word in ("properties", "patternProperties") for v in s.get(word, {}).values()] + [v for word in (*SEVERAL, "prefixItems") for v in s.get(word, [])] + [s[word] for word in ("not", "items", "additionalProperties") if word in s]
     return deep > 0 and s.keys() <= EXACT and all(exact(v, root, deep - 1) for v in subs + ([target(s, root)] if "$ref" in s else []))
+
+
+def same_json(a: Any, b: Any) -> bool:
+    """Равенство значений JSON: bool не равен int/float."""
+    if isinstance(a, bool) != isinstance(b, bool):
+        return False
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(same_json(a[k], b[k]) for k in a)
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(same_json(x, y) for x, y in zip(a, b))
+    return a == b
 
 
 def misfit(x: Any, s: Any, root: Any, at: str = "ответ") -> list[str]:
@@ -73,7 +87,7 @@ def misfit(x: Any, s: Any, root: Any, at: str = "ответ") -> list[str]:
     want, brief = kinds(s), json.dumps(x, ensure_ascii=False)[:80]
     if want and not any(typed(x, t) for t in want):
         return [f"{at}: {brief}, а объявлено {' или '.join(want)}"]
-    bad = [f"{at}: значения {brief} в схеме нет"] if "enum" in s and x not in s["enum"] or "const" in s and x != s["const"] else []
+    bad = [f"{at}: значения {brief} в схеме нет"] if "enum" in s and not any(same_json(x, v) for v in s["enum"]) or "const" in s and not same_json(x, s["const"]) else []
     bad += [f"{at}: {brief} вне объявленных границ ({word} = {s[word]})" for word, (kind, fits) in BOUNDS.items() if word in s and isinstance(x, kind) and not isinstance(x, bool) and not fits(x, s[word])]
     for sub in s.get("allOf", []) + ([target(s, root)] if "$ref" in s else []):
         bad += misfit(x, sub, root, at)
@@ -135,18 +149,22 @@ def amount(a: Answer) -> int:
 def exceeds(a: Answer, b: Answer, usual: Answer) -> bool:
     """Ответ a с самым малым пределом больше ответа b с малым. usual - ответ без предела: совпал с ним - значит, ноль понят как «по умолчанию».
     Пояснение к пустому ответу (поле, которого в b нет, или одна строка текста) больше его не делает."""
-    if size(a) <= size(b) or budget_refusal(b):
+    if usual.ok and still(norm(a)) == still(norm(usual)) and still(norm(b)) != still(norm(usual)):
+        return True
+    if budget_refusal(b):
+        return False
+    if amount(a) > amount(b):
+        return True
+    if size(a) <= size(b):
         return False
 
     def shared(x: Any, y: Any) -> Any:
         return {k: shared(v, y[k]) for k, v in x.items() if k in y} if isinstance(x, dict) and isinstance(y, dict) else x
     weight = lambda x: len(json.dumps(x, ensure_ascii=False).encode())  # noqa: E731
     if a.data and b.data:
-        grown = weight(shared(clean(a.data), clean(b.data))) > weight(clean(b.data))
-    else:
-        new, old = ([x for x in one.text.splitlines() if x and x not in other.text.splitlines()] for one, other in ((a, b), (b, a)))
-        grown = len(new) > 1 or any(x.startswith(y[:20]) for x in new for y in old)  # та же строка, но длиннее, - не пояснение
-    return grown or amount(a) > amount(b) or usual.ok and still(norm(a)) == still(norm(usual))
+        return weight(shared(clean(a.data), clean(b.data))) > weight(clean(b.data))
+    new, old = ([x for x in one.text.splitlines() if x and x not in other.text.splitlines()] for one, other in ((a, b), (b, a)))
+    return len(new) > 1 or any(x.startswith(y[:20]) for x in new for y in old)  # та же строка, но длиннее, - не пояснение
 
 
 def numbers(lab: Lab) -> None:
@@ -178,23 +196,25 @@ def promises(lab: Lab) -> None:
     for name, bad in wrong.items():
         lab.add(f"{name}.schema", "Схема инструмента составлена верно", not bad, tool=next((u for u in UNITS if UNITS[u][0] == name), name), area="tool", cause="schema-broken", expected="типы существуют, обязательное описано, ссылки ведут к описаниям", actual="\n".join(bad[:12]))
     odd: dict[str, tuple[Answer, list[str]] | None] = {}
-    shown = None
+    shown: tuple[str | None, Any, str, str] | None = None
     for a in list(lab.calls.values()):
-        shown = shown or INSIDE.search(a.full()) and a
         s = (lab.tools.get(a.stand) or lab.tools.get("dump", {})).get(UNITS.get(a.tool, (a.tool,))[0], {}).get("outputSchema")
         if a.ok and not odd.setdefault(a.tool, None):
             bad = (misfit(a.sc, s, s) if a.sc is not None else ["structuredContent нет"]) if s else []
             odd[a.tool] = (a, bad) if bad else None
+    for a in [*lab.calls.values(), *lab.seen]:
+        if not shown and (hit := INSIDE.search(a.full())):
+            shown = (a.tool, a, hit[0], a.short())
     for unit, x in odd.items():
         lab.add(f"{unit}.output", "Ответ соответствует outputSchema, если она объявлена", not x, tool=unit, area="answer", cause="output-schema", call=x and x[0], expected="поля и типы из outputSchema", actual="\n".join(x[1][:12]) if x else "")
-    lab.add("refusal.trace", "Ответы не показывают внутренности программы", not shown, tool=shown.tool if shown else None, cause="trace-shown", call=shown, expected="текст для пользователя, без паники, стека и путей исходников", actual=f"{INSIDE.search(shown.full())[0]} в ответе: {shown.short()}" if shown else "")
+    lab.add("refusal.trace", "Ответы не показывают внутренности программы", not shown, tool=shown[0] if shown else None, cause="trace-shown", call=shown[1] if shown else None, expected="текст для пользователя, без паники, стека и путей исходников", actual=f"{shown[2]} в ответе: {shown[3]}" if shown else "")
 
 
 def parallel(lab: Lab) -> None:
     """Уже сделанные вызовы ещё раз, но пачками одновременно: ответ обязан быть таким же, как у одиночного. Честное «занят, повторите» - не расхождение."""
     if lab.fallen:
         return
-    # у незнакомого поля значение не сверяется: в нём может быть время. Лишнее поле у ответа из пачки - например, сколько он ждал очереди
+    # волатильные поля времени не сверяются; лишнее неволатильное поле у ответа из пачки по-прежнему видно
     same = lambda one, many: still(norm(one)) == still(norm(many)) and clean(one.data).keys() <= clean(many.data).keys()  # noqa: E731
     later = lambda a: busy(a) or (not a.ok or bool(a.soft)) and bool(re.search("retry|busy|not_ready|повтори|занят", a.full(), re.I))  # noqa: E731
     per: dict[str, list[Answer]] = {}
@@ -208,9 +228,13 @@ def parallel(lab: Lab) -> None:
             some = ask[n:n + AT_ONCE]
             for a, raw in zip(some, lab.stands[stand].burst([(UNITS.get(a.tool, (a.tool,))[0], a.args) for a in some])):
                 b = Answer(stand, a.tool, a.args, raw, [])
+                lab.seen.append(b)
                 if not later(b) and not same(a, b):  # возможно, сам ответ с тех пор стал другим: спрашиваем ещё раз, уже по одному
                     c = Answer(stand, a.tool, a.args, lab.stands[stand].call(UNITS.get(a.tool, (a.tool,))[0], a.args), [])
-                    if c.ok and not busy(c) and not same(c, b):
+                    lab.seen.append(c)
+                    if not c.ok and not later(c):
+                        odd.setdefault(a.tool, (b, f"сервер не ответил: в пачке {b.kind}, по одному {c.kind}"))
+                    elif c.ok and not busy(c) and not same(c, b):
                         odd.setdefault(a.tool, (b, first_diff(still(c.norm()), still(b.norm()), "по одному", "одновременно")))
     for unit in per:
         x = odd.get(unit)

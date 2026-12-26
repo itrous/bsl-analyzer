@@ -81,8 +81,8 @@ def scan(binary: Path, source: Path | None, version: str, keep: bool) -> dict:
         checks.guard(lab, checks.unchecked)
         checks.guard(lab, rows.sweep)
         checks.guard(lab, rows.across)
-        checks.guard(lab, contract.promises)
         checks.guard(lab, contract.parallel)
+        checks.guard(lab, contract.promises)
         checks.guard(lab, selftest.run, binary, ws)
         if source:
             checks.guard(lab, lambda _: static.update(static_rust.run(lab, source)), area="source")
@@ -103,7 +103,7 @@ def by_version(version: str, args: argparse.Namespace) -> dict:
     if path.is_file() and not args.fresh:
         try:
             rep = json.loads(path.read_text(encoding="utf-8"))
-            if not report.cut(rep):  # оборванный отчёт не годится: сравнивать пришлось бы с пустотой
+            if isinstance(rep, dict) and rep.get("format") == report.FORMAT and not report.cut(rep):  # старый или оборванный отчёт не годится
                 return rep
         except (ValueError, KeyError, TypeError):  # недописан: прогон прервали
             print(f"Отчёт {path} не читается, проверяю версию {version} заново.")
@@ -161,6 +161,8 @@ def previous(args: argparse.Namespace, number: str) -> dict:
             raise SystemExit(f"Неверный файл отчёта {args.baseline}: {exc}") from exc
         if not (isinstance(rep, dict) and isinstance(rep.get("version"), str) and isinstance(rep.get("checks"), list) and rep["checks"] and isinstance(rep.get("schema"), dict) and isinstance(rep.get("answers"), dict)):
             raise SystemExit(f"Неверный файл отчёта {args.baseline}: нужны version, непустой список checks, schema и answers")
+        if rep.get("format") != report.FORMAT:
+            raise SystemExit(f"Отчёт {args.baseline} старого формата ({rep.get('format')}, нужен {report.FORMAT}): постройте его заново текущей версией сканера")
         return rep
     prev = (args.baseline or "").lstrip("v") or release.published(number or None, same=bool(args.binary) and not args.publish)
     return by_version(prev, args)

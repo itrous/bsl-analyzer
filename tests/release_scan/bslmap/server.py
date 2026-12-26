@@ -186,6 +186,13 @@ class Server:
                     break
                 if r.get("id") in mine:
                     got[r["id"]] = r
+            if len(got) == len(calls):
+                self.late = 0
+            elif "timeout" in lost:
+                self.late += 1
+                over = time.monotonic() > Server.until
+                if (self.late > 1 or over) and self.alive:
+                    self.halt("время прогона вышло, сервер отвечает слишком долго" if over else "сервер дважды подряд не ответил")
             return [self.said(got.get(i, lost), 0) for i in mine]
 
     @staticmethod

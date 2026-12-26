@@ -222,6 +222,7 @@ class World:
         # Узлы, которые в графе есть наверняка. Остальных в нём нет, или они названы по файлу
         sure = {i for (_, *ends), (_, must) in self.links.items() if must for i in ends} | {i for key, own in self.owners.items() for i in ["module/" + own, *(method(own, x["name"]) for x in self.methods[key])]}
         self.sorts = {"/".join(i.split("/")[:2]) for i in self.ids} | {f"{p}/{k}" for p in ("module", "method") for k in MODULES.values()}
+        # shortcut: исключения для узлов, которых 0.4.10 не строит в графе (Report, Sequence, mdo/CommonModule, модули вне форм/команд/сервисов/ботов); сужать по мере расширения графа
         self.drawn = {i for i in sure if "1251" not in i and not re.match(r"\w+/(Report|Sequence)/|mdo/CommonModule/|(module|method)/(file/(?!.*/(Forms|Commands|Common(Forms|Commands)|\w+Services|Bots)/)|\w+/(DocumentJournal|SettingsStorage|FilterCriterion|Sequence)/)", i)}
 
     def xml(self, root: str, path: str, text: str) -> None:
@@ -455,7 +456,7 @@ def elements(x: ElementTree.Element) -> dict[str, tuple[str, str | None]]:
 def cut(x: Any) -> bool:
     """Сказано, что ответ урезан: тогда строк может быть меньше, чем в счётчиках."""
     if isinstance(x, dict):
-        return any(v is True and ("truncated" in k or k.endswith("budget_exhausted")) or cut(v) for k, v in x.items())
+        return any(v is True and (k in ("truncated", "budget_exhausted") or k.endswith("_budget_exhausted")) or cut(v) for k, v in x.items())
     return any(map(cut, x)) if isinstance(x, list) else x in ("output_budget", "result_cap")
 
 
@@ -468,7 +469,7 @@ def entire(a: Answer) -> bool:
 def unasked(a: Answer, w: World) -> list[str]:
     """Пометка «урезан» прощает пропажу строк, поэтому у неё должна быть причина: предел просили, ответ велик или строк столько, сколько приходит по умолчанию."""
     r, size = {**a.data, **a.result}, len(a.full())
-    short = r.get("truncated") or r.get("budget_exhausted") or r.get("dropped_count") or a.tool.startswith(("metadata", "query", "execute")) and re.search(SHORTENED, a.text)
+    short = cut(a.data) or r.get("dropped_count") or a.tool.startswith(("metadata", "query", "execute")) and re.search(SHORTENED, a.text)
     if not short or told(a).get("truncated") or size >= ROOMY or any(k.startswith(("limit", "top", "max_")) for k in a.args or {}):
         return []
     most = max((len(v) for k, v in r.items() if isinstance(v, list) and (a.tool != "symbol_info" or k == "candidates")), default=0)
@@ -992,10 +993,11 @@ def candidates(x: dict, query: str, w: World) -> list[str]:
 def resolve(a: Answer, w: World) -> list[str]:
     """Слово ищется во всём пути узла: каждый, у кого оно есть, обязан быть среди кандидатов."""
     x, q = a.result, a.args["query"].casefold()
-    if "candidates" not in x:
+    if a.soft and "candidates" not in x:
         return []
-    ids = {bare(str(c.get("id"))) for c in x["candidates"]}
-    strange = [(str(c.get("id")).split("/")[0], json.dumps(c, ensure_ascii=False), str(c.get("display"))) for c in x["candidates"] if bare(str(c.get("id"))) not in w.drawn]
+    rows = x.get("candidates") or []
+    ids = {bare(str(c.get("id"))) for c in rows}
+    strange = [(str(c.get("id")).split("/")[0], json.dumps(c, ensure_ascii=False), str(c.get("display"))) for c in rows if bare(str(c.get("id"))) not in w.drawn]
 
     def renamed(i: str) -> bool:
         """Модуль или метод, названный по файлу, могут назвать и иначе: тот же вид, тот же файл, а у метода и то же имя."""
@@ -1368,7 +1370,9 @@ def info(a: Answer, w: World) -> list[str]:
     bad += [f"{k}: {v or 'пустое значение'} нет в Configuration.xml" for k, v in rows if not v.isdigit() and (not v or v not in text)]
     if len(w.roots) > 1:
         return bad
-    plain = {re.sub(r"[\s-]", "", t).casefold(): n for t, n in count.items()}  # «HTTP-сервисы» и «Общие модули» - те же виды
+    norm_key = lambda t: re.sub(r"[\s-]", "", t).casefold()  # noqa: E731
+    bad += [f"повтор «{k}»" for k, n in Counter(norm_key(t) for t in count).items() if n > 1]
+    plain = {norm_key(t): n for t, n in count.items()}  # «HTTP-сервисы» и «Общие модули» - те же виды
     known = {t.casefold() for k in m.KINDS.values() for t in (k.ru, k.many)} | {"объектыметаданных", "регистры"}
     bad += [f"{k.many}: {plain[t]}, а их {len(w.names(k.en))}" for k in m.KINDS.values() for t in {k.ru.casefold(), k.many.casefold()} & plain.keys() if plain[t] != len(w.names(k.en))]
     strange, named, sums = {t: n for t, n in plain.items() if t not in known}, sum(n for t, n in plain.items() if t in known), {0}

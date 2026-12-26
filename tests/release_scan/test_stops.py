@@ -38,7 +38,7 @@ def check(cid: str, status: str = "pass", **kw) -> dict:
 def rep(version: str, *checks: dict) -> dict:
     schema = {"t": {"description": "", "required": ["q"], "params": {p: {"type": "string", "description": "", "enum": []} for p in ("q", "tz")}}}
     answer = {"tool": "t", "args": {}, "answer": "{}", "fields": ["rows", "rows[].line", "rows[].path"]}
-    return {"version": version, "calls": 1, "seconds": 1, "checks": [check("server.alive"), *checks], "schema": schema, "answers": {"t {}": answer}}
+    return {"format": report.FORMAT, "version": version, "calls": 1, "seconds": 1, "checks": [check("server.alive"), *checks], "schema": schema, "answers": {"t {}": answer}}
 
 
 DEBUG = ("action", "auto_attach", "condition", "config_root", "direction", "expression", "extensions", "host", "infobase", "line", "max_output_tokens", "module", "port", "stack_level", "target", "timeout_secs")
@@ -132,6 +132,12 @@ class Stops(unittest.TestCase):
         for unit, given, fields_, want in (("t", "a", [], None), ("t", "b", [], "b"), ("t", ["a", "b"], [], "b"), ("t", "b", None, None), ("t a", "b", [], None), ("t", None, [], None)):
             self.old["answers"]["t {}"].update(tool=unit, args={"tz": given}, fields=fields_)
             self.assertEqual(self.why().get("schema.t.tz"), want and f"больше не принимает: {want}", "в новом списке должно быть всё, с чем вызов удавался")
+        self.old["answers"]["t {}"].update(tool="t", args={"tz": 3}, fields=[])
+        now["enum"] = [1, 2]
+        self.assertEqual(self.why().get("schema.t.tz"), "больше не принимает: 3", "нестроковые значения тоже учитываются")
+        self.old["answers"]["t {}"].update(tool="t", args={"tz": True}, fields=[])
+        self.assertEqual(self.why().get("schema.t.tz"), "больше не принимает: True", "True не равен 1")
+        now["enum"] = ["a", "c"]
         self.assertEqual(report.accepted({"answers": {"": {"tool": "t", "args": {"codes": ["нет_такой"]}, "fields": []}}}, "t", "codes"), [], "о чужом значении ответ и говорит")
         self.assertEqual(report.accepted({"answers": {"": {"tool": "event_log", "args": {"level": checks.NO_LEVEL}, "fields": []}}}, "event_log", "level"), [], "такого уровня нет, и новый список вправе его отклонить")
         for cid, unit, param, want in (("tt.tz.bad_value", "t", "tz", False), ("debug.unknown_action", "debug", "action", True), ("debug.unknown_action", "debug", "tz", False)):
@@ -754,13 +760,18 @@ class ExtraRows(unittest.TestCase):
     def test_unusual_but_true(self) -> None:
         """Об усечении сказано только причиной, а причины, почему у узла нет места, нет. Без причины и без имени - ошибка."""
         cut_ = lambda *codes: {"result": {"findings": [], "counts": {"error": 4}}, "freshness": {"completeness": {"status": "partial" if codes else "complete", "reasons": [{"code": c} for c in codes]}}}  # noqa: E731
-        self.assertEqual(self.wrong("diagnostics snippet", {"code": "А = А;"}, cut_("output_budget")), [])
-        self.assertNotEqual(self.wrong("diagnostics snippet", {"code": "А = А;"}, cut_()), [])
+        self.assertEqual(self.wrong("diagnostics snippet", {"code": "А = А;", "max_output_tokens": 100}, cut_("output_budget")), [])
+        self.assertNotEqual(self.wrong("diagnostics snippet", {"code": "А = А;"}, cut_("output_budget")), [], "усечение без предела — ошибка")
+        self.assertNotEqual(self.wrong("diagnostics snippet", {"code": "А = А;", "max_output_tokens": 100}, cut_()), [])
         unit, args, data, _ = self.samples()[0]
         for key, bad in (("location_unavailable", False), ("name", True)):
             x = copy.deepcopy(data)
             x["result"]["nodes"][0][key] = None
             self.assertEqual(bool(self.wrong(unit, args, x)), bad, key)
+        missing_list = self.wrong("graph resolve", {"query": "Менеджер", "top": 12}, {"result": {"query": "Менеджер", "total": 0}})
+        self.assertTrue(any("mdo/Role/Менеджер" in x for x in missing_list), missing_list)
+        n_mods = len(rows.worlds()["dump"].names("CommonModule"))
+        self.assertTrue(self.wrong("metadata info", {}, {}, text=f"- Всего объектов метаданных: {n_mods}\n- Общие модули: 999\n- ОбщиеМодули: {n_mods}\n"))
 
     def test_row_twice_foreign_or_missing(self) -> None:
         """Числа ответа строку повторили, и видна ошибка только по самой строке. Рядом - верный ответ с лишним полем или строкой."""
@@ -1268,7 +1279,18 @@ class Contract(unittest.TestCase):
         new = lambda n: refuse if n < 0 else rows_(n or 10)  # noqa: E731
         long = lambda n: refuse if n < 0 else ("ok", "Код\n" + "а" * (n * 100 or 5000))  # noqa: E731
         self.assertEqual(red(long), ["least"], "записей столько же, а текст весь")
+        self.assertEqual(red(lambda n: refuse if n < 0 else ("ok", "а\nб\n-- ответ усечён по limit" if n == 2 else "а\nб\nв\n")), ["least"], "подмена нуля даже если ответ с пределом длиннее")
+        self.assertEqual(red(lambda n: refuse if n < 0 else ("refusal", "budget_too_small") if n == 2 else ("ok", "а\nб\nв\n")), ["least"], "подмена нуля когда малый предел отклонён")
         self.assertEqual([red(new, unit="symbol_info", p="max_usages"), red(lambda n: refuse if n < 0 else rows_(n), unit="symbol_info", p="max_usages")], [["least"], []], "предела в EFFECTS ещё нет")
+        self.assertTrue(contract.misfit({"valid": 1}, {"properties": {"valid": {"const": True}}}, {}))
+        self.assertEqual(contract.misfit(True, {"oneOf": [{"const": True}, {"const": 1}]}, {}), [])
+        anchor = {"type": "object", "$defs": {"S": {"$anchor": "text", "type": "string"}}, "not": {"$ref": "#text"}}
+        self.assertEqual(contract.misfit({}, anchor, anchor), [])
+        lab_neg = Lab(None, [])
+        lab_neg.stands["dump"] = mock.Mock(alive=True, call=lambda tool, args: {"kind": "protocol", "text": "panicked at crates/mcp/src/lib.rs:10:5" if tool == "нет_такого_инструмента" else "action " + " ".join(checks.ACTIONS[tool]), "sc": None, "ms": 1})  # type: ignore[assignment]
+        checks.negative(lab_neg)
+        contract.promises(lab_neg)
+        self.assertEqual({c["id"]: c["status"] for c in lab_neg.checks}["refusal.trace"], "fail")
 
 
 class Summary(unittest.TestCase):
@@ -1377,10 +1399,10 @@ class HonestAnswers(unittest.TestCase):
         self.assertEqual([self.answer({"outcome": x}).soft for x in ("partial", "not_found")], ["", "not_found"])
 
     def test_two_servers(self) -> None:
-        """Нового поля о самом ответе сверка не видит, а разницу в прежних видит."""
-        make = lambda n, **own: index_checks.norm(self.answer({"new": n, "result": {"new": n, "total": 1, "nodes": [{"id": "a"}], **own}, "freshness": {"new": n, "completeness": {"status": "complete"}}}))  # noqa: E731
+        """Волатильных полей времени сверка не видит, а разницу в полезных данных видит."""
+        make = lambda n, **own: index_checks.norm(self.answer({"query_ms": n, "result": {"duration_ms": n, "total": 1, "nodes": [{"id": "a"}], **own}, "freshness": {"queued_ms": n, "completeness": {"status": "complete"}}}))  # noqa: E731
         self.assertEqual(make(1), make(2))
-        for own in ({"total": 2}, {"nodes": [{"id": "b"}]}, {"nodes": []}):
+        for own in ({"total": 2}, {"nodes": [{"id": "b"}]}, {"nodes": []}, {"findings": [{"code": "SelfAssign"}], "counts": {"error": 1}}, {"categories": {"Документ": 2}}):
             self.assertNotEqual(make(1), make(1, **own))
         self.assertNotEqual(index_checks.norm(self.answer({"freshness": {"completeness": {"status": "complete"}}})), index_checks.norm(self.answer({"freshness": {"completeness": {"status": "partial"}}})))
 
@@ -1399,6 +1421,7 @@ class HonestAnswers(unittest.TestCase):
         for mark in ({"budget_exhausted": True}, {"truncated": True}, {"omitted": 1}, {"completeness": {"reasons": [{"code": "output_budget"}]}}):
             self.assertEqual([bool(e.test(log(n, **mark), log(3))) for n in (2, 3)], [True, False], mark)
         self.assertFalse(e.test(log(2), log(3)), "о пропаже записей не сказано")
+        self.assertFalse(e.test(log(2, elapsed_ms=1), log(3, elapsed_ms=2)), "изменение времени не пометка об усечении")
         refused = Answer("live", "event_log", {}, {"kind": "refusal", "text": "budget_too_small", "sc": None, "ms": 1}, [])
         self.assertTrue(e.allow_refusal and e.test(refused, log(3)))
 
@@ -1469,9 +1492,23 @@ class Processes(unittest.TestCase):
         for text in ("Время (мс): {}", "за {} секунды", "{} 234 мс", "took {} min"):
             self.assertEqual(verdict(("ok", text.format(1), None), ("ok", text.format(27), None)), "pass", text)
         for alone, many, want in ((table(1), table(27), "pass"), (table(1), table(1, "Стол"), "fail"), (fine, ("ok", "{}", {**fine[2], "queued_ms": 7}), "pass"), (fine, ("ok", "{}", {"status": "ok"}), "fail"),
+                                  (("ok", "{}", {"result": {"findings": [{"code": "A"}], "counts": {"error": 1}}}), ("ok", "{}", {"result": {"findings": [], "counts": {"error": 0}}}), "fail"),
                                   (fine, ("ok", "{}", {"status": "not_ready", "retry_after_ms": 1500}), "pass"), (table(1), ("refusal", "Сервер занят, повторите", None), "pass"), (table(1), ("refusal", "нет такого файла", None), "fail")):
             with self.subTest(many):
                 self.assertEqual(verdict(alone, many), want)
+
+    def test_hung_server_in_parallel_is_stopped(self) -> None:
+        lab = Lab(None, [])
+        burst, call = Server.burst, Server.call
+        with mock.patch.object(Server, "burst", lambda sv, calls: burst(sv, calls, 0.15)), mock.patch.object(Server, "call", lambda sv, tool, args=None: call(sv, tool, args, 0.15)):
+            with lab.start("dump", Path(sys.executable), self.program(self.ANSWER), self.ws / "hang_par") as sv:
+                lab.calls["a"] = Answer("dump", "outline", {"path": "x"}, {"kind": "ok", "text": "x", "sc": None, "ms": 1}, [])
+                contract.parallel(lab)
+                sv.proc.wait(5)
+                index_checks.protocol(lab)
+                self.assertGreaterEqual(sv.late, 2)
+        st = {c["id"]: c["status"] for c in lab.checks}
+        self.assertEqual((st["outline.parallel"], st["server.timeouts"], st["server.alive"]), ("fail", "fail", "fail"))
 
     def test_server_died_among_calls(self) -> None:
         with Server(Path(sys.executable), self.program(self.ANSWER + "    else: sys.exit(3)\n"), self.ws / "home") as sv:
@@ -1767,9 +1804,12 @@ class PreviousRelease(unittest.TestCase):
         full = rep("1.0.0", check("a"))
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(scan, "scan", return_value=full), mock.patch.object(scan, "save"), mock.patch.object(release, "get", return_value=(None, None)), mock.patch("builtins.print"):
             (Path(tmp) / "1.0.0").mkdir()
-            for text in (b'{"checks": [', b"{}", b"[]", b"null", b"\xff\xfe\x00"):
+            for text in (b'{"checks": [', b"{}", b"[]", b"null", b"\xff\xfe\x00", json.dumps({**rep("1.0.0", check("a")), "format": 1}).encode()):
                 (Path(tmp) / "1.0.0/report.json").write_bytes(text)
                 self.assertIs(scan.by_version("1.0.0", mock.Mock(out=Path(tmp), fresh=False)), full)
+            old_path = Path(tmp) / "old.json"
+            old_path.write_text(json.dumps({**rep("1.0.0", check("a")), "format": 1}), encoding="utf-8")
+            self.assertRaisesRegex(SystemExit, "старого формата", scan.previous, mock.Mock(baseline=str(old_path)), "1.1.0")
 
     def test_checksums_are_not_text(self) -> None:
         with mock.patch.object(release, "fetch", return_value=b"\xff\xfe"):

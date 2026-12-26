@@ -31,13 +31,6 @@ PROBES: list[tuple[str, dict[str, Any], str, str]] = [
 ]
 
 
-# Что сверяется у двух серверов. Нового поля здесь нет: в нём может быть время ответа, а оно каждый раз другое
-KNOWN = set("action aggregates anchor area attributes baseline budget_exhausted budget_hint by_kind by_provenance candidates chart client_to_server_edges completeness confidence connection connectors_dropped container definition definitions "
-            "degraded doc dropped dropped_count edge_provenance edges error files files_scanned files_swept files_total form_attributes form_items forms freshness graph_id hint histogram_truncated hits id in_total kind lookup mdos members "
-            "metadata_incomplete_reasons metadata_issues_total methods modules name narrowing_comparable nodes object out_total outcome previews_omitted query query_schema_readiness references resolved result return_type returned root shown "
-            "signature source source_roots status symbol tabular_sections top_by_centrality total total_exact total_is_lower_bound truncated usages".split())
-
-
 def order(x: Any) -> Any:
     """Списки в одном порядке, без служебных полей."""
     if isinstance(x, dict):
@@ -48,13 +41,11 @@ def order(x: Any) -> Any:
 
 
 def norm(a: Answer) -> str:
-    """Ответ без порядка: одинаковые наборы связей и кандидатов считаются равными."""
-    def known(x: dict) -> dict:
-        return {k: known(v) if k in ("result", "freshness") and isinstance(v, dict) else v for k, v in x.items() if k in KNOWN}
+    """Ответ без порядка и волатильных полей: одинаковые наборы данных считаются равными."""
     if not a.data:
         return a.norm()
     root = r"[^\s`\"]*bslmap-[a-z0-9_]+[\\/]+\w+"
-    return re.sub(root, "<проект>", json.dumps(order(known(clean(a.data))), ensure_ascii=False, sort_keys=True))
+    return re.sub(root, "<проект>", json.dumps(order(clean(a.data)), ensure_ascii=False, sort_keys=True))
 
 
 class Case:
@@ -299,7 +290,7 @@ def protocol(lab: Lab) -> None:
     panics = {k: v for k, v in {**panics, **lab.panics}.items() if v}  # второе - LSP, HTTP и временные серверы
     lab.add("server.panics", "В журнале нет внутренних сбоев", not panics, area="tool", cause="server-down", expected="нет строк panicked", actual=str(panics)[:900])
     slow = sorted(((a.ms, a) for a in lab.calls.values() if a.kind != "timeout"), key=lambda x: -x[0])
-    late = [a for a in lab.calls.values() if a.kind == "timeout"]
+    late = [a for a in [*lab.calls.values(), *lab.seen] if a.kind == "timeout"]
     lab.add("server.timeouts", "Каждый вызов получил ответ", not late, area="tool", sev="crit", cause="server-down", call=late[0] if late else None, expected="ответ за 30 с")
     missing = [a for ms, a in slow if ms > 200 and ("не найден" in a.text or "not_found" in a.text)]
     lab.add("speed.missing", "Ответ «нет такого» приходит сразу", len(missing) < 3, area="speed", sev="minor", cause="slow-miss", tool=missing[0].tool if missing else None, call=missing[0] if missing else None, expected="как у найденного объекта, миллисекунды", actual="; ".join(f"{a.tool} {a.ms} мс" for a in missing[:6]))

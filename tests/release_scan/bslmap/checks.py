@@ -146,13 +146,18 @@ def negative(lab: Lab) -> None:
             lab.add(f"{unit}.{p}.bad_value", f"{p}: о неверном значении сказано", told(a, bad), tool=unit, param=p, area="param", cause="bad-value", call=a, expected=f"отказ или пометка, где названо {bad}")
             if p in ("form_name", "template_name", "object_name"):
                 lab.add(f"{unit}.{p}.bad_value.text", f"{p}: в ответе названо искомое имя", BOGUS in a.full(), tool=unit, param=p, sev="minor", cause="refusal-vague", call=a, expected=f"ответ называет {BOGUS}")
+    def raw_call(tool: str, args: Any) -> dict[str, Any]:
+        r = lab.stands["dump"].call(tool, args)
+        lab.seen.append(Answer("dump", tool, args, r, []))
+        return r
+
     for tool, acts in ACTIONS.items():
-        raw = lab.stands["dump"].call(tool, {"action": "нет_такого", **({"code": "1"} if tool == "execute" else {"query": "1"} if tool == "search" else {})})
+        raw = raw_call(tool, {"action": "нет_такого", **({"code": "1"} if tool == "execute" else {"query": "1"} if tool == "search" else {})})
         ok = raw["kind"] in ("refusal", "protocol") and sum(x in raw["text"] for x in acts) >= len(acts) - 1
         lab.add(f"{tool}.unknown_action", "Неизвестное действие: перечислены допустимые", ok, tool=next(u for u in UNITS if UNITS[u][0] == tool), param="action", area="param", cause="bad-value", call={"tool": tool, "args": {"action": "нет_такого"}}, expected="отказ со списком действий", actual=raw["text"][:900])
-        raw = lab.stands["dump"].call(tool, None)
+        raw = raw_call(tool, None)
         lab.add(f"{tool}.no_arguments", "Вызов без arguments понятен", raw["kind"] in ("refusal", "protocol") and "action" in raw["text"], tool=next(u for u in UNITS if UNITS[u][0] == tool), area="param", cause="refusal-silent", call={"tool": tool, "args": None}, expected="отказ, где назван action", actual=raw["text"][:900])
-    raw = lab.stands["dump"].call("нет_такого_инструмента", {})
+    raw = raw_call("нет_такого_инструмента", {})
     lab.add("server.unknown_tool", "Неизвестный инструмент: отказ, сервер жив", raw["kind"] == "protocol" and lab.stands["dump"].alive, area="tool", cause="bad-value", call={"tool": "нет_такого_инструмента", "args": {}}, expected="ошибка протокола", actual=raw["text"])
 
 
