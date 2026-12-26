@@ -323,9 +323,11 @@ mod tests {
 
         assert_eq!(snapshot.files.len(), 2);
         assert_eq!(snapshot.directories.len(), 2);
-        assert_eq!(snapshot.unindexed_paths.len(), 2);
-        assert!(validate_metadata_rename_roster(&snapshot)
-            .contains(&MetadataPlanProblem::UnindexedSource));
+        assert_eq!(
+            validate_metadata_rename_roster(&snapshot),
+            ["Nested/Form.xml", "looks-like-an-image.png"]
+                .map(|path| MetadataPlanProblem::UnindexedSource(temporary.path().join(path)))
+        );
         assert!(snapshot.files.iter().any(|file| file.kind == MetadataPlanFileKind::Unsupported));
     }
 
@@ -428,7 +430,7 @@ mod tests {
             document_text_sha256: bsl_metadata::rename_xml::metadata_source_fingerprint(b"<Form/>"),
             dirty: false,
         };
-        let documents = BTreeMap::from([(path, state.clone())]);
+        let documents = BTreeMap::from([(path.clone(), state.clone())]);
         let snapshot = capture_metadata_snapshot(
             &RootDatabaseImpl::new(),
             vec![root(temporary.path())],
@@ -441,7 +443,7 @@ mod tests {
         assert_eq!(snapshot.files[0].file_id, None);
         assert_eq!(snapshot.files[0].open_document, Some(state));
         assert!(validate_metadata_rename_roster(&snapshot)
-            .contains(&MetadataPlanProblem::UnindexedSource));
+            .contains(&MetadataPlanProblem::UnindexedSource(path)));
     }
 
     #[test]
@@ -470,7 +472,7 @@ mod tests {
         .unwrap();
         let problems = validate_metadata_rename_roster(&snapshot);
         assert!(problems.contains(&MetadataPlanProblem::DirtyDocument));
-        assert!(problems.contains(&MetadataPlanProblem::UnindexedSource));
-        assert!(snapshot.unindexed_paths.contains(&temporary.path().join("Unsaved.xml")));
+        assert!(problems
+            .contains(&MetadataPlanProblem::UnindexedSource(temporary.path().join("Unsaved.xml"))));
     }
 }
