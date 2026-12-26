@@ -1457,7 +1457,6 @@ pub fn build_workspace_graph_rows(
         let (edges, unres_subs) =
             project_workspace_subscription_edges_with_unresolved(&db, rep, &index, &mut state);
         emit(&edges, &mut summary, &mut seen_aux, sink)?;
-        mark("scheduled_job_edges");
         let (job_edges, unres_jobs) =
             project_workspace_scheduled_job_edges_with_unresolved(&db, rep, &index, &mut state);
         emit(&job_edges, &mut summary, &mut seen_aux, sink)?;

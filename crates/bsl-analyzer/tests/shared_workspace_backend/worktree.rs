@@ -152,9 +152,7 @@ async fn attach(order: &str) {
         assert_eq!(hit["hits"][0]["origin"], "session", "{hit}");
         assert_eq!(hit["worktree_vectors"]["requests"], 0, "{hit}");
     }
-    let markers =
-        wait_for_broker_markers(runtime.path(), order, |markers| attached_sessions(markers) == 4)
-            .await;
+    let markers = wait_for_owner_markers(runtime.path(), order, 3, 1).await;
     assert_owner_counts(&markers, 3, 1);
     let mut next = id + 1;
     if order == "lsp" {
@@ -288,7 +286,8 @@ async fn worktree_junction_and_pid_fail_closed_without_another_owner() {
     let flag =
         answer(&c, "search", json!({"action":"search_code","query":"ДатьФлаг","limit":1})).await;
     assert_eq!(flag["hits"][0]["origin"], "session", "{flag}");
-    assert_owner_counts(&backend_markers(runtime.path()), 3, 0);
+    let markers = wait_for_owner_markers(runtime.path(), "junction fail closed", 3, 0).await;
+    assert_owner_counts(&markers, 3, 0);
     close_broker_client(c, pc).await;
     close_broker_client(a, pa).await;
 }
@@ -444,7 +443,10 @@ async fn worktree_rebind_retains_an_explicitly_opened_excluded_tab_without_disk_
     lsp.send(json!({"jsonrpc":"2.0","method":"textDocument/didClose","params":params}));
     let closed = lsp.request(3, "textDocument/documentSymbol", params);
     assert!(closed["error"].to_string().contains("outside the saved worktree"), "{closed}");
-    let markers = backend_markers(runtime.path());
+    let markers = wait_for_broker_markers(runtime.path(), "rebind excluded tab", |m| {
+        owner_epochs(m).len() >= 2
+    })
+    .await;
     assert_eq!(owner_epochs(&markers).len(), 2);
     assert_eq!(std::fs::read_to_string(target).unwrap(), text);
     assert!(lsp.shutdown(4).success());
@@ -474,7 +476,11 @@ async fn worktree_rebind_keeps_a_deleted_tilde_name_open_under_a_short_parent() 
     let response =
         lsp.request(2, "textDocument/documentSymbol", json!({"textDocument":{"uri":uri(&target)}}));
     assert!(response["result"].to_string().contains("ПослеУдаления"), "{response}");
-    assert_eq!(owner_epochs(&backend_markers(runtime.path())).len(), 2);
+    let markers = wait_for_broker_markers(runtime.path(), "rebind deleted tilde", |m| {
+        owner_epochs(m).len() >= 2
+    })
+    .await;
+    assert_eq!(owner_epochs(&markers).len(), 2);
     assert!(!target.exists());
     assert!(lsp.shutdown(3).success());
     lsp.assert_protocol_clean();
@@ -587,7 +593,10 @@ async fn worktree_rebind_replays_checked_buffers_and_crash_does_not_repeat_reque
     let mut next = 3;
     number_hover(&mut lsp, &mut next, &uri(&caller), "Булево");
     disk_type(&a, &caller, "Число").await;
-    let first = backend_markers(runtime.path());
+    let first = wait_for_broker_markers(runtime.path(), "initial worktree owner", |m| {
+        !owner_epochs(m).is_empty()
+    })
+    .await;
     let initial = owner_epochs(&first)[0];
     common::replace_config(
         &config,
@@ -870,7 +879,8 @@ async fn worktree_alias_loss_requires_reconnect_even_when_the_link_is_restored()
         "Строка",
         "extensions/provider-a",
     );
-    assert_owner_counts(&backend_markers(runtime.path()), 3, 0);
+    let markers = wait_for_owner_markers(runtime.path(), "worktree alias rebind", 3, 0).await;
+    assert_owner_counts(&markers, 3, 0);
     close_broker_client(a, pa).await;
     close_broker_client(b, pb).await;
     close_broker_client(c, pc).await;

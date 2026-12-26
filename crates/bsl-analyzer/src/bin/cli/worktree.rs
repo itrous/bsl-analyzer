@@ -183,7 +183,22 @@ fn resolve(
     if let Ok(value) = std::env::var("BSL_MCP_DAEMON_LOG") {
         match value.trim() {
             "" | "true" | "1" | "on" | "yes" | "0" | "false" | "no" | "off" => (),
-            path => outputs.push(path.into()),
+            raw => {
+                let path = PathBuf::from(raw);
+                if let Some(parent) = path
+                    .parent()
+                    .filter(|dir| dir.to_string_lossy().contains(super::logging::PID_PLACEHOLDER))
+                {
+                    let stable = parent
+                        .ancestors()
+                        .find(|dir| {
+                            !dir.to_string_lossy().contains(super::logging::PID_PLACEHOLDER)
+                        })
+                        .ok_or_else(|| invalid("cannot determine worktree daemon log directory"))?;
+                    outputs.push(stable.to_owned());
+                }
+                outputs.push(super::logging::expand_log_file_path(path, std::process::id()));
+            }
         }
     }
     cache.validate_worktree_outputs(&view, outputs)?;
