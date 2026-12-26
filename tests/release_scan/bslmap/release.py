@@ -137,7 +137,3 @@ def binary_version_info(binary: Path) -> tuple[str, bool]:
     if r.returncode:
         return f"--version завершилась с кодом {r.returncode}: {(r.stderr or r.stdout).strip()[-300:]}", crashed(r.returncode)
     return (r.stdout or r.stderr).strip().replace("version ", ""), False
-
-
-def binary_version(binary: Path) -> str:
-    return binary_version_info(binary)[0]

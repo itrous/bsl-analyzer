@@ -75,7 +75,7 @@ class Server:
         self.inbox: "queue.Queue[dict | None]" = queue.Queue()
         self.junk: list[str] = []
         self.n = self.late = 0
-        self.closed = False
+        self.closed = self.stuck = False
         self.lock = threading.RLock()
         self.reader = threading.Thread(target=self._read, daemon=True)
         self.reader.start()
@@ -131,6 +131,7 @@ class Server:
             writer.start()
             writer.join(limit)
             if writer.is_alive():
+                self.stuck = True
                 self.late += 1
                 if self.alive:
                     self.halt("запись запроса в stdin зависла")
@@ -175,10 +176,14 @@ class Server:
 
     def close(self) -> int | None:
         self.closed = True
-        try:
-            self.proc.stdin.close()  # type: ignore[union-attr]
-        except OSError:
-            pass
+        if self.stuck:
+            if self.alive:
+                self.proc.kill()
+        else:
+            try:
+                self.proc.stdin.close()  # type: ignore[union-attr]
+            except OSError:
+                pass
         try:
             code = self.proc.wait(15)
         except subprocess.TimeoutExpired:

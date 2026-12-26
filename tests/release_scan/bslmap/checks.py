@@ -503,7 +503,7 @@ def faults(lab: Lab) -> None:
                 plat = next((r for r in results if isinstance(r, dict) and r.get("backend") == "platform"), None)
                 plat_err = bool(plat and plat.get("error") and plat.get("valid") is not True)
             else:
-                part = a.text.split("Проверка платформой 1С", 1)[1] if "Проверка платформой 1С" in a.text else ""
+                part = a.text.split("Проверка платформой 1С", 1)[1].split("\n\n", 1)[0] if "Проверка платформой 1С" in a.text else ""
                 plat_err = bool(part) and ("проверка не выполнена" in part or "✗" in part) and "принят платформой" not in part
             refused = a.kind in ("refusal", "protocol") or (unit == "query validate" and a.ok and plat_err)
             t = a.full()

@@ -66,6 +66,9 @@ def plain(s: dict, defs: dict, deep: int = 6) -> dict:
         return plain({**defs.get(s["$ref"].rsplit("/", 1)[1], {}), **{k: v for k, v in s.items() if k != "$ref"}}, defs, deep - 1)
     if "items" in s:
         s = {**s, "items": plain(s["items"], defs, deep - 1)}
+    if "allOf" in s:
+        merged = {k: v for sub in s["allOf"] for k, v in plain(sub, defs, deep - 1).items()}
+        return plain({**merged, **{k: v for k, v in s.items() if k != "allOf"}}, defs, deep - 1)
     key = next((k for k in ("anyOf", "oneOf") if s.get(k)), None)
     some = [x for x in (plain(x, defs, deep - 1) for x in s.get(key, [])) if x.get("type") != "null"] if key else []
     if some and all("const" in x or "enum" in x for x in some):
@@ -83,7 +86,7 @@ def params_of(tool: dict) -> dict[str, dict]:
         return {name: {"description": text, "params": params, "required": req}}
     out = {}
     for act in dict.fromkeys(actions_in(tool, vs)):
-        own = next((s for s in vs if act == s["properties"].get("action", {}).get("const") or act in (s["properties"].get("action", {}).get("enum") or ())), None) if len(vs) > 1 else None
+        own = next((s for s in vs if act == s["properties"].get("action", {}).get("const") or (len(vs) > 1 and act in (s["properties"].get("action", {}).get("enum") or ()))), None)
         s = own or vs[0]
         params = {}
         for p, d in s["properties"].items():
@@ -109,21 +112,19 @@ def actions_in(tool: dict, vs: list[dict] | None = None) -> list[str]:
     if vs is None:
         vs = [{**v, "properties": {p: plain(d, defs) for p, d in v["properties"].items()}} for v in variants(tool["inputSchema"])]
     explicit: list[str] = []
-    has_action = False
-    for s in vs:
-        act = s["properties"].get("action")
-        if not isinstance(act, dict):
-            continue
-        has_action = True
+    acts = [s["properties"]["action"] for s in vs if isinstance(s["properties"].get("action"), dict)]
+    if not acts:
+        return []
+    for act in acts:
         if isinstance(act.get("const"), str):
             explicit.append(act["const"])
         elif act.get("enum"):
             explicit.extend(v for v in act["enum"] if isinstance(v, str))
     if explicit:
         return explicit
-    if not has_action:
+    if any(k in act for act in acts for k in ("const", "enum", "allOf", "anyOf", "oneOf", "pattern", "not")):
         return []
-    desc = next((s["properties"]["action"].get("description") or "" for s in vs if "action" in s["properties"]), "")
+    desc = next((act.get("description") or "" for act in acts if act.get("description")), "")
     first = re.sub(r"\([^)]*\)", "", desc.split(".")[0])
     found = [m[-1] for part in first.split("|") if (m := re.findall(r"\b[a-z][a-z0-9_]{2,}\b", part))] if "|" in first else re.findall(r"\b[a-z][a-z0-9_]{2,}\b", first)
     return found or ([] if desc.strip() else ACTIONS.get(tool["name"], []))

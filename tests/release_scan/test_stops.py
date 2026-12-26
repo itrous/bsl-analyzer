@@ -1386,6 +1386,7 @@ class ScannerContracts(unittest.TestCase):
         for text, sc in (
             ("HTTP 500: проверка успешна", {"results": [{"backend": "platform", "valid": True}]}),
             ("✗ Локальная проверка не выполнена: HTTP 500", {"results": [{"backend": "workspace_semantics", "diagnostics": []}]}),
+            ("Проверка платформой 1С\n  пропущена\n\nЛокальная проверка\n  ✗ HTTP 500", None),
         ):
             lab = Lab(None, [])
             lab.stands["faults"] = mock.Mock(alive=True)
@@ -1400,6 +1401,11 @@ class ScannerContracts(unittest.TestCase):
         self.assertIn("execute run", units.params_of({"name": "execute", "inputSchema": {"properties": {"action": {"type": "string", "description": "check | run | eval."}}}}))
         ref_const = {"name": "query", "inputSchema": {"$defs": {"A": {"type": "string", "const": "validate"}}, "properties": {"action": {"$ref": "#/$defs/A"}}, "required": ["action"]}}
         self.assertEqual(set(units.params_of(ref_const)), {"query validate"})
+        allof = {"name": "query", "inputSchema": {"properties": {"action": {"allOf": [{"const": "validate"}]}}, "required": ["action"]}}
+        self.assertEqual(set(units.params_of(allof)), {"query validate"})
+        single = units.params_of({"name": "query", "inputSchema": {"oneOf": [{"properties": {"action": {"const": "explain"}, "plan": {"type": "string"}}, "required": ["action", "plan"]}]}})
+        self.assertEqual(single["query explain"]["required"], ["plan"])
+        self.assertIn("plan", single["query explain"]["params"])
 
     def test_protocol_and_soft_errors_are_not_valid_effect_or_deletion(self) -> None:
         e = next(e for e in EFFECTS if (e.tool, e.param) == ("graph callers", "edge_kinds"))
@@ -1409,13 +1415,21 @@ class ScannerContracts(unittest.TestCase):
         self.assertFalse(cut(bad, good))
         self.assertFalse(cut(Answer("dump", "search search_code", {}, {"kind": "protocol", "text": "Internal error: budget calculation failed", "sc": None, "ms": 1}, []), good))
         self.assertFalse(index_checks.seen(bad, '!"status": "ok"'))
-        soft_err = Answer("dump", "graph callers", {}, {"kind": "ok", "text": "", "sc": {"result": {"error": "internal", "detail": "SQL read error"}}, "ms": 0}, [])
-        self.assertFalse(index_checks.seen(soft_err, "!Запуск/Прямо"))
+        for empty in (
+            Answer("dump", "graph callers", {}, {"kind": "ok", "text": '{"result":{}}', "sc": None, "ms": 0}, []),
+            Answer("dump", "graph callers", {}, {"kind": "ok", "text": "", "sc": {"result": None}, "ms": 0}, []),
+            Answer("dump", "graph callers", {}, {"kind": "ok", "text": "", "sc": {"result": {"error": "internal", "detail": "SQL read error"}}, "ms": 0}, []),
+        ):
+            self.assertFalse(index_checks.seen(empty, "!Запуск/Прямо"))
         lab = Lab(None, [])
-        lab.schema = {"graph callers": {"params": {"edge_kinds": {}}, "required": []}}
-        lab.call = lambda s, u, args, **kw: soft_err if "edge_kinds" in (args or {}) else good  # type: ignore[method-assign]
+        lab.schema = {"graph callers": {"params": {"edge_kinds": {}}, "required": []}, "references": {"params": {"anchor_root_id": {}}, "required": []}}
+        soft_err = Answer("dump", "graph callers", {}, {"kind": "ok", "text": "", "sc": {"result": {"error": "internal", "detail": "SQL read error"}}, "ms": 0}, [])
+        lab.call = lambda s, u, args, **kw: (  # type: ignore[method-assign]
+            bad if u == "references" and "anchor_root_id" in (args or {}) else Answer(s, u, args, {"kind": "ok", "text": "", "sc": {"outcome": "resolved"}, "ms": 1}, []) if u == "references"
+            else soft_err if "edge_kinds" in (args or {}) else good
+        )
         checks.params(lab)
-        self.assertEqual(lab.checks[0]["status"], "fail")
+        self.assertEqual([c["status"] for c in lab.checks], ["fail", "fail"])
 
     def test_shape_keeps_volatile_keys_and_valid_status(self) -> None:
         a = Answer("dump", "search search_code", {}, {"kind": "ok", "text": "", "sc": {"hits": [], "schema_version": "10"}, "ms": 0}, [])
@@ -1436,6 +1450,7 @@ class ScannerContracts(unittest.TestCase):
         d2["returned"] = len(d2["rows"])
         d2["rows"][0] = json.dumps(d2["rows"][0], ensure_ascii=False)
         self.assertTrue(ExtraRows().wrong("event_log", {}, d2, [elog]))
+        self.assertEqual(rows.equal("записи", ["[1]"], [[1]]), ["записи: лишнее «[1] (str)»", "записи: нет «[1] (list)»"])
 
     def test_rules_good_example_refusal_and_jsonl_framing(self) -> None:
         lab, sv = Lab(None, []), mock.Mock()
@@ -1492,6 +1507,7 @@ class ScannerContracts(unittest.TestCase):
         with mock.patch.object(release.subprocess, "run", return_value=mock.Mock(stdout="", stderr="panicked", returncode=101)):
             line, crashed_flag = release.binary_version_info(Path("app"))
             self.assertEqual(outcome(None, rep("1.1.0-local", check("cli.version")), rep("1.1.0-local", check("cli.version")), keys=("--binary", sys.executable, "--baseline", "no"))[0], 2)
+            self.assertEqual(outcome(None, rep("1.1.0-local", check("cli.version")), rep("1.1.0-local", check("cli.version", "fail", actual="bad version")), keys=("--binary", sys.executable, "--baseline", "no"))[0], 2)
         self.assertTrue(crashed_flag)
         r = rep("1.1.0", check("cli.version", "fail", actual=line, crash=True))
         self.assertEqual(outcome(None, r, rep("1.1.0", check("cli.version")), keys=("--baseline", "no"))[0], 2)
@@ -1519,13 +1535,13 @@ class ScannerContracts(unittest.TestCase):
             p2 = Path(ws) / "hang_stdin.py"
             p2.write_text("import json,sys,time,subprocess\nm=json.loads(sys.stdin.readline());subprocess.Popen([sys.executable,'-c','import time;time.sleep(5)'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL);print(json.dumps({'id':m['id'],'result':{}}),flush=True);time.sleep(5)\n", encoding="utf-8")
             sv = Server(Path(sys.executable), [str(p2)], Path(ws) / "h2")
+            t0 = time.monotonic()
             try:
-                t0 = time.monotonic()
                 res = sv.call("diagnostics", {"action": "snippet", "code": "a" * 1048576}, 0.25)
                 self.assertEqual(res["kind"], "timeout")
-                self.assertLess(time.monotonic() - t0, 2.0)
             finally:
                 sv.close()
+            self.assertLess(time.monotonic() - t0, 2.0)
 
 
 if __name__ == "__main__":

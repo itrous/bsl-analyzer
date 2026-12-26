@@ -139,7 +139,7 @@ def confirm(rep: dict[str, Any], again: dict[str, Any], old: dict[str, Any] | No
 
 def crashed(rep: dict[str, Any], again: dict[str, Any]) -> None:
     """Падение сервера повтором не снимается: переносим его в rep из другого прогона."""
-    mine = {c["id"] for c in rep["checks"] if c["status"] == "fail"}
+    mine = {c["id"] for c in rep["checks"] if c["status"] == "fail" and (c["id"] in SERVER or c.get("crash"))}
     bad = {c["id"]: {**c, "note": "Случилось в одном из двух прогонов."} for c in again["checks"] if (c["id"] in SERVER or c["id"] == "cli.version" and c.get("crash")) and c["status"] == "fail" and c["id"] not in mine}
     rep["checks"] = sorted([c for c in rep["checks"] if c["id"] not in bad] + list(bad.values()), key=lambda c: c["id"])
 

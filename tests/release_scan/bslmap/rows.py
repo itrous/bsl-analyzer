@@ -575,7 +575,10 @@ def _key(x: Any) -> tuple[type, str]:
 def equal(title: str, got: Iterable, want: Iterable, whole: bool = True, also: Iterable = ()) -> list[str]:
     """Полное сравнение списков. whole=False: ответ урезан, недостающее не считается. also: строки, которые могут быть, а могут и не быть."""
     g, n = Counter(map(_key, got)), Counter(map(_key, want))
-    return [f"{title}: лишнее «{k[1]}»" for k in g - n - Counter(map(_key, also))] + ([f"{title}: нет «{k[1]}»" for k in n - g] if whole else [])
+    extra, miss = g - n - Counter(map(_key, also)), n - g
+    clash = {k[1] for k in extra} & {k[1] for k in miss}
+    show = lambda k: f"{k[1]} ({k[0].__name__})" if k[1] in clash else k[1]  # noqa: E731
+    return [f"{title}: лишнее «{show(k)}»" for k in extra] + ([f"{title}: нет «{show(k)}»" for k in miss] if whole else [])
 
 
 def tables(text: str) -> list[tuple[str, int | None, list[list[str]], list[str]]]:

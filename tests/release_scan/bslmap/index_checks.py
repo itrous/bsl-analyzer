@@ -74,7 +74,9 @@ def seen(a: Answer, want: str) -> bool:
         return False
     text = json.dumps(a.sc, ensure_ascii=False) if a.sc is not None else a.text
     if want[:1] == "!":
-        return not a.soft and bool(a.result if a.sc is not None else text.strip()) and want[1:] not in text
+        body = a.data.get("result") if "result" in a.data else a.data
+        has_data = bool(body) if (a.sc is not None or a.data) else bool(text.strip())
+        return not a.soft and has_data and want[1:] not in text
     return want in text
 
 
