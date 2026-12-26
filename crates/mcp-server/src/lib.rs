@@ -7219,7 +7219,9 @@ mod rescan_hatch_consultations {
         let (dir, server, diag) = stand();
 
         let before_consult = diag.stale_miss_consultations();
-        let before_scans = diag.scan_count();
+        // The forced walks, not every walk: while the watch is still arming, an ordinary read
+        // walks the tree itself.
+        let before_walks = diag.forced_rescans();
         let _ = server
             .metadata(
                 metadata_params("Справочник", "НетТакогоОбъекта"),
@@ -7233,9 +7235,9 @@ mod rescan_hatch_consultations {
             "absent descriptor on disk must skip the full rescan"
         );
         assert_eq!(
-            diag.scan_count(),
-            before_scans,
-            "absent descriptor on disk must not walk the workspace tree"
+            diag.forced_rescans(),
+            before_walks,
+            "absent descriptor on disk must not force a walk of the workspace tree"
         );
 
         let before = diag.stale_miss_consultations();
@@ -7252,8 +7254,8 @@ mod rescan_hatch_consultations {
             "control: an unresolvable type does not"
         );
 
-        // Positive control: adding a catalog descriptor on disk after ready must be detected
-        // by the targeted probe, trigger the rescan hatch, and return the object card.
+        // A catalog descriptor added on disk after ready must be found. Who brings it, the watch
+        // or the rescan hatch, is a matter of timing, so the consultations are not counted here.
         let catalogs = dir.path().join("Catalogs");
         std::fs::create_dir_all(&catalogs).unwrap();
         std::fs::write(
@@ -7261,7 +7263,6 @@ mod rescan_hatch_consultations {
             "<MetaDataObject xmlns='http://v8.1c.ru/8.3/MDClasses'><Catalog uuid='00000000-0000-0000-0000-000000000099'><Properties><Name>ПозднийСправочник</Name></Properties></Catalog></MetaDataObject>",
         )
         .unwrap();
-        let before = diag.stale_miss_consultations();
         let found = server
             .metadata(
                 metadata_params("Справочник", "ПозднийСправочник"),
@@ -7269,12 +7270,20 @@ mod rescan_hatch_consultations {
                 tasks::TaskCapable(false),
             )
             .await
-            .expect("newly created descriptor must be found after targeted rescan");
-        assert_hatch_consulted(&diag, before, "a descriptor present on disk");
+            .expect("newly created descriptor must be found");
         let rmcp::model::CallToolResponse::Complete(result) = found else {
             panic!("inline response expected");
         };
         assert_eq!(result.structured_content.unwrap()["object"]["name"], "ПозднийСправочник");
+
+        // Positive control: a descriptor that lies on disk and names no object stays a miss
+        // whether or not the watch has delivered it, so the tool has to ask for the rescan.
+        std::fs::write(catalogs.join("БезИмени.xml"), "<MetaDataObject/>").unwrap();
+        let before = diag.stale_miss_consultations();
+        let _ = server
+            .metadata(metadata_params("Справочник", "БезИмени"), token(), tasks::TaskCapable(false))
+            .await;
+        assert_hatch_consulted(&diag, before, "a descriptor present on disk");
 
         server.shutdown();
     }
