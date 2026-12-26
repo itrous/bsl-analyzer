@@ -98,9 +98,124 @@ pub(crate) fn lexical_score(document: &IndexedDocument, query: &str) -> Option<f
     Some((best + breadth_bonus).min(1.0))
 }
 
+/// Whether a chunk's symbol metadata represents the declaration (part 1) of `symbol_name`.
+pub fn is_exact_symbol_definition(
+    symbol_name: &str,
+    source_span: Option<&crate::SourceSpan>,
+    target: &str,
+) -> bool {
+    match source_span {
+        Some(span) => {
+            span.part_index == 1 && stdx::unicode::eq_ignore_case_nfc(&span.parent_symbol, target)
+        }
+        None => {
+            let trimmed = symbol_name.trim();
+            stdx::unicode::eq_ignore_case_nfc(trimmed, target)
+                || trimmed
+                    .strip_suffix(" (часть 1)")
+                    .is_some_and(|base| stdx::unicode::eq_ignore_case_nfc(base, target))
+        }
+    }
+}
+
+/// Find exact `code` method definitions matching `symbol_name` (case-insensitively) in files
+/// accepted by `path_matches`, merging persisted store chunks and any active workspace overlay.
+pub(crate) fn find_code_symbol_definitions(
+    store: &crate::Store,
+    overlay: Option<&crate::workspace_overlay::WorkspaceOverlayIndex>,
+    symbol_name: &str,
+    path_matches: impl Fn(&str) -> bool,
+) -> Result<Vec<SearchHit>, crate::SearchError> {
+    let mut hits = Vec::new();
+    let matched_ids: Vec<i64> = store
+        .find_code_chunks_by_symbol(symbol_name)?
+        .into_iter()
+        .filter_map(|(id, path)| path_matches(&path).then_some(id))
+        .collect();
+    if !matched_ids.is_empty() {
+        let infos = store.chunks_by_ids(&matched_ids)?;
+        for id in matched_ids {
+            let Some(info) = infos.get(&id) else { continue };
+            if info.collection != "code"
+                || !path_matches(&info.file_path)
+                || !is_exact_symbol_definition(
+                    &info.symbol_name,
+                    info.source_span.as_ref(),
+                    symbol_name,
+                )
+            {
+                continue;
+            }
+            if overlay.is_some_and(|ov| {
+                ov.hidden_paths.contains(&crate::FileKey::new(&info.root_id, &info.file_path))
+            }) {
+                continue;
+            }
+            hits.push(SearchHit {
+                collection: info.collection.clone(),
+                root_id: info.root_id.clone(),
+                file_path: info.file_path.clone(),
+                symbol_name: info.symbol_name.clone(),
+                kind: info.kind.clone(),
+                text: info.text.clone(),
+                line_start: info.line_start,
+                line_end: info.line_end,
+                score: 1.0,
+                source_span: info.source_span.clone(),
+            });
+        }
+    }
+    if let Some(overlay) = overlay {
+        hits.extend(overlay_code_symbol_definitions(overlay, symbol_name, &path_matches));
+    }
+    hits.sort_by(|a, b| {
+        (a.root_id.as_str(), a.file_path.as_str(), a.line_start).cmp(&(
+            b.root_id.as_str(),
+            b.file_path.as_str(),
+            b.line_start,
+        ))
+    });
+    Ok(hits)
+}
+
+pub(crate) fn overlay_code_symbol_definitions(
+    overlay: &crate::workspace_overlay::WorkspaceOverlayIndex,
+    symbol_name: &str,
+    path_matches: impl Fn(&str) -> bool,
+) -> Vec<SearchHit> {
+    overlay
+        .lexical_documents
+        .iter()
+        .filter(|doc| {
+            doc.collection == "code"
+                && path_matches(&doc.path)
+                && is_exact_symbol_definition(
+                    &doc.symbol_name,
+                    doc.source_span.as_ref(),
+                    symbol_name,
+                )
+        })
+        .map(|doc| SearchHit {
+            collection: doc.collection.clone(),
+            root_id: doc.root_id.clone(),
+            file_path: doc.path.clone(),
+            symbol_name: doc.symbol_name.clone(),
+            kind: doc.kind.clone(),
+            text: doc.text.clone(),
+            line_start: doc.line_start,
+            line_end: doc.line_end,
+            score: 1.0,
+            source_span: doc.source_span.clone(),
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{fts5_match_query, lexical_hits_for_documents, query_terms};
+    use super::{
+        find_code_symbol_definitions, fts5_match_query, is_exact_symbol_definition,
+        lexical_hits_for_documents, query_terms,
+    };
     use crate::IndexedDocument;
 
     fn doc(path: &str, symbol_name: &str, text: &str) -> IndexedDocument {
@@ -181,5 +296,47 @@ mod tests {
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].file_path, "both.bsl");
         assert!(hits[0].score > hits[1].score);
+    }
+
+    #[test]
+    fn exact_symbol_definition_rejects_part_two_without_source_span() {
+        assert!(is_exact_symbol_definition("Метод", None, "метод"));
+        assert!(is_exact_symbol_definition("Метод (часть 1)", None, "Метод"));
+        assert!(!is_exact_symbol_definition("Метод (часть 2)", None, "Метод"));
+        assert!(is_exact_symbol_definition("Раи\u{306}он", None, "Район"));
+    }
+
+    #[test]
+    fn find_code_symbol_definitions_rechecks_path_after_concurrent_rowid_reuse() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let db_path = dir.path().join("s.db");
+        let mut writer = crate::Store::open(&db_path).unwrap();
+        let chunk = crate::Chunk {
+            kind: crate::ChunkKind::Procedure,
+            name: "Run".to_owned(),
+            is_export: true,
+            annotations: Vec::new(),
+            line_start: 1,
+            line_end: 3,
+            text: "Procedure Run() Export\nEndProcedure".to_owned(),
+        };
+        let path_a = "CommonModules/A/Ext/Module.bsl";
+        let path_b = "CommonModules/B/Ext/Module.bsl";
+        writer.reindex_file("", path_a, &[1; 32], std::slice::from_ref(&chunk), None).unwrap();
+
+        let reader = crate::Store::open_reader(&db_path).unwrap();
+        let writer = std::cell::RefCell::new(writer);
+        let hits = find_code_symbol_definitions(&reader, None, "Run", |path| {
+            if path != path_a {
+                return false;
+            }
+            let mut w = writer.borrow_mut();
+            w.remove_file("", path_a, "code").unwrap();
+            w.reindex_file("", path_b, &[2; 32], std::slice::from_ref(&chunk), None).unwrap();
+            true
+        })
+        .unwrap();
+
+        assert!(hits.iter().all(|h| h.file_path == path_a), "unexpected hits: {hits:?}");
     }
 }

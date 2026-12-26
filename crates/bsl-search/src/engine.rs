@@ -6473,6 +6473,46 @@ impl SearchEngine {
         self.text_search_persisted(query, limit, collection)
     }
 
+    /// Find exact `code` method definitions matching `symbol_name` (case-insensitively) in files
+    /// accepted by `path_matches`, merging persisted store chunks and any active workspace overlay.
+    pub fn find_code_symbol_definitions_read_only(
+        &self,
+        symbol_name: &str,
+        path_matches: impl Fn(&str) -> bool,
+    ) -> Result<Vec<SearchHit>, SearchError> {
+        let overlay = self
+            .workspace_roots
+            .is_some()
+            .then(|| self.workspace_overlay_snapshot())
+            .transpose()?;
+        crate::lexical::find_code_symbol_definitions(
+            &self.store,
+            overlay.as_ref(),
+            symbol_name,
+            path_matches,
+        )
+    }
+
+    /// Overlay-only exact `code` symbol definitions plus hidden baseline keys, for direct
+    /// external-baseline serving that merges overlay and remote rows against one snapshot.
+    pub fn workspace_overlay_symbol_definitions_read_only(
+        &self,
+        symbol_name: &str,
+        path_matches: impl Fn(&str) -> bool,
+    ) -> Result<(Vec<SearchHit>, HashSet<FileKey>), SearchError> {
+        let Some(overlay) = self
+            .workspace_roots
+            .is_some()
+            .then(|| self.workspace_overlay_snapshot())
+            .transpose()?
+        else {
+            return Ok((Vec::new(), HashSet::new()));
+        };
+        let defs =
+            crate::lexical::overlay_code_symbol_definitions(&overlay, symbol_name, path_matches);
+        Ok((defs, overlay.hidden_paths))
+    }
+
     fn text_search_persisted(
         &self,
         query: &str,

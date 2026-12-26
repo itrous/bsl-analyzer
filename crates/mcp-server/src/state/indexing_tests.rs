@@ -340,7 +340,8 @@ fn reference_actor(
                     Snapshot::new("reference-fixture", CorpusId::Reference),
                 ))));
             }
-            BaselineRequestKind::LexicalSearch { reply, .. } => {
+            BaselineRequestKind::LexicalSearch { reply, .. }
+            | BaselineRequestKind::FindCodeDefinitions { reply, .. } => {
                 calls.fetch_or(1, Ordering::SeqCst);
                 let answer = if fallback {
                     Err(bsl_search::SearchError::Io(std::io::Error::new(

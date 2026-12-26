@@ -12,6 +12,7 @@ mod doc_examples;
 mod graph_and_refs_accuracy;
 mod graph_completeness_gate;
 mod handshake;
+mod incremental_freshness_gate;
 mod location_contract;
 mod metadata;
 mod one_path_rule;

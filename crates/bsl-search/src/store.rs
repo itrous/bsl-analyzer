@@ -4540,6 +4540,30 @@ impl Store {
         Ok(results)
     }
 
+    /// Indexed lookup of persisted `code` `(chunk_id, file_path)` rows whose `symbol_name`
+    /// column matches `symbol_name` in FTS5 so callers can filter by path before loading bodies.
+    pub fn find_code_chunks_by_symbol(
+        &self,
+        symbol_name: &str,
+    ) -> Result<Vec<(i64, String)>, SearchError> {
+        let escaped = symbol_name.replace('"', "\"\"");
+        if escaped.is_empty() {
+            return Ok(Vec::new());
+        }
+        let match_query = format!("symbol_name : \"{escaped}\"");
+        let mut stmt = self.conn.prepare(
+            "SELECT chunks_fts.rowid, f.path
+             FROM chunks_fts
+             JOIN chunks c ON c.id = chunks_fts.rowid
+             JOIN files f ON f.id = c.file_id
+             WHERE chunks_fts MATCH ?1 AND f.collection = 'code'",
+        )?;
+        let rows = stmt.query_map(params![match_query], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
     pub fn rebuild_fts(&self) -> Result<(), SearchError> {
         let mut checkpoint = || ControlFlow::Continue(());
         match self.rebuild_fts_checkpointed(&mut checkpoint)? {

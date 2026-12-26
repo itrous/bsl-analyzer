@@ -204,6 +204,18 @@ pub trait BaselineLexicalSearch {
         collection: Option<&str>,
         limit: usize,
     ) -> Result<Vec<LexicalHit>, SearchError>;
+
+    /// Path-scoped definition lookup on one snapshot for dotted `Module.Method` queries,
+    /// avoiding truncation by unrelated modules sharing the same method name.
+    fn find_code_definitions_baseline(
+        &self,
+        snapshot_id: &str,
+        symbol_name: &str,
+        _path_segment: &str,
+        limit: usize,
+    ) -> Result<Vec<LexicalHit>, SearchError> {
+        self.lexical_search_baseline(snapshot_id, symbol_name, Some("code"), limit)
+    }
 }
 
 pub trait BaselineSemanticSearch {

@@ -2570,7 +2570,25 @@ impl BaselineLexicalSearch for PostgresBaselineAdapter {
             })
             .collect())
     }
+
+    fn find_code_definitions_baseline(
+        &self,
+        snapshot_id: &str,
+        symbol_name: &str,
+        path_segment: &str,
+        limit: usize,
+    ) -> Result<Vec<LexicalHit>, SearchError> {
+        definitions::find_code_definitions_baseline(
+            self,
+            snapshot_id,
+            symbol_name,
+            path_segment,
+            limit,
+        )
+    }
 }
+
+mod definitions;
 
 impl PostgresBaselineAdapter {
     /// The ANN candidate query.

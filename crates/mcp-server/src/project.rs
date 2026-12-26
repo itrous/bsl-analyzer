@@ -204,6 +204,116 @@ pub fn warn_about_rejected_roots(rejected: &[bsl_search::RejectedRoot]) {
     }
 }
 
+/// Grace window before declaring a workspace scope mismatch terminal: `git switch` /
+/// `git checkout` briefly remove and recreate `Configuration.xml`, so a single unlucky
+/// read re-checks before tearing down a live MCP session.
+const SCOPE_MISMATCH_GRACE_TOTAL: std::time::Duration = std::time::Duration::from_millis(350);
+const SCOPE_MISMATCH_GRACE_STEP: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Outcome of re-checking the workspace project scope against the active cache layout.
+pub(crate) enum ScopeVerification {
+    Valid(Box<Project>),
+    /// A workspace disk transaction owns the gate; defer verification to the next cycle.
+    Deferred,
+    /// Interrupted by an ordinary owner stop/supersession (not a scope change).
+    Stopped,
+    Mismatch(String),
+}
+
+/// Re-validate `root` against `cache`, retrying through [`SCOPE_MISMATCH_GRACE_TOTAL`] on
+/// mismatch so transient atomic file replacements do not kill a live session. Releases
+/// `disk_gate` between probes so a concurrent disk transaction never waits on the grace pause.
+pub(crate) fn verify_project_with_grace(
+    root: &Path,
+    cache: Option<&crate::cache::WorkspaceCacheLayout>,
+    stop: Option<&crate::state::OwnerStop>,
+    disk_gate: Option<&ide_host_core::WorkspaceDiskGate>,
+) -> ScopeVerification {
+    let probe = || {
+        let _disk_read = match disk_gate {
+            Some(gate) => match gate.try_read() {
+                Ok(guard) => Some(guard),
+                Err(_) => return ScopeVerification::Deferred,
+            },
+            None => None,
+        };
+        let project = match at(root) {
+            Ok(project) => project,
+            Err(error) => return ScopeVerification::Mismatch(error.to_string()),
+        };
+        if let Some(cache) = cache {
+            if let Err(error) = cache.verify_project(&project) {
+                return ScopeVerification::Mismatch(error.to_string());
+            }
+        }
+        ScopeVerification::Valid(Box::new(project))
+    };
+    let mut last_error = match probe() {
+        ScopeVerification::Mismatch(error) => error,
+        other => return other,
+    };
+    let deadline = std::time::Instant::now() + SCOPE_MISMATCH_GRACE_TOTAL;
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return ScopeVerification::Mismatch(last_error);
+        }
+        let pause = remaining.min(SCOPE_MISMATCH_GRACE_STEP);
+        if let Some(stop) = stop {
+            if stop.sleep(pause) {
+                return ScopeVerification::Stopped;
+            }
+        } else {
+            std::thread::sleep(pause);
+        }
+        match probe() {
+            ScopeVerification::Mismatch(error) => last_error = error,
+            other => return other,
+        }
+    }
+}
+
+/// Outcome of one scope-guard step in `state::bootstrap`'s watcher loop.
+pub(crate) enum GuardStep {
+    Continue,
+    Deferred,
+    Break,
+}
+
+/// Evaluate one pending scope check for the background workspace-cache-scope guard.
+pub(crate) fn run_scope_guard_step(
+    root: &Path,
+    cache: &crate::cache::WorkspaceCacheLayout,
+    lease: &crate::workspace_lease::WorkspaceLease,
+    owners: &crate::state::OwnerStop,
+    gate: &ide_host_core::WorkspaceDiskGate,
+) -> GuardStep {
+    match verify_project_with_grace(root, Some(cache), Some(owners), Some(gate)) {
+        ScopeVerification::Deferred => GuardStep::Deferred,
+        ScopeVerification::Stopped => GuardStep::Break,
+        ScopeVerification::Mismatch(_) => {
+            tracing::warn!("workspace project inputs could not be accepted");
+            owners.stop_for_scope_change();
+            if owners.is_stopped() {
+                GuardStep::Break
+            } else {
+                GuardStep::Continue
+            }
+        }
+        ScopeVerification::Valid(project) => {
+            lease.report_external_discovery(&project);
+            if owners.holds_invalid_configuration() || !owners.backend_identity_matches() {
+                tracing::warn!("workspace backend identity changed; stopping this backend");
+                owners.stop_for_scope_change();
+                if owners.is_stopped() {
+                    return GuardStep::Break;
+                }
+            }
+            GuardStep::Continue
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -271,5 +381,50 @@ mod tests {
         let mut defaults = ProjectConfig::default();
         fresh.apply_to(&mut defaults).unwrap();
         assert_eq!(defaults.search.baseline.postgres.host.as_deref(), Some("second-host"));
+    }
+
+    #[test]
+    fn scope_grace_survives_transient_config_vanish_and_rejects_permanent_removal() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        let cfg_dir = root.join("src/cf");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let cfg_xml = cfg_dir.join("Configuration.xml");
+        let xml = "<Configuration/>";
+        std::fs::write(&cfg_xml, xml).unwrap();
+        std::fs::write(root.join("bsl-analyzer.toml"), "[source]\nroot = \"src/cf\"\n").unwrap();
+
+        let project = at(root).expect("initial project");
+        let cache = crate::cache::WorkspaceCacheLayout::for_project(
+            &project,
+            Some(&root.join(".cache")),
+            root,
+            None,
+        )
+        .expect("cache layout");
+
+        std::fs::remove_file(&cfg_xml).unwrap();
+        let restore_path = cfg_xml.clone();
+        let restorer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            std::fs::write(restore_path, xml).unwrap();
+        });
+        assert!(
+            matches!(
+                verify_project_with_grace(root, Some(&cache), None, None),
+                ScopeVerification::Valid(_)
+            ),
+            "transient Configuration.xml vanish must recover inside grace window"
+        );
+        restorer.join().unwrap();
+
+        std::fs::remove_file(&cfg_xml).unwrap();
+        assert!(
+            matches!(
+                verify_project_with_grace(root, Some(&cache), None, None),
+                ScopeVerification::Mismatch(_)
+            ),
+            "permanent scope change must still fail after grace window"
+        );
     }
 }

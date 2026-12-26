@@ -1852,8 +1852,12 @@ pub(crate) fn compute_body_patch_with_metadata(
     }
     let files = &universe.files;
     let all_modules: Vec<ModuleId> = files.iter().map(|(f, _)| ModuleId::new(*f)).collect();
-    let paths: FxHashMap<FileId, String> =
-        files.iter().map(|(f, p)| (*f, p.to_string_lossy().replace('\\', "/"))).collect();
+    let paths: FxHashMap<FileId, String> = files
+        .iter()
+        .map(|(f, p)| {
+            (*f, universe.walked_path_for(p).unwrap_or(p).to_string_lossy().replace('\\', "/"))
+        })
+        .collect();
     let file_paths: FxHashMap<FileId, PathBuf> =
         files.iter().map(|(f, p)| (*f, p.clone())).collect();
     let batches = plan_batches(universe, &all_modules, &file_paths, budget);
