@@ -24,6 +24,7 @@ pub fn bare_name_to_typeid(db: &dyn TypeKernelDb, name: &str) -> TypeId {
         Some(TypeRef::Array(_)) => db.array(None),
         Some(TypeRef::Map(_)) => db.map(None, None),
         Some(TypeRef::Builtin(b)) => builtin_to_typeid(db, b),
+        Some(TypeRef::AnyRef) => db.any_ref(),
         Some(_) | None => db.unknown(),
     }
 }
@@ -61,6 +62,7 @@ mod tests {
             ("Массив", db.array(None)),
             ("Соответствие", db.map(None, None)),
             ("ТаблицаЗначений", db.value_table(None, TableSource::Unknown)),
+            ("ЛюбаяСсылка", db.any_ref()),
             ("Запрос", db.unknown()),
             ("", db.unknown()),
         ] {
