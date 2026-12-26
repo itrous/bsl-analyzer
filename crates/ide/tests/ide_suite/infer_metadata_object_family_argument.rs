@@ -188,6 +188,24 @@ fn a_single_kind_outside_the_cut_five_is_accepted() {
 }
 
 #[test]
+fn a_description_found_by_full_name_is_accepted_whether_or_not_its_kind_is_known() {
+    // The built-in facts type it as the bare `ОбъектМетаданных`, the installed help as every kind.
+    let fixture = r#"
+//- /test.bsl
+Процедура Тест(ПолноеИмя)
+    МетаОбъект = Метаданные.НайтиПоПолномуИмени(ПолноеИмя);
+    ЭтоДокумент = Метаданные.Документы.Содержит(МетаОбъект);
+    Индекс = Метаданные.Документы.Индекс(МетаОбъект);
+    Право = ПравоДоступа("Чтение", МетаОбъект);
+    ВыполнитьПроверкуПравДоступа("Чтение", МетаОбъект);
+    ЗаписьЖурналаРегистрации("Событие", УровеньЖурналаРегистрации.Ошибка, МетаОбъект);
+КонецПроцедуры
+"#;
+    let (db, file_id) = setup(fixture);
+    assert_eq!(mismatch_messages(&db, file_id), Vec::<String>::new());
+}
+
+#[test]
 #[cfg_attr(not(corpus_contract), ignore = "corpus contract: needs the platform help corpus")]
 fn a_value_that_is_no_metadata_object_is_still_rejected() {
     // The platform answers each of these with "Несоответствие типов (параметр номер ...)".
@@ -208,7 +226,7 @@ fn a_value_that_is_no_metadata_object_is_still_rejected() {
             expected.len() > 60
                 && expected.iter().all(|kind| {
                     kind.starts_with("ОбъектМетаданных: ")
-                        || *kind == "ОбъектМетаданныхКонфигурация"
+                        || ["ОбъектМетаданных", "ОбъектМетаданныхКонфигурация"].contains(kind)
                 }),
             "the whole family is expected, got {expected:?}"
         );

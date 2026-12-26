@@ -1539,6 +1539,26 @@ fn family_wildcard_expands_to_every_extracted_member() {
 }
 
 #[test]
+fn family_wildcard_ends_with_the_bare_family_where_the_extract_has_it() {
+    let mut data = global_function_data();
+    data["types"]
+        .as_array_mut()
+        .unwrap()
+        .insert(0, json!({"name": "ОбъектМетаданных", "english_name": "MetadataObject"}));
+
+    apply_global_function_parameter_overlays(
+        &mut data,
+        &global_function_overlay(access_right_override()),
+    )
+    .unwrap();
+
+    assert_eq!(
+        data["global_functions"][0]["parameters"][1]["param_type"],
+        "ОбъектМетаданных: Поле, ОбъектМетаданных: Справочник, ОбъектМетаданных: ТаблицаИзмерения, ОбъектМетаданных"
+    );
+}
+
+#[test]
 fn rejects_family_wildcard_without_members() {
     let mut data = global_function_data();
     let mut entry = access_right_override();

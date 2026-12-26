@@ -24,15 +24,14 @@ fn is_cut_list(raw: &str) -> bool {
     alternatives.len() == CUT_FAMILY.len() && !kinds.is_empty() && CUT_FAMILY.starts_with(&kinds)
 }
 
-/// Every `ОбъектМетаданных: <Вид>` the extract knows, in its order.
+/// Every `ОбъектМетаданных: <Вид>` the extract knows, in its order, and after them
+/// the bare `ОбъектМетаданных` where the extract has it as a type.
 fn family() -> String {
-    let members: Vec<&str> = PlatformData::instance()
-        .all_types()
-        .iter()
-        .map(|ty| ty.name.as_str())
-        .filter(|name| name.starts_with("ОбъектМетаданных: "))
-        .collect();
+    let names = || PlatformData::instance().all_types().iter().map(|ty| ty.name.as_str());
+    let mut members: Vec<&str> =
+        names().filter(|name| name.starts_with("ОбъектМетаданных: ")).collect();
     assert!(members.len() > 60, "the family has some seventy kinds, got {members:?}");
+    members.extend(names().find(|name| *name == "ОбъектМетаданных"));
     members.join(", ")
 }
 
