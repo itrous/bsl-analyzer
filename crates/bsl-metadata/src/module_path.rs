@@ -120,6 +120,16 @@ pub fn is_known_collection_dir(segment: &str) -> bool {
     )
 }
 
+/// Whether a normalized (`/`-separated) path is the manager module of a settings storage.
+/// The collection has no `MdoType`, so the module's metadata cannot name its owner and the
+/// path is the only evidence.
+pub fn is_settings_storage_manager_module(normalized_path: &str) -> bool {
+    split_module_path_with_edt_ext(normalized_path, |segment| {
+        matches!(segment.fold_lower().as_str(), "settingsstorages" | "хранилищанастроек")
+    })
+    .is_some_and(|split| conventional_of(split.module_file) == Some(Conv::ManagerModule))
+}
+
 /// A parsed form module path (Designer `…/Ext/Form/Module.bsl` or EDT `…/Module.bsl`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FormModulePath<'a> {
