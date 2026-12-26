@@ -560,21 +560,26 @@ fn type_diagnostic_target(
     binding: &CallArgBinding,
     resolution: &CallResolution,
 ) -> Option<(ArgumentEvaluation, bool)> {
+    let signatures = binding.candidate.candidates.as_slice();
     resolution
         .candidates
         .iter()
-        .filter_map(|fact| {
+        .enumerate()
+        .filter_map(|(index, fact)| {
             let CandidateDisposition::Rejected(CandidateRejection::TypeIncompatible { arguments }) =
                 &fact.disposition
             else {
                 return None;
             };
-            let signature = binding
-                .candidate
-                .candidates
-                .as_slice()
-                .iter()
-                .find(|candidate| candidate.id == fact.id)?;
+            let signature = signatures
+                .get(index)
+                .filter(|candidate| candidate.id == fact.id)
+                .or_else(|| {
+                    signatures
+                        .binary_search_by_key(&fact.id, |candidate| candidate.id)
+                        .ok()
+                        .map(|pos| &signatures[pos])
+                })?;
             let mut incompatible_count = 0usize;
             let mut first_incompatible = None;
             let mut disjoint_count = 0usize;
