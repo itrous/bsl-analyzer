@@ -163,6 +163,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/develop' }}
       - run: cargo fmt --all -- --check
       - run: python3 scripts/test-ci-test-output.py
+      - run: python3 -m unittest discover tests/release_scan
       - run: cargo clippy --all-targets --all-features
       - name: Report sccache stats
         if: always()

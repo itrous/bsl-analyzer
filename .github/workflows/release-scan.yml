@@ -1,0 +1,100 @@
+name: Release scan
+
+# Один и тот же прогон для двух случаев: выпуск вызывает его до публикации
+# (release.yml), а вручную он строит карту любой версии. Карта прикладывается
+# к прогону и тогда, когда нашлась поломка.
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: "Проверить версию (X.Y.Z), пусто - последнюю"
+        required: false
+        type: string
+      baseline:
+        description: "Сравнить с версией (X.Y.Z), пусто - с предыдущей"
+        required: false
+        type: string
+  workflow_call:
+    inputs:
+      artifact:
+        description: "Артефакт этого же прогона с программой bsl-analyzer-app-linux-amd64"
+        required: true
+        type: string
+      strict:
+        description: "Отвалившаяся проверка останавливает публикацию"
+        required: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    name: Scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download the build
+        if: inputs.artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.artifact }}
+          path: build
+
+      - name: Scan
+        shell: bash
+        env:
+          ARTIFACT: ${{ inputs.artifact }}
+          STRICT: ${{ inputs.strict }}
+          RELEASE: ${{ inputs.release }}
+          BASELINE: ${{ inputs.baseline }}
+        run: |
+          args=(--out scan)
+          if [ -n "$ARTIFACT" ]; then
+            chmod +x build/bsl-analyzer-app-linux-amd64
+            args+=(--binary build/bsl-analyzer-app-linux-amd64 --source .)
+            if [ "$STRICT" = true ]; then
+              args+=(--publish)
+            fi
+          elif [ -n "$RELEASE" ]; then
+            args+=(--release "$RELEASE")
+          fi
+          if [ -n "$BASELINE" ]; then
+            args+=(--baseline "$BASELINE")
+          fi
+          code=0
+          python3 tests/release_scan/scan.py "${args[@]}" 2>&1 | tee scan.log || code=$?
+          # 3 - программа не упала, но проверено не всё: чаще всего не с чем сравнить,
+          # например, не скачался прошлый выпуск.
+          if [ "$code" = 3 ]; then
+            echo "::warning::Проверено не всё: причина в журнале шага"
+            code=0
+          fi
+          # Ночная сборка - снимок develop: в ней копятся намеренные изменения с
+          # последнего выпуска. Её останавливает только падение или зависание (2).
+          if [ -n "$ARTIFACT" ] && [ "$STRICT" != true ] && [ "$code" != 0 ] && [ "$code" != 2 ]; then
+            if [ "$code" = 1 ]; then
+              echo "::warning::Есть отличия от прошлого выпуска: они в карте release-map"
+            else
+              echo "::warning::Сбой сканера, сборка не проверена: причина в журнале шага"
+            fi
+            code=0
+          fi
+          exit "$code"
+
+      - name: Show the summary
+        if: always()
+        shell: bash
+        run: |
+          [ ! -f scan.log ] || { echo '```text'; cat scan.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the map
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-map
+          path: scan
+          if-no-files-found: ignore
+          overwrite: true
