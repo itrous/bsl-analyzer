@@ -38,6 +38,17 @@ def panicked(text: str) -> list[str]:
     return [x for x in re.findall(r"(?m)^.*panicked at.*(?:\n.*)?", text) if "file_text: cannot read" not in x][:2]
 
 
+def same_json(a: Any, b: Any) -> bool:
+    """Равенство значений JSON: bool не равен int/float."""
+    if isinstance(a, bool) != isinstance(b, bool):
+        return False
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(same_json(a[k], b[k]) for k in a)
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(same_json(x, y) for x, y in zip(a, b))
+    return a == b
+
+
 def clean(x: Any) -> Any:
     """Ответ без номеров сборок, поколений, времени и хода индексации."""
     if isinstance(x, dict):
@@ -149,6 +160,7 @@ class Lab:
         self.base = threading.Lock()  # журнал поддельной базы общий: стенды live и faults обращаются к ней по очереди
         self.fallen: list[str] = []
         self.panics: dict[str, list[str]] = {}
+        self._closed = False
 
     def child(self) -> "Lab":
         """Серверы на время одной проверки. Если такой сервер завершится сам или не ответит на последний вызов, это увидит server.alive."""
@@ -242,7 +254,9 @@ class Lab:
         return ok
 
     def close(self) -> None:
-        self.seen.extend(self.calls.values())
+        if not self._closed:
+            self._closed = True
+            self.seen.extend(self.calls.values())
         for sv in self.stands.values():
             if not sv.closed and (sv.late or not sv.alive):
                 self.fallen.append(f"{sv.home.name}: {'нет ответа на последний вызов. ' if sv.late else ''}{sv.tail()}")

@@ -1287,6 +1287,7 @@ class Contract(unittest.TestCase):
         long = lambda n: refuse if n < 0 else ("ok", "Код\n" + "а" * (n * 100 or 5000))  # noqa: E731
         self.assertEqual(red(long), ["least"], "записей столько же, а текст весь")
         self.assertEqual(red(lambda n: refuse if n < 0 else ("ok", "а\nб\n-- ответ усечён по limit" if n == 2 else "а\nб\nв\n")), ["least"], "подмена нуля даже если ответ с пределом длиннее")
+        self.assertEqual(red(lambda n: refuse if n < 0 else ("ok", "а\nб\n-- ответ усечён по limit\n" if n == 2 else "а\nб\nв")), ["least"], "пометка с завершающим LF не скрывает подмену нуля")
         self.assertEqual(red(lambda n: refuse if n < 0 else ("refusal", "budget_too_small") if n == 2 else ("ok", "а\nб\nв\n")), ["least"], "подмена нуля когда малый предел отклонён")
         self.assertEqual(red(lambda n: refuse if n < 0 else ("refusal", "budget_too_small") if n == 900 else rows_(3 if n == 0 else 10), p="max_output_tokens"), ["least"], "малый бюджет отклонён, а ноль вернул записи")
         self.assertEqual(red(lambda n: refuse if n < 1 else rows_(1 if n == 10 else n), low=1, unit="graph neighbors", p="depth"), [], "depth=1 совпадает с default и меньше depth=2")
@@ -1295,7 +1296,12 @@ class Contract(unittest.TestCase):
         self.assertFalse(contract.exceeds(one_node, two_nodes, one_node), "depth=0 -> 1 узел меньше depth=2 -> 2 узла")
         note_empty = Answer("dump", "diagnostics file", {}, {"kind": "ok", "text": "", "sc": {"findings": [], "reasons": ["result_cap"], "hints": ["raise limit"]}, "ms": 1}, [])
         one_big = Answer("dump", "diagnostics file", {}, {"kind": "ok", "text": "", "sc": {"findings": [{"message": "x" * 200}]}, "ms": 1}, [])
+        refused_budget = Answer("dump", "diagnostics file", {}, {"kind": "refusal", "text": "budget_too_small", "sc": None, "ms": 1}, [])
         self.assertFalse(contract.exceeds(note_empty, one_big, one_big), "служебные пояснения не считаются выданными записями")
+        self.assertFalse(contract.exceeds(note_empty, refused_budget, one_big), "пояснения не считаются записями и при отказе по бюджету")
+        mk_exec = lambda sc: Answer("live", "execute run", {}, {"kind": "ok", "text": "", "sc": sc, "ms": 1}, [])  # noqa: E731
+        floor = {"success": True, "truncated": True}
+        self.assertTrue(contract.exceeds(mk_exec({**floor, "messages": [{"text": "Первое"}]}), mk_exec(floor), mk_exec({"success": True, "truncated": False, "messages": [{"text": "Первое"}, {"text": "Второе"}]})))
         self.assertEqual([red(new, unit="symbol_info", p="max_usages"), red(lambda n: refuse if n < 0 else rows_(n), unit="symbol_info", p="max_usages")], [["least"], []], "предела в EFFECTS ещё нет")
         self.assertTrue(contract.misfit({"valid": 1}, {"properties": {"valid": {"const": True}}}, {}))
         self.assertEqual(contract.misfit(True, {"oneOf": [{"const": True}, {"const": 1}]}, {}), [])
@@ -1509,6 +1515,7 @@ class Processes(unittest.TestCase):
             self.assertEqual(verdict(("ok", text.format(1), None), ("ok", text.format(27), None)), "pass", text)
         for alone, many, want in ((table(1), table(27), "pass"), (table(1), table(1, "Стол"), "fail"), (fine, ("ok", "{}", {**fine[2], "queued_ms": 7}), "pass"), (fine, ("ok", "{}", {"status": "ok"}), "fail"),
                                   (("ok", "{}", {"result": {"findings": [{"code": "A"}], "counts": {"error": 1}}}), ("ok", "{}", {"result": {"findings": [], "counts": {"error": 0}}}), "fail"),
+                                  (("ok", "{}", {"stale": False, "reload": "none", "result": {"nodes": []}}), ("ok", "{}", {"stale": False, "result": {"nodes": []}}), "fail"),
                                   (("ok", "", {"columns": ["ИмяПользователя", "Событие"], "rows": [["Кассир", "Обмен.Ошибка"]], "returned": 1, "total": 1}), ("ok", "", {"columns": ["ИмяПользователя", "Событие"], "rows": [["Обмен.Ошибка", "Кассир"]], "returned": 1, "total": 1}), "fail"),
                                   (fine, ("ok", "{}", {"status": "not_ready", "retry_after_ms": 1500}), "pass"), (table(1), ("refusal", "Сервер занят, повторите", None), "pass"), (table(1), ("refusal", "нет такого файла", None), "fail")):
             with self.subTest(many):
@@ -1524,6 +1531,8 @@ class Processes(unittest.TestCase):
         for _ in range(3):
             x.call("dump", "graph status", {}, again=True)
         x.close()
+        x.close()
+        self.assertEqual(len(lab.seen), 3, "повторный close() не дублирует записи в seen")
         contract.promises(lab)
         index_checks.protocol(lab)
         st = {c["id"]: c["status"] for c in lab.checks}

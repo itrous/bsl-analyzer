@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 import json
 import operator
 import re
@@ -11,7 +12,7 @@ from urllib.parse import unquote
 
 from .effects import BASE, EFFECTS, budget_refusal, size
 from .index_checks import busy, first_diff, norm
-from .lab import SHORTAGE, Answer, Lab, clean
+from .lab import SHORTAGE, Answer, Lab, clean, same_json
 from .units import UNITS
 
 TYPES: dict[str, Any] = {"object": dict, "array": list, "string": str, "boolean": bool, "null": type(None), "integer": int, "number": (int, float)}
@@ -67,17 +68,6 @@ def exact(s: Any, root: Any, deep: int = 8) -> bool:
         return False
     subs = [v for word in ("properties", "patternProperties") for v in s.get(word, {}).values()] + [v for word in (*SEVERAL, "prefixItems") for v in s.get(word, [])] + [s[word] for word in ("not", "items", "additionalProperties") if word in s]
     return deep > 0 and s.keys() <= EXACT and all(exact(v, root, deep - 1) for v in subs + ([target(s, root)] if "$ref" in s else []))
-
-
-def same_json(a: Any, b: Any) -> bool:
-    """Равенство значений JSON: bool не равен int/float."""
-    if isinstance(a, bool) != isinstance(b, bool):
-        return False
-    if isinstance(a, dict) and isinstance(b, dict):
-        return a.keys() == b.keys() and all(same_json(a[k], b[k]) for k in a)
-    if isinstance(a, list) and isinstance(b, list):
-        return len(a) == len(b) and all(same_json(x, y) for x, y in zip(a, b))
-    return a == b
 
 
 def misfit(x: Any, s: Any, root: Any, at: str = "ответ") -> list[str]:
@@ -137,6 +127,15 @@ def still(text: str) -> str:
     return TIMES.sub("<время>", text)
 
 
+def _project(x: Any, *refs: Any) -> Any:
+    """Оставить в словаре x только поля, встречающиеся хотя бы в одном из refs (кроме SHORTAGE)."""
+    if isinstance(x, dict):
+        dicts = [r for r in refs if isinstance(r, dict)]
+        keys = {k for d in dicts for k in d}
+        return {k: _project(v, *(d[k] for d in dicts if k in d)) for k, v in x.items() if k in keys and not SHORTAGE.search(k)}
+    return x
+
+
 def _count(x: Any) -> int:
     if isinstance(x, dict):
         return sum(not re.fullmatch("[a-z0-9_]+", k) for k in x) + sum(_count(v) for k, v in x.items() if not SHORTAGE.search(k))  # ключ-имя - тоже запись
@@ -150,23 +149,26 @@ def amount(a: Answer) -> int:
 
 def exceeds(a: Answer, b: Answer, usual: Answer) -> bool:
     """Ответ a с самым малым пределом больше ответа b с малым. usual - ответ без предела: совпал с ним - значит, ноль понят как «по умолчанию».
-    Пояснение к пустому ответу (поле, которого в b нет, или одна строка текста) больше его не делает."""
-    if budget_refusal(b):
-        return amount(a) > 0 or usual.ok and still(norm(a)) == still(norm(usual)) and still(norm(b)) != still(norm(usual))
-
-    def shared(x: Any, y: Any) -> Any:
-        return {k: shared(v, y[k]) for k, v in x.items() if k in y} if isinstance(x, dict) and isinstance(y, dict) else x
-    weight = lambda x: len(json.dumps(x, ensure_ascii=False).encode())  # noqa: E731
-    if a.data and b.data:
-        sa, sb = shared(clean(a.data), clean(b.data)), clean(b.data)
+    Пояснение к пустому ответу (поле, которого нет ни в b, ни в usual, или одна строка текста) больше его не делает."""
+    ua = clean(usual.data) if usual.ok and usual.data else None
+    if a.data and (b.data or ua):
+        refs = [r for r in (clean(b.data) if b.data else None, ua) if r]
+        sa = _project(clean(a.data), *refs)
+        if budget_refusal(b):
+            return _count(sa) > 0 or bool(ua) and still(norm(a)) == still(norm(usual))
+        sb = clean(b.data)
         ca, cb = _count(sa), _count(sb)
-        return ca > cb or ca == cb and (weight(sa) > weight(sb) or usual.ok and still(norm(a)) == still(norm(usual)) and still(norm(b)) != still(norm(usual)) and sa != sb)
-    ca, cb = amount(a), amount(b)
-    if ca > cb:
+        return ca > cb or ca == cb and (len(json.dumps(sa, ensure_ascii=False).encode()) > len(json.dumps(sb, ensure_ascii=False).encode()) or usual.ok and still(norm(a)) == still(norm(usual)) and still(norm(b)) != still(norm(usual)) and sa != sb)
+    la = [s for s in a.text.splitlines() if s.strip()]
+    lu = [s for s in usual.text.splitlines() if s.strip()] if usual.ok else []
+    if budget_refusal(b):
+        return len(la) > 1 or bool(la) and any(s in lu for s in la) or usual.ok and still(norm(a)) == still(norm(usual))
+    lb = [s for s in b.text.splitlines() if s.strip()]
+    if lu and sum((Counter(la) & Counter(lu)).values()) > sum((Counter(lb) & Counter(lu)).values()):
         return True
-    new, old = ([x for x in one.text.splitlines() if x and x not in other.text.splitlines()] for one, other in ((a, b), (b, a)))
-    if ca == cb and usual.ok and still(norm(a)) == still(norm(usual)) and still(norm(b)) != still(norm(usual)) and bool(new):
+    if len(la) > len(lb):
         return True
+    new, old = ([s for s in one if s not in other] for one, other in ((la, lb), (lb, la)))
     return size(a) > size(b) and (len(new) > 1 or any(x.startswith(y[:20]) for x in new for y in old))  # та же строка, но длиннее, - не пояснение
 
 
@@ -217,8 +219,8 @@ def parallel(lab: Lab) -> None:
     """Уже сделанные вызовы ещё раз, но пачками одновременно: ответ обязан быть таким же, как у одиночного. Честное «занят, повторите» - не расхождение."""
     if lab.fallen:
         return
-    # волатильные поля времени не сверяются; остальные поля и их значения обязаны совпадать
-    same = lambda one, many: still(norm(one)) == still(norm(many))  # noqa: E731
+    # волатильные поля времени не сверяются; поля конверта из clean() (reload/stale/providers и др.) тоже не должны пропадать
+    same = lambda one, many: still(norm(one)) == still(norm(many)) and clean(one.data).keys() <= clean(many.data).keys()  # noqa: E731
     later = lambda a: busy(a) or (not a.ok or bool(a.soft)) and bool(re.search("retry|busy|not_ready|повтори|занят", a.full(), re.I))  # noqa: E731
     per: dict[str, list[Answer]] = {}
     for a in list(lab.calls.values()):

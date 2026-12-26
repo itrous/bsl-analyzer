@@ -82,8 +82,8 @@ def scan(binary: Path, source: Path | None, version: str, keep: bool) -> dict:
         checks.guard(lab, rows.sweep)
         checks.guard(lab, rows.across)
         checks.guard(lab, contract.parallel)
-        checks.guard(lab, contract.promises)
         checks.guard(lab, selftest.run, binary, ws)
+        checks.guard(lab, contract.promises)
         if source:
             checks.guard(lab, lambda _: static.update(static_rust.run(lab, source)), area="source")
         checks.guard(lab, index_checks.protocol)

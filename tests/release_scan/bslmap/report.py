@@ -13,7 +13,7 @@ from . import model
 from .causes import cause
 from .checks import BAD_VALUES, NO_LEVEL
 from .fake1c import FAULTS
-from .lab import AREAS, EMPTY, SHORTAGE, SOURCES, Lab
+from .lab import AREAS, EMPTY, SHORTAGE, SOURCES, Lab, same_json
 from .stands import TITLES
 from .units import GROUPS
 
@@ -94,24 +94,14 @@ def picky(checks: dict[str, Any], unit: str, param: str) -> bool:
     return said.get(unit, bool(said) and all(said.values()))
 
 
-def _same_val(a: Any, b: Any) -> bool:
-    if isinstance(a, bool) != isinstance(b, bool):
-        return False
-    if isinstance(a, list) and isinstance(b, list):
-        return len(a) == len(b) and all(_same_val(x, y) for x, y in zip(a, b))
-    if isinstance(a, dict) and isinstance(b, dict):
-        return a.keys() == b.keys() and all(_same_val(a[k], b[k]) for k in a)
-    return a == b
-
-
 def accepted(old: dict[str, Any], unit: str, param: str) -> list[Any]:
     """Значения, с которыми вызов прошлой версии удался. Чужое, о котором сказано в самом ответе, не в счёт."""
     alien = [v for _, p, v, _ in BAD_VALUES if p == param] + [NO_LEVEL] * (param == "level")
     given = [(x["args"] or {}).get(param) for x in old["answers"].values() if x["tool"] == unit and x["fields"] is not None]
-    vals = [x for v in given if not any(_same_val(v, a) for a in alien) for x in (v if isinstance(v, list) else [v]) if isinstance(x, (str, int, float, bool))]
+    vals = [x for v in given if not any(same_json(v, a) for a in alien) for x in (v if isinstance(v, list) else [v]) if isinstance(x, (str, int, float, bool))]
     out: list[Any] = []
     for x in sorted(vals, key=lambda v: (type(v).__name__, str(v))):
-        if not any(_same_val(x, y) for y in out):
+        if not any(same_json(x, y) for y in out):
             out.append(x)
     return out
 
@@ -230,10 +220,10 @@ def compare(new: dict[str, Any], old: dict[str, Any]) -> dict[str, Any]:
                 schema.append({"tool": t, "param": p, "what": "новый параметр" if n else "параметр убран", "bad": not n or p in y["required"]})
             else:
                 for key, title in (("type", "тип"), ("enum", "список значений"), ("description", "описание")):
-                    if not _same_val(m[key], n[key]):
+                    if not same_json(m[key], n[key]):
                         # раньше годилось любое значение. Если чужое отклонялось и без списка в схеме, прежние вызовы целы, пока в списке есть всё, что принималось
                         closed = key == "enum" and not m["enum"] and not picky(a, t, p)
-                        lost = [v for v in m["enum"] or accepted(old, t, p) if not any(_same_val(v, e) for e in n["enum"])] if key == "enum" and n["enum"] else []
+                        lost = [v for v in m["enum"] or accepted(old, t, p) if not any(same_json(v, e) for e in n["enum"])] if key == "enum" and n["enum"] else []
                         what = "больше не принимает: " + ", ".join(map(str, lost)) if lost else "принимает только значения из списка" if closed else f"изменилось: {title}"
                         schema.append({"tool": t, "param": p, "what": what, "bad": key == "type" or closed or bool(lost), "old": m[key], "new": n[key]})
         for p in sorted(set(x["required"]) ^ set(y["required"])):
