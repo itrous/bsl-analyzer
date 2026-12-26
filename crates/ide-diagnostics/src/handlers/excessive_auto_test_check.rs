@@ -1,10 +1,8 @@
 use crate::define_metadata;
 use crate::metadata::*;
 use crate::{BodyContext, Diagnostic, DiagnosticCode};
-use hir::LocalRange;
+use hir::{BinaryOp, Body, Expr, ExprIdx, Literal, LocalRange, Stmt};
 use stdx::case::eq_ignore_case;
-use syntax::ast_utils::field_tail_name_token;
-use syntax::{SyntaxKind, SyntaxNode, TextRange};
 
 pub const METADATA: DiagnosticMetadata = define_metadata! {
     diagnostic_type: DiagnosticType::CodeSmell,
@@ -25,112 +23,68 @@ pub const METADATA: DiagnosticMetadata = define_metadata! {
     lsp_severity_override: "",
 };
 
-/// Method name and the literal it is checked with: `Свойство` goes with
-/// `"АвтоТест"`, `Property` with `"AutoTest"`.
-const PROPERTY_CHECKS: [(&str, &str); 2] =
-    [("Свойство", r#""АвтоТест""#), ("Property", r#""AutoTest""#)];
+const PROPERTY_CHECKS: [(&str, &str); 2] = [("Свойство", "АвтоТест"), ("Property", "AutoTest")];
 
-fn autotest_literal(node: &SyntaxNode) -> Option<&'static str> {
-    if node.kind() != SyntaxKind::LITERAL {
+fn autotest_literal(body: &Body, expr: ExprIdx) -> Option<&'static str> {
+    let Expr::Literal(Literal::String(value)) = body.expr_idx(expr) else {
         return None;
-    }
-    let token = node.first_token()?;
-    if token.kind() != SyntaxKind::STRING {
-        return None;
-    }
-    PROPERTY_CHECKS.iter().map(|(_, literal)| *literal).find(|literal| token.text() == *literal)
+    };
+    PROPERTY_CHECKS.iter().map(|(_, literal)| *literal).find(|literal| value == literal)
 }
 
-/// The grammar wraps every operand in nested `EXPR` nodes; the operator or
-/// the argument list the literal belongs to is the first node above them.
-fn owner_above_expr_wrappers(node: &SyntaxNode) -> Option<SyntaxNode> {
-    node.ancestors().skip(1).find(|n| n.kind() != SyntaxKind::EXPR)
-}
-
-fn has_direct_token(node: &SyntaxNode, kind: SyntaxKind) -> bool {
-    node.children_with_tokens().filter_map(|el| el.into_token()).any(|token| token.kind() == kind)
-}
-
-fn is_equality_operand(owner: &SyntaxNode) -> bool {
-    owner.kind() == SyntaxKind::BINARY_EXPR && has_direct_token(owner, SyntaxKind::EQ)
-}
-
-/// A skipped argument leaves only a comma behind, so `Свойство(, "АвтоТест")`
-/// has one argument node too; the comma tells it apart.
-fn is_sole_argument_of_property_call(owner: &SyntaxNode, literal: &str) -> bool {
-    if owner.kind() != SyntaxKind::ARG_LIST
-        || owner.children().count() != 1
-        || has_direct_token(owner, SyntaxKind::COMMA)
-    {
-        return false;
-    }
-    let Some(call) = owner.parent().filter(|n| n.kind() == SyntaxKind::CALL_EXPR) else {
+fn is_property_check(body: &Body, method: &str, arg: ExprIdx) -> bool {
+    let Some(literal) = autotest_literal(body, arg) else {
         return false;
     };
-    call.children().next().and_then(|callee| field_tail_name_token(&callee)).is_some_and(|name| {
-        PROPERTY_CHECKS
-            .iter()
-            .any(|(method, expected)| *expected == literal && eq_ignore_case(name.text(), method))
-    })
+    PROPERTY_CHECKS
+        .iter()
+        .any(|(name, expected)| *expected == literal && eq_ignore_case(method, name))
 }
 
-/// Comments are trivia tokens, not nodes, so a check written only in a
-/// comment never reaches this walk.
-fn contains_autotest_check(if_node: &SyntaxNode) -> bool {
-    if_node.descendants().any(|node| {
-        let Some(literal) = autotest_literal(&node) else {
-            return false;
-        };
-        owner_above_expr_wrappers(&node).is_some_and(|owner| {
-            is_equality_operand(&owner) || is_sole_argument_of_property_call(&owner, literal)
-        })
-    })
-}
-
-fn has_only_return_statement(stmt_list: &SyntaxNode) -> bool {
-    let statements: Vec<_> = stmt_list
-        .children()
-        .filter(|n| !matches!(n.kind(), SyntaxKind::WHITESPACE | SyntaxKind::COMMENT))
-        .collect();
-
-    statements.len() == 1 && statements[0].kind() == SyntaxKind::RETURN_STMT
-}
-
-fn check_if_statement_optimized(
-    if_node: &SyntaxNode,
-    return_stmts_by_parent: &std::collections::HashMap<syntax::TextSize, Vec<SyntaxNode>>,
-) -> Option<TextRange> {
-    let stmt_list_candidate = if_node.children().find(|n| n.kind() == SyntaxKind::STMT_LIST);
-
-    if stmt_list_candidate.is_none()
-        || !has_only_return_statement(stmt_list_candidate.as_ref().unwrap())
-    {
-        let has_error = if_node.children().any(|n| n.kind() == SyntaxKind::ERROR);
-
-        if has_error {
-            let if_range = if_node.text_range();
-            let return_count = return_stmts_by_parent
-                .values()
-                .flatten()
-                .filter(|r| if_range.contains_range(r.text_range()))
-                .count();
-
-            if return_count != 1 {
-                return None;
-            }
-
-            if contains_autotest_check(if_node) {
-                return Some(if_node.text_range());
-            }
+fn contains_autotest_check(body: &Body, expr: ExprIdx) -> bool {
+    match body.expr_idx(expr) {
+        Expr::BinaryOp { lhs, rhs, op } => {
+            (*op == BinaryOp::Eq
+                && (autotest_literal(body, *lhs).is_some()
+                    || autotest_literal(body, *rhs).is_some()))
+                || contains_autotest_check(body, *lhs)
+                || contains_autotest_check(body, *rhs)
         }
-        return None;
+        Expr::Call { callee, args } => {
+            if let [arg] = args.as_ref() {
+                if let Expr::Field { field, .. } = body.expr_idx(*callee) {
+                    if is_property_check(body, field.as_str(), *arg) {
+                        return true;
+                    }
+                }
+            }
+            contains_autotest_check(body, *callee)
+                || args.iter().any(|&arg| contains_autotest_check(body, arg))
+        }
+        Expr::MethodCall { receiver, method, args } => {
+            if let [arg] = args.as_ref() {
+                if is_property_check(body, method.as_str(), *arg) {
+                    return true;
+                }
+            }
+            contains_autotest_check(body, *receiver)
+                || args.iter().any(|&arg| contains_autotest_check(body, arg))
+        }
+        Expr::UnaryOp { expr, .. } | Expr::Await { expr } => contains_autotest_check(body, *expr),
+        Expr::Ternary { condition, then_expr, else_expr } => {
+            contains_autotest_check(body, *condition)
+                || contains_autotest_check(body, *then_expr)
+                || contains_autotest_check(body, *else_expr)
+        }
+        Expr::Index { base, index } => {
+            contains_autotest_check(body, *base) || contains_autotest_check(body, *index)
+        }
+        Expr::Field { base, .. } => contains_autotest_check(body, *base),
+        Expr::New { args, .. } | Expr::Array(args) => {
+            args.iter().any(|&arg| contains_autotest_check(body, arg))
+        }
+        Expr::Missing | Expr::Literal(_) | Expr::Path(_) => false,
     }
-
-    if contains_autotest_check(if_node) {
-        return Some(if_node.text_range());
-    }
-
-    None
 }
 
 pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
@@ -140,42 +94,34 @@ pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
         return;
     }
 
-    let mut diagnostics = Vec::new();
+    let body = ctx.body();
+    let source_map = ctx.source_map();
 
-    let mut if_stmts = Vec::new();
-    let mut return_stmts_by_parent = std::collections::HashMap::new();
-
-    for node in ctx.nodes() {
-        match node.kind() {
-            SyntaxKind::IF_STMT => {
-                if_stmts.push(node);
-            }
-            SyntaxKind::RETURN_STMT => {
-                if let Some(parent) = node.parent() {
-                    return_stmts_by_parent
-                        .entry(parent.text_range().start())
-                        .or_insert_with(Vec::new)
-                        .push(node);
-                }
-            }
-            _ => {}
+    for (stmt_id, stmt) in body.stmts_iter() {
+        let Stmt::If(if_stmt) = stmt else {
+            continue;
+        };
+        let [only] = if_stmt.then_branch.as_ref() else {
+            continue;
+        };
+        if !matches!(body.stmt_idx(*only), Stmt::Return { .. }) {
+            continue;
         }
-    }
-
-    for if_node in if_stmts {
-        if let Some(range) = check_if_statement_optimized(&if_node, &return_stmts_by_parent) {
-            diagnostics.push(Diagnostic {
-                code,
-                message: "Избыточная проверка устаревшего параметра 'АвтоТест'".to_string(),
-                severity: ctx.severity(code),
-                range: LocalRange::of_detached_node(range),
-                tags: ctx.tags(code),
-                fixes: vec![],
-            });
+        if !contains_autotest_check(body, if_stmt.condition) {
+            continue;
         }
+        let Some(range) = source_map.stmt_range(stmt_id) else {
+            continue;
+        };
+        acc.push(Diagnostic {
+            code,
+            message: "Избыточная проверка устаревшего параметра 'АвтоТест'".to_string(),
+            severity: ctx.severity(code),
+            range,
+            tags: ctx.tags(code),
+            fixes: vec![],
+        });
     }
-
-    acc.extend(diagnostics);
 }
 
 #[cfg(test)]
@@ -275,6 +221,101 @@ mod tests {
 КонецПроцедуры
 "#;
         check(code, expect![[r#""#]]);
+    }
+
+    #[test]
+    fn test_check_outside_if_condition_is_silent() {
+        let code = r#"Функция Проверить(Отказ, Параметры, Режим)
+	Если Отказ Тогда
+		Возврат;
+	ИначеЕсли "АвтоТест" = Режим Тогда
+		Сообщить(Режим);
+	КонецЕсли;
+	Если Отказ Тогда
+		Возврат;
+	Иначе
+		Флаг = (Режим = "АвтоТест");
+	КонецЕсли;
+	Если Отказ Тогда
+		Возврат Параметры.Свойство("АвтоТест");
+	КонецЕсли;
+КонецФункции
+"#;
+        check(code, expect![[r#""#]]);
+    }
+
+    #[test]
+    fn test_adjacent_string_literal_is_silent() {
+        for condition in [
+            r#"Параметры.Свойство("АвтоТест" "Архив")"#,
+            "Параметры.Свойство(\"АвтоТест\"\n\t\"Копия\")",
+            r#"ДанныеЗаполнения = "АвтоТест" "Копия""#,
+            r#"Параметры.Property("AutoTest" "X")"#,
+        ] {
+            let found = findings_for_condition(
+                "Процедура ОбработкаЗаполнения(Параметры, ДанныеЗаполнения)",
+                condition,
+                "КонецПроцедуры",
+            );
+            assert_eq!(found, 0, "{condition}");
+        }
+    }
+
+    #[test]
+    fn test_parenthesized_literal_is_found() {
+        for condition in [
+            r#"ДанныеЗаполнения = ("АвтоТест")"#,
+            r#"(("АвтоТест")) = ДанныеЗаполнения"#,
+            r#"Параметры.Свойство(("АвтоТест"))"#,
+        ] {
+            let found = findings_for_condition(
+                "Процедура ОбработкаЗаполнения(Параметры, ДанныеЗаполнения)",
+                condition,
+                "КонецПроцедуры",
+            );
+            assert_eq!(found, 1, "{condition}");
+        }
+    }
+
+    #[test]
+    fn test_extension_deleted_argument_is_ignored() {
+        let code = r#"&ИзменениеИКонтроль("Проверить")
+Процедура Расш_Проверить(Параметры)
+	Если Параметры.Свойство(
+	#Удаление
+		"Архив"
+	#КонецУдаления
+	#Вставка
+		"АвтоТест"
+	#КонецВставки
+	) Тогда
+		Возврат;
+	КонецЕсли;
+КонецПроцедуры
+"#;
+        check(
+            code,
+            expect![[r#"
+            ExcessiveAutoTestCheck @ 3:2..12:12
+              message: Избыточная проверка устаревшего параметра 'АвтоТест'
+              severity: Information"#]],
+        );
+    }
+
+    #[test]
+    fn test_skipped_or_extra_property_argument_is_silent() {
+        for condition in [
+            r#"Параметры.Свойство(, "АвтоТест")"#,
+            r#"Параметры.Свойство("АвтоТест", )"#,
+            r#"Параметры.Свойство("АвтоТест", Значение)"#,
+        ] {
+            let found = findings_for_condition(
+                "Процедура ОбработкаЗаполнения(Параметры, Значение)",
+                condition,
+                "КонецПроцедуры",
+            );
+            assert_eq!(found, 0, "{condition}");
+        }
     }
 
     #[test]

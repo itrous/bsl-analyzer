@@ -98,56 +98,96 @@ fn split_first_significant_word(s: &str) -> (&str, &str) {
     remaining.split_at(word_end)
 }
 
+fn push_unescaped_bsl_string(out: &mut String, raw: &str) {
+    let mut parts = raw.split("\"\"");
+    if let Some(first) = parts.next() {
+        out.push_str(first);
+        for part in parts {
+            out.push('"');
+            out.push_str(part);
+        }
+    }
+}
+
 pub(crate) fn extract_string_content(node: &SyntaxNode) -> Option<String> {
     let mut result = String::new();
-    let mut tokens = node.children_with_tokens().filter_map(|it| it.into_token());
+    let mut saw_string = false;
+    let mut in_multiline = false;
 
-    let first_token = tokens.next()?;
-
-    match first_token.kind() {
-        SyntaxKind::STRING => {
-            let text = first_token.text();
-            if text.len() < 2 {
-                return None;
+    for token in node.children_with_tokens().filter_map(|it| it.into_token()) {
+        match token.kind() {
+            SyntaxKind::STRING => {
+                let text = token.text();
+                if text.len() < 2 {
+                    return None;
+                }
+                push_unescaped_bsl_string(&mut result, &text[1..text.len() - 1]);
+                saw_string = true;
+                in_multiline = false;
             }
-            let inner = &text[1..text.len() - 1];
-            result = inner.replace("\"\"", "\"");
-        }
-        SyntaxKind::STRING_START => {
-            let text = first_token.text();
-            if text.is_empty() {
-                return None;
+            SyntaxKind::STRING_START => {
+                let text = token.text();
+                if text.is_empty() {
+                    return None;
+                }
+                push_unescaped_bsl_string(&mut result, &text[1..]);
+                saw_string = true;
+                in_multiline = true;
             }
-            result.push_str(&text[1..]);
-
-            for token in tokens {
-                match token.kind() {
-                    SyntaxKind::NEWLINE => {
-                        result.push('\n');
-                    }
-                    SyntaxKind::STRING_PART => {
-                        let text = token.text();
-                        if let Some(content) = text.strip_prefix('|') {
-                            result.push_str(content);
-                        }
-                    }
-                    SyntaxKind::STRING_TAIL => {
-                        let text = token.text();
-                        if let Some(content) = text.strip_prefix('|') {
-                            if let Some(content) = content.strip_suffix('"') {
-                                result.push_str(content);
-                            }
-                        }
-                        break;
-                    }
-                    _ => {}
+            SyntaxKind::NEWLINE if in_multiline => {
+                result.push('\n');
+            }
+            SyntaxKind::STRING_PART if in_multiline => {
+                if let Some(content) = token.text().strip_prefix('|') {
+                    push_unescaped_bsl_string(&mut result, content);
                 }
             }
-
-            result = result.replace("\"\"", "\"");
+            SyntaxKind::STRING_TAIL if in_multiline => {
+                if let Some(content) = token.text().strip_prefix('|') {
+                    let content = content.strip_suffix('"').unwrap_or(content);
+                    push_unescaped_bsl_string(&mut result, content);
+                }
+                in_multiline = false;
+            }
+            _ => {}
         }
-        _ => return None,
     }
 
-    Some(result)
+    saw_string.then_some(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_string_content;
+    use syntax::SyntaxKind;
+
+    fn lowered_literal(code: &str) -> Option<String> {
+        let parse = parser::parse(code);
+        let literal =
+            parse.syntax_node().descendants().find(|n| n.kind() == SyntaxKind::LITERAL)?;
+        extract_string_content(&literal)
+    }
+
+    #[test]
+    fn adjacent_and_multiline_string_literals_extract_all_segments() {
+        assert_eq!(
+            lowered_literal(r#"Процедура Т() Х = "АвтоТест" "Архив"; КонецПроцедуры"#).as_deref(),
+            Some("АвтоТестАрхив"),
+        );
+        assert_eq!(
+            lowered_literal(
+                "Процедура Т()\nХ = \"АвтоТест\"\n// коммент\n\"Копия\";\nКонецПроцедуры"
+            )
+            .as_deref(),
+            Some("АвтоТестКопия"),
+        );
+        assert_eq!(
+            lowered_literal("Процедура Т()\nХ = \"Строка1\n|Строка2\";\nКонецПроцедуры").as_deref(),
+            Some("Строка1\nСтрока2"),
+        );
+        assert_eq!(
+            lowered_literal(r#"Процедура Т() Х = "А""" """Б"; КонецПроцедуры"#).as_deref(),
+            Some(r#"А""Б"#),
+        );
+    }
 }
