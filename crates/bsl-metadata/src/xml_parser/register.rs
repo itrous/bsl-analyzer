@@ -6,7 +6,7 @@ use crate::register::{
 };
 
 use super::helpers::{
-    child_bool, child_text, find_child, find_mdo_element, is_edt_mdclass_root,
+    child_bool, child_text, child_u32, find_child, find_mdo_element, is_edt_mdclass_root,
     parse_edt_extension_ownership, parse_extension_ownership, parse_uuid, parse_xml,
 };
 use super::standard_attributes::{
@@ -90,20 +90,26 @@ pub(crate) fn parse_register_xml_with_options(
             prop_active("registerType") && mdo_type == MdoType::AccumulationRegister,
             "Balance",
         );
-        let (correspondence, chart_of_accounts) = if mdo_type == MdoType::AccountingRegister {
-            let coa = edt_child_text(root, "chartOfAccounts").and_then(|raw| {
-                let (prefix, name) = raw.trim().split_once('.')?;
-                (prefix == "ChartOfAccounts" && !name.is_empty()).then(|| name.to_string())
-            });
-            let corr = match edt_find_child(root, "correspondence") {
-                Some(_) => edt_optional_bool(root, "correspondence"),
-                None if prop_active("correspondence") => Some(false),
-                None => None,
+        let (correspondence, chart_of_accounts, period_adjustment_length) =
+            if mdo_type == MdoType::AccountingRegister {
+                let coa = edt_child_text(root, "chartOfAccounts").and_then(|raw| {
+                    let (prefix, name) = raw.trim().split_once('.')?;
+                    (prefix == "ChartOfAccounts" && !name.is_empty()).then(|| name.to_string())
+                });
+                let corr = match edt_find_child(root, "correspondence") {
+                    Some(_) => edt_optional_bool(root, "correspondence"),
+                    None if prop_active("correspondence") => Some(false),
+                    None => None,
+                };
+                let pal = match edt_find_child(root, "periodAdjustmentLength") {
+                    Some(length) => length.text().and_then(|s| s.trim().parse().ok()),
+                    None if prop_active("periodAdjustmentLength") => Some(0),
+                    None => None,
+                };
+                (corr, coa, pal)
+            } else {
+                (None, None, None)
             };
-            (corr, coa)
-        } else {
-            (None, None)
-        };
 
         let mut dimensions = Vec::new();
         let mut resources = Vec::new();
@@ -236,6 +242,7 @@ pub(crate) fn parse_register_xml_with_options(
             .enable_totals_slice_last(enable_totals_slice_last)
             .correspondence(correspondence)
             .chart_of_accounts(chart_of_accounts)
+            .period_adjustment_length(period_adjustment_length)
             .build();
         if include_read_properties {
             register.set_read_properties(super::read_properties::parse_edt_read_properties(root));
@@ -269,18 +276,20 @@ pub(crate) fn parse_register_xml_with_options(
     let enable_totals_slice_first = child_bool(props, "EnableTotalsSliceFirst");
     let enable_totals_slice_last = child_bool(props, "EnableTotalsSliceLast");
     let register_type_str = child_text(props, "RegisterType").map(|s| s.to_string());
-    let (correspondence, chart_of_accounts) = if mdo_type == MdoType::AccountingRegister {
-        (
-            optional_bool(props, "Correspondence"),
-            child_text(props, "ChartOfAccounts").and_then(|raw| {
-                let (_, name) = raw.trim().split_once('.')?;
-                let name = name.trim();
-                (!name.is_empty()).then(|| name.to_string())
-            }),
-        )
-    } else {
-        (None, None)
-    };
+    let (correspondence, chart_of_accounts, period_adjustment_length) =
+        if mdo_type == MdoType::AccountingRegister {
+            (
+                optional_bool(props, "Correspondence"),
+                child_text(props, "ChartOfAccounts").and_then(|raw| {
+                    let (_, name) = raw.trim().split_once('.')?;
+                    let name = name.trim();
+                    (!name.is_empty()).then(|| name.to_string())
+                }),
+                child_u32(props, "PeriodAdjustmentLength"),
+            )
+        } else {
+            (None, None, None)
+        };
 
     let mut attributes = Vec::new();
     match mdo_type {
@@ -345,6 +354,7 @@ pub(crate) fn parse_register_xml_with_options(
         .enable_totals_slice_last(enable_totals_slice_last)
         .correspondence(correspondence)
         .chart_of_accounts(chart_of_accounts)
+        .period_adjustment_length(period_adjustment_length)
         .build();
     if include_read_properties {
         register.set_read_properties(super::read_properties::parse_read_properties(mdo));
@@ -498,6 +508,7 @@ mod tests {
             <name>Хозрасчетный</name>
             <chartOfAccounts>ChartOfAccounts.Хозрасчетный</chartOfAccounts>
             <correspondence>true</correspondence>
+            <periodAdjustmentLength>1</periodAdjustmentLength>
             <dimensions uuid="00000000-0000-0000-0000-000000000002">
                 <name>Организация</name>
                 <type><types>CatalogRef.Организации</types></type>
@@ -514,6 +525,7 @@ mod tests {
             </resources>
         </mdclass:AccountingRegister>"#;
         let reg = parse_accounting_register_xml(xml).unwrap();
+        assert_eq!(reg.period_adjustment_length(), Some(1));
         assert_eq!(reg.dimensions()[0].balance(), Some(true));
         assert_eq!(reg.dimensions()[1].balance(), Some(false));
         assert!(!reg.dimensions()[0].type_str().is_empty());
@@ -687,6 +699,38 @@ mod tests {
         ));
         assert!(year_reg.attributes().iter().any(|a| a.name() == "Период"));
         assert!(!year_reg.attributes().iter().any(|a| a.name() == "Регистратор"));
+    }
+
+    #[test]
+    fn edt_omitted_period_adjustment_length_is_zero_unless_left_to_the_base() {
+        let length = |properties: &str| {
+            let xml = format!(
+                r#"<mdclass:AccountingRegister xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000001">
+            <name>Хозрасчетный</name>
+            {properties}
+        </mdclass:AccountingRegister>"#
+            );
+            parse_accounting_register_xml(&xml).unwrap().period_adjustment_length()
+        };
+
+        assert_eq!(length("<periodAdjustmentLength>1</periodAdjustmentLength>"), Some(1));
+        assert_eq!(length(""), Some(0));
+        assert_eq!(length("<objectBelonging>Adopted</objectBelonging>"), None);
+        assert_eq!(
+            length(
+                "<objectBelonging>Adopted</objectBelonging><extension><periodAdjustmentLength>Checked</periodAdjustmentLength></extension>"
+            ),
+            Some(0)
+        );
+
+        let non_accounting = r#"<mdclass:AccumulationRegister xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000002">
+            <name>Остатки</name>
+            <periodAdjustmentLength>1</periodAdjustmentLength>
+        </mdclass:AccumulationRegister>"#;
+        assert_eq!(
+            parse_accumulation_register_xml(non_accounting).unwrap().period_adjustment_length(),
+            None
+        );
     }
 
     #[test]

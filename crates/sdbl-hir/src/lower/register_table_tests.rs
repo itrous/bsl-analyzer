@@ -297,6 +297,62 @@ fn accounting_records_with_ext_dimensions_table() {
     );
 }
 
+/// The records carry the adjustment only when its length is above zero. A register whose
+/// metadata does not state the length is not told that the field is missing.
+#[test]
+fn a_period_adjustment_follows_its_length() {
+    let reported = |property: &str, source: &str| {
+        let xml =
+            ACCOUNTING_REGISTER.replace("<Correspondence>", &format!("{property}<Correspondence>"));
+        let mut config = Configuration::new("Тест");
+        config.add_metadata_object(parse_chart_of_accounts_xml(CHART_OF_ACCOUNTS).unwrap());
+        config.add_register(parse_accounting_register_xml(&xml).unwrap());
+        let fields = ["УточнениеПериода", "PeriodAdjustment", "НетТакогоПоля123"];
+        unknown_fields_in(Arc::new(config), &select_from(source, &fields))
+    };
+
+    for source in [
+        "РегистрБухгалтерии.Бухгалтерия1",
+        "РегистрБухгалтерии.Бухгалтерия1.ДвиженияССубконто(, , , , )",
+    ] {
+        let present = "<PeriodAdjustmentLength>1</PeriodAdjustmentLength>";
+        assert_eq!(reported(present, source), ["НетТакогоПоля123"], "[{source}]");
+        assert_eq!(reported("", source), ["НетТакогоПоля123"], "[{source}]");
+        let absent = "<PeriodAdjustmentLength>0</PeriodAdjustmentLength>";
+        assert_eq!(
+            reported(absent, source),
+            ["PeriodAdjustment", "НетТакогоПоля123", "УточнениеПериода"],
+            "[{source}]"
+        );
+    }
+
+    // When length is omitted, a provisional period-adjustment entry must not shadow an explicitly
+    // declared register member with the same name or hide its ambiguity across joined sources.
+    let xml = ACCOUNTING_REGISTER.replace("Реквизит1", "PeriodAdjustment");
+    let mut config = Configuration::new("Тест");
+    config.add_metadata_object(parse_chart_of_accounts_xml(CHART_OF_ACCOUNTS).unwrap());
+    config.add_register(parse_accounting_register_xml(&xml).unwrap());
+    let config = Arc::new(config);
+    assert_eq!(
+        ambiguous_in(
+            config.clone(),
+            "ВЫБРАТЬ PeriodAdjustment ИЗ РегистрБухгалтерии.Бухгалтерия1 КАК А \
+             ЛЕВОЕ СОЕДИНЕНИЕ РегистрБухгалтерии.Бухгалтерия1 КАК Б ПО ИСТИНА",
+        ),
+        vec!["PeriodAdjustment"],
+    );
+    assert_eq!(
+        unknown_fields_in(
+            config,
+            &select_from(
+                "РегистрБухгалтерии.Бухгалтерия1",
+                &["PeriodAdjustment", "УточнениеПериода", "НетТакогоПоля123"],
+            ),
+        ),
+        vec!["НетТакогоПоля123"],
+    );
+}
+
 /// Without the chart of accounts the `Субконто<N>` family cannot be bounded; listing too few
 /// would report fields the platform has, so the table must fall silent instead.
 #[test]
