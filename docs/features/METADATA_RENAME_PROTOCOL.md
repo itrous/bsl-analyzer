@@ -113,9 +113,10 @@ preview и commit клиент использует полный список п
 ```
 
 При `canApply=false` сервер возвращает причины и `sessionId=null`; применить
-такой результат нельзя. Причины `UnindexedSource`, `Xml` и
+такой результат нельзя. Файловые причины `UnindexedSource`, `Xml` и
 `Reference` в `problems` называют файл полным путём, например
-`UnindexedSource: /project/cf/StyleItems/Фон.xml`.
+`UnindexedSource: /project/cf/StyleItems/Фон.xml` (общие ограничения вроде
+`Reference FileLimit` указываются без пути).
 
 Snapshot охватывает все прочитанные файлы, исходные
 диапазоны/байты, состав каталогов и контекст корней. В ответ входят только

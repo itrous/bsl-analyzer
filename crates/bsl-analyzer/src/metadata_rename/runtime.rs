@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -9,6 +9,8 @@ use ide::metadata_rename_plan::{
     prepare_metadata_rename_plan, validate_metadata_plan_snapshot, MetadataPlanProblem,
     MetadataPlanRoot, MetadataRenamePlan, PreparedMetadataRenameSnapshot,
 };
+use ide_db::base_db::{SourceDatabase, BSL_SOURCE_ROOT, METADATA_SOURCE_ROOT};
+use ide_db::RootDatabaseImpl;
 use ide_host_core::{WorkspaceDiskGate, WorkspaceDiskObservation, WorkspaceDiskWrite};
 use lsp_server::{ErrorCode, Notification, Request, RequestId, Response};
 use lsp_types::Url;
@@ -740,7 +742,8 @@ fn execute(
                 other => anyhow::anyhow!("metadata rename plan rejected: {other:?}"),
             })?;
             ensure!(!cancelled.load(Ordering::Acquire), "metadata rename cancelled");
-            let mut reply = preview_reply(&plan, &source, params.documents)?;
+            let mut reply =
+                preview_reply(&plan, &source, snapshot.analysis.database(), params.documents)?;
             reply.context_inputs = preview_context_inputs(&context.inputs)?;
             if context_documents.values().any(|document| document.dirty) {
                 reply.can_apply = false;
@@ -1237,6 +1240,7 @@ fn validate_resource_selection(
 fn preview_reply(
     plan: &MetadataRenamePlan,
     source: &PreparedMetadataRenameSnapshot,
+    db: &RootDatabaseImpl,
     documents: Vec<super::documents::MetadataDocumentState>,
 ) -> Result<PreviewResult> {
     let mut files = Vec::new();
@@ -1288,7 +1292,7 @@ fn preview_reply(
         session_id: None,
         expires_in_seconds: SESSION_TTL.as_secs(),
         can_apply: plan.can_apply(),
-        problems: preview_problems(plan, source),
+        problems: preview_problems(plan, source, db),
         files,
         resources,
         documents,
@@ -1300,6 +1304,7 @@ fn preview_reply(
 fn preview_problems(
     plan: &MetadataRenamePlan,
     source: &PreparedMetadataRenameSnapshot,
+    db: &RootDatabaseImpl,
 ) -> Vec<String> {
     let paths: HashMap<_, _> = source
         .files
@@ -1309,9 +1314,22 @@ fn preview_problems(
             Some((file.file_id?, root.source_path.join(&file.relative_path)))
         })
         .collect();
+    let path_for = |file_id| -> Option<PathBuf> {
+        if let Some(path) = paths.get(&file_id) {
+            return Some(path.clone());
+        }
+        [BSL_SOURCE_ROOT, METADATA_SOURCE_ROOT].into_iter().find_map(|source_root| {
+            let input = db.try_source_root_input(source_root)?;
+            input
+                .root(db)
+                .file_set()
+                .path_for_file(&file_id)
+                .map(|path| path.as_path().to_path_buf())
+        })
+    };
     let named = |problem: String, path: Option<&Path>| match path {
-        Some(path) => format!("{problem}: {}", path.display()),
-        None => problem,
+        Some(path) if !path.as_os_str().is_empty() => format!("{problem}: {}", path.display()),
+        _ => problem,
     };
     let mut seen = HashSet::new();
     plan.problems
@@ -1321,12 +1339,13 @@ fn preview_problems(
                 named("UnindexedSource".into(), Some(path.as_path()))
             }
             MetadataPlanProblem::Xml { file_id, reason } => {
-                named(format!("Xml {reason:?}"), paths.get(file_id).map(|path| path.as_path()))
+                let path = path_for(*file_id);
+                named(format!("Xml {reason:?}"), path.as_deref())
             }
             MetadataPlanProblem::Reference(issue) => {
                 let place = issue.range.map(|range| format!(" at {range:?}")).unwrap_or_default();
-                let path = issue.file_id.and_then(|id| paths.get(&id));
-                named(format!("Reference {:?}{place}", issue.kind), path.map(|path| path.as_path()))
+                let path = issue.file_id.and_then(path_for);
+                named(format!("Reference {:?}{place}", issue.kind), path.as_deref())
             }
             other => format!("{other:?}"),
         })
@@ -2002,8 +2021,42 @@ mod tests {
         ] {
             assert_eq!(problems_at(&preview, file), [reason], "{preview:#}");
         }
-        assert!(!preview["problems"].to_string().contains("FileId"), "{preview:#}");
+        assert!(
+            preview["problems"].as_array().unwrap().iter().all(|problem| {
+                let problem = problem.as_str().unwrap();
+                !problem.split_once(": ").map_or(problem, |(reason, _)| reason).contains("FileId")
+            }),
+            "{preview:#}"
+        );
         assert_eq!(preview["files"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_refused_preview_names_resident_reference_files_missing_from_disk() {
+        let Fixture { source, descriptor, module, .. } = Fixture::new();
+        let removed = ["A", "B"].map(|name| {
+            let path = source.path().join(format!("cf/CommonModules/{name}/Ext/Module.bsl"));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "Процедура Тест(\n").unwrap();
+            path
+        });
+        let mut fixture = Fixture::open(source, descriptor, module);
+        let snapshot = fixture.state.snapshot().unwrap();
+        for path in &removed {
+            let id = snapshot.file_id_for_url(&file_uri(path).unwrap()).unwrap();
+            let _ = snapshot.analysis.file_text(id);
+        }
+        drop(snapshot);
+        for path in &removed {
+            std::fs::remove_file(path).unwrap();
+        }
+        let preview = fixture.preview(json!([]));
+        assert_eq!(preview["canApply"], false, "{preview:#}");
+        for suffix in ["cf/CommonModules/A/Ext/Module.bsl", "cf/CommonModules/B/Ext/Module.bsl"] {
+            let mut reasons = problems_at(&preview, suffix);
+            reasons.sort_unstable();
+            assert_eq!(reasons, ["Reference ParseErrors", "UnindexedSource"], "{preview:#}");
+        }
     }
 
     #[test]

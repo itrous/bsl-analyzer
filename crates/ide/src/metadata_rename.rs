@@ -2719,6 +2719,30 @@ mod tests {
     }
 
     #[test]
+    fn metadata_xml_plan_refuses_missing_resident_files_when_max_files_is_zero() {
+        use crate::metadata_rename_plan::*;
+        let mut db = database("", "", "<ObjectBelonging>Own</ObjectBelonging>", "");
+        db.set_source_root(BSL_SOURCE_ROOT, SourceRoot::new_local(FileSet::new()));
+        let mut snapshot = plan_snapshot(&db);
+        snapshot.files.clear();
+        snapshot.directories.retain(|dir| dir.relative_path.as_os_str().is_empty());
+        for dir in &mut snapshot.directories {
+            dir.entries.clear();
+        }
+        let plan =
+            prepare_metadata_rename_plan(&db, DECLARATION, &target(), "Heading", &snapshot, 0)
+                .unwrap();
+        assert!(!plan.can_apply(), "{:?}", plan.problems);
+        assert!(
+            plan.problems
+                .iter()
+                .any(|problem| matches!(problem, MetadataPlanProblem::UnindexedSource(_))),
+            "{:?}",
+            plan.problems
+        );
+    }
+
+    #[test]
     fn metadata_xml_form_uses_prepared_uuid_attested_attributes_and_local_column_types() {
         use crate::metadata_rename_plan::*;
         let mut db = database("", "", "<ObjectBelonging>Own</ObjectBelonging>", "");

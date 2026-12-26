@@ -80,7 +80,7 @@ pub fn prepare_metadata_rename_plan(
         let missing = resident_root
             .iter()
             .filter(|file_id| !snapshot.files.iter().any(|file| file.file_id == Some(*file_id)))
-            .take(max_files);
+            .take(max_files.max(1));
         plan.problems.extend(missing.map(|file_id| {
             let path = resident_root.file_set().path_for_file(&file_id);
             MetadataPlanProblem::UnindexedSource(
