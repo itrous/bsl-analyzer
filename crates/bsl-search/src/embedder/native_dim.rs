@@ -9,16 +9,24 @@ impl Embedder {
 
     pub(crate) fn native_source_key(&self) -> String {
         let mut hasher = blake3::Hasher::new();
-        for field in [
-            b"bsl-search-native-dim-v1".as_slice(),
-            self.storage_identity().as_bytes(),
-            self.token_layout_claim().unwrap_or("").as_bytes(),
-            self.config.base_url.as_bytes(),
-            self.config.provider.as_deref().unwrap_or("").as_bytes(),
-        ] {
-            hasher.update(&(field.len() as u64).to_le_bytes());
-            hasher.update(field);
-        }
+        let hash_bytes = |hasher: &mut blake3::Hasher, bytes: &[u8]| {
+            hasher.update(&(bytes.len() as u64).to_le_bytes());
+            hasher.update(bytes);
+        };
+        let hash_opt = |hasher: &mut blake3::Hasher, opt: Option<&str>| match opt {
+            None => {
+                hasher.update(&[0]);
+            }
+            Some(value) => {
+                hasher.update(&[1]);
+                hash_bytes(hasher, value.as_bytes());
+            }
+        };
+        hash_bytes(&mut hasher, b"bsl-search-native-dim-v1");
+        hash_bytes(&mut hasher, self.storage_identity().as_bytes());
+        hash_opt(&mut hasher, self.token_layout_claim());
+        hash_bytes(&mut hasher, self.config.base_url.as_bytes());
+        hash_opt(&mut hasher, self.config.provider.as_deref());
         hasher.finalize().to_hex().to_string()
     }
 

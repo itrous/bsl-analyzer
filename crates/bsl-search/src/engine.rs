@@ -606,10 +606,15 @@ impl SearchEngine {
             FenceOutcome::Released => return Ok(FenceOutcome::Released),
         };
         let embedder = Embedder::new(embedder_config);
-        let Some((dim, already_stored_native)) = Self::resolve_open_dimension(&store, &embedder)?
-        else {
-            drop(store);
-            return Self::fts_only_fenced(db_path, &mut apply);
+        let dim = match Self::resolve_open_dimension(&store, &embedder, &mut apply)? {
+            FenceOutcome::Applied(Some(dim)) => dim,
+            FenceOutcome::Applied(None) => {
+                drop(store);
+                return Self::fts_only_fenced(db_path, &mut apply);
+            }
+            FenceOutcome::TransientRefusal => return Ok(FenceOutcome::TransientRefusal),
+            FenceOutcome::Superseded => return Ok(FenceOutcome::Superseded),
+            FenceOutcome::Released => return Ok(FenceOutcome::Released),
         };
         // The label must describe the loaded index, not a publication racing with the
         // load. Read it on both sides of the load and discard the pair if a peer moved it
@@ -639,11 +644,6 @@ impl SearchEngine {
         }
 
         match Self::fenced_checkpointed_value(&mut apply, |checkpoint| {
-            if let Err(error) =
-                Self::persist_native_dimension_if_new(&store, &embedder, dim, already_stored_native)
-            {
-                return ControlFlow::Continue(Err(error));
-            }
             Self::ensure_fts_checkpointed(&store, checkpoint)
         })? {
             FenceOutcome::Applied(()) => {}
@@ -1169,20 +1169,20 @@ impl SearchEngine {
             FenceOutcome::Released => return Ok(FenceOutcome::Released),
         };
         let embedder = Embedder::new(embedder_config);
-        let Some((dim, already_stored_native)) = Self::resolve_open_dimension(&store, &embedder)?
-        else {
-            drop(store);
-            return Self::fts_only_fenced(db_path, &mut apply);
+        let dim = match Self::resolve_open_dimension(&store, &embedder, &mut apply)? {
+            FenceOutcome::Applied(Some(dim)) => dim,
+            FenceOutcome::Applied(None) => {
+                drop(store);
+                return Self::fts_only_fenced(db_path, &mut apply);
+            }
+            FenceOutcome::TransientRefusal => return Ok(FenceOutcome::TransientRefusal),
+            FenceOutcome::Superseded => return Ok(FenceOutcome::Superseded),
+            FenceOutcome::Released => return Ok(FenceOutcome::Released),
         };
         let index = VectorIndex::new(dim)?;
         let loaded_reference_fingerprint = store.reference_collection_fingerprint("platform")?;
 
         match Self::fenced_checkpointed_value(&mut apply, |checkpoint| {
-            if let Err(error) =
-                Self::persist_native_dimension_if_new(&store, &embedder, dim, already_stored_native)
-            {
-                return ControlFlow::Continue(Err(error));
-            }
             Self::ensure_fts_checkpointed(&store, checkpoint)
         })? {
             FenceOutcome::Applied(()) => {}
@@ -1879,18 +1879,7 @@ impl SearchEngine {
             retry_transient.as_mut().map(|retry| &mut **retry as &mut dyn FnMut() -> bool),
         )? {
             FenceOutcome::Applied(dim) => dim,
-            other => {
-                let outcome = match other {
-                    FenceOutcome::TransientRefusal => FenceOutcome::TransientRefusal,
-                    FenceOutcome::Superseded => FenceOutcome::Superseded,
-                    FenceOutcome::Released => FenceOutcome::Released,
-                    FenceOutcome::Applied(_) => unreachable!(),
-                };
-                let fallback_dim = store
-                    .stored_dimension(embedder.model_id(), embedder.token_layout_claim())?
-                    .unwrap_or(1);
-                return Ok((VectorIndex::new(fallback_dim)?, outcome));
-            }
+            other => return Self::cancelled_pass_index(store, &embedder, progress, other),
         };
         // `run_embedding_pass` persists the built index from this background thread (it owns the
         // standalone store), NOT after the caller's `set_vector_index` swap which holds the live
@@ -15120,6 +15109,129 @@ mod indexing_local_qualification {
             server.requests().is_empty(),
             "refused or stopped pass must not send a dimension probe"
         );
+
+        let keep_running = std::sync::atomic::AtomicBool::new(true);
+        let mut first = true;
+        let stopped_during_wait = SearchEngine::embed_pending_chunks_fenced_retrying_owned(
+            &db,
+            &cfg,
+            None,
+            Some(&|| keep_running.load(std::sync::atomic::Ordering::SeqCst)),
+            |op| {
+                if std::mem::take(&mut first) {
+                    FenceOutcome::TransientRefusal
+                } else {
+                    FenceOutcome::Applied(op())
+                }
+            },
+            || {
+                keep_running.store(false, std::sync::atomic::Ordering::SeqCst);
+                true
+            },
+        )
+        .unwrap();
+        assert!(matches!(stopped_during_wait, FenceOutcome::Released));
+        assert!(
+            server.requests().is_empty(),
+            "cancellation during fence retry must prevent the dimension probe"
+        );
+    }
+
+    #[test]
+    fn cancelled_standalone_pass_with_unset_dim_keeps_stored_vectors_and_marks_cancelled() {
+        use crate::embedder::payload_tests::PayloadServer;
+
+        let server = PayloadServer::new(|_, _| (413, String::new()));
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let db = dir.path().join("search.db");
+        let mut cfg = SearchConfig { embedder: server.config(4096), ..Default::default() };
+        cfg.embedder.dim = None;
+        {
+            let mut store = Store::open(&db).unwrap();
+            let chunk = crate::Chunk {
+                kind: crate::ChunkKind::Procedure,
+                name: "One".into(),
+                is_export: false,
+                annotations: Vec::new(),
+                line_start: 1,
+                line_end: 2,
+                text: "Процедура One()\nКонецПроцедуры".into(),
+            };
+            store
+                .reindex_file_with_identity_and_source_spans(
+                    "",
+                    "M.bsl",
+                    b"hash",
+                    &[chunk],
+                    Some(&[vec![1.0, 0.0, 0.0]]),
+                    None,
+                    "fixture",
+                    3,
+                    None,
+                    &[None],
+                )
+                .unwrap();
+        }
+        let progress = IndexProgress::new();
+        let idx = SearchEngine::embed_pending_chunks_standalone(
+            &db,
+            &cfg,
+            Some(&progress),
+            Some(&|| false),
+        )
+        .unwrap();
+        assert_eq!(idx.len(), 1);
+        assert_eq!(progress.snapshot().unwrap().state, IndexPassState::Cancelled);
+        assert!(server.requests().is_empty());
+    }
+
+    #[test]
+    fn open_fenced_does_not_write_token_layout_claim_when_superseded_during_probe() {
+        use crate::embedder::payload_tests::{success, PayloadServer};
+        use crate::TokenPolicy;
+
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let tokenizer = dir.path().join("tokenizer.json");
+        std::fs::write(
+            &tokenizer,
+            r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":{"type":"Whitespace"},"post_processor":null,"decoder":null,"model":{"type":"WordLevel","vocab":{"[UNK]":0,"document":1,"query":2},"unk_token":"[UNK]"}}"#,
+        )
+        .unwrap();
+        let sha = "0140e7cf55bacdcb49a072e767dd1bc0114c690d6796d3729a0f2cb41cc27bc5";
+        let policy = TokenPolicy::load(&tokenizer, sha, 128).unwrap();
+
+        let lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server_lost = Arc::clone(&lost);
+        let server = PayloadServer::new(move |i, body| {
+            server_lost.store(true, std::sync::atomic::Ordering::SeqCst);
+            success(i, body)
+        });
+        let mut embedder = server.config(4096);
+        embedder.dim = None;
+        embedder.token_policy = Some(policy);
+        let db = dir.path().join("search.db");
+
+        let outcome = SearchEngine::semantic_overlay_only_fenced(
+            &db,
+            SearchConfig { embedder, ..Default::default() },
+            |op| {
+                if lost.load(std::sync::atomic::Ordering::SeqCst) {
+                    FenceOutcome::Superseded
+                } else {
+                    SearchEngine::permit_checkpointed_apply(op)
+                }
+            },
+        )
+        .unwrap();
+        assert!(matches!(outcome, FenceOutcome::Superseded));
+
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let claim_rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM meta WHERE key = 'token_layout_claim_v1'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(claim_rows, 0, "superseded owner must not write token_layout_claim_v1");
     }
 
     #[test]

@@ -3,10 +3,11 @@ use super::{
     PROFILE_NATIVE_WIDTH_KEY, TOKEN_LAYOUT_VERSION,
 };
 use crate::error::SearchError;
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, OptionalExtension, TransactionBehavior};
 
 impl Store {
-    /// Validate that the store can accept the opt-in source-part layout without writing a claim.
+    /// Validate that the store can accept the opt-in source-part layout without writing a claim,
+    /// reading on a single consistent SQLite snapshot.
     pub(crate) fn check_token_layout_claim_compatible(
         &self,
         layout_version: &str,
@@ -15,8 +16,9 @@ impl Store {
         if layout_version != TOKEN_LAYOUT_VERSION || claim.is_empty() {
             return Err(token_layout_error());
         }
-        Self::check_token_layout_claim_with_persist(&self.conn, Some(claim), &[], false)?;
-        validate_complete_source_provenance(&self.conn)?;
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Deferred)?;
+        Self::check_token_layout_claim_with_persist(&tx, Some(claim), &[], false)?;
+        validate_complete_source_provenance(&tx)?;
         Ok(())
     }
 

@@ -263,6 +263,40 @@ fn unsetting_dim_probes_native_width_instead_of_pinning_prior_explicit_meta() {
 }
 
 #[test]
+fn native_source_key_distinguishes_absent_and_empty_provider() {
+    let server = PayloadServer::new(|_, body| {
+        let req: Value = serde_json::from_slice(body).unwrap();
+        let n = if req.get("provider").is_some() { 5 } else { 3 };
+        (200, json!({"data":[{"index":0,"embedding":vec![1; n]}]}).to_string())
+    });
+    let dir = stdx::test_temp::tempdir().unwrap();
+    let db = dir.path().join("search.db");
+
+    let mut without_provider = server.config(4096);
+    without_provider.dim = None;
+    without_provider.provider = None;
+    let first = crate::SearchEngine::new(
+        &db,
+        crate::SearchConfig { embedder: without_provider, ..Default::default() },
+    )
+    .unwrap();
+    assert_eq!(first.embedding_dimension(), Some(3));
+    drop(first);
+
+    let mut empty_provider = server.config(4096);
+    empty_provider.dim = None;
+    empty_provider.provider = Some(String::new());
+    let second = crate::SearchEngine::new(
+        &db,
+        crate::SearchConfig { embedder: empty_provider, ..Default::default() },
+    )
+    .unwrap();
+    assert_eq!(second.embedding_dimension(), Some(5));
+    assert_eq!(second.embed_query("x").unwrap().len(), 5);
+    assert_eq!(server.requests().len(), 3);
+}
+
+#[test]
 fn payload_transport_serialized_ranges_and_exact_boundary() {
     let server = PayloadServer::new(success);
     let mut config = server.config(4096);
