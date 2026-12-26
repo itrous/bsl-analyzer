@@ -148,9 +148,12 @@ def stops(rep: dict, base: dict | None, diff: dict | None, accept: list[dict]) -
 def previous(args: argparse.Namespace, number: str) -> dict:
     """Отчёт версии, с которой сравниваем."""
     if args.baseline and args.baseline.endswith(".json"):
-        rep = json.loads(Path(args.baseline).read_text(encoding="utf-8"))
-        if not isinstance(rep, dict) or not {"version", "checks", "schema", "answers"} <= rep.keys():
-            raise SystemExit(f"Неверный файл отчёта {args.baseline}: нужны version, checks, schema и answers")
+        try:
+            rep = json.loads(Path(args.baseline).read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            raise SystemExit(f"Неверный файл отчёта {args.baseline}: {exc}") from exc
+        if not (isinstance(rep, dict) and isinstance(rep.get("version"), str) and isinstance(rep.get("checks"), list) and rep["checks"] and isinstance(rep.get("schema"), dict) and isinstance(rep.get("answers"), dict)):
+            raise SystemExit(f"Неверный файл отчёта {args.baseline}: нужны version, непустой список checks, schema и answers")
         return rep
     prev = (args.baseline or "").lstrip("v") or release.published(number or None, same=bool(args.binary) and not args.publish)
     return by_version(prev, args)
@@ -181,13 +184,15 @@ def main() -> int:
     if args.baseline and args.baseline.endswith(".json") and not Path(args.baseline).is_file():
         ap.error(f"нет файла {args.baseline}")
 
+    ver_down, ver_line = False, ""
     if args.binary:
         if not args.binary.is_file():
             ap.error(f"нет файла {args.binary}")
         if args.source and not (args.source / "Cargo.toml").is_file():
             ap.error(f"в {args.source} нет файла Cargo.toml")
         binary, source = args.binary.resolve(), args.source.resolve() if args.source else None
-        found = re.search(r"\d+\.\d+\.\d+", release.binary_version(binary))
+        ver_line, ver_down = release.binary_version_info(binary)
+        found = re.search(r"\d+\.\d+\.\d+", ver_line)
         number = found.group() if found else ""
         version = (number or "0.0.0") + "-local"
     else:
@@ -195,6 +200,12 @@ def main() -> int:
         binary, source = release.get(version, args.cache)
 
     rep = scan(binary, source, version, args.keep)  # раньше прошлой версии: упавшую сборку видно и без сравнения
+    if ver_down:
+        entry = next((c for c in rep["checks"] if c["id"] == "cli.version"), None)
+        if entry is None:
+            rep["checks"].append({"id": "cli.version", "title": "Программа называет свою версию", "status": "fail", "tool": "cli version", "param": None, "area": "tool", "sev": "major", "cause": "cli", "crash": True, "expected": "bsl-analyzer X.Y.Z и код 0", "actual": ver_line})
+        elif entry["status"] != "fail" or not entry.get("crash"):
+            entry.update(status="fail", crash=True, actual=ver_line, note="Случилось при предварительном --version.")
     base, gaps = None, []
     if args.baseline != "no":
         try:

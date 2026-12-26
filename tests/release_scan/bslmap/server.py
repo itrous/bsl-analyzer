@@ -126,15 +126,14 @@ class Server:
             self.n += 1
             i = self.n
             limit = min(timeout, max(Server.until - time.monotonic(), 1))
-            hung = threading.Event()
-            guard = threading.Timer(limit, lambda: (hung.set(), self.halt("запись запроса в stdin зависла")))
-            guard.start()
-            try:
-                self.send({"jsonrpc": "2.0", "id": i, "method": method, **({"params": params} if params is not None else {})})
-            finally:
-                guard.cancel()
-            if hung.is_set():
+            payload = {"jsonrpc": "2.0", "id": i, "method": method, **({"params": params} if params is not None else {})}
+            writer = threading.Thread(target=self.send, args=(payload,), daemon=True)
+            writer.start()
+            writer.join(limit)
+            if writer.is_alive():
                 self.late += 1
+                if self.alive:
+                    self.halt("запись запроса в stdin зависла")
                 return {"timeout": timeout}
             end = time.monotonic() + min(timeout, max(Server.until - time.monotonic(), 1))
             while True:

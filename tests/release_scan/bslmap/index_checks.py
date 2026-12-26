@@ -14,7 +14,7 @@ from . import model as m, rows, stands
 from .checks import guard
 from .effects import PRICE
 from .lab import Answer, Lab, clean, panicked
-from .server import Server, crashed, ready
+from .server import Down, Server, crashed, ready
 
 G, S = "Граф bsl-graph.db", "Поиск bsl-search.db"
 WAIT = 20.0  # сколько ждать верного ответа от сервера, который не сообщает, что ещё занят
@@ -61,7 +61,7 @@ def cases(files: dict[str, str]) -> list[Case]:
         Case("remove_call", "удалён вызов", {MOD.format("Запуск"): files[MOD.format("Запуск")].replace("\tЦены.Пересчитать();\nКонецПроцедуры\n\nПроцедура ДваРаза", "КонецПроцедуры\n\nПроцедура ДваРаза")}, ("graph callers", {"id": PRICE, "max_nodes": 500}, "!Запуск/Прямо")),
         Case("new_module", "добавлен общий модуль", {**new, "Configuration.xml": conf.replace("<CommonModule>Цены</CommonModule>", "<CommonModule>Цены</CommonModule><CommonModule>Скидки</CommonModule>")}, ("symbol_info", {"symbol": "Скидки.Скидка"}, '"status": "ok"')),
         Case("rename", "метод переименован", {MOD.format("Цены"): files[MOD.format("Цены")].replace("Пересчитать(", "ПересчитатьВсе(")}, ("graph resolve", {"query": "ПересчитатьВсе"}, "module_method")),
-        Case("delete", "модуль удалён", {MOD.format("Длинный"): None, "CommonModules/Длинный.xml": None, "Configuration.xml": conf.replace("<CommonModule>Длинный</CommonModule>", "")}, ("symbol_info", {"symbol": "Длинный.ЗаполнитьТаблицу"}, "!\"status\": \"ok\"")),
+        Case("delete", "модуль удалён", {MOD.format("Длинный"): None, "CommonModules/Длинный.xml": None, "Configuration.xml": conf.replace("<CommonModule>Длинный</CommonModule>", "")}, ("symbol_info", {"symbol": "Длинный.ЗаполнитьТаблицу"}, '"status": "not_found"')),
         Case("metadata", "справочнику добавлен реквизит", {"Catalogs/Договоры.xml": contract.replace("<ChildObjects>", "<ChildObjects>" + m.child("Attribute", "НовыйРеквизит", "inc", m.typ(m.STR)), 1)}, ("metadata object", {"object_type": "Справочник", "object_name": "Договоры", "max_output_tokens": 50000}, "НовыйРеквизит")),
         Case("subscription", "подписке добавлен источник", {"EventSubscriptions/ПриЗаписиВладельца.xml": sub.replace("ПриЗаписиСправочника", "ОбщийМодуль")}, ("graph callers", {"id": "method/common/ОбщегоНазначения/ОбщийМодуль"}, "ПриЗаписиВладельца")),
         Case("manager_module", "справочнику добавлен модуль менеджера", {"Catalogs/Договоры/Ext/ManagerModule.bsl": "Процедура Подобрать() Экспорт\nКонецПроцедуры\n"}, ("graph callers", {"id": "method/manager/Catalog/Договоры/Подобрать"}, "МенеджерСправочника")),
@@ -73,7 +73,9 @@ def seen(a: Answer, want: str) -> bool:
     if not a.ok:
         return False
     text = json.dumps(a.sc, ensure_ascii=False) if a.sc is not None else a.text
-    return bool(text.strip()) and want[1:] not in text if want[:1] == "!" else want in text
+    if want[:1] == "!":
+        return not a.soft and bool(a.result if a.sc is not None else text.strip()) and want[1:] not in text
+    return want in text
 
 
 def busy(a: Answer) -> bool:
@@ -198,12 +200,17 @@ def restart(lab: Lab, binary: Path, ws: Path) -> None:
         lies = [f"{a.tool}: {w}" for a in want if not busy(a) for w in rows.wrong(a, rows.worlds()["dump"])]
         lab.add("restart.rows", "Первый запуск: лишних строк нет", not lies, area="index", table=G, cause="rows", expected="каждая строка из проекта, одна и заполнена", actual="\n".join(lies[:12]))
         lab.add("restart.same", "Повторный запуск с готовым кэшем: те же ответы", not bad, area="index", table=G, cause="restart-differs", call=bad and bad[0], expected="ответы совпадают с первым запуском", actual=bad[1] if bad else "")
-        two, second = answers(good, "r2", 3, Lab(None, []))  # сам он готов не будет: кэш занят
-        s, g = second[0], second[1]
-        dead = not two.stands["dump"].alive  # этот сервер и серверы на испорченном кэше свои у проверки, прогон с ними не обрывается
-        lab.add("second.graph", "Второй процесс на том же кэше: граф называет причину", not dead and (g.ok and not g.soft or g.refuses("cache-dir", "--cache-dir")), crash=dead, tool="graph callers", area="index", table=G, cause="second-process", call=g, expected="ответ либо отказ, где названы причина и --cache-dir")
-        lab.add("second.search", "Второй процесс на том же кэше: поиск называет причину", (s.ok and s.data.get("total")) or "cache" in s.full(), tool="search search_code", area="index", table=S, cause="search-stuck", call=s, expected="находки либо причина: кэш занят другим процессом")
-        two.close()
+        try:
+            two, second = answers(good, "r2", 3, Lab(None, []))  # сам он готов не будет: кэш занят
+        except Down as exc:
+            lab.add("second.graph", "Второй процесс на том же кэше: граф называет причину", False, crash=True, tool="graph callers", area="index", table=G, cause="second-process", expected="ответ либо отказ, где названы причина и --cache-dir", actual=str(exc))
+            lab.add("second.search", "Второй процесс на том же кэше: поиск называет причину", False, crash=True, tool="search search_code", area="index", table=S, cause="search-stuck", expected="находки либо причина: кэш занят другим процессом", actual=str(exc))
+        else:
+            s, g = second[0], second[1]
+            dead = not two.stands["dump"].alive  # этот сервер и серверы на испорченном кэше свои у проверки, прогон с ними не обрывается
+            lab.add("second.graph", "Второй процесс на том же кэше: граф называет причину", not dead and (g.ok and not g.soft or g.refuses("cache-dir", "--cache-dir")), crash=dead, tool="graph callers", area="index", table=G, cause="second-process", call=g, expected="ответ либо отказ, где названы причина и --cache-dir")
+            lab.add("second.search", "Второй процесс на том же кэше: поиск называет причину", (s.ok and s.data.get("total")) or "cache" in s.full(), tool="search search_code", area="index", table=S, cause="search-stuck", call=s, expected="находки либо причина: кэш занят другим процессом")
+            two.close()
         warm.close()
         # Портим сами файлы, а не копию кэша: копия теряет права доступа, и сервер её отвергает.
         whole = {p: p.read_bytes() for p in good.rglob("*.db")}
@@ -214,7 +221,11 @@ def restart(lab: Lab, binary: Path, ws: Path) -> None:
                     p.unlink()
                 for p, data in whole.items():
                     p.write_bytes(make(data) if p.name == name else data)
-                x, got = answers(good, f"r_{name[4:-3]}{n}", 60, Lab(None, []))
+                try:
+                    x, got = answers(good, f"r_{name[4:-3]}{n}", 60, Lab(None, []))
+                except Down as exc:
+                    lab.add(f"cache.{name}.{how}", f"Файл {name} {how}: ответы прежние", False, crash=True, tool=ask[0][0], area="index", table=table, cause=cause, expected="сервер перестраивает файл или называет причину и что делать", actual=str(exc))
+                    continue
                 bad = differs(x, got, want)
                 dead = not x.stands["dump"].alive
                 lab.add(f"cache.{name}.{how}", f"Файл {name} {how}: ответы прежние", not bad and not dead, crash=dead, tool=bad[0].tool if bad else ask[0][0], area="index", table=table, cause=cause, call=bad[0] if bad else got[0],

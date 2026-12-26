@@ -568,14 +568,14 @@ def say(ok: Any, text: str) -> list[str]:
     return [] if ok else [text]
 
 
-def _key(x: Any) -> str:
-    return json.dumps(x, ensure_ascii=False, sort_keys=True) if isinstance(x, (dict, list)) else str(x)
+def _key(x: Any) -> tuple[type, str]:
+    return (type(x), json.dumps(x, ensure_ascii=False, sort_keys=True) if isinstance(x, (dict, list)) else str(x))
 
 
 def equal(title: str, got: Iterable, want: Iterable, whole: bool = True, also: Iterable = ()) -> list[str]:
     """Полное сравнение списков. whole=False: ответ урезан, недостающее не считается. also: строки, которые могут быть, а могут и не быть."""
     g, n = Counter(map(_key, got)), Counter(map(_key, want))
-    return [f"{title}: лишнее «{k}»" for k in g - n - Counter(map(_key, also))] + ([f"{title}: нет «{k}»" for k in n - g] if whole else [])
+    return [f"{title}: лишнее «{k[1]}»" for k in g - n - Counter(map(_key, also))] + ([f"{title}: нет «{k[1]}»" for k in n - g] if whole else [])
 
 
 def tables(text: str) -> list[tuple[str, int | None, list[list[str]], list[str]]]:

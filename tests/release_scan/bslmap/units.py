@@ -82,8 +82,8 @@ def params_of(tool: dict) -> dict[str, dict]:
         req = [k for k in params if all(k in s["required"] for s in vs)]
         return {name: {"description": text, "params": params, "required": req}}
     out = {}
-    for act in dict.fromkeys(actions_in(tool)):
-        own = next((s for s in vs if s["properties"].get("action", {}).get("const") == act), None)
+    for act in dict.fromkeys(actions_in(tool, vs)):
+        own = next((s for s in vs if act == s["properties"].get("action", {}).get("const") or act in (s["properties"].get("action", {}).get("enum") or ())), None) if len(vs) > 1 else None
         s = own or vs[0]
         params = {}
         for p, d in s["properties"].items():
@@ -103,16 +103,27 @@ def named(text: str, actions: list[str]) -> list[str]:
     return [a for a in re.findall(r"`(\w+)`", m[1]) if a in actions] if m else []
 
 
-def actions_in(tool: dict) -> list[str]:
+def actions_in(tool: dict, vs: list[dict] | None = None) -> list[str]:
     """Действия из схемы параметра action (oneOf/const, enum или описание): так видны и новые, и удалённые."""
-    vs = variants(tool["inputSchema"])
-    out = [s["properties"]["action"]["const"] for s in vs if "const" in s["properties"].get("action", {})]
-    if out:
-        return out
     defs = tool["inputSchema"].get("$defs", {})
-    act = plain(tool["inputSchema"].get("properties", {}).get("action", {}), defs)
-    if act.get("enum"):
-        return [v for v in act["enum"] if isinstance(v, str)]
-    first = re.sub(r"\([^)]*\)", "", (act.get("description") or "").split(".")[0])
+    if vs is None:
+        vs = [{**v, "properties": {p: plain(d, defs) for p, d in v["properties"].items()}} for v in variants(tool["inputSchema"])]
+    explicit: list[str] = []
+    has_action = False
+    for s in vs:
+        act = s["properties"].get("action")
+        if not isinstance(act, dict):
+            continue
+        has_action = True
+        if isinstance(act.get("const"), str):
+            explicit.append(act["const"])
+        elif act.get("enum"):
+            explicit.extend(v for v in act["enum"] if isinstance(v, str))
+    if explicit:
+        return explicit
+    if not has_action:
+        return []
+    desc = next((s["properties"]["action"].get("description") or "" for s in vs if "action" in s["properties"]), "")
+    first = re.sub(r"\([^)]*\)", "", desc.split(".")[0])
     found = [m[-1] for part in first.split("|") if (m := re.findall(r"\b[a-z][a-z0-9_]{2,}\b", part))] if "|" in first else re.findall(r"\b[a-z][a-z0-9_]{2,}\b", first)
-    return found or ACTIONS.get(tool["name"], [])
+    return found or ([] if desc.strip() else ACTIONS.get(tool["name"], []))

@@ -69,7 +69,7 @@ def params(lab: Lab) -> None:
         a = lab.call(e.stand, e.tool, {**e.rest, e.param: fx.value(lab, e)}, keep=True)
         b = None if e.param in lab.required(e.tool) else lab.call(e.stand, e.tool, e.rest)
         try:
-            ok = a.kind not in ("dead", "timeout") and (a.ok or e.allow_refusal) and bool(e.test(a, b))
+            ok = a.kind not in ("dead", "timeout") and (a.ok and not a.soft or e.allow_refusal) and bool(e.test(a, b))
         except Exception:  # noqa: BLE001 - ответ не той формы, что ожидалась
             ok = False
         lab.add(f"{e.tool}.{e.param}.effect", f"{e.param} действует", ok, tool=e.tool, param=e.param, area="param", sev=e.sev, cause="param-no-effect", call=a, expected=e.want)
@@ -498,8 +498,13 @@ def faults(lab: Lab) -> None:
             if mode == "slow" and unit != "execute run":
                 continue
             a = lab.call("faults", unit, {**args, "connection": mode})
-            plat = next((r for r in (a.data.get("results") or ()) if isinstance(r, dict) and r.get("backend") == "platform"), None)
-            plat_err = bool(plat.get("error")) and plat.get("valid") is not True if plat is not None else ("проверка не выполнена" in a.text or "✗" in a.text) and "принят платформой" not in a.text
+            results = a.data.get("results")
+            if isinstance(results, list):
+                plat = next((r for r in results if isinstance(r, dict) and r.get("backend") == "platform"), None)
+                plat_err = bool(plat and plat.get("error") and plat.get("valid") is not True)
+            else:
+                part = a.text.split("Проверка платформой 1С", 1)[1] if "Проверка платформой 1С" in a.text else ""
+                plat_err = bool(part) and ("проверка не выполнена" in part or "✗" in part) and "принят платформой" not in part
             refused = a.kind in ("refusal", "protocol") or (unit == "query validate" and a.ok and plat_err)
             t = a.full()
             clear = {"e401": "401" in t, "e403": "403" in t, "e404": "404" in t, "e500": "500" in t, "slow": "timeout" in t or "unknown_execution_state" in t}.get(mode, "JSON" in t or "HTML" in t)

@@ -84,12 +84,16 @@ def flat(a: Any) -> list[dict]:
     return out
 
 
+def budget_refusal(a: Any) -> bool:
+    return a.refuses("budget_too_small", "too small", "слишком мал")
+
+
 def cut(a: Any, b: Any) -> bool:
     """Ответ с малым бюджетом короче полного, и об усечении сказано."""
     if b is a or not b:
         return False
     said = any(w in a.full() for w in ("budget_exhausted\": true", "budget_exhausted\":true", "\"truncated\": true", "\"truncated\":true", "усечён", "усечен", "truncated", "budget_hint", "text_truncated"))
-    return a.refuses("budget", "too small") or (a.ok and size(a) < size(b) and said)
+    return budget_refusal(a) or (a.ok and not a.soft and size(a) < size(b) and said)
 
 
 T = {"id": PRICE}
@@ -136,7 +140,7 @@ EFFECTS: list[P] = [
     P("references", "root_id", "ext", {"path": "CommonModules/ОбщегоНазначения/Ext/Module.bsl", "line": 1, "column": 10}, ROOT, lambda a, b: "др_ОкруглитьСумму" in a.text, "метод расширения"),
     P("references", "area_path_prefix", "dump", {"symbol": "Цены.Пересчитать"}, "CommonModules/Цены", lambda a, b: refs(a) and all("/Цены/" in r["location"]["path"] for r in refs(a)) and len(refs(a)) < len(refs(b)), "вхождения только из модуля Цены"),
     P("references", "area_root_id", "ext", {"symbol": "Цены.Курс"}, ROOT, lambda a, b: refs(a) and all(r["location"]["root_id"] == ROOT for r in refs(a)), "вхождения только из расширения"),
-    P("references", "anchor_root_id", "ext", {"symbol": "Цены.Курс"}, ROOT, lambda a, b: a.data.get("outcome") != "resolved" and b.data.get("outcome") == "resolved", "в расширении такого объявления нет"),
+    P("references", "anchor_root_id", "ext", {"symbol": "Цены.Курс"}, ROOT, lambda a, b: a.data.get("outcome") != "resolved" and b.data.get("outcome") == "resolved", "в расширении такого объявления нет", allow_refusal=True),
     P("references", "max_files", "dump", {"symbol": "Цены.Пересчитать"}, 1, lambda a, b: a.data.get("total_is_lower_bound") is True and b.data.get("total_is_lower_bound") is False, "просмотрен один файл, total — нижняя оценка"),
     P("references", "max_output_tokens", "dump", {"symbol": "Цены.Пересчитать", "include_preview": True}, 500, cut, "короче и с пометкой об усечении", allow_refusal=True),
     # граф
@@ -196,13 +200,13 @@ EFFECTS: list[P] = [
     P("metadata form", "form_name", "dump", ORDER, "ФормаДокумента", lambda a, b: "КонтрагентПриИзменении" in a.text and "КонтрагентПриИзменении" not in b.text, "состав формы документа"),
     P("metadata form", "root_id", "ext", {**ORDER, "form_name": "др_Форма"}, "Доработки", lambda a, b: "др_Поле" in a.text and "др_Поле" not in b.text, "форма расширения"),
     P("metadata form", "mode", "dump", ORDER, "infobase", lambda a, b: a.refuses("infobase"), "отказ: формы читаются из исходников", allow_refusal=True),
-    P("metadata form", "max_output_tokens", "dump", {**ORDER, "form_name": "ФормаДокумента", }, 60, lambda a, b: a.refuses("budget", "small") or (a.ok and size(a) < size(b)), "короче", allow_refusal=True),
+    P("metadata form", "max_output_tokens", "dump", {**ORDER, "form_name": "ФормаДокумента", }, 60, lambda a, b: budget_refusal(a) or (a.ok and not a.soft and size(a) < size(b)), "короче", allow_refusal=True),
     P("metadata template", "object_type", "dump", {"object_name": "АнализПродаж"}, "Отчет", lambda a, b: "ОсновнаяСхема" in a.text, "макет отчёта"),
     P("metadata template", "object_name", "dump", {"object_type": "Отчет"}, "АнализПродаж", lambda a, b: "ОсновнаяСхема" in a.text, "макет этого отчёта"),
     P("metadata template", "template_name", "dump", {"object_type": "Отчет", "object_name": "АнализПродаж"}, "ОсновнаяСхема", lambda a, b: "ВЫБРАТЬ Т.Ссылка КАК Номенклатура" in a.text, "текст запроса схемы"),
     P("metadata template", "root_id", "ext", {"object_type": "Отчет", "object_name": "АнализПродаж"}, "Нет", lambda a, b: a.refuses("Нет", "root"), "отказ: такого корня нет", allow_refusal=True),
     P("metadata template", "mode", "dump", {"object_type": "Отчет", "object_name": "АнализПродаж"}, "infobase", lambda a, b: a.refuses("infobase"), "отказ: макеты читаются из исходников", allow_refusal=True),
-    P("metadata template", "max_output_tokens", "dump", {"object_type": "Отчет", "object_name": "АнализПродаж", "template_name": "ОсновнаяСхема"}, 150, lambda a, b: a.refuses("budget", "small") or (a.ok and size(a) < size(b)), "короче", allow_refusal=True),
+    P("metadata template", "max_output_tokens", "dump", {"object_type": "Отчет", "object_name": "АнализПродаж", "template_name": "ОсновнаяСхема"}, 150, lambda a, b: budget_refusal(a) or (a.ok and not a.soft and size(a) < size(b)), "короче", allow_refusal=True),
     # диагностики
     P("diagnostics file", "path", "dump", {"root_id": ""}, MOD["path"], lambda a, b: codes(a) and all(f["location"]["path"] == MOD["path"] for f in a.result["findings"]), "находки этого файла"),
     P("diagnostics file", "root_id", "ext", {"path": "CommonModules/ОбщегоНазначения/Ext/Module.bsl"}, ROOT, lambda a, b: "Доработки" in a.full() and a.norm() != b.norm(), "файл расширения"),
@@ -239,12 +243,12 @@ EFFECTS: list[P] = [
     P("query execute", "limit", "live", {"query": SELECT, **LIVE}, 1, lambda a, b: a.body["limit"] == 1 and "Стол" not in a.text and "усеч" in a.text, "одна строка и пометка об усечении"),
     P("query execute", "parameters", "live", {"query": SELECT, **LIVE}, {"Склад": "Главный", "Число": 5}, lambda a, b: a.body.get("parameters") == {"Склад": "Главный", "Число": 5} and "parameters" not in b.body, "параметры ушли в базу"),
     P("query execute", "max_output_tokens", "live", {"query": SELECT, **LIVE}, 40, cut, "строки урезаны, об этом сказано", allow_refusal=True),
-    P("execute check", "code", "live", LIVE, "А = = 1;", lambda a, b: "Ожидается выражение" in a.text and a.body == {"code": "А = = 1;"}, "ошибка синтаксиса из базы"),
+    P("execute check", "code", "live", LIVE, "А = = 1;", lambda a, b: "Ожидается выражение" in a.text and a.body == {"code": "А = = 1;"}, "ошибка синтаксиса из базы", allow_refusal=True),
     P("execute check", "connection", "live", {"code": "А = 1;"}, "ok", lambda a, b: a.body == {"code": "А = 1;"} and not b.ok, "код ушёл в выбранную базу"),
-    P("execute check", "input_kind", "live", {"code": "А = 1;", **LIVE}, "module", lambda a, b: "unsupported" in a.full() and a.body is None, "без исполнителя — статус unsupported, в базу ничего не ушло"),
+    P("execute check", "input_kind", "live", {"code": "А = 1;", **LIVE}, "module", lambda a, b: "unsupported" in a.full() and a.body is None, "без исполнителя — статус unsupported, в базу ничего не ушло", allow_refusal=True),
     P("execute check", "module_type", "live", {"code": "А = 1;", **LIVE}, "common_module", lambda a, b: a.refuses("module_type") or a.refuses("unknown variant"), "отказ: параметр только для полного модуля", allow_refusal=True),
     P("execute check", "context", "live", {"code": "А = 1;", **LIVE}, {"kind": "server"}, lambda a, b: a.kind in ("refusal", "protocol"), "отказ: параметр только для полного модуля", allow_refusal=True),
-    P("execute check", "max_output_tokens", "live", {"code": "А = = 1;", **LIVE}, 5, lambda a, b: "усеч" in a.text and "усеч" not in b.text, "короче или пометка об усечении"),
+    P("execute check", "max_output_tokens", "live", {"code": "А = = 1;", **LIVE}, 5, lambda a, b: a.ok and "усеч" in a.text and "усеч" not in b.text, "короче или пометка об усечении", allow_refusal=True),
     P("execute run", "code", "live", LIVE, "ВызватьИсключение 1;", lambda a, b: "сбой в коде" in a.text and a.kind == "refusal", "ошибка исполнения из базы", allow_refusal=True),
     P("execute run", "connection", "live", {"code": "А = 1;"}, "readonly", lambda a, b: a.refuses("disabled", "запрещ") and a.body is None, "отказ: у этой базы выполнение запрещено, в базу ничего не ушло", allow_refusal=True),
     P("execute run", "max_output_tokens", "live", {"code": "А = 1;", **LIVE}, 30, cut, "короче и truncated", allow_refusal=True),
