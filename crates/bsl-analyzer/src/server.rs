@@ -11067,6 +11067,9 @@ include = ["main", "extension:Ext"]
         // its fallback overlay across `RescanRequired`.
         let draft_path = src.join("Draft.bsl");
         let draft_uri = lsp_types::Url::from_file_path(&draft_path).unwrap();
+        // On Windows the URL drops the `\\?\` prefix of the canonical root, and an unsaved
+        // draft is registered under the path its URL gives.
+        let draft_path = draft_uri.to_file_path().unwrap();
         crate::handlers::notification::handle_did_open(
             &mut state,
             lsp_types::DidOpenTextDocumentParams {

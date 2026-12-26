@@ -536,13 +536,12 @@ impl WorkspaceDiff {
 
 /// Computes a semantic structure hash of an XML document, ignoring elements
 /// like `<Version>` and `<Comment>`, XML comments, and indentation between elements.
+#[cfg(test)]
 pub(crate) fn xml_semantic_hash(xml_text: &str) -> [u8; 32] {
-    let Ok(doc) = bsl_metadata::roxmltree::Document::parse(xml_text) else {
-        return *blake3::hash(xml_text.as_bytes()).as_bytes();
-    };
-    let mut hasher = blake3::Hasher::new();
-    hash_xml_node(doc.root(), &mut hasher);
-    *hasher.finalize().as_bytes()
+    match stream_xml_semantic_hash(std::io::Cursor::new(xml_text.as_bytes())) {
+        Ok(hash) => hash,
+        Err(_) => *blake3::hash(xml_text.as_bytes()).as_bytes(),
+    }
 }
 
 #[cfg(test)]
@@ -555,19 +554,37 @@ pub(crate) fn xml_semantic_hash_file(path: &Path) -> Option<[u8; 32]> {
     xml_semantic_hash_file_aliased(path, path)
 }
 
+/// Stream-hash an XML file without buffering the whole file or building a DOM.
+/// Returns `None` if the file cannot be read or is not valid UTF-8, matching
+/// `String::from_utf8(read_aliased(...))`. Malformed valid-UTF-8 XML falls back
+/// to the raw BLAKE3 hash of the file bytes.
 pub(crate) fn xml_semantic_hash_file_aliased(canonical: &Path, walked: &Path) -> Option<[u8; 32]> {
-    let content = String::from_utf8(stdx::read_gate::read_aliased(canonical, walked).ok()?).ok()?;
-    Some(xml_semantic_hash(&content))
+    let file = stdx::read_gate::open_aliased_settled(canonical, walked).ok()?;
+    let mut validator = Utf8ValidatingReader::new(file);
+    let result = {
+        let reader = std::io::BufReader::with_capacity(64 * 1024, &mut validator);
+        stream_xml_semantic_hash(reader)
+    };
+    if validator.saw_invalid_utf8 {
+        return None;
+    }
+    match result {
+        Ok(hash) => Some(hash),
+        Err(StreamHashError::Io) => None,
+        Err(StreamHashError::MalformedXml) => {
+            // Cold path: re-read and stream BLAKE3 while verifying full-file UTF-8.
+            let file = stdx::read_gate::open_aliased_settled(canonical, walked).ok()?;
+            hash_raw_utf8_file(file)
+        }
+    }
 }
 
 /// The persisted `sig_hash` of every XML entry of `stats`, by stats index (`None` for
 /// a non-XML entry or an unreadable file), each equal to [`xml_semantic_hash_file`]
-/// of that entry. Hashed on a pool of this call's own, largest files first so no
-/// single big template is left to run alone at the end, with the bytes in flight
-/// capped at [`SCAN_BYTES_IN_FLIGHT`] — the DOM of one 120 MB template alone is
-/// several times its text.
+/// of that entry. Streaming XML hashing uses only a fixed-size buffer per worker (no DOM),
+/// so all pool workers stay busy while still scheduling largest files first.
 pub(crate) fn xml_sig_hashes(stats: &[FileStat]) -> Vec<Option<u64>> {
-    xml_sig_hashes_within(stats, super::byte_budget::SCAN_BYTES_IN_FLIGHT)
+    xml_sig_hashes_within(stats, u64::MAX)
 }
 
 fn xml_sig_hashes_within(stats: &[FileStat], bytes_in_flight: u64) -> Vec<Option<u64>> {
@@ -640,49 +657,332 @@ mod sig_hash_tests {
     }
 }
 
-fn hash_xml_node(node: bsl_metadata::roxmltree::Node<'_, '_>, hasher: &mut blake3::Hasher) {
-    if node.is_element() {
-        let tag = node.tag_name().name();
-        if node.parent().is_some_and(|parent| {
-            parent.is_element()
-                && parent.tag_name().name().eq_ignore_ascii_case("Properties")
-                && (tag.eq_ignore_ascii_case("Version") || tag.eq_ignore_ascii_case("Comment"))
-        }) {
-            return;
+enum StreamHashError {
+    Io,
+    MalformedXml,
+}
+
+/// Streaming UTF-8 validator wrapping a `Read` source so invalid UTF-8 anywhere
+/// in a file (even inside ignored comments) is detected without buffering the whole file.
+struct Utf8ValidatingReader<R> {
+    inner: R,
+    pending: [u8; 4],
+    pending_len: usize,
+    saw_invalid_utf8: bool,
+}
+
+impl<R> Utf8ValidatingReader<R> {
+    fn new(inner: R) -> Self {
+        Self { inner, pending: [0; 4], pending_len: 0, saw_invalid_utf8: false }
+    }
+
+    fn validate_chunk(&mut self, chunk: &[u8]) -> bool {
+        let mut slice = chunk;
+        if self.pending_len > 0 {
+            let need = (4 - self.pending_len).min(slice.len());
+            self.pending[self.pending_len..self.pending_len + need].copy_from_slice(&slice[..need]);
+            let combined_len = self.pending_len + need;
+            match std::str::from_utf8(&self.pending[..combined_len]) {
+                Ok(_) => {
+                    self.pending_len = 0;
+                    slice = &slice[need..];
+                }
+                Err(e) if e.valid_up_to() > 0 => {
+                    let consumed_from_chunk = e.valid_up_to().saturating_sub(self.pending_len);
+                    self.pending_len = 0;
+                    slice = &slice[consumed_from_chunk..];
+                }
+                Err(e) if e.error_len().is_none() => {
+                    self.pending_len = combined_len;
+                    return true;
+                }
+                Err(_) => {
+                    self.saw_invalid_utf8 = true;
+                    return false;
+                }
+            }
         }
-        hasher.update(b"E+");
-        hash_xml_part(node.tag_name().namespace().unwrap_or(""), hasher);
-        hash_xml_part(tag, hasher);
-        let mut attrs: Vec<_> = node.attributes().collect();
-        attrs.sort_by_key(|a| (a.namespace().unwrap_or(""), a.name()));
-        for attr in attrs {
-            hasher.update(b"A");
-            hash_xml_part(attr.namespace().unwrap_or(""), hasher);
-            hash_xml_part(attr.name(), hasher);
-            hash_xml_part(attr.value(), hasher);
+        match std::str::from_utf8(slice) {
+            Ok(_) => true,
+            Err(e) if e.error_len().is_none() => {
+                let tail = &slice[e.valid_up_to()..];
+                self.pending[..tail.len()].copy_from_slice(tail);
+                self.pending_len = tail.len();
+                true
+            }
+            Err(_) => {
+                self.saw_invalid_utf8 = true;
+                false
+            }
         }
-    } else if node.is_text() {
-        // Only indentation between sibling elements is formatting: the metadata parser
-        // reads a leaf's text verbatim, so its surrounding whitespace is part of the value.
-        if let Some(text) = node.text() {
-            let indentation = text.trim().is_empty()
-                && node.parent().is_some_and(|parent| parent.children().any(|c| c.is_element()));
-            if !indentation {
-                hasher.update(b"T");
-                hash_xml_part(text, hasher);
+    }
+}
+
+impl<R: std::io::Read> std::io::Read for Utf8ValidatingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n == 0 {
+            if self.pending_len > 0 {
+                self.saw_invalid_utf8 = true;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "truncated UTF-8 sequence",
+                ));
+            }
+            return Ok(0);
+        }
+        if !self.validate_chunk(&buf[..n]) {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid UTF-8"));
+        }
+        Ok(n)
+    }
+}
+
+fn hash_raw_utf8_file(file: std::fs::File) -> Option<[u8; 32]> {
+    use std::io::Read as _;
+    let mut reader = Utf8ValidatingReader::new(file);
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    if reader.saw_invalid_utf8 {
+        return None;
+    }
+    Some(*hasher.finalize().as_bytes())
+}
+
+struct XmlElementFrame {
+    is_properties: bool,
+    has_element_child: bool,
+    /// Whitespace-only text chunks seen before any child element of this frame.
+    /// Dropped as indentation if a child element arrives; flushed as leaf text on `</End>`.
+    pending_ws: Vec<String>,
+}
+
+fn is_xml_ws(text: &str) -> bool {
+    text.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n')) || text.trim().is_empty()
+}
+
+fn flush_text_buf(
+    text_buf: &mut String,
+    stack: &mut [XmlElementFrame],
+    skip_depth: usize,
+    hasher: &mut blake3::Hasher,
+) -> Result<(), StreamHashError> {
+    if text_buf.is_empty() {
+        return Ok(());
+    }
+    if skip_depth > 0 {
+        text_buf.clear();
+        return Ok(());
+    }
+    let Some(frame) = stack.last_mut() else {
+        let ws = is_xml_ws(text_buf);
+        text_buf.clear();
+        return if ws { Ok(()) } else { Err(StreamHashError::MalformedXml) };
+    };
+    if is_xml_ws(text_buf) {
+        if !frame.has_element_child {
+            frame.pending_ws.push(std::mem::take(text_buf));
+        } else {
+            text_buf.clear();
+        }
+    } else {
+        for ws in frame.pending_ws.drain(..) {
+            hasher.update(b"T");
+            hash_xml_part(&ws, hasher);
+        }
+        hasher.update(b"T");
+        hash_xml_part(text_buf, hasher);
+        text_buf.clear();
+    }
+    Ok(())
+}
+
+fn resolve_ns_str(ns: quick_xml::name::ResolveResult<'_>) -> Result<&str, StreamHashError> {
+    match ns {
+        quick_xml::name::ResolveResult::Bound(ns) => {
+            std::str::from_utf8(ns.into_inner()).map_err(|_| StreamHashError::MalformedXml)
+        }
+        quick_xml::name::ResolveResult::Unbound => Ok(""),
+        quick_xml::name::ResolveResult::Unknown(_) => Err(StreamHashError::MalformedXml),
+    }
+}
+
+fn stream_xml_semantic_hash<R: std::io::BufRead>(
+    mut input: R,
+) -> Result<[u8; 32], StreamHashError> {
+    use quick_xml::events::Event;
+
+    // Strip optional UTF-8 BOM so it is not treated as non-whitespace text before root.
+    if input.fill_buf().is_ok_and(|peek| peek.starts_with(b"\xEF\xBB\xBF")) {
+        input.consume(3);
+    }
+
+    let mut reader = quick_xml::NsReader::from_reader(input);
+    reader.config_mut().check_end_names = true;
+
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = Vec::with_capacity(4096);
+    let mut stack: Vec<XmlElementFrame> = Vec::with_capacity(16);
+    let mut text_buf = String::new();
+    let mut attrs_buf: Vec<(String, String, String)> = Vec::new();
+    let mut skip_depth: usize = 0;
+    let mut root_elements: usize = 0;
+
+    loop {
+        buf.clear();
+        let (ns, event) = match reader.read_resolved_event_into(&mut buf) {
+            Ok(pair) => pair,
+            Err(quick_xml::Error::Io(_)) => return Err(StreamHashError::Io),
+            Err(_) => return Err(StreamHashError::MalformedXml),
+        };
+        match event {
+            Event::Start(ref e) | Event::Empty(ref e) => {
+                let is_empty = matches!(event, Event::Empty(_));
+                flush_text_buf(&mut text_buf, &mut stack, skip_depth, &mut hasher)?;
+                if skip_depth > 0 {
+                    if !is_empty {
+                        skip_depth += 1;
+                    }
+                    continue;
+                }
+                let ns_uri = resolve_ns_str(ns)?;
+                let local_name = e.local_name();
+                let local = std::str::from_utf8(local_name.into_inner())
+                    .map_err(|_| StreamHashError::MalformedXml)?;
+                if stack.is_empty() {
+                    root_elements += 1;
+                    if root_elements > 1 {
+                        return Err(StreamHashError::MalformedXml);
+                    }
+                }
+                let parent_is_properties = stack.last().is_some_and(|f| f.is_properties);
+                if let Some(parent) = stack.last_mut() {
+                    parent.has_element_child = true;
+                    parent.pending_ws.clear();
+                }
+                if parent_is_properties
+                    && (local.eq_ignore_ascii_case("Version")
+                        || local.eq_ignore_ascii_case("Comment"))
+                {
+                    if !is_empty {
+                        skip_depth = 1;
+                    }
+                    continue;
+                }
+                hasher.update(b"E+");
+                hash_xml_part(ns_uri, &mut hasher);
+                hash_xml_part(local, &mut hasher);
+
+                attrs_buf.clear();
+                for attr_res in e.attributes() {
+                    let attr = attr_res.map_err(|_| StreamHashError::MalformedXml)?;
+                    let key_bytes = attr.key.as_ref();
+                    if key_bytes == b"xmlns" || key_bytes.starts_with(b"xmlns:") {
+                        continue;
+                    }
+                    let (attr_ns, attr_local) = reader.resolver().resolve_attribute(attr.key);
+                    let attr_ns_str = resolve_ns_str(attr_ns)?;
+                    let attr_local_str = std::str::from_utf8(attr_local.into_inner())
+                        .map_err(|_| StreamHashError::MalformedXml)?;
+                    let val = attr.unescape_value().map_err(|_| StreamHashError::MalformedXml)?;
+                    attrs_buf.push((
+                        attr_ns_str.to_owned(),
+                        attr_local_str.to_owned(),
+                        val.into_owned(),
+                    ));
+                }
+                if attrs_buf.len() > 1 {
+                    attrs_buf.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                    // Reject duplicate `(ns, local_name)` attributes, matching roxmltree.
+                    for pair in attrs_buf.windows(2) {
+                        if pair[0].0 == pair[1].0 && pair[0].1 == pair[1].1 {
+                            return Err(StreamHashError::MalformedXml);
+                        }
+                    }
+                }
+                for (a_ns, a_name, a_val) in &attrs_buf {
+                    hasher.update(b"A");
+                    hash_xml_part(a_ns, &mut hasher);
+                    hash_xml_part(a_name, &mut hasher);
+                    hash_xml_part(a_val, &mut hasher);
+                }
+
+                if is_empty {
+                    hasher.update(b"E-");
+                } else {
+                    stack.push(XmlElementFrame {
+                        is_properties: local.eq_ignore_ascii_case("Properties"),
+                        has_element_child: false,
+                        pending_ws: Vec::new(),
+                    });
+                }
+            }
+            Event::End(_) => {
+                flush_text_buf(&mut text_buf, &mut stack, skip_depth, &mut hasher)?;
+                if skip_depth > 0 {
+                    skip_depth -= 1;
+                    continue;
+                }
+                let Some(frame) = stack.pop() else {
+                    return Err(StreamHashError::MalformedXml);
+                };
+                if !frame.has_element_child {
+                    for ws in frame.pending_ws {
+                        hasher.update(b"T");
+                        hash_xml_part(&ws, &mut hasher);
+                    }
+                }
+                hasher.update(b"E-");
+            }
+            Event::Text(t) => {
+                if skip_depth == 0 {
+                    let content = t.xml10_content().map_err(|_| StreamHashError::MalformedXml)?;
+                    text_buf.push_str(&content);
+                }
+            }
+            Event::CData(c) => {
+                if skip_depth == 0 {
+                    let content = c.xml10_content().map_err(|_| StreamHashError::MalformedXml)?;
+                    text_buf.push_str(&content);
+                }
+            }
+            Event::GeneralRef(r) => {
+                if skip_depth == 0 {
+                    if let Some(ch) =
+                        r.resolve_char_ref().map_err(|_| StreamHashError::MalformedXml)?
+                    {
+                        text_buf.push(ch);
+                    } else {
+                        let name = r.decode().map_err(|_| StreamHashError::MalformedXml)?;
+                        let resolved = quick_xml::escape::resolve_xml_entity(&name)
+                            .ok_or(StreamHashError::MalformedXml)?;
+                        text_buf.push_str(resolved);
+                    }
+                }
+            }
+            Event::Comment(_) => {
+                // Comments split adjacent text nodes in DOM representation.
+                flush_text_buf(&mut text_buf, &mut stack, skip_depth, &mut hasher)?;
+            }
+            Event::Decl(_) | Event::PI(_) | Event::DocType(_) => {}
+            Event::Eof => {
+                flush_text_buf(&mut text_buf, &mut stack, skip_depth, &mut hasher)?;
+                if !stack.is_empty() || skip_depth != 0 || root_elements != 1 {
+                    return Err(StreamHashError::MalformedXml);
+                }
+                break;
             }
         }
     }
 
-    for child in node.children() {
-        if child.is_comment() {
-            continue;
-        }
-        hash_xml_node(child, hasher);
-    }
-    if node.is_element() {
-        hasher.update(b"E-");
-    }
+    Ok(*hasher.finalize().as_bytes())
 }
 
 fn hash_xml_part(value: &str, hasher: &mut blake3::Hasher) {
@@ -808,6 +1108,81 @@ mod diff_tests {
             xml_semantic_hash("<A xmlns='urn:one'/>"),
             xml_semantic_hash("<A xmlns='urn:two'/>")
         );
+    }
+
+    #[test]
+    fn streaming_xml_hash_matches_roxmltree_reference() {
+        fn roxmltree_ref(xml_text: &str) -> [u8; 32] {
+            fn walk(node: bsl_metadata::roxmltree::Node<'_, '_>, hasher: &mut blake3::Hasher) {
+                if node.is_element() {
+                    let tag = node.tag_name().name();
+                    if node.parent().is_some_and(|parent| {
+                        parent.is_element()
+                            && parent.tag_name().name().eq_ignore_ascii_case("Properties")
+                            && (tag.eq_ignore_ascii_case("Version")
+                                || tag.eq_ignore_ascii_case("Comment"))
+                    }) {
+                        return;
+                    }
+                    hasher.update(b"E+");
+                    hash_xml_part(node.tag_name().namespace().unwrap_or(""), hasher);
+                    hash_xml_part(tag, hasher);
+                    let mut attrs: Vec<_> = node.attributes().collect();
+                    attrs.sort_by_key(|a| (a.namespace().unwrap_or(""), a.name()));
+                    for attr in attrs {
+                        hasher.update(b"A");
+                        hash_xml_part(attr.namespace().unwrap_or(""), hasher);
+                        hash_xml_part(attr.name(), hasher);
+                        hash_xml_part(attr.value(), hasher);
+                    }
+                } else if node.is_text() {
+                    if let Some(text) = node.text() {
+                        let indentation = text.trim().is_empty()
+                            && node
+                                .parent()
+                                .is_some_and(|parent| parent.children().any(|c| c.is_element()));
+                        if !indentation {
+                            hasher.update(b"T");
+                            hash_xml_part(text, hasher);
+                        }
+                    }
+                }
+                for child in node.children() {
+                    if child.is_comment() {
+                        continue;
+                    }
+                    walk(child, hasher);
+                }
+                if node.is_element() {
+                    hasher.update(b"E-");
+                }
+            }
+            let Ok(doc) = bsl_metadata::roxmltree::Document::parse(xml_text) else {
+                return *blake3::hash(xml_text.as_bytes()).as_bytes();
+            };
+            let mut hasher = blake3::Hasher::new();
+            walk(doc.root(), &mut hasher);
+            *hasher.finalize().as_bytes()
+        }
+
+        let cases = [
+            "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<MetaDataObject xmlns=\"http://v8.1c.ru/8.3/MDClasses\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" version=\"2.17\">\r\n\t<Catalog uuid=\"abc\">\r\n\t\t<Properties>\r\n\t\t\t<Name>Товары &amp; Услуги &#x410;</Name>\r\n\t\t\t<Version>1.2.3</Version>\r\n\t\t\t<Comment>ignored</Comment>\r\n\t\t\t<Empty/>\r\n\t\t\t<Spaces>   </Spaces>\r\n\t\t</Properties>\r\n\t</Catalog>\r\n</MetaDataObject>",
+            "<Root b=\"2\" a=\"1\" xmlns:x=\"urn:x\" x:k=\"v\"><!-- c --><Leaf>a<!-- c -->b</Leaf><![CDATA[raw <tag>]]></Root>",
+            "<A><B/></A>",
+            "<A/><B/>",
+            "<Unclosed><Child>",
+            "<Dup a=\"1\" a=\"2\"/>",
+            "<Unbound:Tag/>",
+            "plain non-xml",
+        ];
+        for xml in &cases {
+            assert_eq!(xml_semantic_hash(xml), roxmltree_ref(xml), "mismatch on: {xml}");
+        }
+
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let bad_utf8 = dir.path().join("bad.xml");
+        std::fs::write(&bad_utf8, b"<Root><!-- \xFF\xFE --></Root>").unwrap();
+        assert_eq!(xml_semantic_hash_file(&bad_utf8), None);
     }
 
     #[test]

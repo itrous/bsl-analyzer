@@ -158,7 +158,19 @@ pub struct RootDatabaseImpl {
     /// [`FileRootLookupEpoch`] only after this is set, so a cold load that
     /// registers every file before any query does not rewrite the epoch per file.
     file_root_lookup_miss: Arc<AtomicBool>,
+
+    /// Cached result of [`Self::find_configuration_root`] per directory. Shared across
+    /// database clones (and batch snapshots) and cleared whenever workspace configs,
+    /// config revisions, or source roots change.
+    dir_config_root_cache: Arc<DirConfigRootCache>,
+
+    /// Cached result of `configuration_descriptor_in(main, &scoped).is_some()` for
+    /// [`Self::file_in_main_configuration`], keyed by `(main_root, exclusions_empty)`.
+    main_config_described: Arc<DashMap<PathBuf, bool, BuildHasherDefault<FxHasher>>>,
 }
+
+/// Shared directory-to-configuration-root cache for [`RootDatabaseImpl::find_configuration_root`].
+pub type DirConfigRootCache = DashMap<PathBuf, Option<PathBuf>, BuildHasherDefault<FxHasher>>;
 
 /// Invalidation token for a path lookup that observed no registration.
 ///
@@ -184,6 +196,7 @@ pub struct ReferenceSnapshot<'a> {
     roots: Vec<(base_db::SourceRootId, base_db::SourceRoot)>,
     content: Arc<base_db::FrozenFileContentSnapshot>,
     cache: Arc<GraphConfigCache>,
+    dir_config_root_cache: Arc<DirConfigRootCache>,
     metadata_dir_index: Arc<OnceLock<Arc<metadata::SnapshotDirIndex>>>,
 }
 
@@ -231,6 +244,7 @@ impl ReferenceSnapshot<'_> {
         let files = db.files.clone();
         files.set_frozen_root_mappings(&mut db, &self.roots);
         db.set_workspace_configs_snapshot((*configs).clone());
+        db.set_dir_config_root_cache(Arc::clone(&self.dir_config_root_cache));
         if let Some(fingerprints) = ordinary_form_fingerprints {
             db.set_ordinary_form_fingerprints(fingerprints);
         }
@@ -356,6 +370,8 @@ impl Clone for RootDatabaseImpl {
             // handle must point at the same stats to keep counts consistent.
             salsa_events: self.salsa_events.clone(),
             file_root_lookup_miss: Arc::clone(&self.file_root_lookup_miss),
+            dir_config_root_cache: Arc::clone(&self.dir_config_root_cache),
+            main_config_described: Arc::clone(&self.main_config_described),
         }
     }
 }
@@ -413,6 +429,7 @@ impl RootDatabaseImpl {
             roots,
             content: Arc::new(content),
             cache: Arc::default(),
+            dir_config_root_cache: Arc::clone(&self.dir_config_root_cache),
             metadata_dir_index: Arc::new(OnceLock::new()),
         }
     }
@@ -522,6 +539,8 @@ impl RootDatabaseImpl {
             graph_config_cache: None,
             salsa_events,
             file_root_lookup_miss: Arc::new(AtomicBool::new(false)),
+            dir_config_root_cache: Arc::new(DashMap::default()),
+            main_config_described: Arc::new(DashMap::default()),
         };
         // The singleton inputs are created once here and retrieved via `::get()`
         // afterwards; a second `new()` against the same storage would panic inside
@@ -819,6 +838,21 @@ impl RootDatabaseImpl {
         self.graph_config_cache = Some(cache);
     }
 
+    /// Share a directory-to-configuration-root cache across disposable batch
+    /// databases of one build so ancestor marker walks run once per directory.
+    pub fn set_dir_config_root_cache(&mut self, cache: Arc<DirConfigRootCache>) {
+        self.dir_config_root_cache = cache;
+    }
+
+    fn clear_dir_root_caches(&self) {
+        if !self.dir_config_root_cache.is_empty() {
+            self.dir_config_root_cache.clear();
+        }
+        if !self.main_config_described.is_empty() {
+            self.main_config_described.clear();
+        }
+    }
+
     /// Warm body inference for every method of a large module in parallel, before
     /// the sequential `infer_query` fold reads them from cache. Each method infers
     /// its own body and pulls callee return types via `method_return_type`, which
@@ -962,19 +996,16 @@ impl RootDatabaseImpl {
     /// agree). Reading the workspace config paths records a dependency, so a
     /// workspace reload invalidates every config-dependent query.
     pub fn longest_config_root_for_path(&self, path: &Path) -> Option<PathBuf> {
-        self.workspace_configs_snapshot()
-            .prepared_roots()
-            .into_iter()
-            .filter_map(|(_, configured, canonical)| {
-                [&configured, &canonical]
-                    .into_iter()
-                    .filter(|root| path.starts_with(root))
-                    .map(|root| root.as_os_str().len())
-                    .max()
-                    .map(|len| (len, configured))
-            })
-            .max_by_key(|(len, _)| *len)
-            .map(|(_, root)| root)
+        let snapshot = self.workspace_configs_snapshot();
+        let mut best: Option<(usize, PathBuf)> = None;
+        snapshot.for_each_prepared_root(|_, _, configured, canonical| {
+            if let Some(len) = vfs_helpers::match_root_prefix_len(path, configured, canonical) {
+                if best.as_ref().is_none_or(|(best_len, _)| len >= *best_len) {
+                    best = Some((len, configured.to_path_buf()));
+                }
+            }
+        });
+        best.map(|(_, root)| root)
     }
 
     /// The revision token to fold into a config's interned key for any reader
@@ -1012,6 +1043,7 @@ impl RootDatabaseImpl {
     /// that root's configuration. Creates the input first if needed.
     pub fn bump_config_revision(&mut self, root: &str) {
         use salsa::Setter;
+        self.clear_dir_root_caches();
         self.ensure_config_revision_input(root);
         let key = metadata::canonicalize_configuration_path(root);
         let input = match self.config_revisions.get(&key).map(|e| *e.value()) {
@@ -1073,6 +1105,7 @@ impl RootDatabaseImpl {
     /// (e.g. metadata watch registration completing after the bootstrap load).
     pub fn bump_all_config_revisions(&mut self) {
         use salsa::Setter;
+        self.clear_dir_root_caches();
         let inputs: Vec<metadata::ConfigRevisionInput> =
             self.config_revisions.iter().map(|e| *e.value()).collect();
         for input in inputs {
@@ -1165,6 +1198,7 @@ impl RootDatabaseImpl {
         for (_, path, _) in snapshot.prepared_roots() {
             self.ensure_config_revision_input(&path.to_string_lossy());
         }
+        self.clear_dir_root_caches();
         let input = self.workspace_configs();
         input.set_snapshot(self).to(Arc::new(snapshot));
     }
@@ -1201,23 +1235,35 @@ impl RootDatabaseImpl {
         file_path: &std::path::Path,
     ) -> Option<(usize, Option<String>)> {
         let snapshot = self.workspace_configs_snapshot();
-        let prepared = snapshot.prepared_roots();
-        let order =
-            snapshot.topological_order.iter().copied().chain(snapshot.paths.len()..prepared.len());
-        order
-            .enumerate()
-            .filter_map(|(rank, index)| {
-                let (_, configured, canonical) = &prepared[index];
-                let matched = [configured, canonical]
-                    .into_iter()
-                    .filter(|root| file_path.starts_with(root))
-                    .map(|root| root.components().count())
-                    .max()?;
-                let label = snapshot.paths.get(index).and_then(|(label, _)| label.clone());
-                Some((matched, rank, label))
-            })
-            .max_by_key(|(len, _, _)| *len)
-            .map(|(_, rank, label)| (rank, label))
+        let mut best: Option<(usize, usize, Option<String>)> = None;
+        for (rank, &index) in snapshot.topological_order.iter().enumerate() {
+            let configured = &snapshot.paths[index].1;
+            let canonical = &snapshot.canonical_paths[index];
+            if let Some(matched) =
+                vfs_helpers::match_root_prefix_components(file_path, configured, canonical)
+            {
+                if best.as_ref().is_none_or(|(best_len, _, _)| matched >= *best_len) {
+                    best = Some((matched, rank, snapshot.paths[index].0.clone()));
+                }
+            }
+        }
+        if !snapshot.external_owners.is_empty() {
+            let base_rank = snapshot.topological_order.len();
+            snapshot.for_each_prepared_root(|index, _, configured, canonical| {
+                if index < snapshot.paths.len() {
+                    return;
+                }
+                if let Some(matched) =
+                    vfs_helpers::match_root_prefix_components(file_path, configured, canonical)
+                {
+                    let rank = base_rank + (index - snapshot.paths.len());
+                    if best.as_ref().is_none_or(|(best_len, _, _)| matched >= *best_len) {
+                        best = Some((matched, rank, None));
+                    }
+                }
+            });
+        }
+        best.map(|(_, rank, label)| (rank, label))
     }
 
     pub fn visible_config_root_ranks(&self, file_id: FileId) -> Option<Vec<usize>> {
@@ -1389,22 +1435,21 @@ impl RootDatabaseImpl {
             return None;
         }
 
-        let prepared = snapshot.prepared_roots();
-        let matched = prepared
-            .iter()
-            .enumerate()
-            .filter_map(|(index, (_, configured, canonical))| {
-                [configured, canonical]
-                    .into_iter()
-                    .filter(|root| file_path.starts_with(root))
-                    .map(|root| root.as_os_str().len())
-                    .max()
-                    .map(|len| (len, index))
-            })
-            .max_by_key(|(len, _)| *len)
-            .map(|(_, index)| index);
-        if let Some(index) = matched.filter(|index| *index >= snapshot.paths.len()) {
-            return Some(VisibleRoots { main: Some(prepared[index].1.clone()), chain: Vec::new() });
+        let mut best: Option<(usize, usize)> = None;
+        let mut matched_extra_configured: Option<PathBuf> = None;
+        snapshot.for_each_prepared_root(|index, _, configured, canonical| {
+            if let Some(len) = vfs_helpers::match_root_prefix_len(&file_path, configured, canonical)
+            {
+                if best.is_none_or(|(best_len, _)| len >= best_len) {
+                    best = Some((len, index));
+                    matched_extra_configured =
+                        (index >= snapshot.paths.len()).then(|| configured.to_path_buf());
+                }
+            }
+        });
+        let matched = best.map(|(_, index)| index);
+        if let Some(configured) = matched_extra_configured {
+            return Some(VisibleRoots { main: Some(configured), chain: Vec::new() });
         }
         let own = matched.filter(|index| snapshot.paths[*index].0.is_some());
         let main = own.and_then(|index| snapshot.external_owner(index)).map_or_else(
@@ -1416,10 +1461,13 @@ impl RootDatabaseImpl {
             },
             |owner| {
                 owner.compilation_root().map(|root| {
-                    prepared
-                        .iter()
-                        .find(|(_, _, canonical)| canonical == &root.canonical_path)
-                        .map_or_else(|| root.path.clone(), |(_, path, _)| path.clone())
+                    let mut found = None;
+                    snapshot.for_each_prepared_root(|_, _, configured, canonical| {
+                        if found.is_none() && canonical == root.canonical_path {
+                            found = Some(configured.to_path_buf());
+                        }
+                    });
+                    found.unwrap_or_else(|| root.path.clone())
                 })
             },
         );
@@ -3769,64 +3817,11 @@ impl RootDatabaseImpl {
     }
 
     pub(crate) fn find_configuration_root(&self, file_path: &Path) -> Option<PathBuf> {
-        let mut current = file_path.parent()?;
-
-        loop {
-            if is_configuration_root(current) {
-                return Some(current.to_path_buf());
-            }
-            current = match current.parent() {
-                Some(parent) if parent != current => parent,
-                _ => return None,
-            };
-        }
+        vfs_helpers::find_configuration_root_cached(&self.dir_config_root_cache, file_path)
     }
 }
 
-/// Whether `dir` holds a configuration's markers: a `CommonModules/` directory or a
-/// root descriptor (`Configuration.xml` or `Configuration/Configuration.mdo`).
-fn is_configuration_root(dir: &Path) -> bool {
-    if dir.join("CommonModules").is_dir() {
-        tracing::debug!(?dir, "Found configuration root via CommonModules/");
-        return true;
-    }
-    if bsl_metadata::source_layout::is_configuration_root_dir(dir) {
-        tracing::debug!(?dir, "Found configuration root via descriptor");
-        return true;
-    }
-    false
-}
-
-/// [`RootDatabaseImpl::find_configuration_root`] for many files in one pass: each
-/// directory the walk climbs is settled once and answered from `known` afterwards.
-/// The modules of one configuration climb the same directories - a type directory
-/// holds thousands of objects, and reading its listing for each of them made the
-/// pass cost the configuration's size times that listing. Valid while the tree
-/// does not change, which is why `known` lives no longer than the pass.
-fn find_configuration_root_in_pass(
-    file_path: &Path,
-    known: &mut rustc_hash::FxHashMap<PathBuf, Option<PathBuf>>,
-) -> Option<PathBuf> {
-    let mut climbed = Vec::new();
-    let mut current = file_path.parent()?;
-    let found = loop {
-        if let Some(answer) = known.get(current) {
-            break answer.clone();
-        }
-        climbed.push(current.to_path_buf());
-        if is_configuration_root(current) {
-            break Some(current.to_path_buf());
-        }
-        current = match current.parent() {
-            Some(parent) if parent != current => parent,
-            _ => break None,
-        };
-    };
-    for dir in climbed {
-        known.insert(dir, found.clone());
-    }
-    found
-}
+use vfs_helpers::find_configuration_root_in_pass;
 
 #[salsa::db]
 impl salsa::Database for RootDatabaseImpl {}
@@ -3951,6 +3946,7 @@ impl SourceDatabase for RootDatabaseImpl {
     }
 
     fn set_source_root(&mut self, source_root_id: SourceRootId, source_root: SourceRoot) {
+        self.clear_dir_root_caches();
         let inserted = self.files.try_source_root(source_root_id).is_none();
         let files = self.files.clone();
         files.set_source_root(self, source_root_id, source_root);
@@ -4459,9 +4455,15 @@ impl hir::ConfigsDatabase for RootDatabaseImpl {
         };
         // A project that is only a directory of sources registers that directory as
         // an anonymous main root; it describes no configuration.
-        let scoped = bsl_metadata::ScopedFs::new(&snapshot.source_exclusions);
-        let described =
-            bsl_metadata::source_layout::configuration_descriptor_in(main, &scoped).is_some();
+        let described = if let Some(hit) = self.main_config_described.get(main) {
+            *hit.value()
+        } else {
+            let scoped = bsl_metadata::ScopedFs::new(&snapshot.source_exclusions);
+            let value =
+                bsl_metadata::source_layout::configuration_descriptor_in(main, &scoped).is_some();
+            self.main_config_described.insert(main.clone(), value);
+            value
+        };
         described
             && RootDatabaseImpl::config_root_rank_and_label(self, file_id)
                 .and_then(|(rank, _)| snapshot.topological_order.get(rank).copied())

@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use vfs::FileId;
 
-use crate::{RootDatabase, RootDatabaseImpl};
+use crate::{DirConfigRootCache, RootDatabase, RootDatabaseImpl};
 
 pub fn get_file_path(db: &dyn RootDatabase, file_id: FileId) -> Option<PathBuf> {
     let db_impl = db.as_any().downcast_ref::<RootDatabaseImpl>()?;
@@ -12,4 +12,180 @@ pub fn get_file_path(db: &dyn RootDatabase, file_id: FileId) -> Option<PathBuf> 
 pub(crate) fn find_configuration_root(db: &dyn RootDatabase, file_path: &Path) -> Option<PathBuf> {
     let db_impl = db.as_any().downcast_ref::<RootDatabaseImpl>()?;
     db_impl.find_configuration_root(file_path)
+}
+
+/// Whether `dir` holds a configuration's markers: a `CommonModules/` directory or a
+/// root descriptor (`Configuration.xml` or `Configuration/Configuration.mdo`).
+pub(crate) fn is_configuration_root(dir: &Path) -> bool {
+    if dir.join("CommonModules").is_dir() {
+        tracing::debug!(?dir, "Found configuration root via CommonModules/");
+        return true;
+    }
+    if bsl_metadata::source_layout::is_configuration_root_dir(dir) {
+        tracing::debug!(?dir, "Found configuration root via descriptor");
+        return true;
+    }
+    false
+}
+
+/// Cached directory-to-configuration-root walk shared across database clones/batches.
+pub(crate) fn find_configuration_root_cached(
+    cache: &DirConfigRootCache,
+    file_path: &Path,
+) -> Option<PathBuf> {
+    let mut current = file_path.parent()?;
+    if let Some(hit) = cache.get(current) {
+        return hit.value().clone();
+    }
+    let mut climbed = Vec::new();
+    let found = loop {
+        if let Some(hit) = cache.get(current) {
+            break hit.value().clone();
+        }
+        climbed.push(current.to_path_buf());
+        if is_configuration_root(current) {
+            break Some(current.to_path_buf());
+        }
+        current = match current.parent() {
+            Some(parent) if parent != current => parent,
+            _ => break None,
+        };
+    };
+    for dir in climbed {
+        cache.insert(dir, found.clone());
+    }
+    found
+}
+
+/// [`RootDatabaseImpl::find_configuration_root`] for many files in one pass: each
+/// directory the walk climbs is settled once and answered from `known` afterwards.
+/// Valid while the tree does not change, which is why `known` lives no longer than the pass.
+pub(crate) fn find_configuration_root_in_pass(
+    file_path: &Path,
+    known: &mut rustc_hash::FxHashMap<PathBuf, Option<PathBuf>>,
+) -> Option<PathBuf> {
+    let mut climbed = Vec::new();
+    let mut current = file_path.parent()?;
+    let found = loop {
+        if let Some(answer) = known.get(current) {
+            break answer.clone();
+        }
+        climbed.push(current.to_path_buf());
+        if is_configuration_root(current) {
+            break Some(current.to_path_buf());
+        }
+        current = match current.parent() {
+            Some(parent) if parent != current => parent,
+            _ => break None,
+        };
+    };
+    for dir in climbed {
+        known.insert(dir, found.clone());
+    }
+    found
+}
+
+/// Fast path-prefix check equivalent to [`std::path::Path::starts_with`] without
+/// component iteration on normal Unix paths.
+pub(crate) fn path_starts_with_fast(path: &Path, root: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let path_bytes = path.as_os_str().as_bytes();
+        let root_bytes = root.as_os_str().as_bytes();
+        let common = path_bytes
+            .iter()
+            .zip(root_bytes.iter())
+            .position(|(a, b)| a != b)
+            .unwrap_or_else(|| path_bytes.len().min(root_bytes.len()));
+        if common == root_bytes.len() {
+            if root_bytes.is_empty()
+                || root_bytes.last() == Some(&b'/')
+                || common == path_bytes.len()
+                || path_bytes[common] == b'/'
+            {
+                return true;
+            }
+            if common > 0 && path_bytes[common - 1] != b'/' {
+                return false;
+            }
+        } else if common < path_bytes.len() && common > 0 && path_bytes[common - 1] != b'/' {
+            return false;
+        }
+    }
+    path.starts_with(root)
+}
+
+/// Longest matching byte length among `configured` and `canonical` for `path`,
+/// skipping the second check when both spellings are equal.
+pub(crate) fn match_root_prefix_len(
+    path: &Path,
+    configured: &Path,
+    canonical: &Path,
+) -> Option<usize> {
+    let mut best = path_starts_with_fast(path, configured).then_some(configured.as_os_str().len());
+    if canonical != configured && path_starts_with_fast(path, canonical) {
+        let len = canonical.as_os_str().len();
+        best = Some(best.map_or(len, |prev| prev.max(len)));
+    }
+    best
+}
+
+/// Longest matching component count among `configured` and `canonical` for `path`,
+/// skipping the second check when both spellings are equal.
+pub(crate) fn match_root_prefix_components(
+    path: &Path,
+    configured: &Path,
+    canonical: &Path,
+) -> Option<usize> {
+    let mut best = path_starts_with_fast(path, configured).then(|| configured.components().count());
+    if canonical != configured && path_starts_with_fast(path, canonical) {
+        let count = canonical.components().count();
+        best = Some(best.map_or(count, |prev| prev.max(count)));
+    }
+    best
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_starts_with_fast_matches_std_starts_with() {
+        let cases = [
+            "",
+            "/",
+            "/a",
+            "/a/",
+            "/a/b",
+            "/a/b/",
+            "/a/b/c",
+            "/a/bc",
+            "/a/b/.",
+            "/a/./b",
+            "/a//b",
+            "/a/b..",
+            "/a/b..c",
+            "/a/b..d",
+            "/opt/erp/src/cf",
+            "/opt/erp/src/cf/Catalogs/X/Ext/ObjectModule.bsl",
+            "/opt/erp/src/cfe/Ext1",
+            "/opt/erp/src/cfe/Ext1/CommonModules/M/Ext/Module.bsl",
+            "rel/a/b",
+            "rel/a",
+            "rel/ab",
+            "./rel/a",
+        ];
+        for p in &cases {
+            for r in &cases {
+                let path = Path::new(p);
+                let root = Path::new(r);
+                assert_eq!(
+                    path_starts_with_fast(path, root),
+                    path.starts_with(root),
+                    "mismatch for path={p:?} root={r:?}"
+                );
+            }
+        }
+    }
 }

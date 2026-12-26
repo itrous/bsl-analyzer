@@ -884,9 +884,9 @@ mod tests {
         assert!(!open[0].contains("Не удалось разрешить получателя"), "got: {}", open[0]);
     }
 
-    /// itrous/bsl-analyzer#225: in the manager module of a data processor named like the
-    /// protected module, the bare name still denotes the common module — it extends the
-    /// global context, the data processor's name does not.
+    /// In the manager module of a data processor named like the protected module, the bare
+    /// name still denotes the common module — it extends the global context, the data
+    /// processor's name does not.
     #[test]
     fn a_protected_common_module_wins_over_a_same_named_manager() {
         let diags = sourceless_module_diags(MANAGER_MODULE);

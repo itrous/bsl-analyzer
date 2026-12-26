@@ -1,3 +1,4 @@
+use crate::DiagnosticsContext;
 use stdx::case::CaseExt;
 const PLATFORM_EVENT_HANDLERS: &[&str] = &[
     "передзаписью",
@@ -74,16 +75,42 @@ const MANAGED_APP_UI_HANDLERS: &[&str] = &[
 /// enough — the owning metadata object decides.
 const REPORT_OBJECT_MODULE_HANDLERS: &[&str] = &["прикомпоновкерезультата", "oncomposeresult"];
 
-/// The module the platform is looking at: its kind plus, for an object module, the
-/// metadata object that owns it. Both facts together decide which events can be raised
-/// here at all.
+/// Load, save and description events - exposed only by the manager module of a settings
+/// storage. Russian-only for the same reason as the managed-application UI hooks above: the
+/// English spellings are not asserted here.
+const SETTINGS_STORAGE_MANAGER_MODULE_HANDLERS: &[&str] = &[
+    "обработказагрузки",
+    "обработкасохранения",
+    "обработкаполученияописания",
+    "обработкаустановкиописания",
+];
+
+/// The module the platform is looking at: its kind plus the metadata object that owns it.
+/// Both facts together decide which events can be raised here at all.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct ModuleOwner {
     pub module_type: bsl_metadata::ModuleType,
     pub mdo_type: Option<bsl_metadata::MdoType>,
+    /// A settings storage has no `MdoType`, so `mdo_type` cannot tell it from an owner that
+    /// was not found.
+    // shortcut: path-based while SettingsStorage has no MdoType; drop once ModuleMetadata carries it
+    pub is_settings_storage: bool,
 }
 
 impl ModuleOwner {
+    pub(crate) fn new(ctx: &DiagnosticsContext, metadata: &hir::ModuleMetadata) -> Self {
+        Self {
+            module_type: metadata.module_type,
+            mdo_type: metadata.mdo.as_ref().map(|mdo| mdo.mdo_type),
+            is_settings_storage: metadata.module_type == bsl_metadata::ModuleType::ManagerModule
+                && ctx.file_path().is_some_and(|path| {
+                    bsl_metadata::module_path::is_settings_storage_manager_module(
+                        &path.replace('\\', "/"),
+                    )
+                }),
+        }
+    }
+
     pub(crate) fn is_report_object_module(self) -> bool {
         self.module_type == bsl_metadata::ModuleType::ObjectModule
             && matches!(
@@ -129,6 +156,15 @@ pub fn is_report_object_module_event_handler(name: &str, owner: ModuleOwner) -> 
     REPORT_OBJECT_MODULE_HANDLERS.contains(&lower.as_str())
 }
 
+pub fn is_settings_storage_manager_module_event_handler(name: &str, owner: ModuleOwner) -> bool {
+    if owner.module_type != bsl_metadata::ModuleType::ManagerModule || !owner.is_settings_storage {
+        return false;
+    }
+
+    let lower = name.fold_lower();
+    SETTINGS_STORAGE_MANAGER_MODULE_HANDLERS.contains(&lower.as_str())
+}
+
 pub fn is_session_module_event_handler(name: &str) -> bool {
     let lower = name.fold_lower();
     SESSION_MODULE_EVENT_HANDLERS.contains(&lower.as_str())
@@ -168,7 +204,7 @@ mod tests {
         module_type: bsl_metadata::ModuleType,
         mdo_type: Option<bsl_metadata::MdoType>,
     ) -> ModuleOwner {
-        ModuleOwner { module_type, mdo_type }
+        ModuleOwner { module_type, mdo_type, is_settings_storage: false }
     }
 
     #[test]
@@ -215,6 +251,36 @@ mod tests {
         for other in [catalog, unknown_owner, common, external_processor] {
             assert!(!is_report_object_module_event_handler("ПриКомпоновкеРезультата", other));
             assert!(!is_report_object_module_event_handler("OnComposeResult", other));
+        }
+    }
+
+    #[test]
+    fn test_settings_storage_manager_module_handlers() {
+        let storage_manager = ModuleOwner {
+            module_type: bsl_metadata::ModuleType::ManagerModule,
+            mdo_type: None,
+            is_settings_storage: true,
+        };
+        for name in [
+            "ОбработкаЗагрузки",
+            "обработкасохранения",
+            "ОБРАБОТКАПОЛУЧЕНИЯОПИСАНИЯ",
+            "ОбработкаУстановкиОписания",
+        ] {
+            assert!(is_settings_storage_manager_module_event_handler(name, storage_manager));
+        }
+        assert!(!is_settings_storage_manager_module_event_handler("МойМетод", storage_manager));
+
+        let catalog_manager =
+            owner(bsl_metadata::ModuleType::ManagerModule, Some(bsl_metadata::MdoType::Catalog));
+        let unknown_manager = owner(bsl_metadata::ModuleType::ManagerModule, None);
+        let wrong_module_kind = ModuleOwner {
+            module_type: bsl_metadata::ModuleType::ObjectModule,
+            mdo_type: None,
+            is_settings_storage: true,
+        };
+        for other in [catalog_manager, unknown_manager, wrong_module_kind] {
+            assert!(!is_settings_storage_manager_module_event_handler("ОбработкаЗагрузки", other));
         }
     }
 

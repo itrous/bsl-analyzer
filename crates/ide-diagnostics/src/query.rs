@@ -192,7 +192,7 @@ pub fn method_line_diagnostics_query<'db>(
 ///
 /// `defer_scope_line_gate` is part of the key, so the complete set a baseline classifier
 /// asks for and the scoped set every other caller gets are separate answers.
-#[salsa::tracked(lru = 32768, heap_size = diagnostics_result_heap, returns(clone))]
+#[salsa::tracked(eviction(policy = sieve, capacity = 32768), heap_size = diagnostics_result_heap, returns(clone))]
 pub fn file_diagnostics_result_query<'db>(
     db: &'db dyn RootDatabase,
     file_id_input: FileIdInput<'db>,
@@ -272,7 +272,7 @@ pub fn file_diagnostics_result_query<'db>(
 }
 
 /// Compatibility query returning findings without completeness metadata.
-#[salsa::tracked(lru = 32768, heap_size = diagnostics_heap, returns(clone))]
+#[salsa::tracked(eviction(policy = sieve, capacity = 32768), heap_size = diagnostics_heap, returns(clone))]
 pub fn file_diagnostics_query<'db>(
     db: &'db dyn RootDatabase,
     file_id_input: FileIdInput<'db>,

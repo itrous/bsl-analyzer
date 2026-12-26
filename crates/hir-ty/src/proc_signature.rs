@@ -26,7 +26,7 @@ pub(crate) fn proc_signature_heap(v: &Arc<ProcSignature>) -> usize {
 
 // Cross-module call-resolution currency (declared params + return type, cheap):
 // high cap keeps it across chunk-boundary LRU trims so dependent chunks reuse it.
-#[salsa::tracked(lru = 262144, heap_size = proc_signature_heap, returns(ref))]
+#[salsa::tracked(eviction(policy = sieve, capacity = 262144), heap_size = proc_signature_heap, returns(ref))]
 pub fn proc_signature_query<'db>(
     db: &'db dyn HirDatabase,
     method_input: MethodIdInput<'db>,

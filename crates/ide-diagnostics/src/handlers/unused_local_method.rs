@@ -63,10 +63,7 @@ pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
     let unbound: Vec<TextRange> =
         super::unbound_form_event_handler::check(ctx).into_iter().map(|d| d.range).collect();
 
-    let owner = peh::ModuleOwner {
-        module_type: metadata.module_type,
-        mdo_type: metadata.mdo.as_ref().map(|mdo| mdo.mdo_type),
-    };
+    let owner = peh::ModuleOwner::new(ctx, &metadata);
 
     // What the fix needs - the tree and every string literal of the module - is
     // gathered only for a surface that shows fixes: it walks the whole module.
@@ -493,7 +490,9 @@ fn is_handler_method(name_lower: &str, owner: peh::ModuleOwner) -> bool {
         return true;
     }
 
-    if peh::is_report_object_module_event_handler(name_lower, owner) {
+    if peh::is_report_object_module_event_handler(name_lower, owner)
+        || peh::is_settings_storage_manager_module_event_handler(name_lower, owner)
+    {
         return true;
     }
 
