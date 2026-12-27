@@ -658,7 +658,8 @@ fn complete_platform_methods(
     // Homonym type names resolve to an arbitrary entry, so their per-member
     // availability is unreliable — offer everything (mirrors the diagnostics'
     // `is_ambiguous_type_name` gate).
-    let judge_env = !PlatformDataInner::instance().is_ambiguous_type_name(receiver_type);
+    let platform = PlatformDataInner::instance();
+    let judge_env = !platform.is_ambiguous_type_name(receiver_type);
 
     let mut items: Vec<CompletionItem> = methods
         .iter()
@@ -668,7 +669,9 @@ fn complete_platform_methods(
     items.extend(
         properties
             .iter()
-            .filter(|p| !judge_env || env.admits_context(p.context.as_ref()))
+            .filter(|p| {
+                !judge_env || env.admits_context(platform.property_availability(p).as_ref())
+            })
             .map(|p| render_platform_property(p, locale)),
     );
     items
