@@ -7733,7 +7733,9 @@ impl<'db> InferenceContext<'db> {
         if self.in_uncompiled_branch || self.in_dead_branch {
             return;
         }
-        if !crate::subtype::is_assignable(self.db, actual, expected) {
+        if !crate::subtype::is_assignable(self.db, actual, expected)
+            && !crate::subtype::is_form_item_choice(self.db, actual, expected)
+        {
             self.push_inference_diagnostic(InferenceDiagnostic::PropertyAssignmentTypeMismatch {
                 expr: value,
                 expected,

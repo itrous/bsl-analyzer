@@ -176,3 +176,25 @@ fn excluded_or_unproved_preprocessor_branches_do_not_prove_invalid_writes() {
     assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
     assert_eq!(source[..usize::from(diagnostics[0].range.start())].lines().count(), 10);
 }
+
+#[test]
+fn an_item_found_by_name_may_become_the_current_one() {
+    let source = r#"&НаКлиенте
+Процедура Команда1(Команда)
+    ТекущийЭлемент = Элементы.Найти("Поле");
+    ЭтотОбъект.ТекущийЭлемент = Элементы.Найти(Команда.Имя);
+    ТекущийЭлемент = НайтиЭлемент(Команда.Имя);
+КонецПроцедуры
+
+&НаКлиенте
+Функция НайтиЭлемент(Имя)
+    Если Имя = "" Тогда
+        Возврат Неопределено;
+    КонецЕсли;
+    Возврат Элементы.Найти(Имя);
+КонецФункции
+"#;
+    let (db, file) = setup(source, "ФормаЭлемента");
+    let diagnostics = mismatches(&db, file);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}

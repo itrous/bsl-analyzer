@@ -643,6 +643,26 @@ fn slot_admits_variant_of(db: &dyn TypeKernelDb, to: TypeId, base: &str) -> bool
     }
 }
 
+/// Whether a form item the analyzer cannot tell the kind of may be written to a property: the
+/// value is a union of item kinds (`Элементы.Найти`), and the property takes one of them. The
+/// name of the item decides the kind, and only the author knows it. Anything beside the items
+/// (`Неопределено`) must fit the property itself.
+pub fn is_form_item_choice(db: &dyn TypeKernelDb, from: TypeId, to: TypeId) -> bool {
+    let TypeKind::Union(parts) = db.lookup_type(from) else {
+        return false;
+    };
+    let mut an_item_fits = false;
+    for part in parts.iter() {
+        let fits = is_assignable(db, *part, to);
+        if is_form_item_kind(db.lookup_type(*part)) {
+            an_item_fits |= fits;
+        } else if !fits {
+            return false;
+        }
+    }
+    an_item_fits
+}
+
 /// The slot itself, or one member of a documented union, admits a form item.
 fn slot_admits_form_item(db: &dyn TypeKernelDb, to: TypeId) -> bool {
     match db.lookup_type(to) {
@@ -1372,6 +1392,26 @@ mod tests {
         let in_memory = object("ПотокВПамяти");
         assert!(is_assignable(&db, in_memory, object("Поток")));
         assert!(!is_coercible_to(&db, object("Поток"), in_memory), "a plain stream exists");
+    }
+
+    #[test]
+    fn a_form_item_choice_is_made_of_items_and_one_of_them_fits() {
+        let db = InMemoryDb::new();
+        let object = |name: &str| db.platform_object(name.to_string());
+        let found = db.union(vec![object("ДекорацияФормы"), object("ГруппаФормы")]);
+        assert!(is_form_item_choice(&db, found, object("ГруппаФормы")));
+        assert!(!is_form_item_choice(&db, found, object("ПолеФормы")));
+        let absent = db.union(vec![object("ГруппаФормы"), db.undefined()]);
+        assert!(!is_form_item_choice(&db, absent, object("ГруппаФормы")));
+        let unset = db.union(vec![object("ДекорацияФормы"), object("ГруппаФормы"), db.undefined()]);
+        let optional = db.union(vec![object("ГруппаФормы"), db.undefined()]);
+        assert!(is_form_item_choice(&db, unset, optional));
+        assert!(!is_form_item_choice(
+            &db,
+            db.union(vec![object("ДекорацияФормы"), db.undefined()]),
+            optional
+        ));
+        assert!(!is_form_item_choice(&db, object("ДекорацияФормы"), object("ГруппаФормы")));
     }
 
     #[test]
