@@ -217,8 +217,8 @@ LineLength = { maxLineLength = 120 }
 | `CyclomaticComplexity` | `complexityThreshold` | `20` |
 | `DataExchangeLoading` | `findFirst` | `false` |
 | `DataExchangeLoading` | `guardWrappers` | `["ЗарплатаКадры.ОтключитьБизнесЛогикуПриЗаписи"]` |
-| `DeprecatedPlatformApi` | `exclude` | пусто |
-| `DuplicateStringLiteral` | `allowedNumberCopies` | `2` |
+| `DeprecatedPlatformApi` | `exclude` | `[]` |
+| `DuplicateStringLiteral` | `allowedNumberCopies` | `2`, меньше `1` сбрасывается к `2` |
 | `DuplicateStringLiteral` | `analyzeFile` | `false` |
 | `DuplicateStringLiteral` | `caseSensitive` | `false` |
 | `DuplicateStringLiteral` | `excludedMethods` | `["Тип", "Type", "ОписаниеТипов", "TypeDescription"]` |
@@ -262,7 +262,7 @@ LineLength = { maxLineLength = 120 }
 | `RedundantAccessToObject` | `checkFormModule` | `true` |
 | `RedundantAccessToObject` | `checkObjectModule` | `true` |
 | `RedundantAccessToObject` | `checkRecordSetModule` | `true` |
-| `ReservedParameterNames` | `reservedWords` | пусто |
+| `ReservedParameterNames` | `reservedWords` | `[]` |
 | `SelectTopWithoutOrderBy` | `skipSelectTopOne` | `true` |
 | `SetPermissionsForNewObjects` | `namesFullAccessRole` | `FullAccess,ПолныеПрава` |
 | `TimeoutsInExternalResources` | `analyzeInternetMailProfileZeroTimeout` | `true` |

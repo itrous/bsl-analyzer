@@ -11,6 +11,8 @@ fn check_config(parameters: &str) -> Output {
     .unwrap();
     Command::new(env!("CARGO_BIN_EXE_bsl-analyzer-app"))
         .current_dir(project.path())
+        .env("BSL_LOG", "warn")
+        .env_remove("BSL_LOG_FILE")
         .args(["check-config", "--config", "bsl-analyzer.toml"])
         .output()
         .unwrap()

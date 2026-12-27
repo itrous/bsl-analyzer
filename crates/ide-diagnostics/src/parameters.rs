@@ -232,13 +232,13 @@ mod tests {
     ///
     /// A rule that no test configures would otherwise read an undeclared parameter unnoticed.
     fn read_in(source: &str) -> BTreeSet<(String, String, String)> {
-        let source = source.split("#[cfg(test)]\nmod tests").next().unwrap();
+        let source = test_utils::production_source::production_source(source);
         let read = regex::Regex::new(
             r#"\b(?:get|config)_(bool|int|string|string_param|string_array)\(\s*([\w:]+),\s*(?:"(\w+)"|([\w:]+))"#,
         )
         .unwrap();
         let rule = regex::Regex::new(r"let code = DiagnosticCode::(\w+)").unwrap();
-        read.captures_iter(source)
+        read.captures_iter(&source)
             .flat_map(|found| {
                 let kind = match &found[1] {
                     "bool" => ParameterKind::Boolean,
@@ -248,7 +248,7 @@ mod tests {
                 };
                 let name = match found.get(3) {
                     Some(name) => name.as_str().to_owned(),
-                    None => constant(source, found[4].rsplit("::").next().unwrap()),
+                    None => constant(&source, found[4].rsplit("::").next().unwrap()),
                 };
                 let before = &source[..found.get(0).unwrap().start()];
                 let rules = match found[2].strip_prefix("DiagnosticCode::") {
@@ -297,6 +297,27 @@ mod tests {
                 out.push(path);
             }
         }
+    }
+
+    #[test]
+    fn read_in_keeps_reads_after_a_test_module() {
+        let source = concat!(
+            "#[cfg(test)]\r\n",
+            "mod tests {\r\n",
+            "    fn f(c: &crate::DiagnosticsConfig) { let _ = c.get_bool(DiagnosticCode::LineLength, \"inTest\"); }\r\n",
+            "}\r\n",
+            "fn limit(c: &crate::DiagnosticsConfig) -> Option<i64> {\r\n",
+            "    c.get_int(DiagnosticCode::LineLength, \"afterTests\")\r\n",
+            "}\r\n",
+        );
+        assert_eq!(
+            read_in(source),
+            BTreeSet::from([(
+                "LineLength".to_owned(),
+                "afterTests".to_owned(),
+                "NonNegative".to_owned(),
+            )])
+        );
     }
 
     #[test]
