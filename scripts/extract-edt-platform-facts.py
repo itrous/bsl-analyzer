@@ -873,11 +873,12 @@ def verify_equivalence(
     # One that EDT renamed in English is looked for by the Russian name, among the
     # elements the previous facts do not have: a namesake they do have is another one.
     renamed: dict[tuple[str, ...], str] = {}
+    prev_ctor_sigs = {k[:3] for k in previous if k[0] == "constructors"}
     new_ctors: dict[str, list[tuple[tuple[str, ...], int, str]]] = {}
     for key, version in now.items():
         if key not in previous:
             renamed[key[:3]] = max(renamed.get(key[:3], version), version, key=version_tuple)
-            if key[0] == "constructors":
+            if key[0] == "constructors" and key[:3] not in prev_ctor_sigs:
                 new_ctors.setdefault(key[1], []).append((key[2], now_mandatory[key], version))
     for key, before in sorted(previous.items()):
         after = now.get(key) or renamed.get(key[:3])

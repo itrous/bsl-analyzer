@@ -287,6 +287,41 @@ class DatesOfRenamedElements(unittest.TestCase):
         mandatory_addition = self.facts(("8.3.8", key_type()), ("8.3.27", key_type("Имя", "Вид", mandatory=2)))
         self.assertIsNone(self.refusal(mandatory_addition, previous))
 
+        # Replacing a parameterless constructor with an all-optional one is also an extension.
+        empty_prev = self.facts(("8.3.27", [platform_type("SMSMessage", "SMSСообщение", constructors=constructor())]))
+        empty_prev["constructors"][0]["min_version"] = "8.3.27"
+        optional_now = json.loads(json.dumps(empty_prev))
+        optional_now["constructors"] = [
+            {
+                **empty_prev["constructors"][0],
+                "min_version": "8.5.1",
+                "parameters": [
+                    {"name": "Запись", "param_type": None, "is_optional": True},
+                    {"name": "КопироватьВложения", "param_type": None, "is_optional": True},
+                ],
+            }
+        ]
+        self.assertIn(
+            "constructors: SMSСообщение() moved from 8.3.27 to 8.5.1",
+            self.refusal(optional_now, empty_prev),
+        )
+
+    def test_the_gate_keeps_existing_overload_separate_when_owner_is_renamed(self):
+        def key(en, ctors):
+            return [platform_type(en, "Ключ", constructors=ctors)]
+
+        short = constructor("Имя", mandatory=1)
+        kept = constructor("Имя", "Вид", mandatory=1)
+        extended = constructor("Имя", "Путь", mandatory=1)
+        history = [("8.3.8", key("OldKey", short)), ("8.3.17", key("OldKey", short + kept))]
+        previous = self.facts(*history, ("8.3.27", key("OldKey", short + kept)))
+        renamed = self.facts(*history, ("8.3.27", key("NewKey", extended + kept)))
+        self.assertEqual(
+            {c["parameters"][-1]["name"]: c["min_version"] for c in renamed["constructors"]},
+            {"Вид": "8.3.17", "Путь": "8.3.8"},
+        )
+        self.assertIsNone(self.refusal(renamed, previous))
+
     def test_a_former_type_does_not_overwrite_constructor_optionality(self):
         ru = "ОписаниеОповещения"
         ctors = constructor("Имя", "Модуль", mandatory=2)
