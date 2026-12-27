@@ -2827,7 +2827,7 @@
     "mobile_client": true,
     "external_connection": true
    },
-   "min_version": "8.3.15"
+   "min_version": "8.3.8"
   },
   {
    "name": "Расширение формы списка записей регистра расчета",
@@ -3189,7 +3189,7 @@
     "mobile_client": true,
     "external_connection": false
    },
-   "min_version": "8.3.22"
+   "min_version": "8.3.8"
   },
   {
    "name": "ЖурналЗвонков",
@@ -4466,7 +4466,7 @@
     "external_connection": true
    },
    "xdto_name": "ChartScaleTitleTextMode",
-   "min_version": "8.3.11"
+   "min_version": "8.3.10"
   },
   {
    "name": "РежимВыделенияДиаграммы",
@@ -6589,7 +6589,7 @@
     "mobile_client": false,
     "external_connection": true
    },
-   "min_version": "8.3.11"
+   "min_version": "8.3.10"
   },
   {
    "name": "СоставОбщегоРеквизита",
@@ -14217,7 +14217,7 @@
     "mobile_client": true,
     "external_connection": false
    },
-   "min_version": "8.3.14"
+   "min_version": "8.3.8"
   },
   {
    "name": "ВидКлючаДинамическогоСписка",
@@ -14243,7 +14243,7 @@
     "mobile_client": false,
     "external_connection": false
    },
-   "min_version": "8.3.10"
+   "min_version": "8.3.8"
   },
   {
    "name": "КлючСтрокиДинамическогоСписка",
@@ -20185,7 +20185,7 @@
     "mobile_client": false,
     "external_connection": true
    },
-   "min_version": "8.3.21"
+   "min_version": "8.3.20"
   },
   {
    "name": "СеансИнформационнойБазы",
@@ -26096,7 +26096,7 @@
     "mobile_client": false,
     "external_connection": true
    },
-   "min_version": "8.3.11"
+   "min_version": "8.3.8"
   },
   {
    "name": "ДоступныеТаблицыСхемыЗапроса",
@@ -31066,7 +31066,7 @@
     "external_connection": true
    },
    "xdto_name": "TFOutDescription",
-   "min_version": "8.3.14"
+   "min_version": "8.3.8"
   },
   {
    "name": "ОтображениеТумблера",
@@ -55780,7 +55780,7 @@
    "documentation": {
     "syntax": "СоздатьЭлементыФормыПользовательскихНастроек(<ГруппаПользовательскихНастроек>, <Режим>, <КоличествоКолонок>)"
    },
-   "min_version": "8.3.19",
+   "min_version": "8.3.18",
    "id": 841
   },
   {
@@ -68912,7 +68912,7 @@
      ]
     }
    ],
-   "min_version": "8.3.24",
+   "min_version": "8.3.18",
    "id": 1286
   },
   {
@@ -112848,7 +112848,7 @@
    "documentation": {
     "syntax": "Существует()"
    },
-   "min_version": "8.3.18",
+   "min_version": "8.3.8",
    "id": 2916
   },
   {
@@ -121394,7 +121394,7 @@
    "documentation": {
     "syntax": "ПолучитьМаксимальныйРазмерИндексируемыхДанных()"
    },
-   "min_version": "8.3.9",
+   "min_version": "8.3.8",
    "id": 3228
   },
   {
@@ -121564,7 +121564,7 @@
    "documentation": {
     "syntax": "УстановитьМаксимальныйРазмерИндексируемыхДанных(<МаксимальныйРазмер>)"
    },
-   "min_version": "8.3.9",
+   "min_version": "8.3.8",
    "id": 3235
   },
   {
@@ -148544,7 +148544,7 @@
    "documentation": {
     "syntax": "ПредставлениеДаты(<Значение>)"
    },
-   "min_version": "8.3.21",
+   "min_version": "8.3.20",
    "id": 4215
   },
   {
@@ -148564,7 +148564,7 @@
    "documentation": {
     "syntax": "ПолучитьПервыйДеньНедели()"
    },
-   "min_version": "8.3.21",
+   "min_version": "8.3.20",
    "id": 4216
   },
   {
@@ -148590,7 +148590,7 @@
    "documentation": {
     "syntax": "Представление(<Значение>)"
    },
-   "min_version": "8.3.21",
+   "min_version": "8.3.20",
    "id": 4217
   },
   {
@@ -148616,7 +148616,7 @@
    "documentation": {
     "syntax": "ПредставлениеВремени(<Значение>)"
    },
-   "min_version": "8.3.21",
+   "min_version": "8.3.20",
    "id": 4218
   },
   {
@@ -156449,7 +156449,7 @@
    "documentation": {
     "syntax": "ПолучитьЛицензиюНаНосителе(<ЗапросНаПолучениеЛицензии>, <ОтветЦентраЛицензирования>)"
    },
-   "min_version": "8.3.21",
+   "min_version": "8.3.20",
    "id": 4503
   },
   {
@@ -156501,7 +156501,7 @@
    "documentation": {
     "syntax": "СоздатьЗапросНаПолучениеЛицензииНаНосителе(<ЗапросНаПолучениеЛицензии>)"
    },
-   "min_version": "8.3.21",
+   "min_version": "8.3.20",
    "id": 4505
   },
   {
@@ -156609,7 +156609,7 @@
    "documentation": {
     "syntax": "ПолучитьПараметрыПривязкиККомпьютеру(<АдресАгента>, <Порт>)"
    },
-   "min_version": "8.3.21",
+   "min_version": "8.3.20",
    "id": 4509
   },
   {
@@ -167624,7 +167624,7 @@
    "documentation": {
     "syntax": "ПоддерживаетсяЗапуск()"
    },
-   "min_version": "8.3.9",
+   "min_version": "8.3.8",
    "id": 5014
   },
   {
@@ -171810,7 +171810,7 @@
    "documentation": {
     "syntax": "ПолучитьОписанияПодписей(<МенеджерКриптографии>)"
    },
-   "min_version": "8.3.18",
+   "min_version": "8.3.16",
    "id": 5160
   },
   {
@@ -177005,7 +177005,7 @@
    "documentation": {
     "syntax": "Установлено()"
    },
-   "min_version": "8.3.19",
+   "min_version": "8.3.18",
    "id": 5348
   },
   {
@@ -189766,7 +189766,7 @@
    "documentation": {
     "syntax": "КоличествоУровнейГруппировокСтрок()"
    },
-   "min_version": "8.3.9",
+   "min_version": "8.3.8",
    "id": 5815
   },
   {
@@ -192760,7 +192760,7 @@
    "documentation": {
     "syntax": "РассчитатьСистемыЛинейныхУравнений(<РазрешитьРедуцированиеГрафа>)"
    },
-   "min_version": "8.3.22",
+   "min_version": "8.3.14",
    "id": 5923
   },
   {
@@ -237675,7 +237675,7 @@
    "documentation": {
     "syntax": "Новый ОписаниеОповещения(<ИмяПроцедуры>, <Модуль>, <ДополнительныеПараметры>, <ИмяПроцедурыОбработкиОшибки>, <МодульОбработкиОшибки>)"
    },
-   "min_version": "8.3.22",
+   "min_version": "8.3.8",
    "id": 35,
    "variant_name": "По умолчанию"
   },
@@ -239045,7 +239045,7 @@
    "documentation": {
     "syntax": "Новый МенеджерКриптографии(<ИмяМодуляКриптографии>, <ПутьМодуляКриптографии>, <ТипМодуляКриптографии>, <ИспользованиеИнтерактивногоРежима>)"
    },
-   "min_version": "8.3.13",
+   "min_version": "8.3.8",
    "id": 93,
    "variant_name": "Вариант 1"
   },
@@ -239069,7 +239069,7 @@
    "documentation": {
     "syntax": "Новый МенеджерКриптографии(<ИспользованиеИнтерактивногоРежима>)"
    },
-   "min_version": "8.3.24",
+   "min_version": "8.3.8",
    "id": 94,
    "variant_name": "Вариант 2"
   },
@@ -242037,7 +242037,7 @@
    "documentation": {
     "syntax": "Новый FTPСоединение(<Сервер>, <Порт>, <ИмяПользователя>, <ПарольПользователя>, <Прокси>, <ПассивноеСоединение>, <Таймаут>, <ЗащищенноеСоединение>, <УровеньИспользованияЗащищенногоСоединения>)"
    },
-   "min_version": "8.3.9",
+   "min_version": "8.3.8",
    "id": 208,
    "variant_name": "По умолчанию"
   },
@@ -243948,7 +243948,7 @@
    "documentation": {
     "syntax": "Новый ЗащищенноеСоединениеOpenSSL(<СертификатКлиента>, <СертификатыУдостоверяющихЦентров>, <РежимПроверкиОтзываTLSСертификатаСервера>)"
    },
-   "min_version": "8.3.24",
+   "min_version": "8.3.8",
    "id": 282,
    "variant_name": "По умолчанию"
   },
@@ -244702,7 +244702,7 @@
    "documentation": {
     "syntax": "Новый ПараметрыДиалогаПомещенияФайлов(<Заголовок>, <МножественныйВыбор>, <Фильтр>, <ИндексФильтра>)"
    },
-   "min_version": "8.3.19",
+   "min_version": "8.3.15",
    "id": 315,
    "variant_name": "Вариант 1"
   },
@@ -245146,7 +245146,7 @@
    "documentation": {
     "syntax": "Новый SMSСообщение(<ЗаписьЖурналаSMS>, <КопироватьВложения>)"
    },
-   "min_version": "8.3.11",
+   "min_version": "8.3.8",
    "id": 334,
    "variant_name": "Вариант 1"
   },
@@ -247845,7 +247845,7 @@
    "documentation": {
     "syntax": "Новый ЗаписьZipФайла(<ИмяФайла>, <Пароль>, <Комментарий>, <МетодСжатия>, <УровеньСжатия>, <МетодШифрования>, <Кодировка>)"
    },
-   "min_version": "8.3.9",
+   "min_version": "8.3.8",
    "id": 446,
    "variant_name": "Вариант 1"
   },
@@ -250943,7 +250943,7 @@
    ],
    "is_readonly": true,
    "context": null,
-   "min_version": "8.3.14",
+   "min_version": "8.3.9",
    "id": 172
   },
   {
@@ -250955,7 +250955,7 @@
    ],
    "is_readonly": true,
    "context": null,
-   "min_version": "8.3.14",
+   "min_version": "8.3.9",
    "id": 173
   },
   {
@@ -250967,7 +250967,7 @@
    ],
    "is_readonly": true,
    "context": null,
-   "min_version": "8.3.14",
+   "min_version": "8.3.9",
    "id": 174
   },
   {
@@ -251310,7 +251310,7 @@
     "mobile_client": true,
     "external_connection": true
    },
-   "min_version": "8.3.11",
+   "min_version": "8.3.8",
    "id": 195
   },
   {
@@ -256054,7 +256054,7 @@
     "mobile_client": false,
     "external_connection": false
    },
-   "min_version": "8.3.27",
+   "min_version": "8.3.14",
    "id": 452
   },
   {
@@ -259571,7 +259571,7 @@
    ],
    "is_readonly": true,
    "context": null,
-   "min_version": "8.3.11",
+   "min_version": "8.3.10",
    "id": 675
   },
   {
@@ -259583,7 +259583,7 @@
    ],
    "is_readonly": true,
    "context": null,
-   "min_version": "8.3.11",
+   "min_version": "8.3.10",
    "id": 676
   },
   {
@@ -262974,7 +262974,7 @@
    ],
    "is_readonly": true,
    "context": null,
-   "min_version": "8.3.15",
+   "min_version": "8.3.8",
    "id": 888
   },
   {
@@ -262986,7 +262986,7 @@
    ],
    "is_readonly": true,
    "context": null,
-   "min_version": "8.3.15",
+   "min_version": "8.3.8",
    "id": 889
   },
   {
@@ -262998,7 +262998,7 @@
    ],
    "is_readonly": true,
    "context": null,
-   "min_version": "8.3.15",
+   "min_version": "8.3.8",
    "id": 890
   },
   {
@@ -263771,7 +263771,7 @@
    ],
    "is_readonly": true,
    "context": null,
-   "min_version": "8.3.23",
+   "min_version": "8.3.8",
    "id": 934
   },
   {
@@ -265358,7 +265358,7 @@
     "mobile_client": true,
     "external_connection": false
    },
-   "min_version": "8.3.22",
+   "min_version": "8.3.8",
    "id": 1020
   },
   {
@@ -265379,7 +265379,7 @@
     "mobile_client": false,
     "external_connection": false
    },
-   "min_version": "8.3.22",
+   "min_version": "8.3.8",
    "id": 1021
   },
   {
@@ -265398,7 +265398,7 @@
     "mobile_client": false,
     "external_connection": false
    },
-   "min_version": "8.3.22",
+   "min_version": "8.3.8",
    "id": 1022
   },
   {
@@ -265419,7 +265419,7 @@
     "mobile_client": true,
     "external_connection": false
    },
-   "min_version": "8.3.22",
+   "min_version": "8.3.8",
    "id": 1023
   },
   {
@@ -265438,7 +265438,7 @@
     "mobile_client": true,
     "external_connection": false
    },
-   "min_version": "8.3.22",
+   "min_version": "8.3.8",
    "id": 1024
   },
   {
@@ -269014,7 +269014,7 @@
     "mobile_client": false,
     "external_connection": true
    },
-   "min_version": "8.3.11",
+   "min_version": "8.3.10",
    "id": 1226
   },
   {
@@ -269185,7 +269185,7 @@
     "mobile_client": true,
     "external_connection": true
    },
-   "min_version": "8.3.16",
+   "min_version": "8.3.8",
    "id": 1235
   },
   {
@@ -269242,7 +269242,7 @@
     "mobile_client": true,
     "external_connection": true
    },
-   "min_version": "8.3.16",
+   "min_version": "8.3.8",
    "id": 1238
   },
   {
@@ -270488,7 +270488,7 @@
    ],
    "is_readonly": true,
    "context": null,
-   "min_version": "8.3.11",
+   "min_version": "8.3.10",
    "id": 1309
   },
   {
@@ -270548,7 +270548,7 @@
    ],
    "is_readonly": true,
    "context": null,
-   "min_version": "8.3.11",
+   "min_version": "8.3.10",
    "id": 1314
   },
   {
@@ -270560,7 +270560,7 @@
    ],
    "is_readonly": true,
    "context": null,
-   "min_version": "8.3.11",
+   "min_version": "8.3.10",
    "id": 1315
   },
   {
@@ -270572,7 +270572,7 @@
    ],
    "is_readonly": true,
    "context": null,
-   "min_version": "8.3.11",
+   "min_version": "8.3.10",
    "id": 1316
   },
   {
@@ -270668,7 +270668,7 @@
    ],
    "is_readonly": true,
    "context": null,
-   "min_version": "8.3.11",
+   "min_version": "8.3.10",
    "id": 1324
   },
   {
@@ -270818,7 +270818,7 @@
     "mobile_client": false,
     "external_connection": true
    },
-   "min_version": "8.3.11",
+   "min_version": "8.3.10",
    "id": 1333
   },
   {
@@ -270913,7 +270913,7 @@
     "mobile_client": false,
     "external_connection": true
    },
-   "min_version": "8.3.11",
+   "min_version": "8.3.10",
    "id": 1338
   },
   {
@@ -274018,7 +274018,7 @@
     "mobile_client": false,
     "external_connection": true
    },
-   "min_version": "8.3.23",
+   "min_version": "8.3.8",
    "id": 1524
   },
   {
@@ -275163,7 +275163,7 @@
     "mobile_client": true,
     "external_connection": true
    },
-   "min_version": "8.3.16",
+   "min_version": "8.3.8",
    "id": 1585
   },
   {
@@ -276873,7 +276873,7 @@
    ],
    "is_readonly": true,
    "context": null,
-   "min_version": "8.3.11",
+   "min_version": "8.3.10",
    "id": 1686
   },
   {
@@ -276885,7 +276885,7 @@
    ],
    "is_readonly": true,
    "context": null,
-   "min_version": "8.3.11",
+   "min_version": "8.3.10",
    "id": 1687
   },
   {
@@ -276897,7 +276897,7 @@
    ],
    "is_readonly": true,
    "context": null,
-   "min_version": "8.3.11",
+   "min_version": "8.3.10",
    "id": 1688
   },
   {
@@ -278191,7 +278191,7 @@
     "mobile_client": false,
     "external_connection": true
    },
-   "min_version": "8.3.11",
+   "min_version": "8.3.10",
    "id": 1769
   },
   {
@@ -278248,7 +278248,7 @@
     "mobile_client": false,
     "external_connection": true
    },
-   "min_version": "8.3.11",
+   "min_version": "8.3.10",
    "id": 1772
   },
   {
@@ -280795,7 +280795,7 @@
     "mobile_client": true,
     "external_connection": false
    },
-   "min_version": "8.3.22",
+   "min_version": "8.3.14",
    "id": 1945
   },
   {
@@ -282251,7 +282251,7 @@
     "mobile_client": false,
     "external_connection": true
    },
-   "min_version": "8.3.9",
+   "min_version": "8.3.8",
    "id": 2028
   },
   {
@@ -285702,7 +285702,7 @@
    ],
    "is_readonly": true,
    "context": null,
-   "min_version": "8.3.18",
+   "min_version": "8.3.15",
    "id": 2229
   },
   {
@@ -287884,7 +287884,7 @@
    ],
    "is_readonly": true,
    "context": null,
-   "min_version": "8.3.11",
+   "min_version": "8.3.10",
    "id": 2362
   },
   {
@@ -287896,7 +287896,7 @@
    ],
    "is_readonly": true,
    "context": null,
-   "min_version": "8.3.11",
+   "min_version": "8.3.10",
    "id": 2363
   },
   {
@@ -289297,7 +289297,7 @@
     "mobile_client": false,
     "external_connection": true
    },
-   "min_version": "8.3.11",
+   "min_version": "8.3.9",
    "id": 2459
   },
   {
@@ -291026,7 +291026,7 @@
     "mobile_client": false,
     "external_connection": false
    },
-   "min_version": "8.3.9",
+   "min_version": "8.3.8",
    "id": 2553
   },
   {
@@ -291235,7 +291235,7 @@
     "mobile_client": false,
     "external_connection": true
    },
-   "min_version": "8.3.11",
+   "min_version": "8.3.10",
    "id": 2564
   },
   {
@@ -291349,7 +291349,7 @@
     "mobile_client": false,
     "external_connection": true
    },
-   "min_version": "8.3.20",
+   "min_version": "8.3.12",
    "id": 2570
   },
   {
@@ -291997,7 +291997,7 @@
     "mobile_client": false,
     "external_connection": true
    },
-   "min_version": "8.3.19",
+   "min_version": "8.3.18",
    "id": 2604
   },
   {
@@ -295264,7 +295264,7 @@
     "mobile_client": false,
     "external_connection": true
    },
-   "min_version": "8.3.27",
+   "min_version": "8.3.23",
    "id": 2810
   },
   {
@@ -315483,7 +315483,7 @@
     "mobile_client": true,
     "external_connection": true
    },
-   "min_version": "8.3.10",
+   "min_version": "8.3.9",
    "id": 3977
   },
   {
@@ -328291,7 +328291,7 @@
     "mobile_client": true,
     "external_connection": false
    },
-   "min_version": "8.3.14",
+   "min_version": "8.3.8",
    "id": 4651
   },
   {
@@ -328310,7 +328310,7 @@
     "mobile_client": true,
     "external_connection": false
    },
-   "min_version": "8.3.14",
+   "min_version": "8.3.8",
    "id": 4652
   },
   {
@@ -328330,7 +328330,7 @@
     "mobile_client": true,
     "external_connection": false
    },
-   "min_version": "8.3.14",
+   "min_version": "8.3.8",
    "id": 4653
   },
   {
@@ -330195,7 +330195,7 @@
     "mobile_client": false,
     "external_connection": false
    },
-   "min_version": "8.3.22",
+   "min_version": "8.3.21",
    "id": 4770
   },
   {
@@ -334322,7 +334322,7 @@
     "mobile_client": false,
     "external_connection": false
    },
-   "min_version": "8.3.18",
+   "min_version": "8.3.8",
    "id": 4998
   },
   {
@@ -343426,7 +343426,7 @@
     "mobile_client": true,
     "external_connection": false
    },
-   "min_version": "8.3.9",
+   "min_version": "8.3.8",
    "id": 5490
   },
   {
@@ -343924,7 +343924,7 @@
     "mobile_client": true,
     "external_connection": false
    },
-   "min_version": "8.3.11",
+   "min_version": "8.3.8",
    "id": 5516
   },
   {
@@ -344652,7 +344652,7 @@
     "mobile_client": true,
     "external_connection": false
    },
-   "min_version": "8.3.11",
+   "min_version": "8.3.8",
    "id": 5554
   },
   {
@@ -361896,7 +361896,7 @@
    ],
    "is_readonly": true,
    "context": null,
-   "min_version": "8.3.24",
+   "min_version": "8.3.15",
    "id": 6551
   },
   {
@@ -361908,7 +361908,7 @@
    ],
    "is_readonly": true,
    "context": null,
-   "min_version": "8.3.24",
+   "min_version": "8.3.15",
    "id": 6552
   },
   {
@@ -362099,7 +362099,7 @@
     "mobile_client": true,
     "external_connection": false
    },
-   "min_version": "8.3.9",
+   "min_version": "8.3.8",
    "id": 6562
   },
   {
@@ -363033,7 +363033,7 @@
     "mobile_client": true,
     "external_connection": true
    },
-   "min_version": "8.3.9",
+   "min_version": "8.3.8",
    "id": 6611
   },
   {
@@ -363532,7 +363532,7 @@
     "mobile_client": false,
     "external_connection": true
    },
-   "min_version": "8.3.16",
+   "min_version": "8.3.15",
    "id": 6637
   },
   {
@@ -384596,7 +384596,7 @@
     "mobile_client": false,
     "external_connection": false
    },
-   "min_version": "8.3.14",
+   "min_version": "8.3.12",
    "id": 7761
   },
   {
@@ -386576,7 +386576,7 @@
     "mobile_client": false,
     "external_connection": true
    },
-   "min_version": "8.3.21",
+   "min_version": "8.3.20",
    "id": 7871
   },
   {
@@ -386595,7 +386595,7 @@
     "mobile_client": false,
     "external_connection": true
    },
-   "min_version": "8.3.21",
+   "min_version": "8.3.20",
    "id": 7872
   },
   {
@@ -386614,7 +386614,7 @@
     "mobile_client": false,
     "external_connection": true
    },
-   "min_version": "8.3.21",
+   "min_version": "8.3.20",
    "id": 7873
   },
   {
@@ -386633,7 +386633,7 @@
     "mobile_client": false,
     "external_connection": true
    },
-   "min_version": "8.3.21",
+   "min_version": "8.3.20",
    "id": 7874
   },
   {
@@ -386652,7 +386652,7 @@
     "mobile_client": false,
     "external_connection": true
    },
-   "min_version": "8.3.21",
+   "min_version": "8.3.20",
    "id": 7875
   },
   {
@@ -386671,7 +386671,7 @@
     "mobile_client": false,
     "external_connection": true
    },
-   "min_version": "8.3.21",
+   "min_version": "8.3.20",
    "id": 7876
   },
   {
@@ -386690,7 +386690,7 @@
     "mobile_client": false,
     "external_connection": true
    },
-   "min_version": "8.3.21",
+   "min_version": "8.3.20",
    "id": 7877
   },
   {
@@ -386747,7 +386747,7 @@
     "mobile_client": false,
     "external_connection": true
    },
-   "min_version": "8.3.21",
+   "min_version": "8.3.20",
    "id": 7880
   },
   {
@@ -386766,7 +386766,7 @@
     "mobile_client": false,
     "external_connection": true
    },
-   "min_version": "8.3.21",
+   "min_version": "8.3.20",
    "id": 7881
   },
   {
@@ -387394,7 +387394,7 @@
     "mobile_client": false,
     "external_connection": true
    },
-   "min_version": "8.3.16",
+   "min_version": "8.3.15",
    "id": 7914
   },
   {
@@ -387792,7 +387792,7 @@
    ],
    "is_readonly": true,
    "context": null,
-   "min_version": "8.3.20",
+   "min_version": "8.3.19",
    "id": 7939
   },
   {
@@ -390041,7 +390041,7 @@
     "mobile_client": false,
     "external_connection": true
    },
-   "min_version": "8.3.24",
+   "min_version": "8.3.17",
    "id": 8080
   },
   {
@@ -390060,7 +390060,7 @@
     "mobile_client": false,
     "external_connection": true
    },
-   "min_version": "8.3.24",
+   "min_version": "8.3.17",
    "id": 8081
   },
   {
@@ -390079,7 +390079,7 @@
     "mobile_client": false,
     "external_connection": true
    },
-   "min_version": "8.3.24",
+   "min_version": "8.3.17",
    "id": 8082
   },
   {
@@ -393617,7 +393617,7 @@
     "mobile_client": false,
     "external_connection": false
    },
-   "min_version": "8.3.14",
+   "min_version": "8.3.12",
    "id": 8282
   },
   {
@@ -397793,7 +397793,7 @@
     "mobile_client": false,
     "external_connection": true
    },
-   "min_version": "8.3.21",
+   "min_version": "8.3.20",
    "id": 8543
   },
   {
@@ -397831,7 +397831,7 @@
     "mobile_client": false,
     "external_connection": true
    },
-   "min_version": "8.3.21",
+   "min_version": "8.3.20",
    "id": 8545
   },
   {
@@ -397850,7 +397850,7 @@
     "mobile_client": false,
     "external_connection": true
    },
-   "min_version": "8.3.21",
+   "min_version": "8.3.20",
    "id": 8546
   },
   {
@@ -397946,7 +397946,7 @@
     "mobile_client": false,
     "external_connection": true
    },
-   "min_version": "8.3.21",
+   "min_version": "8.3.20",
    "id": 8551
   },
   {
@@ -398060,7 +398060,7 @@
     "mobile_client": false,
     "external_connection": true
    },
-   "min_version": "8.3.21",
+   "min_version": "8.3.20",
    "id": 8557
   },
   {
@@ -398174,7 +398174,7 @@
     "mobile_client": false,
     "external_connection": true
    },
-   "min_version": "8.3.21",
+   "min_version": "8.3.20",
    "id": 8563
   },
   {
@@ -416245,7 +416245,7 @@
     "mobile_client": false,
     "external_connection": true
    },
-   "min_version": "8.3.9",
+   "min_version": "8.3.8",
    "id": 9519
   },
   {
@@ -418875,7 +418875,7 @@
     "mobile_client": false,
     "external_connection": true
    },
-   "min_version": "8.3.12",
+   "min_version": "8.3.8",
    "id": 9657
   },
   {
@@ -420877,7 +420877,7 @@
     "mobile_client": false,
     "external_connection": true
    },
-   "min_version": "8.3.24",
+   "min_version": "8.3.17",
    "id": 9762
   },
   {
@@ -425359,7 +425359,7 @@
     "mobile_client": false,
     "external_connection": true
    },
-   "min_version": "8.3.12",
+   "min_version": "8.3.8",
    "id": 9997
   },
   {
@@ -427817,7 +427817,7 @@
     "mobile_client": false,
     "external_connection": true
    },
-   "min_version": "8.3.14",
+   "min_version": "8.3.8",
    "id": 10126
   },
   {
@@ -429523,7 +429523,7 @@
    ],
    "is_readonly": true,
    "context": null,
-   "min_version": "8.3.19",
+   "min_version": "8.3.18",
    "id": 10218
   },
   {
@@ -429619,7 +429619,7 @@
    ],
    "is_readonly": true,
    "context": null,
-   "min_version": "8.3.24",
+   "min_version": "8.3.18",
    "id": 10226
   },
   {
@@ -429631,7 +429631,7 @@
    ],
    "is_readonly": true,
    "context": null,
-   "min_version": "8.3.19",
+   "min_version": "8.3.18",
    "id": 10227
   },
   {
@@ -429787,7 +429787,7 @@
    ],
    "is_readonly": true,
    "context": null,
-   "min_version": "8.3.19",
+   "min_version": "8.3.18",
    "id": 10240
   },
   {
@@ -429799,7 +429799,7 @@
    ],
    "is_readonly": true,
    "context": null,
-   "min_version": "8.3.19",
+   "min_version": "8.3.18",
    "id": 10241
   },
   {
@@ -429811,7 +429811,7 @@
    ],
    "is_readonly": true,
    "context": null,
-   "min_version": "8.3.19",
+   "min_version": "8.3.18",
    "id": 10242
   },
   {
@@ -429823,7 +429823,7 @@
    ],
    "is_readonly": true,
    "context": null,
-   "min_version": "8.3.19",
+   "min_version": "8.3.18",
    "id": 10243
   },
   {
@@ -429919,7 +429919,7 @@
    ],
    "is_readonly": true,
    "context": null,
-   "min_version": "8.3.21",
+   "min_version": "8.3.18",
    "id": 10251
   },
   {
@@ -429931,7 +429931,7 @@
    ],
    "is_readonly": true,
    "context": null,
-   "min_version": "8.3.21",
+   "min_version": "8.3.18",
    "id": 10252
   },
   {
@@ -433552,7 +433552,7 @@
     "mobile_client": false,
     "external_connection": false
    },
-   "min_version": "8.3.20",
+   "min_version": "8.3.19",
    "id": 10471
   },
   {
@@ -434495,7 +434495,7 @@
     "mobile_client": false,
     "external_connection": false
    },
-   "min_version": "8.3.17",
+   "min_version": "8.3.16",
    "id": 10525
   },
   {
@@ -440239,7 +440239,7 @@
     "mobile_client": true,
     "external_connection": true
    },
-   "min_version": "8.3.11",
+   "min_version": "8.3.8",
    "id": 10838
   },
   {
@@ -443777,7 +443777,7 @@
     "mobile_client": true,
     "external_connection": true
    },
-   "min_version": "8.3.16",
+   "min_version": "8.3.15",
    "id": 11035
   },
   {
@@ -443796,7 +443796,7 @@
     "mobile_client": true,
     "external_connection": false
    },
-   "min_version": "8.3.16",
+   "min_version": "8.3.15",
    "id": 11036
   },
   {
@@ -447115,7 +447115,7 @@
     "mobile_client": false,
     "external_connection": true
    },
-   "min_version": "8.3.11",
+   "min_version": "8.3.9",
    "id": 11232
   },
   {
@@ -449602,7 +449602,7 @@
    ],
    "is_readonly": true,
    "context": null,
-   "min_version": "8.3.11",
+   "min_version": "8.3.8",
    "id": 11378
   },
   {
@@ -449614,7 +449614,7 @@
    ],
    "is_readonly": true,
    "context": null,
-   "min_version": "8.3.11",
+   "min_version": "8.3.8",
    "id": 11379
   },
   {
@@ -449626,7 +449626,7 @@
    ],
    "is_readonly": true,
    "context": null,
-   "min_version": "8.3.11",
+   "min_version": "8.3.8",
    "id": 11380
   },
   {
@@ -449638,7 +449638,7 @@
    ],
    "is_readonly": true,
    "context": null,
-   "min_version": "8.3.11",
+   "min_version": "8.3.8",
    "id": 11381
   },
   {
@@ -449650,7 +449650,7 @@
    ],
    "is_readonly": true,
    "context": null,
-   "min_version": "8.3.11",
+   "min_version": "8.3.8",
    "id": 11382
   },
   {
@@ -449662,7 +449662,7 @@
    ],
    "is_readonly": true,
    "context": null,
-   "min_version": "8.3.11",
+   "min_version": "8.3.8",
    "id": 11383
   },
   {
@@ -450768,7 +450768,7 @@
     "mobile_client": false,
     "external_connection": true
    },
-   "min_version": "8.3.11",
+   "min_version": "8.3.8",
    "id": 11448
   },
   {
@@ -456660,7 +456660,7 @@
     "mobile_client": false,
     "external_connection": true
    },
-   "min_version": "8.3.21",
+   "min_version": "8.3.20",
    "id": 11810
   },
   {
@@ -456679,7 +456679,7 @@
     "mobile_client": false,
     "external_connection": true
    },
-   "min_version": "8.3.21",
+   "min_version": "8.3.20",
    "id": 11811
   },
   {
@@ -456698,7 +456698,7 @@
     "mobile_client": false,
     "external_connection": true
    },
-   "min_version": "8.3.21",
+   "min_version": "8.3.20",
    "id": 11812
   },
   {
@@ -456717,7 +456717,7 @@
     "mobile_client": false,
     "external_connection": true
    },
-   "min_version": "8.3.21",
+   "min_version": "8.3.20",
    "id": 11813
   },
   {
@@ -457480,7 +457480,7 @@
    ],
    "is_readonly": true,
    "context": null,
-   "min_version": "8.3.11",
+   "min_version": "8.3.10",
    "id": 11859
   },
   {
@@ -459417,7 +459417,7 @@
     "mobile_client": true,
     "external_connection": true
    },
-   "min_version": "8.3.11",
+   "min_version": "8.3.8",
    "id": 11976
   },
   {
@@ -465212,7 +465212,7 @@
    ],
    "is_readonly": true,
    "context": null,
-   "min_version": "8.3.16",
+   "min_version": "8.3.15",
    "id": 12342
   },
   {
@@ -471937,7 +471937,7 @@
     "mobile_client": false,
     "external_connection": false
    },
-   "min_version": "8.3.9",
+   "min_version": "8.3.8",
    "id": 12746
   },
   {
@@ -475477,7 +475477,7 @@
     "mobile_client": true,
     "external_connection": true
    },
-   "min_version": "8.3.14",
+   "min_version": "8.3.13",
    "id": 12958
   },
   {
@@ -475496,7 +475496,7 @@
     "mobile_client": true,
     "external_connection": true
    },
-   "min_version": "8.3.14",
+   "min_version": "8.3.13",
    "id": 12959
   },
   {
@@ -475515,7 +475515,7 @@
     "mobile_client": true,
     "external_connection": true
    },
-   "min_version": "8.3.14",
+   "min_version": "8.3.8",
    "id": 12960
   },
   {
@@ -475534,7 +475534,7 @@
     "mobile_client": true,
     "external_connection": true
    },
-   "min_version": "8.3.14",
+   "min_version": "8.3.8",
    "id": 12961
   },
   {
@@ -475935,7 +475935,7 @@
     "mobile_client": true,
     "external_connection": true
    },
-   "min_version": "8.3.25",
+   "min_version": "8.3.19",
    "id": 12985
   },
   {
