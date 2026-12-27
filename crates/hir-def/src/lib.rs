@@ -612,7 +612,7 @@ impl ModuleBodies {
     ) -> Self {
         use syntax::SyntaxKind;
 
-        let module_items = collect_module_vars_and_method_scopes(root);
+        let module_items = ModuleItemScopes::collect(root);
         let method_nodes = root
             .descendants()
             .filter(|node| {
@@ -823,7 +823,6 @@ impl Default for ModuleBodies {
 }
 
 pub use call_graph::shadowed_field_bases;
-use module_item_scopes::collect_module_vars_and_method_scopes;
 pub use module_item_scopes::ModuleItemScopes;
 
 /// Fixed execution context for module kinds whose platform execution environment
@@ -900,7 +899,7 @@ pub fn lower_module_bodies(db: &dyn DefDatabase, module_id: ModuleId) -> ModuleB
     });
 
     let parse = db.parse_ref(file_id);
-    let module_items = collect_module_vars_and_method_scopes(&parse.syntax_node());
+    let module_items = ModuleItemScopes::collect(&parse.syntax_node());
     let module_code =
         crate::queries::module_code_lower_query(db, base_db::FileIdInput::new(db, file_id));
 

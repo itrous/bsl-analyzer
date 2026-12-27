@@ -11,8 +11,17 @@ pub struct ModuleItemScopes {
 }
 
 impl ModuleItemScopes {
+    /// Every module-level `Перем` of the file in source order, together with the enclosing
+    /// `#Если` environment scope of each `Перем` and of any method wrapped in a module-level
+    /// `#Если`. Shared by `ModuleBodies` builders and per-file symbol resolution.
     pub fn collect(root: &syntax::SyntaxNode) -> Self {
-        collect_module_vars_and_method_scopes(root)
+        let mut out = Self {
+            vars: Vec::new(),
+            var_scopes: rustc_hash::FxHashMap::default(),
+            method_scopes: rustc_hash::FxHashMap::default(),
+        };
+        walk_module_children(root, crate::common_module_ref::EnvScope::all(), &mut out);
+        out
     }
 
     pub(crate) fn method_env_scope(
@@ -21,19 +30,6 @@ impl ModuleItemScopes {
     ) -> crate::common_module_ref::EnvScope {
         self.method_scopes.get(&base).copied().unwrap_or(crate::common_module_ref::EnvScope::all())
     }
-}
-
-/// Every module-level `Перем` of the file in source order, together with the enclosing
-/// `#Если` environment scope of each `Перем` and of any method wrapped in a module-level
-/// `#Если`. Both builders of `ModuleBodies` share this walk.
-pub(crate) fn collect_module_vars_and_method_scopes(root: &syntax::SyntaxNode) -> ModuleItemScopes {
-    let mut out = ModuleItemScopes {
-        vars: Vec::new(),
-        var_scopes: rustc_hash::FxHashMap::default(),
-        method_scopes: rustc_hash::FxHashMap::default(),
-    };
-    walk_module_children(root, crate::common_module_ref::EnvScope::all(), &mut out);
-    out
 }
 
 fn record_module_var_scope(
