@@ -301,7 +301,7 @@ impl WorktreeSearchIndex {
             .saturating_add(2 * 10 * 1024 * 1024)
     }
 
-    /// Exact symbol names outrank substrings under the existing BSL lexical scorer.
+    /// Exact symbol names outrank mentions under the existing BSL lexical scorer.
     pub fn lexical_hits(&self, query: &str, limit: usize) -> Vec<SearchHit> {
         lexical_hits_for_documents(self.documents.iter().map(|(doc, _)| doc), query, limit)
     }
