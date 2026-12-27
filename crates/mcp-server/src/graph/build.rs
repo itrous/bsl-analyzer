@@ -9506,9 +9506,15 @@ extensions = [
              Справочники.Контрагенты.НайтиПоКоду();\n\
              КонецПроцедуры",
         );
-        write_common_module(root, "Сервер", true, "Функция Считать() Экспорт КонецФункции");
+        write_priced_catalog(root, &["Приоритет"]);
+        write_common_module(
+            root,
+            "Сервер",
+            true,
+            &query_function("Считать", "ВЫБРАТЬ Ц.Приоритет ИЗ Справочник.Товары.Цены КАК Ц"),
+        );
 
-        let (_db, files) = load_workspace_db(root).expect("workspace loads");
+        let (db, files) = load_workspace_db(root).expect("workspace loads");
         let out = graph_db_path(root);
         fs::create_dir_all(out.parent().unwrap()).unwrap();
         let mut sink = CollectingSink::default();
@@ -9562,6 +9568,19 @@ extensions = [
         let ctx = caller.graph_context.as_deref().expect("caller has context");
         assert!(ctx.contains("\nCalls: Считать\n"), "{ctx}");
         assert!(ctx.contains("\nReads: Справочник.Контрагенты\n"), "{ctx}");
+
+        // A column read names the tabular section it belongs to.
+        let reader = sink.rows.iter().find(|r| r.symbol == "Считать").unwrap();
+        let ctx = reader.graph_context.as_deref().expect("reader has context");
+        assert!(
+            ctx.contains("\nReads: Справочник.Товары, Справочник.Товары.Цены.Приоритет\n"),
+            "{ctx}"
+        );
+        let analysis = Analysis::from_database(db);
+        let live = (0..files as u32)
+            .find_map(|file| analysis.graph_context_for_method(vfs::FileId(file), "Считать"))
+            .expect("the live context resolves the reader");
+        assert_eq!(live.render(), ctx, "the live context names the column the same way");
     }
 
     /// Resume/incremental contract for the fused embedding pass. Re-running the fused
@@ -11498,6 +11517,212 @@ extensions = [
             inc_edges.iter().filter(|e| e.contains("form_attr/")).count(),
             2,
             "two form_attribute edges preserved: {inc_edges:?}"
+        );
+    }
+
+    /// Catalog `Товары` with attributes `Артикул` and `Комментарий` and a tabular section
+    /// `Цены` whose columns are `columns`.
+    fn write_priced_catalog(root: &Path, columns: &[&str]) {
+        let attribute = |id: usize, name: &str| {
+            format!(
+                r#"<Attribute uuid="00000000-0000-0000-0000-0000000010{id:02}"><Properties><Name>{name}</Name><Type><Type>xs:string</Type></Type></Properties></Attribute>"#
+            )
+        };
+        let columns: String =
+            columns.iter().enumerate().map(|(i, name)| attribute(i + 10, name)).collect();
+        write(
+            root,
+            "Catalogs/Товары.xml",
+            &format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.10">
+    <Catalog uuid="00000000-0000-0000-0000-000000000001">
+        <Properties><Name>Товары</Name></Properties>
+        <ChildObjects>
+            {}{}
+            <TabularSection uuid="00000000-0000-0000-0000-000000002001">
+                <Properties><Name>Цены</Name></Properties>
+                <ChildObjects>{columns}</ChildObjects>
+            </TabularSection>
+        </ChildObjects>
+    </Catalog>
+</MetaDataObject>"#,
+                attribute(1, "Артикул"),
+                attribute(2, "Комментарий"),
+            ),
+        );
+    }
+
+    fn query_function(name: &str, query: &str) -> String {
+        format!("Функция {name}() Экспорт\nВозврат \"{query}\";\nКонецФункции\n")
+    }
+
+    /// A query that reads a tabular-section column links to the column's own node, the one
+    /// the metadata catalog declares, and never to an attribute of the object.
+    #[test]
+    fn query_ref_to_a_tabular_section_column_targets_the_declared_column() {
+        const OBJECT: &str = "mdo/Catalog/Товары";
+        const PRIORITY: &str = "ts_attr/Catalog/Товары/Цены/Приоритет";
+        const ARTICLE: &str = "attribute/Catalog/Товары/Артикул";
+        const OBJECT_COMMENT: &str = "attribute/Catalog/Товары/Комментарий";
+        const COLUMN_COMMENT: &str = "ts_attr/Catalog/Товары/Цены/Комментарий";
+        let cases: &[(&str, &str, &[&str])] = &[
+            ("Колонка", "ВЫБРАТЬ Ц.Приоритет ИЗ Справочник.Товары.Цены КАК Ц", &[OBJECT, PRIORITY]),
+            ("ДругойРегистр", "ВЫБРАТЬ приоритет ИЗ Справочник.Товары.цены", &[OBJECT, PRIORITY]),
+            ("English", "SELECT P.Приоритет FROM Catalog.Товары.Цены AS P", &[OBJECT, PRIORITY]),
+            ("Реквизит", "ВЫБРАТЬ Т.Артикул ИЗ Справочник.Товары КАК Т", &[OBJECT, ARTICLE]),
+            (
+                "ОбщееИмя",
+                "ВЫБРАТЬ Т.Комментарий, Ц.Комментарий ИЗ Справочник.Товары КАК Т, \
+                 Справочник.Товары.Цены КАК Ц",
+                &[OBJECT, OBJECT_COMMENT, COLUMN_COMMENT],
+            ),
+            (
+                "Стандартные",
+                "ВЫБРАТЬ Ц.Ссылка, Ц.НомерСтроки ИЗ Справочник.Товары.Цены КАК Ц",
+                &[OBJECT],
+            ),
+            (
+                "ЧерезСсылку",
+                "ВЫБРАТЬ Ц.Ссылка.Артикул ИЗ Справочник.Товары.Цены КАК Ц",
+                &[OBJECT, ARTICLE],
+            ),
+        ];
+        let nested = [
+            (
+                "ВложеннаяТаблица",
+                "ВЫБРАТЬ Т.Цены.(Приоритет, Комментарий) ИЗ Справочник.Товары КАК Т",
+            ),
+            ("ЧерезТочку", "ВЫБРАТЬ Т.Цены.Комментарий ИЗ Справочник.Товары КАК Т"),
+        ];
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
+        write_priced_catalog(root, &["Приоритет", "Комментарий"]);
+        let module: String = cases
+            .iter()
+            .map(|(name, query, _)| (name, query))
+            .chain(nested.iter().map(|(name, query)| (name, query)))
+            .map(|(name, query)| query_function(name, query))
+            .collect();
+        write_common_module(root, "Запросы", true, &module);
+
+        let out = graph_db_path(root);
+        fs::create_dir_all(out.parent().unwrap()).unwrap();
+        build_whole_graph(
+            root,
+            &out,
+            1,
+            &crate::graph_db::GraphMeta {
+                revision: 1,
+                fingerprint: crate::graph_db::GraphFp::default(),
+                files: 0,
+                built_at: "t".to_string(),
+                publication_id: "test-1".to_owned(),
+            },
+        )
+        .expect("graph database builds");
+
+        let conn = Connection::open(&out).unwrap();
+        let reads = |method: &str| -> Vec<String> {
+            conn.prepare("SELECT to_id FROM edges WHERE kind='query_ref' AND from_id=?1")
+                .unwrap()
+                .query_map([format!("method/common/Запросы/{method}")], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        for (method, query, expected) in cases {
+            let mut expected = expected.to_vec();
+            expected.sort_unstable();
+            let mut actual = reads(method);
+            actual.sort_unstable();
+            assert_eq!(actual, expected, "{query}");
+        }
+        for (method, query) in nested {
+            let actual = reads(method);
+            assert!(actual.iter().any(|id| id == OBJECT), "{query}: {actual:?}");
+            assert!(
+                !actual.iter().any(|id| id.starts_with("attribute/")),
+                "a column is not an attribute of the object: {query}: {actual:?}"
+            );
+        }
+
+        let gdb = GraphDb::open(&out).expect("graph database opens");
+        let candidates: Vec<String> = gdb
+            .resolve("Приоритет", 10)
+            .unwrap()
+            .candidates
+            .into_iter()
+            .map(|candidate| candidate.id)
+            .collect();
+        assert_eq!(candidates, [PRIORITY], "only the declared column bears the name");
+    }
+
+    /// Both incremental paths keep a column read equal to a cold build: a body edit that
+    /// starts reading a column, and a metadata edit that declares a column a query already
+    /// names.
+    #[test]
+    fn incremental_updates_keep_tabular_section_column_reads_equal_to_a_cold_build() {
+        const PRIORITY: &str = "ts_attr/Catalog/Товары/Цены/Приоритет";
+        const COMMENT: &str = "ts_attr/Catalog/Товары/Цены/Комментарий";
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
+        write_priced_catalog(root, &["Приоритет"]);
+        let query = |field: &str| {
+            query_function("Читать", &format!("ВЫБРАТЬ Ц.{field} ИЗ Справочник.Товары.Цены КАК Ц"))
+        };
+        write_common_module(root, "Меняется", true, &query("НомерСтроки"));
+        write_common_module(root, "Постоянный", true, &query("Комментарий"));
+
+        let graph = GraphState::for_workspace_with_cache(
+            root.to_path_buf(),
+            crate::cache::WorkspaceCacheLayout::for_workspace(root),
+        );
+        graph.ensure_loading();
+        wait_ready(&graph);
+        let mut deadline = crate::change_hub::test_support::Patience::new(
+            crate::change_hub::test_support::STATE_CEILING,
+            Duration::from_millis(10),
+        );
+        while graph.build_in_flight() {
+            assert!(deadline.allows(), "initial graph build did not settle");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let serving = crate::cache::graph_db_path(root);
+        let cold = root.join("cold-columns.db");
+        let full_builds = graph.full_builds_started.load(std::sync::atomic::Ordering::SeqCst);
+        let reads = |column: &str| {
+            graph_projection(&serving)
+                .1
+                .iter()
+                .filter(|row| row.contains(column) && row.contains("query_ref"))
+                .count()
+        };
+        assert_eq!((reads(PRIORITY), reads(COMMENT)), (0, 0));
+
+        write_common_module(root, "Меняется", true, &query("Приоритет"));
+        assert!(matches!(
+            graph.try_incremental_reload(root, 2, 0),
+            PublishAttemptOutcome::Published
+        ));
+        build_cold_graph(root, &cold);
+        assert_eq!(graph_projection(&serving), graph_projection(&cold), "after the body edit");
+        assert_eq!((reads(PRIORITY), reads(COMMENT)), (1, 0));
+
+        write_priced_catalog(root, &["Приоритет", "Комментарий"]);
+        assert!(matches!(
+            graph.try_incremental_reload(root, 3, 0),
+            PublishAttemptOutcome::Published
+        ));
+        build_cold_graph(root, &cold);
+        assert_eq!(graph_projection(&serving), graph_projection(&cold), "after the metadata edit");
+        assert_eq!((reads(PRIORITY), reads(COMMENT)), (1, 1));
+        assert_eq!(
+            graph.full_builds_started.load(std::sync::atomic::Ordering::SeqCst),
+            full_builds,
+            "both edits went through the incremental path"
         );
     }
 

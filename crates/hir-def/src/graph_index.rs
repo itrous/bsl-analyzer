@@ -946,7 +946,7 @@ pub fn workspace_call_graph_via_index(
     // Pass 3: SDBL query_ref edges (config/metadata-resolved — no symbol trees;
     // identical to the Salsa path).
     let mut seen_query_ref: FxHashSet<(GraphNode, MdoType, String)> = FxHashSet::default();
-    let mut seen_query_attr: FxHashSet<(GraphNode, MdoType, String, String)> = FxHashSet::default();
+    let mut seen_query_attr: FxHashSet<(GraphNode, sdbl_hir::AttributeRead)> = FxHashSet::default();
     for &module in modules {
         let edges = crate::queries::project_module_query_edges(
             db,
@@ -1094,7 +1094,7 @@ pub struct BatchCallProjection {
 pub struct GraphBuildState {
     mdo_canonical: crate::queries::MdoCanonical,
     seen_query_ref: FxHashSet<(GraphNode, MdoType, String)>,
-    seen_query_attr: FxHashSet<(GraphNode, MdoType, String, String)>,
+    seen_query_attr: FxHashSet<(GraphNode, sdbl_hir::AttributeRead)>,
     /// Form data-binding intents gathered by the form pass, resolved against
     /// `catalog_index` and emitted as `DataBinding` edges in the final binding pass.
     form_bindings: Vec<FormBinding>,

@@ -864,7 +864,7 @@ fn derived_accounting_fields_are_reads_of_their_resource() {
         for q in package.queries() {
             SdblHir::collect_resolved_attributes(&q.hir, &mut attrs);
         }
-        let names: Vec<&str> = attrs.iter().map(|(_, _, a)| a.as_str()).collect();
+        let names: Vec<&str> = attrs.iter().map(|read| read.attr_name.as_str()).collect();
         let expected =
             if field.starts_with("Ресурс2") { "Ресурс2" } else { "Ресурс1" };
         assert_eq!(names, vec![expected], "{query}");

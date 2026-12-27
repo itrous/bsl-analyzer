@@ -177,6 +177,7 @@ mod tests {
             metadata: Some(ResolvedTable::Metadata {
                 mdo_type: MdoType::Catalog,
                 name: "Валюты".to_string(),
+                tabular_section: None,
                 fields: vec![
                     FieldDef::standard(
                         "Ссылка",

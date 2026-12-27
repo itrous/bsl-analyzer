@@ -692,6 +692,98 @@ async fn graph_completeness_gate_never_returns_empty_complete_on_dynamic_constru
     client.cancel().await.ok();
 }
 
+/// A dynamically assembled query text may read anything a static query can, so the incoming
+/// side of an attribute, of a tabular section and of its column all have to say so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn graph_completeness_gate_incoming_reads_of_every_query_target_admit_dynamic_queries() {
+    let dir = stdx::test_temp::tempdir().expect("scratch workspace");
+    let root = dir.path();
+    let write = |rel: &str, text: &str| {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+
+    write("bsl-analyzer.toml", "[source]\nroot = \"src/cf\"\nextensions = []\n");
+    write(
+        "src/cf/Configuration.xml",
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+  <Configuration uuid="10000000-0000-0000-0000-000000000001">
+    <Properties><Name>Демо</Name></Properties>
+    <ChildObjects>
+      <Catalog>Товары</Catalog>
+      <CommonModule>Запросы</CommonModule>
+    </ChildObjects>
+  </Configuration>
+</MetaDataObject>"#,
+    );
+    write(
+        "src/cf/Catalogs/Товары.xml",
+        r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+  <Catalog uuid="10000000-0000-0000-0000-000000000002">
+    <Properties><Name>Товары</Name></Properties>
+    <ChildObjects>
+      <Attribute uuid="10000000-0000-0000-0000-000000000020"><Properties><Name>Артикул</Name><Type><v8:Type xmlns:v8="http://v8.1c.ru/8.1/data/core">xs:string</v8:Type></Type></Properties></Attribute>
+      <TabularSection uuid="10000000-0000-0000-0000-000000000021">
+        <Properties><Name>Цены</Name></Properties>
+        <ChildObjects>
+          <Attribute uuid="10000000-0000-0000-0000-000000000022"><Properties><Name>Приоритет</Name><Type><v8:Type xmlns:v8="http://v8.1c.ru/8.1/data/core">xs:string</v8:Type></Type></Properties></Attribute>
+        </ChildObjects>
+      </TabularSection>
+    </ChildObjects>
+  </Catalog>
+</MetaDataObject>"#,
+    );
+    write(
+        "src/cf/CommonModules/Запросы.xml",
+        r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+  <CommonModule uuid="10000000-0000-0000-0000-000000000010"><Properties><Name>Запросы</Name><Server>true</Server></Properties></CommonModule>
+</MetaDataObject>"#,
+    );
+    write(
+        "src/cf/CommonModules/Запросы/Ext/Module.bsl",
+        r#"Функция Реквизит() Экспорт
+	Возврат "ВЫБРАТЬ Т.Артикул ИЗ Справочник.Товары КАК Т";
+КонецФункции
+
+Функция Колонка() Экспорт
+	Возврат "ВЫБРАТЬ Ц.Приоритет ИЗ Справочник.Товары.Цены КАК Ц";
+КонецФункции
+
+Функция Собранный(Источник) Экспорт
+	Возврат Новый Запрос("ВЫБРАТЬ * ИЗ " + Источник);
+КонецФункции
+"#,
+    );
+
+    let client = workspace_client(root).await;
+    wait_ready(&client).await;
+
+    for (id, reader) in [
+        ("attribute/Catalog/Товары/Артикул", Some("method/common/Запросы/Реквизит")),
+        ("tabular_section/Catalog/Товары/Цены", None),
+        ("ts_attr/Catalog/Товары/Цены/Приоритет", Some("method/common/Запросы/Колонка")),
+    ] {
+        let incoming = |edge_kind: &'static str| {
+            call_tool(
+                &client,
+                "graph",
+                json!({"action": "neighbors", "id": id, "dir": "in", "edge_kinds": [edge_kind]}),
+            )
+        };
+        let reads = incoming("query_ref").await;
+        assert_eq!(edge_endpoints(&reads), Vec::from_iter(reader), "{id}: {reads}");
+        assert_eq!(reads["freshness"]["completeness"]["status"], "partial", "{id}: {reads}");
+        assert_eq!(reason_codes(&reads), ["dynamic_query_text"], "{id}: {reads}");
+
+        let owner = incoming("contains").await;
+        assert_eq!(owner["freshness"]["completeness"]["status"], "complete", "{id}: {owner}");
+    }
+
+    client.cancel().await.ok();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn graph_completeness_gate_external_without_config_registers_query_ref() {
     let dir = stdx::test_temp::tempdir().expect("scratch workspace");
