@@ -54,25 +54,61 @@ pub(crate) fn lexical_hits_for_documents<'a>(
         .collect()
 }
 
-/// The words of lowercased `text` as the persisted FTS5 index (`unicode61`) splits it: runs of
-/// letters and digits. An underscore separates words there, so it does here.
+/// Split lowercased `text` into word runs of letters and digits (underscores separate words, as
+/// in SQLite FTS5 `unicode61`).
+// shortcut: approximates FTS5 `unicode61` with `char::is_alphanumeric` + `to_lowercase` without
+// diacritic folding or combining-mark tables; upgrade if Latin diacritics or NFD text need exact
+// overlay/FTS5 parity.
 fn words(text: &str) -> Vec<&str> {
     text.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).collect()
 }
 
-/// How many times `phrase` occurs in `haystack` as adjacent whole words.
+/// How many times `phrase` occurs in `haystack` as adjacent whole words (including overlaps),
+/// in O(haystack.len() + phrase.len()) time.
 fn phrase_occurrences(haystack: &[&str], phrase: &[&str]) -> usize {
-    if phrase.is_empty() {
+    match phrase {
+        [] => return 0,
+        [word] => return haystack.iter().filter(|&&w| w == *word).count(),
+        _ => {}
+    }
+    if haystack.len() < phrase.len() {
         return 0;
     }
-    haystack.windows(phrase.len()).filter(|window| *window == phrase).count()
+
+    let mut lps = vec![0usize; phrase.len()];
+    let mut matched = 0usize;
+    for i in 1..phrase.len() {
+        while matched > 0 && phrase[i] != phrase[matched] {
+            matched = lps[matched - 1];
+        }
+        if phrase[i] == phrase[matched] {
+            matched += 1;
+            lps[i] = matched;
+        }
+    }
+
+    let mut count = 0usize;
+    let mut j = 0usize;
+    for &word in haystack {
+        while j > 0 && word != phrase[j] {
+            j = lps[j - 1];
+        }
+        if word == phrase[j] {
+            j += 1;
+            if j == phrase.len() {
+                count += 1;
+                j = lps[j - 1];
+            }
+        }
+    }
+    count
 }
 
 /// Score a document held in memory.
 ///
-/// Matches whole words, exactly like the FTS5 index the same document sits in once it is
-/// persisted. Matching substrings instead would make a query's answer depend on whether the
-/// file was edited since the last full build.
+/// Matches whole words like the FTS5 index the same document sits in once it is persisted.
+/// Matching substrings instead would make a query's answer depend on whether the file was edited
+/// since the last full build.
 pub(crate) fn lexical_score(document: &IndexedDocument, query: &str) -> Option<f32> {
     let terms = query_terms(query);
     if terms.is_empty() {
@@ -448,5 +484,19 @@ mod tests {
             in_memory.sort();
             assert_eq!(in_memory, persisted, "query {query:?}");
         }
+    }
+
+    #[test]
+    fn phrase_occurrences_counts_overlaps_and_stays_linear() {
+        assert_eq!(super::phrase_occurrences(&["а", "а", "а"], &["а", "а"]), 2);
+        assert_eq!(super::phrase_occurrences(&["а", "б", "а", "б", "а"], &["а", "б", "а"]), 2);
+        assert_eq!(super::phrase_occurrences(&["а", "б"], &["а", "б", "в"]), 0);
+        assert_eq!(super::phrase_occurrences(&["а", "а"], &["а"]), 2);
+        assert_eq!(super::phrase_occurrences(&["а"], &[]), 0);
+
+        let haystack = vec!["0"; 16_384];
+        let mut phrase = vec!["0"; 8_193];
+        phrase[8_192] = "1";
+        assert_eq!(super::phrase_occurrences(&haystack, &phrase), 0);
     }
 }
