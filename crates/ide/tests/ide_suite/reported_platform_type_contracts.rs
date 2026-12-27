@@ -297,3 +297,18 @@ fn a_value_outside_the_family_of_the_parameter_is_still_reported() {
     let (db, file) = setup(source);
     assert_eq!(reports(&db, file, DiagnosticCode::TypeMismatch).len(), 2);
 }
+
+#[test]
+fn a_point_in_time_takes_a_reference_to_any_object() {
+    let source = r#"// Параметры:
+//  Документ - ДокументСсылка - документ, на который берётся момент времени.
+&НаСервере
+Процедура Проверить(Документ)
+    Момент = Новый МоментВремени(ТекущаяДата(), Документ);
+    Ошибочный = Новый МоментВремени(ТекущаяДата(), Новый Массив);
+КонецПроцедуры"#;
+    let (db, file) = setup(source);
+    let found = reports(&db, file, DiagnosticCode::TypeMismatch);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(source[..usize::from(found[0].range.start())].lines().count(), 6);
+}

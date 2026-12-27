@@ -106,7 +106,9 @@ pub fn is_assignable(db: &dyn TypeKernelDb, from: TypeId, to: TypeId) -> bool {
         return true;
     }
 
-    if matches!(to_kind, TypeKind::AnyRef) && is_any_ref_member(from_kind) {
+    if (matches!(to_kind, TypeKind::AnyRef) || is_infobase_object_ref(to_kind))
+        && (is_any_ref_member(from_kind) || is_infobase_object_ref(from_kind))
+    {
         return true;
     }
     if let TypeKind::AnyMetadataRef { mdo_type } = to_kind {
@@ -208,6 +210,18 @@ fn is_any_ref_member(kind: &TypeKind) -> bool {
         TypeKind::AnyRef => true,
         _ => false,
     }
+}
+
+/// The platform facts call a reference to any object `СсылкаНаОбъектИнформационнойБазы`: the
+/// second argument of `Новый МоментВремени`, the result of `ПредопределенноеЗначение`. It is
+/// `ЛюбаяСсылка` under another name.
+fn is_infobase_object_ref(kind: &TypeKind) -> bool {
+    matches!(kind, TypeKind::PlatformObject(facet)
+    if platform_name_eq_ci(
+        &facet.name,
+        "СсылкаНаОбъектИнформационнойБазы",
+        "ReferenceToObjectOfInformationBase",
+    ))
 }
 
 fn is_ref_kind(kind: &TypeKind) -> bool {
@@ -1369,6 +1383,18 @@ mod tests {
             !is_assignable(&db, form, db.platform_object("Структура".to_string())),
             "the bridge must not open unrelated platform objects"
         );
+    }
+
+    #[test]
+    fn a_reference_to_an_infobase_object_is_any_reference() {
+        use bsl_metadata::MdoType;
+        let db = InMemoryDb::new();
+        let any = db.platform_object("СсылкаНаОбъектИнформационнойБазы".to_string());
+        assert!(is_assignable(&db, db.any_metadata_ref(MdoType::Document), any));
+        assert!(is_assignable(&db, db.any_ref(), any));
+        assert!(is_assignable(&db, any, db.any_ref()));
+        assert!(!is_assignable(&db, any, db.any_metadata_ref(MdoType::Document)));
+        assert!(!is_assignable(&db, db.any_metadata_ref(MdoType::InformationRegister), any));
     }
 
     #[test]
