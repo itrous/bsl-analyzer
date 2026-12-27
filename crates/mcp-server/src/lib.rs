@@ -518,7 +518,7 @@ struct MetadataParams {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct LegacySearchQueryParams {
+struct CodeSearchParams {
     /// Free-text query.
     #[schemars(length(min = 1))]
     #[serde(deserialize_with = "deserialize_non_empty_string")]
@@ -529,6 +529,21 @@ struct LegacySearchQueryParams {
     /// together; over-budget results lose hits from the tail, and `search_code` first cuts long
     /// snippet lines where that keeps more hits; `budget_exhausted: true` marks both (default
     /// 6000).
+    max_output_tokens: Option<usize>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct LegacySearchQueryParams {
+    /// Free-text query.
+    #[schemars(length(min = 1))]
+    #[serde(deserialize_with = "deserialize_non_empty_string")]
+    query: String,
+    /// Cap on returned hits (default 10, max 50).
+    limit: Option<usize>,
+    /// Output budget in tokens (~4 chars each) for the text listing and the structured hits
+    /// together; over-budget results are truncated at a hit boundary with a note telling you to
+    /// raise `limit` or narrow the query, and `budget_exhausted: true` (default 6000).
     max_output_tokens: Option<usize>,
 }
 
@@ -564,7 +579,7 @@ struct ListPlatformParams {
 #[serde(tag = "action", rename_all = "snake_case")]
 #[schemars(transform = document_search_action)]
 enum WorkspaceSearchParams {
-    SearchCode(LegacySearchQueryParams),
+    SearchCode(CodeSearchParams),
     Status(LegacySearchStatusParams),
     ListPlatform(ListPlatformParams),
     FindDocs(DocsSearchParams),
@@ -618,7 +633,7 @@ fn document_search_action(schema: &mut schemars::Schema) {
 }
 
 enum SearchCommand {
-    SearchCode(LegacySearchQueryParams),
+    SearchCode(CodeSearchParams),
     Status,
     ListPlatform(ListPlatformParams),
     FindDocs { query: String, limit: Option<usize>, max_output_tokens: Option<usize> },
@@ -4592,6 +4607,15 @@ mod surface_guards {
             serde_json::json!(["10"])
         );
         assert_eq!(reference["$defs"]["SearchSchemaVersion"]["enum"], serde_json::json!(["6"]));
+        for profile in [McpProfile::Lite, McpProfile::Reference] {
+            let router = McpServer::profile_router(profile);
+            let input_schema =
+                serde_json::to_string(&router.map["search"].attr.input_schema).unwrap();
+            assert!(
+                !input_schema.contains("search_code"),
+                "{profile:?} search input_schema must not advertise search_code"
+            );
+        }
     }
 
     /// The values published for the not-ready envelope's `status` field, read from the node

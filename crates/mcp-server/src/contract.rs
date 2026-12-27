@@ -610,14 +610,21 @@ mod tests {
             let schema = output_schema(profile, "search").unwrap();
             let validator = jsonschema::validator_for(&schema).unwrap();
             if profile == McpProfile::Workspace {
+                assert!(
+                    schema.pointer("/$defs/CodeHitSchema/properties/snippet_truncated").is_some(),
+                    "CodeHitSchema must declare snippet_truncated"
+                );
                 let mut body = json!({
                     "action":"search_code", "schema_version":"10", "indexing":indexing,
-                    "hits":[{"symbol":"Тест", "source_span": {
+                    "hits":[{"symbol":"Тест", "snippet_truncated": true, "source_span": {
                         "byte_start":0, "byte_end":10, "parent_byte_start":0,
                         "parent_byte_end":20, "part_index":1, "part_count":2
                     }}], "shown":1, "total":1
                 });
                 assert!(validator.is_valid(&body));
+                body["hits"][0]["snippet_truncated"] = json!("false");
+                assert!(!validator.is_valid(&body));
+                body["hits"][0]["snippet_truncated"] = json!(true);
                 body["hits"][0]["source_span"]["part_index"] = json!(0);
                 assert!(!validator.is_valid(&body));
                 body["hits"][0]["source_span"]["part_index"] = json!(1);
@@ -1665,7 +1672,7 @@ mod tests {
                           }
                         ],
                         "name": "search",
-                        "output_schema_fingerprint": "blake3:35d095e293da5b7a45b460828d6cf973b4d1756654fce4aa9f6998e5046f991a",
+                        "output_schema_fingerprint": "blake3:b7cea36d1f3640975abd6e9589353465c8575de0a5f1e1ce975a01b847088d0b",
                         "output_schema_version": "11",
                         "params": [
                           {

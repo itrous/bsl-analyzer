@@ -182,6 +182,9 @@ struct CodeHitSchema {
     symbol: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     source_span: Option<SourceSpanSchema>,
+    /// At least one line of `snippet` was cut to a window so the hit fit `max_output_tokens`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    snippet_truncated: Option<bool>,
 }
 
 #[derive(JsonSchema, Serialize)]
