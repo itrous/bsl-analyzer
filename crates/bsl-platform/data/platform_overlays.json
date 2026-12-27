@@ -876,7 +876,7 @@
       "type": "HTTPConnection",
       "name": "Защищенное",
       "min_version": "8.0",
-      "evidence_source": "platform_data.json: HTTPConnection.Защищенное (property id 12490) is dated 8.0. The EDT model has the property only since the 8.3.26 archive, but marks it deprecated since 8.3.1.",
+      "evidence_source": "platform_data.json: HTTPConnection.Защищенное is dated 8.0. The EDT model has the property only since the 8.3.26 archive, but marks it deprecated since 8.3.1.",
       "rationale": "The built-in facts take the date from the archives, so they date the property 8.3.26, and PlatformMemberNewerThanMinVersion reports it in every project with an older minimum platform. A property deprecated in 8.3.1 cannot be new in 8.3.26, and no earlier archive holds it, so the extractor has nothing to date it by."
     }
   ],
