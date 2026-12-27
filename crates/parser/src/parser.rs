@@ -480,41 +480,6 @@ impl<'a> Parser<'a> {
         self.conditionals.get_or_init(|| torn_if::conditionals(|at| self.input.kind(at)))
     }
 
-    fn kind_at(&self, at: usize) -> Option<Sig> {
-        (at < self.end).then(|| self.input.kind(at)).flatten()
-    }
-
-    /// Whether preprocessor or extension directives stand here and at least one
-    /// compilation path through them can reach a token matching `is_part` (or
-    /// ends in an unclosed directive / EOF, given the benefit of the doubt).
-    pub(crate) fn directives_lead_to(&self, is_part: impl Fn(Sig) -> bool) -> bool {
-        let is_directive = matches!(
-            self.current(),
-            Some(
-                T![PreIf]
-                    | T![PreElsIf]
-                    | T![PreElse]
-                    | T![PreEndIf]
-                    | T![PreInsert]
-                    | T![PreEndInsert]
-                    | T![PreDelete]
-                    | T![PreEndDelete]
-                    | T![PreRegion]
-                    | T![PreEndRegion]
-            )
-        );
-        if !is_directive {
-            return false;
-        }
-        let mut walk = HeaderDirectiveWalk {
-            parser: self,
-            visited: std::collections::HashSet::new(),
-            is_part,
-        };
-        let mut reached_ends = Vec::new();
-        walk.walk(self.pos, self.open_inline_inserts, None, 0, &mut reached_ends)
-    }
-
     /// Whether the input holds whole constructs as the parser reads it — see
     /// [`torn_if::whole`].
     pub(crate) fn is_whole(&self) -> bool {
@@ -570,44 +535,6 @@ impl<'a> Parser<'a> {
         let index = self.open_torn_ifs.iter().position(|&(end, _, _)| end == self.pos)?;
         let (_, close, skip_leaves_unterminated) = self.open_torn_ifs.remove(index);
         Some((close, skip_leaves_unterminated))
-    }
-
-    /// Where a look-ahead resumes past the torn-group part starting `n`
-    /// tokens ahead, as an offset from here; `None` — no such part there.
-    ///
-    /// `pending` holds the branches the look-ahead itself entered: their ends
-    /// are parts just as the ends of the branches being read are.
-    pub(crate) fn torn_if_skip(
-        &self,
-        n: usize,
-        pending: &mut Vec<(usize, usize)>,
-    ) -> Option<usize> {
-        let at = self.pos + n;
-        match self.input.kind(at)? {
-            T![PreIf] => {
-                let group = self.conditional_at(at)?;
-                let resume = match group.active {
-                    Some((start, end)) => {
-                        pending.push((end, group.close));
-                        start
-                    }
-                    None => group.close + 1,
-                };
-                Some(resume - self.pos)
-            }
-            T![PreElsIf] | T![PreElse] | T![PreEndIf] => {
-                if let Some(index) = pending.iter().position(|&(end, _)| end == at) {
-                    let (_, close) = pending.remove(index);
-                    Some(close + 1 - self.pos)
-                } else {
-                    self.open_torn_ifs
-                        .iter()
-                        .find(|&&(end, _, _)| end == at)
-                        .map(|&(_, close, _)| close + 1 - self.pos)
-                }
-            }
-            _ => None,
-        }
     }
 
     /// Skips a contiguous run of inline preprocessor/extension directives
@@ -1376,115 +1303,6 @@ impl<'a> Parser<'a> {
             POSITION_HISTORY_SIZE,
             unique_positions.len()
         );
-    }
-}
-
-struct HeaderDirectiveWalk<'p, 'a, F> {
-    parser: &'p Parser<'a>,
-    visited: std::collections::HashSet<(usize, u32)>,
-    is_part: F,
-}
-
-impl<F: Fn(Sig) -> bool> HeaderDirectiveWalk<'_, '_, F> {
-    fn walk(
-        &mut self,
-        mut at: usize,
-        mut open: u32,
-        stop_at: Option<usize>,
-        depth: u32,
-        reached_ends: &mut Vec<u32>,
-    ) -> bool {
-        const MAX_DIRECTIVE_VISITS: usize = 4096;
-        loop {
-            if stop_at == Some(at) {
-                if !reached_ends.contains(&open) {
-                    reached_ends.push(open);
-                }
-                return false;
-            }
-            if !self.visited.insert((at, open)) {
-                return false;
-            }
-            if self.visited.len() > MAX_DIRECTIVE_VISITS {
-                return true;
-            }
-            match self.parser.kind_at(at) {
-                Some(T![PreRegion]) => {
-                    at += 1;
-                    if self.parser.kind_at(at) == Some(T![Ident])
-                        && !self.parser.input.a_line_break_precedes(at)
-                    {
-                        at += 1;
-                    }
-                }
-                Some(T![PreEndRegion]) => {
-                    at += 1;
-                }
-                Some(T![PreInsert]) => {
-                    open += 1;
-                    at += 1;
-                }
-                Some(T![PreEndInsert]) => {
-                    if open > 0 {
-                        open -= 1;
-                        at += 1;
-                    } else {
-                        return true;
-                    }
-                }
-                Some(T![PreDelete]) => loop {
-                    at += 1;
-                    match self.parser.kind_at(at) {
-                        Some(T![PreEndDelete]) => {
-                            at += 1;
-                            break;
-                        }
-                        Some(_) => {}
-                        None => return true,
-                    }
-                },
-                Some(T![PreEndDelete]) => return true,
-                Some(T![PreIf]) => {
-                    let Some(group) = self.parser.conditional_at(at) else {
-                        return true;
-                    };
-                    if depth >= MAX_NESTING_DEPTH {
-                        return true;
-                    }
-                    let mut exit_opens = Vec::new();
-                    let branches = self.parser.conditionals().branches_of(group);
-                    for &(start, end) in branches {
-                        if self.walk(start, open, Some(end), depth + 1, &mut exit_opens) {
-                            return true;
-                        }
-                    }
-                    if !group.has_else && !exit_opens.contains(&open) {
-                        exit_opens.push(open);
-                    }
-                    let Some(last_open) = exit_opens.pop() else {
-                        return false;
-                    };
-                    for next_open in exit_opens {
-                        if self.walk(group.close + 1, next_open, stop_at, depth, reached_ends) {
-                            return true;
-                        }
-                    }
-                    at = group.close + 1;
-                    open = last_open;
-                }
-                Some(T![PreElsIf] | T![PreElse] | T![PreEndIf]) => {
-                    if let Some(&(_, close, _)) =
-                        self.parser.open_torn_ifs.iter().find(|&&(end, _, _)| end == at)
-                    {
-                        at = close + 1;
-                    } else {
-                        return true;
-                    }
-                }
-                Some(kind) => return (self.is_part)(kind),
-                None => return true,
-            }
-        }
     }
 }
 
