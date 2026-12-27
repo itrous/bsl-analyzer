@@ -2,7 +2,7 @@ use smol_str::SmolStr;
 use stdx::case::CaseExt;
 use text_size::{TextRange, TextSize};
 
-use crate::attribute_read::AttributeRead;
+use crate::attribute_read::{resolve_column_attribute, AttributeRead};
 use crate::diagnostics::SdblDiagnostic;
 use crate::types::{MdoRef, SdblType};
 use bsl_metadata::MdoType;
@@ -425,7 +425,7 @@ fn collect_expr_objects(expr: &ExprHir, out: &mut Vec<(MdoType, String)>) {
 
 /// Search every field bucket of a resolved table (a register keeps dimensions,
 /// resources, and attributes separate from `fields`).
-fn find_attr_field<'a>(table: &'a ResolvedTable, col: &str) -> Option<&'a FieldDef> {
+pub(crate) fn find_attr_field<'a>(table: &'a ResolvedTable, col: &str) -> Option<&'a FieldDef> {
     let in_bucket = |bucket: &'a [FieldDef]| bucket.iter().find(|f| f.matches_name(col));
     match table {
         ResolvedTable::Metadata { fields, .. } | ResolvedTable::TempTable { fields, .. } => {
@@ -436,59 +436,6 @@ fn find_attr_field<'a>(table: &'a ResolvedTable, col: &str) -> Option<&'a FieldD
                 .or_else(|| in_bucket(dimensions))
                 .or_else(|| in_bucket(resources))
                 .or_else(|| in_bucket(attributes))
-        }
-    }
-}
-
-/// The declared attribute behind a resolved field, or `None` for temp tables (no
-/// metadata object) and standard fields. A virtual-table field names the declared
-/// member it is derived from.
-fn attribute_of(table: &ResolvedTable, field: &FieldDef) -> Option<AttributeRead> {
-    if field.is_standard {
-        return None;
-    }
-    let (mdo_type, name, section_name) = match table {
-        ResolvedTable::Metadata { mdo_type, name, tabular_section, .. } => {
-            (*mdo_type, name, tabular_section.clone())
-        }
-        ResolvedTable::Register { mdo_type, name, .. } => (*mdo_type, name, None),
-        ResolvedTable::TempTable { .. } => return None,
-    };
-    Some(AttributeRead {
-        mdo_type,
-        object_name: name.clone(),
-        section_name,
-        attr_name: field.source.clone().unwrap_or_else(|| field.name.clone()),
-    })
-}
-
-/// Resolve a column reference to a metadata attribute, first hop only. Qualified
-/// `alias.field` binds via the alias; unqualified `field` binds only when exactly
-/// one table in scope has it (ambiguity → `None`).
-fn resolve_column_attribute(
-    parts: &[Name],
-    by_alias: &std::collections::HashMap<String, &ResolvedTable>,
-    resolved: &[&ResolvedTable],
-) -> Option<AttributeRead> {
-    match parts {
-        [] => None,
-        [field] => {
-            let mut hit: Option<(&ResolvedTable, &FieldDef)> = None;
-            for table in resolved {
-                if let Some(f) = find_attr_field(table, field.as_str()) {
-                    if hit.is_some() {
-                        return None; // ambiguous across tables
-                    }
-                    hit = Some((table, f));
-                }
-            }
-            let (table, f) = hit?;
-            attribute_of(table, f)
-        }
-        [alias, field, ..] => {
-            let table = by_alias.get(&alias.as_str().fold_lower())?;
-            let f = find_attr_field(table, field.as_str())?;
-            attribute_of(table, f)
         }
     }
 }
