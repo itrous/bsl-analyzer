@@ -45,23 +45,25 @@ impl DeadExprFilter {
 /// Collect all `Expr::Path` root receivers of `Expr::Field` expressions inside `owner`
 /// (a method or module code) that are shadowed by a parameter, local variable, or
 /// `#Если`-compatible module `Перем` in their active compilation environment.
-/// Computed once per body so callers (highlighting, references) stay O(1) per token.
+/// Operates on a single lowered `Body` plus top-level [`crate::ModuleItemScopes`] so
+/// callers never have to lower every method in the file.
 pub fn shadowed_field_bases(
-    module_bodies: &ModuleBodies,
+    body: &Body,
+    module_item_scopes: &crate::ModuleItemScopes,
     item_tree: &ItemTree,
     owner: Option<MethodKey>,
     module_metadata: Option<&crate::ModuleMetadata>,
 ) -> FxHashSet<ExprId> {
     use cfg_types::IdConversion;
-    let (body, method_env) = match owner {
-        Some(local_id) => match module_bodies.body(local_id) {
-            Some(body) => (body, module_bodies.method_env_scope(local_id)),
-            None => return FxHashSet::default(),
-        },
-        None => match module_bodies.module_code_result() {
-            Some(result) => (result.body(), crate::common_module_ref::EnvScope::all()),
-            None => return FxHashSet::default(),
-        },
+    let method_env = match owner {
+        Some(local_id) => item_tree
+            .method(local_id)
+            .map(|m| {
+                module_item_scopes
+                    .method_env_scope(crate::MethodOffset::new(m.source_range().start()))
+            })
+            .unwrap_or_else(crate::common_module_ref::EnvScope::all),
+        None => crate::common_module_ref::EnvScope::all(),
     };
     let mut reads = Vec::new();
     for (_, expr) in body.exprs_iter() {
@@ -91,7 +93,7 @@ pub fn shadowed_field_bases(
             })
         });
     let (module_member_scopes, form_member_scopes) =
-        merge_implicit_member_shadows(module_bodies.module_var_scopes(), module_metadata);
+        merge_implicit_member_shadows(&module_item_scopes.var_scopes, module_metadata);
     let member_scopes = match &form_member_scopes {
         Some(form_scopes) if !no_context => form_scopes,
         _ => module_member_scopes.as_ref(),

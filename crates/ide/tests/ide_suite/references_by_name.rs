@@ -505,6 +505,92 @@ fn folding_a_file_moves_the_module_bodies_counter_the_lazy_walk_reads() {
     assert_eq!(folds, 1, "the fold of one file runs `module_bodies_query` once");
 }
 
+#[test]
+fn unshadowed_common_module_references_skip_method_inference_and_respect_shadowing() {
+    const MIXED_CLIENT: &str = "\
+Процедура Прямой() Экспорт
+    Продажи.Расчёт();
+    Продажи.Расчёт();
+КонецПроцедуры
+
+Процедура СПараметром(Продажи)
+    Продажи.Расчёт();
+КонецПроцедуры
+
+Процедура СЛокальной()
+    Перем Продажи;
+    Продажи.Расчёт();
+КонецПроцедуры
+
+Процедура СПрисваиванием()
+    Продажи = Новый Структура;
+    Продажи.Расчёт();
+КонецПроцедуры
+
+Процедура ВМертвойВетке()
+    #Если Сервер И НЕ Сервер Тогда
+        Продажи.Расчёт();
+    #КонецЕсли
+КонецПроцедуры
+";
+    let (db, files) = db_into(
+        RootDatabaseImpl::new_with_salsa_events(),
+        &[
+            ("/ws/src/cf/CommonModules/Продажи/Ext/Module.bsl", SALES),
+            ("/ws/src/cf/CommonModules/Клиент/Ext/Module.bsl", CLIENT),
+            ("/ws/src/cf/CommonModules/Смешанный/Ext/Module.bsl", MIXED_CLIENT),
+        ],
+    );
+    assert!(db.salsa_events_reset(), "the stand database must count salsa events");
+
+    let unshadowed = find_references_by_name(
+        &db,
+        &ReferencesRequest {
+            area: ReferenceArea { files: Some([files[1]].into_iter().collect()) },
+            ..request(ReferenceAnchor::Name("Продажи.Расчёт".into()))
+        },
+        &[],
+    );
+    assert_eq!(unshadowed.outcome, ReferencesOutcome::Resolved);
+    assert_eq!(unshadowed.hits.len(), 1);
+    assert_eq!(
+        db.salsa_family_churn("infer_method_query"),
+        Some((0, 0)),
+        "unshadowed common-module call must not trigger method type inference"
+    );
+    assert_eq!(
+        db.salsa_family_churn("module_bodies_query"),
+        Some((0, 0)),
+        "unshadowed common-module call must not fold whole-file module_bodies"
+    );
+
+    let mixed = find_references_by_name(
+        &db,
+        &ReferencesRequest {
+            area: ReferenceArea { files: Some([files[2]].into_iter().collect()) },
+            ..request(ReferenceAnchor::Name("Продажи.Расчёт".into()))
+        },
+        &[],
+    );
+    assert_eq!(mixed.outcome, ReferencesOutcome::Resolved);
+    assert_eq!(
+        mixed.hits.len(),
+        2,
+        "only the two unshadowed calls in Прямой match; shadowed and dead-branch calls must not: {:?}",
+        mixed.hits
+    );
+    assert_eq!(
+        db.salsa_family_churn("module_bodies_query"),
+        Some((0, 0)),
+        "shadowing check must stay per-method and never fold module_bodies"
+    );
+    let (inferred_after_mixed, _) = db.salsa_family_churn("infer_method_query").unwrap();
+    assert!(
+        inferred_after_mixed > 0,
+        "positive control: shadowed receivers fall back to `infer_method_query` (counter is live)"
+    );
+}
+
 /// A reference standing in a module's own code, outside every method, is found as one
 /// standing in a method body is: the module code is the first body a token resolves in,
 /// so an answer that read only method bodies would lose exactly these.

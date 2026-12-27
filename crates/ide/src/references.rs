@@ -84,6 +84,26 @@ pub(crate) fn find_references_in_file<DB: RootDatabase>(
     file_id: FileId,
     target_symbol: &SemanticSymbol,
 ) -> Vec<Location> {
+    let mut references = Vec::new();
+    for_each_reference_token_in_file(db, file_id, target_symbol, |token| {
+        references.push(Location { file_id, range: token.text_range() });
+    });
+
+    tracing::debug!(
+        count = references.len(),
+        target_name = %target_symbol.name.as_str(),
+        "Found references"
+    );
+
+    references
+}
+
+fn for_each_reference_token_in_file<DB: RootDatabase>(
+    db: &DB,
+    file_id: FileId,
+    target_symbol: &SemanticSymbol,
+    mut on_match: impl FnMut(syntax::SyntaxToken),
+) {
     let _span = tracing::debug_span!("find_references_in_file", ?file_id).entered();
 
     // Popular names (standard event handlers) yield hundreds of candidate
@@ -92,14 +112,15 @@ pub(crate) fn find_references_in_file<DB: RootDatabase>(
     let occurrences = db.file_name_offsets_ref(file_id);
     let offsets = occurrences.offsets(&target_symbol.name);
     if offsets.is_empty() {
-        return Vec::new();
+        return;
     }
 
     let parse = db.parse(file_id);
     let root = parse.syntax_node();
-    let sema = Semantics::new(db);
-
-    let mut references = Vec::new();
+    // Share one FileSymbolCtx across every occurrence in the file so per-file
+    // caches (`method_ranges`, `narrow_cache`, `shadowed_field_bases`, etc.)
+    // are computed once instead of rebuilt per token.
+    let ctx = hir::FileSymbolCtx::new(db, file_id).without_binding_types();
 
     for &offset in offsets {
         let Some(token) = root.token_at_offset(TextSize::from(offset)).right_biased() else {
@@ -112,23 +133,14 @@ pub(crate) fn find_references_in_file<DB: RootDatabase>(
             continue;
         }
 
-        let Some(candidate_symbol) = sema.symbol_for_token(file_id, &token) else {
+        let Some(candidate_symbol) = ctx.symbol_for_token(&token) else {
             continue;
         };
 
         if candidate_symbol.key == target_symbol.key {
-            let range = token.text_range();
-            references.push(Location { file_id, range });
+            on_match(token);
         }
     }
-
-    tracing::debug!(
-        count = references.len(),
-        target_name = %target_symbol.name.as_str(),
-        "Found references"
-    );
-
-    references
 }
 
 // --- reference search by name -----------------------------------------------------------
@@ -976,29 +988,20 @@ pub fn walk_reference_file(
     symbol: &SemanticSymbol,
     req: &ReferencesRequest,
 ) -> Vec<ReferenceHit> {
-    let locations = find_references_in_file(db, file_id, symbol);
-    if locations.is_empty() {
-        return Vec::new();
-    }
-    let parse = db.parse(file_id);
-    let root = parse.syntax_node();
     let mut hits = Vec::new();
-    for location in locations {
-        let Some(token) = root.token_at_offset(location.range.start()).right_biased() else {
-            continue;
-        };
+    for_each_reference_token_in_file(db, file_id, symbol, |token| {
         let kind = classify_reference_token(&token);
         if let Some(wanted) = &req.kinds {
             if !wanted.contains(&kind) {
-                continue;
+                return;
             }
         }
         if !req.include_declaration && kind == ReferenceKind::Declaration {
-            continue;
+            return;
         }
         let enclosing_range = enclosing_method_range(&token);
-        hits.push(ReferenceHit { file_id, range: location.range, enclosing_range, kind });
-    }
+        hits.push(ReferenceHit { file_id, range: token.text_range(), enclosing_range, kind });
+    });
     hits
 }
 
