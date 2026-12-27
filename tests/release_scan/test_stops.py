@@ -732,6 +732,22 @@ class ExtraRows(unittest.TestCase):
         a = Answer("live" if seen else stand, unit, args, {"kind": "ok", "text": text or json.dumps(data, ensure_ascii=False), "sc": data, "ms": 1}, list(seen))
         return rows.wrong(a, rows.worlds()[stand], self.RULES)
 
+    def test_method_of_an_extension(self):
+        """Метод расширения назван без расширения (0.4.10) и с ним: верны оба имени. Чужое расширение, чужой модуль, метод самой конфигурации под именем расширения и два имени в одном ответе - сбой."""
+        asked, base, own, new = "method/common/Цены/Курс", "method/common/Цены/Пересчитать", "method/common/др_Цены/др_Скидка", "method/ext/Доработки/common/др_Цены/др_Скидка"
+
+        def bad(*ends: str, nodes: tuple = ()) -> bool:
+            edges = [{"from": n, "kind": "call", "provenance": "resolved"} for n in ends]
+            shown = [{"id": n, "kind": "method", "name": n.split("/")[-1]} for n in nodes or ends]
+            said = self.wrong("graph callers", {"id": asked}, {"result": {"root": {"id": asked}, "nodes": shown, "edges": edges, "returned": len(shown), "total": len(shown)}}, stand="ext")
+            return any(re.search("в проекте нет|нет связи|и без него", s) for s in said)
+
+        self.assertEqual([bad(base, own), bad(base, new)], [False, False])
+        self.assertEqual([bad(base), bad(base, new.replace("Доработки", "Чужое")), bad("method/ext/Доработки/common/Цены/Пересчитать", new), bad(base, own, nodes=(base, new))], [True] * 4)
+        found = lambda node: self.wrong("symbol_info", {"symbol": "др_Цены.др_Скидка"}, {"symbol": "др_Цены.др_Скидка", "graph_id": node}, stand="ext")  # noqa: E731
+        alien = ("method/ext/Доработки/common/Цены/Курс", "method/ext/Доработки/common/Цены/др_Скидка", "method/ext/Цены/common/др_Цены/др_Скидка")
+        self.assertEqual([any(i in s for s in found(i)) for i in (own, new, *alien)], [False, False, True, True, True])
+
     def damaged(self, x: Any, at: str = "") -> Any:
         """(где, что испорчено, испорченная копия) для каждого поля и каждого списка ответа."""
         def alien(r: list) -> list:

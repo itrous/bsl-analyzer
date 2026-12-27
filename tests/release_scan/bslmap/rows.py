@@ -75,6 +75,7 @@ HEADS = {"Реквизиты", "Измерения", "Ресурсы", "Знач
 ENGLISH = {"Number": "Число", "String": "Строка", "Boolean": YES, "Date": "ДатаВремя", "DateTime": "ДатаВремя", "ValueTable": "ТаблицаЗначений", **{e: k.ru for k in m.KINDS.values() for e in (k.en, k.en + "Ref")}}
 UNMARKED = {"HTTPService", "WebService", "IntegrationService", "ScheduledJob", "EventSubscription", "DefinedType", "Role", "ExternalDataSource", "CommonForm", "CommonTemplate", "DocumentJournal", "SessionParameter", "CommandGroup", "CommonAttribute",
             "FilterCriterion", "SettingsStorage", "StyleItem", "Style", "Language", "XDTOPackage", "WSReference", "FunctionalOptionsParameter", "DocumentNumerator", "Sequence", "Bot"}  # заимствован ли такой объект, программа не знает и пишет Unknown
+OWNED = re.compile(r"\b((?:module|method)/)ext/([^/\s\"\\]+)/([^\s\"\\`,)]+)")  # узел расширения после 0.4.10: method/ext/<расширение>/common/…
 PART = re.compile(r" \(часть \d+\)$")  # длинный метод разбит при индексации, об этом говорит search.long_method
 
 
@@ -195,6 +196,21 @@ class World:
         self.ids.add(node)
         self.facts.setdefault(node, []).append(facts)
 
+    def flat(self, o: Any) -> Any:
+        """Тот же ответ, но узлы расширения названы как в 0.4.10: method/common/…, а не method/ext/<расширение>/common/…. Если в этом расширении такого узла нет, имя остаётся как есть."""
+        text = o if isinstance(o, str) else json.dumps(o, ensure_ascii=False)
+        text = OWNED.sub(lambda x: x[1] + x[3] if x[2] in self.homes(x[1] + x[3]) else x[0], text)
+        return text if isinstance(o, str) else json.loads(text)
+
+    def homes(self, node: str) -> set[str]:
+        """Где описан узел: имена расширений, а у самой конфигурации пустая строка."""
+        return {f["root_id"].split("/")[-1] for f in self.facts.get(node, [])}
+
+    def torn_names(self, text: str) -> list[str]:
+        """Узел расширения назван в одном ответе и с расширением, и без него: для клиента это два разных узла."""
+        old = {x[1] + x[3] for x in OWNED.finditer(text) if self.homes(x[1] + x[3]) == {x[2]}}
+        return [f"узел {i} назван и с расширением, и без него" for i in sorted(old) if re.search(re.escape(i) + r"(?!\w)", text)]
+
     def link(self, kind: str, a: str, b: str, provenance: str = "resolved", sure: bool = True) -> None:
         self.links[kind, a, b] = (provenance, sure)
 
@@ -221,7 +237,7 @@ class World:
         self.links = {(k, a, b): v for (k, a, b), v in self.links.items() if {a, b} <= self.ids}
         # Узлы, которые в графе есть наверняка. Остальных в нём нет, или они названы по файлу
         sure = {i for (_, *ends), (_, must) in self.links.items() if must for i in ends} | {i for key, own in self.owners.items() for i in ["module/" + own, *(method(own, x["name"]) for x in self.methods[key])]}
-        self.sorts = {"/".join(i.split("/")[:2]) for i in self.ids} | {f"{p}/{k}" for p in ("module", "method") for k in MODULES.values()}
+        self.sorts = {"/".join(i.split("/")[:2]) for i in self.ids} | {f"{p}/{k}" for p in ("module", "method") for k in (*MODULES.values(), "ext")}
         # shortcut: исключения для узлов, которых 0.4.10 не строит в графе (Report, Sequence, mdo/CommonModule, модули вне форм/команд/сервисов/ботов); сужать по мере расширения графа
         self.drawn = {i for i in sure if "1251" not in i and not re.match(r"\w+/(Report|Sequence)/|mdo/CommonModule/|(module|method)/(file/(?!.*/(Forms|Commands|Common(Forms|Commands)|\w+Services|Bots)/)|\w+/(DocumentJournal|SettingsStorage|FilterCriterion|Sequence)/)", i)}
 
@@ -1399,6 +1415,10 @@ def wrong(a: Answer, w: World, rules: set[str] = frozenset()) -> list[str]:  # t
     if a.soft in ("not_found", "ambiguous") and "candidates" not in a.data and "lookup" not in a.data:
         return same("отказ", {**a.data, **a.result}, {k: a.args.get(k) for k in ("id", "symbol", "query")})
     out = []
+    if len(w.roots) > 1:
+        out += w.torn_names(a.full())
+        a = copy.copy(a)
+        a.args, a.text, a.sc = map(w.flat, (a.args, a.text, a.sc))
     if a.text.lstrip()[:1] != "{":  # на месте пустого значения в строке остаётся лишний пробел: «- Имя  [ObjectBelonging=Adopted]»
         a = copy.copy(a)
         a.text = re.sub(r"(?m)(?<=[^\s-]) +$|(?<=\S) +(?= )", "", a.text)
