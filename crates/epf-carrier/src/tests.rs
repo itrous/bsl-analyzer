@@ -59,7 +59,7 @@ fn keeps_original_utf16_positions_with_bom_crlf_and_emoji() {
     let request = request(source);
     let admitted = admit(&request).unwrap();
     let emoji = source.find('😀').unwrap();
-    assert_eq!(admitted.position(3), Some(SourcePosition { line: 1, column: 2 }));
+    assert_eq!(admitted.position(3), Some(SourcePosition { line: 1, column: 1 }));
     assert_eq!(admitted.position(emoji), Some(SourcePosition { line: 2, column: 10 }));
     assert_eq!(admitted.position(emoji + 4), Some(SourcePosition { line: 2, column: 12 }));
     assert_eq!(admitted.position(emoji + 1), None);

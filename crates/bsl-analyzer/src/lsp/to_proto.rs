@@ -20,8 +20,8 @@ pub fn range_with_encoding(
     encoding: PositionEncoding,
 ) -> Option<Range> {
     if encoding == PositionEncoding::Utf8 {
-        let start = position(line_index, range.start())?;
-        let end = position(line_index, range.end())?;
+        let start = position_utf8(line_index, text, range.start())?;
+        let end = position_utf8(line_index, text, range.end())?;
         return Some(Range { start, end });
     }
 
@@ -30,9 +30,10 @@ pub fn range_with_encoding(
     Some(Range { start, end })
 }
 
-pub fn position(line_index: &LineIndex, offset: TextSize) -> Option<Position> {
+pub fn position_utf8(line_index: &LineIndex, text: &str, offset: TextSize) -> Option<Position> {
     let line_col = line_index.try_line_col(offset)?;
-    Some(Position { line: line_col.line, character: line_col.col })
+    let utf8_col = LineIndex::utf8_col(text, line_col.line, line_col.col);
+    Some(Position { line: line_col.line, character: utf8_col })
 }
 
 pub fn position_utf16(line_index: &LineIndex, text: &str, offset: TextSize) -> Option<Position> {
@@ -516,7 +517,7 @@ fn position_for_encoding(
     encoding: PositionEncoding,
 ) -> Option<Position> {
     match encoding {
-        PositionEncoding::Utf8 => position(line_index, offset),
+        PositionEncoding::Utf8 => position_utf8(line_index, text, offset),
         PositionEncoding::Utf16 => position_utf16(line_index, text, offset),
     }
 }

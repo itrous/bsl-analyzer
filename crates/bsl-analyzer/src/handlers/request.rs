@@ -2954,6 +2954,18 @@ mod tests {
         let mut state = create_test_state();
         state.init_empty_source_root();
         open_source(&mut state, &uri, source);
+        // Closed, so read as dumped to disk: a byte order mark before the first letter, which
+        // takes no column.
+        let marked_path = temp.path().join("CommonModules/Помеченный/Ext/Module.bsl");
+        let marked_uri = lsp_types::Url::from_file_path(&marked_path).expect("source URI");
+        let marked_source = "\u{feff}Справочники.Справочник1.НайтиПоКоду(\"y\");\n";
+        std::fs::create_dir_all(marked_path.parent().unwrap()).expect("module directory");
+        std::fs::write(&marked_path, marked_source).expect("marked module");
+        state
+            .vfs
+            .write()
+            .set_file_contents(VfsPath::new(marked_path), Some(Arc::from(marked_source)));
+        state.process_changes(false);
 
         let xml_id = state.vfs.write().alloc_file_id(VfsPath::new(xml_path.clone()));
         {
@@ -3005,6 +3017,17 @@ mod tests {
         assert!(locations
             .iter()
             .any(|location| location.uri == uri && location.range.start.character == character));
+        let marked_start = |locations: &[lsp_types::Location]| {
+            locations
+                .iter()
+                .find(|location| location.uri == marked_uri)
+                .map(|location| location.range.start)
+        };
+        let before_name = "Справочники.";
+        assert_eq!(
+            marked_start(&locations),
+            Some(Position::new(0, before_name.encode_utf16().count() as u32)),
+        );
         ctx.position_encoding = crate::lsp::PositionEncoding::Utf8;
         let utf8 = handle_find_references(
             &ctx,
@@ -3024,8 +3047,9 @@ mod tests {
             .iter()
             .any(|location| location.uri == uri
                 && location.range.start.character == byte_offset as u32));
+        assert_eq!(marked_start(&utf8), Some(Position::new(0, before_name.len() as u32)));
         assert!(
-            utf8.iter().all(|location| location.uri == uri),
+            utf8.iter().all(|location| location.uri == uri || location.uri == marked_uri),
             "includeDeclaration=false excludes the XML declaration"
         );
     }

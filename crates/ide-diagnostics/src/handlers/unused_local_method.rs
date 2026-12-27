@@ -1384,6 +1384,44 @@ mod tests {
     }
 
     #[test]
+    fn both_handlers_of_an_extended_form_command_are_used() {
+        let form = bsl_metadata::xml_parser::parse_form_xml(
+            r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.17">
+    <Commands>
+        <Command name="Печать" id="1">
+            <Action callType="Before">др_ПечатьПеред</Action>
+            <Action callType="After">др_ПечатьПосле</Action>
+        </Command>
+    </Commands>
+</Form>"#,
+        )
+        .unwrap();
+        let metadata = hir::ModuleMetadata {
+            module_type: bsl_metadata::ModuleType::FormModule,
+            execution_context: None,
+            common_module: None,
+            mdo: None,
+            register: None,
+            command: None,
+            form: Some(std::sync::Arc::new(form)),
+            http_service: None,
+            web_service: None,
+            integration_service: None,
+        };
+        let code = "&НаКлиенте\nПроцедура др_ПечатьПеред(Команда)\nКонецПроцедуры\n\n\
+&НаКлиенте\nПроцедура др_ПечатьПосле(Команда)\nКонецПроцедуры\n\n\
+&НаКлиенте\nПроцедура Лишняя()\nКонецПроцедуры\n";
+        let flagged: Vec<_> =
+            crate::test_utils::check_metadata_diagnostic(metadata, code, |_metadata, ctx| {
+                super::check(ctx)
+            })
+            .into_iter()
+            .map(|d| d.message)
+            .collect();
+        assert_eq!(flagged, ["Неиспользуемый локальный метод \"Лишняя\""]);
+    }
+
+    #[test]
     fn test_name_literal_does_not_exempt_outside_form_module() {
         let code = r#"
 Процедура Настроить() Экспорт

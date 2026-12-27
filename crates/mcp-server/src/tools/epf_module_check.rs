@@ -245,11 +245,7 @@ fn original_position(
     position: onec_client::EpfModulePosition,
 ) -> Option<epf_carrier::SourcePosition> {
     let line = position.line.checked_sub(1)?;
-    let mut column = position.column.checked_sub(1)?;
-    // The carrier's leading signature is encoding metadata; an original BOM belongs to its source coordinates.
-    if line == 0 && module.source().starts_with('\u{feff}') {
-        column = column.checked_add(1)?;
-    }
+    let column = position.column.checked_sub(1)?;
     let index = line_index::LineIndex::new(module.source());
     let byte_column = index.utf16_col_to_byte_col(module.source(), line, column)?;
     if index.utf16_col(module.source(), line, byte_column) != column {
