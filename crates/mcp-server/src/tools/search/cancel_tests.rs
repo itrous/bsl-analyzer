@@ -96,6 +96,7 @@ fn actions() -> Vec<(&'static str, SearchCall)> {
                     10,
                     usize::MAX,
                     super::WorkspaceFacts::default(),
+                    None,
                 )
             }),
         ),

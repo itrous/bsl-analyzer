@@ -8,6 +8,7 @@ mod inline_extension_directives;
 mod integration_tests;
 mod line_sensitivity;
 mod line_tokens;
+mod missing_names;
 mod parse_stability;
 mod recovery_boundaries;
 mod reparse;

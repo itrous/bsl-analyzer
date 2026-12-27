@@ -686,7 +686,10 @@ JSON-экранирование, модель, dimensions и provider routing. �
 
 ## Совместимость indexing
 
-Текущий machine contract — `3.12`: в находку `search_code` добавлено поле
+Текущий machine contract — `3.13`: для терминальных отказов `search_code` добавлены
+коды ошибок `data.reasonCode` (`native_failure`, `cache_unavailable`) и `unreadable_files`
+с первого запуска;
+в `3.12` в находку `search_code` добавлено поле
 `snippet_truncated`;
 в `3.11` добавлен флаг `analyze --only-externals`;
 в `3.10` добавлен повторяемый флаг `analyze --target <PATH>`;
