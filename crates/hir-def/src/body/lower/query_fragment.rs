@@ -253,7 +253,8 @@ fn completion_after(
     {
         return None;
     }
-    if node.kind() == SyntaxKind::IF_STMT && node.text_range().start() < after {
+    if node.kind() == SyntaxKind::IF_STMT && node.text_range().start() < after && !inside_loop(node)
+    {
         // A literal inside one branch cannot be completed by an alternative branch.
         return branch_containing(node, after)
             .and_then(|branch| completion_after(&branch, after, holders));
@@ -313,7 +314,7 @@ fn is_continued_after(node: &SyntaxNode, after: TextSize, holders: &[String]) ->
         return branch_containing(node, after)
             .is_some_and(|branch| is_continued_after(&branch, after, holders));
     }
-    let is_held = |operand: &SyntaxNode| holders.contains(&normalized(operand));
+    let is_held = |operand: &SyntaxNode| carries_holder(operand, holders);
     if node.text_range().start() >= after {
         if is_concatenation(node) {
             let mut operands = Vec::new();
@@ -342,6 +343,17 @@ fn is_continued_after(node: &SyntaxNode, after: TextSize, holders: &[String]) ->
     active_children(node).any(|child| is_continued_after(&child, after, holders))
 }
 
+fn carries_holder(expr: &SyntaxNode, holders: &[String]) -> bool {
+    let expr = unwrap_down(expr);
+    if holders.contains(&normalized(&expr)) {
+        return true;
+    }
+    if expr.kind() == SyntaxKind::TERNARY_EXPR {
+        return active_children(&expr).skip(1).any(|branch| carries_holder(&branch, holders));
+    }
+    false
+}
+
 fn inside_loop(node: &SyntaxNode) -> bool {
     node.ancestors().any(|ancestor| {
         matches!(
@@ -363,6 +375,7 @@ fn is_holder_or_owner(node: &SyntaxNode, holders: &[String]) -> bool {
 fn reads_holder(node: &SyntaxNode, holders: &[String]) -> bool {
     let can_be_holder =
         matches!(node.kind(), SyntaxKind::IDENT | SyntaxKind::FIELD_EXPR | SyntaxKind::INDEX_EXPR)
+            || (node.kind() == SyntaxKind::CALL_EXPR && holders.iter().any(|h| h.contains('(')))
             || (node.kind() == SyntaxKind::EXPR && active_children(node).next().is_none());
     (can_be_holder && is_holder_or_owner(node, holders))
         || active_children(node).any(|child| reads_holder(&child, holders))
