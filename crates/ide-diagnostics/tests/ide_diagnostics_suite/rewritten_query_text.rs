@@ -207,4 +207,11 @@ fn dynamic_concat_suppresses_union_and_truncated_section_but_keeps_complete_miss
     З.Выполнить();
 КонецПроцедуры"#;
     assert!(codes(complete_missing).contains(&DiagnosticCode::QueryToMissingMetadata));
+
+    let truncated_field = r#"Процедура Тест()
+    Суффикс = "1";
+    З = Новый Запрос("ВЫБРАТЬ 1 КАК Поле1 ПОМЕСТИТЬ ВТ; ВЫБРАТЬ Т.Поле1 КАК Х ИЗ ВТ КАК Т ГДЕ Т.Поле" + Суффикс);
+    З.Выполнить();
+КонецПроцедуры"#;
+    assert!(!codes(truncated_field).contains(&DiagnosticCode::UnknownFieldInQuery));
 }

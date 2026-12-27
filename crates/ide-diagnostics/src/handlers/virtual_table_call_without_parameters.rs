@@ -24,11 +24,25 @@ pub(crate) fn dispatch(
     query_text: &str,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    if let sdbl_hir::SdblDiagnostic::VirtualTableCallWithoutParameters { range, .. } = diag {
+    if let sdbl_hir::SdblDiagnostic::VirtualTableCallWithoutParameters {
+        filter_in_where,
+        range,
+        ..
+    } = diag
+    {
+        let message = match filter_in_where {
+            Some(dim) => std::borrow::Cow::Owned(format!(
+                "Условие отбора по измерению '{}' следует перенести в параметр 'Условие' виртуальной таблицы",
+                dim
+            )),
+            None => std::borrow::Cow::Borrowed(
+                "Не следует использовать виртуальные таблицы без параметров",
+            ),
+        };
         crate::sdbl_utils::dispatch_simple(
             config,
             DiagnosticCode::VirtualTableCallWithoutParameters,
-            "Не следует использовать виртуальные таблицы без параметров",
+            &message,
             *range,
             mapper,
             query_text,

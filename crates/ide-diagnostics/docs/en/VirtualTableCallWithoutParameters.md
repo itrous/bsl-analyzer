@@ -10,8 +10,9 @@ The current implementation reports calls where no argument is passed to the virt
 - no parentheses at all
 - empty parentheses `()`
 - every parameter position empty `(, )`
+- or calls with an empty `Condition` parameter when a top-level `WHERE` conjunct filters directly on a dimension of that virtual table without referencing other outer tables, subqueries, or dot-dereferences (e.g. `Balance(&Period, ) ... WHERE Balance.Warehouse = &Warehouse`).
 
-A call with at least one filled parameter (`(&Period, )`, `(, Warehouse = &Warehouse)`) already uses the virtual table parameter mechanism and is not reported.
+A call with at least one filled parameter (`(&Period, )`, `(, Warehouse = &Warehouse)`) and no movable dimension filter in `WHERE` is not reported.
 
 This is a conservative performance-oriented rule intended to catch calls that are likely to read too much data before filtering.
 

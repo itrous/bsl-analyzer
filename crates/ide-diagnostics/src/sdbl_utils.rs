@@ -484,6 +484,7 @@ pub(crate) fn suppressed_by_incomplete_fragment(
     match diag {
         sdbl_hir::SdblDiagnostic::UnionFieldCountMismatch { .. } => true,
         sdbl_hir::SdblDiagnostic::QueryToMissingMetadata { range, .. }
+        | sdbl_hir::SdblDiagnostic::UnknownField { range, .. }
         | sdbl_hir::SdblDiagnostic::UnknownPredefinedValue { range, .. } => {
             usize::from(range.end()) >= query_info.query_text.len()
         }

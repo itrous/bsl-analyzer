@@ -240,6 +240,16 @@ pub struct Register {
     /// state it. Zero means the records carry no `УточнениеПериода`.
     #[serde(rename = "periodAdjustmentLength", default)]
     period_adjustment_length: Option<u32>,
+
+    /// Name of the schedule information register for a calculation register, without the
+    /// `InformationRegister.` prefix.
+    #[serde(rename = "schedule", default)]
+    schedule: Option<String>,
+
+    /// Name of the schedule resource from `<ScheduleValue>` (`InformationRegister.<R>.Resource.<V>`),
+    /// used to synthesize `ДанныеГрафика` fields (`<V>ПериодДействия`, ...).
+    #[serde(rename = "scheduleValue", default)]
+    schedule_value: Option<String>,
 }
 
 impl Register {
@@ -412,6 +422,14 @@ impl Register {
         self.period_adjustment_length
     }
 
+    pub fn schedule(&self) -> Option<&str> {
+        self.schedule.as_deref()
+    }
+
+    pub fn schedule_value(&self) -> Option<&str> {
+        self.schedule_value.as_deref()
+    }
+
     /// Overlay an extension's adopted copy of this register onto the base: merge
     /// dimensions, resources, and attributes by name (1C lets an extension add new
     /// measurements/resources/attributes to a borrowed register, or replace a
@@ -560,6 +578,12 @@ impl Register {
         if overlay.period_adjustment_length.is_some() {
             self.period_adjustment_length = overlay.period_adjustment_length;
         }
+        if overlay.schedule.is_some() {
+            self.schedule.clone_from(&overlay.schedule);
+        }
+        if overlay.schedule_value.is_some() {
+            self.schedule_value.clone_from(&overlay.schedule_value);
+        }
         crate::common_attribute::merge_common_attribute_fields(
             &mut self.common_attributes,
             &overlay.common_attributes,
@@ -607,6 +631,8 @@ impl Register {
         self.name.capacity()
             + self.read_properties.estimated_heap_size()
             + self.chart_of_accounts.as_ref().map_or(0, String::capacity)
+            + self.schedule.as_ref().map_or(0, String::capacity)
+            + self.schedule_value.as_ref().map_or(0, String::capacity)
             + stdx::heap::vec_bytes::<Dimension>(self.dimensions.len())
             + self.dimensions.iter().map(Dimension::estimated_heap_size).sum::<usize>()
             + stdx::heap::vec_bytes::<RegisterResource>(self.resources.len())
@@ -664,6 +690,8 @@ pub struct RegisterBuilder {
     correspondence: Option<bool>,
     chart_of_accounts: Option<String>,
     period_adjustment_length: Option<u32>,
+    schedule: Option<String>,
+    schedule_value: Option<String>,
 }
 
 impl RegisterBuilder {
@@ -759,6 +787,16 @@ impl RegisterBuilder {
         self
     }
 
+    pub fn schedule(mut self, schedule: Option<String>) -> Self {
+        self.schedule = schedule;
+        self
+    }
+
+    pub fn schedule_value(mut self, schedule_value: Option<String>) -> Self {
+        self.schedule_value = schedule_value;
+        self
+    }
+
     pub fn build(self) -> Register {
         Register {
             read_properties: Default::default(),
@@ -780,6 +818,8 @@ impl RegisterBuilder {
             correspondence: self.correspondence,
             chart_of_accounts: self.chart_of_accounts,
             period_adjustment_length: self.period_adjustment_length,
+            schedule: self.schedule,
+            schedule_value: self.schedule_value,
         }
     }
 }

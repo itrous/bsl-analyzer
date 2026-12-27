@@ -59,4 +59,8 @@ impl QueryMetadataResolver for AcrossRootsQueryResolver<'_> {
     fn document_journal_exists(&self, name: &str) -> Option<bool> {
         self.db.document_journal_exists_across_designer_roots(name)
     }
+
+    fn compatibility_mode(&self) -> Option<String> {
+        self.db.compatibility_mode().map(|mode| mode.to_string())
+    }
 }
