@@ -3092,13 +3092,11 @@ impl SharedState {
             // deleted while the daemon was down. Reconcile the store to disk so the overlay baseline
             // truly == working tree before asserting Clean; a walk that could not prove this
             // downgrades to a prime (which never asserts a false clean).
-            let Some(reconciled) =
-                Self::reconcile_boot_store_with_disk_fenced(&mut engine, lease, stop)
+            let Some(overlay_init) =
+                Self::reconcile_clean_boot(&mut engine, lease, stop, unread_keys)
             else {
                 return Ok(None);
             };
-            let overlay_init =
-                if reconciled { OverlayInit::Clean(unread_keys) } else { OverlayInit::Prime };
             if !graph.validate_workspace_scope() {
                 return Err(bsl_search::SearchError::Index(
                     "workspace cache scope changed before search publication".to_owned(),
@@ -3204,13 +3202,11 @@ impl SharedState {
             // (incl. edits made while the daemon was down) but did not remove rows for a `.bsl`
             // deleted while down. Reconcile the store to disk so the overlay baseline == working tree
             // before asserting Clean; a walk that could not prove this downgrades to a prime.
-            let Some(reconciled) =
-                Self::reconcile_boot_store_with_disk_fenced(&mut engine, lease, stop)
+            let Some(overlay_init) =
+                Self::reconcile_clean_boot(&mut engine, lease, stop, unread_keys)
             else {
                 return Ok(None);
             };
-            let overlay_init =
-                if reconciled { OverlayInit::Clean(unread_keys) } else { OverlayInit::Prime };
             if !graph.validate_workspace_scope() {
                 return Err(bsl_search::SearchError::Index(
                     "workspace cache scope changed before search publication".to_owned(),
@@ -3249,16 +3245,12 @@ impl SharedState {
                 }
                 Err(error) => return Err(error),
             };
-            let Some(reconciled) =
-                Self::reconcile_boot_store_with_disk_fenced(&mut engine, lease, stop)
+            let Some(overlay_init) =
+                Self::reconcile_clean_boot(&mut engine, lease, stop, unread_keys)
             else {
                 return Ok(None);
             };
-            if reconciled {
-                OverlayInit::Clean(unread_keys)
-            } else {
-                OverlayInit::Prime
-            }
+            overlay_init
         } else {
             // Warm store: prime handles the while-down EDITS; the reconcile still removes rows for
             // files DELETED while down (a prime only hides them lazily and never from the store).
@@ -3282,7 +3274,14 @@ impl SharedState {
                 }
                 Err(error) => return Err(error),
             }
-            if Self::reconcile_boot_store_with_disk_fenced(&mut engine, lease, stop).is_none() {
+            if Self::reconcile_boot_store_with_disk_fenced(
+                &mut engine,
+                lease,
+                stop,
+                &mut Vec::new(),
+            )
+            .is_none()
+            {
                 return Ok(None);
             }
             OverlayInit::Prime

@@ -1086,16 +1086,10 @@ async fn search_code_refuses_foreign_workspace_cache_without_waiting() {
     server.shutdown();
 }
 
-/// A boot that exhausts its lease retry budget stays `cache_unavailable` after the holder leaves,
-/// and an abandoned init thread never traps callers in `not_ready`.
+/// A recorded retry-budget exhaustion still classifies as `cache_unavailable` without an active
+/// lease refusal, and an abandoned init thread never traps callers in `not_ready`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn search_code_keeps_cache_refusal_after_recovery_and_fails_on_abandoned_init() {
-    let dir = stdx::test_temp::tempdir().unwrap();
-    std::fs::write(dir.path().join("Configuration.xml"), "<Configuration/>").unwrap();
-    let cache = stdx::test_temp::tempdir().unwrap();
-    let layout = WorkspaceCacheLayout::from_root(cache.path().to_path_buf());
-    std::fs::write(layout.lease_path(), foreign_lease(1)).unwrap();
-
     let state = SharedState::shared();
     *state.semantic_runtime.lock().unwrap() = SemanticRuntimeStatus::Failed(
         missing_index::WORKSPACE_LEASE_RETRY_EXHAUSTED_ERROR.to_owned(),
