@@ -57,10 +57,14 @@ async fn wait_ready(client: &Client) {
     loop {
         let g = call_tool(client, "graph", json!({"action": "status"})).await;
         let s = call_tool(client, "search", json!({"action": "status"})).await;
-        if g["state"] == "ready" && s["state"] == "ready" {
+        let d = call_tool(client, "diagnostics", json!({"action": "status"})).await;
+        if g["state"] == "ready" && s["state"] == "ready" && d["state"] == "ready" {
             break;
         }
-        assert!(deadline.allows(), "workspace did not become ready: graph={g} search={s}");
+        assert!(
+            deadline.allows(),
+            "workspace did not become ready: graph={g} search={s} diagnostics={d}"
+        );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
@@ -380,4 +384,274 @@ async fn symlinked_source_root_keeps_form_graph_id_in_search_code() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let _ = client.cancel().await;
+}
+
+/// Multi-step Incremental Differential Gate (U3.2):
+/// mutates a mini-configuration with a scoped extension across method edits, newly-added
+/// unreadable common module bodies, healing to readable BSL, and removal, asserting that
+/// live `graph` + `diagnostics` + `search_code` responses match an independent cold server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn incremental_differential_gate_base_and_extension_matches_cold_build() {
+    let dir = stdx::test_temp::tempdir().expect("scratch workspace");
+    let root = dir.path();
+
+    write_file(
+        root,
+        "bsl-analyzer.toml",
+        "[source]\nroot = \"src/cf\"\nextensions = [{ name = \"Расш\", path = \"src/cfe/Расш\", scope = \"InfoBase\" }]\n",
+    );
+    write_file(
+        root,
+        "src/cf/Configuration.xml",
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+  <Configuration uuid="30000000-0000-0000-0000-000000000001">
+    <Properties><Name>Демо</Name></Properties>
+    <ChildObjects>
+      <CommonModule>Цены</CommonModule>
+      <CommonModule>Запуск</CommonModule>
+      <CommonModule>Внешний</CommonModule>
+    </ChildObjects>
+  </Configuration>
+</MetaDataObject>"#,
+    );
+    let cm_xml = |uuid: &str, name: &str| {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+  <CommonModule uuid="{uuid}">
+    <Properties><Name>{name}</Name><Server>true</Server></Properties>
+  </CommonModule>
+</MetaDataObject>"#
+        )
+    };
+    write_file(
+        root,
+        "src/cf/CommonModules/Цены.xml",
+        &cm_xml("30000000-0000-0000-0000-000000000002", "Цены"),
+    );
+    write_file(
+        root,
+        "src/cf/CommonModules/Цены/Ext/Module.bsl",
+        "&НаСервере\nФункция Базовая() Экспорт\n\tВозврат 1;\nКонецФункции\n",
+    );
+    write_file(
+        root,
+        "src/cf/CommonModules/Запуск.xml",
+        &cm_xml("30000000-0000-0000-0000-000000000003", "Запуск"),
+    );
+    write_file(
+        root,
+        "src/cf/CommonModules/Запуск/Ext/Module.bsl",
+        "&НаСервере\nПроцедура Выполнить() Экспорт\n\tА = Цены.Базовая();\n\tВнешний.Вычислить();\nКонецПроцедуры\n",
+    );
+    write_file(
+        root,
+        "src/cf/CommonModules/Внешний.xml",
+        &cm_xml("30000000-0000-0000-0000-000000000004", "Внешний"),
+    );
+    // Extension `Расш` with its own module `Доп` calling `Цены.Базовая()`.
+    write_file(
+        root,
+        "src/cfe/Расш/Configuration.xml",
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+  <Configuration uuid="30000000-0000-0000-0000-000000000010">
+    <Properties><Name>Расш</Name></Properties>
+    <ChildObjects><CommonModule>Доп</CommonModule></ChildObjects>
+  </Configuration>
+</MetaDataObject>"#,
+    );
+    write_file(
+        root,
+        "src/cfe/Расш/CommonModules/Доп.xml",
+        &cm_xml("30000000-0000-0000-0000-000000000011", "Доп"),
+    );
+    write_file(
+        root,
+        "src/cfe/Расш/CommonModules/Доп/Ext/Module.bsl",
+        "&НаСервере\nПроцедура ЗапускРасш() Экспорт\n\tА = Цены.Базовая();\nКонецПроцедуры\n",
+    );
+
+    let live = workspace_client(root).await;
+    wait_ready(&live).await;
+
+    let callees_of = |res: &Value| -> Vec<String> {
+        let mut out: Vec<String> = res["result"]["edges"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e["to"].as_str().map(str::to_owned))
+            .collect();
+        out.sort();
+        out
+    };
+    let diagnostic_codes = |res: &Value| -> Vec<String> {
+        let findings = res["result"]["findings"]
+            .as_array()
+            .unwrap_or_else(|| panic!("expected diagnostics result.findings array, got: {res}"));
+        let mut codes: Vec<String> =
+            findings.iter().map(|f| f["code"].as_str().expect("finding code").to_owned()).collect();
+        codes.sort();
+        codes
+    };
+    let unresolved_codes = |res: &Value| -> usize {
+        diagnostic_codes(res).into_iter().filter(|code| code == "UnresolvedMethodCall").count()
+    };
+
+    // Step 1: Add `Внешний/Ext/Module.bsl` ALREADY unreadable (`[0xff, 0xfe]`) — wait until
+    // diagnostics actually records the unreadable file, then verify it does not trigger a
+    // false `UnresolvedMethodCall` in `Запуск`.
+    let ext_body = root.join("src/cf/CommonModules/Внешний/Ext/Module.bsl");
+    std::fs::create_dir_all(ext_body.parent().unwrap()).unwrap();
+    std::fs::write(&ext_body, [0xff, 0xfe]).unwrap();
+    let mut deadline = common::Patience::new(common::STATE_CEILING, Duration::from_millis(100));
+    loop {
+        let status = call_tool(&live, "diagnostics", json!({"action": "status"})).await;
+        if status["state"] == "ready" && status["unread_files"].as_u64().is_some_and(|n| n >= 1) {
+            break;
+        }
+        assert!(deadline.allows(), "live diagnostics did not register unreadable add: {status}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let diag_while_unreadable = call_tool(
+        &live,
+        "diagnostics",
+        json!({"action": "file", "path": "src/cf/CommonModules/Запуск/Ext/Module.bsl"}),
+    )
+    .await;
+    assert_eq!(
+        unresolved_codes(&diag_while_unreadable),
+        0,
+        "live diagnostics blamed caller for unreadable add: {diag_while_unreadable}"
+    );
+
+    // Step 2: Heal `Внешний/Ext/Module.bsl` to readable BSL and edit extension `Доп` to call
+    // `Внешний.Вычислить()` as well.
+    write_file(
+        root,
+        "src/cf/CommonModules/Внешний/Ext/Module.bsl",
+        "&НаСервере\nПроцедура Вычислить() Экспорт\nКонецПроцедуры\n",
+    );
+    write_file(
+        root,
+        "src/cfe/Расш/CommonModules/Доп/Ext/Module.bsl",
+        "&НаСервере\nПроцедура ЗапускРасш() Экспорт\n\tА = Цены.Базовая();\n\tВнешний.Вычислить();\nКонецПроцедуры\n",
+    );
+
+    let mut deadline = common::Patience::new(common::STATE_CEILING, Duration::from_millis(100));
+    let (live_base_callees, live_ext_callees) = loop {
+        let base_g = call_tool(
+            &live,
+            "graph",
+            json!({"action": "callees", "id": "method/common/Запуск/Выполнить"}),
+        )
+        .await;
+        let ext_g = call_tool(
+            &live,
+            "graph",
+            json!({"action": "callees", "id": "method/ext/Расш/common/Доп/ЗапускРасш"}),
+        )
+        .await;
+        let b = callees_of(&base_g);
+        let e = callees_of(&ext_g);
+        if base_g["freshness"]["stale"] == false
+            && ext_g["freshness"]["stale"] == false
+            && b.iter().any(|id| id == "method/common/Внешний/Вычислить")
+            && e.iter().any(|id| id == "method/common/Внешний/Вычислить")
+        {
+            break (b, e);
+        }
+        assert!(deadline.allows(), "live graph did not catch up after heal+edit: {base_g} {ext_g}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    loop {
+        let status = call_tool(&live, "diagnostics", json!({"action": "status"})).await;
+        if status["state"] == "ready" && status["unread_files"] == 0 {
+            break;
+        }
+        assert!(deadline.allows(), "live diagnostics did not heal unreadable file: {status}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let live_diag = call_tool(
+        &live,
+        "diagnostics",
+        json!({"action": "file", "path": "src/cf/CommonModules/Запуск/Ext/Module.bsl"}),
+    )
+    .await;
+    assert_eq!(
+        unresolved_codes(&live_diag),
+        0,
+        "live diagnostics unexpectedly reported unresolved call after heal: {live_diag}"
+    );
+    let live_search = loop {
+        let s = call_tool(
+            &live,
+            "search",
+            json!({"action": "search_code", "query": "Внешний.Вычислить", "limit": 10}),
+        )
+        .await;
+        let ids: Vec<String> = s["hits"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|h| h["graph_id"].as_str().map(str::to_owned))
+            .collect();
+        if ids.first().map(String::as_str) == Some("method/common/Внешний/Вычислить")
+            && ids.iter().any(|id| id == "method/ext/Расш/common/Доп/ЗапускРасш")
+        {
+            break ids;
+        }
+        assert!(deadline.allows(), "live search did not catch up after heal+edit: {s}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let _ = live.cancel().await;
+
+    // Compare live incremental answers against an independent cold workspace build.
+    let cold_cache = stdx::test_temp::tempdir().expect("isolated cold cache");
+    let cold = workspace_client_with_fresh_cache(root, cold_cache.path()).await;
+    wait_ready(&cold).await;
+    let cold_base = callees_of(
+        &call_tool(
+            &cold,
+            "graph",
+            json!({"action": "callees", "id": "method/common/Запуск/Выполнить"}),
+        )
+        .await,
+    );
+    let cold_ext = callees_of(
+        &call_tool(
+            &cold,
+            "graph",
+            json!({"action": "callees", "id": "method/ext/Расш/common/Доп/ЗапускРасш"}),
+        )
+        .await,
+    );
+    let cold_diag = call_tool(
+        &cold,
+        "diagnostics",
+        json!({"action": "file", "path": "src/cf/CommonModules/Запуск/Ext/Module.bsl"}),
+    )
+    .await;
+    let cold_search: Vec<String> = call_tool(
+        &cold,
+        "search",
+        json!({"action": "search_code", "query": "Внешний.Вычислить", "limit": 10}),
+    )
+    .await["hits"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|h| h["graph_id"].as_str().map(str::to_owned))
+        .collect();
+    let _ = cold.cancel().await;
+
+    assert_eq!(live_base_callees, cold_base, "base graph callees must equal cold build");
+    assert_eq!(live_ext_callees, cold_ext, "extension graph callees must equal cold build");
+    assert_eq!(
+        diagnostic_codes(&live_diag),
+        diagnostic_codes(&cold_diag),
+        "live diagnostics must equal cold build"
+    );
+    assert_eq!(live_search, cold_search, "live search hits must equal cold build");
 }

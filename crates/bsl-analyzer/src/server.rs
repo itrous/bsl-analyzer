@@ -2000,15 +2000,21 @@ pub(crate) fn handle_task(state: &mut GlobalState, task: crate::global_state::Ta
                 if state.shared_view_seeded {
                     state.analysis_host.catch_up();
                 }
+                let superseded_by_wake = state.shared_seed_queued;
                 refresh_shared_readiness(state);
                 // A frozen owner — kept on its last good configuration while a broken one
                 // is in place — can have no snapshot to give while it reloads. Asking again
                 // at once would start a seed thread on every turn of the loop; its next
-                // publication asks instead.
+                // publication asks instead. Preserve a wake that arrived while this empty
+                // seed was in flight so a newly published frozen snapshot is not lost.
                 let frozen = state.analysis_host.owner().is_some_and(|owner| {
                     matches!(owner.readiness(), mcp_server::WorkspaceReadiness::Frozen { .. })
                 });
-                if owner_had_no_snapshot && frozen && !state.shared_view_seeded {
+                if owner_had_no_snapshot
+                    && frozen
+                    && !state.shared_view_seeded
+                    && !superseded_by_wake
+                {
                     state.shared_seed_queued = false;
                 }
                 // A shared session has no loader, so its seed stands where the standalone
@@ -9455,6 +9461,45 @@ mod tests {
             "closing the last document keeps the session's storage"
         );
         assert!(state.vfs_done, "the session still serves requests with nothing open");
+
+        // Regression for stale empty `SeedReady` racing with a `SharedWorkspaceChanged` wake
+        // on a frozen owner: a wake that arrived while the empty seed was in flight must NOT
+        // have its `shared_seed_queued` cleared when the stale `SeedReady` lands.
+        let mut frozen_state =
+            GlobalState::new_shared(crossbeam_channel::unbounded().0, owner.clone());
+        std::fs::write(root.path().join("bsl-analyzer.toml"), "invalid {{{{ toml").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let frozen_gen = loop {
+            if let mcp_server::WorkspaceReadiness::Frozen { generation, .. } = owner.readiness() {
+                break generation;
+            }
+            let remaining = deadline
+                .checked_duration_since(std::time::Instant::now())
+                .expect("owner did not enter Frozen after invalid bsl-analyzer.toml");
+            let _ = publications.recv_timeout(remaining.min(std::time::Duration::from_millis(200)));
+        };
+        frozen_state.ensure_shared_view();
+        frozen_state.shared_seed_running = true;
+        frozen_state.shared_seed_queued = false;
+        let frozen_epoch = frozen_state.shared_view_epoch;
+        handle_task(
+            &mut frozen_state,
+            crate::global_state::Task::SharedWorkspaceChanged { generation: frozen_gen },
+        )
+        .unwrap();
+        assert_eq!(
+            frozen_state.shared_view_epoch, frozen_epoch,
+            "the stale SeedReady must land on the same view epoch as the wake"
+        );
+        handle_task(
+            &mut frozen_state,
+            crate::global_state::Task::SharedWorkspaceSeedReady { epoch: frozen_epoch },
+        )
+        .unwrap();
+        assert!(
+            frozen_state.shared_seed_queued || frozen_state.shared_view_seeded,
+            "a wake arriving while an empty seed was in flight on a frozen owner must stay queued"
+        );
 
         // A storage replaced while its warm-up still runs: that warm-up finishing well
         // does not stand for the warm-up the replacing storage wants.

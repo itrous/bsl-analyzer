@@ -331,6 +331,9 @@ pub(crate) struct GraphState {
     /// Delivers a hub event after patch SQL prepares and before its short commit fence.
     #[cfg(test)]
     pub(super) patch_precommit_hook: Arc<Mutex<Option<PostClaimHook>>>,
+    /// Fires right after `recompute_module_profiles_aliased` and before `compute_body_patch_with_metadata`.
+    #[cfg(test)]
+    pub(super) after_profile_hook: Arc<Mutex<Option<PostClaimHook>>>,
     #[cfg(test)]
     pub(super) inject_patch_budget_once: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(test)]
@@ -616,6 +619,8 @@ impl GraphState {
             build_candidate_hook: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             patch_precommit_hook: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            after_profile_hook: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             inject_patch_budget_once: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]

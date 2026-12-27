@@ -1208,8 +1208,12 @@ impl GraphState {
             },
         };
         let built_at = chrono::Utc::now().to_rfc3339();
+        #[cfg(test)]
+        if let Some(hook) = lock_recover(&self.after_profile_hook).take() {
+            hook(self);
+        }
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let patch = crate::graph_db::compute_body_patch_with_metadata(
+            let patch = match crate::graph_db::compute_body_patch_with_metadata(
                 &project,
                 &pre,
                 &db_path,
@@ -1218,9 +1222,18 @@ impl GraphState {
                 &owner_ids,
                 &form_paths,
                 &xml_observations,
+                Some(&profiles),
                 GRAPH_BUILD_BATCH,
-            )
-            .map_err(LoadFailure::operation)?;
+            ) {
+                Ok(patch) => patch,
+                Err(err) if err.is::<crate::graph_db::ReadabilityChangedDuringPatch>() => {
+                    tracing::info!(
+                        "incremental reload: readability changed between profiling and patch; full rebuild"
+                    );
+                    return Ok(None);
+                }
+                Err(err) => return Err(LoadFailure::operation(err)),
+            };
             let post_project = crate::graph::ProjectSnapshot::load_excluding(
                 workspace_root,
                 &self.cache_exclusions(),
@@ -1325,7 +1338,7 @@ impl GraphState {
                     crate::graph::snapshot::RecoveryCoverage::PatchedKeys { rewritten: &rewritten },
                     project.search_roots.as_ref(),
                 );
-                return Ok::<_, LoadFailure>((
+                return Ok::<_, LoadFailure>(Some((
                     modules,
                     reprojected,
                     fingerprint,
@@ -1334,7 +1347,7 @@ impl GraphState {
                     generation,
                     prepared,
                     recovery,
-                ));
+                )));
             }
             let pause = match self.store.pause_for_replacement(INSTALL_READERS_WAIT) {
                 super::snapshot::Pausing::Paused(pause) => pause,
@@ -1417,7 +1430,7 @@ impl GraphState {
                 crate::graph::snapshot::RecoveryCoverage::PatchedKeys { rewritten: &rewritten },
                 project.search_roots.as_ref(),
             );
-            Ok::<_, LoadFailure>((
+            Ok::<_, LoadFailure>(Some((
                 modules,
                 reprojected,
                 fingerprint,
@@ -1426,11 +1439,12 @@ impl GraphState {
                 generation,
                 prepared,
                 recovery,
-            ))
+            )))
         }));
 
         match outcome {
-            Ok(Ok((
+            Ok(Ok(None)) => self.note_incremental("readability_changed_during_patch"),
+            Ok(Ok(Some((
                 files,
                 reprojected,
                 fp,
@@ -1439,7 +1453,7 @@ impl GraphState {
                 generation,
                 prepared,
                 recovery,
-            ))) => {
+            )))) => {
                 let publication_id = prepared.publication_id();
                 let removed = bsl_removed;
                 if force_stale {
@@ -3163,7 +3177,7 @@ fn catch_up_straddled_candidate(
             );
         }
         drop(db);
-        let patch = crate::graph_db::compute_body_patch_with_metadata(
+        let patch = match crate::graph_db::compute_body_patch_with_metadata(
             &project,
             &universe,
             candidate,
@@ -3172,9 +3186,16 @@ fn catch_up_straddled_candidate(
             &owner_ids,
             &form_paths,
             &xml_observations,
+            Some(&profiles),
             GRAPH_BUILD_BATCH,
-        )
-        .map_err(LoadFailure::operation)?;
+        ) {
+            Ok(patch) => patch,
+            Err(err) if err.is::<crate::graph_db::ReadabilityChangedDuringPatch>() => {
+                pending.resumable = false;
+                return Ok(None);
+            }
+            Err(err) => return Err(LoadFailure::operation(err)),
+        };
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
             if committed_steps == 0 {
@@ -5604,6 +5625,99 @@ mod tests {
             installed.contains(&"published"),
             "an installed patch was not recorded as published: {installed:?}",
         );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn readability_flip_between_profile_and_patch_declines_patch_and_matches_full_rebuild() {
+        let setup = || {
+            let dir = stdx::test_temp::tempdir().unwrap();
+            let root = dir.path().to_path_buf();
+            std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
+            write_common_module(&root, "Сервер", true, "  ");
+            let ext = root.join("cfe/Расш");
+            std::fs::create_dir_all(&ext).unwrap();
+            std::fs::write(ext.join("Configuration.xml"), "<Configuration/>").unwrap();
+            declare_scoped_extension(&root, "Расш", "cfe/Расш");
+            write_common_module(
+                &ext,
+                "Сервер",
+                true,
+                "&НаСервере\nПроцедура П() Экспорт КонецПроцедуры",
+            );
+            write_common_module(
+                &ext,
+                "Вызов",
+                true,
+                "&НаСервере\nПроцедура Т() Экспорт\nСервер.П();\nКонецПроцедуры",
+            );
+            let graph = GraphState::for_workspace(root.clone());
+            graph.ensure_loading();
+            wait_ready(&graph);
+            (dir, root, graph)
+        };
+
+        // Positive control: without a readability flip between profile and patch, the
+        // body-only edit publishes incrementally and matches a full rebuild.
+        {
+            let (_dir, root, graph) = setup();
+            let base_body = root.join("CommonModules/Сервер/Ext/Module.bsl");
+            std::fs::write(&base_body, "\n ").unwrap();
+            lock_recover(&graph.incremental_decisions).clear();
+            assert!(matches!(
+                graph.try_incremental_reload(&root, 2, 0),
+                PublishAttemptOutcome::Published
+            ));
+            let decisions = lock_recover(&graph.incremental_decisions).clone();
+            assert!(decisions.contains(&"published"), "control must publish patch: {decisions:?}");
+            let (_, edges, _, _) = dump_data(&crate::cache::graph_db_path(&root));
+            assert!(
+                edges.iter().any(|e| e.contains("method/ext/Расш/common/Сервер/П")),
+                "control must keep resolved extension call: {edges:?}"
+            );
+        }
+
+        // Gate: between `recompute_module_profiles_aliased` and `compute_body_patch_with_metadata`,
+        // swap the 2-byte readable body for `[0xff, 0xfe]` of identical length and restore `mtime`.
+        // The patch MUST be declined into a full rebuild rather than publishing stale edges.
+        {
+            let (_dir, root, graph) = setup();
+            let base_body = root.join("CommonModules/Сервер/Ext/Module.bsl");
+            std::fs::write(&base_body, "\n ").unwrap();
+            let saved_mtime = std::fs::metadata(&base_body).unwrap().modified().unwrap();
+            let swap_path = base_body.clone();
+            *lock_recover(&graph.after_profile_hook) = Some(Arc::new(move |_| {
+                std::fs::write(&swap_path, [0xff, 0xfe]).unwrap();
+                let file = std::fs::OpenOptions::new().write(true).open(&swap_path).unwrap();
+                file.set_times(std::fs::FileTimes::new().set_modified(saved_mtime)).unwrap();
+            }));
+            lock_recover(&graph.incremental_decisions).clear();
+            assert!(matches!(
+                graph.try_incremental_reload(&root, 2, 0),
+                PublishAttemptOutcome::FallBack
+            ));
+            let decisions = lock_recover(&graph.incremental_decisions).clone();
+            assert!(
+                decisions.contains(&"readability_changed_during_patch"),
+                "readability flip must decline patch into fallback: {decisions:?}"
+            );
+
+            // Full rebuild on the same disk state bars the extension call.
+            let full_db = root.join(".build/full-after-flip.db");
+            let meta = crate::graph_db::GraphMeta {
+                revision: 2,
+                fingerprint: crate::graph_db::GraphFp::default(),
+                files: 0,
+                built_at: "t".to_owned(),
+                publication_id: "full-after-flip".to_owned(),
+            };
+            build_whole_graph(&root, &full_db, 2, &meta).expect("full rebuild");
+            let (_, full_edges, _, _) = dump_data(&full_db);
+            assert!(
+                !full_edges.iter().any(|e| e.contains("common/Сервер/П")),
+                "full rebuild must bar the call through the unreadable base body: {full_edges:?}"
+            );
+        }
     }
 
     #[test]
@@ -13164,6 +13278,7 @@ mod form_twin_tests {
             &owners,
             &forms,
             &[(metadata_path.clone(), semantic_hash)],
+            None,
             stdx::batch::BatchBudget::files(1),
         )
         .unwrap();
@@ -13477,6 +13592,7 @@ mod form_twin_tests {
             &owners,
             &forms,
             &[(xml_abs.clone(), xml_hash)],
+            None,
             GRAPH_BUILD_BATCH,
         )
         .unwrap();
