@@ -583,9 +583,13 @@ def introduced_versions(
     its key or its Russian name in the same type.
 
     A constructor has no name of its own: it is dated by its type and parameter
-    names. One that replaces a shorter list by appending parameters is the same
-    constructor and keeps the date of the list it replaced. A list that only the
-    former name of the type still has counts as replaced.
+    names. One that replaces a shorter list by appending optional parameters is
+    the same constructor and keeps the date of the list it replaced: every call
+    written for the shorter list still fits it. A mandatory parameter makes a
+    constructor of its own, dated by itself. A list that only the former name of
+    the type still has counts as replaced. Two lists that extend the same
+    replaced one both keep its date: the archives do not say which of them it
+    became.
     """
     identity = type_identities(models)
     by_name: dict[Any, str] = {}
@@ -595,6 +599,8 @@ def introduced_versions(
         current: dict[str, set[tuple[str, ...]]] = {}
         kept: dict[str, set[tuple[str, ...]]] = {}
         names: dict[Any, tuple[str, Any]] = {}
+        # How many leading parameters of a constructor cannot be left out.
+        mandatory: dict[tuple[tuple[str, ...], str], int] = {}
         for key, rec in model[section].items():
             if section == "types":
                 names[key] = (identity[key], None)
@@ -606,6 +612,10 @@ def introduced_versions(
                 if owner_en not in FORMER_TYPE_NAMES:
                     kept.setdefault(owner, set()).add(key[1])
                 names[key] = (owner, key[1])
+                mandatory[key[1], owner] = max(
+                    (i + 1 for i, p in enumerate(rec["parameters"]) if not p["is_optional"]),
+                    default=0,
+                )
             else:
                 names[key] = (owner, rec["name"].lower())
         for key, name in names.items():
@@ -614,6 +624,7 @@ def introduced_versions(
                     by_name[name[0], old]
                     for old in previous.get(name[0], set()) - kept.get(name[0], set())
                     if name[1][: len(old)] == old
+                    and mandatory[name[1], name[0]] <= len(old)
                 ]
                 by_name[name] = min(extended, key=version_tuple, default=vs)
             by_key.setdefault(key, by_name[name])

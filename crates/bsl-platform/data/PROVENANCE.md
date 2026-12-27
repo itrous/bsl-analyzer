@@ -40,7 +40,9 @@ lists environments on every value and leaves some of them out.
 
 `min_version` follows the Russian name: an element EDT renamed in English only
 keeps the version it first appeared in, and 8.3.8, the oldest jar, stands for
-every earlier release. With `--verify-against` the extractor refuses an element
+every earlier release. A constructor keeps the version of the shorter one it
+replaced if all the parameters added to it are optional. With `--verify-against`
+the extractor refuses an element
 dated later than in the previous facts.
 
 Because EDT model jars contain zero descriptive prose, `description`,

@@ -21,9 +21,9 @@ def member(tag, en, ru):
     return f'<{tag} name="{en}" nameRu="{ru}" {ENVIRONMENTS}/>'
 
 
-def constructor(*names):
+def constructor(*names, mandatory=0):
     params = "".join(f'<params name="{name}" nameRu="{name}"/>' for name in names)
-    return f'<ctors minParams="0">{params}</ctors>'
+    return f'<ctors code="0" minParams="{mandatory}">{params}</ctors>'
 
 
 def platform_type(en, ru, members="", constructors=""):
@@ -162,6 +162,17 @@ class DatesOfRenamedElements(unittest.TestCase):
             ),
         )
         self.assertEqual(self.date(facts, "constructors", type_name="Secure"), "8.3.8")
+
+    def test_a_constructor_that_replaces_an_empty_one_is_the_same_only_if_it_may_stay_empty(self):
+        for mandatory, expected in ((0, "8.3.8"), (1, "8.3.11")):
+            message = constructor("Запись", "КопироватьВложения", mandatory=mandatory)
+            facts = self.facts(
+                ("8.3.8", [platform_type("SMSMessage", "SMSСообщение", constructors=constructor())]),
+                ("8.3.11", [platform_type("SMSMessage", "SMSСообщение", constructors=message)]),
+                ("8.3.27", [platform_type("SMSMessage", "SMSСообщение", constructors=message)]),
+            )
+            dates = [c["min_version"] for c in facts["constructors"] if c["parameters"]]
+            self.assertEqual(dates, [expected], f"mandatory: {mandatory}")
 
     def test_a_constructor_added_beside_another_is_new(self):
         old = constructor("Имя")
