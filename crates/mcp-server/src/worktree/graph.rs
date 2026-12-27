@@ -110,8 +110,12 @@ impl SessionGraph {
                 };
                 let offset = u32::from(name_range.start());
                 let name = declaration.name().as_str().to_owned();
-                let symbol_id = ide::method_id_for_path(&key.path, &name)
-                    .unwrap_or_else(|| format!("method/file/{}::{}", key.path, name));
+                let symbol_id = ide::method_id_for_path_in_extension(
+                    &key.path,
+                    &name,
+                    roots.extension_name_for_key(key),
+                )
+                .unwrap_or_else(|| format!("method/file/{}::{}", key.path, name));
                 // Namesakes can occupy the same module-relative path in two extensions.
                 // Neither a durable base id nor an id returned by another session is an address here.
                 let id = format!(

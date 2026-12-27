@@ -173,3 +173,32 @@ fn result_ty(op: crate::hir::BinaryOp) -> SdblType {
         SdblType::Unknown
     }
 }
+
+impl LoweringContext<'_> {
+    pub(super) fn lower_tuple_expr(&mut self, node: &syntax::SyntaxNode) -> ExprHir {
+        let elements: Vec<ExprHir> = node
+            .children()
+            .filter(|c| {
+                matches!(
+                    c.kind(),
+                    syntax::SyntaxKind::SDBL_COLUMN_REF
+                        | syntax::SyntaxKind::SDBL_LITERAL
+                        | syntax::SyntaxKind::SDBL_MULTI_STRING
+                        | syntax::SyntaxKind::SDBL_FUNCTION_CALL
+                        | syntax::SyntaxKind::SDBL_PAREN_EXPR
+                        | syntax::SyntaxKind::SDBL_TUPLE_EXPR
+                        | syntax::SyntaxKind::SDBL_LOGICAL_OR_EXPR
+                        | syntax::SyntaxKind::SDBL_LOGICAL_AND_EXPR
+                        | syntax::SyntaxKind::SDBL_COMPARISON_EXPR
+                        | syntax::SyntaxKind::SDBL_ADDITIVE_EXPR
+                        | syntax::SyntaxKind::SDBL_MULTIPLICATIVE_EXPR
+                        | syntax::SyntaxKind::SDBL_UNARY_EXPR
+                        | syntax::SyntaxKind::SDBL_PARAMETER
+                )
+            })
+            .map(|child| self.lower_expr(&child))
+            .collect();
+
+        ExprHir::Tuple { elements, range: node.text_range() }
+    }
+}

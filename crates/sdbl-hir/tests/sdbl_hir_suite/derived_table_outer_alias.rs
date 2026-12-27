@@ -261,6 +261,10 @@ fn collect_expr(expr: &ExprHir, out: &mut Refs) {
             escape.iter().for_each(|expr| collect_expr(expr, out));
         }
         ExprHir::Tuple { elements, .. } => elements.iter().for_each(|e| collect_expr(e, out)),
+        ExprHir::InlineTable { column, fields, .. } => {
+            collect_expr(column, out);
+            fields.iter().for_each(|field| collect_expr(&field.expr, out));
+        }
     }
 }
 

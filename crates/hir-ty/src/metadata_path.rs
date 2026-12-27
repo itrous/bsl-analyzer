@@ -26,9 +26,9 @@ use stdx::case::CaseExt;
 
 use crate::object_resolver::ObjectResolver;
 
-/// A platform function whose first argument is a metadata path.
+/// A platform function whose string argument carries a deterministic metadata path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MetadataPathFunction {
+pub enum MetadataPathFunction {
     /// `Тип` / `Type`: a type name, `<Вид><Фасет>.<Имя>`.
     Type,
     /// `ПредопределенноеЗначение` / `PredefinedValue`: `<Вид>.<Имя>.<Значение>`.
@@ -38,10 +38,12 @@ pub(crate) enum MetadataPathFunction {
     /// A string argument of the constructor `Новый ОписаниеТипов`: type names separated
     /// by commas. Not a global function, so [`Self::of`] never yields it.
     TypeDescription,
+    /// `ПерейтиПоНавигационнойСсылке` / `GotoURL`: `e1cib/<section>/<Вид>.<Имя>…`.
+    NavigationLink,
 }
 
 impl MetadataPathFunction {
-    pub(crate) fn of(name: &str) -> Option<Self> {
+    pub fn of(name: &str) -> Option<Self> {
         match name.fold_lower().as_str() {
             "тип" | "type" => Some(Self::Type),
             "предопределенноезначение" | "predefinedvalue" => {
@@ -53,6 +55,9 @@ impl MetadataPathFunction {
             | "openformmodal"
             | "получитьформу"
             | "getform" => Some(Self::Form),
+            "перейтипонавигационнойссылке" | "gotourl" => {
+                Some(Self::NavigationLink)
+            }
             _ => None,
         }
     }
@@ -99,6 +104,7 @@ pub(crate) fn missing_metadata(
         MetadataPathFunction::Form | MetadataPathFunction::PredefinedValue => {
             missing_object_path(function, text, resolver).into_iter().collect()
         }
+        MetadataPathFunction::NavigationLink => Vec::new(),
     }
 }
 
@@ -147,7 +153,9 @@ fn missing_object_path(
         return None;
     }
     match function {
-        MetadataPathFunction::Type | MetadataPathFunction::TypeDescription => None,
+        MetadataPathFunction::Type
+        | MetadataPathFunction::TypeDescription
+        | MetadataPathFunction::NavigationLink => None,
         MetadataPathFunction::Form => {
             let (mdo, name) = configuration_object(&segments)?;
             object_missing(resolver, mdo, name)
@@ -239,5 +247,207 @@ fn predefined_value_missing(
         kind,
         owner: owner.to_string(),
         value: value.to_string(),
+    })
+}
+
+/// One metadata object (and optional member) parsed from the unquoted string literal
+/// argument of a deterministic platform call, with exact byte spans inside that text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StringMetadataRef {
+    pub kind: MdoType,
+    pub owner_name: String,
+    pub owner_span: std::ops::Range<usize>,
+    pub member: Option<(&'static str, String, std::ops::Range<usize>)>,
+}
+
+/// Extract deterministic metadata references and their exact byte ranges from the unquoted
+/// string literal passed to `function`. Returns empty for any non-matching or malformed text.
+pub fn parse_metadata_path_refs(
+    function: MetadataPathFunction,
+    text: &str,
+) -> Vec<StringMetadataRef> {
+    match function {
+        MetadataPathFunction::Type => parse_type_ref(text, 0).into_iter().collect(),
+        MetadataPathFunction::TypeDescription => {
+            let mut refs = Vec::new();
+            let mut offset = 0;
+            for chunk in text.split(',') {
+                if let Some(parsed) = parse_type_ref(chunk, offset) {
+                    refs.push(parsed);
+                }
+                offset += chunk.len() + 1;
+            }
+            refs
+        }
+        MetadataPathFunction::PredefinedValue => parse_predefined_ref(text).into_iter().collect(),
+        MetadataPathFunction::Form => parse_form_ref(text).into_iter().collect(),
+        MetadataPathFunction::NavigationLink => {
+            parse_navigation_link_ref(text).into_iter().collect()
+        }
+    }
+}
+
+fn trim_with_offset(slice: &str, base: usize) -> (&str, usize) {
+    let trimmed_start = slice.trim_start();
+    let leading = slice.len() - trimmed_start.len();
+    (trimmed_start.trim_end(), base + leading)
+}
+
+fn split_dot_spans(slice: &str, base: usize) -> Vec<(&str, std::ops::Range<usize>)> {
+    let mut out = Vec::new();
+    let mut offset = base;
+    for part in slice.split('.') {
+        let end = offset + part.len();
+        out.push((part, offset..end));
+        offset = end + 1;
+    }
+    out
+}
+
+fn mdo_type_for_type_prefix(prefix: &str) -> Option<MdoType> {
+    let spelled = kind_spelling(prefix);
+    if let Some(kind) = crate::lower::metadata_kind_from_prefix(&spelled) {
+        return crate::field_enum::mdo_type_for_kind(kind)
+            .or_else(|| crate::field_enum::register_parent_for_kind(kind))
+            .filter(|mdo| is_configuration_kind(*mdo));
+    }
+    let folded = spelled.fold_lower();
+    const SUFFIXES: &[&str] = &[
+        "наборзаписей",
+        "менеджерзаписи",
+        "менеджерзначения",
+        "ключзаписи",
+        "запись",
+        "ссылка",
+        "объект",
+        "менеджер",
+        "выборка",
+        "список",
+        "recordmanager",
+        "valuemanager",
+        "recordset",
+        "recordkey",
+        "selection",
+        "manager",
+        "object",
+        "record",
+        "list",
+        "ref",
+    ];
+    for suffix in SUFFIXES {
+        if let Some(stem) = folded.strip_suffix(suffix) {
+            if let Ok(mdo) = MdoType::from_str(stem) {
+                if is_configuration_kind(mdo) {
+                    return Some(mdo);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_type_ref(chunk: &str, base: usize) -> Option<StringMetadataRef> {
+    let (trimmed, start) = trim_with_offset(chunk, base);
+    let segments = split_dot_spans(trimmed, start);
+    if !segments.iter().all(|(seg, _)| crate::lower::type_string::is_identifier_shaped(seg)) {
+        return None;
+    }
+    let [(prefix, _), (name, name_span)] = segments.as_slice() else {
+        return None;
+    };
+    let kind = mdo_type_for_type_prefix(prefix)?;
+    Some(StringMetadataRef {
+        kind,
+        owner_name: (*name).to_string(),
+        owner_span: name_span.clone(),
+        member: None,
+    })
+}
+
+fn parse_predefined_ref(text: &str) -> Option<StringMetadataRef> {
+    let (trimmed, start) = trim_with_offset(text, 0);
+    let segments = split_dot_spans(trimmed, start);
+    if !segments.iter().all(|(seg, _)| crate::lower::type_string::is_identifier_shaped(seg)) {
+        return None;
+    }
+    let [(kind_str, _), (name, name_span), rest @ ..] = segments.as_slice() else {
+        return None;
+    };
+    let kind = MdoType::from_str(&kind_spelling(kind_str))
+        .ok()
+        .filter(|mdo| is_configuration_kind(*mdo))?;
+    let member = match rest {
+        [(value, value_span)]
+            if kind == MdoType::Enum
+                && !matches!(value.fold_lower().as_str(), "пустаяссылка" | "emptyref") =>
+        {
+            Some(("EnumValue", (*value).to_string(), value_span.clone()))
+        }
+        _ => None,
+    };
+    Some(StringMetadataRef {
+        kind,
+        owner_name: (*name).to_string(),
+        owner_span: name_span.clone(),
+        member,
+    })
+}
+
+fn parse_form_ref(text: &str) -> Option<StringMetadataRef> {
+    let (trimmed, start) = trim_with_offset(text, 0);
+    let segments = split_dot_spans(trimmed, start);
+    if !segments.iter().all(|(seg, _)| crate::lower::type_string::is_identifier_shaped(seg)) {
+        return None;
+    }
+    let [(kind_str, _), (name, name_span), rest @ ..] = segments.as_slice() else {
+        return None;
+    };
+    let kind = MdoType::from_str(&kind_spelling(kind_str))
+        .ok()
+        .filter(|mdo| is_configuration_kind(*mdo))?;
+    let member = match rest {
+        [(kw, _), (form_name, form_span), ..]
+            if matches!(kw.fold_lower().as_str(), "форма" | "form") =>
+        {
+            Some(("Form", (*form_name).to_string(), form_span.clone()))
+        }
+        _ => None,
+    };
+    Some(StringMetadataRef {
+        kind,
+        owner_name: (*name).to_string(),
+        owner_span: name_span.clone(),
+        member,
+    })
+}
+
+fn parse_navigation_link_ref(text: &str) -> Option<StringMetadataRef> {
+    let (trimmed, start) = trim_with_offset(text, 0);
+    let without_query = trimmed.split(['?', '#']).next()?;
+    let lower_ascii_prefix = without_query.get(..6)?;
+    if !lower_ascii_prefix.eq_ignore_ascii_case("e1cib/") {
+        return None;
+    }
+    let after_scheme = &without_query[6..];
+    let (section, tail) = after_scheme.split_once('/')?;
+    if !matches!(section.to_ascii_lowercase().as_str(), "app" | "list" | "data" | "command") {
+        return None;
+    }
+    let tail_start = start + 6 + section.len() + 1;
+    let segments = split_dot_spans(tail, tail_start);
+    if !segments.iter().all(|(seg, _)| crate::lower::type_string::is_identifier_shaped(seg)) {
+        return None;
+    }
+    let [(kind_str, _), (name, name_span), ..] = segments.as_slice() else {
+        return None;
+    };
+    let kind = MdoType::from_str(&kind_spelling(kind_str))
+        .ok()
+        .filter(|mdo| is_configuration_kind(*mdo))?;
+    Some(StringMetadataRef {
+        kind,
+        owner_name: (*name).to_string(),
+        owner_span: name_span.clone(),
+        member: None,
     })
 }

@@ -1490,6 +1490,36 @@ impl RootDatabaseImpl {
         Some(VisibleRoots { main, chain })
     }
 
+    /// Owning extension qualifier for `path`, or `None` for the base configuration, external
+    /// objects, or paths outside registered roots. Legacy extensions sharing a basename are
+    /// disambiguated via [`project_model::extension_graph_qualifiers`].
+    pub fn extension_name_for_path(&self, file_path: &Path) -> Option<String> {
+        let snapshot = RootDatabaseImpl::workspace_configs_snapshot(self);
+        let mut best: Option<(usize, usize)> = None;
+        snapshot.for_each_prepared_root(|index, _, configured, canonical| {
+            if let Some(len) = vfs_helpers::match_root_prefix_len(file_path, configured, canonical)
+            {
+                if best.is_none_or(|(best_len, _)| len >= best_len) {
+                    best = Some((len, index));
+                }
+            }
+        });
+        let (_, index) = best?;
+        if index >= snapshot.paths.len() || snapshot.kinds[index] != metadata::RootKind::Extension {
+            return None;
+        }
+        let ext_entries: Vec<(usize, (String, PathBuf))> = snapshot
+            .paths
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| snapshot.kinds[*i] == metadata::RootKind::Extension)
+            .filter_map(|(i, (label, path))| Some((i, (label.clone()?, path.clone()))))
+            .collect();
+        let pos = ext_entries.iter().position(|(i, _)| *i == index)?;
+        let pairs: Vec<(String, PathBuf)> = ext_entries.into_iter().map(|(_, pair)| pair).collect();
+        project_model::extension_graph_qualifiers(&pairs).into_iter().nth(pos)
+    }
+
     /// For `file_id`: the structure listing of the main config root and the
     /// listings of the file's visibility chain (dependencies first, own extension
     /// last), plus whether the per-MDO substrate is populated (the bootstrap ran
@@ -4410,6 +4440,11 @@ impl hir::ConfigsDatabase for RootDatabaseImpl {
     fn has_config_root(&self, file_id: FileId) -> bool {
         !RootDatabaseImpl::all_config_paths(self).is_empty()
             || RootDatabase::get_configuration(self, file_id).is_some()
+    }
+
+    fn file_extension_name(&self, file_id: FileId) -> Option<String> {
+        let file_path = vfs_helpers::get_file_path(self, file_id)?;
+        self.extension_name_for_path(&file_path)
     }
 
     fn file_has_visible_config(&self, file_id: FileId) -> bool {

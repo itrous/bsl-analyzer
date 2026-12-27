@@ -407,6 +407,20 @@ impl ModuleIndex {
             }
         }
     }
+
+    /// Every candidate body matching `key` across the base configuration and extensions.
+    pub fn resolve_module_key_candidates(&self, key: &ModuleKey) -> &[FileId] {
+        let name = Name::new(key.name());
+        match key {
+            ModuleKey::Common { .. } => self.common_module_candidates(&name),
+            ModuleKey::Manager { mdo_type, .. } => match ManagerType::from_mdo_type(*mdo_type) {
+                Some(manager_type) => self.manager_candidates(manager_type, &name),
+                None => &[],
+            },
+            ModuleKey::Object { mdo_type, .. } => self.object_module_candidates(*mdo_type, &name),
+            ModuleKey::RecordSet { mdo_type, .. } => self.record_set_candidates(*mdo_type, &name),
+        }
+    }
 }
 
 /// A durable, path-derived identity for an indexed BSL module. The role plus the

@@ -55,6 +55,8 @@ crates/bsl-metadata/src/xml_parser/web_service.rs	WebServices/{}/Module.bsl	1	к
 crates/bsl-search/src/context.rs	Ext	1	вне-класса: позиция имени объекта, сравнение сознательно точное
 crates/bsl-types/src/display.rs	CommonModule	1	вне-класса: отображаемое имя типа
 crates/hir-ty/src/form_items.rs	Form	1	вне-класса: английское имя идентификатора BSL «Форма»
+crates/hir-ty/src/metadata_path.rs	Form	1	вне-класса: имя сегмента DeclarationSegment для формы
+crates/hir-ty/src/metadata_path.rs	form	1	вне-класса: сегмент пути формы в ОткрытьФорму
 crates/hir-ty/src/platform_type_name.rs	CommonModule	1	вне-класса: английское имя платформенного типа «ОбщийМодуль»
 crates/hir-ty/src/platform_type_name.rs	Form	1	вне-класса: английское имя платформенного типа «Форма»
 crates/hir-ty/src/platform_type_name.rs	xml	1	вне-класса: тег имени платформенного типа
@@ -90,7 +92,9 @@ crates/mcp-server/src/tools/graph.rs	form	2	вне-класса: вид узла
 crates/mcp-server/src/tools/diagnostics/snippet.rs	form	1	вне-класса: вид модуля-хоста в ответе snippet
 crates/mcp-server/src/tools/metadata.rs	commonmodule	1	вне-класса: двуязычное имя вида MDO
 crates/hir-def/src/graph_index.rs	module	1	вне-класса: вид узла графа
-crates/ide/src/graph.rs	module	3	вне-класса: вид узла графа
+crates/ide/src/graph.rs	module	2	вне-класса: вид узла графа
+crates/ide/src/graph/id.rs	ext	1	вне-класса: префикс расширения в id узла графа
+crates/ide/src/graph/id.rs	module	1	вне-класса: вид узла графа
 crates/ide/src/symbol_info.rs	form	1	вне-класса: вид символа
 crates/ide/src/symbol_info.rs	module	3	вне-класса: вид символа
 crates/mcp-server/src/contract.rs	module	2	вне-класса: вид узла графа

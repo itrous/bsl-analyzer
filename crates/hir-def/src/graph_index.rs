@@ -80,6 +80,8 @@ pub struct GraphIndex {
     /// resident so a batched build can flag client→server edges without rebuilding
     /// the whole graph's dispatch table per batch.
     node_dispatch: FxHashMap<MethodId, MethodDispatch>,
+    /// Owning extension name for extension files; absent for base configuration files.
+    extensions: FxHashMap<FileId, String>,
 }
 
 fn signature_hash(header: &str) -> u64 {
@@ -118,8 +120,8 @@ impl GraphIndex {
     /// so building the whole index batch-by-batch in fresh databases keeps peak RAM
     /// bounded.
     pub fn add_module(&mut self, db: &dyn ConfigsDatabase, module: ModuleId) {
-        let (all, module_dispatch, unread) = Self::extract_module_data(db, module);
-        self.insert_module_data(module, all, module_dispatch, unread);
+        let (all, module_dispatch, unread, extension) = Self::extract_module_data(db, module);
+        self.insert_module_data(module, all, module_dispatch, unread, extension);
     }
 
     /// Add a whole batch's modules, lowering each module's item tree + metadata in
@@ -136,8 +138,8 @@ impl GraphIndex {
         let extracted = parallel_per_module(pool, db, batch, |db, module| {
             (module, Self::extract_module_data(db, module))
         });
-        for (module, (all, module_dispatch, unread)) in extracted {
-            self.insert_module_data(module, all, module_dispatch, unread);
+        for (module, (all, module_dispatch, unread, extension)) in extracted {
+            self.insert_module_data(module, all, module_dispatch, unread, extension);
         }
     }
 
@@ -167,9 +169,15 @@ impl GraphIndex {
         &mut self,
         extraction: ModuleIndexExtraction,
     ) -> (ModuleId, crate::call_graph::ModuleCallSummary) {
-        let ModuleIndexExtraction { module, entries, module_dispatch, unread, pair_intents } =
-            extraction;
-        self.insert_module_data(module, entries, module_dispatch, unread);
+        let ModuleIndexExtraction {
+            module,
+            entries,
+            module_dispatch,
+            unread,
+            extension,
+            pair_intents,
+        } = extraction;
+        self.insert_module_data(module, entries, module_dispatch, unread, extension);
         (module, pair_intents)
     }
 
@@ -179,7 +187,7 @@ impl GraphIndex {
     fn extract_module_data(
         db: &dyn ConfigsDatabase,
         module: ModuleId,
-    ) -> (Vec<GraphMethodEntry>, Option<MethodDispatch>, bool) {
+    ) -> (Vec<GraphMethodEntry>, Option<MethodDispatch>, bool, Option<String>) {
         let item_tree = db.item_tree(module.file_id);
         let text = db.file_text(module.file_id);
         let mut all = crate::call_graph::extract_graph_methods(&item_tree);
@@ -192,7 +200,12 @@ impl GraphIndex {
             .module_metadata(module)
             .execution_context
             .and_then(MethodDispatch::from_execution_context);
-        (all, module_dispatch, db.file_is_unread(module.file_id))
+        (
+            all,
+            module_dispatch,
+            db.file_is_unread(module.file_id),
+            db.file_extension_name(module.file_id),
+        )
     }
 
     /// The mutating half of [`Self::add_module`]: fold one module's extracted methods
@@ -203,6 +216,7 @@ impl GraphIndex {
         all: Vec<GraphMethodEntry>,
         module_dispatch: Option<MethodDispatch>,
         unread: bool,
+        extension: Option<String>,
     ) {
         // First-wins folded map, matching `SymbolTree::find_method`.
         let mut by_name = FxHashMap::default();
@@ -216,7 +230,22 @@ impl GraphIndex {
                 module_dispatch.unwrap_or(entry.dispatch),
             );
         }
+        if let Some(ext) = extension.filter(|e| !e.is_empty()) {
+            self.extensions.insert(module.file_id, ext);
+        }
         self.methods.insert(module, ModuleMethods { by_name, all, unread });
+    }
+
+    /// Record the owning extension name for `file_id` when encoding metadata-only batches.
+    pub fn set_file_extension(&mut self, file_id: FileId, extension: String) {
+        if !extension.is_empty() {
+            self.extensions.insert(file_id, extension);
+        }
+    }
+
+    /// Owning extension name for `file_id`, or `None` for base configuration files.
+    pub fn extension_name(&self, file_id: FileId) -> Option<&str> {
+        self.extensions.get(&file_id).map(String::as_str)
     }
 
     /// The declaration facts (name, export, dispatch, ranges) for a method, for
@@ -737,6 +766,7 @@ pub struct ModuleIndexExtraction {
     entries: Vec<GraphMethodEntry>,
     module_dispatch: Option<MethodDispatch>,
     unread: bool,
+    extension: Option<String>,
     pair_intents: crate::call_graph::ModuleCallSummary,
 }
 
@@ -750,9 +780,10 @@ pub fn extract_batch_index_and_pair_intents<DB: ConfigsDatabase + Clone + Send>(
     batch: &[ModuleId],
 ) -> Vec<ModuleIndexExtraction> {
     parallel_per_module(pool, db, batch, |db, module| {
-        let (entries, module_dispatch, unread) = GraphIndex::extract_module_data(db, module);
+        let (entries, module_dispatch, unread, extension) =
+            GraphIndex::extract_module_data(db, module);
         let pair_intents = db.module_call_summary(module).method_pair_subset();
-        ModuleIndexExtraction { module, entries, module_dispatch, unread, pair_intents }
+        ModuleIndexExtraction { module, entries, module_dispatch, unread, extension, pair_intents }
     })
 }
 
@@ -2362,6 +2393,54 @@ pub fn encode_scope(key: &ModuleKey) -> String {
     }
 }
 
+/// Percent-encode `/` and `%` in an extension qualifier so arbitrary declared extension
+/// names (including ones containing `/`) occupy exactly one path segment in graph IDs.
+fn encode_ext_segment(ext: &str) -> String {
+    if !ext.contains(['/', '%']) {
+        return ext.to_string();
+    }
+    ext.replace('%', "%25").replace('/', "%2F")
+}
+
+/// Inverse of [`encode_ext_segment`]. Returns `None` on empty or malformed escapes.
+pub fn decode_ext_segment(segment: &str) -> Option<String> {
+    if segment.is_empty() {
+        return None;
+    }
+    if !segment.contains('%') {
+        return Some(segment.to_string());
+    }
+    let bytes = segment.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let pair = bytes.get(i + 1..i + 3)?;
+            out.push(if pair.eq_ignore_ascii_case(b"25") {
+                b'%'
+            } else if pair.eq_ignore_ascii_case(b"2f") {
+                b'/'
+            } else {
+                return None;
+            });
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Encode a module key with an optional extension qualifier (`ext/<Ext>/<scope>`) so
+/// same-named base and extension modules stay distinct in graph node IDs.
+pub fn encode_qualified_scope(key: &ModuleKey, extension: Option<&str>) -> String {
+    match extension.filter(|ext| !ext.is_empty()) {
+        Some(ext) => format!("ext/{}/{}", encode_ext_segment(ext), encode_scope(key)),
+        None => encode_scope(key),
+    }
+}
+
 /// The human-facing qualified scope for a module key (e.g. `ОбщийМодуль.X`).
 pub fn display_scope(key: &ModuleKey) -> String {
     match key {
@@ -2671,7 +2750,9 @@ impl<'a> GraphRowEncoder<'a> {
             GraphNode::ModuleCode(module) => {
                 let path = self.path_for(module.file_id);
                 if let Some(key) = path.as_deref().and_then(module_key_for_path) {
-                    (format!("module/{}", encode_scope(&key)), true)
+                    let scope =
+                        encode_qualified_scope(&key, self.index.extension_name(module.file_id));
+                    (format!("module/{scope}"), true)
                 } else if let Some(rel) = path.as_deref().and_then(|p| self.rel_path(p)) {
                     (format!("module/file/{rel}"), true)
                 } else {
@@ -2745,7 +2826,8 @@ impl<'a> GraphRowEncoder<'a> {
     pub fn method_id_prefix(&self, module: ModuleId) -> (String, bool) {
         let path = self.path_for(module.file_id);
         if let Some(key) = path.as_deref().and_then(module_key_for_path) {
-            (format!("method/{}/", encode_scope(&key)), true)
+            let scope = encode_qualified_scope(&key, self.index.extension_name(module.file_id));
+            (format!("method/{scope}/"), true)
         } else if let Some(rel) = path.as_deref().and_then(|p| self.rel_path(p)) {
             (format!("method/file/{rel}::"), true)
         } else {
@@ -3138,7 +3220,7 @@ mod module_layout_hash_tests {
             entry.signature_hash = source.get(start..end).map_or(0, signature_hash);
         }
         let mut index = GraphIndex::new();
-        index.insert_module_data(module, methods, None, unread);
+        index.insert_module_data(module, methods, None, unread, None);
 
         (
             index.module_sig_hash(module).expect("indexed module has a signature hash"),
@@ -3171,7 +3253,7 @@ mod module_layout_hash_tests {
             let parse = parser::parse(source);
             let methods =
                 crate::call_graph::extract_graph_methods(&crate::ItemTree::from_parse(&parse));
-            index.insert_module_data(module, methods, None, false);
+            index.insert_module_data(module, methods, None, false, None);
         }
         let paths: FxHashMap<FileId, String> = [
             (FileId(0), "src/cf/CommonModules/Я/Ext/Module.bsl".to_string()),
@@ -3224,6 +3306,7 @@ mod module_layout_hash_tests {
             crate::call_graph::extract_graph_methods(&item_tree),
             None,
             false,
+            None,
         );
 
         for spelling in ["ΟΔΟΣ", "οδοσ"] {
@@ -3255,7 +3338,7 @@ mod module_layout_hash_tests {
                 let parse = parser::parse(source);
                 let methods =
                     crate::call_graph::extract_graph_methods(&crate::ItemTree::from_parse(&parse));
-                index.insert_module_data(module, methods, None, false);
+                index.insert_module_data(module, methods, None, false, None);
             }
             let candidates = crate::resolver::CommonModuleCandidates::new(
                 vec![(base, false), (ext, false)],

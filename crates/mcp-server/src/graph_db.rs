@@ -119,8 +119,8 @@ use crate::graph::input::{db_for_files_in_snapshot, GraphBatchSnapshot};
 // built from still match, so they must be rebuilt before serving.
 // 33: nested subsystems use qualified node IDs (`Parent.Subsystem.Child`) and `.Подсистема.`
 // qualified labels, so version-32 graphs with leaf-only subsystem IDs must be rebuilt.
-// 34..36: `nodes.name_lower`, `dynamic_calls`/`dynamic_queries`, `scheduled_job` edges, per-MDO standard-attr filter, `SessionModule` server dispatch, shadowed-receiver guard.
-pub(crate) const SCHEMA_VERSION: u32 = 36;
+// 34..37: `nodes.name_lower`, `dynamic_calls`/`dynamic_queries`, `scheduled_job` edges, per-MDO standard-attr filter, `SessionModule` server dispatch, shadowed-receiver guard, extension-qualified module/method IDs (`ext/<Ext>/`).
+pub(crate) const SCHEMA_VERSION: u32 = 37;
 
 /// One file's persisted identity in the `files` table: its complete content hash,
 /// a compact projection retained for the existing drift API, and (for `.bsl`) its

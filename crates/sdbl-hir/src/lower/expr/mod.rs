@@ -1,4 +1,5 @@
 mod case_expr;
+mod inline_table;
 mod ops;
 mod predicates;
 
@@ -112,7 +113,7 @@ impl LoweringContext<'_> {
         // Behind a derived-table boundary the alias resolves to nothing, so neither a type nor a
         // field or collision diagnostic can come from the hidden source.
         if let Some(head) = table_alias_str {
-            if self.scope.is_inaccessible_alias(head) {
+            if self.scope.is_inaccessible_alias(head) && !self.scope.inline_table_has_column(head) {
                 self.diagnostics.push(SdblDiagnostic::UnavailableAlias {
                     alias: head.to_string(),
                     range: ident_ranges[0],
@@ -120,14 +121,22 @@ impl LoweringContext<'_> {
             }
         }
 
-        let mut ty = self.scope.resolve_column_type(table_alias_str, column_name_str);
+        let inline_ref_chain = parts.len() >= 2
+            && self.scope.find_table(parts[0].as_str()).is_none()
+            && self.scope.inline_table_has_column(parts[0].as_str());
+
+        let mut ty = if inline_ref_chain {
+            self.scope.resolve_inline_table_chain(&parts)
+        } else {
+            self.scope.resolve_column_type(table_alias_str, column_name_str)
+        };
         let first_hop_ty = ty.clone();
 
         // `Алиас.Поле.ПодПоле…`: navigate through reference-typed fields so the
         // projected column carries the final attribute type, not the reference
         // type stopped at the first hop. The first hop above stays authoritative
         // for field-existence diagnostics; nested resolution only refines `ty`.
-        if parts.len() >= 3 {
+        if !inline_ref_chain && parts.len() >= 3 {
             if let Some(alias) = table_alias_str {
                 let chain: Vec<String> = parts[1..].iter().map(|n| n.to_string()).collect();
                 let nested = self.scope.resolve_nested_field_type(alias, &chain);
@@ -228,7 +237,7 @@ impl LoweringContext<'_> {
             }
 
             for (idx, (range, token_text)) in name_tokens.iter().enumerate() {
-                if idx == 0 && parts.len() >= 2 {
+                if idx == 0 && parts.len() >= 2 && !inline_ref_chain {
                     self.source_map.add_token(
                         crate::source_map::TokenInfo::new(
                             *range,
@@ -264,7 +273,14 @@ impl LoweringContext<'_> {
             }
         }
 
-        ExprHir::ColumnRef { parts, ty, range: ref_range }
+        let column_expr = ExprHir::ColumnRef { parts, ty, range: ref_range };
+        if let Some(inline_node) = node
+            .children()
+            .find(|child| child.kind() == syntax::SyntaxKind::SDBL_INLINE_TABLE_FIELDS)
+        {
+            return self.lower_inline_table_fields(&inline_node, column_expr, node.text_range());
+        }
+        column_expr
     }
 
     /// Reports the first hop past the first that is provably absent from the object the previous
@@ -898,33 +914,6 @@ impl LoweringContext<'_> {
             ty: SdblType::AnyRef,
             range: name_span(&ranges, col_ref.text_range()),
         }]
-    }
-
-    fn lower_tuple_expr(&mut self, node: &syntax::SyntaxNode) -> ExprHir {
-        let elements: Vec<ExprHir> = node
-            .children()
-            .filter(|c| {
-                matches!(
-                    c.kind(),
-                    syntax::SyntaxKind::SDBL_COLUMN_REF
-                        | syntax::SyntaxKind::SDBL_LITERAL
-                        | syntax::SyntaxKind::SDBL_MULTI_STRING
-                        | syntax::SyntaxKind::SDBL_FUNCTION_CALL
-                        | syntax::SyntaxKind::SDBL_PAREN_EXPR
-                        | syntax::SyntaxKind::SDBL_TUPLE_EXPR
-                        | syntax::SyntaxKind::SDBL_LOGICAL_OR_EXPR
-                        | syntax::SyntaxKind::SDBL_LOGICAL_AND_EXPR
-                        | syntax::SyntaxKind::SDBL_COMPARISON_EXPR
-                        | syntax::SyntaxKind::SDBL_ADDITIVE_EXPR
-                        | syntax::SyntaxKind::SDBL_MULTIPLICATIVE_EXPR
-                        | syntax::SyntaxKind::SDBL_UNARY_EXPR
-                        | syntax::SyntaxKind::SDBL_PARAMETER
-                )
-            })
-            .map(|child| self.lower_expr(&child))
-            .collect();
-
-        ExprHir::Tuple { elements, range: node.text_range() }
     }
 }
 

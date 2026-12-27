@@ -1,6 +1,7 @@
 //! Read-only metadata rename preview. XML coverage and snapshot-bound apply are separate.
 
 pub(crate) mod query_output;
+mod string_calls;
 pub(crate) mod xml_target;
 
 use hir::metadata_symbol::{
@@ -134,9 +135,14 @@ pub fn metadata_target_at(
         return Ok(target);
     }
     let text = db.file_text(file_id);
+    let root = db.parse(file_id).syntax_node();
+    if let Some(target) = string_calls::metadata_target_in_string_calls(db, file_id, &root, offset)?
+    {
+        return Ok(target);
+    }
     let queries = db.all_sdbl_in_file(file_id);
     let packages = db.sdbl_hir_in_file(file_id);
-    let sources = query_source_ranges(db, file_id, &db.parse(file_id).syntax_node());
+    let sources = query_source_ranges(db, file_id, &root);
     let mut target = None;
     for (id, query) in queries.iter().filter(|(_, query)| {
         query.bsl_literal_range.contains(offset)
@@ -374,6 +380,7 @@ fn collect_metadata_file_impl(
     }
     let search = MetadataFileSearch { names, new_name, object_references };
     index_references(db, file_id, &root, &text, &search, result);
+    string_calls::string_call_references(db, file_id, &root, &text, &search, result);
     query_references(db, file_id, &root, &text, &search, result);
 }
 
@@ -3755,5 +3762,390 @@ mod tests {
         )
         .unwrap();
         assert_eq!(target.identity.declaration_file, DECLARATION);
+    }
+
+    #[test]
+    fn nested_tabular_section_inline_table_rename_and_output_contract() {
+        let mut db = database_with_enum(
+            "Процедура Тест()\n\
+             \tЗ = Новый Запрос(\"\n\
+             \t|ВЫБРАТЬ\n\
+             \t|\tЗ.Rows.(Caption КАК Сорт1, Partner.Caption КАК Арт, ВЫБОР КОГДА Partner = ЗНАЧЕНИЕ(Справочник.Partners.ПустаяСсылка) ТОГДА 1 ИНАЧЕ 0 КОНЕЦ КАК Флаг)\n\
+             \t|ИЗ\n\
+             \t|\tСправочник.Customers КАК З\");\n\
+             КонецПроцедуры\n",
+        );
+        let customers_xml = db.file_text(FileId(101)).replace(
+            "</ChildObjects>",
+            "<TabularSection uuid='00000000-0000-0000-0000-000000000050'>\
+               <Properties><Name>Rows</Name></Properties>\
+               <ChildObjects>\
+                 <Attribute uuid='00000000-0000-0000-0000-000000000051'>\
+                   <Properties><Name>Caption</Name><Type><v8:Type>xs:string</v8:Type></Type></Properties>\
+                 </Attribute>\
+                 <Attribute uuid='00000000-0000-0000-0000-000000000052'>\
+                   <Properties><Name>Partner</Name><Type><v8:Type>cfg:CatalogRef.Partners</v8:Type></Type></Properties>\
+                 </Attribute>\
+               </ChildObjects>\
+             </TabularSection></ChildObjects>",
+        );
+        db.set_file_text(FileId(101), &customers_xml);
+
+        // 1. Tabular section column `Rows.Caption` inside `З.Rows.(Caption КАК Сорт1)`.
+        let ts_caption = MetadataSymbolPath {
+            owner_kind: bsl_metadata::MdoType::Catalog,
+            owner_name: Name::new("Customers"),
+            members: vec![
+                bsl_metadata::declaration_identity::DeclarationSegment {
+                    kind: "TabularSection".into(),
+                    name: "Rows".into(),
+                },
+                bsl_metadata::declaration_identity::DeclarationSegment {
+                    kind: "Attribute".into(),
+                    name: "Caption".into(),
+                },
+            ],
+        };
+        let ts_preview = metadata_rename_preview(&db, BASE, &ts_caption, "Grade", 64).unwrap();
+        assert_eq!(ts_preview.edits.len(), 1, "{ts_preview:#?}");
+        assert_eq!(ts_preview.edits[0].old_text, "Caption");
+        assert_eq!(ts_preview.edits[0].new_text, "Grade");
+        assert!(
+            !ts_preview.issues.iter().any(|i| matches!(
+                i.kind,
+                MetadataPreviewIssueKind::QueryOutputContract
+                    | MetadataPreviewIssueKind::QueryReference(_)
+            )),
+            "{ts_preview:#?}"
+        );
+
+        // Outer column name keeps the tabular section name (`Rows`), not an inner alias (`Флаг`),
+        // and `Partner.Caption` inside `З.Rows.(...)` resolves both its token category and type.
+        {
+            let packages = db.sdbl_hir_in_file(BASE);
+            let pkg = &packages[0].1;
+            let outer = &pkg.queries()[0].hir.select.fields[0];
+            assert_eq!(outer.alias_or_name().map(|n| n.as_str()), Some("Rows"));
+            let sdbl_hir::ExprHir::InlineTable { fields, .. } = &outer.expr else {
+                panic!("expected InlineTable");
+            };
+            assert_eq!(
+                pkg.source_map.token_at_position(fields[1].expr.range().start()).map(|(_, c)| c),
+                Some(sdbl_hir::TokenCategory::FieldName)
+            );
+            assert!(
+                matches!(fields[1].ty, sdbl_hir::SdblType::String { .. }),
+                "expected String type for Partner.Caption, got {:?}",
+                fields[1].ty
+            );
+        }
+
+        // 2. Reference-hop attribute `Partners.Caption` inside `З.Rows.(Partner.Caption КАК Арт)`.
+        let ref_preview = metadata_rename_preview(&db, BASE, &target(), "Article", 64).unwrap();
+        assert_eq!(ref_preview.edits.len(), 1, "{ref_preview:#?}");
+        assert_eq!(ref_preview.edits[0].old_text, "Caption");
+        assert_eq!(ref_preview.edits[0].new_text, "Article");
+        assert!(
+            !ref_preview.issues.iter().any(|i| matches!(
+                i.kind,
+                MetadataPreviewIssueKind::QueryOutputContract
+                    | MetadataPreviewIssueKind::QueryReference(_)
+            )),
+            "{ref_preview:#?}"
+        );
+
+        // 3. Catalog object `Partners` inside `З.Rows.(... ЗНАЧЕНИЕ(Справочник.Partners.ПустаяСсылка) ...)`.
+        let mut catalog_path = target();
+        catalog_path.members.clear();
+        let cat_preview = metadata_rename_preview(&db, BASE, &catalog_path, "Items", 64).unwrap();
+        assert_eq!(cat_preview.edits.len(), 1, "{cat_preview:#?}");
+        assert_eq!(cat_preview.edits[0].old_text, "Partners");
+        assert_eq!(cat_preview.edits[0].new_text, "Items");
+        assert!(
+            !cat_preview.issues.iter().any(|i| matches!(
+                i.kind,
+                MetadataPreviewIssueKind::QueryOutputContract
+                    | MetadataPreviewIssueKind::QueryReference(_)
+            )),
+            "{cat_preview:#?}"
+        );
+
+        // 4. Unaliased tabular column preserves alias (`Grade AS Caption`), unaliased ref-hop
+        //    marks `QueryOutputContract`, wildcard `*` marks `QueryOutputContract`, and
+        //    unresolved inline table marks `QueryReference(Unresolved)`.
+        db.set_file_text(
+            BASE,
+            "Процедура Тест()\n\
+             \tЗ = Новый Запрос(\"ВЫБРАТЬ З.Rows.(Caption, Partner.Caption) ИЗ Справочник.Customers КАК З\");\n\
+             КонецПроцедуры\n",
+        );
+        let unaliased_ts = metadata_rename_preview(&db, BASE, &ts_caption, "Grade", 64).unwrap();
+        assert_eq!(unaliased_ts.edits.len(), 1, "{unaliased_ts:#?}");
+        assert_eq!(unaliased_ts.edits[0].new_text, "Grade AS Caption");
+        assert!(
+            !unaliased_ts
+                .issues
+                .iter()
+                .any(|i| i.kind == MetadataPreviewIssueKind::QueryOutputContract),
+            "{unaliased_ts:#?}"
+        );
+
+        let unaliased_hop = metadata_rename_preview(&db, BASE, &target(), "Article", 64).unwrap();
+        assert_eq!(unaliased_hop.edits.len(), 1, "{unaliased_hop:#?}");
+        assert!(
+            unaliased_hop
+                .issues
+                .iter()
+                .any(|i| i.kind == MetadataPreviewIssueKind::QueryOutputContract),
+            "unaliased Partner.Caption inside inline table has concatenated output name: {unaliased_hop:#?}"
+        );
+
+        db.set_file_text(
+            BASE,
+            "Процедура Тест()\n\
+             \tЗ = Новый Запрос(\"ВЫБРАТЬ З.Rows.(*) ИЗ Справочник.Customers КАК З\");\n\
+             КонецПроцедуры\n",
+        );
+        let wildcard = metadata_rename_preview(&db, BASE, &ts_caption, "Grade", 64).unwrap();
+        assert!(
+            wildcard.issues.iter().any(|i| i.kind == MetadataPreviewIssueKind::QueryOutputContract),
+            "{wildcard:#?}"
+        );
+
+        db.set_file_text(
+            BASE,
+            "Процедура Тест()\n\
+             \tЗ = Новый Запрос(\"ВЫБРАТЬ З.НетТакойТЧ.(Caption КАК Сорт1) ИЗ Справочник.Customers КАК З\");\n\
+             КонецПроцедуры\n",
+        );
+        let unknown_ts = metadata_rename_preview(&db, BASE, &ts_caption, "Grade", 64).unwrap();
+        assert!(
+            unknown_ts.issues.iter().any(|i| i.kind == MetadataPreviewIssueKind::InvalidQuery),
+            "{unknown_ts:#?}"
+        );
+
+        db.set_file_text(
+            BASE,
+            "Процедура Тест()\n\
+             \tЗ = Новый Запрос(\"ВЫБРАТЬ З.Rows.(Caption КАК Сорт1) ИЗ &ВнешняяТаблица КАК З\");\n\
+             КонецПроцедуры\n",
+        );
+        let unresolved = metadata_rename_preview(&db, BASE, &ts_caption, "Grade", 64).unwrap();
+        assert!(
+            unresolved.issues.iter().any(|i| matches!(
+                i.kind,
+                MetadataPreviewIssueKind::QueryReference(
+                    sdbl_hir::metadata_reference::MetadataReferenceIssueKind::Unresolved
+                )
+            )),
+            "{unresolved:#?}"
+        );
+
+        // 5. Inner inline-table field named like a LEFT JOIN alias must not trigger
+        //    `FieldsFromJoinWithoutNullCheck`, and non-first UNION branches must not force
+        //    `QueryOutputContract`.
+        db.set_file_text(
+            BASE,
+            "Процедура Тест()\n\
+             \tЗ = Новый Запрос(\"SELECT C.Rows.(Partner.Caption AS Label) AS Details \
+               FROM Catalog.Customers AS C LEFT JOIN Catalog.Partners AS Partner ON C.Caption = Partner.Caption\");\n\
+             КонецПроцедуры\n",
+        );
+        assert!(
+            !db.sdbl_hir_in_file(BASE)[0].1.queries()[0].hir.diagnostics.iter().any(|d| matches!(
+                d,
+                sdbl_hir::SdblDiagnostic::FieldsFromJoinWithoutNullCheck { .. }
+            )),
+            "inner inline-table field Partner.Caption must not bind to outer LEFT JOIN alias"
+        );
+
+        db.set_file_text(
+            BASE,
+            "Процедура Тест()\n\
+             \tЗ = Новый Запрос(\"ВЫБРАТЬ 1 КАК X ИЗ Справочник.Customers КАК П \
+               ОБЪЕДИНИТЬ ВСЕ ВЫБРАТЬ З.Rows.(Partner.Caption) ИЗ Справочник.Customers КАК З\");\n\
+             КонецПроцедуры\n",
+        );
+        let union_branch = metadata_rename_preview(&db, BASE, &target(), "Article", 64).unwrap();
+        assert!(
+            !union_branch
+                .issues
+                .iter()
+                .any(|i| i.kind == MetadataPreviewIssueKind::QueryOutputContract),
+            "non-first UNION branch does not define output column names: {union_branch:#?}"
+        );
+
+        db.set_file_text(
+            BASE,
+            "Процедура Тест()\n\
+             \tЗ = Новый Запрос(\"ВЫБРАТЬ П.Rows.(Caption КАК Label, Partner КАК Buyer) КАК Details \
+               ИЗ Справочник.Customers КАК П ОБЪЕДИНИТЬ ВСЕ ВЫБРАТЬ З.Rows.(*) ИЗ Справочник.Customers КАК З\");\n\
+             КонецПроцедуры\n",
+        );
+        let union_star = metadata_rename_preview(&db, BASE, &ts_caption, "Grade", 64).unwrap();
+        assert!(
+            !union_star
+                .issues
+                .iter()
+                .any(|i| i.kind == MetadataPreviewIssueKind::QueryOutputContract),
+            "non-first UNION branch inline wildcard does not define output column names: {union_star:#?}"
+        );
+
+        // Composite reference hop inside inline table stays Unknown rather than picking branch 0.
+        let composite_xml = customers_xml.replacen("xs:string", "xs:boolean", 1).replace(
+            "<v8:Type>cfg:CatalogRef.Partners</v8:Type>",
+            "<v8:Type>cfg:CatalogRef.Partners</v8:Type><v8:Type>cfg:CatalogRef.Customers</v8:Type>",
+        );
+        db.set_file_text(FileId(101), &composite_xml);
+        db.set_file_text(
+            BASE,
+            "Процедура Тест()\n\
+             \tЗ = Новый Запрос(\"ВЫБРАТЬ З.Rows.(Partner.Caption КАК Арт) ИЗ Справочник.Customers КАК З\");\n\
+             КонецПроцедуры\n",
+        );
+        {
+            let packages = db.sdbl_hir_in_file(BASE);
+            let sdbl_hir::ExprHir::InlineTable { fields, .. } =
+                &packages[0].1.queries()[0].hir.select.fields[0].expr
+            else {
+                panic!("expected InlineTable");
+            };
+            assert_eq!(fields[0].ty, sdbl_hir::SdblType::Unknown);
+        }
+    }
+
+    #[test]
+    fn platform_string_calls_emit_deterministic_metadata_references() {
+        let source = "\
+Процедура Тест(Объект)\n\
+\tА1 = Тип(\"СправочникСсылка.Partners\");\n\
+\tА2 = Type(\"CatalogRef.Partners\");\n\
+\tБ1 = Новый ОписаниеТипов(\"СправочникСсылка.Partners, СправочникСсылка.Customers\");\n\
+\tБ2 = New TypeDescription(\"CatalogRef.Customers\", \"CatalogRef.Partners\");\n\
+\tВ1 = ПредопределенноеЗначение(\"Справочник.Partners.ПустаяСсылка\");\n\
+\tВ2 = PredefinedValue(\"Catalog.Partners.EmptyRef\");\n\
+\tВ3 = ПредопределенноеЗначение(\"Перечисление.Kinds.Cash\");\n\
+\tОткрытьФорму(\"Справочник.Partners.Форма.ФормаВыбора\");\n\
+\tГ2 = ПолучитьФорму(\"Catalog.Partners.Form.ListForm\");\n\
+\tПерейтиПоНавигационнойСсылке(\"e1cib/list/Справочник.Partners\");\n\
+\tGotoURL(\"e1cib/data/Catalog.Partners?ref=00000000000000000000000000000000\");\n\
+\t// Must NOT match arbitrary string literals or method calls on receivers.\n\
+\tПравило = \"Справочник.Partners\";\n\
+\tОбъект.Тип(\"СправочникСсылка.Partners\");\n\
+КонецПроцедуры\n";
+        let db = database_with_enum(source);
+        let mut catalog_path = target();
+        catalog_path.members.clear();
+        let preview = metadata_rename_preview(&db, BASE, &catalog_path, "Vendors", 64).unwrap();
+        let spans: Vec<&str> = preview
+            .edits
+            .iter()
+            .map(|e| &source[usize::from(e.range.start())..usize::from(e.range.end())])
+            .collect();
+        assert_eq!(spans.len(), 10, "expected 10 deterministic string-call hits, got {preview:#?}");
+        assert!(spans.iter().all(|s| *s == "Partners"), "{spans:?}");
+        // Positional lookup (`metadata_target_at`) resolves string-call hits symmetrically.
+        assert_eq!(
+            metadata_target_at(&db, BASE, preview.edits[0].range.start()).unwrap().identity,
+            preview.target
+        );
+        // Verify arbitrary string literal and receiver call were NOT included.
+        let rule_offset = TextSize::from(source.find("Правило = ").unwrap() as u32);
+        assert!(
+            preview.edits.iter().all(|e| e.range.start() < rule_offset),
+            "arbitrary literal or receiver call must not be matched: {preview:#?}"
+        );
+
+        // Enum value inside `ПредопределенноеЗначение("Перечисление.Kinds.Cash")` resolves too.
+        let cash = MetadataSymbolPath {
+            owner_kind: bsl_metadata::MdoType::Enum,
+            owner_name: Name::new("Kinds"),
+            members: vec![bsl_metadata::declaration_identity::DeclarationSegment {
+                kind: "EnumValue".into(),
+                name: "Cash".into(),
+            }],
+        };
+        let enum_preview = metadata_rename_preview(&db, BASE, &cash, "Money", 64).unwrap();
+        assert_eq!(enum_preview.edits.len(), 1, "{enum_preview:#?}");
+        assert_eq!(enum_preview.edits[0].old_text, "Cash");
+        assert_eq!(
+            metadata_target_at(&db, BASE, enum_preview.edits[0].range.start()).unwrap().identity,
+            enum_preview.target
+        );
+
+        // A form sharing the renamed attribute's name on another catalog must not inject
+        // `UnresolvedReference(MissingDeclaration)` into the attribute rename.
+        let form_db = database_with_enum(
+            "Процедура Тест()\n\tОткрытьФорму(\"Справочник.Customers.Форма.Caption\");\nКонецПроцедуры\n",
+        );
+        let form_preview = metadata_rename_preview(&form_db, BASE, &target(), "Title", 64).unwrap();
+        assert!(
+            !form_preview
+                .issues
+                .iter()
+                .any(|i| matches!(i.kind, MetadataPreviewIssueKind::UnresolvedReference(_))),
+            "{form_preview:#?}"
+        );
+
+        // Contradictory preprocessor export in application module does NOT shadow `Тип(...)`,
+        // while a weaving-base sibling method DOES shadow `Тип(...)` inside an extension interceptor.
+        let mut preproc_db = database_with_enum(
+            "Процедура Тест()\n\tX = Тип(\"СправочникСсылка.Partners\");\nКонецПроцедуры\n",
+        );
+        let mut bsl_files =
+            preproc_db.source_root_input(BSL_SOURCE_ROOT).root(&preproc_db).file_set().clone();
+        bsl_files.insert(
+            FileId(3),
+            VfsPath::new(fixture_path("/rename/base/Ext/ManagedApplicationModule.bsl")),
+        );
+        preproc_db.set_source_root(BSL_SOURCE_ROOT, SourceRoot::new_local(bsl_files));
+        preproc_db.set_file_source_root(FileId(3), BSL_SOURCE_ROOT);
+        preproc_db.set_file_text(
+            FileId(3),
+            "#Если Сервер И Не Сервер Тогда\nФункция Тип(А) Экспорт\n\tВозврат А;\nКонецФункции\n#КонецЕсли\n",
+        );
+        let preproc_preview =
+            metadata_rename_preview(&preproc_db, BASE, &catalog_path, "Vendors", 64).unwrap();
+        assert_eq!(preproc_preview.edits.len(), 1, "{preproc_preview:#?}");
+
+        // A live namesake export AFTER an unreachable contradictory export MUST still shadow `Тип`.
+        preproc_db.set_file_text(
+            FileId(3),
+            "#Если Сервер И Не Сервер Тогда\nФункция Тип(А) Экспорт\n\tВозврат А;\nКонецФункции\n#КонецЕсли\nФункция Тип(А) Экспорт\n\tВозврат А;\nКонецФункции\n",
+        );
+        let shadowed_after_dead =
+            metadata_rename_preview(&preproc_db, BASE, &catalog_path, "Vendors", 64).unwrap();
+        assert!(shadowed_after_dead.edits.is_empty(), "{shadowed_after_dead:#?}");
+
+        let ext_src = "&Вместо(\"Тест\")\nПроцедура Расш_Тест()\n\tX = Тип(\"СправочникСсылка.Customers\");\nКонецПроцедуры\n";
+        let weave_db = database(
+            "Процедура Тест()\nКонецПроцедуры\nФункция Тип(А)\n\tВозврат А;\nКонецФункции\n",
+            ext_src,
+            "<ObjectBelonging>Own</ObjectBelonging>",
+            "",
+        );
+        assert!(ide_db::weaving_target(&weave_db, EXTENSION).is_some());
+        assert!(matches!(
+            metadata_target_at(
+                &weave_db,
+                EXTENSION,
+                TextSize::from(ext_src.find("Customers").unwrap() as u32),
+            ),
+            Err(MetadataPreviewError::NotMetadata)
+        ));
+
+        // An unreachable contradictory method in the weaving base must NOT shadow `Тип(...)`.
+        let weave_dead_db = database(
+            "Процедура Тест()\nКонецПроцедуры\n#Если Сервер И Не Сервер Тогда\nФункция Тип(А) Экспорт\n\tВозврат А;\nКонецФункции\n#КонецЕсли\n",
+            ext_src,
+            "<ObjectBelonging>Own</ObjectBelonging>",
+            "",
+        );
+        assert!(metadata_target_at(
+            &weave_dead_db,
+            EXTENSION,
+            TextSize::from(ext_src.find("Customers").unwrap() as u32),
+        )
+        .is_ok());
     }
 }

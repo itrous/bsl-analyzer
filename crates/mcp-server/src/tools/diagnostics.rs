@@ -622,12 +622,10 @@ pub(crate) fn file_findings(
     // root reached through a link that has since been retargeted names another directory, so
     // every path-keyed id would silently stop being minted.
     let graph_root = ide::StripRoot::pinned(resident.workspace_roots().workspace_canonical());
-    let file_location = answer_location(
-        resident.workspace_roots(),
-        root_id,
-        requested_spelling,
-        &resident.abs_path_for(path),
-    );
+    let abs_path = resident.abs_path_for(path);
+    let extension = resident.workspace_roots().extension_name_for_path(&abs_path);
+    let file_location =
+        answer_location(resident.workspace_roots(), root_id, requested_spelling, &abs_path);
     let line_index = line_index::LineIndex::new(&file_text);
 
     let mut counts = Counts::default();
@@ -657,7 +655,7 @@ pub(crate) fn file_findings(
             count_capped = true;
             continue;
         }
-        let graph_id = graph_id_for(diag.range, &methods, path, &graph_root);
+        let graph_id = graph_id_for(diag.range, &methods, path, &graph_root, extension);
         let place = FindingPlace {
             file: &file_location,
             range: line_index.utf16_line_col_range(&file_text, diag.range),
@@ -1388,9 +1386,15 @@ fn graph_id_for(
     methods: &[(String, TextRange)],
     path: &Path,
     workspace_root: &ide::StripRoot,
+    extension: Option<&str>,
 ) -> Option<String> {
     let name = methods.iter().find(|(_, r)| r.contains_range(range)).map(|(n, _)| n.as_str())?;
-    ide::method_graph_id(&path.to_string_lossy(), name, Some(workspace_root))
+    ide::method_graph_id_in_extension(
+        &path.to_string_lossy(),
+        name,
+        Some(workspace_root),
+        extension,
+    )
 }
 
 /// The span of the method containing `range` — the same lookup [`graph_id_for`] does, by
@@ -1899,6 +1903,38 @@ mod tests {
 
         fn run(state: &DiagnosticsState, path: &Path, filters: &FileFilters) -> Value {
             run_rooted(state, None, path, filters)
+        }
+
+        #[test]
+        fn relative_base_path_without_root_id_does_not_misattribute_to_nested_extension() {
+            let d = stdx::test_temp::tempdir().unwrap();
+            let w = d.path();
+            write(
+                w,
+                "bsl-analyzer.toml",
+                "[source]\nroot = \"cf\"\nextensions = [{name = \"Fix\", path = \"cf/cf\", scope = \"InfoBase\"}]\n",
+            );
+            for (dir, name) in [("cf", "Base"), ("cf/cf", "Fix")] {
+                write(
+                    &w.join(dir),
+                    "Configuration.xml",
+                    &format!("<Configuration><Name>{name}</Name></Configuration>"),
+                );
+                write_common_module(
+                    &w.join(dir),
+                    "Проба",
+                    "&НаСервере\nПроцедура Тест() Экспорт\n\tСтр = Новый Структура;\n\tСтр.НетТакого();\nКонецПроцедуры\n",
+                );
+            }
+            let s = ready_state(w);
+            let body =
+                run(&s, Path::new("cf/CommonModules/Проба/Ext/Module.bsl"), &default_filters());
+            let graph_id = body["findings"]
+                .as_array()
+                .expect("findings")
+                .iter()
+                .find_map(|f| f["graph_id"].as_str());
+            assert_eq!(graph_id, Some("method/common/Проба/Тест"));
         }
 
         /// The rooted form: `root_id` is the source root `path` is spelled against, exactly as
@@ -3561,17 +3597,21 @@ mod tests {
         // A finding inside the method span resolves to the method's durable graph id.
         let inside = TextRange::new(30u32.into(), 35u32.into());
         assert_eq!(
-            graph_id_for(inside, &methods, module, &root).as_deref(),
+            graph_id_for(inside, &methods, module, &root, None).as_deref(),
             Some("method/common/Сервер/Считать")
+        );
+        assert_eq!(
+            graph_id_for(inside, &methods, module, &root, Some("Расш")).as_deref(),
+            Some("method/ext/Расш/common/Сервер/Считать")
         );
         // A module-body finding (outside any method) carries no graph id.
         let outside = TextRange::new(0u32.into(), 5u32.into());
-        assert_eq!(graph_id_for(outside, &methods, module, &root), None);
+        assert_eq!(graph_id_for(outside, &methods, module, &root, None), None);
         // A form module: a finding inside a method now falls back to the
         // `method/file/<rel>::<name>` id the graph mints, with the rel stripped to `root`.
         let form = std::path::Path::new("/ws/CommonForms/Форма/Ext/Form/Module.bsl");
         assert_eq!(
-            graph_id_for(inside, &methods, form, &root).as_deref(),
+            graph_id_for(inside, &methods, form, &root, None).as_deref(),
             Some("method/file/CommonForms/Форма/Ext/Form/Module.bsl::Считать")
         );
     }
