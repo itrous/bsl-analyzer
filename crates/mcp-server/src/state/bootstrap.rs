@@ -2245,11 +2245,11 @@ impl SharedState {
             });
             match current {
                 Ok(generation) => return Ok(generation),
-                Err(
-                    crate::graph::GraphReadError::Busy | crate::graph::GraphReadError::Unavailable,
-                ) if retry_eligible
-                    && matches!(graph.status(), crate::graph::GraphStatus::Loading)
-                    && std::time::Instant::now() < deadline =>
+                Err(error)
+                    if error.is_transient()
+                        && retry_eligible
+                        && matches!(graph.status(), crate::graph::GraphStatus::Loading)
+                        && std::time::Instant::now() < deadline =>
                 {
                     #[cfg(test)]
                     BOOT_GRAPH_RETRY_HOOK.with(|hook| {

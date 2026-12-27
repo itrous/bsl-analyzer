@@ -1129,15 +1129,16 @@ impl MetadataObject {
 
         for attr in &overlay.attributes {
             let mut attr = attr.clone();
-            if overlay
-                .inherited_type_attributes
+            if let Some(existing) = self
+                .attributes
                 .iter()
-                .any(|name| stdx::case::eq_ignore_case(name, &attr.name))
+                .find(|existing| stdx::case::eq_ignore_case(&existing.name, &attr.name))
             {
-                if let Some(existing) = self
-                    .attributes
+                attr.name = existing.name.clone();
+                if overlay
+                    .inherited_type_attributes
                     .iter()
-                    .find(|existing| stdx::case::eq_ignore_case(&existing.name, &attr.name))
+                    .any(|name| stdx::case::eq_ignore_case(name, &attr.name))
                 {
                     attr.attr_type = existing.attr_type.clone();
                 }

@@ -1,6 +1,7 @@
 use crate::hir::{ExprHir, FieldHir, Name, ResolvedTable, TableRef};
 use crate::metadata_reference::{MetadataReferenceIssue, MetadataReferenceIssueKind};
 use crate::types::SdblType;
+use stdx::case::CaseExt;
 use syntax::ast::AstNode;
 use text_size::TextRange;
 
@@ -17,19 +18,25 @@ impl LoweringContext<'_> {
         self.scope.push_inline_table_frame();
 
         let mut resolved = false;
+        let mut inline_columns = Vec::new();
         if let SdblType::TabularSectionRef { parent_mdo_type, parent_mdo_name, ts_name } = &ty {
             let full_name =
                 format!("{}.{}.{}", parent_mdo_type.russian_name(), parent_mdo_name, ts_name);
             let mut fields = Vec::new();
-            let complete = self.add_tabular_section_fields(
+            if let Some(tabular_section) = self.add_tabular_section_fields(
                 *parent_mdo_type,
                 parent_mdo_name,
                 ts_name,
                 &full_name,
                 &mut fields,
-            );
-            if complete || !fields.is_empty() {
+            ) {
                 resolved = true;
+                for f in &fields {
+                    inline_columns.push(f.name.fold_lower());
+                    if let Some(en) = &f.name_en {
+                        inline_columns.push(en.fold_lower());
+                    }
+                }
                 let table = TableRef {
                     parts: vec![
                         Name::from(parent_mdo_type.russian_name()),
@@ -41,8 +48,9 @@ impl LoweringContext<'_> {
                     metadata: Some(ResolvedTable::Metadata {
                         mdo_type: *parent_mdo_type,
                         name: parent_mdo_name.clone(),
+                        tabular_section: Some(tabular_section),
                         fields,
-                        field_model_complete: complete,
+                        field_model_complete: true,
                     }),
                     is_virtual_table: false,
                     virtual_table_params: Vec::new(),
@@ -71,6 +79,6 @@ impl LoweringContext<'_> {
 
         self.scope.pop_frame();
 
-        ExprHir::InlineTable { column: Box::new(column), fields, ty, range }
+        ExprHir::InlineTable { column: Box::new(column), fields, inline_columns, ty, range }
     }
 }

@@ -13,7 +13,7 @@ impl Scope<'_> {
         let Some(frame) = self.frames.last() else {
             return false;
         };
-        if !(frame.opaque && frame.alias_boundary) {
+        if !frame.inline_table {
             return false;
         }
         frame.tables.values().any(|table| {
@@ -129,19 +129,28 @@ impl Scope<'_> {
         let qualified = tokens.len() > 1;
         let issue = |range, reason| (Vec::new(), vec![MetadataReferenceIssue { range, reason }]);
         let (column_index, table) = if qualified {
-            if self.has_qualified_head_collision(head) {
-                return issue(tokens[1].0, MetadataReferenceIssueKind::Ambiguous);
-            }
-            if let Some(table) = self.find_table(head) {
-                (1, table)
-            } else {
-                // Unqualified reference column followed by member hops (e.g. `Товар.Артикул` inside
-                // `З.Состав.(...)` or an unaliased single-table query).
+            if self.inline_table_has_column(head) {
                 let sources = self.column_source_tables(head);
                 match sources.as_slice() {
                     [table] => (0, *table),
                     [] => return issue(tokens[1].0, MetadataReferenceIssueKind::Unresolved),
                     _ => return issue(tokens[0].0, MetadataReferenceIssueKind::Ambiguous),
+                }
+            } else {
+                if self.has_qualified_head_collision(head) {
+                    return issue(tokens[1].0, MetadataReferenceIssueKind::Ambiguous);
+                }
+                if let Some(table) = self.find_table(head) {
+                    (1, table)
+                } else {
+                    // Unqualified reference column followed by member hops (e.g. `Товар.Артикул` inside
+                    // `З.Состав.(...)` or an unaliased single-table query).
+                    let sources = self.column_source_tables(head);
+                    match sources.as_slice() {
+                        [table] => (0, *table),
+                        [] => return issue(tokens[1].0, MetadataReferenceIssueKind::Unresolved),
+                        _ => return issue(tokens[0].0, MetadataReferenceIssueKind::Ambiguous),
+                    }
                 }
             }
         } else {
