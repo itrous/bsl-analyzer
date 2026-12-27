@@ -36,7 +36,7 @@ use crate::{McpProfile, McpServer};
 /// Consumers should require an exact major and a minimum minor. Bump this by hand in the
 /// same commit that changes the surface; the snapshot test over [`document`] puts the
 /// version field next to the change in the diff.
-pub const CONTRACT_VERSION: &str = "3.11";
+pub const CONTRACT_VERSION: &str = "3.12";
 
 /// URI of the MCP resource carrying [`document`].
 pub const CONTRACT_URI: &str = "bsl-analyzer://contract";
@@ -187,7 +187,7 @@ const WORKSPACE_TOOLS: &[ToolDecl] = &[
         name: "search",
         actions: WORKSPACE_SEARCH_ACTIONS,
         note: None,
-        output_schema_version: Some("10"),
+        output_schema_version: Some("11"),
         default_enabled: true,
     },
     tool("query", QUERY_ACTIONS),
@@ -599,7 +599,7 @@ mod tests {
     #[test]
     fn indexing_discovery_contract() {
         use crate::indexing::{Indexing, Kind, State, Target};
-        assert_eq!(CONTRACT_VERSION, "3.11");
+        assert_eq!(CONTRACT_VERSION, "3.12");
         let indexing = serde_json::to_value(Indexing::single(Target::new(
             Kind::Reference,
             State::Ready,
@@ -611,7 +611,7 @@ mod tests {
             let validator = jsonschema::validator_for(&schema).unwrap();
             if profile == McpProfile::Workspace {
                 let mut body = json!({
-                    "action":"search_code", "schema_version":"9", "indexing":indexing,
+                    "action":"search_code", "schema_version":"10", "indexing":indexing,
                     "hits":[{"symbol":"Тест", "source_span": {
                         "byte_start":0, "byte_end":10, "parent_byte_start":0,
                         "parent_byte_end":20, "part_index":1, "part_count":2
@@ -639,7 +639,7 @@ mod tests {
                     continue;
                 }
                 let version = if action == "search_code" && profile == McpProfile::Workspace {
-                    "9"
+                    "10"
                 } else {
                     "6"
                 };
@@ -1075,7 +1075,7 @@ mod tests {
         doc.insert("mcp".into(), mcp_surface());
         expect![[r#"
             {
-              "contract_version": "3.11",
+              "contract_version": "3.12",
               "mcp": {
                 "profiles": {
                   "lite": {
@@ -1665,8 +1665,8 @@ mod tests {
                           }
                         ],
                         "name": "search",
-                        "output_schema_fingerprint": "blake3:2ae434200ac051b0c50e471c4fb511249d223e376640e713bc266089a288f515",
-                        "output_schema_version": "10",
+                        "output_schema_fingerprint": "blake3:35d095e293da5b7a45b460828d6cf973b4d1756654fce4aa9f6998e5046f991a",
+                        "output_schema_version": "11",
                         "params": [
                           {
                             "name": "action",

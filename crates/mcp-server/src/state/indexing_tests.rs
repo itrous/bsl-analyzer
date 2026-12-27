@@ -323,6 +323,43 @@ async fn indexing_workspace_dispatch_warming_and_degraded_hits_and_empty() {
     assert_eq!(body["indexing"]["targets"][1]["state"], "superseded");
 }
 
+/// A line of embedded data used to take its hit out of the answer: `total: 1` beside an empty
+/// list, with no path to open.
+#[tokio::test]
+async fn search_code_keeps_a_hit_whose_line_outweighs_the_budget() {
+    let dir = stdx::test_temp::tempdir().unwrap();
+    let data = "A".repeat(14_000);
+    std::fs::write(
+        dir.path().join("Module.bsl"),
+        format!(
+            "\nФункция Картинка()\n\tВозврат \"{data}\" + КодКартинки + \"{data}\";\nКонецФункции"
+        ),
+    )
+    .unwrap();
+    let state = SharedState::shared();
+    let mut engine = SearchEngine::fts_only(&dir.path().join("search.db")).unwrap();
+    engine.index_directory_fts(dir.path()).unwrap();
+    engine.set_workspace_root(dir.path());
+    engine.initialize_workspace_overlay_clean().unwrap();
+    *state.search_engine.lock().unwrap() = Some(engine);
+    let server = McpServer::new(McpProfile::Workspace, state);
+
+    let body = dispatch(&server, McpProfile::Workspace, "search_code", "кодкартинки").await;
+
+    assert_eq!((&body["shown"], &body["total"]), (&json!(1), &json!(1)), "{body}");
+    let hit = &body["hits"][0];
+    assert_eq!(hit["path"], "Module.bsl");
+    assert_eq!(hit["line_start"], 2);
+    let snippet: Vec<_> = hit["snippet"].as_str().unwrap().lines().collect();
+    assert_eq!(snippet[0], "Функция Картинка()", "a line that fits stays whole");
+    let long = snippet[1];
+    assert!(long.contains("A\" + КодКартинки + \"A"), "the window stands at the match: {long}");
+    assert!(long.starts_with('…') && long.ends_with('…'), "both cuts are marked: {long}");
+    assert_eq!(long.chars().count(), 202);
+    assert_eq!(hit["snippet_truncated"], true, "{hit}");
+    assert_eq!(body["budget_exhausted"], true, "a wider budget would show more");
+}
+
 fn reference_actor(
     hit: bool,
     fallback: bool,
