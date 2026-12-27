@@ -106,7 +106,7 @@ pub fn handle_goto_definition(
 
             let (target_text, target_is_open): (String, bool) = if nav_target.file_id == file_id {
                 (text.to_string(), true)
-            } else if let Some(doc) = ctx.open_doc_for_file(nav_target.file_id, &target_url) {
+            } else if let Some(doc) = ctx.mem_docs.get(&target_url) {
                 (doc.text().to_string(), true)
             } else {
                 (ctx.analysis.file_text(nav_target.file_id), false)
@@ -186,7 +186,7 @@ pub fn handle_type_definition(
     let target_url = ctx.url_for_file_id(nav_target.file_id)?;
     let (target_text, target_is_open): (String, bool) = if nav_target.file_id == file_id {
         (text.to_string(), true)
-    } else if let Some(doc) = ctx.open_doc_for_file(nav_target.file_id, &target_url) {
+    } else if let Some(doc) = ctx.mem_docs.get(&target_url) {
         (doc.text().to_string(), true)
     } else {
         (ctx.analysis.file_text(nav_target.file_id), false)
@@ -284,7 +284,7 @@ pub fn handle_find_references(
             let loc_uri = ctx.url_for_file_id(loc.file_id)?;
             // Precomputed `result.resolved` coordinates omit a leading disk BOM; open
             // client buffers go through `converter` so a client-sent BOM stays counted.
-            if ctx.open_doc_for_file(loc.file_id, &loc_uri).is_none() {
+            if ctx.mem_docs.get(&loc_uri).is_none() {
                 if let Some(coordinates) = result.resolved.get(&(loc.file_id, loc.range)) {
                     let range = match ctx.position_encoding {
                         crate::lsp::PositionEncoding::Utf8 => {
@@ -549,33 +549,7 @@ pub fn handle_call_hierarchy_incoming(
 ) -> Result<Option<Vec<CallHierarchyIncomingCall>>> {
     let item = params.item;
     let file_id = ctx.file_id_for_url(&item.uri)?;
-    let (text, is_open) = call_hierarchy_anchor_text(ctx, &item.uri, file_id);
-    let line_index = LineIndex::new(&text);
-    // Use the BOM convention that produced `item.selection_range` when `data` records it,
-    // so closing or opening a BOM-bearing file between `prepare` and `incoming`/`outgoing`
-    // does not shift the anchor column.
-    let count_bom = item
-        .data
-        .as_ref()
-        .and_then(|d| d.get("bomCounted"))
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(is_open);
-
-    let offset = if count_bom {
-        crate::lsp::offset_with_encoding(
-            &line_index,
-            &text,
-            item.selection_range.start,
-            ctx.position_encoding,
-        )
-    } else {
-        crate::lsp::disk_offset_with_encoding(
-            &line_index,
-            &text,
-            item.selection_range.start,
-            ctx.position_encoding,
-        )
-    }?;
+    let (text, offset) = call_hierarchy_anchor(ctx, &item, file_id)?;
 
     let db = ctx.analysis.database();
     let source_root = db.file_source_root_input(file_id).source_root_id(db);
@@ -774,33 +748,7 @@ pub fn handle_call_hierarchy_outgoing(
 
     let item = params.item;
     let file_id = ctx.file_id_for_url(&item.uri)?;
-    let (text, is_open) = call_hierarchy_anchor_text(ctx, &item.uri, file_id);
-    let line_index = LineIndex::new(&text);
-    // Use the BOM convention that produced `item.selection_range` when `data` records it,
-    // so closing or opening a BOM-bearing file between `prepare` and `incoming`/`outgoing`
-    // does not shift the anchor column.
-    let count_bom = item
-        .data
-        .as_ref()
-        .and_then(|d| d.get("bomCounted"))
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(is_open);
-
-    let offset = if count_bom {
-        crate::lsp::offset_with_encoding(
-            &line_index,
-            &text,
-            item.selection_range.start,
-            ctx.position_encoding,
-        )
-    } else {
-        crate::lsp::disk_offset_with_encoding(
-            &line_index,
-            &text,
-            item.selection_range.start,
-            ctx.position_encoding,
-        )
-    }?;
+    let (text, offset) = call_hierarchy_anchor(ctx, &item, file_id)?;
 
     // `None` from the analysis means the anchor module's semantic notify projection
     // stopped at its work budget: the answer is withheld rather than served as
@@ -828,15 +776,41 @@ pub fn handle_call_hierarchy_outgoing(
     Ok(Some(result))
 }
 
-fn call_hierarchy_anchor_text(
+fn call_hierarchy_anchor(
     ctx: &LatencyRequestContext,
-    uri: &lsp_types::Url,
+    item: &CallHierarchyItem,
     file_id: FileId,
-) -> (String, bool) {
-    match ctx.open_doc_for_file(file_id, uri) {
+) -> Result<(String, line_index::TextSize)> {
+    let (text, is_open) = match ctx.mem_docs.get(&item.uri) {
         Some(doc) => (doc.text().to_string(), true),
         None => (ctx.analysis.file_text(file_id), false),
-    }
+    };
+    let line_index = LineIndex::new(&text);
+    // Use the BOM convention that produced `item.selection_range` when `data` records it,
+    // so closing or opening a BOM-bearing file between `prepare` and `incoming`/`outgoing`
+    // does not shift the anchor column.
+    let count_bom = item
+        .data
+        .as_ref()
+        .and_then(|d| d.get("bomCounted"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(is_open);
+    let offset = if count_bom {
+        crate::lsp::offset_with_encoding(
+            &line_index,
+            &text,
+            item.selection_range.start,
+            ctx.position_encoding,
+        )
+    } else {
+        crate::lsp::disk_offset_with_encoding(
+            &line_index,
+            &text,
+            item.selection_range.start,
+            ctx.position_encoding,
+        )
+    }?;
+    Ok((text, offset))
 }
 
 fn to_lsp_call_hierarchy_item(
@@ -1720,7 +1694,7 @@ pub fn handle_document_diagnostic(
     let result = ctx.analysis.file_diagnostics_result_cached(file_id, config);
     require_complete_diagnostics(&result)?;
     let ide_diagnostics = &result.diagnostics;
-    let open_doc = ctx.open_doc_for_file(file_id, &uri);
+    let open_doc = ctx.mem_docs.get(&uri);
     let text = match open_doc {
         Some(doc) => std::borrow::Cow::Borrowed(doc.text()),
         None => std::borrow::Cow::Owned(ctx.analysis.file_text(file_id).to_string()),
@@ -2105,7 +2079,7 @@ fn workspace_report_item(
     let url = ctx.url_for_file_id(file_id).ok()?;
     // The LSP spec wants the buffer version for an open document (and `None` only for a closed
     // one), so a client can associate or discard the report against its buffer.
-    let open_doc = ctx.open_doc_for_file(file_id, &url);
+    let open_doc = ctx.mem_docs.get(&url);
     let version = open_doc.map(|doc| doc.version() as i64);
     let count_leading_bom = open_doc.is_some_and(|doc| doc.text().starts_with('\u{feff}'));
 
@@ -2381,7 +2355,7 @@ impl<'ctx> ReferenceLocationConverter<'ctx> {
     fn target_file(&mut self, file_id: FileId) -> Result<&ReferenceTargetFile> {
         if !self.target_files.contains_key(&file_id) {
             let uri = self.ctx.url_for_file_id(file_id)?;
-            let open_doc = self.ctx.open_doc_for_file(file_id, &uri);
+            let open_doc = self.ctx.mem_docs.get(&uri);
             let is_open = open_doc.is_some();
             let text = if let Some((_, text)) =
                 self.source.as_ref().filter(|(source_id, _)| *source_id == file_id)
@@ -3395,15 +3369,17 @@ mod tests {
     fn rename_in_open_bom_buffer_survives_percent_encoded_uri() {
         let mut state = create_test_state();
         state.init_empty_source_root();
+        state.supports_workspace_edit_document_changes = true;
 
-        let uri = lsp_types::Url::parse("file:///tmp/rename%5Fbom.bsl").unwrap();
+        let canonical = crate::test_uri::file_uri("rename_bom.bsl");
+        let uri = lsp_types::Url::parse(&canonical.as_str().replace('_', "%5F")).unwrap();
         let source = "\u{feff}Процедура Foo()\nКонецПроцедуры\n";
         open_source(&mut state, &uri, source);
 
         let ctx = latency_ctx(&state);
         let params = RenameParams {
             text_document_position: TextDocumentPositionParams {
-                text_document: TextDocumentIdentifier { uri },
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
                 position: Position::new(0, 11),
             },
             new_name: "Bar".to_string(),
@@ -3411,13 +3387,102 @@ mod tests {
         };
 
         let edit = handle_rename(&ctx, params).unwrap().unwrap();
-        let changes = edit.changes.expect("workspace edit must carry changes");
-        let edits = changes.values().next().expect("edits for the renamed file");
-        assert_eq!(edits.len(), 1);
+        let lsp_types::DocumentChanges::Edits(doc_edits) =
+            edit.document_changes.expect("versioned workspace edit")
+        else {
+            panic!("expected DocumentChanges::Edits");
+        };
+        assert_eq!(doc_edits.len(), 1);
+        assert_eq!(doc_edits[0].text_document.uri, uri);
+        assert_eq!(doc_edits[0].text_document.version, Some(1));
+        assert_eq!(doc_edits[0].edits.len(), 1);
+        let lsp_types::OneOf::Left(text_edit) = &doc_edits[0].edits[0] else {
+            panic!("expected plain TextEdit");
+        };
         assert_eq!(
-            edits[0].range,
-            lsp_types::Range::new(Position::new(0, 11), Position::new(0, 14))
+            text_edit.range,
+            lsp_types::Range::new(Position::new(0, 11), Position::new(0, 14)),
         );
+    }
+
+    #[test]
+    fn two_open_uri_aliases_do_not_project_diagnostics_against_stale_buffer() {
+        let mut state = create_test_state();
+        state.init_empty_source_root();
+
+        let canonical = crate::test_uri::file_uri("AB.bsl");
+        let uri_a =
+            lsp_types::Url::parse(&canonical.as_str().replace("AB.bsl", "%41B.bsl")).unwrap();
+        let uri_b =
+            lsp_types::Url::parse(&canonical.as_str().replace("AB.bsl", "A%42.bsl")).unwrap();
+        open_source(&mut state, &uri_a, "//");
+        open_source(&mut state, &uri_b, "//");
+
+        // Edit the second buffer in `MemDocs` iteration order so analysis holds SelfAssign
+        // while the other alias still holds `//`.
+        let edited_uri = state.mem_docs.freeze().iter().nth(1).unwrap().0.clone();
+        crate::handlers::handle_did_change(
+            &mut state,
+            lsp_types::DidChangeTextDocumentParams {
+                text_document: lsp_types::VersionedTextDocumentIdentifier {
+                    uri: edited_uri.clone(),
+                    version: 2,
+                },
+                content_changes: vec![lsp_types::TextDocumentContentChangeEvent {
+                    range: None,
+                    range_length: None,
+                    text: "Процедура Тест() а = а;\nКонецПроцедуры\n".to_string(),
+                }],
+            },
+        )
+        .unwrap();
+
+        let ctx = latency_ctx(&state);
+        let first = handle_document_diagnostic(
+            &ctx,
+            lsp_types::DocumentDiagnosticParams {
+                text_document: TextDocumentIdentifier { uri: canonical },
+                identifier: None,
+                previous_result_id: None,
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+            },
+        )
+        .unwrap();
+        let (first_id, items) = match first {
+            lsp_types::DocumentDiagnosticReportResult::Report(
+                lsp_types::DocumentDiagnosticReport::Full(full),
+            ) => (
+                full.full_document_diagnostic_report.result_id.expect("resultId"),
+                full.full_document_diagnostic_report.items,
+            ),
+            other => panic!("expected Full report, got {other:?}"),
+        };
+        assert!(
+            items.iter().any(|d| matches!(
+                &d.code,
+                Some(lsp_types::NumberOrString::String(code)) if code == "SelfAssign"
+            )),
+            "canonical pull must project against the latest analysis text, got {items:?}",
+        );
+
+        let second = handle_document_diagnostic(
+            &ctx,
+            lsp_types::DocumentDiagnosticParams {
+                text_document: TextDocumentIdentifier { uri: edited_uri },
+                identifier: None,
+                previous_result_id: Some(first_id),
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            second,
+            lsp_types::DocumentDiagnosticReportResult::Report(
+                lsp_types::DocumentDiagnosticReport::Unchanged(_)
+            )
+        ));
     }
 
     #[test]

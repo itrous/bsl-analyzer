@@ -468,6 +468,7 @@ impl RequestDispatcher<'_> {
         let state = &*self.global_state;
         let token = analysis.database().cancellation_token();
         disk_read.register_cancel(token.clone());
+        let mem_docs = state.mem_docs.freeze();
         let file_paths = if state.analysis_host.is_shared() {
             let bindings = state.open_file_uri_ids.iter().filter_map(|(uri, &file_id)| {
                 if !state.open_files.contains(&file_id) || !state.mem_docs.contains(uri) {
@@ -487,12 +488,11 @@ impl RequestDispatcher<'_> {
             });
             FrozenFilePaths::freeze_database(analysis.database()).with_open_uri_ids(bindings)
         } else {
-            FrozenFilePaths::freeze(&state.vfs.read()).with_unread_database_bsl(analysis.database())
+            FrozenFilePaths::freeze(&state.vfs.read())
+                .with_unread_database_bsl(analysis.database())
+                .with_open_mem_docs(&mem_docs)
         };
-        let mem_docs = state.mem_docs.freeze();
-        let file_paths = file_paths
-            .with_source_exclusions(Arc::clone(&state.source_exclusions))
-            .with_open_mem_docs(&mem_docs);
+        let file_paths = file_paths.with_source_exclusions(Arc::clone(&state.source_exclusions));
         let ctx = LatencyRequestContext {
             analysis,
             disk_read,
