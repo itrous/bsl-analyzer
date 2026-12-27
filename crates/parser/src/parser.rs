@@ -80,8 +80,12 @@ pub struct Parser<'a> {
     closed_inserts: std::cell::OnceCell<Vec<usize>>,
     open_preproc_ifs: u32,
     crossed_preproc_ifs: Vec<u32>,
-    conditionals: std::cell::OnceCell<Vec<torn_if::Conditional>>,
+    conditionals: std::cell::OnceCell<torn_if::Conditionals>,
     closers_ahead: std::cell::OnceCell<Vec<Option<bool>>>,
+    /// Lower bound in `events` for [`Parser::continues_reported_statement`]:
+    /// errors emitted before a method body starts do not turn its first
+    /// invalid statement into a continuation of a broken header.
+    stmt_error_floor: usize,
     /// The torn conditional groups whose branch is being read: where the
     /// branch ends, where the group closes, and whether skipping the group
     /// (when it has no `#Иначе`) leaves an enclosing expression unterminated.
@@ -133,6 +137,7 @@ impl<'a> Parser<'a> {
             crossed_preproc_ifs: Vec::new(),
             conditionals: std::cell::OnceCell::new(),
             closers_ahead: std::cell::OnceCell::new(),
+            stmt_error_floor: 0,
             open_torn_ifs: Vec::new(),
             statement_chain: None,
             unterminated_expr: false,
@@ -468,11 +473,10 @@ impl<'a> Parser<'a> {
     /// asked at every directive, a scan to the group's end would make deeply
     /// nested groups quadratic.
     fn conditional_at(&self, pos: usize) -> Option<torn_if::Conditional> {
-        let groups = self.conditionals();
-        groups.binary_search_by_key(&pos, |group| group.open).ok().map(|index| groups[index])
+        self.conditionals().at(pos)
     }
 
-    fn conditionals(&self) -> &[torn_if::Conditional] {
+    fn conditionals(&self) -> &torn_if::Conditionals {
         self.conditionals.get_or_init(|| torn_if::conditionals(|at| self.input.kind(at)))
     }
 
@@ -531,44 +535,6 @@ impl<'a> Parser<'a> {
         let index = self.open_torn_ifs.iter().position(|&(end, _, _)| end == self.pos)?;
         let (_, close, skip_leaves_unterminated) = self.open_torn_ifs.remove(index);
         Some((close, skip_leaves_unterminated))
-    }
-
-    /// Where a look-ahead resumes past the torn-group part starting `n`
-    /// tokens ahead, as an offset from here; `None` — no such part there.
-    ///
-    /// `pending` holds the branches the look-ahead itself entered: their ends
-    /// are parts just as the ends of the branches being read are.
-    pub(crate) fn torn_if_skip(
-        &self,
-        n: usize,
-        pending: &mut Vec<(usize, usize)>,
-    ) -> Option<usize> {
-        let at = self.pos + n;
-        match self.input.kind(at)? {
-            T![PreIf] => {
-                let group = self.conditional_at(at)?;
-                let resume = match group.active {
-                    Some((start, end)) => {
-                        pending.push((end, group.close));
-                        start
-                    }
-                    None => group.close + 1,
-                };
-                Some(resume - self.pos)
-            }
-            T![PreElsIf] | T![PreElse] | T![PreEndIf] => {
-                if let Some(index) = pending.iter().position(|&(end, _)| end == at) {
-                    let (_, close) = pending.remove(index);
-                    Some(close + 1 - self.pos)
-                } else {
-                    self.open_torn_ifs
-                        .iter()
-                        .find(|&&(end, _, _)| end == at)
-                        .map(|&(_, close, _)| close + 1 - self.pos)
-                }
-            }
-            _ => None,
-        }
     }
 
     /// Skips a contiguous run of inline preprocessor/extension directives
@@ -927,13 +893,20 @@ impl<'a> Parser<'a> {
         self.torn_tail_pos == Some(self.pos)
     }
 
+    /// Marks the boundary before a method body so a header-level missing-part
+    /// error does not suppress reporting on the body's first invalid statement.
+    pub(crate) fn reset_statement_error_context(&mut self) {
+        self.stmt_error_floor = self.events.len();
+    }
+
     /// После последней ошибки не прочитано ни одного токена:
     /// - после ошибки восстановления (`Event::Error`, например `?, 1, 2)`) текущий
     ///   фрагмент остаётся хвостом сломанной конструкции;
     /// - после целого отклонённого оператора (`Event::ErrorWithSpan`, как `А.Б`)
     ///   его продолжает только знак операции (`+`/`-`), но не отдельный оператор (`2;`).
     pub(crate) fn continues_reported_statement(&self, is_sign: bool) -> bool {
-        match self.events.iter().rev().find(|event| {
+        let floor = self.stmt_error_floor.min(self.events.len());
+        match self.events[floor..].iter().rev().find(|event| {
             matches!(event, Event::Token { .. } | Event::Error(_) | Event::ErrorWithSpan { .. })
         }) {
             Some(Event::Error(_)) => true,
