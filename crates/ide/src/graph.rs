@@ -42,7 +42,7 @@ use hir::{
 };
 pub use id::{classify_graph_id, GraphIdKind};
 use ide_db::base_db::{RootQueryDb, SourceDatabase, SourceRoot, SourceRootId};
-use read_label::read_label;
+use read_label::{format_read_label, read_label};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
 use vfs::FileId;
@@ -398,7 +398,7 @@ pub struct GraphContext {
     pub notify_projection_incomplete: bool,
     /// Names of the user methods this method calls (sorted, deduped by name).
     pub calls: Vec<String>,
-    /// Metadata this method touches or reads, as `Тип.Объект[.Реквизит]` (Russian
+    /// Metadata this method touches or reads, as `Тип.Объект[.Секция][.Реквизит]` (Russian
     /// spelling, the dominant form in real BSL), sorted and deduped.
     pub reads: Vec<String>,
 }
@@ -495,13 +495,18 @@ impl Analysis {
 
         let mut reads: Vec<String> = Vec::new();
         for m in &facts.manager_refs {
-            reads.push(format!("{}.{}", m.mdo_type.russian_name(), m.object_name));
+            reads.push(format_read_label(m.mdo_type, &m.object_name, None, None));
         }
         for (ty, obj) in &facts.query_reads {
-            reads.push(format!("{}.{}", ty.russian_name(), obj));
+            reads.push(format_read_label(*ty, obj, None, None));
         }
         for read in &facts.query_attr_reads {
-            reads.push(read.label());
+            reads.push(format_read_label(
+                read.mdo_type,
+                &read.object_name,
+                read.section_name.as_deref(),
+                Some(&read.attr_name),
+            ));
         }
         reads.sort();
         let mut seen_reads = FxHashSet::default();

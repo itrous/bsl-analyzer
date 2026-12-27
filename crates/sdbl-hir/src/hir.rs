@@ -154,15 +154,38 @@ impl SdblHir {
         if let Some(having) = &self.having {
             walk_level_expr(having, &mut cols, &mut subqueries);
         }
+        let mut order_by_cols: Vec<&[Name]> = Vec::new();
         if let Some(order_by) = &self.order_by {
             for item in &order_by.items {
-                walk_level_expr(&item.expr, &mut cols, &mut subqueries);
+                walk_level_expr(&item.expr, &mut order_by_cols, &mut subqueries);
             }
         }
 
         for parts in cols {
             if let Some(attr) = resolve_column_attribute(parts, &by_alias, &resolved) {
                 out.push(attr);
+            }
+        }
+
+        if !order_by_cols.is_empty() {
+            // In `ORDER BY`, an unqualified name resolves to a `SELECT` output field before
+            // source tables, so a result alias sharing a name with a source column does not
+            // read that source column.
+            let select_outputs: std::collections::HashSet<String> = self
+                .select
+                .fields
+                .iter()
+                .filter_map(|field| field.alias_or_name().map(|name| name.as_str().fold_lower()))
+                .collect();
+            for parts in order_by_cols {
+                if let [field] = parts {
+                    if select_outputs.contains(&field.as_str().fold_lower()) {
+                        continue;
+                    }
+                }
+                if let Some(attr) = resolve_column_attribute(parts, &by_alias, &resolved) {
+                    out.push(attr);
+                }
             }
         }
 

@@ -1912,16 +1912,6 @@ pub fn project_workspace_catalog_edges<DB: ConfigsDatabase>(
         for attr in &obj.attrs {
             entry.attrs.entry(attr.fold_lower()).or_insert_with(|| crate::name::Name::new(attr));
         }
-        for (section, cols) in &obj.sections {
-            let sec =
-                entry.sections.entry(section.fold_lower()).or_insert_with(|| CatalogSection {
-                    section_name: crate::name::Name::new(section),
-                    cols: FxHashMap::default(),
-                });
-            for col in cols {
-                sec.cols.entry(col.fold_lower()).or_insert_with(|| crate::name::Name::new(col));
-            }
-        }
         for attr in &obj.attrs {
             if seen_attr.insert((obj.mdo_type, key.clone(), attr.fold_lower())) {
                 edges.push(contains_edge(
@@ -1935,29 +1925,37 @@ pub fn project_workspace_catalog_edges<DB: ConfigsDatabase>(
             }
         }
         for (section, cols) in &obj.sections {
-            let section_lower = section.fold_lower();
+            let section_name = state.mdo_canonical.canonical_ts(obj.mdo_type, &key, section);
+            let section_lower = section_name.as_str().fold_lower();
             let ts = GraphNode::TabularSection {
                 mdo_type: obj.mdo_type,
                 object_name: object_name.clone(),
-                section_name: crate::name::Name::new(section),
+                section_name: section_name.clone(),
             };
+            let sec = entry.sections.entry(section_lower.clone()).or_insert_with(|| {
+                CatalogSection { section_name: section_name.clone(), cols: FxHashMap::default() }
+            });
             if seen_ts.insert((obj.mdo_type, key.clone(), section_lower.clone())) {
                 edges.push(contains_edge(mdo.clone(), ts.clone()));
             }
             for col in cols {
+                let col_name =
+                    state.mdo_canonical.canonical_ts_attr(obj.mdo_type, &key, &section_lower, col);
+                let col_lower = col_name.as_str().fold_lower();
+                sec.cols.entry(col_lower.clone()).or_insert_with(|| col_name.clone());
                 if seen_ts_attr.insert((
                     obj.mdo_type,
                     key.clone(),
                     section_lower.clone(),
-                    col.fold_lower(),
+                    col_lower,
                 )) {
                     edges.push(contains_edge(
                         ts.clone(),
                         GraphNode::TabularSectionAttribute {
                             mdo_type: obj.mdo_type,
                             object_name: object_name.clone(),
-                            section_name: crate::name::Name::new(section),
-                            attr_name: crate::name::Name::new(col),
+                            section_name: section_name.clone(),
+                            attr_name: col_name,
                         },
                     ));
                 }

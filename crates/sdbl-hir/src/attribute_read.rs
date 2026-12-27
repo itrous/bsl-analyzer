@@ -29,13 +29,4 @@ impl AttributeRead {
     pub fn sort_key(&self) -> impl Ord + '_ {
         (self.mdo_type.english_name(), &self.object_name, &self.section_name, &self.attr_name)
     }
-
-    /// `Тип.Объект.Реквизит`, or `Тип.Объект.Секция.Реквизит` for a column.
-    pub fn label(&self) -> String {
-        let object = format!("{}.{}", self.mdo_type.russian_name(), self.object_name);
-        match &self.section_name {
-            Some(section) => format!("{object}.{section}.{}", self.attr_name),
-            None => format!("{object}.{}", self.attr_name),
-        }
-    }
 }

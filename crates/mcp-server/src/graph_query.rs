@@ -1915,24 +1915,10 @@ impl GraphDb {
                 {
                     calls.push(name);
                 }
-                Ok(GraphIdKind::Mdo { mdo_type, object }) if is_read_edge(&edge.kind) => {
-                    reads.push(format!("{}.{}", mdo_type.russian_name(), object));
-                }
-                Ok(GraphIdKind::Attribute { mdo_type, object, attr })
-                    if is_read_edge(&edge.kind) =>
-                {
-                    reads.push(format!("{}.{}.{}", mdo_type.russian_name(), object, attr));
-                }
-                Ok(GraphIdKind::TabularSectionAttribute { mdo_type, object, section, attr })
-                    if is_read_edge(&edge.kind) =>
-                {
-                    reads.push(format!(
-                        "{}.{}.{}.{}",
-                        mdo_type.russian_name(),
-                        object,
-                        section,
-                        attr
-                    ));
+                Ok(kind) if is_read_edge(&edge.kind) => {
+                    if let Some(label) = kind.read_label() {
+                        reads.push(label);
+                    }
                 }
                 _ => {}
             }

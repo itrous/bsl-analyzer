@@ -11587,6 +11587,12 @@ extensions = [
                 "ВЫБРАТЬ Ц.Ссылка.Артикул ИЗ Справочник.Товары.Цены КАК Ц",
                 &[OBJECT, ARTICLE],
             ),
+            (
+                "Сортировка",
+                "ВЫБРАТЬ Ц.Ссылка.Комментарий КАК Комментарий ИЗ Справочник.Товары.Цены КАК Ц \
+                 УПОРЯДОЧИТЬ ПО Комментарий",
+                &[OBJECT, OBJECT_COMMENT],
+            ),
         ];
         let nested = [
             (
@@ -11724,6 +11730,117 @@ extensions = [
             full_builds,
             "both edits went through the incremental path"
         );
+    }
+
+    /// When an extension adopts a base tabular section and spells its section or column name
+    /// in a different case, `contains` and `query_ref` still point to the same column node.
+    #[test]
+    fn extension_recased_tabular_section_column_shares_one_graph_node() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        let base = root.join("src/cf");
+        let extension = root.join("src/cfe/Расширение");
+        fs::create_dir_all(base.join("Documents")).unwrap();
+        fs::create_dir_all(extension.join("Documents")).unwrap();
+        fs::write(base.join("Configuration.xml"), "<Configuration/>").unwrap();
+        fs::write(extension.join("Configuration.xml"), "<Configuration/>").unwrap();
+        fs::write(
+            base.join("Documents/Заказ.xml"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.10">
+    <Document uuid="00000000-0000-0000-0000-000000000001">
+        <Properties><Name>Заказ</Name></Properties>
+        <ChildObjects>
+            <TabularSection uuid="00000000-0000-0000-0000-000000000002">
+                <Properties><Name>Товары</Name></Properties>
+                <ChildObjects>
+                    <Attribute uuid="00000000-0000-0000-0000-000000000003">
+                        <Properties><Name>Количество</Name><Type><Type>xs:decimal</Type></Type></Properties>
+                    </Attribute>
+                    <Attribute uuid="00000000-0000-0000-0000-000000000004">
+                        <Properties><Name>Цена</Name><Type><Type>xs:decimal</Type></Type></Properties>
+                    </Attribute>
+                </ChildObjects>
+            </TabularSection>
+        </ChildObjects>
+    </Document>
+</MetaDataObject>"#,
+        )
+        .unwrap();
+        fs::write(
+            extension.join("Documents/Заказ.xml"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.10">
+    <Document uuid="10000000-0000-0000-0000-000000000001">
+        <Properties>
+            <Name>Заказ</Name>
+            <ObjectBelonging>Adopted</ObjectBelonging>
+        </Properties>
+        <ChildObjects>
+            <TabularSection uuid="10000000-0000-0000-0000-000000000002">
+                <Properties>
+                    <Name>ТОВАРЫ</Name>
+                    <ObjectBelonging>Adopted</ObjectBelonging>
+                </Properties>
+                <ChildObjects>
+                    <Attribute uuid="10000000-0000-0000-0000-000000000003">
+                        <Properties>
+                            <Name>КОЛИЧЕСТВО</Name>
+                            <ObjectBelonging>Adopted</ObjectBelonging>
+                        </Properties>
+                    </Attribute>
+                </ChildObjects>
+            </TabularSection>
+        </ChildObjects>
+    </Document>
+</MetaDataObject>"#,
+        )
+        .unwrap();
+        write_common_module(
+            &extension,
+            "Чтение",
+            true,
+            &query_function(
+                "Получить",
+                "ВЫБРАТЬ Т.Количество, Т.Цена ИЗ Документ.Заказ.Товары КАК Т",
+            ),
+        );
+        fs::write(
+            root.join("bsl-analyzer.toml"),
+            "[source]\nroot = \"src/cf\"\nextensions = [\n  { name = \"Расширение\", path = \"src/cfe/Расширение\", scope = \"InfoBase\" },\n]\n",
+        )
+        .unwrap();
+
+        let meta = crate::graph_db::GraphMeta {
+            revision: 1,
+            fingerprint: crate::graph_db::GraphFp::default(),
+            files: 0,
+            built_at: "t".to_string(),
+            publication_id: "test-1".to_owned(),
+        };
+        let one_batch = root.join(".build/one-batch.db");
+        let all_batches = root.join(".build/all-modules.db");
+        fs::create_dir_all(one_batch.parent().unwrap()).unwrap();
+        build_whole_graph(root, &one_batch, 1, &meta).expect("one-batch builds");
+        build_whole_graph(root, &all_batches, usize::MAX, &meta).expect("all-batches builds");
+        assert_eq!(dump_data(&one_batch), dump_data(&all_batches));
+
+        let conn = Connection::open(&one_batch).unwrap();
+        let pairs = |kind: &str| -> Vec<String> {
+            let mut out: Vec<String> = conn
+                .prepare("SELECT to_id FROM edges WHERE kind = ?1 AND to_id LIKE 'ts_attr/%'")
+                .unwrap()
+                .query_map([kind], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            out.sort();
+            out
+        };
+        let contains = pairs("contains");
+        let query_refs = pairs("query_ref");
+        assert_eq!(contains.len(), 2, "two columns declared: {contains:?}");
+        assert_eq!(query_refs, contains, "query_ref must target the exact catalog column nodes");
     }
 
     /// The metadata-catalog pass materialises every object's declared structure as
