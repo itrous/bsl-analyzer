@@ -297,11 +297,7 @@ mod tests {
             DiagnosticCode::UselessTernaryOperator,
             expect![[r#""#]],
         );
-        check_fix_snapshot_for(
-            code,
-            DiagnosticCode::UselessTernaryOperator,
-            expect![[r#""#]],
-        );
+        check_fix_snapshot_for(code, DiagnosticCode::UselessTernaryOperator, expect![[r#""#]]);
     }
 
     #[test]
