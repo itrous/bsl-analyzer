@@ -429,15 +429,16 @@ async fn graph_completeness_gate_never_returns_empty_complete_on_dynamic_constru
 
     let refs_recalc =
         call_tool(&client, "references", json!({"symbol": "ЦеныМодуль.Пересчитать"})).await;
-    let ref_paths: Vec<&str> = refs_recalc["references"]
+    let launch_ref_lines: Vec<u64> = refs_recalc["references"]
         .as_array()
         .expect("references array")
         .iter()
-        .filter_map(|r| r["location"]["path"].as_str())
+        .filter(|r| r["location"]["path"].as_str().is_some_and(|p| p.contains("Запуск")))
+        .filter_map(|r| r["location"]["range"]["start_line"].as_u64())
         .collect();
     assert!(
-        ref_paths.iter().any(|p| p.contains("Запуск")),
-        "references must find inline CommonModule(\"ЦеныМодуль\").Пересчитать(): {refs_recalc}"
+        launch_ref_lines.contains(&1),
+        "references must find inline CommonModule(\"ЦеныМодуль\").Пересчитать() on line 1: {refs_recalc}"
     );
 
     // 2. SDBL `ССЫЛКА` and `REFS` yield `query_ref` edges and stay `complete`.
