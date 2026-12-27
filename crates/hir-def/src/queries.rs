@@ -1141,8 +1141,6 @@ fn is_record_set_creator(method_lower: &str) -> bool {
 #[derive(Default)]
 pub(crate) struct MdoCanonical {
     map: FxHashMap<(MdoType, String), crate::name::Name>,
-    ts_map: FxHashMap<(MdoType, String, String), crate::name::Name>,
-    ts_attr_map: FxHashMap<(MdoType, String, String, String), crate::name::Name>,
     variants: FxHashSet<(MdoType, String)>,
 }
 
@@ -1162,58 +1160,6 @@ impl MdoCanonical {
             None => {
                 let name = crate::name::Name::new(spelling);
                 self.map.insert(key, name.clone());
-                name
-            }
-        }
-    }
-
-    /// The canonical spelling for a tabular section under `(mdo_type, obj_lower)`:
-    /// first-seen wins across query and catalog passes, and a casing mismatch records
-    /// `(mdo_type, obj_lower)` as a variant so incremental builds fall back to a full rebuild.
-    pub(crate) fn canonical_ts(
-        &mut self,
-        mdo_type: MdoType,
-        obj_lower: &str,
-        spelling: &str,
-    ) -> crate::name::Name {
-        let key = (mdo_type, obj_lower.to_string(), spelling.fold_lower());
-        match self.ts_map.get(&key) {
-            Some(existing) => {
-                if existing.as_str() != spelling {
-                    self.variants.insert((mdo_type, obj_lower.to_string()));
-                }
-                existing.clone()
-            }
-            None => {
-                let name = crate::name::Name::new(spelling);
-                self.ts_map.insert(key, name.clone());
-                name
-            }
-        }
-    }
-
-    /// The canonical spelling for a tabular-section column under
-    /// `(mdo_type, obj_lower, section_lower)`: first-seen wins across query and catalog
-    /// passes, and a casing mismatch records `(mdo_type, obj_lower)` as a variant.
-    pub(crate) fn canonical_ts_attr(
-        &mut self,
-        mdo_type: MdoType,
-        obj_lower: &str,
-        section_lower: &str,
-        spelling: &str,
-    ) -> crate::name::Name {
-        let key =
-            (mdo_type, obj_lower.to_string(), section_lower.to_string(), spelling.fold_lower());
-        match self.ts_attr_map.get(&key) {
-            Some(existing) => {
-                if existing.as_str() != spelling {
-                    self.variants.insert((mdo_type, obj_lower.to_string()));
-                }
-                existing.clone()
-            }
-            None => {
-                let name = crate::name::Name::new(spelling);
-                self.ts_attr_map.insert(key, name.clone());
                 name
             }
         }
@@ -1643,29 +1589,15 @@ pub(crate) fn project_collected_query_edges(
             }
             let mdo_type = read.mdo_type;
             let object_name = mdo_canonical.canonical(mdo_type, &read.object_name);
+            let attr_name = crate::name::Name::new(&read.attr_name);
             let to = match &read.section_name {
-                Some(section) => {
-                    let obj_lower = object_name.as_str().fold_lower();
-                    let section_name = mdo_canonical.canonical_ts(mdo_type, &obj_lower, section);
-                    let section_lower = section_name.as_str().fold_lower();
-                    let attr_name = mdo_canonical.canonical_ts_attr(
-                        mdo_type,
-                        &obj_lower,
-                        &section_lower,
-                        &read.attr_name,
-                    );
-                    GraphNode::TabularSectionAttribute {
-                        mdo_type,
-                        object_name,
-                        section_name,
-                        attr_name,
-                    }
-                }
-                None => GraphNode::Attribute {
+                Some(section) => GraphNode::TabularSectionAttribute {
                     mdo_type,
                     object_name,
-                    attr_name: crate::name::Name::new(&read.attr_name),
+                    section_name: crate::name::Name::new(section),
+                    attr_name,
                 },
+                None => GraphNode::Attribute { mdo_type, object_name, attr_name },
             };
             edges.push(WorkspaceCallEdge {
                 from: from.clone(),

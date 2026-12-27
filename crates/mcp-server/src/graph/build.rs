@@ -11733,29 +11733,22 @@ extensions = [
     }
 
     /// When an extension adopts a base tabular section and spells its section or column name
-    /// in a different case, `contains` and `query_ref` still point to the same column node.
+    /// in a different case, `contains` and `query_ref` still point to the same column node,
+    /// and incremental body, XML, and module-delete reloads match a cold build.
     #[test]
     fn extension_recased_tabular_section_column_shares_one_graph_node() {
-        let dir = stdx::test_temp::tempdir().unwrap();
-        let root = dir.path();
-        let base = root.join("src/cf");
-        let extension = root.join("src/cfe/Расширение");
-        fs::create_dir_all(base.join("Documents")).unwrap();
-        fs::create_dir_all(extension.join("Documents")).unwrap();
-        fs::write(base.join("Configuration.xml"), "<Configuration/>").unwrap();
-        fs::write(extension.join("Configuration.xml"), "<Configuration/>").unwrap();
-        fs::write(
-            base.join("Documents/Заказ.xml"),
-            r#"<?xml version="1.0" encoding="UTF-8"?>
+        let base_doc_xml = |section: &str, qty: &str| {
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
 <MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.10">
     <Document uuid="00000000-0000-0000-0000-000000000001">
         <Properties><Name>Заказ</Name></Properties>
         <ChildObjects>
             <TabularSection uuid="00000000-0000-0000-0000-000000000002">
-                <Properties><Name>Товары</Name></Properties>
+                <Properties><Name>{section}</Name></Properties>
                 <ChildObjects>
                     <Attribute uuid="00000000-0000-0000-0000-000000000003">
-                        <Properties><Name>Количество</Name><Type><Type>xs:decimal</Type></Type></Properties>
+                        <Properties><Name>{qty}</Name><Type><Type>xs:decimal</Type></Type></Properties>
                     </Attribute>
                     <Attribute uuid="00000000-0000-0000-0000-000000000004">
                         <Properties><Name>Цена</Name><Type><Type>xs:decimal</Type></Type></Properties>
@@ -11764,9 +11757,18 @@ extensions = [
             </TabularSection>
         </ChildObjects>
     </Document>
-</MetaDataObject>"#,
-        )
-        .unwrap();
+</MetaDataObject>"#
+            )
+        };
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        let base = root.join("src/cf");
+        let extension = root.join("src/cfe/Расширение");
+        fs::create_dir_all(base.join("Documents")).unwrap();
+        fs::create_dir_all(extension.join("Documents")).unwrap();
+        fs::write(base.join("Configuration.xml"), "<Configuration/>").unwrap();
+        fs::write(extension.join("Configuration.xml"), "<Configuration/>").unwrap();
+        fs::write(base.join("Documents/Заказ.xml"), base_doc_xml("ТОВАРЫ", "КОЛИЧЕСТВО")).unwrap();
         fs::write(
             extension.join("Documents/Заказ.xml"),
             r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -11796,6 +11798,7 @@ extensions = [
 </MetaDataObject>"#,
         )
         .unwrap();
+        write_common_module(&base, "Прочее", true, "Процедура П()\nКонецПроцедуры\n");
         write_common_module(
             &extension,
             "Чтение",
@@ -11811,21 +11814,32 @@ extensions = [
         )
         .unwrap();
 
-        let meta = crate::graph_db::GraphMeta {
-            revision: 1,
-            fingerprint: crate::graph_db::GraphFp::default(),
-            files: 0,
-            built_at: "t".to_string(),
-            publication_id: "test-1".to_owned(),
-        };
-        let one_batch = root.join(".build/one-batch.db");
-        let all_batches = root.join(".build/all-modules.db");
-        fs::create_dir_all(one_batch.parent().unwrap()).unwrap();
-        build_whole_graph(root, &one_batch, 1, &meta).expect("one-batch builds");
-        build_whole_graph(root, &all_batches, usize::MAX, &meta).expect("all-batches builds");
-        assert_eq!(dump_data(&one_batch), dump_data(&all_batches));
+        let graph = GraphState::for_workspace_with_cache(
+            root.to_path_buf(),
+            crate::cache::WorkspaceCacheLayout::for_workspace(root),
+        );
+        graph.ensure_loading();
+        wait_ready(&graph);
+        let mut deadline = crate::change_hub::test_support::Patience::new(
+            crate::change_hub::test_support::STATE_CEILING,
+            Duration::from_millis(10),
+        );
+        while graph.build_in_flight() {
+            assert!(deadline.allows(), "initial graph build did not settle");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let serving = crate::cache::graph_db_path(root);
+        let cold = root.join("cold-extension.db");
 
-        let conn = Connection::open(&one_batch).unwrap();
+        // 1. Base XML changes casing while the extension keeps its upper-case adopted spelling.
+        fs::write(base.join("Documents/Заказ.xml"), base_doc_xml("Товары", "Количество")).unwrap();
+        assert!(matches!(
+            graph.try_incremental_reload(root, 2, 0),
+            PublishAttemptOutcome::Published
+        ));
+        build_cold_graph(root, &cold);
+        assert_eq!(graph_projection(&serving), graph_projection(&cold), "after base XML recase");
+        let conn = Connection::open(&serving).unwrap();
         let pairs = |kind: &str| -> Vec<String> {
             let mut out: Vec<String> = conn
                 .prepare("SELECT to_id FROM edges WHERE kind = ?1 AND to_id LIKE 'ts_attr/%'")
@@ -11837,10 +11851,39 @@ extensions = [
             out.sort();
             out
         };
-        let contains = pairs("contains");
-        let query_refs = pairs("query_ref");
-        assert_eq!(contains.len(), 2, "two columns declared: {contains:?}");
-        assert_eq!(query_refs, contains, "query_ref must target the exact catalog column nodes");
+        assert_eq!(
+            pairs("contains"),
+            ["ts_attr/Document/Заказ/Товары/Количество", "ts_attr/Document/Заказ/Товары/Цена",]
+        );
+        assert_eq!(pairs("query_ref"), pairs("contains"));
+        drop(conn);
+
+        // 2. Body edit in the extension module publishes incrementally (never Refused).
+        write_common_module(
+            &extension,
+            "Чтение",
+            true,
+            &query_function("Получить", "ВЫБРАТЬ Т.Цена ИЗ Документ.Заказ.Товары КАК Т"),
+        );
+        assert!(matches!(
+            graph.try_incremental_reload(root, 3, 0),
+            PublishAttemptOutcome::Published
+        ));
+        build_cold_graph(root, &cold);
+        assert_eq!(
+            graph_projection(&serving),
+            graph_projection(&cold),
+            "after extension body edit"
+        );
+
+        // 3. Removing the extension module keeps the catalog equal to a cold build.
+        fs::remove_file(extension.join("CommonModules/Чтение/Ext/Module.bsl")).unwrap();
+        assert!(matches!(
+            graph.try_incremental_reload(root, 4, 0),
+            PublishAttemptOutcome::Published
+        ));
+        build_cold_graph(root, &cold);
+        assert_eq!(graph_projection(&serving), graph_projection(&cold), "after module removal");
     }
 
     /// The metadata-catalog pass materialises every object's declared structure as

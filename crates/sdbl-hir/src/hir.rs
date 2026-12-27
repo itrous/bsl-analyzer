@@ -168,18 +168,25 @@ impl SdblHir {
         }
 
         if !order_by_cols.is_empty() {
-            // In `ORDER BY`, an unqualified name resolves to a `SELECT` output field before
+            // In `ORDER BY`, an unqualified name resolves to a `SELECT` output column before
             // source tables, so a result alias sharing a name with a source column does not
-            // read that source column.
-            let select_outputs: std::collections::HashSet<String> = self
+            // read that source column. Only explicit aliases and plain column references name
+            // a result column (`raw_name` on arbitrary expressions such as `ВЫРАЗИТЬ(... КАК Тип)`
+            // is only the trailing identifier token).
+            let select_outputs: Vec<&str> = self
                 .select
                 .fields
                 .iter()
-                .filter_map(|field| field.alias_or_name().map(|name| name.as_str().fold_lower()))
+                .filter_map(|field| {
+                    field.alias.as_ref().or_else(|| field.expr.column_name()).map(Name::as_str)
+                })
                 .collect();
             for parts in order_by_cols {
                 if let [field] = parts {
-                    if select_outputs.contains(&field.as_str().fold_lower()) {
+                    if select_outputs
+                        .iter()
+                        .any(|output| stdx::case::eq_ignore_case(output, field.as_str()))
+                    {
                         continue;
                     }
                 }

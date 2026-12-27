@@ -2707,7 +2707,7 @@ fn collect_resolved_attributes_names_the_tabular_section_of_a_column() {
     let mut section = TabularSection::new(Default::default(), "Цены");
     section.set_name_en(Some("Prices".to_string()));
     section.set_attributes(
-        ["Приоритет", "Комментарий"]
+        ["Приоритет", "Комментарий", "Aσ"]
             .map(|name| {
                 TabularSectionAttribute::new(
                     Default::default(),
@@ -2744,8 +2744,14 @@ fn collect_resolved_attributes_names_the_tabular_section_of_a_column() {
             "ВЫБРАТЬ 1 КАК Приоритет ИЗ Справочник.Товары.Цены КАК Ц УПОРЯДОЧИТЬ ПО Приоритет",
             vec![],
         ),
+        ("ВЫБРАТЬ 1 КАК AΣ ИЗ Справочник.Товары.Цены КАК Ц УПОРЯДОЧИТЬ ПО Aσ", vec![]),
         (
             "ВЫБРАТЬ Ц.Приоритет ИЗ Справочник.Товары.Цены КАК Ц УПОРЯДОЧИТЬ ПО Комментарий",
+            vec![column("Приоритет"), column("Комментарий")],
+        ),
+        (
+            "ВЫБРАТЬ ВЫРАЗИТЬ(Ц.Приоритет КАК Справочник.Комментарий) \
+             ИЗ Справочник.Товары.Цены КАК Ц УПОРЯДОЧИТЬ ПО Комментарий",
             vec![column("Приоритет"), column("Комментарий")],
         ),
     ] {

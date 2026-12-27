@@ -1795,6 +1795,8 @@ pub fn project_batch_form_edges<DB: ConfigsDatabase + Clone + Send>(
 struct CatalogObject {
     mdo_type: MdoType,
     name: String,
+    /// `true` for extension overlays adopting a base object, sorted after the defining object.
+    adopted: bool,
     /// Top-level attribute names (object attributes, or register
     /// dimensions/resources/attributes), declaration order.
     attrs: Vec<String>,
@@ -1840,6 +1842,7 @@ pub fn project_workspace_catalog_edges<DB: ConfigsDatabase>(
             objects.push(CatalogObject {
                 mdo_type: mdo.mdo_type,
                 name: mdo.name.clone(),
+                adopted: mdo.object_belonging() == bsl_metadata::ObjectBelonging::Adopted,
                 attrs: mdo
                     .attributes
                     .iter()
@@ -1874,20 +1877,22 @@ pub fn project_workspace_catalog_edges<DB: ConfigsDatabase>(
             objects.push(CatalogObject {
                 mdo_type: reg_type,
                 name: reg.name().to_string(),
+                adopted: false,
                 attrs,
                 sections: Vec::new(),
             });
         }
     }
-    // Deterministic visitation regardless of configuration load order. The original
-    // spelling is the final tiebreaker so that two objects sharing a lowercased name
-    // across configs (e.g. base + extension with different casing) always yield the
-    // same first-seen canonical spelling, independent of base-vs-extension load order.
+    // Deterministic visitation regardless of configuration load order. Defining (`Own`)
+    // objects come before `Adopted` extension overlays so base declarations supply the
+    // canonical member spelling (matching `apply_extension_overlay`); original spelling
+    // breaks any remaining ties.
     objects.sort_by(|a, b| {
         a.mdo_type
             .english_name()
             .cmp(b.mdo_type.english_name())
             .then_with(|| a.name.fold_lower().cmp(&b.name.fold_lower()))
+            .then_with(|| a.adopted.cmp(&b.adopted))
             .then_with(|| a.name.cmp(&b.name))
     });
 
@@ -1925,24 +1930,27 @@ pub fn project_workspace_catalog_edges<DB: ConfigsDatabase>(
             }
         }
         for (section, cols) in &obj.sections {
-            let section_name = state.mdo_canonical.canonical_ts(obj.mdo_type, &key, section);
-            let section_lower = section_name.as_str().fold_lower();
+            let section_lower = section.fold_lower();
+            let sec =
+                entry.sections.entry(section_lower.clone()).or_insert_with(|| CatalogSection {
+                    section_name: crate::name::Name::new(section),
+                    cols: FxHashMap::default(),
+                });
+            let section_name = sec.section_name.clone();
             let ts = GraphNode::TabularSection {
                 mdo_type: obj.mdo_type,
                 object_name: object_name.clone(),
                 section_name: section_name.clone(),
             };
-            let sec = entry.sections.entry(section_lower.clone()).or_insert_with(|| {
-                CatalogSection { section_name: section_name.clone(), cols: FxHashMap::default() }
-            });
             if seen_ts.insert((obj.mdo_type, key.clone(), section_lower.clone())) {
                 edges.push(contains_edge(mdo.clone(), ts.clone()));
             }
             for col in cols {
-                let col_name =
-                    state.mdo_canonical.canonical_ts_attr(obj.mdo_type, &key, &section_lower, col);
-                let col_lower = col_name.as_str().fold_lower();
-                sec.cols.entry(col_lower.clone()).or_insert_with(|| col_name.clone());
+                let col_lower = col.fold_lower();
+                let col_name = sec
+                    .cols
+                    .entry(col_lower.clone())
+                    .or_insert_with(|| crate::name::Name::new(col));
                 if seen_ts_attr.insert((
                     obj.mdo_type,
                     key.clone(),
@@ -1955,7 +1963,7 @@ pub fn project_workspace_catalog_edges<DB: ConfigsDatabase>(
                             mdo_type: obj.mdo_type,
                             object_name: object_name.clone(),
                             section_name: section_name.clone(),
-                            attr_name: col_name,
+                            attr_name: col_name.clone(),
                         },
                     ));
                 }
