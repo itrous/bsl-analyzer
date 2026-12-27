@@ -6058,7 +6058,7 @@ mod graph_supersession_contract {
             .clone()
             .with_clock(std::sync::Arc::new(crate::test_clock::TestClock::default()));
         graph.ensure_loading();
-        crate::graph::test_support::wait_ready(&graph);
+        crate::graph::test_support::wait_settled(&graph);
         let server = McpServer::new(McpProfile::Workspace, state);
         let token = tokio_util::sync::CancellationToken::new;
         let request = |action| params(action, Some("method/common/Сервер/Считать"));
@@ -6072,8 +6072,18 @@ mod graph_supersession_contract {
                 .expect_err("a graph being read is not a graph being built");
             assert_eq!(refused.data.expect("a reason")["reason"], "graph_busy", "{action}");
             assert!(refused.message.contains("retry"), "{action}: {}", refused.message);
-            let status = server.graph(params("status", None), token()).await.unwrap();
-            assert_eq!(status.structured_content.unwrap()["state"], "ready", "{action}");
+            // `status` samples its locks with `try_lock`, so a single poll can briefly see
+            // `loading` without `revision` while the background watcher or poll holds a lock.
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            let status_state = loop {
+                let status = server.graph(params("status", None), token()).await.unwrap();
+                let body = status.structured_content.unwrap();
+                if body["revision"].is_number() || tokio::time::Instant::now() >= deadline {
+                    break body["state"].clone();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            };
+            assert_eq!(status_state, "ready", "{action}");
         }
 
         drop(held);
