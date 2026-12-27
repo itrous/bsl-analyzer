@@ -39,6 +39,11 @@ fn a_method_without_a_name_is_reported() {
         ("Функция (А, Б)\n\tВозврат А;\nКонецФункции", (FUNCTION_NAME, "(А,")),
         ("Function ()\nEndFunction", (FUNCTION_NAME, "()")),
         ("Процедура\n#Если Сервер Тогда\n#КонецЕсли\nКонецПроцедуры", (PROCEDURE_NAME, "#Если")),
+        ("Процедура\n#Если Сервер Тогда\n;\n#КонецЕсли\nКонецПроцедуры", (PROCEDURE_NAME, "#Если")),
+        (
+            "Процедура\n#Удаление\nИмя1()\n#КонецУдаления\n;\nКонецПроцедуры",
+            (PROCEDURE_NAME, "#Удаление"),
+        ),
     ] {
         assert_eq!(reports(text), [expected], "`{text}`");
     }
@@ -108,6 +113,10 @@ fn a_header_torn_by_directives_is_not_reported() {
         "Процедура Имя\n#Удаление\n(А)\n#КонецУдаления\n#Вставка\n(Б)\n#КонецВставки\n\tА = 1;\nКонецПроцедуры",
         "#Если Сервер Тогда\nПроцедура Имя1\n#Иначе\nПроцедура Имя2\n#КонецЕсли\n(А)\nКонецПроцедуры",
         "Процедура Имя\n#Если Сервер Тогда\n(А)\n#Иначе\n(Б)\n#КонецЕсли\n\tА = 1;\nКонецПроцедуры",
+        "Процедура\n#Область Заголовок\nОбработать()\n#КонецОбласти\nКонецПроцедуры",
+        "Процедура Имя\n#Область Заголовок\n(А)\n#КонецОбласти\nКонецПроцедуры",
+        "Процедура\n#Если Не ВебКлиент Тогда\nОбычная()\n#ИначеЕсли Не ТонкийКлиент Тогда\nДляВеб()\n#КонецЕсли\nКонецПроцедуры",
+        "Процедура Имя\n#Если Не ВебКлиент Тогда\n(А)\n#ИначеЕсли Не ТонкийКлиент Тогда\n(Б)\n#КонецЕсли\nКонецПроцедуры",
     ] {
         let parse = parse(text);
         let missing = [PROCEDURE_NAME, FUNCTION_NAME, PARAMETERS];
@@ -191,11 +200,19 @@ fn a_filled_or_deliberately_free_position_is_not_reported() {
     }
 }
 
+/// A header-level missing-part error must not suppress an error on the body's
+/// first invalid statement.
+#[test]
+fn a_header_error_does_not_hide_an_invalid_first_statement() {
+    let text = "Процедура П\n\t1 + 2;\nКонецПроцедуры";
+    assert_eq!(reports(text), [(PARAMETERS, "1"), ("ожидался вызов или присваивание", "1")]);
+}
+
 /// Without a label the name of the next line is read as one. What is left of its
 /// statement is broken as it was, and nothing is added about a tilde it never needed.
 #[test]
 fn the_next_statement_is_not_a_label_without_a_tilde() {
-    for statement in ["А = 1;", "А.Б();", "А[0] = 1;"] {
+    for statement in ["А = 1;", "А.Б();", "А[0] = 1;", "Печать(А);", "Найти();"] {
         let text = in_procedure(&format!("Перейти\n\t{statement}"));
         assert!(parse(&text).has_errors(), "`{text}`");
         assert!(
@@ -204,13 +221,15 @@ fn the_next_statement_is_not_a_label_without_a_tilde() {
             "`{text}`"
         );
     }
-    // The rest of a call reads as a statement, so without the tilde nothing would be said.
-    for call in ["Найти(А).Удалить();", "Найти();"] {
-        let text = in_procedure(&format!("Перейти\n\t{call}"));
-        assert!(
-            parse(&text).errors().iter().any(|error| matches!(error.structured(),
-                ParseError::Custom { message, .. } if *message == TILDE)),
-            "`{text}`"
-        );
-    }
+    assert_eq!(
+        reports(&in_procedure("Перейти\n\tПечать(А);")),
+        [("ожидался вызов или присваивание", "(А);")]
+    );
+    // The rest of a chained call reads as a valid statement, so without the tilde nothing would be said.
+    let text = in_procedure("Перейти\n\tНайти(А).Удалить();");
+    assert!(
+        parse(&text).errors().iter().any(|error| matches!(error.structured(),
+            ParseError::Custom { message, .. } if *message == TILDE)),
+        "`{text}`"
+    );
 }

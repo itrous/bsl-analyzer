@@ -80,8 +80,12 @@ pub struct Parser<'a> {
     closed_inserts: std::cell::OnceCell<Vec<usize>>,
     open_preproc_ifs: u32,
     crossed_preproc_ifs: Vec<u32>,
-    conditionals: std::cell::OnceCell<Vec<torn_if::Conditional>>,
+    conditionals: std::cell::OnceCell<torn_if::Conditionals>,
     closers_ahead: std::cell::OnceCell<Vec<Option<bool>>>,
+    /// Lower bound in `events` for [`Parser::continues_reported_statement`]:
+    /// errors emitted before a method body starts do not turn its first
+    /// invalid statement into a continuation of a broken header.
+    stmt_error_floor: usize,
     /// The torn conditional groups whose branch is being read: where the
     /// branch ends, where the group closes, and whether skipping the group
     /// (when it has no `#Иначе`) leaves an enclosing expression unterminated.
@@ -133,6 +137,7 @@ impl<'a> Parser<'a> {
             crossed_preproc_ifs: Vec::new(),
             conditionals: std::cell::OnceCell::new(),
             closers_ahead: std::cell::OnceCell::new(),
+            stmt_error_floor: 0,
             open_torn_ifs: Vec::new(),
             statement_chain: None,
             unterminated_expr: false,
@@ -468,12 +473,151 @@ impl<'a> Parser<'a> {
     /// asked at every directive, a scan to the group's end would make deeply
     /// nested groups quadratic.
     fn conditional_at(&self, pos: usize) -> Option<torn_if::Conditional> {
-        let groups = self.conditionals();
-        groups.binary_search_by_key(&pos, |group| group.open).ok().map(|index| groups[index])
+        self.conditionals().at(pos)
     }
 
-    fn conditionals(&self) -> &[torn_if::Conditional] {
+    fn conditionals(&self) -> &torn_if::Conditionals {
         self.conditionals.get_or_init(|| torn_if::conditionals(|at| self.input.kind(at)))
+    }
+
+    fn kind_at(&self, at: usize) -> Option<Sig> {
+        (at < self.end).then(|| self.input.kind(at)).flatten()
+    }
+
+    /// Whether preprocessor or extension directives stand here and at least one
+    /// compilation path through them can reach a token matching `is_part` (or
+    /// ends in an unclosed directive / EOF, given the benefit of the doubt).
+    pub(crate) fn directives_lead_to(&self, is_part: impl Fn(Sig) -> bool) -> bool {
+        let is_directive = matches!(
+            self.current(),
+            Some(
+                T![PreIf]
+                    | T![PreElsIf]
+                    | T![PreElse]
+                    | T![PreEndIf]
+                    | T![PreInsert]
+                    | T![PreEndInsert]
+                    | T![PreDelete]
+                    | T![PreEndDelete]
+                    | T![PreRegion]
+                    | T![PreEndRegion]
+            )
+        );
+        if !is_directive {
+            return false;
+        }
+        let mut pending = Vec::new();
+        let mut visited = std::collections::HashSet::new();
+        self.walk_header_directives(
+            self.pos,
+            self.open_inline_inserts,
+            0,
+            &mut pending,
+            &mut visited,
+            &is_part,
+        )
+    }
+
+    fn walk_header_directives(
+        &self,
+        mut at: usize,
+        mut open: u32,
+        depth: u32,
+        pending: &mut Vec<(usize, usize)>,
+        visited: &mut std::collections::HashSet<(usize, bool)>,
+        is_part: &impl Fn(Sig) -> bool,
+    ) -> bool {
+        loop {
+            if !visited.insert((at, open > 0)) {
+                return false;
+            }
+            match self.kind_at(at) {
+                Some(T![PreRegion]) => {
+                    at += 1;
+                    if self.kind_at(at) == Some(T![Ident]) && !self.input.a_line_break_precedes(at)
+                    {
+                        at += 1;
+                    }
+                }
+                Some(T![PreEndRegion]) => {
+                    at += 1;
+                }
+                Some(T![PreInsert]) => {
+                    open += 1;
+                    at += 1;
+                }
+                Some(T![PreEndInsert]) => {
+                    if open > 0 {
+                        open -= 1;
+                        at += 1;
+                    } else {
+                        return true;
+                    }
+                }
+                Some(T![PreDelete]) => loop {
+                    at += 1;
+                    match self.kind_at(at) {
+                        Some(T![PreEndDelete]) => {
+                            at += 1;
+                            break;
+                        }
+                        Some(_) => {}
+                        None => return true,
+                    }
+                },
+                Some(T![PreEndDelete]) => return true,
+                Some(T![PreIf]) => {
+                    let Some(group) = self.conditional_at(at) else {
+                        return true;
+                    };
+                    if depth >= MAX_NESTING_DEPTH {
+                        return true;
+                    }
+                    let branches = self.conditionals().branches_of(group);
+                    for &(start, end) in branches {
+                        pending.push((end, group.close));
+                        let found = self.walk_header_directives(
+                            start,
+                            open,
+                            depth + 1,
+                            pending,
+                            visited,
+                            is_part,
+                        );
+                        pending.pop();
+                        if found {
+                            return true;
+                        }
+                    }
+                    if !group.has_else
+                        && self.walk_header_directives(
+                            group.close + 1,
+                            open,
+                            depth + 1,
+                            pending,
+                            visited,
+                            is_part,
+                        )
+                    {
+                        return true;
+                    }
+                    return false;
+                }
+                Some(T![PreElsIf] | T![PreElse] | T![PreEndIf]) => {
+                    if let Some(&(_, close)) = pending.iter().rev().find(|&&(end, _)| end == at) {
+                        at = close + 1;
+                    } else if let Some(&(_, close, _)) =
+                        self.open_torn_ifs.iter().find(|&&(end, _, _)| end == at)
+                    {
+                        at = close + 1;
+                    } else {
+                        return true;
+                    }
+                }
+                Some(kind) => return is_part(kind),
+                None => return true,
+            }
+        }
     }
 
     /// Whether the input holds whole constructs as the parser reads it — see
@@ -927,13 +1071,20 @@ impl<'a> Parser<'a> {
         self.torn_tail_pos == Some(self.pos)
     }
 
+    /// Marks the boundary before a method body so a header-level missing-part
+    /// error does not suppress reporting on the body's first invalid statement.
+    pub(crate) fn reset_statement_error_context(&mut self) {
+        self.stmt_error_floor = self.events.len();
+    }
+
     /// После последней ошибки не прочитано ни одного токена:
     /// - после ошибки восстановления (`Event::Error`, например `?, 1, 2)`) текущий
     ///   фрагмент остаётся хвостом сломанной конструкции;
     /// - после целого отклонённого оператора (`Event::ErrorWithSpan`, как `А.Б`)
     ///   его продолжает только знак операции (`+`/`-`), но не отдельный оператор (`2;`).
     pub(crate) fn continues_reported_statement(&self, is_sign: bool) -> bool {
-        match self.events.iter().rev().find(|event| {
+        let floor = self.stmt_error_floor.min(self.events.len());
+        match self.events[floor..].iter().rev().find(|event| {
             matches!(event, Event::Token { .. } | Event::Error(_) | Event::ErrorWithSpan { .. })
         }) {
             Some(Event::Error(_)) => true,

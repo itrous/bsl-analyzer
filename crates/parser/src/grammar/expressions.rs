@@ -588,7 +588,7 @@ fn continue_across_inline_directives(p: &mut Parser) -> bool {
 ///
 /// An unclosed removal gives no answer: nothing stands behind it, and the
 /// markers stay with the rule for statement boundaries.
-pub(super) fn at_inline_directives_before(p: &Parser, continues: impl Fn(Sig) -> bool) -> bool {
+fn at_inline_directives_before(p: &Parser, continues: impl Fn(Sig) -> bool) -> bool {
     let mut open = p.open_inline_inserts();
     let mut torn = Vec::new();
     let Some(n) = p.skip_inline_directives_at(0, &mut open, &mut torn) else {

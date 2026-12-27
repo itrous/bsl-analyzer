@@ -167,10 +167,11 @@ fn def_header(p: &mut Parser, closer: Sig, expected_name: &'static str) {
     // file with a complaint about end of file. A closer of something else
     // (a `)` of a group still open) is not reported on: that recovery's
     // count is pinned by `a_word_inside_a_group_is_not_the_separator_the_header_awaits`.
-    let named = p.at(T![Ident]) || (p.current().is_some_and(|k| k.is_keyword()) && !p.at(closer));
+    let is_name = |k: Sig| k == T![Ident] || (k.is_keyword() && k != closer);
+    let named = p.current().is_some_and(is_name);
     if named {
         p.bump();
-    } else if !p.at(T![RParen]) && !directives_lead_to(p, |k| k != T![LParen] && k != closer) {
+    } else if !p.at(T![RParen]) && !directives_lead_to(p, is_name) {
         report_missing_name(p, expected_name);
     }
 
@@ -181,33 +182,19 @@ fn def_header(p: &mut Parser, closer: Sig, expected_name: &'static str) {
     }
 
     p.eat(T![KwExport]);
+    p.reset_statement_error_context();
 }
 
 /// Whether directives stand here and may lead to the part of the header that
 /// `is_part` asks for.
 ///
-/// A header may be torn by `#Если` or by the markers of an extension, and its
-/// next part then stands in a branch or behind the group. The same directives
-/// open an ordinary body just as well. Directives that lead nowhere known — a
-/// group or a removal left unclosed — are given the benefit of the doubt.
+/// A header may be torn by `#Если`, `#Область` or extension markers, and its
+/// next part then stands in a branch or behind the directives. The same
+/// directives open an ordinary body just as well. Directives that lead nowhere
+/// known — an unclosed group, an unclosed removal, or EOF — are given the
+/// benefit of the doubt.
 fn directives_lead_to(p: &Parser, is_part: impl Fn(Sig) -> bool) -> bool {
-    let is_directive = |kind| {
-        matches!(
-            kind,
-            T![PreIf]
-                | T![PreElsIf]
-                | T![PreElse]
-                | T![PreEndIf]
-                | T![PreInsert]
-                | T![PreEndInsert]
-                | T![PreDelete]
-                | T![PreEndDelete]
-        )
-    };
-    p.current().is_some_and(is_directive)
-        && !super::expressions::at_inline_directives_before(p, |kind| {
-            !is_directive(kind) && !is_part(kind)
-        })
+    p.directives_lead_to(is_part)
 }
 
 fn param_list(p: &mut Parser) {

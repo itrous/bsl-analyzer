@@ -503,10 +503,13 @@ fn goto_stmt(p: &mut Parser) {
     if p.at(T![Ident]) || keyword_name {
         // A name that a statement goes on from is the statement of the next
         // line, reached because the label is not written yet; what is left of
-        // it is an error of its own. A call is not: `(А);` behind the name
-        // still reads as a statement, so the tilde is all there is to report.
-        let starts_a_statement = matches!(p.nth(1), Some(T![Eq] | T![Dot] | T![LBracket]) | None);
-        if !tilde && !starts_a_statement {
+        // it is an error of its own (including a plain call whose `(А);` / `();`
+        // remainder is itself rejected as a statement). A chained call like
+        // `(А).Удалить();` still reads as a valid statement, so the tilde is
+        // reported there.
+        let starts_a_statement = matches!(p.nth(1), Some(T![Eq] | T![Dot] | T![LBracket]))
+            || (p.nth(1) == Some(T![LParen]) && !p.ahead(1, paren_continues_as_expression));
+        if !tilde && !starts_a_statement && p.nth(1).is_some() {
             p.error_custom_no_bump("ожидался знак '~' перед именем метки");
         }
         p.bump();

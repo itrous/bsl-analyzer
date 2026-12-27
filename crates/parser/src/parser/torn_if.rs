@@ -37,6 +37,26 @@ pub(crate) struct Conditional {
     /// Whether the group has an `#Иначе` branch (so no environment skips the
     /// whole group).
     pub(crate) has_else: bool,
+    /// Slice of this group's branches `(body_start, body_end)` inside
+    /// [`Conditionals::branches`].
+    branches_start: usize,
+    branches_len: usize,
+}
+
+/// All closed conditional groups in an input, together with their branch spans.
+pub(crate) struct Conditionals {
+    groups: Vec<Conditional>,
+    branches: Vec<(usize, usize)>,
+}
+
+impl Conditionals {
+    pub(crate) fn at(&self, pos: usize) -> Option<Conditional> {
+        self.groups.binary_search_by_key(&pos, |group| group.open).ok().map(|i| self.groups[i])
+    }
+
+    pub(crate) fn branches_of(&self, group: Conditional) -> &[(usize, usize)] {
+        &self.branches[group.branches_start..group.branches_start + group.branches_len]
+    }
 }
 
 /// One branch: where its code starts and ends, and whether it is taken.
@@ -52,7 +72,7 @@ struct Branch {
 /// structured reading makes of it, errors included. So is a group without
 /// `#КонецЕсли`. Directives inside text an extension removed are not
 /// directives of the module and are not counted.
-pub(crate) fn conditionals(kind: impl Fn(usize) -> Option<Sig>) -> Vec<Conditional> {
+pub(crate) fn conditionals(kind: impl Fn(usize) -> Option<Sig>) -> Conditionals {
     let mut raw: Vec<(usize, Vec<usize>, usize)> = Vec::new();
     let mut open: Vec<(usize, Vec<usize>)> = Vec::new();
     let mut pos = 0;
@@ -83,6 +103,7 @@ pub(crate) fn conditionals(kind: impl Fn(usize) -> Option<Sig>) -> Vec<Condition
     // `raw` is in the order the groups close, so a nested group is decided
     // before the group around it asks about it.
     let mut decided: Vec<Conditional> = Vec::with_capacity(raw.len());
+    let mut all_branches: Vec<(usize, usize)> = Vec::new();
     let mut by_open: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
     for (start, clauses, close) in raw {
         let Some(branches) = branches(&kind, start, &clauses, close) else {
@@ -95,11 +116,22 @@ pub(crate) fn conditionals(kind: impl Fn(usize) -> Option<Sig>) -> Vec<Condition
             whole && blocks.is_empty()
         });
         let has_else = clauses.iter().any(|&at| kind(at) == Some(T![PreElse]));
+        let branches_start = all_branches.len();
+        all_branches.extend(branches.iter().map(|branch| branch.body));
+        let branches_len = branches.len();
         by_open.insert(start, decided.len());
-        decided.push(Conditional { open: start, close, balanced, active, has_else });
+        decided.push(Conditional {
+            open: start,
+            close,
+            balanced,
+            active,
+            has_else,
+            branches_start,
+            branches_len,
+        });
     }
     decided.sort_unstable_by_key(|group| group.open);
-    decided
+    Conditionals { groups: decided, branches: all_branches }
 }
 
 /// Whether the whole input holds whole constructs, read as the parser reads
@@ -108,7 +140,8 @@ pub(crate) fn conditionals(kind: impl Fn(usize) -> Option<Sig>) -> Vec<Condition
 /// The decision about a group around a method depends on the method's text
 /// only through this, so a method edited from one whole text to another
 /// leaves every group around it decided as it was.
-pub(crate) fn whole(kind: impl Fn(usize) -> Option<Sig>, groups: &[Conditional]) -> bool {
+pub(crate) fn whole(kind: impl Fn(usize) -> Option<Sig>, conditionals: &Conditionals) -> bool {
+    let groups = &conditionals.groups;
     let by_open = groups.iter().enumerate().map(|(index, group)| (group.open, index)).collect();
     let mut end = 0;
     while kind(end).is_some() {
