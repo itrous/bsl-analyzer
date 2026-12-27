@@ -284,9 +284,7 @@ fn for_stmt(p: &mut Parser) {
         let recovered = p.within_boundary(at_end_do, |p| {
             p.bump();
 
-            if p.at(T![Ident]) {
-                p.bump();
-            }
+            loop_variable(p, T![KwIn]);
 
             p.within_boundary(at_do, |p| {
                 p.expect(T![KwIn]);
@@ -306,9 +304,7 @@ fn for_stmt(p: &mut Parser) {
         m.complete(p, NodeKind::ForEachStmt);
     } else {
         let recovered = p.within_boundary(at_end_do, |p| {
-            if p.at(T![Ident]) {
-                p.bump();
-            }
+            loop_variable(p, T![Eq]);
 
             p.expect(T![Eq]);
 
@@ -339,6 +335,18 @@ fn for_stmt(p: &mut Parser) {
         p.eat(T![Semicolon]);
 
         m.complete(p, NodeKind::ForStmt);
+    }
+}
+
+/// The variable of a loop header, up to the `next` word that follows it.
+///
+/// Its absence is reported only in front of that word: anything else there is
+/// already the complaint of the `expect` that comes after.
+fn loop_variable(p: &mut Parser, next: Sig) {
+    if p.at(T![Ident]) {
+        p.bump();
+    } else if p.at(next) {
+        p.error_custom_no_bump("ожидалось имя переменной цикла");
     }
 }
 
@@ -472,11 +480,13 @@ fn parse_raise_call_args(p: &mut Parser) {
     p.expect(T![RParen]);
 }
 
-/// The tilde is optional, though 4.2.4.2 makes it part of the label.
+/// A label without its tilde is taken and reported.
 ///
-/// 4.6.7 writes `Перейти <Метка>;` and its example writes `Перейти ~Метка1;`.
-/// Taking the label without its tilde leaves the statement its shape while the
-/// tilde is still being typed, instead of losing the label name with it.
+/// 4.2.4.2 makes the tilde part of the label; 4.6.7 writes `Перейти <Метка>;`
+/// and its example writes `Перейти ~Метка1;`. Taking the name anyway leaves the
+/// statement its shape instead of losing the label with the tilde. The name
+/// itself is asked for only in front of the `;`: a jump not yet ended is still
+/// being typed, and so is one at the end of the input.
 ///
 /// Provenance: `docs/legal/bsl-clean-room-slice-b3.md`, finding D10.
 fn goto_stmt(p: &mut Parser) {
@@ -491,7 +501,17 @@ fn goto_stmt(p: &mut Parser) {
     let keyword_name =
         tilde && p.current().is_some_and(|kind| kind.is_keyword()) && !p.a_gap_precedes();
     if p.at(T![Ident]) || keyword_name {
+        // A name that a statement goes on from is the statement of the next
+        // line, reached because the label is not written yet; what is left of
+        // it is an error of its own. A call is not: `(А);` behind the name
+        // still reads as a statement, so the tilde is all there is to report.
+        let starts_a_statement = matches!(p.nth(1), Some(T![Eq] | T![Dot] | T![LBracket]) | None);
+        if !tilde && !starts_a_statement {
+            p.error_custom_no_bump("ожидался знак '~' перед именем метки");
+        }
         p.bump();
+    } else if p.at(T![Semicolon]) {
+        p.error_custom_no_bump("ожидалось имя метки");
     }
 
     p.eat(T![Semicolon]);

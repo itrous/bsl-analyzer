@@ -1,5 +1,6 @@
 use crate::event::NodeKind;
 use crate::parser::Parser;
+use crate::Sig;
 
 use super::statements;
 
@@ -114,26 +115,7 @@ pub fn procedure_def_content(p: &mut Parser) {
     p.expect(T![KwProcedure]);
 
     let recovered = p.within_boundary(at_end_procedure, |p| {
-        // A keyword standing here is a name: the rule takes it and the
-        // `ReservedWordAsMethodName` diagnostic says why it is not one (D5).
-        // The word closing THIS declaration is the exception — taking it as
-        // the name loses the closer, and the declaration then ends at end of
-        // file with a complaint about end of file. A closer of something else
-        // (a `)` of a group still open) is not reported on: that recovery's
-        // count is pinned by `a_word_inside_a_group_is_not_the_separator_the_header_awaits`.
-        if p.at(T![Ident])
-            || (p.current().is_some_and(|k| k.is_keyword()) && !p.at(T![KwEndProcedure]))
-        {
-            p.bump();
-        } else if p.at(T![KwEndProcedure]) {
-            report_missing_name(p, "ожидалось имя процедуры");
-        }
-
-        if p.at(T![LParen]) {
-            param_list(p);
-        }
-
-        p.eat(T![KwExport]);
+        def_header(p, T![KwEndProcedure], "ожидалось имя процедуры");
 
         statements::stmt_list(p, T![KwEndProcedure])
     });
@@ -163,26 +145,69 @@ pub fn function_def_content(p: &mut Parser) {
     p.expect(T![KwFunction]);
 
     let recovered = p.within_boundary(at_end_function, |p| {
-        // The same division as [`procedure_def_content`], closer included.
-        if p.at(T![Ident])
-            || (p.current().is_some_and(|k| k.is_keyword()) && !p.at(T![KwEndFunction]))
-        {
-            p.bump();
-        } else if p.at(T![KwEndFunction]) {
-            report_missing_name(p, "ожидалось имя функции");
-        }
-
-        if p.at(T![LParen]) {
-            param_list(p);
-        }
-
-        p.eat(T![KwExport]);
+        def_header(p, T![KwEndFunction], "ожидалось имя функции");
 
         statements::stmt_list(p, T![KwEndFunction])
     });
 
     statements::expect_stmt_list_terminator(p, T![KwEndFunction], recovered);
     p.restore_crossed_preproc_ifs(outer_crossed);
+}
+
+/// What stands between `Процедура` or `Функция` and the body.
+///
+/// A name or a parameter list that is not there is reported where it should
+/// stand, and the body is read all the same. One hole gets one report: without
+/// a name nothing says where the list was to begin.
+fn def_header(p: &mut Parser, closer: Sig, expected_name: &'static str) {
+    // A keyword standing here is a name: the rule takes it and the
+    // `ReservedWordAsMethodName` diagnostic says why it is not one (D5).
+    // The word closing THIS declaration is the exception — taking it as
+    // the name loses the closer, and the declaration then ends at end of
+    // file with a complaint about end of file. A closer of something else
+    // (a `)` of a group still open) is not reported on: that recovery's
+    // count is pinned by `a_word_inside_a_group_is_not_the_separator_the_header_awaits`.
+    let named = p.at(T![Ident]) || (p.current().is_some_and(|k| k.is_keyword()) && !p.at(closer));
+    if named {
+        p.bump();
+    } else if !p.at(T![RParen]) && !directives_lead_to(p, |k| k != T![LParen] && k != closer) {
+        report_missing_name(p, expected_name);
+    }
+
+    if p.at(T![LParen]) {
+        param_list(p);
+    } else if named && !directives_lead_to(p, |k| k == T![LParen]) {
+        report_missing_name(p, "ожидался список параметров в скобках");
+    }
+
+    p.eat(T![KwExport]);
+}
+
+/// Whether directives stand here and may lead to the part of the header that
+/// `is_part` asks for.
+///
+/// A header may be torn by `#Если` or by the markers of an extension, and its
+/// next part then stands in a branch or behind the group. The same directives
+/// open an ordinary body just as well. Directives that lead nowhere known — a
+/// group or a removal left unclosed — are given the benefit of the doubt.
+fn directives_lead_to(p: &Parser, is_part: impl Fn(Sig) -> bool) -> bool {
+    let is_directive = |kind| {
+        matches!(
+            kind,
+            T![PreIf]
+                | T![PreElsIf]
+                | T![PreElse]
+                | T![PreEndIf]
+                | T![PreInsert]
+                | T![PreEndInsert]
+                | T![PreDelete]
+                | T![PreEndDelete]
+        )
+    };
+    p.current().is_some_and(is_directive)
+        && !super::expressions::at_inline_directives_before(p, |kind| {
+            !is_directive(kind) && !is_part(kind)
+        })
 }
 
 fn param_list(p: &mut Parser) {
