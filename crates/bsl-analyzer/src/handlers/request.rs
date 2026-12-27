@@ -102,13 +102,12 @@ pub fn handle_goto_definition(
                 ?nav_target.range,
                 "goto_definition: found target"
             );
-            let target_url = if nav_target.file_id == file_id {
-                uri.clone()
-            } else {
-                ctx.url_for_file_id(nav_target.file_id)?
-            };
+            let same_source =
+                nav_target.file_id == file_id && text == ctx.analysis.file_text(nav_target.file_id);
+            let target_url =
+                if same_source { uri.clone() } else { ctx.url_for_file_id(nav_target.file_id)? };
 
-            let (target_text, target_is_open): (String, bool) = if nav_target.file_id == file_id {
+            let (target_text, target_is_open): (String, bool) = if same_source {
                 (text.to_string(), true)
             } else if let Some(doc) = ctx.mem_docs.get(&target_url) {
                 (doc.text().to_string(), true)
@@ -187,12 +186,11 @@ pub fn handle_type_definition(
         return Ok(None);
     };
 
-    let target_url = if nav_target.file_id == file_id {
-        uri.clone()
-    } else {
-        ctx.url_for_file_id(nav_target.file_id)?
-    };
-    let (target_text, target_is_open): (String, bool) = if nav_target.file_id == file_id {
+    let same_source =
+        nav_target.file_id == file_id && text == ctx.analysis.file_text(nav_target.file_id);
+    let target_url =
+        if same_source { uri.clone() } else { ctx.url_for_file_id(nav_target.file_id)? };
+    let (target_text, target_is_open): (String, bool) = if same_source {
         (text.to_string(), true)
     } else if let Some(doc) = ctx.mem_docs.get(&target_url) {
         (doc.text().to_string(), true)
@@ -292,7 +290,7 @@ pub fn handle_find_references(
             // Precomputed `result.resolved` coordinates omit a leading disk BOM; the
             // source document and any open client buffer go through `converter` so a
             // client-sent BOM stays counted.
-            if loc.file_id != file_id {
+            if loc.file_id != file_id || text != ctx.analysis.file_text(file_id) {
                 let loc_uri = ctx.url_for_file_id(loc.file_id)?;
                 if ctx.mem_docs.get(&loc_uri).is_none() {
                     if let Some(coordinates) = result.resolved.get(&(loc.file_id, loc.range)) {
@@ -563,7 +561,7 @@ pub fn handle_call_hierarchy_incoming(
 ) -> Result<Option<Vec<CallHierarchyIncomingCall>>> {
     let item = params.item;
     let file_id = ctx.file_id_for_url(&item.uri)?;
-    let (text, offset, count_bom) = call_hierarchy_anchor(ctx, &item, file_id)?;
+    let (text, offset, is_open) = call_hierarchy_anchor(ctx, &item, file_id)?;
 
     let db = ctx.analysis.database();
     let source_root = db.file_source_root_input(file_id).source_root_id(db);
@@ -742,7 +740,7 @@ pub fn handle_call_hierarchy_incoming(
         "call hierarchy incoming served from compact index"
     );
     let mut converter =
-        ReferenceLocationConverter::new(ctx, file_id, item.uri.clone(), &text, count_bom);
+        ReferenceLocationConverter::new(ctx, file_id, item.uri.clone(), &text, is_open);
     let mut result = Vec::with_capacity(calls.len());
     for call in calls {
         // Incoming call sites live in the caller's own file.
@@ -763,7 +761,7 @@ pub fn handle_call_hierarchy_outgoing(
 
     let item = params.item;
     let file_id = ctx.file_id_for_url(&item.uri)?;
-    let (text, offset, count_bom) = call_hierarchy_anchor(ctx, &item, file_id)?;
+    let (text, offset, is_open) = call_hierarchy_anchor(ctx, &item, file_id)?;
 
     // `None` from the analysis means the anchor module's semantic notify projection
     // stopped at its work budget: the answer is withheld rather than served as
@@ -781,7 +779,7 @@ pub fn handle_call_hierarchy_outgoing(
     }
 
     let mut converter =
-        ReferenceLocationConverter::new(ctx, file_id, item.uri.clone(), &text, count_bom);
+        ReferenceLocationConverter::new(ctx, file_id, item.uri.clone(), &text, is_open);
     let mut result = Vec::with_capacity(calls.len());
     for call in calls {
         let to = to_lsp_call_hierarchy_item(&mut converter, call.item)?;
@@ -829,7 +827,7 @@ fn call_hierarchy_anchor(
             ctx.position_encoding,
         )
     }?;
-    Ok((text, offset, count_bom))
+    Ok((text, offset, is_open))
 }
 
 fn to_lsp_call_hierarchy_item(
@@ -2383,8 +2381,9 @@ impl<'ctx> ReferenceLocationConverter<'ctx> {
     fn target_file(&mut self, file_id: FileId) -> Result<&ReferenceTargetFile> {
         if !self.target_files.contains_key(&file_id) {
             let (uri, text, is_open) = if let Some((_, source_uri, source_text, source_is_open)) =
-                self.source.as_ref().filter(|(source_id, _, _, _)| *source_id == file_id)
-            {
+                self.source.as_ref().filter(|(source_id, _, source_text, _)| {
+                    *source_id == file_id && *source_text == self.ctx.analysis.file_text(file_id)
+                }) {
                 (source_uri.clone(), source_text.clone(), *source_is_open)
             } else {
                 let uri = self.ctx.url_for_file_id(file_id)?;
@@ -3603,19 +3602,20 @@ mod tests {
         state.position_encoding = crate::lsp::PositionEncoding::Utf8;
         let temp = stdx::test_temp::tempdir().unwrap();
         let path = temp.path().join("BomHierarchy.bsl");
-        let source = "\u{feff}Процедура Первый()\n    Помощник();\nКонецПроцедуры\n\nПроцедура Помощник()\nКонецПроцедуры\n";
+        let source =
+            "\u{feff}Процедура Foo() КонецПроцедуры Процедура Первый() Foo(); КонецПроцедуры\n";
         std::fs::write(&path, source).unwrap();
         let uri = lsp_types::Url::from_file_path(&path).unwrap();
         open_source(&mut state, &uri, source);
 
-        let anchor_byte = source.find("Первый").unwrap() as u32;
+        let anchor_col = source.find("Первый").unwrap() as u32;
         let ctx = latency_ctx(&state);
         let items = handle_prepare_call_hierarchy(
             &ctx,
             CallHierarchyPrepareParams {
                 text_document_position_params: TextDocumentPositionParams {
                     text_document: TextDocumentIdentifier { uri: uri.clone() },
-                    position: Position::new(0, anchor_byte),
+                    position: Position::new(0, anchor_col),
                 },
                 work_done_progress_params: Default::default(),
             },
@@ -3624,7 +3624,8 @@ mod tests {
         .expect("prepared item");
         let item = items.into_iter().next().expect("item");
 
-        // Close the buffer without altering disk contents, then query outgoing calls.
+        // Close the buffer without altering disk contents, then query outgoing calls:
+        // the new callee item on line 0 must reflect the now-closed disk BOM mode.
         state.mem_docs.remove(&uri);
         let closed_ctx = latency_ctx(&state);
         let calls = handle_call_hierarchy_outgoing(
@@ -3638,7 +3639,51 @@ mod tests {
         .unwrap()
         .expect("outgoing calls after didClose");
         assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].to.name, "Помощник");
+        assert_eq!(calls[0].to.name, "Foo");
+        assert_eq!(calls[0].to.selection_range.start, Position::new(0, "Процедура ".len() as u32));
+        assert_eq!(calls[0].to.data, Some(serde_json::json!({ "bomCounted": false })));
+    }
+
+    #[test]
+    fn rename_does_not_attribute_diverged_alias_range_to_source_buffer() {
+        let mut state = create_test_state();
+        state.init_empty_source_root();
+        state.supports_workspace_edit_document_changes = true;
+
+        let canonical = crate::test_uri::file_uri("AB.bsl");
+        let alias =
+            lsp_types::Url::parse(&canonical.as_str().replace("AB.bsl", "%41B.bsl")).unwrap();
+        open_source(&mut state, &alias, "\u{feff}Процедура Foo()\nКонецПроцедуры\n");
+        open_source(&mut state, &canonical, "\u{feff}Процедура Food()\nКонецПроцедуры\n");
+
+        let ctx = latency_ctx(&state);
+        let edit = handle_rename(
+            &ctx,
+            RenameParams {
+                text_document_position: TextDocumentPositionParams {
+                    text_document: TextDocumentIdentifier { uri: alias },
+                    position: Position::new(0, 11),
+                },
+                new_name: "Bar".to_string(),
+                work_done_progress_params: Default::default(),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let lsp_types::DocumentChanges::Edits(doc_edits) =
+            edit.document_changes.expect("versioned workspace edit")
+        else {
+            panic!("expected DocumentChanges::Edits");
+        };
+        assert_eq!(doc_edits.len(), 1);
+        assert_eq!(doc_edits[0].text_document.uri, canonical);
+        let lsp_types::OneOf::Left(text_edit) = &doc_edits[0].edits[0] else {
+            panic!("expected plain TextEdit");
+        };
+        assert_eq!(
+            text_edit.range,
+            lsp_types::Range::new(Position::new(0, 11), Position::new(0, 15)),
+        );
     }
 
     #[test]
