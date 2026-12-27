@@ -1015,9 +1015,11 @@ class ExtraRows(unittest.TestCase):
         ask("graph callers", {"id": me, "edge_kinds": ["scheduled_job"]}, link("mdo/ScheduledJob/ЗагрузкаКурсов", "scheduled_job"), link("mdo/ScheduledJob/Чужое", "scheduled_job"), link("mdo/Catalog/Склады", "scheduled_job"),
             *(link("mdo/ScheduledJob/ЗагрузкаКурсов", k) for k in ("query_ref", "event_subscription", "unknown")), but(link("mdo/ScheduledJob/ЗагрузкаКурсов", "scheduled_job"), "result", "edges", 0, provenance="visibility_blocked"))
         ask("graph callees", {"id": me}, {"result": {"nodes": [], "edges": [], "returned": 0, "total": 0}}, link("mdo/ScheduledJob/ЗагрузкаКурсов", "scheduled_job", "to"))
-        hook = "method/common/ОбщегоНазначения/др_ОкруглитьСумму"
-        ask("graph callers", {"id": me, "edge_kinds": ["weaving"]}, link(hook, "weaving"), link(hook, "query_ref"), link(hook, "unknown"), link("method/common/Цены/Курс", "weaving"), stand="ext")
+        hook = "method/ext/Доработки/common/ОбщегоНазначения/др_ОкруглитьСумму"
+        ask("graph callers", {"id": me, "edge_kinds": ["weaving"]}, link(hook, "weaving"), link(hook, "query_ref"), link(hook, "unknown"), link("method/common/ОбщегоНазначения/др_ОкруглитьСумму", "weaving"), link("method/common/Цены/Курс", "weaving"), stand="ext")
         ask("graph callees", {"id": me}, {"result": {"nodes": [], "edges": [], "returned": 0, "total": 0}}, link(hook, "weaving", "to"), stand="ext")
+        ext_caller = "method/ext/Доработки/common/др_Цены/др_Скидка"
+        ask("graph callers", {"id": "method/common/Цены/Курс"}, {"result": {"nodes": [{"id": PRICE}, {"id": ext_caller}], "edges": [{"from": PRICE, "kind": "call", "provenance": "resolved"}, {"from": ext_caller, "kind": "call", "provenance": "resolved"}], "returned": 2, "total": 2}}, link("method/common/др_Цены/др_Скидка", "call"), stand="ext")
         for text, line in (("строка 2, позиция 1: Ожидалось", 2), ("2:3 Ожидалось", 2), ("1:2 Ожидалось", 1), ("Ожидалось 2:3", None)):
             self.assertEqual(checks.told_line(f"Локальная проверка\n  [QueryParseError] {text}\n"), line, text)
         for query, fits in (("Продажи", True), ("Розн", True), ("Склад", False)):  # у вложенной подсистемы имя может быть полным путём

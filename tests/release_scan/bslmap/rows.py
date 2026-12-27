@@ -167,7 +167,7 @@ class World:
                 self.bom |= {(root, path)} if text.startswith("\ufeff") else set()
                 text = self.texts[root, path] = text.lstrip("\ufeff")
                 self.module(root, path, text) if path.endswith(".bsl") else self.xml(root, path, text) if path.endswith(".xml") else None
-        self.words = {"common", "file", *MODULES.values(), *(n for k in m.KINDS.values() for n in (k.en, k.ru)), *(n for v in STANDARD.values() for n in v)}
+        self.words = {"common", "ext", "file", *MODULES.values(), *(r for r in self.roots if r), *(n for k in m.KINDS.values() for n in (k.en, k.ru)), *(n for v in STANDARD.values() for n in v)}
         self.words |= {w for (_, path), text in self.texts.items() for w in re.findall(r"\w+", f"{path} {text}")}
         self.uuids = {"-".join("0" * n for n in (8, 4, 4, 4, 12))} | set(re.findall(r"\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b", "\n".join(self.texts.values())))
         for t in self.things.values():
@@ -178,7 +178,9 @@ class World:
         folder, name, *rest = path.split("/")
         keys = [f"file/{root or stands.SRC}/{path}"]
         if len(rest) == 2 and folder in FOLDERS:
-            keys += ["common/" + name] if folder == "CommonModules" else [f"{MODULES[rest[1][:-4]]}/{FOLDERS[folder].en}/{name}"] if rest[1][:-4] in MODULES else []
+            scope = "common/" + name if folder == "CommonModules" else f"{MODULES[rest[1][:-4]]}/{FOLDERS[folder].en}/{name}" if rest[1][:-4] in MODULES else ""
+            if scope:
+                keys += [f"ext/{root.split('/')[-1]}/{scope}" if root else scope]
         found = self.methods[root, path] = methods(text)
         self.owners[root, path] = keys[-1]
         lines, code = text.split("\n"), strip(text).split("\n")
@@ -203,17 +205,19 @@ class World:
         nodes = {i.casefold(): i for i in self.bodies}
         for key, found in self.methods.items():
             lines = strip(self.texts[key]).split("\n")
+            base_owner = re.sub(r"^ext/[^/]+/", "", self.owners[key])
             for x in found:
                 me = method(self.owners[key], x["name"])
                 self.sites.setdefault(me, []).append((key, x["at"], "declaration", True))
                 for hook in re.findall(r"""^&\w+\(["'](\w+)["']\)""", "\n".join(self.texts[key].split("\n")[x["box"][0]:x["line"]]), re.M):
-                    if base_ := nodes.get(method(self.owners[key], hook).casefold()):
+                    if base_ := nodes.get(method(base_owner, hook).casefold()):
                         there = [[n, c.start(), n, c.end()] for n in range(x["line"], x["box"][2] + 1) for c in re.finditer(rf"(?i)(?<![\w.])(?:{PROCEED})(?=\s*\()", lines[n])]
                         self.hooks[me, base_] = len(there)
                         self.sites.setdefault(base_, []).extend((key, at, "call", False) for at in there)
                 for n in range(x["line"], x["box"][2] + 1):
                     for c in re.finditer(r"(?<![\w.])(?:(\w+)\s*\.\s*)?(\w+)\s*\(", lines[n]):
-                        to = nodes.get(method("common/" + c[1] if c[1] else self.owners[key], c[2]).casefold())
+                        scopes = [f"common/{c[1]}", *(f"ext/{r}/common/{c[1]}" for r in self.roots if r)] if c[1] else [self.owners[key], base_owner]
+                        to = next((nodes[i] for s in scopes if (i := method(s, c[2]).casefold()) in nodes), None)
                         if to and [n, c.start(2)] != x["at"][:2]:
                             sure = str(c[1]).casefold() not in map(str.casefold, x["params"])  # параметр с именем модуля, см. calls.ОдноимённыйПараметр
                             self.sites.setdefault(to, []).append((key, [n, c.start(2), n, c.end(2)], "call", sure))
