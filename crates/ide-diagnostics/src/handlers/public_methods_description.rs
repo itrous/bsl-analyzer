@@ -18,6 +18,9 @@ pub const METADATA: DiagnosticMetadata = define_metadata! {
     extra_min_for_complexity: 0.0,
     lsp_severity_override: "",
     clean_code_attribute: CleanCodeAttribute::Intentional,
+    parameters: &[
+        RuleParameter::boolean("checkAllRegion"),
+    ],
 };
 
 pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {

@@ -21,6 +21,11 @@ pub const METADATA: DiagnosticMetadata = define_metadata! {
     extra_min_for_complexity: 0.0,
     lsp_severity_override: "",
     clean_code_attribute: CleanCodeAttribute::Consistent,
+    parameters: &[
+        RuleParameter::non_negative("maxLineLength"),
+        RuleParameter::boolean("checkMethodDescription"),
+        RuleParameter::boolean("excludeTrailingComments"),
+    ],
 };
 
 const DEFAULT_MAX_LINE_LENGTH: i64 = 120;
@@ -311,6 +316,14 @@ mod tests {
     fn test_line_at_threshold_is_silent() {
         let code = sized("Маршрут = \"", 'z', "\";", 120);
         snapshot(&code, DiagnosticsConfig::default(), expect![[r#""#]]);
+    }
+
+    /// Cast to an unsigned length, a negative limit used to switch the rule off.
+    #[test]
+    fn a_negative_limit_leaves_the_default() {
+        let code = sized("Маршрут = \"", 'z', "\";", 121);
+        let config = with(serde_json::json!({ "maxLineLength": -5 }));
+        assert_eq!(check_ast_diagnostic_with_config(&code, config, check).len(), 1);
     }
 
     #[test]

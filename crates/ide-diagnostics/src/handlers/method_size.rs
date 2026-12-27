@@ -16,6 +16,9 @@ pub const METADATA: DiagnosticMetadata = define_metadata! {
     extra_min_for_complexity: 0.0,
     lsp_severity_override: "",
     clean_code_attribute: CleanCodeAttribute::Adaptable,
+    parameters: &[
+        RuleParameter::non_negative("maxMethodSize"),
+    ],
 };
 
 const DEFAULT_MAX_METHOD_SIZE: i64 = 200;
@@ -271,26 +274,29 @@ mod tests {
         }
     }
 
+    /// Narrowed to `u32`, such a limit used to become an unrelated one.
     #[test]
-    fn method_size_threshold_keeps_i64_to_u32_cast() {
-        let code = "Функция Узел()\n\tВозврат 2;\nКонецФункции";
-        for (configured, effective) in [
-            (i64::MAX, u32::MAX),
-            (-1_i64, u32::MAX),
-            (4_294_967_297, 1),
-            (4_294_967_296, 0),
-            (-4_294_967_294, 2),
-            (-4_294_967_295, 1),
-            (-4_294_967_296, 0),
-            (i64::MIN, 0),
+    fn method_size_threshold_out_of_range_leaves_the_default() {
+        for configured in [
+            i64::MAX,
+            -1,
+            4_294_967_297,
+            4_294_967_296,
+            2_147_483_648,
+            -4_294_967_294,
+            -4_294_967_295,
+            -4_294_967_296,
+            i64::MIN,
         ] {
             let config = method_size_config(configured.into());
-            if effective < 2 {
-                assert_method_size_report(code, config, "Узел", 2, effective);
-            } else {
-                assert!(method_size_diagnostics(code, config).is_empty(), "{configured}");
-            }
+            let at = format!("Функция Узел(){}КонецФункции", "\n".repeat(200));
+            assert!(method_size_diagnostics(&at, config.clone()).is_empty(), "{configured}");
+            let over = format!("Функция Узел(){}КонецФункции", "\n".repeat(201));
+            assert_method_size_report(&over, config, "Узел", 201, 200);
         }
+        let config = method_size_config(i32::MAX.into());
+        let over = format!("Функция Узел(){}КонецФункции", "\n".repeat(201));
+        assert!(method_size_diagnostics(&over, config).is_empty());
     }
 
     #[test]
