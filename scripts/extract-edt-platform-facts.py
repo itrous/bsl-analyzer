@@ -615,10 +615,12 @@ def introduced_versions(
                 if owner_en not in FORMER_TYPE_NAMES:
                     kept.setdefault(owner, set()).add(key[1])
                 names[key] = (owner, key[1])
-                mandatory[key[1], owner] = max(
+                req = max(
                     (i + 1 for i, p in enumerate(rec["parameters"]) if not p["is_optional"]),
                     default=0,
                 )
+                if owner_en not in FORMER_TYPE_NAMES or (key[1], owner) not in mandatory:
+                    mandatory[key[1], owner] = req
             else:
                 names[key] = (owner, rec["name"].lower())
         for key, name in names.items():
@@ -814,43 +816,84 @@ def verify_equivalence(
     # 3. Verify that no type, member, global function or constructor became newer
     # than it was: a later date makes the analyzer call an old element unavailable.
     # An element is looked for by both its names, so two members of one Russian
-    # name do not hide each other.
-    def dates(corpus: dict[str, Any]) -> dict[tuple[str, ...], str]:
-        type_ru = {t["english_name"]: t["name"] for t in corpus["types"]}
+    # name do not hide each other, and types sharing a Russian name stay apart.
+    shared_ru: set[str] = set()
+    for corpus in (prev, facts):
+        holders: dict[str, str] = {}
+        for t in corpus["types"]:
+            ru_key = t["name"].lower()
+            en_key = t["english_name"].lower()
+            if holders.setdefault(ru_key, en_key) != en_key:
+                shared_ru.add(ru_key)
+
+    def owner_identity(type_ru: dict[str, str], owner: str) -> str:
+        if not owner:
+            return ""
+        ru_key = type_ru.get(owner.lower(), owner).lower()
+        return owner.lower() if ru_key in shared_ru else ru_key
+
+    def dates(
+        corpus: dict[str, Any],
+    ) -> tuple[dict[tuple[str, ...], str], dict[tuple[str, ...], str], dict[tuple[str, ...], int]]:
+        type_ru = {t["english_name"].lower(): t["name"] for t in corpus["types"]}
         out: dict[tuple[str, ...], str] = {}
+        titles: dict[tuple[str, ...], str] = {}
+        ctor_mandatory: dict[tuple[str, ...], int] = {}
         for section in ("types", "methods", "properties", "global_functions", "constructors"):
             for rec in corpus[section]:
                 version = rec.get("min_version")
                 if not version or not re.fullmatch(r"\d+(\.\d+)*", version):
                     continue
                 owner = rec.get("type_name") or ""
+                owner_ru = type_ru.get(owner.lower(), owner)
+                owner_id = owner_identity(type_ru, owner)
+                en = rec.get("english_name") or ""
                 if section == "constructors":
-                    name = "(" + ", ".join(p["name"] for p in rec["parameters"]) + ")"
+                    name_key: Any = tuple(p["name"].lower() for p in rec["parameters"])
+                    display = "(" + ", ".join(p["name"] for p in rec["parameters"]) + ")"
+                    title = f"{owner_ru}{display}" if owner_ru else display
                 else:
-                    name = rec["name"]
-                key = (section, type_ru.get(owner, owner), name, owner, rec.get("english_name") or "")
+                    ru_key = rec["name"].lower()
+                    name_key = en.lower() if (section == "types" and ru_key in shared_ru) else ru_key
+                    title = f"{owner_ru}.{rec['name']}" if owner_ru else rec["name"]
+                key = (section, owner_id, name_key, owner.lower(), en.lower())
                 if key not in out or version_tuple(version) < version_tuple(out[key]):
                     out[key] = version
-        return out
+                    titles[key] = title
+                if section == "constructors":
+                    req = max(
+                        (i + 1 for i, p in enumerate(rec["parameters"]) if not p.get("is_optional")),
+                        default=0,
+                    )
+                    ctor_mandatory[key] = min(ctor_mandatory.get(key, req), req)
+        return out, titles, ctor_mandatory
 
-    now = dates(facts)
-    previous = dates(prev)
+    now, _, now_mandatory = dates(facts)
+    previous, prev_titles, _ = dates(prev)
     # One that EDT renamed in English is looked for by the Russian name, among the
     # elements the previous facts do not have: a namesake they do have is another one.
     renamed: dict[tuple[str, ...], str] = {}
+    new_ctors: dict[str, list[tuple[tuple[str, ...], int, str]]] = {}
     for key, version in now.items():
         if key not in previous:
-            renamed[key[:3]] = min(renamed.get(key[:3], version), version, key=version_tuple)
+            renamed[key[:3]] = max(renamed.get(key[:3], version), version, key=version_tuple)
+            if key[0] == "constructors":
+                new_ctors.setdefault(key[1], []).append((key[2], now_mandatory[key], version))
     for key, before in sorted(previous.items()):
         after = now.get(key) or renamed.get(key[:3])
+        if after is None and key[0] == "constructors":
+            old_params = key[2]
+            extended = [
+                version
+                for new_params, req, version in new_ctors.get(key[1], ())
+                if new_params[: len(old_params)] == old_params and req <= len(old_params)
+            ]
+            after = max(extended, key=version_tuple, default=None)
         # The archives start later than the platform does, so an earlier date is
         # reproduced as the first archive.
         allowed = max(before, OLDEST_ARCHIVE, key=version_tuple)
         if after and version_tuple(after) > version_tuple(allowed):
-            section, owner, name = key[:3]
-            joint = "" if section == "constructors" else "."
-            title = f"{owner}{joint}{name}" if owner else name
-            failures.append(f"{section}: {title} moved from {before} to {after}")
+            failures.append(f"{key[0]}: {prev_titles[key]} moved from {before} to {after}")
 
     if failures:
         raise SystemExit("Equivalence gate FAILED:\n  - " + "\n  - ".join(failures))

@@ -273,6 +273,67 @@ class DatesOfRenamedElements(unittest.TestCase):
         del without_the_old["methods"][0]
         self.assertIsNone(self.refusal(without_the_old, newer))
 
+    def test_the_gate_compares_a_constructor_extended_with_optional_parameters(self):
+        def key_type(*params, mandatory=1):
+            ctors = constructor(*params, mandatory=mandatory) if params else ""
+            return [platform_type("Key", "Ключ", constructors=ctors)]
+
+        previous = self.facts(("8.3.8", key_type()), ("8.3.17", key_type("Имя")), ("8.3.27", key_type("Имя")))
+        extended_later = self.facts(("8.3.8", key_type()), ("8.3.27", key_type("Имя", "Вид", mandatory=1)))
+        self.assertIn(
+            "constructors: Ключ(Имя) moved from 8.3.17 to 8.3.27",
+            self.refusal(extended_later, previous),
+        )
+        mandatory_addition = self.facts(("8.3.8", key_type()), ("8.3.27", key_type("Имя", "Вид", mandatory=2)))
+        self.assertIsNone(self.refusal(mandatory_addition, previous))
+
+    def test_a_former_type_does_not_overwrite_constructor_optionality(self):
+        ru = "ОписаниеОповещения"
+        ctors = constructor("Имя", "Модуль", mandatory=2)
+        facts = self.facts(
+            ("8.3.8", [platform_type("NotifyDescription", ru, constructors=constructor("Имя"))]),
+            (
+                "8.3.27",
+                [
+                    platform_type("CallbackDescription", ru, constructors=ctors),
+                    platform_type("NotifyDescription", "", constructors=ctors),
+                ],
+            ),
+        )
+        self.assertEqual(self.date(facts, "constructors", type_name="CallbackDescription"), "8.3.8")
+
+    def test_the_gate_keeps_shared_russian_type_owners_apart(self):
+        find = member("methods", "Find", "Найти")
+
+        def pair(controls_members, form_items_members):
+            return [
+                platform_type("Controls", "ЭлементыФормы", controls_members),
+                platform_type("FormItems", "ЭлементыФормы", form_items_members),
+            ]
+
+        previous = self.facts(("8.3.8", pair(find, "")), ("8.3.27", pair(find, "")))
+        moved_owner = self.facts(("8.3.8", pair("", "")), ("8.3.27", pair("", find)))
+        self.assertIsNone(self.refusal(moved_owner, previous))
+
+    def test_the_gate_ignores_name_case_and_catches_regressed_new_namesake(self):
+        def file_type(ru_name):
+            return [platform_type("File", "Файл", member("methods", "Exists", ru_name))]
+
+        previous = self.facts(("8.3.8", file_type("Существует")), ("8.3.27", file_type("Существует")))
+        recased = self.facts(("8.3.8", [platform_type("File", "Файл")]), ("8.3.27", file_type("существует")))
+        self.assertIn("methods: Файл.Существует moved from 8.3.8 to 8.3.27", self.refusal(recased, previous))
+
+        one = self.facts(
+            ("8.3.8", [platform_type("Key", "Ключ", member("methods", "Get", "Получить"))]),
+            ("8.3.27", [platform_type("Key", "Ключ", member("methods", "Get", "Получить"))]),
+        )
+        two_new = json.loads(json.dumps(one))
+        two_new["methods"] = [
+            {**one["methods"][0], "id": 0, "english_name": "Obtain", "min_version": "8.3.27"},
+            {**one["methods"][0], "id": 1, "english_name": "Fetch", "min_version": "8.3.8"},
+        ]
+        self.assertIn("methods: Ключ.Получить moved from 8.3.8 to 8.3.27", self.refusal(two_new, one))
+
 
 if __name__ == "__main__":
     unittest.main()
