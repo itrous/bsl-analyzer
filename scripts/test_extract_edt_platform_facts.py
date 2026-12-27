@@ -217,11 +217,54 @@ class DatesOfRenamedElements(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()):
                 extractor.verify_equivalence(facts, path, overlays)
 
-        # A date before the oldest archive cannot be reproduced and is no failure.
+        # A date before the oldest archive cannot be reproduced. Here that archive is
+        # there, so it does not excuse a later date either.
         verify("8.3.27")
+        with self.assertRaises(SystemExit):
+            verify("8.3.8")
         with self.assertRaises(SystemExit) as failure:
             verify("8.3.18")
         self.assertIn("methods: Файл.Существует moved from 8.3.18 to 8.3.27", str(failure.exception))
+
+    def refusal(self, facts, previous):
+        overlays = self.root / "overlays.json"
+        overlays.write_text("{}", encoding="utf-8")
+        path = self.root / "previous.json"
+        path.write_text(json.dumps(previous, ensure_ascii=False), encoding="utf-8")
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                extractor.verify_equivalence(facts, path, overlays)
+        except SystemExit as failure:
+            return str(failure)
+        return None
+
+    def test_the_gate_notices_that_the_oldest_archive_is_missing(self):
+        file = [platform_type("File", "Файл")]
+        full = self.facts(("8.3.8", file), ("8.3.27", file))
+        without_the_oldest = self.facts(("8.3.11", file), ("8.3.27", file))
+        self.assertIsNone(self.refusal(full, full))
+        self.assertIn("types: Файл moved from 8.3.8 to 8.3.11", self.refusal(without_the_oldest, full))
+
+    def test_the_gate_compares_constructors(self):
+        facts = self.facts(
+            ("8.3.8", [platform_type("Key", "Ключ", constructors=constructor("Имя"))]),
+            ("8.3.27", [platform_type("Key", "Ключ", constructors=constructor("Имя"))]),
+        )
+        newer = json.loads(json.dumps(facts))
+        newer["constructors"][0]["min_version"] = "8.3.27"
+        self.assertIsNone(self.refusal(facts, facts))
+        self.assertIn("constructors: Ключ(Имя) moved from 8.3.8 to 8.3.27", self.refusal(newer, facts))
+
+    def test_the_gate_tells_two_members_of_one_russian_name_apart(self):
+        both = member("methods", "Get", "Получить") + member("methods", "Fetch", "Получить")
+        facts = self.facts(("8.3.8", [platform_type("Key", "Ключ", both)]), ("8.3.27", [platform_type("Key", "Ключ", both)]))
+        newer = json.loads(json.dumps(facts))
+        newer["methods"][1]["min_version"] = "8.3.27"
+        self.assertIn("methods: Ключ.Получить moved from 8.3.8 to 8.3.27", self.refusal(newer, facts))
+        # Renamed in English and as old as it was: nothing to refuse.
+        renamed = json.loads(json.dumps(facts))
+        renamed["methods"][1]["english_name"] = "Obtain"
+        self.assertIsNone(self.refusal(renamed, facts))
 
 
 if __name__ == "__main__":

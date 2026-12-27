@@ -42,8 +42,9 @@ lists environments on every value and leaves some of them out.
 keeps the version it first appeared in, and 8.3.8, the oldest jar, stands for
 every earlier release. A constructor keeps the version of the shorter one it
 replaced if all the parameters added to it are optional. With `--verify-against`
-the extractor refuses an element
-dated later than in the previous facts.
+the extractor refuses a type, member, global function or constructor dated later
+than in the previous facts; a date before 8.3.8 counts as 8.3.8. An element EDT
+has renamed in English since is compared by its Russian name.
 
 Because EDT model jars contain zero descriptive prose, `description`,
 `param_descriptions`, `examples`, `notes`, `see_also` and `keywords` never

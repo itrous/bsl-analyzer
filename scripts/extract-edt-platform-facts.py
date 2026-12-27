@@ -31,6 +31,9 @@ FORMER_TYPE_NAMES = {"NotifyDescription"}
 FORMER_PROPERTY_KEYS = {("FileDialog", "checkfileexist")}
 CALLBACK_TYPE_NAMES = {"CallbackDescription", *FORMER_TYPE_NAMES}
 
+# The first platform version there is an EDT archive for.
+OLDEST_ARCHIVE = "8.3.8"
+
 
 def parse_version(path: Path) -> tuple[int, int, int] | None:
     if ".doc_" in path.name or "platform.doc" in path.name:
@@ -810,28 +813,42 @@ def verify_equivalence(
 
     # 3. Verify that no type, member or global function became newer than it was:
     # a later date makes the analyzer call an old element unavailable.
-    def dates(corpus: dict[str, Any]) -> dict[tuple[str, str, str], str]:
+    # An element is looked for by both its names and, if EDT renamed it, by the
+    # Russian one, so two members of one Russian name do not hide each other.
+    def dates(corpus: dict[str, Any], *, by_both_names: bool) -> dict[tuple[str, ...], str]:
         type_ru = {t["english_name"]: t["name"] for t in corpus["types"]}
-        out: dict[tuple[str, str, str], str] = {}
-        for section in ("types", "methods", "properties", "global_functions"):
+        out: dict[tuple[str, ...], str] = {}
+        for section in ("types", "methods", "properties", "global_functions", "constructors"):
             for rec in corpus[section]:
                 version = rec.get("min_version")
                 if not version or not re.fullmatch(r"\d+(\.\d+)*", version):
                     continue
                 owner = rec.get("type_name") or ""
-                key = (section, type_ru.get(owner, owner), rec["name"])
+                if section == "constructors":
+                    name = "(" + ", ".join(p["name"] for p in rec["parameters"]) + ")"
+                else:
+                    name = rec["name"]
+                key = (section, type_ru.get(owner, owner), name)
+                if by_both_names:
+                    key += (owner, rec.get("english_name") or "")
                 if key not in out or version_tuple(version) < version_tuple(out[key]):
                     out[key] = version
         return out
 
-    now = dates(facts)
-    floor = min(now.values(), key=version_tuple)
-    for key, before in sorted(dates(prev).items()):
-        after = now.get(key)
+    now = dates(facts, by_both_names=True)
+    now_by_russian_name = dates(facts, by_both_names=False)
+    previous = dates(prev, by_both_names=True)
+    # The archives start later than the platform does, so an earlier date is
+    # reproduced as the first archive. The floor comes from the previous facts:
+    # taken from the new ones, it would rise with an archive that was left out.
+    floor = max(OLDEST_ARCHIVE, min(previous.values(), key=version_tuple), key=version_tuple)
+    for key, before in sorted(previous.items()):
+        after = now.get(key) or now_by_russian_name.get(key[:3])
         allowed = max(before, floor, key=version_tuple)
         if after and version_tuple(after) > version_tuple(allowed):
-            section, owner, name = key
-            title = f"{owner}.{name}" if owner else name
+            section, owner, name = key[:3]
+            joint = "" if section == "constructors" else "."
+            title = f"{owner}{joint}{name}" if owner else name
             failures.append(f"{section}: {title} moved from {before} to {after}")
 
     if failures:
