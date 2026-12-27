@@ -75,3 +75,70 @@ fn deep_return_type_forwarding_chain_does_not_overflow_stack_or_poison_callee() 
 
     handle.join().expect("deep forwarding chain must complete without stack overflow");
 }
+
+#[test]
+fn result_open_after_infer_eviction_reuses_return_summary_without_reinfer() {
+    let mut source = String::from(
+        "Функция F(Парам) Экспорт\n\
+         \tЕсли Парам Тогда\n\
+         \t\tВозврат \"строка\";\n\
+         \tИначе\n\
+         \t\tВозврат Парам;\n\
+         \tКонецЕсли;\n\
+         КонецФункции\n",
+    );
+    // More than `METHOD_SWEEP` (2048) methods so `enforce_lru_deep()` evicts `F`'s
+    // `infer_method_query` cell while keeping the 262k SIEVE return-summary cache resident.
+    const DUMMY_COUNT: usize = 2100;
+    for i in 0..DUMMY_COUNT {
+        source.push_str(&format!("Функция Д{i}() Возврат {i}; КонецФункции\n"));
+    }
+
+    let fixture =
+        Fixture::parse(&format!("//- /project/CommonModules/Chain/Ext/Module.bsl\n{source}"));
+    let mut db = RootDatabaseImpl::new_with_salsa_events();
+    db.set_all_config_paths(vec![(None, "/project".into())], None);
+    let mut file_set = vfs::FileSet::default();
+    for (file_id, file) in &fixture.files {
+        file_set.insert(*file_id, file.path.clone());
+        db.set_file_text(*file_id, &file.content);
+    }
+    db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
+    for file_id in fixture.files.keys() {
+        db.set_file_source_root(*file_id, SourceRootId(0));
+    }
+    let file_id = fixture.files.keys().copied().next().expect("one file");
+
+    let mid = method(&db, file_id, "F");
+    let ty = hir_ty::method_graph::method_return_type_query(&db, MethodIdInput::new(&db, mid));
+    assert!(matches!(db.lookup_type(ty), TypeKind::String(_)));
+
+    for i in 0..DUMMY_COUNT {
+        let dummy = method(&db, file_id, &format!("Д{i}"));
+        let _ = hir_ty::method_graph::infer_method_query(&db, MethodIdInput::new(&db, dummy));
+    }
+
+    db.enforce_lru_deep();
+    assert!(db.salsa_events_reset(), "salsa events must be enabled");
+
+    let open = hir_ty::method_graph::method_result_open_query(&db, MethodIdInput::new(&db, mid));
+    assert!(open, "the unknown parameter branch makes the result open");
+    assert_eq!(
+        db.salsa_family_churn("infer_method_query"),
+        Some((0, 0)),
+        "reading open_result after infer_method eviction must not re-infer the method body"
+    );
+    assert_eq!(
+        db.salsa_family_churn("method_return_summary_query"),
+        Some((0, 0)),
+        "return summary must remain cached across infer_method eviction"
+    );
+
+    // Positive control: `F` really was evicted from `infer_method_query`.
+    let _ = hir_ty::method_graph::infer_method_query(&db, MethodIdInput::new(&db, mid));
+    let (infer_execs, _) = db.salsa_family_churn("infer_method_query").unwrap();
+    assert_eq!(
+        infer_execs, 1,
+        "positive control: F's infer_method_query cell was evicted before method_result_open_query"
+    );
+}
