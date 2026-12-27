@@ -253,8 +253,7 @@ fn completion_after(
     {
         return None;
     }
-    if node.kind() == SyntaxKind::IF_STMT && node.text_range().start() < after && !inside_loop(node)
-    {
+    if node.kind() == SyntaxKind::IF_STMT && node.text_range().start() < after {
         // A literal inside one branch cannot be completed by an alternative branch.
         return branch_containing(node, after)
             .and_then(|branch| completion_after(&branch, after, holders));
@@ -345,13 +344,10 @@ fn is_continued_after(node: &SyntaxNode, after: TextSize, holders: &[String]) ->
 
 fn carries_holder(expr: &SyntaxNode, holders: &[String]) -> bool {
     let expr = unwrap_down(expr);
-    if holders.contains(&normalized(&expr)) {
-        return true;
-    }
     if expr.kind() == SyntaxKind::TERNARY_EXPR {
         return active_children(&expr).skip(1).any(|branch| carries_holder(&branch, holders));
     }
-    false
+    holders.contains(&normalized(&expr))
 }
 
 fn inside_loop(node: &SyntaxNode) -> bool {
