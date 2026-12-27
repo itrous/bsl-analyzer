@@ -14,6 +14,12 @@
 //! [`hir::graph_index`], byte-identical to the ids the in-memory serving path
 //! emits, so ids an agent holds survive the in-memory → SQLite switch.
 
+mod profiles;
+#[cfg(test)]
+pub use profiles::recompute_module_profiles;
+pub(crate) use profiles::ReadabilityChangedDuringPatch;
+pub use profiles::{recompute_module_profiles_aliased, ModuleProfile};
+
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1826,6 +1832,7 @@ pub(crate) fn compute_body_patch(
         &[],
         &[],
         &[],
+        None,
         budget,
     )
 }
@@ -1845,6 +1852,7 @@ pub(crate) fn compute_body_patch_with_metadata(
     owner_ids: &[String],
     form_paths: &[PathBuf],
     xml_observations: &[(PathBuf, Option<u64>)],
+    expected_profiles: Option<&FxHashMap<String, ModuleProfile>>,
     budget: BatchBudget,
 ) -> anyhow::Result<BodyPatch> {
     if !project.validated || project.search_roots.is_none() {
@@ -2134,6 +2142,8 @@ pub(crate) fn compute_body_patch_with_metadata(
             // exact empty projection in the same transaction.
         }
     }
+
+    profiles::ensure_readability_matches_profiles(expected_profiles, &unread)?;
 
     if source_snapshot.has_drifted() {
         anyhow::bail!("graph source changed after the frozen batch snapshot was captured");
@@ -2798,113 +2808,6 @@ const REFRESH_AFFECTED_IN_DEGREE: &str = "INSERT INTO in_degree (id, degree)
          FROM affected_degree AS affected
      )
      WHERE degree > 0";
-
-/// A changed module's recomputed body-free profile: its signature hash plus the
-/// resolvable-name surface a caller-delta eligibility check needs — the lowercased
-/// names of its exported methods, and whether any two methods fold to the same name
-/// (a collision makes "exported name" ≠ "resolvable name", since resolution is
-/// first-wins).
-pub struct ModuleProfile {
-    pub sig_hash: u64,
-    pub exported_lower: std::collections::BTreeSet<String>,
-    pub has_collision: bool,
-    /// The module's bytes could not be read. Not a property of its declarations —
-    /// which is exactly why the caller-delta cannot work with it, see
-    /// [`caller_delta_plan`].
-    pub unread: bool,
-}
-
-impl ModuleProfile {
-    pub(crate) fn removed() -> Self {
-        Self {
-            sig_hash: 0,
-            exported_lower: std::collections::BTreeSet::new(),
-            has_collision: false,
-            unread: false,
-        }
-    }
-}
-
-/// Recompute each module at `changed_paths`'s profile, for the incremental
-/// eligibility checks (sig drift, and the caller-delta resolvable-name surface).
-/// Builds a tiny resident index over only those modules — these reads are a module's
-/// own item-tree + dispatch, no cross-module data — so it stays cheap. Keyed by
-/// canonical path.
-///
-/// `files` is the operation's ALREADY-SCANNED enumeration: profiling must judge the
-/// same universe the eligibility diff saw, not a fresh walk that may already differ.
-#[cfg(test)]
-pub fn recompute_module_profiles(
-    project: &crate::graph::ProjectSnapshot,
-    files: &[(FileId, PathBuf)],
-    changed_paths: &[PathBuf],
-) -> anyhow::Result<FxHashMap<String, ModuleProfile>> {
-    recompute_module_profiles_aliased(
-        project,
-        files,
-        changed_paths,
-        &std::collections::HashMap::new(),
-    )
-}
-
-/// [`recompute_module_profiles`] retaining the scanned walked spellings for gated reads.
-pub fn recompute_module_profiles_aliased(
-    project: &crate::graph::ProjectSnapshot,
-    files: &[(FileId, PathBuf)],
-    changed_paths: &[PathBuf],
-    aliases: &std::collections::HashMap<PathBuf, PathBuf>,
-) -> anyhow::Result<FxHashMap<String, ModuleProfile>> {
-    use ide::graph_index::GraphIndex;
-
-    let source_root = crate::graph::build_source_root(files);
-
-    let changed_set: std::collections::HashSet<&Path> =
-        changed_paths.iter().map(|p| p.as_path()).collect();
-    let changed: Vec<(ModuleId, PathBuf)> = files
-        .iter()
-        .filter(|(_, p)| changed_set.contains(p.as_path()))
-        .map(|(f, p)| (ModuleId::new(*f), p.clone()))
-        .collect();
-
-    let batch_files: Vec<(FileId, PathBuf)> =
-        changed.iter().map(|(m, p)| (m.file_id, p.clone())).collect();
-    // Profiling only compares signature hashes; the unread report belongs to the
-    // passes that publish rows, not here.
-    let db = crate::graph::input::db_for_files_aliased(
-        &source_root,
-        &batch_files,
-        &project.configs,
-        None,
-        aliases,
-    )
-    .db;
-    let modules: Vec<ModuleId> = changed.iter().map(|(m, _)| *m).collect();
-    let index = GraphIndex::build(&db, &modules);
-
-    let mut out = FxHashMap::default();
-    for (module, path) in &changed {
-        let Some(sig_hash) = index.module_sig_hash(*module) else {
-            continue;
-        };
-        let methods = index.module_methods(*module).unwrap_or_default();
-        let lowers: Vec<String> = methods.iter().map(|(n, _)| n.to_lowercase()).collect();
-        let has_collision =
-            lowers.iter().collect::<std::collections::HashSet<_>>().len() != lowers.len();
-        let exported_lower: std::collections::BTreeSet<String> =
-            methods.iter().filter(|(_, exp)| *exp).map(|(n, _)| n.to_lowercase()).collect();
-        out.insert(
-            path.to_string_lossy().into_owned(),
-            ModuleProfile {
-                sig_hash,
-                exported_lower,
-                has_collision,
-                unread: index.is_unread(*module).unwrap_or(false),
-            },
-        );
-    }
-
-    Ok(out)
-}
 
 /// Plan the caller-delta for a set of signature-changed modules (the body-only fast
 /// path is not eligible because their signature moved). Returns:

@@ -140,7 +140,53 @@ fn starts_with_marker(text: &str) -> bool {
     }
 }
 
+/// Drops the error of an unclosed string from a text that ends inside the string because the
+/// module puts a value there: `Начало = "... = """;` and then `Начало + Имя + """"`.
+///
+/// A quote left open is how such a piece is written, not a fault of it, so here any later
+/// continuation that can close the string counts, wherever its result goes. The other errors
+/// stay: an unrelated concatenation says nothing about them.
+pub(super) fn forget_string_closed_elsewhere(
+    literal: &SyntaxNode,
+    errors: &mut Vec<(TextRange, ParseError)>,
+) -> bool {
+    let is_unclosed = |err: &ParseError| matches!(err, ParseError::Custom { message, .. } if *message == parser::grammar::sdbl::UNCLOSED_STRING_MESSAGE);
+    if errors.iter().any(|(_, err)| is_unclosed(err)) && is_continued_later(literal) {
+        errors.retain(|(_, err)| !is_unclosed(err));
+        return true;
+    }
+    false
+}
+
 fn is_substitution_source(literal: &SyntaxNode) -> bool {
+    match stored_text(literal) {
+        StoredText::Substituted => true,
+        StoredText::In(holders) => {
+            after_assignment(literal, |node, after| completion_after(node, after, &holders))
+        }
+        StoredText::Nowhere => false,
+    }
+}
+
+fn is_continued_later(literal: &SyntaxNode) -> bool {
+    match stored_text(literal) {
+        StoredText::In(holders) => after_assignment(literal, |node, after| {
+            is_continued_after(node, after, &holders).then_some(true)
+        }),
+        StoredText::Substituted | StoredText::Nowhere => false,
+    }
+}
+
+/// Where the text of a literal goes.
+enum StoredText {
+    /// An argument of a substitution.
+    Substituted,
+    /// A variable or `Запрос.Текст`, by every name it is read under.
+    In(Vec<String>),
+    Nowhere,
+}
+
+fn stored_text(literal: &SyntaxNode) -> StoredText {
     let mut top = unwrap_up(literal);
     while let Some(parent) = top.parent() {
         if is_concatenation(&parent)
@@ -151,36 +197,48 @@ fn is_substitution_source(literal: &SyntaxNode) -> bool {
             break;
         }
     }
-    let Some(parent) = top.parent() else { return false };
+    let Some(parent) = top.parent() else { return StoredText::Nowhere };
     let holder = match parent.kind() {
         SyntaxKind::ARG_LIST => {
-            let Some(call) = parent.parent() else { return false };
+            let Some(call) = parent.parent() else { return StoredText::Nowhere };
             if is_substitution_call(&call) {
-                return true;
+                return StoredText::Substituted;
             }
             // `Запрос = Новый Запрос("...")`: the text lives on in `Запрос.Текст`.
             if call.kind() != SyntaxKind::NEW_EXPR || !is_query_constructor(&call) {
-                return false;
+                return StoredText::Nowhere;
             }
             match assignment_target(&unwrap_up(&call)) {
                 Some(target) => format!("{}.текст", normalized(&target)),
-                None => return false,
+                None => return StoredText::Nowhere,
             }
         }
         SyntaxKind::ASSIGN_STMT => match assignment_target(&top) {
             Some(target) => normalized(&target),
-            None => return false,
+            None => return StoredText::Nowhere,
         },
-        _ => return false,
+        _ => return StoredText::Nowhere,
     };
-    let holders = equivalent_holders(&holder);
+    StoredText::In(equivalent_holders(&holder))
+}
+
+/// Asks `question` of what follows the assignment that stores the literal, until it answers.
+fn after_assignment(
+    literal: &SyntaxNode,
+    question: impl Fn(&SyntaxNode, TextSize) -> Option<bool>,
+) -> bool {
     let Some(assignment) = literal.ancestors().find(|n| n.kind() == SyntaxKind::ASSIGN_STMT) else {
         return false;
     };
     let Some(body) = literal.ancestors().last() else { return false };
     active_children(&body)
-        .find_map(|node| completion_after(&node, assignment.text_range().end(), &holders))
+        .find_map(|node| question(&node, assignment.text_range().end()))
         .unwrap_or(false)
+}
+
+fn branch_containing(if_stmt: &SyntaxNode, offset: TextSize) -> Option<SyntaxNode> {
+    active_children(if_stmt)
+        .find(|child| child.text_range().start() < offset && child.text_range().end() >= offset)
 }
 
 /// Only a write back to the holder completes its text. Stop at an overwrite or a
@@ -197,8 +255,7 @@ fn completion_after(
     }
     if node.kind() == SyntaxKind::IF_STMT && node.text_range().start() < after {
         // A literal inside one branch cannot be completed by an alternative branch.
-        return active_children(node)
-            .find(|child| child.text_range().start() < after && child.text_range().end() >= after)
+        return branch_containing(node, after)
             .and_then(|branch| completion_after(&branch, after, holders));
     }
     if node.text_range().start() >= after {
@@ -236,6 +293,72 @@ fn completion_after(
     active_children(node).find_map(|child| completion_after(&child, after, holders))
 }
 
+/// Whether the text is continued on the right with another expression after `after`,
+/// whatever becomes of the result.
+///
+/// An overwrite does not end the search: it may stand in a branch that did not run. The price
+/// is a string left open for no reason that stays unreported when another text is put together
+/// under the same name.
+// shortcut: syntactic scan without CFG — does not track aliases (`Копия = Начало`,
+// `Запрос = Новый Запрос(Начало)`) or evaluate the content of appended operands;
+// upgrade to HIR dataflow if real modules need alias-aware fragment tracking.
+fn is_continued_after(node: &SyntaxNode, after: TextSize, holders: &[String]) -> bool {
+    if node.text_range().end() <= after
+        || matches!(node.kind(), SyntaxKind::FUNCTION_DEF | SyntaxKind::PROCEDURE_DEF)
+    {
+        return false;
+    }
+    if node.kind() == SyntaxKind::IF_STMT && node.text_range().start() < after && !inside_loop(node)
+    {
+        return branch_containing(node, after)
+            .is_some_and(|branch| is_continued_after(&branch, after, holders));
+    }
+    let is_held = |operand: &SyntaxNode| carries_holder(operand, holders);
+    if node.text_range().start() >= after {
+        if is_concatenation(node) {
+            let mut operands = Vec::new();
+            collect_operands(node, &mut operands);
+            // An unclosed string runs to the end of its text, so only a concatenation
+            // that appends something after the holder can close it.
+            if operands.split_last().is_some_and(|(_, before_last)| before_last.iter().any(is_held))
+            {
+                return true;
+            }
+            return operands.iter().any(|op| is_continued_after(op, after, holders));
+        }
+        if is_substitution_call(node) {
+            if let Some(args_node) =
+                active_children(node).find(|child| child.kind() == SyntaxKind::ARG_LIST)
+            {
+                let args: Vec<_> =
+                    active_children(&args_node).map(|arg| unwrap_down(&arg)).collect();
+                if args.iter().any(is_held) {
+                    return true;
+                }
+                return args.iter().any(|arg| is_continued_after(arg, after, holders));
+            }
+        }
+    }
+    active_children(node).any(|child| is_continued_after(&child, after, holders))
+}
+
+fn carries_holder(expr: &SyntaxNode, holders: &[String]) -> bool {
+    let expr = unwrap_down(expr);
+    if expr.kind() == SyntaxKind::TERNARY_EXPR {
+        return active_children(&expr).skip(1).any(|branch| carries_holder(&branch, holders));
+    }
+    holders.contains(&normalized(&expr))
+}
+
+fn inside_loop(node: &SyntaxNode) -> bool {
+    node.ancestors().any(|ancestor| {
+        matches!(
+            ancestor.kind(),
+            SyntaxKind::FOR_STMT | SyntaxKind::FOR_EACH_STMT | SyntaxKind::WHILE_STMT
+        )
+    })
+}
+
 fn is_holder_or_owner(node: &SyntaxNode, holders: &[String]) -> bool {
     let name = normalized(node);
     holders.contains(&name)
@@ -246,7 +369,11 @@ fn is_holder_or_owner(node: &SyntaxNode, holders: &[String]) -> bool {
 }
 
 fn reads_holder(node: &SyntaxNode, holders: &[String]) -> bool {
-    is_holder_or_owner(node, holders)
+    let can_be_holder =
+        matches!(node.kind(), SyntaxKind::IDENT | SyntaxKind::FIELD_EXPR | SyntaxKind::INDEX_EXPR)
+            || (node.kind() == SyntaxKind::CALL_EXPR && holders.iter().any(|h| h.contains('(')))
+            || (node.kind() == SyntaxKind::EXPR && active_children(node).next().is_none());
+    (can_be_holder && is_holder_or_owner(node, holders))
         || active_children(node).any(|child| reads_holder(&child, holders))
 }
 

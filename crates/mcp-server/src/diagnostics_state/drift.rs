@@ -3347,14 +3347,15 @@ mod tests {
         assert_eq!(after, 0, "a body nobody could read gets no back-link");
     }
 
-    /// A file created ALREADY unreadable is not registered at all — and "at all" has
-    /// to include the VFS interner, which is checked directly. A weaker assertion (no
-    /// back-link, not served) passes just as well against a build that interns the
-    /// path and only then fails to read it: the back-link is blanked by the unread
-    /// filter, not by the absence of an id. That state is forbidden because the id
-    /// would have no file-set entry, and the first query through it panics.
+    /// A file created ALREADY unreadable is registered atomically with
+    /// `BatchTextSource::Unreadable` (never a dangling VFS id without a `FileSet` entry):
+    /// callers see `file_is_unreadable == true` instead of a missing module (`#213`),
+    /// while the file stays unserved (`file_id_for == None`), counted in `unread_count`,
+    /// and cleanly retracted from `FileSet` when removed.
     #[test]
-    fn a_file_born_unreadable_is_never_interned() {
+    fn a_file_born_unreadable_is_registered_as_unreadable_without_dangling_id() {
+        use base_db::SourceDatabase;
+
         let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
@@ -3374,14 +3375,56 @@ mod tests {
 
         let out = state.read(|r, _| {
             let interned = r.vfs_file_id_for_test(&born_bad);
-            (interned, r.file_id_for(&born_bad).is_some(), r.unread_count())
+            let has_file_set_entry = interned.is_some_and(|fid| {
+                r.db()
+                    .source_root_input(crate::graph::input::GRAPH_SOURCE_ROOT)
+                    .root(r.db())
+                    .file_set()
+                    .path_for_file(&fid)
+                    .is_some()
+            });
+            let marked_unreadable = interned.is_some_and(|fid| r.db().file_is_unread(fid));
+            (
+                interned,
+                has_file_set_entry,
+                marked_unreadable,
+                r.file_id_for(&born_bad).is_some(),
+                r.unread_count(),
+            )
         });
-        let ResidentOutcome::Ready((interned, served, unread), _) = out else {
+        let ResidentOutcome::Ready(
+            (interned, has_file_set_entry, marked_unreadable, served, unread),
+            _,
+        ) = out
+        else {
             panic!("expected Ready")
         };
-        assert!(interned.is_none(), "the VFS must not hold an id for a file never read");
-        assert!(!served, "and it is not served");
-        assert_eq!(unread, 1, "but it IS counted, not silently absent");
+        let fid = interned.expect("unreadable file receives a registered FileId");
+        assert!(has_file_set_entry, "FileId must have a matching FileSet entry (never dangling)");
+        assert!(marked_unreadable, "FileId must be marked unreadable so callers are not blamed");
+        assert!(!served, "and it is not served as a readable document");
+        assert_eq!(unread, 1, "and it IS counted in unread_count");
+
+        // Removing the pending unreadable file must cleanly retract its FileSet entry.
+        let gen1 = state.generation();
+        fs::remove_file(&born_bad).unwrap();
+        wait_for_apply(&state, gen1, "removing the pending unreadable file is drift");
+        let after_remove = state.read(|r, _| {
+            (
+                r.db()
+                    .source_root_input(crate::graph::input::GRAPH_SOURCE_ROOT)
+                    .root(r.db())
+                    .file_set()
+                    .path_for_file(&fid)
+                    .is_some(),
+                r.unread_count(),
+            )
+        });
+        let ResidentOutcome::Ready((still_in_file_set, unread_after), _) = after_remove else {
+            panic!("expected Ready")
+        };
+        assert!(!still_in_file_set, "removing pending unreadable file must drop its FileSet entry");
+        assert_eq!(unread_after, 0);
     }
 
     /// `diagnostics status` reads the state directly and drifts nothing, so a client
@@ -7664,6 +7707,167 @@ mod tests {
                 .common_module_for_file_id(heal_fid)
                 .is_some(),
             "healing Pending hole to readable BSL via apply_drained_resident must refresh common_module_for_file_id"
+        );
+    }
+
+    #[test]
+    fn initial_unreadable_common_module_body_does_not_blame_caller() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(
+            root.join("Configuration.xml"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+  <Configuration uuid="00000000-0000-0000-0000-000000000001">
+    <Properties><Name>Тест</Name></Properties>
+    <ChildObjects>
+      <CommonModule>Сервер</CommonModule>
+      <CommonModule>Вызов</CommonModule>
+    </ChildObjects>
+  </Configuration>
+</MetaDataObject>"#,
+        )
+        .unwrap();
+        let cm_xml = |uuid: &str, name: &str| {
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+  <CommonModule uuid="{uuid}">
+    <Properties>
+      <Name>{name}</Name>
+      <Global>false</Global>
+      <ClientManagedApplication>false</ClientManagedApplication>
+      <Server>true</Server>
+      <ExternalConnection>false</ExternalConnection>
+      <ClientOrdinaryApplication>false</ClientOrdinaryApplication>
+      <ServerCall>false</ServerCall>
+      <Privileged>false</Privileged>
+      <ReturnValuesReuse>DontUse</ReturnValuesReuse>
+    </Properties>
+  </CommonModule>
+</MetaDataObject>"#
+            )
+        };
+        fs::create_dir_all(root.join("CommonModules/Сервер/Ext")).unwrap();
+        fs::write(
+            root.join("CommonModules/Сервер.xml"),
+            cm_xml("00000000-0000-0000-0000-000000000002", "Сервер"),
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("CommonModules/Вызов/Ext")).unwrap();
+        fs::write(
+            root.join("CommonModules/Вызов.xml"),
+            cm_xml("00000000-0000-0000-0000-000000000003", "Вызов"),
+        )
+        .unwrap();
+        let caller_path = root.join("CommonModules/Вызов/Ext/Module.bsl");
+        fs::write(
+            &caller_path,
+            "&НаСервере\nПроцедура Тест() Экспорт\n\tСервер.П();\nКонецПроцедуры\n",
+        )
+        .unwrap();
+        let server_body = root.join("CommonModules/Сервер/Ext/Module.bsl");
+
+        let unresolved_calls = |state: &DiagnosticsState| -> usize {
+            match state.read(|resident, _| {
+                let fid = resident.file_id_for(&caller_path).expect("caller file id");
+                resident
+                    .analysis()
+                    .diagnostics(fid, &ide::DiagnosticsConfig::default())
+                    .into_iter()
+                    .filter(|d| d.code == ide::DiagnosticCode::UnresolvedMethodCall)
+                    .count()
+            }) {
+                ResidentOutcome::Ready(n, _) => n,
+                _ => panic!("expected ready resident"),
+            }
+        };
+
+        // Start WITHOUT `Сервер/Ext/Module.bsl`, then add it already unreadable (`HoleOrigin::Pending`).
+        let state = DiagnosticsState::for_workspace(root.to_path_buf());
+        state.ensure_loading();
+        wait_ready(&state);
+
+        fs::write(&server_body, [0xff, 0xfe]).unwrap();
+        let canon = server_body.canonicalize().unwrap();
+        let key = canon.to_string_lossy().into_owned();
+        state.apply_drained_resident(
+            &[],
+            std::slice::from_ref(&key),
+            &[],
+            &[],
+            &[],
+            &HashMap::from([(
+                key.clone(),
+                crate::graph::scan::fingerprint_of_bytes(&[0xff, 0xfe]),
+            )]),
+            &HashMap::new(),
+        );
+        assert_eq!(
+            unresolved_calls(&state),
+            0,
+            "caller must not receive UnresolvedMethodCall when Сервер/Ext/Module.bsl first appears unreadable"
+        );
+
+        // Positive control 1: healing to readable BSL without `П` DOES report UnresolvedMethodCall,
+        // and healing with `П` resolves cleanly with 0 UnresolvedMethodCall.
+        fs::write(&server_body, "&НаСервере\nПроцедура Другая() Экспорт\nКонецПроцедуры\n")
+            .unwrap();
+        state.apply_drained_resident(
+            &[],
+            &[],
+            std::slice::from_ref(&key),
+            &[],
+            &[],
+            &HashMap::from([(
+                key.clone(),
+                crate::graph::scan::fingerprint_of_bytes(
+                    "&НаСервере\nПроцедура Другая() Экспорт\nКонецПроцедуры\n".as_bytes(),
+                ),
+            )]),
+            &HashMap::new(),
+        );
+        assert_eq!(
+            unresolved_calls(&state),
+            1,
+            "control: readable body missing П must report UnresolvedMethodCall"
+        );
+
+        fs::write(&server_body, "&НаСервере\nПроцедура П() Экспорт\nКонецПроцедуры\n").unwrap();
+        state.apply_drained_resident(
+            &[],
+            &[],
+            std::slice::from_ref(&key),
+            &[],
+            &[],
+            &HashMap::from([(
+                key.clone(),
+                crate::graph::scan::fingerprint_of_bytes(
+                    "&НаСервере\nПроцедура П() Экспорт\nКонецПроцедуры\n".as_bytes(),
+                ),
+            )]),
+            &HashMap::new(),
+        );
+        assert_eq!(unresolved_calls(&state), 0, "control: readable body with П resolves");
+
+        // Positive control 2: turning unreadable AFTER registration stays silent too.
+        fs::write(&server_body, [0xff, 0xfe]).unwrap();
+        state.apply_drained_resident(
+            &[],
+            &[],
+            std::slice::from_ref(&key),
+            &[],
+            &[],
+            &HashMap::from([(
+                key.clone(),
+                crate::graph::scan::fingerprint_of_bytes(&[0xff, 0xfe]),
+            )]),
+            &HashMap::new(),
+        );
+        assert_eq!(
+            unresolved_calls(&state),
+            0,
+            "control: post-registration unreadable stays silent"
         );
     }
 }

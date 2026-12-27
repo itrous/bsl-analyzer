@@ -7,7 +7,7 @@
 //! still reported, in the literal that holds the error.
 
 use ide_db::base_db::{SourceDatabase, SourceRoot, SourceRootId};
-use ide_db::RootDatabaseImpl;
+use ide_db::{RootDatabase, RootDatabaseImpl};
 use ide_diagnostics::{Diagnostic, DiagnosticCode, DiagnosticsConfig};
 use text_size::TextSize;
 use vfs::{FileId, FileSet, VfsPath};
@@ -54,6 +54,7 @@ fn completion_of_a_different_value_does_not_hide_an_error() {
     assert_reported("Текст = \"ВЫБРАТЬ 1 КАК\";\nВозврат Текст;\nТекст = Текст + Условие;");
     assert_reported("Запрос = Новый Запрос(\"ВЫБРАТЬ 1 КАК\");\nЗапрос.Выполнить();\nЗапрос.Text = Запрос.Текст + Условие;");
     assert_reported("Запрос = Новый Запрос(\"ВЫБРАТЬ 1 КАК\");\nЗапрос = Новый Запрос;\nЗапрос.Text = Запрос.Текст + Условие;");
+    assert_reported("Запросы = Новый Массив;\nЗапросы.Добавить(Новый Запрос);\nЗапросы.Получить(0).Текст = \"ВЫБРАТЬ 1 КАК\";\nЗапросы.Получить(0).Выполнить();\nЗапросы.Получить(0).Текст = Запросы.Получить(0).Текст + \" Один\";");
 }
 
 #[test]
@@ -89,6 +90,8 @@ fn a_sibling_branch_cannot_complete_the_literal() {
     assert_reported("Если Флаг Тогда\nТекст = \"ВЫБРАТЬ 1 КАК Один\";\nИначеЕсли Условие Тогда\nТекст = \"ВЫБРАТЬ 1 КАК\";\nИначе\nТекст = Текст + Имя;\nКонецЕсли;\nВозврат Новый Запрос(Текст);");
     assert_silent("Если Флаг Тогда\nТекст = \"ВЫБРАТЬ 1 КАК\";\nТекст = Текст + Имя;\nИначе\nТекст = \"ВЫБРАТЬ 2\";\nКонецЕсли;\nВозврат Новый Запрос(Текст);");
     assert_silent("Если Флаг Тогда\nТекст = \"ВЫБРАТЬ 1 КАК\";\nИначе\nТекст = \"ВЫБРАТЬ 2 КАК\";\nКонецЕсли;\nТекст = Текст + Имя;\nВозврат Новый Запрос(Текст);");
+    assert_silent("Для Номер = 1 По 2 Цикл\nЕсли Номер = 1 Тогда\nТекст = \"ВЫБРАТЬ 1 КАК\";\nИначе\nТекст = \"ВЫБРАТЬ 2 КАК\";\nКонецЕсли;\nТекст = Текст + \" Один\";\nЗапрос = Новый Запрос(Текст);\nКонецЦикла;");
+    assert_silent("Для Номер = 1 По 2 Цикл\nЕсли Флаг Тогда\nТекст = \"ВЫБРАТЬ 1 КАК\";\nИначе\nТекст = \"\";\nКонецЕсли;\nКонецЦикла;\nТекст = Текст + Имя;\nВозврат Новый Запрос(Текст);");
 }
 
 #[test]
@@ -222,6 +225,98 @@ fn an_unfinished_condition_is_reported_only_in_a_complete_text() {
     assert_reported(
         "\tВозврат Новый Запрос(\"ВЫБРАТЬ ВЫБОР КОГДА Т.Код = 1 &Сумма ИНАЧЕ 0 КОНЕЦ КАК П ИЗ Справочник.Валюты КАК Т\");",
     );
+}
+
+/// A string value put between quotes of the query is written as one literal ending inside the
+/// string and another beginning there.
+#[test]
+fn an_unclosed_string_is_reported_only_in_a_complete_text() {
+    let text = "\"ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Валюты КАК Т ГДЕ Т.Код = \"\"";
+    let source = method(&format!("\tВозврат Новый Запрос({text}абв\");"));
+    let errors = query_errors(&source);
+    let opening = TextSize::try_from(source.find("\"\"абв").unwrap()).unwrap();
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert_eq!(errors[0].range.start(), opening, "{errors:#?}");
+
+    assert_silent(&format!("\tВозврат Новый Запрос({text}абв\"\"\");"));
+    assert_silent(&format!("\tВозврат Новый Запрос({text}\" + Имя + \"\"\"\");"));
+    assert_silent(&format!("\tВозврат Новый Запрос({text}а\" + \"бв\"\"\");"));
+    assert_silent(&format!(
+        "\tТекст = {text}\";\n\tТекст = Текст + Имя + \"\"\"\";\n\tВозврат Новый Запрос(Текст);"
+    ));
+    // The value is added into another text, or after the query object was used.
+    for rest in [
+        "Запрос = Новый Запрос(Начало + Имя + \"\"\"\");",
+        "Запрос = Новый Запрос;\n\tЗапрос.Текст = Начало + Имя + \"\"\"\";",
+        "Сообщить(Имя);\n\tЕсли Флаг Тогда\n\t\tЗапрос = Новый Запрос(Начало + Имя + \"\"\"\");\n\tКонецЕсли;",
+        "Если Флаг Тогда\n\t\tНачало = \"\";\n\tКонецЕсли;\n\tЗапрос = Новый Запрос(Начало + Имя + \"\"\"\");",
+        "Если Флаг Тогда\n\t\tНачало = \"ВЫБРАТЬ 1\";\n\tИначе\n\t\tНачало = Начало + Имя + \"\"\"\";\n\tКонецЕсли;",
+        "Попытка\n\t\tНачало = \"ВЫБРАТЬ 1\";\n\tИсключение\n\t\tНачало = Начало + Имя + \"\"\"\";\n\tКонецПопытки;",
+        "Для Каждого Значение Из Имя Цикл\n\t\tЗапрос = Новый Запрос(Начало + Значение + \"\"\"\");\n\tКонецЦикла;",
+        "Запрос = Новый Запрос(СтрШаблон(\"%1%2\"\"\", Начало, Имя));",
+    ] {
+        assert_silent(&format!("\tНачало = {text}\";\n\t{rest}"));
+    }
+    assert_silent(&format!(
+        "\tЗапрос = Новый Запрос;\n\tЗапрос.Текст = {text}\";\n\t\
+         Запрос.УстановитьПараметр(\"Дата\", Дата);\n\t\
+         Запрос.Текст = Запрос.Текст + Имя + \"\"\"\";"
+    ));
+    assert_silent(&format!(
+        "\tЧасти.Начало = {text}\";\n\tЗапрос = Новый Запрос(Части.Начало + Имя + \"\"\"\");"
+    ));
+    assert_silent(&format!(
+        "\tНачало = {text}аб\";\n\tЧасть = Начало + \"в\";\n\tВозврат Новый Запрос(Часть + \"\"\"\");"
+    ));
+    assert_silent(&format!(
+        "\tНачало = {text}абв\";\n\tРезультат = СтрЗаменить(Начало, \"а\", \"б\") + \"\"\"\";"
+    ));
+    assert_silent(&format!(
+        "\tДля Номер = 1 По 2 Цикл\n\t\tЕсли Номер = 1 Тогда\n\t\t\tНачало = {text}абв\";\n\t\tИначе\n\t\t\tВозврат Новый Запрос(Начало + \"\"\"\");\n\t\tКонецЕсли;\n\tКонецЦикла;"
+    ));
+    assert_silent(&format!(
+        "\tНачало = {text}аб\";\n\tВозврат Новый Запрос(?(Флаг, Начало, \"ВЫБРАТЬ \"\"в\") + \"\"\"\");"
+    ));
+    // No value is appended after this text.
+    for rest in [
+        "Запрос = Новый Запрос(Начало);",
+        "Запрос = Новый Запрос(Начало);\n\tСообщить(Имя + Флаг);",
+        "Сообщить(\"Запрос: \" + Начало);",
+    ] {
+        assert_reported(&format!("\tНачало = {text}абв\";\n\t{rest}"));
+    }
+    assert_reported(
+        "\tЗапрос = Новый Запрос(\"ВЫБРАТЬ Т.Код ИЗ Справочник.Валюты КАК Т ГДЕ (Т.Код = \"\"абв)\");\n\t\
+         Запрос.Выполнить();\n\tСообщить(\"Текст: \" + Запрос.Текст);",
+    );
+    // A sibling branch of an enclosing `Если` cannot continue the literal.
+    assert_reported(&format!(
+        "\tЕсли Флаг Тогда\n\t\tНачало = {text}абв\";\n\tИначе\n\t\tНачало = Начало + Имя + \"\"\"\";\n\tКонецЕсли;"
+    ));
+    assert_reported(&format!(
+        "\tЕсли Флаг Тогда\n\t\tНачало = {text}абв\";\n\tИначеЕсли Условие Тогда\n\t\tНачало = Начало + Имя + \"\"\"\";\n\tКонецЕсли;"
+    ));
+    // The other errors of the text keep the rule they had.
+    assert_reported("\tТекст = \"ВЫБРАТЬ 1 КАК, 2 КАК ИЗ Справочник.Валюты КАК Т ГДЕ Т.Код = \"\"\";\n\tЗапрос = Новый Запрос(Текст + Имя + \"\"\"\");");
+    assert_silent(&format!(
+        "\tВозврат Новый Запрос(СтрЗаменить({text}%1\", \"%1\", Имя + \"\"\"\"));"
+    ));
+    // A fragment whose unclosed string is completed later stays marked `incomplete`.
+    {
+        let mut db = RootDatabaseImpl::new();
+        let file_id = FileId(0);
+        let mut files = FileSet::default();
+        files.insert(file_id, VfsPath::new("/test/Module.bsl".to_string()));
+        db.set_source_root(SourceRootId(0), SourceRoot::new_local(files));
+        db.set_file_source_root(file_id, SourceRootId(0));
+        db.set_file_text(
+            file_id,
+            &method("\tТекст = \"ВЫБРАТЬ Т.Код ИЗ Справочник.Валюты КАК Т ГДЕ (Т.Код = \"\"\";\n\tТекст = Текст + Имя + \"\"\")\";\n\tЗапрос = Новый Запрос(Текст);"),
+        );
+        let queries = db.all_sdbl_in_file(file_id);
+        assert_eq!(queries.len(), 1);
+        assert!(queries[0].1.incomplete, "completed fragment must stay incomplete");
+    }
 }
 
 #[test]

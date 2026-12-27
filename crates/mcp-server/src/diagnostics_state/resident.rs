@@ -122,7 +122,7 @@ pub(super) fn retry_resident_holes(
         Healed { key: String, text: String, fp: u64 },
         AdmitProtected { key: String, fp: u64 },
         Reclassified { key: String, protected: bool, fp: u64 },
-        Vanished { key: String, origin: HoleOrigin },
+        Vanished { key: String },
     }
     // Preflight every read without waiting for a pause: a pause beginning between the
     // guard in retry_holes_in and here must leave the resident and holes untouched, and
@@ -167,7 +167,7 @@ pub(super) fn retry_resident_holes(
             }
             Ok(None) => return (Vec::new(), Vec::new(), Vec::new(), false),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                probes.push(HoleProbe::Vanished { key, origin });
+                probes.push(HoleProbe::Vanished { key });
             }
             Err(_) => {} // still unreadable → stays a hole
         }
@@ -183,9 +183,8 @@ pub(super) fn retry_resident_holes(
         let changes = std::iter::from_fn(|| loop {
             let probe = probes.next()?;
             match probe {
-                HoleProbe::Vanished { key, origin } => {
-                    let file_id =
-                        retire_registration(vfs, by_path, &key, origin == HoleOrigin::Admitted);
+                HoleProbe::Vanished { key } => {
+                    let file_id = retire_registration(vfs, by_path, &key, true);
                     holes.remove(&key);
                     vanished.push(key);
                     if let Some(file_id) = file_id {
@@ -2223,26 +2222,29 @@ pub(super) fn apply_resident_changes(
                     });
                 }
                 PreparedFile::AddHole { path } => {
+                    // Register the unreadable body in `SourceRoot` so callers see
+                    // `FileRevisionInput::unreadable` instead of a missing module, while keeping
+                    // `HoleOrigin::Pending` (and omitting `by_path`) so live text admission
+                    // remains gated on `config_is_current`.
+                    let vfs_path = VfsPath::new(path.clone());
+                    let file_id = vfs.with_write(|vfs| vfs.alloc_file_id(vfs_path.clone()));
+                    by_path.remove(&path);
                     let inserted = holes.insert(path.clone(), HoleOrigin::Pending).is_none();
                     moved |= inserted;
                     if inserted {
                         changed_membership_paths.push(PathBuf::from(path));
                     }
+                    source_changes.push(SourceBatchChange::Upsert {
+                        file_id,
+                        path: vfs_path,
+                        source: Some(BatchTextSource::Unreadable),
+                    });
                 }
                 PreparedFile::Remove { path } => {
                     let was_hole = holes.remove(path.as_str());
-                    let registered = was_hole == Some(HoleOrigin::Admitted);
-                    let moved_here = was_hole.is_some() || by_path.contains_key(path.as_str());
-                    let file_id = by_path.remove(path.as_str()).or_else(|| {
-                        registered
-                            .then(|| {
-                                vfs.with_write(|vfs| {
-                                    vfs.file_id(&VfsPath::new(PathBuf::from(&path)))
-                                })
-                            })
-                            .flatten()
-                    });
-                    moved |= moved_here;
+                    let file_id =
+                        retire_registration(vfs, by_path, path.as_str(), was_hole.is_some());
+                    moved |= was_hole.is_some() || file_id.is_some();
                     if was_hole.is_some() {
                         changed_membership_paths.push(PathBuf::from(path));
                     }
