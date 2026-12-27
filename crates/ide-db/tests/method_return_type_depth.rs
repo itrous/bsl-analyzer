@@ -142,3 +142,48 @@ fn result_open_after_infer_eviction_reuses_return_summary_without_reinfer() {
         "positive control: F's infer_method_query cell was evicted before method_result_open_query"
     );
 }
+
+#[test]
+fn recursive_arithmetic_return_does_not_latch_transient_open_result() {
+    use hir_ty::method_graph::{
+        infer_method_query, method_result_open_query, method_return_type_query,
+    };
+
+    let run = |source: &str, body_first: bool| -> (bool, bool) {
+        let (db, file) = setup(source);
+        let m = MethodIdInput::new(&db, method(&db, file, "F"));
+        if body_first {
+            let _ = infer_method_query(&db, m);
+        }
+        let is_number =
+            matches!(db.lookup_type(method_return_type_query(&db, m)), TypeKind::Number(_));
+        let is_open = method_result_open_query(&db, m);
+        (is_number, is_open)
+    };
+
+    let closed_recursive = "Функция F(N) Экспорт\n\
+        \tЕсли N = 0 Тогда\n\
+        \t\tВозврат 0;\n\
+        \tКонецЕсли;\n\
+        \tВозврат F(N - 1) + 1;\n\
+        КонецФункции\n";
+    assert_eq!(
+        (run(closed_recursive, false), run(closed_recursive, true)),
+        ((true, false), (true, false)),
+        "converged numeric recursion must stay closed regardless of cache warmup order"
+    );
+
+    let open_recursive = "Функция F(N, Парам) Экспорт\n\
+        \tЕсли N = 0 Тогда\n\
+        \t\tВозврат 0;\n\
+        \tИначеЕсли N = 1 Тогда\n\
+        \t\tВозврат Парам;\n\
+        \tКонецЕсли;\n\
+        \tВозврат F(N - 1, Парам) + 1;\n\
+        КонецФункции\n";
+    assert_eq!(
+        (run(open_recursive, false), run(open_recursive, true)),
+        ((true, true), (true, true)),
+        "genuinely open recursive method must remain open after type convergence"
+    );
+}

@@ -141,7 +141,17 @@ pub fn method_return_summary_cycle<'db>(
         (l, v) if l == v => value.ty,
         (l, v) => db.union(vec![l, v]),
     };
-    MethodReturnSummary { ty, open_result: last_provisional.open_result || value.open_result }
+    let open_result = if ty != last_provisional.ty {
+        // While the return type is still converging, expressions like `F(N - 1) + 1` can
+        // transiently evaluate to `Unknown` and report `open_result = true`. Reset to the
+        // recursion floor (`false`) so that transient flag cannot stick or seed a
+        // self-sustaining `true` fixpoint; once `ty` stabilizes, `open_result` climbs
+        // monotonically (`false -> true`) to its least fixpoint.
+        false
+    } else {
+        last_provisional.open_result || value.open_result
+    };
+    MethodReturnSummary { ty, open_result }
 }
 
 // Single source of truth for a method's body inference. `method_return_type_query`
