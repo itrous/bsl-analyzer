@@ -3267,6 +3267,56 @@ fn test_workspace_call_graph_callers_and_callees() {
 }
 
 #[test]
+fn test_workspace_call_graph_callers_through_variable_initialized_with_undefined() {
+    use hir::call_graph::{GraphNode, ResolvedTarget};
+    use hir::ConfigsDatabase;
+
+    let mut db = RootDatabaseImpl::new();
+    let caller = FileId(0);
+    let utils = FileId(1);
+
+    let mut file_set = FileSet::new();
+    file_set.insert(caller, VfsPath::new("/src/CommonModules/Клиент/Ext/Module.bsl"));
+    file_set.insert(utils, VfsPath::new("/src/CommonModules/Утилиты/Ext/Module.bsl"));
+    let source_root = SourceRoot::new_local(file_set);
+    db.set_source_root(SourceRootId(0), source_root);
+    db.set_file_source_root(caller, SourceRootId(0));
+    db.set_file_source_root(utils, SourceRootId(0));
+
+    db.set_file_text(utils, "Функция Ц() Экспорт КонецФункции");
+    db.set_file_text(
+        caller,
+        "Процедура Главная(Включено) Экспорт\n\
+         М = Неопределено;\n\
+         Если Включено Тогда\n\
+         М = ОбщегоНазначения.ОбщийМодуль(\"Утилиты\");\n\
+         КонецЕсли;\n\
+         Если М <> Неопределено Тогда\n\
+         М.Ц();\n\
+         КонецЕсли;\n\
+         КонецПроцедуры",
+    );
+
+    let caller_module = ModuleId::new(caller);
+    let utils_module = ModuleId::new(utils);
+
+    let target = db
+        .resolved_module_summary(caller_module)
+        .edges
+        .iter()
+        .find_map(|e| match &e.target {
+            ResolvedTarget::Method(m) if m.module == utils_module => Some(*m),
+            _ => None,
+        })
+        .expect("М.Ц should resolve to Утилиты.Ц");
+
+    let graph = db.workspace_call_graph(SourceRootId(0));
+    let callers = graph.callers(&GraphNode::Method(target));
+    assert_eq!(callers.len(), 1, "the guarded call is the only caller");
+    assert!(matches!(callers[0].from, GraphNode::Method(m) if m.module == caller_module));
+}
+
+#[test]
 fn test_workspace_call_graph_module_code_and_multiple_callers() {
     use hir::call_graph::{GraphNode, ResolvedTarget};
     use hir::ConfigsDatabase;
