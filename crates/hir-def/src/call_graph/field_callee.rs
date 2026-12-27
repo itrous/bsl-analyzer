@@ -53,9 +53,10 @@ pub fn shadowed_field_bases(
     item_tree: &ItemTree,
     owner: Option<MethodKey>,
     module_metadata: Option<&crate::ModuleMetadata>,
+    owner_modes: Option<(crate::execution_env::EnvFlags, crate::execution_env::EnvFlags, bool)>,
 ) -> FxHashSet<ExprId> {
     use cfg_types::IdConversion;
-    let method_env = match owner {
+    let mut method_env = match owner {
         Some(local_id) => item_tree
             .method(local_id)
             .map(|m| {
@@ -65,6 +66,14 @@ pub fn shadowed_field_bases(
             .unwrap_or_else(crate::common_module_ref::EnvScope::all),
         None => crate::common_module_ref::EnvScope::all(),
     };
+    if let Some((st, sf, allow_mobile)) = owner_modes {
+        let all_mobile = crate::common_module_ref::EnvScope::all().mobile;
+        method_env = method_env.intersect(crate::common_module_ref::EnvScope {
+            server_true: st,
+            server_false: sf,
+            mobile: if allow_mobile { all_mobile } else { 0 },
+        });
+    }
     let mut reads = Vec::new();
     for (_, expr) in body.exprs_iter() {
         let Expr::Field { base, .. } = expr else { continue };

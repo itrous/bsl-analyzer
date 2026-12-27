@@ -259,3 +259,25 @@ fn shadowed_type_function_is_not_a_type_name_wrapper() {
         "a global export named Тип shadows the platform function, so the literal says nothing"
     );
 }
+
+#[test]
+fn dead_client_branch_in_server_module_does_not_resolve_private_self_qualified_call() {
+    let mut db = build_db("");
+    let id = FileId::from_raw(NONGLOBAL_ID);
+    let src = "\
+Процедура Внутренний()
+КонецПроцедуры
+
+Процедура Тест()
+    #Если ТонкийКлиент Тогда
+        ПервыйОбщийМодуль.Внутренний();
+    #КонецЕсли
+КонецПроцедуры
+";
+    db.set_file_text(id, src);
+    let pos = src.rfind("Внутренний").unwrap() as u32;
+    assert!(
+        hir::Semantics::new(&db).symbol_at(id, pos.into()).is_none(),
+        "private self-qualified call inside a dead client branch must not resolve"
+    );
+}

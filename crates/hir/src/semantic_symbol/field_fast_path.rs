@@ -40,12 +40,6 @@ impl<'db, DB: HirDatabase + base_db::RootQueryDb> FileSymbolCtx<'db, DB> {
         if !resolver.user_common_module_exists(self.db(), &receiver_name) {
             return None;
         }
-        if matches!(
-            resolver.resolve_name(self.db(), &receiver_name),
-            Some(hir_def::resolver::Resolution::Builtin(_))
-        ) {
-            return None;
-        }
         let platform = bsl_platform::PlatformDataInner::instance();
         if platform.get_global_function(receiver_text).is_some()
             || platform.get_global_property(receiver_text).is_some()
@@ -67,7 +61,7 @@ impl<'db, DB: HirDatabase + base_db::RootQueryDb> FileSymbolCtx<'db, DB> {
         ) {
             return None;
         }
-        if self.field_expr_root_shadow(token) != FieldRootShadow::LiveUnshadowed {
+        if self.field_expr_root_shadow(token, true) != FieldRootShadow::LiveUnshadowed {
             return None;
         }
         let method_name = Name::new(token.text());
@@ -78,10 +72,14 @@ impl<'db, DB: HirDatabase + base_db::RootQueryDb> FileSymbolCtx<'db, DB> {
     }
 
     pub(super) fn is_field_expr_root_shadowed(&self, token: &syntax::SyntaxToken) -> bool {
-        self.field_expr_root_shadow(token) == FieldRootShadow::ShadowedOrDead
+        self.field_expr_root_shadow(token, false) == FieldRootShadow::ShadowedOrDead
     }
 
-    pub(super) fn field_expr_root_shadow(&self, token: &syntax::SyntaxToken) -> FieldRootShadow {
+    pub(super) fn field_expr_root_shadow(
+        &self,
+        token: &syntax::SyntaxToken,
+        restrict_to_owner_env: bool,
+    ) -> FieldRootShadow {
         let Some(root) = field_expr_root_name_token(token) else {
             return FieldRootShadow::NoExpr;
         };
@@ -97,16 +95,22 @@ impl<'db, DB: HirDatabase + base_db::RootQueryDb> FileSymbolCtx<'db, DB> {
         };
         let mut cache = self.shadowed_field_bases.borrow_mut();
         let shadowed = cache
-            .entry(owner)
+            .entry((owner, restrict_to_owner_env))
             .or_insert_with(|| {
                 let meta = self.db().module_metadata(self.module_id);
                 let tree = self.db().item_tree(self.file_id);
+                let owner_modes = restrict_to_owner_env.then(|| {
+                    let (possible, st, sf) =
+                        hir_ty::owner_possible_env_modes(self.db(), self.file_id, owner_id);
+                    (st, sf, possible.is_none())
+                });
                 hir_def::shadowed_field_bases(
                     body,
                     self.module_item_scopes(),
                     &tree,
                     owner,
                     Some(meta.as_ref()),
+                    owner_modes,
                 )
             })
             .contains(&expr_id);

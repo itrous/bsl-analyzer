@@ -591,6 +591,30 @@ fn unshadowed_common_module_references_skip_method_inference_and_respect_shadowi
     );
 }
 
+#[test]
+fn local_variable_holding_common_module_still_narrows_across_branches() {
+    let (db, _) = db_with(&[
+        ("/ws/src/cf/CommonModules/Продажи/Ext/Module.bsl", SALES),
+        ("/ws/src/cf/CommonModules/Закупки/Ext/Module.bsl", SALES),
+        (
+            "/ws/src/cf/CommonModules/Клиент/Ext/Module.bsl",
+            "Процедура Вызвать(Флаг)\n\
+             \tМ = Продажи;\n\
+             \tЕсли Флаг Тогда\n\
+             \t\tМ = Закупки;\n\
+             \tИначе\n\
+             \t\tМ.Расчёт();\n\
+             \tКонецЕсли;\n\
+             КонецПроцедуры\n",
+        ),
+    ]);
+    assert_eq!(
+        (by_name(&db, "Продажи.Расчёт").hits.len(), by_name(&db, "Закупки.Расчёт").hits.len()),
+        (2, 1),
+        "else branch reads М = Продажи, not the sequential Закупки write from the then branch"
+    );
+}
+
 /// A reference standing in a module's own code, outside every method, is found as one
 /// standing in a method body is: the module code is the first body a token resolves in,
 /// so an answer that read only method bodies would lose exactly these.

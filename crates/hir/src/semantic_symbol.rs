@@ -156,9 +156,11 @@ pub struct FileSymbolCtx<'db, DB: HirDatabase + base_db::RootQueryDb> {
     /// index replaces `containing_vertex`'s per-lookup CFG scan.
     narrow_cache: RefCell<FxHashMap<DefWithBodyId, NarrowEntry>>,
     module_item_scopes: OnceCell<hir_def::ModuleItemScopes>,
-    shadowed_field_bases:
-        RefCell<FxHashMap<Option<MethodKey>, rustc_hash::FxHashSet<hir_def::ExprId>>>,
+    shadowed_field_bases: RefCell<ShadowedFieldBasesCache>,
 }
+
+type ShadowedFieldBasesCache =
+    FxHashMap<(Option<MethodKey>, bool), rustc_hash::FxHashSet<hir_def::ExprId>>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FieldRootShadow {
@@ -768,10 +770,6 @@ impl<'db, DB: HirDatabase + base_db::RootQueryDb> FileSymbolCtx<'db, DB> {
             return base;
         }
         if !matches!(body.expr(expr_id), hir_def::hir::Expr::Path(_)) {
-            return base;
-        }
-        // A bare common-module reference is never a narrowable local/module variable.
-        if matches!(self.db().lookup_type(base), TypeKind::CommonModule(_)) {
             return base;
         }
         let Some((result, index)) = self.narrow_for(owner, body) else {
