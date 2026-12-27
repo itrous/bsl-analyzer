@@ -2827,10 +2827,10 @@ impl McpServer {
             Err(_) if graph.superseded_latched() => {
                 Err(graph_refusal("owner_changed", crate::graph::SUPERSEDED_GRAPH_ERROR))
             }
-            Err(crate::graph::GraphReadError::Busy) => Err(graph_refusal(
-                "graph_busy",
-                "the graph's ownership is being confirmed; retry shortly",
-            )),
+            Err(
+                error @ (crate::graph::GraphReadError::Busy
+                | crate::graph::GraphReadError::HandlesInUse),
+            ) => Err(graph_refusal("graph_busy", error.to_string())),
             Err(_) => finish_loading(tools::graph::loading(None, graph.cold_build_eta_seconds())),
         }
     }
@@ -5192,7 +5192,7 @@ mod graph_supersession_contract {
         server.shutdown();
     }
 
-    async fn assert_busy_graph_handler_returns_immediately(handler: BusyGraphHandler) {
+    async fn assert_busy_graph_handler_never_asks_the_lease(handler: BusyGraphHandler) {
         let _serialised = crate::walk_probe::WALK_GATE.lock().await;
         let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
@@ -5225,11 +5225,14 @@ mod graph_supersession_contract {
                     rmcp::model::CallToolResponse::Complete(result) => result,
                     _ => panic!("a caller that declared no task extension is answered inline"),
                 };
-                match handler {
-                    BusyGraphHandler::Graph => server
-                        .graph(params("overview", None), token())
-                        .await
-                        .expect("an exhausted pool is a temporary loading answer"),
+                let answer = match handler {
+                    BusyGraphHandler::Graph => {
+                        let refused = server
+                            .graph(params("overview", None), token())
+                            .await
+                            .expect_err("an exhausted pool is a refusal to retry");
+                        return refused.data.is_some_and(|data| data["reason"] == "graph_busy");
+                    }
                     BusyGraphHandler::ResolveNames => server
                         .graph(resolve_params("Считать"), token())
                         .await
@@ -5254,7 +5257,8 @@ mod graph_supersession_contract {
                             .await
                             .expect("resident references survive unavailable graph enrichment"),
                     ),
-                }
+                };
+                answer.structured_content.is_some()
             })
         };
         // The answer has to come back while this stand still holds the lock. That ORDER does not,
@@ -5263,12 +5267,12 @@ mod graph_supersession_contract {
         // the release — slower, not stuck. The bound below is only a hang guard, not the
         // discriminator: a budget in the hundreds of milliseconds measured the runtime's
         // scheduling as much as the handler, and a loaded suite fails it for neither reason.
-        let answer =
+        let answered =
             tokio::time::timeout(test_utils::wait::hang_guard(Duration::from_secs(60)), call)
                 .await
                 .expect("the handler never answered while the lease lock was held")
                 .expect("the handler did not panic");
-        assert!(answer.structured_content.is_some());
+        assert!(answered, "neither a structured answer nor a busy refusal");
         // The discriminator, which no clock can make untrue: the handler took neither of the two
         // lease paths that note the thread asking — an ownership check or a publication fence.
         // `release` reaches the lock file too and is not noted; it runs on shutdown, not while
@@ -5988,27 +5992,31 @@ mod graph_supersession_contract {
             loading["eta_seconds"] = invalid_eta;
             assert!(!validator.is_valid(&loading), "invalid ETA accepted: {loading}");
         }
-        let held = crate::graph::test_support::hold_every_handle(&graph);
+        let cold = crate::graph::GraphState::for_workspace(dir.path().to_path_buf());
+        assert!(cold.try_begin_external_build(), "the stand owns the cold graph's build");
+        let cold_server = McpServer::new(
+            McpProfile::Workspace,
+            server.state.clone().with_graph_for_test(cold.clone()),
+        );
         for action in ["overview", "node", "source", "neighbors", "callers", "callees"] {
             let request = params(action, Some("method/common/Сервер/Считать"));
-            let body = server.graph(request, token()).await.unwrap().structured_content.unwrap();
+            let body =
+                cold_server.graph(request, token()).await.unwrap().structured_content.unwrap();
             assert_eq!(body["status"], "loading");
-            // Pool exhaustion is a retry cause, not evidence that the native graph is loading.
-            assert_eq!(body["indexing"]["targets"][0]["state"], "ready");
+            assert_ne!(body["indexing"]["targets"][0]["state"], "ready");
             assert!(validator.is_valid(&body), "{body}");
             let mut missing = body;
             missing.as_object_mut().unwrap().remove("indexing");
             assert!(!validator.is_valid(&missing));
             let mut tiny = params(action, Some("method/common/Сервер/Считать"));
             tiny.0.max_output_tokens = Some(0);
-            let result = server.graph(tiny, token()).await;
+            let result = cold_server.graph(tiny, token()).await;
             if action == "overview" {
                 assert!(result.is_ok());
             } else {
                 assert_eq!(result.unwrap_err().message, "budget_too_small");
             }
         }
-        drop(held);
         // A resident read meets PendingWrite when a file changed on disk after its revision
         // was recorded. Exercise its actual retry renderer and the graph boundary with live
         // graph evidence.
@@ -6034,6 +6042,47 @@ mod graph_supersession_contract {
         assert!(response.structured_content.unwrap().get("indexing").is_none());
         server.shutdown();
         drop(env);
+    }
+
+    /// Requests that take every read handle say nothing about the build: a client told `loading`
+    /// would poll a status that already reads `ready`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_ready_graph_whose_handles_are_all_in_use_is_busy_and_not_loading() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        crate::graph::test_support::sample_workspace(dir.path());
+        std::fs::write(dir.path().join("Configuration.xml"), "<Configuration/>").unwrap();
+        let state = SharedState::workspace(dir.path().to_path_buf()).unwrap();
+        // The bounded wait for a handle plays out on the held clock.
+        let graph = state
+            .graph()
+            .clone()
+            .with_clock(std::sync::Arc::new(crate::test_clock::TestClock::default()));
+        graph.ensure_loading();
+        crate::graph::test_support::wait_ready(&graph);
+        let server = McpServer::new(McpProfile::Workspace, state);
+        let token = tokio_util::sync::CancellationToken::new;
+        let request = |action| params(action, Some("method/common/Сервер/Считать"));
+        let actions = ["overview", "node", "neighbors", "callers", "callees"];
+
+        let held = crate::graph::test_support::hold_every_handle(&graph);
+        for action in actions {
+            let refused = server
+                .graph(request(action), token())
+                .await
+                .expect_err("a graph being read is not a graph being built");
+            assert_eq!(refused.data.expect("a reason")["reason"], "graph_busy", "{action}");
+            assert!(refused.message.contains("retry"), "{action}: {}", refused.message);
+            let status = server.graph(params("status", None), token()).await.unwrap();
+            assert_eq!(status.structured_content.unwrap()["state"], "ready", "{action}");
+        }
+
+        drop(held);
+        for action in actions {
+            let body = server.graph(request(action), token()).await.unwrap();
+            let body = body.structured_content.unwrap();
+            assert!(body.get("status").is_none() && body["result"].is_object(), "{action}: {body}");
+        }
+        server.shutdown();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6377,24 +6426,26 @@ mod graph_supersession_contract {
         drop(env);
     }
 
+    /// Immediately as far as the lease goes: the handler waits for a handle to come back, for
+    /// a bounded time, and never for the lock another process may hold.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn graph_handler_misses_immediately_when_preopened_handles_are_busy() {
-        assert_busy_graph_handler_returns_immediately(BusyGraphHandler::Graph).await;
+        assert_busy_graph_handler_never_asks_the_lease(BusyGraphHandler::Graph).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn resolve_names_misses_immediately_when_preopened_handles_are_busy() {
-        assert_busy_graph_handler_returns_immediately(BusyGraphHandler::ResolveNames).await;
+        assert_busy_graph_handler_never_asks_the_lease(BusyGraphHandler::ResolveNames).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn symbol_info_misses_immediately_when_preopened_handles_are_busy() {
-        assert_busy_graph_handler_returns_immediately(BusyGraphHandler::SymbolInfo).await;
+        assert_busy_graph_handler_never_asks_the_lease(BusyGraphHandler::SymbolInfo).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn references_misses_immediately_when_preopened_handles_are_busy() {
-        assert_busy_graph_handler_returns_immediately(BusyGraphHandler::References).await;
+        assert_busy_graph_handler_never_asks_the_lease(BusyGraphHandler::References).await;
     }
 
     /// A superseded process answers that its owner changed, whatever else is wrong with its

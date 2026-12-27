@@ -30,7 +30,7 @@ uri: bsl-analyzer://contract
 
 ```jsonc
 {
-  "contract_version": "3.13",
+  "contract_version": "3.14",
   "build_version": "0.2.80",
   "mcp": {
     "profiles": {
@@ -265,6 +265,12 @@ assert major == "3" and int(minor) >= 2
 
 `build_version` остаётся в документе, но для feature-detection он не нужен —
 именно ради этого и введена отдельная версия.
+
+В контракте `3.14` содержательные действия `graph` на готовом графе, все дескрипторы чтения
+которого заняты другими запросами, ждут свободный до двух секунд и затем возвращают ошибку MCP
+с `data.reason` `graph_busy` вместо `status: "loading"`. Пока граф строится, ответ прежний:
+`loading`. В сессии с заменой ожидания нет, `graph_busy` приходит сразу. Версии `outputSchema`
+не менялись.
 
 В контракте `3.13` инструмент `search` (`action: "search_code"`) при терминальном
 отсутствии локального индекса возвращает ошибку MCP с `data.reasonCode` (`native_failure`
