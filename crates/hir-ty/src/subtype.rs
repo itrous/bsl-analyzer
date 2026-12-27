@@ -4,6 +4,8 @@ use bsl_types::intern::TypeKernelDb;
 use bsl_types::kind::{MetadataKind, TypeId, TypeKind};
 use stdx::case::CaseExt;
 
+use crate::platform_variants::is_variant_of;
+
 fn as_platform_metadata_collection(db: &dyn TypeKernelDb, ty: TypeId) -> TypeId {
     match db.lookup_type(ty) {
         TypeKind::MetadataObjectCollection(_) => {
@@ -400,6 +402,9 @@ fn is_platform_object_supertype_bridge(from: &TypeKind, to: &TypeKind) -> bool {
             return true;
         }
     }
+    if is_variant_of(&from_facet.name, &to_facet.name) {
+        return true;
+    }
     const SUPERTYPES: &[(&str, &str, &str, &str)] = &[(
         "ФормаКлиентскогоПриложения",
         "ClientApplicationForm",
@@ -495,6 +500,18 @@ pub fn is_coercible_to(db: &dyn TypeKernelDb, from: TypeId, to: TypeId) -> bool 
     // lattice the base type stays wider than each concrete kind.
     if is_unknown_kind_form_item(db.lookup_type(from)) && slot_admits_form_item(db, to) {
         return true;
+    }
+    // `УзелHTML`, `КомпонентаСхемыXML` and the like only describe what a value can do: the value
+    // itself is one of the variants. Where the slot names one of them, the author knows which it
+    // is. `Поток` is not such a type: `ОткрытьПотокДляЧтения` returns a plain stream, and it has
+    // no `ЗакрытьИПолучитьДвоичныеДанные` of `ПотокВПамяти`. Argument-position policy only: in
+    // the lattice the broader type stays wider.
+    if let TypeKind::PlatformObject(facet) = db.lookup_type(from) {
+        if !platform_name_eq_ci(&facet.name, "Поток", "Stream")
+            && slot_admits_variant_of(db, to, &facet.name)
+        {
+            return true;
+        }
     }
     // An argument of a union type is an over-approximation: at runtime exactly
     // one member flows in. Yet a blanket "any member fits" rule would mask
@@ -615,6 +632,15 @@ fn slot_admits_boolean(db: &dyn TypeKernelDb, to: TypeId) -> bool {
 fn is_binary_data(kind: &TypeKind) -> bool {
     matches!(kind, TypeKind::PlatformObject(facet)
         if platform_name_eq_ci(&facet.name, "ДвоичныеДанные", "BinaryData"))
+}
+
+/// The slot itself, or one member of a documented union, is a variant of the platform type `base`.
+fn slot_admits_variant_of(db: &dyn TypeKernelDb, to: TypeId, base: &str) -> bool {
+    match db.lookup_type(to) {
+        TypeKind::Union(parts) => parts.iter().any(|p| slot_admits_variant_of(db, *p, base)),
+        TypeKind::PlatformObject(facet) => is_variant_of(&facet.name, base),
+        _ => false,
+    }
 }
 
 /// The slot itself, or one member of a documented union, admits a form item.
@@ -1323,6 +1349,29 @@ mod tests {
             !is_assignable(&db, form, db.platform_object("Структура".to_string())),
             "the bridge must not open unrelated platform objects"
         );
+    }
+
+    #[test]
+    fn a_variant_fits_its_broader_platform_type() {
+        let db = InMemoryDb::new();
+        let object = |name: &str| db.platform_object(name.to_string());
+        let reader = object("ОбъектЧтенияXML");
+        assert!(is_assignable(&db, object("ЧтениеXML"), reader));
+        assert!(!is_assignable(&db, object("ЗаписьXML"), reader));
+        assert!(!is_coercible_to(&db, object("ЗаписьXML"), reader));
+
+        let node = object("УзелHTML");
+        let attribute = object("АтрибутHTML");
+        assert!(
+            is_coercible_to(&db, node, attribute),
+            "a node read from the document may be the attribute the slot names"
+        );
+        assert!(!is_assignable(&db, node, attribute), "the lattice keeps the broader type wider");
+        assert!(!is_coercible_to(&db, object("ТекстHTML"), attribute));
+
+        let in_memory = object("ПотокВПамяти");
+        assert!(is_assignable(&db, in_memory, object("Поток")));
+        assert!(!is_coercible_to(&db, object("Поток"), in_memory), "a plain stream exists");
     }
 
     #[test]
