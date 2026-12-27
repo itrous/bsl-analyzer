@@ -1797,6 +1797,9 @@ struct CatalogObject {
     name: String,
     /// `true` for extension overlays adopting a base object, sorted after the defining object.
     adopted: bool,
+    /// Position in `db.configurations_inventory()` (base first, then extensions in dependency
+    /// order), preserving extension `dependsOn` precedence among adopted overlays.
+    config_order: usize,
     /// Top-level attribute names (object attributes, or register
     /// dimensions/resources/attributes), declaration order.
     attrs: Vec<String>,
@@ -1836,13 +1839,14 @@ pub fn project_workspace_catalog_edges<DB: ConfigsDatabase>(
     };
 
     let mut objects: Vec<CatalogObject> = Vec::new();
-    for visible in db.configurations_inventory() {
+    for (config_order, visible) in db.configurations_inventory().into_iter().enumerate() {
         let config = &visible.configuration;
         for mdo in config.metadata_objects() {
             objects.push(CatalogObject {
                 mdo_type: mdo.mdo_type,
                 name: mdo.name.clone(),
                 adopted: mdo.object_belonging() == bsl_metadata::ObjectBelonging::Adopted,
+                config_order,
                 attrs: mdo
                     .attributes
                     .iter()
@@ -1877,22 +1881,27 @@ pub fn project_workspace_catalog_edges<DB: ConfigsDatabase>(
             objects.push(CatalogObject {
                 mdo_type: reg_type,
                 name: reg.name().to_string(),
-                adopted: false,
+                adopted: reg.object_belonging() == bsl_metadata::ObjectBelonging::Adopted,
+                config_order,
                 attrs,
                 sections: Vec::new(),
             });
         }
     }
-    // Deterministic visitation regardless of configuration load order. Defining (`Own`)
-    // objects come before `Adopted` extension overlays so base declarations supply the
-    // canonical member spelling (matching `apply_extension_overlay`); original spelling
-    // breaks any remaining ties.
+    // Deterministic visitation matching extension overlay layering: defining (`Own`)
+    // objects come before `Adopted` overlays, and adopted overlays follow inventory
+    // dependency order (`config_order`), so base / earlier-extension declarations supply
+    // the canonical member spelling (matching `apply_extension_overlay`).
     objects.sort_by(|a, b| {
         a.mdo_type
             .english_name()
             .cmp(b.mdo_type.english_name())
-            .then_with(|| a.name.fold_lower().cmp(&b.name.fold_lower()))
+            .then_with(|| {
+                stdx::case::fold_lower_per_char(&a.name)
+                    .cmp(&stdx::case::fold_lower_per_char(&b.name))
+            })
             .then_with(|| a.adopted.cmp(&b.adopted))
+            .then_with(|| a.config_order.cmp(&b.config_order))
             .then_with(|| a.name.cmp(&b.name))
     });
 
@@ -1905,8 +1914,8 @@ pub fn project_workspace_catalog_edges<DB: ConfigsDatabase>(
         let key = object_name.as_str().fold_lower();
         let mdo = GraphNode::Mdo { mdo_type: obj.mdo_type, object_name: object_name.clone() };
         // Index this object for form data-binding resolution. First-wins on each
-        // lowercased name mirrors the dedup below, so the indexed (metadata-cased) name
-        // is the one the emitted node carries.
+        // per-char-folded name matches `eq_ignore_case` in `apply_extension_overlay` and
+        // mirrors the dedup below, so the indexed name is the one the emitted node carries.
         let entry = state.catalog_index.entry((obj.mdo_type, key.clone())).or_insert_with(|| {
             CatalogEntry {
                 object_name: object_name.clone(),
@@ -1915,22 +1924,24 @@ pub fn project_workspace_catalog_edges<DB: ConfigsDatabase>(
             }
         });
         for attr in &obj.attrs {
-            entry.attrs.entry(attr.fold_lower()).or_insert_with(|| crate::name::Name::new(attr));
-        }
-        for attr in &obj.attrs {
-            if seen_attr.insert((obj.mdo_type, key.clone(), attr.fold_lower())) {
+            let attr_lower = stdx::case::fold_lower_per_char(attr);
+            let attr_name = entry
+                .attrs
+                .entry(attr_lower.clone())
+                .or_insert_with(|| crate::name::Name::new(attr));
+            if seen_attr.insert((obj.mdo_type, key.clone(), attr_lower)) {
                 edges.push(contains_edge(
                     mdo.clone(),
                     GraphNode::Attribute {
                         mdo_type: obj.mdo_type,
                         object_name: object_name.clone(),
-                        attr_name: crate::name::Name::new(attr),
+                        attr_name: attr_name.clone(),
                     },
                 ));
             }
         }
         for (section, cols) in &obj.sections {
-            let section_lower = section.fold_lower();
+            let section_lower = stdx::case::fold_lower_per_char(section);
             let sec =
                 entry.sections.entry(section_lower.clone()).or_insert_with(|| CatalogSection {
                     section_name: crate::name::Name::new(section),
@@ -1946,7 +1957,7 @@ pub fn project_workspace_catalog_edges<DB: ConfigsDatabase>(
                 edges.push(contains_edge(mdo.clone(), ts.clone()));
             }
             for col in cols {
-                let col_lower = col.fold_lower();
+                let col_lower = stdx::case::fold_lower_per_char(col);
                 let col_name = sec
                     .cols
                     .entry(col_lower.clone())
@@ -2352,7 +2363,9 @@ pub fn project_form_binding_edges(state: &GraphBuildState) -> Vec<WorkspaceCallE
             },
             // `Объект.<поле>` → an object attribute.
             [field] => {
-                let Some(attr) = entry.attrs.get(&field.fold_lower()) else { continue };
+                let Some(attr) = entry.attrs.get(&stdx::case::fold_lower_per_char(field)) else {
+                    continue;
+                };
                 GraphNode::Attribute {
                     mdo_type: binding.target_mdo,
                     object_name: entry.object_name.clone(),
@@ -2361,8 +2374,13 @@ pub fn project_form_binding_edges(state: &GraphBuildState) -> Vec<WorkspaceCallE
             }
             // `Объект.<ТЧ>.<колонка>` → a tabular-section column.
             [section, column] => {
-                let Some(sec) = entry.sections.get(&section.fold_lower()) else { continue };
-                let Some(col) = sec.cols.get(&column.fold_lower()) else { continue };
+                let Some(sec) = entry.sections.get(&stdx::case::fold_lower_per_char(section))
+                else {
+                    continue;
+                };
+                let Some(col) = sec.cols.get(&stdx::case::fold_lower_per_char(column)) else {
+                    continue;
+                };
                 GraphNode::TabularSectionAttribute {
                     mdo_type: binding.target_mdo,
                     object_name: entry.object_name.clone(),

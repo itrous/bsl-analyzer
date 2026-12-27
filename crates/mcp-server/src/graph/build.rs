@@ -11732,26 +11732,29 @@ extensions = [
         );
     }
 
-    /// When an extension adopts a base tabular section and spells its section or column name
-    /// in a different case, `contains` and `query_ref` still point to the same column node,
+    /// When an extension adopts a base document and spells an attribute, tabular section, or
+    /// column in a different case, `contains` and `query_ref` still point to the same nodes,
     /// and incremental body, XML, and module-delete reloads match a cold build.
     #[test]
     fn extension_recased_tabular_section_column_shares_one_graph_node() {
-        let base_doc_xml = |section: &str, qty: &str| {
+        let base_doc_xml = |attr: &str, section: &str, qty: &str| {
             format!(
                 r#"<?xml version="1.0" encoding="UTF-8"?>
-<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.10">
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xs="http://www.w3.org/2001/XMLSchema" version="2.20">
     <Document uuid="00000000-0000-0000-0000-000000000001">
         <Properties><Name>Заказ</Name></Properties>
         <ChildObjects>
+            <Attribute uuid="00000000-0000-0000-0000-000000000005">
+                <Properties><Name>{attr}</Name><Type><v8:Type>xs:string</v8:Type></Type></Properties>
+            </Attribute>
             <TabularSection uuid="00000000-0000-0000-0000-000000000002">
                 <Properties><Name>{section}</Name></Properties>
                 <ChildObjects>
                     <Attribute uuid="00000000-0000-0000-0000-000000000003">
-                        <Properties><Name>{qty}</Name><Type><Type>xs:decimal</Type></Type></Properties>
+                        <Properties><Name>{qty}</Name><Type><v8:Type>xs:decimal</v8:Type></Type></Properties>
                     </Attribute>
                     <Attribute uuid="00000000-0000-0000-0000-000000000004">
-                        <Properties><Name>Цена</Name><Type><Type>xs:decimal</Type></Type></Properties>
+                        <Properties><Name>Цена</Name><Type><v8:Type>xs:decimal</v8:Type></Type></Properties>
                     </Attribute>
                 </ChildObjects>
             </TabularSection>
@@ -11760,25 +11763,24 @@ extensions = [
 </MetaDataObject>"#
             )
         };
-        let dir = stdx::test_temp::tempdir().unwrap();
-        let root = dir.path();
-        let base = root.join("src/cf");
-        let extension = root.join("src/cfe/Расширение");
-        fs::create_dir_all(base.join("Documents")).unwrap();
-        fs::create_dir_all(extension.join("Documents")).unwrap();
-        fs::write(base.join("Configuration.xml"), "<Configuration/>").unwrap();
-        fs::write(extension.join("Configuration.xml"), "<Configuration/>").unwrap();
-        fs::write(base.join("Documents/Заказ.xml"), base_doc_xml("ТОВАРЫ", "КОЛИЧЕСТВО")).unwrap();
-        fs::write(
-            extension.join("Documents/Заказ.xml"),
-            r#"<?xml version="1.0" encoding="UTF-8"?>
-<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.10">
+        let ext_doc_xml = |doc_name: &str| {
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xs="http://www.w3.org/2001/XMLSchema" version="2.20">
     <Document uuid="10000000-0000-0000-0000-000000000001">
         <Properties>
-            <Name>Заказ</Name>
+            <Name>{doc_name}</Name>
             <ObjectBelonging>Adopted</ObjectBelonging>
+            <ExtendedConfigurationObject>00000000-0000-0000-0000-000000000001</ExtendedConfigurationObject>
         </Properties>
         <ChildObjects>
+            <Attribute uuid="10000000-0000-0000-0000-000000000005">
+                <Properties>
+                    <Name>БАЗОВЫЙРЕКВИЗИТ</Name>
+                    <ObjectBelonging>Adopted</ObjectBelonging>
+                    <Type><v8:Type>xs:string</v8:Type></Type>
+                </Properties>
+            </Attribute>
             <TabularSection uuid="10000000-0000-0000-0000-000000000002">
                 <Properties>
                     <Name>ТОВАРЫ</Name>
@@ -11789,15 +11791,34 @@ extensions = [
                         <Properties>
                             <Name>КОЛИЧЕСТВО</Name>
                             <ObjectBelonging>Adopted</ObjectBelonging>
+                            <Type><v8:Type>xs:decimal</v8:Type></Type>
                         </Properties>
                     </Attribute>
                 </ChildObjects>
             </TabularSection>
         </ChildObjects>
     </Document>
-</MetaDataObject>"#,
-        )
-        .unwrap();
+</MetaDataObject>"#
+            )
+        };
+        let initial_base_xml = base_doc_xml("БАЗОВЫЙРЕКВИЗИТ", "ТОВАРЫ", "КОЛИЧЕСТВО");
+        let ext_same_doc_xml = ext_doc_xml("Заказ");
+        let parsed_base =
+            bsl_metadata::xml_parser::parse_document_xml(&initial_base_xml).expect("base parses");
+        let parsed_ext = bsl_metadata::xml_parser::parse_document_xml(&ext_same_doc_xml)
+            .expect("extension parses");
+        assert!(parsed_ext.adopts(&parsed_base), "extension XML must adopt the base document");
+
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        let base = root.join("src/cf");
+        let extension = root.join("src/cfe/Расширение");
+        fs::create_dir_all(base.join("Documents")).unwrap();
+        fs::create_dir_all(extension.join("Documents")).unwrap();
+        fs::write(base.join("Configuration.xml"), "<Configuration/>").unwrap();
+        fs::write(extension.join("Configuration.xml"), "<Configuration/>").unwrap();
+        fs::write(base.join("Documents/Заказ.xml"), &initial_base_xml).unwrap();
+        fs::write(extension.join("Documents/Заказ.xml"), &ext_same_doc_xml).unwrap();
         write_common_module(&base, "Прочее", true, "Процедура П()\nКонецПроцедуры\n");
         write_common_module(
             &extension,
@@ -11805,7 +11826,8 @@ extensions = [
             true,
             &query_function(
                 "Получить",
-                "ВЫБРАТЬ Т.Количество, Т.Цена ИЗ Документ.Заказ.Товары КАК Т",
+                "ВЫБРАТЬ Т.Количество, Т.Цена, Т.Ссылка.БазовыйРеквизит \
+                 ИЗ Документ.Заказ.Товары КАК Т",
             ),
         );
         fs::write(
@@ -11832,19 +11854,23 @@ extensions = [
         let cold = root.join("cold-extension.db");
 
         // 1. Base XML changes casing while the extension keeps its upper-case adopted spelling.
-        fs::write(base.join("Documents/Заказ.xml"), base_doc_xml("Товары", "Количество")).unwrap();
+        fs::write(
+            base.join("Documents/Заказ.xml"),
+            base_doc_xml("БазовыйРеквизит", "Товары", "Количество"),
+        )
+        .unwrap();
         assert!(matches!(
             graph.try_incremental_reload(root, 2, 0),
             PublishAttemptOutcome::Published
         ));
         build_cold_graph(root, &cold);
         assert_eq!(graph_projection(&serving), graph_projection(&cold), "after base XML recase");
-        let conn = Connection::open(&serving).unwrap();
-        let pairs = |kind: &str| -> Vec<String> {
+        let pairs = |db_path: &Path, kind: &str, prefix: &str| -> Vec<String> {
+            let conn = Connection::open(db_path).unwrap();
             let mut out: Vec<String> = conn
-                .prepare("SELECT to_id FROM edges WHERE kind = ?1 AND to_id LIKE 'ts_attr/%'")
+                .prepare("SELECT to_id FROM edges WHERE kind = ?1 AND to_id LIKE ?2")
                 .unwrap()
-                .query_map([kind], |r| r.get(0))
+                .query_map(rusqlite::params![kind, prefix], |r| r.get(0))
                 .unwrap()
                 .collect::<rusqlite::Result<_>>()
                 .unwrap();
@@ -11852,11 +11878,21 @@ extensions = [
             out
         };
         assert_eq!(
-            pairs("contains"),
-            ["ts_attr/Document/Заказ/Товары/Количество", "ts_attr/Document/Заказ/Товары/Цена",]
+            pairs(&serving, "contains", "ts_attr/%"),
+            ["ts_attr/Document/Заказ/Товары/Количество", "ts_attr/Document/Заказ/Товары/Цена"]
         );
-        assert_eq!(pairs("query_ref"), pairs("contains"));
-        drop(conn);
+        assert_eq!(
+            pairs(&serving, "query_ref", "ts_attr/%"),
+            pairs(&serving, "contains", "ts_attr/%")
+        );
+        assert_eq!(
+            pairs(&serving, "contains", "attribute/%"),
+            ["attribute/Document/Заказ/БазовыйРеквизит"]
+        );
+        assert_eq!(
+            pairs(&serving, "query_ref", "attribute/%"),
+            pairs(&serving, "contains", "attribute/%")
+        );
 
         // 2. Body edit in the extension module publishes incrementally (never Refused).
         write_common_module(
@@ -11884,6 +11920,32 @@ extensions = [
         ));
         build_cold_graph(root, &cold);
         assert_eq!(graph_projection(&serving), graph_projection(&cold), "after module removal");
+
+        // 4. Even when the extension also spells the adopted document name in upper case
+        //    (`ЗАКАЗ`, lexicographically earlier than `Заказ`), cold build keeps base member
+        //    spellings shared between `contains` and `query_ref`.
+        fs::remove_file(extension.join("Documents/Заказ.xml")).unwrap();
+        fs::write(extension.join("Documents/ЗАКАЗ.xml"), ext_doc_xml("ЗАКАЗ")).unwrap();
+        write_common_module(
+            &extension,
+            "Чтение",
+            true,
+            &query_function(
+                "Получить",
+                "ВЫБРАТЬ Т.Количество, Т.Цена, Т.Ссылка.БазовыйРеквизит \
+                 ИЗ Документ.Заказ.Товары КАК Т",
+            ),
+        );
+        let cold_upper = root.join("cold-upper-doc.db");
+        build_cold_graph(root, &cold_upper);
+        assert_eq!(
+            pairs(&cold_upper, "query_ref", "ts_attr/%"),
+            pairs(&cold_upper, "contains", "ts_attr/%")
+        );
+        assert_eq!(
+            pairs(&cold_upper, "query_ref", "attribute/%"),
+            pairs(&cold_upper, "contains", "attribute/%")
+        );
     }
 
     /// The metadata-catalog pass materialises every object's declared structure as
