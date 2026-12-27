@@ -26,4 +26,5 @@ mod sdbl_slice7_fields;
 mod sdbl_slice8_addendum_virtual_table_args;
 mod sdbl_slice8_sources;
 mod sdbl_slice9_joins;
+mod sdbl_unclosed_string;
 mod torn_preprocessor_if;

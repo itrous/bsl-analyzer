@@ -224,6 +224,58 @@ fn an_unfinished_condition_is_reported_only_in_a_complete_text() {
     );
 }
 
+/// A string value put between quotes of the query is written as one literal ending inside the
+/// string and another beginning there.
+#[test]
+fn an_unclosed_string_is_reported_only_in_a_complete_text() {
+    let text = "\"ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Валюты КАК Т ГДЕ Т.Код = \"\"";
+    let source = method(&format!("\tВозврат Новый Запрос({text}абв\");"));
+    let errors = query_errors(&source);
+    let opening = TextSize::try_from(source.find("\"\"абв").unwrap()).unwrap();
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert_eq!(errors[0].range.start(), opening, "{errors:#?}");
+
+    assert_silent(&format!("\tВозврат Новый Запрос({text}абв\"\"\");"));
+    assert_silent(&format!("\tВозврат Новый Запрос({text}\" + Имя + \"\"\"\");"));
+    assert_silent(&format!("\tВозврат Новый Запрос({text}а\" + \"бв\"\"\");"));
+    assert_silent(&format!(
+        "\tТекст = {text}\";\n\tТекст = Текст + Имя + \"\"\"\";\n\tВозврат Новый Запрос(Текст);"
+    ));
+    // The value is added into another text, or after the query object was used.
+    for rest in [
+        "Запрос = Новый Запрос(Начало + Имя + \"\"\"\");",
+        "Запрос = Новый Запрос;\n\tЗапрос.Текст = Начало + Имя + \"\"\"\";",
+        "Сообщить(Имя);\n\tЕсли Флаг Тогда\n\t\tЗапрос = Новый Запрос(Начало + Имя + \"\"\"\");\n\tКонецЕсли;",
+        "Если Флаг Тогда\n\t\tНачало = \"\";\n\tКонецЕсли;\n\tЗапрос = Новый Запрос(Начало + Имя + \"\"\"\");",
+        "Если Флаг Тогда\n\t\tНачало = \"ВЫБРАТЬ 1\";\n\tИначе\n\t\tНачало = Начало + Имя + \"\"\"\";\n\tКонецЕсли;",
+        "Попытка\n\t\tНачало = \"ВЫБРАТЬ 1\";\n\tИсключение\n\t\tНачало = Начало + Имя + \"\"\"\";\n\tКонецПопытки;",
+        "Для Каждого Значение Из Имя Цикл\n\t\tЗапрос = Новый Запрос(Начало + Значение + \"\"\"\");\n\tКонецЦикла;",
+        "Запрос = Новый Запрос(СтрШаблон(\"%1%2\"\"\", Начало, Имя));",
+    ] {
+        assert_silent(&format!("\tНачало = {text}\";\n\t{rest}"));
+    }
+    assert_silent(&format!(
+        "\tЗапрос = Новый Запрос;\n\tЗапрос.Текст = {text}\";\n\t\
+         Запрос.УстановитьПараметр(\"Дата\", Дата);\n\t\
+         Запрос.Текст = Запрос.Текст + Имя + \"\"\"\";"
+    ));
+    assert_silent(&format!(
+        "\tЧасти.Начало = {text}\";\n\tЗапрос = Новый Запрос(Части.Начало + Имя + \"\"\"\");"
+    ));
+    // No value is ever added to this text.
+    for rest in [
+        "Запрос = Новый Запрос(Начало);",
+        "Запрос = Новый Запрос(Начало);\n\tСообщить(Имя + Флаг);",
+    ] {
+        assert_reported(&format!("\tНачало = {text}абв\";\n\t{rest}"));
+    }
+    // The other errors of the text keep the rule they had.
+    assert_reported("\tТекст = \"ВЫБРАТЬ 1 КАК, 2 КАК ИЗ Справочник.Валюты КАК Т ГДЕ Т.Код = \"\"\";\n\tЗапрос = Новый Запрос(Текст + Имя + \"\"\"\");");
+    assert_silent(&format!(
+        "\tВозврат Новый Запрос(СтрЗаменить({text}%1\", \"%1\", Имя + \"\"\"\"));"
+    ));
+}
+
 #[test]
 fn a_template_is_a_query_only_after_substitution() {
     assert_silent(

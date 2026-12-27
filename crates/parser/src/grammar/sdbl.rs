@@ -32,6 +32,9 @@ pub mod select;
 /// no fault of its own, only that the text after an earlier error was not understood.
 pub const LEFTOVER_MESSAGE: &str = "не разобран остаток текста запроса";
 
+/// The error of a string that is opened and never closed.
+pub const UNCLOSED_STRING_MESSAGE: &str = "не закрыт строковый литерал";
+
 use crate::event::NodeKind;
 use crate::parser::token_set::TokenSet;
 use crate::parser::Parser;
