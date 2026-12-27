@@ -162,46 +162,35 @@ pub fn select_query(p: &mut Parser) {
     // `ИТОГИ` — may come in any order and are parsed here rather than in the
     // body, so stating the boundary in the body alone leaves them outside it.
     p.within_boundary(is_clause_keyword, |p| {
-        subquery(p);
-        select_tail_clauses(p);
+        let parsed_order_by = subquery(p);
+        select_tail_clauses(p, parsed_order_by);
     });
     m.complete(p, NodeKind::SdblSelectQuery);
 }
 
-pub(super) fn subquery(p: &mut Parser) {
-    p.nested(union_of_queries);
+pub(super) fn subquery(p: &mut Parser) -> bool {
+    let mut has_order_by = false;
+    p.nested(|p| has_order_by = union_of_queries(p));
+    has_order_by
 }
 
-fn union_of_queries(p: &mut Parser) {
+fn union_of_queries(p: &mut Parser) -> bool {
     let m = p.start();
-
-    query(p);
-
-    loop {
-        if p.at(T![Semicolon]) {
-            break;
-        }
-
-        if !at_sdbl_keyword(p, "UNION", "ОБЪЕДИНИТЬ") {
-            break;
-        }
-
-        union_clause(p);
+    let mut has_order_by = query(p, false);
+    while !p.at(T![Semicolon]) && at_sdbl_keyword(p, "UNION", "ОБЪЕДИНИТЬ") {
+        has_order_by |= union_clause(p, has_order_by);
     }
-
     m.complete(p, NodeKind::SdblSubquery);
+    has_order_by
 }
 
-fn union_clause(p: &mut Parser) {
+fn union_clause(p: &mut Parser, seen_order_by: bool) -> bool {
     let m = p.start();
-
     eat_sdbl_keyword(p, "UNION", "ОБЪЕДИНИТЬ");
-
     eat_sdbl_keyword(p, "ALL", "ВСЕ");
-
-    query(p);
-
+    let has_order_by = query(p, seen_order_by);
     m.complete(p, NodeKind::SdblUnionClause);
+    has_order_by
 }
 
 /// A query reads its own names.
@@ -215,11 +204,11 @@ fn union_clause(p: &mut Parser) {
 /// Stated by a call owning the scope rather than by hand, because the body
 /// below returns early in several places and each of those would otherwise
 /// leave the holder's scope behind.
-fn query(p: &mut Parser) {
-    p.outside_field_names(query_content);
+fn query(p: &mut Parser, seen_order_by: bool) -> bool {
+    p.outside_field_names(|p| query_content(p, seen_order_by))
 }
 
-fn query_content(p: &mut Parser) {
+fn query_content(p: &mut Parser, seen_order_by: bool) -> bool {
     let m = p.start();
 
     if !eat_sdbl_keyword(p, "SELECT", "ВЫБРАТЬ") {
@@ -234,7 +223,7 @@ fn query_content(p: &mut Parser) {
         // requires `ИЗ (&Tmp)` to yield no field of its own.
         p.error_custom_no_bump("ожидалось 'ВЫБРАТЬ' / 'SELECT'");
         m.complete(p, NodeKind::SdblQuery);
-        return;
+        return false;
     }
 
     // The words that open the clauses of this query are what the query is
@@ -245,7 +234,7 @@ fn query_content(p: &mut Parser) {
     // A clause keyword is still an ordinary name where a name is what
     // belongs — `КАК Итоги` names a source — and that is why this is stated
     // here rather than as a word the whole parse treats as a boundary.
-    p.within_boundary(is_clause_keyword, |p| {
+    let parsed_order_by = p.within_boundary(is_clause_keyword, |p| {
         if is_limitation_keyword(p) {
             limitations(p);
         }
@@ -257,10 +246,11 @@ fn query_content(p: &mut Parser) {
             into_clause(p);
         }
 
-        query_body_clauses(p);
+        query_body_clauses(p, seen_order_by)
     });
 
     m.complete(p, NodeKind::SdblQuery);
+    parsed_order_by
 }
 
 pub(super) fn selected_fields(p: &mut Parser) {
@@ -275,7 +265,7 @@ pub(super) fn selected_fields(p: &mut Parser) {
     // is absent. Anything else — a stray comma, a token no rule accepts — is
     // a list with something wrong inside it, and the list parser's own
     // recovery handles that better than giving up here would.
-    let list_is_absent = is_clause_keyword(p)
+    let list_is_absent = (is_clause_keyword(p) && !expressions::next_is_a_qualifying_dot(p))
         || p.at(T![Semicolon])
         || p.at(T![RParen])
         || p.at(T![LBrace])
@@ -316,7 +306,7 @@ fn selected_field(p: &mut Parser) {
         expressions::expression(p);
 
         let at_expected_position = at_sdbl_keyword(p, "AS", "КАК")
-            || at_an_implicit_alias(p)
+            || at_an_implicit_alias_outside_join(p)
             || p.at(T![Comma])
             || p.at(T![Semicolon])
             || p.at(T![LBrace])
@@ -328,7 +318,7 @@ fn selected_field(p: &mut Parser) {
         }
     }
 
-    if at_sdbl_keyword(p, "AS", "КАК") || at_an_implicit_alias(p) {
+    if at_sdbl_keyword(p, "AS", "КАК") || at_an_implicit_alias_outside_join(p) {
         selected_field_alias(p);
     }
 
@@ -406,7 +396,7 @@ fn alias_name(p: &mut Parser, missing: &'static str, aliased: Aliased) {
 
     // Behind a dot the word is the part of a name that the dot promised and
     // the name's own rule has refused it already.
-    let after_a_name = !matches!(aliased, Aliased::Source { named: false });
+    let after_a_name = !matches!(aliased, Aliased::Source { named: false, .. });
     let reported_elsewhere = !after_a_name || p.prev_significant() == Some(T![Dot]);
     if at_word_refused_as_alias(p) && (explicit || !reported_elsewhere) {
         let message = if explicit {
@@ -437,15 +427,16 @@ fn alias_name(p: &mut Parser, missing: &'static str, aliased: Aliased) {
 enum Aliased {
     Field,
     Totals,
-    Source { named: bool },
+    Source { named: bool, in_join: bool },
 }
 
 /// A clause word that really opens a clause here. A join and its `ПО` follow
-/// only a source, never a field.
+/// only a source, and `ПО` opens a join condition only inside a `JOIN`.
 fn at_a_clause_that_goes_on(p: &Parser, aliased: Aliased) -> bool {
     let opens_here = match aliased {
         Aliased::Field | Aliased::Totals => !is_join_keyword(p) && !at_sdbl_keyword(p, "ON", "ПО"),
-        Aliased::Source { .. } => true,
+        Aliased::Source { in_join: false, .. } => !at_sdbl_keyword(p, "ON", "ПО"),
+        Aliased::Source { in_join: true, .. } => true,
     };
     is_clause_keyword(p)
         && opens_here
@@ -456,6 +447,13 @@ fn at_a_clause_that_goes_on(p: &Parser, aliased: Aliased) -> bool {
 /// clause, or a reserved word of a kind of its own, which is reported there.
 fn at_an_implicit_alias(p: &Parser) -> bool {
     (is_identifier_token(p) && !is_clause_keyword(p)) || at_a_keyword_kind_refused_as_alias(p)
+}
+
+/// Like [`at_an_implicit_alias`], but also recognises `ПО` where no `JOIN` condition can start
+/// (after a selected field or a top-level `FROM` source) so bare `ПО` is diagnosed as a reserved
+/// alias in parity with English `BY` instead of spilling into query leftover.
+fn at_an_implicit_alias_outside_join(p: &Parser) -> bool {
+    at_an_implicit_alias(p) || p.at_keyword("ПО")
 }
 
 /// A word that `КАК` can give to a field or a source.
@@ -584,6 +582,10 @@ fn from_clause(p: &mut Parser) {
 }
 
 fn data_source(p: &mut Parser) {
+    data_source_in(p, false);
+}
+
+fn data_source_in(p: &mut Parser, in_join: bool) {
     let m = p.start();
 
     let named = if p.at(T![LParen]) {
@@ -598,8 +600,10 @@ fn data_source(p: &mut Parser) {
         table_ref(p)
     };
 
-    if at_sdbl_keyword(p, "AS", "КАК") || at_an_implicit_alias(p) {
-        source_alias(p, named);
+    let implicit_alias =
+        if in_join { at_an_implicit_alias(p) } else { at_an_implicit_alias_outside_join(p) };
+    if at_sdbl_keyword(p, "AS", "КАК") || implicit_alias {
+        source_alias(p, named, in_join);
     }
 
     eat_source_extensions(p);
@@ -666,9 +670,13 @@ fn table_ref(p: &mut Parser) -> bool {
     true
 }
 
-fn source_alias(p: &mut Parser, named: bool) {
+fn source_alias(p: &mut Parser, named: bool, in_join: bool) {
     let m = p.start();
-    alias_name(p, "ожидался псевдоним источника после 'КАК' / 'AS'", Aliased::Source { named });
+    alias_name(
+        p,
+        "ожидался псевдоним источника после 'КАК' / 'AS'",
+        Aliased::Source { named, in_join },
+    );
     m.complete(p, NodeKind::SdblAlias);
 }
 
@@ -711,7 +719,7 @@ fn join_clause(p: &mut Parser) {
     }
     p.bump();
 
-    p.nested(data_source);
+    p.nested(|p| data_source_in(p, true));
 
     if !eat_sdbl_keyword(p, "ON", "ПО") {
         p.error_custom("ожидалось 'ПО' / 'ON' в соединении");
@@ -722,9 +730,8 @@ fn join_clause(p: &mut Parser) {
     m.complete(p, NodeKind::SdblJoinClause);
 }
 
-fn select_tail_clauses(p: &mut Parser) {
+fn select_tail_clauses(p: &mut Parser, mut parsed_order_by: bool) {
     let mut parsed_autoorder = false;
-    let mut parsed_order_by = false;
     let mut parsed_totals_by = false;
 
     loop {
@@ -740,7 +747,10 @@ fn select_tail_clauses(p: &mut Parser) {
             continue;
         }
 
-        if !parsed_order_by && at_sdbl_keyword(p, "ORDER", "УПОРЯДОЧИТЬ") {
+        if at_sdbl_keyword(p, "ORDER", "УПОРЯДОЧИТЬ") {
+            if parsed_order_by {
+                p.error_custom_no_bump("повторная секция 'УПОРЯДОЧИТЬ ПО' / 'ORDER BY'");
+            }
             order_by_clause(p);
             parsed_order_by = true;
             continue;
@@ -756,7 +766,7 @@ fn select_tail_clauses(p: &mut Parser) {
     }
 }
 
-fn query_body_clauses(p: &mut Parser) {
+fn query_body_clauses(p: &mut Parser, mut parsed_order_by: bool) -> bool {
     eat_query_extensions(p);
     if at_sdbl_keyword(p, "FROM", "ИЗ") {
         from_clause(p);
@@ -789,10 +799,15 @@ fn query_body_clauses(p: &mut Parser) {
 
     eat_query_extensions(p);
     if at_sdbl_keyword(p, "ORDER", "УПОРЯДОЧИТЬ") {
+        if parsed_order_by {
+            p.error_custom_no_bump("повторная секция 'УПОРЯДОЧИТЬ ПО' / 'ORDER BY'");
+        }
         order_by_clause(p);
+        parsed_order_by = true;
     }
 
     eat_query_extensions(p);
+    parsed_order_by
 }
 
 /// Consumes any run of `{…}` query-language extension blocks at the current
@@ -1153,19 +1168,32 @@ fn totals_by_clause(p: &mut Parser) {
         }
 
         if super::expressions::is_expression_start(p) {
+            let start_pos = p.token_pos();
             p.within_boundary(expressions::at_comma, expressions::expression);
+            if p.token_pos() == start_pos {
+                break;
+            }
             if at_sdbl_keyword(p, "AS", "КАК")
-                || (at_an_implicit_alias(p) && !at_sdbl_keyword(p, "BY", "ПО"))
+                || (at_an_implicit_alias(p)
+                    && !at_sdbl_keyword(p, "BY", "ПО")
+                    && p.nth(1) != Some(T![LParen]))
             {
                 let alias = p.start();
                 alias_name(p, "ожидался псевдоним после 'КАК' / 'AS'", Aliased::Totals);
                 alias.complete(p, NodeKind::SdblAlias);
             }
 
-            if !p.at(T![Comma]) {
+            if p.eat(T![Comma]) {
                 continue;
             }
-            p.bump();
+            if super::expressions::is_expression_start(p)
+                && !at_sdbl_keyword(p, "BY", "ПО")
+                && !is_clause_keyword(p)
+            {
+                p.error_custom_no_bump("ожидалась ',' между выражениями в 'ИТОГИ' / 'TOTALS'");
+                continue;
+            }
+            break;
         } else {
             break;
         }

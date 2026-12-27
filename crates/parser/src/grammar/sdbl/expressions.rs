@@ -19,7 +19,10 @@ pub(super) fn is_expression_start(p: &Parser) -> bool {
         // otherwise sends a rule that will refuse it a token it must not
         // take, and a loop that expects an expression to be consumed then
         // has nothing to consume and no reason to stop.
-        Some(T![Ident]) => !super::select::is_clause_keyword(p) && !super::at_query_boundary(p),
+        Some(T![Ident]) => {
+            (!super::select::is_clause_keyword(p) && !super::at_query_boundary(p))
+                || next_is_a_qualifying_dot(p)
+        }
 
         Some(T![Plus]) | Some(T![Minus]) | Some(T![KwNot]) | Some(T![Star]) => true,
 
@@ -72,7 +75,7 @@ fn is_recovery_point(p: &Parser, recovery_set: &crate::parser::token_set::TokenS
         }
     }
 
-    if super::select::is_clause_keyword(p) {
+    if super::select::is_clause_keyword(p) && !next_is_a_qualifying_dot(p) {
         return true;
     }
 
@@ -417,7 +420,9 @@ fn primary_expr(p: &mut Parser) {
         // Taking it instead would cost the package that whole member — and
         // an operand left unwritten is exactly what an editor buffer holds.
         Some(T![Ident])
-            if (p.open_group_count() > 0 || !super::at_query_boundary(p))
+            if (p.open_group_count() > 0
+                || !super::at_query_boundary(p)
+                || next_is_a_qualifying_dot(p))
                 && !at_a_keyword_that_cannot_be_a_field(p) =>
         {
             column_or_function(p)
@@ -486,7 +491,7 @@ fn at_a_keyword_qualifier(p: &Parser) -> bool {
     is_keyword && next_is_a_qualifying_dot(p)
 }
 
-fn next_is_a_qualifying_dot(p: &Parser) -> bool {
+pub(super) fn next_is_a_qualifying_dot(p: &Parser) -> bool {
     matches!(p.nth(1), Some(T![Dot]))
 }
 
@@ -1014,7 +1019,7 @@ fn column_or_function(p: &mut Parser) {
 
                 if is_expression_start(p)
                     && !p.at(T![Comma])
-                    && !super::select::is_clause_keyword(p)
+                    && (!super::select::is_clause_keyword(p) || next_is_a_qualifying_dot(p))
                 {
                     expression(p);
 
@@ -1053,7 +1058,7 @@ fn column_or_function(p: &mut Parser) {
                     if p.at(T![Comma])
                         || p.at(T![RParen])
                         || !is_expression_start(p)
-                        || super::select::is_clause_keyword(p)
+                        || (super::select::is_clause_keyword(p) && !next_is_a_qualifying_dot(p))
                     {
                         let err = p.start();
                         p.error_custom_at_marker(err, "пропущен аргумент функции");

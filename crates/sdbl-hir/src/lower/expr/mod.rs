@@ -121,9 +121,10 @@ impl LoweringContext<'_> {
             }
         }
 
-        let inline_ref_chain = parts.len() >= 2
-            && self.scope.find_table(parts[0].as_str()).is_none()
-            && self.scope.inline_table_has_column(parts[0].as_str());
+        // Inside an inline tabular-section projection `З.Состав.(...)`, the tabular section's
+        // own columns take precedence over outer query aliases that happen to share the same name.
+        let inline_ref_chain =
+            parts.len() >= 2 && self.scope.inline_table_has_column(parts[0].as_str());
 
         let mut ty = if inline_ref_chain {
             self.scope.resolve_inline_table_chain(&parts)
@@ -161,34 +162,39 @@ impl LoweringContext<'_> {
             // Decided before the column is typed, and independently of whether it resolves: the
             // platform rejects the reference on the NAME alone, so a valid field behind a colliding
             // qualifier is still an error.
-            if let Some(head) = table_alias_str {
-                let offered_by = self.scope.qualified_head_collision(head);
-                if !offered_by.is_empty() {
-                    self.diagnostics.push(SdblDiagnostic::AmbiguousQualifiedHead {
-                        head: head.to_string(),
-                        offered_by,
-                        range: ref_range,
-                    });
+            if !inline_ref_chain {
+                if let Some(head) = table_alias_str {
+                    let offered_by = self.scope.qualified_head_collision(head);
+                    if !offered_by.is_empty() {
+                        self.diagnostics.push(SdblDiagnostic::AmbiguousQualifiedHead {
+                            head: head.to_string(),
+                            offered_by,
+                            range: ref_range,
+                        });
+                    }
                 }
             }
 
             if ty == SdblType::Unknown {
-                if let Some(alias) = table_alias_str {
-                    if self.scope.find_field_def(Some(alias), column_name_str).is_none() {
-                        if let Some(table) = self.scope.find_table(alias) {
-                            // First-hop only: a nested `Т.Поле.ПодПоле` validates just
-                            // `Поле`. Emission is gated on `field_model_complete` so
-                            // we never flag a missing field on a table whose field
-                            // set may be incomplete (extensions, virtual tables, …).
-                            if table.metadata.as_ref().is_some_and(|m| m.field_model_complete()) {
-                                self.diagnostics.push(SdblDiagnostic::UnknownField {
-                                    table_name: table.full_name.clone(),
-                                    field_name: column_name_str.to_string(),
-                                    range: ident_ranges
-                                        .get(1)
-                                        .copied()
-                                        .unwrap_or_else(|| node.text_range()),
-                                });
+                if !inline_ref_chain {
+                    if let Some(alias) = table_alias_str {
+                        if self.scope.find_field_def(Some(alias), column_name_str).is_none() {
+                            if let Some(table) = self.scope.find_table(alias) {
+                                // First-hop only: a nested `Т.Поле.ПодПоле` validates just
+                                // `Поле`. Emission is gated on `field_model_complete` so
+                                // we never flag a missing field on a table whose field
+                                // set may be incomplete (extensions, virtual tables, …).
+                                if table.metadata.as_ref().is_some_and(|m| m.field_model_complete())
+                                {
+                                    self.diagnostics.push(SdblDiagnostic::UnknownField {
+                                        table_name: table.full_name.clone(),
+                                        field_name: column_name_str.to_string(),
+                                        range: ident_ranges
+                                            .get(1)
+                                            .copied()
+                                            .unwrap_or_else(|| node.text_range()),
+                                    });
+                                }
                             }
                         }
                     }
@@ -204,7 +210,7 @@ impl LoweringContext<'_> {
 
             // Hops past the first. The first hop's own existence is decided above; this runs only
             // when it resolved to a type, so one reference never yields two `UnknownField`s.
-            if parts.len() >= 3 {
+            if !inline_ref_chain && parts.len() >= 3 {
                 if let Some(alias) = table_alias_str {
                     // Provenance: the first hop's type must come from a declared attribute of a
                     // metadata table, or from a temporary-table column copied from one by a plain
@@ -247,12 +253,15 @@ impl LoweringContext<'_> {
                         crate::source_map::TokenCategory::TableAlias,
                     );
                 } else {
-                    let field_exists =
-                        self.scope.find_field_def(table_alias_str, column_name_str).is_some();
-                    // The outputs frame is not a source. `all_tables` includes it, and its synthetic
-                    // table would make a bare name look validatable when no source has metadata.
-                    let can_validate_field =
-                        self.resolver.is_some() && self.scope.source_has_metadata(table_alias_str);
+                    let (field_exists, can_validate_field) = if inline_ref_chain {
+                        (true, false)
+                    } else {
+                        (
+                            self.scope.find_field_def(table_alias_str, column_name_str).is_some(),
+                            self.resolver.is_some()
+                                && self.scope.source_has_metadata(table_alias_str),
+                        )
+                    };
                     let category = if (ty != SdblType::Unknown && ty != SdblType::Error)
                         || field_exists
                         || !can_validate_field

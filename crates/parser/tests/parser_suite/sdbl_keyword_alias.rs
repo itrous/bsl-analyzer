@@ -263,6 +263,8 @@ fn a_refused_word_after_a_field_or_a_source_without_as_is_reported_at_itself() {
         ("ВЫБРАТЬ 1 КОГДА", "КОГДА"),
         ("ВЫБРАТЬ 1 ИЗ Справочник.Валюты КОГДА", "КОГДА"),
         ("ВЫБРАТЬ 1 ИЗ Справочник.Валюты ВЫРАЗИТЬ", "ВЫРАЗИТЬ"),
+        ("ВЫБРАТЬ 1 ИЗ Справочник.Валюты ПО", "ПО"),
+        ("ВЫБРАТЬ 1 ПО", "ПО"),
         ("SELECT 1 FROM Catalog.Currencies BY", "BY"),
         ("SELECT 1 BY", "BY"),
     ] {
@@ -328,6 +330,16 @@ fn a_join_word_as_a_field_alias_leaves_the_source_clause_intact() {
         let root = parse_sdbl(query).syntax_node();
         assert!(has_kind(&root, SyntaxKind::SDBL_FROM_CLAUSE), "`{query}`: {root:#?}");
     }
+
+    // Bare `ПО` as a field alias leaves `FROM` intact, matching `BY` parity.
+    let bare_po_field = "ВЫБРАТЬ 1 ПО ИЗ Справочник.Валюты";
+    let start = bare_po_field.find(" ПО ").unwrap() + 1;
+    assert_eq!(
+        errors(bare_po_field),
+        vec![(range_at(start, "ПО "), IMPLICIT)],
+        "`{bare_po_field}`"
+    );
+    assert!(has_kind(&parse_sdbl(bare_po_field).syntax_node(), SyntaxKind::SDBL_FROM_CLAUSE));
 }
 
 /// A source spelled with a refused word is referenced afterwards; the reference reads as a chain
@@ -347,6 +359,8 @@ fn a_reference_to_a_refused_alias_adds_no_finding_of_its_own() {
         "КОГДА",
         "ЕСТЬ",
         "ВЫРАЗИТЬ",
+        "ПО",
+        "BY",
         "IN",
         "AND",
         "OR",
@@ -366,7 +380,12 @@ fn a_reference_to_a_refused_alias_adds_no_finding_of_its_own() {
             format!("ВЫБРАТЬ -{word}.Ссылка КАК Б ИЗ Справочник.Валюты КАК {word}"),
         ] {
             let alias = query.find(&format!("КАК {word}")).unwrap() + "КАК ".len();
-            assert_eq!(errors(&query), vec![(range_at(alias, word), EXPLICIT)], "`{query}`");
+            let span = if word == "ПО" && query[alias + word.len()..].starts_with(' ') {
+                "ПО "
+            } else {
+                word
+            };
+            assert_eq!(errors(&query), vec![(range_at(alias, span), EXPLICIT)], "`{query}`");
         }
     }
 }

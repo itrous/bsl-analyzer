@@ -54,20 +54,76 @@ pub(crate) fn lexical_hits_for_documents<'a>(
         .collect()
 }
 
+/// Split lowercased `text` into word runs of letters and digits (underscores separate words, as
+/// in SQLite FTS5 `unicode61`).
+// shortcut: approximates FTS5 `unicode61` with `char::is_alphanumeric` + `to_lowercase` without
+// diacritic folding or combining-mark tables; upgrade if Latin diacritics or NFD text need exact
+// overlay/FTS5 parity.
+fn words(text: &str) -> Vec<&str> {
+    text.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).collect()
+}
+
+/// How many times `phrase` occurs in `haystack` as adjacent whole words (including overlaps),
+/// in O(haystack.len() + phrase.len()) time.
+fn phrase_occurrences(haystack: &[&str], phrase: &[&str]) -> usize {
+    match phrase {
+        [] => return 0,
+        [word] => return haystack.iter().filter(|&&w| w == *word).count(),
+        _ => {}
+    }
+    if haystack.len() < phrase.len() {
+        return 0;
+    }
+
+    let mut lps = vec![0usize; phrase.len()];
+    let mut matched = 0usize;
+    for i in 1..phrase.len() {
+        while matched > 0 && phrase[i] != phrase[matched] {
+            matched = lps[matched - 1];
+        }
+        if phrase[i] == phrase[matched] {
+            matched += 1;
+            lps[i] = matched;
+        }
+    }
+
+    let mut count = 0usize;
+    let mut j = 0usize;
+    for &word in haystack {
+        while j > 0 && word != phrase[j] {
+            j = lps[j - 1];
+        }
+        if word == phrase[j] {
+            j += 1;
+            if j == phrase.len() {
+                count += 1;
+                j = lps[j - 1];
+            }
+        }
+    }
+    count
+}
+
+/// Score a document held in memory.
+///
+/// Matches whole words like the FTS5 index the same document sits in once it is persisted.
+/// Matching substrings instead would make a query's answer depend on whether the file was edited
+/// since the last full build.
 pub(crate) fn lexical_score(document: &IndexedDocument, query: &str) -> Option<f32> {
     let terms = query_terms(query);
     if terms.is_empty() {
         return None;
     }
 
-    let symbol = document.symbol_name.to_lowercase();
-    let text = document.text.to_lowercase();
-
     // A symbol whose name is exactly the whole query is the strongest possible lexical signal.
-    let whole = query.trim().to_lowercase();
-    if symbol == whole {
+    let symbol = document.symbol_name.to_lowercase();
+    if symbol == query.trim().to_lowercase() {
         return Some(1.0);
     }
+
+    let text = document.text.to_lowercase();
+    let symbol = words(&symbol);
+    let text = words(&text);
 
     // OR semantics: any matched term surfaces the document. The strongest single-term match sets
     // the base score and each additional matched term adds a small breadth bonus, so a chunk that
@@ -77,13 +133,14 @@ pub(crate) fn lexical_score(document: &IndexedDocument, query: &str) -> Option<f
     let mut matched = 0usize;
     for term in &terms {
         let term = term.to_lowercase();
-        let term_score = if symbol.contains(&term) {
+        let phrase = words(&term);
+        let term_score = if phrase_occurrences(&symbol, &phrase) > 0 {
             0.95
-        } else if text.contains(&term) {
-            let occurrences = text.matches(&term).count().min(10) as f32;
-            (0.70 + occurrences * 0.02).min(0.90)
         } else {
-            0.0
+            match phrase_occurrences(&text, &phrase) {
+                0 => 0.0,
+                occurrences => (0.70 + occurrences.min(10) as f32 * 0.02).min(0.90),
+            }
         };
         if term_score > 0.0 {
             matched += 1;
@@ -338,5 +395,108 @@ mod tests {
         .unwrap();
 
         assert!(hits.iter().all(|h| h.file_path == path_a), "unexpected hits: {hits:?}");
+    }
+
+    /// An edit that has nothing to do with the query changes neither the answer of the running
+    /// engine nor its agreement with an engine that indexes the edited file from scratch.
+    #[test]
+    fn an_unrelated_edit_keeps_the_answer() {
+        const QUERIES: [(&str, usize); 5] =
+            [("Цена", 0), ("Продажи", 0), ("ЦенаПродажи", 1), ("Расчёт", 1), ("Общий.Округ", 0)];
+        let answers = |engine: &crate::SearchEngine| {
+            QUERIES.map(|(query, _)| {
+                let hits = engine.text_search(query, 10, Some("code")).unwrap();
+                (query, hits.len())
+            })
+        };
+
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let workspace = dir.path();
+        let module = workspace.join("Обмен.bsl");
+        let source = |added: &str| {
+            format!(
+                "Процедура ЦенаПродажи() Экспорт\n\tРасчёт_Итога = Общий.Округлить(1);\n{added}КонецПроцедуры\n"
+            )
+        };
+        std::fs::write(&module, source("")).unwrap();
+        let mut engine = crate::SearchEngine::fts_only(&workspace.join("running.db")).unwrap();
+        engine.index_directory_fts(workspace).unwrap();
+        engine.set_workspace_root(workspace);
+        engine.enable_workspace_watcher_mode();
+        engine.prime_workspace_overlay().unwrap();
+        assert_eq!(answers(&engine), QUERIES, "before the edit");
+
+        std::fs::write(&module, source("\tА = 1;\n")).unwrap();
+        assert!(engine.mark_workspace_path_dirty(&module).unwrap());
+        assert_eq!(answers(&engine), QUERIES, "after the edit");
+        assert_eq!(
+            engine.workspace_overlay_stats().unwrap().unwrap().overlay_files,
+            1,
+            "the edited file must answer from memory, or the comparison proves nothing"
+        );
+
+        let mut fresh = crate::SearchEngine::fts_only(&workspace.join("fresh.db")).unwrap();
+        fresh.index_directory_fts(workspace).unwrap();
+        assert_eq!(answers(&fresh), QUERIES, "indexed from scratch");
+    }
+
+    /// Every query answers the same from memory and from the FTS5 table the documents are
+    /// persisted in.
+    #[test]
+    fn in_memory_matching_agrees_with_fts5() {
+        let documents = [
+            doc("whole.bsl", "Альфа", "А = Общий.Гамма(1);"),
+            doc("part.bsl", "Бета", "А = РасшОбщий.Гамма(1);"),
+            doc("part_of_name.bsl", "ОбщийСклад", "Возврат;"),
+            doc("underscore.bsl", "Расш_Общий", "Возврат;"),
+            doc("upper.bsl", "Дельта", "ОБЩИЙ.ГАММА();"),
+            doc("apart.bsl", "Эта", "Общий = 1; Гамма();"),
+        ];
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE fts USING fts5(symbol_name, text, tokenize='unicode61');",
+        )
+        .unwrap();
+        for (rowid, document) in documents.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO fts(rowid, symbol_name, text) VALUES (?1, ?2, ?3)",
+                rusqlite::params![rowid as i64, document.symbol_name, document.text],
+            )
+            .unwrap();
+        }
+
+        for query in
+            ["Общий", "общий гамма", "Общий.Гамма", "Общий.Гамма()", "Расш", "Гам", "Расш_Общий"]
+        {
+            let mut persisted: Vec<String> = conn
+                .prepare("SELECT rowid FROM fts WHERE fts MATCH ?1")
+                .unwrap()
+                .query_map([fts5_match_query(query).unwrap()], |row| row.get::<_, i64>(0))
+                .unwrap()
+                .map(|rowid| documents[rowid.unwrap() as usize].path.clone())
+                .collect();
+            let mut in_memory: Vec<String> =
+                lexical_hits_for_documents(documents.iter(), query, 10)
+                    .into_iter()
+                    .map(|hit| hit.file_path)
+                    .collect();
+            persisted.sort();
+            in_memory.sort();
+            assert_eq!(in_memory, persisted, "query {query:?}");
+        }
+    }
+
+    #[test]
+    fn phrase_occurrences_counts_overlaps_and_stays_linear() {
+        assert_eq!(super::phrase_occurrences(&["а", "а", "а"], &["а", "а"]), 2);
+        assert_eq!(super::phrase_occurrences(&["а", "б", "а", "б", "а"], &["а", "б", "а"]), 2);
+        assert_eq!(super::phrase_occurrences(&["а", "б"], &["а", "б", "в"]), 0);
+        assert_eq!(super::phrase_occurrences(&["а", "а"], &["а"]), 2);
+        assert_eq!(super::phrase_occurrences(&["а"], &[]), 0);
+
+        let haystack = vec!["0"; 16_384];
+        let mut phrase = vec!["0"; 8_193];
+        phrase[8_192] = "1";
+        assert_eq!(super::phrase_occurrences(&haystack, &phrase), 0);
     }
 }

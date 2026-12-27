@@ -17,7 +17,7 @@ from .units import UNITS
 
 TYPES: dict[str, Any] = {"object": dict, "array": list, "string": str, "boolean": bool, "null": type(None), "integer": int, "number": (int, float)}
 INSIDE = re.compile(r"panicked at|stack backtrace|RUST_BACKTRACE|thread '[^'\n]{1,80}'|\b(?:Option|Result)::\w+\(\)|\.rs:\d+|(?<!:/)[\\/]\w+\.rs\b")
-# shortcut: у графа 4 слота чтения, пятому он отвечает loading (#1262); поднять после снятия ограничения
+# shortcut: у графа 4 слота чтения, и без свободного symbol_info, references и graph resolve отвечают без графа; поднять после снятия ограничения
 AT_ONCE = 4
 SEVERAL = ("anyOf", "oneOf", "allOf")
 BOUNDS: dict[str, tuple[Any, Any]] = {

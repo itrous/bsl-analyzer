@@ -1,9 +1,7 @@
-use std::collections::HashMap;
-
 use bsl_metadata::MdoType;
 use stdx::case::CaseExt;
 
-use crate::hir::{find_attr_field, FieldDef, Name, ResolvedTable};
+use crate::hir::{find_attr_field, AliasMap, FieldDef, Name, ResolvedTable};
 
 /// A declared attribute a query reads. The section and the attribute are named as the
 /// metadata declares them; the object, as the source that brought it in spells it.
@@ -62,7 +60,7 @@ fn attribute_of(table: &ResolvedTable, field: &FieldDef) -> Option<AttributeRead
 /// one table in scope has it (ambiguity → `None`).
 pub(crate) fn resolve_column_attribute(
     parts: &[Name],
-    by_alias: &HashMap<String, &ResolvedTable>,
+    by_alias: &AliasMap<'_>,
     resolved: &[&ResolvedTable],
 ) -> Option<AttributeRead> {
     match parts {
@@ -81,7 +79,7 @@ pub(crate) fn resolve_column_attribute(
             attribute_of(table, f)
         }
         [alias, field, ..] => {
-            let table = by_alias.get(&alias.as_str().fold_lower())?;
+            let table = (*by_alias.get(&alias.as_str().fold_lower())?)?;
             let f = find_attr_field(table, field.as_str())?;
             attribute_of(table, f)
         }

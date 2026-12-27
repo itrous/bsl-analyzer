@@ -232,6 +232,31 @@ mod tests {
     }
 
     #[test]
+    fn a_property_older_than_the_archives_that_carry_it_is_not_new() {
+        let source = r#"
+Процедура Тест()
+    Соединение = Новый HTTPСоединение("ya.ru");
+    Признак = Соединение.Защищенное;
+КонецПроцедуры
+"#;
+        let reported = newer(source, Some("8.3.17"));
+        assert!(reported.is_empty(), "{reported:?}");
+    }
+
+    #[test]
+    fn an_element_renamed_in_english_only_is_not_new() {
+        let source = r#"
+Процедура Тест()
+    Оповещение = Новый ОписаниеОповещения("Завершение", ЭтотОбъект);
+    ФайлНаДиске = Новый Файл("a.txt");
+    Есть = ФайлНаДиске.Существует();
+КонецПроцедуры
+"#;
+        let reported = newer(source, Some("8.3.17"));
+        assert!(reported.is_empty(), "{reported:?}");
+    }
+
+    #[test]
     fn async_declaration_and_await_need_8_3_18() {
         let source = r#"
 Асинх Процедура Тест()
