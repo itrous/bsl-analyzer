@@ -384,6 +384,9 @@ impl Resolver {
                 let interface = db.module_interface_ref(module_id);
                 torn_exports.extend_from_slice(&interface.torn_exports);
                 for method in interface.exported_methods() {
+                    if method.preproc_contradiction {
+                        continue;
+                    }
                     if seen_methods.insert(intern::NormName::intern(method.name.as_str())) {
                         exports.push(GlobalExportEntry {
                             module: module_name.clone(),
@@ -435,6 +438,9 @@ impl Resolver {
                 let interface = db.module_interface_ref(module_id);
                 torn_exports.extend_from_slice(&interface.torn_exports);
                 for method in interface.exported_methods() {
+                    if method.preproc_contradiction {
+                        continue;
+                    }
                     if seen_methods.insert(intern::NormName::intern(method.name.as_str())) {
                         exports.push(GlobalExportEntry {
                             module: application_module_name(kind),
@@ -450,6 +456,9 @@ impl Resolver {
                     }
                 }
                 for variable in interface.exported_variables() {
+                    if variable.preproc_contradiction {
+                        continue;
+                    }
                     if seen_variables.insert(intern::NormName::intern(variable.name.as_str())) {
                         exports.push(GlobalExportEntry {
                             module: application_module_name(kind),

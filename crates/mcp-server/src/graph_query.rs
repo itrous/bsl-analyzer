@@ -257,7 +257,14 @@ const GRAPH_CATEGORIES: &[ide::NameCategory] = &[
 /// module node: only a `common/` scope is callable by name.
 fn node_category(kind: &str, id: &str) -> ide::NameCategory {
     match kind {
-        "module" if id.starts_with("module/common/") => ide::NameCategory::CommonModule,
+        "module"
+            if matches!(
+                classify_graph_id(id),
+                Ok(GraphIdKind::Module { scope: hir::ModuleKey::Common { .. }, .. })
+            ) =>
+        {
+            ide::NameCategory::CommonModule
+        }
         "module" => ide::NameCategory::Module,
         // A subsystem's `<Content>` lists common modules, so the graph holds an
         // `mdo` node for one. It is the same entity the resident publishes as a
@@ -2080,94 +2087,8 @@ impl GraphDb {
     }
 }
 
-/// A [`bsl_search::GraphContextProvider`] backed by the published on-disk graph. This is
-/// the production source for bulk index enrichment: reading a method's outbound facts from
-/// the prebuilt `bsl-graph.db` is RAM-bounded and shares the graph's freshness, unlike
-/// rendering from a whole-workspace `Analysis`.
-///
-/// It holds no handle of its own. Every render borrows one from the [`GraphStore`] for the
-/// generation the provider was made for and returns it before the search engine goes on, so
-/// no graph handle is held across embedding, queueing or a write to the search store.
-///
-/// [`GraphStore`]: crate::graph::GraphStore
-pub(crate) struct GraphDbContextProvider {
-    store: crate::graph::GraphStore,
-    generation: u64,
-    roots: Option<bsl_search::WorkspaceRoots>,
-    owed: Option<crate::graph::OwedContextMarks>,
-}
-
-impl GraphDbContextProvider {
-    /// `owed` is where marks for renders this provider failed are reported; without it they
-    /// wait in the search store for the next consumption of leftover marks.
-    pub(crate) fn new(
-        store: crate::graph::GraphStore,
-        generation: u64,
-        roots: Option<&bsl_search::WorkspaceRoots>,
-        owed: Option<crate::graph::OwedContextMarks>,
-    ) -> Self {
-        Self { store, generation, roots: roots.cloned(), owed }
-    }
-}
-
-impl bsl_search::GraphContextProvider for GraphDbContextProvider {
-    fn graph_context(&self, rel_path: &str, symbol_name: &str, kind: &str) -> Option<String> {
-        self.try_graph_context(rel_path, symbol_name, kind).ok().flatten()
-    }
-
-    fn context_marks_owed(&self, mark_high: i64) {
-        if let Some(owed) = &self.owed {
-            owed.record(mark_high);
-        }
-    }
-
-    fn try_graph_context(
-        &self,
-        rel_path: &str,
-        symbol_name: &str,
-        _kind: &str,
-    ) -> Result<Option<String>, bsl_search::GraphContextError> {
-        // Methods in metadata-keyed modules resolve to a durable id; form/command
-        // modules (path-fallback ids) are not enriched here — a legitimate `None`, not a
-        // failure.
-        let Some(id) = ide::method_id_for_path(rel_path, symbol_name) else {
-            return Ok(None);
-        };
-        // An unavailable graph, a newer publication or a graph-DB read error is a transient
-        // FAILURE: surface it as `Err` so the context refresh keeps the dirty mark and
-        // retries on the next publish, rather than clearing the mark against a render that
-        // never ran or ran against another publication's roots.
-        self.store
-            .read_if_available(Some(self.generation), |snapshot| {
-                snapshot.graph.graph_context(&id, self.roots.as_ref())
-            })
-            .map_err(|e| bsl_search::GraphContextError(e.to_string()))?
-            .map_err(|e| bsl_search::GraphContextError(e.to_string()))
-    }
-
-    fn try_graph_context_with_source(
-        &self,
-        source_key: &FileKey,
-        symbol_name: &str,
-        _kind: &str,
-        source: &str,
-    ) -> Result<Option<String>, bsl_search::GraphContextError> {
-        let Some(id) = ide::method_id_for_path(&source_key.path, symbol_name) else {
-            return Ok(None);
-        };
-        self.store
-            .read_if_available(Some(self.generation), |snapshot| {
-                snapshot.graph.graph_context_with_source(
-                    &id,
-                    source_key,
-                    source,
-                    self.roots.as_ref(),
-                )
-            })
-            .map_err(|e| bsl_search::GraphContextError(e.to_string()))?
-            .map_err(|e| bsl_search::GraphContextError(e.to_string()))
-    }
-}
+mod context_provider;
+pub(crate) use context_provider::GraphDbContextProvider;
 
 #[derive(Debug, Clone)]
 pub(crate) struct StoredEdge {

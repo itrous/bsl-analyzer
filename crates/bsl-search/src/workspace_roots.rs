@@ -105,6 +105,8 @@ struct Root {
     /// ([`WorkspaceRoots::inheriting_root_ids`]); it is never re-read here, and nothing in
     /// [`WorkspaceRoots::root_of`] consults the disk (github#277).
     canonical: PathBuf,
+    /// Declared 1C extension name when this root is an extension (never set for base or external).
+    extension_name: Option<String>,
 }
 
 /// The registered source roots of one workspace.
@@ -131,6 +133,9 @@ pub struct WorkspaceRoots {
     /// [`WorkspaceRoots::inheriting_root_ids`] therefore refuses it and keeps the fresh table.
     workspace_canonical: PathBuf,
     roots: Vec<Root>,
+    /// Every declared extension root `(qualifier, declared, canonical)` — including extensions
+    /// nested inside the configuration root (which share `CONFIGURATION_ROOT_ID` in `roots`).
+    extension_roots: Vec<(String, PathBuf, PathBuf)>,
     /// Subtrees inside the roots that a scan must not descend into.
     ///
     /// Carried here because the roots are what every scan of this workspace is driven
@@ -175,6 +180,7 @@ impl PartialEq for WorkspaceRoots {
         self.workspace == other.workspace
             && self.workspace_canonical == other.workspace_canonical
             && self.roots == other.roots
+            && self.extension_roots == other.extension_roots
             && self.user_excluded == other.user_excluded
     }
 }
@@ -216,6 +222,7 @@ impl WorkspaceRoots {
                 id: CONFIGURATION_ROOT_ID.to_owned(),
                 declared: configuration.to_path_buf(),
                 canonical: canonical.clone(),
+                extension_name: None,
             });
         }
         let mut rejected = Vec::new();
@@ -248,7 +255,7 @@ impl WorkspaceRoots {
                 });
                 continue;
             }
-            roots.push(Root { id, declared: extension.clone(), canonical });
+            roots.push(Root { id, declared: extension.clone(), canonical, extension_name: None });
         }
 
         (
@@ -256,11 +263,113 @@ impl WorkspaceRoots {
                 workspace: workspace_root.to_path_buf(),
                 workspace_canonical,
                 roots,
+                extension_roots: Vec::new(),
                 excluded: Vec::new(),
                 user_excluded: project_model::ExcludedPaths::default(),
             },
             rejected,
         )
+    }
+
+    /// Attach declared 1C extension names to matching roots so graph/search consumers can
+    /// mint extension-qualified node IDs (`method/ext/<Ext>/...`), including extensions nested
+    /// under the base configuration root and legacy extensions sharing a basename.
+    pub fn with_extension_names(mut self, named: &[(String, PathBuf)]) -> Self {
+        let qualifiers = project_model::extension_graph_qualifiers(named);
+        self.extension_roots = named
+            .iter()
+            .zip(qualifiers.iter())
+            .filter(|(_, q)| !q.is_empty())
+            .map(|((_, path), q)| (q.clone(), path.clone(), canonicalize(path)))
+            .collect();
+        for root in &mut self.roots {
+            if root.id == CONFIGURATION_ROOT_ID {
+                continue;
+            }
+            if let Some((qualifier, _, _)) =
+                self.extension_roots.iter().find(|(_, declared, canonical)| {
+                    root.declared == *declared || root.canonical == *canonical
+                })
+            {
+                root.extension_name = Some(qualifier.clone());
+            }
+        }
+        self
+    }
+
+    /// Declared extension qualifier for `root_id`, or `None` for the base configuration / external / unknown.
+    pub fn extension_name_for_root_id(&self, root_id: &str) -> Option<&str> {
+        if root_id == CONFIGURATION_ROOT_ID {
+            return None;
+        }
+        self.roots
+            .iter()
+            .find(|root| root.id == root_id)
+            .and_then(|root| root.extension_name.as_deref())
+    }
+
+    /// Whether any extension root is registered in this workspace table.
+    pub fn has_extensions(&self) -> bool {
+        !self.extension_roots.is_empty()
+    }
+
+    /// Match `path` against ALL registered roots — both configuration/non-extension roots
+    /// and extension roots (including extensions nested under `CONFIGURATION_ROOT_ID`) —
+    /// ranking canonical spellings against canonical roots first and falling back to declared
+    /// spellings only if canonicalization failed or no root matched canonically (mirroring [`Self::root_of`]).
+    fn extension_name_for_spellings<'a>(
+        &'a self,
+        declared: &Path,
+        canonical: Option<&Path>,
+    ) -> Option<&'a str> {
+        let best_in = |probe: &Path, use_canonical: bool| -> Option<Option<&'a str>> {
+            let mut best: Option<(usize, Option<&'a str>)> = None;
+            let mut consider = |root_path: &Path, ext: Option<&'a str>| {
+                if starts_at(probe, root_path) {
+                    let len = root_path.as_os_str().len();
+                    // Deeper roots win; on exact tie (same path registered as both a
+                    // non-extension root and an extension), the extension qualifier wins.
+                    if best.is_none_or(|(best_len, best_ext)| {
+                        len > best_len || (len == best_len && best_ext.is_none() && ext.is_some())
+                    }) {
+                        best = Some((len, ext));
+                    }
+                }
+            };
+            for root in &self.roots {
+                let root_path = if use_canonical { &root.canonical } else { &root.declared };
+                consider(root_path, root.extension_name.as_deref());
+            }
+            for (qualifier, ext_declared, ext_canonical) in &self.extension_roots {
+                let root_path = if use_canonical { ext_canonical } else { ext_declared };
+                consider(root_path, Some(qualifier.as_str()));
+            }
+            best.map(|(_, ext)| ext)
+        };
+        canonical
+            .and_then(|canon| best_in(canon, true))
+            .or_else(|| best_in(declared, false))
+            .flatten()
+    }
+
+    /// Declared extension qualifier for a file path under this workspace, returning `None`
+    /// when the deepest owning root is the base configuration or an external object.
+    /// Relative paths are resolved against [`Self::workspace`], matching workspace-relative
+    /// tool inputs.
+    pub fn extension_name_for_path(&self, path: &Path) -> Option<&str> {
+        let walked =
+            if path.is_absolute() { path.to_path_buf() } else { self.workspace.join(path) };
+        let canonical = try_canonical_ancestor_spelling(&walked);
+        self.extension_name_for_spellings(&walked, canonical.as_deref())
+    }
+
+    /// Declared extension qualifier for a [`FileKey`] using this table's recorded generation
+    /// paths without re-reading the filesystem (so a later symlink swap cannot reassign ownership).
+    pub fn extension_name_for_key(&self, key: &FileKey) -> Option<&str> {
+        if let (Some(declared), Some(walked)) = (self.resolve(key), self.resolve_walked(key)) {
+            return self.extension_name_for_spellings(&declared, Some(&walked));
+        }
+        self.extension_name_for_root_id(&key.root_id)
     }
 
     /// The root a file belongs to and the key it is stored under, or `None` when
@@ -614,6 +723,7 @@ impl WorkspaceRoots {
                 id: id.to_owned(),
                 declared: root.declared.clone(),
                 canonical: root.canonical.clone(),
+                extension_name: root.extension_name.clone(),
             });
         }
         debug_assert!(
@@ -628,6 +738,7 @@ impl WorkspaceRoots {
             workspace: fresh.workspace.clone(),
             workspace_canonical: fresh.workspace_canonical.clone(),
             roots,
+            extension_roots: fresh.extension_roots.clone(),
             excluded: fresh.excluded.clone(),
             user_excluded: fresh.user_excluded.clone(),
         }
@@ -696,8 +807,14 @@ impl WorkspaceRoots {
             workspace_canonical: workspace.to_path_buf(),
             roots: roots
                 .into_iter()
-                .map(|(id, declared, canonical)| Root { id, declared, canonical })
+                .map(|(id, declared, canonical)| Root {
+                    id,
+                    declared,
+                    canonical,
+                    extension_name: None,
+                })
                 .collect(),
+            extension_roots: Vec::new(),
             excluded: Vec::new(),
             user_excluded: project_model::ExcludedPaths::default(),
         }
@@ -837,6 +954,25 @@ fn root_id_for(workspace_canonical: &Path, canonical: &Path, declared: &Path) ->
 /// ranking roots by their declared paths alone. A file that lived under a root
 /// reached through an alias would then be removed under a DIFFERENT root's key,
 /// while its real row stayed behind serving a dead hit.
+fn try_canonical_ancestor_spelling(path: &Path) -> Option<PathBuf> {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return Some(canonical);
+    }
+    let mut tail = Vec::new();
+    let mut cursor = path;
+    while let (Some(parent), Some(name)) = (cursor.parent(), cursor.file_name()) {
+        tail.push(name);
+        if let Ok(mut canonical) = std::fs::canonicalize(parent) {
+            for seg in tail.into_iter().rev() {
+                canonical.push(seg);
+            }
+            return Some(canonical);
+        }
+        cursor = parent;
+    }
+    None
+}
+
 pub(crate) fn canonical_spelling(path: &Path) -> PathBuf {
     if let Ok(canonical) = std::fs::canonicalize(path) {
         return canonical;
@@ -1197,6 +1333,22 @@ mod tests {
             owner(&roots, &made[1].join(MODULE)),
             Some(FileKey::new(".", format!("src/own/{MODULE}"))),
             "everything outside it belongs to the surrounding root"
+        );
+        let named = roots.with_extension_names(&[("Outer".to_owned(), workspace.clone())]);
+        assert_eq!(
+            named.extension_name_for_path(&made[0].join(MODULE)),
+            None,
+            "base configuration files must not be claimed by a surrounding outer extension"
+        );
+        assert_eq!(
+            named.extension_name_for_key(&FileKey::new(CONFIGURATION_ROOT_ID, MODULE.to_owned())),
+            None,
+            "base configuration FileKey must not be claimed by a surrounding outer extension"
+        );
+        assert_eq!(
+            named.extension_name_for_path(&made[1].join(MODULE)),
+            Some("Outer"),
+            "files outside the base configuration still belong to the outer extension"
         );
     }
 
@@ -2172,5 +2324,47 @@ mod tests {
             roots.resolve(&FileKey::configuration(r"nested\file.bsl")),
             Some(configuration.join(r"nested\file.bsl")),
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extension_name_does_not_compare_canonical_length_against_declared_length() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let w = dir.path();
+        let cf = w.join("long-configuration");
+        let target = w.join("e");
+        std::fs::create_dir_all(&cf).unwrap();
+        std::fs::create_dir_all(target.join("CommonModules/M/Ext")).unwrap();
+        std::fs::write(target.join("CommonModules/M/Ext/Module.bsl"), "").unwrap();
+        let fix = cf.join("Fix");
+        std::os::unix::fs::symlink(&target, &fix).unwrap();
+
+        let roots = WorkspaceRoots::build(w, &cf, std::slice::from_ref(&fix))
+            .0
+            .with_extension_names(&[("Fix".to_owned(), fix.clone())]);
+        let path = fix.join("CommonModules/M/Ext/Module.bsl");
+        let key = roots.key_of_path(&path).unwrap();
+        assert_eq!(roots.extension_name_for_key(&key), Some("Fix"));
+        assert_eq!(roots.extension_name_for_path(&path), Some("Fix"));
+
+        // Even when both the file and its parent directory are gone on disk (so canonicalization
+        // fails), declared-root matching still attributes the symlinked extension path to `Fix`
+        // rather than letting the un-canonicalized path match the enclosing `cf` canonical root.
+        let nested_target = cf.join("e");
+        std::fs::create_dir_all(nested_target.join("CommonModules/M/Ext")).unwrap();
+        std::fs::write(nested_target.join("CommonModules/M/Ext/Module.bsl"), "").unwrap();
+        let nested_fix = cf.join("NestedFix");
+        std::os::unix::fs::symlink(&nested_target, &nested_fix).unwrap();
+        let nested_roots = WorkspaceRoots::build(w, &cf, std::slice::from_ref(&nested_fix))
+            .0
+            .with_extension_names(&[("NestedFix".to_owned(), nested_fix.clone())]);
+        let nested_path = nested_fix.join("CommonModules/M/Ext/Module.bsl");
+        let physical = nested_path.canonicalize().unwrap();
+        let physical_key = nested_roots.key_of_path(&physical).unwrap();
+        assert_eq!(nested_roots.extension_name_for_path(&nested_path), Some("NestedFix"));
+        std::fs::remove_dir_all(nested_target.join("CommonModules/M")).unwrap();
+        assert_eq!(nested_roots.extension_name_for_path(&nested_path), Some("NestedFix"));
+        assert_eq!(nested_roots.extension_name_for_key(&physical_key), Some("NestedFix"));
+        assert_eq!(nested_roots.extension_name_for_path(&physical), Some("NestedFix"));
     }
 }

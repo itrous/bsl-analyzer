@@ -169,18 +169,20 @@ pub(super) fn from_metadata_listing(
 /// `РегламентноеЗадание.ОбменДанными`, `ОбщийМодуль.Цены`, `Подсистема.А.Подсистема.Б`)
 /// so qualified `graph resolve` queries match the graph node and merge `graph_id` + `location`.
 pub(crate) fn qualified_id_aliases(id: &str) -> [Option<String>; 2] {
-    if !(id.starts_with("method/") || id.starts_with("mdo/") || id.starts_with("module/common/")) {
+    if !(id.starts_with("method/") || id.starts_with("mdo/") || id.starts_with("module/")) {
         return [None, None];
     }
     match crate::graph::classify_graph_id(id) {
-        Ok(crate::graph::GraphIdKind::Method { scope, name }) => {
+        Ok(crate::graph::GraphIdKind::Method { scope, name, .. }) => {
             [Some(super::method_symbol(&scope, &name)), None]
         }
         Ok(crate::graph::GraphIdKind::Mdo { mdo_type, object }) => [
             Some(hir::graph_index::mdo_qualified_name(mdo_type, &object)),
             Some(format!("{}.{object}", mdo_type.english_name())),
         ],
-        Ok(crate::graph::GraphIdKind::Module { scope: hir::ModuleKey::Common { name } }) => [
+        Ok(crate::graph::GraphIdKind::Module {
+            scope: hir::ModuleKey::Common { name }, ..
+        }) => [
             Some(format!("{}.{name}", MdoType::CommonModule.russian_name())),
             Some(format!("{}.{name}", MdoType::CommonModule.english_name())),
         ],

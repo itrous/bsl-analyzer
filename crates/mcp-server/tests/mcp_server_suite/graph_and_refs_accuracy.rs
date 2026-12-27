@@ -409,3 +409,213 @@ async fn graph_symbol_info_and_references_accuracy_regressions() {
 
     let _ = client.cancel().await;
 }
+
+/// Regressions for:
+/// - extension modules/methods colliding with same-named base modules/methods in the call graph,
+/// - deterministic platform string-call metadata references (`Тип`, `ОписаниеТипов`,
+///   `ПредопределенноеЗначение`, `ОткрытьФорму`, `ПерейтиПоНавигационнойСсылке`) without
+///   scanning arbitrary string literals.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn extension_graph_ids_and_platform_string_references() {
+    let dir = stdx::test_temp::tempdir().expect("scratch workspace");
+    let root = dir.path();
+    let write = |rel: &str, text: &str| {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+
+    write(
+        "bsl-analyzer.toml",
+        "[source]\nroot = \"src/cf\"\nextensions = [{ name = \"Расш\", path = \"src/cfe/Расш\" }]\n",
+    );
+    write(
+        "src/cf/Configuration.xml",
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+  <Configuration uuid="20000000-0000-0000-0000-000000000001">
+    <Properties><Name>База</Name></Properties>
+    <ChildObjects>
+      <Catalog>Товары</Catalog>
+      <CommonModule>РаботаСЦенами</CommonModule>
+    </ChildObjects>
+  </Configuration>
+</MetaDataObject>"#,
+    );
+    write(
+        "src/cf/Catalogs/Товары.xml",
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+  <Catalog uuid="20000000-0000-0000-0000-000000000010">
+    <Properties><Name>Товары</Name></Properties>
+  </Catalog>
+</MetaDataObject>"#,
+    );
+    write(
+        "src/cf/CommonModules/РаботаСЦенами.xml",
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+  <CommonModule uuid="20000000-0000-0000-0000-000000000020">
+    <Properties><Name>РаботаСЦенами</Name><Server>true</Server></Properties>
+  </CommonModule>
+</MetaDataObject>"#,
+    );
+    write(
+        "src/cf/CommonModules/РаботаСЦенами/Ext/Module.bsl",
+        "Функция ПрочитатьЦену(Товар) Экспорт\n\
+         \tВозврат 0;\n\
+         КонецФункции\n\n\
+         Процедура СсылкиНаТовары()\n\
+         \tТ1 = Тип(\"СправочникСсылка.Товары\");\n\
+         \tТ2 = Новый ОписаниеТипов(\"СправочникСсылка.Товары\");\n\
+         \tТ3 = ПредопределенноеЗначение(\"Справочник.Товары.ПустаяСсылка\");\n\
+         \tОткрытьФорму(\"Справочник.Товары.Форма.ФормаВыбора\");\n\
+         \tПерейтиПоНавигационнойСсылке(\"e1cib/list/Справочник.Товары\");\n\
+         \tПроизвольная = \"Справочник.Товары\";\n\
+         КонецПроцедуры\n",
+    );
+
+    write(
+        "src/cfe/Расш/Configuration.xml",
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+  <Configuration uuid="30000000-0000-0000-0000-000000000001">
+    <Properties>
+      <Name>Расш</Name>
+      <ConfigurationExtensionPurpose>Customization</ConfigurationExtensionPurpose>
+    </Properties>
+    <ChildObjects>
+      <CommonModule>РаботаСЦенами</CommonModule>
+    </ChildObjects>
+  </Configuration>
+</MetaDataObject>"#,
+    );
+    write(
+        "src/cfe/Расш/CommonModules/РаботаСЦенами.xml",
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+  <CommonModule uuid="30000000-0000-0000-0000-000000000020">
+    <Properties>
+      <Name>РаботаСЦенами</Name>
+      <ObjectBelonging>Adopted</ObjectBelonging>
+      <ExtendedConfigurationObject>20000000-0000-0000-0000-000000000020</ExtendedConfigurationObject>
+      <Server>true</Server>
+    </Properties>
+  </CommonModule>
+</MetaDataObject>"#,
+    );
+    write(
+        "src/cfe/Расш/CommonModules/РаботаСЦенами/Ext/Module.bsl",
+        "&Вместо(\"ПрочитатьЦену\")\n\
+         Функция ПрочитатьЦену(Товар) Экспорт\n\
+         \tВозврат Расш_ЦенаТовара(Товар);\n\
+         КонецФункции\n\n\
+         Функция Расш_ЦенаТовара(Товар)\n\
+         \tВозврат 42;\n\
+         КонецФункции\n",
+    );
+
+    let client = workspace_client(root).await;
+    wait_ready(&client).await;
+
+    // 1. `graph resolve` returns both the base node and the extension-qualified node.
+    let resolved = call_tool(
+        &client,
+        "graph",
+        json!({"action": "resolve", "query": "РаботаСЦенами.ПрочитатьЦену"}),
+    )
+    .await;
+    let ids: Vec<&str> = resolved["result"]["candidates"]
+        .as_array()
+        .expect("candidates")
+        .iter()
+        .filter_map(|c| c["address"]["graph_id"].as_str())
+        .collect();
+    assert!(
+        ids.contains(&"method/common/РаботаСЦенами/ПрочитатьЦену"),
+        "base method node must keep unqualified ID: {resolved}"
+    );
+    assert!(
+        ids.contains(&"method/ext/Расш/common/РаботаСЦенами/ПрочитатьЦену"),
+        "extension method node must carry ext/<Ext>/ qualifier: {resolved}"
+    );
+
+    // 2. Base method has 0 callees; extension method has 1 callee with exact call_sites (no drift).
+    let base_callees = call_tool(
+        &client,
+        "graph",
+        json!({
+            "action": "callees",
+            "id": "method/common/РаботаСЦенами/ПрочитатьЦену",
+            "call_sites": true
+        }),
+    )
+    .await;
+    assert_eq!(
+        base_callees["result"]["edges"].as_array().expect("base edges").len(),
+        0,
+        "base ПрочитатьЦену must not inherit extension callees: {base_callees}"
+    );
+
+    let ext_callees = call_tool(
+        &client,
+        "graph",
+        json!({
+            "action": "callees",
+            "id": "method/ext/Расш/common/РаботаСЦенами/ПрочитатьЦену",
+            "call_sites": true
+        }),
+    )
+    .await;
+    let ext_edges = ext_callees["result"]["edges"].as_array().expect("ext edges");
+    assert_eq!(ext_edges.len(), 1, "extension ПрочитатьЦену calls Расш_ЦенаТовара: {ext_callees}");
+    assert_eq!(ext_edges[0]["to"], json!("method/ext/Расш/common/РаботаСЦенами/Расш_ЦенаТовара"));
+    assert!(
+        ext_edges[0]["call_sites"].as_array().is_some_and(|s| !s.is_empty()),
+        "extension call site must verify against extension source without source_drifted: {ext_callees}"
+    );
+    assert!(
+        ext_edges[0].get("call_sites_unavailable").is_none(),
+        "must not report source_drifted: {ext_callees}"
+    );
+
+    // 3. Extension module node resolves and lists only extension methods.
+    let ext_mod = call_tool(
+        &client,
+        "graph",
+        json!({"action": "node", "id": "module/ext/Расш/common/РаботаСЦенами"}),
+    )
+    .await;
+    let mod_methods: Vec<&str> = ext_mod["result"]["node"]["methods"]
+        .as_array()
+        .expect("module methods")
+        .iter()
+        .filter_map(|m| m["id"].as_str())
+        .collect();
+    assert!(
+        mod_methods.contains(&"method/ext/Расш/common/РаботаСЦенами/Расш_ЦенаТовара"),
+        "extension module node must list extension methods: {ext_mod}"
+    );
+
+    // 4. `references` finds all 5 deterministic platform string calls for `Справочник.Товары`
+    //    and skips the arbitrary string literal.
+    let refs = call_tool(
+        &client,
+        "references",
+        json!({"symbol": "Справочник.Товары", "include_declaration": false}),
+    )
+    .await;
+    let bsl_hits: Vec<&Value> = refs["references"]
+        .as_array()
+        .expect("references array")
+        .iter()
+        .filter(|h| h["location"]["path"].as_str().is_some_and(|p| p.ends_with("Ext/Module.bsl")))
+        .collect();
+    assert_eq!(
+        bsl_hits.len(),
+        5,
+        "expected 5 deterministic platform string-call hits (excluding arbitrary string): {refs}"
+    );
+
+    let _ = client.cancel().await;
+}

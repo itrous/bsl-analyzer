@@ -16,7 +16,9 @@ pub use hir_ty::infer::platform_call_effects;
 pub use hir_ty::infer::{
     replacement_applicability, CandidateCallBinding, ReplacementApplicability,
 };
-pub use hir_ty::metadata_path::MissingMetadata;
+pub use hir_ty::metadata_path::{
+    parse_metadata_path_refs, MetadataPathFunction, MissingMetadata, StringMetadataRef,
+};
 pub use hir_ty::method_declarations::{
     method_declaration_conflicts, InterceptionDeclarationConflict, MethodDeclarationConflict,
     MethodDeclarationConflicts,

@@ -3111,10 +3111,16 @@ impl McpServer {
     /// `ambiguous` (several declarations answer to that name — the answer's
     /// `resolution_hint` names the axis that separates THESE ones: a root, a qualified
     /// `symbol`, or a `root_id`+`path` pair with the text of a line), `not_found` (nothing matched exactly), `unsupported_symbol` (the
-    /// name resolves to something no reference walk enumerates — a metadata object, a
-    /// platform member, a module as a whole), `anchor_stale` (the quoted line does not
+    /// name resolves to something no reference walk enumerates — a
+    /// platform member or a module as a whole), `anchor_stale` (the quoted line does not
     /// describe that file any more — `anchor_stale.reason` says how, and the freshness
-    /// envelope says which revision you diverged from). Narrow a large answer with `area_root_id`,
+    /// envelope says which revision you diverged from). For metadata objects and their
+    /// members, the walk covers BSL code, SDBL queries, XML declarations/references, and
+    /// deterministic platform string calls (`Тип`/`Type`, `Новый ОписаниеТипов`/`New TypeDescription`,
+    /// `ПредопределенноеЗначение`/`PredefinedValue`, `ОткрытьФорму`/`OpenForm`,
+    /// `ПолучитьФорму`/`GetForm`, `ПерейтиПоНавигационнойСсылке`/`GotoURL`); arbitrary
+    /// string literals (such as `Правило.ИмяОбъекта = "РегистрСведений.Цены"`) are not
+    /// scanned — use `search` for free-form string occurrences. Narrow a large answer with `area_root_id`,
     /// `area_path_prefix` or `kinds` and walk the per-file `files` histogram; there is no
     /// cursor. Not for the caller graph of a method (use `graph` with its `graph_id`) or for
     /// finding code by meaning (use `search`). Reads the resident host; while it builds it
