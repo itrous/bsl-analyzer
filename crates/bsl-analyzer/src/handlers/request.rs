@@ -727,9 +727,23 @@ pub fn handle_call_hierarchy_outgoing(
         return Ok(None);
     }
 
-    let item_is_open = ctx.mem_docs.get(&item.uri).is_some();
     let anchor_text = ctx.analysis.file_text_arc(file_id);
-    let anchor_line_index = LineIndex::new(anchor_text.as_ref());
+    let open_anchor_doc = ctx.mem_docs.get(&item.uri);
+    if let Some(doc) = open_anchor_doc {
+        if doc.text() != anchor_text.as_ref() {
+            anyhow::bail!(
+                "open document {} does not match analyzed text for file {}",
+                item.uri,
+                file_id.0
+            );
+        }
+    }
+    let owned_anchor_line_index = open_anchor_doc.is_none().then(|| LineIndex::new(&anchor_text));
+    let anchor_line_index = match (&owned_anchor_line_index, open_anchor_doc) {
+        (Some(index), _) => index,
+        (None, Some(doc)) => doc.line_index(),
+        (None, None) => unreachable!("an index is built exactly when the anchor URI is closed"),
+    };
     let mut converter = if is_open {
         ReferenceLocationConverter::new(ctx, file_id, anchor_uri, &text)
     } else {
@@ -744,16 +758,16 @@ pub fn handle_call_hierarchy_outgoing(
             .ranges
             .into_iter()
             .map(|range| {
-                if item_is_open {
+                if open_anchor_doc.is_some() {
                     crate::lsp::range_with_encoding(
-                        &anchor_line_index,
+                        anchor_line_index,
                         anchor_text.as_ref(),
                         range,
                         ctx.position_encoding,
                     )
                 } else {
                     crate::lsp::disk_range_with_encoding(
-                        &anchor_line_index,
+                        anchor_line_index,
                         anchor_text.as_ref(),
                         range,
                         ctx.position_encoding,
@@ -3870,6 +3884,76 @@ mod tests {
         assert_eq!(
             calls[0].from_ranges[0].start,
             Position::new(0, (updated.rfind("Baz").unwrap() - 3) as u32),
+        );
+    }
+
+    #[test]
+    fn call_hierarchy_outgoing_rejects_stale_open_anchor_buffer() {
+        let (sender, _receiver) = crossbeam_channel::unbounded();
+        let mut state = GlobalState::new(sender);
+        state.init_empty_source_root();
+        state.vfs_done = true;
+        let temp = stdx::test_temp::tempdir().unwrap();
+        std::fs::write(temp.path().join("Configuration.xml"), "<Configuration/>").unwrap();
+
+        let callee_xml_path = temp.path().join("CommonModules/ПервыйОбщийМодуль.xml");
+        std::fs::create_dir_all(callee_xml_path.parent().unwrap()).unwrap();
+        let callee_xml = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../bsl-metadata/fixtures/designer/CommonModules/ПервыйОбщийМодуль.xml"
+        ));
+        std::fs::write(&callee_xml_path, callee_xml).unwrap();
+
+        let callee_path = temp.path().join("CommonModules/ПервыйОбщийМодуль/Ext/Module.bsl");
+        std::fs::create_dir_all(callee_path.parent().unwrap()).unwrap();
+        let callee_source = "Процедура Помощник() Экспорт\nКонецПроцедуры\n";
+        std::fs::write(&callee_path, callee_source).unwrap();
+        let callee_uri = lsp_types::Url::from_file_path(&callee_path).unwrap();
+        open_source(&mut state, &callee_uri, callee_source);
+
+        let caller_path = temp.path().join("CommonModules/Источник/Ext/Module.bsl");
+        std::fs::create_dir_all(caller_path.parent().unwrap()).unwrap();
+        let disk_source = "Процедура Foo()\n    // comment\n\n    ПервыйОбщийМодуль.Помощник();\nКонецПроцедуры\n";
+        std::fs::write(&caller_path, disk_source).unwrap();
+        let caller_uri = lsp_types::Url::from_file_path(&caller_path).unwrap();
+        let open_source_short = "Процедура Foo()\nКонецПроцедуры\n";
+        open_source(&mut state, &caller_uri, open_source_short);
+
+        state
+            .analysis_host
+            .raw_database_mut()
+            .set_all_config_paths(vec![(None, temp.path().to_path_buf())], None);
+        state.bootstrap_metadata_substrate();
+
+        let prepared = call_hierarchy_item_at(&state, &caller_uri, Position::new(0, 10));
+
+        // Open and close an alias so standalone analysis reverts to disk text while
+        // `caller_uri` remains in `MemDocs` with its shorter open buffer.
+        let alias =
+            lsp_types::Url::parse(&caller_uri.as_str().replace("Module.bsl", "%4Dodule.bsl"))
+                .unwrap();
+        open_source(&mut state, &alias, disk_source);
+        crate::handlers::notification::handle_did_close(
+            &mut state,
+            lsp_types::DidCloseTextDocumentParams {
+                text_document: TextDocumentIdentifier { uri: alias },
+            },
+        )
+        .unwrap();
+        state.process_changes(false);
+
+        let err = handle_call_hierarchy_outgoing(
+            &latency_ctx(&state),
+            CallHierarchyOutgoingCallsParams {
+                item: prepared,
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+            },
+        )
+        .expect_err("stale open anchor buffer must refuse cross-module outgoing from_ranges");
+        assert!(
+            err.to_string().contains("does not match analyzed text"),
+            "unexpected error: {err:#}"
         );
     }
 
