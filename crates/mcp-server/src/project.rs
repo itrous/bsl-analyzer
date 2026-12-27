@@ -170,8 +170,10 @@ pub fn workspace_roots(
         project.semantic_base_path(),
         &extensions,
     );
-    let fresh =
-        roots.with_excluded(excluded.to_vec()).with_user_excluded(project.source_exclusions());
+    let fresh = roots
+        .with_extension_names(project.extension_paths())
+        .with_excluded(excluded.to_vec())
+        .with_user_excluded(project.source_exclusions());
     let served = SERVED_ROOTS.read().unwrap_or_else(PoisonError::into_inner);
     let roots = match served.get(fresh.workspace_canonical()) {
         Some(served) => served.inheriting_root_ids(&fresh),

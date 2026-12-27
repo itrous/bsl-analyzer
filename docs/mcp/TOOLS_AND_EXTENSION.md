@@ -90,19 +90,20 @@
 `parent_byte_start`, `parent_byte_end`, `part_index`, `part_count`. Байтовые диапазоны
 относятся к полному исходному файлу, начинаются с нуля и не включают конец;
 номер части начинается с единицы. Части одного метода остаются отдельными hits.
-Без token policy `source_span` отсутствует. Версия `9` описывает эту форму code hit;
+Без token policy `source_span` отсутствует. Версия `10` описывает эту форму code hit;
 веса и порядок fusion не меняются.
 
-`search` публикует tool-wide `outputSchema` версии `10` в workspace, `7` в reference и `7` в lite (lite-проекция без `search_code`, `status.profile` только `lite`): `search_code` (включая `not_ready`) — версии `9`,
+`search` публикует tool-wide `outputSchema` версии `11` в workspace, `7` в reference и `7` в lite (lite-проекция без `search_code`, `status.profile` только `lite`): `search_code` (включая `not_ready`) — версии `10`,
 `find_docs` и `search_docs` (включая `not_ready`) — версии `6`; варианты различаются по
 `action` и `schema_version`. Номера действий независимы: `search_code` ранее получил версию `5` из-за
-`freshness.drift_watch`, а версию `9` — из-за `freshness.build`. Контракт `3.0` добавил indexing и повысил версии
+`freshness.drift_watch`, версию `9` — из-за `freshness.build`, а версию `10` — из-за
+`snippet_truncated`. Контракт `3.0` добавил indexing и повысил версии
 `search_code` до `6`, справочных действий до `5`; контракт `3.1` добавляет необязательную
 диагностику `semantic_failure` и повышает их до `7` и `6`;
 `list_platform` имеет версию `1`; `status` обоих профилей имеет версию `4` и форму
 `{action:"status",schema_version:"4",profile,state,indexing}` с необязательными
 `semantic_failure` и `embedding_profile`; профиль содержит `wire_model`, `storage_identity`
-и `dimension`. `state` — `ready|loading|busy|failed`. Машинный контракт имеет версию `3.11` (`3.11` добавляет CLI-флаг `analyze --only-externals`, `3.10` — `analyze --target`); профиль `lite` (с `3.8`) добавляет `bsl-analyzer://platform-help` с провенансом активной справки и не строит проектный кеш/граф/индекс кода. `metadata` live object возвращает `schema_version="2"`
+и `dimension`. `state` — `ready|loading|busy|failed`. Машинный контракт имеет версию `3.12` (`3.12` добавляет поле `snippet_truncated` в находку `search_code`, `3.11` — CLI-флаг `analyze --only-externals`, `3.10` — `analyze --target`); профиль `lite` (с `3.8`) добавляет `bsl-analyzer://platform-help` с провенансом активной справки и не строит проектный кеш/граф/индекс кода. `metadata` live object возвращает `schema_version="2"`
 с `completeness` и `truncated`; live `tree` и `object` учитывают общий `max_output_tokens`.
 Оба live-ответа дополнительно возвращают `query_schema_readiness="not_checked"`
 в конверте версии `2`, включая ответы с усечением. Полнота карточки описывает
@@ -549,6 +550,10 @@ XML вместе с разрешением исходной цели. Один �
 - `search` удаляет целые находки с хвоста, обновляет `shown`, `budget_exhausted`
   и причину `output_budget` в `freshness`. Если исходный текст не помещается,
   он заменяется компактным JSON-зеркалом без потери обязательных полей.
+  Если у `search_code` находок поместится больше, когда длинные строки в `snippet`
+  укорочены, ответ приходит с укороченными: строка длиннее 200 символов показывается окном
+  вокруг совпадения с запросом, а если его в ней нет — с головы. У такой находки стоит
+  `snippet_truncated: true`. Иначе строки остаются целыми.
   `hits: []` при `total > 0` означает усечение, а не отсутствие совпадений.
   Для `search_code`, `find_docs`, `search_docs` размер B — UTF-8 байты всех текстовых
   блоков плюс байты компактного `structuredContent`, без протокольного framing;
@@ -974,7 +979,7 @@ baseline, а причина стоит в `degraded`.
 `structuredContent`. Машинный потребитель читает поля, а не разбирает колонки:
 
 ```json tool=search
-{"action":"search_code","schema_version":"9",
+{"action":"search_code","schema_version":"10",
  "hits":[{"rank":1,"modality":"L","root_id":"","path":"CommonModules/Утилиты/Ext/Module.bsl",
           "line_start":181,"line_end":201,"symbol":"ПроверитьИНН","kind":"procedure",
           "graph_id":"method/common/Утилиты/ПроверитьИНН",
@@ -1023,7 +1028,10 @@ baseline, а причина стоит в `degraded`.
 - **`total`** — длина ранжированного списка до усечения бюджетом, уже ограниченная `limit`
   запроса. Это не число совпадений по конфигурации.
 - **`snippet`** — ровно те строки, что показаны в тексте (после редактирования секретов),
-  плюс `snippet_truncated_lines` со счётчиком отброшенных. За полным телом метода нужно идти
+  плюс `snippet_truncated_lines` со счётчиком отброшенных. `snippet_truncated: true` (только
+  `search_code`) — хотя бы одна из показанных строк обрезана, чтобы находка поместилась в
+  бюджет; на месте среза стоит `…`, но судить следует по полю: такой знак бывает и в самом
+  коде. Появление этого поля подняло версию `search_code` до `10`. За полным телом метода нужно идти
   в `graph action=source` или читать файл.
 - **`degraded`** (только `search_code`) — модальность, которая не отработала: семантика
   выключена, индекс ещё строится. Поле выставляется и при пустом списке: «ничего не нашлось»
@@ -1122,7 +1130,7 @@ overlay; состояние другого владельца не сбрасы�
 этот отказ не меняет состояние уже построенного индекса:
 
 ```json tool=search
-{"action":"search_code","schema_version":"9","hits":[],"shown":0,"total":0,
+{"action":"search_code","schema_version":"10","hits":[],"shown":0,"total":0,
  "degraded":"semantic skipped: embedding failed",
  "indexing":{"schema_version":"1","targets":[
   {"kind":"lexical","state":"ready","phase":null,"progress":null,"pass_id":null,"reason_code":null},
@@ -1589,9 +1597,9 @@ connection URL и учётные данные не записывают.
 
 ### Структурированный прогресс индексации
 
-Machine contract `3.8` публикуется через `bsl-analyzer contract` и ресурс
+Machine contract `3.12` публикуется через `bsl-analyzer contract` и ресурс
 `bsl-analyzer://contract`; схемы доступны в `tools/list`. Версии: search hits/not-ready
-`9` для `search_code` и `6` для docs-действий, search status `4`, graph schema
+`10` для `search_code` и `6` для docs-действий, search status `4`, graph schema
 descriptor `37`, indexing `1`;
 `list_platform` остаётся `1`. У legacy graph status/loading нет нового корневого
 `schema_version`.
@@ -1633,7 +1641,7 @@ descriptor `37`, indexing `1`;
 используют тот же sample; counter equality сама по себе не доказывает ready.
 
 ```json tool=search
-{"action":"search_code","schema_version":"9","status":"not_ready",
+{"action":"search_code","schema_version":"10","status":"not_ready",
  "detail":"semantic indexing","retry_after_ms":1500,
  "progress":{"active":true,"chunks":{"done":12,"total":48},"batches":{"done":1,"total":4},"pct":25},
  "indexing":{"schema_version":"1","targets":[

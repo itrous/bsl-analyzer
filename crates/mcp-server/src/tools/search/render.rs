@@ -41,29 +41,63 @@ pub(super) fn graph_id_for_hit(
         return None;
     }
     if Path::new(&hit.file_path).is_absolute() {
-        return ide::method_graph_id(&hit.file_path, symbol, graph_root);
-    }
-    // Anchoring is possible only when the hit's own root is registered here. It need not be:
-    // a hit read from a shared baseline carries the identifier the PUBLISHER's table gave it,
-    // and that checkout may declare extensions this reader does not. Then the answer is the
-    // rootless one below — a module-keyed id, never a path-keyed one — because a path built
-    // from someone else's root is a wrong file dressed as a right one.
-    //
-    // The root's WALKED spelling anchors it, not its declared one. Both halves of an id are
-    // facts about the generation that registered this table, and the declared spelling is the
-    // one that can still move under a link afterwards.
-    let key = bsl_search::FileKey::new(&hit.root_id, &hit.file_path);
-    let anchored = roots.and_then(|roots| roots.resolve_walked(&key));
-    match anchored {
-        Some(abs) => {
-            ide::method_graph_id(&abs.to_string_lossy(), symbol, graph_root).or_else(|| {
-                let rel = roots.and_then(|r| r.declared_rel_from_workspace(&key))?;
-                ide::method_graph_id(&rel, symbol, None)
-            })
+        match roots {
+            Some(roots) => {
+                if !roots.contains_id(&hit.root_id) {
+                    return None;
+                }
+                let ext = roots
+                    .extension_name_for_path(Path::new(&hit.file_path))
+                    .or_else(|| roots.extension_name_for_root_id(&hit.root_id));
+                return ide::method_graph_id_in_extension(&hit.file_path, symbol, graph_root, ext);
+            }
+            None => {
+                // Without a root table an absolute path can only keep an unambiguous file-keyed
+                // ID (`method/file/...`), never an unqualified base module ID that might belong
+                // to an extension or nested extension root.
+                return ide::method_graph_id_in_extension(&hit.file_path, symbol, graph_root, None)
+                    .filter(|id| id.starts_with("method/file/"));
+            }
         }
-        None => ide::method_graph_id(&hit.file_path, symbol, None)
-            .filter(|id| !id.starts_with("method/file/")),
     }
+    let key = bsl_search::FileKey::new(&hit.root_id, &hit.file_path);
+    match roots {
+        Some(roots) => {
+            // A hit whose root is absent from this workspace's root table (e.g. an extension
+            // only present in a shared baseline's publisher checkout) cannot safely be assigned
+            // a base module ID: extension IDs carry `ext/<Ext>/`, so falling back to an
+            // unqualified `method/common/...` would misdirect to the base configuration.
+            let abs = roots.resolve_walked(&key)?;
+            let ext = roots.extension_name_for_key(&key);
+            ide::method_graph_id_in_extension(&abs.to_string_lossy(), symbol, graph_root, ext)
+                .or_else(|| {
+                    let rel = roots.declared_rel_from_workspace(&key)?;
+                    ide::method_graph_id_in_extension(&rel, symbol, None, ext)
+                })
+        }
+        None => {
+            // Without a root table we can only mint a rootless module-keyed ID for direct
+            // top-level base configuration paths (no nested subdirectory prefix such as
+            // `ext/<Ext>/CommonModules/...`, which could belong to a nested extension).
+            if hit.root_id != bsl_search::CONFIGURATION_ROOT_ID
+                || !is_direct_base_module_path(&hit.file_path)
+            {
+                return None;
+            }
+            ide::method_graph_id_in_extension(&hit.file_path, symbol, None, None)
+                .filter(|id| !id.starts_with("method/file/"))
+        }
+    }
+}
+
+/// True when `rel` starts directly at a 1C collection folder (no leading subdirectory prefix
+/// that could hide a nested extension under `CONFIGURATION_ROOT_ID`).
+fn is_direct_base_module_path(rel: &str) -> bool {
+    let segs: Vec<&str> = rel.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
+    if segs.len() < 3 {
+        return false;
+    }
+    ide::method_id_for_path(&segs[1..].join("/"), "M").is_none()
 }
 
 /// The name the source declares, for a hit that may be one part of a long method. The embedder's
@@ -1397,7 +1431,7 @@ mod tests {
         let code = no_hits_response(None, Envelope::Yes, "search_code", None);
         let body = code.structured_content.unwrap();
         assert!(body["freshness"].get("drift_watch").is_none());
-        assert_eq!(body["schema_version"], "9");
+        assert_eq!(body["schema_version"], "10");
     }
 
     #[test]
@@ -1538,8 +1572,55 @@ mod tests {
         );
         assert_eq!(
             graph_id_for_hit(&module, Some(&roots), Some(&graph_root)),
-            Some("method/common/Утилиты/ПроверитьИНН".to_owned()),
-            "the module-keyed id still resolves: it never depended on a root",
+            None,
+            "unregistered extension root must not fall back to a base module-keyed id",
+        );
+
+        // An extension nested inside the configuration root shares CONFIGURATION_ROOT_ID in
+        // WorkspaceRoots, yet must still mint its extension-qualified graph_id.
+        let nested_roots = bsl_search::WorkspaceRoots::build(
+            Path::new("/repo"),
+            Path::new("/repo/src/cf"),
+            &[std::path::PathBuf::from("/repo/src/cf/ext/Расш")],
+        )
+        .0
+        .with_extension_names(&[(
+            "Расш".to_owned(),
+            std::path::PathBuf::from("/repo/src/cf/ext/Расш"),
+        )]);
+        let nested_hit =
+            code_hit("ext/Расш/CommonModules/Утилиты/Ext/Module.bsl", "ПроверитьИНН", "procedure");
+        assert_eq!(
+            graph_id_for_hit(&nested_hit, Some(&nested_roots), Some(&graph_root)),
+            Some("method/ext/Расш/common/Утилиты/ПроверитьИНН".to_owned()),
+        );
+        assert_eq!(
+            graph_id_for_hit(&nested_hit, None, None),
+            None,
+            "nested extension path under CONFIGURATION_ROOT_ID must not mint base id without roots",
+        );
+        let mut abs_foreign =
+            code_hit("/foreign/CommonModules/Утилиты/Ext/Module.bsl", "ПроверитьИНН", "procedure");
+        abs_foreign.root_id = "ext-неизвестное".to_owned();
+        assert_eq!(
+            graph_id_for_hit(&abs_foreign, Some(&roots), Some(&graph_root)),
+            None,
+            "absolute hit from unregistered root must not mint base module-keyed id",
+        );
+        assert_eq!(
+            graph_id_for_hit(&abs_foreign, None, None),
+            None,
+            "absolute hit from extension without root table must not mint base module-keyed id",
+        );
+        let abs_nested = code_hit(
+            "/repo/src/cf/ext/Расш/CommonModules/Утилиты/Ext/Module.bsl",
+            "ПроверитьИНН",
+            "procedure",
+        );
+        assert_eq!(
+            graph_id_for_hit(&abs_nested, None, Some(&graph_root)),
+            None,
+            "absolute nested-extension hit without root table must not mint base module-keyed id",
         );
     }
 
@@ -1565,9 +1646,11 @@ mod tests {
             "procedure",
         );
         absolute.root_id = "ext-a".to_owned();
-        let mut relative =
+        let mut relative_ext =
             code_hit("CommonModules/Утилиты/Ext/Module.bsl", "ПроверитьИНН", "procedure");
-        relative.root_id = "ext-a".to_owned();
+        relative_ext.root_id = "ext-a".to_owned();
+        let relative_base =
+            code_hit("CommonModules/Утилиты/Ext/Module.bsl", "ПроверитьИНН", "procedure");
 
         assert_eq!(
             graph_id_for_hit(&absolute, None, Some(&graph_root)),
@@ -1578,9 +1661,14 @@ mod tests {
             "an absolute hit path names its own file and keeps its file-keyed id",
         );
         assert_eq!(
-            graph_id_for_hit(&relative, None, Some(&graph_root)),
+            graph_id_for_hit(&relative_base, None, Some(&graph_root)),
             Some("method/common/Утилиты/ПроверитьИНН".to_owned()),
-            "and a relative one still gets the module-keyed id, with no path guessed",
+            "a base configuration relative hit still gets the module-keyed id",
+        );
+        assert_eq!(
+            graph_id_for_hit(&relative_ext, None, Some(&graph_root)),
+            None,
+            "an extension hit without a root table cannot know its ext/<Ext>/ qualifier",
         );
     }
 

@@ -4885,4 +4885,78 @@ mod condition_index_coverage {
 
         assert_eq!(project(&graph), project(&full));
     }
+
+    #[test]
+    fn inline_table_chain_ignores_characteristic_value_and_resolves_single_defined_type() {
+        let mut config = bsl_metadata::Configuration::new("TestConfig");
+
+        let mut props = bsl_metadata::MetadataObject::new(
+            bsl_metadata::MdoType::ChartOfCharacteristicTypes,
+            "Props",
+        );
+        props.add_attribute(bsl_metadata::Attribute {
+            name: "Caption".into(),
+            name_en: None,
+            attr_type: bsl_metadata::AttributeType::String { length: Some(0) },
+        });
+        config.add_metadata_object(props);
+
+        let mut partners =
+            bsl_metadata::MetadataObject::new(bsl_metadata::MdoType::Catalog, "Partners");
+        partners.add_attribute(bsl_metadata::Attribute {
+            name: "Flag".into(),
+            name_en: None,
+            attr_type: bsl_metadata::AttributeType::Boolean,
+        });
+        config.add_metadata_object(partners);
+
+        config.add_defined_type(
+            bsl_metadata::DefinedType::builder()
+                .uuid(Default::default())
+                .name("PartnerRef")
+                .underlying_type(bsl_metadata::AttributeType::Ref {
+                    mdo_type: bsl_metadata::MdoType::Catalog,
+                    name: "Partners".into(),
+                })
+                .build(),
+        );
+
+        let mut bills = bsl_metadata::MetadataObject::new(bsl_metadata::MdoType::Document, "Bills");
+        let mut rows = bsl_metadata::TabularSection::new(Default::default(), "Rows");
+        rows.set_attributes(vec![
+            bsl_metadata::TabularSectionAttribute::new(
+                Default::default(),
+                "Prop",
+                bsl_metadata::AttributeType::CharacteristicValue { name: "Props".into() },
+            ),
+            bsl_metadata::TabularSectionAttribute::new(
+                Default::default(),
+                "Partner",
+                bsl_metadata::AttributeType::DefinedType { name: "PartnerRef".into() },
+            ),
+        ]);
+        bills.add_tabular_section(rows);
+        config.add_metadata_object(bills);
+
+        let config = std::sync::Arc::new(config);
+
+        let char_query = "SELECT B.Rows.(CASE WHEN Prop.Caption = &P THEN 1 ELSE 0 END AS Flag) \
+                          FROM Document.Bills AS B";
+        let char_pkg = lower_sdbl_to_hir(&parser::parse_sdbl(char_query), Some(config.clone()));
+        assert!(
+            !char_pkg
+                .all_diagnostics()
+                .any(|d| matches!(d, SdblDiagnostic::UnlimitedStringUsage { .. })),
+            "CharacteristicValue hop must not read attributes from ChartOfCharacteristicTypes"
+        );
+
+        let def_query = "SELECT B.Rows.(Partner.Flag) FROM Document.Bills AS B";
+        let def_pkg = lower_sdbl_to_hir(&parser::parse_sdbl(def_query), Some(config));
+        let crate::ExprHir::InlineTable { fields, .. } =
+            &def_pkg.queries()[0].hir.select.fields[0].expr
+        else {
+            panic!("expected InlineTable");
+        };
+        assert_eq!(fields[0].ty, crate::SdblType::Boolean);
+    }
 }

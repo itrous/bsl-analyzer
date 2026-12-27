@@ -5088,7 +5088,7 @@ impl SearchEngine {
                             &kind,
                             source,
                         ),
-                        None => provider.try_graph_context(&key.path, &symbol_name, &kind),
+                        None => provider.try_graph_context_for_key(&key, &symbol_name, &kind),
                     };
                     match rendered {
                         Ok(rendered) => {

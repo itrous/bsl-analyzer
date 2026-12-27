@@ -30,8 +30,9 @@ pub mod path_scope;
 pub mod source_set;
 pub mod workspace_walk;
 pub use extension_topology::{
-    ExtensionNode, ExtensionNodeSpec, ExtensionTopology, ExternalObjectKind, NodeId, NodeKind,
-    TopologyError, TopologyFingerprint, TOPOLOGY_FORMAT_VERSION,
+    extension_graph_qualifiers, ExtensionNode, ExtensionNodeSpec, ExtensionTopology,
+    ExternalObjectKind, NodeId, NodeKind, TopologyError, TopologyFingerprint,
+    TOPOLOGY_FORMAT_VERSION,
 };
 pub use file_role::{
     file_role, is_bsl_source_path, is_common_module_body_path, is_metadata_path,

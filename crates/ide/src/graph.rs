@@ -20,11 +20,13 @@ use stdx::case::CaseExt;
 use bsl_metadata::MdoType;
 
 mod completeness;
+mod id;
+
 use code_chunk::{base_chunk_name, ChunkKind, Chunker};
 use hir::call_graph::{EdgeKind, MethodDispatch};
 use hir::graph_index::{
-    display_scope, encode_scope, form_qualified_prefix, form_scope, mdo_qualified_name,
-    project_batch_call_edges_with_query_refs, project_batch_form_edges,
+    display_scope, encode_qualified_scope, encode_scope, form_qualified_prefix, form_scope,
+    mdo_qualified_name, project_batch_call_edges_with_query_refs, project_batch_form_edges,
     project_collected_batch_query_edges, project_form_binding_edges,
     project_workspace_catalog_edges, project_workspace_register_records_edges,
     project_workspace_role_edges, project_workspace_scheduled_job_edges_with_unresolved,
@@ -37,6 +39,7 @@ use hir::{
     module_key_for_path, ConfigsDatabase, DefDatabase, GraphNode, MethodId, ModuleId, ModuleIndex,
     ModuleKey, Semantics, WorkspaceCallEdge, WorkspaceCallGraph,
 };
+pub use id::{classify_graph_id, GraphIdKind};
 use ide_db::base_db::{RootQueryDb, SourceDatabase, SourceRoot, SourceRootId};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
@@ -1746,7 +1749,12 @@ pub fn reproject_metadata_owners<DB: ConfigsDatabase + Clone + Send>(
     projected.extend(project_workspace_role_edges(db, representative, &mut state));
     projected.extend(project_workspace_register_records_edges(db, representative, &mut state));
 
-    let empty_index = GraphIndex::new();
+    let mut empty_index = GraphIndex::new();
+    for &file_id in paths.keys() {
+        if let Some(ext) = db.file_extension_name(file_id) {
+            empty_index.set_file_extension(file_id, ext);
+        }
+    }
     let strip_root = workspace_root.map(StripRoot::resolve);
     let encoder = GraphRowEncoder::new(
         &empty_index,
@@ -1934,7 +1942,8 @@ impl<'a> GraphCtx<'a> {
         let method_name = self.method_name(method);
         let path = self.path_for(method.module.file_id);
         if let Some(key) = path.as_deref().and_then(module_key_for_path) {
-            let scope = encode_scope(&key);
+            let ext = self.db.file_extension_name(method.module.file_id);
+            let scope = encode_qualified_scope(&key, ext.as_deref());
             (format!("method/{scope}/{method_name}"), true)
         } else if let Some(rel) = path.as_deref().and_then(|p| self.rel_path(p)) {
             (format!("method/file/{rel}::{method_name}"), true)
@@ -1947,12 +1956,27 @@ impl<'a> GraphCtx<'a> {
     fn encode_module(&self, module: ModuleId) -> (String, bool) {
         let path = self.path_for(module.file_id);
         if let Some(key) = path.as_deref().and_then(module_key_for_path) {
-            (format!("module/{}", encode_scope(&key)), true)
+            let ext = self.db.file_extension_name(module.file_id);
+            (format!("module/{}", encode_qualified_scope(&key, ext.as_deref())), true)
         } else if let Some(rel) = path.as_deref().and_then(|p| self.rel_path(p)) {
             (format!("module/file/{rel}"), true)
         } else {
             let basename = path.as_deref().and_then(basename).unwrap_or("?");
             (format!("module/file/{basename}"), false)
+        }
+    }
+
+    fn resolve_module_in_root(&self, scope: &ModuleKey, extension: Option<&str>) -> Option<FileId> {
+        let candidates = self.index.resolve_module_key_candidates(scope);
+        match extension {
+            Some(ext) => candidates.iter().copied().find(|&fid| {
+                self.db
+                    .file_extension_name(fid)
+                    .is_some_and(|found| stdx::case::eq_ignore_case(&found, ext))
+            }),
+            None => {
+                candidates.iter().copied().find(|&fid| self.db.file_extension_name(fid).is_none())
+            }
         }
     }
 
@@ -1969,12 +1993,16 @@ impl<'a> GraphCtx<'a> {
                 let file_id = self.resolve_rel_path(&rel).ok_or_else(not_found)?;
                 Ok(GraphNode::ModuleCode(ModuleId::new(file_id)))
             }
-            GraphIdKind::Method { scope, name } => {
-                let file_id = self.index.resolve_module_key(&scope).ok_or_else(not_found)?;
+            GraphIdKind::Method { extension, scope, name } => {
+                let file_id = self
+                    .resolve_module_in_root(&scope, extension.as_deref())
+                    .ok_or_else(not_found)?;
                 self.resolve_method_in(file_id, &name, id)
             }
-            GraphIdKind::Module { scope } => {
-                let file_id = self.index.resolve_module_key(&scope).ok_or_else(not_found)?;
+            GraphIdKind::Module { extension, scope } => {
+                let file_id = self
+                    .resolve_module_in_root(&scope, extension.as_deref())
+                    .ok_or_else(not_found)?;
                 Ok(GraphNode::ModuleCode(ModuleId::new(file_id)))
             }
             GraphIdKind::Mdo { mdo_type, object } => self.find_mdo_node(mdo_type, &object, id),
@@ -2920,8 +2948,18 @@ impl StripRoot {
 /// verified to resolve, but it round-trips through [`Analysis::graph_node`] when
 /// the method exists. Used to bridge code-search hits into the graph.
 pub fn method_id_for_path(path: &str, method_name: &str) -> Option<String> {
+    method_id_for_path_in_extension(path, method_name, None)
+}
+
+/// Extension-aware variant of [`method_id_for_path`]: emits `method/ext/<Ext>/<scope>/<name>`
+/// for extension modules and `method/<scope>/<name>` for base configuration modules.
+pub fn method_id_for_path_in_extension(
+    path: &str,
+    method_name: &str,
+    extension: Option<&str>,
+) -> Option<String> {
     let key = module_key_for_path(path)?;
-    Some(format!("method/{}/{method_name}", encode_scope(&key)))
+    Some(format!("method/{}/{method_name}", encode_qualified_scope(&key, extension)))
 }
 
 /// Workspace-relative form of `abs` under `root`, matching the id encoder's rel
@@ -2970,8 +3008,19 @@ pub fn method_graph_id(
     method_name: &str,
     workspace_root: Option<&StripRoot>,
 ) -> Option<String> {
+    method_graph_id_in_extension(path, method_name, workspace_root, None)
+}
+
+/// Extension-aware variant of [`method_graph_id`], qualifying module-keyed IDs with
+/// `ext/<Ext>/` when `extension` is `Some(...)`.
+pub fn method_graph_id_in_extension(
+    path: &str,
+    method_name: &str,
+    workspace_root: Option<&StripRoot>,
+    extension: Option<&str>,
+) -> Option<String> {
     if let Some(key) = module_key_for_path(path) {
-        return Some(format!("method/{}/{method_name}", encode_scope(&key)));
+        return Some(format!("method/{}/{method_name}", encode_qualified_scope(&key, extension)));
     }
     let rel = if Path::new(path).is_absolute() {
         workspace_root?.rel(path)?
@@ -3008,7 +3057,8 @@ pub fn graph_id_of_method(
     // under a root other than the configuration's, and asking the wrong root yields no path
     // at all — which would silently drop the id instead of encoding it.
     let path = crate::name_lookup::workspace_path(db, file)?;
-    method_graph_id(&path, method_name, workspace_root)
+    let ext = db.file_extension_name(file);
+    method_graph_id_in_extension(&path, method_name, workspace_root, ext.as_deref())
 }
 
 /// The durable `module/<scope>` id that owns a `method/<scope>/<name>` (or
@@ -3268,213 +3318,6 @@ fn graph_node_kind(node: &GraphNode) -> &'static str {
         GraphNode::FormItem { .. } => "form_item",
         GraphNode::FormAttribute { .. } => "form_attribute",
     }
-}
-
-/// The parsed shape of a durable graph id, independent of any database. Drives
-/// both the in-memory [`Analysis::graph_node`] resolver and the SQLite serving
-/// path, so the id grammar — and its [`GraphError::BadId`] rules — live in one
-/// place. Resolving a kind to an actual node needs the graph; that is the caller's
-/// job.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum GraphIdKind {
-    /// `method/<scope>/<name>` — a method addressed by module scope.
-    Method { scope: ModuleKey, name: String },
-    /// `module/<scope>` — a module body addressed by scope.
-    Module { scope: ModuleKey },
-    /// `method/file/<rel>::<name>` — a method in a non-standard file path.
-    MethodFile { rel: String, name: String },
-    /// `module/file/<rel>` — a module body in a non-standard file path.
-    ModuleFile { rel: String },
-    /// `mdo/<MdoEnglish>/<Object>`.
-    Mdo { mdo_type: MdoType, object: String },
-    /// `attribute/<MdoEnglish>/<Object>/<Attr>`.
-    Attribute { mdo_type: MdoType, object: String, attr: String },
-    /// `form/<MdoEnglish>/<Object>/<Form>` or `form/common/<Form>`.
-    Form { owner: Option<(MdoType, String)>, form_name: String },
-    /// `form_item/<MdoEnglish>/<Object>/<Form>/<Item>` or
-    /// `form_item/common/<Form>/<Item>`.
-    FormItem { owner: Option<(MdoType, String)>, form_name: String, item_name: String },
-    /// `form_attr/<MdoEnglish>/<Object>/<Form>/<Attr>` or
-    /// `form_attr/common/<Form>/<Attr>`.
-    FormAttribute { owner: Option<(MdoType, String)>, form_name: String, attr_name: String },
-    /// `tabular_section/<MdoEnglish>/<Object>/<Section>`.
-    TabularSection { mdo_type: MdoType, object: String, section: String },
-    /// `ts_attr/<MdoEnglish>/<Object>/<Section>/<Attr>`.
-    TabularSectionAttribute { mdo_type: MdoType, object: String, section: String, attr: String },
-}
-
-/// A form's owner: `None` for a common form, `Some((type, object))` for an
-/// object-owned form.
-type FormOwner = Option<(MdoType, String)>;
-
-/// Split a form id's segments (after the `form/`/`form_item/` prefix) into the owner
-/// — `None` for a `common/…` form, `Some((type, object))` otherwise — and the
-/// trailing segments (form name, then item name for a form item).
-fn split_form_owner<'a>(parts: &'a [&'a str]) -> Option<(FormOwner, &'a [&'a str])> {
-    match parts.first().copied()? {
-        "common" => Some((None, &parts[1..])),
-        eng => {
-            let mdo_type = eng.parse().ok()?;
-            let object = (*parts.get(1)?).to_string();
-            Some((Some((mdo_type, object)), &parts[2..]))
-        }
-    }
-}
-
-/// Parse a durable graph id into its [`GraphIdKind`] without touching a database,
-/// returning [`GraphError::BadId`] for a malformed id (unknown prefix, missing
-/// `::<method>`, unknown metadata type, malformed scope).
-pub fn classify_graph_id(id: &str) -> Result<GraphIdKind, GraphError> {
-    let bad = |reason: &str| GraphError::BadId { id: id.to_string(), reason: reason.to_string() };
-
-    if let Some(rest) = id.strip_prefix("method/file/") {
-        let (rel, name) = rest
-            .rsplit_once("::")
-            .ok_or_else(|| bad("path method id must contain '::<method>'"))?;
-        return Ok(GraphIdKind::MethodFile { rel: rel.to_string(), name: name.to_string() });
-    }
-    if let Some(rel) = id.strip_prefix("module/file/") {
-        return Ok(GraphIdKind::ModuleFile { rel: rel.to_string() });
-    }
-    if let Some(rest) = id.strip_prefix("mdo/") {
-        let (mdo_eng, object) =
-            rest.split_once('/').ok_or_else(|| bad("mdo id must be 'mdo/<MdoType>/<Object>'"))?;
-        let mdo_type =
-            mdo_eng.parse().map_err(|_| bad(&format!("unknown metadata type '{mdo_eng}'")))?;
-        return Ok(GraphIdKind::Mdo { mdo_type, object: object.to_string() });
-    }
-    if let Some(rest) = id.strip_prefix("attribute/") {
-        let mut parts = rest.splitn(3, '/');
-        let structure = || bad("attribute id must be 'attribute/<MdoType>/<Object>/<Attr>'");
-        let mdo_eng = parts.next().ok_or_else(structure)?;
-        let object = parts.next().ok_or_else(structure)?;
-        let attr = parts.next().ok_or_else(structure)?;
-        let mdo_type =
-            mdo_eng.parse().map_err(|_| bad(&format!("unknown metadata type '{mdo_eng}'")))?;
-        return Ok(GraphIdKind::Attribute {
-            mdo_type,
-            object: object.to_string(),
-            attr: attr.to_string(),
-        });
-    }
-    // `ts_attr/` before `tabular_section/`: distinct prefixes, but keep the more
-    // specific column id alongside its section id for readability.
-    if let Some(rest) = id.strip_prefix("ts_attr/") {
-        let mut parts = rest.splitn(4, '/');
-        let structure =
-            || bad("ts attribute id must be 'ts_attr/<MdoType>/<Object>/<Section>/<Attr>'");
-        let mdo_eng = parts.next().ok_or_else(structure)?;
-        let object = parts.next().ok_or_else(structure)?;
-        let section = parts.next().ok_or_else(structure)?;
-        let attr = parts.next().ok_or_else(structure)?;
-        let mdo_type =
-            mdo_eng.parse().map_err(|_| bad(&format!("unknown metadata type '{mdo_eng}'")))?;
-        return Ok(GraphIdKind::TabularSectionAttribute {
-            mdo_type,
-            object: object.to_string(),
-            section: section.to_string(),
-            attr: attr.to_string(),
-        });
-    }
-    if let Some(rest) = id.strip_prefix("tabular_section/") {
-        let mut parts = rest.splitn(3, '/');
-        let structure =
-            || bad("tabular section id must be 'tabular_section/<MdoType>/<Object>/<Section>'");
-        let mdo_eng = parts.next().ok_or_else(structure)?;
-        let object = parts.next().ok_or_else(structure)?;
-        let section = parts.next().ok_or_else(structure)?;
-        let mdo_type =
-            mdo_eng.parse().map_err(|_| bad(&format!("unknown metadata type '{mdo_eng}'")))?;
-        return Ok(GraphIdKind::TabularSection {
-            mdo_type,
-            object: object.to_string(),
-            section: section.to_string(),
-        });
-    }
-    if let Some(rest) = id.strip_prefix("form_attr/") {
-        let parts: Vec<&str> = rest.split('/').collect();
-        let structure = || {
-            bad("form attribute id must be 'form_attr/<scope>/<Form>/<Attr>' (scope = <MdoType>/<Object> or 'common')")
-        };
-        let (owner, tail) = split_form_owner(&parts).ok_or_else(structure)?;
-        let [form_name, attr_name] = tail else { return Err(structure()) };
-        return Ok(GraphIdKind::FormAttribute {
-            owner,
-            form_name: form_name.to_string(),
-            attr_name: attr_name.to_string(),
-        });
-    }
-    // `form_item/` must be tested before `form/` (the latter is a prefix of the former).
-    if let Some(rest) = id.strip_prefix("form_item/") {
-        let parts: Vec<&str> = rest.split('/').collect();
-        let structure = || {
-            bad("form item id must be 'form_item/<scope>/<Form>/<Item>' (scope = <MdoType>/<Object> or 'common')")
-        };
-        let (owner, tail) = split_form_owner(&parts).ok_or_else(structure)?;
-        let [form_name, item_name] = tail else { return Err(structure()) };
-        return Ok(GraphIdKind::FormItem {
-            owner,
-            form_name: form_name.to_string(),
-            item_name: item_name.to_string(),
-        });
-    }
-    if let Some(rest) = id.strip_prefix("form/") {
-        let parts: Vec<&str> = rest.split('/').collect();
-        let structure = || {
-            bad("form id must be 'form/<scope>/<Form>' (scope = <MdoType>/<Object> or 'common')")
-        };
-        let (owner, tail) = split_form_owner(&parts).ok_or_else(structure)?;
-        let [form_name] = tail else { return Err(structure()) };
-        return Ok(GraphIdKind::Form { owner, form_name: form_name.to_string() });
-    }
-
-    let parts: Vec<&str> = id.split('/').collect();
-    let (is_method, rest) = match parts.first().copied() {
-        Some("method") => (true, &parts[1..]),
-        Some("module") => (false, &parts[1..]),
-        _ => {
-            return Err(bad(
-                "unknown id prefix; expected one of: method/, module/, mdo/, attribute/, \
-                 ts_attr/, tabular_section/, form/, form_attr/, form_item/",
-            ))
-        }
-    };
-    let (scope, method) = decode_scope(rest, is_method).ok_or_else(|| bad("malformed scope"))?;
-    Ok(match method {
-        Some(name) => GraphIdKind::Method { scope, name },
-        None => GraphIdKind::Module { scope },
-    })
-}
-
-fn decode_scope(rest: &[&str], is_method: bool) -> Option<(ModuleKey, Option<String>)> {
-    // For a method id the trailing segment is the method name; module ids end at
-    // the scope.
-    let (scope, method) = if is_method {
-        let (method, scope) = rest.split_last()?;
-        (scope, Some((*method).to_string()))
-    } else {
-        (rest, None)
-    };
-
-    let key = match scope {
-        ["common", name] => ModuleKey::Common { name: name.to_string() },
-        ["manager", mdo, name] => {
-            ModuleKey::Manager { mdo_type: parse_mdo(mdo)?, name: name.to_string() }
-        }
-        ["object", mdo, name] => {
-            ModuleKey::Object { mdo_type: parse_mdo(mdo)?, name: name.to_string() }
-        }
-        ["recordset", mdo, name] => {
-            ModuleKey::RecordSet { mdo_type: parse_mdo(mdo)?, name: name.to_string() }
-        }
-        _ => return None,
-    };
-    Some((key, method))
-}
-
-fn parse_mdo(s: &str) -> Option<MdoType> {
-    // Bilingual `MdoType: FromStr` accepts the English folder names we encode.
-    s.parse().ok()
 }
 
 /// The full declaration header — from the keyword line through the closing `)` /
@@ -4229,12 +4072,58 @@ mod tests {
         // Well-formed ids of every kind.
         assert!(matches!(
             classify_graph_id("method/common/Сервер/Считать"),
-            Ok(GraphIdKind::Method { name, .. }) if name == "Считать"
+            Ok(GraphIdKind::Method { extension: None, name, .. }) if name == "Считать"
+        ));
+        assert!(matches!(
+            classify_graph_id("method/ext/Расш/common/Сервер/Считать"),
+            Ok(GraphIdKind::Method { extension: Some(ext), name, .. })
+                if ext == "Расш" && name == "Считать"
         ));
         assert!(matches!(
             classify_graph_id("module/common/Сервер"),
-            Ok(GraphIdKind::Module { .. })
+            Ok(GraphIdKind::Module { extension: None, .. })
         ));
+        assert!(matches!(
+            classify_graph_id("module/ext/Расш/common/Сервер"),
+            Ok(GraphIdKind::Module { extension: Some(ext), .. }) if ext == "Расш"
+        ));
+        assert!(classify_graph_id("method/ext//common/Сервер/Считать").is_err());
+        assert_eq!(
+            super::module_id_of_method("method/ext/Расш/common/Сервер/Считать").as_deref(),
+            Some("module/ext/Расш/common/Сервер")
+        );
+        assert_eq!(
+            super::method_graph_id_in_extension(
+                "CommonModules/Сервер/Ext/Module.bsl",
+                "Считать",
+                None,
+                Some("Расш"),
+            )
+            .as_deref(),
+            Some("method/ext/Расш/common/Сервер/Считать")
+        );
+        // Extension names containing `/` percent-encode to a single path segment and round-trip.
+        let slashed = super::method_id_for_path_in_extension(
+            "CommonModules/М/Ext/Module.bsl",
+            "Запуск",
+            Some("Vendor/Fix"),
+        )
+        .unwrap();
+        assert_eq!(slashed, "method/ext/Vendor%2FFix/common/М/Запуск");
+        assert!(matches!(
+            classify_graph_id(&slashed),
+            Ok(GraphIdKind::Method { extension: Some(ext), name, .. })
+                if ext == "Vendor/Fix" && name == "Запуск"
+        ));
+        // Duplicate legacy extension basenames are disambiguated deterministically and avoid
+        // colliding with an explicit extension named `Fix~1` (case-insensitively).
+        let quals = project_model::extension_graph_qualifiers(&[
+            ("Fix".into(), std::path::PathBuf::from("/ws/vendor/B/Fix")),
+            ("Fix".into(), std::path::PathBuf::from("/ws/vendor/A/Fix")),
+            ("fix~1".into(), std::path::PathBuf::from("/ws/vendor/C/Fix~1")),
+            ("Unique".into(), std::path::PathBuf::from("/ws/src/cfe/Unique")),
+        ]);
+        assert_eq!(quals, vec!["Fix~3", "Fix~2", "fix~1", "Unique"]);
         assert!(matches!(
             classify_graph_id("method/file/src/a.bsl::M"),
             Ok(GraphIdKind::MethodFile { rel, name }) if rel == "src/a.bsl" && name == "M"

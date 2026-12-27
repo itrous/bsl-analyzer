@@ -8,7 +8,93 @@ use bsl_metadata::declaration_identity::DeclarationSegment;
 use text_size::TextRange;
 
 impl Scope<'_> {
-    pub(super) fn column_source_tables(&self, column_name: &str) -> Vec<&TableRef> {
+    /// True when the innermost frame is an inline-table scope whose table offers `column_name`.
+    pub(crate) fn inline_table_has_column(&self, column_name: &str) -> bool {
+        let Some(frame) = self.frames.last() else {
+            return false;
+        };
+        if !(frame.opaque && frame.alias_boundary) {
+            return false;
+        }
+        frame.tables.values().any(|table| {
+            table.metadata.as_ref().is_some_and(|resolved| {
+                resolved.fields().iter().any(|field| field.matches_name(column_name))
+            })
+        })
+    }
+
+    /// Resolve the type of an unqualified multi-hop path inside an inline-table frame
+    /// (e.g. `Partner.Caption` inside `З.Rows.(Partner.Caption)`), following only proven
+    /// single-owner hops (stopping with `Unknown` on composite refs and characteristic values).
+    pub(crate) fn resolve_inline_table_chain(&self, parts: &[crate::hir::Name]) -> SdblType {
+        const MAX_DEPTH: usize = 10;
+        let Some(head) = parts.first() else {
+            return SdblType::Unknown;
+        };
+        if parts.len() > MAX_DEPTH {
+            return SdblType::Unknown;
+        }
+        let sources = self.column_source_tables(head.as_str());
+        let [table] = sources.as_slice() else {
+            return SdblType::Unknown;
+        };
+        let Some(metadata) = &table.metadata else {
+            return SdblType::Unknown;
+        };
+        let (mut owner_kind, mut owner_name) = match metadata {
+            ResolvedTable::Metadata { mdo_type, name, .. }
+            | ResolvedTable::Register { mdo_type, name, .. } => (*mdo_type, name.clone()),
+            ResolvedTable::TempTable { .. } => return SdblType::Unknown,
+        };
+        let mut ts_name: Option<String> =
+            if table.parts.len() == 3 && !matches!(metadata, ResolvedTable::Register { .. }) {
+                Some(table.parts[2].to_string())
+            } else {
+                None
+            };
+        let mut owned_fields: Option<Vec<FieldDef>> = None;
+        for (index, part) in parts.iter().enumerate() {
+            let current_fields: &[FieldDef] = owned_fields.as_deref().unwrap_or(metadata.fields());
+            let mut matched = current_fields.iter().filter(|f| f.matches_name(part.as_str()));
+            let Some(field) = matched.next() else {
+                return SdblType::Unknown;
+            };
+            if matched.next().is_some() || field.provisional {
+                return SdblType::Unknown;
+            }
+            if index + 1 == parts.len() {
+                return field.ty.clone();
+            }
+            let hop_ty =
+                self.resolve_member_hop_type(owner_kind, &owner_name, ts_name.as_deref(), field);
+            let next_fields = match hop_ty {
+                SdblType::Ref(reference) => {
+                    owner_kind = reference.mdo_type;
+                    owner_name = reference.name.clone();
+                    ts_name = None;
+                    self.resolve_ref_fields(&reference)
+                }
+                SdblType::TabularSectionRef {
+                    parent_mdo_type,
+                    parent_mdo_name,
+                    ts_name: next_ts,
+                } => {
+                    owner_kind = parent_mdo_type;
+                    owner_name = parent_mdo_name.clone();
+                    ts_name = Some(next_ts.clone());
+                    self.resolve_tabular_section_fields(parent_mdo_type, &parent_mdo_name, &next_ts)
+                }
+                _ => None,
+            };
+            let Some(next_fields) = next_fields else {
+                return SdblType::Unknown;
+            };
+            owned_fields = Some(next_fields);
+        }
+        SdblType::Unknown
+    }
+
+    pub(crate) fn column_source_tables(&self, column_name: &str) -> Vec<&TableRef> {
         for frame in self.frames.iter().rev() {
             if frame.outputs && Self::output_named(frame, column_name).is_some() {
                 return Vec::new();
@@ -41,34 +127,40 @@ impl Scope<'_> {
     ) -> (Vec<MetadataReference>, Vec<MetadataReferenceIssue>) {
         let Some((_, head)) = tokens.first() else { return (Vec::new(), Vec::new()) };
         let qualified = tokens.len() > 1;
-        let column_index = usize::from(qualified);
-        let (column_range, column) = &tokens[column_index];
-        let issue =
-            |reason| (Vec::new(), vec![MetadataReferenceIssue { range: *column_range, reason }]);
-        let table = if qualified {
+        let issue = |range, reason| (Vec::new(), vec![MetadataReferenceIssue { range, reason }]);
+        let (column_index, table) = if qualified {
             if self.has_qualified_head_collision(head) {
-                return issue(MetadataReferenceIssueKind::Ambiguous);
+                return issue(tokens[1].0, MetadataReferenceIssueKind::Ambiguous);
             }
-            let Some(table) = self.find_table(head) else {
-                return issue(MetadataReferenceIssueKind::Unresolved);
-            };
-            table
+            if let Some(table) = self.find_table(head) {
+                (1, table)
+            } else {
+                // Unqualified reference column followed by member hops (e.g. `Товар.Артикул` inside
+                // `З.Состав.(...)` or an unaliased single-table query).
+                let sources = self.column_source_tables(head);
+                match sources.as_slice() {
+                    [table] => (0, *table),
+                    [] => return issue(tokens[1].0, MetadataReferenceIssueKind::Unresolved),
+                    _ => return issue(tokens[0].0, MetadataReferenceIssueKind::Ambiguous),
+                }
+            }
         } else {
-            let sources = self.column_source_tables(column);
+            let sources = self.column_source_tables(head);
             match sources.as_slice() {
-                [table] => *table,
-                [] => return issue(MetadataReferenceIssueKind::OutputAlias),
-                _ => return issue(MetadataReferenceIssueKind::Ambiguous),
+                [table] => (0, *table),
+                [] => return issue(tokens[0].0, MetadataReferenceIssueKind::OutputAlias),
+                _ => return issue(tokens[0].0, MetadataReferenceIssueKind::Ambiguous),
             }
         };
+        let column_range = tokens[column_index].0;
         let Some(metadata) = &table.metadata else {
-            return issue(MetadataReferenceIssueKind::Unresolved);
+            return issue(column_range, MetadataReferenceIssueKind::Unresolved);
         };
         let owner = match metadata {
             ResolvedTable::Metadata { mdo_type, name, .. }
             | ResolvedTable::Register { mdo_type, name, .. } => MdoRef::new(*mdo_type, name),
             ResolvedTable::TempTable { .. } => {
-                return issue(MetadataReferenceIssueKind::Unresolved)
+                return issue(column_range, MetadataReferenceIssueKind::Unresolved)
             }
         };
         let mut prefix = Vec::new();
@@ -343,7 +435,7 @@ impl Scope<'_> {
                     range: *range,
                     reason: MetadataReferenceIssueKind::DerivedField,
                 });
-            } else if !field.is_standard {
+            } else if !field.is_standard || matches!(field.ty, SdblType::TabularSectionRef { .. }) {
                 let kind = if prefix.is_empty() {
                     match source {
                         Some(ResolvedTable::Register { dimensions, resources, .. })

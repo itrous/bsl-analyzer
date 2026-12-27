@@ -12188,7 +12188,7 @@ extensions = [
 
         let unread = build_and_dump(true);
         assert!(
-            !unread.iter().any(|e| e.contains("method/common/Сервер/П")),
+            !unread.iter().any(|e| e.contains("common/Сервер/П")),
             "a body behind an unread one must not answer for it, whatever the batching: {unread:?}"
         );
     }
@@ -12219,25 +12219,38 @@ extensions = [
         build_whole_graph(root, &db, 4, &meta).expect("build");
 
         let conn = rusqlite::Connection::open(&db).unwrap();
-        let dq_before: i64 = conn
+        let dq_base_before: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM dynamic_queries WHERE node_id = 'method/common/Сервер/П'",
                 [],
                 |r| r.get(0),
             )
             .unwrap();
-        let dc_before: i64 = conn
+        let dq_ext_before: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM dynamic_queries WHERE node_id = 'method/ext/Расш/common/Сервер/П'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let dc_base_before: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM dynamic_calls WHERE caller_id = 'method/common/Сервер/П'",
                 [],
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(
-            dq_before, 2,
-            "both base and extension roots must keep their dynamic_queries row"
-        );
-        assert_eq!(dc_before, 2, "both base and extension roots must keep their dynamic_calls row");
+        let dc_ext_before: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM dynamic_calls WHERE caller_id = 'method/ext/Расш/common/Сервер/П'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(dq_base_before, 1, "base root must record its dynamic_queries row");
+        assert_eq!(dq_ext_before, 1, "extension root must record its dynamic_queries row");
+        assert_eq!(dc_base_before, 1, "base root must record its dynamic_calls row");
+        assert_eq!(dc_ext_before, 1, "extension root must record its dynamic_calls row");
         drop(conn);
 
         // Clear only the base root's body while keeping the signature identical.
@@ -12248,22 +12261,38 @@ extensions = [
             .expect("incremental patch");
 
         let conn = rusqlite::Connection::open(&patched).unwrap();
-        let dq_after: i64 = conn
+        let dq_base_after: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM dynamic_queries WHERE node_id = 'method/common/Сервер/П'",
                 [],
                 |r| r.get(0),
             )
             .unwrap();
-        let dc_after: i64 = conn
+        let dq_ext_after: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM dynamic_queries WHERE node_id = 'method/ext/Расш/common/Сервер/П'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let dc_base_after: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM dynamic_calls WHERE caller_id = 'method/common/Сервер/П'",
                 [],
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(dq_after, 1, "extension root's dynamic_queries row must survive base patch");
-        assert_eq!(dc_after, 1, "extension root's dynamic_calls row must survive base patch");
+        let dc_ext_after: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM dynamic_calls WHERE caller_id = 'method/ext/Расш/common/Сервер/П'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(dq_base_after, 0, "cleared base root dynamic_queries row must be removed");
+        assert_eq!(dq_ext_after, 1, "extension root's dynamic_queries row must survive base patch");
+        assert_eq!(dc_base_after, 0, "cleared base root dynamic_calls row must be removed");
+        assert_eq!(dc_ext_after, 1, "extension root's dynamic_calls row must survive base patch");
     }
 
     /// A body crossing the readable↔unread barrier changes how OTHER modules' calls
@@ -12310,7 +12339,7 @@ extensions = [
         build_whole_graph(root, &db_pre, 2, &meta()).expect("pre build");
         let (_, pre_edges, _, _) = dump_data(&db_pre);
         assert!(
-            pre_edges.iter().any(|e| e.contains("method/common/Сервер/П")),
+            pre_edges.iter().any(|e| e.contains("method/ext/Расш/common/Сервер/П")),
             "control: while the base body is readable the call resolves: {pre_edges:?}"
         );
 
@@ -12323,7 +12352,7 @@ extensions = [
         build_whole_graph(root, &db_full, 2, &meta()).expect("full rebuild");
         let (_, full_edges, _, _) = dump_data(&db_full);
         assert!(
-            !full_edges.iter().any(|e| e.contains("method/common/Сервер/П")),
+            !full_edges.iter().any(|e| e.contains("common/Сервер/П")),
             "control: a full rebuild bars the call once the base body is unread: {full_edges:?}"
         );
 
@@ -12390,7 +12419,7 @@ extensions = [
         build_whole_graph(root, &db_pre, 2, &meta()).expect("pre build");
         let (_, pre_edges, _, _) = dump_data(&db_pre);
         assert!(
-            !pre_edges.iter().any(|e| e.contains("method/common/Сервер/П")),
+            !pre_edges.iter().any(|e| e.contains("common/Сервер/П")),
             "control: the barrier holds while the base body is unread: {pre_edges:?}"
         );
 
@@ -12400,7 +12429,7 @@ extensions = [
         build_whole_graph(root, &db_full, 2, &meta()).expect("full rebuild");
         let (_, full_edges, _, _) = dump_data(&db_full);
         assert!(
-            full_edges.iter().any(|e| e.contains("method/common/Сервер/П")),
+            full_edges.iter().any(|e| e.contains("method/ext/Расш/common/Сервер/П")),
             "control: a full rebuild resolves the call once the barrier lifts: {full_edges:?}"
         );
 

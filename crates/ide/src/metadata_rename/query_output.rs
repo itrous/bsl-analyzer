@@ -91,78 +91,17 @@ fn visit_query(
                 policy.incomplete.push(table.range);
             }
         }
-        if defines_output_names {
-            // An unaliased expression whose implicit output token is the renamed object
-            // (such as CAST(... AS Catalog.X) or X REFS Catalog.X) changes its output column name.
-            for field in &query.select.fields {
-                if field.alias.is_some() {
-                    continue;
-                }
-                if field
-                    .raw_name_range
-                    .is_some_and(|range| inputs.changed_references.contains(&range))
-                {
-                    policy.incomplete.push(field.range);
-                }
-            }
-        }
+        visit_object_select_fields(&query.select.fields, inputs, defines_output_names, policy);
     } else {
-        for field in &query.select.fields {
-            if field.is_asterisk
-                && target_tables.iter().any(|table| {
-                    field.asterisk_qualifier.as_ref().is_none_or(|qualifier| {
-                        stdx::case::eq_ignore_case(qualifier, table.binding_name())
-                    })
-                })
-            {
-                policy.incomplete.push(field.range);
-                continue;
-            }
-            if field.alias.is_some() {
-                continue;
-            }
-            if let ExprHir::ColumnRef { parts, range, .. } = &field.expr {
-                let is_plain_column = *range == field.diagnostic_range
-                    && field.raw_name_range.is_some_and(|raw| raw.end() == range.end());
-                if is_plain_column {
-                    let Some(name) = parts.last() else { continue };
-                    if !crate::rename::is_valid_identifier(name.as_str()) {
-                        if inputs
-                            .references
-                            .iter()
-                            .any(|reference| range.contains_range(*reference))
-                        {
-                            policy.incomplete.push(*range);
-                        }
-                        continue;
-                    }
-                    if let Some(reference) = inputs.references.iter().find(|reference| {
-                        reference.end() == range.end() && range.contains_range(**reference)
-                    }) {
-                        policy.preserve_aliases.push((*reference, name.to_string()));
-                    }
-                    continue;
-                }
-                if defines_output_names
-                    && inputs.changed_references.iter().any(|reference| {
-                        reference.end() == range.end() && range.contains_range(*reference)
-                    })
-                {
-                    policy.incomplete.push(field.range);
-                    continue;
-                }
-            }
-            // Any other unaliased expression whose implicit output token changes (such as
-            // `ВЫРАЗИТЬ(...).Поле`, `(...).Поле`, or `ЗНАЧЕНИЕ(Перечисление.X.Y)`) cannot be
-            // compensated with an inline alias without changing the output column contract.
-            if defines_output_names
-                && field
-                    .raw_name_range
-                    .is_some_and(|range| inputs.changed_references.contains(&range))
-            {
-                policy.incomplete.push(field.range);
-            }
-        }
+        visit_member_select_fields(
+            &query.select.fields,
+            &target_tables,
+            None,
+            inputs,
+            defines_output_names,
+            covered,
+            policy,
+        );
     }
     for table in query.all_tables() {
         for (index, subquery) in table.subquery.iter().enumerate() {
@@ -171,5 +110,134 @@ fn visit_query(
     }
     for union in &query.unions {
         visit_query(&union.query, inputs, false, covered, policy);
+    }
+}
+
+fn visit_object_select_fields(
+    fields: &[sdbl_hir::FieldHir],
+    inputs: &OutputPolicyInputs<'_>,
+    defines_output_names: bool,
+    policy: &mut QueryOutputPolicy,
+) {
+    for field in fields {
+        if let ExprHir::InlineTable { fields: nested, .. } = &field.expr {
+            visit_object_select_fields(nested, inputs, defines_output_names, policy);
+        }
+        if !defines_output_names || field.alias.is_some() {
+            continue;
+        }
+        // An unaliased expression whose implicit output token is the renamed object
+        // (such as CAST(... AS Catalog.X) or X REFS Catalog.X) changes its output column name.
+        if field.raw_name_range.is_some_and(|range| inputs.changed_references.contains(&range)) {
+            policy.incomplete.push(field.range);
+        }
+    }
+}
+
+fn visit_member_select_fields(
+    fields: &[sdbl_hir::FieldHir],
+    target_tables: &[&sdbl_hir::TableRef],
+    inline_target_container: Option<bool>,
+    inputs: &OutputPolicyInputs<'_>,
+    defines_output_names: bool,
+    covered: &mut Vec<TextRange>,
+    policy: &mut QueryOutputPolicy,
+) {
+    for field in fields {
+        if field.is_asterisk
+            && ((inline_target_container == Some(true) && defines_output_names)
+                || target_tables.iter().any(|table| {
+                    field.asterisk_qualifier.as_ref().is_none_or(|qualifier| {
+                        stdx::case::eq_ignore_case(qualifier, table.binding_name())
+                    })
+                }))
+        {
+            policy.incomplete.push(field.range);
+            continue;
+        }
+        if let ExprHir::InlineTable { column, fields: nested, .. } = &field.expr {
+            let col_range = column.range();
+            let nested_is_target =
+                inputs.containers.iter().any(|reference| col_range.contains_range(*reference));
+            if nested_is_target {
+                covered.extend(
+                    inputs
+                        .containers
+                        .iter()
+                        .copied()
+                        .filter(|reference| col_range.contains_range(*reference)),
+                );
+            }
+            // Renaming the tabular section itself inside an unaliased `З.Состав.(...)`
+            // changes the outer output column name and cannot splice `AS` before `.(...)`.
+            if field.alias.is_none()
+                && defines_output_names
+                && inputs.changed_references.iter().any(|reference| {
+                    reference.end() == col_range.end() && col_range.contains_range(*reference)
+                })
+            {
+                policy.incomplete.push(field.range);
+            }
+            visit_member_select_fields(
+                nested,
+                &[],
+                Some(nested_is_target),
+                inputs,
+                defines_output_names,
+                covered,
+                policy,
+            );
+            continue;
+        }
+        if field.alias.is_some() {
+            continue;
+        }
+        if let ExprHir::ColumnRef { parts, range, .. } = &field.expr {
+            let in_inline_table = inline_target_container.is_some();
+            let is_plain_column = *range == field.diagnostic_range
+                && field.raw_name_range.is_some_and(|raw| raw.end() == range.end());
+            // Inside `З.Состав.(Товар.Артикул)`, an unaliased multi-part path produces a
+            // concatenated column name (`ТоварАртикул`), so preserving only `parts.last()` would
+            // silently alter the contract; mark it incomplete instead.
+            let can_preserve_single_name = !in_inline_table || parts.len() == 1;
+            if is_plain_column && can_preserve_single_name {
+                if in_inline_table && !defines_output_names {
+                    continue;
+                }
+                let Some(name) = parts.last() else { continue };
+                if !crate::rename::is_valid_identifier(name.as_str()) {
+                    if inputs.references.iter().any(|reference| range.contains_range(*reference)) {
+                        policy.incomplete.push(*range);
+                    }
+                    continue;
+                }
+                if let Some(reference) = inputs.references.iter().find(|reference| {
+                    reference.end() == range.end() && range.contains_range(**reference)
+                }) {
+                    policy.preserve_aliases.push((*reference, name.to_string()));
+                }
+                continue;
+            }
+            if defines_output_names
+                && inputs.changed_references.iter().any(|reference| {
+                    if in_inline_table && parts.len() > 1 {
+                        range.contains_range(*reference)
+                    } else {
+                        reference.end() == range.end() && range.contains_range(*reference)
+                    }
+                })
+            {
+                policy.incomplete.push(field.range);
+                continue;
+            }
+        }
+        // Any other unaliased expression whose implicit output token changes (such as
+        // `ВЫРАЗИТЬ(...).Поле`, `(...).Поле`, or `ЗНАЧЕНИЕ(Перечисление.X.Y)`) cannot be
+        // compensated with an inline alias without changing the output column contract.
+        if defines_output_names
+            && field.raw_name_range.is_some_and(|range| inputs.changed_references.contains(&range))
+        {
+            policy.incomplete.push(field.range);
+        }
     }
 }

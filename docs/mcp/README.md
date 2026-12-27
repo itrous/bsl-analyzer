@@ -686,7 +686,9 @@ JSON-экранирование, модель, dimensions и provider routing. �
 
 ## Совместимость indexing
 
-Текущий machine contract — `3.11`: добавлен флаг `analyze --only-externals`;
+Текущий machine contract — `3.12`: в находку `search_code` добавлено поле
+`snippet_truncated`;
+в `3.11` добавлен флаг `analyze --only-externals`;
 в `3.10` добавлен повторяемый флаг `analyze --target <PATH>`;
 в `3.9` добавлены `--worktree-extension` и
 `--worktree-vector-budget` (подробнее в [WORKTREE_EXTENSIONS.md](WORKTREE_EXTENSIONS.md));
@@ -694,7 +696,7 @@ JSON-экранирование, модель, dimensions и provider routing. �
 форм прежних профилей не менялись. В `3.7` live metadata object использует schema `2` с полнотой и усечением;
 успешные ответы поиска и graph lifecycle/loading
 несут структурированный `indexing`, ответы поиска — необязательный `semantic_failure`.
-Search hits/not-ready имеют schema `9` для `search_code` и `6` для docs-действий,
+Search hits/not-ready имеют schema `10` для `search_code` и `6` для docs-действий,
 search status — `4`, graph descriptor — `37`; list_platform остаётся `1`.
 Готовность lexical, semantic, graph и reference читается отдельно; unknown не
 означает завершение. Точный формат, null/terminal правила и примеры описаны в

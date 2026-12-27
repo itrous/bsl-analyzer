@@ -380,6 +380,12 @@ fn collect_expr_objects(expr: &ExprHir, out: &mut Vec<(MdoType, String)>) {
                 collect_expr_objects(elem, out);
             }
         }
+        ExprHir::InlineTable { column, fields, .. } => {
+            collect_expr_objects(column, out);
+            for field in fields {
+                collect_expr_objects(&field.expr, out);
+            }
+        }
         ExprHir::ColumnRef { .. }
         | ExprHir::Literal { .. }
         | ExprHir::Parameter { .. }
@@ -514,6 +520,9 @@ fn walk_level_expr<'a>(
                 walk_level_expr(elem, cols, subqueries);
             }
         }
+        ExprHir::InlineTable { column, .. } => {
+            walk_level_expr(column, cols, subqueries);
+        }
         ExprHir::Literal { .. } | ExprHir::Parameter { .. } | ExprHir::Missing { .. } => {}
     }
 }
@@ -574,6 +583,12 @@ fn collect_expr_tables<'a>(expr: &'a ExprHir, out: &mut Vec<&'a ResolvedTable>) 
         ExprHir::Tuple { elements, .. } => {
             for elem in elements {
                 collect_expr_tables(elem, out);
+            }
+        }
+        ExprHir::InlineTable { column, fields, .. } => {
+            collect_expr_tables(column, out);
+            for field in fields {
+                collect_expr_tables(&field.expr, out);
             }
         }
         ExprHir::ColumnRef { .. }
@@ -975,6 +990,14 @@ pub enum ExprHir {
         range: TextRange,
     },
 
+    /// Nested tabular-section projection `З.Состав.(Поле1, Поле2 КАК П)`.
+    InlineTable {
+        column: Box<ExprHir>,
+        fields: Vec<FieldHir>,
+        ty: SdblType,
+        range: TextRange,
+    },
+
     Literal {
         value: LiteralValue,
         ty: SdblType,
@@ -1081,6 +1104,7 @@ impl ExprHir {
     pub fn ty(&self) -> &SdblType {
         match self {
             Self::ColumnRef { ty, .. } => ty,
+            Self::InlineTable { ty, .. } => ty,
             Self::Literal { ty, .. } => ty,
             Self::BinaryOp { ty, .. } => ty,
             Self::UnaryOp { ty, .. } => ty,
@@ -1102,6 +1126,7 @@ impl ExprHir {
     pub fn with_type(mut self, new_ty: SdblType) -> Self {
         match &mut self {
             Self::ColumnRef { ty, .. }
+            | Self::InlineTable { ty, .. }
             | Self::Literal { ty, .. }
             | Self::BinaryOp { ty, .. }
             | Self::UnaryOp { ty, .. }
@@ -1122,6 +1147,7 @@ impl ExprHir {
     pub fn range(&self) -> TextRange {
         match self {
             Self::ColumnRef { range, .. } => *range,
+            Self::InlineTable { range, .. } => *range,
             Self::Literal { range, .. } => *range,
             Self::BinaryOp { range, .. } => *range,
             Self::UnaryOp { range, .. } => *range,
@@ -1142,6 +1168,7 @@ impl ExprHir {
     pub fn column_name(&self) -> Option<&Name> {
         match self {
             Self::ColumnRef { parts, .. } => parts.last(),
+            Self::InlineTable { column, .. } => column.column_name(),
             _ => None,
         }
     }
@@ -1149,6 +1176,7 @@ impl ExprHir {
     pub fn table_alias(&self) -> Option<&Name> {
         match self {
             Self::ColumnRef { parts, .. } if parts.len() >= 2 => parts.first(),
+            Self::InlineTable { column, .. } => column.table_alias(),
             _ => None,
         }
     }
@@ -1163,6 +1191,7 @@ impl ExprHir {
     pub fn column_parts(&self) -> Option<&[Name]> {
         match self {
             Self::ColumnRef { parts, .. } => Some(parts),
+            Self::InlineTable { column, .. } => column.column_parts(),
             _ => None,
         }
     }
@@ -1478,6 +1507,12 @@ impl SdblPackage {
             ExprHir::Tuple { elements, .. } => {
                 for elem in elements {
                     Self::collect_expr_diagnostics(elem, diagnostics);
+                }
+            }
+            ExprHir::InlineTable { column, fields, .. } => {
+                Self::collect_expr_diagnostics(column, diagnostics);
+                for field in fields {
+                    Self::collect_expr_diagnostics(&field.expr, diagnostics);
                 }
             }
             ExprHir::ColumnRef { .. }

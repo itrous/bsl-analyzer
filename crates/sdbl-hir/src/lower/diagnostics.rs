@@ -664,6 +664,12 @@ impl LoweringContext<'_> {
                 }
             }
 
+            // Inner `fields` resolve in the tabular section's own isolated frame, not the outer
+            // query's scope, so only the outer `column` path is checked against outer aliases.
+            ExprHir::InlineTable { column, .. } => {
+                self.check_expr_for_ref_overuse(column);
+            }
+
             ExprHir::Literal { .. } | ExprHir::Parameter { .. } | ExprHir::Missing { .. } => {}
         }
     }
@@ -852,6 +858,13 @@ impl LoweringContext<'_> {
                 }
             }
 
+            ExprHir::InlineTable { column, fields, .. } => {
+                self.check_expr_for_unlimited_string(column);
+                for field in fields {
+                    self.check_expr_for_unlimited_string(&field.expr);
+                }
+            }
+
             ExprHir::ColumnRef { .. }
             | ExprHir::Literal { .. }
             | ExprHir::Parameter { .. }
@@ -938,6 +951,9 @@ fn direct_operands(expr: &ExprHir) -> Vec<&ExprHir> {
             operands
         }
         ExprHir::Tuple { elements, .. } => elements.iter().collect(),
+        // Inner inline-table fields belong to the tabular section's scope and must not be
+        // attributed to outer JOIN aliases by first-segment name matching.
+        ExprHir::InlineTable { column, .. } => vec![&**column],
         ExprHir::ColumnRef { .. }
         | ExprHir::Literal { .. }
         | ExprHir::Subquery { .. }

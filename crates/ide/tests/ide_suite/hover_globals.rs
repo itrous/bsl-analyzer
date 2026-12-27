@@ -339,6 +339,20 @@ fn hover_receiver_property_now_shows_version_and_availability() {
     }
 }
 
+#[test]
+fn hover_on_an_enumeration_value_names_where_its_enumeration_is_available() {
+    let markup = hover_markup(
+        r#"//- /test.bsl
+Процедура Тест()
+    Режим = РежимДиалогаВопрос.Да$0Нет;
+КонецПроцедуры
+"#,
+    )
+    .expect("hover should resolve");
+    let (_, availability) = markup.split_once("**Доступность:**").expect(&markup);
+    assert!(availability.contains("клиент") && !availability.contains("ервер"), "{markup}");
+}
+
 /// The type-comparison heuristic in `hover_for_global_property` cannot catch a
 /// local of UNKNOWN type: nothing distinguishes it from the global unless the
 /// bare-name cascade refuses to re-type a held name in the first place.

@@ -111,6 +111,16 @@ impl<'a> Scope<'a> {
         self.frames.push(ScopeFrame { alias_boundary: true, ..ScopeFrame::default() });
     }
 
+    /// A frame for an inline tabular-section projection `З.Состав.(...)`: neither bare columns nor
+    /// outer query aliases leak across the boundary.
+    pub fn push_inline_table_frame(&mut self) {
+        self.frames.push(ScopeFrame {
+            opaque: true,
+            alias_boundary: true,
+            ..ScopeFrame::default()
+        });
+    }
+
     pub fn pop_frame(&mut self) {
         if self.frames.len() > 1 {
             self.frames.pop();

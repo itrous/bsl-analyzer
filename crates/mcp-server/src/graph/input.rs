@@ -169,6 +169,16 @@ fn portable_topology(
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"bsl-analyzer-portable-topology-v1\0");
     hasher.update(topology.as_bytes());
+    // Graph node IDs embed the exact (case-sensitive) extension qualifier (`method/ext/<Ext>/...`),
+    // while `ExtensionTopology::portable_fingerprint` folds extension names case-insensitively.
+    // Hash the exact qualifiers here so a case-only rename invalidates cached graph databases.
+    let ext_paths = project.extension_paths();
+    let ext_qualifiers = project_model::extension_graph_qualifiers(ext_paths);
+    hasher.update(&(ext_qualifiers.len() as u64).to_le_bytes());
+    for qualifier in &ext_qualifiers {
+        hasher.update(&(qualifier.len() as u64).to_le_bytes());
+        hasher.update(qualifier.as_bytes());
+    }
     if project
         .external_configuration_owners()
         .iter()

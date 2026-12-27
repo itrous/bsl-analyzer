@@ -322,10 +322,22 @@ fn indexed_search_budget(command: &SearchCommand) -> Option<usize> {
 }
 
 fn finish_indexed_search(
+    response: CallToolResult,
+    indexing: indexing::Indexing,
+    budget: Option<usize>,
+    stale: bool,
+) -> Result<CallToolResult, McpError> {
+    finish_indexed_answer(response, indexing, budget, stale, None)
+}
+
+/// [`finish_indexed_search`] that knows what a code search looked for: a line too long for the
+/// budget is then shown around it.
+fn finish_indexed_answer(
     mut response: CallToolResult,
     indexing: indexing::Indexing,
     budget: Option<usize>,
     stale: bool,
+    code_query: Option<&str>,
 ) -> Result<CallToolResult, McpError> {
     if response.structured_content.as_ref().is_some_and(|body| body["action"] == "list_platform") {
         return Ok(response);
@@ -333,7 +345,7 @@ fn finish_indexed_search(
     indexing.attach(&mut response);
     let response = mark_graph_stale(response, stale);
     match budget {
-        Some(budget) => tools::search::finalize_indexed_response(response, budget),
+        Some(budget) => tools::search::finalize_indexed_response(response, budget, code_query),
         None => Ok(response),
     }
 }
@@ -514,8 +526,8 @@ struct LegacySearchQueryParams {
     /// Cap on returned hits (default 10, max 50).
     limit: Option<usize>,
     /// Output budget in tokens (~4 chars each) for the text listing and the structured hits
-    /// together; over-budget results are truncated at a hit boundary with a note telling you to
-    /// raise `limit` or narrow the query, and `budget_exhausted: true` (default 6000).
+    /// together; over-budget results are trimmed to fit with `budget_exhausted: true` (default
+    /// 6000).
     max_output_tokens: Option<usize>,
 }
 
@@ -1860,10 +1872,10 @@ impl McpServer {
     /// findings — use `diagnostics`. While an index warms up its search action returns a retry
     /// envelope; retry shortly. Hits arrive twice: a listing for people in the text block, and
     /// the same hits in `structuredContent` — `{schema_version, hits: [{rank, modality, root_id, path,
-    /// line_start, line_end, location, symbol, kind, graph_id, snippet, snippet_truncated_lines}],
-    /// shown, total, budget_exhausted?, degraded?, freshness}`. `location` is the shared location
-    /// contract (0-based, end-exclusive, UTF-16 columns, `(root_id, path)` as the file key) and
-    /// `freshness` carries machine-readable completeness; the 1-based `line_start`/`line_end`
+    /// line_start, line_end, location, symbol, kind, graph_id, snippet, snippet_truncated_lines,
+    /// snippet_truncated}], shown, total, budget_exhausted?, degraded?, freshness}`.
+    /// `location` is the shared location contract (0-based, end-exclusive, UTF-16 columns,
+    /// `(root_id, path)` as the file key) and `freshness` carries machine-readable completeness; the 1-based `line_start`/`line_end`
     /// stay as they were. Read the structured form: it is the versioned
     /// contract, whereas the text layout may be reformatted in any release. Absent fields mean
     /// absent facts — no `symbol` is a file/header chunk, no `graph_id` means the hit has no
@@ -1882,6 +1894,10 @@ impl McpServer {
         let started = std::time::Instant::now();
         let command = SearchCommand::from(params.0);
         let budget = indexed_search_budget(&command);
+        let code_query = match &command {
+            SearchCommand::SearchCode(params) => Some(params.query.clone()),
+            _ => None,
+        };
         if budget.is_some() && ct.is_cancelled() {
             return Err(McpError::internal_error("request cancelled", None));
         }
@@ -1969,11 +1985,12 @@ impl McpServer {
                         _ => retry(),
                     };
                     worktree::schema::stamp("search", &mut answer);
-                    return finish_indexed_search(
+                    return finish_indexed_answer(
                         answer,
                         self.state.workspace_indexing(),
                         budget,
                         self.state.graph().is_reloading(),
+                        code_query.as_deref(),
                     );
                 }
                 let engine = self.state.search_engine().clone();
@@ -2134,7 +2151,8 @@ impl McpServer {
         } else {
             self.state.workspace_indexing()
         };
-        finish_indexed_search(response, indexing, budget, self.state.graph().is_reloading())
+        let stale = self.state.graph().is_reloading();
+        finish_indexed_answer(response, indexing, budget, stale, code_query.as_deref())
     }
 
     /// Validate or execute SDBL (the 1C query language) against the configuration schema. Use
@@ -3095,10 +3113,16 @@ impl McpServer {
     /// `ambiguous` (several declarations answer to that name — the answer's
     /// `resolution_hint` names the axis that separates THESE ones: a root, a qualified
     /// `symbol`, or a `root_id`+`path` pair with the text of a line), `not_found` (nothing matched exactly), `unsupported_symbol` (the
-    /// name resolves to something no reference walk enumerates — a metadata object, a
-    /// platform member, a module as a whole), `anchor_stale` (the quoted line does not
+    /// name resolves to something no reference walk enumerates — a
+    /// platform member or a module as a whole), `anchor_stale` (the quoted line does not
     /// describe that file any more — `anchor_stale.reason` says how, and the freshness
-    /// envelope says which revision you diverged from). Narrow a large answer with `area_root_id`,
+    /// envelope says which revision you diverged from). For metadata objects and their
+    /// members, the walk covers BSL code, SDBL queries, XML declarations/references, and
+    /// deterministic platform string calls (`Тип`/`Type`, `Новый ОписаниеТипов`/`New TypeDescription`,
+    /// `ПредопределенноеЗначение`/`PredefinedValue`, `ОткрытьФорму`/`OpenForm`,
+    /// `ПолучитьФорму`/`GetForm`, `ПерейтиПоНавигационнойСсылке`/`GotoURL`); arbitrary
+    /// string literals (such as `Правило.ИмяОбъекта = "РегистрСведений.Цены"`) are not
+    /// scanned — use `search` for free-form string occurrences. Narrow a large answer with `area_root_id`,
     /// `area_path_prefix` or `kinds` and walk the per-file `files` histogram; there is no
     /// cursor. Not for the caller graph of a method (use `graph` with its `graph_id`) or for
     /// finding code by meaning (use `search`). Reads the resident host; while it builds it
@@ -4570,8 +4594,20 @@ mod surface_guards {
         assert_eq!(version_of_hits(&workspace, code), "#/$defs/SearchCodeSchemaVersion");
         assert_eq!(version_of_hits(&workspace, docs), "#/$defs/SearchSchemaVersion");
         assert_eq!(version_of_hits(&reference, code), "#/$defs/SearchSchemaVersion");
-        assert_eq!(workspace["$defs"]["SearchCodeSchemaVersion"]["enum"], serde_json::json!(["9"]));
+        assert_eq!(
+            workspace["$defs"]["SearchCodeSchemaVersion"]["enum"],
+            serde_json::json!(["10"])
+        );
         assert_eq!(reference["$defs"]["SearchSchemaVersion"]["enum"], serde_json::json!(["6"]));
+        for profile in [McpProfile::Lite, McpProfile::Reference] {
+            let router = McpServer::profile_router(profile);
+            let input_schema =
+                serde_json::to_string(&router.map["search"].attr.input_schema).unwrap();
+            assert!(
+                !input_schema.contains("search_code"),
+                "{profile:?} search input_schema must not advertise search_code"
+            );
+        }
     }
 
     /// The values published for the not-ready envelope's `status` field, read from the node
@@ -6764,10 +6800,10 @@ mod tool_descriptions {
             findings — use `diagnostics`. While an index warms up its search action returns a retry
             envelope; retry shortly. Hits arrive twice: a listing for people in the text block, and
             the same hits in `structuredContent` — `{schema_version, hits: [{rank, modality, root_id, path,
-            line_start, line_end, location, symbol, kind, graph_id, snippet, snippet_truncated_lines}],
-            shown, total, budget_exhausted?, degraded?, freshness}`. `location` is the shared location
-            contract (0-based, end-exclusive, UTF-16 columns, `(root_id, path)` as the file key) and
-            `freshness` carries machine-readable completeness; the 1-based `line_start`/`line_end`
+            line_start, line_end, location, symbol, kind, graph_id, snippet, snippet_truncated_lines,
+            snippet_truncated}], shown, total, budget_exhausted?, degraded?, freshness}`.
+            `location` is the shared location contract (0-based, end-exclusive, UTF-16 columns,
+            `(root_id, path)` as the file key) and `freshness` carries machine-readable completeness; the 1-based `line_start`/`line_end`
             stay as they were. Read the structured form: it is the versioned
             contract, whereas the text layout may be reformatted in any release. Absent fields mean
             absent facts — no `symbol` is a file/header chunk, no `graph_id` means the hit has no

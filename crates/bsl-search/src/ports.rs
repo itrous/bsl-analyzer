@@ -109,6 +109,18 @@ pub trait GraphContextProvider: Send + Sync {
         Ok(self.graph_context(rel_path, symbol_name, kind))
     }
 
+    /// Root-aware variant of [`Self::try_graph_context`] used when the source file could not be
+    /// read but the chunk's owning [`crate::workspace_roots::FileKey`] is known, so extension
+    /// chunks still resolve against their extension-qualified graph ID instead of the base ID.
+    fn try_graph_context_for_key(
+        &self,
+        source_key: &crate::workspace_roots::FileKey,
+        symbol_name: &str,
+        kind: &str,
+    ) -> Result<Option<String>, GraphContextError> {
+        self.try_graph_context(&source_key.path, symbol_name, kind)
+    }
+
     /// Render graph context for a file pass that already holds its source text. The full key
     /// prevents reusing bytes from another root that happens to have the same relative path.
     /// Providers that can use the supplied source may override this; the default preserves the

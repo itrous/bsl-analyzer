@@ -30,7 +30,7 @@ uri: bsl-analyzer://contract
 
 ```jsonc
 {
-  "contract_version": "3.11",
+  "contract_version": "3.12",
   "build_version": "0.2.80",
   "mcp": {
     "profiles": {
@@ -157,7 +157,7 @@ uri: bsl-analyzer://contract
 - Контракт `3.9` добавляет `--worktree-extension` для LSP и workspace MCP,
   а также `--worktree-vector-budget` для MCP. В [сессии с заменой](WORKTREE_EXTENSIONS.md)
   запрашивайте `bsl-analyzer://contract` и `tools/list` по этому же соединению.
-  В нём `output_schema_version` для `search` равна `11` (поиск кода `10`,
+  В нём `output_schema_version` для `search` равна `12` (поиск кода `11`,
   статус `5`), для `graph` — `38`, `symbol_info` — `2`, `references` — `3`.
   Проверяйте `origin` у элементов поиска и графа и `coverage` даже при пустом
   результате. Идентификаторы методов сессии действуют до следующего поколения.
@@ -182,7 +182,7 @@ uri: bsl-analyzer://contract
   `required: false` сам по себе говорит только о первом.
 - `output_schema_version` означает, что инструмент публикует стандартный
   `outputSchema` в `tools/list`. `structuredContent` несёт `schema_version`
-  соответствующего варианта ответа: у `search` это `9` (`search_code`) и `6`
+  соответствующего варианта ответа: у `search` это `10` (`search_code`) и `6`
   (справка) для hits/`not_ready`, `4` для `status` и `1` для `list_platform`. Поле отсутствует у инструментов
   без стабильной структурированной формы ответа.
 - Описания инструментов и параметров в декларацию **не входят**: это проза для
@@ -265,6 +265,11 @@ assert major == "3" and int(minor) >= 2
 
 `build_version` остаётся в документе, но для feature-detection он не нужен —
 именно ради этого и введена отдельная версия.
+
+В контракте `3.12` находка `search_code` получает необязательное поле
+`snippet_truncated: true`: строка в её `snippet` обрезана, чтобы находка поместилась в
+бюджет ответа. Подняты версии: `search_code` `9`→`10` и `outputSchema` `search` в workspace
+`10`→`11`, а в сессии с заменой — `10`→`11` и `11`→`12`. Справочные действия не изменились.
 
 В контракте `3.11` в CLI-поверхность команды `analyze` добавлен флаг
 `--only-externals` для анализа только активных внешних обработок/отчётов

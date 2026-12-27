@@ -523,6 +523,12 @@ pub trait ConfigsDatabase: DefDatabase {
     /// name is not described anywhere the analyzer can read.
     fn file_in_main_configuration(&self, file_id: FileId) -> bool;
 
+    /// Extension name owning `file_id`, or `None` for the main configuration, external
+    /// objects, or unconfigured files.
+    fn file_extension_name(&self, _file_id: FileId) -> Option<String> {
+        None
+    }
+
     /// The documents recording into the register `(parent, register_name)` visible
     /// to `file_id` — a cross-MDO reverse relation aggregated across the base and
     /// the file's extension. Returns owned names (not a borrow) so a db-backed
