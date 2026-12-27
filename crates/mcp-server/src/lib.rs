@@ -2017,7 +2017,7 @@ impl McpServer {
                 self.state.request_overlay_refresh();
                 let retry_progress = index_progress.clone();
                 let watch = self.state.search_watch();
-                let refusal = self.state.search_refusal();
+                let missing = self.state.missing_index();
                 let outcome = tools::search::search_call(ct, move |cancel| {
                     tools::search::hybrid_code_cancellable(
                         &engine,
@@ -2032,7 +2032,7 @@ impl McpServer {
                         limit,
                         max_output_tokens,
                         watch,
-                        refusal,
+                        missing,
                     )
                 })
                 .await;
@@ -5144,27 +5144,15 @@ mod graph_supersession_contract {
         assert!(body["error"].as_str().unwrap_or_default().contains("graph busy"), "{body}");
         assert!(!cache.graph_db_path().exists(), "the graph file was neither opened nor built");
 
-        // The search index lives in the same directory and is refused in the same words.
-        let refused_search = server
-            .workspace_search(
-                Parameters(
-                    serde_json::from_value(
-                        serde_json::json!({"action": "search_code", "query": "x"}),
-                    )
-                    .unwrap(),
-                ),
-                token(),
-            )
-            .await
-            .expect_err("a search whose index this process may not build is refused");
-        let data = refused_search.data.expect("the refusal is machine-readable");
-        assert_eq!(data["reasonCode"], "cache_unavailable");
-        assert!(data.get("retry_after_ms").is_none(), "{data}");
-        assert_eq!(
-            refused_search.message,
-            refused.message.replacen("graph", "search index", 1),
-            "one refusal, worded for each"
-        );
+        // The search index lives in the same directory. Its boot waits for the directory, so the
+        // answer is worth coming back for, and says what `graph` says of the holder.
+        let search = serde_json::json!({"action": "search_code", "query": "x"});
+        let search = Parameters(serde_json::from_value(search).unwrap());
+        let waiting = server.workspace_search(search, token()).await.unwrap();
+        let body = waiting.structured_content.expect("not_ready is structured");
+        assert_eq!(body["status"], "not_ready");
+        assert!(body["retry_after_ms"].is_u64(), "{body}");
+        assert_eq!(body["detail"], refused.message.replacen("graph", "search index", 1));
         server.shutdown();
     }
 

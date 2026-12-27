@@ -6,7 +6,7 @@ use super::render::{
 use super::semantic::semantic_code_hits;
 use super::status::search_not_ready;
 use super::types::{
-    CodeHits, IndexRefusal, SearchFailure, SemanticUnavailable, HYBRID_FETCH_MULTIPLIER,
+    CodeHits, MissingIndex, SearchFailure, SemanticUnavailable, HYBRID_FETCH_MULTIPLIER,
     INDEX_BUILDING,
 };
 use crate::baseline::{ConfiguredBaselineStatus, ExternalBaselineService};
@@ -90,7 +90,7 @@ pub fn hybrid_code_cancellable(
     limit: usize,
     max_output_tokens: usize,
     watch: WorkspaceFacts,
-    refusal: Option<IndexRefusal>,
+    missing: Option<MissingIndex>,
 ) -> Result<CallToolResult, SearchFailure> {
     let mut failure = overlay_failure.or_else(|| semantic_runtime.lock().ok()?.embedding_failure());
     // Over-fetch each modality so a hit ranked just outside `limit` in one but boosted by the
@@ -120,16 +120,17 @@ pub fn hybrid_code_cancellable(
         // Lexical search is always available, so it never reports a semantic shortfall; treat
         // it defensively as an empty slot.
         CodeHits::NoIndex | CodeHits::Unavailable(_) => {
-            let detail = match refusal {
+            let detail = match &missing {
                 None => INDEX_BUILDING,
+                Some(MissingIndex::Awaited(message)) => message,
                 // The baseline serves without a local index, so here waiting is still worth it.
                 Some(_) if external_baseline.is_some() => BASELINE_UNAVAILABLE,
-                Some(refusal) => {
-                    let mut data = json!({"reasonCode": refusal.reason_code});
+                Some(MissingIndex::Refused { reason_code, message }) => {
+                    let mut data = json!({"reasonCode": reason_code});
                     if let Some(failure) = failure {
                         data["semantic_failure"] = json!(failure);
                     }
-                    return Err(McpError::internal_error(refusal.message, Some(data)).into());
+                    return Err(McpError::internal_error(message.clone(), Some(data)).into());
                 }
             };
             return Ok(not_ready_with_failure(
@@ -173,7 +174,12 @@ pub fn hybrid_code_cancellable(
                 (fuse_smart(&lex_hits, &[], query, limit), Vec::new(), Some(message))
             }
             CodeHits::NoIndex => {
-                let note = refusal.map_or_else(|| INDEX_BUILDING.to_owned(), |r| r.message);
+                let note = match missing {
+                    None => INDEX_BUILDING.to_owned(),
+                    Some(
+                        MissingIndex::Awaited(message) | MissingIndex::Refused { message, .. },
+                    ) => message,
+                };
                 (fuse_smart(&lex_hits, &[], query, limit), Vec::new(), Some(note))
             }
             CodeHits::Unavailable(reason) => {

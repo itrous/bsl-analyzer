@@ -895,7 +895,7 @@ fn the_gate_window_never_splits_a_character() {
 /// so a code introduced only in a test does not freeze itself in.
 #[test]
 fn the_reason_codes_clients_see_are_the_frozen_set() {
-    // Exactly the set reachable at the base of this delta, verified against it file by file.
+    // Exactly the set the production sources can answer with.
     const FROZEN: [&str; 8] = [
         "baseline_required",
         "baseline_unavailable",

@@ -809,7 +809,7 @@ mod postgres_lexical_first_tests {
     #[test]
     fn a_refused_local_index_leaves_the_baseline_serving() {
         use crate::tools::search::hybrid::hybrid_code_cancellable;
-        use crate::tools::search::types::IndexRefusal;
+        use crate::tools::search::types::MissingIndex;
         use crate::tools::search::WorkspaceFacts;
 
         let silent = ExternalBaselineService::with_worker_for_test(|kind| {
@@ -840,7 +840,7 @@ mod postgres_lexical_first_tests {
                 10,
                 usize::MAX,
                 WorkspaceFacts::default(),
-                refused.then(|| IndexRefusal {
+                refused.then(|| MissingIndex::Refused {
                     reason_code: "native_failure",
                     message: "the local index is refused".to_owned(),
                 }),
