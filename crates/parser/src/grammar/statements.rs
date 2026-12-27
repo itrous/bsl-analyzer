@@ -284,9 +284,7 @@ fn for_stmt(p: &mut Parser) {
         let recovered = p.within_boundary(at_end_do, |p| {
             p.bump();
 
-            if p.at(T![Ident]) {
-                p.bump();
-            }
+            loop_variable(p, T![KwIn]);
 
             p.within_boundary(at_do, |p| {
                 p.expect(T![KwIn]);
@@ -306,9 +304,7 @@ fn for_stmt(p: &mut Parser) {
         m.complete(p, NodeKind::ForEachStmt);
     } else {
         let recovered = p.within_boundary(at_end_do, |p| {
-            if p.at(T![Ident]) {
-                p.bump();
-            }
+            loop_variable(p, T![Eq]);
 
             p.expect(T![Eq]);
 
@@ -339,6 +335,18 @@ fn for_stmt(p: &mut Parser) {
         p.eat(T![Semicolon]);
 
         m.complete(p, NodeKind::ForStmt);
+    }
+}
+
+/// The variable of a loop header, up to the `next` word that follows it.
+///
+/// Its absence is reported only in front of that word: anything else there is
+/// already the complaint of the `expect` that comes after.
+fn loop_variable(p: &mut Parser, next: Sig) {
+    if p.at(T![Ident]) {
+        p.bump();
+    } else if p.at(next) {
+        p.error_custom_no_bump("ожидалось имя переменной цикла");
     }
 }
 

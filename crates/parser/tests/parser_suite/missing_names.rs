@@ -6,6 +6,7 @@ use parser_error::ParseError;
 const PROCEDURE_NAME: &str = "ожидалось имя процедуры";
 const FUNCTION_NAME: &str = "ожидалось имя функции";
 const PARAMETERS: &str = "ожидался список параметров в скобках";
+const LOOP_VARIABLE: &str = "ожидалось имя переменной цикла";
 
 /// The messages of `text` with the text each of them stands in front of.
 fn reports(text: &str) -> Vec<(&'static str, &str)> {
@@ -20,6 +21,10 @@ fn reports(text: &str) -> Vec<(&'static str, &str)> {
             (*message, text[start..].split_whitespace().next().unwrap_or(""))
         })
         .collect()
+}
+
+fn in_procedure(statements: &str) -> String {
+    format!("Процедура П()\n\t{statements}\nКонецПроцедуры\n")
 }
 
 #[test]
@@ -46,6 +51,18 @@ fn a_method_without_a_parameter_list_is_reported() {
         ("Procedure Name\nEndProcedure", (PARAMETERS, "EndProcedure")),
     ] {
         assert_eq!(reports(text), [expected], "`{text}`");
+    }
+}
+
+#[test]
+fn a_loop_without_a_variable_is_reported() {
+    for (statements, expected) in [
+        ("Для Каждого Из Б Цикл\n\tКонецЦикла;", (LOOP_VARIABLE, "Из")),
+        ("Для = 1 По 5 Цикл\n\tКонецЦикла;", (LOOP_VARIABLE, "=")),
+        ("For Each In B Do\n\tEndDo;", (LOOP_VARIABLE, "In")),
+        ("For = 1 To 5 Do\n\tEndDo;", (LOOP_VARIABLE, "=")),
+    ] {
+        assert_eq!(reports(&in_procedure(statements)), [expected], "`{statements}`");
     }
 }
 
@@ -94,6 +111,8 @@ fn a_header_torn_by_directives_is_not_reported() {
 fn a_hole_costs_only_its_own_report() {
     let text = "Процедура Первая Экспорт\n\
                 \tЕсли А Тогда\n\
+                \t\tДля Каждого Из Б Цикл\n\
+                \t\tКонецЦикла;\n\
                 \tКонецЕсли;\n\
                 КонецПроцедуры\n\
                 Функция ()\n\
@@ -102,7 +121,7 @@ fn a_hole_costs_only_its_own_report() {
                 Процедура Последняя()\n\
                 КонецПроцедуры\n";
     let messages: Vec<_> = reports(text).into_iter().map(|(message, _)| message).collect();
-    assert_eq!(messages, [PARAMETERS, FUNCTION_NAME]);
+    assert_eq!(messages, [PARAMETERS, LOOP_VARIABLE, FUNCTION_NAME]);
 
     let tree = parse(text).syntax_node();
     let kinds: Vec<_> = tree.children().map(|node| node.kind()).collect();
@@ -138,6 +157,7 @@ fn a_filled_or_deliberately_free_position_is_not_reported() {
         "Процедура Если()\nКонецПроцедуры",
         // The name of a parameter and the type after `Новый` stay free.
         "Процедура Имя(Знач)\n\tА = Новый;\nКонецПроцедуры",
+        "Процедура П()\n\tДля Каждого А Из Б Цикл\n\tКонецЦикла;\n\tДля Н = 1 По 5 Цикл\n\tКонецЦикла;\nКонецПроцедуры",
     ] {
         assert_eq!(reports(text), [], "`{text}`");
     }
