@@ -4138,6 +4138,10 @@ impl hir::ConfigsDatabase for RootDatabaseImpl {
         RootDatabaseImpl::file_compilation_context(self, file_id)
     }
 
+    fn workspace_compatibility_mode(&self) -> Option<Arc<str>> {
+        RootDatabaseImpl::compatibility_mode(self)
+    }
+
     fn screen_module_notify_projection(
         &self,
         module: ModuleId,

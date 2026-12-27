@@ -553,4 +553,79 @@ impl LoweringContext<'_> {
             field_model_complete: complete,
         }
     }
+
+    /// Builds `РегистрРасчета.<X>.ДанныеГрафика`: all main-table fields plus the 4 period-suffixed
+    /// schedule-value fields when `<ScheduleValue>` is known in metadata.
+    pub(super) fn build_schedule_data_table(
+        &self,
+        register: &Register,
+        main: ResolvedTable,
+    ) -> ResolvedTable {
+        let ResolvedTable::Register {
+            mdo_type,
+            name,
+            mut fields,
+            dimensions,
+            resources,
+            attributes,
+            field_model_complete: main_complete,
+        } = main
+        else {
+            return main;
+        };
+
+        let Some(val_name) = register.schedule_value() else {
+            return ResolvedTable::Register {
+                mdo_type,
+                name,
+                fields,
+                dimensions,
+                resources,
+                attributes,
+                field_model_complete: false,
+            };
+        };
+
+        let schedule_res = register
+            .schedule()
+            .and_then(|s| self.resolver?.resolve_register(MdoType::InformationRegister, s))
+            .and_then(|reg| {
+                reg.resources()
+                    .iter()
+                    .find(|r| stdx::case::eq_ignore_case(r.name(), val_name))
+                    .cloned()
+            });
+        let val_en = schedule_res
+            .as_ref()
+            .and_then(|r| r.name_en().map(str::to_owned))
+            .unwrap_or_else(|| val_name.to_string());
+        let val_ty = schedule_res
+            .as_ref()
+            .and_then(|r| r.attr_type())
+            .map(|at| self.resolve_attribute_type(at))
+            .unwrap_or_else(SdblType::number);
+
+        for (ru, en) in [
+            ("ПериодРегистрации", "RegistrationPeriod"),
+            ("ПериодДействия", "ActionPeriod"),
+            ("ФактическийПериодДействия", "ActualActionPeriod"),
+            ("БазовыйПериод", "BasePeriod"),
+        ] {
+            fields.push(FieldDef::standard(
+                format!("{val_name}{ru}"),
+                format!("{val_en}{en}"),
+                val_ty.clone(),
+            ));
+        }
+
+        ResolvedTable::Register {
+            mdo_type,
+            name,
+            fields,
+            dimensions,
+            resources,
+            attributes,
+            field_model_complete: main_complete,
+        }
+    }
 }

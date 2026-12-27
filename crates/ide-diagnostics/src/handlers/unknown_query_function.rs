@@ -24,11 +24,20 @@ pub(crate) fn dispatch(
     query_text: &str,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    if let sdbl_hir::SdblDiagnostic::UnknownFunction { function_name, range } = diag {
+    if let sdbl_hir::SdblDiagnostic::UnknownFunction { function_name, available_since, range } =
+        diag
+    {
         let code = DiagnosticCode::UnknownQueryFunction;
+        let message = match available_since {
+            Some(since) => format!(
+                "Функция \"{}\" языка запросов недоступна в текущем режиме совместимости (доступна с версии {})",
+                function_name, since
+            ),
+            None => format!("Функция \"{}\" не найдена в языке запросов", function_name),
+        };
         diagnostics.push(Diagnostic {
             code,
-            message: format!("Функция \"{}\" не найдена в языке запросов", function_name),
+            message,
             severity: config.severity(code),
             range: mapper.map_range(*range, query_text),
             tags: config.tags(code),

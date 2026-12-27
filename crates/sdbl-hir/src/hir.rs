@@ -353,11 +353,14 @@ fn collect_expr_objects(expr: &ExprHir, out: &mut Vec<(MdoType, String)>) {
             if let Some(target) = cast_target {
                 out.push((target.mdo_type, target.name.clone()));
             }
-            if matches!(function, FunctionKind::Value) {
+            if matches!(function, FunctionKind::Value | FunctionKind::Type) {
                 if let Some(ExprHir::ColumnRef { parts, .. }) = args.first() {
-                    if let [kind, object, ..] = parts.as_slice() {
-                        if let Ok(mdo_type) = kind.as_str().parse::<MdoType>() {
-                            out.push((mdo_type, object.as_str().to_string()));
+                    let valid_len = matches!(function, FunctionKind::Value) || parts.len() == 2;
+                    if valid_len {
+                        if let [kind, object, ..] = parts.as_slice() {
+                            if let Ok(mdo_type) = kind.as_str().parse::<MdoType>() {
+                                out.push((mdo_type, object.as_str().to_string()));
+                            }
                         }
                     }
                 }
@@ -453,7 +456,7 @@ pub(crate) fn find_attr_field<'a>(table: &'a ResolvedTable, col: &str) -> Option
 /// Gather this query level's column-ref paths and the nested subqueries to recurse
 /// into. Descends ordinary expressions but stops at subquery boundaries — those
 /// resolve against their own scope.
-fn walk_level_expr<'a>(
+pub(crate) fn walk_level_expr<'a>(
     expr: &'a ExprHir,
     cols: &mut Vec<&'a [Name]>,
     subqueries: &mut Vec<&'a SdblHir>,
@@ -481,9 +484,6 @@ fn walk_level_expr<'a>(
             walk_level_expr(inner, cols, subqueries, descend_inline_tables)
         }
         ExprHir::FunctionCall { function: FunctionKind::Value | FunctionKind::Type, .. } => {}
-        ExprHir::FunctionCall { function: FunctionKind::Unknown(name), .. }
-            if stdx::case::eq_ignore_case(name, "ТИП")
-                || stdx::case::eq_ignore_case(name, "TYPE") => {}
         ExprHir::FunctionCall { args, .. } => {
             for arg in args {
                 walk_level_expr(arg, cols, subqueries, descend_inline_tables);

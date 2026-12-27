@@ -80,41 +80,47 @@ impl LoweringContext<'_> {
                 let queries: Vec<_> = subquery.queries().collect();
                 let has_union_siblings = queries.len() > 1;
 
-                if let Some(main_query) = queries.first() {
+                if let Some(main_query) = subquery.main_query() {
                     let saved_diagnostics = std::mem::take(&mut self.diagnostics);
                     self.scope.push_frame();
-                    let mut main_hir = self.lower_query(main_query, has_union_siblings, true);
+                    let mut main_hir = self.lower_query(&main_query, has_union_siblings, true);
                     self.scope.pop_frame();
 
-                    let mut union_hirs = Vec::new();
-                    for union_query in queries.iter().skip(1) {
-                        self.scope.push_frame();
-                        let union_hir = self.lower_query(union_query, true, false);
-                        self.scope.pop_frame();
-                        union_hirs.push(union_hir);
+                    let mut union_entries = Vec::new();
+                    for union_clause in subquery.union_clauses() {
+                        if let Some(union_query) = union_clause.query() {
+                            self.scope.push_frame();
+                            let union_hir = self.lower_query(&union_query, true, false);
+                            self.scope.pop_frame();
+                            union_entries.push((
+                                union_clause.has_all(),
+                                union_clause.syntax().text_range(),
+                                union_hir,
+                            ));
+                        }
                     }
                     self.diagnostics = saved_diagnostics;
 
                     let mismatches = {
-                        let members: Vec<&SdblHir> =
-                            std::iter::once(&main_hir).chain(union_hirs.iter()).collect();
+                        let members: Vec<&SdblHir> = std::iter::once(&main_hir)
+                            .chain(union_entries.iter().map(|(_, _, hir)| hir))
+                            .collect();
                         self.union_field_count_mismatches(&members)
                     };
                     for (index, diagnostic) in mismatches {
                         match index.checked_sub(1) {
                             Some(union_index) => {
-                                union_hirs[union_index].diagnostics.push(diagnostic)
+                                union_entries[union_index].2.diagnostics.push(diagnostic)
                             }
                             None => main_hir.diagnostics.push(diagnostic),
                         }
                     }
-                    for union_hir in &union_hirs {
-                        let mut nested = Vec::new();
-                        crate::hir::SdblPackage::collect_diagnostics_recursive(
-                            union_hir,
-                            &mut nested,
-                        );
-                        main_hir.diagnostics.extend(nested.into_iter().cloned());
+                    for (all, range, union_hir) in union_entries {
+                        main_hir.unions.push(crate::hir::UnionHir {
+                            all,
+                            query: Box::new(union_hir),
+                            range,
+                        });
                     }
 
                     return main_hir;

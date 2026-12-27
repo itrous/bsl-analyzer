@@ -128,10 +128,11 @@ use crate::graph::input::{db_for_files_in_snapshot, GraphBatchSnapshot};
 // 34..37: `nodes.name_lower`, `dynamic_calls`/`dynamic_queries`, `scheduled_job` edges, per-MDO standard-attr filter, `SessionModule` server dispatch, shadowed-receiver guard, extension-qualified module/method IDs (`ext/<Ext>/`).
 // 38: a query's read of a tabular-section column is an edge to its `ts_attr/…` node; version-37
 // graphs link it to an `attribute/…` node the object need not declare, so they must be rebuilt.
-// 39: an exchange plan no longer reserves catalog names (`Владелец`, `Родитель`, `ЭтоГруппа`,
+// 39: `ТИП(Вид.Объект)` / `TYPE(Kind.Object)` in SDBL queries emits `query_ref` edges.
+// 40: an exchange plan no longer reserves catalog names (`Владелец`, `Родитель`, `ЭтоГруппа`,
 // `Предопределенный`, `ИмяПредопределенныхДанных`), so its own attribute of such a name is a node
 // with query edges. Older graphs lack both for unchanged sources.
-pub(crate) const SCHEMA_VERSION: u32 = 39;
+pub(crate) const SCHEMA_VERSION: u32 = 40;
 
 /// One file's persisted identity in the `files` table: its complete content hash,
 /// a compact projection retained for the existing drift API, and (for `.bsl`) its

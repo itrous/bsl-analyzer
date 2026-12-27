@@ -2,6 +2,7 @@ mod case_expr;
 mod inline_table;
 mod ops;
 mod predicates;
+mod query_functions;
 
 use crate::diagnostics::SdblDiagnostic;
 use crate::hir::ExprHir;
@@ -503,6 +504,8 @@ impl LoweringContext<'_> {
             | "CAST"
             | "ПРЕДСТАВЛЕНИЕ"
             | "PRESENTATION"
+            | "ТИП"
+            | "TYPE"
             | "ЗНАЧЕНИЕ"
             | "VALUE" => {
                 if let Some(token) = func_name_token.as_ref() {
@@ -518,6 +521,7 @@ impl LoweringContext<'_> {
                     "ЕСТЬNULL" | "ISNULL" => FunctionKind::Isnull,
                     "ВЫРАЗИТЬ" | "CAST" => FunctionKind::Cast,
                     "ПРЕДСТАВЛЕНИЕ" | "PRESENTATION" => FunctionKind::Presentation,
+                    "ТИП" | "TYPE" => FunctionKind::Type,
                     "ЗНАЧЕНИЕ" | "VALUE" => FunctionKind::Value,
                     _ => unreachable!(),
                 }
@@ -529,6 +533,7 @@ impl LoweringContext<'_> {
                     {
                         self.diagnostics.push(SdblDiagnostic::UnknownFunction {
                             function_name: func_name.clone(),
+                            available_since: None,
                             range: token.text_range(),
                         });
                     }
@@ -537,8 +542,14 @@ impl LoweringContext<'_> {
             }
         };
 
+        if let Some(token) = func_name_token.as_ref() {
+            self.check_function_compatibility(&func_name, token);
+        }
+
         let args: Vec<ExprHir> = if matches!(function, FunctionKind::Value) {
             self.lower_value_function_args(node)
+        } else if matches!(function, FunctionKind::Type) {
+            self.lower_type_function_args(node)
         } else {
             node.children()
                 .filter(|c| {
@@ -617,61 +628,6 @@ impl LoweringContext<'_> {
             cast_target,
             ty,
             range: node.text_range(),
-        }
-    }
-
-    fn infer_function_return_type(
-        &self,
-        function: &crate::hir::FunctionKind,
-        args: &[ExprHir],
-    ) -> SdblType {
-        use crate::hir::FunctionKind;
-
-        match function {
-            FunctionKind::Sum | FunctionKind::Avg => {
-                if let Some(arg) = args.first() {
-                    SdblType::Aggregate(Box::new(arg.ty().clone()))
-                } else {
-                    SdblType::Aggregate(Box::new(SdblType::Unknown))
-                }
-            }
-            FunctionKind::Min | FunctionKind::Max => {
-                args.first().map(|a| a.ty().clone()).unwrap_or(SdblType::Unknown)
-            }
-            FunctionKind::Count => SdblType::number(),
-
-            FunctionKind::Substring
-            | FunctionKind::Upper
-            | FunctionKind::Lower
-            | FunctionKind::Ltrim
-            | FunctionKind::Rtrim
-            | FunctionKind::Presentation => SdblType::string(),
-
-            FunctionKind::Year
-            | FunctionKind::Month
-            | FunctionKind::Day
-            | FunctionKind::Hour
-            | FunctionKind::Minute
-            | FunctionKind::Second => SdblType::number(),
-
-            FunctionKind::DateTime | FunctionKind::BeginOfPeriod | FunctionKind::EndOfPeriod => {
-                SdblType::DateTime
-            }
-            FunctionKind::DateDiff => SdblType::number(),
-
-            FunctionKind::Isnull => {
-                args.first().map(|a| a.ty().clone()).unwrap_or(SdblType::Unknown)
-            }
-
-            FunctionKind::Cast => SdblType::Unknown,
-
-            FunctionKind::Type | FunctionKind::ValueType => SdblType::Unknown,
-
-            FunctionKind::Value => SdblType::AnyRef,
-
-            FunctionKind::Ref => SdblType::Boolean,
-
-            FunctionKind::Unknown(_) => SdblType::Unknown,
         }
     }
 
@@ -961,7 +917,7 @@ fn classify_primitive_cast_target(name: &str, decimals: &[u32]) -> SdblType {
 
 /// Returns the argument `SDBL_COLUMN_REF` of `VALUE(...)`/`ЗНАЧЕНИЕ(...)` only when the
 /// entire argument (modulo enclosing parentheses) is that plain dotted path.
-fn plain_value_column_ref(call: &syntax::SyntaxNode) -> Option<syntax::SyntaxNode> {
+pub(super) fn plain_value_column_ref(call: &syntax::SyntaxNode) -> Option<syntax::SyntaxNode> {
     use syntax::SyntaxKind;
 
     let mut inside_parens = false;

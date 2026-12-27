@@ -16,6 +16,7 @@ mod select_fields;
 #[cfg(test)]
 mod tests;
 mod union;
+mod virtual_table_where;
 
 use syntax::ast::{AstNode, SdblQueryPackage, SdblSelectQuery};
 use syntax::Parse;
@@ -141,14 +142,21 @@ fn lower_sdbl_to_hir_impl(
 
             if let Some(ref temp_name) = query_hir.into_table {
                 let temp_fields = temp_table_fields(&query_hir, !has_union_siblings);
+                let temp_complete =
+                    ctx.resolver.is_some() && temp_table_is_complete(&query_hir, &main_query);
 
                 tracing::debug!(
                     temp_table = %temp_name,
                     fields_count = temp_fields.len(),
+                    temp_complete,
                     "registering temporary table in scope for subsequent queries"
                 );
 
-                ctx.scope.add_temp_table(temp_name.to_string(), temp_fields);
+                ctx.scope.add_temp_table_with_completeness(
+                    temp_name.to_string(),
+                    temp_fields,
+                    temp_complete,
+                );
             }
 
             sdbl_queries.push(crate::hir::SdblQuery { hir: query_hir, range });
@@ -217,7 +225,11 @@ fn lower_sdbl_to_hir_impl(
                         "registering temporary table in scope for subsequent queries"
                     );
 
-                    ctx.scope.add_temp_table(temp_name.to_string(), temp_fields);
+                    ctx.scope.add_temp_table_with_completeness(
+                        temp_name.to_string(),
+                        temp_fields,
+                        false,
+                    );
                 }
 
                 sdbl_queries.push(crate::hir::SdblQuery { hir: query_hir, range });
@@ -274,6 +286,49 @@ fn temp_table_fields(hir: &SdblHir, trust_types: bool) -> Vec<crate::hir::FieldD
             })
         })
         .collect()
+}
+
+/// True when the creating `SELECT` fully fixes the temporary table's column set: no `*`, no
+/// inline-table expansion, no parse error, no `{...}` DCS query extension, and every projected
+/// field has either an explicit alias or a bare column reference (not parenthesized or
+/// member-dereferenced).
+fn temp_table_is_complete(hir: &SdblHir, main_query: &syntax::ast::SdblQuery) -> bool {
+    let query_node = main_query.syntax();
+    if hir.select.fields.is_empty()
+        || query_node.descendants().any(|n| {
+            matches!(n.kind(), syntax::SyntaxKind::ERROR | syntax::SyntaxKind::SDBL_QUERY_EXTENSION)
+        })
+    {
+        return false;
+    }
+    let Some(fl) = main_query.field_list() else {
+        return false;
+    };
+    let ast_fields: Vec<_> = fl.fields().collect();
+    if ast_fields.len() != hir.select.fields.len() {
+        return false;
+    }
+    hir.select.fields.iter().zip(ast_fields.iter()).all(|(f, ast_field)| {
+        if f.is_asterisk
+            || f.has_parse_error
+            || matches!(f.expr, crate::hir::ExprHir::InlineTable { .. })
+        {
+            return false;
+        }
+        if f.alias.is_some() {
+            return true;
+        }
+        let Some(expr_node) = ast_field.expression() else {
+            return false;
+        };
+        let mut refs =
+            expr_node.descendants().filter(|n| n.kind() == syntax::SyntaxKind::SDBL_COLUMN_REF);
+        matches!(
+            (refs.next(), refs.next()),
+            (Some(col_ref), None)
+                if syntax::ast_utils::same_significant_tokens(&expr_node, &col_ref)
+        )
+    })
 }
 
 /// Resolves a source binding name against `hir`'s `FROM` and `JOIN` tables with the same
@@ -354,6 +409,7 @@ impl LoweringContext<'_> {
         has_union_siblings: bool,
         check_field_aliases: bool,
     ) -> SdblHir {
+        let saved_empty_cond_vts = std::mem::take(&mut self.empty_condition_vt_ranges);
         self.record_keyword_by_text(
             query.syntax(),
             "SELECT",
@@ -431,9 +487,13 @@ impl LoweringContext<'_> {
             range,
         };
 
+        let empty_cond_vts =
+            std::mem::replace(&mut self.empty_condition_vt_ranges, saved_empty_cond_vts);
+
         if !self.graph_only {
             self.check_joins_for_unprotected_fields(&hir, query);
             self.check_schedule_data_for_unprotected_fields(&hir);
+            self.check_virtual_table_dimension_filters_in_where(&hir, query, &empty_cond_vts);
 
             if check_field_aliases {
                 self.check_alias_without_as_keyword(&hir);

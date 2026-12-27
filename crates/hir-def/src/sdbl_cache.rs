@@ -55,6 +55,13 @@ impl QueryMetadataResolver for DbSdblResolver<'_> {
     fn document_journal_exists(&self, name: &str) -> Option<bool> {
         self.db.document_journal_exists(self.file_id, name)
     }
+
+    fn compatibility_mode(&self) -> Option<String> {
+        match self.db.file_compilation_context(self.file_id) {
+            Some(ctx) => ctx.compatibility_mode.as_deref().map(str::to_owned),
+            None => self.db.workspace_compatibility_mode().map(|mode| mode.to_string()),
+        }
+    }
 }
 
 pub type SdblInFile = Vec<(SdblExprId, syntax::SdblQueryInfo)>;

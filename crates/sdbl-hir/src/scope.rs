@@ -75,6 +75,10 @@ pub struct TempTableDef {
     pub name: String,
 
     pub fields: Vec<FieldDef>,
+
+    /// True when the `ПОМЕСТИТЬ` query's select list fully determines every column name
+    /// (no `*`, no parse errors, no `{...}` query extensions, and every field is named).
+    pub field_model_complete: bool,
 }
 
 impl<'a> Scope<'a> {
@@ -173,10 +177,19 @@ impl<'a> Scope<'a> {
     }
 
     pub fn add_temp_table(&mut self, name: String, fields: Vec<FieldDef>) {
+        self.add_temp_table_with_completeness(name, fields, false);
+    }
+
+    pub(crate) fn add_temp_table_with_completeness(
+        &mut self,
+        name: String,
+        fields: Vec<FieldDef>,
+        field_model_complete: bool,
+    ) {
         if let Some(frame) = self.frames.last_mut() {
             let key = name.fold_lower();
-            tracing::debug!(name = %name, fields = fields.len(), "Adding temporary table to scope");
-            frame.temp_tables.insert(key, TempTableDef { name, fields });
+            tracing::debug!(name = %name, fields = fields.len(), field_model_complete, "Adding temporary table to scope");
+            frame.temp_tables.insert(key, TempTableDef { name, fields, field_model_complete });
         }
     }
 
