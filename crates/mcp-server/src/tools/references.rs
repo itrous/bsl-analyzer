@@ -1062,7 +1062,7 @@ fn entry_bytes(entry: &Map<String, Value>) -> usize {
 /// The number is `outline`'s; the UNIT is not. `cap_chars` there cuts Unicode scalars, and a
 /// preview whose caller indexes it by `range.start_character` has to be cut in the unit that
 /// column is published in — on the BMP the two agree, on a surrogate pair they part.
-const PREVIEW_CAP: u32 = 200;
+pub(crate) const PREVIEW_CAP: u32 = 200;
 
 /// How much of the line before the occurrence a window keeps, so the name arrives with the
 /// context that says what the line does.
@@ -1146,6 +1146,26 @@ fn preview_of(
         utf16_len(line).saturating_sub(start)
     };
 
+    let window = window_around(line, start, name_width);
+    Some(Preview {
+        snippet: window.text,
+        start_character: window.start_character,
+        truncated: window.cut_before || window.cut_after,
+        redacted,
+    })
+}
+
+/// A line as it is shown: whole when it fits [`PREVIEW_CAP`], a window of that width when not.
+pub(crate) struct LineWindow {
+    pub(crate) text: String,
+    /// The UTF-16 column the text STARTS at.
+    pub(crate) start_character: u32,
+    pub(crate) cut_before: bool,
+    pub(crate) cut_after: bool,
+}
+
+/// The window of `line` around the `name_width` UTF-16 units starting at column `start`.
+pub(crate) fn window_around(line: &str, start: u32, name_width: u32) -> LineWindow {
     let width = utf16_len(line);
     let window_start = if width <= PREVIEW_CAP {
         0
@@ -1162,13 +1182,13 @@ fn preview_of(
     };
     let window_end = window_start.saturating_add(PREVIEW_CAP).min(width);
 
-    let (start_character, snippet) = utf16_window(line, window_start, window_end);
-    Some(Preview {
-        snippet,
+    let (start_character, text) = utf16_window(line, window_start, window_end);
+    LineWindow {
+        text,
         start_character,
-        truncated: window_start > 0 || window_end < width,
-        redacted,
-    })
+        cut_before: window_start > 0,
+        cut_after: window_end < width,
+    }
 }
 
 /// The earliest byte a statement covering an occurrence can begin at.
@@ -1191,7 +1211,7 @@ fn byte_of_utf16_col(text: &str, column: u32) -> usize {
     text.len()
 }
 
-fn utf16_len(text: &str) -> u32 {
+pub(crate) fn utf16_len(text: &str) -> u32 {
     text.encode_utf16().count() as u32
 }
 
