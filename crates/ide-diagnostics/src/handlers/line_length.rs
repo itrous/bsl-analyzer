@@ -318,6 +318,14 @@ mod tests {
         snapshot(&code, DiagnosticsConfig::default(), expect![[r#""#]]);
     }
 
+    /// Cast to an unsigned length, a negative limit used to switch the rule off.
+    #[test]
+    fn a_negative_limit_leaves_the_default() {
+        let code = sized("Маршрут = \"", 'z', "\";", 121);
+        let config = with(serde_json::json!({ "maxLineLength": -5 }));
+        assert_eq!(check_ast_diagnostic_with_config(&code, config, check).len(), 1);
+    }
+
     #[test]
     fn test_simple_long_line() {
         let code = sized("Маршрут = \"", 'z', "\";", 121);

@@ -3,7 +3,9 @@ use crate::handlers::deprecated_platform_api::ExcludeProblem;
 use crate::metadata::{
     parse_severity, parse_severity_opt, DiagnosticSeverityLevel, DiagnosticType, MetadataTag,
 };
-use crate::parameters::{assert_declared, parameter_problems, ParameterKind, ParameterProblem};
+use crate::parameters::{
+    assert_declared, count, parameter_problems, ParameterKind, ParameterProblem,
+};
 use crate::{DiagnosticCode, Severity};
 use base_db::{DiagnosticsConfigInput, Locale};
 use std::collections::HashMap;
@@ -832,10 +834,11 @@ impl DiagnosticsConfig {
         self.parameters.get(&code).and_then(|v| v.get(param)).and_then(|v| v.as_bool())
     }
 
+    /// `None`, that is the default of the rule, for a number that is not a [`count`].
     #[track_caller]
     pub fn get_int(&self, code: DiagnosticCode, param: &str) -> Option<i64> {
         assert_declared(code, param, ParameterKind::NonNegative);
-        self.parameters.get(&code).and_then(|v| v.get(param)).and_then(|v| v.as_i64())
+        self.parameters.get(&code).and_then(|v| v.get(param)).and_then(count)
     }
 
     #[track_caller]

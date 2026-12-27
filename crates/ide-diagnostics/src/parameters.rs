@@ -39,11 +39,17 @@ impl RuleParameter {
     }
 }
 
+/// The value as a limit or a count. The rules narrow it to types down to `i32`, so a number
+/// that `i32` does not hold or one below zero is not taken.
+pub(crate) fn count(value: &serde_json::Value) -> Option<i64> {
+    value.as_i64().filter(|number| (0..=i64::from(i32::MAX)).contains(number))
+}
+
 impl ParameterKind {
     fn takes(self, value: &serde_json::Value) -> bool {
         match self {
             Self::Boolean => value.is_boolean(),
-            Self::NonNegative => value.is_i64(),
+            Self::NonNegative => count(value).is_some(),
             Self::Text => value.is_string(),
             Self::TextList => {
                 value.as_array().is_some_and(|items| items.iter().all(serde_json::Value::is_string))
@@ -58,7 +64,8 @@ impl ParameterKind {
                 "expected true or false; the value is ignored and the parameter keeps its default"
             }
             Self::NonNegative => {
-                "expected an integer; the value is ignored and the parameter keeps its default"
+                "expected an integer from 0 to 2147483647; the value is ignored and the parameter \
+                 keeps its default"
             }
             Self::Text => {
                 "expected a string; the value is ignored and the parameter keeps its default"
@@ -168,6 +175,9 @@ mod tests {
         for (code, name, value) in [
             ("LineLength", "maxLineLength", json!("сто")),
             ("LineLength", "maxLineLength", json!(100.5)),
+            ("LineLength", "maxLineLength", json!(-5)),
+            ("LineLength", "maxLineLength", json!(2_147_483_648_u32)),
+            ("LineLength", "maxLineLength", json!(u64::MAX)),
             ("LineLength", "checkMethodDescription", json!("true")),
             ("BadWords", "badWords", json!(["слово"])),
             ("ReservedParameterNames", "reservedWords", json!("слово")),
@@ -185,6 +195,7 @@ mod tests {
     fn what_a_rule_takes_and_what_is_reported_elsewhere_is_silent() {
         let found = problems(json!({
             "LineLength": { "maxLineLength": 5, "checkMethodDescription": false },
+            "NumberOfParams": { "maxParamsCount": 0 },
             "BadWords": { "badWords": "слово" },
             "ReservedParameterNames": { "reservedWords": ["слово"] },
             "TooManyReturns": true,
@@ -193,6 +204,28 @@ mod tests {
             "DeprecatedPlatformApi": { "exclude": "не список" },
         }));
         assert_eq!(found, []);
+    }
+
+    #[test]
+    fn no_rule_reads_a_number_its_type_does_not_hold() {
+        for code in DiagnosticCode::iter() {
+            for parameter in parameters_of(code) {
+                if parameter.kind != ParameterKind::NonNegative {
+                    continue;
+                }
+                for (number, expected) in [
+                    (-5, None),
+                    (0, Some(0)),
+                    (2_147_483_647, Some(2_147_483_647)),
+                    (2_147_483_648, None),
+                    (4_294_967_296_i64, None),
+                ] {
+                    let mut config = crate::DiagnosticsConfig::default();
+                    config.parameters.insert(code, json!({ parameter.name: number }));
+                    assert_eq!(config.get_int(code, parameter.name), expected, "{code:?}");
+                }
+            }
+        }
     }
 
     /// Every read of a parameter in a source file, as the rule, the name and the kind.
