@@ -32,15 +32,17 @@ pub fn offset(line_index: &LineIndex, text: &str, position: Position) -> Result<
     offset_with_encoding(line_index, text, position, PositionEncoding::Utf16)
 }
 
-/// What to do with a column past the end of its line.
+/// What a position names, and so what its column counts and may overrun.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum OverlongColumn {
-    /// Cursor positions: LSP 3.17 — "If the character value is greater than the
-    /// line length it defaults back to the line length."
-    Clamp,
-    /// Edit ranges: a clamped range would silently rewrite the wrong span of the
-    /// caller's buffer, so the position is refused instead.
-    Refuse,
+enum PositionOf {
+    /// A cursor. LSP 3.17 — "If the character value is greater than the line length it
+    /// defaults back to the line length." A leading byte order mark takes no column, as
+    /// in every place the server reports.
+    Cursor,
+    /// An end of an edit range. A clamped range would silently rewrite the wrong span of
+    /// the caller's buffer, so a column past the line end is refused instead. The buffer
+    /// is the client's own text: a U+FEFF in it is a character like any other.
+    Edit,
 }
 
 /// The byte offset of an LSP position, or an error when the position names no
@@ -60,28 +62,29 @@ pub fn offset_with_encoding(
     position: Position,
     encoding: PositionEncoding,
 ) -> Result<TextSize> {
-    offset_with_overlong_column(line_index, text, position, encoding, OverlongColumn::Clamp)
+    offset_of(line_index, text, position, encoding, PositionOf::Cursor)
 }
 
 /// [`offset_with_encoding`] for an edit range (`didChange`): a column past the
 /// line end is refused instead of clamped. Clamping an edit would move it to the
 /// line end and rewrite a span the caller never named; a cursor that ran past
-/// the line, by contrast, means the line end.
+/// the line, by contrast, means the line end. The client counts its columns over the
+/// very text it sent, so a byte order mark in that text takes one too.
 pub fn edit_offset_with_encoding(
     line_index: &LineIndex,
     text: &str,
     position: Position,
     encoding: PositionEncoding,
 ) -> Result<TextSize> {
-    offset_with_overlong_column(line_index, text, position, encoding, OverlongColumn::Refuse)
+    offset_of(line_index, text, position, encoding, PositionOf::Edit)
 }
 
-fn offset_with_overlong_column(
+fn offset_of(
     line_index: &LineIndex,
     text: &str,
     position: Position,
     encoding: PositionEncoding,
-    overlong: OverlongColumn,
+    of: PositionOf,
 ) -> Result<TextSize> {
     let line_len = line_index
         .line_len(position.line)
@@ -98,30 +101,28 @@ fn offset_with_overlong_column(
         line_len
     };
 
-    let byte_col = match encoding {
-        PositionEncoding::Utf8 => {
-            if overlong == OverlongColumn::Clamp {
-                position.character.min(line_len)
-            } else {
-                position.character
-            }
+    let byte_col = match (encoding, of) {
+        (PositionEncoding::Utf8, PositionOf::Cursor) => {
+            let bom_len = LineIndex::bom_len(text, position.line);
+            bom_len + position.character.min(line_len.saturating_sub(bom_len))
         }
-        PositionEncoding::Utf16 => {
-            let character = if overlong == OverlongColumn::Clamp {
-                // The line end is the line's own length in UTF-16 units.
-                let line_utf16_len = line_index.utf16_col(text, position.line, line_len);
-                position.character.min(line_utf16_len)
-            } else {
-                position.character
-            };
-            line_index.utf16_col_to_byte_col(text, position.line, character).ok_or_else(|| {
-                anyhow!("UTF-16 column {} is out of bounds on line {}", character, position.line)
-            })?
+        (PositionEncoding::Utf8, PositionOf::Edit) => position.character,
+        (PositionEncoding::Utf16, PositionOf::Cursor) => {
+            // The line end is the line's own length in UTF-16 units.
+            let line_utf16_len = line_index.utf16_col(text, position.line, line_len);
+            let character = position.character.min(line_utf16_len);
+            line_index
+                .utf16_col_to_byte_col(text, position.line, character)
+                .ok_or_else(|| utf16_column_out_of_bounds(position.line, character))?
         }
+        (PositionEncoding::Utf16, PositionOf::Edit) => line_index
+            .safe_line_str(text, position.line)
+            .and_then(|line| LineIndex::utf16_units_to_bytes(line, position.character))
+            .ok_or_else(|| utf16_column_out_of_bounds(position.line, position.character))?,
     };
 
-    // The Refuse check: a clamped column is already the line end, so only the
-    // edit path can overrun its line here.
+    // A clamped column is already the line end, so only an edit can overrun its
+    // line here.
     if byte_col > line_len {
         bail!(
             "column {} is out of bounds on line {} with length {} bytes",
@@ -146,6 +147,10 @@ fn offset_with_overlong_column(
     tracing::trace!(?position, ?encoding, byte_col, ?offset, "from_proto::offset");
 
     Ok(offset)
+}
+
+fn utf16_column_out_of_bounds(line: u32, character: u32) -> anyhow::Error {
+    anyhow!("UTF-16 column {character} is out of bounds on line {line}")
 }
 
 pub fn text_range(
@@ -193,6 +198,43 @@ mod tests {
 
         let pos = Position { line: 10, character: 0 };
         assert!(offset(&line_index, text, pos).is_err());
+    }
+
+    #[test]
+    fn a_place_in_a_file_with_a_byte_order_mark_survives_the_round_trip() {
+        let bare = "Функция Курс(Код)\nКонецФункции";
+        let text = format!("\u{feff}{bare}");
+        let (bare_index, line_index) = (LineIndex::new(bare), LineIndex::new(&text));
+
+        for encoding in [PositionEncoding::Utf8, PositionEncoding::Utf16] {
+            for name in ["Функция", "Курс", "КонецФункции"] {
+                let at = bare.rfind(name).unwrap() as u32;
+                let in_bare = TextRange::at(at.into(), TextSize::of(name));
+                let in_text = in_bare + TextSize::from(3);
+
+                let published =
+                    crate::lsp::range_with_encoding(&line_index, &text, in_text, encoding).unwrap();
+                assert_eq!(
+                    published,
+                    crate::lsp::range_with_encoding(&bare_index, bare, in_bare, encoding).unwrap(),
+                    "{encoding:?} {name}: an editor holds the text without the mark",
+                );
+                assert_eq!(
+                    text_range_with_encoding(&line_index, &text, published, encoding).unwrap(),
+                    in_text,
+                    "{encoding:?} {name}",
+                );
+            }
+
+            let first = Position { line: 0, character: 0 };
+            let offset = offset_with_encoding(&line_index, &text, first, encoding).unwrap();
+            assert_eq!(offset, TextSize::from(3), "{encoding:?}: column 0 is the first letter");
+
+            let past = Position { line: 0, character: 1000 };
+            let end = offset_with_encoding(&line_index, &text, past, encoding).unwrap();
+            assert_eq!(usize::from(end), text.find('\n').unwrap(), "{encoding:?}");
+            assert!(edit_offset_with_encoding(&line_index, &text, past, encoding).is_err());
+        }
     }
 
     #[test]

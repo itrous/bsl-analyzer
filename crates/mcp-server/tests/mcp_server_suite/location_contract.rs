@@ -517,3 +517,72 @@ async fn a_call_site_published_on_an_edge_addresses_a_file_diagnostics_can_serve
         "an unregistered root is an honest refusal, not another file: {foreign}",
     );
 }
+
+/// Designer dumps a module with a byte order mark, and an editor drops it on load. The mark
+/// therefore takes no column: a first line has the same places with it and without it, they
+/// can be handed back, and they index the snippet published beside them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_byte_order_mark_shifts_no_place_on_the_first_line() {
+    const BODY: &str = "Функция Курс() Экспорт Возврат \
+                        ПервыйОбщийМодуль.НеУстаревшаяФункция(); КонецФункции\n";
+    let ws = stage_workspace();
+    write_common_module(ws.path(), "Чистый", BODY);
+    write_common_module(ws.path(), "Помеченный", &format!("\u{feff}{BODY}"));
+    let client = client_with_references(ws.path()).await;
+
+    for module in ["Чистый", "Помеченный"] {
+        let symbol = format!("{module}.Курс");
+        let card = poll(&client, "symbol_info", args(&[("symbol", Value::from(symbol))])).await;
+        let location = &card["definitions"][0]["location"];
+        assert_eq!(location["range"]["start_character"], 8, "{module}: {card}");
+        assert_eq!(location["range"]["end_character"], 12, "{module}: {card}");
+        assert_eq!(location["enclosing_range"]["start_character"], 0, "{module}: {card}");
+
+        let found = poll(
+            &client,
+            "references",
+            args(&[
+                ("path", location["path"].clone()),
+                ("line", Value::from(0)),
+                ("column", Value::from(8)),
+            ]),
+        )
+        .await;
+        assert_eq!(found["outcome"], "resolved", "{module}: {found}");
+        assert_eq!(
+            found["anchor"]["graph_id"],
+            Value::from(format!("method/common/{module}/Курс")),
+            "{module}: {found}",
+        );
+    }
+
+    let walk = poll(
+        &client,
+        "references",
+        args(&[("symbol", Value::from(STAND_METHOD)), ("include_preview", Value::from(true))]),
+    )
+    .await;
+    let shown: Vec<(u64, u64, &str)> = walk["references"]
+        .as_array()
+        .expect("references is a list")
+        .iter()
+        .filter(|hit| {
+            let path = hit["location"]["path"].as_str().unwrap_or_default();
+            path.contains("Чистый") || path.contains("Помеченный")
+        })
+        .map(|hit| {
+            (
+                hit["location"]["range"]["start_character"].as_u64().expect("a column"),
+                hit["snippet_start_character"].as_u64().expect("a snippet column"),
+                hit["snippet"].as_str().expect("a snippet"),
+            )
+        })
+        .collect();
+    assert_eq!(shown.len(), 2, "each module calls the method once: {walk}");
+    for (column, snippet_column, snippet) in shown {
+        assert_eq!(column, 49, "{walk}");
+        let cut: String = snippet.chars().skip((column - snippet_column) as usize).collect();
+        assert!(cut.starts_with("НеУстаревшаяФункция"), "{column} cuts {cut:?} out of {snippet:?}");
+    }
+    client.cancel().await.ok();
+}

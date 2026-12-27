@@ -257,7 +257,9 @@ impl MemDocs {
 /// [`crate::lsp::edit_offset_with_encoding`], which refuses a column past the
 /// line end: clamping an edit would silently rewrite the span between the line
 /// end and the column the client actually named. A cursor position on a request
-/// clamps there instead (LSP 3.17) — the two conversions share every other rule.
+/// clamps there instead (LSP 3.17). The document is kept exactly as the client sent it,
+/// so a byte order mark in it is counted here as the client counts it, while a cursor
+/// position and every reported place give it no column.
 fn lsp_position_to_offset(
     line_index: &LineIndex,
     text: &str,
@@ -541,6 +543,46 @@ mod tests {
 
         assert_eq!(mem_docs.get(&uri), Some("Процедура НоваяТест()\nКонецПроцедуры".to_string()));
         assert_eq!(mem_docs.get_version(&uri), Some(2));
+    }
+
+    #[test]
+    fn an_edit_counts_the_byte_order_mark_the_client_sent() {
+        let uri = crate::test_uri::file_uri("test.bsl");
+        // (what is replaced, by what, what the client holds afterwards); an empty target is
+        // the end of the first line.
+        let edits = [
+            ("1", "2", "\u{feff}А = 2;\n"),
+            ("", " // Б", "\u{feff}А = 1; // Б\n"),
+            ("\u{feff}", "", "А = 1;\n"),
+        ];
+
+        for encoding in [PositionEncoding::Utf8, PositionEncoding::Utf16] {
+            let position = |before: &str| lsp_types::Position {
+                line: 0,
+                character: match encoding {
+                    PositionEncoding::Utf8 => before.len(),
+                    PositionEncoding::Utf16 => before.encode_utf16().count(),
+                } as u32,
+            };
+            for (old, new, expected) in edits {
+                let line = "\u{feff}А = 1;";
+                let start = if old.is_empty() { line.len() } else { line.find(old).unwrap() };
+                let mut mem_docs = MemDocs::new();
+                mem_docs.insert(uri.clone(), format!("{line}\n"), 1);
+                let change = TextDocumentContentChangeEvent {
+                    range: Some(lsp_types::Range {
+                        start: position(&line[..start]),
+                        end: position(&line[..start + old.len()]),
+                    }),
+                    range_length: None,
+                    text: new.to_string(),
+                };
+
+                mem_docs.update_with_encoding(&uri, vec![change], encoding).unwrap();
+
+                assert_eq!(mem_docs.get(&uri).as_deref(), Some(expected), "{encoding:?} {old:?}");
+            }
+        }
     }
 
     #[test]
