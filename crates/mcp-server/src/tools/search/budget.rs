@@ -6,7 +6,7 @@ use rmcp::{
 };
 use serde_json::{json, Value};
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 fn bytes(response: &CallToolResult) -> usize {
     response
@@ -140,11 +140,10 @@ impl QueryNeedles {
         let whole = fold(trimmed);
         let whole_utf16 = utf16_len(trimmed);
         let mut words = HashMap::new();
-        let mut seen = HashSet::new();
         let mut ordered = Vec::new();
         for raw in query.split(|c: char| !is_word_char(c)).filter(|w| !w.is_empty()) {
             let folded = fold(raw);
-            if seen.insert(folded.clone()) {
+            if !words.contains_key(&folded) {
                 let char_len = raw.chars().count();
                 let width = utf16_len(raw);
                 words.insert(folded.clone(), (char_len, width));
