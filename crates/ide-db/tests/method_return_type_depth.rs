@@ -173,6 +173,23 @@ fn recursive_arithmetic_return_does_not_latch_transient_open_result() {
         "converged numeric recursion must stay closed regardless of cache warmup order"
     );
 
+    let closed_direct_and_arithmetic = "Функция F(N) Экспорт\n\
+        \tЕсли N = 0 Тогда\n\
+        \t\tВозврат 0;\n\
+        \tИначеЕсли N = 1 Тогда\n\
+        \t\tВозврат F(N - 1);\n\
+        \tКонецЕсли;\n\
+        \tВозврат F(N - 1) + 1;\n\
+        КонецФункции\n";
+    assert_eq!(
+        (
+            run(closed_direct_and_arithmetic, false),
+            run(closed_direct_and_arithmetic, true),
+        ),
+        ((true, false), (true, false)),
+        "direct recursive return must not echo transient open_result from arithmetic branch under either cycle head"
+    );
+
     let open_recursive = "Функция F(N, Парам) Экспорт\n\
         \tЕсли N = 0 Тогда\n\
         \t\tВозврат 0;\n\

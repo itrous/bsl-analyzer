@@ -31,8 +31,7 @@ impl<'db, DB: HirDatabase + base_db::RootQueryDb> FileSymbolCtx<'db, DB> {
         }
         let receiver_text = receiver_token.text();
         let receiver_lower = receiver_text.fold_lower();
-        if matches!(receiver_lower.as_str(), "этотобъект" | "этаформа" | "thisobject" | "thisform")
-        {
+        if hir_ty::infer::is_self_name(&receiver_lower) {
             return None;
         }
         let receiver_name = Name::new(receiver_text);

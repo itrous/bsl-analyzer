@@ -11478,7 +11478,7 @@ pub(crate) fn assignment_target_base(body: &Body, target: ExprId) -> Option<(Exp
 }
 
 /// Spellings that denote the module's own object or form, both languages.
-fn is_self_name(name_lower: &str) -> bool {
+pub fn is_self_name(name_lower: &str) -> bool {
     matches!(name_lower, "этотобъект" | "thisobject" | "этаформа" | "thisform")
 }
 

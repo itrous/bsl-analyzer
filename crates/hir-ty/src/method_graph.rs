@@ -46,6 +46,21 @@ pub struct MethodReturnSummary {
     pub open_result: bool,
 }
 
+fn return_type_of_body(db: &dyn HirDatabase, result: &BodyInferenceResult) -> TypeId {
+    let unknown = db.unknown();
+    let return_tys: Vec<TypeId> = result
+        .return_expr_ids
+        .iter()
+        .filter_map(|id| result.expr_types.get(id).copied())
+        .filter(|tid| *tid != unknown)
+        .collect();
+    if return_tys.is_empty() {
+        unknown
+    } else {
+        db.union(return_tys)
+    }
+}
+
 // A callee's inferred return type and open-result flag, projected together from
 // its single full body inference (`infer_method_query`). Holding just
 // `(TypeId, bool)` per entry keeps a high cap cheap, so both facts stay resident
@@ -78,15 +93,7 @@ pub fn method_return_summary_query<'db>(
 
     let result = infer_method_query(db, method);
 
-    let unknown = db.unknown();
-    let return_tys: Vec<TypeId> = result
-        .return_expr_ids
-        .iter()
-        .filter_map(|id| result.expr_types.get(id).copied())
-        .filter(|tid| *tid != unknown)
-        .collect();
-
-    let ty = if return_tys.is_empty() { unknown } else { db.union(return_tys) };
+    let ty = return_type_of_body(db, result);
     let open_result = result.open_result;
 
     tracing::debug!(
@@ -243,11 +250,21 @@ pub fn infer_method_initial<'db>(
     reason = "Salsa callback signature requires explicit lifetimes"
 )]
 pub fn infer_method_cycle<'db>(
-    _db: &'db dyn HirDatabase,
+    db: &'db dyn HirDatabase,
     _cycle: &salsa::Cycle,
-    _last_provisional: &Arc<BodyInferenceResult>,
+    last_provisional: &Arc<BodyInferenceResult>,
     value: Arc<BodyInferenceResult>,
     _method: MethodIdInput<'db>,
 ) -> Arc<BodyInferenceResult> {
+    if value.open_result
+        && return_type_of_body(db, last_provisional) != return_type_of_body(db, &value)
+    {
+        // Keep `infer_method`-headed recursion aligned with `method_return_summary_cycle`:
+        // reset a transient `open_result = true` while the return type is still converging so
+        // a direct recursive return (`Возврат F(...)`) cannot echo it into a false fixpoint.
+        let mut next = (*value).clone();
+        next.open_result = false;
+        return Arc::new(next);
+    }
     value
 }
