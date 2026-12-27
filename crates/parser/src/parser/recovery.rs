@@ -37,6 +37,29 @@ impl<'a> Parser<'a> {
             .unwrap_or(false)
     }
 
+    /// Reports a mandatory word missing here. What stands in its place may belong to no rule;
+    /// a skip that starts here covers the same fault and adds no error of its own.
+    pub(crate) fn error_missing_word(&mut self, msg: &'static str) {
+        self.missing_word_pos = Some(self.pos);
+        self.error_custom_no_bump(msg);
+    }
+
+    pub(crate) fn missing_word_reported_here(&self) -> bool {
+        self.missing_word_pos == Some(self.pos)
+    }
+
+    /// Whatever is skipped from here on still belongs to the fault reported before it.
+    pub(crate) fn missing_word_goes_on(&mut self) {
+        self.missing_word_pos = Some(self.pos);
+    }
+
+    /// Reports a token that never closes and so takes the text to its end. The closers of what
+    /// holds it went into the same token; their absence at the end is not reported again.
+    pub(crate) fn error_open_to_the_end(&mut self, msg: &'static str) {
+        self.error_custom_no_bump(msg);
+        self.open_to_the_end = true;
+    }
+
     pub(crate) fn end(&self) -> usize {
         self.end
     }
