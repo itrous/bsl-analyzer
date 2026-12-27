@@ -1407,7 +1407,7 @@ fn type_card(
                 .filter(|property| {
                     property.type_name == item.name || property.type_name == item.english_name
                 })
-                .map(property_summary)
+                .map(|property| property_summary(platform, property))
                 .collect(),
         },
     )
@@ -1545,7 +1545,7 @@ fn property_card(
             property_types: property.property_types.iter().map(ToString::to_string).collect(),
             read_only: property.is_readonly,
             min_version: property.min_version.as_ref().map(ToString::to_string),
-            contexts: context_names(property.context),
+            contexts: context_names(platform.property_availability(property)),
             description: docs.as_ref().map(|d| d.description.clone()),
             notes: docs.as_ref().and_then(|d| d.notes.clone()),
             see_also: docs.map(|d| d.see_also).unwrap_or_default(),
@@ -1697,14 +1697,17 @@ fn method_summary(method: &bsl_platform::PlatformMethod) -> SyntaxMethodSummary 
     }
 }
 
-fn property_summary(property: &bsl_platform::PlatformProperty) -> SyntaxPropertySummary {
+fn property_summary(
+    platform: &PlatformDataInner,
+    property: &bsl_platform::PlatformProperty,
+) -> SyntaxPropertySummary {
     SyntaxPropertySummary {
         name: property.name.to_string(),
         english_name: property.english_name.to_string(),
         property_types: property.property_types.iter().map(ToString::to_string).collect(),
         read_only: property.is_readonly,
         min_version: property.min_version.as_ref().map(ToString::to_string),
-        contexts: context_names(property.context),
+        contexts: context_names(platform.property_availability(property)),
     }
 }
 
@@ -2019,6 +2022,24 @@ mod tests {
                 &pair[1].reference_id,
             )
         }));
+    }
+
+    #[test]
+    fn an_enumeration_value_is_available_where_its_enumeration_is() {
+        let platform = PlatformDataInner::instance();
+        let Some(enumeration) = platform.get_type("РежимДиалогаВопрос") else {
+            return;
+        };
+        let (_, card) = type_card(platform, enumeration);
+        let card = serde_json::to_value(card).unwrap();
+        let contexts = &card["contexts"];
+        assert!(!contexts.as_array().unwrap().contains(&json!("server")), "{contexts}");
+        let values = card["properties"].as_array().unwrap();
+        assert!(!values.is_empty());
+        assert!(values.iter().all(|value| &value["contexts"] == contexts), "{values:?}");
+
+        let (_, value) = search_member_of_type(platform, "РежимДиалогаВопрос", "ДаНет").unwrap();
+        assert_eq!(&serde_json::to_value(value).unwrap()["contexts"], contexts);
     }
 
     #[test]

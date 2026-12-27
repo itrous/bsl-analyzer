@@ -5,8 +5,8 @@
 //! than entering the binary.
 
 use bsl_platform::{
-    MemberSurface, PlatformData, PlatformHelp, PlatformHelpRequest, PlatformHelpSourceKind,
-    PlatformHelpStatus, BUNDLED_PLATFORM_VERSION,
+    MemberSurface, PlatformData, PlatformGlobalCatalog, PlatformGlobalKind, PlatformHelp,
+    PlatformHelpRequest, PlatformHelpSourceKind, PlatformHelpStatus, BUNDLED_PLATFORM_VERSION,
 };
 use serde_json::Value;
 
@@ -392,6 +392,37 @@ fn the_built_in_facts_serve_signatures_without_texts() {
     assert!(data.all_constructors().iter().all(|c| data
         .get_constructor_docs(c.id)
         .is_none_or(|d| d.description.is_empty() && d.params.is_empty() && d.examples.is_empty())));
+}
+
+/// A value of a system enumeration has no availability of its own: it is there wherever
+/// the enumeration is. A collection of other values keeps the lists of its members.
+#[test]
+fn system_enum_values_carry_no_availability_of_their_own() {
+    let data = PlatformData::from_help(
+        PlatformHelp::without_io(&PlatformHelpRequest::Bundled).expect("built-in facts"),
+    );
+    let enums: std::collections::HashSet<&str> = PlatformGlobalCatalog::instance()
+        .symbols()
+        .iter()
+        .filter(|symbol| symbol.kind == PlatformGlobalKind::SystemEnum)
+        .map(|symbol| symbol.canonical_en.as_str())
+        .collect();
+    let mut values = 0;
+    for value in data.all_properties() {
+        let Some(ty) = data.get_type(&value.type_name) else { continue };
+        if enums.contains(ty.english_name.as_str()) && value.property_types.contains(&ty.name) {
+            assert_eq!(value.context, None, "{}.{}", ty.name, value.name);
+            values += 1;
+        }
+    }
+    assert!(values > 2500, "only {values} values were checked");
+
+    for (collection, member) in
+        [("БиблиотекаКартинок", "Документ"), ("WebЦвета", "Белый"), ("ЦветаПалитры", "Синий")]
+    {
+        let member = data.get_property(collection, member).expect("member must exist");
+        assert!(member.context.is_some(), "{collection}.{}", member.name);
+    }
 }
 
 /// The curated corrections and attestations of `platform_overlays.json` are
