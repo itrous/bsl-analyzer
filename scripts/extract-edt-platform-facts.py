@@ -587,8 +587,8 @@ def introduced_versions(
 
     A constructor has no name of its own: it is dated by its type and parameter
     names. One that replaces a shorter list by appending optional parameters is
-    the same constructor and keeps the date of the list it replaced: every call
-    written for the shorter list still fits it. A mandatory parameter makes a
+    the same constructor and keeps the date of the list it replaced: a call that
+    fills the shorter list still fits it. A mandatory parameter makes a
     constructor of its own, dated by itself. A list that only the former name of
     the type still has counts as replaced. Two lists that extend the same
     replaced one both keep its date: the archives do not say which of them it
@@ -811,11 +811,11 @@ def verify_equivalence(
     if miss_ctors:
         failures.append(f"missing <=8.5.1 constructor types: {miss_ctors}")
 
-    # 3. Verify that no type, member or global function became newer than it was:
-    # a later date makes the analyzer call an old element unavailable.
-    # An element is looked for by both its names and, if EDT renamed it, by the
-    # Russian one, so two members of one Russian name do not hide each other.
-    def dates(corpus: dict[str, Any], *, by_both_names: bool) -> dict[tuple[str, ...], str]:
+    # 3. Verify that no type, member, global function or constructor became newer
+    # than it was: a later date makes the analyzer call an old element unavailable.
+    # An element is looked for by both its names, so two members of one Russian
+    # name do not hide each other.
+    def dates(corpus: dict[str, Any]) -> dict[tuple[str, ...], str]:
         type_ru = {t["english_name"]: t["name"] for t in corpus["types"]}
         out: dict[tuple[str, ...], str] = {}
         for section in ("types", "methods", "properties", "global_functions", "constructors"):
@@ -828,23 +828,24 @@ def verify_equivalence(
                     name = "(" + ", ".join(p["name"] for p in rec["parameters"]) + ")"
                 else:
                     name = rec["name"]
-                key = (section, type_ru.get(owner, owner), name)
-                if by_both_names:
-                    key += (owner, rec.get("english_name") or "")
+                key = (section, type_ru.get(owner, owner), name, owner, rec.get("english_name") or "")
                 if key not in out or version_tuple(version) < version_tuple(out[key]):
                     out[key] = version
         return out
 
-    now = dates(facts, by_both_names=True)
-    now_by_russian_name = dates(facts, by_both_names=False)
-    previous = dates(prev, by_both_names=True)
-    # The archives start later than the platform does, so an earlier date is
-    # reproduced as the first archive. The floor comes from the previous facts:
-    # taken from the new ones, it would rise with an archive that was left out.
-    floor = max(OLDEST_ARCHIVE, min(previous.values(), key=version_tuple), key=version_tuple)
+    now = dates(facts)
+    previous = dates(prev)
+    # One that EDT renamed in English is looked for by the Russian name, among the
+    # elements the previous facts do not have: a namesake they do have is another one.
+    renamed: dict[tuple[str, ...], str] = {}
+    for key, version in now.items():
+        if key not in previous:
+            renamed[key[:3]] = min(renamed.get(key[:3], version), version, key=version_tuple)
     for key, before in sorted(previous.items()):
-        after = now.get(key) or now_by_russian_name.get(key[:3])
-        allowed = max(before, floor, key=version_tuple)
+        after = now.get(key) or renamed.get(key[:3])
+        # The archives start later than the platform does, so an earlier date is
+        # reproduced as the first archive.
+        allowed = max(before, OLDEST_ARCHIVE, key=version_tuple)
         if after and version_tuple(after) > version_tuple(allowed):
             section, owner, name = key[:3]
             joint = "" if section == "constructors" else "."

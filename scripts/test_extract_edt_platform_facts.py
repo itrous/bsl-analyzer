@@ -265,6 +265,13 @@ class DatesOfRenamedElements(unittest.TestCase):
         renamed = json.loads(json.dumps(facts))
         renamed["methods"][1]["english_name"] = "Obtain"
         self.assertIsNone(self.refusal(renamed, facts))
+        # Renamed and newer: the namesake that stayed does not vouch for it.
+        renamed["methods"][1]["min_version"] = "8.3.27"
+        self.assertIn("methods: Ключ.Получить moved from 8.3.8 to 8.3.27", self.refusal(renamed, facts))
+        # Gone, while the namesake is as new as it was: nothing became newer.
+        without_the_old = json.loads(json.dumps(newer))
+        del without_the_old["methods"][0]
+        self.assertIsNone(self.refusal(without_the_old, newer))
 
 
 if __name__ == "__main__":
