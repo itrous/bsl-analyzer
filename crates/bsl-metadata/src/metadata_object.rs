@@ -2055,6 +2055,22 @@ mod tests {
         assert!(!is_standard_attribute_for(MdoType::AccumulationRegister, "Количество"));
     }
 
+    /// The names an exchange plan does not reserve are free for the configuration, so an
+    /// attribute called one of them is the user's own and reaches the graph and the queries.
+    #[test]
+    fn an_exchange_plan_reserves_its_message_fields_and_no_catalog_names() {
+        for name in ["НомерОтправленного", "SentNo", "НомерПринятого", "ReceivedNo", "ДатаОбмена"]
+        {
+            assert!(is_standard_attribute_for(MdoType::ExchangePlan, name), "{name}");
+            assert!(!is_standard_attribute_for(MdoType::Catalog, name), "{name}");
+        }
+        for name in ["Владелец", "Родитель", "ЭтоГруппа", "Предопределенный"]
+        {
+            assert!(!is_standard_attribute_for(MdoType::ExchangePlan, name), "{name}");
+            assert!(is_standard_attribute_for(MdoType::Catalog, name), "{name}");
+        }
+    }
+
     #[test]
     fn test_mdo_type_from_plural() {
         assert_eq!(MdoType::from_plural("Документы"), Some(MdoType::Document));

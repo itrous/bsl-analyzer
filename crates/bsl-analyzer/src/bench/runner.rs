@@ -1432,6 +1432,8 @@ fn build_latency_ctx(env: &mut BenchEnv) -> LatencyRequestContext {
         .clone();
     let state = &env.state;
     let disk_read = state.try_disk_read().expect("benchmark workspace has readable disk");
+    let mem_docs = state.mem_docs.freeze();
+    let file_paths = file_paths.with_open_mem_docs(&mem_docs);
     let ctx = LatencyRequestContext {
         disk_read,
         analysis: state.analysis_host.analysis(),
@@ -1450,7 +1452,7 @@ fn build_latency_ctx(env: &mut BenchEnv) -> LatencyRequestContext {
         call_hierarchy_index: state.call_hierarchy_index.ensure(),
         call_hierarchy_wait_policy: state.call_hierarchy_wait_policy,
         client_sender: state.sender.clone(),
-        mem_docs: state.mem_docs.freeze(),
+        mem_docs,
         file_paths,
         scope_dirty_docs: state.scope_dirty_docs.clone(),
     };

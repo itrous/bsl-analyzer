@@ -24,6 +24,16 @@ use vfs::{FileId, VfsPath};
 // Completed batches release their Salsa storage, including outside-batch dependencies.
 const BATCH_SIZE: usize = 96;
 
+/// A place in byte columns, for a client that negotiated UTF-8.
+fn utf8_line_col(
+    index: &line_index::LineIndex,
+    text: &str,
+    offset: TextSize,
+) -> line_index::LineCol {
+    let at = index.line_col(offset);
+    line_index::LineCol { col: line_index::LineIndex::utf8_col(text, at.line, at.col), ..at }
+}
+
 #[derive(Default)]
 struct Budget {
     files: FxHashSet<FileId>,
@@ -425,8 +435,8 @@ fn search(
                                         .and_then(|range| index.utf16_line_col_range(&text, range)),
                                 },
                                 utf8_range: (
-                                    index.line_col(hit.range.start()),
-                                    index.line_col(hit.range.end()),
+                                    utf8_line_col(&index, &text, hit.range.start()),
+                                    utf8_line_col(&index, &text, hit.range.end()),
                                 ),
                             },
                         );

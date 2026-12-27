@@ -42,6 +42,9 @@ pub enum StandardKind {
     TaskBusinessProcess,
     RoutePoint,
     ThisNode,
+    SentNo,
+    ReceivedNo,
+    ExchangeDate,
     ValueType,
     Order,
     Active,
@@ -73,6 +76,9 @@ impl StandardKind {
             Self::TaskBusinessProcess => "БизнесПроцесс",
             Self::RoutePoint => "ТочкаМаршрута",
             Self::ThisNode => "ЭтотУзел",
+            Self::SentNo => "НомерОтправленного",
+            Self::ReceivedNo => "НомерПринятого",
+            Self::ExchangeDate => "ДатаОбмена",
             Self::ValueType => "ТипЗначения",
             Self::Order => "Порядок",
             Self::Active => "Активность",
@@ -104,6 +110,9 @@ impl StandardKind {
             Self::TaskBusinessProcess => "BusinessProcess",
             Self::RoutePoint => "RoutePoint",
             Self::ThisNode => "ThisNode",
+            Self::SentNo => "SentNo",
+            Self::ReceivedNo => "ReceivedNo",
+            Self::ExchangeDate => "ExchangeDate",
             Self::ValueType => "ValueType",
             Self::Order => "Order",
             Self::Active => "Active",
@@ -135,6 +144,7 @@ pub enum AttrValueKind {
     StringNumber,
     StringUnbounded,
     NumberLineNumber,
+    NumberExchangeMessage,
     SelfRef,
     OwnerRef,
     AnyDocumentRef,
@@ -240,40 +250,28 @@ static EXCHANGE_PLAN_OBJECT: &[StandardAttrSpec] = &[
         is_readonly: false,
     },
     StandardAttrSpec {
-        kind: StandardKind::IsFolder,
-        value: AttrValueKind::Boolean,
-        condition: PresenceCondition::Hierarchical,
-        is_readonly: false,
-    },
-    StandardAttrSpec {
-        kind: StandardKind::Parent,
-        value: AttrValueKind::SelfRef,
-        condition: PresenceCondition::Hierarchical,
-        is_readonly: false,
-    },
-    StandardAttrSpec {
-        kind: StandardKind::Owner,
-        value: AttrValueKind::OwnerRef,
-        condition: PresenceCondition::HasOwners,
-        is_readonly: false,
-    },
-    StandardAttrSpec {
-        kind: StandardKind::Predefined,
-        value: AttrValueKind::Boolean,
-        condition: PresenceCondition::Always,
-        is_readonly: true,
-    },
-    StandardAttrSpec {
-        kind: StandardKind::PredefinedDataName,
-        value: AttrValueKind::StringUnbounded,
-        condition: PresenceCondition::Always,
-        is_readonly: true,
-    },
-    StandardAttrSpec {
         kind: StandardKind::ThisNode,
         value: AttrValueKind::Boolean,
         condition: PresenceCondition::Always,
         is_readonly: false,
+    },
+    StandardAttrSpec {
+        kind: StandardKind::SentNo,
+        value: AttrValueKind::NumberExchangeMessage,
+        condition: PresenceCondition::Always,
+        is_readonly: false,
+    },
+    StandardAttrSpec {
+        kind: StandardKind::ReceivedNo,
+        value: AttrValueKind::NumberExchangeMessage,
+        condition: PresenceCondition::Always,
+        is_readonly: false,
+    },
+    StandardAttrSpec {
+        kind: StandardKind::ExchangeDate,
+        value: AttrValueKind::DateTime,
+        condition: PresenceCondition::Always,
+        is_readonly: true,
     },
 ];
 
@@ -716,6 +714,9 @@ mod tests {
             StandardKind::TaskBusinessProcess,
             StandardKind::RoutePoint,
             StandardKind::ThisNode,
+            StandardKind::SentNo,
+            StandardKind::ReceivedNo,
+            StandardKind::ExchangeDate,
             StandardKind::ValueType,
             StandardKind::Order,
             StandardKind::Active,
@@ -771,12 +772,23 @@ mod tests {
     }
 
     #[test]
-    fn exchange_plan_object_view_contains_thisnode_after_catalog_set() {
+    fn exchange_plan_object_view_holds_exactly_the_platform_set() {
         let specs = standard_attributes_for(MdoTemplateKind::ExchangePlan, ObjectView::Object);
-        let kinds: Vec<StandardKind> = specs.iter().map(|s| s.kind).collect();
-        assert!(kinds.contains(&StandardKind::Ref));
-        assert!(kinds.contains(&StandardKind::DeletionMark));
-        assert!(kinds.contains(&StandardKind::ThisNode));
+        let mut names: Vec<&str> = specs.iter().map(|s| s.kind.english_name()).collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                "Code",
+                "DeletionMark",
+                "Description",
+                "ExchangeDate",
+                "ReceivedNo",
+                "Ref",
+                "SentNo",
+                "ThisNode",
+            ],
+        );
     }
 
     #[test]
