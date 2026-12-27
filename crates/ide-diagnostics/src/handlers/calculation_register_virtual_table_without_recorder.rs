@@ -16,6 +16,9 @@ pub const METADATA: DiagnosticMetadata = define_metadata! {
     can_locate_on_project: false,
     extra_min_for_complexity: 0.0,
     lsp_severity_override: "warning",
+    parameters: &[
+        RuleParameter::boolean(ONLY_IN_MODULES_WRITING_REGISTER),
+    ],
 };
 
 /// Narrows the rule to modules that write the register, which keeps report modules quiet; on

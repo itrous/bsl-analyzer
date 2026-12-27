@@ -16,6 +16,9 @@ pub const METADATA: DiagnosticMetadata = define_metadata! {
     extra_min_for_complexity: 0.0,
     lsp_severity_override: "",
     clean_code_attribute: CleanCodeAttribute::Adaptable,
+    parameters: &[
+        RuleParameter::non_negative("maxMethodSize"),
+    ],
 };
 
 const DEFAULT_MAX_METHOD_SIZE: i64 = 200;

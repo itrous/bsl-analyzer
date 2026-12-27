@@ -3,6 +3,7 @@ use crate::handlers::deprecated_platform_api::ExcludeProblem;
 use crate::metadata::{
     parse_severity, parse_severity_opt, DiagnosticSeverityLevel, DiagnosticType, MetadataTag,
 };
+use crate::parameters::{assert_declared, parameter_problems, ParameterKind, ParameterProblem};
 use crate::{DiagnosticCode, Severity};
 use base_db::{DiagnosticsConfigInput, Locale};
 use std::collections::HashMap;
@@ -136,26 +137,19 @@ impl DiagnosticsConfig {
 
     /// Reports parameter entries that the analyzer cannot apply, for loaders that
     /// parse the section themselves: unknown codes, known codes with an unsupported
-    /// outer value, and invalid names in `DeprecatedPlatformApi.exclude`.
+    /// outer value, parameters the rule does not take or takes with another type, and
+    /// invalid names in `DeprecatedPlatformApi.exclude`.
     pub fn warn_unknown_parameters(diagnostics: &serde_json::Value, source: Option<&Path>) {
         let file =
             source.map_or_else(|| "<project config>".to_owned(), |p| p.display().to_string());
-        if let Some(parameters) =
-            diagnostics.get("parameters").and_then(serde_json::Value::as_object)
-        {
-            for (name, value) in parameters {
-                if name.parse::<DiagnosticCode>().is_ok()
-                    && !matches!(value, serde_json::Value::Bool(_) | serde_json::Value::Object(_))
-                {
-                    tracing::warn!(
-                        key = name.as_str(),
-                        config_file = %file,
-                        "invalid value for diagnostic code `{name}` in [diagnostics.parameters] \
-                         of {file}: expected a bool or table; the value is ignored and the rule \
-                         keeps its default; use `[diagnostics.parameters.{name}]` for rule parameters"
-                    );
-                }
-            }
+        for name in codes_with_an_unsupported_value(diagnostics) {
+            tracing::warn!(
+                key = name,
+                config_file = %file,
+                "invalid value for diagnostic code `{name}` in [diagnostics.parameters] \
+                 of {file}: expected a bool or table; the value is ignored and the rule \
+                 keeps its default; use `[diagnostics.parameters.{name}]` for rule parameters"
+            );
         }
         for name in unknown_parameter_codes(diagnostics) {
             tracing::warn!(
@@ -165,6 +159,9 @@ impl DiagnosticsConfig {
                  the key is ignored and the rule keeps its default; {}",
                 unknown_code_hint(name)
             );
+        }
+        for (code, name, problem) in parameter_problems(diagnostics) {
+            warn_parameter_problem(code, name, &problem, &file);
         }
         warn_metadata_overrides(diagnostics, &file);
         if let Some(sections) = diagnostics.as_object() {
@@ -200,6 +197,15 @@ impl DiagnosticsConfig {
                 ),
             }
         }
+    }
+
+    /// Whether [`Self::warn_unknown_parameters`] finds an entry under `parameters` that the
+    /// analyzer cannot apply.
+    pub fn ignores_parameters(diagnostics: &serde_json::Value) -> bool {
+        !codes_with_an_unsupported_value(diagnostics).is_empty()
+            || !unknown_parameter_codes(diagnostics).is_empty()
+            || !parameter_problems(diagnostics).is_empty()
+            || !handlers::deprecated_platform_api::unknown_excluded_names(diagnostics).is_empty()
     }
 
     pub fn all_enabled() -> Self {
@@ -530,6 +536,32 @@ fn expected_string(field: &'static str) -> OverrideNote {
     OverrideNote::InvalidField { field, detail: "expected a string".to_owned() }
 }
 
+fn warn_parameter_problem(
+    code: DiagnosticCode,
+    name: &str,
+    problem: &ParameterProblem,
+    file: &str,
+) {
+    match problem {
+        ParameterProblem::UnknownName(known) => tracing::warn!(
+            key = name,
+            config_file = %file,
+            "unknown parameter `{name}` in [diagnostics.parameters.{code}] of {file}: the key is \
+             ignored; {}",
+            if known.is_empty() {
+                "the rule takes no parameters".to_owned()
+            } else {
+                format!("the rule takes {}", known.join(", "))
+            }
+        ),
+        ParameterProblem::InvalidValue(refusal) => tracing::warn!(
+            key = name,
+            config_file = %file,
+            "invalid value of `{name}` in [diagnostics.parameters.{code}] of {file}: {refusal}"
+        ),
+    }
+}
+
 fn warn_metadata_overrides(diagnostics: &serde_json::Value, file: &str) {
     let Some(section) = diagnostics.get("metadataOverrides") else {
         return;
@@ -604,6 +636,20 @@ fn warn_override_note(name: &str, note: OverrideNote, file: &str) {
              but does not change the finding; set `lspSeverity` to change the reported severity"
         ),
     }
+}
+
+/// The known codes under `parameters` whose value is neither a switch nor a table.
+fn codes_with_an_unsupported_value(diagnostics: &serde_json::Value) -> Vec<&str> {
+    diagnostics
+        .get("parameters")
+        .and_then(serde_json::Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter(|(name, value)| {
+            name.parse::<DiagnosticCode>().is_ok() && !(value.is_boolean() || value.is_object())
+        })
+        .map(|(name, _)| name.as_str())
+        .collect()
 }
 
 /// Codes this analyzer used to have, with the code that took over their checks.
@@ -780,19 +826,27 @@ impl DiagnosticsConfig {
         false
     }
 
+    #[track_caller]
     pub fn get_bool(&self, code: DiagnosticCode, param: &str) -> Option<bool> {
+        assert_declared(code, param, ParameterKind::Boolean);
         self.parameters.get(&code).and_then(|v| v.get(param)).and_then(|v| v.as_bool())
     }
 
+    #[track_caller]
     pub fn get_int(&self, code: DiagnosticCode, param: &str) -> Option<i64> {
+        assert_declared(code, param, ParameterKind::NonNegative);
         self.parameters.get(&code).and_then(|v| v.get(param)).and_then(|v| v.as_i64())
     }
 
+    #[track_caller]
     pub fn get_string(&self, code: DiagnosticCode, param: &str) -> Option<&str> {
+        assert_declared(code, param, ParameterKind::Text);
         self.parameters.get(&code).and_then(|v| v.get(param)).and_then(|v| v.as_str())
     }
 
+    #[track_caller]
     pub fn get_string_param(&self, code: DiagnosticCode, param: &str) -> Option<String> {
+        assert_declared(code, param, ParameterKind::Text);
         self.parameters
             .get(&code)
             .and_then(|v| v.get(param))
@@ -800,7 +854,9 @@ impl DiagnosticsConfig {
             .map(|s| s.to_string())
     }
 
+    #[track_caller]
     pub fn get_string_array(&self, code: DiagnosticCode, param: &str) -> Option<Vec<String>> {
+        assert_declared(code, param, ParameterKind::TextList);
         self.parameters
             .get(&code)
             .and_then(|v| v.get(param))
