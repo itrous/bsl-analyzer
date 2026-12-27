@@ -186,7 +186,7 @@ async fn graph_completeness_gate_never_returns_empty_complete_on_dynamic_constru
     );
     write(
         "src/cf/CommonModules/ЦеныМодуль/Ext/Module.bsl",
-        "Процедура Пересчитать() Экспорт\nКонецПроцедуры\n\nПроцедура Подключиться()\nКонецПроцедуры\n\nПроцедура КоллизияВТомЖеМодуле(ЦеныМодуль) Экспорт\n\tЦеныМодуль.Подключиться();\nКонецПроцедуры\n",
+        "Процедура Пересчитать() Экспорт\nКонецПроцедуры\n\nПроцедура Обновить() Экспорт\nКонецПроцедуры\n\nПроцедура Подключиться()\nКонецПроцедуры\n\nПроцедура КоллизияВТомЖеМодуле(ЦеныМодуль) Экспорт\n\tЦеныМодуль.Подключиться();\nКонецПроцедуры\n",
     );
     write(
         "src/cf/DataProcessors/Обмен/Ext/ObjectModule.bsl",
@@ -213,7 +213,7 @@ async fn graph_completeness_gate_never_returns_empty_complete_on_dynamic_constru
 	Если Включено Тогда
 		Модуль = ОбщегоНазначения.ОбщийМодуль("ЦеныМодуль");
 	КонецЕсли;
-	Модуль.Подключиться();
+	Модуль.Обновить();
 КонецПроцедуры
 
 Процедура ЗатененныйВладелец() Экспорт
@@ -417,6 +417,11 @@ async fn graph_completeness_gate_never_returns_empty_complete_on_dynamic_constru
         json!({"action": "callees", "id": "method/common/Запуск/ПослеДругогоЗначения"}),
     )
     .await;
+    assert!(
+        !edge_endpoints(&callees_other_value)
+            .contains(&"method/common/ЦеныМодуль/Обновить".to_string()),
+        "an unknown value on the other path must not resolve to ЦеныМодуль.Обновить: {callees_other_value}"
+    );
     assert!(
         reason_codes(&callees_other_value).contains(&"unresolved_dynamic_calls"),
         "an unknown value on the other path keeps the call dynamic: {callees_other_value}"

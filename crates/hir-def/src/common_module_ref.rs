@@ -1505,12 +1505,17 @@ impl<'a> FlowContext<'a> {
 
 /// Flow- and preprocessor-aware common-module receiver bindings for one body.
 ///
-/// Consumed by `call_graph` so each receiver `M` in `M.Method(...)` resolves to the common
-/// module definitely held by `M` at that program point across its compiled environments —
-/// tracking local variables across `#Если` and control-flow joins while invalidating on
-/// reassignment, by-ref call arguments, `Execute`/`Eval`, torn preprocessor expressions,
-/// `Await`, and (only in environments overlapping a module-level `Перем`) interprocedural
-/// calls and alias writes.
+/// Consumed by `call_graph` so each receiver `M` in `M.Method(...)` resolves to the unique
+/// common module `M` can hold at that program point across its compiled environments (paths
+/// holding `Неопределено` do not contradict that module because `Неопределено` has no
+/// methods) — tracking local variables across `#Если` and control-flow joins while
+/// invalidating on reassignment, by-ref call arguments, `Execute`/`Eval`, torn preprocessor
+/// expressions, `Await`, and (only in environments overlapping a module-level `Перем`)
+/// interprocedural calls and alias writes.
+// shortcut: path-insensitive flow without condition narrowing (a call inside `Если М = Неопределено`
+// still sees the joined module, matching unconditional module bindings) and whole-map clone per `If`
+// branch (`O(|candidates| × branches)`), upgrade only if real corpora show false positives on
+// guarded-undefined calls or dispatcher blowups.
 pub(crate) struct CommonModuleBindings {
     resolved_exprs: FxHashMap<ExprIdx, Name>,
 }
@@ -1557,8 +1562,8 @@ impl CommonModuleBindings {
         Self { resolved_exprs: ctx.resolved_exprs }
     }
 
-    /// Resolve receiver expression `expr` to the common module definitely bound at that
-    /// call site, if any.
+    /// Resolve receiver expression `expr` to the unique common module it can hold at that
+    /// call site (treating `Неопределено` paths as neutral), if any.
     pub(crate) fn resolve(&self, expr: ExprIdx) -> Option<&Name> {
         self.resolved_exprs.get(&expr)
     }
