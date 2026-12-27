@@ -23,14 +23,13 @@ impl LoweringContext<'_> {
             let full_name =
                 format!("{}.{}.{}", parent_mdo_type.russian_name(), parent_mdo_name, ts_name);
             let mut fields = Vec::new();
-            let complete = self.add_tabular_section_fields(
+            if let Some(tabular_section) = self.add_tabular_section_fields(
                 *parent_mdo_type,
                 parent_mdo_name,
                 ts_name,
                 &full_name,
                 &mut fields,
-            );
-            if complete || !fields.is_empty() {
+            ) {
                 resolved = true;
                 for f in &fields {
                     inline_columns.push(f.name.fold_lower());
@@ -49,8 +48,9 @@ impl LoweringContext<'_> {
                     metadata: Some(ResolvedTable::Metadata {
                         mdo_type: *parent_mdo_type,
                         name: parent_mdo_name.clone(),
+                        tabular_section: Some(tabular_section),
                         fields,
-                        field_model_complete: complete,
+                        field_model_complete: true,
                     }),
                     is_virtual_table: false,
                     virtual_table_params: Vec::new(),

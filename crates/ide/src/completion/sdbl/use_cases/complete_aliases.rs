@@ -60,6 +60,7 @@ mod tests {
             metadata: Some(ResolvedTable::Metadata {
                 mdo_type: MdoType::Catalog,
                 name: "Валюты".to_string(),
+                tabular_section: None,
                 fields: Vec::new(),
                 field_model_complete: false,
             }),
@@ -77,6 +78,7 @@ mod tests {
             metadata: Some(ResolvedTable::Metadata {
                 mdo_type: MdoType::Catalog,
                 name: "Контрагенты".to_string(),
+                tabular_section: None,
                 fields: Vec::new(),
                 field_model_complete: false,
             }),
@@ -94,6 +96,7 @@ mod tests {
             metadata: Some(ResolvedTable::Metadata {
                 mdo_type: MdoType::Document,
                 name: "Продажа".to_string(),
+                tabular_section: None,
                 fields: Vec::new(),
                 field_model_complete: false,
             }),

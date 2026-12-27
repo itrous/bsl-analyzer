@@ -51,6 +51,10 @@ impl Dimension {
         &self.name
     }
 
+    pub(crate) fn set_name(&mut self, name: String) {
+        self.name = name;
+    }
+
     pub fn is_deny_incomplete_values(&self) -> bool {
         self.deny_incomplete_values
     }

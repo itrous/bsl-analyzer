@@ -126,7 +126,9 @@ use crate::graph::input::{db_for_files_in_snapshot, GraphBatchSnapshot};
 // 33: nested subsystems use qualified node IDs (`Parent.Subsystem.Child`) and `.Подсистема.`
 // qualified labels, so version-32 graphs with leaf-only subsystem IDs must be rebuilt.
 // 34..37: `nodes.name_lower`, `dynamic_calls`/`dynamic_queries`, `scheduled_job` edges, per-MDO standard-attr filter, `SessionModule` server dispatch, shadowed-receiver guard, extension-qualified module/method IDs (`ext/<Ext>/`).
-pub(crate) const SCHEMA_VERSION: u32 = 37;
+// 38: a query's read of a tabular-section column is an edge to its `ts_attr/…` node; version-37
+// graphs link it to an `attribute/…` node the object need not declare, so they must be rebuilt.
+pub(crate) const SCHEMA_VERSION: u32 = 38;
 
 /// One file's persisted identity in the `files` table: its complete content hash,
 /// a compact projection retained for the existing drift API, and (for `.bsl`) its
@@ -1450,9 +1452,9 @@ fn canonicalize_aux_id(
     if id.starts_with("mdo/") {
         return existing_mdo.get(&id.to_lowercase()).cloned().unwrap_or_else(|| id.to_string());
     }
-    if let Some(rest) = id.strip_prefix("attribute/") {
-        // rest = <Type>/<object>/<attr>; only the object segment needs canonicalising
-        // (Type is the stable english name, attr is the metadata-stable field name).
+    if let Some((prefix, rest)) = split_attribute_id(id) {
+        // rest = <Type>/<object>/[<section>/]<attr>; only the object segment needs canonicalising
+        // (Type is the stable english name, what follows the object is metadata-stable).
         let mut seg = rest.splitn(3, '/');
         if let (Some(etype), Some(_obj), Some(attr)) = (seg.next(), seg.next(), seg.next()) {
             let mdo_key = format!("mdo/{etype}/{_obj}").to_lowercase();
@@ -1460,12 +1462,18 @@ fn canonicalize_aux_id(
                 if let Some(canon_obj) =
                     canon_mdo.strip_prefix("mdo/").and_then(|r| r.split_once('/')).map(|(_, o)| o)
                 {
-                    return format!("attribute/{etype}/{canon_obj}/{attr}");
+                    return format!("{prefix}{etype}/{canon_obj}/{attr}");
                 }
             }
         }
     }
     id.to_string()
+}
+
+/// Split the id of an object's attribute or of its tabular section's column into the prefix
+/// and the `<Type>/<object>/…` rest.
+fn split_attribute_id(id: &str) -> Option<(&'static str, &str)> {
+    ["attribute/", "ts_attr/"].into_iter().find_map(|p| Some((p, id.strip_prefix(p)?)))
 }
 
 /// Split an aux durable id into its `(EnglishType, object)` segments. `None` for a
@@ -1475,7 +1483,7 @@ fn aux_object(id: &str) -> Option<(&str, &str)> {
     if let Some(rest) = id.strip_prefix("mdo/") {
         return rest.split_once('/');
     }
-    if let Some(rest) = id.strip_prefix("attribute/") {
+    if let Some((_, rest)) = split_attribute_id(id) {
         let mut seg = rest.splitn(3, '/');
         if let (Some(etype), Some(obj), Some(_attr)) = (seg.next(), seg.next(), seg.next()) {
             return Some((etype, obj));
@@ -1560,7 +1568,8 @@ fn incremental_safety_check(
         }
     }
 
-    // (B) Aux objects the changed modules referenced before the edit.
+    // (B) Aux objects the changed modules referenced before the edit. A tabular-section column
+    // is left out: the query that reads it references its object too, which decides ownership.
     let old_sql = "SELECT DISTINCT e.to_id FROM edges e JOIN nodes n ON e.from_id = n.id \
          JOIN changed_file_keys changed ON changed.root_id = n.file_root_id \
              AND changed.path = n.file_path \
@@ -3039,6 +3048,20 @@ mod stall_report_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aux_ids_take_the_stored_object_spelling() {
+        let stored = [("mdo/catalog/товары".to_string(), "mdo/Catalog/Товары".to_string())].into();
+        for (id, object, canonical) in [
+            ("mdo/Catalog/ТОВАРЫ", "ТОВАРЫ", "mdo/Catalog/Товары"),
+            ("attribute/Catalog/ТОВАРЫ/Код", "ТОВАРЫ", "attribute/Catalog/Товары/Код"),
+            ("ts_attr/Catalog/ТОВАРЫ/Цены/Код", "ТОВАРЫ", "ts_attr/Catalog/Товары/Цены/Код"),
+            ("ts_attr/Catalog/Услуги/Цены/Код", "Услуги", "ts_attr/Catalog/Услуги/Цены/Код"),
+        ] {
+            assert_eq!(aux_object(id), Some(("Catalog", object)), "{id}");
+            assert_eq!(canonicalize_aux_id(&stored, id), canonical);
+        }
+    }
 
     fn method_node(id: &str, name: &str) -> NodeRow {
         NodeRow {

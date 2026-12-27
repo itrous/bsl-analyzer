@@ -278,14 +278,20 @@ fn inline_table_subquery_and_outer_alias_attributes_are_collected_for_graph() {
             q.hir.collect_resolved_tables(&mut tables);
         }
         assert!(
-            attrs.iter().any(|(ty, obj, attr)| {
-                *ty == MdoType::Catalog && obj == "Причины" && attr == "Группа"
+            attrs.iter().any(|read| {
+                read.mdo_type == MdoType::Catalog
+                    && read.object_name == "Причины"
+                    && read.section_name.is_none()
+                    && read.attr_name == "Группа"
             }),
             "subquery attribute `Причины.Группа` inside inline table must be collected: {attrs:?}"
         );
         assert!(
-            attrs.iter().any(|(ty, obj, attr)| {
-                *ty == MdoType::Document && obj == "Задание" && attr == "Комментарий"
+            attrs.iter().any(|read| {
+                read.mdo_type == MdoType::Document
+                    && read.object_name == "Задание"
+                    && read.section_name.is_none()
+                    && read.attr_name == "Комментарий"
             }),
             "outer alias attribute `Задание.Комментарий` inside inline table must be collected: {attrs:?}"
         );
@@ -317,8 +323,11 @@ fn inline_table_subquery_and_outer_alias_attributes_are_collected_for_graph() {
         q.hir.collect_resolved_attributes(&mut corr_attrs);
     }
     assert!(
-        corr_attrs.iter().any(|(ty, obj, attr)| {
-            *ty == MdoType::Document && obj == "Задание" && attr == "Комментарий"
+        corr_attrs.iter().any(|read| {
+            read.mdo_type == MdoType::Document
+                && read.object_name == "Задание"
+                && read.section_name.is_none()
+                && read.attr_name == "Комментарий"
         }),
         "correlated outer ref `З.Комментарий` inside inline-table subquery must be collected: {corr_attrs:?}"
     );
@@ -332,8 +341,11 @@ fn inline_table_subquery_and_outer_alias_attributes_are_collected_for_graph() {
         q.hir.collect_resolved_attributes(&mut unaliased_attrs);
     }
     assert!(
-        unaliased_attrs.iter().any(|(ty, obj, attr)| {
-            *ty == MdoType::Document && obj == "Задание" && attr == "Комментарий"
+        unaliased_attrs.iter().any(|read| {
+            read.mdo_type == MdoType::Document
+                && read.object_name == "Задание"
+                && read.section_name.is_none()
+                && read.attr_name == "Комментарий"
         }),
         "unaliased outer source `Задание.Комментарий` must be collected: {unaliased_attrs:?}"
     );
@@ -346,8 +358,10 @@ fn inline_table_subquery_and_outer_alias_attributes_are_collected_for_graph() {
         q.hir.collect_resolved_attributes(&mut value_attrs);
     }
     assert!(
-        !value_attrs.iter().any(|(ty, obj, attr)| {
-            *ty == MdoType::Document && obj == "Задание" && attr == "Комментарий"
+        !value_attrs.iter().any(|read| {
+            read.mdo_type == MdoType::Document
+                && read.object_name == "Задание"
+                && read.attr_name == "Комментарий"
         }),
         "`ЗНАЧЕНИЕ(...)` must not produce a false column attribute read: {value_attrs:?}"
     );
@@ -388,7 +402,9 @@ fn inline_table_subquery_and_outer_alias_attributes_are_collected_for_graph() {
         q.hir.collect_resolved_attributes(&mut ts_shadow_attrs);
     }
     assert!(
-        !ts_shadow_attrs.iter().any(|(_, obj, attr)| obj == "Причина" && attr == "Группа"),
+        !ts_shadow_attrs
+            .iter()
+            .any(|read| read.object_name == "Причина" && read.attr_name == "Группа"),
         "inline-table column must not bind to outer `Справочник.Причина`: {ts_shadow_attrs:?}"
     );
 

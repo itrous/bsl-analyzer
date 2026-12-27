@@ -328,7 +328,6 @@ impl LoweringContext<'_> {
                     let complete = self.add_metadata_fields(
                         mdo_ref.mdo_type,
                         &mdo_ref.name,
-                        None,
                         &table_name,
                         &mut fields,
                     );
@@ -341,13 +340,15 @@ impl LoweringContext<'_> {
                         parent_mdo_name,
                         ts_name
                     );
-                    let complete = self.add_tabular_section_fields(
-                        *parent_mdo_type,
-                        parent_mdo_name,
-                        ts_name,
-                        &table_name,
-                        &mut fields,
-                    );
+                    let complete = self
+                        .add_tabular_section_fields(
+                            *parent_mdo_type,
+                            parent_mdo_name,
+                            ts_name,
+                            &table_name,
+                            &mut fields,
+                        )
+                        .is_some();
                     (complete, table_name)
                 }
                 _ => return None,

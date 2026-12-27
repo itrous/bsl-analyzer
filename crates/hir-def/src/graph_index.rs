@@ -24,8 +24,10 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use bsl_metadata::MdoType;
 
+mod catalog;
 mod dynamic_calls;
 mod handler_edges;
+pub use catalog::project_workspace_catalog_edges;
 pub use handler_edges::{
     project_workspace_scheduled_job_edges, project_workspace_scheduled_job_edges_with_unresolved,
     project_workspace_subscription_edges, project_workspace_subscription_edges_with_unresolved,
@@ -946,7 +948,7 @@ pub fn workspace_call_graph_via_index(
     // Pass 3: SDBL query_ref edges (config/metadata-resolved — no symbol trees;
     // identical to the Salsa path).
     let mut seen_query_ref: FxHashSet<(GraphNode, MdoType, String)> = FxHashSet::default();
-    let mut seen_query_attr: FxHashSet<(GraphNode, MdoType, String, String)> = FxHashSet::default();
+    let mut seen_query_attr: FxHashSet<(GraphNode, sdbl_hir::AttributeRead)> = FxHashSet::default();
     for &module in modules {
         let edges = crate::queries::project_module_query_edges(
             db,
@@ -1094,7 +1096,7 @@ pub struct BatchCallProjection {
 pub struct GraphBuildState {
     mdo_canonical: crate::queries::MdoCanonical,
     seen_query_ref: FxHashSet<(GraphNode, MdoType, String)>,
-    seen_query_attr: FxHashSet<(GraphNode, MdoType, String, String)>,
+    seen_query_attr: FxHashSet<(GraphNode, sdbl_hir::AttributeRead)>,
     /// Form data-binding intents gathered by the form pass, resolved against
     /// `catalog_index` and emitted as `DataBinding` edges in the final binding pass.
     form_bindings: Vec<FormBinding>,
@@ -1791,182 +1793,6 @@ pub fn project_batch_form_edges<DB: ConfigsDatabase + Clone + Send>(
     edges
 }
 
-/// One metadata object's declared structure, gathered for the catalog pass.
-struct CatalogObject {
-    mdo_type: MdoType,
-    name: String,
-    /// Top-level attribute names (object attributes, or register
-    /// dimensions/resources/attributes), declaration order.
-    attrs: Vec<String>,
-    /// Tabular sections, each with its column names. Empty for registers.
-    sections: Vec<(String, Vec<String>)>,
-}
-
-/// The whole metadata catalog as `contains` edges: `mdo → attribute` (object
-/// attributes + register dimensions/resources/attributes), `mdo → tabular_section`,
-/// and `tabular_section → attribute` (the section column). Driven by the metadata
-/// catalog — **every** object in every visible configuration, whether or not code
-/// references it — so the structural node set is stable under body edits and an
-/// incremental update (which never runs this pass) stays byte-identical to a full
-/// rebuild. Any metadata/`.xml` change already forces a full rebuild.
-///
-/// Run ONCE on the driver thread after the call/query/form passes, sharing `state`
-/// so an object's `mdo` node inherits the canonical spelling code sites assigned (a
-/// metadata-only object is first-seen here). Objects are visited in a deterministic
-/// `(english type, lowercased name)` order so first-seen canonicalisation and the
-/// emitted edge set never depend on configuration load order. The union across base +
-/// extension configurations is by node identity: a duplicated object/attribute/column
-/// dedups, so an extension that adds attributes to a base object contributes only its
-/// new ones.
-pub fn project_workspace_catalog_edges<DB: ConfigsDatabase>(
-    db: &DB,
-    _representative: FileId,
-    state: &mut GraphBuildState,
-) -> Vec<WorkspaceCallEdge> {
-    // Platform standard attributes (Ссылка/Код/Наименование/…) are synthesised onto
-    // every object and carry no configuration-specific structure; exclude them so the
-    // catalog covers exactly the user-declared attributes (the same standard-field
-    // exclusion the query-ref pass applies). Per-MDO check preserves user attributes
-    // that share a name with another kind's standard field (e.g. Document.Код).
-    let is_standard = |mdo_type: MdoType, name: &str, name_en: Option<&str>| {
-        bsl_metadata::is_standard_attribute_for(mdo_type, name)
-            || name_en.is_some_and(|en| bsl_metadata::is_standard_attribute_for(mdo_type, en))
-    };
-
-    let mut objects: Vec<CatalogObject> = Vec::new();
-    for visible in db.configurations_inventory() {
-        let config = &visible.configuration;
-        for mdo in config.metadata_objects() {
-            objects.push(CatalogObject {
-                mdo_type: mdo.mdo_type,
-                name: mdo.name.clone(),
-                attrs: mdo
-                    .attributes
-                    .iter()
-                    .filter(|a| !is_standard(mdo.mdo_type, &a.name, a.name_en.as_deref()))
-                    .map(|a| a.name.clone())
-                    .collect(),
-                sections: mdo
-                    .tabular_sections
-                    .iter()
-                    .map(|ts| {
-                        (
-                            ts.name().to_string(),
-                            ts.attributes().iter().map(|c| c.name().to_string()).collect(),
-                        )
-                    })
-                    .collect(),
-            });
-        }
-        for reg in config.registers() {
-            let mut attrs = Vec::new();
-            let reg_type = reg.mdo_type();
-            // Dimensions and resources are always user-declared; only the register's
-            // `attributes` bucket can hold synthesised standard fields (Период, …).
-            attrs.extend(reg.dimensions().iter().map(|d| d.name().to_string()));
-            attrs.extend(reg.resources().iter().map(|r| r.name().to_string()));
-            attrs.extend(
-                reg.attributes()
-                    .iter()
-                    .filter(|a| !is_standard(reg_type, a.name(), a.name_en()))
-                    .map(|a| a.name().to_string()),
-            );
-            objects.push(CatalogObject {
-                mdo_type: reg_type,
-                name: reg.name().to_string(),
-                attrs,
-                sections: Vec::new(),
-            });
-        }
-    }
-    // Deterministic visitation regardless of configuration load order. The original
-    // spelling is the final tiebreaker so that two objects sharing a lowercased name
-    // across configs (e.g. base + extension with different casing) always yield the
-    // same first-seen canonical spelling, independent of base-vs-extension load order.
-    objects.sort_by(|a, b| {
-        a.mdo_type
-            .english_name()
-            .cmp(b.mdo_type.english_name())
-            .then_with(|| a.name.fold_lower().cmp(&b.name.fold_lower()))
-            .then_with(|| a.name.cmp(&b.name))
-    });
-
-    let mut edges = Vec::new();
-    let mut seen_attr: FxHashSet<(MdoType, String, String)> = FxHashSet::default();
-    let mut seen_ts: FxHashSet<(MdoType, String, String)> = FxHashSet::default();
-    let mut seen_ts_attr: FxHashSet<(MdoType, String, String, String)> = FxHashSet::default();
-    for obj in &objects {
-        let object_name = state.mdo_canonical.canonical(obj.mdo_type, &obj.name);
-        let key = object_name.as_str().fold_lower();
-        let mdo = GraphNode::Mdo { mdo_type: obj.mdo_type, object_name: object_name.clone() };
-        // Index this object for form data-binding resolution. First-wins on each
-        // lowercased name mirrors the dedup below, so the indexed (metadata-cased) name
-        // is the one the emitted node carries.
-        let entry = state.catalog_index.entry((obj.mdo_type, key.clone())).or_insert_with(|| {
-            CatalogEntry {
-                object_name: object_name.clone(),
-                attrs: FxHashMap::default(),
-                sections: FxHashMap::default(),
-            }
-        });
-        for attr in &obj.attrs {
-            entry.attrs.entry(attr.fold_lower()).or_insert_with(|| crate::name::Name::new(attr));
-        }
-        for (section, cols) in &obj.sections {
-            let sec =
-                entry.sections.entry(section.fold_lower()).or_insert_with(|| CatalogSection {
-                    section_name: crate::name::Name::new(section),
-                    cols: FxHashMap::default(),
-                });
-            for col in cols {
-                sec.cols.entry(col.fold_lower()).or_insert_with(|| crate::name::Name::new(col));
-            }
-        }
-        for attr in &obj.attrs {
-            if seen_attr.insert((obj.mdo_type, key.clone(), attr.fold_lower())) {
-                edges.push(contains_edge(
-                    mdo.clone(),
-                    GraphNode::Attribute {
-                        mdo_type: obj.mdo_type,
-                        object_name: object_name.clone(),
-                        attr_name: crate::name::Name::new(attr),
-                    },
-                ));
-            }
-        }
-        for (section, cols) in &obj.sections {
-            let section_lower = section.fold_lower();
-            let ts = GraphNode::TabularSection {
-                mdo_type: obj.mdo_type,
-                object_name: object_name.clone(),
-                section_name: crate::name::Name::new(section),
-            };
-            if seen_ts.insert((obj.mdo_type, key.clone(), section_lower.clone())) {
-                edges.push(contains_edge(mdo.clone(), ts.clone()));
-            }
-            for col in cols {
-                if seen_ts_attr.insert((
-                    obj.mdo_type,
-                    key.clone(),
-                    section_lower.clone(),
-                    col.fold_lower(),
-                )) {
-                    edges.push(contains_edge(
-                        ts.clone(),
-                        GraphNode::TabularSectionAttribute {
-                            mdo_type: obj.mdo_type,
-                            object_name: object_name.clone(),
-                            section_name: crate::name::Name::new(section),
-                            attr_name: crate::name::Name::new(col),
-                        },
-                    ));
-                }
-            }
-        }
-    }
-    edges
-}
-
 /// Project subsystem membership into edges: from each subsystem's `Mdo` node to every
 /// member metadata object it contains and to every child subsystem. Pure config-driven
 /// (like the catalog and subscription passes), no body lowering. Member/child node names
@@ -2346,7 +2172,9 @@ pub fn project_form_binding_edges(state: &GraphBuildState) -> Vec<WorkspaceCallE
             },
             // `Объект.<поле>` → an object attribute.
             [field] => {
-                let Some(attr) = entry.attrs.get(&field.fold_lower()) else { continue };
+                let Some(attr) = entry.attrs.get(&stdx::case::fold_lower_per_char(field)) else {
+                    continue;
+                };
                 GraphNode::Attribute {
                     mdo_type: binding.target_mdo,
                     object_name: entry.object_name.clone(),
@@ -2355,8 +2183,13 @@ pub fn project_form_binding_edges(state: &GraphBuildState) -> Vec<WorkspaceCallE
             }
             // `Объект.<ТЧ>.<колонка>` → a tabular-section column.
             [section, column] => {
-                let Some(sec) = entry.sections.get(&section.fold_lower()) else { continue };
-                let Some(col) = sec.cols.get(&column.fold_lower()) else { continue };
+                let Some(sec) = entry.sections.get(&stdx::case::fold_lower_per_char(section))
+                else {
+                    continue;
+                };
+                let Some(col) = sec.cols.get(&stdx::case::fold_lower_per_char(column)) else {
+                    continue;
+                };
                 GraphNode::TabularSectionAttribute {
                     mdo_type: binding.target_mdo,
                     object_name: entry.object_name.clone(),

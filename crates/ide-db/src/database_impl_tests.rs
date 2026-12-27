@@ -4095,6 +4095,93 @@ fn test_method_outbound_facts_query_reads_fold_case() {
     assert_eq!(facts.query_reads[0].0, MdoType::Catalog);
 }
 
+/// A column of a tabular section is read as a column of that section in the outbound facts,
+/// once however the query spells it, and both graph builds link it to the same node.
+#[test]
+fn test_tabular_section_column_read_in_outbound_facts_and_both_graph_builds() {
+    use bsl_metadata::MdoType;
+    use hir::call_graph::{EdgeKind, GraphNode};
+    use hir::graph_index::{workspace_call_graph_via_index, GraphIndex};
+    use hir::ConfigsDatabase;
+
+    let temp = stdx::test_temp::tempdir().unwrap();
+    let root = temp.path().join("src/cf");
+    std::fs::create_dir_all(root.join("Catalogs")).unwrap();
+    std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
+    std::fs::write(
+        root.join("Catalogs/Товары.xml"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xs="http://www.w3.org/2001/XMLSchema" version="2.10">
+    <Catalog uuid="00000000-0000-0000-0000-000000000001">
+        <Properties>
+            <Name>Товары</Name>
+        </Properties>
+        <ChildObjects>
+            <TabularSection uuid="00000000-0000-0000-0000-000000000002">
+                <Properties>
+                    <Name>Цены</Name>
+                </Properties>
+                <ChildObjects>
+                    <Attribute uuid="00000000-0000-0000-0000-000000000003">
+                        <Properties>
+                            <Name>Приоритет</Name>
+                            <Type><v8:Type>xs:decimal</v8:Type></Type>
+                        </Properties>
+                    </Attribute>
+                </ChildObjects>
+            </TabularSection>
+        </ChildObjects>
+    </Catalog>
+</MetaDataObject>"#,
+    )
+    .unwrap();
+
+    let mut db = RootDatabaseImpl::new();
+    db.set_all_config_paths(vec![(None, root.clone())], None);
+    let file_id = FileId(0);
+    let file_path = root.join("CommonModules/Отчеты/Ext/Module.bsl");
+    let mut file_set = FileSet::new();
+    file_set.insert(file_id, VfsPath::new(file_path.to_string_lossy().as_ref()));
+    db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
+    db.set_file_source_root(file_id, SourceRootId(0));
+    db.set_file_text(
+        file_id,
+        "Процедура Считать() Экспорт\n\
+         Первый = \"ВЫБРАТЬ Ц.Приоритет ИЗ Справочник.Товары.Цены КАК Ц\";\n\
+         Второй = \"ВЫБРАТЬ Ц.приоритет ИЗ Справочник.товары.цены КАК Ц\";\n\
+         КонецПроцедуры",
+    );
+
+    let module = ModuleId::new(file_id);
+    let local_id = db.item_tree(file_id).methods().next().expect("one method").key();
+    let facts = hir::method_outbound_facts(&db, hir::MethodId { module, local_id });
+    let [read] = facts.query_attr_reads.as_slice() else {
+        panic!("one column is read: {:?}", facts.query_attr_reads);
+    };
+    assert_eq!(read.mdo_type, MdoType::Catalog);
+    assert_eq!(read.section_name.as_deref(), Some("Цены"));
+    assert_eq!(read.attr_name, "Приоритет");
+
+    let salsa = db.workspace_call_graph(SourceRootId(0));
+    let index = GraphIndex::build(&db, &[module]);
+    assert_eq!(workspace_call_graph_via_index(&db, &[module], &index), *salsa);
+    let targets: Vec<&GraphNode> = salsa
+        .edges()
+        .filter(|edge| edge.kind == EdgeKind::QueryRef)
+        .map(|edge| &edge.to)
+        .filter(|node| !matches!(node, GraphNode::Mdo { .. }))
+        .collect();
+    assert_eq!(
+        targets,
+        [&GraphNode::TabularSectionAttribute {
+            mdo_type: MdoType::Catalog,
+            object_name: "Товары".into(),
+            section_name: "Цены".into(),
+            attr_name: "Приоритет".into(),
+        }]
+    );
+}
+
 /// Golden equivalence: building the whole-config graph through the resident
 /// `GraphIndex` (the streaming-build path) must produce byte-for-byte the same
 /// `WorkspaceCallGraph` as the monolithic Salsa fold, AND the same per-module

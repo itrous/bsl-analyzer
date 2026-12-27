@@ -61,6 +61,7 @@ mod tests {
             metadata: Some(ResolvedTable::Metadata {
                 mdo_type: MdoType::Catalog,
                 name: "Валюты".to_string(),
+                tabular_section: None,
                 fields: vec![
                     FieldDef::standard(
                         "Ссылка",
@@ -217,6 +218,7 @@ mod tests {
             metadata: Some(ResolvedTable::Metadata {
                 mdo_type: MdoType::Document,
                 name: "Товары".to_string(),
+                tabular_section: None,
                 fields: tabular_fields,
                 field_model_complete: false,
             }),
@@ -245,6 +247,7 @@ mod tests {
             metadata: Some(ResolvedTable::Metadata {
                 mdo_type: MdoType::Document,
                 name: "ЧекККМ".to_string(),
+                tabular_section: None,
                 fields: document_fields,
                 field_model_complete: false,
             }),

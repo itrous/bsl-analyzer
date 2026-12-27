@@ -88,11 +88,13 @@ impl TabularSection {
     }
 
     /// Apply an extension overlay (a borrowed tabular section of the same name)
-    /// onto this base section. Identity comes from the overlay; the base
-    /// attributes stay, an overlay attribute replaces a same-named one or is
-    /// added, and optional values absent in the overlay are inherited.
+    /// onto this base section. UUID comes from the overlay while the base's
+    /// declared section and column names stay; an overlay attribute updates a
+    /// same-named one or is added, and optional values absent in the overlay are
+    /// inherited.
     pub fn apply_extension_overlay(&mut self, overlay: &TabularSection) {
         let inherited = std::mem::replace(self, overlay.clone());
+        self.name = inherited.name;
         self.name_en = self.name_en.take().or(inherited.name_en);
         self.synonym = self.synonym.take().or(inherited.synonym);
         self.use_mode = self.use_mode.take().or(inherited.use_mode);
@@ -105,6 +107,7 @@ impl TabularSection {
             {
                 Some(existing) => {
                     let mut merged = attr.clone();
+                    merged.name = existing.name.clone();
                     if !merged.has_explicit_type {
                         merged.attr_type = existing.attr_type.clone();
                         merged.has_explicit_type = existing.has_explicit_type;
@@ -236,11 +239,11 @@ mod tests {
             ),
         ]);
 
-        let mut overlay = TabularSection::new(overlay_uuid, "Товары");
+        let mut overlay = TabularSection::new(overlay_uuid, "ТОВАРЫ");
         overlay.set_attributes(vec![
             TabularSectionAttribute::new(
                 Uuid::new_v4(),
-                "Количество",
+                "КОЛИЧЕСТВО",
                 crate::AttributeType::String { length: Some(15) },
             ),
             TabularSectionAttribute::new(
@@ -253,6 +256,7 @@ mod tests {
         base.apply_extension_overlay(&overlay);
 
         assert_eq!(base.uuid(), &overlay_uuid, "the borrowed section keeps overlay identity");
+        assert_eq!(base.name(), "Товары", "the borrowed section keeps base's declared spelling");
         assert_eq!(base.name_en(), Some("Goods"));
         assert_eq!(base.synonym(), Some("Товары базы"));
         assert_eq!(base.use_mode(), Some("ForItem"));

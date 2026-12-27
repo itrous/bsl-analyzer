@@ -1,3 +1,4 @@
+mod attribute_read;
 mod context_detector;
 mod diagnostics;
 mod hir;
@@ -10,6 +11,7 @@ mod source_map;
 mod standard_fields;
 mod types;
 
+pub use attribute_read::AttributeRead;
 pub use context_detector::{detect_context, is_mdo_type, parse_nested_column_ref};
 pub use diagnostics::{
     ambiguous_qualified_head_message, invalid_virtual_table_parameters_message,
