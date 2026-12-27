@@ -106,7 +106,8 @@ fn a_closed_string_is_not_reported() {
 }
 
 /// If error recovery consumed the opening quote of a closed string, the remaining
-/// closing quote is not a new unclosed string and must not silence later errors.
+/// closing quote is not a new unclosed string and must not silence later errors;
+/// if the string itself was unclosed, its remaining body still reports it.
 #[test]
 fn a_leftover_closing_quote_does_not_open_an_unclosed_string() {
     let query = "SELECT TOP \"\" AS F; SELECT (1";
@@ -118,5 +119,11 @@ fn a_leftover_closing_quote_does_not_open_an_unclosed_string() {
     assert!(
         errs.iter().any(|(_, at)| *at == query.len()),
         "expected missing ')' at end of second query: {errs:?}"
+    );
+
+    let unclosed = errors("SELECT TOP \"abc");
+    assert!(
+        unclosed.iter().any(|(msg, _)| msg == "Не закрыт строковый литерал"),
+        "expected unclosed-string error after TOP recovery: {unclosed:?}"
     );
 }
