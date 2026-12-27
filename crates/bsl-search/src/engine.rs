@@ -4720,6 +4720,23 @@ impl SearchEngine {
         }
     }
 
+    /// Record what the boot walk found but nobody can read, for the clean start
+    /// ([`Self::initialize_workspace_overlay_clean`]) to report from its first answer. Neither
+    /// such a file nor an empty module has a row, so a file without one is read again.
+    pub fn record_unread_files(&self, present: &HashSet<PathBuf>) -> Result<(), SearchError> {
+        let rows = self.store.all_files_in_collection("code")?;
+        let stored: HashSet<FileKey> = rows.into_iter().map(|(key, _)| key).collect();
+        let unread = present.iter().filter_map(|path| {
+            let key = self.workspace_file_key(path).filter(|key| !stored.contains(key))?;
+            stdx::read_gate::read_to_string(path).is_err().then_some(key)
+        });
+        self.workspace_overlay_cache
+            .lock()
+            .map_err(|e| SearchError::Index(format!("workspace overlay cache lock error: {e}")))?
+            .record_unread(unread);
+        Ok(())
+    }
+
     pub fn reconcile_workspace_files_fenced<F>(
         &mut self,
         present_abs: &HashSet<std::path::PathBuf>,
@@ -9152,6 +9169,34 @@ mod tests {
 
         let hits = engine.text_search("УдаляемаяПроцедура", 10, Some("code")).unwrap();
         assert!(hits.is_empty());
+    }
+
+    /// A clean start knows of the files that were not read, takes an empty module for the read
+    /// file it is, and finds the text of a repaired file at the first refresh after the edit.
+    #[test]
+    fn a_clean_start_keeps_the_unread_files_until_they_are_read() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let workspace = dir.path();
+        let files = [("Plain.bsl", &b"\n"[..]), ("Empty.bsl", b""), ("Old.bsl", b"\xd4\xf3")];
+        let present: HashSet<_> = files.iter().map(|(name, _)| workspace.join(name)).collect();
+        for (name, bytes) in files {
+            fs::write(workspace.join(name), bytes).unwrap();
+        }
+        let mut engine = SearchEngine::fts_only(&workspace.join("bsl-search.db")).unwrap();
+        engine.set_workspace_root(workspace);
+        engine.enable_workspace_watcher_mode();
+        engine.index_directory_fts(workspace).unwrap();
+        engine.record_unread_files(&present).unwrap();
+        engine.initialize_workspace_overlay_clean().unwrap();
+
+        let owed = engine.workspace_overlay_debt().unwrap();
+        assert_eq!((owed.initialized, owed.pending, owed.unread), (true, 0, 1));
+
+        let old = workspace.join("Old.bsl");
+        fs::write(&old, "Процедура Починенная()\nКонецПроцедуры").unwrap();
+        assert!(engine.mark_workspace_path_dirty(&old).unwrap());
+        assert_eq!(engine.text_search("Починенная", 10, Some("code")).unwrap().len(), 1);
+        assert_eq!(engine.workspace_overlay_debt().unwrap().unread, 0);
     }
 
     /// The debt of an overlay that has never been built is not zero, and the counts cannot say

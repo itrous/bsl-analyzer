@@ -2017,6 +2017,7 @@ impl McpServer {
                 self.state.request_overlay_refresh();
                 let retry_progress = index_progress.clone();
                 let watch = self.state.search_watch();
+                let missing = self.state.missing_index();
                 let outcome = tools::search::search_call(ct, move |cancel| {
                     tools::search::hybrid_code_cancellable(
                         &engine,
@@ -2031,6 +2032,7 @@ impl McpServer {
                         limit,
                         max_output_tokens,
                         watch,
+                        missing,
                     )
                 })
                 .await;
@@ -5141,6 +5143,16 @@ mod graph_supersession_contract {
         assert_eq!(body["state"], "failed");
         assert!(body["error"].as_str().unwrap_or_default().contains("graph busy"), "{body}");
         assert!(!cache.graph_db_path().exists(), "the graph file was neither opened nor built");
+
+        // The search index lives in the same directory. Its boot waits for the directory, so the
+        // answer is worth coming back for, and says what `graph` says of the holder.
+        let search = serde_json::json!({"action": "search_code", "query": "x"});
+        let search = Parameters(serde_json::from_value(search).unwrap());
+        let waiting = server.workspace_search(search, token()).await.unwrap();
+        let body = waiting.structured_content.expect("not_ready is structured");
+        assert_eq!(body["status"], "not_ready");
+        assert!(body["retry_after_ms"].is_u64(), "{body}");
+        assert_eq!(body["detail"], refused.message.replacen("graph", "search index", 1));
         server.shutdown();
     }
 

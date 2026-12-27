@@ -924,6 +924,37 @@ impl SharedState {
         self.workspace_search_initializing.load(Ordering::Relaxed)
     }
 
+    /// What stands behind an empty engine slot; `None` while an index is simply being built.
+    ///
+    /// Read BEFORE the engine slot. The boot lowers its flag only after the slot has its final
+    /// content, so a slot found empty after a refusal is the slot the refusal speaks of.
+    pub(crate) fn missing_index(&self) -> Option<crate::tools::search::MissingIndex> {
+        use crate::tools::search::MissingIndex;
+        if let Some(message) = self.graph.cache_refusal("search index") {
+            // The boot keeps asking for a directory somebody holds, and takes it once it is free.
+            let waits = self.search_initializing() && !self.workspace_lease.coordination_failed();
+            return Some(if waits {
+                MissingIndex::Awaited(message)
+            } else {
+                MissingIndex::cache(message)
+            });
+        }
+        if self.search_initializing() {
+            return None;
+        }
+        // Ahead of the status, which the retry driver overwrites on a handover.
+        if self.workspace_lease.is_superseded() {
+            let message = "another daemon generation superseded this search index; reconnect to \
+                           use the current cache";
+            return Some(MissingIndex::cache(message.to_owned()));
+        }
+        match &*self.semantic_runtime.lock().ok()? {
+            SemanticRuntimeStatus::Failed(error) => Some(MissingIndex::failed(error)),
+            SemanticRuntimeStatus::EmbeddingFailed(failure) => Some(MissingIndex::failed(failure)),
+            _ => None,
+        }
+    }
+
     /// Hold the boot's initialization flag up, for a test that must stand in the window between
     /// "the engine slot is empty" and "the boot's thread has gone". That window is real but not
     /// constructible: the thread lowers the flag as it leaves, so a test that built a state and

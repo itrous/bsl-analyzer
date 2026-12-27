@@ -298,10 +298,46 @@ pub(super) enum CodeHits {
         /// as the hits, when the answer came from the engine at all.
         overlay: Option<(usize, usize)>,
     },
+    /// No engine is published. The slot looks the same while an index is being built and after
+    /// a build that gave up, so whether to wait is for [`MissingIndex`] to say.
+    NoIndex,
     /// The index/overlay is still warming or building — no hits yet, emit `message`.
     Pending(String),
     /// The semantic modality cannot serve this request; `hybrid_code` degrades to lexical.
     Unavailable(SemanticUnavailable),
+}
+
+/// What an empty engine slot is answered with while an index is on its way.
+pub(super) const INDEX_BUILDING: &str =
+    "Search index is being built, please try again in a moment.";
+
+/// Why there is no workspace index, when it is not simply being built.
+#[derive(Debug)]
+pub(crate) enum MissingIndex {
+    /// Another process holds the cache directory and the boot is waiting for it to be freed, so
+    /// the index may yet appear; the text says who holds it and how not to wait.
+    Awaited(String),
+    /// This process will publish none. `reason_code` is the `reasonCode` of the answer:
+    /// `native_failure`, as `indexing` names it, or `cache_unavailable`.
+    Refused { reason_code: &'static str, message: String },
+}
+
+impl MissingIndex {
+    /// The cache directory is not this process's to use, and the boot no longer waits for it.
+    pub(crate) fn cache(message: String) -> Self {
+        Self::Refused { reason_code: "cache_unavailable", message }
+    }
+
+    /// The initialization ended without an index, and nothing starts it again.
+    pub(crate) fn failed(failure: impl std::fmt::Display) -> Self {
+        Self::Refused {
+            reason_code: "native_failure",
+            message: format!(
+                "workspace search initialization failed: {failure}; this process will not try \
+                 again, so waiting will not help"
+            ),
+        }
+    }
 }
 
 /// Why semantic search could not serve a request — carried so `hybrid_code` can name the

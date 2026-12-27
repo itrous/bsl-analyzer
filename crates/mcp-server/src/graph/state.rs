@@ -1543,12 +1543,18 @@ impl GraphState {
     /// live process, or it could not coordinate over it. Unlike an unusable file, which a
     /// rebuild replaces, nothing this process does lifts it.
     pub(super) fn ownership_refusal(&self) -> Option<String> {
+        self.cache_refusal("graph")
+    }
+
+    /// [`Self::ownership_refusal`] worded for `what` this process keeps in that directory: the
+    /// search index stands beside the graph and is refused with it.
+    pub(crate) fn cache_refusal(&self, what: &str) -> Option<String> {
         let cache_dir =
             || self.cache().map(|cache| cache.root().display().to_string()).unwrap_or_default();
         if self.lease.coordination_failed() {
             return Some(format!(
-                "graph unavailable: this process could not claim the cache directory {} and \
-                 does not open a graph it cannot coordinate over; restart it once the directory \
+                "{what} unavailable: this process could not claim the cache directory {} and \
+                 does not open a {what} it cannot coordinate over; restart it once the directory \
                  is writable",
                 cache_dir()
             ));
@@ -1556,7 +1562,7 @@ impl GraphState {
         self.lease.busy_owner().map(|owner| {
             if let Some((mine, theirs)) = self.lease.foreign_workspace() {
                 return format!(
-                    "graph unavailable: the cache directory {} serves workspace {} — this \
+                    "{what} unavailable: the cache directory {} serves workspace {} — this \
                      process analyzes {}; give this process a separate --cache-dir",
                     cache_dir(),
                     theirs,
@@ -1564,7 +1570,7 @@ impl GraphState {
                 );
             }
             format!(
-                "graph busy: the cache directory {} is used by another live process (pid {}, \
+                "{what} busy: the cache directory {} is used by another live process (pid {}, \
                  version {}); give this process a separate --cache-dir",
                 cache_dir(),
                 owner.pid,
