@@ -196,8 +196,10 @@ pub(crate) enum Admission {
 /// gets one reports it, or keeps its obligation for a later pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GraphReadError {
-    /// No publication is installed, or every handle stayed in use for the whole wait.
+    /// No publication is installed, or the installed file could not be opened.
     Unavailable,
+    /// The publication is installed, but every handle stayed in use for the whole wait.
+    HandlesInUse,
     /// The installed publication is not the generation the caller planned against.
     Changed,
     /// Reads are held back for a moment: a replacement is installed, or the file's owner is
@@ -211,14 +213,22 @@ impl std::fmt::Display for GraphReadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Unavailable => "graph is not available for reading",
+            Self::HandlesInUse => "other requests are reading the graph; retry shortly",
             Self::Changed => "the published graph generation changed",
-            Self::Busy => "the graph is busy; retry shortly",
+            Self::Busy => "the graph is being replaced or its ownership confirmed; retry shortly",
             Self::OwnerChanged => super::types::SUPERSEDED_GRAPH_ERROR,
         })
     }
 }
 
 impl std::error::Error for GraphReadError {}
+
+impl GraphReadError {
+    /// Whether the same read may be served a moment later.
+    pub(crate) fn is_transient(self) -> bool {
+        matches!(self, Self::Busy | Self::HandlesInUse | Self::Unavailable)
+    }
+}
 
 /// What a database declares in its `meta`, read without validating it.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -316,7 +326,7 @@ pub(crate) struct GraphStoreStatus {
 }
 
 /// How long a new read waits to be admitted while a replacement is installed or ownership is
-/// confirmed.
+/// confirmed, and a request for a handle while other reads hold them all.
 const ADMISSION_WAIT: Duration = Duration::from_secs(2);
 
 /// The one owner of the published graph's read handles.
@@ -546,7 +556,7 @@ impl GraphStore {
                 .map(|deadline| deadline.saturating_duration_since(self.now()))
                 .unwrap_or(Duration::MAX);
             if left.is_zero() {
-                return Err(if held { GraphReadError::Busy } else { GraphReadError::Unavailable });
+                return Err(if held { GraphReadError::Busy } else { GraphReadError::HandlesInUse });
             }
             #[cfg(test)]
             if let Some(clock) = lock_recover(&self.shared.clock).clone() {
@@ -1427,13 +1437,15 @@ impl GraphState {
         self.store.checkout(None, Duration::ZERO).ok()
     }
 
-    /// Run a request's read against the published graph. A request never waits for a handle:
-    /// with every one in use it answers "loading" at once.
+    /// Run a request's read against the published graph. With every handle in use it waits up to
+    /// [`ADMISSION_WAIT`] for one to come back, on the pool's own condition: never for the lease,
+    /// whose holder may be another process. Blocks its thread, so an async handler calls it from
+    /// a blocking task.
     pub(crate) fn read<R>(
         &self,
         op: impl FnOnce(&GraphSnapshot) -> R,
     ) -> Result<R, GraphReadError> {
-        self.store.read(None, Duration::ZERO, op)
+        self.store.read(None, ADMISSION_WAIT, op)
     }
 
     /// Whether an installed publication is available in the store.
@@ -1506,9 +1518,9 @@ impl GraphState {
             Err(GraphReadError::Changed) => LeaseOperationOutcome::OperationError(
                 LeaseOperationError::Operation(BackgroundSnapshotError::Changed),
             ),
-            Err(GraphReadError::Busy | GraphReadError::Unavailable) => {
-                LeaseOperationOutcome::TransientRefusal
-            }
+            Err(
+                GraphReadError::Busy | GraphReadError::HandlesInUse | GraphReadError::Unavailable,
+            ) => LeaseOperationOutcome::TransientRefusal,
         }
     }
 
@@ -2229,8 +2241,8 @@ mod tests {
     use super::super::scan::workspace_fingerprint;
     use super::super::state::{lock_recover, GraphState};
     use super::super::test_support::{
-        graph_state_summary, sample_workspace, seed_cache, wait_ready, wait_until,
-        wait_until_within, write,
+        graph_state_summary, hold_every_handle, sample_workspace, seed_cache, wait_ready,
+        wait_until, wait_until_within, write,
     };
     use super::*;
     use std::time::Duration;
@@ -2291,9 +2303,9 @@ mod tests {
             (0..SNAPSHOT_POOL_CAP).map(|_| graph.snapshot().expect("idle handle")).collect();
 
         assert_eq!(
-            graph.read(|_| ()),
-            Err(GraphReadError::Unavailable),
-            "a request never waits for a handle"
+            graph.store.read(None, Duration::ZERO, |_| ()),
+            Err(GraphReadError::HandlesInUse),
+            "a read that may not wait is refused at once"
         );
         let returned = held.pop().unwrap();
         let giver = std::thread::spawn(move || {
@@ -2306,6 +2318,23 @@ mod tests {
             "a background read is served by the handle that came back"
         );
         crate::test_wait::join(giver, "graph reader is returned").unwrap();
+    }
+
+    /// A request does wait for a handle, and only so long: the bound runs out on a held clock,
+    /// and the refusal says the graph is being read, not that there is none to read.
+    #[test]
+    fn a_request_waits_for_a_handle_and_then_says_they_are_in_use() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let clock = Arc::new(crate::test_clock::TestClock::default());
+        let graph = ready_graph(dir.path()).with_clock(Arc::clone(&clock));
+        let held = hold_every_handle(&graph);
+
+        let started = clock.now();
+        assert_eq!(graph.read(|_| ()), Err(GraphReadError::HandlesInUse));
+        assert!(clock.now() - started >= ADMISSION_WAIT, "the request gave up without waiting");
+
+        drop(held);
+        assert_eq!(graph.read(|_| ()), Ok(()), "a returned handle serves the next request");
     }
 
     #[test]
