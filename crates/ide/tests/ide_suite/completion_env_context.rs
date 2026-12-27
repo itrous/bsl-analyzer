@@ -348,3 +348,39 @@ fn metadata_collection_objects_hidden_in_client_method() {
         items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn enum_values_follow_enum_availability_in_completion() {
+    if !platform_data_available() {
+        return;
+    }
+    let unavailable = complete(
+        r#"
+//- /Catalogs/Товары/Forms/ФормаЭлемента/Ext/Form/Module.bsl
+&НаСервере
+Процедура Тест()
+    Режим = РежимДиалогаВопрос.$0
+КонецПроцедуры
+"#,
+    );
+    assert!(
+        !has_label(&unavailable, "ДаНет"),
+        "server code must not offer values of a client-only system enum; got: {:?}",
+        unavailable.iter().map(|i| i.label.as_str()).collect::<Vec<_>>()
+    );
+
+    let available = complete(
+        r#"
+//- /Catalogs/Товары/Forms/ФормаЭлемента/Ext/Form/Module.bsl
+&НаСервере
+Процедура Тест()
+    Режим = РежимРедактированияКолонки.$0
+КонецПроцедуры
+"#,
+    );
+    assert!(
+        has_label(&available, "Непосредственно"),
+        "server code must offer values of a server-available system enum; got: {:?}",
+        available.iter().map(|i| i.label.as_str()).collect::<Vec<_>>()
+    );
+}

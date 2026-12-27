@@ -328,7 +328,9 @@ impl ContextAvailability {
 
     /// Availability of an entry whose markup may be absent, with [`Self::UNRESTRICTED`]
     /// standing in for the missing one. Every consumer must read a missing markup the same
-    /// way, so the rule lives here rather than in each of them.
+    /// way, so the rule lives here rather than in each of them. A card of a property takes
+    /// the markup from `PlatformDataInner::property_availability` first: a value of an
+    /// enumeration has none of its own and follows its type.
     pub fn effective(context: Option<&Self>) -> Self {
         context.copied().unwrap_or(Self::UNRESTRICTED)
     }

@@ -513,7 +513,8 @@ fn render_property_hover(prop: &PlatformProperty, range: TextRange) -> HoverResu
         }
         markup.push_str(&format!("**Доступен с версии:** {ver}"));
     }
-    append_availability(&mut markup, prop.context.as_ref());
+    let availability = PlatformDataInner::instance().property_availability(prop);
+    append_availability(&mut markup, availability.as_ref());
     HoverResult { markup, range: Some(range) }
 }
 

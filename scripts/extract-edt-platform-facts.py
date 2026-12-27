@@ -439,6 +439,13 @@ def load_jar_version(
             if en == "FileDialog" and pen == "CheckFileExist":
                 continue
             parsed = parse_property(p, stem_to_ru)
+            # An enumeration value is available wherever its enumeration is: neither
+            # 1C:Enterprise nor HBK narrows it, while EDT omits environments on some values.
+            # Collections of other values (`PaletteColors`) keep their own lists.
+            if any(p is value for value in enum_values_by_base.get(stem, ())) and (
+                stem_to_ru[stem] in parsed["property_types"]
+            ):
+                parsed["context"] = None
             # EDT marks `KeyAndValue.Value` and `XDTODataValue.Value` writable="true",
             # whereas 1C:Enterprise runtime and HBK make both read-only.
             if pen == "Value" and en in ("KeyAndValue", "XDTODataValue"):
