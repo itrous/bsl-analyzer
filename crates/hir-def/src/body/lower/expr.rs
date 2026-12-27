@@ -207,9 +207,13 @@ fn lower_literal(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
                 let sdbl_ast = parser::parse_sdbl_with_shared_cache(&sdbl_text);
                 let literal_text = node.text().to_string();
                 let mut query_errors = syntax::sdbl_query::collect_query_parse_errors(&sdbl_ast);
-                if !dynamic {
-                    query_fragment::forget_string_closed_elsewhere(node, &mut query_errors);
-                }
+                // Asked only of a text that fails to parse: a clean one has nothing to hide.
+                let completed_elsewhere = !dynamic
+                    && !query_errors.is_empty()
+                    && query_fragment::is_completed_elsewhere(node, &sdbl_text);
+                let forgot_unclosed = !dynamic
+                    && !completed_elsewhere
+                    && query_fragment::forget_string_closed_elsewhere(node, &mut query_errors);
                 let at_marker = query_fragment::fails_only_at_markers(
                     &sdbl_ast.syntax_node(),
                     &sdbl_text,
@@ -228,11 +232,10 @@ fn lower_literal(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
                         (bsl_range, err)
                     })
                     .collect();
-                // Asked only of a text that fails to parse: a clean one has nothing to hide.
                 let incomplete = dynamic
                     || at_marker
-                    || (!error_ranges_in_bsl.is_empty()
-                        && query_fragment::is_completed_elsewhere(node, &sdbl_text));
+                    || completed_elsewhere
+                    || (forgot_unclosed && error_ranges_in_bsl.is_empty());
 
                 let query = syntax::SdblQuery {
                     query_text: sdbl_text,

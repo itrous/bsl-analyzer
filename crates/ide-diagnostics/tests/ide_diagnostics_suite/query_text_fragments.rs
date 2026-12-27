@@ -7,7 +7,7 @@
 //! still reported, in the literal that holds the error.
 
 use ide_db::base_db::{SourceDatabase, SourceRoot, SourceRootId};
-use ide_db::RootDatabaseImpl;
+use ide_db::{RootDatabase, RootDatabaseImpl};
 use ide_diagnostics::{Diagnostic, DiagnosticCode, DiagnosticsConfig};
 use text_size::TextSize;
 use vfs::{FileId, FileSet, VfsPath};
@@ -262,18 +262,55 @@ fn an_unclosed_string_is_reported_only_in_a_complete_text() {
     assert_silent(&format!(
         "\tЧасти.Начало = {text}\";\n\tЗапрос = Новый Запрос(Части.Начало + Имя + \"\"\"\");"
     ));
-    // No value is ever added to this text.
+    assert_silent(&format!(
+        "\tНачало = {text}\";\n\tЗапрос = Новый Запрос(Начало);\n\t\
+         Запрос.Текст = Запрос.Текст + Имя + \"\"\"\";\n\tВозврат Запрос.Выполнить();"
+    ));
+    assert_silent(&format!(
+        "\tНачало = {text}\";\n\tКопия = Начало;\n\tЗапрос = Новый Запрос(Копия + Имя + \"\"\"\");"
+    ));
+    // No value that can close the trailing string is ever added to this text.
     for rest in [
         "Запрос = Новый Запрос(Начало);",
         "Запрос = Новый Запрос(Начало);\n\tСообщить(Имя + Флаг);",
+        "Результат = Начало + \"!\";",
+        "Сообщить(\"Запрос: \" + Начало);",
+        "Результат = СтрЗаменить(Начало, \"а\", \"б\");",
     ] {
         assert_reported(&format!("\tНачало = {text}абв\";\n\t{rest}"));
     }
+    assert_reported(
+        "\tЗапрос = Новый Запрос(\"ВЫБРАТЬ Т.Код ИЗ Справочник.Валюты КАК Т ГДЕ (Т.Код = \"\"абв)\");\n\t\
+         Запрос.Выполнить();\n\tСообщить(\"Текст: \" + Запрос.Текст);",
+    );
+    // A sibling branch of an enclosing `Если` cannot continue the literal.
+    assert_reported(&format!(
+        "\tЕсли Флаг Тогда\n\t\tНачало = {text}абв\";\n\tИначе\n\t\tНачало = Начало + Имя + \"\"\"\";\n\tКонецЕсли;"
+    ));
+    assert_reported(&format!(
+        "\tЕсли Флаг Тогда\n\t\tНачало = {text}абв\";\n\tИначеЕсли Условие Тогда\n\t\tНачало = Начало + Имя + \"\"\"\";\n\tКонецЕсли;"
+    ));
     // The other errors of the text keep the rule they had.
     assert_reported("\tТекст = \"ВЫБРАТЬ 1 КАК, 2 КАК ИЗ Справочник.Валюты КАК Т ГДЕ Т.Код = \"\"\";\n\tЗапрос = Новый Запрос(Текст + Имя + \"\"\"\");");
     assert_silent(&format!(
         "\tВозврат Новый Запрос(СтрЗаменить({text}%1\", \"%1\", Имя + \"\"\"\"));"
     ));
+    // A fragment whose unclosed string is completed later stays marked `incomplete`.
+    {
+        let mut db = RootDatabaseImpl::new();
+        let file_id = FileId(0);
+        let mut files = FileSet::default();
+        files.insert(file_id, VfsPath::new("/test/Module.bsl".to_string()));
+        db.set_source_root(SourceRootId(0), SourceRoot::new_local(files));
+        db.set_file_source_root(file_id, SourceRootId(0));
+        db.set_file_text(
+            file_id,
+            &method("\tТекст = \"ВЫБРАТЬ Т.Код ИЗ Справочник.Валюты КАК Т ГДЕ (Т.Код = \"\"\";\n\tТекст = Текст + Имя + \"\"\")\";\n\tЗапрос = Новый Запрос(Текст);"),
+        );
+        let queries = db.all_sdbl_in_file(file_id);
+        assert_eq!(queries.len(), 1);
+        assert!(queries[0].1.incomplete, "completed fragment must stay incomplete");
+    }
 }
 
 #[test]

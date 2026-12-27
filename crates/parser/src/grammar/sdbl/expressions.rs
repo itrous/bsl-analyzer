@@ -505,7 +505,11 @@ fn string_literal_or_multi(p: &mut Parser) {
 
     // Незакрытая строка забирает весь остаток текста, поэтому ошибка ставится
     // у открывающей кавычки: на конце текста она ничего бы не показала.
-    if !string_is_closed(p) {
+    // Если токен продолжает уже начатую строку без промежутка (например,
+    // после восстановления `expect`, съевшего открывающую кавычку), это её
+    // остаток, а не новая незакрытая строка.
+    let starts_string = p.a_gap_precedes() || p.prev_significant() != Some(T![String]);
+    if starts_string && !string_is_closed(p) {
         p.error_open_to_the_end(super::UNCLOSED_STRING_MESSAGE);
     }
 

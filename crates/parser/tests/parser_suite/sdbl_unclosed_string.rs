@@ -104,3 +104,19 @@ fn a_closed_string_is_not_reported() {
     }
     assert_eq!(errors("ВЫБРАТЬ 1 КАК А // \"не строка, а комментарий"), []);
 }
+
+/// If error recovery consumed the opening quote of a closed string, the remaining
+/// closing quote is not a new unclosed string and must not silence later errors.
+#[test]
+fn a_leftover_closing_quote_does_not_open_an_unclosed_string() {
+    let query = "SELECT TOP \"\" AS F; SELECT (1";
+    let errs = errors(query);
+    assert!(
+        !errs.iter().any(|(msg, _)| msg == "Не закрыт строковый литерал"),
+        "unexpected unclosed-string error: {errs:?}"
+    );
+    assert!(
+        errs.iter().any(|(_, at)| *at == query.len()),
+        "expected missing ')' at end of second query: {errs:?}"
+    );
+}
