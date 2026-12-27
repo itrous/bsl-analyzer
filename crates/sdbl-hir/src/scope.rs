@@ -59,6 +59,11 @@ struct ScopeFrame {
     /// an enclosing query, while a nested query in a condition may.
     alias_boundary: bool,
 
+    /// The frame opens an inline tabular-section projection `З.Состав.(...)`: bare column names
+    /// stay inside the projected tabular section (`opaque: true`), while outer query aliases
+    /// remain visible (`alias_boundary: false`) unless an enclosing derived table hid them.
+    inline_table: bool,
+
     /// Explicit aliases of this query's FROM and JOIN, known before their sources are registered.
     /// They only tell an alias hidden by a boundary from a name declared nowhere: the derived
     /// table is lowered before the sources joined after it.
@@ -111,14 +116,10 @@ impl<'a> Scope<'a> {
         self.frames.push(ScopeFrame { alias_boundary: true, ..ScopeFrame::default() });
     }
 
-    /// A frame for an inline tabular-section projection `З.Состав.(...)`: neither bare columns nor
-    /// outer query aliases leak across the boundary.
+    /// A frame for an inline tabular-section projection `З.Состав.(...)`: bare column names stay
+    /// inside the tabular section, while outer query aliases remain visible (as on the platform).
     pub fn push_inline_table_frame(&mut self) {
-        self.frames.push(ScopeFrame {
-            opaque: true,
-            alias_boundary: true,
-            ..ScopeFrame::default()
-        });
+        self.frames.push(ScopeFrame { opaque: true, inline_table: true, ..ScopeFrame::default() });
     }
 
     pub fn pop_frame(&mut self) {
