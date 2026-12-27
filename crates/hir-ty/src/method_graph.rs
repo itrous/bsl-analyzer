@@ -36,56 +36,30 @@ impl Drop for ReturnTypeDepthGuard {
     }
 }
 
-/// Combined return-type and open-result summary projected from a single
-/// `infer_method_query`. Keeping both fields in one SIEVE-cached query guarantees
-/// that reading `open_result` in a later chunk after `infer_method_query` has been
-/// evicted never re-runs full body inference just for the `bool`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct MethodReturnSummary {
-    pub ty: TypeId,
-    pub open_result: bool,
-}
-
-fn return_type_of_body(db: &dyn HirDatabase, result: &BodyInferenceResult) -> TypeId {
-    let unknown = db.unknown();
-    let return_tys: Vec<TypeId> = result
-        .return_expr_ids
-        .iter()
-        .filter_map(|id| result.expr_types.get(id).copied())
-        .filter(|tid| *tid != unknown)
-        .collect();
-    if return_tys.is_empty() {
-        unknown
-    } else {
-        db.union(return_tys)
-    }
-}
-
-// A callee's inferred return type and open-result flag, projected together from
-// its single full body inference (`infer_method_query`). Holding just
-// `(TypeId, bool)` per entry keeps a high cap cheap, so both facts stay resident
-// across chunk-boundary LRU trims even after the projected `infer_method` cell is
-// evicted — a later chunk reads the cached summary instead of re-inferring the body.
+// A callee's inferred return type, projected from its single full body inference
+// (`infer_method_query`) rather than a second, throwaway `infer_all`. Holding just
+// a `TypeId` per entry keeps a high cap cheap, so the return type stays resident
+// across the batch's chunk-boundary LRU trims even after the projected
+// `infer_method` cell is evicted — a later chunk reads the cached type instead of
+// re-inferring the whole body.
 //
 // Fixpoint recovery is retained because this query is the cycle head whenever a
-// cross-module call enters a recursive return-type SCC first; the union + OR below
-// is the fixpoint that resolves mutually recursive return summaries. The recursion
-// floor for `open_result` is `false`, so a recursive method is open only through a
-// return that is open on its own.
+// cross-module call enters a recursive return-type SCC first; the union below is
+// the fixpoint that resolves mutually recursive return types.
 #[salsa::tracked(
     eviction(policy = sieve, capacity = 262144),
     heap_size = stdx::heap::zero,
-    cycle_fn = method_return_summary_cycle,
-    cycle_initial = method_return_summary_initial,
+    cycle_fn = method_return_type_cycle,
+    cycle_initial = method_return_type_initial,
     returns(copy),
 )]
-pub fn method_return_summary_query<'db>(
+pub fn method_return_type_query<'db>(
     db: &'db dyn HirDatabase,
     method: MethodIdInput<'db>,
-) -> MethodReturnSummary {
+) -> TypeId {
     let mid = method.method_id(db);
     let _span = tracing::info_span!(
-        "method_return_summary",
+        "method_return_type",
         file_id = mid.module.file_id.0,
         local_id = ?mid.local_id,
     )
@@ -93,72 +67,102 @@ pub fn method_return_summary_query<'db>(
 
     let result = infer_method_query(db, method);
 
-    let ty = return_type_of_body(db, result);
-    let open_result = result.open_result;
+    let unknown = db.unknown();
+    let return_tys: Vec<TypeId> = result
+        .return_expr_ids
+        .iter()
+        .filter_map(|id| result.expr_types.get(id).copied())
+        .filter(|tid| *tid != unknown)
+        .collect();
+
+    let ty = if return_tys.is_empty() { unknown } else { db.union(return_tys) };
 
     tracing::debug!(
         ?mid,
         ?ty,
-        open_result,
         return_exprs = result.return_expr_ids.len(),
-        "method_return_summary complete",
+        "method_return_type complete",
     );
-    MethodReturnSummary { ty, open_result }
+    ty
 }
 
-pub fn method_return_type_query<'db>(
-    db: &'db dyn HirDatabase,
-    method: MethodIdInput<'db>,
-) -> TypeId {
-    method_return_summary_query(db, method).ty
-}
-
+// Whether a value the method returns has no known type, projected from the same body inference
+// as the return type. The type cannot carry it: an unknown arm is absorbed by the concrete
+// arms of the union, so a result typed as one catalog reference may still hold anything the
+// unknown arm produced. A separate `bool` keeps the early cutoff: an edit that changes neither
+// the type nor this fact does not recompute the callers.
+//
+// The recursion floor is `false`, so a recursive method is open only through a return that is
+// open on its own: its provisional value never makes the next round open.
+#[salsa::tracked(
+    eviction(policy = sieve, capacity = 262144),
+    heap_size = stdx::heap::zero,
+    cycle_fn = method_result_open_cycle,
+    cycle_initial = method_result_open_initial,
+    returns(copy),
+)]
 pub fn method_result_open_query<'db>(db: &'db dyn HirDatabase, method: MethodIdInput<'db>) -> bool {
-    method_return_summary_query(db, method).open_result
+    infer_method_query(db, method).open_result
 }
 
 #[allow(
     clippy::needless_lifetimes,
     reason = "Salsa callback signature requires explicit lifetimes"
 )]
-pub fn method_return_summary_initial<'db>(
+pub fn method_result_open_initial<'db>(
+    _db: &'db dyn HirDatabase,
+    _id: salsa::Id,
+    _last_provisional: Option<&bool>,
+    _method: MethodIdInput<'db>,
+) -> bool {
+    false
+}
+
+#[allow(
+    clippy::needless_lifetimes,
+    reason = "Salsa callback signature requires explicit lifetimes"
+)]
+pub fn method_result_open_cycle<'db>(
+    _db: &'db dyn HirDatabase,
+    _cycle: &salsa::Cycle,
+    last_provisional: &bool,
+    value: bool,
+    _method: MethodIdInput<'db>,
+) -> bool {
+    *last_provisional || value
+}
+
+#[allow(
+    clippy::needless_lifetimes,
+    reason = "Salsa callback signature requires explicit lifetimes"
+)]
+pub fn method_return_type_initial<'db>(
     db: &'db dyn HirDatabase,
     _id: salsa::Id,
-    _last_provisional: Option<&MethodReturnSummary>,
+    _last_provisional: Option<&TypeId>,
     _method: MethodIdInput<'db>,
-) -> MethodReturnSummary {
-    MethodReturnSummary { ty: db.unknown(), open_result: false }
+) -> TypeId {
+    db.unknown()
 }
 
 #[allow(
     clippy::needless_lifetimes,
     reason = "Salsa callback signature requires explicit lifetimes"
 )]
-pub fn method_return_summary_cycle<'db>(
+pub fn method_return_type_cycle<'db>(
     db: &'db dyn HirDatabase,
     _cycle: &salsa::Cycle,
-    last_provisional: &MethodReturnSummary,
-    value: MethodReturnSummary,
+    last_provisional: &TypeId,
+    value: TypeId,
     _method: MethodIdInput<'db>,
-) -> MethodReturnSummary {
+) -> TypeId {
     let unknown = db.unknown();
-    let ty = match (last_provisional.ty, value.ty) {
-        (_, v) if v == unknown => last_provisional.ty,
-        (l, _) if l == unknown => value.ty,
-        (l, v) if l == v => value.ty,
+    match (*last_provisional, value) {
+        (_, v) if v == unknown => *last_provisional,
+        (l, _) if l == unknown => value,
+        (l, v) if l == v => value,
         (l, v) => db.union(vec![l, v]),
-    };
-    let open_result = if ty != last_provisional.ty {
-        // While the return type is still converging, expressions like `F(N - 1) + 1` can
-        // transiently evaluate to `Unknown` and report `open_result = true`. Reset to the
-        // recursion floor (`false`) so that transient flag cannot stick or seed a
-        // self-sustaining `true` fixpoint; once `ty` stabilizes, `open_result` climbs
-        // monotonically (`false -> true`) to its least fixpoint.
-        false
-    } else {
-        last_provisional.open_result || value.open_result
-    };
-    MethodReturnSummary { ty, open_result }
+    }
 }
 
 // Single source of truth for a method's body inference. `method_return_type_query`
@@ -250,21 +254,11 @@ pub fn infer_method_initial<'db>(
     reason = "Salsa callback signature requires explicit lifetimes"
 )]
 pub fn infer_method_cycle<'db>(
-    db: &'db dyn HirDatabase,
+    _db: &'db dyn HirDatabase,
     _cycle: &salsa::Cycle,
-    last_provisional: &Arc<BodyInferenceResult>,
+    _last_provisional: &Arc<BodyInferenceResult>,
     value: Arc<BodyInferenceResult>,
     _method: MethodIdInput<'db>,
 ) -> Arc<BodyInferenceResult> {
-    if value.open_result
-        && return_type_of_body(db, last_provisional) != return_type_of_body(db, &value)
-    {
-        // Keep `infer_method`-headed recursion aligned with `method_return_summary_cycle`:
-        // reset a transient `open_result = true` while the return type is still converging so
-        // a direct recursive return (`Возврат F(...)`) cannot echo it into a false fixpoint.
-        let mut next = (*value).clone();
-        next.open_result = false;
-        return Arc::new(next);
-    }
     value
 }
