@@ -727,6 +727,9 @@ pub fn handle_call_hierarchy_outgoing(
         return Ok(None);
     }
 
+    let item_is_open = ctx.mem_docs.get(&item.uri).is_some();
+    let anchor_text = ctx.analysis.file_text_arc(file_id);
+    let anchor_line_index = LineIndex::new(anchor_text.as_ref());
     let mut converter = if is_open {
         ReferenceLocationConverter::new(ctx, file_id, anchor_uri, &text)
     } else {
@@ -735,8 +738,30 @@ pub fn handle_call_hierarchy_outgoing(
     let mut result = Vec::with_capacity(calls.len());
     for call in calls {
         let to = to_lsp_call_hierarchy_item(&mut converter, call.item)?;
-        // Outgoing call sites live in the anchor method's file, not the callee's.
-        let from_ranges = convert_call_ranges(&mut converter, file_id, call.ranges)?;
+        // Outgoing `fromRanges` carry no URI of their own and address `item.uri`, so
+        // project them with `item.uri`'s own open/closed BOM mode rather than `to`'s.
+        let from_ranges = call
+            .ranges
+            .into_iter()
+            .map(|range| {
+                if item_is_open {
+                    crate::lsp::range_with_encoding(
+                        &anchor_line_index,
+                        anchor_text.as_ref(),
+                        range,
+                        ctx.position_encoding,
+                    )
+                } else {
+                    crate::lsp::disk_range_with_encoding(
+                        &anchor_line_index,
+                        anchor_text.as_ref(),
+                        range,
+                        ctx.position_encoding,
+                    )
+                }
+                .ok_or_else(|| anyhow::anyhow!("Failed to convert outgoing call range"))
+            })
+            .collect::<Result<Vec<_>>>()?;
         result.push(CallHierarchyOutgoingCall { to, from_ranges });
     }
     Ok(Some(result))
@@ -3841,6 +3866,11 @@ mod tests {
             Position::new(0, updated.find("Baz").unwrap() as u32),
         );
         assert_eq!(calls[0].to.data, Some(serde_json::json!({ "bomCounted": true })));
+        // `foo_item.uri` itself is still closed, so `from_ranges` stay in closed-disk BOM coords.
+        assert_eq!(
+            calls[0].from_ranges[0].start,
+            Position::new(0, (updated.rfind("Baz").unwrap() - 3) as u32),
+        );
     }
 
     #[test]
