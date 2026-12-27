@@ -18,6 +18,10 @@ pub const METADATA: DiagnosticMetadata = define_metadata! {
     can_locate_on_project: false,
     extra_min_for_complexity: 0.0,
     lsp_severity_override: "",
+    parameters: &[
+        RuleParameter::text("badWords"),
+        RuleParameter::boolean("findInComments"),
+    ],
 };
 
 #[derive(Debug, Clone)]

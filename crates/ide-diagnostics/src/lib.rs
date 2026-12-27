@@ -9,6 +9,7 @@ mod hir_dispatch;
 mod hir_inference_dispatch;
 mod metadata;
 mod metadata_dispatch;
+mod parameters;
 mod query;
 mod result;
 mod runner;
@@ -37,6 +38,7 @@ pub use metadata::{
     CleanCodeAttribute, DiagnosticCompatibilityMode, DiagnosticMetadata, DiagnosticScope,
     DiagnosticSeverityLevel, DiagnosticType, Impact, ImpactSeverity, MetadataTag, SoftwareQuality,
 };
+pub use parameters::{parameters_of, ParameterKind, RuleParameter};
 pub use query::{
     file_diagnostics_query, file_diagnostics_result_query, method_diagnostics_query,
     method_line_diagnostics_query, module_code_diagnostics_query, set_diagnostics_lru_sweep_mode,

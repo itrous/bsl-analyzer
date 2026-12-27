@@ -22,6 +22,10 @@ pub const METADATA: DiagnosticMetadata = define_metadata! {
     can_locate_on_project: false,
     extra_min_for_complexity: 0.0,
     lsp_severity_override: "warning",
+    parameters: &[
+        RuleParameter::boolean("findFirst"),
+        RuleParameter::text_list("guardWrappers"),
+    ],
 };
 
 const MONITORED_PROCEDURES: &[&str] =

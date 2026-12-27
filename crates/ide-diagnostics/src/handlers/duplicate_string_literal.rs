@@ -20,6 +20,13 @@ pub const METADATA: DiagnosticMetadata = define_metadata! {
     can_locate_on_project: false,
     extra_min_for_complexity: 0.0,
     lsp_severity_override: "",
+    parameters: &[
+        RuleParameter::non_negative("allowedNumberCopies"),
+        RuleParameter::boolean("analyzeFile"),
+        RuleParameter::boolean("caseSensitive"),
+        RuleParameter::non_negative("minTextLength"),
+        RuleParameter::text_list("excludedMethods"),
+    ],
 };
 
 /// Файловый вход: только свод по файлу (`analyzeFile=true`). Область по

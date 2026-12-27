@@ -11,6 +11,7 @@ mod analyze_platform_line_cli;
 mod analyze_reporters_cli;
 mod analyze_scope_cli;
 mod builtin_function_name_lsp;
+mod check_config_rule_parameters_cli;
 mod closed_stdout;
 mod compatibility_mode_cli;
 mod config_extends_cli;
