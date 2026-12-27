@@ -186,7 +186,7 @@ async fn graph_completeness_gate_never_returns_empty_complete_on_dynamic_constru
     );
     write(
         "src/cf/CommonModules/ЦеныМодуль/Ext/Module.bsl",
-        "Процедура Пересчитать() Экспорт\nКонецПроцедуры\n\nПроцедура Подключиться()\nКонецПроцедуры\n\nПроцедура КоллизияВТомЖеМодуле(ЦеныМодуль) Экспорт\n\tЦеныМодуль.Подключиться();\nКонецПроцедуры\n",
+        "Процедура Пересчитать() Экспорт\nКонецПроцедуры\n\nПроцедура Обновить() Экспорт\nКонецПроцедуры\n\nПроцедура Подключиться()\nКонецПроцедуры\n\nПроцедура КоллизияВТомЖеМодуле(ЦеныМодуль) Экспорт\n\tЦеныМодуль.Подключиться();\nКонецПроцедуры\n",
     );
     write(
         "src/cf/DataProcessors/Обмен/Ext/ObjectModule.bsl",
@@ -196,6 +196,24 @@ async fn graph_completeness_gate_never_returns_empty_complete_on_dynamic_constru
         "src/cf/CommonModules/Запуск/Ext/Module.bsl",
         r#"Процедура Цепочкой() Экспорт
 	ОбщегоНазначения.ОбщийМодуль("ЦеныМодуль").Пересчитать();
+КонецПроцедуры
+
+Процедура ПослеНеопределено(Включено) Экспорт
+	Модуль = Неопределено;
+	Если Включено Тогда
+		Модуль = ОбщегоНазначения.ОбщийМодуль("ЦеныМодуль");
+	КонецЕсли;
+	Если Модуль <> Неопределено Тогда
+		Модуль.Пересчитать();
+	КонецЕсли;
+КонецПроцедуры
+
+Процедура ПослеДругогоЗначения(Включено, Запасной) Экспорт
+	Модуль = Запасной;
+	Если Включено Тогда
+		Модуль = ОбщегоНазначения.ОбщийМодуль("ЦеныМодуль");
+	КонецЕсли;
+	Модуль.Обновить();
 КонецПроцедуры
 
 Процедура ЗатененныйВладелец() Экспорт
@@ -371,17 +389,56 @@ async fn graph_completeness_gate_never_returns_empty_complete_on_dynamic_constru
         "inline CommonModule(\"ЦеныМодуль\").Пересчитать() must appear in callees: {callees_chain}"
     );
 
+    // `Неопределено` on the other path neither hides the edge nor leaves the call counted as
+    // dynamic; any other value there still does.
+    assert!(
+        edge_endpoints(&callers_recalc)
+            .contains(&"method/common/Запуск/ПослеНеопределено".to_string()),
+        "a module variable first set to Неопределено must appear in callers: {callers_recalc}"
+    );
+    let callees_undefined = call_tool(
+        &client,
+        "graph",
+        json!({"action": "callees", "id": "method/common/Запуск/ПослеНеопределено"}),
+    )
+    .await;
+    assert!(
+        edge_endpoints(&callees_undefined)
+            .contains(&"method/common/ЦеныМодуль/Пересчитать".to_string()),
+        "a module variable first set to Неопределено must appear in callees: {callees_undefined}"
+    );
+    assert_eq!(
+        callees_undefined["freshness"]["completeness"]["status"], "complete",
+        "the resolved call must not stay counted as dynamic: {callees_undefined}"
+    );
+    let callees_other_value = call_tool(
+        &client,
+        "graph",
+        json!({"action": "callees", "id": "method/common/Запуск/ПослеДругогоЗначения"}),
+    )
+    .await;
+    assert!(
+        !edge_endpoints(&callees_other_value)
+            .contains(&"method/common/ЦеныМодуль/Обновить".to_string()),
+        "an unknown value on the other path must not resolve to ЦеныМодуль.Обновить: {callees_other_value}"
+    );
+    assert!(
+        reason_codes(&callees_other_value).contains(&"unresolved_dynamic_calls"),
+        "an unknown value on the other path keeps the call dynamic: {callees_other_value}"
+    );
+
     let refs_recalc =
         call_tool(&client, "references", json!({"symbol": "ЦеныМодуль.Пересчитать"})).await;
-    let ref_paths: Vec<&str> = refs_recalc["references"]
+    let launch_ref_lines: Vec<u64> = refs_recalc["references"]
         .as_array()
         .expect("references array")
         .iter()
-        .filter_map(|r| r["location"]["path"].as_str())
+        .filter(|r| r["location"]["path"].as_str().is_some_and(|p| p.contains("Запуск")))
+        .filter_map(|r| r["location"]["range"]["start_line"].as_u64())
         .collect();
     assert!(
-        ref_paths.iter().any(|p| p.contains("Запуск")),
-        "references must find inline CommonModule(\"ЦеныМодуль\").Пересчитать(): {refs_recalc}"
+        launch_ref_lines.contains(&1),
+        "references must find inline CommonModule(\"ЦеныМодуль\").Пересчитать() on line 1: {refs_recalc}"
     );
 
     // 2. SDBL `ССЫЛКА` and `REFS` yield `query_ref` edges and stay `complete`.

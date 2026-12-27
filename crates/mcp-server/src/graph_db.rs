@@ -132,7 +132,11 @@ use crate::graph::input::{db_for_files_in_snapshot, GraphBatchSnapshot};
 // 40: an exchange plan no longer reserves catalog names (`Владелец`, `Родитель`, `ЭтоГруппа`,
 // `Предопределенный`, `ИмяПредопределенныхДанных`), so its own attribute of such a name is a node
 // with query edges. Older graphs lack both for unchanged sources.
-pub(crate) const SCHEMA_VERSION: u32 = 40;
+// 41: a variable set to `Неопределено` on one path and to a common module on another keeps the
+// module where the paths join. Older graphs lack those `call` edges and hold
+// `dynamic_calls` rows in their place while the sources they were built from still match, so
+// they must be rebuilt before serving.
+pub(crate) const SCHEMA_VERSION: u32 = 41;
 
 /// One file's persisted identity in the `files` table: its complete content hash,
 /// a compact projection retained for the existing drift API, and (for `.bsl`) its

@@ -21,6 +21,10 @@ use crate::{
     preproc_condition::{PreprocCondition, PreprocSymbol},
 };
 
+mod held_value;
+
+use held_value::{HeldValue, VarEnvBinding};
+
 const ALL_ENV_FLAGS: [EnvFlags; 7] = [
     EnvFlags::THIN_CLIENT,
     EnvFlags::WEB_CLIENT,
@@ -301,6 +305,12 @@ pub(crate) fn common_module_call_owner_and_target(
     Some((owner_expr, base_name, Name::new(name_lit)))
 }
 
+/// Whether `value` is the plain literal `Неопределено` / `Undefined`.
+fn is_undefined_literal(body: &Body, value: ExprIdx) -> bool {
+    matches!(body.expr_idx(value), Expr::Literal(Literal::Undefined))
+        && !body.is_await_expression(value)
+}
+
 /// Recursive prefix-trie shadow accumulator for one identifier.
 ///
 /// Modelled scopes (empty `unmodelled_branches`) fold into the root node's `direct`
@@ -562,57 +572,6 @@ fn is_eval_call(body: &Body, callee: ExprIdx) -> bool {
     )
 }
 
-/// For one variable, the pairwise-disjoint `EnvScope` slices where it definitely holds
-/// each common module. Any environment not covered here is unbound (unknown).
-#[derive(Clone, Default)]
-struct VarEnvBinding {
-    modules: Vec<(NormName, Name, EnvScope)>,
-}
-
-impl VarEnvBinding {
-    fn is_empty(&self) -> bool {
-        self.modules.is_empty()
-    }
-
-    fn kill(&mut self, env: EnvScope) {
-        self.modules.retain_mut(|(_, _, e)| {
-            *e = e.without(env);
-            !e.is_dead()
-        });
-    }
-
-    fn narrow(&mut self, env: EnvScope) {
-        self.modules.retain_mut(|(_, _, e)| {
-            *e = e.intersect(env);
-            !e.is_dead()
-        });
-    }
-
-    fn set(&mut self, env: EnvScope, module: Name) {
-        if env.is_dead() {
-            return;
-        }
-        let key = NormName::intern(module.as_str());
-        self.kill(env);
-        if let Some((_, _, existing)) = self.modules.iter_mut().find(|(k, _, _)| *k == key) {
-            *existing = existing.union(env);
-        } else {
-            self.modules.push((key, module, env));
-        }
-    }
-
-    fn env_for(&self, key: NormName) -> EnvScope {
-        self.modules.iter().find(|(k, _, _)| *k == key).map_or(EnvScope::empty(), |(_, _, e)| *e)
-    }
-
-    fn resolve(&self, use_env: EnvScope) -> Option<&Name> {
-        if use_env.is_dead() {
-            return None;
-        }
-        self.modules.iter().find(|(_, _, env)| use_env.without(*env).is_dead()).map(|(_, n, _)| n)
-    }
-}
-
 #[derive(Clone, Default)]
 struct FlowState {
     vars: FxHashMap<NormName, VarEnvBinding>,
@@ -624,6 +583,13 @@ impl FlowState {
             return;
         }
         self.vars.entry(var).or_default().set(env, module);
+    }
+
+    fn set_undefined(&mut self, var: NormName, env: EnvScope) {
+        if env.is_dead() {
+            return;
+        }
+        self.vars.entry(var).or_default().set_undefined(env);
     }
 
     fn kill_var(&mut self, var: NormName, env: EnvScope) {
@@ -686,7 +652,9 @@ impl FlowState {
 /// Merge non-terminated branch states for `If`, `PreprocIf`, `Try`, or `Ternary`.
 ///
 /// For any environment bit `b`, variable `V` holds module `M` after the join iff at least
-/// one branch covers `b` and every branch covering `b` binds `V` to `M`. Iterating over
+/// one branch covering `b` binds `V` to `M` and every other one binds it to `M` or to
+/// `Неопределено`; `V` holds `Неопределено` iff it does in all of them. Either way `V` is
+/// present in every covering branch, so any of them can seed the candidates. Iterating over
 /// the bounded 17 bits of [`EnvScope`] and seeding each bit from the smallest covering
 /// branch guarantees O(B + Σ|state_i|) worst-case work across arbitrary branch shapes.
 fn merge_branches(branches: &[(EnvScope, FlowState)]) -> FlowState {
@@ -714,16 +682,10 @@ fn merge_branches(branches: &[(EnvScope, FlowState)]) -> FlowState {
         if min_state.vars.is_empty() {
             continue;
         }
-        let mut agreed: Vec<(NormName, NormName, Name)> = min_state
+        let mut agreed: Vec<(NormName, HeldValue<'_>)> = min_state
             .vars
             .iter()
-            .filter_map(|(&var, binding)| {
-                binding
-                    .modules
-                    .iter()
-                    .find(|(_, _, e)| e.may_overlap(bit_env))
-                    .map(|(key, name, _)| (var, *key, name.clone()))
-            })
+            .filter_map(|(&var, binding)| binding.held_in(bit_env).map(|held| (var, held)))
             .collect();
         if agreed.is_empty() {
             continue;
@@ -732,15 +694,29 @@ fn merge_branches(branches: &[(EnvScope, FlowState)]) -> FlowState {
             if idx == min_idx || !env.may_overlap(bit_env) {
                 continue;
             }
-            agreed.retain(|(var, key, _)| {
-                state.vars.get(var).is_some_and(|b| b.env_for(*key).may_overlap(bit_env))
+            agreed.retain_mut(|(var, held)| {
+                let other = state.vars.get(var).and_then(|b| b.held_in(bit_env));
+                match (*held, other) {
+                    (_, None) => false,
+                    (_, Some(HeldValue::Undefined)) => true,
+                    (HeldValue::Undefined, Some(module)) => {
+                        *held = module;
+                        true
+                    }
+                    (HeldValue::Module(key, _), Some(HeldValue::Module(other_key, _))) => {
+                        key == other_key
+                    }
+                }
             });
             if agreed.is_empty() {
                 break;
             }
         }
-        for (var, _, name) in agreed {
-            merged.set_var(var, bit_env, name);
+        for (var, held) in agreed {
+            match held {
+                HeldValue::Undefined => merged.set_undefined(var, bit_env),
+                HeldValue::Module(_, name) => merged.set_var(var, bit_env, name.clone()),
+            }
         }
     }
     merged
@@ -989,7 +965,10 @@ impl<'a> FlowContext<'a> {
                             if self.by_ref_params.contains(&key) {
                                 effects.kills_module_vars = effects.kills_module_vars.union(env);
                             }
-                            if self.candidates.contains(&key) {
+                            // `Неопределено` cannot contradict the module held on entry.
+                            if self.candidates.contains(&key)
+                                && !is_undefined_literal(self.body, *value)
+                            {
                                 effects.kill_var(key, env);
                             }
                         }
@@ -1233,6 +1212,10 @@ impl<'a> FlowContext<'a> {
                                 let unshadowed_slice = live_env.without(shadowed);
                                 state.kill_var(key, shadowed_slice);
                                 state.set_var(key, unshadowed_slice, target_module);
+                            } else if self.candidates.contains(&key)
+                                && is_undefined_literal(self.body, *value)
+                            {
+                                state.set_undefined(key, live_env);
                             } else {
                                 state.kill_var(key, live_env);
                             }
@@ -1522,12 +1505,17 @@ impl<'a> FlowContext<'a> {
 
 /// Flow- and preprocessor-aware common-module receiver bindings for one body.
 ///
-/// Consumed by `call_graph` so each receiver `M` in `M.Method(...)` resolves to the common
-/// module definitely held by `M` at that program point across its compiled environments —
-/// tracking local variables across `#Если` and control-flow joins while invalidating on
-/// reassignment, by-ref call arguments, `Execute`/`Eval`, torn preprocessor expressions,
-/// `Await`, and (only in environments overlapping a module-level `Перем`) interprocedural
-/// calls and alias writes.
+/// Consumed by `call_graph` so each receiver `M` in `M.Method(...)` resolves to the unique
+/// common module `M` can hold at that program point across its compiled environments (paths
+/// holding `Неопределено` do not contradict that module because `Неопределено` has no
+/// methods) — tracking local variables across `#Если` and control-flow joins while
+/// invalidating on reassignment, by-ref call arguments, `Execute`/`Eval`, torn preprocessor
+/// expressions, `Await`, and (only in environments overlapping a module-level `Перем`)
+/// interprocedural calls and alias writes.
+// shortcut: path-insensitive flow without condition narrowing (a call inside `Если М = Неопределено`
+// still sees the joined module, matching unconditional module bindings) and whole-map clone per `If`
+// branch (`O(|candidates| × branches)`), upgrade only if real corpora show false positives on
+// guarded-undefined calls or dispatcher blowups.
 pub(crate) struct CommonModuleBindings {
     resolved_exprs: FxHashMap<ExprIdx, Name>,
 }
@@ -1574,8 +1562,8 @@ impl CommonModuleBindings {
         Self { resolved_exprs: ctx.resolved_exprs }
     }
 
-    /// Resolve receiver expression `expr` to the common module definitely bound at that
-    /// call site, if any.
+    /// Resolve receiver expression `expr` to the unique common module it can hold at that
+    /// call site (treating `Неопределено` paths as neutral), if any.
     pub(crate) fn resolve(&self, expr: ExprIdx) -> Option<&Name> {
         self.resolved_exprs.get(&expr)
     }
@@ -2178,5 +2166,254 @@ mod tests {
             resolved_call_receivers(&partial_wide),
             vec![("Audit".to_string(), "Save".to_string())]
         );
+    }
+
+    #[test]
+    fn undefined_is_neutral_when_paths_join() {
+        for src in [
+            // Declared empty, bound on one path, checked before the call.
+            "Процедура Тест(Есть)\n\
+                 М = Неопределено;\n\
+                 Если Есть Тогда\n\
+                     М = ОбщегоНазначения.ОбщийМодуль(\"Утилиты\");\n\
+                 КонецЕсли;\n\
+                 Если М <> Неопределено Тогда\n\
+                     М.Метод();\n\
+                 КонецЕсли;\n\
+             КонецПроцедуры\n",
+            // Reset in `Иначе`.
+            "Процедура Тест(Есть)\n\
+                 Если Есть Тогда\n\
+                     М = ОбщегоНазначения.ОбщийМодуль(\"Утилиты\");\n\
+                 Иначе\n\
+                     М = Неопределено;\n\
+                 КонецЕсли;\n\
+                 М.Метод();\n\
+             КонецПроцедуры\n",
+            // Reset in `Исключение`.
+            "Процедура Тест(Есть)\n\
+                 Попытка\n\
+                     М = ОбщегоНазначения.ОбщийМодуль(\"Утилиты\");\n\
+                 Исключение\n\
+                     М = Неопределено;\n\
+                 КонецПопытки;\n\
+                 М.Метод();\n\
+             КонецПроцедуры\n",
+            // Same module on two paths, `Неопределено` on the third.
+            "Процедура Тест(Есть)\n\
+                 Если Есть = 1 Тогда\n\
+                     М = Неопределено;\n\
+                 ИначеЕсли Есть = 2 Тогда\n\
+                     М = ОбщегоНазначения.ОбщийМодуль(\"Утилиты\");\n\
+                 Иначе\n\
+                     М = ОбщегоНазначения.ОбщийМодуль(\"Утилиты\");\n\
+                 КонецЕсли;\n\
+                 М.Метод();\n\
+             КонецПроцедуры\n",
+            // Reset in a loop body: the next iteration holds the module or nothing.
+            "Процедура Тест(Есть)\n\
+                 М = ОбщегоНазначения.ОбщийМодуль(\"Утилиты\");\n\
+                 Пока Есть Цикл\n\
+                     М.Метод();\n\
+                     М = Неопределено;\n\
+                 КонецЦикла;\n\
+             КонецПроцедуры\n",
+            // Reset inside `Попытка`, call in `Исключение`.
+            "Процедура Тест(Есть)\n\
+                 М = ОбщегоНазначения.ОбщийМодуль(\"Утилиты\");\n\
+                 Попытка\n\
+                     М = Неопределено;\n\
+                 Исключение\n\
+                     М.Метод();\n\
+                 КонецПопытки;\n\
+             КонецПроцедуры\n",
+            // Sibling `#Если` arms.
+            "Процедура Тест(Есть)\n\
+                 #Если Сервер Тогда\n\
+                     М = ОбщегоНазначения.ОбщийМодуль(\"Утилиты\");\n\
+                 #Иначе\n\
+                     М = Неопределено;\n\
+                 #КонецЕсли\n\
+                 М.Метод();\n\
+             КонецПроцедуры\n",
+        ] {
+            assert_eq!(
+                resolved_call_receivers(src),
+                vec![("Утилиты".to_string(), "Метод".to_string())],
+                "{src}"
+            );
+        }
+        for src in [
+            // Declared empty, bound on one path.
+            "Procedure Run(Flag)\n\
+                 M = Undefined;\n\
+                 If Flag Then\n\
+                     M = Common.CommonModule(\"Utilities\");\n\
+                 EndIf;\n\
+                 If M <> Undefined Then\n\
+                     M.Method();\n\
+                 EndIf;\n\
+             EndProcedure\n",
+            // Bound under `#If` only.
+            "Procedure Run(Flag)\n\
+                 M = Undefined;\n\
+                 #If Server Then\n\
+                     M = Common.CommonModule(\"Utilities\");\n\
+                 #EndIf\n\
+                 M.Method();\n\
+             EndProcedure\n",
+            // Unmodelled `#If`: both arms cover the same environments.
+            "Procedure Run(Flag)\n\
+                 #If Windows Then\n\
+                     M = Common.CommonModule(\"Utilities\");\n\
+                 #Else\n\
+                     M = Undefined;\n\
+                 #EndIf\n\
+                 M.Method();\n\
+             EndProcedure\n",
+        ] {
+            assert_eq!(
+                resolved_call_receivers(src),
+                vec![("Utilities".to_string(), "Method".to_string())],
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn undefined_does_not_hide_an_unknown_or_conflicting_receiver() {
+        for src in [
+            // Called while still `Неопределено`.
+            "Процедура Тест(Есть)\n\
+                 М = Неопределено;\n\
+                 М.Метод();\n\
+                 М = ОбщегоНазначения.ОбщийМодуль(\"Утилиты\");\n\
+             КонецПроцедуры\n",
+            // Reset right before the call.
+            "Процедура Тест(Есть)\n\
+                 М = ОбщегоНазначения.ОбщийМодуль(\"Утилиты\");\n\
+                 М = Неопределено;\n\
+                 М.Метод();\n\
+             КонецПроцедуры\n",
+            // Different modules, `Неопределено` on the third path.
+            "Процедура Тест(Есть)\n\
+                 Если Есть = 1 Тогда\n\
+                     М = ОбщегоНазначения.ОбщийМодуль(\"Утилиты\");\n\
+                 ИначеЕсли Есть = 2 Тогда\n\
+                     М = ОбщегоНазначения.ОбщийМодуль(\"Другой\");\n\
+                 Иначе\n\
+                     М = Неопределено;\n\
+                 КонецЕсли;\n\
+                 М.Метод();\n\
+             КонецПроцедуры\n",
+            // `Неопределено` on the first path, different modules on the later ones.
+            "Процедура Тест(Есть)\n\
+                 Если Есть = 1 Тогда\n\
+                     М = Неопределено;\n\
+                 ИначеЕсли Есть = 2 Тогда\n\
+                     М = ОбщегоНазначения.ОбщийМодуль(\"Утилиты\");\n\
+                 Иначе\n\
+                     М = ОбщегоНазначения.ОбщийМодуль(\"Другой\");\n\
+                 КонецЕсли;\n\
+                 М.Метод();\n\
+             КонецПроцедуры\n",
+            // Never assigned on the other path: unknown, not `Неопределено`.
+            "Процедура Тест(Есть)\n\
+                 Если Есть Тогда\n\
+                     М = ОбщегоНазначения.ОбщийМодуль(\"Утилиты\");\n\
+                 КонецЕсли;\n\
+                 М.Метод();\n\
+             КонецПроцедуры\n",
+            // Another value on the other path.
+            "Процедура Тест(Есть)\n\
+                 М = Неопределено;\n\
+                 Если Есть Тогда\n\
+                     М = ОбщегоНазначения.ОбщийМодуль(\"Утилиты\");\n\
+                 Иначе\n\
+                     М = 1;\n\
+                 КонецЕсли;\n\
+                 М.Метод();\n\
+             КонецПроцедуры\n",
+            // Another value on the other path, which binds a different variable instead.
+            "Процедура Тест(Есть)\n\
+                 М = Неопределено;\n\
+                 Если Есть Тогда\n\
+                     М = ОбщегоНазначения.ОбщийМодуль(\"Утилиты\");\n\
+                 Иначе\n\
+                     М = 1;\n\
+                     Н = ОбщегоНазначения.ОбщийМодуль(\"Другой\");\n\
+                 КонецЕсли;\n\
+                 М.Метод();\n\
+             КонецПроцедуры\n",
+            // Parameter.
+            "Процедура Тест(М, Есть)\n\
+                 М = Неопределено;\n\
+                 Если Есть Тогда\n\
+                     М = ОбщегоНазначения.ОбщийМодуль(\"Утилиты\");\n\
+                 КонецЕсли;\n\
+                 М.Метод();\n\
+             КонецПроцедуры\n",
+            // `Выполнить` may assign anything.
+            "Процедура Тест(Есть)\n\
+                 М = Неопределено;\n\
+                 Выполнить(\"Заполнить(М)\");\n\
+                 Если Есть Тогда\n\
+                     М = ОбщегоНазначения.ОбщийМодуль(\"Утилиты\");\n\
+                 КонецЕсли;\n\
+                 М.Метод();\n\
+             КонецПроцедуры\n",
+            // By-ref argument.
+            "Процедура Тест(Есть)\n\
+                 М = Неопределено;\n\
+                 Заполнить(М);\n\
+                 Если Есть Тогда\n\
+                     М = ОбщегоНазначения.ОбщийМодуль(\"Утилиты\");\n\
+                 КонецЕсли;\n\
+                 М.Метод();\n\
+             КонецПроцедуры\n",
+            // Loop variable.
+            "Процедура Тест(Есть, Список)\n\
+                 М = Неопределено;\n\
+                 Для Каждого М Из Список Цикл\n\
+                     Прервать;\n\
+                 КонецЦикла;\n\
+                 Если Есть Тогда\n\
+                     М = ОбщегоНазначения.ОбщийМодуль(\"Утилиты\");\n\
+                 КонецЕсли;\n\
+                 М.Метод();\n\
+             КонецПроцедуры\n",
+            // Module variable, may be rewritten by any call.
+            "Перем М;\n\
+             Процедура Тест(Есть)\n\
+                 М = Неопределено;\n\
+                 Заполнить();\n\
+                 Если Есть Тогда\n\
+                     М = ОбщегоНазначения.ОбщийМодуль(\"Утилиты\");\n\
+                 КонецЕсли;\n\
+                 М.Метод();\n\
+             КонецПроцедуры\n",
+            // Different modules in `#If` arms.
+            "Procedure Run(Flag)\n\
+                 M = Undefined;\n\
+                 #If Server Then\n\
+                     M = Common.CommonModule(\"Utilities\");\n\
+                 #Else\n\
+                     M = Common.CommonModule(\"Other\");\n\
+                 #EndIf\n\
+                 M.Method();\n\
+             EndProcedure\n",
+            // Another value in the other `#If` arm.
+            "Procedure Run(Flag)\n\
+                 #If Server Then\n\
+                     M = Common.CommonModule(\"Utilities\");\n\
+                 #Else\n\
+                     M = Flag;\n\
+                 #EndIf\n\
+                 M.Method();\n\
+             EndProcedure\n",
+        ] {
+            let resolved = resolved_call_receivers(src);
+            assert!(resolved.is_empty(), "must stay unbound, got {resolved:?} for:\n{src}");
+        }
     }
 }
