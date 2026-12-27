@@ -126,7 +126,10 @@ use crate::graph::input::{db_for_files_in_snapshot, GraphBatchSnapshot};
 // 33: nested subsystems use qualified node IDs (`Parent.Subsystem.Child`) and `.Подсистема.`
 // qualified labels, so version-32 graphs with leaf-only subsystem IDs must be rebuilt.
 // 34..37: `nodes.name_lower`, `dynamic_calls`/`dynamic_queries`, `scheduled_job` edges, per-MDO standard-attr filter, `SessionModule` server dispatch, shadowed-receiver guard, extension-qualified module/method IDs (`ext/<Ext>/`).
-pub(crate) const SCHEMA_VERSION: u32 = 37;
+// 39: an exchange plan no longer reserves catalog names (`Владелец`, `Родитель`, `ЭтоГруппа`,
+// `Предопределенный`, `ИмяПредопределенныхДанных`), so its own attribute of such a name is a node
+// with query edges. Older graphs lack both for unchanged sources.
+pub(crate) const SCHEMA_VERSION: u32 = 39;
 
 /// One file's persisted identity in the `files` table: its complete content hash,
 /// a compact projection retained for the existing drift API, and (for `.bsl`) its
