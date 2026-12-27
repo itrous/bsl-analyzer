@@ -427,6 +427,7 @@ impl Register {
                 .iter()
                 .find(|existing| stdx::case::eq_ignore_case(existing.name(), dimension.name()))
             {
+                dimension.set_name(existing.name().to_owned());
                 // Omitted Balance, Indexing, Master, DenyIncompleteValues, or unstated adopted
                 // type is "the XML did not say", not a reset; preserve the base value until the
                 // extension states one explicitly.
@@ -460,6 +461,7 @@ impl Register {
                 .iter()
                 .find(|existing| stdx::case::eq_ignore_case(existing.name(), resource.name()))
             {
+                resource.name = existing.name.clone();
                 if resource.balance().is_none() {
                     resource.set_balance(existing.balance());
                 }
@@ -476,12 +478,13 @@ impl Register {
         }
         for attribute in &overlay.attributes {
             let mut attribute = attribute.clone();
-            if attribute.attr_type().is_none() {
-                if let Some(existing) = self
-                    .attributes
-                    .iter()
-                    .find(|existing| stdx::case::eq_ignore_case(existing.name(), attribute.name()))
-                {
+            if let Some(existing) = self
+                .attributes
+                .iter()
+                .find(|existing| stdx::case::eq_ignore_case(existing.name(), attribute.name()))
+            {
+                attribute.name = existing.name.clone();
+                if attribute.attr_type().is_none() {
                     if let Some(existing_type) = existing.attr_type() {
                         attribute.set_attr_type(existing_type.clone());
                         attribute.set_type_str(existing.type_str().to_owned());
@@ -895,10 +898,12 @@ mod tests {
         let overlay = Register::builder()
             .name("Бухгалтерия1")
             .mdo_type(MdoType::AccountingRegister)
-            .dimensions(vec![Dimension::builder().name("Измерение1").build()])
-            .resources(vec![RegisterResource::new(Uuid::new_v4(), "Ресурс1")])
+            .dimensions(vec![Dimension::builder().name("ИЗМЕРЕНИЕ1").build()])
+            .resources(vec![RegisterResource::new(Uuid::new_v4(), "РЕСУРС1")])
             .build();
         base.apply_extension_overlay(&overlay);
+        assert_eq!(base.dimensions()[0].name(), "Измерение1");
+        assert_eq!(base.resources()[0].name(), "Ресурс1");
         assert_eq!(base.dimensions()[0].balance(), Some(false));
         assert_eq!(base.resources()[0].balance(), Some(false));
 

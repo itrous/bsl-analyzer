@@ -1817,9 +1817,10 @@ struct CatalogObject {
 ///
 /// Run ONCE on the driver thread after the call/query/form passes, sharing `state`
 /// so an object's `mdo` node inherits the canonical spelling code sites assigned (a
-/// metadata-only object is first-seen here). Objects are visited in a deterministic
-/// `(english type, lowercased name)` order so first-seen canonicalisation and the
-/// emitted edge set never depend on configuration load order. The union across base +
+/// metadata-only object is first-seen here). Objects are visited deterministically
+/// (`Own` before `Adopted`, and `Adopted` overlays in `configurations_inventory()`
+/// dependency order) so base / earlier-extension declarations supply the canonical
+/// member spelling matching `apply_extension_overlay`. The union across base +
 /// extension configurations is by node identity: a duplicated object/attribute/column
 /// dedups, so an extension that adds attributes to a base object contributes only its
 /// new ones.
@@ -1901,7 +1902,13 @@ pub fn project_workspace_catalog_edges<DB: ConfigsDatabase>(
                     .cmp(&stdx::case::fold_lower_per_char(&b.name))
             })
             .then_with(|| a.adopted.cmp(&b.adopted))
-            .then_with(|| a.config_order.cmp(&b.config_order))
+            .then_with(|| {
+                if a.adopted {
+                    a.config_order.cmp(&b.config_order)
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
             .then_with(|| a.name.cmp(&b.name))
     });
 
