@@ -102,7 +102,7 @@ pub fn handle_goto_definition(
                 ?nav_target.range,
                 "goto_definition: found target"
             );
-            let mut converter = ReferenceLocationConverter::new(ctx, file_id, uri, text, true);
+            let mut converter = ReferenceLocationConverter::new(ctx, file_id, uri, text);
             let location = converter
                 .convert(IdeLocation { file_id: nav_target.file_id, range: nav_target.range })?;
 
@@ -156,7 +156,7 @@ pub fn handle_type_definition(
         return Ok(None);
     };
 
-    let mut converter = ReferenceLocationConverter::new(ctx, file_id, uri, text, true);
+    let mut converter = ReferenceLocationConverter::new(ctx, file_id, uri, text);
     let location =
         converter.convert(IdeLocation { file_id: nav_target.file_id, range: nav_target.range })?;
 
@@ -229,7 +229,7 @@ pub fn handle_find_references(
     }
 
     let source_matches_analysis = ctx.analysis.file_text_arc(file_id).as_ref() == text;
-    let mut converter = ReferenceLocationConverter::new(ctx, file_id, uri, text, true);
+    let mut converter = ReferenceLocationConverter::new(ctx, file_id, uri, text);
     let lsp_locations: Vec<Location> = locations
         .into_iter()
         .map(|loc| {
@@ -364,7 +364,7 @@ pub fn handle_rename(
         }
     };
 
-    let mut converter = ReferenceLocationConverter::new(ctx, file_id, uri.clone(), text, true);
+    let mut converter = ReferenceLocationConverter::new(ctx, file_id, uri.clone(), text);
     let mut grouped: FxHashMap<lsp_types::Url, (bool, Vec<TextEdit>)> = FxHashMap::default();
     for location in locations {
         let is_open = converter.target_file(location.file_id)?.is_open;
@@ -496,7 +496,7 @@ pub fn handle_prepare_call_hierarchy(
         ),
     }
 
-    let mut converter = ReferenceLocationConverter::new(ctx, file_id, uri, text, true);
+    let mut converter = ReferenceLocationConverter::new(ctx, file_id, uri, text);
     let item = to_lsp_call_hierarchy_item(&mut converter, ide_item)?;
     Ok(Some(vec![item]))
 }
@@ -685,7 +685,11 @@ pub fn handle_call_hierarchy_incoming(
         caller_count = calls.len(),
         "call hierarchy incoming served from compact index"
     );
-    let mut converter = ReferenceLocationConverter::new(ctx, file_id, anchor_uri, &text, is_open);
+    let mut converter = if is_open {
+        ReferenceLocationConverter::new(ctx, file_id, anchor_uri, &text)
+    } else {
+        ReferenceLocationConverter::detached(ctx)
+    };
     let mut result = Vec::with_capacity(calls.len());
     for call in calls {
         // Incoming call sites live in the caller's own file.
@@ -723,7 +727,11 @@ pub fn handle_call_hierarchy_outgoing(
         return Ok(None);
     }
 
-    let mut converter = ReferenceLocationConverter::new(ctx, file_id, anchor_uri, &text, is_open);
+    let mut converter = if is_open {
+        ReferenceLocationConverter::new(ctx, file_id, anchor_uri, &text)
+    } else {
+        ReferenceLocationConverter::detached(ctx)
+    };
     let mut result = Vec::with_capacity(calls.len());
     for call in calls {
         let to = to_lsp_call_hierarchy_item(&mut converter, call.item)?;
@@ -2268,11 +2276,11 @@ fn document_symbol_response(
 
 struct ReferenceLocationConverter<'ctx> {
     ctx: &'ctx LatencyRequestContext,
-    /// The requested document's identity and text, already in hand and not worth re-reading.
-    /// Keeping its exact URI and BOM mode avoids losing source attribution when multiple open
-    /// aliases share `FileId`. Absent for a request that has no document of its own — a
-    /// workspace-wide search answers about files the caller never named.
-    source: Option<(FileId, lsp_types::Url, String, bool)>,
+    /// The requested open document's identity and text, already in hand and not worth
+    /// re-reading. Keeping its exact URI avoids losing source attribution when multiple open
+    /// aliases share `FileId`. Absent for a request with no open source document — a
+    /// workspace-wide search or a closed call-hierarchy anchor resolves targets cleanly.
+    source: Option<(FileId, lsp_types::Url, String)>,
     target_files: FxHashMap<FileId, ReferenceTargetFile>,
 }
 
@@ -2289,16 +2297,15 @@ impl<'ctx> ReferenceLocationConverter<'ctx> {
         source_file_id: FileId,
         source_uri: lsp_types::Url,
         source_text: &str,
-        source_is_open: bool,
     ) -> Self {
         Self {
             ctx,
-            source: Some((source_file_id, source_uri, source_text.to_string(), source_is_open)),
+            source: Some((source_file_id, source_uri, source_text.to_string())),
             target_files: FxHashMap::default(),
         }
     }
 
-    /// A converter for a request with no document of its own: every file it
+    /// A converter for a request with no open source document of its own: every file it
     /// touches is read through the overlay-or-disk path like any other target.
     fn detached(ctx: &'ctx LatencyRequestContext) -> Self {
         Self { ctx, source: None, target_files: FxHashMap::default() }
@@ -2331,8 +2338,8 @@ impl<'ctx> ReferenceLocationConverter<'ctx> {
             let preferred = self
                 .source
                 .as_ref()
-                .filter(|(source_id, _, _, _)| *source_id == file_id)
-                .map(|(_, uri, text, is_open)| (uri, text.as_str(), *is_open));
+                .filter(|(source_id, _, _)| *source_id == file_id)
+                .map(|(_, uri, text)| (uri, text.as_str()));
             let (uri, text, is_open) = resolve_target_buffer(self.ctx, file_id, preferred)?;
             let line_index = LineIndex::new(&text);
             self.target_files
@@ -2355,17 +2362,18 @@ impl<'ctx> ReferenceLocationConverter<'ctx> {
 fn resolve_target_buffer(
     ctx: &LatencyRequestContext,
     file_id: FileId,
-    preferred: Option<(&lsp_types::Url, &str, bool)>,
+    preferred: Option<(&lsp_types::Url, &str)>,
 ) -> Result<(lsp_types::Url, String, bool)> {
     let analysis_text = ctx.analysis.file_text_arc(file_id);
     let analysis_str = analysis_text.as_ref();
-    if let Some((uri, text, is_open)) = preferred {
+    if let Some((uri, text)) = preferred {
         if text == analysis_str {
-            return Ok((uri.clone(), text.to_string(), is_open));
+            return Ok((uri.clone(), text.to_string(), true));
         }
     }
     let uri = ctx.url_for_file_id(file_id)?;
-    if let Some(doc) = ctx.mem_docs.get(&uri) {
+    let uri_open_doc = ctx.mem_docs.get(&uri);
+    if let Some(doc) = uri_open_doc {
         if doc.text() == analysis_str {
             return Ok((uri, doc.text().to_string(), true));
         }
@@ -2379,6 +2387,10 @@ fn resolve_target_buffer(
     });
     if let (Some((open_uri, doc)), None) = (matching_open.next(), matching_open.next()) {
         return Ok((open_uri.clone(), doc.text().to_string(), true));
+    }
+    // Never fall back to disk coordinates on a URI that is currently open with different text.
+    if uri_open_doc.is_some() {
+        anyhow::bail!("open document {uri} does not match analyzed text for file {}", file_id.0);
     }
     Ok((uri, analysis_str.to_string(), false))
 }
@@ -3703,6 +3715,34 @@ mod tests {
             text_edit.range,
             lsp_types::Range::new(Position::new(0, 11), Position::new(0, 15)),
         );
+
+        // Stale canonical open buffer with two matching aliases must refuse rather than
+        // emit a disk-BOM-subtracted edit against the stale open canonical buffer.
+        let mut state = create_test_state();
+        state.init_empty_source_root();
+        state.supports_workspace_edit_document_changes = true;
+        let canonical = crate::test_uri::file_uri("AB.bsl");
+        let alias_a =
+            lsp_types::Url::parse(&canonical.as_str().replace("AB.bsl", "%41B.bsl")).unwrap();
+        let alias_b =
+            lsp_types::Url::parse(&canonical.as_str().replace("AB.bsl", "A%42.bsl")).unwrap();
+        let body = "\u{feff}Процедура Foo()\nКонецПроцедуры\n";
+        open_source(&mut state, &canonical, &format!("{body}\n"));
+        open_source(&mut state, &alias_a, body);
+        open_source(&mut state, &alias_b, body);
+
+        let err = handle_rename(
+            &latency_ctx(&state),
+            RenameParams {
+                text_document_position: TextDocumentPositionParams {
+                    text_document: TextDocumentIdentifier { uri: canonical },
+                    position: Position::new(0, 11),
+                },
+                new_name: "Bar".to_string(),
+                work_done_progress_params: Default::default(),
+            },
+        );
+        assert!(err.is_err(), "ambiguous stale canonical open buffer must refuse edit");
     }
 
     #[test]
@@ -3758,7 +3798,7 @@ mod tests {
         let calls = handle_call_hierarchy_outgoing(
             &latency_ctx(&state),
             CallHierarchyOutgoingCallsParams {
-                item: foo_item,
+                item: foo_item.clone(),
                 work_done_progress_params: Default::default(),
                 partial_result_params: Default::default(),
             },
@@ -3771,6 +3811,34 @@ mod tests {
         assert_eq!(
             calls[0].to.selection_range.start,
             Position::new(0, source.find("Bar").unwrap() as u32),
+        );
+        assert_eq!(calls[0].to.data, Some(serde_json::json!({ "bomCounted": true })));
+
+        // Reopened under two aliases where only one matches analysis: detached converter
+        // must bind new items to the unique matching alias instead of the old closed URI.
+        state.mem_docs.remove(&alias);
+        let other_alias =
+            lsp_types::Url::parse(&uri.as_str().replace("BomHierarchy.bsl", "B%6FmHierarchy.bsl"))
+                .unwrap();
+        let updated = source.replace("Bar", "Baz");
+        open_source(&mut state, &other_alias, source);
+        open_source(&mut state, &alias, &updated);
+        let calls = handle_call_hierarchy_outgoing(
+            &latency_ctx(&state),
+            CallHierarchyOutgoingCallsParams {
+                item: foo_item,
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+            },
+        )
+        .unwrap()
+        .expect("outgoing with two aliases where one matches analysis");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].to.name, "Baz");
+        assert_eq!(calls[0].to.uri, alias);
+        assert_eq!(
+            calls[0].to.selection_range.start,
+            Position::new(0, updated.find("Baz").unwrap() as u32),
         );
         assert_eq!(calls[0].to.data, Some(serde_json::json!({ "bomCounted": true })));
     }
@@ -5201,7 +5269,7 @@ mod tests {
         };
 
         let mut converter =
-            ReferenceLocationConverter::new(&ctx, source_file_id, source_uri, source_text, true);
+            ReferenceLocationConverter::new(&ctx, source_file_id, source_uri, source_text);
         let lsp_loc = converter.convert(ide_loc).unwrap();
 
         assert_eq!(lsp_loc.uri, target_uri);
