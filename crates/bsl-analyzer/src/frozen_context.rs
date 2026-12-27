@@ -22,6 +22,7 @@ pub struct FrozenFilePaths {
     reverse: Arc<FxHashMap<FileId, PathBuf>>,
     open_uris: Arc<FxHashMap<Url, FileId>>,
     open_urls: Arc<FxHashMap<FileId, Url>>,
+    open_doc_uris: Arc<FxHashMap<FileId, Url>>,
     /// The project's exclusions, carried only so a lookup that misses can tell its two
     /// causes apart: a path the user took out of the project, and a path that is simply
     /// not there.
@@ -115,6 +116,24 @@ impl FrozenFilePaths {
                 .collect(),
         );
         self
+    }
+
+    /// Indexes open editor buffers by their resolved `FileId` so handlers can tell whether
+    /// a target file is open even when its `didOpen` URI differs in spelling (for example,
+    /// percent-encoding in standalone mode) from `Url::from_file_path`.
+    pub fn with_open_mem_docs(mut self, mem_docs: &FrozenMemDocs) -> Self {
+        let mut open_doc_uris = FxHashMap::default();
+        for (uri, _) in mem_docs.iter() {
+            if let Ok(file_id) = self.file_id_for_url(uri) {
+                open_doc_uris.entry(file_id).or_insert_with(|| uri.clone());
+            }
+        }
+        self.open_doc_uris = Arc::new(open_doc_uris);
+        self
+    }
+
+    pub(crate) fn open_doc_uri(&self, file_id: FileId) -> Option<&Url> {
+        self.open_doc_uris.get(&file_id)
     }
 
     /// Records the exclusions the server already holds for the current project, so a
@@ -222,6 +241,18 @@ impl LatencyRequestContext {
 
     pub fn url_for_file_id(&self, file_id: FileId) -> anyhow::Result<Url> {
         self.file_paths.url_for_file_id(file_id)
+    }
+
+    /// Look up the open client buffer for `(file_id, uri)`, tolerating URI spelling
+    /// differences between the client's `didOpen` URI and a reconstructed path URI.
+    pub fn open_doc_for_file(
+        &self,
+        file_id: FileId,
+        uri: &Url,
+    ) -> Option<&crate::mem_docs::FrozenDocument> {
+        self.mem_docs.get(uri).or_else(|| {
+            self.file_paths.open_doc_uri(file_id).and_then(|open_uri| self.mem_docs.get(open_uri))
+        })
     }
 
     /// Emit a `$/progress` notification carrying an arbitrary payload (a work-done progress
