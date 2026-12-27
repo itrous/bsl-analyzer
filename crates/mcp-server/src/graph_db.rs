@@ -128,7 +128,11 @@ use crate::graph::input::{db_for_files_in_snapshot, GraphBatchSnapshot};
 // 34..37: `nodes.name_lower`, `dynamic_calls`/`dynamic_queries`, `scheduled_job` edges, per-MDO standard-attr filter, `SessionModule` server dispatch, shadowed-receiver guard, extension-qualified module/method IDs (`ext/<Ext>/`).
 // 38: a query's read of a tabular-section column is an edge to its `ts_attr/…` node; version-37
 // graphs link it to an `attribute/…` node the object need not declare, so they must be rebuilt.
-pub(crate) const SCHEMA_VERSION: u32 = 38;
+// 39: a variable set to `Неопределено` on one path and to a common module on another keeps the
+// module where the paths join. Older graphs lack those `call` edges and hold
+// `dynamic_calls` rows in their place while the sources they were built from still match, so
+// they must be rebuilt before serving.
+pub(crate) const SCHEMA_VERSION: u32 = 39;
 
 /// One file's persisted identity in the `files` table: its complete content hash,
 /// a compact projection retained for the existing drift API, and (for `.bsl`) its

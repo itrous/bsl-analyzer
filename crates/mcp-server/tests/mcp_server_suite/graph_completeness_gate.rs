@@ -198,6 +198,24 @@ async fn graph_completeness_gate_never_returns_empty_complete_on_dynamic_constru
 	ОбщегоНазначения.ОбщийМодуль("ЦеныМодуль").Пересчитать();
 КонецПроцедуры
 
+Процедура ПослеНеопределено(Включено) Экспорт
+	Модуль = Неопределено;
+	Если Включено Тогда
+		Модуль = ОбщегоНазначения.ОбщийМодуль("ЦеныМодуль");
+	КонецЕсли;
+	Если Модуль <> Неопределено Тогда
+		Модуль.Пересчитать();
+	КонецЕсли;
+КонецПроцедуры
+
+Процедура ПослеДругогоЗначения(Включено, Запасной) Экспорт
+	Модуль = Запасной;
+	Если Включено Тогда
+		Модуль = ОбщегоНазначения.ОбщийМодуль("ЦеныМодуль");
+	КонецЕсли;
+	Модуль.Подключиться();
+КонецПроцедуры
+
 Процедура ЗатененныйВладелец() Экспорт
 	ОбщегоНазначения = Неопределено;
 	ОбщегоНазначения.ОбщийМодуль("ЦеныМодуль").Подключиться();
@@ -369,6 +387,39 @@ async fn graph_completeness_gate_never_returns_empty_complete_on_dynamic_constru
         edge_endpoints(&callees_chain)
             .contains(&"method/common/ЦеныМодуль/Пересчитать".to_string()),
         "inline CommonModule(\"ЦеныМодуль\").Пересчитать() must appear in callees: {callees_chain}"
+    );
+
+    // `Неопределено` on the other path neither hides the edge nor leaves the call counted as
+    // dynamic; any other value there still does.
+    assert!(
+        edge_endpoints(&callers_recalc)
+            .contains(&"method/common/Запуск/ПослеНеопределено".to_string()),
+        "a module variable first set to Неопределено must appear in callers: {callers_recalc}"
+    );
+    let callees_undefined = call_tool(
+        &client,
+        "graph",
+        json!({"action": "callees", "id": "method/common/Запуск/ПослеНеопределено"}),
+    )
+    .await;
+    assert!(
+        edge_endpoints(&callees_undefined)
+            .contains(&"method/common/ЦеныМодуль/Пересчитать".to_string()),
+        "a module variable first set to Неопределено must appear in callees: {callees_undefined}"
+    );
+    assert_eq!(
+        callees_undefined["freshness"]["completeness"]["status"], "complete",
+        "the resolved call must not stay counted as dynamic: {callees_undefined}"
+    );
+    let callees_other_value = call_tool(
+        &client,
+        "graph",
+        json!({"action": "callees", "id": "method/common/Запуск/ПослеДругогоЗначения"}),
+    )
+    .await;
+    assert!(
+        reason_codes(&callees_other_value).contains(&"unresolved_dynamic_calls"),
+        "an unknown value on the other path keeps the call dynamic: {callees_other_value}"
     );
 
     let refs_recalc =
