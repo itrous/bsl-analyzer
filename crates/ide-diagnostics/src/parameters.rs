@@ -327,6 +327,27 @@ mod tests {
     }
 
     #[test]
+    fn the_documentation_lists_every_parameter() {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/configuration/DIAGNOSTICS.md");
+        let document = std::fs::read_to_string(path).unwrap();
+        let row = regex::Regex::new(r"(?m)^\| `(\w+)` \| `(\w+)` \| \S").unwrap();
+        let documented: Vec<_> = row
+            .captures_iter(&document)
+            .map(|row| (row[1].to_owned(), row[2].to_owned()))
+            .collect();
+        let mut declared: Vec<_> = DiagnosticCode::iter()
+            .flat_map(|code| {
+                parameters_of(code)
+                    .iter()
+                    .map(move |parameter| (code.as_str().to_owned(), parameter.name.to_owned()))
+            })
+            .collect();
+        declared.sort();
+        assert_eq!(documented, declared, "one row a parameter, sorted by rule and name");
+    }
+
+    #[test]
     #[cfg(debug_assertions)]
     #[should_panic(expected = "the METADATA of LineLength does not declare it so")]
     fn reading_an_undeclared_parameter_fails_a_debug_build() {

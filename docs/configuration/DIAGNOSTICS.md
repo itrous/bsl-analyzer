@@ -198,30 +198,96 @@ MethodSize = { maxMethodSize = 250 }
 LineLength = { maxLineLength = 120 }
 ```
 
-## Часто используемые параметры
+## Параметры правил
 
-Ниже перечислены параметры, которые подтверждены реализацией в
-`crates/ide-diagnostics/src/handlers/`.
+Здесь перечислены все параметры, которые читают правила. Тест
+`the_documentation_lists_every_parameter` сверяет таблицу с кодом. Правило, которого
+в таблице нет, параметров не принимает.
 
 | Диагностика | Параметр | Значение по умолчанию |
 |-------------|----------|-----------------------|
-| `LineLength` | `maxLineLength` | `120` |
-| `MethodSize` | `maxMethodSize` | `200` |
-| `CyclomaticComplexity` | `complexityThreshold` | `20` |
-| `CognitiveComplexity` | `complexityThreshold` | `15` |
-| `NestedStatements` | `maxAllowedLevel` | `4` |
-| `NumberOfParams` | `maxParamsCount` | `7` |
-| `NumberOfOptionalParams` | `maxOptionalParamsCount` | `3` |
-| `NumberOfValuesInStructureConstructor` | `maxValuesCount` | `3` |
-| `TooManyReturns` | `maxReturnsCount` | `3` |
-| `IfConditionComplexity` | `maxIfConditionComplexity` | `3` |
-| `MagicNumber` | `authorizedNumbers` | `-1,0,1` |
-| `MagicDate` | `authorizedDates` | встроенный набор разрешённых дат |
 | `BadWords` | `badWords` | пусто |
-| `CommentedCode` | `threshold` | `0.9` |
+| `BadWords` | `findInComments` | `true` |
+| `CalculationRegisterVirtualTableWithoutRecorder` | `onlyInModulesWritingRegister` | `true` |
+| `CognitiveComplexity` | `complexityThreshold` | `15` |
+| `CommentedCode` | `exclusionPrefixes` | пусто |
 | `CommentedCode` | `skipSupported` | `false` |
+| `CommonModuleNameWords` | `words` | `процедуры`, `функции`, `обработчики`, `модуль`, `функциональность` и их английские имена, через `\|` |
 | `ConsecutiveEmptyLines` | `allowedEmptyLinesCount` | `1` |
+| `CyclomaticComplexity` | `complexityThreshold` | `20` |
+| `DataExchangeLoading` | `findFirst` | `false` |
+| `DataExchangeLoading` | `guardWrappers` | `["ЗарплатаКадры.ОтключитьБизнесЛогикуПриЗаписи"]` |
 | `DeprecatedPlatformApi` | `exclude` | пусто |
+| `DuplicateStringLiteral` | `allowedNumberCopies` | `2` |
+| `DuplicateStringLiteral` | `analyzeFile` | `false` |
+| `DuplicateStringLiteral` | `caseSensitive` | `false` |
+| `DuplicateStringLiteral` | `excludedMethods` | `["Тип", "Type", "ОписаниеТипов", "TypeDescription"]` |
+| `DuplicateStringLiteral` | `minTextLength` | `5`, меньше не бывает |
+| `DuplicatedInsertionIntoCollection` | `isAllowedMethodADD` | `true` |
+| `IdenticalExpressions` | `popularDivisors` | `60, 1024` |
+| `IfConditionComplexity` | `maxIfConditionComplexity` | `3` |
+| `LatinAndCyrillicSymbolInWord` | `allowTrailingPartsInAnotherLanguage` | `true` |
+| `LatinAndCyrillicSymbolInWord` | `excludeWords` | встроенный список имён платформы (`ЧтениеXML`, `HTTPЗапрос` и другие) |
+| `LineLength` | `checkMethodDescription` | `true` |
+| `LineLength` | `excludeTrailingComments` | `false` |
+| `LineLength` | `maxLineLength` | `120` |
+| `MagicDate` | `authorizedDates` | `00010101,00010101000000,000101010000` |
+| `MagicNumber` | `allowMagicIndexes` | `true` |
+| `MagicNumber` | `authorizedNumbers` | `-1,0,1,24,60,3600,86400` |
+| `MagicNumber` | `excludedConstructors` | `КвалификаторыЧисла,КвалификаторыСтроки,Цвет` и их английские имена |
+| `MetadataObjectNameLength` | `maxMetadataObjectNameLength` | `80` |
+| `MethodSize` | `maxMethodSize` | `200` |
+| `MissingCodeTryCatchEx` | `commentAsCode` | `false` |
+| `MissingParameterDescription` | `allowShortDescriptionParameters` | `true` |
+| `MissingReturnedValueDescription` | `allowShortDescriptionReturnValues` | `true` |
+| `MissingSpace` | `allowMultipleCommas` | `false` |
+| `MissingSpace` | `checkSpaceToRightOfUnary` | `false` |
+| `MissingSpace` | `listForCheckLeft` | пусто |
+| `MissingSpace` | `listForCheckLeftAndRight` | `+ - * / = % < > <> <= >=` |
+| `MissingSpace` | `listForCheckRight` | `, ;` |
+| `MissingTemporaryFileDeletion` | `searchDeleteFileMethod` | `УдалитьФайлы`, `НачатьУдалениеФайлов`, `ПереместитьФайл` и их английские имена, через `\|` |
+| `MultilingualStringHasAllDeclaredLanguages` | `declaredLanguages` | `ru` |
+| `MultilingualStringUsingWithTemplate` | `declaredLanguages` | `ru` |
+| `NestedFunctionInParameters` | `allowOneliner` | `true` |
+| `NestedFunctionInParameters` | `allowedMethodNames` | `НСтр,NStr,ПредопределенноеЗначение,PredefinedValue` |
+| `NestedStatements` | `maxAllowedLevel` | `4` |
+| `NonExportMethodsInApiRegion` | `skipAnnotatedMethods` | `false` |
+| `NumberOfOptionalParams` | `maxOptionalParamsCount` | `3` |
+| `NumberOfParams` | `maxParamsCount` | `7` |
+| `NumberOfValuesInStructureConstructor` | `maxValuesCount` | `3` |
+| `PairingBrokenTransaction` | `maxTransactionLevel` | `32` |
+| `PrivilegedModuleMethodCall` | `validateNestedCalls` | `true` |
+| `PublicMethodsDescription` | `checkAllRegion` | `false` |
+| `QueryNestedFieldsByDot` | `minPathDepth` | `3` |
+| `RedundantAccessToObject` | `checkFormModule` | `true` |
+| `RedundantAccessToObject` | `checkObjectModule` | `true` |
+| `RedundantAccessToObject` | `checkRecordSetModule` | `true` |
+| `ReservedParameterNames` | `reservedWords` | пусто |
+| `SelectTopWithoutOrderBy` | `skipSelectTopOne` | `true` |
+| `SetPermissionsForNewObjects` | `namesFullAccessRole` | `FullAccess,ПолныеПрава` |
+| `TimeoutsInExternalResources` | `analyzeInternetMailProfileZeroTimeout` | `true` |
+| `TooManyReturns` | `maxReturnsCount` | `3` |
+| `Typo` | `caseInsensitive` | `false` |
+| `Typo` | `minWordLength` | `3` |
+| `Typo` | `userWordsToIgnore` | пусто |
+| `UnusedLocalMethod` | `attachableMethodPrefixes` | `подключаемый_,attachable_` |
+| `UnusedLocalMethod` | `checkObjectModule` | `false` |
+| `UnusedLocalVariable` | `analyzeForLoopVariables` | `true` |
+| `UnusedParameters` | `attachableMethodPrefixes` | `подключаемый_,attachable_` |
+| `UsingHardcodeNetworkAddress` | `searchPopularVersionExclusion` | `^(1\|2\|3\|8\.3\|11)\.` |
+| `UsingHardcodeNetworkAddress` | `searchWordsExclusion` | `Верси`, `ЗапуститьПриложение`, `Пространств`, `Драйвер` и их английские имена, через `\|` |
+| `UsingHardcodePath` | `searchWordsStdPathsUnix` | корневые каталоги Unix (`bin`, `etc`, `home`, `tmp`, `var` и другие), через `\|` |
+| `UsingHardcodeSecretInformation` | `searchWords` | `Пароль\|Password` |
+| `UsingServiceTag` | `serviceTags` | встроенный набор служебных отметок |
+
+Числа целые, от 0 до 2147483647. Списки в `[...]` пишутся массивом строк, остальные
+списки одной строкой.
+
+Если имени параметра у правила нет или значение другого типа, загрузчик покажет
+предупреждение, а параметр сохранит значение по умолчанию. В массиве отбрасываются
+только неподходящие элементы, остальные действуют. `check-config` тогда вместо
+`Configuration is valid.` пишет, что часть записей `[diagnostics.parameters]` не
+действует. Код возврата от этого не меняется.
 
 Примеры:
 
