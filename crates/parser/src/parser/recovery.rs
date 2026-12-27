@@ -53,6 +53,13 @@ impl<'a> Parser<'a> {
         self.missing_word_pos = Some(self.pos);
     }
 
+    /// Reports a token that never closes and so takes the text to its end. The closers of what
+    /// holds it went into the same token; their absence at the end is not reported again.
+    pub(crate) fn error_open_to_the_end(&mut self, msg: &'static str) {
+        self.error_custom_no_bump(msg);
+        self.open_to_the_end = true;
+    }
+
     pub(crate) fn end(&self) -> usize {
         self.end
     }

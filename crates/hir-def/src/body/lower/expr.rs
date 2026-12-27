@@ -206,7 +206,10 @@ fn lower_literal(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
             if let Some((sdbl_text, quote_corrections, literal_map, dynamic)) = query_source {
                 let sdbl_ast = parser::parse_sdbl_with_shared_cache(&sdbl_text);
                 let literal_text = node.text().to_string();
-                let query_errors = syntax::sdbl_query::collect_query_parse_errors(&sdbl_ast);
+                let mut query_errors = syntax::sdbl_query::collect_query_parse_errors(&sdbl_ast);
+                if !dynamic {
+                    query_fragment::forget_string_closed_elsewhere(node, &mut query_errors);
+                }
                 let at_marker = query_fragment::fails_only_at_markers(
                     &sdbl_ast.syntax_node(),
                     &sdbl_text,

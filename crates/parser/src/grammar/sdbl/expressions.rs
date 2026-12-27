@@ -503,6 +503,12 @@ fn literal_expr(p: &mut Parser) {
 fn string_literal_or_multi(p: &mut Parser) {
     let m = p.start();
 
+    // Незакрытая строка забирает весь остаток текста, поэтому ошибка ставится
+    // у открывающей кавычки: на конце текста она ничего бы не показала.
+    if !string_is_closed(p) {
+        p.error_open_to_the_end(super::UNCLOSED_STRING_MESSAGE);
+    }
+
     p.bump();
 
     // Лексер режет одну строку языка на открывающую кавычку, содержимое и
@@ -520,6 +526,16 @@ fn string_literal_or_multi(p: &mut Parser) {
     } else {
         m.complete(p, NodeKind::SdblLiteral);
     }
+}
+
+/// Есть ли закрывающая кавычка у строки, открытой под курсором.
+///
+/// Содержимое приходит одним токеном, и удвоенная кавычка остаётся внутри
+/// него. Поэтому закрывающая — либо сразу следующий токен из одной кавычки
+/// (пустая строка), либо токен за содержимым.
+fn string_is_closed(p: &mut Parser) -> bool {
+    let goes_on = |p: &Parser| p.at(T![String]) && !p.a_gap_precedes();
+    p.ahead(1, |p| goes_on(p) && p.current_text() == "\"") || p.ahead(2, goes_on)
 }
 
 /// Имя параметра приходит внутри самого токена: лексер берёт `&Имя` целиком,
