@@ -128,7 +128,7 @@ fn maps_original_utf16_coordinates_without_newline_conversion() {
     let module = epf_carrier::admit(&request).unwrap();
     assert_eq!(
         original_position(&module, onec_client::EpfModulePosition { line: 1, column: 1 }),
-        Some(epf_carrier::SourcePosition { line: 1, column: 2 })
+        Some(epf_carrier::SourcePosition { line: 1, column: 1 })
     );
     assert_eq!(
         original_position(&module, onec_client::EpfModulePosition { line: 2, column: 10 }),

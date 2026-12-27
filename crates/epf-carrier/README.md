@@ -45,8 +45,8 @@ there is no public arbitrary-container decoder or format configuration.
 Text uses the native reference's UTF-8 signature. An existing leading BOM is
 preserved as that signature; otherwise the signature is added. Source content
 and line terminators are retained, with no wrapper lines. `source()` and
-`position()` refer to the original input and one-based UTF-16 positions,
-including an original BOM. Unit checks cover these byte/coordinate properties;
+`position()` refer to the original input and one-based UTF-16 positions; an
+original BOM takes no column. Unit checks cover these byte/coordinate properties;
 native compiler-coordinate mapping, including first-line BOM behavior, requires
 acceptance of the generated carrier before it can be exposed as a backend.
 

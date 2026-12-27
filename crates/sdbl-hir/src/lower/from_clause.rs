@@ -454,7 +454,7 @@ impl LoweringContext<'_> {
                     Some(ResolvedTable::TempTable {
                         name: temp_table.name.clone(),
                         fields: temp_table.fields.clone(),
-                        field_model_complete: false,
+                        field_model_complete: temp_table.field_model_complete,
                     }),
                 );
             }
@@ -835,6 +835,9 @@ impl LoweringContext<'_> {
             field_model_complete,
         };
         Some(match table {
+            Some(VirtualTableType::ScheduleData) if mdo_type == MdoType::CalculationRegister => {
+                self.build_schedule_data_table(&register, main)
+            }
             Some(table) => Self::transform_for_virtual_table(main, table),
             None => main,
         })
@@ -1476,6 +1479,7 @@ impl LoweringContext<'_> {
             self.diagnostics.push(SdblDiagnostic::VirtualTableCallWithoutParameters {
                 table_name: table_name.to_string(),
                 expected_params: vec!["Период".to_string(), "Условие".to_string()],
+                filter_in_where: None,
                 range,
             });
             return;
@@ -1499,14 +1503,16 @@ impl LoweringContext<'_> {
         // the diagnostic's concern; only all-blank argument lists are flagged.
         // A data-composition argument such as `{(&Период)}` is an argument too, although it
         // lowers to nothing.
-        let has_argument = params.iter().any(|p| !matches!(p, ExprHir::Missing { .. }))
-            || table_ref_node
-                .children()
-                .any(|child| child.kind() == syntax::SyntaxKind::SDBL_QUERY_EXTENSION);
+        let has_extension = table_ref_node
+            .children()
+            .any(|child| child.kind() == syntax::SyntaxKind::SDBL_QUERY_EXTENSION);
+        let has_argument =
+            params.iter().any(|p| !matches!(p, ExprHir::Missing { .. })) || has_extension;
         if !has_argument {
             self.diagnostics.push(SdblDiagnostic::VirtualTableCallWithoutParameters {
                 table_name: table_name.to_string(),
                 expected_params: vec!["Период".to_string(), "Условие".to_string()],
+                filter_in_where: None,
                 range,
             });
         }
@@ -1517,6 +1523,17 @@ impl LoweringContext<'_> {
         let Some(arguments) = call_arguments(table_ref_node) else {
             return;
         };
+
+        if has_argument && !has_extension {
+            if let Some(cond_idx) =
+                slots.iter().position(|slot| matches!(slot, ParameterSlot::Condition("Условие")))
+            {
+                if arguments.get(cond_idx).and_then(|arg| arg.as_ref()).is_none() {
+                    let expected = slots.iter().map(|slot| slot.name().to_string()).collect();
+                    self.empty_condition_vt_ranges.push((range, expected));
+                }
+            }
+        }
 
         // The platform reads parameters by position, so one surplus comma shifts every later
         // argument into the wrong slot — and it answers that with «Неверные параметры», not with

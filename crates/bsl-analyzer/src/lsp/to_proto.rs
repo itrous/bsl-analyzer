@@ -9,36 +9,80 @@ use lsp_types::{
 
 use crate::lsp::PositionEncoding;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LeadingBom {
+    Count,
+    Skip,
+}
+
 pub fn range(line_index: &LineIndex, text: &str, range: TextRange) -> Option<Range> {
     range_with_encoding(line_index, text, range, PositionEncoding::Utf16)
 }
 
+/// Convert `range` into LSP coordinates for an open client buffer (`MemDocs`): any
+/// leading U+FEFF present in the client's text is counted as a character.
 pub fn range_with_encoding(
     line_index: &LineIndex,
     text: &str,
     range: TextRange,
     encoding: PositionEncoding,
 ) -> Option<Range> {
-    if encoding == PositionEncoding::Utf8 {
-        let start = position(line_index, range.start())?;
-        let end = position(line_index, range.end())?;
-        return Some(Range { start, end });
-    }
+    range_impl(line_index, text, range, encoding, LeadingBom::Count)
+}
 
-    let start = position_utf16(line_index, text, range.start())?;
-    let end = position_utf16(line_index, text, range.end())?;
+/// Convert `range` into LSP coordinates for a closed file read from disk: a leading
+/// UTF-8 BOM on line 0 takes no column because editors strip it on open.
+pub fn disk_range_with_encoding(
+    line_index: &LineIndex,
+    text: &str,
+    range: TextRange,
+    encoding: PositionEncoding,
+) -> Option<Range> {
+    range_impl(line_index, text, range, encoding, LeadingBom::Skip)
+}
+
+fn range_impl(
+    line_index: &LineIndex,
+    text: &str,
+    range: TextRange,
+    encoding: PositionEncoding,
+    bom: LeadingBom,
+) -> Option<Range> {
+    let start = position_impl(line_index, text, range.start(), encoding, bom)?;
+    let end = position_impl(line_index, text, range.end(), encoding, bom)?;
     Some(Range { start, end })
 }
 
-pub fn position(line_index: &LineIndex, offset: TextSize) -> Option<Position> {
-    let line_col = line_index.try_line_col(offset)?;
-    Some(Position { line: line_col.line, character: line_col.col })
+pub fn position_utf8(line_index: &LineIndex, text: &str, offset: TextSize) -> Option<Position> {
+    position_impl(line_index, text, offset, PositionEncoding::Utf8, LeadingBom::Count)
 }
 
 pub fn position_utf16(line_index: &LineIndex, text: &str, offset: TextSize) -> Option<Position> {
+    position_impl(line_index, text, offset, PositionEncoding::Utf16, LeadingBom::Count)
+}
+
+fn position_impl(
+    line_index: &LineIndex,
+    text: &str,
+    offset: TextSize,
+    encoding: PositionEncoding,
+    bom: LeadingBom,
+) -> Option<Position> {
     let line_col = line_index.try_line_col(offset)?;
-    let utf16_col = line_index.utf16_col(text, line_col.line, line_col.col);
-    Some(Position { line: line_col.line, character: utf16_col })
+    let character = match (encoding, bom) {
+        (PositionEncoding::Utf8, LeadingBom::Count) => line_col.col,
+        (PositionEncoding::Utf8, LeadingBom::Skip) => {
+            LineIndex::utf8_col(text, line_col.line, line_col.col)
+        }
+        (PositionEncoding::Utf16, LeadingBom::Count) => {
+            let line_start = line_index.line_start(line_col.line);
+            LineIndex::utf16_len(text, TextRange::new(line_start, offset))
+        }
+        (PositionEncoding::Utf16, LeadingBom::Skip) => {
+            line_index.utf16_col(text, line_col.line, line_col.col)
+        }
+    };
+    Some(Position { line: line_col.line, character })
 }
 
 pub fn severity(severity: Severity) -> DiagnosticSeverity {
@@ -149,7 +193,27 @@ pub fn diagnostic_with_encoding(
     code_descriptions: CodeDescriptions,
     client_tags: ClientTags,
 ) -> Option<Diagnostic> {
-    let range = range_with_encoding(line_index, text, diag.range, encoding)?;
+    diagnostic_impl(
+        line_index,
+        text,
+        diag,
+        encoding,
+        code_descriptions,
+        client_tags,
+        LeadingBom::Count,
+    )
+}
+
+fn diagnostic_impl(
+    line_index: &LineIndex,
+    text: &str,
+    diag: &IdeDiagnostic,
+    encoding: PositionEncoding,
+    code_descriptions: CodeDescriptions,
+    client_tags: ClientTags,
+    bom: LeadingBom,
+) -> Option<Diagnostic> {
+    let range = range_impl(line_index, text, diag.range, encoding, bom)?;
     let severity = severity(diag.severity);
     let code = Some(NumberOrString::String(diag.code.as_str().to_string()));
     let tags = diagnostic_tags(&diag.tags, client_tags);
@@ -204,7 +268,39 @@ pub fn diagnostics_with_encoding(
     diags
         .iter()
         .filter_map(|d| {
-            diagnostic_with_encoding(line_index, text, d, encoding, code_descriptions, client_tags)
+            diagnostic_impl(
+                line_index,
+                text,
+                d,
+                encoding,
+                code_descriptions,
+                client_tags,
+                LeadingBom::Count,
+            )
+        })
+        .collect()
+}
+
+pub fn disk_diagnostics_with_encoding(
+    line_index: &LineIndex,
+    text: &str,
+    diags: &[IdeDiagnostic],
+    encoding: PositionEncoding,
+    code_descriptions: CodeDescriptions,
+    client_tags: ClientTags,
+) -> Vec<Diagnostic> {
+    diags
+        .iter()
+        .filter_map(|d| {
+            diagnostic_impl(
+                line_index,
+                text,
+                d,
+                encoding,
+                code_descriptions,
+                client_tags,
+                LeadingBom::Skip,
+            )
         })
         .collect()
 }
@@ -516,7 +612,7 @@ fn position_for_encoding(
     encoding: PositionEncoding,
 ) -> Option<Position> {
     match encoding {
-        PositionEncoding::Utf8 => position(line_index, offset),
+        PositionEncoding::Utf8 => position_utf8(line_index, text, offset),
         PositionEncoding::Utf16 => position_utf16(line_index, text, offset),
     }
 }

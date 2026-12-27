@@ -117,6 +117,17 @@ impl FrozenFilePaths {
         self
     }
 
+    /// Records open editor URIs from `mem_docs` using [`Self::with_open_uri_ids`]: a `FileId`
+    /// with a single open URI resolves back to that exact client spelling, while multiple
+    /// aliases for one `FileId` remain ambiguous and fall back to the canonical path URI.
+    pub fn with_open_mem_docs(self, mem_docs: &FrozenMemDocs) -> Self {
+        let bindings: Vec<_> = mem_docs
+            .iter()
+            .filter_map(|(uri, _)| self.file_id_for_url(uri).ok().map(|id| (uri.clone(), id)))
+            .collect();
+        self.with_open_uri_ids(bindings)
+    }
+
     /// Records the exclusions the server already holds for the current project, so a
     /// miss on an excluded path names the reason instead of reading as an absent file.
     /// Shared rather than re-derived: re-spelling them resolves every source root.

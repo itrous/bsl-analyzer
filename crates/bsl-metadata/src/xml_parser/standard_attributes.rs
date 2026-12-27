@@ -482,7 +482,9 @@ fn build_attr_type(spec: &StandardAttrSpec, p: &MdoProperties, mdo_type: MdoType
             }
         }
         AttrValueKind::StringUnbounded => AttributeType::String { length: None },
-        AttrValueKind::NumberLineNumber => AttributeType::Number { precision: 10, scale: 0 },
+        AttrValueKind::NumberLineNumber | AttrValueKind::NumberExchangeMessage => {
+            AttributeType::Number { precision: 10, scale: 0 }
+        }
         AttrValueKind::SelfRef => AttributeType::Ref { mdo_type, name: p.name.clone() },
         AttrValueKind::OwnerRef => owner_attr_type(&p.owners),
         AttrValueKind::AnyDocumentRef => {

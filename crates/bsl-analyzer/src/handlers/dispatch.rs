@@ -468,6 +468,7 @@ impl RequestDispatcher<'_> {
         let state = &*self.global_state;
         let token = analysis.database().cancellation_token();
         disk_read.register_cancel(token.clone());
+        let mem_docs = state.mem_docs.freeze();
         let file_paths = if state.analysis_host.is_shared() {
             let bindings = state.open_file_uri_ids.iter().filter_map(|(uri, &file_id)| {
                 if !state.open_files.contains(&file_id) || !state.mem_docs.contains(uri) {
@@ -487,7 +488,9 @@ impl RequestDispatcher<'_> {
             });
             FrozenFilePaths::freeze_database(analysis.database()).with_open_uri_ids(bindings)
         } else {
-            FrozenFilePaths::freeze(&state.vfs.read()).with_unread_database_bsl(analysis.database())
+            FrozenFilePaths::freeze(&state.vfs.read())
+                .with_unread_database_bsl(analysis.database())
+                .with_open_mem_docs(&mem_docs)
         };
         let file_paths = file_paths.with_source_exclusions(Arc::clone(&state.source_exclusions));
         let ctx = LatencyRequestContext {
@@ -509,7 +512,7 @@ impl RequestDispatcher<'_> {
             call_hierarchy_index: state.call_hierarchy_index.ensure(),
             call_hierarchy_wait_policy: state.call_hierarchy_wait_policy,
             client_sender: state.sender.clone(),
-            mem_docs: state.mem_docs.freeze(),
+            mem_docs,
             file_paths,
             scope_dirty_docs: state.scope_dirty_docs.clone(),
         };
@@ -1097,6 +1100,9 @@ mod tests {
         let token = db.cancellation_token();
         disk_read.register_cancel(token.clone());
         let analysis = ide::Analysis::from_database(db);
+        let mem_docs = state.mem_docs.freeze();
+        let file_paths = crate::frozen_context::FrozenFilePaths::freeze(&state.vfs.read())
+            .with_open_mem_docs(&mem_docs);
         let ctx = crate::frozen_context::LatencyRequestContext {
             analysis,
             disk_read,
@@ -1116,8 +1122,8 @@ mod tests {
             call_hierarchy_index: state.call_hierarchy_index.ensure(),
             call_hierarchy_wait_policy: state.call_hierarchy_wait_policy,
             client_sender: state.sender.clone(),
-            mem_docs: state.mem_docs.freeze(),
-            file_paths: crate::frozen_context::FrozenFilePaths::freeze(&state.vfs.read()),
+            mem_docs,
+            file_paths,
             scope_dirty_docs: state.scope_dirty_docs.clone(),
         };
         (ctx, token)

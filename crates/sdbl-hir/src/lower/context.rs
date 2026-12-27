@@ -24,6 +24,10 @@ pub struct LoweringContext<'a> {
     /// The text parsed without errors. Rules that count the parts of a statement trust the
     /// recovered tree only when there was nothing to recover from.
     pub(super) syntax_clean: bool,
+
+    /// Virtual-table call ranges (with their slot names) in the current query whose condition
+    /// parameter slot is empty while another parameter is filled.
+    pub(super) empty_condition_vt_ranges: Vec<(text_size::TextRange, Vec<String>)>,
 }
 
 impl<'a> LoweringContext<'a> {
@@ -46,6 +50,7 @@ impl<'a> LoweringContext<'a> {
             source_map: SdblSourceMap::new(),
             graph_only,
             syntax_clean: false,
+            empty_condition_vt_ranges: Vec::new(),
         }
     }
 

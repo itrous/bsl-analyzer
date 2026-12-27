@@ -209,6 +209,11 @@ pub trait ConfigsDatabase: DefDatabase {
         None
     }
 
+    /// Workspace-level compatibility mode fallback when no per-file compilation context is set.
+    fn workspace_compatibility_mode(&self) -> Option<Arc<str>> {
+        None
+    }
+
     /// The configurations VISIBLE to `file_id` as separate entries (no merge):
     /// base first, then the file's dependency chain in order (own extension
     /// last). Never includes an unrelated sibling extension.

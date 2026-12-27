@@ -1285,6 +1285,40 @@ fn a_task_description_is_a_field_of_its_query_table() {
     assert_eq!(unknown_fields(0), ["Наименование", "НетТакогоПоля"]);
 }
 
+#[test]
+fn an_exchange_plan_query_table_has_the_message_fields_and_no_predefined_data() {
+    let mut config = bsl_metadata::Configuration::new("TestConfig");
+    config.add_metadata_object(
+        bsl_metadata::xml_parser::parse_exchange_plan_xml(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+    <ExchangePlan uuid="00000000-0000-0000-0000-000000000000">
+        <Properties>
+            <Name>Филиалы</Name>
+        </Properties>
+    </ExchangePlan>
+</MetaDataObject>"#,
+        )
+        .unwrap(),
+    );
+
+    let query = "ВЫБРАТЬ Узлы.НомерОтправленного, Узлы.НомерПринятого, Узлы.ДатаОбмена, \
+                 Узлы.ЭтотУзел, Узлы.Предопределенный, Узлы.ИмяПредопределенныхДанных \
+                 ИЗ ПланОбмена.Филиалы КАК Узлы";
+    let package = lower_sdbl_to_hir(&parser::parse_sdbl(query), Some(std::sync::Arc::new(config)));
+    let unknown: Vec<String> = package
+        .all_diagnostics()
+        .filter_map(|diag| match diag {
+            crate::diagnostics::SdblDiagnostic::UnknownField { field_name, .. } => {
+                Some(field_name.to_string())
+            }
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(unknown, ["Предопределенный", "ИмяПредопределенныхДанных"]);
+}
+
 const CHART_OF_CALCULATION_TYPES_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:v8="http://v8.1c.ru/8.1/data/core" version="2.10">
     <ChartOfCalculationTypes uuid="b1c40e57-2a31-44f0-9c91-1d70f25ad301">

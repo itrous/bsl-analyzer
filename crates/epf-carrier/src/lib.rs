@@ -21,7 +21,7 @@ pub const INTERNAL_PROCESSOR_NAME: &str = "BSLProbe_valid";
 pub struct SourcePosition {
     /// One-based source line.
     pub line: u32,
-    /// One-based UTF-16 column in the unmodified source.
+    /// One-based UTF-16 column in the source; its leading byte order mark takes no column.
     pub column: u32,
 }
 

@@ -194,6 +194,36 @@ impl LineIndex {
         text[start..end].encode_utf16().count() as u32
     }
 
+    /// The bytes of `line` taken by the byte order mark the file starts with.
+    ///
+    /// The mark says how the file is encoded and is no character of its text: an editor drops
+    /// it on load, so a client counts the columns of the first line from the letter after it.
+    /// Byte offsets still count it, because they index the text as it was read.
+    pub fn bom_len(text: &str, line: u32) -> u32 {
+        const BOM: char = '\u{feff}';
+        if line == 0 && text.starts_with(BOM) {
+            BOM.len_utf8() as u32
+        } else {
+            0
+        }
+    }
+
+    /// [`Self::line_range`] without a leading byte order mark ([`Self::bom_len`]): the part of
+    /// the line its columns index.
+    pub fn line_text_range(&self, text: &str, line: u32) -> Option<TextRange> {
+        let range = self.line_range(line)?;
+        let start = range.start() + TextSize::from(Self::bom_len(text, line));
+        Some(TextRange::new(start, range.end()))
+    }
+
+    /// The column a client counting bytes gives `byte_col` of `line`: the two differ on a
+    /// first line that starts with a byte order mark ([`Self::bom_len`]).
+    pub fn utf8_col(text: &str, line: u32, byte_col: u32) -> u32 {
+        byte_col.saturating_sub(Self::bom_len(text, line))
+    }
+
+    /// The UTF-16 column of `byte_col` of `line`. A leading byte order mark takes no column
+    /// ([`Self::bom_len`]).
     pub fn utf16_col(&self, text: &str, line: u32, byte_col: u32) -> u32 {
         let Some(line_range) = self.line_range(line) else {
             return 0;
@@ -203,8 +233,8 @@ impl LineIndex {
         let col_end = line_start + byte_col as usize;
         let col_end = col_end.min(text.len()).min(line_range.end().into());
 
-        let line_start = text.floor_char_boundary(line_start);
-        let col_end = text.floor_char_boundary(col_end);
+        let line_start = text.floor_char_boundary(line_start + Self::bom_len(text, line) as usize);
+        let col_end = text.floor_char_boundary(col_end).max(line_start);
 
         text[line_start..col_end].encode_utf16().count() as u32
     }
@@ -226,14 +256,22 @@ impl LineIndex {
         })
     }
 
+    /// The inverse of [`Self::utf16_col`]: column 0 of a line that starts with a byte order
+    /// mark is the first byte after the mark.
     pub fn utf16_col_to_byte_col(&self, text: &str, line: u32, utf16_col: u32) -> Option<u32> {
-        let line_text = self.safe_line_str(text, line)?;
+        let bom_len = Self::bom_len(text, line);
+        let line_text = self.safe_line_str(text, line)?.get(bom_len as usize..)?;
+        Some(bom_len + Self::utf16_units_to_bytes(line_text, utf16_col)?)
+    }
 
+    /// The bytes the first `units` UTF-16 code units of `text` take, every character counted.
+    /// `None` when `text` is shorter; a count inside a surrogate pair takes the whole pair.
+    pub fn utf16_units_to_bytes(text: &str, units: u32) -> Option<u32> {
         let mut utf16_offset = 0u32;
         let mut byte_offset = 0usize;
 
-        for ch in line_text.chars() {
-            if utf16_offset >= utf16_col {
+        for ch in text.chars() {
+            if utf16_offset >= units {
                 return Some(byte_offset as u32);
             }
 
@@ -242,7 +280,7 @@ impl LineIndex {
             byte_offset += ch.len_utf8();
         }
 
-        if utf16_offset >= utf16_col {
+        if utf16_offset >= units {
             Some(byte_offset as u32)
         } else {
             None
@@ -368,6 +406,54 @@ mod tests {
             got,
             LineColRange { start_line: 1, start_character: 0, end_line: 2, end_character: 0 }
         );
+    }
+
+    #[test]
+    fn a_leading_byte_order_mark_takes_no_column() {
+        let bare = "Функция Курс(Код)\nКонецФункции";
+        let marked = format!("\u{feff}{bare}");
+        let (bare_index, index) = (LineIndex::new(bare), LineIndex::new(&marked));
+
+        for (at, _) in bare.char_indices().chain([(bare.len(), ' ')]) {
+            let expected = bare_index.line_col(TextSize::from(at as u32));
+            let expected_utf16 = bare_index.utf16_col(bare, expected.line, expected.col);
+
+            let got = index.line_col(TextSize::from(at as u32 + 3));
+            assert_eq!(got.line, expected.line);
+            assert_eq!(index.utf16_col(&marked, got.line, got.col), expected_utf16, "at {at}");
+            assert_eq!(LineIndex::utf8_col(&marked, got.line, got.col), expected.col, "at {at}");
+            assert_eq!(
+                index.utf16_col_to_byte_col(&marked, got.line, expected_utf16),
+                Some(got.col),
+                "at {at}",
+            );
+        }
+
+        // The mark itself stands where the first letter does.
+        assert_eq!(index.utf16_col(&marked, 0, 0), 0);
+        assert_eq!(LineIndex::utf8_col(&marked, 0, 0), 0);
+        assert_eq!(index.utf16_col_to_byte_col(&marked, 0, 18), None);
+    }
+
+    #[test]
+    fn a_byte_order_mark_counts_as_a_character_anywhere_else() {
+        let text = "А\u{feff}Б\n\u{feff}В";
+        let index = LineIndex::new(text);
+
+        assert_eq!(index.utf16_col(text, 0, 5), 2);
+        assert_eq!(index.utf16_col(text, 1, 3), 1);
+        assert_eq!(index.utf16_col_to_byte_col(text, 1, 1), Some(3));
+    }
+
+    #[test]
+    fn a_file_of_a_byte_order_mark_alone_has_one_empty_line() {
+        let text = "\u{feff}";
+        let index = LineIndex::new(text);
+
+        assert!(index.line_text_range(text, 0).is_some_and(|range| range.is_empty()));
+        assert_eq!(index.utf16_col(text, 0, 3), 0);
+        assert_eq!(index.utf16_col_to_byte_col(text, 0, 0), Some(3));
+        assert_eq!(index.utf16_col_to_byte_col(text, 0, 1), None);
     }
 
     #[test]

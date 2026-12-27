@@ -319,7 +319,7 @@ pub fn line_with_context(
     let text = db.file_text(file_id);
     let index =
         ide_db::RootDatabase::line_index(db, ide_db::base_db::FileIdInput::new(db, file_id));
-    let range = index.line_range(line)?;
+    let range = index.line_text_range(&text, line)?;
     let start = usize::from(range.start()).min(text.len());
     let end = usize::from(range.end()).min(text.len());
     let context = (context as usize).min(start);
