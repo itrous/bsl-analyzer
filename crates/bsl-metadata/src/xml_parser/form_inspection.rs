@@ -380,7 +380,7 @@ pub fn parse_managed_form_inspection(xml: &str, origin: &str) -> crate::Result<F
     }
     if let Some(commands) = find_child(root, "Commands") {
         for command in commands.children().filter(|n| n.has_tag_name("Command")) {
-            if let Some(action) = find_child(command, "Action") {
+            for action in command.children().filter(|n| n.has_tag_name("Action")) {
                 bindings.push(FormBinding {
                     owner_kind: "command".into(),
                     owner: command.attribute("name").map(str::to_owned),
@@ -1190,6 +1190,39 @@ mod tests {
         assert_eq!(parameters[1].type_origin.as_deref(), Some("base"));
         assert_eq!(parameters[1].key_parameter, Some(true));
         assert_eq!(base.attributes.as_ref().unwrap()[0].origin, "base");
+    }
+
+    #[test]
+    fn managed_form_inspection_binds_every_action_of_a_command() {
+        let form = parse_managed_form_inspection(
+            "<Form xmlns='http://v8.1c.ru/8.3/xcf/logform'><Commands>\
+             <Command name='Печать' id='1'>\
+             <Action callType='Before'>др_ПечатьПеред</Action>\
+             <Action callType='After'>др_ПечатьПосле</Action>\
+             </Command></Commands></Form>",
+            "extension",
+        )
+        .unwrap();
+        let bindings: Vec<_> = form
+            .bindings
+            .iter()
+            .map(|b| {
+                (
+                    b.owner_kind.as_str(),
+                    b.owner.as_deref(),
+                    b.event.as_str(),
+                    b.call_type.as_deref(),
+                    b.procedure.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            bindings,
+            [
+                ("command", Some("Печать"), "Action", Some("Before"), "др_ПечатьПеред"),
+                ("command", Some("Печать"), "Action", Some("After"), "др_ПечатьПосле"),
+            ]
+        );
     }
 
     #[test]
