@@ -147,6 +147,41 @@ impl RetryWindow {
     }
 }
 
+/// `sleep` answers whether the daemon stopped while it waited. A pause that ends because
+/// the daemon is leaving is not a pause to retry after: the boot has nothing left to
+/// publish, and a loop that ignored the answer would spend its whole budget in an instant
+/// — `stop.sleep` returns at once once the stop is raised.
+pub(super) fn startup_retry<T>(
+    mut attempt: impl FnMut() -> bsl_search::FenceOutcome<Result<T, bsl_search::SearchError>>,
+    mut now: impl FnMut() -> Instant,
+    mut sleep: impl FnMut(Duration) -> bool,
+) -> bsl_search::FenceOutcome<Result<T, bsl_search::SearchError>> {
+    let mut retry = RetryWindow::new(RetryOwner::Startup);
+    loop {
+        match attempt() {
+            bsl_search::FenceOutcome::TransientRefusal => {
+                match retry.refused(now(), Duration::from_secs(2)) {
+                    RetryDecision::RetryAfter(delay) => {
+                        if sleep(delay) {
+                            // Left, not published: the same answer a handover gives, and
+                            // every caller already reads it as "nothing was written".
+                            return bsl_search::FenceOutcome::Released;
+                        }
+                    }
+                    RetryDecision::Stop(_) => {
+                        return bsl_search::FenceOutcome::Applied(Err(
+                            bsl_search::SearchError::Index(
+                                super::missing_index::WORKSPACE_LEASE_RETRY_EXHAUSTED.to_owned(),
+                            ),
+                        ));
+                    }
+                }
+            }
+            outcome => return outcome,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

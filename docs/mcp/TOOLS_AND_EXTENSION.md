@@ -103,7 +103,7 @@
 `list_platform` имеет версию `1`; `status` обоих профилей имеет версию `4` и форму
 `{action:"status",schema_version:"4",profile,state,indexing}` с необязательными
 `semantic_failure` и `embedding_profile`; профиль содержит `wire_model`, `storage_identity`
-и `dimension`. `state` — `ready|loading|busy|failed`. Машинный контракт имеет версию `3.12` (`3.12` добавляет поле `snippet_truncated` в находку `search_code`, `3.11` — CLI-флаг `analyze --only-externals`, `3.10` — `analyze --target`); профиль `lite` (с `3.8`) добавляет `bsl-analyzer://platform-help` с провенансом активной справки и не строит проектный кеш/граф/индекс кода. `metadata` live object возвращает `schema_version="2"`
+и `dimension`. `state` — `ready|loading|busy|failed`. Машинный контракт имеет версию `3.13` (`3.13` добавляет `data.reasonCode` `native_failure`/`cache_unavailable` для терминальных отказов `search_code` и `unreadable_files` с первого запуска, `3.12` — поле `snippet_truncated` в находку `search_code`, `3.11` — CLI-флаг `analyze --only-externals`, `3.10` — `analyze --target`); профиль `lite` (с `3.8`) добавляет `bsl-analyzer://platform-help` с провенансом активной справки и не строит проектный кеш/граф/индекс кода. `metadata` live object возвращает `schema_version="2"`
 с `completeness` и `truncated`; live `tree` и `object` учитывают общий `max_output_tokens`.
 Оба live-ответа дополнительно возвращают `query_schema_readiness="not_checked"`
 в конверте версии `2`, включая ответы с усечением. Полнота карточки описывает
@@ -954,6 +954,25 @@ retry_after_ms, failed_age_ms}`: причина там называется `rea
 waiting и terminal состояниях устаревшие числа не публикуются. Текст, legacy progress
 и `indexing` строятся из одного sample; готовность каждой цели читается из `indexing`.
 
+Если каталог кэша занят другим сервером, запуск ждёт его до 10 минут и строит индекс, как
+только каталог освободится. Всё это время `search_code` отвечает `not_ready` с
+`retry_after_ms`, а `detail` называет, кто держит каталог и как не ждать: тот же текст, что у
+`graph`.
+
+Если индекса в этом процессе уже не будет, приходит ошибка MCP с причиной в тексте и в
+`data.reasonCode`; `retry_after_ms` в ней нет, потому что ждать нечего:
+
+- `native_failure` — индекс не открылся или не построился, повторной попытки не будет;
+- `cache_unavailable` — запуск не дождался занятого каталога, каталог недоступен для записи,
+  принадлежит другому проекту либо перешёл к другому поколению сервера.
+
+С общим baseline в PostgreSQL поиск обходится без локального индекса: ответ приходит из
+baseline, а причина стоит в `degraded`.
+
+Файл, который не удалось прочитать как исходник (например, модуль в `windows-1251`), в индекс
+не попадает. Ответ называет число таких файлов причиной `unreadable_files` в
+`freshness.completeness`, поэтому «не найдено» и «не прочитано» различимы.
+
 ### Структурная выдача поиска
 
 Список находок приходит дважды: текстом — как его читает человек — и тем же составом в
@@ -1578,7 +1597,7 @@ connection URL и учётные данные не записывают.
 
 ### Структурированный прогресс индексации
 
-Machine contract `3.12` публикуется через `bsl-analyzer contract` и ресурс
+Machine contract `3.13` публикуется через `bsl-analyzer contract` и ресурс
 `bsl-analyzer://contract`; схемы доступны в `tools/list`. Версии: search hits/not-ready
 `10` для `search_code` и `6` для docs-действий, search status `4`, graph schema
 descriptor `37`, indexing `1`;

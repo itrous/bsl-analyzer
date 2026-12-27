@@ -501,7 +501,7 @@ impl WorkspaceFacts {
         if self.unread > 0 {
             reasons.push((
                 loc::ReasonCode::UnreadableFiles,
-                format!("{} changed file(s) could not be read", self.unread),
+                format!("{} file(s) could not be read", self.unread),
             ));
         }
         reasons

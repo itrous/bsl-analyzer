@@ -183,7 +183,7 @@ impl GraphState {
         engine: &mut SearchEngine,
         source_path: &Path,
         observed_through: u64,
-    ) -> Result<(), LoadFailure> {
+    ) -> Result<Vec<bsl_search::FileKey>, LoadFailure> {
         let _disk_read = self
             .disk_gate
             .try_read()
@@ -225,7 +225,7 @@ impl GraphState {
         source_path: &Path,
         observed_through: u64,
         ticket: Option<super::debt::BuildTicket>,
-    ) -> Result<(), LoadFailure> {
+    ) -> Result<Vec<bsl_search::FileKey>, LoadFailure> {
         self.clear_cold_build_ticker();
         let Some(workspace_root) = self.workspace_root.clone() else {
             return Err(LoadFailure::operation("fused build on a non-workspace graph"));
@@ -273,6 +273,7 @@ impl GraphState {
             }
         };
         let publication_id = built.prepared.publication_id();
+        let unread_keys = built.prepared.declared_unread().unwrap_or_default().to_vec();
         let files = built.files;
         let xml_files = built.xml_files;
         if built.force_stale {
@@ -316,7 +317,7 @@ impl GraphState {
             sponsors = ?ticket.map(|ticket| ticket.sponsors),
             "graph database build complete"
         );
-        Ok(())
+        Ok(unread_keys)
     }
 
     /// After a successful (re)build, re-point the daemon's change hub at the build
