@@ -24,6 +24,7 @@
 //! lowering, tracked as Slice 13; `crates/sdbl-hir` is read-only for
 //! every slice before it.
 
+mod case;
 pub mod expressions;
 pub mod select;
 
@@ -151,14 +152,16 @@ fn complain_about_a_missing_member(p: &mut Parser, a_query_is_due: bool, had_tok
 /// a dot behind it would hide the query behind that.
 ///
 /// `is_property` is the one thing the kind cannot see: after a dot, a
-/// keyword is the name of a field and does end one.
-fn ends_a_name(p: &Parser, is_property: bool) -> bool {
+/// keyword is the name of a field and does end one. `has_open_group` states
+/// whether a `)` here actually closes an opened group (for live parsing that
+/// is `p.open_group_count() > 0`; for offline scans, the scan's own stack).
+pub(super) fn ends_a_name(p: &Parser, is_property: bool, has_open_group: bool) -> bool {
     match p.current() {
         Some(T![Ident]) => is_property || !select::is_clause_keyword(p),
         Some(T![Ampersand]) => p.current_text().chars().count() > 1,
         // A cast has something in it, and its closing paren is the end of
         // the name only then: `()` closes a group and names nothing.
-        Some(T![RParen]) => p.open_group_count() > 0 && p.prev_significant() != Some(T![LParen]),
+        Some(T![RParen]) => has_open_group && p.prev_significant() != Some(T![LParen]),
         // A few words carry a kind of their own and are still names after a
         // dot; the expression layer names that set, and the leftover reads a
         // chain the same way or it will cut one in half.
@@ -311,6 +314,7 @@ fn drain_to_boundary(p: &mut Parser, member_is_due: bool) -> bool {
         return false;
     }
 
+    let report = !p.missing_word_reported_here();
     let leftover = p.start();
     let mut took_anything = false;
     let mut after_a_dot = false;
@@ -342,14 +346,16 @@ fn drain_to_boundary(p: &mut Parser, member_is_due: bool) -> bool {
         // there — a second dot, an operator, the start of the leftover —
         // is junk of its own and must not shield what follows.
         after_a_dot = p.at(T![Dot]) && after_a_receiver;
-        after_a_receiver = ends_a_name(p, reaches_here);
+        after_a_receiver = ends_a_name(p, reaches_here, p.open_group_count() > 0);
 
         p.bump();
         took_anything = true;
     }
 
-    if took_anything {
+    if took_anything && report {
         p.error_custom_at_marker(leftover, LEFTOVER_MESSAGE);
+    } else if took_anything {
+        leftover.complete(p, NodeKind::SdblError);
     } else {
         leftover.abandon(p);
     }

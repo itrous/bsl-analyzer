@@ -10,7 +10,7 @@ use stdx::case::CaseExt;
 use syntax::ast_utils::active_children;
 use syntax::sdbl_query::ConcatPiece;
 use syntax::{SyntaxKind, SyntaxNode};
-use text_size::TextRange;
+use text_size::{TextRange, TextSize};
 
 /// The place of a string literal in a concatenation.
 pub(super) enum ConcatRole {
@@ -83,11 +83,29 @@ pub(super) fn is_completed_elsewhere(literal: &SyntaxNode, query_text: &str) -> 
 /// any other error is a fault no substitution repairs and keeps the literal checked. A
 /// parameter where one is allowed parses, and the language's own `{ГДЕ ...}` blocks never
 /// close right after one word, so neither is taken for a marker.
-pub(super) fn fails_only_at_markers(query_text: &str, errors: &[(TextRange, ParseError)]) -> bool {
+pub(super) fn fails_only_at_markers(
+    sdbl_root: &SyntaxNode,
+    query_text: &str,
+    errors: &[(TextRange, ParseError)],
+) -> bool {
     let at_marker = |range: &TextRange| {
-        query_text
-            .get(usize::from(range.start())..)
-            .is_some_and(|rest| starts_with_marker(rest.trim_start()))
+        let start = usize::from(range.start());
+        let Some(rest) = query_text.get(start..) else {
+            return false;
+        };
+        let trimmed = rest.trim_start();
+        if !starts_with_marker(trimmed) {
+            return false;
+        }
+        // A `&Name` the parser accepted as `SDBL_PARAMETER` is a real query operand, not an
+        // unsubstituted template marker (e.g. a missing `ТОГДА` reported right before `&Сумма`).
+        if trimmed.starts_with('&') {
+            let offset = TextSize::try_from(start + (rest.len() - trimmed.len())).ok();
+            if offset.is_some_and(|at| is_parsed_parameter_at(sdbl_root, at)) {
+                return false;
+            }
+        }
+        true
     };
     let Some(first_at_marker) =
         errors.iter().filter(|(range, _)| at_marker(range)).map(|(range, _)| range.start()).min()
@@ -97,6 +115,12 @@ pub(super) fn fails_only_at_markers(query_text: &str, errors: &[(TextRange, Pars
     errors.iter().all(|(range, err)| {
         at_marker(range) || (is_leftover(err) && range.start() >= first_at_marker)
     })
+}
+
+fn is_parsed_parameter_at(root: &SyntaxNode, offset: TextSize) -> bool {
+    root.token_at_offset(offset)
+        .right_biased()
+        .is_some_and(|token| token.parent().is_some_and(|p| p.kind() == SyntaxKind::SDBL_PARAMETER))
 }
 
 fn is_leftover(err: &ParseError) -> bool {

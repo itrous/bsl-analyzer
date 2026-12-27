@@ -5,6 +5,7 @@ use smallvec::smallvec;
 #[macro_use]
 pub(crate) mod input;
 mod block_words;
+pub(crate) mod recovery;
 pub mod token_set;
 mod torn_if;
 
@@ -96,6 +97,14 @@ pub struct Parser<'a> {
     /// Significant-token position where an expression torn by an extension
     /// block or an unterminated `#Если` directive may continue.
     torn_tail_pos: Option<usize>,
+    /// Where [`Parser::error_missing_word`] last reported.
+    missing_word_pos: Option<usize>,
+    /// `open_group_count()` at each open SDBL `CASE … END` expression.
+    open_cases: Vec<u32>,
+    /// Whether the immediately enclosing `CASE` is reading a `WHEN` condition (expecting `THEN`).
+    case_outer_expects_then: bool,
+    /// Lazily built O(1) lookup table for SDBL `CASE` recovery scans.
+    sdbl_case_scan: std::cell::OnceCell<Vec<recovery::CaseScan>>,
 }
 
 impl<'a> Parser<'a> {
@@ -128,6 +137,10 @@ impl<'a> Parser<'a> {
             statement_chain: None,
             unterminated_expr: false,
             torn_tail_pos: None,
+            missing_word_pos: None,
+            open_cases: Vec::new(),
+            case_outer_expects_then: false,
+            sdbl_case_scan: std::cell::OnceCell::new(),
         }
     }
 
@@ -935,6 +948,30 @@ impl<'a> Parser<'a> {
             .any(|event| matches!(event, Event::Error(_) | Event::ErrorWithSpan { .. }))
     }
 
+    /// Reports a mandatory word missing here. What stands in its place may belong to no rule;
+    /// a skip that starts here covers the same fault and adds no error of its own.
+    pub(crate) fn error_missing_word(&mut self, msg: &'static str) {
+        self.missing_word_pos = Some(self.pos);
+        self.error_custom_no_bump(msg);
+    }
+
+    pub(crate) fn missing_word_reported_here(&self) -> bool {
+        self.missing_word_pos == Some(self.pos)
+    }
+
+    /// Whatever is skipped from here on still belongs to the fault reported before it.
+    pub(crate) fn missing_word_goes_on(&mut self) {
+        self.missing_word_pos = Some(self.pos);
+    }
+
+    /// Answers `question` as if the cursor stood `n` tokens further.
+    pub(crate) fn ahead<R>(&mut self, n: usize, question: impl FnOnce(&Self) -> R) -> R {
+        self.pos += n;
+        let answer = question(self);
+        self.pos -= n;
+        answer
+    }
+
     /// Подчёркивает уже открытый маркером участок и называет причину.
     ///
     /// Единственный путь грамматики к ошибке с диапазоном. Собирать `ParseError`
@@ -1012,7 +1049,7 @@ impl<'a> Parser<'a> {
     /// would hand that closer to the enclosing `#Если` and end it early: every
     /// method after the spot would fall outside a region it lies inside. Left
     /// for the statement rules, the opener pairs with its own closer.
-    fn at_statement_separator(&self) -> bool {
+    pub(crate) fn at_statement_separator(&self) -> bool {
         self.at(T![Semicolon])
             || self.at(T![PreIf])
             || self.at_declared_boundary()
@@ -1101,6 +1138,9 @@ impl<'a> Parser<'a> {
         let checkpoint = self.error_checkpoint();
         let groups = (self.paren_depth, self.brace_depth);
         let deepest_nesting = self.deepest_nesting;
+        let missing_word_pos = self.missing_word_pos;
+        let open_cases_len = self.open_cases.len();
+        let case_outer_expects_then = self.case_outer_expects_then;
         let innermost_open = self.open_nodes.last().copied();
 
         let outer_end = std::mem::replace(&mut self.end, pos + len);
@@ -1119,6 +1159,9 @@ impl<'a> Parser<'a> {
         self.events.truncate(checkpoint);
         (self.paren_depth, self.brace_depth) = groups;
         self.deepest_nesting = deepest_nesting;
+        self.missing_word_pos = missing_word_pos;
+        self.open_cases.truncate(open_cases_len);
+        self.case_outer_expects_then = case_outer_expects_then;
         if let (Some(open), Some(before)) = (self.open_nodes.last_mut(), innermost_open) {
             *open = before;
         }

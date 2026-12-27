@@ -24,6 +24,7 @@ pub(super) fn eat_sdbl_keyword(p: &mut Parser, en: &str, ru: &str) -> bool {
 // =====================================================================
 
 fn recover_field_to_alias_or_delimiter(p: &mut Parser) {
+    let report = !p.missing_word_reported_here();
     let err = p.start();
     let mut case_depth = 0i32;
     let mut paren_depth = 0i32;
@@ -146,8 +147,10 @@ fn recover_field_to_alias_or_delimiter(p: &mut Parser) {
         consumed_any = true;
     }
 
-    if consumed_any {
+    if consumed_any && report {
         p.error_custom_at_marker(err, "пропуск некорректного фрагмента");
+    } else if consumed_any {
+        err.complete(p, NodeKind::SdblError);
     } else {
         err.abandon(p);
     }
@@ -453,6 +456,11 @@ fn at_a_clause_that_goes_on(p: &Parser, aliased: Aliased) -> bool {
 /// clause, or a reserved word of a kind of its own, which is reported there.
 fn at_an_implicit_alias(p: &Parser) -> bool {
     (is_identifier_token(p) && !is_clause_keyword(p)) || at_a_keyword_kind_refused_as_alias(p)
+}
+
+/// A word that `КАК` can give to a field or a source.
+pub(super) fn at_an_alias_name(p: &Parser) -> bool {
+    is_identifier_token(p) && !at_word_refused_as_alias(p)
 }
 
 /// A word the platform refuses as an alias: after `КАК` it answers «Ожидается

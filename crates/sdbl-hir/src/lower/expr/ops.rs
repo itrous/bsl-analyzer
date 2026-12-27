@@ -36,7 +36,12 @@ impl LoweringContext<'_> {
             }
         }
 
-        let children: Vec<_> = node.children().collect();
+        // An error node here marks the gap after a lone `НЕ`, not an operand. Only a factor
+        // the text never wrote is reported right among the operands it belongs to.
+        let is_operand = |child: &syntax::SyntaxNode| {
+            child.kind() != SyntaxKind::ERROR || node.kind() == SyntaxKind::SDBL_MULTIPLICATIVE_EXPR
+        };
+        let children: Vec<_> = node.children().filter(is_operand).collect();
 
         if children.len() == 1 {
             tracing::debug!(
@@ -69,6 +74,7 @@ impl LoweringContext<'_> {
                         pending_op = Some(op);
                     }
                 }
+                syntax::NodeOrToken::Node(child) if !is_operand(&child) => {}
                 syntax::NodeOrToken::Node(child) => {
                     let operand = self.lower_expr(&child);
                     result = Some(match result {

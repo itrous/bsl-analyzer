@@ -45,7 +45,7 @@ BSL разделяет операторы точкой с запятой, а н�
 | Перечень слов, допустимых как имя свойства после `.` в BSL | да | восстановление — за переводом строки конструкция неотличима от висячей точки перед новым оператором | `crates/parser/src/grammar/expressions.rs`, `postfix_expr` |
 | Имя поля после квалифицирующей точки в колонке или функции SDBL | да | восстановление | `crates/parser/src/grammar/sdbl/expressions.rs`, `column_or_function` |
 | Имя поля после точки за вызовом в SDBL | да | восстановление | `crates/parser/src/grammar/sdbl/expressions.rs`, постфиксная цепочка вызова |
-| Досягаемость точки в неразобранном остатке запроса | да | восстановление | `crates/parser/src/grammar/sdbl.rs`, `drain_to_boundary` |
+| Досягаемость точки в неразобранном остатке запроса и восстановлении `ВЫБОР` | да | восстановление | `crates/parser/src/grammar/sdbl.rs`, `drain_to_boundary`; `crates/parser/src/grammar/sdbl/case.rs`, `build_case_scan` |
 | Склейка соседних строковых литералов | нет | язык | `crates/parser/src/grammar/expressions.rs`, `at_adjacent_string_literal` |
 | Перевод строки внутри многострочного литерала — часть литерала | нет | язык | `crates/parser/src/grammar/expressions.rs`, `string_continuation_tail` |
 | Привязка аннотации и директивы компиляции к объявлению | нет | язык — связывание идёт по перечню токенов | `crates/parser/src/grammar.rs`, `annotated_item` |

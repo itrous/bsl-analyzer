@@ -20,7 +20,7 @@ impl LoweringContext<'_> {
         for child in children {
             if child.kind() == SyntaxKind::SDBL_WHEN_CLAUSE {
                 when_clauses_nodes.push(child);
-            } else {
+            } else if child.kind() != SyntaxKind::ERROR {
                 expressions.push(self.lower_expr(&child));
             }
         }
@@ -30,7 +30,7 @@ impl LoweringContext<'_> {
         let has_operand = !when_clauses_nodes.is_empty()
             && node
                 .children()
-                .next()
+                .find(|n| n.kind() != SyntaxKind::ERROR)
                 .map(|n| n.kind() != SyntaxKind::SDBL_WHEN_CLAUSE)
                 .unwrap_or(false);
 
@@ -52,8 +52,13 @@ impl LoweringContext<'_> {
                 crate::source_map::TokenCategory::SpecialKeyword,
             );
 
-            let mut when_children: Vec<_> =
-                when_node.children().map(|n| self.lower_expr(&n)).collect();
+            // An error node here marks the gap of a missing word or text skipped beside it,
+            // not the result.
+            let mut when_children: Vec<_> = when_node
+                .children()
+                .filter(|n| n.kind() != SyntaxKind::ERROR)
+                .map(|n| self.lower_expr(&n))
+                .collect();
 
             if when_children.len() >= 2 {
                 let condition = when_children.remove(0);
