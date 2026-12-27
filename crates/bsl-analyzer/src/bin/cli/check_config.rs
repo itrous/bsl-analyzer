@@ -231,14 +231,18 @@ fn build_check_config_report(
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "Configuration is {}.",
+        "Configuration {}.",
         if baseline_diagnostics_have_issues(baseline_diagnostics)
             || diagnostics_baseline.issue
             || project.is_err()
         {
-            "invalid"
+            "is invalid"
+        } else if ide::DiagnosticsConfig::ignores_parameters(
+            &project_config.diagnostics.rules_json(),
+        ) {
+            "has entries in [diagnostics.parameters] that are ignored, see the warnings"
         } else {
-            "valid"
+            "is valid"
         }
     );
     let _ = writeln!(out);

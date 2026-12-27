@@ -20,6 +20,10 @@ pub const METADATA: DiagnosticMetadata = define_metadata! {
     extra_min_for_complexity: 0.0,
     lsp_severity_override: "",
     clean_code_attribute: CleanCodeAttribute::Consistent,
+    parameters: &[
+        RuleParameter::text("excludeWords"),
+        RuleParameter::boolean("allowTrailingPartsInAnotherLanguage"),
+    ],
 };
 
 const DEFAULT_EXCLUDE_WORDS: &str = "ЧтениеXML, ЧтениеJSON, ЗаписьXML, ЗаписьJSON, ComОбъект, \

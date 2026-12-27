@@ -20,6 +20,10 @@ pub const METADATA: DiagnosticMetadata = define_metadata! {
     can_locate_on_project: false,
     extra_min_for_complexity: 0.0,
     lsp_severity_override: "",
+    parameters: &[
+        RuleParameter::text("attachableMethodPrefixes"),
+        RuleParameter::boolean("checkObjectModule"),
+    ],
 };
 
 const DEFAULT_ATTACHABLE_PREFIXES: &str = "подключаемый_,attachable_";

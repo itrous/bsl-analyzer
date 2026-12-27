@@ -19,6 +19,13 @@ pub const METADATA: DiagnosticMetadata = define_metadata! {
     can_locate_on_project: false,
     extra_min_for_complexity: 0.0,
     lsp_severity_override: "",
+    parameters: &[
+        RuleParameter::text("listForCheckLeft"),
+        RuleParameter::text("listForCheckRight"),
+        RuleParameter::text("listForCheckLeftAndRight"),
+        RuleParameter::boolean("checkSpaceToRightOfUnary"),
+        RuleParameter::boolean("allowMultipleCommas"),
+    ],
 };
 
 const DEFAULT_LIST_FOR_CHECK_LEFT: &str = "";
