@@ -258,8 +258,8 @@ impl MemDocs {
 /// line end: clamping an edit would silently rewrite the span between the line
 /// end and the column the client actually named. A cursor position on a request
 /// clamps there instead (LSP 3.17). The document is kept exactly as the client sent it,
-/// so a byte order mark in it is counted here as the client counts it, while a cursor
-/// position and every reported place give it no column.
+/// so a byte order mark in it is counted here — and in every other open-buffer position —
+/// as the client counts it; only closed files read from disk give a leading BOM no column.
 fn lsp_position_to_offset(
     line_index: &LineIndex,
     text: &str,

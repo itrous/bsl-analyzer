@@ -535,7 +535,7 @@ fn compute_chunk(
                 );
                 let result_id = crate::lsp::diagnostics_result_id(&diagnostics);
                 let line_index = LineIndex::new(&text);
-                let diagnostics = crate::lsp::to_proto::diagnostics_with_encoding(
+                let diagnostics = crate::lsp::to_proto::disk_diagnostics_with_encoding(
                     &line_index,
                     &text,
                     &diagnostics,

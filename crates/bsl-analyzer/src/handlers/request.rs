@@ -104,22 +104,31 @@ pub fn handle_goto_definition(
             );
             let target_url = ctx.url_for_file_id(nav_target.file_id)?;
 
-            let target_text: String = if nav_target.file_id == file_id {
-                text.to_string()
+            let (target_text, target_is_open): (String, bool) = if nav_target.file_id == file_id {
+                (text.to_string(), true)
             } else if let Some(doc) = ctx.mem_docs.get(&target_url) {
-                doc.text().to_string()
+                (doc.text().to_string(), true)
             } else {
-                ctx.analysis.file_text(nav_target.file_id)
+                (ctx.analysis.file_text(nav_target.file_id), false)
             };
 
             let target_line_index = LineIndex::new(&target_text);
 
-            let target_range = crate::lsp::range_with_encoding(
-                &target_line_index,
-                &target_text,
-                nav_target.range,
-                ctx.position_encoding,
-            )
+            let target_range = if target_is_open {
+                crate::lsp::range_with_encoding(
+                    &target_line_index,
+                    &target_text,
+                    nav_target.range,
+                    ctx.position_encoding,
+                )
+            } else {
+                crate::lsp::disk_range_with_encoding(
+                    &target_line_index,
+                    &target_text,
+                    nav_target.range,
+                    ctx.position_encoding,
+                )
+            }
             .ok_or_else(|| anyhow::anyhow!("Failed to convert range"))?;
 
             let location = Location { uri: target_url, range: target_range };
@@ -175,20 +184,29 @@ pub fn handle_type_definition(
     };
 
     let target_url = ctx.url_for_file_id(nav_target.file_id)?;
-    let target_text: String = if nav_target.file_id == file_id {
-        text.to_string()
+    let (target_text, target_is_open): (String, bool) = if nav_target.file_id == file_id {
+        (text.to_string(), true)
     } else if let Some(doc) = ctx.mem_docs.get(&target_url) {
-        doc.text().to_string()
+        (doc.text().to_string(), true)
     } else {
-        ctx.analysis.file_text(nav_target.file_id)
+        (ctx.analysis.file_text(nav_target.file_id), false)
     };
     let target_line_index = LineIndex::new(&target_text);
-    let target_range = crate::lsp::range_with_encoding(
-        &target_line_index,
-        &target_text,
-        nav_target.range,
-        ctx.position_encoding,
-    )
+    let target_range = if target_is_open {
+        crate::lsp::range_with_encoding(
+            &target_line_index,
+            &target_text,
+            nav_target.range,
+            ctx.position_encoding,
+        )
+    } else {
+        crate::lsp::disk_range_with_encoding(
+            &target_line_index,
+            &target_text,
+            nav_target.range,
+            ctx.position_encoding,
+        )
+    }
     .ok_or_else(|| anyhow::anyhow!("Failed to convert range"))?;
 
     Ok(Some(GotoDefinitionResponse::Scalar(Location { uri: target_url, range: target_range })))
@@ -263,27 +281,31 @@ pub fn handle_find_references(
     let lsp_locations: Vec<Location> = locations
         .into_iter()
         .map(|loc| {
-            if let Some(coordinates) = result.resolved.get(&(loc.file_id, loc.range)) {
-                let range = match ctx.position_encoding {
-                    crate::lsp::PositionEncoding::Utf8 => {
-                        let (start, end) = coordinates.utf8_range;
-                        lsp_types::Range::new(
-                            lsp_types::Position::new(start.line, start.col),
-                            lsp_types::Position::new(end.line, end.col),
-                        )
-                    }
-                    crate::lsp::PositionEncoding::Utf16 => {
-                        let range = coordinates
-                            .place
-                            .range
-                            .ok_or_else(|| anyhow::anyhow!("Failed to convert reference range"))?;
-                        lsp_types::Range::new(
-                            lsp_types::Position::new(range.start_line, range.start_character),
-                            lsp_types::Position::new(range.end_line, range.end_character),
-                        )
-                    }
-                };
-                return Ok(Location { uri: ctx.url_for_file_id(loc.file_id)?, range });
+            let loc_uri = ctx.url_for_file_id(loc.file_id)?;
+            // Precomputed `result.resolved` coordinates omit a leading disk BOM; open
+            // client buffers go through `converter` so a client-sent BOM stays counted.
+            if ctx.mem_docs.get(&loc_uri).is_none() {
+                if let Some(coordinates) = result.resolved.get(&(loc.file_id, loc.range)) {
+                    let range = match ctx.position_encoding {
+                        crate::lsp::PositionEncoding::Utf8 => {
+                            let (start, end) = coordinates.utf8_range;
+                            lsp_types::Range::new(
+                                lsp_types::Position::new(start.line, start.col),
+                                lsp_types::Position::new(end.line, end.col),
+                            )
+                        }
+                        crate::lsp::PositionEncoding::Utf16 => {
+                            let range = coordinates.place.range.ok_or_else(|| {
+                                anyhow::anyhow!("Failed to convert reference range")
+                            })?;
+                            lsp_types::Range::new(
+                                lsp_types::Position::new(range.start_line, range.start_character),
+                                lsp_types::Position::new(range.end_line, range.end_character),
+                            )
+                        }
+                    };
+                    return Ok(Location { uri: loc_uri, range });
+                }
             }
             converter.convert(loc)
         })
@@ -527,15 +549,24 @@ pub fn handle_call_hierarchy_incoming(
 ) -> Result<Option<Vec<CallHierarchyIncomingCall>>> {
     let item = params.item;
     let file_id = ctx.file_id_for_url(&item.uri)?;
-    let text = call_hierarchy_anchor_text(ctx, &item.uri, file_id);
+    let (text, is_open) = call_hierarchy_anchor_text(ctx, &item.uri, file_id);
     let line_index = LineIndex::new(&text);
 
-    let offset = crate::lsp::offset_with_encoding(
-        &line_index,
-        &text,
-        item.selection_range.start,
-        ctx.position_encoding,
-    )?;
+    let offset = if is_open {
+        crate::lsp::offset_with_encoding(
+            &line_index,
+            &text,
+            item.selection_range.start,
+            ctx.position_encoding,
+        )
+    } else {
+        crate::lsp::disk_offset_with_encoding(
+            &line_index,
+            &text,
+            item.selection_range.start,
+            ctx.position_encoding,
+        )
+    }?;
 
     let db = ctx.analysis.database();
     let source_root = db.file_source_root_input(file_id).source_root_id(db);
@@ -734,15 +765,24 @@ pub fn handle_call_hierarchy_outgoing(
 
     let item = params.item;
     let file_id = ctx.file_id_for_url(&item.uri)?;
-    let text = call_hierarchy_anchor_text(ctx, &item.uri, file_id);
+    let (text, is_open) = call_hierarchy_anchor_text(ctx, &item.uri, file_id);
     let line_index = LineIndex::new(&text);
 
-    let offset = crate::lsp::offset_with_encoding(
-        &line_index,
-        &text,
-        item.selection_range.start,
-        ctx.position_encoding,
-    )?;
+    let offset = if is_open {
+        crate::lsp::offset_with_encoding(
+            &line_index,
+            &text,
+            item.selection_range.start,
+            ctx.position_encoding,
+        )
+    } else {
+        crate::lsp::disk_offset_with_encoding(
+            &line_index,
+            &text,
+            item.selection_range.start,
+            ctx.position_encoding,
+        )
+    }?;
 
     // `None` from the analysis means the anchor module's semantic notify projection
     // stopped at its work budget: the answer is withheld rather than served as
@@ -774,10 +814,10 @@ fn call_hierarchy_anchor_text(
     ctx: &LatencyRequestContext,
     uri: &lsp_types::Url,
     file_id: FileId,
-) -> String {
+) -> (String, bool) {
     match ctx.mem_docs.get(uri) {
-        Some(doc) => doc.text().to_string(),
-        None => ctx.analysis.file_text(file_id),
+        Some(doc) => (doc.text().to_string(), true),
+        None => (ctx.analysis.file_text(file_id), false),
     }
 }
 
@@ -1688,20 +1728,34 @@ pub fn handle_document_diagnostic(
     // a closed file has neither, so fall back to the database's disk-backed text and
     // to an index built here. Rebuilding the index for an open buffer would redo, on
     // every keystroke-driven pull, work the document already holds.
-    let owned_line_index = ctx.mem_docs.get(&uri).is_none().then(|| LineIndex::new(&text));
-    let line_index = match (&owned_line_index, ctx.mem_docs.get(&uri)) {
+    let open_doc = ctx.mem_docs.get(&uri);
+    let owned_line_index = open_doc.is_none().then(|| LineIndex::new(&text));
+    let line_index = match (&owned_line_index, open_doc) {
         (Some(index), _) => index,
         (None, Some(doc)) => doc.line_index(),
         (None, None) => unreachable!("an index is built exactly when the document is closed"),
     };
-    let items = crate::lsp::to_proto::diagnostics_with_encoding(
-        line_index,
-        &text,
-        &ide_diagnostics,
-        ctx.position_encoding,
-        crate::lsp::to_proto::CodeDescriptions::from_client_support(ctx.supports_code_description),
-        ctx.supports_diagnostic_tags,
-    );
+    let code_descriptions =
+        crate::lsp::to_proto::CodeDescriptions::from_client_support(ctx.supports_code_description);
+    let items = if open_doc.is_some() {
+        crate::lsp::to_proto::diagnostics_with_encoding(
+            line_index,
+            &text,
+            &ide_diagnostics,
+            ctx.position_encoding,
+            code_descriptions,
+            ctx.supports_diagnostic_tags,
+        )
+    } else {
+        crate::lsp::to_proto::disk_diagnostics_with_encoding(
+            line_index,
+            &text,
+            &ide_diagnostics,
+            ctx.position_encoding,
+            code_descriptions,
+            ctx.supports_diagnostic_tags,
+        )
+    };
 
     Ok(DocumentDiagnosticReportResult::Report(DocumentDiagnosticReport::Full(
         RelatedFullDocumentDiagnosticReport {
@@ -2084,16 +2138,28 @@ fn workspace_report_item(
             (None, Some(doc)) => doc.line_index(),
             (None, None) => unreachable!("an index is built exactly when the document is closed"),
         };
-        let lsp = crate::lsp::to_proto::diagnostics_with_encoding(
-            line_index,
-            &text,
-            &diagnostics,
-            ctx.position_encoding,
-            crate::lsp::to_proto::CodeDescriptions::from_client_support(
-                ctx.supports_code_description,
-            ),
-            ctx.supports_diagnostic_tags,
+        let code_descriptions = crate::lsp::to_proto::CodeDescriptions::from_client_support(
+            ctx.supports_code_description,
         );
+        let lsp = if open_doc.is_some() {
+            crate::lsp::to_proto::diagnostics_with_encoding(
+                line_index,
+                &text,
+                &diagnostics,
+                ctx.position_encoding,
+                code_descriptions,
+                ctx.supports_diagnostic_tags,
+            )
+        } else {
+            crate::lsp::to_proto::disk_diagnostics_with_encoding(
+                line_index,
+                &text,
+                &diagnostics,
+                ctx.position_encoding,
+                code_descriptions,
+                ctx.supports_diagnostic_tags,
+            )
+        };
         (result_id, Some(lsp))
     }));
     let (result_id, lsp_items) = match report {
@@ -2247,6 +2313,7 @@ struct ReferenceTargetFile {
     uri: lsp_types::Url,
     text: String,
     line_index: LineIndex,
+    is_open: bool,
 }
 
 impl<'ctx> ReferenceLocationConverter<'ctx> {
@@ -2267,12 +2334,21 @@ impl<'ctx> ReferenceLocationConverter<'ctx> {
     fn convert(&mut self, ide_loc: IdeLocation) -> Result<Location> {
         let encoding = self.ctx.position_encoding;
         let target = self.target_file(ide_loc.file_id)?;
-        let range = crate::lsp::range_with_encoding(
-            &target.line_index,
-            &target.text,
-            ide_loc.range,
-            encoding,
-        )
+        let range = if target.is_open {
+            crate::lsp::range_with_encoding(
+                &target.line_index,
+                &target.text,
+                ide_loc.range,
+                encoding,
+            )
+        } else {
+            crate::lsp::disk_range_with_encoding(
+                &target.line_index,
+                &target.text,
+                ide_loc.range,
+                encoding,
+            )
+        }
         .ok_or_else(|| anyhow::anyhow!("Failed to convert reference range"))?;
         Ok(Location { uri: target.uri.clone(), range })
     }
@@ -2280,17 +2356,20 @@ impl<'ctx> ReferenceLocationConverter<'ctx> {
     fn target_file(&mut self, file_id: FileId) -> Result<&ReferenceTargetFile> {
         if !self.target_files.contains_key(&file_id) {
             let uri = self.ctx.url_for_file_id(file_id)?;
+            let open_doc = self.ctx.mem_docs.get(&uri);
+            let is_open = open_doc.is_some();
             let text = if let Some((_, text)) =
                 self.source.as_ref().filter(|(source_id, _)| *source_id == file_id)
             {
                 text.clone()
-            } else if let Some(doc) = self.ctx.mem_docs.get(&uri) {
+            } else if let Some(doc) = open_doc {
                 doc.text().to_string()
             } else {
                 self.ctx.analysis.file_text(file_id)
             };
             let line_index = LineIndex::new(&text);
-            self.target_files.insert(file_id, ReferenceTargetFile { uri, text, line_index });
+            self.target_files
+                .insert(file_id, ReferenceTargetFile { uri, text, line_index, is_open });
         }
 
         Ok(self
@@ -3239,6 +3318,48 @@ mod tests {
         let edits = changes.get(&uri).expect("edits for the renamed file");
         assert_eq!(edits.len(), 3, "declaration + 2 usages");
         assert!(edits.iter().all(|e| e.new_text == "Итог"));
+    }
+
+    #[test]
+    fn rename_in_open_buffer_with_leading_bom_matches_client_coordinates() {
+        let mut state = create_test_state();
+        state.init_empty_source_root();
+
+        let uri = crate::test_uri::file_uri("rename_bom.bsl");
+        let source = "\u{feff}Процедура Foo()\nКонецПроцедуры\n";
+        open_source(&mut state, &uri, source);
+
+        for encoding in [crate::lsp::PositionEncoding::Utf16, crate::lsp::PositionEncoding::Utf8] {
+            let mut ctx = latency_ctx(&state);
+            ctx.position_encoding = encoding;
+            let foo_byte = source.find("Foo").unwrap();
+            let start_col = match encoding {
+                crate::lsp::PositionEncoding::Utf16 => {
+                    source[..foo_byte].encode_utf16().count() as u32
+                }
+                crate::lsp::PositionEncoding::Utf8 => foo_byte as u32,
+            };
+            let end_col = start_col + 3;
+            let params = RenameParams {
+                text_document_position: TextDocumentPositionParams {
+                    text_document: TextDocumentIdentifier { uri: uri.clone() },
+                    position: Position::new(0, start_col),
+                },
+                new_name: "Bar".to_string(),
+                work_done_progress_params: Default::default(),
+            };
+
+            let edit = handle_rename(&ctx, params).unwrap().unwrap();
+            let changes = edit.changes.expect("workspace edit must carry changes");
+            let edits = changes.get(&uri).expect("edits for the renamed file");
+            assert_eq!(edits.len(), 1, "{encoding:?}");
+            assert_eq!(
+                edits[0].range,
+                lsp_types::Range::new(Position::new(0, start_col), Position::new(0, end_col)),
+                "{encoding:?}",
+            );
+            assert_eq!(edits[0].new_text, "Bar");
+        }
     }
 
     #[test]

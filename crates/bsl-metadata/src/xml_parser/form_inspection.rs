@@ -381,11 +381,15 @@ pub fn parse_managed_form_inspection(xml: &str, origin: &str) -> crate::Result<F
     if let Some(commands) = find_child(root, "Commands") {
         for command in commands.children().filter(|n| n.has_tag_name("Command")) {
             for action in command.children().filter(|n| n.has_tag_name("Action")) {
+                let procedure = action.text().unwrap_or_default().trim();
+                if procedure.is_empty() {
+                    continue;
+                }
                 bindings.push(FormBinding {
                     owner_kind: "command".into(),
                     owner: command.attribute("name").map(str::to_owned),
                     event: "Action".into(),
-                    procedure: action.text().unwrap_or_default().trim().into(),
+                    procedure: procedure.into(),
                     call_type: action.attribute("callType").map(str::to_owned),
                     origin: origin.into(),
                 });
@@ -1199,6 +1203,10 @@ mod tests {
              <Command name='Печать' id='1'>\
              <Action callType='Before'>др_ПечатьПеред</Action>\
              <Action callType='After'>др_ПечатьПосле</Action>\
+             <Action callType='Instead'> </Action>\
+             </Command>\
+             <Command name='Пустая' id='2'>\
+             <Action/> \
              </Command></Commands></Form>",
             "extension",
         )
