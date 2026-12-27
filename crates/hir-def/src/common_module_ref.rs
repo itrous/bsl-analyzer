@@ -35,7 +35,7 @@ const ALL_ENV_FLAGS: [EnvFlags; 7] = [
     EnvFlags::EXTERNAL_CONNECTION,
 ];
 
-const MOBILE_RUNTIMES: [(u8, PreprocSymbol); 3] = [
+pub(crate) const MOBILE_RUNTIMES: [(u8, PreprocSymbol); 3] = [
     (1 << 0, PreprocSymbol::MobileAppClient),
     (1 << 1, PreprocSymbol::MobileAppServer),
     (1 << 2, PreprocSymbol::MobileStandaloneServer),

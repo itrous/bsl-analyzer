@@ -281,3 +281,39 @@ fn dead_client_branch_in_server_module_does_not_resolve_private_self_qualified_c
         "private self-qualified call inside a dead client branch must not resolve"
     );
 }
+
+#[test]
+fn mobile_branch_local_var_shadows_common_module_call_in_fast_path() {
+    let form_src = "\
+&НаКлиенте
+Процедура П()
+    #Если МобильноеПриложениеКлиент Тогда
+        Перем ПервыйОбщийМодуль;
+    #КонецЕсли
+    ПервыйОбщийМодуль.ОбычныйЭкспорт();
+КонецПроцедуры
+";
+    let mut db = build_db(form_src);
+    let id = FileId::from_raw(CALLER_ID);
+    let pos = form_src.rfind("ОбычныйЭкспорт").unwrap() as u32;
+    assert!(
+        hir::Semantics::new(&db).symbol_at(id, pos.into()).is_none(),
+        "local var declared in #Если МобильноеПриложениеКлиент must shadow common module in client method"
+    );
+
+    let server_form_src = "\
+&НаСервере
+Процедура П()
+    #Если МобильноеПриложениеСервер Тогда
+        Перем ПервыйОбщийМодуль;
+    #КонецЕсли
+    ПервыйОбщийМодуль.ОбычныйЭкспорт();
+КонецПроцедуры
+";
+    db.set_file_text(id, server_form_src);
+    let pos = server_form_src.rfind("ОбычныйЭкспорт").unwrap() as u32;
+    assert!(
+        hir::Semantics::new(&db).symbol_at(id, pos.into()).is_none(),
+        "local var declared in #Если МобильноеПриложениеСервер must shadow common module in server method"
+    );
+}

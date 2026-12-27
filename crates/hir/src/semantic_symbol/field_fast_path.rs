@@ -99,9 +99,9 @@ impl<'db, DB: HirDatabase + base_db::RootQueryDb> FileSymbolCtx<'db, DB> {
                 let meta = self.db().module_metadata(self.module_id);
                 let tree = self.db().item_tree(self.file_id);
                 let owner_modes = restrict_to_owner_env.then(|| {
-                    let (possible, st, sf) =
+                    let (_, st, sf) =
                         hir_ty::owner_possible_env_modes(self.db(), self.file_id, owner_id);
-                    (st, sf, possible.is_none())
+                    (st, sf)
                 });
                 hir_def::shadowed_field_bases(
                     body,

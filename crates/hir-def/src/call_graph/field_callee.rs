@@ -53,7 +53,7 @@ pub fn shadowed_field_bases(
     item_tree: &ItemTree,
     owner: Option<MethodKey>,
     module_metadata: Option<&crate::ModuleMetadata>,
-    owner_modes: Option<(crate::execution_env::EnvFlags, crate::execution_env::EnvFlags, bool)>,
+    owner_modes: Option<(crate::execution_env::EnvFlags, crate::execution_env::EnvFlags)>,
 ) -> FxHashSet<ExprId> {
     use cfg_types::IdConversion;
     let mut method_env = match owner {
@@ -66,12 +66,23 @@ pub fn shadowed_field_bases(
             .unwrap_or_else(crate::common_module_ref::EnvScope::all),
         None => crate::common_module_ref::EnvScope::all(),
     };
-    if let Some((st, sf, allow_mobile)) = owner_modes {
-        let all_mobile = crate::common_module_ref::EnvScope::all().mobile;
+    if let Some((st, sf)) = owner_modes {
+        let mut mobile = 0u8;
+        for (bit, sym) in crate::common_module_ref::MOBILE_RUNTIMES {
+            let keep = match sym {
+                crate::preproc_condition::PreprocSymbol::MobileAppClient => !sf.is_empty(),
+                crate::preproc_condition::PreprocSymbol::MobileAppServer
+                | crate::preproc_condition::PreprocSymbol::MobileStandaloneServer => !st.is_empty(),
+                _ => false,
+            };
+            if keep {
+                mobile |= bit;
+            }
+        }
         method_env = method_env.intersect(crate::common_module_ref::EnvScope {
             server_true: st,
             server_false: sf,
-            mobile: if allow_mobile { all_mobile } else { 0 },
+            mobile,
         });
     }
     let mut reads = Vec::new();
