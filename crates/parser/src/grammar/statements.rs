@@ -414,8 +414,13 @@ fn paren_continues_as_expression(p: &Parser) -> bool {
             return false;
         };
         match kind {
-            T![Semicolon] | T![KwRaise] => return false,
-            T![KwProcedure] | T![KwFunction] | T![KwEndProcedure] | T![KwEndFunction]
+            T![Semicolon] => return false,
+            T![KwRaise]
+            | T![KwGoto]
+            | T![KwProcedure]
+            | T![KwFunction]
+            | T![KwEndProcedure]
+            | T![KwEndFunction]
                 if !after_dot =>
             {
                 return false;
@@ -507,10 +512,12 @@ fn goto_stmt(p: &mut Parser) {
         // remainder is itself rejected as a statement). A chained call like
         // `(А).Удалить();` still reads as a valid statement, so the tilde is
         // reported there.
-        let starts_a_statement = matches!(p.nth(1), Some(T![Eq] | T![Dot] | T![LBracket]))
-            || (p.nth(1) == Some(T![LParen]) && !p.ahead(1, paren_continues_as_expression));
-        if !tilde && !starts_a_statement && p.nth(1).is_some() {
-            p.error_custom_no_bump("ожидался знак '~' перед именем метки");
+        if !tilde && p.nth(1).is_some() {
+            let starts_a_statement = matches!(p.nth(1), Some(T![Eq] | T![Dot] | T![LBracket]))
+                || (p.nth(1) == Some(T![LParen]) && !p.ahead(1, paren_continues_as_expression));
+            if !starts_a_statement {
+                p.error_custom_no_bump("ожидался знак '~' перед именем метки");
+            }
         }
         p.bump();
     } else if p.at(T![Semicolon]) {

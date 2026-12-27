@@ -117,6 +117,7 @@ fn a_header_torn_by_directives_is_not_reported() {
         "Процедура Имя\n#Область Заголовок\n(А)\n#КонецОбласти\nКонецПроцедуры",
         "Процедура\n#Если Не ВебКлиент Тогда\nОбычная()\n#ИначеЕсли Не ТонкийКлиент Тогда\nДляВеб()\n#КонецЕсли\nКонецПроцедуры",
         "Процедура Имя\n#Если Не ВебКлиент Тогда\n(А)\n#ИначеЕсли Не ТонкийКлиент Тогда\n(Б)\n#КонецЕсли\nКонецПроцедуры",
+        "Процедура\n#Если Сервер Тогда\n#Вставка\n#Вставка\n#Иначе\n#Вставка\n#КонецЕсли\n#КонецВставки\n#КонецВставки\n;\nКонецПроцедуры",
     ] {
         let parse = parse(text);
         let missing = [PROCEDURE_NAME, FUNCTION_NAME, PARAMETERS];
@@ -161,6 +162,15 @@ fn many_holes_in_a_row_get_one_report_each() {
     assert_eq!(reports(&in_procedure(&jumps)).len(), count);
     let methods = "Процедура ()\nКонецПроцедуры\n".repeat(count);
     assert_eq!(reports(&methods).len(), count);
+    let broken_gotos = format!("Procedure P()\n{}EndProcedure", "Goto M(1 2\n".repeat(count));
+    assert!(parse(&broken_gotos).has_errors());
+}
+
+#[test]
+fn many_sibling_preproc_ifs_do_not_hide_missing_parameters() {
+    let body = "#Если Сервер Тогда\nА();\n#КонецЕсли\n".repeat(129);
+    let text = format!("Процедура П\n{body}КонецПроцедуры");
+    assert_eq!(reports(&text), [(PARAMETERS, "#Если")]);
 }
 
 /// The line at the end of the input is still being typed: only the word that
@@ -226,10 +236,13 @@ fn the_next_statement_is_not_a_label_without_a_tilde() {
         [("ожидался вызов или присваивание", "(А);")]
     );
     // The rest of a chained call reads as a valid statement, so without the tilde nothing would be said.
-    let text = in_procedure("Перейти\n\tНайти(А).Удалить();");
-    assert!(
-        parse(&text).errors().iter().any(|error| matches!(error.structured(),
-            ParseError::Custom { message, .. } if *message == TILDE)),
-        "`{text}`"
-    );
+    for call in ["Найти(А).Удалить();", "Найти(Объект.Raise).Удалить();"]
+    {
+        let text = in_procedure(&format!("Перейти\n\t{call}"));
+        assert!(
+            parse(&text).errors().iter().any(|error| matches!(error.structured(),
+                ParseError::Custom { message, .. } if *message == TILDE)),
+            "`{text}`"
+        );
+    }
 }

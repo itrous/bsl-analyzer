@@ -506,118 +506,13 @@ impl<'a> Parser<'a> {
         if !is_directive {
             return false;
         }
-        let mut pending = Vec::new();
-        let mut visited = std::collections::HashSet::new();
-        self.walk_header_directives(
-            self.pos,
-            self.open_inline_inserts,
-            0,
-            &mut pending,
-            &mut visited,
-            &is_part,
-        )
-    }
-
-    fn walk_header_directives(
-        &self,
-        mut at: usize,
-        mut open: u32,
-        depth: u32,
-        pending: &mut Vec<(usize, usize)>,
-        visited: &mut std::collections::HashSet<(usize, bool)>,
-        is_part: &impl Fn(Sig) -> bool,
-    ) -> bool {
-        loop {
-            if !visited.insert((at, open > 0)) {
-                return false;
-            }
-            match self.kind_at(at) {
-                Some(T![PreRegion]) => {
-                    at += 1;
-                    if self.kind_at(at) == Some(T![Ident]) && !self.input.a_line_break_precedes(at)
-                    {
-                        at += 1;
-                    }
-                }
-                Some(T![PreEndRegion]) => {
-                    at += 1;
-                }
-                Some(T![PreInsert]) => {
-                    open += 1;
-                    at += 1;
-                }
-                Some(T![PreEndInsert]) => {
-                    if open > 0 {
-                        open -= 1;
-                        at += 1;
-                    } else {
-                        return true;
-                    }
-                }
-                Some(T![PreDelete]) => loop {
-                    at += 1;
-                    match self.kind_at(at) {
-                        Some(T![PreEndDelete]) => {
-                            at += 1;
-                            break;
-                        }
-                        Some(_) => {}
-                        None => return true,
-                    }
-                },
-                Some(T![PreEndDelete]) => return true,
-                Some(T![PreIf]) => {
-                    let Some(group) = self.conditional_at(at) else {
-                        return true;
-                    };
-                    if depth >= MAX_NESTING_DEPTH {
-                        return true;
-                    }
-                    let branches = self.conditionals().branches_of(group);
-                    for &(start, end) in branches {
-                        pending.push((end, group.close));
-                        let found = self.walk_header_directives(
-                            start,
-                            open,
-                            depth + 1,
-                            pending,
-                            visited,
-                            is_part,
-                        );
-                        pending.pop();
-                        if found {
-                            return true;
-                        }
-                    }
-                    if !group.has_else
-                        && self.walk_header_directives(
-                            group.close + 1,
-                            open,
-                            depth + 1,
-                            pending,
-                            visited,
-                            is_part,
-                        )
-                    {
-                        return true;
-                    }
-                    return false;
-                }
-                Some(T![PreElsIf] | T![PreElse] | T![PreEndIf]) => {
-                    if let Some(&(_, close)) = pending.iter().rev().find(|&&(end, _)| end == at) {
-                        at = close + 1;
-                    } else if let Some(&(_, close, _)) =
-                        self.open_torn_ifs.iter().find(|&&(end, _, _)| end == at)
-                    {
-                        at = close + 1;
-                    } else {
-                        return true;
-                    }
-                }
-                Some(kind) => return is_part(kind),
-                None => return true,
-            }
-        }
+        let mut walk = HeaderDirectiveWalk {
+            parser: self,
+            visited: std::collections::HashSet::new(),
+            is_part,
+        };
+        let mut reached_ends = Vec::new();
+        walk.walk(self.pos, self.open_inline_inserts, None, 0, &mut reached_ends)
     }
 
     /// Whether the input holds whole constructs as the parser reads it — see
@@ -1481,6 +1376,115 @@ impl<'a> Parser<'a> {
             POSITION_HISTORY_SIZE,
             unique_positions.len()
         );
+    }
+}
+
+struct HeaderDirectiveWalk<'p, 'a, F> {
+    parser: &'p Parser<'a>,
+    visited: std::collections::HashSet<(usize, u32)>,
+    is_part: F,
+}
+
+impl<F: Fn(Sig) -> bool> HeaderDirectiveWalk<'_, '_, F> {
+    fn walk(
+        &mut self,
+        mut at: usize,
+        mut open: u32,
+        stop_at: Option<usize>,
+        depth: u32,
+        reached_ends: &mut Vec<u32>,
+    ) -> bool {
+        const MAX_DIRECTIVE_VISITS: usize = 4096;
+        loop {
+            if stop_at == Some(at) {
+                if !reached_ends.contains(&open) {
+                    reached_ends.push(open);
+                }
+                return false;
+            }
+            if !self.visited.insert((at, open)) {
+                return false;
+            }
+            if self.visited.len() > MAX_DIRECTIVE_VISITS {
+                return true;
+            }
+            match self.parser.kind_at(at) {
+                Some(T![PreRegion]) => {
+                    at += 1;
+                    if self.parser.kind_at(at) == Some(T![Ident])
+                        && !self.parser.input.a_line_break_precedes(at)
+                    {
+                        at += 1;
+                    }
+                }
+                Some(T![PreEndRegion]) => {
+                    at += 1;
+                }
+                Some(T![PreInsert]) => {
+                    open += 1;
+                    at += 1;
+                }
+                Some(T![PreEndInsert]) => {
+                    if open > 0 {
+                        open -= 1;
+                        at += 1;
+                    } else {
+                        return true;
+                    }
+                }
+                Some(T![PreDelete]) => loop {
+                    at += 1;
+                    match self.parser.kind_at(at) {
+                        Some(T![PreEndDelete]) => {
+                            at += 1;
+                            break;
+                        }
+                        Some(_) => {}
+                        None => return true,
+                    }
+                },
+                Some(T![PreEndDelete]) => return true,
+                Some(T![PreIf]) => {
+                    let Some(group) = self.parser.conditional_at(at) else {
+                        return true;
+                    };
+                    if depth >= MAX_NESTING_DEPTH {
+                        return true;
+                    }
+                    let mut exit_opens = Vec::new();
+                    let branches = self.parser.conditionals().branches_of(group);
+                    for &(start, end) in branches {
+                        if self.walk(start, open, Some(end), depth + 1, &mut exit_opens) {
+                            return true;
+                        }
+                    }
+                    if !group.has_else && !exit_opens.contains(&open) {
+                        exit_opens.push(open);
+                    }
+                    let Some(last_open) = exit_opens.pop() else {
+                        return false;
+                    };
+                    for next_open in exit_opens {
+                        if self.walk(group.close + 1, next_open, stop_at, depth, reached_ends) {
+                            return true;
+                        }
+                    }
+                    at = group.close + 1;
+                    open = last_open;
+                }
+                Some(T![PreElsIf] | T![PreElse] | T![PreEndIf]) => {
+                    if let Some(&(_, close, _)) =
+                        self.parser.open_torn_ifs.iter().find(|&&(end, _, _)| end == at)
+                    {
+                        at = close + 1;
+                    } else {
+                        return true;
+                    }
+                }
+                Some(kind) => return (self.is_part)(kind),
+                None => return true,
+            }
+        }
     }
 }
 

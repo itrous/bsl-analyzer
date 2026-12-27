@@ -171,30 +171,18 @@ fn def_header(p: &mut Parser, closer: Sig, expected_name: &'static str) {
     let named = p.current().is_some_and(is_name);
     if named {
         p.bump();
-    } else if !p.at(T![RParen]) && !directives_lead_to(p, is_name) {
+    } else if !p.at(T![RParen]) && !p.directives_lead_to(is_name) {
         report_missing_name(p, expected_name);
     }
 
     if p.at(T![LParen]) {
         param_list(p);
-    } else if named && !directives_lead_to(p, |k| k == T![LParen]) {
+    } else if named && !p.directives_lead_to(|k| k == T![LParen]) {
         report_missing_name(p, "ожидался список параметров в скобках");
     }
 
     p.eat(T![KwExport]);
     p.reset_statement_error_context();
-}
-
-/// Whether directives stand here and may lead to the part of the header that
-/// `is_part` asks for.
-///
-/// A header may be torn by `#Если`, `#Область` or extension markers, and its
-/// next part then stands in a branch or behind the directives. The same
-/// directives open an ordinary body just as well. Directives that lead nowhere
-/// known — an unclosed group, an unclosed removal, or EOF — are given the
-/// benefit of the doubt.
-fn directives_lead_to(p: &Parser, is_part: impl Fn(Sig) -> bool) -> bool {
-    p.directives_lead_to(is_part)
 }
 
 fn param_list(p: &mut Parser) {
