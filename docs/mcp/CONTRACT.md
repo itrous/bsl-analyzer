@@ -30,7 +30,7 @@ uri: bsl-analyzer://contract
 
 ```jsonc
 {
-  "contract_version": "3.12",
+  "contract_version": "3.13",
   "build_version": "0.2.80",
   "mcp": {
     "profiles": {
@@ -265,6 +265,13 @@ assert major == "3" and int(minor) >= 2
 
 `build_version` остаётся в документе, но для feature-detection он не нужен —
 именно ради этого и введена отдельная версия.
+
+В контракте `3.13` инструмент `search` (`action: "search_code"`) при терминальном
+отсутствии локального индекса возвращает ошибку MCP с `data.reasonCode` (`native_failure`
+или `cache_unavailable`) вместо `not_ready`; при занятом каталоге кэша на время ожидания
+возвращает `not_ready` с описанием владельца; непрочитанные файлы отражаются причиной
+`unreadable_files` в `freshness.completeness` с первого запуска. Версии `outputSchema`
+не менялись.
 
 В контракте `3.12` находка `search_code` получает необязательное поле
 `snippet_truncated: true`: строка в её `snippet` обрезана, чтобы находка поместилась в

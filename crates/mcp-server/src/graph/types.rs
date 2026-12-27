@@ -117,8 +117,9 @@ pub(crate) struct GraphStatusReport {
 /// Whether the SqliteLocal startup graph decision already populated the search index.
 pub(crate) enum FusedStartup {
     /// Fused cold-build ran: graph + search chunks were written from one parse pass;
-    /// the caller must fill embeddings via [`bsl_search::SearchEngine::embed_pending_chunks_standalone`].
-    Fused,
+    /// carries the unreadable file keys recorded during that pass. The caller must fill
+    /// embeddings via [`bsl_search::SearchEngine::embed_pending_chunks_standalone`].
+    Fused(Vec<bsl_search::FileKey>),
     /// Graph served from cache or built the normal lazy way; the caller indexes the
     /// search engine via the standalone path.
     Standalone,

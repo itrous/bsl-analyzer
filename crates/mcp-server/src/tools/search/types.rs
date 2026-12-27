@@ -317,7 +317,7 @@ pub(super) const INDEX_BUILDING: &str =
     "Search index is being built, please try again in a moment.";
 
 /// Why there is no workspace index, when it is not simply being built.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) enum MissingIndex {
     /// Another process holds the cache directory and the boot is waiting for it to be freed, so
     /// the index may yet appear; the text says who holds it and how not to wait.

@@ -1354,14 +1354,7 @@ impl SharedState {
                         "search boot reconciled deleted files out of the store"
                     );
                 }
-                // A clean start reads no file, so what the ingest could not read is recorded here.
-                match engine.record_unread_files(&present) {
-                    Ok(()) => Some(true),
-                    Err(e) => {
-                        tracing::warn!("search boot could not look for unread files: {e}");
-                        Some(false)
-                    }
-                }
+                Some(true)
             }
             Ok(bsl_search::FenceOutcome::Superseded | bsl_search::FenceOutcome::Released) => None,
             Ok(bsl_search::FenceOutcome::TransientRefusal) => {

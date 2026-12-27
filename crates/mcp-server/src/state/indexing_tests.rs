@@ -1026,3 +1026,89 @@ async fn search_code_says_that_a_file_was_not_read_from_the_first_boot_on() {
         server.shutdown();
     }
 }
+
+/// A cache directory owned by another workspace will never be claimed by waiting, so `search_code`
+/// refuses it immediately with `cache_unavailable` instead of asking the caller to wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(
+    clippy::await_holding_lock,
+    reason = "the env lock must span the boot; the embedding configuration is process-global"
+)]
+async fn search_code_refuses_foreign_workspace_cache_without_waiting() {
+    let _env_lock = super::test_support::env_lock();
+    let dir = stdx::test_temp::tempdir().unwrap();
+    std::fs::write(dir.path().join("Configuration.xml"), "<Configuration/>").unwrap();
+    std::fs::write(dir.path().join("Module.bsl"), "Процедура Needle()\nКонецПроцедуры").unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let other = stdx::test_temp::tempdir().unwrap();
+    let cache = stdx::test_temp::tempdir().unwrap();
+    let layout =
+        WorkspaceCacheLayout::from_root(cache.path().to_path_buf()).with_workspace(root.clone());
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+    std::fs::write(
+        layout.lease_path(),
+        json!({
+            "generation": 1,
+            "token": 7,
+            "pid": 424242,
+            "heartbeat_secs": now.as_secs(),
+            "version": env!("CARGO_PKG_VERSION"),
+            "workspace": other.path().canonicalize().unwrap().display().to_string(),
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let state = booted(&root, &layout);
+    let server = McpServer::new(McpProfile::Workspace, state.clone());
+    // Even if a request arrives while the boot flag is still up, a foreign workspace is never
+    // waited on.
+    state.hold_search_initialization_for_test();
+    let refused = search_code(&server, "Needle").await.expect_err("foreign cache never clears");
+    let data = refused.data.expect("the refusal is machine-readable");
+    assert_eq!(data["reasonCode"], "cache_unavailable", "{}", refused.message);
+    assert!(data.get("retry_after_ms").is_none(), "{data}");
+    assert!(refused.message.contains("serves workspace"), "{}", refused.message);
+
+    // Once the boot finishes, the refusal stays `cache_unavailable` even if the lease file goes
+    // away and heartbeat later claims the directory.
+    state.workspace_search_initializing.store(false, Ordering::Release);
+    std::fs::remove_file(layout.lease_path()).unwrap();
+    assert!(state.workspace_lease.owns_caches_now(), "lease recovered after boot gave up");
+    let still_refused =
+        search_code(&server, "Needle").await.expect_err("boot is single-shot and stays refused");
+    assert_eq!(
+        still_refused.data.unwrap()["reasonCode"],
+        "cache_unavailable",
+        "{}",
+        still_refused.message
+    );
+    server.shutdown();
+}
+
+/// A boot that exhausts its lease retry budget stays `cache_unavailable` after the holder leaves,
+/// and an abandoned init thread never traps callers in `not_ready`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn search_code_keeps_cache_refusal_after_recovery_and_fails_on_abandoned_init() {
+    let dir = stdx::test_temp::tempdir().unwrap();
+    std::fs::write(dir.path().join("Configuration.xml"), "<Configuration/>").unwrap();
+    let cache = stdx::test_temp::tempdir().unwrap();
+    let layout = WorkspaceCacheLayout::from_root(cache.path().to_path_buf());
+    std::fs::write(layout.lease_path(), foreign_lease(1)).unwrap();
+
+    let state = SharedState::shared();
+    *state.semantic_runtime.lock().unwrap() = SemanticRuntimeStatus::Failed(
+        missing_index::WORKSPACE_LEASE_RETRY_EXHAUSTED_ERROR.to_owned(),
+    );
+    let server = McpServer::new(McpProfile::Workspace, state.clone());
+    let refused = search_code(&server, "Needle").await.expect_err("retry budget exhausted");
+    assert_eq!(refused.data.unwrap()["reasonCode"], "cache_unavailable", "{}", refused.message);
+    server.shutdown();
+
+    let abandoned = SharedState::shared();
+    *abandoned.search_consumer.lock().unwrap() = ConsumerPhase::Abandoned;
+    let server = McpServer::new(McpProfile::Workspace, abandoned);
+    let refused = search_code(&server, "Needle").await.expect_err("abandoned init will not build");
+    assert_eq!(refused.data.unwrap()["reasonCode"], "native_failure", "{}", refused.message);
+    server.shutdown();
+}

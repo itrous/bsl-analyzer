@@ -103,7 +103,7 @@
 `list_platform` имеет версию `1`; `status` обоих профилей имеет версию `4` и форму
 `{action:"status",schema_version:"4",profile,state,indexing}` с необязательными
 `semantic_failure` и `embedding_profile`; профиль содержит `wire_model`, `storage_identity`
-и `dimension`. `state` — `ready|loading|busy|failed`. Машинный контракт имеет версию `3.12` (`3.12` добавляет поле `snippet_truncated` в находку `search_code`, `3.11` — CLI-флаг `analyze --only-externals`, `3.10` — `analyze --target`); профиль `lite` (с `3.8`) добавляет `bsl-analyzer://platform-help` с провенансом активной справки и не строит проектный кеш/граф/индекс кода. `metadata` live object возвращает `schema_version="2"`
+и `dimension`. `state` — `ready|loading|busy|failed`. Машинный контракт имеет версию `3.13` (`3.13` добавляет `data.reasonCode` `native_failure`/`cache_unavailable` для терминальных отказов `search_code` и `unreadable_files` с первого запуска, `3.12` — поле `snippet_truncated` в находку `search_code`, `3.11` — CLI-флаг `analyze --only-externals`, `3.10` — `analyze --target`); профиль `lite` (с `3.8`) добавляет `bsl-analyzer://platform-help` с провенансом активной справки и не строит проектный кеш/граф/индекс кода. `metadata` live object возвращает `schema_version="2"`
 с `completeness` и `truncated`; live `tree` и `object` учитывают общий `max_output_tokens`.
 Оба live-ответа дополнительно возвращают `query_schema_readiness="not_checked"`
 в конверте версии `2`, включая ответы с усечением. Полнота карточки описывает
@@ -963,8 +963,8 @@ waiting и terminal состояниях устаревшие числа не п
 `data.reasonCode`; `retry_after_ms` в ней нет, потому что ждать нечего:
 
 - `native_failure` — индекс не открылся или не построился, повторной попытки не будет;
-- `cache_unavailable` — запуск не дождался занятого каталога, каталог недоступен для записи
-  либо перешёл к другому поколению сервера.
+- `cache_unavailable` — запуск не дождался занятого каталога, каталог недоступен для записи,
+  принадлежит другому проекту либо перешёл к другому поколению сервера.
 
 С общим baseline в PostgreSQL поиск обходится без локального индекса: ответ приходит из
 baseline, а причина стоит в `degraded`.
@@ -1597,7 +1597,7 @@ connection URL и учётные данные не записывают.
 
 ### Структурированный прогресс индексации
 
-Machine contract `3.12` публикуется через `bsl-analyzer contract` и ресурс
+Machine contract `3.13` публикуется через `bsl-analyzer contract` и ресурс
 `bsl-analyzer://contract`; схемы доступны в `tools/list`. Версии: search hits/not-ready
 `10` для `search_code` и `6` для docs-действий, search status `4`, graph schema
 descriptor `37`, indexing `1`;

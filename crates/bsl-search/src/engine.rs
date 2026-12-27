@@ -2797,7 +2797,7 @@ impl SearchEngine {
         let windows = stdx::batch::chunks_by_budget(&weighed, |(_, bytes)| *bytes, window);
         let lifecycle_batch = Batch::new(self.store.db_path(), Reason::ExplicitRebuild);
         let lifecycle_result = lifecycle_batch.context().in_scope(|| {
-            let mut result = FtsIngest { indexed: 0, unread: 0 };
+            let mut result = FtsIngest { indexed: 0, unread: 0, unread_keys: Vec::new() };
             for window in windows {
                 let draft = |(index, _): &(usize, u64)| {
                     let (key, path) = &files[*index];
@@ -2817,6 +2817,9 @@ impl SearchEngine {
                     let (key, path) = &files[*index];
                     let prepared =
                         self.prepare_drafted_boot_file(key, path, draft, with_graph_context)?;
+                    if matches!(prepared, PreparedBootFile::Unread) {
+                        result.unread_keys.push(key.clone());
+                    }
                     if let ControlFlow::Break(refused) =
                         self.ingest_prepared_boot_file(prepared, &mut result, apply)?
                     {
@@ -2885,7 +2888,7 @@ impl SearchEngine {
     /// the embed. Returns the number of files (re)indexed.
     pub fn index_directory_deferred(&mut self, root: &Path) -> Result<usize, SearchError> {
         match self.index_directory_deferred_fenced(root, Self::permit_checkpointed_apply)? {
-            FenceOutcome::Applied(indexed) => Ok(indexed),
+            FenceOutcome::Applied(ingest) => Ok(ingest.indexed),
             FenceOutcome::TransientRefusal | FenceOutcome::Superseded | FenceOutcome::Released => {
                 unreachable!("the permit-all ingest fence cannot refuse")
             }
@@ -2896,7 +2899,7 @@ impl SearchEngine {
         &mut self,
         root: &Path,
         mut apply: F,
-    ) -> Result<FenceOutcome<usize>, SearchError>
+    ) -> Result<FenceOutcome<FtsIngest>, SearchError>
     where
         F: FnMut(
             &mut dyn FnMut(
@@ -2917,12 +2920,12 @@ impl SearchEngine {
             total_chunks = self.store.chunk_count()?,
             "deferred indexing complete"
         );
-        Ok(FenceOutcome::Applied(result.indexed))
+        Ok(FenceOutcome::Applied(result))
     }
 
     pub fn index_directory_fts(&mut self, root: &Path) -> Result<usize, SearchError> {
         match self.index_directory_fts_fenced(root, Self::permit_checkpointed_apply)? {
-            FenceOutcome::Applied(indexed) => Ok(indexed),
+            FenceOutcome::Applied(ingest) => Ok(ingest.indexed),
             FenceOutcome::TransientRefusal | FenceOutcome::Superseded | FenceOutcome::Released => {
                 unreachable!("the permit-all ingest fence cannot refuse")
             }
@@ -2933,7 +2936,7 @@ impl SearchEngine {
         &mut self,
         root: &Path,
         mut apply: F,
-    ) -> Result<FenceOutcome<usize>, SearchError>
+    ) -> Result<FenceOutcome<FtsIngest>, SearchError>
     where
         F: FnMut(
             &mut dyn FnMut(
@@ -2942,12 +2945,7 @@ impl SearchEngine {
         ) -> FenceOutcome<Result<(), SearchError>>,
     {
         let bsl_files = self.boot_ingest_files(root);
-        Ok(match self.ingest_boot_files_fenced(&bsl_files, false, &mut apply)? {
-            FenceOutcome::Applied(result) => FenceOutcome::Applied(result.indexed),
-            FenceOutcome::TransientRefusal => FenceOutcome::TransientRefusal,
-            FenceOutcome::Superseded => FenceOutcome::Superseded,
-            FenceOutcome::Released => FenceOutcome::Released,
-        })
+        self.ingest_boot_files_fenced(&bsl_files, false, &mut apply)
     }
 
     /// Index only the registered roots that have no rows at all yet.
@@ -3021,6 +3019,7 @@ impl SearchEngine {
 
             let mut indexed = 0;
             let mut unread = 0;
+            let mut unread_keys = Vec::new();
             for (key, file_path) in bsl_files {
                 let content = match stdx::read_gate::read_to_string(file_path) {
                     Ok(c) => c,
@@ -3034,6 +3033,7 @@ impl SearchEngine {
                         );
                         warn!(?file_path, "failed to read file: {e}");
                         unread += 1;
+                        unread_keys.push(key.clone());
                         continue;
                     }
                 };
@@ -3118,7 +3118,7 @@ impl SearchEngine {
                 total_chunks = self.store.chunk_count()?,
                 "FTS indexing complete"
             );
-            Ok(FtsIngest { indexed, unread })
+            Ok(FtsIngest { indexed, unread, unread_keys })
         });
         let lifecycle_outcome =
             if lifecycle_result.is_ok() { Outcome::Completed } else { Outcome::Failed };
@@ -4720,23 +4720,6 @@ impl SearchEngine {
         }
     }
 
-    /// Record what the boot walk found but nobody can read, for the clean start
-    /// ([`Self::initialize_workspace_overlay_clean`]) to report from its first answer. Neither
-    /// such a file nor an empty module has a row, so a file without one is read again.
-    pub fn record_unread_files(&self, present: &HashSet<PathBuf>) -> Result<(), SearchError> {
-        let rows = self.store.all_files_in_collection("code")?;
-        let stored: HashSet<FileKey> = rows.into_iter().map(|(key, _)| key).collect();
-        let unread = present.iter().filter_map(|path| {
-            let key = self.workspace_file_key(path).filter(|key| !stored.contains(key))?;
-            stdx::read_gate::read_to_string(path).is_err().then_some(key)
-        });
-        self.workspace_overlay_cache
-            .lock()
-            .map_err(|e| SearchError::Index(format!("workspace overlay cache lock error: {e}")))?
-            .record_unread(unread);
-        Ok(())
-    }
-
     pub fn reconcile_workspace_files_fenced<F>(
         &mut self,
         present_abs: &HashSet<std::path::PathBuf>,
@@ -5611,6 +5594,16 @@ impl SearchEngine {
     /// reconciled invariant directly rather than re-deriving it. Flips the same `initialized` flag a
     /// prime would, so the resident-fed incremental reindex (inert until initialized) goes live.
     pub fn initialize_workspace_overlay_clean(&self) -> Result<(), SearchError> {
+        self.initialize_workspace_overlay_clean_with_unread(std::iter::empty())
+    }
+
+    /// Like [`Self::initialize_workspace_overlay_clean`], recording the exact unreadable file
+    /// keys captured during boot ingest so the first answer distinguishes "not found" from
+    /// "not read" without rescanning disk.
+    pub fn initialize_workspace_overlay_clean_with_unread(
+        &self,
+        unread: impl IntoIterator<Item = FileKey>,
+    ) -> Result<(), SearchError> {
         if self.workspace_roots.is_none() {
             return Ok(());
         }
@@ -5628,7 +5621,7 @@ impl SearchEngine {
             .workspace_overlay_cache
             .lock()
             .map_err(|e| SearchError::Index(format!("workspace overlay cache lock error: {e}")))?;
-        cache.mark_initialized_clean();
+        cache.mark_initialized_clean_with_unread(unread);
         cache.baseline_identity = identity;
         Ok(())
     }
@@ -7132,10 +7125,11 @@ struct RemovedBatch {
 /// UTF-8. The walk's own counters cannot see this: `stat` needs no read permission, so such a
 /// file is enumerated and counted as healthy. A caller that must not stand behind an incomplete
 /// corpus has to ask separately, which is why the count travels instead of only being logged.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct FtsIngest {
     pub indexed: usize,
     pub unread: usize,
+    pub unread_keys: Vec<FileKey>,
 }
 
 /// Files a boot ingest drafts at once before writing them: the drafts in flight — texts and
@@ -9172,22 +9166,27 @@ mod tests {
     }
 
     /// A clean start knows of the files that were not read, takes an empty module for the read
-    /// file it is, and finds the text of a repaired file at the first refresh after the edit.
+    /// file it is, finds the text of a repaired file at the first refresh after the edit, and
+    /// drops old unread keys when a later clean pass reads the repaired file.
     #[test]
     fn a_clean_start_keeps_the_unread_files_until_they_are_read() {
         let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let files = [("Plain.bsl", &b"\n"[..]), ("Empty.bsl", b""), ("Old.bsl", b"\xd4\xf3")];
-        let present: HashSet<_> = files.iter().map(|(name, _)| workspace.join(name)).collect();
         for (name, bytes) in files {
             fs::write(workspace.join(name), bytes).unwrap();
         }
         let mut engine = SearchEngine::fts_only(&workspace.join("bsl-search.db")).unwrap();
         engine.set_workspace_root(workspace);
         engine.enable_workspace_watcher_mode();
-        engine.index_directory_fts(workspace).unwrap();
-        engine.record_unread_files(&present).unwrap();
-        engine.initialize_workspace_overlay_clean().unwrap();
+        let FenceOutcome::Applied(ingest) = engine
+            .index_directory_fts_fenced(workspace, SearchEngine::permit_checkpointed_apply)
+            .unwrap()
+        else {
+            panic!("permit-all ingest fence must apply");
+        };
+        assert_eq!(ingest.unread, 1);
+        engine.initialize_workspace_overlay_clean_with_unread(ingest.unread_keys).unwrap();
 
         let owed = engine.workspace_overlay_debt().unwrap();
         assert_eq!((owed.initialized, owed.pending, owed.unread), (true, 0, 1));
@@ -9196,6 +9195,30 @@ mod tests {
         fs::write(&old, "Процедура Починенная()\nКонецПроцедуры").unwrap();
         assert!(engine.mark_workspace_path_dirty(&old).unwrap());
         assert_eq!(engine.text_search("Починенная", 10, Some("code")).unwrap().len(), 1);
+        assert_eq!(engine.workspace_overlay_debt().unwrap().unread, 0);
+
+        // Repeat a clean pass after a file becomes unreadable and is repaired without a watcher
+        // mark: a subsequent clean init replaces the old unread set rather than carrying it over.
+        fs::write(&old, b"\xd4\xf3").unwrap();
+        let FenceOutcome::Applied(unreadable) = engine
+            .index_directory_fts_fenced(workspace, SearchEngine::permit_checkpointed_apply)
+            .unwrap()
+        else {
+            panic!("permit-all ingest fence must apply");
+        };
+        assert_eq!(unreadable.unread, 1, "an unreadable edit over an indexed file is still caught");
+        engine.initialize_workspace_overlay_clean_with_unread(unreadable.unread_keys).unwrap();
+        assert_eq!(engine.workspace_overlay_debt().unwrap().unread, 1);
+
+        fs::write(&old, "Процедура СноваЧистая()\nКонецПроцедуры").unwrap();
+        let FenceOutcome::Applied(repaired) = engine
+            .index_directory_fts_fenced(workspace, SearchEngine::permit_checkpointed_apply)
+            .unwrap()
+        else {
+            panic!("permit-all ingest fence must apply");
+        };
+        assert_eq!(repaired.unread, 0);
+        engine.initialize_workspace_overlay_clean_with_unread(repaired.unread_keys).unwrap();
         assert_eq!(engine.workspace_overlay_debt().unwrap().unread, 0);
     }
 

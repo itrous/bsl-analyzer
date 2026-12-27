@@ -158,9 +158,10 @@ impl SemanticRuntimeStatus {
 pub(super) enum OverlayInit {
     /// The boot branch already re-ingested current disk into the store (fused parse ingest, or an
     /// `index_directory_deferred`/`index_directory_fts` walk+hash re-ingest), so the overlay
-    /// baseline == working tree: mark it initialized with no entries. A prime here would scan the
-    /// whole tree only to build zero diffs, so this is the zero-cost equivalent.
-    Clean,
+    /// baseline == working tree: mark it initialized with no entries while keeping the unreadable
+    /// keys that the boot pass could not read. A prime here would scan the whole tree only to
+    /// build zero diffs, so this is the zero-cost equivalent.
+    Clean(Vec<bsl_search::FileKey>),
     /// The store was reused warm WITHOUT re-reconciling it against disk (FTS-only reuse skips
     /// re-indexing when chunks already exist), so a file changed while the daemon was down is not
     /// yet in the store and empty-init would be false-clean for it. A disk scan is required to build

@@ -3318,7 +3318,7 @@ impl GraphState {
             return FusedStartup::Standalone;
         }
         match self.run_fused_cold_build(engine, source_path, observed_through) {
-            Ok(()) => FusedStartup::Fused,
+            Ok(unread_keys) => FusedStartup::Fused(unread_keys),
             // Already recorded by the build itself, against the ticket it was carrying.
             Err(failure) => {
                 tracing::warn!(

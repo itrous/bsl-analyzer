@@ -1,6 +1,7 @@
 mod bootstrap;
 pub use bootstrap::{resolve_embedding_token_profile_values, WorkspaceInitError};
 mod embed;
+mod missing_index;
 pub(crate) mod overlay_backlog;
 pub(crate) mod overlay_retry;
 pub(crate) mod retry_window;
@@ -461,6 +462,9 @@ pub struct SharedState {
     debug_session: Arc<Mutex<Option<bsl_debug::session::DebugSession>>>,
     search_engine: SharedSearchEngine,
     workspace_search_initializing: Arc<AtomicBool>,
+    /// Terminal cache/boot refusal latched once the single-shot search init exits, so a later
+    /// lease recovery by heartbeat never reclassifies a cache-refused boot as a native failure.
+    search_boot_refusal: Arc<std::sync::OnceLock<crate::tools::search::MissingIndex>>,
     /// The embed pass's claim, and with it the answer to "is embedding running right now".
     /// Read for the backend's lifetime because it is owned by the pass itself: no peer's
     /// status write can erase it, and it is released on every exit including a panic.
@@ -921,38 +925,7 @@ impl SharedState {
     /// `search status` reads it so a terminal failure is never worded as "building"; a test
     /// that needs the graph to stay unbuilt reads it to know when the claiming thread has gone.
     pub(crate) fn search_initializing(&self) -> bool {
-        self.workspace_search_initializing.load(Ordering::Relaxed)
-    }
-
-    /// What stands behind an empty engine slot; `None` while an index is simply being built.
-    ///
-    /// Read BEFORE the engine slot. The boot lowers its flag only after the slot has its final
-    /// content, so a slot found empty after a refusal is the slot the refusal speaks of.
-    pub(crate) fn missing_index(&self) -> Option<crate::tools::search::MissingIndex> {
-        use crate::tools::search::MissingIndex;
-        if let Some(message) = self.graph.cache_refusal("search index") {
-            // The boot keeps asking for a directory somebody holds, and takes it once it is free.
-            let waits = self.search_initializing() && !self.workspace_lease.coordination_failed();
-            return Some(if waits {
-                MissingIndex::Awaited(message)
-            } else {
-                MissingIndex::cache(message)
-            });
-        }
-        if self.search_initializing() {
-            return None;
-        }
-        // Ahead of the status, which the retry driver overwrites on a handover.
-        if self.workspace_lease.is_superseded() {
-            let message = "another daemon generation superseded this search index; reconnect to \
-                           use the current cache";
-            return Some(MissingIndex::cache(message.to_owned()));
-        }
-        match &*self.semantic_runtime.lock().ok()? {
-            SemanticRuntimeStatus::Failed(error) => Some(MissingIndex::failed(error)),
-            SemanticRuntimeStatus::EmbeddingFailed(failure) => Some(MissingIndex::failed(failure)),
-            _ => None,
-        }
+        self.workspace_search_initializing.load(Ordering::Acquire)
     }
 
     /// Hold the boot's initialization flag up, for a test that must stand in the window between
@@ -962,7 +935,7 @@ impl SharedState {
     /// calls this — the flag is the init thread's own.
     #[cfg(test)]
     pub(crate) fn hold_search_initialization_for_test(&self) {
-        self.workspace_search_initializing.store(true, Ordering::Relaxed);
+        self.workspace_search_initializing.store(true, Ordering::Release);
     }
 
     /// Observe qualified indexing evidence without waiting or starting work.

@@ -1070,6 +1070,7 @@ impl SharedState {
             &crate::project::workspace_roots(&project, &source_exclusions).1,
         );
         let workspace_search_initializing = Arc::new(AtomicBool::new(true));
+        let search_boot_refusal = Arc::new(std::sync::OnceLock::new());
         let index_progress = IndexProgress::new();
         let semantic_runtime =
             Arc::new(Mutex::new(initial_semantic_runtime_status(&embedding_prefixes)));
@@ -1260,6 +1261,7 @@ impl SharedState {
             let owners = owners.clone();
             let search_engine = Arc::clone(&search_engine);
             let workspace_search_initializing = Arc::clone(&workspace_search_initializing);
+            let search_boot_refusal = Arc::clone(&search_boot_refusal);
             let index_progress = Arc::clone(&index_progress);
             let semantic_runtime = Arc::clone(&semantic_runtime);
             let baseline = baseline.clone();
@@ -1338,6 +1340,7 @@ impl SharedState {
                 Self::spawn_workspace_search_init(
                     search_engine,
                     workspace_search_initializing,
+                    search_boot_refusal,
                     index_progress,
                     semantic_runtime,
                     overlay_warmup,
@@ -1378,6 +1381,7 @@ impl SharedState {
             debug_session: Arc::new(Mutex::new(None)),
             search_engine,
             workspace_search_initializing,
+            search_boot_refusal,
             embed_flight,
             index_progress,
             semantic_runtime,
@@ -1531,6 +1535,7 @@ impl SharedState {
     fn spawn_workspace_search_init(
         search_engine: SharedSearchEngine,
         initializing: Arc<AtomicBool>,
+        search_boot_refusal: Arc<std::sync::OnceLock<crate::tools::search::MissingIndex>>,
         index_progress: Arc<IndexProgress>,
         semantic_runtime: Arc<Mutex<SemanticRuntimeStatus>>,
         overlay_warmup: Arc<Mutex<OverlayWarmupState>>,
@@ -1554,6 +1559,8 @@ impl SharedState {
         #[cfg(test)]
         crate::lite_probe::WORKSPACE_SEARCH_INITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let initializing_for_thread = Arc::clone(&initializing);
+        let boot_refusal_for_thread = Arc::clone(&search_boot_refusal);
+        let semantic_runtime_for_spawn = Arc::clone(&semantic_runtime);
         // Every way out of the init that does not start the consumer abandons it — a thread
         // that never started included: its cursor is released and nothing will feed the index.
         let abandon =
@@ -1564,7 +1571,7 @@ impl SharedState {
                 struct InitializingGuard(Arc<AtomicBool>);
                 impl Drop for InitializingGuard {
                     fn drop(&mut self) {
-                        self.0.store(false, Ordering::Relaxed);
+                        self.0.store(false, Ordering::Release);
                     }
                 }
                 let _initializing = InitializingGuard(initializing_for_thread);
@@ -1631,6 +1638,12 @@ impl SharedState {
                         return;
                     }
                     Err(error) => {
+                        super::missing_index::record_boot_refusal(
+                            &boot_refusal_for_thread,
+                            &graph,
+                            &lease,
+                            &error,
+                        );
                         Self::set_semantic_runtime_status(
                             &semantic_runtime,
                             SemanticRuntimeStatus::from_search_error(&error),
@@ -1675,8 +1688,8 @@ impl SharedState {
                 // the shared lock (I3), and the cold FTS branch already indexes disk before
                 // publishing, so a warm prime delays publish no differently.
                 let overlay_result = match init.overlay_init {
-                    OverlayInit::Clean => Self::startup_apply_once(&lease, &owners, || {
-                        init.engine.initialize_workspace_overlay_clean()
+                    OverlayInit::Clean(unread) => Self::startup_apply_once(&lease, &owners, || {
+                        init.engine.initialize_workspace_overlay_clean_with_unread(unread.clone())
                     }),
                     OverlayInit::Prime => match init
                         .engine
@@ -1715,6 +1728,12 @@ impl SharedState {
                         return;
                     }
                     Err(error) => {
+                        super::missing_index::record_boot_refusal(
+                            &boot_refusal_for_thread,
+                            &graph,
+                            &lease,
+                            &error,
+                        );
                         Self::set_semantic_runtime_status(
                             &semantic_runtime,
                             SemanticRuntimeStatus::from_search_error(&error),
@@ -1785,6 +1804,12 @@ impl SharedState {
                         return;
                     }
                     Err(error) => {
+                        super::missing_index::record_boot_refusal(
+                            &boot_refusal_for_thread,
+                            &graph,
+                            &lease,
+                            &error,
+                        );
                         Self::set_semantic_runtime_status(
                             &semantic_runtime,
                             SemanticRuntimeStatus::from_search_error(&error),
@@ -1876,8 +1901,14 @@ impl SharedState {
                     }
                 }
             });
-        if spawned.is_err() {
-            initializing.store(false, Ordering::Relaxed);
+        if let Err(error) = spawned {
+            let message = format!("failed to spawn search init thread: {error}");
+            Self::set_semantic_runtime_status(
+                &semantic_runtime_for_spawn,
+                SemanticRuntimeStatus::Failed(message.clone()),
+            );
+            let _ = search_boot_refusal.set(crate::tools::search::MissingIndex::failed(message));
+            initializing.store(false, Ordering::Release);
         }
     }
 
@@ -2002,6 +2033,7 @@ impl SharedState {
             debug_session: Arc::new(Mutex::new(None)),
             search_engine: Arc::clone(&reference_search.engine),
             workspace_search_initializing: Arc::new(AtomicBool::new(false)),
+            search_boot_refusal: Arc::new(std::sync::OnceLock::new()),
             embed_flight: EmbedFlight::new(),
             index_progress: Arc::clone(&reference_search.progress),
             semantic_runtime: Arc::clone(&reference_search.semantic_runtime),
@@ -2034,6 +2066,7 @@ impl SharedState {
             debug_session: Arc::new(Mutex::new(None)),
             search_engine: super::shared_engine(None),
             workspace_search_initializing: Arc::new(AtomicBool::new(false)),
+            search_boot_refusal: Arc::new(std::sync::OnceLock::new()),
             embed_flight: EmbedFlight::new(),
             index_progress: IndexProgress::new(),
             semantic_runtime: Arc::new(Mutex::new(SemanticRuntimeStatus::Disabled)),
@@ -2325,8 +2358,13 @@ impl SharedState {
         stop: &super::OwnerStop,
         mut apply: impl FnMut() -> Result<T, bsl_search::SearchError>,
     ) -> bsl_search::FenceOutcome<Result<T, bsl_search::SearchError>> {
-        Self::startup_retry(
-            || Self::search_fence_outcome(lease.publish_short(&mut (), |_| apply())),
+        super::retry_window::startup_retry(
+            || {
+                super::missing_index::reject_foreign_workspace(
+                    lease,
+                    Self::search_fence_outcome(lease.publish_short(&mut (), |_| apply())),
+                )
+            },
             std::time::Instant::now,
             // The boot is an owner like any other: its pauses end when the daemon stops, and
             // it leaves instead of trying again.
@@ -2341,52 +2379,18 @@ impl SharedState {
             &mut dyn FnMut() -> std::ops::ControlFlow<()>,
         ) -> std::ops::ControlFlow<(), Result<(), bsl_search::SearchError>>,
     ) -> bsl_search::FenceOutcome<Result<(), bsl_search::SearchError>> {
-        Self::startup_retry(
+        super::retry_window::startup_retry(
             || {
-                Self::search_fence_outcome(
-                    lease.publish_checkpointed(|checkpoint| apply(checkpoint)),
+                super::missing_index::reject_foreign_workspace(
+                    lease,
+                    Self::search_fence_outcome(
+                        lease.publish_checkpointed(|checkpoint| apply(checkpoint)),
+                    ),
                 )
             },
             std::time::Instant::now,
             |delay| stop.sleep(delay),
         )
-    }
-
-    /// `sleep` answers whether the daemon stopped while it waited. A pause that ends because
-    /// the daemon is leaving is not a pause to retry after: the boot has nothing left to
-    /// publish, and a loop that ignored the answer would spend its whole budget in an instant
-    /// — `stop.sleep` returns at once once the stop is raised.
-    fn startup_retry<T>(
-        mut attempt: impl FnMut() -> bsl_search::FenceOutcome<Result<T, bsl_search::SearchError>>,
-        mut now: impl FnMut() -> std::time::Instant,
-        mut sleep: impl FnMut(std::time::Duration) -> bool,
-    ) -> bsl_search::FenceOutcome<Result<T, bsl_search::SearchError>> {
-        use super::retry_window::{RetryDecision, RetryOwner, RetryWindow};
-
-        let mut retry = RetryWindow::new(RetryOwner::Startup);
-        loop {
-            match attempt() {
-                bsl_search::FenceOutcome::TransientRefusal => {
-                    match retry.refused(now(), std::time::Duration::from_secs(2)) {
-                        RetryDecision::RetryAfter(delay) => {
-                            if sleep(delay) {
-                                // Left, not published: the same answer a handover gives, and
-                                // every caller already reads it as "nothing was written".
-                                return bsl_search::FenceOutcome::Released;
-                            }
-                        }
-                        RetryDecision::Stop(_) => {
-                            return bsl_search::FenceOutcome::Applied(Err(
-                                bsl_search::SearchError::Index(
-                                    "workspace lease startup retry budget exhausted".to_owned(),
-                                ),
-                            ));
-                        }
-                    }
-                }
-                outcome => return outcome,
-            }
-        }
     }
 
     /// Phase A of the PostgreSQL overlay, run while the engine is still unpublished: plan the
@@ -2476,7 +2480,7 @@ impl SharedState {
         now: impl FnMut() -> std::time::Instant,
         sleep: impl FnMut(std::time::Duration) -> bool,
     ) -> Result<Option<()>, bsl_search::SearchError> {
-        let outcome = Self::startup_retry(
+        let outcome = super::retry_window::startup_retry(
             || match shared.acquire_for_owner(owners) {
                 Ok(mut guard) => publish(&mut guard),
                 // Leaving is not failing. `Released` is what every caller already reads as
@@ -2811,7 +2815,15 @@ impl SharedState {
         if lease.coordination_failed() {
             tracing::warn!("workspace cache lease unavailable; workspace search stays offline");
             return Err(bsl_search::SearchError::Index(
-                "workspace cache lease unavailable".to_owned(),
+                super::missing_index::WORKSPACE_CACHE_UNAVAILABLE.to_owned(),
+            ));
+        }
+        if lease.foreign_workspace().is_some() {
+            tracing::warn!(
+                "workspace cache belongs to another workspace; workspace search stays offline"
+            );
+            return Err(bsl_search::SearchError::Index(
+                super::missing_index::WORKSPACE_CACHE_FOREIGN.to_owned(),
             ));
         }
         let cache = if let Some(cache) = graph.cache().cloned() {
@@ -3067,7 +3079,7 @@ impl SharedState {
         // same parse pass, so this run only has to fill embeddings — no second parse,
         // no graph round-trip. On a warm cache, a missing embedder, or any failure it
         // returns `Standalone` and we fall through to the standalone indexer below.
-        if let crate::graph::FusedStartup::Fused =
+        if let crate::graph::FusedStartup::Fused(unread_keys) =
             graph.start_workspace_graph(&mut engine, &source_path)
         {
             // FTS chunks and graph context are written; embeddings are still NULL. Hand
@@ -3085,7 +3097,8 @@ impl SharedState {
             else {
                 return Ok(None);
             };
-            let overlay_init = if reconciled { OverlayInit::Clean } else { OverlayInit::Prime };
+            let overlay_init =
+                if reconciled { OverlayInit::Clean(unread_keys) } else { OverlayInit::Prime };
             if !graph.validate_workspace_scope() {
                 return Err(bsl_search::SearchError::Index(
                     "workspace cache scope changed before search publication".to_owned(),
@@ -3150,13 +3163,17 @@ impl SharedState {
             // synchronous `index_directory`. The graph context set above is persisted with
             // the chunks, so the deferred vectors are graph-enriched just as
             // `index_directory` would have produced.
-            match engine.index_directory_deferred_fenced(&source_path, |apply| {
+            let unread_keys = match engine.index_directory_deferred_fenced(&source_path, |apply| {
                 Self::startup_apply_checkpointed(lease, stop, apply)
             }) {
-                Ok(bsl_search::FenceOutcome::Applied(indexed)) => {
-                    if indexed > 0 {
-                        tracing::info!(indexed, "FTS + graph context written; embedding deferred");
+                Ok(bsl_search::FenceOutcome::Applied(ingest)) => {
+                    if ingest.indexed > 0 {
+                        tracing::info!(
+                            indexed = ingest.indexed,
+                            "FTS + graph context written; embedding deferred"
+                        );
                     }
+                    ingest.unread_keys
                 }
                 Ok(bsl_search::FenceOutcome::Superseded | bsl_search::FenceOutcome::Released) => {
                     return Ok(None);
@@ -3165,7 +3182,7 @@ impl SharedState {
                     unreachable!("startup_apply retries transient refusals")
                 }
                 Err(error) => return Err(error),
-            }
+            };
 
             // Schedule the background pass only when chunks actually lack vectors. A warm
             // restart has none pending, so it stays `Ready` with no transient downgrade.
@@ -3192,7 +3209,8 @@ impl SharedState {
             else {
                 return Ok(None);
             };
-            let overlay_init = if reconciled { OverlayInit::Clean } else { OverlayInit::Prime };
+            let overlay_init =
+                if reconciled { OverlayInit::Clean(unread_keys) } else { OverlayInit::Prime };
             if !graph.validate_workspace_scope() {
                 return Err(bsl_search::SearchError::Index(
                     "workspace cache scope changed before search publication".to_owned(),
@@ -3216,11 +3234,12 @@ impl SharedState {
         // rows); only the cold, freshly-ingested-and-reconciled sub-branch may then assert Clean.
         let overlay_init = if engine.chunk_count().unwrap_or(0) == 0 {
             tracing::info!(?source_path, "building FTS index from source files");
-            match engine.index_directory_fts_fenced(&source_path, |apply| {
+            let unread_keys = match engine.index_directory_fts_fenced(&source_path, |apply| {
                 Self::startup_apply_checkpointed(lease, stop, apply)
             }) {
-                Ok(bsl_search::FenceOutcome::Applied(indexed)) => {
-                    tracing::info!(indexed, "FTS index built")
+                Ok(bsl_search::FenceOutcome::Applied(ingest)) => {
+                    tracing::info!(indexed = ingest.indexed, "FTS index built");
+                    ingest.unread_keys
                 }
                 Ok(bsl_search::FenceOutcome::Superseded | bsl_search::FenceOutcome::Released) => {
                     return Ok(None);
@@ -3229,14 +3248,14 @@ impl SharedState {
                     unreachable!("startup_apply retries transient refusals")
                 }
                 Err(error) => return Err(error),
-            }
+            };
             let Some(reconciled) =
                 Self::reconcile_boot_store_with_disk_fenced(&mut engine, lease, stop)
             else {
                 return Ok(None);
             };
             if reconciled {
-                OverlayInit::Clean
+                OverlayInit::Clean(unread_keys)
             } else {
                 OverlayInit::Prime
             }
@@ -4275,7 +4294,7 @@ mod tests {
     #[test]
     fn a_startup_retry_leaves_when_the_daemon_stops() {
         let attempts = std::cell::Cell::new(0_u16);
-        let outcome = SharedState::startup_retry(
+        let outcome = super::super::retry_window::startup_retry(
             || {
                 attempts.set(attempts.get() + 1);
                 bsl_search::FenceOutcome::<Result<(), bsl_search::SearchError>>::TransientRefusal
@@ -4297,7 +4316,7 @@ mod tests {
         let started = std::time::Instant::now();
         let clock = std::cell::Cell::new(started);
         let attempts = std::cell::Cell::new(0_u16);
-        let outcome = SharedState::startup_retry(
+        let outcome = super::super::retry_window::startup_retry(
             || {
                 attempts.set(attempts.get() + 1);
                 bsl_search::FenceOutcome::<Result<(), bsl_search::SearchError>>::TransientRefusal
@@ -4455,7 +4474,9 @@ mod tests {
         fs::write(&source, "Процедура Измененная()\nКонецПроцедуры").unwrap();
         drop(held);
         let (result, engine) = worker.join().unwrap();
-        assert_eq!(result.unwrap(), bsl_search::FenceOutcome::Applied(1));
+        assert!(
+            matches!(result.unwrap(), bsl_search::FenceOutcome::Applied(ingest) if ingest.indexed == 1)
+        );
         assert_eq!(engine.text_search("Первичная", 10, Some("code")).unwrap().len(), 1);
         assert!(engine.text_search("Измененная", 10, Some("code")).unwrap().is_empty());
 
@@ -5078,6 +5099,7 @@ mod tests {
         SharedState::spawn_workspace_search_init(
             crate::state::shared_engine(None),
             Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            Arc::new(std::sync::OnceLock::new()),
             IndexProgress::new(),
             Arc::new(Mutex::new(SemanticRuntimeStatus::Disabled)),
             Arc::new(Mutex::new(crate::state::OverlayWarmupState::Pending)),
@@ -5158,6 +5180,7 @@ mod tests {
         SharedState::spawn_workspace_search_init(
             engine,
             Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            Arc::new(std::sync::OnceLock::new()),
             IndexProgress::new(),
             Arc::new(Mutex::new(SemanticRuntimeStatus::Disabled)),
             Arc::new(Mutex::new(crate::state::OverlayWarmupState::Pending)),
@@ -6720,7 +6743,10 @@ mod tests {
             &crate::graph::GraphState::disabled(),
         )
         .expect("cold FTS-only init produces an engine");
-        assert!(matches!(cold.overlay_init, OverlayInit::Clean), "cold boot reconciles the store");
+        assert!(
+            matches!(cold.overlay_init, OverlayInit::Clean(_)),
+            "cold boot reconciles the store"
+        );
         assert!(cold.engine.chunk_count().unwrap() > 0, "the store now holds the v1 baseline");
         drop(cold);
 
@@ -7353,7 +7379,7 @@ mod tests {
         )
         .expect("cold deferred init produces an engine");
         assert!(cold.engine.has_semantic(), "a configured embedder selects the semantic branch");
-        assert!(matches!(cold.overlay_init, OverlayInit::Clean), "the deferred branch is Clean");
+        assert!(matches!(cold.overlay_init, OverlayInit::Clean(_)), "the deferred branch is Clean");
         assert_eq!(cold.engine.file_count().unwrap(), 2, "both modules are indexed");
         drop(cold);
 
@@ -7372,7 +7398,7 @@ mod tests {
         )
         .expect("warm deferred init produces an engine");
         assert!(
-            matches!(warm.overlay_init, OverlayInit::Clean),
+            matches!(warm.overlay_init, OverlayInit::Clean(_)),
             "a reconciled deferred boot stays Clean",
         );
         assert_eq!(
@@ -7396,6 +7422,29 @@ mod tests {
             !files.iter().any(|p| p.contains("Улетевший")),
             "the deleted module is gone from the store: {files:?}",
         );
+        drop(warm);
+
+        // An already-indexed module rewritten in windows-1251 while down must still be recorded
+        // as unread on the next warm deferred boot, even though its previous row remains stored.
+        fs::write(
+            workspace.join("CommonModules").join("Постоянный").join("Ext").join("Module.bsl"),
+            b"\xd4\xf3\xed\xea\xf6\xe8\xff",
+        )
+        .unwrap();
+        let warm_unread = SharedState::init_workspace_search_engine_unmanaged(
+            &workspace,
+            None,
+            crate::state::WorkspaceSearchMode::SqliteLocal,
+            None,
+            &crate::graph::GraphState::disabled(),
+        )
+        .expect("warm deferred init with unreadable existing module");
+        let OverlayInit::Clean(unread) = warm_unread.overlay_init else {
+            panic!("reconciled warm deferred boot stays Clean");
+        };
+        assert_eq!(unread.len(), 1, "unreadable existing module is captured: {unread:?}");
+        warm_unread.engine.initialize_workspace_overlay_clean_with_unread(unread).unwrap();
+        assert_eq!(warm_unread.engine.workspace_overlay_debt().unwrap().unread, 1);
     }
 
     #[test]
