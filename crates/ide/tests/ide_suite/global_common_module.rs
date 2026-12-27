@@ -283,37 +283,55 @@ fn dead_client_branch_in_server_module_does_not_resolve_private_self_qualified_c
 }
 
 #[test]
-fn mobile_branch_local_var_shadows_common_module_call_in_fast_path() {
-    let form_src = "\
-&НаКлиенте
-Процедура П()
-    #Если МобильноеПриложениеКлиент Тогда
-        Перем ПервыйОбщийМодуль;
-    #КонецЕсли
-    ПервыйОбщийМодуль.ОбычныйЭкспорт();
+fn dead_non_client_and_mobile_server_branches_in_client_module_do_not_resolve_private_self_call() {
+    let live_src = "\
+Процедура Внутренний()
+КонецПроцедуры
+
+Процедура Тест()
+    КлиентскийОбщийМодуль.Внутренний();
 КонецПроцедуры
 ";
-    let mut db = build_db(form_src);
+    let mut db = build_db(live_src);
     let id = FileId::from_raw(CALLER_ID);
-    let pos = form_src.rfind("ОбычныйЭкспорт").unwrap() as u32;
+    let pos = live_src.rfind("Внутренний").unwrap() as u32;
     assert!(
-        hir::Semantics::new(&db).symbol_at(id, pos.into()).is_none(),
-        "local var declared in #Если МобильноеПриложениеКлиент must shadow common module in client method"
+        hir::Semantics::new(&db).symbol_at(id, pos.into()).is_some(),
+        "positive control: live private self-qualified call resolves"
     );
 
-    let server_form_src = "\
-&НаСервере
-Процедура П()
-    #Если МобильноеПриложениеСервер Тогда
-        Перем ПервыйОбщийМодуль;
+    let dead_not_client = "\
+Процедура Внутренний()
+КонецПроцедуры
+
+Процедура Тест()
+    #Если НЕ Клиент Тогда
+        КлиентскийОбщийМодуль.Внутренний();
     #КонецЕсли
-    ПервыйОбщийМодуль.ОбычныйЭкспорт();
 КонецПроцедуры
 ";
-    db.set_file_text(id, server_form_src);
-    let pos = server_form_src.rfind("ОбычныйЭкспорт").unwrap() as u32;
+    db.set_file_text(id, dead_not_client);
+    let pos = dead_not_client.rfind("Внутренний").unwrap() as u32;
     assert!(
         hir::Semantics::new(&db).symbol_at(id, pos.into()).is_none(),
-        "local var declared in #Если МобильноеПриложениеСервер must shadow common module in server method"
+        "private self-qualified call under #Если НЕ Клиент in a client common module must not resolve"
+    );
+
+    let dead_mobile_server = "\
+Процедура Внутренний()
+КонецПроцедуры
+
+&НаКлиенте
+Процедура Тест()
+    #Если МобильноеПриложениеСервер Тогда
+        КлиентскийОбщийМодуль.Внутренний();
+    #КонецЕсли
+КонецПроцедуры
+";
+    db.set_file_text(id, dead_mobile_server);
+    let pos = dead_mobile_server.rfind("Внутренний").unwrap() as u32;
+    assert!(
+        hir::Semantics::new(&db).symbol_at(id, pos.into()).is_none(),
+        "private self-qualified call under #Если МобильноеПриложениеСервер in a client method must not resolve"
     );
 }

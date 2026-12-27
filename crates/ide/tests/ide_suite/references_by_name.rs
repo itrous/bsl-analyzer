@@ -615,6 +615,95 @@ fn local_variable_holding_common_module_still_narrows_across_branches() {
     );
 }
 
+#[test]
+fn mobile_branch_local_var_shadows_common_module_in_fast_path() {
+    let (db_live, _) = db_with(&[
+        ("/ws/src/cf/CommonModules/Продажи/Ext/Module.bsl", SALES),
+        (
+            "/ws/src/cf/CommonModules/Клиент/Ext/Module.bsl",
+            "Процедура П()\n\
+             \tПродажи.Расчёт();\n\
+             КонецПроцедуры\n",
+        ),
+    ]);
+    assert_eq!(
+        by_name(&db_live, "Продажи.Расчёт").hits.len(),
+        2,
+        "positive control: unshadowed call resolves to common module"
+    );
+
+    let (db_mobile_client, _) = db_with(&[
+        ("/ws/src/cf/CommonModules/Продажи/Ext/Module.bsl", SALES),
+        (
+            "/ws/src/cf/CommonModules/Клиент/Ext/Module.bsl",
+            "Процедура П()\n\
+             \t#Если МобильноеПриложениеКлиент Тогда\n\
+             \t\tПерем Продажи;\n\
+             \t#КонецЕсли\n\
+             \tПродажи.Расчёт();\n\
+             КонецПроцедуры\n",
+        ),
+    ]);
+    assert_eq!(
+        by_name(&db_mobile_client, "Продажи.Расчёт").hits.len(),
+        1,
+        "local var under #Если МобильноеПриложениеКлиент must shadow common module"
+    );
+
+    let (db_mixed_outer, _) = db_with(&[
+        ("/ws/src/cf/CommonModules/Продажи/Ext/Module.bsl", SALES),
+        (
+            "/ws/src/cf/CommonModules/Клиент/Ext/Module.bsl",
+            "#Если ТонкийКлиент ИЛИ МобильноеПриложениеСервер Тогда\n\
+             Процедура П()\n\
+             \t#Если МобильноеПриложениеСервер Тогда\n\
+             \t\tПерем Продажи;\n\
+             \t#КонецЕсли\n\
+             \tПродажи.Расчёт();\n\
+             КонецПроцедуры\n\
+             #КонецЕсли\n",
+        ),
+    ]);
+    assert_eq!(
+        by_name(&db_mixed_outer, "Продажи.Расчёт").hits.len(),
+        1,
+        "local var under #Если МобильноеПриложениеСервер inside mixed outer #Если must shadow common module"
+    );
+
+    // Even in an annotated form method (`possible_env = Some`), a mobile-guarded local var
+    // forces the fast path to bail out to full type inference instead of shortcutting.
+    let (db_form_mobile, form_files) = db_into(
+        RootDatabaseImpl::new_with_salsa_events(),
+        &[
+            ("/ws/src/cf/CommonModules/Продажи/Ext/Module.bsl", SALES),
+            (
+                "/ws/src/cf/Forms/Форма/Ext/Form/Module.bsl",
+                "&НаКлиенте\n\
+                 Процедура П()\n\
+                 \t#Если МобильноеПриложениеКлиент Тогда\n\
+                 \t\tПерем Продажи;\n\
+                 \t#КонецЕсли\n\
+                 \tПродажи.Расчёт();\n\
+                 КонецПроцедуры\n",
+            ),
+        ],
+    );
+    assert!(db_form_mobile.salsa_events_reset());
+    let _ = find_references_by_name(
+        &db_form_mobile,
+        &ReferencesRequest {
+            area: ReferenceArea { files: Some([form_files[1]].into_iter().collect()) },
+            ..request(ReferenceAnchor::Name("Продажи.Расчёт".into()))
+        },
+        &[],
+    );
+    let (inferred, _) = db_form_mobile.salsa_family_churn("infer_method_query").unwrap();
+    assert!(
+        inferred > 0,
+        "mobile-guarded local var in an annotated form method must bypass fast path and defer to infer_method_query"
+    );
+}
+
 /// A reference standing in a module's own code, outside every method, is found as one
 /// standing in a method body is: the module code is the first body a token resolves in,
 /// so an answer that read only method bodies would lose exactly these.

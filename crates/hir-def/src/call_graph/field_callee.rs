@@ -53,10 +53,10 @@ pub fn shadowed_field_bases(
     item_tree: &ItemTree,
     owner: Option<MethodKey>,
     module_metadata: Option<&crate::ModuleMetadata>,
-    owner_modes: Option<(crate::execution_env::EnvFlags, crate::execution_env::EnvFlags)>,
+    owner_modes: Option<(crate::execution_env::EnvFlags, crate::execution_env::EnvFlags, bool)>,
 ) -> FxHashSet<ExprId> {
     use cfg_types::IdConversion;
-    let mut method_env = match owner {
+    let method_env = match owner {
         Some(local_id) => item_tree
             .method(local_id)
             .map(|m| {
@@ -66,25 +66,6 @@ pub fn shadowed_field_bases(
             .unwrap_or_else(crate::common_module_ref::EnvScope::all),
         None => crate::common_module_ref::EnvScope::all(),
     };
-    if let Some((st, sf)) = owner_modes {
-        let mut mobile = 0u8;
-        for (bit, sym) in crate::common_module_ref::MOBILE_RUNTIMES {
-            let keep = match sym {
-                crate::preproc_condition::PreprocSymbol::MobileAppClient => !sf.is_empty(),
-                crate::preproc_condition::PreprocSymbol::MobileAppServer
-                | crate::preproc_condition::PreprocSymbol::MobileStandaloneServer => !st.is_empty(),
-                _ => false,
-            };
-            if keep {
-                mobile |= bit;
-            }
-        }
-        method_env = method_env.intersect(crate::common_module_ref::EnvScope {
-            server_true: st,
-            server_false: sf,
-            mobile,
-        });
-    }
     let mut reads = Vec::new();
     for (_, expr) in body.exprs_iter() {
         let Expr::Field { base, .. } = expr else { continue };
@@ -122,15 +103,41 @@ pub fn shadowed_field_bases(
         body,
         method_env,
         member_scopes,
-        reads.into_iter(),
+        reads.iter().copied(),
     );
-    states
+    let mut shadowed: FxHashSet<ExprId> = states
         .into_iter()
         .filter_map(|(expr, state)| {
             (!matches!(state, crate::common_module_ref::GlobalReadState::LiveUnshadowed))
                 .then_some(expr)
         })
-        .collect()
+        .collect();
+    if let Some((st, sf, allow_mobile)) = owner_modes {
+        let all_mobile = crate::common_module_ref::EnvScope::all().mobile;
+        let restricted = method_env.intersect(crate::common_module_ref::EnvScope {
+            server_true: st,
+            server_false: sf,
+            mobile: if allow_mobile { all_mobile } else { 0 },
+        });
+        if restricted.is_dead() {
+            shadowed.extend(reads.iter().map(|(expr, _)| *expr));
+        } else if restricted != method_env
+            && body.stmts_iter().any(|(_, s)| matches!(s, Stmt::PreprocIf { .. }))
+        {
+            let restricted_states = crate::common_module_ref::classify_global_reads(
+                body,
+                restricted,
+                member_scopes,
+                reads.into_iter(),
+            );
+            for (expr, state) in restricted_states {
+                if !matches!(state, crate::common_module_ref::GlobalReadState::LiveUnshadowed) {
+                    shadowed.insert(expr);
+                }
+            }
+        }
+    }
+    shadowed
 }
 
 pub(super) struct FieldCallCtx<'a> {
