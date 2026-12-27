@@ -10,7 +10,7 @@ use crate::{McpServer, ToolRouter};
 
 pub(crate) fn version(tool: &str) -> Option<&'static str> {
     match tool {
-        "search" => Some("11"),
+        "search" => Some("12"),
         "graph" => Some("38"),
         "symbol_info" => Some("2"),
         "references" => Some("3"),
@@ -55,7 +55,7 @@ pub(crate) fn configure(router: &mut ToolRouter<McpServer>) {
                     .as_array_mut()
                     .expect("search hit envelope")
                     .extend([json!("coverage"), json!("worktree_vectors")]);
-                defs["SearchCodeSchemaVersion"]["enum"] = json!(["10"]);
+                defs["SearchCodeSchemaVersion"]["enum"] = json!(["11"]);
                 defs["StatusSchemaVersion"]["enum"] = json!(["5"]);
             }
             "graph" => {
@@ -92,7 +92,7 @@ pub(crate) fn configure(router: &mut ToolRouter<McpServer>) {
 pub(crate) fn stamp(tool: &str, result: &mut CallToolResult) {
     let Some(body) = result.structured_content.as_mut() else { return };
     let schema = match tool {
-        "search" if body["action"] == "search_code" => "10",
+        "search" if body["action"] == "search_code" => "11",
         "search" if body["action"] == "status" => "5",
         "graph" if body.get("schema_version").is_some() => "38",
         "symbol_info" => "2",
@@ -150,7 +150,7 @@ mod tests {
                 "graph" => json!({"result":{"candidates":[{"origin":"shared"}]},
                     "coverage":{"kind":"graph","status":"partial","reason":"limited"}}),
                 "search" => json!({
-                    "action":"search_code","schema_version":"10",
+                    "action":"search_code","schema_version":"11",
                     "indexing":Indexing::single(Target::new(Kind::Lexical,State::Ready,None)),
                     "hits":[{"symbol":"A","origin":"session"}],"shown":1,"total":1,
                     "coverage":{"kind":"hybrid","status":"partial","reason":"no_provider"},
