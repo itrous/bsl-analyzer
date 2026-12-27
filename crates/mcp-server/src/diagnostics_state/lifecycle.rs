@@ -206,6 +206,9 @@ impl DiagnosticsState {
         let files = built.resident.file_count();
         let project = Arc::new(built.resident.project().clone());
         inner.generation = built.resident.db.publish_full_rebuild_from(inner.generation);
+        if let Some((frozen_generation, _)) = &mut inner.invalid_configuration {
+            *frozen_generation = inner.generation;
+        }
         *lock_recover(&self.validated_project) = Some(project);
         inner.resident = Some(built.resident);
         inner.stats = built.stats;
@@ -974,7 +977,7 @@ impl DiagnosticsState {
         }
 
         let mut inner = lock_inner(&self.inner);
-        if !matches!(inner.status, DiagnosticsStatus::Ready { .. }) || inner.resident.is_none() {
+        if matches!(inner.status, DiagnosticsStatus::Disabled) {
             return false;
         }
         if inner.invalid_configuration.is_none() {
@@ -1257,6 +1260,9 @@ impl DiagnosticsState {
         self.workspace_root.as_ref()?;
         let attempt = {
             let mut inner = lock_inner(&self.inner);
+            if inner.invalid_configuration.is_some() {
+                return None;
+            }
             match inner.status {
                 DiagnosticsStatus::Idle => {}
                 DiagnosticsStatus::Failed(_) => {
@@ -2829,6 +2835,84 @@ mod tests {
             "a vanished extension invalidates the project while bsl-analyzer.toml stays as it was"
         );
         assert!(state.had_invalid_configuration());
+    }
+
+    #[test]
+    fn freeze_invalid_project_holds_last_good_while_idle_or_loading_until_repaired() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        sample_workspace(root);
+        let invalid_config = root.join("bsl-analyzer.toml");
+
+        // 1. Idle state (before initial `run_load` starts): invalid config freezes last-good
+        //    so `OwnerStop::stop_for_scope_change` closes MCP without retiring the shared backend.
+        let idle_state =
+            DiagnosticsState::for_workspace(root.to_path_buf()).with_last_good_on_invalid(true);
+        let owners = crate::state::OwnerStop::default();
+        let transport = tokio_util::sync::CancellationToken::new();
+        owners.set_scope_transport_stop(transport.clone());
+        {
+            let diag = idle_state.clone();
+            owners.set_invalid_project_handler(move || {
+                (diag.freeze_invalid_project(), diag.had_invalid_configuration())
+            });
+        }
+
+        std::fs::write(&invalid_config, "invalid {{{{ toml").unwrap();
+        owners.stop_for_scope_change();
+        assert!(transport.is_cancelled(), "MCP transport closes on invalid config");
+        assert!(
+            !owners.backend_retired().is_cancelled() && !owners.is_stopped(),
+            "shared backend must hold last-good while Idle instead of dying on invalid config"
+        );
+        assert!(owners.holds_invalid_configuration());
+        assert!(
+            idle_state.ensure_loading().is_none(),
+            "frozen Idle state must not spawn a doomed load on the invalid config"
+        );
+
+        // Once repaired, scope check sees valid config + held invalid flag -> retires cleanly.
+        std::fs::remove_file(&invalid_config).unwrap();
+        owners.stop_for_scope_change();
+        assert!(owners.backend_retired().is_cancelled());
+        assert!(owners.is_stopped());
+
+        // 2. Loading state (parked at `BuildGate`, not `Ready` yet): invalid config still holds
+        //    last-good and once the in-flight valid build finishes, its generation stays frozen.
+        let loading_state =
+            DiagnosticsState::for_workspace(root.to_path_buf()).with_last_good_on_invalid(true);
+        let gate = loading_state.arm_build_gate_for_test();
+        let loader = loading_state.ensure_loading().expect("loader starts");
+        gate.wait_until_held(1, "loader reaches build gate");
+        assert!(matches!(loading_state.status(), DiagnosticsStatus::Loading));
+
+        let owners2 = crate::state::OwnerStop::default();
+        let transport2 = tokio_util::sync::CancellationToken::new();
+        owners2.set_scope_transport_stop(transport2.clone());
+        {
+            let diag = loading_state.clone();
+            owners2.set_invalid_project_handler(move || {
+                (diag.freeze_invalid_project(), diag.had_invalid_configuration())
+            });
+        }
+        std::fs::write(&invalid_config, "invalid {{{{ toml").unwrap();
+        owners2.stop_for_scope_change();
+        assert!(transport2.is_cancelled());
+        assert!(
+            !owners2.backend_retired().is_cancelled() && !owners2.is_stopped(),
+            "shared backend must hold last-good while Loading instead of dying on invalid config"
+        );
+        assert!(owners2.holds_invalid_configuration());
+
+        gate.release();
+        loader.join().unwrap();
+        assert!(matches!(loading_state.status(), DiagnosticsStatus::Ready { .. }));
+        let gen = loading_state.workspace_generation().unwrap();
+        assert_eq!(
+            loading_state.invalid_configuration().map(|(g, _)| g),
+            Some(gen),
+            "published last-good resident stays frozen at its published generation"
+        );
     }
 
     /// The sweeper parks between ticks, and the shutdown wakes it out of that park rather
