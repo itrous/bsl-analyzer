@@ -102,39 +102,9 @@ pub fn handle_goto_definition(
                 ?nav_target.range,
                 "goto_definition: found target"
             );
-            let same_source =
-                nav_target.file_id == file_id && text == ctx.analysis.file_text(nav_target.file_id);
-            let target_url =
-                if same_source { uri.clone() } else { ctx.url_for_file_id(nav_target.file_id)? };
-
-            let (target_text, target_is_open): (String, bool) = if same_source {
-                (text.to_string(), true)
-            } else if let Some(doc) = ctx.mem_docs.get(&target_url) {
-                (doc.text().to_string(), true)
-            } else {
-                (ctx.analysis.file_text(nav_target.file_id), false)
-            };
-
-            let target_line_index = LineIndex::new(&target_text);
-
-            let target_range = if target_is_open {
-                crate::lsp::range_with_encoding(
-                    &target_line_index,
-                    &target_text,
-                    nav_target.range,
-                    ctx.position_encoding,
-                )
-            } else {
-                crate::lsp::disk_range_with_encoding(
-                    &target_line_index,
-                    &target_text,
-                    nav_target.range,
-                    ctx.position_encoding,
-                )
-            }
-            .ok_or_else(|| anyhow::anyhow!("Failed to convert range"))?;
-
-            let location = Location { uri: target_url, range: target_range };
+            let mut converter = ReferenceLocationConverter::new(ctx, file_id, uri, text, true);
+            let location = converter
+                .convert(IdeLocation { file_id: nav_target.file_id, range: nav_target.range })?;
 
             Ok(Some(GotoDefinitionResponse::Scalar(location)))
         }
@@ -186,36 +156,11 @@ pub fn handle_type_definition(
         return Ok(None);
     };
 
-    let same_source =
-        nav_target.file_id == file_id && text == ctx.analysis.file_text(nav_target.file_id);
-    let target_url =
-        if same_source { uri.clone() } else { ctx.url_for_file_id(nav_target.file_id)? };
-    let (target_text, target_is_open): (String, bool) = if same_source {
-        (text.to_string(), true)
-    } else if let Some(doc) = ctx.mem_docs.get(&target_url) {
-        (doc.text().to_string(), true)
-    } else {
-        (ctx.analysis.file_text(nav_target.file_id), false)
-    };
-    let target_line_index = LineIndex::new(&target_text);
-    let target_range = if target_is_open {
-        crate::lsp::range_with_encoding(
-            &target_line_index,
-            &target_text,
-            nav_target.range,
-            ctx.position_encoding,
-        )
-    } else {
-        crate::lsp::disk_range_with_encoding(
-            &target_line_index,
-            &target_text,
-            nav_target.range,
-            ctx.position_encoding,
-        )
-    }
-    .ok_or_else(|| anyhow::anyhow!("Failed to convert range"))?;
+    let mut converter = ReferenceLocationConverter::new(ctx, file_id, uri, text, true);
+    let location =
+        converter.convert(IdeLocation { file_id: nav_target.file_id, range: nav_target.range })?;
 
-    Ok(Some(GotoDefinitionResponse::Scalar(Location { uri: target_url, range: target_range })))
+    Ok(Some(GotoDefinitionResponse::Scalar(location)))
 }
 
 pub fn handle_find_references(
@@ -283,6 +228,7 @@ pub fn handle_find_references(
         return Ok(None);
     }
 
+    let source_matches_analysis = ctx.analysis.file_text_arc(file_id).as_ref() == text;
     let mut converter = ReferenceLocationConverter::new(ctx, file_id, uri, text, true);
     let lsp_locations: Vec<Location> = locations
         .into_iter()
@@ -290,7 +236,7 @@ pub fn handle_find_references(
             // Precomputed `result.resolved` coordinates omit a leading disk BOM; the
             // source document and any open client buffer go through `converter` so a
             // client-sent BOM stays counted.
-            if loc.file_id != file_id || text != ctx.analysis.file_text(file_id) {
+            if loc.file_id != file_id || !source_matches_analysis {
                 let loc_uri = ctx.url_for_file_id(loc.file_id)?;
                 if ctx.mem_docs.get(&loc_uri).is_none() {
                     if let Some(coordinates) = result.resolved.get(&(loc.file_id, loc.range)) {
@@ -419,13 +365,12 @@ pub fn handle_rename(
     };
 
     let mut converter = ReferenceLocationConverter::new(ctx, file_id, uri.clone(), text, true);
-    let mut grouped: FxHashMap<lsp_types::Url, Vec<TextEdit>> = FxHashMap::default();
+    let mut grouped: FxHashMap<lsp_types::Url, (bool, Vec<TextEdit>)> = FxHashMap::default();
     for location in locations {
+        let is_open = converter.target_file(location.file_id)?.is_open;
         let lsp_location = converter.convert(location)?;
-        grouped
-            .entry(lsp_location.uri)
-            .or_default()
-            .push(TextEdit { range: lsp_location.range, new_text: new_name.clone() });
+        let entry = grouped.entry(lsp_location.uri).or_insert_with(|| (is_open, Vec::new()));
+        entry.1.push(TextEdit { range: lsp_location.range, new_text: new_name.clone() });
     }
 
     if ctx.analysis.database().disk_file_opener().is_some()
@@ -436,12 +381,13 @@ pub fn handle_rename(
     }
     let edit = if ctx.supports_workspace_edit_document_changes {
         // Versioned edits let the client discard a rename computed against a buffer it
-        // has since changed. An unopened file carries `None` — its on-disk content is
-        // authoritative, so there is no editor version to match.
+        // has since changed. An unopened file (or a fallback whose URI does not match
+        // an open buffer with the analyzed text) carries `None`.
         let document_changes = grouped
             .into_iter()
-            .map(|(uri, edits)| {
-                let version = ctx.mem_docs.get(&uri).map(|doc| doc.version());
+            .map(|(uri, (is_open, edits))| {
+                let version =
+                    is_open.then(|| ctx.mem_docs.get(&uri).map(|doc| doc.version())).flatten();
                 TextDocumentEdit {
                     text_document: OptionalVersionedTextDocumentIdentifier { uri, version },
                     edits: edits.into_iter().map(OneOf::Left).collect(),
@@ -455,7 +401,7 @@ pub fn handle_rename(
         }
     } else {
         WorkspaceEdit {
-            changes: Some(grouped.into_iter().collect()),
+            changes: Some(grouped.into_iter().map(|(uri, (_, edits))| (uri, edits)).collect()),
             document_changes: None,
             change_annotations: None,
         }
@@ -561,7 +507,7 @@ pub fn handle_call_hierarchy_incoming(
 ) -> Result<Option<Vec<CallHierarchyIncomingCall>>> {
     let item = params.item;
     let file_id = ctx.file_id_for_url(&item.uri)?;
-    let (text, offset, is_open) = call_hierarchy_anchor(ctx, &item, file_id)?;
+    let (anchor_uri, text, offset, is_open) = call_hierarchy_anchor(ctx, &item, file_id)?;
 
     let db = ctx.analysis.database();
     let source_root = db.file_source_root_input(file_id).source_root_id(db);
@@ -739,8 +685,7 @@ pub fn handle_call_hierarchy_incoming(
         caller_count = calls.len(),
         "call hierarchy incoming served from compact index"
     );
-    let mut converter =
-        ReferenceLocationConverter::new(ctx, file_id, item.uri.clone(), &text, is_open);
+    let mut converter = ReferenceLocationConverter::new(ctx, file_id, anchor_uri, &text, is_open);
     let mut result = Vec::with_capacity(calls.len());
     for call in calls {
         // Incoming call sites live in the caller's own file.
@@ -761,7 +706,7 @@ pub fn handle_call_hierarchy_outgoing(
 
     let item = params.item;
     let file_id = ctx.file_id_for_url(&item.uri)?;
-    let (text, offset, is_open) = call_hierarchy_anchor(ctx, &item, file_id)?;
+    let (anchor_uri, text, offset, is_open) = call_hierarchy_anchor(ctx, &item, file_id)?;
 
     // `None` from the analysis means the anchor module's semantic notify projection
     // stopped at its work budget: the answer is withheld rather than served as
@@ -778,8 +723,7 @@ pub fn handle_call_hierarchy_outgoing(
         return Ok(None);
     }
 
-    let mut converter =
-        ReferenceLocationConverter::new(ctx, file_id, item.uri.clone(), &text, is_open);
+    let mut converter = ReferenceLocationConverter::new(ctx, file_id, anchor_uri, &text, is_open);
     let mut result = Vec::with_capacity(calls.len());
     for call in calls {
         let to = to_lsp_call_hierarchy_item(&mut converter, call.item)?;
@@ -794,13 +738,17 @@ fn call_hierarchy_anchor(
     ctx: &LatencyRequestContext,
     item: &CallHierarchyItem,
     file_id: FileId,
-) -> Result<(String, line_index::TextSize, bool)> {
-    let open_doc = ctx.mem_docs.get(&item.uri).or_else(|| {
-        ctx.url_for_file_id(file_id).ok().and_then(|open_uri| ctx.mem_docs.get(&open_uri))
-    });
-    let (text, is_open) = match open_doc {
-        Some(doc) => (doc.text().to_string(), true),
-        None => (ctx.analysis.file_text(file_id), false),
+) -> Result<(lsp_types::Url, String, line_index::TextSize, bool)> {
+    let (anchor_uri, text, is_open) = if let Some(doc) = ctx.mem_docs.get(&item.uri) {
+        (item.uri.clone(), doc.text().to_string(), true)
+    } else if let Some((open_uri, doc)) = ctx
+        .url_for_file_id(file_id)
+        .ok()
+        .and_then(|open_uri| ctx.mem_docs.get(&open_uri).map(|doc| (open_uri, doc)))
+    {
+        (open_uri, doc.text().to_string(), true)
+    } else {
+        (item.uri.clone(), ctx.analysis.file_text(file_id), false)
     };
     let line_index = LineIndex::new(&text);
     // Use the BOM convention that produced `item.selection_range` when `data` records it,
@@ -827,7 +775,7 @@ fn call_hierarchy_anchor(
             ctx.position_encoding,
         )
     }?;
-    Ok((text, offset, is_open))
+    Ok((anchor_uri, text, offset, is_open))
 }
 
 fn to_lsp_call_hierarchy_item(
@@ -2380,18 +2328,12 @@ impl<'ctx> ReferenceLocationConverter<'ctx> {
 
     fn target_file(&mut self, file_id: FileId) -> Result<&ReferenceTargetFile> {
         if !self.target_files.contains_key(&file_id) {
-            let (uri, text, is_open) = if let Some((_, source_uri, source_text, source_is_open)) =
-                self.source.as_ref().filter(|(source_id, _, source_text, _)| {
-                    *source_id == file_id && *source_text == self.ctx.analysis.file_text(file_id)
-                }) {
-                (source_uri.clone(), source_text.clone(), *source_is_open)
-            } else {
-                let uri = self.ctx.url_for_file_id(file_id)?;
-                match self.ctx.mem_docs.get(&uri) {
-                    Some(doc) => (uri, doc.text().to_string(), true),
-                    None => (uri, self.ctx.analysis.file_text(file_id), false),
-                }
-            };
+            let preferred = self
+                .source
+                .as_ref()
+                .filter(|(source_id, _, _, _)| *source_id == file_id)
+                .map(|(_, uri, text, is_open)| (uri, text.as_str(), *is_open));
+            let (uri, text, is_open) = resolve_target_buffer(self.ctx, file_id, preferred)?;
             let line_index = LineIndex::new(&text);
             self.target_files
                 .insert(file_id, ReferenceTargetFile { uri, text, line_index, is_open });
@@ -2402,6 +2344,43 @@ impl<'ctx> ReferenceLocationConverter<'ctx> {
             .get(&file_id)
             .expect("reference target file must be cached after insertion"))
     }
+}
+
+/// Resolve `(uri, text, is_open)` for projecting ranges computed against
+/// `ctx.analysis.file_text(file_id)`.
+///
+/// An open client buffer is bound only when its text equals what analysis actually parsed,
+/// so a stale URI alias never receives ranges or a document version derived from another
+/// alias's text.
+fn resolve_target_buffer(
+    ctx: &LatencyRequestContext,
+    file_id: FileId,
+    preferred: Option<(&lsp_types::Url, &str, bool)>,
+) -> Result<(lsp_types::Url, String, bool)> {
+    let analysis_text = ctx.analysis.file_text_arc(file_id);
+    let analysis_str = analysis_text.as_ref();
+    if let Some((uri, text, is_open)) = preferred {
+        if text == analysis_str {
+            return Ok((uri.clone(), text.to_string(), is_open));
+        }
+    }
+    let uri = ctx.url_for_file_id(file_id)?;
+    if let Some(doc) = ctx.mem_docs.get(&uri) {
+        if doc.text() == analysis_str {
+            return Ok((uri, doc.text().to_string(), true));
+        }
+    }
+    // When multiple open aliases diverged, find the unique open buffer whose text matches
+    // `analysis_str` rather than re-binding a rejected stale URI.
+    let mut matching_open = ctx.mem_docs.iter().filter(|(open_uri, doc)| {
+        doc.text().len() == analysis_str.len()
+            && doc.text() == analysis_str
+            && ctx.file_id_for_url(open_uri).ok() == Some(file_id)
+    });
+    if let (Some((open_uri, doc)), None) = (matching_open.next(), matching_open.next()) {
+        return Ok((open_uri.clone(), doc.text().to_string(), true));
+    }
+    Ok((uri, analysis_str.to_string(), false))
 }
 
 fn convert_document_highlight_kind(kind: IdeDocumentHighlightKind) -> LspDocumentHighlightKind {
@@ -3684,6 +3663,116 @@ mod tests {
             text_edit.range,
             lsp_types::Range::new(Position::new(0, 11), Position::new(0, 15)),
         );
+
+        // Reverse order: canonical holds stale Foo() while alias holds Food().
+        let mut state = create_test_state();
+        state.init_empty_source_root();
+        state.supports_workspace_edit_document_changes = true;
+        let canonical = crate::test_uri::file_uri("AB.bsl");
+        let alias =
+            lsp_types::Url::parse(&canonical.as_str().replace("AB.bsl", "%41B.bsl")).unwrap();
+        open_source(&mut state, &canonical, "\u{feff}Процедура Foo()\nКонецПроцедуры\n");
+        open_source(&mut state, &alias, "\u{feff}Процедура Food()\nКонецПроцедуры\n");
+
+        let ctx = latency_ctx(&state);
+        let edit = handle_rename(
+            &ctx,
+            RenameParams {
+                text_document_position: TextDocumentPositionParams {
+                    text_document: TextDocumentIdentifier { uri: canonical },
+                    position: Position::new(0, 11),
+                },
+                new_name: "Bar".to_string(),
+                work_done_progress_params: Default::default(),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let lsp_types::DocumentChanges::Edits(doc_edits) =
+            edit.document_changes.expect("versioned workspace edit")
+        else {
+            panic!("expected DocumentChanges::Edits");
+        };
+        assert_eq!(doc_edits.len(), 1);
+        assert_eq!(doc_edits[0].text_document.uri, alias);
+        assert_eq!(doc_edits[0].text_document.version, Some(1));
+        let lsp_types::OneOf::Left(text_edit) = &doc_edits[0].edits[0] else {
+            panic!("expected plain TextEdit");
+        };
+        assert_eq!(
+            text_edit.range,
+            lsp_types::Range::new(Position::new(0, 11), Position::new(0, 15)),
+        );
+    }
+
+    #[test]
+    fn call_hierarchy_reopened_under_alias_publishes_alias_uri_for_new_items() {
+        let mut state = create_test_state();
+        state.init_empty_source_root();
+        state.position_encoding = crate::lsp::PositionEncoding::Utf8;
+        let temp = stdx::test_temp::tempdir().unwrap();
+        let path = temp.path().join("BomHierarchy.bsl");
+        let source = "\u{feff}Процедура Bar() КонецПроцедуры Процедура Foo() Bar(); КонецПроцедуры Процедура Первый() Foo(); КонецПроцедуры\n";
+        std::fs::write(&path, source).unwrap();
+        let uri = lsp_types::Url::from_file_path(&path).unwrap();
+        open_source(&mut state, &uri, source);
+
+        let anchor_col = source.find("Первый").unwrap() as u32;
+        let prepared = handle_prepare_call_hierarchy(
+            &latency_ctx(&state),
+            CallHierarchyPrepareParams {
+                text_document_position_params: TextDocumentPositionParams {
+                    text_document: TextDocumentIdentifier { uri: uri.clone() },
+                    position: Position::new(0, anchor_col),
+                },
+                work_done_progress_params: Default::default(),
+            },
+        )
+        .unwrap()
+        .expect("prepared item")
+        .into_iter()
+        .next()
+        .unwrap();
+
+        state.mem_docs.remove(&uri);
+        let foo_item = handle_call_hierarchy_outgoing(
+            &latency_ctx(&state),
+            CallHierarchyOutgoingCallsParams {
+                item: prepared,
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+            },
+        )
+        .unwrap()
+        .expect("closed outgoing")
+        .into_iter()
+        .next()
+        .unwrap()
+        .to;
+        assert_eq!(foo_item.data, Some(serde_json::json!({ "bomCounted": false })));
+
+        let alias =
+            lsp_types::Url::parse(&uri.as_str().replace("BomHierarchy.bsl", "%42omHierarchy.bsl"))
+                .unwrap();
+        open_source(&mut state, &alias, source);
+        let calls = handle_call_hierarchy_outgoing(
+            &latency_ctx(&state),
+            CallHierarchyOutgoingCallsParams {
+                item: foo_item,
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+            },
+        )
+        .unwrap()
+        .expect("outgoing after reopening under alias");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].to.name, "Bar");
+        assert_eq!(calls[0].to.uri, alias);
+        assert_eq!(
+            calls[0].to.selection_range.start,
+            Position::new(0, source.find("Bar").unwrap() as u32),
+        );
+        assert_eq!(calls[0].to.data, Some(serde_json::json!({ "bomCounted": true })));
     }
 
     #[test]
