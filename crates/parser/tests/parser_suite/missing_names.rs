@@ -7,6 +7,8 @@ const PROCEDURE_NAME: &str = "ожидалось имя процедуры";
 const FUNCTION_NAME: &str = "ожидалось имя функции";
 const PARAMETERS: &str = "ожидался список параметров в скобках";
 const LOOP_VARIABLE: &str = "ожидалось имя переменной цикла";
+const TILDE: &str = "ожидался знак '~' перед именем метки";
+const LABEL: &str = "ожидалось имя метки";
 
 /// The messages of `text` with the text each of them stands in front of.
 fn reports(text: &str) -> Vec<(&'static str, &str)> {
@@ -66,6 +68,19 @@ fn a_loop_without_a_variable_is_reported() {
     }
 }
 
+#[test]
+fn a_finished_jump_without_its_label_is_reported() {
+    for (statements, expected) in [
+        ("Перейти М;", (TILDE, "М;")),
+        ("Если А Тогда Перейти М КонецЕсли;", (TILDE, "М")),
+        ("Goto M;", (TILDE, "M;")),
+        ("Перейти ~;", (LABEL, ";")),
+        ("Перейти;", (LABEL, ";")),
+    ] {
+        assert_eq!(reports(&in_procedure(statements)), [expected], "`{statements}`");
+    }
+}
+
 /// Directives between the header and the body belong to the body, and it is no
 /// reason to keep silent about the header.
 #[test]
@@ -112,6 +127,7 @@ fn a_hole_costs_only_its_own_report() {
     let text = "Процедура Первая Экспорт\n\
                 \tЕсли А Тогда\n\
                 \t\tДля Каждого Из Б Цикл\n\
+                \t\t\tПерейти М;\n\
                 \t\tКонецЦикла;\n\
                 \tКонецЕсли;\n\
                 КонецПроцедуры\n\
@@ -121,7 +137,7 @@ fn a_hole_costs_only_its_own_report() {
                 Процедура Последняя()\n\
                 КонецПроцедуры\n";
     let messages: Vec<_> = reports(text).into_iter().map(|(message, _)| message).collect();
-    assert_eq!(messages, [PARAMETERS, LOOP_VARIABLE, FUNCTION_NAME]);
+    assert_eq!(messages, [PARAMETERS, LOOP_VARIABLE, TILDE, FUNCTION_NAME]);
 
     let tree = parse(text).syntax_node();
     let kinds: Vec<_> = tree.children().map(|node| node.kind()).collect();
@@ -132,6 +148,8 @@ fn a_hole_costs_only_its_own_report() {
 #[test]
 fn many_holes_in_a_row_get_one_report_each() {
     let count = 20_000;
+    let jumps = "Перейти М;\n".repeat(count);
+    assert_eq!(reports(&in_procedure(&jumps)).len(), count);
     let methods = "Процедура ()\nКонецПроцедуры\n".repeat(count);
     assert_eq!(reports(&methods).len(), count);
 }
@@ -140,8 +158,14 @@ fn many_holes_in_a_row_get_one_report_each() {
 /// closes the method is missing there.
 #[test]
 fn an_unfinished_line_at_the_end_is_not_reported() {
-    for text in ["Процедура", "Процедура Имя", "Асинх Функция Имя"]
-    {
+    for text in [
+        "Процедура",
+        "Процедура Имя",
+        "Асинх Функция Имя",
+        "Процедура П()\n\tПерейти",
+        "Процедура П()\n\tПерейти ~",
+        "Процедура П()\n\tПерейти М",
+    ] {
         let parse = parse(text);
         let missing: Vec<_> = parse.errors().iter().map(|error| error.structured()).collect();
         assert!(matches!(missing[..], [ParseError::Expected { .. }]), "`{text}`: {missing:?}");
@@ -157,8 +181,36 @@ fn a_filled_or_deliberately_free_position_is_not_reported() {
         "Процедура Если()\nКонецПроцедуры",
         // The name of a parameter and the type after `Новый` stay free.
         "Процедура Имя(Знач)\n\tА = Новый;\nКонецПроцедуры",
+        "Процедура П()\n\tПерейти ~М;\n\t~М:\n\tА = 1;\nКонецПроцедуры",
+        "Процедура П()\n\tПерейти ~КонецЦикла;\n\t~КонецЦикла:\nКонецПроцедуры",
+        // A jump not ended yet does not claim the word of the line below.
+        "Процедура П()\n\tПока Истина Цикл\n\t\tПерейти ~\n\tКонецЦикла;\nКонецПроцедуры",
         "Процедура П()\n\tДля Каждого А Из Б Цикл\n\tКонецЦикла;\n\tДля Н = 1 По 5 Цикл\n\tКонецЦикла;\nКонецПроцедуры",
     ] {
         assert_eq!(reports(text), [], "`{text}`");
+    }
+}
+
+/// Without a label the name of the next line is read as one. What is left of its
+/// statement is broken as it was, and nothing is added about a tilde it never needed.
+#[test]
+fn the_next_statement_is_not_a_label_without_a_tilde() {
+    for statement in ["А = 1;", "А.Б();", "А[0] = 1;"] {
+        let text = in_procedure(&format!("Перейти\n\t{statement}"));
+        assert!(parse(&text).has_errors(), "`{text}`");
+        assert!(
+            parse(&text).errors().iter().all(|error| !matches!(error.structured(),
+                ParseError::Custom { message, .. } if *message == TILDE)),
+            "`{text}`"
+        );
+    }
+    // The rest of a call reads as a statement, so without the tilde nothing would be said.
+    for call in ["Найти(А).Удалить();", "Найти();"] {
+        let text = in_procedure(&format!("Перейти\n\t{call}"));
+        assert!(
+            parse(&text).errors().iter().any(|error| matches!(error.structured(),
+                ParseError::Custom { message, .. } if *message == TILDE)),
+            "`{text}`"
+        );
     }
 }
