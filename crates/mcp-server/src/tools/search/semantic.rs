@@ -72,9 +72,7 @@ pub(super) fn semantic_code_hits(
     };
     {
         let Some(engine) = guard.as_ref() else {
-            return Ok(CodeHits::Pending(
-                "Search index is being built, please try again in a moment.".to_owned(),
-            ));
+            return Ok(CodeHits::NoIndex);
         };
 
         if let Some(failure) = semantic_runtime.embedding_failure() {
@@ -277,9 +275,7 @@ pub(super) fn semantic_code_hits(
         }
     };
     let Some(engine) = guard.as_ref() else {
-        return Ok(CodeHits::Pending(
-            "Search index is being built, please try again in a moment.".to_owned(),
-        ));
+        return Ok(CodeHits::NoIndex);
     };
     if !engine.has_semantic() {
         return Ok(CodeHits::Unavailable(SemanticUnavailable::NotConfigured));

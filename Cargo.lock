@@ -2525,6 +2525,7 @@ dependencies = [
  "syntax",
  "tempfile",
  "test-fixture",
+ "test-utils",
  "text-size",
  "tracing",
  "uuid",

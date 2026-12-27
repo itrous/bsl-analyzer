@@ -1315,10 +1315,29 @@ impl SharedState {
     /// after a walk error, but a prime never ASSERTS a clean store the way `Clean` does — it only
     /// serves what it can see and hides the rest — so it is the strictly safer degraded default,
     /// matching the pre-existing behavior for a store that could not be reconciled.
+    /// Reconcile a freshly ingested boot store with disk and pick [`OverlayInit::Clean`] (with
+    /// vanished unreadable keys pruned) or downgrade to [`OverlayInit::Prime`] if the walk was
+    /// incomplete.
+    pub(super) fn reconcile_clean_boot(
+        engine: &mut SearchEngine,
+        lease: &crate::workspace_lease::WorkspaceLease,
+        stop: &super::OwnerStop,
+        mut unread_keys: Vec<bsl_search::FileKey>,
+    ) -> Option<super::types::OverlayInit> {
+        let reconciled =
+            Self::reconcile_boot_store_with_disk_fenced(engine, lease, stop, &mut unread_keys)?;
+        Some(if reconciled {
+            super::types::OverlayInit::Clean(unread_keys)
+        } else {
+            super::types::OverlayInit::Prime
+        })
+    }
+
     pub(super) fn reconcile_boot_store_with_disk_fenced(
         engine: &mut SearchEngine,
         lease: &crate::workspace_lease::WorkspaceLease,
         stop: &super::OwnerStop,
+        unread_keys: &mut Vec<bsl_search::FileKey>,
     ) -> Option<bool> {
         let Some(roots) = engine.workspace_roots() else { return Some(false) };
         let declared: Vec<PathBuf> =
@@ -1353,6 +1372,13 @@ impl SharedState {
                         removed,
                         "search boot reconciled deleted files out of the store"
                     );
+                }
+                // Drop unread keys for files that vanished between ingest and reconcile so the
+                // first answer does not report `unreadable_files` for a deleted path.
+                if !unread_keys.is_empty() {
+                    let present_keys: std::collections::HashSet<bsl_search::FileKey> =
+                        present.iter().filter_map(|p| engine.workspace_file_key(p)).collect();
+                    unread_keys.retain(|key| present_keys.contains(key));
                 }
                 Some(true)
             }
@@ -5975,13 +6001,18 @@ mod tests {
         fs::remove_dir_all(workspace.join("CommonModules").join("Улетевший")).unwrap();
         fs::remove_file(workspace.join("CommonModules").join("Улетевший.xml")).unwrap();
 
+        let mut unread = vec![engine
+            .workspace_file_key(&workspace.join("CommonModules/Улетевший/Ext/Module.bsl"))
+            .expect("deleted module key")];
         let reconciled = SharedState::reconcile_boot_store_with_disk_fenced(
             &mut engine,
             &crate::workspace_lease::WorkspaceLease::unmanaged(),
             &crate::state::OwnerStop::default(),
+            &mut unread,
         )
         .expect("the unmanaged reconcile fence cannot refuse");
         assert!(reconciled, "a clean walk proves the store reconciled");
+        assert!(unread.is_empty(), "a vanished unread file is pruned on reconcile: {unread:?}");
         assert_eq!(
             engine.file_count().unwrap(),
             1,

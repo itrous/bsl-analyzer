@@ -17,6 +17,9 @@ pub const METADATA: DiagnosticMetadata = define_metadata! {
     can_locate_on_project: false,
     extra_min_for_complexity: 0.0,
     lsp_severity_override: "warning",
+    parameters: &[
+        RuleParameter::text("searchWordsStdPathsUnix"),
+    ],
 };
 
 const DEFAULT_SEARCH_WORDS_STD_PATHS_UNIX: &str =

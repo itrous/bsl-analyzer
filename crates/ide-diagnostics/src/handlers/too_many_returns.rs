@@ -16,6 +16,9 @@ pub const METADATA: DiagnosticMetadata = define_metadata! {
     can_locate_on_project: false,
     extra_min_for_complexity: 0.0,
     lsp_severity_override: "",
+    parameters: &[
+        RuleParameter::non_negative("maxReturnsCount"),
+    ],
 };
 
 const DEFAULT_MAX_RETURNS_COUNT: i64 = 3;

@@ -458,14 +458,26 @@ impl WorkspaceOverlayCache {
     /// of that prime. Until the overlay is initialized the incremental reindex is inert
     /// ([`Self::capture_point_keys`] captures nothing), so this is what unblocks the resident-fed
     /// path; from here the watcher marks and point refreshes serve fresh edits.
+    #[cfg(test)]
     pub fn mark_initialized_clean(&mut self) {
+        self.mark_initialized_clean_with_unread(std::iter::empty());
+    }
+
+    /// Like [`Self::mark_initialized_clean`], while recording the files that the boot ingest
+    /// could not read without marking them dirty: there is nothing to catch up on until a file
+    /// changes, and the watcher reports that. Replaces any previous `unread_keys` so stale keys
+    /// from an earlier pass never carry over.
+    pub fn mark_initialized_clean_with_unread(
+        &mut self,
+        unread: impl IntoIterator<Item = FileKey>,
+    ) {
         self.baseline_identity = None;
         self.entries.clear();
         self.unembedded_entries = 0;
         self.hidden_paths.clear();
         self.dirty_paths.clear();
         self.dirty_failures.clear();
-        self.unread_keys.clear();
+        self.unread_keys = unread.into_iter().collect();
         self.initialized = true;
         // The caller has PROVEN the store equals the disk, which is exactly what the pending
         // rescan existed to re-establish.

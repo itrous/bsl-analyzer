@@ -19,6 +19,9 @@ pub const METADATA: DiagnosticMetadata = define_metadata! {
     can_locate_on_project: false,
     extra_min_for_complexity: 0.0,
     lsp_severity_override: "",
+    parameters: &[
+        RuleParameter::text("authorizedDates"),
+    ],
 };
 
 const DEFAULT_AUTHORIZED_DATES: &str = "00010101,00010101000000,000101010000";

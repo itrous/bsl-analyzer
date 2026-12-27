@@ -1,3 +1,4 @@
+pub use crate::parameters::RuleParameter;
 use crate::Severity;
 use serde::{Deserialize, Serialize};
 use stdx::case::CaseExt;
@@ -180,6 +181,8 @@ pub struct DiagnosticMetadata {
     pub lsp_severity_override: &'static str,
     pub clean_code_attribute: CleanCodeAttribute,
     pub impacts: &'static [Impact],
+    /// What the rule takes under `[diagnostics.parameters.<Code>]`.
+    pub parameters: &'static [RuleParameter],
 }
 
 // Two entry points: appliers of a severity want the `Warning` fallback, the project
@@ -251,7 +254,18 @@ impl Default for DiagnosticMetadata {
             lsp_severity_override: "",
             clean_code_attribute: CleanCodeAttribute::Intentional,
             impacts: &[DEFAULT_IMPACT],
+            parameters: &[],
         }
+    }
+}
+
+/// The `parameters` argument of [`define_metadata!`], which a rule without parameters omits.
+pub const fn parameters_or_none(
+    given: &'static [&'static [RuleParameter]],
+) -> &'static [RuleParameter] {
+    match given {
+        [parameters, ..] => parameters,
+        [] => &[],
     }
 }
 
@@ -269,7 +283,8 @@ macro_rules! define_metadata {
         can_locate_on_project: $clop:expr,
         extra_min_for_complexity: $emfc:expr,
         lsp_severity_override: $lso:expr,
-        clean_code_attribute: $cca:expr $(,)?
+        clean_code_attribute: $cca:expr
+        $(, parameters: $parameters:expr)? $(,)?
     ) => {{
         const IMPACT: $crate::metadata::Impact =
             $crate::metadata::derive_primary_impact($dtype, $severity);
@@ -288,6 +303,7 @@ macro_rules! define_metadata {
             lsp_severity_override: $lso,
             clean_code_attribute: $cca,
             impacts: &[IMPACT],
+            parameters: $crate::metadata::parameters_or_none(&[$($parameters)?]),
         }
     }};
     (
@@ -301,7 +317,8 @@ macro_rules! define_metadata {
         tags: $tags:expr,
         can_locate_on_project: $clop:expr,
         extra_min_for_complexity: $emfc:expr,
-        lsp_severity_override: $lso:expr $(,)?
+        lsp_severity_override: $lso:expr
+        $(, parameters: $parameters:expr)? $(,)?
     ) => {{
         const FIRST_TAG: $crate::metadata::MetadataTag =
             if $tags.is_empty() { $crate::metadata::MetadataTag::Badpractice } else { $tags[0] };
@@ -324,6 +341,7 @@ macro_rules! define_metadata {
             lsp_severity_override: $lso,
             clean_code_attribute: CCA,
             impacts: &[IMPACT],
+            parameters: $crate::metadata::parameters_or_none(&[$($parameters)?]),
         }
     }};
 }

@@ -1,5 +1,5 @@
 use super::*;
-use crate::{McpProfile, McpServer};
+use crate::{cache::WorkspaceCacheLayout, McpProfile, McpServer};
 use bsl_search::{IndexPassState, SearchEngine};
 use rmcp::handler::server::wrapper::Parameters;
 use serde_json::{json, Value};
@@ -867,4 +867,242 @@ fn indexing_workspace_responses_defensive_retry() {
         body["indexing"]["targets"][1]["progress"]["completed"]
     );
     assert_eq!(body["progress"]["pct"], 50);
+}
+
+/// One `search_code` through the tool, refusals included.
+async fn search_code(
+    server: &McpServer,
+    query: &str,
+) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
+    let params = json!({"action": "search_code", "query": query});
+    server
+        .workspace_search(
+            Parameters(serde_json::from_value(params).unwrap()),
+            CancellationToken::new(),
+        )
+        .await
+}
+
+/// A workspace booted for real over the cache `layout`, once its search initialization is over.
+fn booted(workspace: &std::path::Path, layout: &WorkspaceCacheLayout) -> SharedState {
+    let root = workspace.canonicalize().unwrap();
+    let state = SharedState::workspace_with_cache(root, layout.clone()).unwrap();
+    assert!(
+        crate::change_hub::test_support::eventually(|| !state.search_initializing()),
+        "the search initialization ends"
+    );
+    state
+}
+
+/// The record of another live process of this version that holds the cache directory.
+fn foreign_lease(generation: u64) -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+    json!({
+        "generation": generation, "token": 7, "pid": 424242, "heartbeat_secs": now.as_secs(),
+        "version": env!("CARGO_PKG_VERSION"),
+    })
+    .to_string()
+}
+
+/// An index that cannot be opened is not an index being built: the next request meets the same
+/// file, so the answer names the failure and gives no time to come back at.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(
+    clippy::await_holding_lock,
+    reason = "the env lock must span the boots; the embedding configuration is process-global"
+)]
+async fn search_code_names_the_failure_of_an_index_that_did_not_open() {
+    let _env_lock = super::test_support::env_lock();
+    let dir = stdx::test_temp::tempdir().unwrap();
+    std::fs::write(dir.path().join("Configuration.xml"), "<Configuration/>").unwrap();
+    std::fs::write(dir.path().join("Module.bsl"), "Процедура Needle()\nКонецПроцедуры").unwrap();
+    let cache = stdx::test_temp::tempdir().unwrap();
+    let layout = WorkspaceCacheLayout::from_root(cache.path().to_path_buf());
+    std::fs::write(layout.search_db_path(), "not a database ".repeat(1_000)).unwrap();
+
+    let state = booted(dir.path(), &layout);
+    assert_eq!(targets(&state)[0]["state"], "failed", "the stand needs an index that failed");
+    let server = McpServer::new(McpProfile::Workspace, state.clone());
+    let refused = search_code(&server, "Needle").await.expect_err("nothing will serve this");
+    let data = refused.data.expect("the refusal is machine-readable");
+    assert_eq!(data["reasonCode"], targets(&state)[0]["reason_code"], "one reason, two places");
+    assert!(data.get("retry_after_ms").is_none(), "{data}");
+    assert!(refused.message.contains("not a database"), "the cause is named: {}", refused.message);
+
+    // A newer generation took the workspace meanwhile: reconnecting helps, whatever failed here.
+    std::fs::write(layout.lease_path(), foreign_lease(99)).unwrap();
+    assert!(!state.workspace_lease.owns_caches_now(), "the successor owns the caches");
+    let refused = search_code(&server, "Needle").await.expect_err("nothing will serve this");
+    assert_eq!(refused.data.unwrap()["reasonCode"], "cache_unavailable", "{}", refused.message);
+
+    // While an initialization runs, the same empty slot is worth waiting for.
+    state.hold_search_initialization_for_test();
+    let body = search_code(&server, "Needle").await.unwrap().structured_content.unwrap();
+    assert_eq!(body["status"], "not_ready");
+    assert_eq!(body["detail"], "Search index is being built, please try again in a moment.");
+    assert_eq!(body["retry_after_ms"], 1500);
+    server.shutdown();
+}
+
+/// A cache held by another process is worth waiting for only while the boot itself waits for it.
+/// Once the holder leaves, the same process builds the index with no restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(
+    clippy::await_holding_lock,
+    reason = "the env lock must span the boot; the embedding configuration is process-global"
+)]
+async fn search_code_waits_for_a_held_cache_and_serves_once_it_is_free() {
+    let _env_lock = super::test_support::env_lock();
+    let dir = stdx::test_temp::tempdir().unwrap();
+    std::fs::write(dir.path().join("Configuration.xml"), "<Configuration/>").unwrap();
+    std::fs::write(dir.path().join("Module.bsl"), "Процедура Needle()\nКонецПроцедуры").unwrap();
+    let cache = stdx::test_temp::tempdir().unwrap();
+    let layout = WorkspaceCacheLayout::from_root(cache.path().to_path_buf());
+    std::fs::write(layout.lease_path(), foreign_lease(1)).unwrap();
+
+    let root = dir.path().canonicalize().unwrap();
+    let state = SharedState::workspace_with_cache(root, layout.clone()).unwrap();
+    let server = McpServer::new(McpProfile::Workspace, state.clone());
+    let body = search_code(&server, "Needle").await.unwrap().structured_content.unwrap();
+    assert_eq!(body["status"], "not_ready");
+    assert_eq!(body["retry_after_ms"], 1500);
+    let holder_named = body["detail"].as_str().unwrap().to_owned();
+    assert!(holder_named.contains("424242"), "{holder_named}");
+    assert!(holder_named.contains("--cache-dir"), "{holder_named}");
+
+    // The boot gives up only after minutes; a lowered flag is what it leaves behind.
+    state.workspace_search_initializing.store(false, Ordering::Relaxed);
+    let refused = search_code(&server, "Needle").await.expect_err("nobody waits any more");
+    assert_eq!(refused.message, holder_named, "one text for both");
+    let data = refused.data.expect("the refusal is machine-readable");
+    assert_eq!(data["reasonCode"], "cache_unavailable");
+    assert!(data.get("retry_after_ms").is_none(), "{data}");
+    state.hold_search_initialization_for_test();
+
+    std::fs::remove_file(layout.lease_path()).unwrap();
+    assert!(
+        crate::change_hub::test_support::eventually(|| state
+            .search_engine
+            .lock()
+            .is_ok_and(|engine| engine.is_some())),
+        "the boot takes the freed directory"
+    );
+    let body = search_code(&server, "Needle").await.unwrap().structured_content.unwrap();
+    assert_eq!(body["total"], 1, "{body}");
+    server.shutdown();
+}
+
+/// "Not found" and "not read" are different answers, and the first boot over a tree has to tell
+/// them apart as every later one does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(
+    clippy::await_holding_lock,
+    reason = "the env lock must span the boots; the embedding configuration is process-global"
+)]
+async fn search_code_says_that_a_file_was_not_read_from_the_first_boot_on() {
+    let _env_lock = super::test_support::env_lock();
+    let dir = stdx::test_temp::tempdir().unwrap();
+    std::fs::write(dir.path().join("Configuration.xml"), "<Configuration/>").unwrap();
+    std::fs::write(dir.path().join("Module.bsl"), "Процедура Needle()\nКонецПроцедуры").unwrap();
+    // `Функция` in windows-1251.
+    std::fs::write(dir.path().join("Old.bsl"), b"\xd4\xf3\xed\xea\xf6\xe8\xff").unwrap();
+
+    let cache = stdx::test_temp::tempdir().unwrap();
+    let layout = WorkspaceCacheLayout::from_root(cache.path().to_path_buf());
+    for boot in ["cold", "warm"] {
+        let state = booted(dir.path(), &layout);
+        let server = McpServer::new(McpProfile::Workspace, state);
+        let body = search_code(&server, "Absent").await.unwrap().structured_content.unwrap();
+        assert_eq!(body["total"], 0);
+        let reasons = body["freshness"]["completeness"]["reasons"].as_array().unwrap();
+        let unread = reasons.iter().find(|reason| reason["code"] == "unreadable_files");
+        assert_eq!(
+            unread.unwrap_or_else(|| panic!("{boot} boot: {body}"))["detail"],
+            "1 file(s) could not be read"
+        );
+        // Waiting reads nothing here, so a first boot must not call this catching up.
+        let waits = reasons.iter().any(|reason| reason["code"] == "index_building");
+        assert!(boot == "warm" || !waits, "{boot} boot: {body}");
+        server.shutdown();
+    }
+}
+
+/// A cache directory owned by another workspace will never be claimed by waiting, so `search_code`
+/// refuses it immediately with `cache_unavailable` instead of asking the caller to wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(
+    clippy::await_holding_lock,
+    reason = "the env lock must span the boot; the embedding configuration is process-global"
+)]
+async fn search_code_refuses_foreign_workspace_cache_without_waiting() {
+    let _env_lock = super::test_support::env_lock();
+    let dir = stdx::test_temp::tempdir().unwrap();
+    std::fs::write(dir.path().join("Configuration.xml"), "<Configuration/>").unwrap();
+    std::fs::write(dir.path().join("Module.bsl"), "Процедура Needle()\nКонецПроцедуры").unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let other = stdx::test_temp::tempdir().unwrap();
+    let cache = stdx::test_temp::tempdir().unwrap();
+    let layout =
+        WorkspaceCacheLayout::from_root(cache.path().to_path_buf()).with_workspace(root.clone());
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+    std::fs::write(
+        layout.lease_path(),
+        json!({
+            "generation": 1,
+            "token": 7,
+            "pid": 424242,
+            "heartbeat_secs": now.as_secs(),
+            "version": env!("CARGO_PKG_VERSION"),
+            "workspace": other.path().canonicalize().unwrap().display().to_string(),
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let state = booted(&root, &layout);
+    let server = McpServer::new(McpProfile::Workspace, state.clone());
+    // Even if a request arrives while the boot flag is still up, a foreign workspace is never
+    // waited on.
+    state.hold_search_initialization_for_test();
+    let refused = search_code(&server, "Needle").await.expect_err("foreign cache never clears");
+    let data = refused.data.expect("the refusal is machine-readable");
+    assert_eq!(data["reasonCode"], "cache_unavailable", "{}", refused.message);
+    assert!(data.get("retry_after_ms").is_none(), "{data}");
+    assert!(refused.message.contains("serves workspace"), "{}", refused.message);
+
+    // Once the boot finishes, the refusal stays `cache_unavailable` even if the lease file goes
+    // away and heartbeat later claims the directory.
+    state.workspace_search_initializing.store(false, Ordering::Release);
+    std::fs::remove_file(layout.lease_path()).unwrap();
+    assert!(state.workspace_lease.owns_caches_now(), "lease recovered after boot gave up");
+    let still_refused =
+        search_code(&server, "Needle").await.expect_err("boot is single-shot and stays refused");
+    assert_eq!(
+        still_refused.data.unwrap()["reasonCode"],
+        "cache_unavailable",
+        "{}",
+        still_refused.message
+    );
+    server.shutdown();
+}
+
+/// A recorded retry-budget exhaustion still classifies as `cache_unavailable` without an active
+/// lease refusal, and an abandoned init thread never traps callers in `not_ready`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn search_code_keeps_cache_refusal_after_recovery_and_fails_on_abandoned_init() {
+    let state = SharedState::shared();
+    *state.semantic_runtime.lock().unwrap() = SemanticRuntimeStatus::Failed(
+        missing_index::WORKSPACE_LEASE_RETRY_EXHAUSTED_ERROR.to_owned(),
+    );
+    let server = McpServer::new(McpProfile::Workspace, state.clone());
+    let refused = search_code(&server, "Needle").await.expect_err("retry budget exhausted");
+    assert_eq!(refused.data.unwrap()["reasonCode"], "cache_unavailable", "{}", refused.message);
+    server.shutdown();
+
+    let abandoned = SharedState::shared();
+    *abandoned.search_consumer.lock().unwrap() = ConsumerPhase::Abandoned;
+    let server = McpServer::new(McpProfile::Workspace, abandoned);
+    let refused = search_code(&server, "Needle").await.expect_err("abandoned init will not build");
+    assert_eq!(refused.data.unwrap()["reasonCode"], "native_failure", "{}", refused.message);
+    server.shutdown();
 }
