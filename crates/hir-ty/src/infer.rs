@@ -286,6 +286,52 @@ enum DefinitionSource {
     Opaque,
 }
 
+/// Per-body local write summary used to rule out non-register locals in `O(1)` during
+/// [`InferenceContext::query_facts`].
+struct RegisterLocalScan {
+    written_names: FxHashSet<NormName>,
+    possible_register_vars: FxHashSet<NormName>,
+}
+
+/// Memoised body-level properties shared across call sites inside [`InferenceContext::query_facts`].
+#[derive(Default)]
+struct QueryFactsCache {
+    has_unresolved_jump: Option<bool>,
+    has_exits: Option<bool>,
+    register_local_scan: Option<RegisterLocalScan>,
+}
+
+impl QueryFactsCache {
+    fn has_unresolved_jump(&mut self, ctx: &InferenceContext<'_>) -> bool {
+        *self
+            .has_unresolved_jump
+            .get_or_insert_with(|| hir_def::body::events::has_unresolved_jump(&ctx.body))
+    }
+
+    fn has_exits(&mut self, ctx: &InferenceContext<'_>) -> bool {
+        *self.has_exits.get_or_insert_with(|| {
+            ctx.body.stmts_iter().any(|(_, stmt)| {
+                matches!(
+                    stmt,
+                    Stmt::Return { .. }
+                        | Stmt::Break
+                        | Stmt::Continue
+                        | Stmt::Raise { .. }
+                        | Stmt::Goto { .. }
+                )
+            })
+        })
+    }
+
+    fn register_local_scan(&mut self, ctx: &InferenceContext<'_>) -> &RegisterLocalScan {
+        self.register_local_scan.get_or_insert_with(|| ctx.build_register_local_scan())
+    }
+
+    fn writes_name(&mut self, ctx: &InferenceContext<'_>, name: &hir_def::Name) -> bool {
+        self.register_local_scan(ctx).written_names.contains(&NormName::intern(name.as_str()))
+    }
+}
+
 impl InferenceResult {
     pub fn type_id_of_expr_in(&self, owner: DefWithBodyId, expr: ExprId) -> Option<TypeId> {
         self.expr_types_by_body.get(&owner)?.get(&expr).copied()
@@ -4877,16 +4923,15 @@ impl<'db> InferenceContext<'db> {
             .as_ref()
             .map_or(hir_def::ModuleId::new(self.context_file_id), |symbols| symbols.module_id());
         let mut facts = crate::query_in_loop::BodyQueryFacts::default();
-        let mut body_has_register_manager = None;
+        let mut cache = QueryFactsCache::default();
         for &(call, in_loop_body) in &self.query_call_sites {
             if self.body.is_recovered(call) {
                 continue;
             }
-            let through_rebinding =
-                self.query_execution_kind(call, &bindings, true, &mut body_has_register_manager);
-            if let Some(kind) = through_rebinding.or_else(|| {
-                self.query_execution_kind(call, &bindings, false, &mut body_has_register_manager)
-            }) {
+            let through_rebinding = self.query_execution_kind(call, &bindings, true, &mut cache);
+            if let Some(kind) = through_rebinding
+                .or_else(|| self.query_execution_kind(call, &bindings, false, &mut cache))
+            {
                 facts.executions.push(crate::query_in_loop::QueryExecutionSite {
                     call,
                     kind,
@@ -4894,28 +4939,72 @@ impl<'db> InferenceContext<'db> {
                     proved_through_rebinding: through_rebinding.is_some(),
                 });
             } else if let Some(target) =
-                self.called_user_method(call, &bindings).filter(|target| target.module == module)
+                self.called_user_method(call, &bindings, module, &mut cache)
             {
-                facts.local_calls.push(crate::query_in_loop::LocalQueryCall {
-                    call,
-                    target,
-                    in_loop_body,
-                });
+                let unreachable = cache.has_exits(self)
+                    && !cache.has_unresolved_jump(self)
+                    && self
+                        .executable_reaching_defs()
+                        .is_some_and(|defs| defs.proves_unreachable(call));
+                if !unreachable {
+                    facts.local_calls.push(crate::query_in_loop::LocalQueryCall {
+                        call,
+                        target,
+                        in_loop_body,
+                    });
+                }
             }
         }
         facts
     }
 
-    /// The user method a call resolved to, by the identity inference chose and not by its
-    /// spelling.
+    /// The local user method of `module` a call resolved to, verified against the reaching
+    /// receiver types when the callee is a field call on a written local.
     fn called_user_method(
         &self,
         call: ExprId,
         bindings: &FxHashMap<ExprId, &CallArgBinding>,
+        module: hir_def::ModuleId,
+        cache: &mut QueryFactsCache,
     ) -> Option<hir_def::MethodId> {
         let Expr::Call { callee, .. } = self.body.expr(call) else { return None };
-        let binding = bindings.get(&ExprId::from_idx(*callee))?;
-        crate::query_in_loop::selected_user_method(&binding.candidate.resolution.selection)
+        let callee = ExprId::from_idx(*callee);
+        let binding = bindings.get(&callee)?;
+        let target =
+            crate::query_in_loop::selected_user_method(&binding.candidate.resolution.selection)?;
+        if target.module != module {
+            return None;
+        }
+        if let Expr::Field { base, .. } = self.body.expr(callee) {
+            let base_id = ExprId::from_idx(*base);
+            if !self.checked_receivers.contains_key(&base_id)
+                && matches!(self.body.expr(base_id), Expr::Path(name) if cache.writes_name(self, name))
+                && !cache.has_unresolved_jump(self)
+            {
+                if let Some(own_defs) = self.executable_reaching_defs() {
+                    let mut walk = PathWalk {
+                        inferred_leaves: true,
+                        own_defs: Some(own_defs),
+                        weigh_possible_writes: false,
+                        ..PathWalk::default()
+                    };
+                    if let (Some(walked), Some(reaching)) = (
+                        self.expr_types.get(&base_id).copied(),
+                        self.types_on_every_path(base_id, &mut walk),
+                    ) {
+                        let walked_reaches = reaching.iter().any(|ty| {
+                            !crate::query_in_loop::all_leaf_types(self.db, *ty, &mut |leaf| {
+                                leaf != walked
+                            })
+                        });
+                        if !walked_reaches {
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+        Some(target)
     }
 
     /// The operation a call proves to execute. Reaching definitions are solved on the first call
@@ -4929,11 +5018,11 @@ impl<'db> InferenceContext<'db> {
         call: ExprId,
         bindings: &FxHashMap<ExprId, &CallArgBinding>,
         weigh_possible_writes: bool,
-        body_has_register_manager: &mut Option<bool>,
+        cache: &mut QueryFactsCache,
     ) -> Option<crate::query_in_loop::QueryExecutionKind> {
         use crate::query_in_loop::{
-            all_leaf_types, may_yield_register_manager, resolves_to_platform_method,
-            selected_platform_method, QueryExecutionKind,
+            all_leaf_types, resolves_to_platform_method, selected_platform_method,
+            QueryExecutionKind,
         };
 
         let (receiver, method, args, binding) = match self.body.expr(call) {
@@ -4962,15 +5051,14 @@ impl<'db> InferenceContext<'db> {
         if kind == QueryExecutionKind::RegisterRead {
             let may_be_register = if let Some(checked) = self.checked_receivers.get(&receiver) {
                 kind.proved_by(self.db, *checked)
-            } else if matches!(self.body.expr(receiver), Expr::Path(name) if self.body_writes_name(name))
-            {
-                *body_has_register_manager.get_or_insert_with(|| {
-                    self.expr_types
-                        .values()
-                        .chain(self.binding_types.values())
-                        .chain(self.checked_receivers.values())
-                        .any(|ty| may_yield_register_manager(self.db, *ty))
-                })
+            } else if let Expr::Path(name) = self.body.expr(receiver) {
+                let scan = cache.register_local_scan(self);
+                let key = NormName::intern(name.as_str());
+                if scan.written_names.contains(&key) {
+                    scan.possible_register_vars.contains(&key)
+                } else {
+                    self.expr_types.get(&receiver).is_some_and(|ty| kind.proved_by(self.db, *ty))
+                }
             } else {
                 self.expr_types.get(&receiver).is_some_and(|ty| kind.proved_by(self.db, *ty))
             };
@@ -4981,7 +5069,7 @@ impl<'db> InferenceContext<'db> {
 
         // The executable definitions are solved over a body with a syntax error too, but a jump
         // to a label the body lacks leaves the paths themselves unknown.
-        if hir_def::body::events::has_unresolved_jump(&self.body) {
+        if cache.has_unresolved_jump(self) {
             return None;
         }
         let own_defs = self.executable_reaching_defs()?;
@@ -5044,6 +5132,64 @@ impl<'db> InferenceContext<'db> {
             }
         }
         Some(kind)
+    }
+
+    fn build_register_local_scan(&self) -> RegisterLocalScan {
+        use crate::query_in_loop::may_yield_register_manager;
+
+        let mut written_names = FxHashSet::default();
+        let mut possible_register_vars = FxHashSet::default();
+        for (id, binding) in self.body.bindings_iter() {
+            let key = NormName::intern(binding.name.as_str());
+            written_names.insert(key);
+            if self
+                .binding_types
+                .get(&id)
+                .is_some_and(|ty| may_yield_register_manager(self.db, *ty))
+            {
+                possible_register_vars.insert(key);
+            }
+        }
+        for (_, stmt) in self.body.stmts_iter() {
+            match stmt {
+                Stmt::Assign { target, value } => {
+                    if let Expr::Path(written) = self.body.expr_idx(*target) {
+                        let key = NormName::intern(written.as_str());
+                        written_names.insert(key);
+                        let value_id = ExprId::from_idx(*value);
+                        if matches!(self.body.expr(value_id), Expr::Path(_))
+                            || self
+                                .expr_types
+                                .get(&value_id)
+                                .is_some_and(|ty| may_yield_register_manager(self.db, *ty))
+                        {
+                            possible_register_vars.insert(key);
+                        }
+                    }
+                }
+                Stmt::ForEach { var, collection, .. } => {
+                    let key = NormName::intern(self.body.binding_idx(*var).name.as_str());
+                    let coll_id = ExprId::from_idx(*collection);
+                    if matches!(self.body.expr(coll_id), Expr::Path(_))
+                        || self
+                            .expr_types
+                            .get(&coll_id)
+                            .is_some_and(|ty| may_yield_register_manager(self.db, *ty))
+                    {
+                        possible_register_vars.insert(key);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (&expr, &ty) in &self.checked_receivers {
+            if let Expr::Path(name) = self.body.expr(expr) {
+                if may_yield_register_manager(self.db, ty) {
+                    possible_register_vars.insert(NormName::intern(name.as_str()));
+                }
+            }
+        }
+        RegisterLocalScan { written_names, possible_register_vars }
     }
 
     fn record_candidate_call_arg_binding(
@@ -7019,6 +7165,23 @@ impl<'db> InferenceContext<'db> {
                 if walk.active.contains(&expr) || walk.active.len() >= MAX_DEPTH {
                     return None;
                 }
+                // A module-level `Перем` or application-module export (not shadowed by a local
+                // declaration or parameter) can be mutated by any call without being passed as
+                // an argument, so intraprocedural reaching definitions cannot vouch for its type.
+                let read_scope = self
+                    .enclosing_stmt_of(expr)
+                    .and_then(|stmt| self.body_stmt_scopes.get(&stmt).copied());
+                let shadowed_by_local = !matches!(self.owner, DefWithBodyId::ModuleCode)
+                    && self.body_definitely_declares_binding_at(name, read_scope);
+                if !shadowed_by_local
+                    && (self.get_resolver().resolve_module_variable(self.db, name).is_some()
+                        || self
+                            .global_read_exports
+                            .as_ref()
+                            .is_some_and(|e| e.contains_key(&NormName::intern(name.as_str()))))
+                {
+                    return None;
+                }
                 if !self.body_writes_name(name) {
                     // Not a local: only the configuration root and an attested system
                     // enumeration, which the platform names globally, are the same on every
@@ -7072,7 +7235,9 @@ impl<'db> InferenceContext<'db> {
                                     &defs,
                                     def,
                                 ) {
-                                    Some(crate::possible_writes::Rebinding::Cannot) => false,
+                                    Some(crate::possible_writes::Rebinding::Cannot) => {
+                                        !self.rebinding_cannot_is_proved(def, &defs, walk)
+                                    }
                                     Some(crate::possible_writes::Rebinding::Unattested)
                                         if walk.require_known_on_every_path =>
                                     {
@@ -7269,12 +7434,54 @@ impl<'db> InferenceContext<'db> {
         Some(definitions)
     }
 
+    /// Whether a `Rebinding::Cannot` verdict taken from the forward walk's call binding holds on
+    /// every path reaching the call's receiver.
+    fn rebinding_cannot_is_proved(
+        &self,
+        def: &dataflow::reaching_defs::Definition,
+        defs: &dataflow::reaching_defs::ReachingDefsResult,
+        walk: &mut PathWalk,
+    ) -> bool {
+        use dataflow::reaching_defs::{DefSite, WriteEventKind};
+
+        let DefSite::MayWrite(id) = def.def_site else { return false };
+        let Some(WriteEventKind::Argument { call, .. }) = defs.write(id).map(|w| w.kind) else {
+            return false;
+        };
+        let receiver = match self.body.expr(call) {
+            Expr::New { .. } => return true,
+            Expr::Call { callee, .. } => match self.body.expr_idx(*callee) {
+                Expr::Field { base, .. } => ExprId::from_idx(*base),
+                _ => return true,
+            },
+            Expr::MethodCall { receiver, .. } => ExprId::from_idx(*receiver),
+            _ => return false,
+        };
+        if self.checked_receivers.contains_key(&receiver) {
+            return false;
+        }
+        let Some(walked) = self.expr_types.get(&receiver).copied() else {
+            return false;
+        };
+        if matches!(self.db.lookup_type(walked), TypeKind::Union(_)) {
+            return false;
+        }
+        matches!(
+            self.types_on_every_path(receiver, walk).as_deref(),
+            Some([proved]) if *proved == walked
+        )
+    }
+
     fn definition_source(&self, def: &ReachingDef) -> DefinitionSource {
         if def.possible_write {
             return DefinitionSource::Opaque;
         }
         match def.stmt.map(|stmt| self.body.stmt(stmt)) {
-            Some(Stmt::Assign { value, .. }) => DefinitionSource::Value(ExprId::from_idx(*value)),
+            Some(Stmt::Assign { target, value })
+                if matches!(self.body.expr_idx(*target), Expr::Path(_)) =>
+            {
+                DefinitionSource::Value(ExprId::from_idx(*value))
+            }
             _ => DefinitionSource::Opaque,
         }
     }

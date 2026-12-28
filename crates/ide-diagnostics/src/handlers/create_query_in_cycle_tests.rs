@@ -1782,4 +1782,48 @@ fn create_query_in_cycle_register_read_control_flow_and_rebinding() {
     // Passing the local to a by-value (`Знач`) parameter cannot rebind it.
     let by_value = "Процедура Тест(Строки, О)\n\tМ = РегистрыСведений.Курсы;\n\tПроверить(М);\n\tДля Каждого Э Из Строки Цикл\n\t\tМ.Получить(О);\n\tКонецЦикла;\nКонецПроцедуры\n\nПроцедура Проверить(Знач М)\nКонецПроцедуры\n";
     assert_eq!(register_reads(by_value), vec!["М.Получить(О)"]);
+
+    // Storing a register manager into an array/map element does not replace the collection itself.
+    let index_write = "Процедура Тест(Строки, Индекс)\n\tКэш = Новый Массив(1);\n\tКэш[0] = РегистрыСведений.Курсы;\n\tДля Каждого Э Из Строки Цикл\n\t\tИтог = Кэш.Получить(Индекс);\n\tКонецЦикла;\nКонецПроцедуры\n";
+    assert_eq!(register_reads(index_write), Vec::<String>::new());
+
+    // A module-level `Перем` can be mutated by another method without passing it as an argument.
+    let module_var = "Перем Кэш;\n\nПроцедура Сменить()\n\tКэш = Новый Соответствие;\nКонецПроцедуры\n\nПроцедура Тест(Строки, О)\n\tКэш = РегистрыСведений.Курсы;\n\tСменить();\n\tДля Каждого Э Из Строки Цикл\n\t\tИтог = Кэш.Получить(О);\n\tКонецЦикла;\nКонецПроцедуры\n";
+    let diags =
+        register_diagnostics_of("Catalogs/Товары/Ext/ObjectModule.bsl", module_var, &[], &[]);
+    assert_eq!(texts_of(module_var, &diags, CODE), Vec::<String>::new());
+
+    // A qualified call's `Знач` from a dead branch must not excuse a reaching by-ref receiver.
+    let dead_byval = "Процедура Помощник(О, Флаг)\n\tМ = РегистрыСведений.Курсы;\n\tОбработчик = РегистрыСведений.Курсы;\n\tЕсли Флаг Тогда\n\t\tОбработчик = РегистрыСведений.Цены;\n\t\tМ = Новый Соответствие;\n\t\tВозврат;\n\tКонецЕсли;\n\tОбработчик.Подменить(М);\n\tИтог = М.Получить(О);\nКонецПроцедуры\n\nПроцедура Тест(Строки, Флаг)\n\tДля Каждого Э Из Строки Цикл\n\t\tПомощник(Э, Флаг);\n\tКонецЦикла;\nКонецПроцедуры\n";
+    let diags = register_diagnostics(
+        dead_byval,
+        &[
+            (
+                "InformationRegisters/Курсы/Ext/ManagerModule.bsl",
+                "Процедура Подменить(Х) Экспорт\n\tХ = Новый Соответствие;\nКонецПроцедуры\n",
+            ),
+            (
+                "InformationRegisters/Цены/Ext/ManagerModule.bsl",
+                "Процедура Подменить(Знач Х) Экспорт\nКонецПроцедуры\n",
+            ),
+        ],
+        &[],
+    );
+    assert_eq!(texts_of(dead_byval, &diags, CALL), Vec::<String>::new());
+
+    // An unreachable local call after `Возврат;` does not form a call-chain edge.
+    let dead_chain = "Процедура Чтение(О)\n\tИтог = РегистрыСведений.Курсы.Получить(О);\nКонецПроцедуры\n\nПроцедура Помощник(О)\n\tВозврат;\n\tЧтение(О);\nКонецПроцедуры\n\nПроцедура Тест(Строки)\n\tДля Каждого Э Из Строки Цикл\n\t\tПомощник(Э);\n\tКонецЦикла;\nКонецПроцедуры\n";
+    let diags = register_diagnostics(dead_chain, &[], &[]);
+    assert_eq!(texts_of(dead_chain, &diags, CALL), Vec::<String>::new());
+
+    // A dead branch assigning the current manager module must not bind a local call edge when
+    // the reaching value is a collection.
+    let dead_local_manager = "Функция Получить(О) Экспорт\n\tВозврат РегистрыСведений.Цены.Получить(О);\nКонецФункции\n\nПроцедура Тест(Строки, О, Флаг)\n\tМ = Новый Соответствие;\n\tЕсли Флаг Тогда\n\t\tМ = РегистрыСведений.Курсы;\n\t\tВозврат;\n\tКонецЕсли;\n\tДля Каждого Э Из Строки Цикл\n\t\tИтог = М.Получить(О);\n\tКонецЦикла;\nКонецПроцедуры\n";
+    let diags = register_diagnostics_of(
+        "InformationRegisters/Курсы/Ext/ManagerModule.bsl",
+        dead_local_manager,
+        &[],
+        &[],
+    );
+    assert_eq!(texts_of(dead_local_manager, &diags, CALL), Vec::<String>::new());
 }
