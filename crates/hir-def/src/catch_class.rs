@@ -1,5 +1,6 @@
 use crate::body::Body;
 use crate::hir::{Expr, ExprIdx, Stmt, StmtIdx};
+use crate::{ExprId, IdConversion};
 use bsl_platform::security::{registry, Category};
 use stdx::case::CaseExt;
 
@@ -101,6 +102,61 @@ fn scan_stmts(body: &Body, stmts: &[StmtIdx], raise_escapes: bool, flags: &mut R
             _ => flags.other = true,
         }
     }
+}
+
+/// The calls that are statements of their own among `stmts`, on every path. With
+/// `nested_handlers` off, the `Исключение` part of a `Попытка` is left out.
+pub fn statement_calls(body: &Body, stmts: &[StmtIdx], nested_handlers: bool) -> Vec<ExprId> {
+    let mut calls = Vec::new();
+    collect_statement_calls(body, stmts, nested_handlers, &mut calls);
+    calls
+}
+
+fn collect_statement_calls(
+    body: &Body,
+    stmts: &[StmtIdx],
+    nested_handlers: bool,
+    calls: &mut Vec<ExprId>,
+) {
+    let mut nested = |stmts: &[StmtIdx]| {
+        collect_statement_calls(body, stmts, nested_handlers, calls);
+    };
+    for &stmt in stmts {
+        match body.stmt_idx(stmt) {
+            Stmt::If(if_stmt) => {
+                nested(&if_stmt.then_branch);
+                if_stmt.elsif_branches.iter().for_each(|(_, branch)| nested(branch));
+                if let Some(branch) = &if_stmt.else_branch {
+                    nested(branch);
+                }
+            }
+            Stmt::PreprocIf(preproc) => {
+                nested(&preproc.then_branch);
+                preproc.elsif_branches.iter().for_each(|(_, _, branch)| nested(branch));
+                if let Some(branch) = &preproc.else_branch {
+                    nested(branch);
+                }
+            }
+            Stmt::While { body: loop_body, .. }
+            | Stmt::For { body: loop_body, .. }
+            | Stmt::ForEach { body: loop_body, .. } => nested(loop_body),
+            Stmt::Try { body: try_body, except } => {
+                nested(try_body);
+                if nested_handlers {
+                    nested(except);
+                }
+            }
+            _ => {}
+        }
+    }
+    calls.extend(stmts.iter().filter_map(|&stmt| match body.stmt_idx(stmt) {
+        Stmt::Expr(call)
+            if matches!(body.expr_idx(*call), Expr::Call { .. } | Expr::MethodCall { .. }) =>
+        {
+            Some(ExprId::from_idx(*call))
+        }
+        _ => None,
+    }));
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
