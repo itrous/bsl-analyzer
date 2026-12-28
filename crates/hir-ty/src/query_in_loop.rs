@@ -180,7 +180,9 @@ impl QueryExecutionKind {
             return true;
         }
         match db.lookup_type(receiver) {
-            TypeKind::Union(arms) => arms.iter().all(|arm| self.proved_by(db, *arm)),
+            TypeKind::Union(arms) => {
+                !arms.is_empty() && arms.iter().all(|arm| self.proved_by(db, *arm))
+            }
             TypeKind::PlatformObject(facet) => {
                 self == Self::Execute
                     && (is_platform_name_str(&facet.name, "ПостроительЗапроса", "QueryBuilder")
@@ -222,6 +224,34 @@ pub(crate) fn selected_platform_method(selection: &CallSelection) -> bool {
         CallSelection::Unique { candidate } => candidate.is_platform(),
         CallSelection::Ambiguous { candidates } => candidates.iter().all(|id| id.is_platform()),
         CallSelection::Rejected(_) => false,
+    }
+}
+
+/// Whether `ty` is a register manager or can yield one through union arms or array iteration.
+pub(crate) fn may_yield_register_manager(db: &dyn TypeKernelDb, ty: TypeId) -> bool {
+    match db.lookup_type(ty) {
+        TypeKind::ObjectManager(manager) => manager.mdo.is_register(),
+        TypeKind::ThisManager { owner, .. } => owner.mdo_type.is_register(),
+        TypeKind::Union(arms) => arms.iter().any(|arm| may_yield_register_manager(db, *arm)),
+        TypeKind::Array(array) => {
+            array.element.is_some_and(|elem| may_yield_register_manager(db, elem))
+        }
+        _ => false,
+    }
+}
+
+/// Whether every leaf type of `ty` (expanding `Union` arms) satisfies `predicate`.
+/// An empty union proves nothing.
+pub(crate) fn all_leaf_types(
+    db: &dyn TypeKernelDb,
+    ty: TypeId,
+    predicate: &mut impl FnMut(TypeId) -> bool,
+) -> bool {
+    match db.lookup_type(ty) {
+        TypeKind::Union(arms) => {
+            !arms.is_empty() && arms.iter().all(|arm| all_leaf_types(db, *arm, predicate))
+        }
+        _ => predicate(ty),
     }
 }
 

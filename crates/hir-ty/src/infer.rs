@@ -4877,14 +4877,16 @@ impl<'db> InferenceContext<'db> {
             .as_ref()
             .map_or(hir_def::ModuleId::new(self.context_file_id), |symbols| symbols.module_id());
         let mut facts = crate::query_in_loop::BodyQueryFacts::default();
+        let mut body_has_register_manager = None;
         for &(call, in_loop_body) in &self.query_call_sites {
             if self.body.is_recovered(call) {
                 continue;
             }
-            let through_rebinding = self.query_execution_kind(call, &bindings, true);
-            if let Some(kind) =
-                through_rebinding.or_else(|| self.query_execution_kind(call, &bindings, false))
-            {
+            let through_rebinding =
+                self.query_execution_kind(call, &bindings, true, &mut body_has_register_manager);
+            if let Some(kind) = through_rebinding.or_else(|| {
+                self.query_execution_kind(call, &bindings, false, &mut body_has_register_manager)
+            }) {
                 facts.executions.push(crate::query_in_loop::QueryExecutionSite {
                     call,
                     kind,
@@ -4927,9 +4929,11 @@ impl<'db> InferenceContext<'db> {
         call: ExprId,
         bindings: &FxHashMap<ExprId, &CallArgBinding>,
         weigh_possible_writes: bool,
+        body_has_register_manager: &mut Option<bool>,
     ) -> Option<crate::query_in_loop::QueryExecutionKind> {
         use crate::query_in_loop::{
-            resolves_to_platform_method, selected_platform_method, QueryExecutionKind,
+            all_leaf_types, may_yield_register_manager, resolves_to_platform_method,
+            selected_platform_method, QueryExecutionKind,
         };
 
         let (receiver, method, args, binding) = match self.body.expr(call) {
@@ -4946,19 +4950,33 @@ impl<'db> InferenceContext<'db> {
             _ => return None,
         };
         let kind = QueryExecutionKind::of_method(method)?;
-        if binding.is_some_and(|binding| {
-            self.calls_with_unread_target.contains(&binding.call_expr)
-                || !selected_platform_method(&binding.candidate.resolution.selection)
-        }) {
+        // Unlike `Query.Execute`, register read names (`Получить`, `Выбрать`, ...) are ordinary
+        // methods on collections and query selections too, so a receiver that may have been
+        // rebound by a call or `Выполнить` cannot prove a register read even for callers.
+        if kind == QueryExecutionKind::RegisterRead && !weigh_possible_writes {
             return None;
         }
         let receiver = ExprId::from_idx(receiver);
-        // Collections and query results have `Получить` and `Выбрать` too: the walked type rules
-        // them out without a solve.
-        if kind == QueryExecutionKind::RegisterRead
-            && !self.expr_types.get(&receiver).is_some_and(|ty| kind.proved_by(self.db, *ty))
-        {
-            return None;
+        // Collections and query results have `Получить` and `Выбрать` too: skip the reaching-defs
+        // solve when the receiver cannot hold a register manager on any path.
+        if kind == QueryExecutionKind::RegisterRead {
+            let may_be_register = if let Some(checked) = self.checked_receivers.get(&receiver) {
+                kind.proved_by(self.db, *checked)
+            } else if matches!(self.body.expr(receiver), Expr::Path(name) if self.body_writes_name(name))
+            {
+                *body_has_register_manager.get_or_insert_with(|| {
+                    self.expr_types
+                        .values()
+                        .chain(self.binding_types.values())
+                        .chain(self.checked_receivers.values())
+                        .any(|ty| may_yield_register_manager(self.db, *ty))
+                })
+            } else {
+                self.expr_types.get(&receiver).is_some_and(|ty| kind.proved_by(self.db, *ty))
+            };
+            if !may_be_register {
+                return None;
+            }
         }
 
         // The executable definitions are solved over a body with a syntax error too, but a jump
@@ -4967,6 +4985,9 @@ impl<'db> InferenceContext<'db> {
             return None;
         }
         let own_defs = self.executable_reaching_defs()?;
+        if own_defs.proves_unreachable(call) {
+            return None;
+        }
         let mut walk = PathWalk {
             inferred_leaves: true,
             own_defs: Some(own_defs),
@@ -4979,9 +5000,22 @@ impl<'db> InferenceContext<'db> {
         {
             return None;
         }
-        // No binding: the walk typed the receiver by its textually last write, which may be one
-        // this call cannot see, so the call is judged on the types proved to reach it.
-        if binding.is_none() {
+        // Only reuse the forward walk's binding when it was resolved on the exact single
+        // non-union type proved to reach this call; otherwise check every reaching leaf type
+        // (including manager-module user overrides and unread bodies for register reads).
+        let binding_matches_receiver = binding.is_some()
+            && !self.checked_receivers.contains_key(&receiver)
+            && receiver_types.len() == 1
+            && self.expr_types.get(&receiver) == Some(&receiver_types[0])
+            && !matches!(self.db.lookup_type(receiver_types[0]), TypeKind::Union(_));
+        if binding_matches_receiver {
+            let binding = binding.unwrap();
+            if self.calls_with_unread_target.contains(&binding.call_expr)
+                || !selected_platform_method(&binding.candidate.resolution.selection)
+            {
+                return None;
+            }
+        } else {
             let argument_types = args
                 .iter()
                 .map(|arg| {
@@ -4991,9 +5025,21 @@ impl<'db> InferenceContext<'db> {
                         .unwrap_or_else(|| self.db.unknown())
                 })
                 .collect::<Vec<_>>();
-            let resolves =
-                |ty: &TypeId| resolves_to_platform_method(self.db, *ty, method, &argument_types);
-            if !receiver_types.iter().all(resolves) {
+            let resolver = (kind == QueryExecutionKind::RegisterRead).then(|| self.get_resolver());
+            let mut resolves_leaf = |leaf: TypeId| {
+                if let Some(resolver) = resolver.as_ref() {
+                    if !matches!(
+                        crate::method_resolution::resolve_user_call(
+                            self.db, leaf, method, resolver
+                        ),
+                        crate::method_resolution::UserCallTarget::NotUserMethod
+                    ) {
+                        return false;
+                    }
+                }
+                resolves_to_platform_method(self.db, leaf, method, &argument_types)
+            };
+            if !receiver_types.iter().all(|ty| all_leaf_types(self.db, *ty, &mut resolves_leaf)) {
                 return None;
             }
         }
