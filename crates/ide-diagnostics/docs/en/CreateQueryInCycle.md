@@ -64,6 +64,12 @@ function or module code. The header of an outer loop is not a loop body.
 - `Query.Execute()` and `Query.ExecuteBatch()` on a receiver that is a query on every path. The query
   text and its parameters do not have to be known.
 - `QueryBuilder.Execute()` and `ReportBuilder.Execute()`. They have no batch form.
+- The register manager methods that read register data:
+  - information register: `Get`, `GetFirst`, `GetLast`, `SliceFirst`, `SliceLast`, `Select`,
+    `SelectByRecorder`;
+  - accumulation register: `Balance`, `Turnovers`, `Select`, `SelectByRecorder`;
+  - accounting register: `Balance`, `Turnovers`, `DrCrTurnovers`, `Select`, `SelectByRecorder`;
+  - calculation register: `GetBase`, `GetScheduleData`, `Select`, `SelectByRecorder`.
 - A call to a local procedure or function of the same module from which a query execution is
   reachable, directly or through other local methods, recursion included. The chain may be of any
   length and the declaration order does not matter.
@@ -72,6 +78,30 @@ The rule looks at one module and only at what is proved. There is no finding whe
 is unknown or mixed with other types, when the call could not be resolved, or for a method of another
 module or a call by string. No finding does not mean the code stays away from the database.
 `ExecuteBatchWithIntermediateData` is not counted.
+
+A register manager is recognised by the receiver's type, not by the method name: `Map.Get`,
+`Catalogs.Items.Select` or a common module method of the same name give no finding. Methods that
+create record sets and keys, get forms and templates, or manage totals and aggregates are not reads.
+A call without a receiver in the register's own manager module is not seen.
+
+Incorrect:
+
+```bsl
+For Each Record In RecordSet Do
+    Filter = New Structure("Recorder, LineNumber", Recorder, Record.LineNumber);
+    Base = CalculationRegisters.Accruals.GetBase(Filter, Resources, Dimensions);
+EndDo;
+```
+
+Correct:
+
+```bsl
+Filter = New Structure("Recorder", Recorder);
+Base = CalculationRegisters.Accruals.GetBase(Filter, Resources, Dimensions);
+For Each Record In RecordSet Do
+    Row = Base.Find(Record.LineNumber, "LineNumber");
+EndDo;
+```
 
 A finding on a call to a local method from which a query execution is reachable carries its own
 code, `LocalCallWithQueryInCycle`, with a lower severity

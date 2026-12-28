@@ -10,9 +10,10 @@ use bsl_types::kind::{TypeId, TypeKind};
 use hir_def::{DefWithBodyId, ExprId, MethodId, Name};
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use crate::call_binding::resolve_binding;
 use crate::call_resolution::{CallSelection, CandidateId};
 use crate::method_lookup::{
-    is_platform_name, is_platform_name_str, projection_of_query_receiver_id,
+    is_platform_name, is_platform_name_str, lookup_method, projection_of_query_receiver_id,
 };
 
 /// The platform operation that sends a query to the database.
@@ -20,7 +21,27 @@ use crate::method_lookup::{
 pub enum QueryExecutionKind {
     Execute,
     ExecuteBatch,
+    /// A method of a register manager that reads the register's data.
+    RegisterRead,
 }
+
+/// The register manager methods that return register data: records, slices, totals, the base and
+/// the schedule. Those that create an object, open a form or manage totals and aggregates are
+/// left out.
+const REGISTER_READS: [(&str, &str); 12] = [
+    ("Получить", "Get"),
+    ("ПолучитьПервое", "GetFirst"),
+    ("ПолучитьПоследнее", "GetLast"),
+    ("СрезПервых", "SliceFirst"),
+    ("СрезПоследних", "SliceLast"),
+    ("Выбрать", "Select"),
+    ("ВыбратьПоРегистратору", "SelectByRecorder"),
+    ("Остатки", "Balance"),
+    ("Обороты", "Turnovers"),
+    ("ОборотыДтКт", "DrCrTurnovers"),
+    ("ПолучитьБазу", "GetBase"),
+    ("ПолучитьДанныеГрафика", "GetScheduleData"),
+];
 
 /// A call inference proved to execute a query.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,6 +85,7 @@ pub struct QueryCallKey {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueryInLoopCandidate {
     Execution(QueryCallKey),
+    RegisterRead(QueryCallKey),
     LocalCall { site: QueryCallKey, target: MethodId },
 }
 
@@ -111,9 +133,14 @@ pub fn query_in_loop_candidates(
                 .executions
                 .iter()
                 .filter(|execution| execution.in_loop_body && execution.proved_through_rebinding)
-                .map(|execution| QueryCallKey { owner, call: execution.call })
-                .filter(|site| active.contains(site))
-                .map(QueryInLoopCandidate::Execution),
+                .map(|execution| (QueryCallKey { owner, call: execution.call }, execution.kind))
+                .filter(|(site, _)| active.contains(site))
+                .map(|(site, kind)| match kind {
+                    QueryExecutionKind::RegisterRead => QueryInLoopCandidate::RegisterRead(site),
+                    QueryExecutionKind::Execute | QueryExecutionKind::ExecuteBatch => {
+                        QueryInLoopCandidate::Execution(site)
+                    }
+                }),
         );
         candidates.extend(
             facts
@@ -139,6 +166,8 @@ impl QueryExecutionKind {
             Some(Self::Execute)
         } else if is_platform_name(method, "ВыполнитьПакет", "ExecuteBatch") {
             Some(Self::ExecuteBatch)
+        } else if REGISTER_READS.iter().any(|(ru, en)| is_platform_name(method, ru, en)) {
+            Some(Self::RegisterRead)
         } else {
             None
         }
@@ -147,15 +176,23 @@ impl QueryExecutionKind {
     /// Whether a value of type `receiver` executes a query through this operation. Every arm
     /// of a union has to: a foreign arm leaves the call unproved.
     pub(crate) fn proved_by(self, db: &dyn TypeKernelDb, receiver: TypeId) -> bool {
-        if projection_of_query_receiver_id(db, receiver).is_some() {
+        if self != Self::RegisterRead && projection_of_query_receiver_id(db, receiver).is_some() {
             return true;
         }
         match db.lookup_type(receiver) {
-            TypeKind::Union(arms) => arms.iter().all(|arm| self.proved_by(db, *arm)),
+            TypeKind::Union(arms) => {
+                !arms.is_empty() && arms.iter().all(|arm| self.proved_by(db, *arm))
+            }
             TypeKind::PlatformObject(facet) => {
                 self == Self::Execute
                     && (is_platform_name_str(&facet.name, "ПостроительЗапроса", "QueryBuilder")
                         || is_platform_name_str(&facet.name, "ПостроительОтчета", "ReportBuilder"))
+            }
+            TypeKind::ObjectManager(manager) => {
+                self == Self::RegisterRead && manager.mdo.is_register()
+            }
+            TypeKind::ThisManager { owner, .. } => {
+                self == Self::RegisterRead && owner.mdo_type.is_register()
             }
             _ => false,
         }
@@ -188,6 +225,47 @@ pub(crate) fn selected_platform_method(selection: &CallSelection) -> bool {
         CallSelection::Ambiguous { candidates } => candidates.iter().all(|id| id.is_platform()),
         CallSelection::Rejected(_) => false,
     }
+}
+
+/// Whether `ty` is a register manager or can yield one through union arms or array iteration.
+pub(crate) fn may_yield_register_manager(db: &dyn TypeKernelDb, ty: TypeId) -> bool {
+    match db.lookup_type(ty) {
+        TypeKind::ObjectManager(manager) => manager.mdo.is_register(),
+        TypeKind::ThisManager { owner, .. } => owner.mdo_type.is_register(),
+        TypeKind::Union(arms) => arms.iter().any(|arm| may_yield_register_manager(db, *arm)),
+        TypeKind::Array(array) => {
+            array.element.is_some_and(|elem| may_yield_register_manager(db, elem))
+        }
+        _ => false,
+    }
+}
+
+/// Whether every leaf type of `ty` (expanding `Union` arms) satisfies `predicate`.
+/// An empty union proves nothing.
+pub(crate) fn all_leaf_types(
+    db: &dyn TypeKernelDb,
+    ty: TypeId,
+    predicate: &mut impl FnMut(TypeId) -> bool,
+) -> bool {
+    match db.lookup_type(ty) {
+        TypeKind::Union(arms) => {
+            !arms.is_empty() && arms.iter().all(|arm| all_leaf_types(db, *arm, predicate))
+        }
+        _ => predicate(ty),
+    }
+}
+
+/// Whether calling `method` on a value of type `receiver` settles on the platform's own method.
+pub(crate) fn resolves_to_platform_method(
+    db: &dyn TypeKernelDb,
+    receiver: TypeId,
+    method: &Name,
+    argument_types: &[TypeId],
+) -> bool {
+    lookup_method(db, receiver, method).is_some_and(|info| {
+        let projection = resolve_binding(db, info.candidates, argument_types);
+        selected_platform_method(&projection.semantic.resolution.selection)
+    })
 }
 
 #[cfg(test)]
