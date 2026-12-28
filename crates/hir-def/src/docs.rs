@@ -75,6 +75,18 @@ impl MethodDocs {
     pub fn is_deprecated(&self) -> bool {
         self.deprecation.is_some()
     }
+
+    /// Whether the first non-empty line is a `Устарела` / `Deprecated` mark rather than
+    /// another section header, so text after it is parsed into `deprecation` instead of `purpose`.
+    pub fn starts_with_deprecation(&self) -> bool {
+        if !self.is_deprecated() {
+            return false;
+        }
+        let Some(first) = self.raw.lines().map(str::trim).find(|line| !line.is_empty()) else {
+            return false;
+        };
+        matches!(section_header(first, false), Some((Section::Deprecated, _)))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1871,6 +1883,28 @@ mod tests {
         let docs = parse_method_docs(&comments).unwrap();
 
         assert!(docs.is_deprecated());
+        assert!(docs.starts_with_deprecation());
+    }
+
+    #[test]
+    fn test_starts_with_deprecation_ignores_deprecated_inside_sections() {
+        let leading = parse_method_docs(&["".to_string(), "Устарела.".to_string()]).unwrap();
+        assert!(leading.starts_with_deprecation());
+
+        let inside_params = parse_method_docs(&[
+            "Parameters:".to_string(),
+            "  IncludeDeprecated - Boolean - Include obsolete items.".to_string(),
+        ])
+        .unwrap();
+        assert!(!inside_params.starts_with_deprecation());
+
+        for link in ["See Module.DeprecatedMethod", "См. Модуль.УстарелаПроцедура"]
+        {
+            let docs = parse_method_docs(&[link.to_string()]).unwrap();
+            assert!(docs.is_hyperlink());
+            assert!(!docs.is_deprecated());
+            assert!(!docs.starts_with_deprecation());
+        }
     }
 
     #[test]
