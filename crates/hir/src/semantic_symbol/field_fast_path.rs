@@ -60,7 +60,9 @@ impl<'db, DB: HirDatabase + base_db::RootQueryDb> FileSymbolCtx<'db, DB> {
         ) {
             return None;
         }
-        if self.field_expr_root_shadow(token, true) != FieldRootShadow::LiveUnshadowed {
+        if self.field_expr_root_shadow(token, false) != FieldRootShadow::LiveUnshadowed
+            || self.field_expr_root_shadow(token, true) != FieldRootShadow::LiveUnshadowed
+        {
             return None;
         }
         let method_name = Name::new(token.text());
@@ -93,23 +95,31 @@ impl<'db, DB: HirDatabase + base_db::RootQueryDb> FileSymbolCtx<'db, DB> {
             DefWithBodyId::ModuleCode => None,
         };
         let mut cache = self.shadowed_field_bases.borrow_mut();
+        let owner_modes = restrict_to_owner_env.then(|| {
+            let (possible, st, sf) =
+                hir_ty::owner_possible_env_modes(self.db(), self.file_id, owner_id);
+            (st, sf, possible.is_none())
+        });
+        let effective_key = if let Some((st, sf, allow_mobile)) = owner_modes {
+            let owner_dead = st.is_empty() && sf.is_empty() && !allow_mobile;
+            let has_preproc =
+                body.stmts_iter().any(|(_, s)| matches!(s, hir_def::hir::Stmt::PreprocIf { .. }));
+            (owner, owner_dead || has_preproc)
+        } else {
+            (owner, false)
+        };
         let shadowed = cache
-            .entry((owner, restrict_to_owner_env))
+            .entry(effective_key)
             .or_insert_with(|| {
                 let meta = self.db().module_metadata(self.module_id);
                 let tree = self.db().item_tree(self.file_id);
-                let owner_modes = restrict_to_owner_env.then(|| {
-                    let (possible, st, sf) =
-                        hir_ty::owner_possible_env_modes(self.db(), self.file_id, owner_id);
-                    (st, sf, possible.is_none())
-                });
                 hir_def::shadowed_field_bases(
                     body,
                     self.module_item_scopes(),
                     &tree,
                     owner,
                     Some(meta.as_ref()),
-                    owner_modes,
+                    effective_key.1.then_some(owner_modes).flatten(),
                 )
             })
             .contains(&expr_id);

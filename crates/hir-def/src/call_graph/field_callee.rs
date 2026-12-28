@@ -99,45 +99,33 @@ pub fn shadowed_field_bases(
         Some(form_scopes) if !no_context => form_scopes,
         _ => module_member_scopes.as_ref(),
     };
+    let method_env = match owner_modes {
+        Some((st, sf, allow_mobile)) => {
+            let all_mobile = crate::common_module_ref::EnvScope::all().mobile;
+            method_env.intersect(crate::common_module_ref::EnvScope {
+                server_true: st,
+                server_false: sf,
+                mobile: if allow_mobile { all_mobile } else { 0 },
+            })
+        }
+        None => method_env,
+    };
+    if method_env.is_dead() {
+        return reads.into_iter().map(|(expr, _)| expr).collect();
+    }
     let states = crate::common_module_ref::classify_global_reads(
         body,
         method_env,
         member_scopes,
-        reads.iter().copied(),
+        reads.into_iter(),
     );
-    let mut shadowed: FxHashSet<ExprId> = states
+    states
         .into_iter()
         .filter_map(|(expr, state)| {
             (!matches!(state, crate::common_module_ref::GlobalReadState::LiveUnshadowed))
                 .then_some(expr)
         })
-        .collect();
-    if let Some((st, sf, allow_mobile)) = owner_modes {
-        let all_mobile = crate::common_module_ref::EnvScope::all().mobile;
-        let restricted = method_env.intersect(crate::common_module_ref::EnvScope {
-            server_true: st,
-            server_false: sf,
-            mobile: if allow_mobile { all_mobile } else { 0 },
-        });
-        if restricted.is_dead() {
-            shadowed.extend(reads.iter().map(|(expr, _)| *expr));
-        } else if restricted != method_env
-            && body.stmts_iter().any(|(_, s)| matches!(s, Stmt::PreprocIf { .. }))
-        {
-            let restricted_states = crate::common_module_ref::classify_global_reads(
-                body,
-                restricted,
-                member_scopes,
-                reads.into_iter(),
-            );
-            for (expr, state) in restricted_states {
-                if !matches!(state, crate::common_module_ref::GlobalReadState::LiveUnshadowed) {
-                    shadowed.insert(expr);
-                }
-            }
-        }
-    }
-    shadowed
+        .collect()
 }
 
 pub(super) struct FieldCallCtx<'a> {
