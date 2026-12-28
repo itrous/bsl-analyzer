@@ -1027,7 +1027,7 @@ fn lower_label_stmt(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Option<Stmt> {
 
 /// The label name: an identifier, or a keyword the parser took as the name
 /// right behind the tilde (`~КонецЦикла`).
-fn label_name_token(node: &SyntaxNode) -> Option<syntax::SyntaxToken> {
+pub(super) fn label_name_token(node: &SyntaxNode) -> Option<syntax::SyntaxToken> {
     let mut after_tilde = false;
     for token in node.children_with_tokens().filter_map(|el| el.into_token()) {
         let kind = token.kind();

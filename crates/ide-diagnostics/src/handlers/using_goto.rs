@@ -1,8 +1,10 @@
 use crate::define_metadata;
 use crate::metadata::*;
-use crate::AnalysisContext;
+use crate::{AnalysisContext, BodyContext};
 use crate::{Diagnostic, DiagnosticCode, Fix, TextEdit};
 use hir::LocalRange;
+use intern::NormName;
+use syntax::{NodeOrToken, SyntaxElement, SyntaxKind, SyntaxToken};
 
 pub const METADATA: DiagnosticMetadata = define_metadata! {
     diagnostic_type: DiagnosticType::CodeSmell,
@@ -30,10 +32,8 @@ pub fn from_hir(range: LocalRange, ctx: &AnalysisContext) -> Option<Diagnostic<L
 /// A label left behind after its last jump was removed.
 pub fn label_from_hir(
     name: &str,
-    needs_space: bool,
-    before_comment: bool,
     range: LocalRange,
-    ctx: &AnalysisContext,
+    ctx: &BodyContext,
 ) -> Option<Diagnostic<LocalRange>> {
     let mut diagnostic = crate::simple_hir_diagnostic(
         DiagnosticCode::UsingGoto,
@@ -41,21 +41,149 @@ pub fn label_from_hir(
         range,
         ctx,
     )?;
+    if let Some(fix) = remove_label_fix(name, range, ctx) {
+        diagnostic.fixes = vec![fix];
+    }
+    Some(diagnostic)
+}
+
+fn remove_label_fix(name: &str, range: LocalRange, ctx: &BodyContext) -> Option<Fix<LocalRange>> {
+    let raw = range.in_root();
+    let tilde = ctx.root().token_at_offset(raw.start()).right_biased()?;
+    let colon = ctx.root().token_at_offset(raw.end()).left_biased()?;
+    if tilde.kind() != SyntaxKind::TILDE || colon.kind() != SyntaxKind::COLON {
+        return None;
+    }
+
+    // Do not offer a deletion edit that would wipe out a comment embedded inside a multi-line label.
+    let mut multiline = false;
+    let mut cursor = Some(tilde.clone());
+    while let Some(tok) = cursor {
+        match tok.kind() {
+            SyntaxKind::COMMENT => return None,
+            SyntaxKind::NEWLINE => multiline = true,
+            _ => {}
+        }
+        if tok == colon {
+            break;
+        }
+        cursor = next_token_past_empty(&tok);
+    }
+
+    let needs_space = syntax::prev_token_past_empty(&tilde).is_some_and(|t| !t.kind().is_trivia())
+        && next_token_past_empty(&colon).is_some_and(|t| !t.kind().is_trivia());
+
     let new_text = if needs_space { " ".to_string() } else { String::new() };
     let label = format!("Удалить метку \"{name}\"");
     let edits = vec![TextEdit { range, new_text }];
-    // Without the label the comment can be left alone on its line, and a suppression directive
-    // in it then covers the code below instead of that line.
-    let fix = if before_comment { Fix::manual(label, edits) } else { Fix::safe(label, edits) };
-    diagnostic.fixes = vec![fix];
-    Some(diagnostic)
+
+    // Leave out of `source.fixAll` when removing the label (together with empty statements or
+    // adjacent labels on the same line) could leave a `// BSLLS-off` comment alone on the line,
+    // or when an extension controls this base method via `&ИзменениеИКонтроль`.
+    let safe = !line_exposes_comment(&tilde, &colon, multiline) && !controlled_by_extension(ctx);
+    let fix = if safe { Fix::safe(label, edits) } else { Fix::manual(label, edits) };
+    Some(fix)
+}
+
+fn is_removable_in_fix_all(token: &SyntaxToken) -> bool {
+    matches!(token.kind(), SyntaxKind::WHITESPACE | SyntaxKind::SEMICOLON)
+        || token.parent().is_some_and(|p| p.kind() == SyntaxKind::LABEL_STMT)
+}
+
+fn line_exposes_comment(tilde: &SyntaxToken, colon: &SyntaxToken, multiline: bool) -> bool {
+    let mut has_comment = false;
+    let mut has_other_code = false;
+
+    let mut cur = next_token_past_empty(colon);
+    while let Some(tok) = cur {
+        match tok.kind() {
+            SyntaxKind::NEWLINE => break,
+            SyntaxKind::COMMENT => {
+                has_comment = true;
+                break;
+            }
+            _ => {
+                if !is_removable_in_fix_all(&tok) {
+                    has_other_code = true;
+                }
+            }
+        }
+        cur = next_token_past_empty(&tok);
+    }
+
+    if !has_comment {
+        return false;
+    }
+
+    if !multiline && !has_other_code {
+        let mut cur = syntax::prev_token_past_empty(tilde);
+        while let Some(tok) = cur {
+            if tok.kind() == SyntaxKind::NEWLINE {
+                break;
+            }
+            if !is_removable_in_fix_all(&tok) {
+                has_other_code = true;
+                break;
+            }
+            cur = syntax::prev_token_past_empty(&tok);
+        }
+    }
+
+    !has_other_code
+}
+
+fn controlled_by_extension(ctx: &BodyContext) -> bool {
+    let Some(decl) = ctx.decl() else {
+        return false;
+    };
+    let name = NormName::intern(decl.name.as_str());
+    ctx.sibling_body_roots().iter().any(|root| {
+        root.descendants()
+            .filter(|n| matches!(n.kind(), SyntaxKind::PROCEDURE_DEF | SyntaxKind::FUNCTION_DEF))
+            .filter_map(|method| hir::extract_change_and_validate(&method))
+            .any(|change| NormName::intern(&change.target) == name)
+    })
+}
+
+fn next_token_past_empty(token: &SyntaxToken) -> Option<SyntaxToken> {
+    let mut from: SyntaxElement = NodeOrToken::Token(token.clone());
+    loop {
+        if let Some(neighbour) = from.next_sibling_or_token() {
+            if let Some(found) = first_token_past_empty(neighbour) {
+                return Some(found);
+            }
+        }
+        let parent = match &from {
+            NodeOrToken::Token(t) => t.parent(),
+            NodeOrToken::Node(n) => n.parent(),
+        }?;
+        from = NodeOrToken::Node(parent);
+    }
+}
+
+fn first_token_past_empty(start: SyntaxElement) -> Option<SyntaxToken> {
+    let mut current = Some(start);
+    while let Some(element) = current {
+        match &element {
+            NodeOrToken::Token(t) => return Some(t.clone()),
+            NodeOrToken::Node(n) => {
+                if let Some(found) = n.first_child_or_token().and_then(first_token_past_empty) {
+                    return Some(found);
+                }
+            }
+        }
+        current = element.next_sibling_or_token();
+    }
+    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_utils::check_diagnostics_snapshot_for;
-    use crate::test_utils::check_hir_diagnostic;
+    use crate::test_utils::{
+        apply_edits, check_diagnostics_snapshot_for, check_file_diagnostics, check_hir_diagnostic,
+        check_hir_diagnostic_with_fixtures,
+    };
     use expect_test::expect;
     #[test]
     fn test_using_goto() {
@@ -129,9 +257,7 @@ mod tests {
             .filter(|d| d.code == DiagnosticCode::UsingGoto && !d.fixes.is_empty())
             .map(|d| {
                 let covered = code[std::ops::Range::<usize>::from(d.range)].to_string();
-                let edit = &d.fixes[0].edits[0];
-                let mut fixed = code.to_string();
-                fixed.replace_range(std::ops::Range::<usize>::from(edit.range), &edit.new_text);
+                let fixed = apply_edits(code, &d.fixes[0].edits);
                 (covered, fixed)
             })
             .collect()
@@ -174,8 +300,42 @@ mod tests {
         };
         assert!(!safe("~М: // BSLLS:MagicNumber-off"));
         assert!(!safe("~М:// Пояснение"));
+        assert!(!safe("~М:; // BSLLS:SelfAssign-off"));
+        assert!(!safe("~М1: ~М2: // BSLLS:SelfAssign-off"));
         assert!(safe("~М:"));
         assert!(safe("~М: Б = 1; // Пояснение"));
+    }
+
+    #[test]
+    fn empty_statement_and_label_before_suppression_do_not_hide_following_finding() {
+        let code =
+            "Процедура Тест()\n    ~М:; // BSLLS:SelfAssign-off\n    Б = Б;\nКонецПроцедуры\n";
+        let diags = check_file_diagnostics(code);
+        assert!(diags.iter().any(|d| d.code == DiagnosticCode::SelfAssign));
+        let edits: Vec<_> = diags
+            .iter()
+            .filter(|d| {
+                matches!(d.code, DiagnosticCode::UsingGoto | DiagnosticCode::EmptyStatement)
+            })
+            .flat_map(|d| &d.fixes)
+            .filter(|f| f.safe_for_fix_all)
+            .flat_map(|f| f.edits.clone())
+            .collect();
+        let after = apply_edits(code, &edits);
+        assert!(check_file_diagnostics(&after)
+            .iter()
+            .any(|d| d.code == DiagnosticCode::SelfAssign));
+    }
+
+    #[test]
+    fn a_comment_inside_a_multiline_label_is_not_deleted() {
+        let code = "Процедура П()\n~М // Не менять порядок\n: Сообщить(1);\nКонецПроцедуры\n";
+        let diags: Vec<_> = check_hir_diagnostic(code)
+            .into_iter()
+            .filter(|d| d.code == DiagnosticCode::UsingGoto)
+            .collect();
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert!(diags[0].fixes.is_empty(), "must not offer a fix that deletes the comment");
     }
 
     #[test]
@@ -184,13 +344,38 @@ mod tests {
             "Процедура Тест()\n    Перейти ~Конец;\n    ~КОНЕЦ:\nКонецПроцедуры\n",
             "Procedure Test()\n    ~Loop:\n    Goto ~loop;\nEndProcedure\n",
             "Процедура Тест()\n    Перейти ~Возврат;\n    ~Возврат:\nКонецПроцедуры\n",
+            "Процедура Тест()\n    Перейти ~Перейти;\n    ~Перейти:\nКонецПроцедуры\n",
+            "Procedure Test()\n    Goto ~Goto;\n    ~goto:\nEndProcedure\n",
             // Only one branch of the directive jumps.
             "Процедура Тест()\n#Если Сервер Тогда\n    Перейти ~М;\n#КонецЕсли\n    ~М:\n\
              КонецПроцедуры\n",
             // The jump is removed, the label belongs to the same removed text.
             "Процедура Тест()\n#Удаление\n    Перейти ~М;\n#КонецУдаления\n    ~М:\n\
              КонецПроцедуры\n",
+            "Процедура Тест()\n#Удаление\n    Перейти ~Перейти;\n#КонецУдаления\n    ~Перейти:\n\
+             КонецПроцедуры\n",
             "Перейти ~М;\n~М:\nСообщить(1);\n",
+        ] {
+            assert!(orphan_labels(code).is_empty(), "{code}");
+        }
+    }
+
+    #[test]
+    fn member_named_goto_does_not_mask_an_orphan_label() {
+        for code in [
+            "Процедура Тест()\n    А = Объект.Перейти\n    М = 1;\n    ~М:\nКонецПроцедуры\n",
+            "Процедура Тест()\n#Удаление\n    А = Объект.Перейти\n    М = 1;\n#КонецУдаления\n    ~М:\nКонецПроцедуры\n",
+        ] {
+            assert_eq!(orphan_labels(code).len(), 1, "{code}");
+        }
+    }
+
+    #[test]
+    fn a_method_split_by_conditional_directive_does_not_report_shared_label() {
+        for code in [
+            "#Если Не Сервер Тогда\nПроцедура П()\n    Перейти ~М;\n#Иначе\nПроцедура П()\n#КонецЕсли\n    Сообщить(1);\n    ~М: Возврат;\nКонецПроцедуры\n",
+            "#Если Сервер Тогда\nПроцедура П()\n#Иначе\nПроцедура П()\n    Перейти ~М;\n#КонецЕсли\n    Сообщить(1);\n    ~М: Возврат;\nКонецПроцедуры\n",
+            "Процедура П()\n    ~М: Возврат;\n#Если Не Сервер Тогда\n    Перейти ~М;\nКонецПроцедуры\n#Иначе\nКонецПроцедуры\n#КонецЕсли\n",
         ] {
             assert!(orphan_labels(code).is_empty(), "{code}");
         }
@@ -214,5 +399,36 @@ mod tests {
         let code =
             "&ИзменениеИКонтроль(\"Тест\")\nПроцедура Расш_Тест()\n    ~М:\nКонецПроцедуры\n";
         assert!(orphan_labels(code).is_empty());
+    }
+
+    #[test]
+    fn base_method_under_extension_change_control_keeps_fix_manual() {
+        let fixture = r#"
+//- /ext/CommonModules/ОбщийМодуль/Ext/Module.bsl
+&ИзменениеИКонтроль("Цель")
+Процедура Расш_Цель()
+    #Вставка
+    Перейти ~М;
+    #КонецВставки
+    Сообщить(1);
+    ~М: Возврат;
+КонецПроцедуры
+
+//- /base/CommonModules/ОбщийМодуль/Ext/Module.bsl
+Процедура Цель()
+    Сообщить(1);
+    ~М: Возврат;
+КонецПроцедуры
+"#;
+        let diags = check_hir_diagnostic_with_fixtures(fixture);
+        let label = diags
+            .iter()
+            .find(|d| d.code == DiagnosticCode::UsingGoto)
+            .expect("orphan label reported in base");
+        assert!(!label.fixes.is_empty());
+        assert!(
+            !label.fixes[0].safe_for_fix_all,
+            "base method controlled by &ИзменениеИКонтроль must not be auto-edited in fixAll"
+        );
     }
 }
