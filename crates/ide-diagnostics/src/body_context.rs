@@ -248,6 +248,19 @@ impl<'a> BodyContext<'a> {
         )
     }
 
+    /// Statically proven string and `НСтр`/`NStr` values of the requested expressions.
+    pub fn static_string_values(
+        &self,
+        exprs: &[hir::ExprId],
+    ) -> rustc_hash::FxHashMap<hir::ExprId, hir::StaticStringValue> {
+        self.analysis.provider().static_string_values(
+            self.file_id,
+            self.owner(),
+            self.body_arc(),
+            exprs,
+        )
+    }
+
     pub fn arg_diagnostics(&self) -> Arc<Vec<hir::InferenceDiagnostic>> {
         self.analysis.arg_diagnostics_of(self.owner)
     }

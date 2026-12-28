@@ -151,23 +151,18 @@ pub(crate) mod heap_estimate {
                 r.call_arg_bindings.len(),
             )
             + vec_bytes::<ExprId>(r.return_expr_ids.len())
-            + vec_bytes::<intern::NormName>(r.text_flow.torn_exports.len())
-            + map_table_bytes::<ExprId, ()>(r.text_flow.local_writes.len())
-            + map_table_bytes::<ExprId, NotifyConstructorEnvironment>(
+            + crate::static_string::result_extras_heap(
+                &r.text_flow,
                 r.notify_constructor_environments.len(),
-            )
-            + map_table_bytes::<ExprId, (BareNameOrigin, TypeId)>(
                 r.notify_receiver_resolutions.len(),
+                r.notify_receiver_indeterminate.len(),
+                query_facts_heap(&r.query_facts),
             )
-            + map_table_bytes::<ExprId, ()>(r.notify_receiver_indeterminate.len())
-            + query_facts_heap(&r.query_facts)
     }
 
     pub(crate) fn module_code_inference_result_heap(v: &Arc<ModuleCodeInferenceResult>) -> usize {
         let r = &**v;
         size_of::<ModuleCodeInferenceResult>()
-            + vec_bytes::<intern::NormName>(r.text_flow.torn_exports.len())
-            + map_table_bytes::<ExprId, ()>(r.text_flow.local_writes.len())
             + body_maps_heap(
                 &r.var_types,
                 &r.implicit_locals,
@@ -176,14 +171,13 @@ pub(crate) mod heap_estimate {
                 r.diagnostics.len(),
                 r.call_arg_bindings.len(),
             )
-            + map_table_bytes::<ExprId, NotifyConstructorEnvironment>(
+            + crate::static_string::result_extras_heap(
+                &r.text_flow,
                 r.notify_constructor_environments.len(),
-            )
-            + map_table_bytes::<ExprId, (BareNameOrigin, TypeId)>(
                 r.notify_receiver_resolutions.len(),
+                r.notify_receiver_indeterminate.len(),
+                query_facts_heap(&r.query_facts),
             )
-            + map_table_bytes::<ExprId, ()>(r.notify_receiver_indeterminate.len())
-            + query_facts_heap(&r.query_facts)
     }
 }
 
@@ -1633,7 +1627,8 @@ type ModeMasks = [hir_def::execution_env::EnvFlags; 2];
 pub(crate) struct TextFlow {
     /// Bare assignment targets whose storage is private to this invocation.
     pub(crate) local_writes: FxHashSet<ExprId>,
-    torn_exports: Box<[NormName]>,
+    pub(crate) torn_exports: Box<[NormName]>,
+    pub(crate) shadow_facts: crate::static_string::CallShadowFacts,
     environments: Option<ModeMasks>,
     context_file: Option<FileId>,
     paired_base: Option<hir_def::ModuleId>,
@@ -4694,6 +4689,10 @@ impl<'db> InferenceContext<'db> {
     pub fn finish(mut self) -> BodyInferenceResult {
         let notify_receiver_resolutions = self.finish_notify_receiver_resolutions();
         let notify_receiver_indeterminate = self.finish_notify_receiver_indeterminate();
+        let shadow_facts = crate::static_string::CallShadowFacts::collect(
+            &self.user_call_targets,
+            &self.bare_name_resolutions,
+        );
         let query_facts_incomplete = self.query_facts_deferred;
         let reaching_defs_incomplete = self.reaching_defs_skipped.get();
         let reaching_defs_work_spent = self.reaching_defs_work_spent.get();
@@ -4731,6 +4730,7 @@ impl<'db> InferenceContext<'db> {
                 paired_base: self.paired_base(),
                 proceed_base: self.proceed_base,
                 torn_exports: self.torn_exports.into_boxed_slice(),
+                shadow_facts,
             },
             // `var_types` is `NormName`-keyed internally (the hot lookup path during
             // inference); the public result stays `String`-keyed for its many
