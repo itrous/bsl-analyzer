@@ -79,6 +79,9 @@ impl MethodDocs {
     /// Whether the first non-empty line is a `Устарела` / `Deprecated` mark rather than
     /// another section header, so text after it is parsed into `deprecation` instead of `purpose`.
     pub fn starts_with_deprecation(&self) -> bool {
+        if !self.is_deprecated() {
+            return false;
+        }
         let Some(first) = self.raw.lines().map(str::trim).find(|line| !line.is_empty()) else {
             return false;
         };
@@ -580,11 +583,15 @@ fn parse_section_payload_after_keyword(line: &str, keyword_len: usize) -> Option
     }
 
     if let Some(payload) = rest.strip_prefix('-') {
-        let after_dashes = payload.trim_start_matches('-');
-        if after_dashes.is_empty() || after_dashes.starts_with(char::is_whitespace) {
-            return Some(returns_header_from_payload(after_dashes));
-        }
-        return None;
+        let header = returns_header_from_payload(payload.trim_start_matches('-'));
+        return match &header {
+            ReturnsHeader::WithPayload(text)
+                if parse_returns(std::slice::from_ref(text)).is_empty() =>
+            {
+                None
+            }
+            _ => Some(header),
+        };
     }
 
     if let Some(payload) = rest.strip_prefix(';') {
@@ -1581,23 +1588,40 @@ mod tests {
 
     #[test]
     fn test_parse_returns_unary_minus_is_not_returns_section() {
+        for first_line in [
+            "Returns -1 if A is less than B, 0 if equal, and 1 otherwise.",
+            "Returns - 1 if not found.",
+        ] {
+            let comments = vec![
+                first_line.to_string(),
+                "Parameters:".to_string(),
+                "  A - Number - First operand.".to_string(),
+                "Returns:".to_string(),
+                "  Number - Comparison result.".to_string(),
+            ];
+
+            let docs = parse_method_docs(&comments).unwrap();
+
+            assert_eq!(docs.purpose.as_deref(), Some(first_line));
+            assert_eq!(docs.parameters.len(), 1);
+            assert_eq!(docs.returned_value.len(), 1);
+            assert_eq!(docs.returned_value[0].name, "Number");
+        }
+    }
+
+    #[test]
+    fn test_parse_return_value_compact_dash_header_keeps_type() {
         let comments = vec![
-            "Returns -1 if A is less than B, 0 if equal, and 1 otherwise.".to_string(),
-            "Parameters:".to_string(),
-            "  A - Number - First operand.".to_string(),
-            "Returns:".to_string(),
-            "  Number - Comparison result.".to_string(),
+            "Получает код записи.".to_string(),
+            "Возвращаемое значение -Число - Код записи.".to_string(),
         ];
 
         let docs = parse_method_docs(&comments).unwrap();
 
-        assert_eq!(
-            docs.purpose.as_deref(),
-            Some("Returns -1 if A is less than B, 0 if equal, and 1 otherwise.")
-        );
-        assert_eq!(docs.parameters.len(), 1);
+        assert_eq!(docs.purpose.as_deref(), Some("Получает код записи."));
         assert_eq!(docs.returned_value.len(), 1);
-        assert_eq!(docs.returned_value[0].name, "Number");
+        assert_eq!(docs.returned_value[0].name, "Число");
+        assert_eq!(docs.returned_value[0].description.as_deref(), Some("Код записи."));
     }
 
     #[test]
@@ -1919,6 +1943,14 @@ mod tests {
         ])
         .unwrap();
         assert!(!inside_params.starts_with_deprecation());
+
+        for link in ["See Module.DeprecatedMethod", "См. Модуль.УстарелаПроцедура"]
+        {
+            let docs = parse_method_docs(&[link.to_string()]).unwrap();
+            assert!(docs.is_hyperlink());
+            assert!(!docs.is_deprecated());
+            assert!(!docs.starts_with_deprecation());
+        }
     }
 
     #[test]
