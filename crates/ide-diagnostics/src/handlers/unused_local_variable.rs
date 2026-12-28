@@ -29,6 +29,7 @@ pub const METADATA: DiagnosticMetadata = define_metadata! {
     lsp_severity_override: "",
     parameters: &[
         RuleParameter::boolean("analyzeForLoopVariables"),
+        RuleParameter::pattern("excludeNames"),
     ],
 };
 
@@ -273,7 +274,7 @@ fn check_method(
 
                 if !read_vars.contains(&fold_lower_per_char(binding.name.as_str())) {
                     if let Some(range) = source_map.binding_range(binding_id_opaque) {
-                        diagnostics.push(create_diagnostic(
+                        diagnostics.extend(create_diagnostic(
                             binding.name.as_str(),
                             range,
                             code,
@@ -295,7 +296,7 @@ fn check_method(
                 && !read_vars.contains(&fold_lower_per_char(binding.name.as_str()))
             {
                 if let Some(range) = source_map.binding_range(var_opaque) {
-                    diagnostics.push(create_diagnostic(binding.name.as_str(), range, code, ctx));
+                    diagnostics.extend(create_diagnostic(binding.name.as_str(), range, code, ctx));
                 }
             }
         }
@@ -309,7 +310,7 @@ fn check_method(
 
             if !read_vars.contains(&fold_lower_per_char(binding.name.as_str())) {
                 if let Some(range) = source_map.binding_range(var_opaque) {
-                    diagnostics.push(create_diagnostic(binding.name.as_str(), range, code, ctx));
+                    diagnostics.extend(create_diagnostic(binding.name.as_str(), range, code, ctx));
                 }
             }
         }
@@ -346,7 +347,7 @@ fn check_method(
 
     for (lowercase_name, (original_name, range)) in implicit_vars {
         if !read_vars.contains(&lowercase_name) {
-            diagnostics.push(create_diagnostic(&original_name, range, code, ctx));
+            diagnostics.extend(create_diagnostic(&original_name, range, code, ctx));
         }
     }
 
@@ -405,7 +406,7 @@ fn check_module_level_code(
 
     for (lowercase_name, (original_name, range)) in implicit_vars {
         if !read_vars.contains(&lowercase_name) {
-            diagnostics.push(create_diagnostic(&original_name, range, code, ctx));
+            diagnostics.extend(create_diagnostic(&original_name, range, code, ctx));
         }
     }
 
@@ -439,27 +440,39 @@ fn check_module_var_declarations(
         }
         let key = NormName::intern(&var.name);
         if !all_referenced_externals.contains(&key) {
-            diagnostics.push(create_diagnostic(&var.name, var.range, code, ctx));
+            diagnostics.extend(create_diagnostic(&var.name, var.range, code, ctx));
         }
     }
 
     diagnostics
 }
 
+/// Whether the project keeps this name out of the rule. The pattern is held to the whole name
+/// and, like the names of the language, ignores case.
+fn is_excluded_name(name: &str, ctx: &DiagnosticsContext) -> bool {
+    ctx.config
+        .get_pattern(DiagnosticCode::UnusedLocalVariable, "excludeNames")
+        .is_some_and(|pattern| pattern.is_match(name))
+}
+
+/// The finding on an unused variable, unless the project excludes its name.
 fn create_diagnostic(
     name: &str,
     range: TextRange,
     code: DiagnosticCode,
     ctx: &DiagnosticsContext,
-) -> Diagnostic {
-    Diagnostic {
+) -> Option<Diagnostic> {
+    if is_excluded_name(name, ctx) {
+        return None;
+    }
+    Some(Diagnostic {
         code,
         message: format!("Удалите неиспользуемую переменную {}", name),
         severity: ctx.severity(code),
         range,
         tags: ctx.tags(code),
         fixes: vec![],
-    }
+    })
 }
 
 #[cfg(test)]
@@ -1164,6 +1177,72 @@ mod tests {
             !opt_out_diags.iter().any(|d| d.code == DiagnosticCode::UnusedLocalVariable),
             "analyzeForLoopVariables=false must suppress the unused Для counter"
         );
+    }
+
+    /// The names `UnusedLocalVariable` reports in `code` under the given `excludeNames`.
+    fn reported_with_exclusion(code: &str, pattern: Option<&str>) -> Vec<String> {
+        let mut config = crate::DiagnosticsConfig::all_enabled();
+        if let Some(pattern) = pattern {
+            config.parameters.insert(
+                DiagnosticCode::UnusedLocalVariable,
+                serde_json::json!({ "excludeNames": pattern }),
+            );
+        }
+        let found =
+            crate::test_utils::check_ast_diagnostic_with_config(code, config, crate::diagnostics);
+        let mut names: Vec<String> = found
+            .iter()
+            .filter(|d| d.code == DiagnosticCode::UnusedLocalVariable)
+            .map(|d| d.message.rsplit(' ').next().unwrap().to_string())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn excluded_names_are_not_reported_and_the_others_are() {
+        let code = r#"Перем Шаблон_Модуля, Лишняя;
+
+Процедура Тест()
+    Перем Шаблон_Перем, Обычная;
+    Шаблон_Маркер = 1;
+    НеИспользуется = 1;
+    Для Шаблон_Сч = 1 По 3 Цикл
+    КонецЦикла;
+    Для Каждого Шаблон_Строка Из Строки() Цикл
+    КонецЦикла;
+КонецПроцедуры
+
+Шаблон_Тело = 1;
+Остаток = 1;
+"#;
+        let others = ["Лишняя", "НеИспользуется", "Обычная", "Остаток"];
+        assert_eq!(reported_with_exclusion(code, Some("^Шаблон_.*$")), others);
+        assert_eq!(reported_with_exclusion(code, Some("шаблон_.*")), others, "case is ignored");
+
+        let all = reported_with_exclusion(code, None);
+        assert_eq!(all.len(), 10, "{all:?}");
+        assert_eq!(reported_with_exclusion(code, Some("")), all, "an empty pattern");
+        assert_eq!(reported_with_exclusion(code, Some("Шаблон_(")), all, "a broken pattern");
+    }
+
+    #[test]
+    fn an_exclusion_pattern_is_held_to_the_whole_name() {
+        let code =
+            "Procedure Test()\n    Tmp = 1;\n    TmpValue = 1;\n    Знач_Tmp = 1;\nEndProcedure\n";
+        assert_eq!(reported_with_exclusion(code, Some("tmp")), ["TmpValue", "Знач_Tmp"]);
+        assert_eq!(reported_with_exclusion(code, Some("tmp|tmpvalue")), ["Знач_Tmp"]);
+        assert!(reported_with_exclusion(code, Some(".*tmp.*")).is_empty());
+    }
+
+    #[test]
+    fn verbose_pattern_with_trailing_comment_is_accepted_and_applied() {
+        let pattern = "(?x)tmp # temporary";
+        assert!(!crate::DiagnosticsConfig::ignores_parameters(&serde_json::json!({
+            "parameters": { "UnusedLocalVariable": { "excludeNames": pattern } }
+        })));
+        let code = "Procedure Test()\n    Tmp = 1;\n    TmpValue = 1;\nEndProcedure\n";
+        assert_eq!(reported_with_exclusion(code, Some(pattern)), ["TmpValue"]);
     }
 
     /// A bare-assignment local that is first written inside a nested block

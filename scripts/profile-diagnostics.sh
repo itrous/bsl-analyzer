@@ -59,6 +59,7 @@ DIAGNOSTICS=(
     DuplicateRegion
     DuplicateStringLiteral
     EmptyCodeBlock
+    EmptyMethod
     EmptyRegion
     EmptyStatement
     ExcessiveAutoTestCheck

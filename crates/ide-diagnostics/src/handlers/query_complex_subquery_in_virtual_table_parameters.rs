@@ -1,6 +1,5 @@
 use crate::define_metadata;
 use crate::metadata::*;
-use crate::utils::regex_cache::cached_regex;
 use crate::{Diagnostic, DiagnosticCode, DiagnosticsConfig, DiagnosticsContext};
 
 pub const METADATA: DiagnosticMetadata = define_metadata! {
@@ -16,7 +15,7 @@ pub const METADATA: DiagnosticMetadata = define_metadata! {
     extra_min_for_complexity: 0.0,
     lsp_severity_override: "",
     parameters: &[
-        RuleParameter::regex("excludeTableNamePattern"),
+        RuleParameter::pattern("excludeTableNamePattern"),
     ],
 };
 
@@ -37,14 +36,9 @@ pub(crate) fn dispatch(
     };
 
     let code = DiagnosticCode::QueryComplexSubqueryInVirtualTableParameters;
-    let exclude_pattern = config.get_string(code, "excludeTableNamePattern").unwrap_or("");
-    if !exclude_pattern.is_empty() {
-        let pattern = format!("(?i){exclude_pattern}");
-        if let Some(re) = cached_regex(&pattern) {
-            if re.is_match(table_name) {
-                return;
-            }
-        }
+    if config.get_pattern(code, "excludeTableNamePattern").is_some_and(|re| re.is_match(table_name))
+    {
+        return;
     }
 
     crate::sdbl_utils::dispatch_simple(
@@ -209,7 +203,7 @@ mod tests {
         let mut excluded = DiagnosticsConfig::all_enabled();
         excluded.parameters.insert(
             DiagnosticCode::QueryComplexSubqueryInVirtualTableParameters,
-            serde_json::json!({ "excludeTableNamePattern": "Stock\\.Balance$" }),
+            serde_json::json!({ "excludeTableNamePattern": ".*Stock\\.Balance" }),
         );
         check_with_resolver(&excluded, None, query, expect![[r#""#]]);
     }

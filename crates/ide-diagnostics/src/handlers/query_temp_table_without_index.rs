@@ -1,6 +1,5 @@
 use crate::define_metadata;
 use crate::metadata::*;
-use crate::utils::regex_cache::cached_regex;
 use crate::{Diagnostic, DiagnosticCode, DiagnosticsConfig, DiagnosticsContext};
 
 pub const METADATA: DiagnosticMetadata = define_metadata! {
@@ -17,7 +16,7 @@ pub const METADATA: DiagnosticMetadata = define_metadata! {
     lsp_severity_override: "",
     parameters: &[
         RuleParameter::non_negative("maxTop"),
-        RuleParameter::regex("excludeTableNamePattern"),
+        RuleParameter::pattern("excludeTableNamePattern"),
     ],
 };
 
@@ -46,14 +45,9 @@ pub(crate) fn dispatch(
         }
     }
 
-    let exclude_pattern = config.get_string(code, "excludeTableNamePattern").unwrap_or("");
-    if !exclude_pattern.is_empty() {
-        let pattern = format!("(?i){exclude_pattern}");
-        if let Some(re) = cached_regex(&pattern) {
-            if re.is_match(table_name) {
-                return;
-            }
-        }
+    if config.get_pattern(code, "excludeTableNamePattern").is_some_and(|re| re.is_match(table_name))
+    {
+        return;
     }
 
     crate::sdbl_utils::dispatch_simple(

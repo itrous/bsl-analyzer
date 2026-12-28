@@ -49,6 +49,7 @@ pub fn standards(code: DiagnosticCode) -> &'static [u16] {
         DiagnosticCode::ExtraCommas => &[640],
         DiagnosticCode::CommentedCode => &[456],
         DiagnosticCode::EmptyCodeBlock => &[],
+        DiagnosticCode::EmptyMethod => &[],
         DiagnosticCode::EmptyRegion => &[455],
         DiagnosticCode::EmptyStatement => &[],
         DiagnosticCode::UnreachableCode => &[],
