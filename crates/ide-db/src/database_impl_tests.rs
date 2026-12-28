@@ -7454,8 +7454,7 @@ fn effective_module_exports_cover_composition_matrix_for_all_module_roles() {
             SourceRootId(0),
             None,
             role,
-            MdoType::Catalog,
-            "Товары".to_string(),
+            Some((MdoType::Catalog, "Товары".to_string())),
             (role == EffectiveModuleRole::ManagedForm).then(|| "Форма".to_string()),
         );
         let named = |name: &str| {
@@ -7712,8 +7711,7 @@ fn ba021_module_exports_follow_the_callers_extension_visibility_chain() {
         SourceRootId(0),
         Some(caller),
         EffectiveModuleRole::Object,
-        MdoType::Catalog,
-        "Товары".to_string(),
+        Some((MdoType::Catalog, "Товары".to_string())),
         None,
     );
     let names =
@@ -7724,6 +7722,177 @@ fn ba021_module_exports_follow_the_callers_extension_visibility_chain() {
         !names.contains(&"СтороннийЭкспорт"),
         "unrelated installed extension stays invisible: {names:?}"
     );
+}
+
+/// A base, `Раннее`, `Позднее` that builds on `Раннее`, and `Чужое` that builds on neither;
+/// every root holds `relative` with its own text.
+fn exports_workspace(relative: &str, texts: [&str; 4]) -> RootDatabaseImpl {
+    use crate::metadata::WorkspaceConfigsSnapshot;
+
+    let paths: Vec<(Option<String>, std::path::PathBuf)> = vec![
+        (None, "/base".into()),
+        (Some("Раннее".to_string()), "/early".into()),
+        (Some("Позднее".to_string()), "/late".into()),
+        (Some("Чужое".to_string()), "/unrelated".into()),
+    ];
+    let mut db = RootDatabaseImpl::new();
+    let mut file_set = FileSet::new();
+    for (index, (_, root)) in paths.iter().enumerate() {
+        let path = format!("{}/{relative}", root.display());
+        file_set.insert(FileId(index as u32), VfsPath::new(path));
+    }
+    db.set_workspace_configs_snapshot(WorkspaceConfigsSnapshot {
+        walked_paths: Vec::new(),
+        external_owners: Vec::new(),
+        compilation_overrides: Default::default(),
+        extension_scopes: paths
+            .iter()
+            .map(|(label, _)| label.as_ref().map(|_| bsl_metadata::ExtensionScope::InfoBase))
+            .collect(),
+        canonical_paths: paths.iter().map(|(_, path)| path.clone()).collect(),
+        kinds: RootKind::from_labels(&paths),
+        paths,
+        closures: vec![vec![], vec![], vec![1], vec![]],
+        topological_order: vec![0, 1, 2, 3],
+        fingerprint: Some("exports-workspace".to_string()),
+        source_exclusions: Default::default(),
+    });
+    db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
+    for (index, text) in texts.into_iter().enumerate() {
+        db.set_file_source_root(FileId(index as u32), SourceRootId(0));
+        db.set_file_text(FileId(index as u32), text);
+    }
+    db
+}
+
+fn object_module_exports(texts: [&str; 4]) -> Arc<crate::EffectiveModuleExports> {
+    let db = exports_workspace("Catalogs/Товары/Ext/ObjectModule.bsl", texts);
+    crate::effective_module_exports_query(
+        &db,
+        SourceRootId(0),
+        None,
+        crate::EffectiveModuleRole::Object,
+        Some((bsl_metadata::MdoType::Catalog, "Товары".to_string())),
+        None,
+    )
+}
+
+/// `(public name, handler name, extension)` of every exported method.
+fn exported_methods(exports: &crate::EffectiveModuleExports) -> Vec<(&str, &str, Option<&str>)> {
+    exports
+        .methods
+        .iter()
+        .map(|export| {
+            (export.name.as_str(), export.method.name.as_str(), export.source_extension.as_deref())
+        })
+        .collect()
+}
+
+#[test]
+fn a_later_extension_intercepts_a_method_an_earlier_one_added() {
+    const EARLY: &str = "Процедура Новая() Экспорт\nКонецПроцедуры\n";
+
+    let instead = "&Вместо(\"новая\")\nПроцедура Замена()\nКонецПроцедуры\n";
+    assert_eq!(
+        exported_methods(&object_module_exports(["", EARLY, instead, ""])),
+        [("новая", "Замена", Some("Позднее"))]
+    );
+
+    let change = "&ИзменениеИКонтроль(\"Новая\")\nПроцедура Изменение()\n#Вставка\n    А = 1;\n\
+                  #КонецВставки\nКонецПроцедуры\n";
+    assert_eq!(
+        exported_methods(&object_module_exports(["", EARLY, change, ""])),
+        [("Новая", "Изменение", Some("Позднее"))]
+    );
+
+    let before = "&Перед(\"Новая\")\nПроцедура ДоНовой()\nКонецПроцедуры\n";
+    assert_eq!(
+        exported_methods(&object_module_exports(["", EARLY, before, ""])),
+        [("Новая", "Новая", Some("Раннее")), ("Новая", "ДоНовой", Some("Позднее"))]
+    );
+}
+
+#[test]
+fn an_interceptor_without_a_usable_target_is_not_exported() {
+    const EARLY: &str = "Процедура Новая() Экспорт\nКонецПроцедуры\n\
+                         Процедура Скрытая()\nКонецПроцедуры\n";
+    const ADDED: [(&str, &str, Option<&str>); 1] = [("Новая", "Новая", Some("Раннее"))];
+
+    // `Чужое` does not build on `Раннее`, so it does not see the method.
+    let instead = "&Вместо(\"Новая\")\nПроцедура Замена()\nКонецПроцедуры\n";
+    assert_eq!(exported_methods(&object_module_exports(["", EARLY, "", instead])), ADDED);
+
+    // The signatures disagree.
+    let other_shape = "&Вместо(\"Новая\")\nПроцедура Замена(А)\nКонецПроцедуры\n";
+    assert_eq!(exported_methods(&object_module_exports(["", EARLY, other_shape, ""])), ADDED);
+
+    // The target is private, or is nowhere.
+    let private = "&Вместо(\"Скрытая\")\nПроцедура Замена()\nКонецПроцедуры\n\
+                   &Вместо(\"Нигде\")\nПроцедура Другая()\nКонецПроцедуры\n";
+    assert_eq!(exported_methods(&object_module_exports(["", EARLY, private, ""])), ADDED);
+}
+
+#[test]
+fn an_extension_variable_replaces_the_base_one_of_the_same_name() {
+    let exports = object_module_exports([
+        "Перем Общая Экспорт;\nПерем Базовая Экспорт;\n",
+        "Перем ОБЩАЯ Экспорт;\n",
+        "",
+        "",
+    ]);
+    let variables: Vec<_> = exports
+        .variables
+        .iter()
+        .map(|export| (export.variable.name.as_str(), export.source_extension.as_deref()))
+        .collect();
+    assert_eq!(variables, [("Базовая", None), ("ОБЩАЯ", Some("Раннее"))]);
+}
+
+#[test]
+fn common_form_exports_are_composed_across_extensions() {
+    let db = exports_workspace(
+        "CommonForms/Общая/Ext/Form/Module.bsl",
+        [
+            "Перем Флаг Экспорт;\nПроцедура Базовая() Экспорт\nКонецПроцедуры\n",
+            "Процедура Добавленная() Экспорт\nКонецПроцедуры\n",
+            "&Вместо(\"Базовая\")\nПроцедура Замена()\nКонецПроцедуры\n",
+            "",
+        ],
+    );
+    let exports = crate::effective_module_exports_query(
+        &db,
+        SourceRootId(0),
+        None,
+        crate::EffectiveModuleRole::ManagedForm,
+        None,
+        Some("Общая".to_string()),
+    );
+    assert_eq!(
+        exported_methods(&exports),
+        [("Добавленная", "Добавленная", Some("Раннее")), ("Базовая", "Замена", Some("Позднее"))]
+    );
+    assert_eq!(exports.variables.len(), 1);
+}
+
+#[test]
+fn metadata_members_of_a_file_without_registered_roots_come_from_its_own_configuration() {
+    let module = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+        "../bsl-metadata/fixtures/extension_metadata/base/Documents/Заказ/Ext/ObjectModule.bsl",
+    );
+    let mut file_set = FileSet::new();
+    file_set.insert(FileId(0), VfsPath::from(module));
+    let mut db = RootDatabaseImpl::new();
+    db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
+    db.set_file_source_root(FileId(0), SourceRootId(0));
+    db.set_file_text(FileId(0), "");
+
+    let document = bsl_metadata::MdoType::Document;
+    let members = db
+        .effective_metadata_members_for_file(FileId(0), document, "Заказ")
+        .expect("the object resolves, so its members do");
+    assert!(members.iter().any(|member| member.member.name() == "БазовыйРеквизит"));
+    assert!(members.iter().all(|member| member.source_extension.is_none()));
+    assert!(db.effective_metadata_members_for_file(FileId(0), document, "НетТакого").is_none());
 }
 
 /// A register kind reached through the root-scoped resolver: an extension-only register is

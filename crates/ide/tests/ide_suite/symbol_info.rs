@@ -1002,6 +1002,45 @@ fn symbol_info_whole_common_form_card_resolves_by_common_form_keyword() {
 }
 
 #[test]
+fn managed_common_form_card_shows_the_exports_of_its_extensions() {
+    let temp_root = stdx::test_temp::unique_dir("bsl-analyzer-common-form-exports");
+    let (base, extension) = (temp_root.join("base"), temp_root.join("extension"));
+    let mut db = RootDatabaseImpl::new();
+    let mut file_set = FileSet::new();
+    for (file, root) in [(FileId(0), &base), (FileId(1), &extension)] {
+        let ext = root.join("CommonForms/Общая/Ext");
+        std::fs::create_dir_all(ext.join("Form")).unwrap();
+        std::fs::write(ext.join("Form.xml"), DOCUMENT_FORM_XML).unwrap();
+        file_set.insert(file, VfsPath::from(ext.join("Form/Module.bsl")));
+    }
+    db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
+    for (file, text) in [
+        (FileId(0), "Перем Флаг Экспорт;\nПроцедура Базовая() Экспорт\nКонецПроцедуры\n"),
+        (FileId(1), "Процедура Добавленная() Экспорт\nКонецПроцедуры\n"),
+    ] {
+        db.set_file_source_root(file, SourceRootId(0));
+        db.set_file_text(file, text);
+    }
+    db.set_all_config_paths(
+        vec![(None, base.clone()), (Some("Расширение".to_string()), extension.clone())],
+        Some(bsl_metadata::ExtensionScope::InfoBase),
+    );
+    for root in [&base, &extension] {
+        db.set_metadata_listing(&root.to_string_lossy(), empty_listing_data());
+    }
+
+    let card = by_name(&db, "ОбщаяФорма.Общая").expect("common form resolves");
+    let exports: Vec<_> = card
+        .members
+        .iter()
+        .filter(|member| member.origin == ide::SymbolMemberOrigin::Module)
+        .map(|member| (member.name.as_str(), member.source_extension.as_deref()))
+        .collect();
+    assert_eq!(exports, [("Базовая", None), ("Добавленная", Some("Расширение")), ("Флаг", None)]);
+    std::fs::remove_dir_all(temp_root).unwrap();
+}
+
+#[test]
 fn ordinary_form_keeps_legacy_full_card_and_exact_local_method() {
     let mut db = setup_forms();
     db.set_file_text(FileId(1), "Процедура ОбычныйHelper()\nКонецПроцедуры\n");

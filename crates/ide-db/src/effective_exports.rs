@@ -62,46 +62,59 @@ fn replace_effective(methods: &mut Vec<EffectiveMethodExport>, candidate: Effect
     methods.push(candidate);
 }
 
+/// An extension has one variable of a name, so the later root's declaration is the effective one.
+fn replace_variable(variables: &mut Vec<EffectiveVariableExport>, later: EffectiveVariableExport) {
+    variables.retain(|existing| !same_name(&existing.variable.name, &later.variable.name));
+    variables.push(later);
+}
+
+/// A method an extension adds to the module. Later extensions that see its root may intercept it.
+struct AddedMethod {
+    rank: usize,
+    method: MethodSymbol,
+}
+
 fn candidate_files(
     db: &dyn RootDatabase,
     source_root_id: SourceRootId,
     role: EffectiveModuleRole,
-    mdo_type: MdoType,
-    object_name: &Name,
+    owner: Option<(MdoType, &Name)>,
     form_name: Option<&Name>,
 ) -> Vec<FileId> {
     let index = db.module_index(source_root_id);
-    match role {
+    let candidates = match role {
         EffectiveModuleRole::Object => {
-            index.object_module_candidates(mdo_type, object_name).to_vec()
+            owner.map(|(mdo_type, object)| index.object_module_candidates(mdo_type, object))
         }
-        EffectiveModuleRole::Manager => ManagerType::from_mdo_type(mdo_type)
-            .map(|manager| index.manager_candidates(manager, object_name).to_vec())
-            .unwrap_or_default(),
-        EffectiveModuleRole::ManagedForm => form_name
-            .map(|form| index.form_module_candidates(Some((mdo_type, object_name)), form).to_vec())
-            .unwrap_or_default(),
-    }
+        EffectiveModuleRole::Manager => owner.and_then(|(mdo_type, object)| {
+            Some(index.manager_candidates(ManagerType::from_mdo_type(mdo_type)?, object))
+        }),
+        EffectiveModuleRole::ManagedForm => {
+            form_name.map(|form| index.form_module_candidates(owner, form))
+        }
+    };
+    candidates.unwrap_or_default().to_vec()
 }
 
 /// Exported object/manager/managed-form surface composed from direct
 /// `ModuleIndex` candidates in workspace topology order. All parsing and merge
 /// semantics route through the existing symbol-tree, effective and weaving
 /// queries; this query never scans the workspace or rereads XML.
+///
+/// `owner` is the metadata object the module belongs to; a common form has none.
 #[salsa::tracked(returns(clone))]
 pub fn effective_module_exports_query(
     db: &dyn RootDatabase,
     source_root_id: SourceRootId,
     visibility_file: Option<FileId>,
     role: EffectiveModuleRole,
-    mdo_type: MdoType,
-    object_name: String,
+    owner: Option<(MdoType, String)>,
     form_name: Option<String>,
 ) -> Arc<EffectiveModuleExports> {
-    let object_name = Name::new(&object_name);
+    let owner = owner.map(|(mdo_type, object)| (mdo_type, Name::new(&object)));
+    let owner = owner.as_ref().map(|(mdo_type, object)| (*mdo_type, object));
     let form_name = form_name.as_deref().map(Name::new);
-    let mut files =
-        candidate_files(db, source_root_id, role, mdo_type, &object_name, form_name.as_ref());
+    let mut files = candidate_files(db, source_root_id, role, owner, form_name.as_ref());
     if let Some(visible_ranks) = visibility_file.and_then(|file| db.visible_config_root_ranks(file))
     {
         files.retain(|&file| {
@@ -114,11 +127,13 @@ pub fn effective_module_exports_query(
     });
 
     let mut result = EffectiveModuleExports::default();
+    let mut added: Vec<AddedMethod> = Vec::new();
     for file in files {
         if db.file_is_unread(file) {
             continue;
         }
-        let source_extension = db.config_root_rank_and_label(file).and_then(|(_, source)| source);
+        let (rank, source_extension) =
+            db.config_root_rank_and_label(file).unwrap_or((usize::MAX, None));
         let tree = db.symbol_tree(ModuleId::new(file));
 
         if source_extension.is_none() {
@@ -144,6 +159,18 @@ pub fn effective_module_exports_query(
         let weaving = weaving_target(db, file);
         let base_tree = weaving.map(|id| db.symbol_tree(ModuleId::new(id.base_file(db))));
         let parse = db.parse_ref(file);
+        // A method the base does not declare may come from an extension this one builds on.
+        let visible_ranks = db.visible_config_root_ranks(file);
+        let added_before = |target: &Name| {
+            added
+                .iter()
+                .filter(|earlier| {
+                    visible_ranks.as_ref().is_none_or(|ranks| ranks.contains(&earlier.rank))
+                })
+                .map(|earlier| &earlier.method)
+                .find(|method| same_name(&method.name, target))
+        };
+        let mut added_here = Vec::new();
 
         for method in tree.methods() {
             let node = method.syntax_node(parse);
@@ -152,6 +179,7 @@ pub fn effective_module_exports_query(
                 if effective_tree
                     .as_ref()
                     .and_then(|symbols| symbols.find_method(&target))
+                    .or_else(|| added_before(&target))
                     .is_some_and(|symbol| symbol.is_export)
                 {
                     replace_effective(
@@ -173,6 +201,7 @@ pub fn effective_module_exports_query(
                 let applicable = base_tree
                     .as_ref()
                     .and_then(|symbols| symbols.find_method(&target))
+                    .or_else(|| added_before(&target))
                     .is_some_and(|base| interception_effective(interception.kind, method, base));
                 if applicable {
                     let (composition, replaces_effective) = match interception.kind {
@@ -202,13 +231,18 @@ pub fn effective_module_exports_query(
                     method: method.clone(),
                     source_extension: source_extension.clone(),
                     composition: ExportComposition::Added,
-                    replaces_effective: false,
+                    replaces_effective: true,
                 });
+                added_here.push(AddedMethod { rank, method: method.clone() });
             }
         }
-        result.variables.extend(tree.exported_variables().cloned().map(|variable| {
-            EffectiveVariableExport { variable, source_extension: source_extension.clone() }
-        }));
+        added.append(&mut added_here);
+        for variable in tree.exported_variables().cloned() {
+            replace_variable(
+                &mut result.variables,
+                EffectiveVariableExport { variable, source_extension: source_extension.clone() },
+            );
+        }
     }
 
     Arc::new(result)
