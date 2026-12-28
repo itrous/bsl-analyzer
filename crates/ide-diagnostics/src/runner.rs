@@ -83,9 +83,13 @@ const SDBL_HIR_DIAGNOSTICS: &[DiagnosticCode] = &[
     DiagnosticCode::LogicalOrInJoinQuerySection,
     DiagnosticCode::LogicalOrInTheWhereSectionOfQuery,
     DiagnosticCode::MultilineStringInQuery,
+    DiagnosticCode::QueryComplexSubqueryInVirtualTableParameters,
     DiagnosticCode::QueryConditionWithoutIndex,
     DiagnosticCode::QueryNestedFieldsByDot,
     DiagnosticCode::QueryOrderByDocumentDate,
+    DiagnosticCode::QueryParameterSourceForbiddenClause,
+    DiagnosticCode::QueryRegisterTotalsFromMainTable,
+    DiagnosticCode::QueryTempTableWithoutIndex,
     DiagnosticCode::QueryToMissingMetadata,
     DiagnosticCode::QueryParameterSourceWithoutInto,
     DiagnosticCode::QueryTotalsInValueTableInto,
@@ -431,9 +435,25 @@ pub(crate) const SDBL_DISPATCH: &[(DiagnosticCode, crate::sdbl_utils::SdblDispat
         handlers::logical_or_in_the_where_section_of_query::dispatch,
     ),
     (DiagnosticCode::MultilineStringInQuery, handlers::multiline_string_in_query::dispatch),
+    (
+        DiagnosticCode::QueryComplexSubqueryInVirtualTableParameters,
+        handlers::query_complex_subquery_in_virtual_table_parameters::dispatch,
+    ),
     (DiagnosticCode::QueryConditionWithoutIndex, handlers::query_condition_without_index::dispatch),
     (DiagnosticCode::QueryNestedFieldsByDot, handlers::query_nested_fields_by_dot::dispatch),
     (DiagnosticCode::QueryOrderByDocumentDate, handlers::query_order_by_document_date::dispatch),
+    (
+        DiagnosticCode::QueryParameterSourceForbiddenClause,
+        handlers::query_parameter_source_forbidden_clause::dispatch,
+    ),
+    (
+        DiagnosticCode::QueryRegisterTotalsFromMainTable,
+        handlers::query_register_totals_from_main_table::dispatch,
+    ),
+    (
+        DiagnosticCode::QueryTempTableWithoutIndex,
+        handlers::query_temp_table_without_index::dispatch,
+    ),
     (DiagnosticCode::QueryToMissingMetadata, handlers::query_to_missing_metadata::dispatch),
     (DiagnosticCode::UnknownFieldInQuery, handlers::unknown_field_in_query::dispatch),
     (DiagnosticCode::UnionFieldCountMismatch, handlers::union_field_count_mismatch::dispatch),
@@ -514,18 +534,9 @@ fn collect_sdbl_hir_single_pass(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
                 continue;
             }
             if crate::sdbl_utils::verdict_depends_on_names(hir_diag)
-                && cache.is_rewritten(ctx, query_info)
+                && cache.is_rewritten(ctx, sdbl_id, &mut file_cache)
             {
                 continue;
-            }
-            if let sdbl_hir::SdblDiagnostic::QueryToMissingMetadata { table_name, .. } = hir_diag {
-                if handlers::query_to_missing_metadata::is_substituted_template(
-                    &ctx.parse().syntax_node(),
-                    query_info.bsl_literal_range,
-                    table_name,
-                ) {
-                    continue;
-                }
             }
             for (code, dispatch_fn) in &enabled {
                 if crate::sdbl_utils::suppressed_for_rule(

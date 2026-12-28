@@ -4,6 +4,8 @@ use bsl_types::intern::TypeKernelDb;
 use bsl_types::kind::{MetadataKind, TypeId, TypeKind};
 use stdx::case::CaseExt;
 
+use bsl_platform::{is_abstract_platform_family, is_platform_type_variant_of};
+
 fn as_platform_metadata_collection(db: &dyn TypeKernelDb, ty: TypeId) -> TypeId {
     match db.lookup_type(ty) {
         TypeKind::MetadataObjectCollection(_) => {
@@ -230,7 +232,7 @@ fn is_tabular_row_bridge(a: &TypeKind, b: &TypeKind) -> bool {
     }
     fn is_row_platform_object(ty: &TypeKind) -> bool {
         matches!(ty, TypeKind::PlatformObject(facet)
-            if crate::platform_type_name::is_tabular_row_name(&facet.name))
+            if crate::platform_type_name::is_row_like_platform_type_name(&facet.name))
     }
     (is_row_metadata_ref(a) && is_row_platform_object(b))
         || (is_row_platform_object(a) && is_row_metadata_ref(b))
@@ -400,6 +402,9 @@ fn is_platform_object_supertype_bridge(from: &TypeKind, to: &TypeKind) -> bool {
             return true;
         }
     }
+    if is_platform_type_variant_of(&from_facet.name, &to_facet.name) {
+        return true;
+    }
     const SUPERTYPES: &[(&str, &str, &str, &str)] = &[(
         "ФормаКлиентскогоПриложения",
         "ClientApplicationForm",
@@ -451,6 +456,27 @@ fn is_array_bridge(db: &dyn TypeKernelDb, from: &TypeKind, to: &TypeKind) -> boo
 }
 
 pub fn is_coercible_to(db: &dyn TypeKernelDb, from: TypeId, to: TypeId) -> bool {
+    is_coercible_to_inner(db, from, to, false)
+}
+
+/// Argument-position coercion that also applies the БСП `ЭтотОбъект → ЛюбаяСсылка` convention
+/// when the callee parameter comes from a doc comment (`from_doc_comment == true`) — both for a
+/// direct `ЭтотОбъект` argument and inside inferred unions like `ЭтотОбъект | Ссылка`.
+pub(crate) fn is_coercible_to_for_signature(
+    db: &dyn TypeKernelDb,
+    from: TypeId,
+    to: TypeId,
+    from_doc_comment: bool,
+) -> bool {
+    is_coercible_to_inner(db, from, to, from_doc_comment)
+}
+
+fn is_coercible_to_inner(
+    db: &dyn TypeKernelDb,
+    from: TypeId,
+    to: TypeId,
+    allow_doc_this_object_ref: bool,
+) -> bool {
     if matches!(db.lookup_type(to), TypeKind::String(_)) {
         return true;
     }
@@ -462,12 +488,17 @@ pub fn is_coercible_to(db: &dyn TypeKernelDb, from: TypeId, to: TypeId) -> bool 
     if matches!(db.lookup_type(from), TypeKind::Number(_)) && slot_admits_boolean(db, to) {
         return true;
     }
-    // СообщитьПользователю and friends document the parameter as ЛюбаяСсылка
-    // yet are canonically called with ЭтотОбъект — БСП resolves the object to
-    // its ref internally. Argument-position policy only: in the lattice an
-    // object stays distinct from a ref.
-    if matches!(db.lookup_type(from), TypeKind::ThisObject { .. })
-        && matches!(db.lookup_type(to), TypeKind::AnyRef)
+    // `СообщитьПользователю` and friends in БСП document the parameter as `ЛюбаяСсылка` yet are
+    // canonically called with `ЭтотОбъект` from a reference-bearing object module — the helper
+    // resolves the object to its ref internally. Applies only to doc-commented user signatures
+    // (never to platform APIs like `Новый МоментВремени`) and only when the owner metadata kind
+    // has a reference type.
+    if allow_doc_this_object_ref
+        && matches!(
+            db.lookup_type(from),
+            TypeKind::ThisObject { owner, .. } if is_any_ref_mdo_type(owner.mdo_type)
+        )
+        && slot_admits_any_ref(db, to)
     {
         return true;
     }
@@ -487,14 +518,22 @@ pub fn is_coercible_to(db: &dyn TypeKernelDb, from: TypeId, to: TypeId) -> bool 
     {
         return true;
     }
-    // A form item whose kind is unknown (`ЭлементФормы`: an item of a tag the form
-    // reader does not map, a value documented so) may be an item of any kind.
-    // Where the slot admits some item kind, the author chose it; flagging the call
-    // reports the analyzer's ignorance, not a bug. A slot that admits no item (a
-    // `Строка`, a `Число`) still reports it. Argument-position policy only: in the
-    // lattice the base type stays wider than each concrete kind.
-    if is_unknown_kind_form_item(db.lookup_type(from)) && slot_admits_form_item(db, to) {
+    // A form item whose kind is unknown (`ЭлементФормы`, unmapped form tag, or a platform union of
+    // generic item kinds like `Элементы.Найти`/`Добавить`/iteration) may be the kind the slot
+    // admits; concrete XML `FormControl` variants in a branch union are NOT relaxed here.
+    // Argument-position policy only: in the lattice the broader/union type stays wider.
+    if is_form_item_choice(db, from, to) {
         return true;
+    }
+    // Abstract platform families (`УзелHTML`, `УзелDOM`, `КомпонентаСхемыXML`, …) only describe
+    // what a value can do: the value itself is one of the variants. Where the slot names one of
+    // them, the author knows which it is. Concrete bases (`Поток`, `ОбъектЗаписиXML`) have
+    // standalone runtime values without a variant's extra members and are excluded via
+    // `is_abstract_platform_family`. Argument-position policy only.
+    if let TypeKind::PlatformObject(facet) = db.lookup_type(from) {
+        if is_abstract_platform_family(&facet.name) && slot_admits_variant_of(db, to, &facet.name) {
+            return true;
+        }
     }
     // An argument of a union type is an over-approximation: at runtime exactly
     // one member flows in. Yet a blanket "any member fits" rule would mask
@@ -510,21 +549,12 @@ pub fn is_coercible_to(db: &dyn TypeKernelDb, from: TypeId, to: TypeId) -> bool 
     //   author knows the template's kind), where flagging the canonical print
     //   flow is noise. Any other non-fitting alternative keeps the call
     //   flagged.
-    // - a union made only of form-item kinds is accepted when one kind fits:
-    //   it is what `Элементы.Добавить`/`Вставить` return when the `Тип`
-    //   argument is not a literal (a variable, a parameter, `ТипЗнч(Элемент)`)
-    //   and what a loop over `Элементы` yields, and the author chose the kind
-    //   through that argument or a check the analyzer does not narrow on, just
-    //   as with the template above.
-    //   A literal `Тип("…")` narrows the result to one kind during inference,
-    //   so a field passed where only a group fits is still flagged.
     // This is argument-position policy, NOT subtype truth: is_assignable
     // keeps the sound all-members rule that function variance relies on.
     if let TypeKind::Union(parts) = db.lookup_type(from) {
         let mut has_regular = false;
         let mut some_regular_fits = false;
         let mut nonfitting_regular_all_binary = true;
-        let mut regular_all_form_items = true;
         for part in parts.iter() {
             let part_kind = db.lookup_type(*part);
             if matches!(part_kind, TypeKind::Undefined | TypeKind::Null) {
@@ -533,32 +563,54 @@ pub fn is_coercible_to(db: &dyn TypeKernelDb, from: TypeId, to: TypeId) -> bool 
                 }
             } else {
                 has_regular = true;
-                regular_all_form_items &= is_form_item_kind(part_kind);
-                if is_coercible_to(db, *part, to) {
+                if is_coercible_to_inner(db, *part, to, allow_doc_this_object_ref) {
                     some_regular_fits = true;
                 } else if !is_binary_data(part_kind) {
                     nonfitting_regular_all_binary = false;
                 }
             }
         }
-        return !has_regular
-            || (some_regular_fits && (nonfitting_regular_all_binary || regular_all_form_items));
+        return !has_regular || (some_regular_fits && nonfitting_regular_all_binary);
     }
     is_assignable(db, from, to)
 }
 
-/// Whether the value sets of two types share a member, compared by what the types are
-/// called: distinct internal types can share a name (a doc-derived nominal type and the
-/// inferred platform one), and a value of either fits the other.
+/// Whether the value sets of `expected` and `actual` share a member, compared by what the types
+/// are called (including when an `actual` member is a platform variant of an `expected` family):
+/// distinct internal types can share a name (a doc-derived nominal type and the inferred platform
+/// one), and a variant of a broader family fits that family.
 ///
 /// Compares the members of the union itself. The printed label of the whole type cannot be
 /// split back into them, because a union nested inside a member prints with the same
 /// separator (`ПолеФормы:Реквизит -> Число | Строка` is one form control). The labels use one
 /// fixed locale so that the answer does not depend on the language of the message.
-pub fn type_sets_overlap(db: &dyn TypeKernelDb, left: TypeId, right: TypeId) -> bool {
-    let left = member_labels(db, left);
-    let right = member_labels(db, right);
-    left.iter().any(|label| right.contains(label))
+pub fn type_sets_overlap(db: &dyn TypeKernelDb, expected: TypeId, actual: TypeId) -> bool {
+    let expected_members = union_members(db, expected);
+    let actual_members = union_members(db, actual);
+    if actual_members.iter().any(|&a| {
+        expected_members
+            .iter()
+            .any(|&e| is_tabular_row_bridge(db.lookup_type(a), db.lookup_type(e)))
+    }) {
+        return true;
+    }
+    let expected = member_labels(db, expected);
+    let actual = member_labels(db, actual);
+    actual.iter().any(|actual_label| {
+        expected.iter().any(|expected_label| {
+            actual_label == expected_label
+                || is_platform_type_variant_of(actual_label, expected_label)
+        })
+    })
+}
+
+fn union_members(db: &dyn TypeKernelDb, ty: TypeId) -> Vec<TypeId> {
+    match db.lookup_type(ty) {
+        TypeKind::Union(members) => {
+            members.iter().flat_map(|member| union_members(db, *member)).collect()
+        }
+        _ => vec![ty],
+    }
 }
 
 fn member_labels(db: &dyn TypeKernelDb, ty: TypeId) -> Vec<String> {
@@ -617,11 +669,84 @@ fn is_binary_data(kind: &TypeKind) -> bool {
         if platform_name_eq_ci(&facet.name, "ДвоичныеДанные", "BinaryData"))
 }
 
+/// The slot itself, or one member of a documented union, is a variant of the platform type `base`.
+fn slot_admits_variant_of(db: &dyn TypeKernelDb, to: TypeId, base: &str) -> bool {
+    match db.lookup_type(to) {
+        TypeKind::Union(parts) => parts.iter().any(|p| slot_admits_variant_of(db, *p, base)),
+        TypeKind::PlatformObject(facet) => is_platform_type_variant_of(&facet.name, base),
+        _ => false,
+    }
+}
+
+/// The slot itself, or one member of a union (`ЛюбаяСсылка, Неопределено`), is `ЛюбаяСсылка`.
+fn slot_admits_any_ref(db: &dyn TypeKernelDb, to: TypeId) -> bool {
+    match db.lookup_type(to) {
+        TypeKind::AnyRef => true,
+        TypeKind::Union(parts) => parts.iter().any(|p| slot_admits_any_ref(db, *p)),
+        _ => false,
+    }
+}
+
+/// Bitmask of the five managed form-item kinds returned by `ВсеЭлементыФормы.{Найти,Добавить,Вставить}`
+/// and iteration over `Элементы`. Requiring the full set distinguishes a platform lookup/creation
+/// of unknown kind from a branch union of a few concrete kinds (such as `ПолеФормы | ДекорацияФормы`
+/// from two `Элементы.Добавить(..., Тип("…"))` calls).
+const MANAGED_FORM_ITEM_MASK: u8 = (1 << 5) - 1;
+
+fn managed_form_item_bit(kind: &TypeKind) -> Option<u8> {
+    use bsl_metadata::FormElementKind as K;
+    let TypeKind::PlatformObject(facet) = kind else {
+        return None;
+    };
+    [K::Field, K::Group, K::Table, K::Button, K::Decoration].iter().enumerate().find_map(
+        |(idx, k)| {
+            let (ru, en) = crate::platform_type_name::form_control_name_for(*k)?;
+            platform_name_eq_ci(&facet.name, ru, en).then_some(1u8 << idx)
+        },
+    )
+}
+
+/// Whether a form item of unknown kind (`ЭлементФормы`, unmapped form tag, or the full platform
+/// union of managed item kinds returned by `Элементы.Найти` / `Элементы.Добавить` / iteration)
+/// fits `to`. Narrow branch unions of concrete kinds (XML `FormControl` or literal
+/// `Элементы.Добавить(..., Тип("…"))`) and any non-item alternatives (`Неопределено`, …) must
+/// satisfy `is_assignable` on their own.
+pub(crate) fn is_form_item_choice(db: &dyn TypeKernelDb, from: TypeId, to: TypeId) -> bool {
+    let from_kind = db.lookup_type(from);
+    if is_unknown_kind_form_item(from_kind) {
+        return slot_admits_form_item(db, to);
+    }
+    let TypeKind::Union(parts) = from_kind else {
+        return false;
+    };
+    let mut seen_kinds = 0u8;
+    let mut an_item_fits = false;
+    for part in parts.iter() {
+        let part_kind = db.lookup_type(*part);
+        if is_unknown_kind_form_item(part_kind) {
+            seen_kinds = MANAGED_FORM_ITEM_MASK;
+            an_item_fits |= slot_admits_form_item(db, to);
+        } else if let Some(bit) = managed_form_item_bit(part_kind) {
+            seen_kinds |= bit;
+            an_item_fits |= is_assignable(db, *part, to);
+        } else if is_generic_form_item_kind(part_kind) {
+            an_item_fits |= is_assignable(db, *part, to);
+        } else if !is_assignable(db, *part, to) {
+            return false;
+        }
+    }
+    seen_kinds == MANAGED_FORM_ITEM_MASK && an_item_fits
+}
+
 /// The slot itself, or one member of a documented union, admits a form item.
 fn slot_admits_form_item(db: &dyn TypeKernelDb, to: TypeId) -> bool {
     match db.lookup_type(to) {
         TypeKind::Union(parts) => parts.iter().any(|p| slot_admits_form_item(db, *p)),
-        kind => is_form_item_kind(kind) || is_unknown_kind_form_item(kind),
+        kind => {
+            is_generic_form_item_kind(kind)
+                || matches!(kind, TypeKind::FormControl { .. })
+                || is_unknown_kind_form_item(kind)
+        }
     }
 }
 
@@ -639,14 +764,12 @@ fn is_unknown_kind_form_item(kind: &TypeKind) -> bool {
     }
 }
 
-fn is_form_item_kind(kind: &TypeKind) -> bool {
-    match kind {
-        TypeKind::PlatformObject(facet) => {
-            crate::platform_type_name::is_form_control_type_name(&facet.name)
-        }
-        TypeKind::FormControl { .. } => true,
-        _ => false,
-    }
+fn is_generic_form_item_kind(kind: &TypeKind) -> bool {
+    matches!(
+        kind,
+        TypeKind::PlatformObject(facet)
+            if crate::platform_type_name::is_form_control_type_name(&facet.name)
+    )
 }
 
 #[cfg(test)]
@@ -849,6 +972,8 @@ mod tests {
             "Line of a tabular section",
             "СтрокаТабличнойЧасти",
             "TabularSectionRow",
+            "ДанныеФормыЭлементКоллекции",
+            "FormDataCollectionItem",
         ] {
             assert!(
                 is_assignable(&db, row, db.platform_object(name.to_string())),
@@ -865,8 +990,11 @@ mod tests {
             MetadataKind::TabularSectionRow { parent: bsl_metadata::MdoType::Document },
             "X.Y",
         );
-        let generic = db.platform_object("Строка табличной части".to_string());
-        assert!(is_assignable(&db, generic, row));
+        for name in ["Строка табличной части", "ДанныеФормыЭлементКоллекции"]
+        {
+            let generic = db.platform_object(name.to_string());
+            assert!(is_assignable(&db, generic, row), "{name:?} must be assignable to row");
+        }
     }
 
     #[test]
@@ -1326,6 +1454,113 @@ mod tests {
     }
 
     #[test]
+    fn type_sets_overlap_recognises_platform_variants_only_in_the_subtype_direction() {
+        let db = InMemoryDb::new();
+        let object = |name: &str| db.platform_object(name.to_string());
+        let stream = object("Поток");
+        let memory_stream_or_undef = db.union(vec![object("ПотокВПамяти"), db.undefined()]);
+        assert!(type_sets_overlap(&db, stream, memory_stream_or_undef));
+        assert!(!type_sets_overlap(&db, object("ПотокВПамяти"), stream));
+        assert!(!type_sets_overlap(&db, object("ЗаписьXML"), object("ОбъектЗаписиXML")));
+        assert!(!type_sets_overlap(&db, object("УзелDOM"), object("УзелHTML")));
+    }
+
+    #[test]
+    fn a_reference_to_an_infobase_object_lowers_to_any_ref() {
+        use bsl_metadata::MdoType;
+        let db = InMemoryDb::new();
+        for spelling in ["СсылкаНаОбъектИнформационнойБазы", "ReferenceToObjectOfInformationBase"]
+        {
+            let any = crate::lower::builtin_names::bare_name_to_typeid(&db, spelling);
+            assert_eq!(any, db.any_ref(), "{spelling}");
+            assert!(is_ref_ty(&db, any));
+            assert!(is_assignable(&db, db.null(), any));
+            assert!(is_assignable(&db, db.any_metadata_ref(MdoType::Document), any));
+            assert!(!is_assignable(&db, any, db.any_metadata_ref(MdoType::Document)));
+            assert!(!is_assignable(&db, db.any_metadata_ref(MdoType::InformationRegister), any));
+        }
+    }
+
+    #[test]
+    fn a_variant_fits_its_broader_platform_type() {
+        let db = InMemoryDb::new();
+        let object = |name: &str| db.platform_object(name.to_string());
+        let reader = object("ОбъектЧтенияXML");
+        assert!(is_assignable(&db, object("ЧтениеXML"), reader));
+        assert!(!is_assignable(&db, object("ЗаписьXML"), reader));
+        assert!(!is_coercible_to(&db, object("ЗаписьXML"), reader));
+
+        let node = object("УзелHTML");
+        let attribute = object("АтрибутHTML");
+        assert!(
+            is_coercible_to(&db, node, attribute),
+            "a node read from the document may be the attribute the slot names"
+        );
+        assert!(!is_assignable(&db, node, attribute), "the lattice keeps the broader type wider");
+        assert!(!is_coercible_to(&db, object("ТекстHTML"), attribute));
+
+        assert!(!is_assignable(&db, node, object("УзелDOM")));
+        assert!(!is_coercible_to(&db, object("УзелDOM"), node));
+        assert!(!is_coercible_to(&db, object("УзелDOM"), object("ЭлементЯкорьHTML")));
+
+        let in_memory = object("ПотокВПамяти");
+        assert!(is_assignable(&db, in_memory, object("Поток")));
+        assert!(!is_coercible_to(&db, object("Поток"), in_memory), "a plain stream exists");
+
+        let xml_writer = object("ЗаписьXML");
+        assert!(is_assignable(&db, xml_writer, object("ОбъектЗаписиXML")));
+        assert!(
+            !is_coercible_to(&db, object("ОбъектЗаписиXML"), xml_writer),
+            "a plain XMLRecordObject exists via constructor"
+        );
+    }
+
+    #[test]
+    fn a_form_item_choice_is_made_of_items_and_one_of_them_fits() {
+        use bsl_types::facet::FormElementFacet as K;
+        let db = InMemoryDb::new();
+        let object = |name: &str| db.platform_object(name.to_string());
+        let all_five = [
+            object("ДекорацияФормы"),
+            object("ГруппаФормы"),
+            object("КнопкаФормы"),
+            object("ТаблицаФормы"),
+            object("ПолеФормы"),
+        ];
+        let found = db.union(all_five.to_vec());
+        assert!(is_form_item_choice(&db, found, object("ГруппаФормы")));
+        assert!(!is_form_item_choice(&db, found, db.number(None, None)));
+        let mut unset_parts = all_five.to_vec();
+        unset_parts.push(db.undefined());
+        let unset = db.union(unset_parts);
+        assert!(!is_form_item_choice(&db, unset, object("ГруппаФормы")));
+        let optional = db.union(vec![object("ГруппаФормы"), db.undefined()]);
+        assert!(is_form_item_choice(&db, unset, optional));
+        assert!(!is_form_item_choice(
+            &db,
+            db.union(vec![object("ДекорацияФормы"), db.undefined()]),
+            optional
+        ));
+        assert!(!is_form_item_choice(&db, object("ДекорацияФормы"), object("ГруппаФормы")));
+        // Narrow branch unions of concrete kinds (literal Тип("…") or XML controls) keep full-type checking.
+        let narrow_branch = db.union(vec![object("ПолеФормы"), object("ДекорацияФормы")]);
+        assert!(!is_form_item_choice(
+            &db,
+            narrow_branch,
+            db.union(vec![object("ПолеФормы"), db.undefined()])
+        ));
+        let concrete_branch = db.union(vec![
+            db.mk_form_control(K::Field, None),
+            db.mk_form_control(K::Decoration, None),
+        ]);
+        assert!(!is_form_item_choice(
+            &db,
+            concrete_branch,
+            db.union(vec![object("ПолеФормы"), db.undefined()])
+        ));
+    }
+
+    #[test]
     fn all_form_items_is_not_widened_to_form_items_collection() {
         let db = InMemoryDb::new();
         // ВсеЭлементыФормы and ЭлементыФормы are NOT in a subtype relation: the
@@ -1371,24 +1606,47 @@ mod tests {
     }
 
     #[test]
-    fn this_object_coercible_to_any_ref_argument_only() {
+    fn this_object_coercible_to_any_ref_only_for_documented_ref_bearing_objects() {
         let db = InMemoryDb::new();
         let owner = bsl_types::facet::MdoRefFacet::new(
             bsl_metadata::MdoType::Document,
             "ЗаказДавальца".to_string(),
         );
         let this_object = db.mk_this_object(bsl_types::kind::ConfigId::Root, owner.clone());
+        let doc_ref = metadata_ref_id(&db, MetadataKind::DocumentRef, "ЗаказДавальца");
+        let joined = db.union(vec![this_object, doc_ref]);
         assert!(
-            is_coercible_to(&db, this_object, db.any_ref()),
+            is_coercible_to_for_signature(&db, this_object, db.any_ref(), true),
             "СообщитьПользователю(..., ЭтотОбъект, ...) is the canonical БСП call"
+        );
+        assert!(
+            is_coercible_to_for_signature(&db, joined, db.any_ref(), true),
+            "an inferred union of ЭтотОбъект and Ссылка keeps the doc-comment coercion"
+        );
+        assert!(
+            !is_coercible_to(&db, this_object, db.any_ref()),
+            "platform signatures like Новый МоментВремени require a real ref"
+        );
+        assert!(
+            !is_coercible_to_for_signature(&db, joined, db.any_ref(), false),
+            "platform signatures reject ЭтотОбъект inside a union as well"
         );
         assert!(
             !is_assignable(&db, this_object, db.any_ref()),
             "in the lattice an object stays distinct from a ref"
         );
+        let dp_owner = bsl_types::facet::MdoRefFacet::new(
+            bsl_metadata::MdoType::DataProcessor,
+            "ТестоваяОбработка".to_string(),
+        );
+        let dp_this_object = db.mk_this_object(bsl_types::kind::ConfigId::Root, dp_owner);
+        assert!(
+            !is_coercible_to_for_signature(&db, dp_this_object, db.any_ref(), true),
+            "a data processor has no reference type"
+        );
         let this_manager = db.mk_this_manager(bsl_types::kind::ConfigId::Root, owner);
         assert!(
-            !is_coercible_to(&db, this_manager, db.any_ref()),
+            !is_coercible_to_for_signature(&db, this_manager, db.any_ref(), true),
             "a manager is not a ref under any policy"
         );
     }
@@ -1756,5 +2014,104 @@ mod tests {
         assert!(is_assignable(&db, goods, bare));
         assert!(is_assignable(&db, bare, goods));
         assert!(is_assignable(&db, goods, partners));
+    }
+
+    #[test]
+    fn type_algebra_union_is_commutative_and_unknown_monotonic() {
+        let db = InMemoryDb::new();
+        let catalog_ref = db.metadata_ref(
+            hir_def::ty::MetadataKind::CatalogRef,
+            "Справочник1".to_string(),
+            &bsl_types::testing::RootConfigCtx,
+        );
+        let doc_obj = db.metadata_ref(
+            hir_def::ty::MetadataKind::DocumentObject,
+            "Документ1".to_string(),
+            &bsl_types::testing::RootConfigCtx,
+        );
+        let samples = [
+            db.number(None, None),
+            db.string(None, false),
+            db.boolean(),
+            db.date(bsl_types::facet::DateComponent::DateTime),
+            db.undefined(),
+            db.null(),
+            db.array(None),
+            db.structure(None),
+            catalog_ref,
+            doc_obj,
+            db.platform_object("ЗаписьJSON".to_string()),
+            db.any(),
+        ];
+        let unknown = db.unknown();
+
+        // Commutativity of Union under both assignability and coercibility.
+        for &a in &samples {
+            for &b in &samples {
+                let ab = db.union(vec![a, b]);
+                let ba = db.union(vec![b, a]);
+                assert!(is_assignable(&db, ab, ba), "union({a:?}, {b:?}) <= union({b:?}, {a:?})");
+                assert!(is_assignable(&db, ba, ab), "union({b:?}, {a:?}) <= union({a:?}, {b:?})");
+                for &target in &samples {
+                    assert_eq!(
+                        is_assignable(&db, ab, target),
+                        is_assignable(&db, ba, target),
+                        "assignable LHS order must not matter for ({a:?}, {b:?}) -> {target:?}"
+                    );
+                    assert_eq!(
+                        is_assignable(&db, target, ab),
+                        is_assignable(&db, target, ba),
+                        "assignable RHS order must not matter for {target:?} -> ({a:?}, {b:?})"
+                    );
+                    assert_eq!(
+                        is_coercible_to(&db, ab, target),
+                        is_coercible_to(&db, ba, target),
+                        "coercible LHS order must not matter for ({a:?}, {b:?}) -> {target:?}"
+                    );
+                    assert_eq!(
+                        is_coercible_to(&db, target, ab),
+                        is_coercible_to(&db, target, ba),
+                        "coercible RHS order must not matter for {target:?} -> ({a:?}, {b:?})"
+                    );
+                }
+            }
+        }
+
+        // Unknown stays universally compatible and order-independent in Union,
+        // and Any absorbs any sibling arm.
+        let any = db.any();
+        for &a in &samples {
+            assert_eq!(
+                db.union(vec![a, unknown]),
+                db.union(vec![unknown, a]),
+                "Union with Unknown must be order-independent for {a:?}"
+            );
+            assert_eq!(db.union(vec![a, any]), any, "Union({a:?}, Any) must absorb into Any");
+            assert_eq!(db.union(vec![any, a]), any, "Union(Any, {a:?}) must absorb into Any");
+            assert!(is_assignable(&db, unknown, a), "Unknown must be assignable to {a:?}");
+            assert!(is_assignable(&db, a, unknown), "{a:?} must be assignable to Unknown");
+            assert!(is_coercible_to(&db, unknown, a), "Unknown must be coercible to {a:?}");
+            assert!(is_coercible_to(&db, a, unknown), "{a:?} must be coercible to Unknown");
+        }
+
+        // Target-union monotonicity for the subtyping lattice: widening an expected
+        // slot `a` to `Union(a, b)` must never reject a value that `a` alone already
+        // accepts. (Argument-boundary `is_coercible_to` intentionally restricts bare
+        // `String` auto-stringification to non-union `String` slots.)
+        for &from in &samples {
+            for &a in &samples {
+                if !is_assignable(&db, from, a) {
+                    continue;
+                }
+                for &b in &samples {
+                    let ab = db.union(vec![a, b]);
+                    let ba = db.union(vec![b, a]);
+                    assert!(
+                        is_assignable(&db, from, ab) && is_assignable(&db, from, ba),
+                        "widening target {a:?} with {b:?} must preserve assignability of {from:?}"
+                    );
+                }
+            }
+        }
     }
 }

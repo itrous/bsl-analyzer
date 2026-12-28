@@ -52,6 +52,7 @@ pub mod duplicate_region;
 pub mod duplicate_string_literal;
 pub mod duplicated_insertion_into_collection;
 pub mod empty_code_block;
+pub mod empty_method;
 pub mod empty_region;
 pub mod empty_statement;
 pub mod excessive_auto_test_check;
@@ -149,11 +150,15 @@ pub mod privileged_module_method_call;
 pub mod procedure_returns_value;
 pub mod protected_module;
 pub mod public_methods_description;
+pub mod query_complex_subquery_in_virtual_table_parameters;
 pub mod query_condition_without_index;
 pub mod query_nested_fields_by_dot;
 pub mod query_order_by_document_date;
+pub mod query_parameter_source_forbidden_clause;
 pub mod query_parameter_source_without_into;
 pub mod query_parse_error;
+pub mod query_register_totals_from_main_table;
+pub mod query_temp_table_without_index;
 pub mod query_to_missing_metadata;
 pub mod query_totals_in_value_table_into;
 pub mod read_only_property;
@@ -278,6 +283,7 @@ pub fn get_metadata(code: DiagnosticCode) -> Option<&'static DiagnosticMetadata>
         DiagnosticCode::ExtraCommas => Some(&extra_commas::METADATA),
         DiagnosticCode::CommentedCode => Some(&commented_code::METADATA),
         DiagnosticCode::EmptyCodeBlock => Some(&empty_code_block::METADATA),
+        DiagnosticCode::EmptyMethod => Some(&empty_method::METADATA),
         DiagnosticCode::EmptyRegion => Some(&empty_region::METADATA),
         DiagnosticCode::EmptyStatement => Some(&empty_statement::METADATA),
         DiagnosticCode::UnreachableCode => Some(&unreachable_code::METADATA),
@@ -481,12 +487,24 @@ pub fn get_metadata(code: DiagnosticCode) -> Option<&'static DiagnosticMetadata>
         }
         DiagnosticCode::ProtectedModule => Some(&protected_module::METADATA),
         DiagnosticCode::PublicMethodsDescription => Some(&public_methods_description::METADATA),
+        DiagnosticCode::QueryComplexSubqueryInVirtualTableParameters => {
+            Some(&query_complex_subquery_in_virtual_table_parameters::METADATA)
+        }
         DiagnosticCode::QueryConditionWithoutIndex => {
             Some(&query_condition_without_index::METADATA)
         }
         DiagnosticCode::QueryNestedFieldsByDot => Some(&query_nested_fields_by_dot::METADATA),
         DiagnosticCode::QueryOrderByDocumentDate => Some(&query_order_by_document_date::METADATA),
+        DiagnosticCode::QueryParameterSourceForbiddenClause => {
+            Some(&query_parameter_source_forbidden_clause::METADATA)
+        }
         DiagnosticCode::QueryParseError => Some(&query_parse_error::METADATA),
+        DiagnosticCode::QueryRegisterTotalsFromMainTable => {
+            Some(&query_register_totals_from_main_table::METADATA)
+        }
+        DiagnosticCode::QueryTempTableWithoutIndex => {
+            Some(&query_temp_table_without_index::METADATA)
+        }
         DiagnosticCode::QueryToMissingMetadata => Some(&query_to_missing_metadata::METADATA),
         DiagnosticCode::QueryParameterSourceWithoutInto => {
             Some(&query_parameter_source_without_into::METADATA)
@@ -702,6 +720,7 @@ mod metadata_tests {
             DiagnosticCode::BadWords,
             DiagnosticCode::CodeAfterAsyncCall,
             DiagnosticCode::DenyIncompleteValues,
+            DiagnosticCode::EmptyMethod,
             DiagnosticCode::FileSystemAccess,
             DiagnosticCode::FunctionNameStartsWithGet,
             DiagnosticCode::FunctionOutParameter,
@@ -811,6 +830,7 @@ mod metadata_tests {
             DiagnosticCode::BadWords,
             DiagnosticCode::CodeAfterAsyncCall,
             DiagnosticCode::DenyIncompleteValues,
+            DiagnosticCode::EmptyMethod,
             DiagnosticCode::FileSystemAccess,
             DiagnosticCode::FunctionNameStartsWithGet,
             DiagnosticCode::FunctionOutParameter,

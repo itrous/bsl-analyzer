@@ -44,11 +44,11 @@ crates/hir-def/src/graph_index.rs	2830
 crates/hir-def/src/queries.rs	1950
 crates/hir-def/src/resolver.rs	1250
 crates/hir-ty/src/field_enum.rs	1150
-crates/hir-ty/src/infer.rs	12450
+crates/hir-ty/src/infer.rs	12347
 crates/hir-ty/src/narrow.rs	4250
 crates/hir-ty/src/notify_array.rs	1100
 crates/hir-ty/src/notify_targets.rs	2300
-crates/hir-ty/src/query_text_dataflow.rs	2850
+crates/hir-ty/src/query_text_dataflow.rs	2650
 crates/hir-ty/src/value_origin.rs	1100
 crates/ide-db/src/database.rs	5150
 crates/ide-db/src/metadata.rs	3950
@@ -57,7 +57,7 @@ crates/ide-diagnostics/src/sdbl_utils.rs	1150
 crates/ide-host-core/src/diagnostics_baseline.rs	1050
 crates/ide-host-core/src/metadata.rs	1700
 crates/ide-host-core/src/workspace.rs	1100
-crates/ide/src/graph.rs	3339
+crates/ide/src/graph.rs	3139
 crates/ide/src/name_lookup.rs	1236
 crates/ide/src/partitioned_diagnostics_baseline.rs	1500
 crates/ide/src/references.rs	1150
@@ -85,7 +85,7 @@ crates/mcp-server/src/state/embed.rs	1800
 crates/mcp-server/src/state/mod.rs	1550
 crates/mcp-server/src/state/sync.rs	1400
 crates/mcp-server/src/tools/diagnostics.rs	1650
-crates/mcp-server/src/tools/metadata.rs	1800
+crates/mcp-server/src/tools/metadata.rs	1594
 crates/mcp-server/src/tools/platform.rs	1950
 crates/mcp-server/src/tools/references.rs	1600
 crates/mcp-server/src/tools/search/status.rs	1150

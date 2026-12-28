@@ -107,6 +107,7 @@ fn other_codes_on_the_bsl_fixtures_are_unchanged() {
         query_parse_error_complex_valid.bsl | JoinWithVirtualTable | 24:23..24:73 | Warning | [] | Не следует использовать соединения с виртуальными таблицами
         query_parse_error_complex_valid.bsl | JoinWithVirtualTable | 54:23..54:73 | Warning | [] | Не следует использовать соединения с виртуальными таблицами
         query_parse_error_complex_valid.bsl | ProcedureReturnsValue | 96:2..96:41 | Blocker | [] | Процедура не должна возвращать значение
+        query_parse_error_complex_valid.bsl | QueryTempTableWithoutIndex | 18:14..18:30 | Information | [] | Временная таблица «ОстаткиПоЯчейкам» создаётся без индекса: добавьте «ИНДЕКСИРОВАТЬ ПО» по полям соединения и отбора
         query_parse_error_complex_valid.bsl | SpaceAtStartComment | 62:3..62:14 | Hint | [] | Комментарий должен иметь пробел после //
         query_parse_error_complex_valid.bsl | SpaceAtStartComment | 63:3..63:68 | Hint | [] | Комментарий должен иметь пробел после //
         query_parse_error_complex_valid.bsl | SpaceAtStartComment | 64:3..64:44 | Hint | [] | Комментарий должен иметь пробел после //

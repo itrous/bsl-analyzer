@@ -793,3 +793,227 @@ fn the_file_budget_scanner_counts_only_production_lines() {
     let regions = test_regions(&masked);
     assert_eq!(prod_line_count(source, &regions), 3);
 }
+
+/// Files under `crates/ide-diagnostics/src/` explicitly allowed to invoke `parse_sdbl*` /
+/// `lower_sdbl*` directly (bare standalone query validation outside a BSL module).
+const SDBL_REPARSE_ALLOWLIST: &[&str] = &["crates/ide-diagnostics/src/standalone_query.rs"];
+
+const CST_CFG_CONTROL_KINDS: &[&str] = &[
+    "IF_STMT",
+    "WHILE_STMT",
+    "FOR_STMT",
+    "FOR_EACH_STMT",
+    "TRY_STMT",
+    "ELSIF_CLAUSE",
+    "ELSE_CLAUSE",
+    "EXCEPT_CLAUSE",
+];
+
+fn prod_masked_code(masked: &str, regions: &[(usize, usize)]) -> String {
+    let mut bytes = masked.as_bytes().to_vec();
+    for &(start, end) in regions {
+        let clamped_end = end.min(bytes.len());
+        for b in &mut bytes[start.min(clamped_end)..clamped_end] {
+            if *b != b'\n' {
+                *b = b' ';
+            }
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn contains_ident_prefix(code: &str, prefix: &str) -> bool {
+    let bytes = code.as_bytes();
+    let mut search_from = 0;
+    while let Some(pos) = code[search_from..].find(prefix) {
+        let idx = search_from + pos;
+        let prev_ok =
+            idx == 0 || !(bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_');
+        if prev_ok {
+            return true;
+        }
+        search_from = idx + prefix.len();
+    }
+    false
+}
+
+fn contains_whole_ident(code: &str, ident: &str) -> bool {
+    let bytes = code.as_bytes();
+    let mut search_from = 0;
+    while let Some(pos) = code[search_from..].find(ident) {
+        let idx = search_from + pos;
+        let end = idx + ident.len();
+        let prev_ok =
+            idx == 0 || !(bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_');
+        let next_ok =
+            end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+        if prev_ok && next_ok {
+            return true;
+        }
+        search_from = end;
+    }
+    false
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct LayerViolations {
+    sdbl_reparse: Vec<String>,
+    cst_cfg_walk: Vec<String>,
+    dataflow_solver: Vec<String>,
+}
+
+fn scan_ide_diagnostics_layer_masked(
+    rel: &str,
+    masked: &str,
+    regions: &[(usize, usize)],
+    out: &mut LayerViolations,
+) {
+    let prod = prod_masked_code(masked, regions);
+
+    if contains_ident_prefix(&prod, "parse_sdbl") || contains_ident_prefix(&prod, "lower_sdbl") {
+        out.sdbl_reparse.push(rel.to_string());
+    }
+
+    if rel.starts_with("crates/ide-diagnostics/src/handlers/") {
+        if contains_whole_ident(&prod, "DataflowSolver") {
+            out.dataflow_solver.push(rel.to_string());
+        }
+        if contains_whole_ident(&prod, "STMT_LIST")
+            && CST_CFG_CONTROL_KINDS.iter().any(|kind| contains_whole_ident(&prod, kind))
+        {
+            out.cst_cfg_walk.push(rel.to_string());
+        }
+    }
+}
+
+fn scan_ide_diagnostics_layer_source(rel: &str, source: &str, out: &mut LayerViolations) {
+    let (_, masked) = lex(source);
+    let regions = test_regions(&masked);
+    scan_ide_diagnostics_layer_masked(rel, &masked, &regions, out);
+}
+
+fn collect_ide_diagnostics_layer_violations(root: &Path) -> LayerViolations {
+    let dir = root.join("crates/ide-diagnostics/src");
+    let mut files = Vec::new();
+    for entry in walkdir::WalkDir::new(&dir).into_iter().flatten() {
+        if entry.file_type().is_file() && entry.path().extension().is_some_and(|e| e == "rs") {
+            files.push(entry.path().to_path_buf());
+        }
+    }
+    files.sort();
+
+    let mut lexed = Vec::new();
+    let mut excluded_files: Vec<PathBuf> = Vec::new();
+    for file in files {
+        if is_test_named(&file) {
+            continue;
+        }
+        let Ok(source) = fs::read_to_string(&file) else { continue };
+        let (_, masked) = lex(&source);
+        let regions = test_regions(&masked);
+        let parent = file.parent().unwrap();
+        let stem_dir = file.file_stem().map(|s| parent.join(s));
+        for name in test_module_names(&source, &masked, &regions) {
+            excluded_files.push(parent.join(format!("{name}.rs")));
+            excluded_files.push(parent.join(&name));
+            if let Some(stem_dir) = &stem_dir {
+                excluded_files.push(stem_dir.join(format!("{name}.rs")));
+                excluded_files.push(stem_dir.join(&name));
+            }
+        }
+        lexed.push((file, masked, regions));
+    }
+
+    let mut violations = LayerViolations::default();
+    for (file, masked, regions) in lexed {
+        if excluded_files.iter().any(|ex| file == *ex || file.starts_with(ex)) {
+            continue;
+        }
+        let rel = file.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+        scan_ide_diagnostics_layer_masked(&rel, &masked, &regions, &mut violations);
+    }
+    violations
+}
+
+#[test]
+fn ide_diagnostics_handlers_respect_layer_boundaries() {
+    let root = workspace_root();
+    let violations = collect_ide_diagnostics_layer_violations(&root);
+
+    let unexpected_reparse: Vec<&String> = violations
+        .sdbl_reparse
+        .iter()
+        .filter(|rel| !SDBL_REPARSE_ALLOWLIST.contains(&rel.as_str()))
+        .collect();
+    let stale_allowlist: Vec<&&str> = SDBL_REPARSE_ALLOWLIST
+        .iter()
+        .filter(|allowed| !violations.sdbl_reparse.iter().any(|rel| rel == *allowed))
+        .collect();
+
+    assert!(
+        unexpected_reparse.is_empty()
+            && stale_allowlist.is_empty()
+            && violations.cst_cfg_walk.is_empty()
+            && violations.dataflow_solver.is_empty(),
+        "нарушена граница слоёв в crates/ide-diagnostics:\n\
+         \nПовторный парсинг/lowering SDBL вне allowlist (используй sdbl_hir_in_file / hir-ty):\n{unexpected_reparse:?}\
+         \nПротухший SDBL_REPARSE_ALLOWLIST:\n{stale_allowlist:?}\
+         \nЛокальный CST-обход потока управления (STMT_LIST + ветки/циклы/Попытка) в handlers (вынеси в hir-ty):\n{:?}\
+         \nПрямой DataflowSolver в handlers (вынеси в hir-ty):\n{:?}\n",
+        violations.cst_cfg_walk,
+        violations.dataflow_solver,
+    );
+}
+
+#[test]
+fn the_layer_boundary_scanner_catches_sdbl_reparsing_and_cst_cfg_walks() {
+    let mut violations = LayerViolations::default();
+    scan_ide_diagnostics_layer_source(
+        "crates/ide-diagnostics/src/handlers/bad_reparse.rs",
+        r#"
+pub fn check(q: &str) {
+    let parsed = parser::parse_sdbl(q);
+    let _ = sdbl_hir::lower_sdbl_to_hir(&parsed);
+}
+"#,
+        &mut violations,
+    );
+    scan_ide_diagnostics_layer_source(
+        "crates/ide-diagnostics/src/handlers/bad_cfg_walk.rs",
+        r#"
+pub fn scan(kind: SyntaxKind) {
+    match kind {
+        SyntaxKind::STMT_LIST => {}
+        SyntaxKind::IF_STMT => {}
+        _ => {}
+    }
+    let _solver = DataflowSolver::new();
+}
+"#,
+        &mut violations,
+    );
+    scan_ide_diagnostics_layer_source(
+        "crates/ide-diagnostics/src/handlers/clean_with_tests.rs",
+        r#"
+// parse_sdbl and STMT_LIST + IF_STMT in comments or strings do not count.
+pub fn check() -> &'static str { "parse_sdbl DataflowSolver STMT_LIST IF_STMT" }
+#[cfg(test)]
+mod tests {
+    fn t() {
+        let _ = parser::parse_sdbl("SELECT 1");
+        let _ = (SyntaxKind::STMT_LIST, SyntaxKind::IF_STMT);
+        let _ = DataflowSolver::new();
+    }
+}
+"#,
+        &mut violations,
+    );
+    assert_eq!(
+        violations,
+        LayerViolations {
+            sdbl_reparse: vec!["crates/ide-diagnostics/src/handlers/bad_reparse.rs".to_string()],
+            cst_cfg_walk: vec!["crates/ide-diagnostics/src/handlers/bad_cfg_walk.rs".to_string()],
+            dataflow_solver: vec!["crates/ide-diagnostics/src/handlers/bad_cfg_walk.rs".to_string()],
+        }
+    );
+}

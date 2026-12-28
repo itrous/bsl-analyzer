@@ -8,7 +8,11 @@ use stdx::case::CaseExt;
 
 pub mod inspection;
 mod services;
+mod supplemental;
 pub use services::*;
+mod subsystem_lookup;
+pub use subsystem_lookup::resolve_subsystem_in_root;
+pub use supplemental::*;
 
 fn inspection_origin(db: &dyn base_db::SourceDatabase, id: vfs::FileId) -> String {
     inspection_origin_query(db, base_db::FileIdInput::new(db, id))
@@ -2615,12 +2619,9 @@ pub fn parse_subsystem_query(
     if let Some(source) = db.try_source_root_input(base_db::METADATA_SOURCE_ROOT) {
         if let Some(path) = source.root(db).file_set().path_for_file(&file.main(db)) {
             if let Some(input) = WorkspaceConfigsInput::try_get(db) {
-                if let Some((_, root)) = input
-                    .snapshot(db)
-                    .paths
-                    .iter()
-                    .filter(|(_, root)| path.as_path().starts_with(root))
-                    .max_by_key(|(_, root)| root.components().count())
+                let snapshot = input.snapshot(db);
+                if let Some(root) =
+                    subsystem_lookup::owning_root_for_path(&snapshot, path.as_path())
                 {
                     subsystem.set_source_identity(root, path.as_path());
                 }
@@ -2628,31 +2629,6 @@ pub fn parse_subsystem_query(
         }
     }
     Some(Arc::new(subsystem))
-}
-
-/// `name` is `Parent.Subsystem.Child` for a nested subsystem; the letter case of every part
-/// is free, as in [`resolve_read_object_in_root`].
-pub fn resolve_subsystem_in_root(
-    db: &crate::RootDatabaseImpl,
-    root: &str,
-    name: &str,
-) -> Option<Arc<bsl_metadata::Subsystem>> {
-    let parts: Vec<_> = name.split('.').collect();
-    if parts.len().is_multiple_of(2)
-        || parts.iter().step_by(2).any(|part| part.is_empty() || part.contains(['/', '\\']))
-        || !parts.iter().skip(1).step_by(2).all(|part| part.eq_ignore_ascii_case("Subsystem"))
-    {
-        return None;
-    }
-    let source = db.try_source_root_input(base_db::METADATA_SOURCE_ROOT)?;
-    let root_path = Path::new(root);
-    let active_format = active_root_format_in_metadata_source(db, source, root_path);
-    let names: Vec<&str> = parts.iter().step_by(2).copied().collect();
-    let exact = bsl_metadata::source_layout::subsystem_candidate(root_path, active_format, &names)?;
-    let main = resolve_metadata_file_in_root(db, source, exact, |tree| {
-        bsl_metadata::source_layout::resolve_subsystem_in(root_path, active_format, &names, tree)
-    })?;
-    parse_subsystem_query(db, SubsystemFile::new(db, main))
 }
 
 /// A config root's subsystem lookup, derived from its [`MetadataListingInput`]'s

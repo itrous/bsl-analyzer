@@ -426,10 +426,10 @@ fn a_parameter_reaching_the_guarded_branch_is_not_a_provable_receiver() {
     assert_eq!(unresolved(&db, file_id), vec![]);
 }
 
-/// The control for the test above: the same shape with the condition testing
-/// another variable, so nothing rules the parameter path out and the diagnostic
-/// stays. Without this pair the test above would pass on a build that silences
-/// every call whose receiver is a parameter.
+/// The control for the test above: `Счет` is a parameter whose initial entry
+/// value is overwritten before an unrelated condition, so only the assigned type
+/// reaches the call and the diagnostic stays. Without this pair the test above
+/// would pass on a build that silences every call whose receiver is a parameter.
 #[test]
 fn a_parameter_under_an_unrelated_condition_keeps_the_diagnostic() {
     if !has_platform_data() {
@@ -489,8 +489,9 @@ const PARAMETER_UNDER_ITS_OWN_GUARD: &str = r#"
 const PARAMETER_UNDER_ANOTHER_GUARD: &str = r#"
 //- /test.bsl
 Процедура Тест(Счет, Флаг) Экспорт
+    Счет = Справочники.Справочник1.НайтиПоКоду("01");
     Если Флаг = Неопределено Тогда
-        Счет = Справочники.Справочник1.НайтиПоКоду("01");
+        Сообщить(Флаг);
     Иначе
         Счет.НесуществующийМетод();
     КонецЕсли;
@@ -500,12 +501,12 @@ const PARAMETER_UNDER_ANOTHER_GUARD: &str = r#"
 const GUARDED_BRANCH_WITH_A_LABEL: &str = r#"
 //- /test.bsl
 Процедура Тест(Флаг) Экспорт
-    Х = Неопределено;
+    Х = Справочники.Справочник1.НайтиПоКоду("01");
     Если Флаг Тогда
         Перейти ~Метка;
     КонецЕсли;
-    Если Х = Неопределено Тогда
-        Х = Справочники.Справочник1.НайтиПоКоду("01");
+    Если Х <> Неопределено Тогда
+        Возврат;
     Иначе
         ~Метка:
         Х.НесуществующийМетод();
@@ -516,14 +517,167 @@ const GUARDED_BRANCH_WITH_A_LABEL: &str = r#"
 const GUARDED_BRANCH_WITHOUT_A_LABEL: &str = r#"
 //- /test.bsl
 Процедура Тест(Флаг) Экспорт
-    Х = Неопределено;
+    Х = Справочники.Справочник1.НайтиПоКоду("01");
     Если Флаг Тогда
         Х = Неопределено;
     КонецЕсли;
-    Если Х = Неопределено Тогда
-        Х = Справочники.Справочник1.НайтиПоКоду("01");
+    Если Х <> Неопределено Тогда
+        Возврат;
     Иначе
         Х.НесуществующийМетод();
     КонецЕсли;
 КонецПроцедуры
 "#;
+
+#[test]
+fn sibling_branch_reassignment_does_not_leak_into_copies_chains_or_conditions() {
+    if !has_platform_data() {
+        return;
+    }
+    // Sibling branch write must not leak into a copy in `Иначе`, a chain in `Иначе`,
+    // or an `ИначеЕсли`/`Пока` condition — while a real missing method on the copy's
+    // actual type stays reported.
+    let fixture = r#"
+//- /test.bsl
+Процедура КопияВДругойВетке(Флаг) Экспорт
+    Приемник = Документы.Документ1.СоздатьДокумент();
+    Если Флаг Тогда
+        Приемник = Документы.Документ1.ПустаяСсылка();
+    Иначе
+        Копия = Приемник;
+        Копия.Записать();
+        Копия.СовсемНетТакогоМетода();
+    КонецЕсли;
+КонецПроцедуры
+
+Процедура ЦепочкаВДругойВетке(Флаг) Экспорт
+    Источник = Документы.Документ1.ПустаяСсылка();
+    Если Флаг Тогда
+        Источник = Документы.Документ1.СоздатьДокумент();
+    Иначе
+        Копия = Источник.ПолучитьОбъект();
+        Копия.УстановитьНовыйНомер();
+    КонецЕсли;
+КонецПроцедуры
+
+Процедура УсловиеИначеЕслиИПока(Флаг1, Флаг2) Экспорт
+    Приемник = Документы.Документ1.СоздатьДокумент();
+    Если Флаг1 Тогда
+        Приемник = Документы.Документ1.ПустаяСсылка();
+    ИначеЕсли Приемник.ЭтоНовый() Тогда
+        Пока Приемник.ЭтоНовый() Цикл
+            Прервать;
+        КонецЦикла;
+    КонецЕсли;
+КонецПроцедуры
+"#;
+    assert_eq!(
+        unresolved_names(fixture),
+        vec!["СовсемНетТакогоМетода у ДокументОбъект.Документ1".to_string()]
+    );
+
+    // Loop back-edge reassignment across sibling branches stays live for chained calls.
+    assert!(
+        unresolved_names(
+            r#"
+//- /test.bsl
+Процедура Тест() Экспорт
+    Источник = Справочники.Справочник1.НайтиПоКоду("01");
+    Для Индекс = 1 По 2 Цикл
+        Если Индекс = 1 Тогда
+            Источник = Документы.Документ1.НайтиПоНомеру("1");
+        Иначе
+            Об = Источник.ПолучитьОбъект();
+            Об.УстановитьНовыйНомер();
+        КонецЕсли;
+    КонецЦикла;
+КонецПроцедуры
+"#,
+        )
+        .is_empty(),
+        "loop back-edge reassignment must resolve chained method in sibling branch",
+    );
+
+    // Single-assigned copy of a prior-join source resolves via alternate executable path,
+    // while a dead `Возврат` branch cannot vouch for the copy.
+    assert!(
+        unresolved_names(
+            r#"
+//- /test.bsl
+Процедура Тест(Знач Флаг) Экспорт
+    Источник = Документы.Документ1.СоздатьДокумент();
+    Если Флаг Тогда
+        Источник = Документы.Документ1.ПустаяСсылка();
+    КонецЕсли;
+    Если Флаг Тогда
+        Источник = Документы.Документ1.СоздатьДокумент();
+    Иначе
+        Копия = Источник;
+        Копия.Записать();
+    КонецЕсли;
+КонецПроцедуры
+"#,
+        )
+        .is_empty(),
+        "copy of prior-join source must consider alternate executable definition",
+    );
+    assert_eq!(
+        unresolved_names(
+            r#"
+//- /test.bsl
+Процедура Тест(Флаг) Экспорт
+    Если Флаг Тогда
+        Х = Документы.Документ1.СоздатьДокумент();
+        Возврат;
+    Иначе
+        Х = Документы.Документ1.ПустаяСсылка();
+    КонецЕсли;
+    Копия = Х;
+    Копия.Записать();
+КонецПроцедуры
+"#,
+        ),
+        vec!["Записать у ДокументСсылка.Документ1".to_string()],
+    );
+}
+
+#[test]
+fn foreach_loop_rebinds_variable_across_consecutive_register_sets() {
+    if !has_platform_data() {
+        return;
+    }
+    // Consecutive ForEach loops over two different register record sets reusing the
+    // same variable name: the second loop uses the second register's fields and still
+    // flags a field unique to the first register.
+    let consecutive_sets = r#"
+//- /test.bsl
+Процедура Тест() Экспорт
+    Набор1 = РегистрыСведений.РегистрСведений1.СоздатьНаборЗаписей();
+    Для Каждого Запись Из Набор1 Цикл
+        А = Запись.Справочник1;
+    КонецЦикла;
+    Набор2 = РегистрыНакопления.РегистрНакопления1.СоздатьНаборЗаписей();
+    Для Каждого Запись Из Набор2 Цикл
+        Б = Запись.Номенклатура;
+        В = Запись.Справочник1;
+    КонецЦикла;
+КонецПроцедуры
+"#;
+    let (db, file_id) = setup(consecutive_sets);
+    let unresolved_fields: Vec<_> = db
+        .infer(file_id)
+        .diagnostics
+        .iter()
+        .filter_map(|(_, d)| match d {
+            InferenceDiagnostic::UnresolvedField { field_name, .. } => {
+                Some(field_name.as_str().to_string())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        unresolved_fields,
+        vec!["Справочник1".to_string()],
+        "second ForEach loop must bind to the second register's record type, not the first"
+    );
+}

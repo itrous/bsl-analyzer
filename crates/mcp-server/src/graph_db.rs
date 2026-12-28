@@ -36,6 +36,7 @@ use stdx::case::CaseExt;
 use vfs::FileId;
 
 mod completeness;
+pub(crate) mod resolve_index;
 
 #[cfg(test)]
 use crate::graph::input::build_source_root;
@@ -136,7 +137,12 @@ use crate::graph::input::{db_for_files_in_snapshot, GraphBatchSnapshot};
 // module where the paths join. Older graphs lack those `call` edges and hold
 // `dynamic_calls` rows in their place while the sources they were built from still match, so
 // they must be rebuilt before serving.
-pub(crate) const SCHEMA_VERSION: u32 = 41;
+// 42: composite `(from_id, kind)` / `(to_id, kind)` indexes on `edges` accelerate filtered
+// `neighbors` queries (`edge_kinds=["subsystem_membership"]`, etc.) without scanning all edges
+// of a hot node.
+// 43: `resolve_chunks` stores prefix-grouped node ids (including synthesized `module/<scope>`
+// ids) for parallel bounded-memory `graph(action="resolve")`.
+pub(crate) const SCHEMA_VERSION: u32 = 43;
 
 /// One file's persisted identity in the `files` table: its complete content hash,
 /// a compact projection retained for the existing drift API, and (for `.bsl`) its
@@ -400,6 +406,8 @@ impl GraphDbWriter {
         .context("initialising graph schema")?;
         conn.execute_batch(completeness::DYNAMIC_TABLES_DDL)
             .context("initialising dynamic completeness tables")?;
+        conn.execute_batch(resolve_index::RESOLVE_CHUNKS_DDL)
+            .context("initialising resolve_chunks table")?;
 
         Ok(Self { conn, roots: None, file_key_aliases: FxHashMap::default() })
     }
@@ -585,8 +593,8 @@ impl GraphDbWriter {
         self.conn
             .execute_batch(
                 "
-                CREATE INDEX edges_from ON edges(from_id);
-                CREATE INDEX edges_to ON edges(to_id);
+                CREATE INDEX edges_from ON edges(from_id, kind);
+                CREATE INDEX edges_to ON edges(to_id, kind);
                 CREATE INDEX nodes_kind ON nodes(kind);
 
                 INSERT INTO in_degree (id, degree)
@@ -597,6 +605,8 @@ impl GraphDbWriter {
         self.conn
             .execute_batch(completeness::DYNAMIC_INDEXES_DDL)
             .context("finalising dynamic completeness indexes")?;
+        resolve_index::rebuild_resolve_chunks(&self.conn)
+            .context("building resolve_chunks index")?;
         Ok(())
     }
 
@@ -2617,6 +2627,8 @@ fn write_body_patch(
         // targets that survive through another caller.
         tx.execute("DELETE FROM in_degree WHERE id IN (SELECT id FROM affected_degree)", [])?;
         tx.execute(REFRESH_AFFECTED_IN_DEGREE, [])?;
+        resolve_index::rebuild_resolve_chunks(tx)
+            .context("rebuilding resolve_chunks after incremental patch")?;
 
         // Merge any casing variants the reprojection observed AMONG the changed
         // modules into the persisted set, so a future reload still refuses the fast
@@ -3431,8 +3443,8 @@ mod tests {
     fn affected_in_degree_refresh_seeks_only_indexed_targets() {
         let mut conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
-            "CREATE TABLE edges (from_id TEXT NOT NULL, to_id TEXT NOT NULL);
-             CREATE INDEX edges_to ON edges(to_id);
+            "CREATE TABLE edges (from_id TEXT NOT NULL, to_id TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'call');
+             CREATE INDEX edges_to ON edges(to_id, kind);
              CREATE TABLE in_degree (id TEXT PRIMARY KEY, degree INTEGER NOT NULL) WITHOUT ROWID;
              CREATE TEMP TABLE affected_degree (id TEXT PRIMARY KEY) WITHOUT ROWID;
              INSERT INTO in_degree VALUES ('target-a', 99), ('target-b', 99), ('untouched', 7);
@@ -4147,7 +4159,7 @@ mod tests {
         .join("\n")
     }
 
-    const GRAPH_TABLES: [&str; 8] = [
+    const GRAPH_TABLES: [&str; 9] = [
         "nodes",
         "edges",
         "in_degree",
@@ -4156,6 +4168,7 @@ mod tests {
         "unresolved_calls",
         "dynamic_calls",
         "dynamic_queries",
+        "resolve_chunks",
     ];
 
     #[test]

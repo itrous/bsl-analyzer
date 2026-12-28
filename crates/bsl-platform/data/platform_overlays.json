@@ -180,6 +180,30 @@
       ],
       "evidence_source": "The platform help of 8.3.24, 8.3.27 and 8.5.1 lists «ЗаписьДанных, Поток, ПотокВПамяти, ФайловыйПоток» for the parameter «Поток». Run on 8.3.24.1528 and 8.3.27.2214: CopyTo copies into a MemoryStream.",
       "rationale": "The built-in facts keep only the writer, so copying into a stream, the case the parameter is named after, is reported as a type mismatch."
+    },
+    {
+      "canonical_type": "FormattedDocument",
+      "russian_name": "Добавить",
+      "english_name": "Add",
+      "parameter_index": 1,
+      "replacement_type_list": [
+        "Тип",
+        "ТипЭлементаФорматированногоДокумента"
+      ],
+      "evidence_source": "platform_facts.json: FormattedDocument.Add (id 3098), parameter «ТипЭлемента» lists only «Тип». Run on 8.3.27.2214: FormattedDocument.Add(text, FormattedDocumentItemType.Text) adds the text; passing an unrelated string raises Invalid parameter value (parameter number '2').",
+      "rationale": "The platform accepts both Тип and ТипЭлементаФорматированногоДокумента for the second parameter of FormattedDocument.Add."
+    },
+    {
+      "canonical_type": "FormattedDocument",
+      "russian_name": "Вставить",
+      "english_name": "Insert",
+      "parameter_index": 2,
+      "replacement_type_list": [
+        "Тип",
+        "ТипЭлементаФорматированногоДокумента"
+      ],
+      "evidence_source": "platform_facts.json: FormattedDocument.Insert (id 3111), parameter «ТипЭлемента» lists only «Тип». Run on 8.3.27.2214: FormattedDocument.Insert(bookmark, text, FormattedDocumentItemType.Text) and FormattedDocument.Insert(bookmark, , FormattedDocumentItemType.Linefeed) insert the corresponding element.",
+      "rationale": "The platform accepts both Тип and ТипЭлементаФорматированногоДокумента for the third parameter of FormattedDocument.Insert, matching FormattedDocument.Add."
     }
   ],
   "global_function_parameter_overrides": [

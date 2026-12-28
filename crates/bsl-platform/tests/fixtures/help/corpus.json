@@ -86,6 +86,11 @@
    "iter_element_types": [
     "Произвольный"
    ]
+  },
+  {
+   "name": "ФорматированныйДокумент",
+   "english_name": "FormattedDocument",
+   "min_version": "8.3.8"
   }
  ],
  "methods": [
@@ -309,6 +314,49 @@
      "name": "Поток",
      "is_optional": false,
      "param_type": "ЗаписьДанных"
+    }
+   ]
+  },
+  {
+   "id": 16,
+   "type_name": "FormattedDocument",
+   "name": "Добавить",
+   "english_name": "Add",
+   "min_version": "8.3.8",
+   "parameters": [
+    {
+     "name": "Значение",
+     "is_optional": true,
+     "param_type": "Произвольный"
+    },
+    {
+     "name": "ТипЭлемента",
+     "is_optional": true,
+     "param_type": "Тип"
+    }
+   ]
+  },
+  {
+   "id": 17,
+   "type_name": "FormattedDocument",
+   "name": "Вставить",
+   "english_name": "Insert",
+   "min_version": "8.3.8",
+   "parameters": [
+    {
+     "name": "Закладка",
+     "is_optional": false,
+     "param_type": "ЗакладкаФорматированногоДокумента"
+    },
+    {
+     "name": "Значение",
+     "is_optional": true,
+     "param_type": "Произвольный"
+    },
+    {
+     "name": "ТипЭлемента",
+     "is_optional": true,
+     "param_type": "Тип"
     }
    ]
   },

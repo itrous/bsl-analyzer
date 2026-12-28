@@ -287,3 +287,44 @@ fn shortfall_reports_version_capped_total_without_version_clause() {
         })
     );
 }
+
+#[test]
+fn overload_candidate_order_does_not_change_nullable_diagnostic_verdict() {
+    let db = InMemoryDb::new();
+    let number = db.number(None, None);
+    let row = db.platform_object("СтрокаТаблицыЗначений".to_string());
+    let maybe_row = db.union(vec![row, db.undefined()]);
+    let maybe_row_swapped = db.union(vec![db.undefined(), row]);
+
+    let verdict = |order: &[&[TypeId]], arg: TypeId| {
+        let binding = binding(&db, order, &[arg]);
+        diagnostic_for_binding(&db, &binding, &[arg], &mut |_| false)
+    };
+
+    let expected = Some(InferenceDiagnostic::TypeMismatch {
+        expr: expr(1),
+        expected: row,
+        actual: maybe_row,
+        from_doc_comment: false,
+    });
+    assert_eq!(
+        verdict(&[&[row], &[number]], maybe_row),
+        expected,
+        "overlapping overload must be selected for nullable argument"
+    );
+    assert_eq!(
+        verdict(&[&[number], &[row]], maybe_row),
+        expected,
+        "reversing overload variants must select the same overlapping expected type"
+    );
+    assert_eq!(
+        verdict(&[&[number], &[row]], maybe_row_swapped),
+        Some(InferenceDiagnostic::TypeMismatch {
+            expr: expr(1),
+            expected: row,
+            actual: maybe_row_swapped,
+            from_doc_comment: false,
+        }),
+        "swapping Union arm order must select the same overlapping expected type"
+    );
+}

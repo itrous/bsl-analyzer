@@ -190,6 +190,14 @@ impl CaseExt for str {
 /// Fold `s` into `out`, reusing `out`'s allocation. Output is byte-identical to
 /// [`CaseExt::fold_lower`] (and `str::to_lowercase`).
 pub fn fold_lower_into(s: &str, out: &mut String) {
+    let _ = fold_lower_into_context_free(s, out);
+}
+
+/// Like [`fold_lower_into`], and returns `true` iff every character was handled by
+/// the context-free ASCII / Russian Cyrillic fast path (so splitting or concatenating
+/// `s` around uncased separators cannot change the folded output, unlike Greek final
+/// sigma in `str::to_lowercase`).
+pub fn fold_lower_into_context_free(s: &str, out: &mut String) -> bool {
     out.clear();
     let bytes = s.as_bytes();
     out.reserve(bytes.len());
@@ -209,9 +217,10 @@ pub fn fold_lower_into(s: &str, out: &mut String) {
         } else {
             dst.clear();
             out.push_str(&s.to_lowercase());
-            return;
+            return false;
         }
     }
+    true
 }
 
 /// Folds per char with no contextual mappings, so two strings produce the

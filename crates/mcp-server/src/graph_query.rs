@@ -151,8 +151,26 @@ impl<'a> NodeText<'a> {
     }
 }
 
-const NODE_COLUMNS: &str =
-    "id, kind, name, qualified, module, file_root_id, file_path, name_offset, sig_end, src_start, src_end, dispatch, is_export, addressable";
+const NODE_BY_ID_SQL: &str = "\
+    SELECT id, kind, name, qualified, module, file_root_id, file_path, name_offset, sig_end, src_start, src_end, dispatch, is_export, addressable \
+     FROM nodes WHERE id = ?1";
+
+const NODES_BY_ID_RANGE_SQL: &str = "\
+    SELECT id, kind, name, qualified, module, file_root_id, file_path, name_offset, sig_end, src_start, src_end, dispatch, is_export, addressable \
+     FROM nodes WHERE id >= ?1 AND id < ?2 AND +kind = ?3";
+
+const EDGES_BY_FROM_SQL: &str = "\
+    SELECT rowid, from_id, to_id, kind, provenance, call_start, call_end, call_absent, crosses \
+     FROM edges WHERE from_id = ?1";
+const EDGES_BY_TO_SQL: &str = "\
+    SELECT rowid, from_id, to_id, kind, provenance, call_start, call_end, call_absent, crosses \
+     FROM edges WHERE to_id = ?1";
+const EDGES_BY_FROM_KIND_SQL: &str = "\
+    SELECT rowid, from_id, to_id, kind, provenance, call_start, call_end, call_absent, crosses \
+     FROM edges WHERE from_id = ?1 AND kind = ?2";
+const EDGES_BY_TO_KIND_SQL: &str = "\
+    SELECT rowid, from_id, to_id, kind, provenance, call_start, call_end, call_absent, crosses \
+     FROM edges WHERE to_id = ?1 AND kind = ?2";
 
 /// Reverse lookup of the files whose methods read a given object or its attributes. A
 /// `UNION` of two single-predicate arms so each rides the `edges_to` index (see
@@ -664,11 +682,9 @@ impl GraphDb {
     fn fetch_node(&self, id: &str) -> anyhow::Result<Option<StoredNode>> {
         match &self.backend {
             GraphBackend::Sqlite(conn) => conn
-                .query_row(
-                    &format!("SELECT {NODE_COLUMNS} FROM nodes WHERE id = ?1"),
-                    params![id],
-                    row_to_stored,
-                )
+                .prepare_cached(NODE_BY_ID_SQL)
+                .with_context(|| format!("preparing node lookup {id}"))?
+                .query_row(params![id], row_to_stored)
                 .optional()
                 .with_context(|| format!("fetching node {id}")),
             GraphBackend::PostgresOverlay(pg) => pg.fetch_node(id),
@@ -716,52 +732,44 @@ impl GraphDb {
                 None => Err(GraphError::NotFound { id: id.to_string() }),
             });
         }
-        // Case-insensitive fallback for metadata ids only. Both the prefix and the
-        // comparison target are rebuilt from the PARSED type's English name (not the
-        // raw id segment), so a localized type spelling (`Справочник` → `Catalog`)
-        // still matches the stored canonical id. The object/attribute name may be
+        // Localized/case-insensitive fallback for metadata ids only. First rebuild the
+        // canonical English-typed id from the parsed type (`Справочник` → `Catalog`) and try
+        // a direct PK lookup before scanning. Only on a case mismatch do we fall back to a
+        // PK range scan (`id >= prefix AND id < upper`); the object/attribute name may be
         // Cyrillic, which SQL cannot fold, so the final compare is done in Rust.
-        let (sql_kind, prefix, target) = match &kind {
+        let (sql_kind, prefix_stem, canonical) = match &kind {
             GraphIdKind::Mdo { mdo_type, object } => {
                 let eng = mdo_type.english_name();
-                ("mdo", format!("mdo/{eng}/"), format!("mdo/{eng}/{object}").to_lowercase())
+                ("mdo", format!("mdo/{eng}"), format!("mdo/{eng}/{object}"))
             }
             GraphIdKind::Attribute { mdo_type, object, attr } => {
                 let eng = mdo_type.english_name();
                 (
                     "attribute",
-                    format!("attribute/{eng}/"),
-                    format!("attribute/{eng}/{object}/{attr}").to_lowercase(),
+                    format!("attribute/{eng}"),
+                    format!("attribute/{eng}/{object}/{attr}"),
                 )
             }
             GraphIdKind::Form { owner, form_name } => match owner {
                 Some((mdo_type, object)) => {
                     let eng = mdo_type.english_name();
-                    (
-                        "form",
-                        format!("form/{eng}/"),
-                        format!("form/{eng}/{object}/{form_name}").to_lowercase(),
-                    )
+                    ("form", format!("form/{eng}"), format!("form/{eng}/{object}/{form_name}"))
                 }
-                None => (
-                    "form",
-                    "form/common/".to_string(),
-                    format!("form/common/{form_name}").to_lowercase(),
-                ),
+                None => ("form", "form/common".to_string(), format!("form/common/{form_name}")),
             },
             GraphIdKind::FormItem { owner, form_name, item_name } => match owner {
                 Some((mdo_type, object)) => {
                     let eng = mdo_type.english_name();
                     (
                         "form_item",
-                        format!("form_item/{eng}/"),
-                        format!("form_item/{eng}/{object}/{form_name}/{item_name}").to_lowercase(),
+                        format!("form_item/{eng}"),
+                        format!("form_item/{eng}/{object}/{form_name}/{item_name}"),
                     )
                 }
                 None => (
                     "form_item",
-                    "form_item/common/".to_string(),
-                    format!("form_item/common/{form_name}/{item_name}").to_lowercase(),
+                    "form_item/common".to_string(),
+                    format!("form_item/common/{form_name}/{item_name}"),
                 ),
             },
             GraphIdKind::FormAttribute { owner, form_name, attr_name } => match owner {
@@ -769,22 +777,22 @@ impl GraphDb {
                     let eng = mdo_type.english_name();
                     (
                         "form_attribute",
-                        format!("form_attr/{eng}/"),
-                        format!("form_attr/{eng}/{object}/{form_name}/{attr_name}").to_lowercase(),
+                        format!("form_attr/{eng}"),
+                        format!("form_attr/{eng}/{object}/{form_name}/{attr_name}"),
                     )
                 }
                 None => (
                     "form_attribute",
-                    "form_attr/common/".to_string(),
-                    format!("form_attr/common/{form_name}/{attr_name}").to_lowercase(),
+                    "form_attr/common".to_string(),
+                    format!("form_attr/common/{form_name}/{attr_name}"),
                 ),
             },
             GraphIdKind::TabularSection { mdo_type, object, section } => {
                 let eng = mdo_type.english_name();
                 (
                     "tabular_section",
-                    format!("tabular_section/{eng}/"),
-                    format!("tabular_section/{eng}/{object}/{section}").to_lowercase(),
+                    format!("tabular_section/{eng}"),
+                    format!("tabular_section/{eng}/{object}/{section}"),
                 )
             }
             GraphIdKind::TabularSectionAttribute { mdo_type, object, section, attr } => {
@@ -792,19 +800,26 @@ impl GraphDb {
                 // Stored as an `attribute`-kind node with a `ts_attr/` id.
                 (
                     "attribute",
-                    format!("ts_attr/{eng}/"),
-                    format!("ts_attr/{eng}/{object}/{section}/{attr}").to_lowercase(),
+                    format!("ts_attr/{eng}"),
+                    format!("ts_attr/{eng}/{object}/{section}/{attr}"),
                 )
             }
             _ => return Ok(Err(GraphError::NotFound { id: id.to_string() })),
         };
+        if canonical != id {
+            if let Some(node) = self.fetch_node(&canonical)? {
+                return Ok(Ok(node));
+            }
+        }
+        let prefix = format!("{prefix_stem}/");
+        let target = canonical.to_lowercase();
         let candidates = match &self.backend {
             GraphBackend::Sqlite(conn) => {
-                let mut stmt = conn.prepare(&format!(
-                    "SELECT {NODE_COLUMNS} FROM nodes WHERE kind = ?1 AND id LIKE ?2"
-                ))?;
-                let rows =
-                    stmt.query_map(params![sql_kind, format!("{prefix}%")], row_to_stored)?;
+                let upper = format!("{prefix_stem}0");
+                // Unary `+kind` keeps SQLite on the `id` primary-key range scan instead of
+                // flipping to `nodes_kind` across every MDO type.
+                let mut stmt = conn.prepare_cached(NODES_BY_ID_RANGE_SQL)?;
+                let rows = stmt.query_map(params![prefix, upper, sql_kind], row_to_stored)?;
                 rows.collect::<rusqlite::Result<Vec<_>>>()?
             }
             GraphBackend::PostgresOverlay(pg) => {
@@ -983,6 +998,10 @@ impl GraphDb {
             GraphBackend::PostgresOverlay(pg) => return pg.resolve(query, limit),
             GraphBackend::Sqlite(conn) => conn,
         };
+        if let Some(fast) = crate::graph_db::resolve_index::resolve_from_chunks(conn, query, limit)?
+        {
+            return Ok(fast);
+        }
         let mut ranker = ide::ResolveRanker::new(query, limit);
         // Only matched ids are remembered: storing every row of a multi-million-node
         // graph in `HashSet` + `Vec` just to rank top-`limit` matches allocates ~800 MiB
@@ -1548,23 +1567,29 @@ impl GraphDb {
                 pg.directed_edges_batch(frontier, dir, provenance_filter, kind_filter)
             }
             GraphBackend::Sqlite(_) => {
+                let mut seen_kinds: rustc_hash::FxHashSet<&str> = Default::default();
+                let unique_kinds: Vec<&str> = kind_filter
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|k| seen_kinds.insert(*k))
+                    .collect();
                 let mut edges = Vec::new();
                 for node_id in frontier {
                     if matches!(dir, Direction::Out | Direction::Both) {
                         self.collect_edges(
-                            "from_id",
+                            true,
                             node_id,
                             provenance_filter,
-                            kind_filter,
+                            &unique_kinds,
                             &mut edges,
                         )?;
                     }
                     if matches!(dir, Direction::In | Direction::Both) {
                         self.collect_edges(
-                            "to_id",
+                            false,
                             node_id,
                             provenance_filter,
-                            kind_filter,
+                            &unique_kinds,
                             &mut edges,
                         )?;
                     }
@@ -1576,39 +1601,75 @@ impl GraphDb {
 
     fn collect_edges(
         &self,
-        column: &str,
+        by_from: bool,
         node_id: &str,
         provenance_filter: &[String],
-        kind_filter: &[String],
+        unique_kinds: &[&str],
         out: &mut Vec<StoredEdge>,
     ) -> anyhow::Result<()> {
         let GraphBackend::Sqlite(conn) = &self.backend else { return Ok(()) };
-        let mut stmt = conn.prepare(&format!(
-            "SELECT from_id, to_id, kind, provenance, call_start, call_end, call_absent, crosses \
-             FROM edges WHERE {column} = ?1",
-        ))?;
-        let rows = stmt.query_map(params![node_id], |r| {
-            Ok(StoredEdge {
-                from: r.get(0)?,
-                to: r.get(1)?,
-                kind: r.get(2)?,
-                provenance: r.get(3)?,
-                call_start: r.get(4)?,
-                call_end: r.get(5)?,
-                call_absent: r.get(6)?,
-                crosses: r.get::<_, i64>(7)? != 0,
-            })
-        })?;
-        for row in rows {
-            let edge = row?;
-            let prov_ok = provenance_filter.is_empty()
-                || provenance_filter.iter().any(|p| *p == provenance(&edge.provenance));
-            let kind_ok =
-                kind_filter.is_empty() || kind_filter.iter().any(|k| *k == edge_kind(&edge.kind));
-            if prov_ok && kind_ok {
-                out.push(edge);
+        let row_to_tagged = |r: &rusqlite::Row<'_>| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                StoredEdge {
+                    from: r.get(1)?,
+                    to: r.get(2)?,
+                    kind: r.get(3)?,
+                    provenance: r.get(4)?,
+                    call_start: r.get(5)?,
+                    call_end: r.get(6)?,
+                    call_absent: r.get(7)?,
+                    crosses: r.get::<_, i64>(8)? != 0,
+                },
+            ))
+        };
+        let prov_matches = |edge: &StoredEdge| {
+            provenance_filter.is_empty()
+                || provenance_filter.iter().any(|p| *p == provenance(&edge.provenance))
+        };
+        // Non-`"call"` kinds map 1:1 to stored `edges.kind`, so we seek the composite
+        // `(from_id, kind)` / `(to_id, kind)` index via a cached statement. A single kind already
+        // streams in `rowid` (insertion) order; multi-kind and unfiltered scans sort by `rowid`
+        // to preserve exact projection order matching the in-memory graph.
+        let push_kind = !unique_kinds.is_empty() && !unique_kinds.contains(&"call");
+        if push_kind {
+            let sql = if by_from { EDGES_BY_FROM_KIND_SQL } else { EDGES_BY_TO_KIND_SQL };
+            let mut stmt = conn.prepare_cached(sql)?;
+            if unique_kinds.len() == 1 {
+                for row in stmt.query_map(params![node_id, unique_kinds[0]], row_to_tagged)? {
+                    let (_, edge) = row?;
+                    if prov_matches(&edge) {
+                        out.push(edge);
+                    }
+                }
+            } else {
+                let mut tagged = Vec::new();
+                for &kind in unique_kinds {
+                    for row in stmt.query_map(params![node_id, kind], row_to_tagged)? {
+                        let (rowid, edge) = row?;
+                        if prov_matches(&edge) {
+                            tagged.push((rowid, edge));
+                        }
+                    }
+                }
+                tagged.sort_unstable_by_key(|(rowid, _)| *rowid);
+                out.extend(tagged.into_iter().map(|(_, edge)| edge));
+            }
+            return Ok(());
+        }
+
+        let sql = if by_from { EDGES_BY_FROM_SQL } else { EDGES_BY_TO_SQL };
+        let mut stmt = conn.prepare_cached(sql)?;
+        let mut tagged = Vec::new();
+        for row in stmt.query_map(params![node_id], row_to_tagged)? {
+            let (rowid, edge) = row?;
+            let kind_ok = unique_kinds.is_empty() || unique_kinds.contains(&edge_kind(&edge.kind));
+            if prov_matches(&edge) && kind_ok {
+                tagged.push((rowid, edge));
             }
         }
+        tagged.sort_unstable_by_key(|(rowid, _)| *rowid);
+        out.extend(tagged.into_iter().map(|(_, edge)| edge));
         Ok(())
     }
 
@@ -2518,8 +2579,8 @@ mod tests {
         conn.execute_batch(
             "CREATE TABLE nodes (id TEXT NOT NULL, kind TEXT NOT NULL, file_root_id TEXT, file_path TEXT);\
              CREATE TABLE edges (from_id TEXT NOT NULL, to_id TEXT NOT NULL, kind TEXT NOT NULL);\
-             CREATE INDEX edges_to ON edges(to_id);\
-             CREATE INDEX edges_from ON edges(from_id);",
+             CREATE INDEX edges_to ON edges(to_id, kind);\
+             CREATE INDEX edges_from ON edges(from_id, kind);",
         )
         .unwrap();
         let db = GraphDb::from_connection(conn);
@@ -2909,5 +2970,257 @@ mod tests {
         // Not a module id (no `module/` prefix), and an empty scope.
         assert!(method_id_range("method/common/X/Y").is_none());
         assert!(method_id_range("module/").is_none());
+    }
+
+    #[test]
+    fn filtered_edges_use_composite_kind_index_and_preserve_insertion_order() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let db_path = dir.path().join("graph.db");
+        let mut writer = crate::graph_db::GraphDbWriter::create(&db_path).unwrap();
+        writer.build_indexes_and_in_degree().unwrap();
+        drop(writer);
+
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch("BEGIN;").unwrap();
+        // Heterogeneous kinds inserted out of alphabetical order (`notify_ref` before
+        // `idle_handler`, `manager_creates` before `query_ref`).
+        conn.execute(
+            "INSERT INTO edges VALUES ('method/common/M/M1', 'mdo/Catalog/Номенклатура', 'manager_creates', 'resolved', NULL, NULL, NULL, 0)",
+            [],
+        )
+        .unwrap();
+        for i in 0..2_000 {
+            conn.execute(
+                "INSERT INTO edges VALUES (?1, 'mdo/Catalog/Номенклатура', 'query_ref', 'resolved', NULL, NULL, NULL, 0)",
+                params![format!("method/common/M/Q{i}")],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO edges VALUES ('mdo/Subsystem/Торговля', 'mdo/Catalog/Номенклатура', 'subsystem_membership', 'resolved', NULL, NULL, NULL, 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO edges VALUES ('method/common/M/C1', 'mdo/Catalog/Номенклатура', 'legacy_unknown', 'resolved', NULL, NULL, NULL, 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO edges VALUES ('method/common/M/N1', 'method/common/M/Handler', 'notify_ref', 'string_resolved', NULL, NULL, NULL, 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO edges VALUES ('method/common/M/I1', 'method/common/M/Handler', 'idle_handler', 'string_resolved', NULL, NULL, NULL, 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch("COMMIT;").unwrap();
+
+        let plan_to: String = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", super::EDGES_BY_TO_KIND_SQL))
+            .unwrap()
+            .query_map(
+                params!["mdo/Catalog/Номенклатура", "subsystem_membership"],
+                |r| r.get::<_, String>(3),
+            )
+            .unwrap()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            plan_to.contains("edges_to (to_id=? AND kind=?)"),
+            "production EDGES_BY_TO_KIND_SQL must seek composite index: {plan_to}"
+        );
+        let plan_from: String = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", super::EDGES_BY_FROM_KIND_SQL))
+            .unwrap()
+            .query_map(params!["mdo/Subsystem/Торговля", "subsystem_membership"], |r| {
+                r.get::<_, String>(3)
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            plan_from.contains("edges_from (from_id=? AND kind=?)"),
+            "production EDGES_BY_FROM_KIND_SQL must seek composite index: {plan_from}"
+        );
+
+        // Verify the live `GraphDb` calls themselves dispatch to the composite-index
+        // SQL statements (and never touch the unfiltered scan), bounded in VM steps
+        // despite 2,000 unrelated `query_ref` edges on the same target node.
+        let db = GraphDb::from_connection(conn);
+        let subs = db
+            .directed_edges(
+                "mdo/Catalog/Номенклатура",
+                super::Direction::In,
+                &[],
+                &["subsystem_membership".to_owned(), "subsystem_membership".to_owned()],
+            )
+            .unwrap();
+        assert_eq!(subs.len(), 1);
+        assert_eq!(subs[0].from, "mdo/Subsystem/Торговля");
+
+        let conn = db.sqlite_conn().unwrap();
+        let to_kind_steps = conn
+            .prepare_cached(super::EDGES_BY_TO_KIND_SQL)
+            .unwrap()
+            .get_status(rusqlite::StatementStatus::VmStep);
+        let to_unfiltered_steps = conn
+            .prepare_cached(super::EDGES_BY_TO_SQL)
+            .unwrap()
+            .get_status(rusqlite::StatementStatus::VmStep);
+        assert!(
+            to_kind_steps > 0 && to_kind_steps < 100,
+            "directed_edges(In, subsystem_membership) must seek EDGES_BY_TO_KIND_SQL in <100 steps, got {to_kind_steps}"
+        );
+        assert_eq!(
+            to_unfiltered_steps, 0,
+            "directed_edges(In, subsystem_membership) must not execute unfiltered EDGES_BY_TO_SQL"
+        );
+
+        let sub_out = db
+            .directed_edges(
+                "mdo/Subsystem/Торговля",
+                super::Direction::Out,
+                &[],
+                &["subsystem_membership".to_owned()],
+            )
+            .unwrap();
+        assert_eq!(sub_out.len(), 1);
+        assert_eq!(sub_out[0].to, "mdo/Catalog/Номенклатура");
+
+        let from_kind_steps = conn
+            .prepare_cached(super::EDGES_BY_FROM_KIND_SQL)
+            .unwrap()
+            .get_status(rusqlite::StatementStatus::VmStep);
+        let from_unfiltered_steps = conn
+            .prepare_cached(super::EDGES_BY_FROM_SQL)
+            .unwrap()
+            .get_status(rusqlite::StatementStatus::VmStep);
+        assert!(
+            from_kind_steps > 0 && from_kind_steps < 100,
+            "directed_edges(Out, subsystem_membership) must seek EDGES_BY_FROM_KIND_SQL in <100 steps, got {from_kind_steps}"
+        );
+        assert_eq!(
+            from_unfiltered_steps, 0,
+            "directed_edges(Out, subsystem_membership) must not execute unfiltered EDGES_BY_FROM_SQL"
+        );
+
+        // Multi-kind filter in reversed order preserves insertion (`rowid`) order.
+        let multi = db
+            .directed_edges(
+                "mdo/Catalog/Номенклатура",
+                super::Direction::In,
+                &[],
+                &["subsystem_membership".to_owned(), "manager_creates".to_owned()],
+            )
+            .unwrap();
+        assert_eq!(
+            multi.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
+            ["manager_creates", "subsystem_membership"]
+        );
+
+        // Unfiltered scan preserves insertion order even when alphabetical `kind` order differs.
+        let handler_in =
+            db.directed_edges("method/common/M/Handler", super::Direction::In, &[], &[]).unwrap();
+        assert_eq!(
+            handler_in.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
+            ["notify_ref", "idle_handler"]
+        );
+
+        // `"call"` filter still captures unknown/legacy edge kinds mapped via `edge_kind`.
+        let calls = db
+            .directed_edges(
+                "mdo/Catalog/Номенклатура",
+                super::Direction::In,
+                &[],
+                &["call".to_owned()],
+            )
+            .unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].from, "method/common/M/C1");
+    }
+
+    #[test]
+    fn resolve_stored_uses_canonical_pk_and_pk_range_scan_on_production_schema() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let db_path = dir.path().join("graph.db");
+        let mut writer = crate::graph_db::GraphDbWriter::create(&db_path).unwrap();
+        writer.build_indexes_and_in_degree().unwrap();
+        drop(writer);
+
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch("BEGIN;").unwrap();
+        for i in 0..500 {
+            conn.execute(
+                "INSERT INTO nodes (id, kind, name, qualified, addressable) VALUES (?1, 'mdo', ?2, ?3, 1)",
+                params![
+                    format!("mdo/Document/Док{i}"),
+                    format!("Док{i}"),
+                    format!("Документ.Док{i}")
+                ],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO nodes (id, kind, name, qualified, addressable) VALUES ('mdo/Catalog/Номенклатура', 'mdo', 'Номенклатура', 'Справочник.Номенклатура', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch("COMMIT;").unwrap();
+
+        let plan: String = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", super::NODES_BY_ID_RANGE_SQL))
+            .unwrap()
+            .query_map(params!["mdo/Catalog/", "mdo/Catalog0", "mdo"], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            plan.contains("id>? AND id<?") && !plan.contains("nodes_kind"),
+            "production NODES_BY_ID_RANGE_SQL must ride the PK range scan, not nodes_kind: {plan}"
+        );
+
+        // Verify the live `GraphDb::resolve_stored` dispatch on both paths:
+        // 1. Localized exact-cased id (`mdo/Справочник/Номенклатура`) hits `NODE_BY_ID_SQL`
+        //    directly without ever executing `NODES_BY_ID_RANGE_SQL`.
+        // 2. Localized case-mismatched id (`mdo/Справочник/номенклатура`) runs the narrow
+        //    `NODES_BY_ID_RANGE_SQL` PK range scan without touching the 500 `mdo/Document/` rows.
+        let db = GraphDb::from_connection(conn);
+        let exact_ru = db.resolve_stored("mdo/Справочник/Номенклатура").unwrap().unwrap();
+        assert_eq!(exact_ru.id, "mdo/Catalog/Номенклатура");
+
+        let conn = db.sqlite_conn().unwrap();
+        let pk_steps = conn
+            .prepare_cached(super::NODE_BY_ID_SQL)
+            .unwrap()
+            .get_status(rusqlite::StatementStatus::VmStep);
+        let range_steps_before_ci = conn
+            .prepare_cached(super::NODES_BY_ID_RANGE_SQL)
+            .unwrap()
+            .get_status(rusqlite::StatementStatus::VmStep);
+        assert!(
+            pk_steps > 0 && pk_steps < 100,
+            "localized exact lookup must hit NODE_BY_ID_SQL in <100 steps, got {pk_steps}"
+        );
+        assert_eq!(
+            range_steps_before_ci, 0,
+            "localized exact lookup must not fall through to NODES_BY_ID_RANGE_SQL"
+        );
+
+        let ci_ru = db.resolve_stored("mdo/Справочник/номенклатура").unwrap().unwrap();
+        assert_eq!(ci_ru.id, "mdo/Catalog/Номенклатура");
+        let range_steps_after_ci = conn
+            .prepare_cached(super::NODES_BY_ID_RANGE_SQL)
+            .unwrap()
+            .get_status(rusqlite::StatementStatus::VmStep);
+        assert!(
+            range_steps_after_ci > 0 && range_steps_after_ci < 100,
+            "localized case-insensitive lookup must scan only the mdo/Catalog/ PK range (<100 steps), got {range_steps_after_ci}"
+        );
     }
 }

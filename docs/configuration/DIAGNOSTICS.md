@@ -224,6 +224,8 @@ LineLength = { maxLineLength = 120 }
 | `DuplicateStringLiteral` | `excludedMethods` | `["Тип", "Type", "ОписаниеТипов", "TypeDescription"]` |
 | `DuplicateStringLiteral` | `minTextLength` | `5`, меньше не бывает |
 | `DuplicatedInsertionIntoCollection` | `isAllowedMethodADD` | `true` |
+| `EmptyMethod` | `allowMethodComments` | `true` |
+| `EmptyMethod` | `excludeNames` | пусто |
 | `IdenticalExpressions` | `popularDivisors` | `60, 1024` |
 | `IfConditionComplexity` | `maxIfConditionComplexity` | `3` |
 | `LatinAndCyrillicSymbolInWord` | `allowTrailingPartsInAnotherLanguage` | `true` |
@@ -259,7 +261,10 @@ LineLength = { maxLineLength = 120 }
 | `PrivilegedModuleMethodCall` | `validateNestedCalls` | `true` |
 | `PublicMethodsDescription` | `checkAllRegion` | `false` |
 | `PublicMethodsDescription` | `checkEmptyPurpose` | `false` |
+| `QueryComplexSubqueryInVirtualTableParameters` | `excludeTableNamePattern` | `""` |
 | `QueryNestedFieldsByDot` | `minPathDepth` | `3` |
+| `QueryTempTableWithoutIndex` | `excludeTableNamePattern` | `""` |
+| `QueryTempTableWithoutIndex` | `maxTop` | `1000` |
 | `RedundantAccessToObject` | `checkFormModule` | `true` |
 | `RedundantAccessToObject` | `checkObjectModule` | `true` |
 | `RedundantAccessToObject` | `checkRecordSetModule` | `true` |
@@ -274,6 +279,7 @@ LineLength = { maxLineLength = 120 }
 | `UnusedLocalMethod` | `attachableMethodPrefixes` | `подключаемый_,attachable_` |
 | `UnusedLocalMethod` | `checkObjectModule` | `false` |
 | `UnusedLocalVariable` | `analyzeForLoopVariables` | `true` |
+| `UnusedLocalVariable` | `excludeNames` | пусто |
 | `UnusedParameters` | `attachableMethodPrefixes` | `подключаемый_,attachable_` |
 | `UsingHardcodeNetworkAddress` | `searchPopularVersionExclusion` | `^(1\|2\|3\|8\.3\|11)\.` |
 | `UsingHardcodeNetworkAddress` | `searchWordsExclusion` | `Верси`, `ЗапуститьПриложение`, `Пространств`, `Драйвер` и их английские имена, через `\|` |
@@ -284,7 +290,8 @@ LineLength = { maxLineLength = 120 }
 Числа целые, от 0 до 2147483647. Списки в `[...]` пишутся массивом строк, остальные
 списки одной строкой.
 
-Если имени параметра у правила нет или значение другого типа, загрузчик покажет
+Если имени параметра у правила нет, значение другого типа или регулярное выражение
+в `UnusedLocalVariable.excludeNames` написано с ошибкой, загрузчик покажет
 предупреждение, а параметр сохранит значение по умолчанию. В массиве отбрасываются
 только неподходящие элементы, остальные действуют. `check-config` тогда вместо
 `Configuration is valid.` пишет, что часть записей `[diagnostics.parameters]` не

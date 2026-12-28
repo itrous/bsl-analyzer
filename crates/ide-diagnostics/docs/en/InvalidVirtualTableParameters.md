@@ -9,7 +9,7 @@ Virtual-table parameters are read strictly by position, so two cases are checked
 * more arguments than the table has parameters. The usual cause is a condition split by a comma instead of `AND`: the extra comma shifts every following argument;
 * a condition (a comparison, `IN`, `BETWEEN`, `LIKE`, `IS NULL`, a logical expression) passed in a parameter that takes a value (a period, a list of extra-dimension kinds, a row count). This happens when an account condition is put in the `ExtDimensions` position.
 
-Parameter lists are known for the tables of information registers (`SliceFirst`, `SliceLast`), accumulation registers (`Balance`, `Turnovers`, `BalanceAndTurnovers`) and accounting registers (`Balance`, `Turnovers`, `DrCrTurnovers`, `BalanceAndTurnovers`, `RecordsWithExtDimensions`). The register kind is visible in the query text, so the check needs no metadata.
+Parameter lists are known for the tables of information registers (`SliceFirst`, `SliceLast`), accumulation registers (`Balance`, `Turnovers`, `BalanceAndTurnovers`) and accounting registers (`Balance`, `Turnovers`, `DrCrTurnovers`, `BalanceAndTurnovers`, `RecordsWithExtDimensions`). The register kind is visible in the query text, so the baseline check works without metadata. When metadata is available for an accounting register, the chart of accounts' `MaxExtDimensionCount` is also respected: when `MaxExtDimensionCount = 0`, the `ExtDimensions` / `CorrExtDimensions` / `ExtDimensionsDr` / `ExtDimensionsCr` parameter slots are absent (for example, `Balance` accepts 3 parameters and `DrCrTurnovers` accepts 6).
 
 ## Examples
 

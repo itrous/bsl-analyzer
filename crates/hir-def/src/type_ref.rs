@@ -65,7 +65,10 @@ impl TypeRef {
         match name.fold_lower().as_str() {
             "массив" | "array" => Some(TypeRef::Array(None)),
             "соответствие" | "map" => Some(TypeRef::Map(None)),
-            "любаяссылка" | "anyref" => Some(TypeRef::AnyRef),
+            "любаяссылка"
+            | "anyref"
+            | "ссылканаобъектинформационнойбазы"
+            | "referencetoobjectofinformationbase" => Some(TypeRef::AnyRef),
             other => BuiltinTypeRef::from_name(other).map(TypeRef::Builtin),
         }
     }
