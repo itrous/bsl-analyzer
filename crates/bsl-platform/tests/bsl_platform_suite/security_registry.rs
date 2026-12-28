@@ -107,6 +107,16 @@ fn each_handler_category_has_entries() {
 }
 
 #[test]
+fn a_type_method_belongs_to_its_type_alone() {
+    let reg = registry();
+    assert!(reg.lookup_type_method("FileStreamsManager", "открытьдлячтения").is_some());
+    assert!(reg.lookup_type_method("ФайловыйПоток", "ОткрытьДляЧтения").is_none());
+    assert!(reg.lookup_type_method("МенеджерФайловыхПотоков", "ОткрытьФайл").is_none());
+    assert!(reg.lookup_global("ОткрытьДляЧтения").is_none());
+    assert!(reg.lookup_module_method("ФайловыеПотоки", "ОткрытьДляЧтения").is_none());
+}
+
+#[test]
 fn constructors_are_fully_bilingual() {
     for entry in registry().entries() {
         if entry.kind == EntryKind::Constructor {
@@ -154,7 +164,8 @@ fn legacy_recognizer_parity() {
     // `МенеджерФайловыхПотоков` / `FileStreamsManager` is missing on purpose:
     // the legacy list called it constructible, but the platform ships no
     // constructor for it — the manager is reached through the global property
-    // `ФайловыеПотоки`. The entry could only ever have matched invalid code.
+    // `ФайловыеПотоки`. The entry could only ever have matched invalid code. Its methods are
+    // registered as methods of the type instead.
 
     for &name in &[
         "командасистемы",
@@ -577,6 +588,11 @@ fn lookup_by_kind(
         EntryKind::Constructor => reg.lookup_constructor(name),
         EntryKind::ModuleMethod { owners } => {
             reg.lookup_module_method(owners.first().expect("module method without an owner"), name)
+        }
+        EntryKind::TypeMethod { owner_ru, owner_en } => {
+            let entry = reg.lookup_type_method(owner_ru, name);
+            assert_eq!(entry, reg.lookup_type_method(owner_en, name), "{owner_ru}.{name}");
+            entry
         }
     }
 }

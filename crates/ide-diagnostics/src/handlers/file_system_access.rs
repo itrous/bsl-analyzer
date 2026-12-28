@@ -29,7 +29,9 @@ pub fn from_hir(range: LocalRange, ctx: &AnalysisContext) -> Option<Diagnostic<L
 
 #[cfg(test)]
 mod tests {
-    use crate::test_utils::{check_diagnostics_snapshot_for, check_snapshot_with_cfe};
+    use crate::test_utils::{
+        check_diagnostics_for, check_diagnostics_snapshot_for, check_snapshot_with_cfe,
+    };
     use crate::DiagnosticCode;
     use expect_test::expect;
     use test_fixture::CfeFixtureBuilder;
@@ -300,6 +302,40 @@ EndProcedure
 КонецПроцедуры
 "#;
         check_diagnostics_snapshot_for(code, DiagnosticCode::FileSystemAccess, expect![[r#""#]]);
+    }
+
+    /// `МенеджерФайловыхПотоков` конструктора не имеет, к нему ведёт только глобальное
+    /// свойство `ФайловыеПотоки`. Получатель сверяется по типу, а не по написанию.
+    #[test]
+    fn test_file_streams_manager_is_known_by_its_type() {
+        let code = r#"
+Асинх Процедура Тест(Путь, МойОбъект)
+    П = ФайловыеПотоки.ОткрытьДляЧтения(Путь);
+    П = МойОбъект.ОткрытьДляЧтения(Путь);
+    Менеджер = ФайловыеПотоки;
+    П = Менеджер.СоздатьВременныйФайл();
+    П = Ждать FileStreams.OpenAsync(Путь, FileOpenMode.Open);
+    ФайловыеПотоки.НачатьОткрытие(Оповещение, Путь, РежимОткрытияФайла.Открыть);
+    П.Закрыть();
+КонецПроцедуры
+
+Процедура СвоёИмя(ФайловыеПотоки, Путь)
+    ФайловыеПотоки.ОткрытьДляЧтения(Путь);
+КонецПроцедуры
+"#;
+        let found: Vec<_> = check_diagnostics_for(code, DiagnosticCode::FileSystemAccess)
+            .iter()
+            .map(|d| &code[d.range])
+            .collect();
+        assert_eq!(
+            found,
+            [
+                "ФайловыеПотоки.ОткрытьДляЧтения",
+                "Менеджер.СоздатьВременныйФайл",
+                "FileStreams.OpenAsync",
+                "ФайловыеПотоки.НачатьОткрытие",
+            ]
+        );
     }
 
     /// Имя, объявленное в самой конфигурации, принадлежит ей: вызывают свою

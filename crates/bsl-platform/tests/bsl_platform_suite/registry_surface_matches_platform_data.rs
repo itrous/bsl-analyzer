@@ -20,6 +20,13 @@ fn some_type_declares_pair(ru: &str, en: &str) -> bool {
     })
 }
 
+/// The platform type declares the method under both spellings.
+fn type_declares_pair(type_en: &str, ru: &str, en: &str) -> bool {
+    PlatformData::instance().all_methods().iter().any(|m| {
+        m.type_name.as_str() == type_en && m.name.as_str() == ru && m.english_name.as_str() == en
+    })
+}
+
 fn is_global_function(name: &str) -> bool {
     PlatformData::instance().get_global_function(name).is_some()
 }
@@ -123,6 +130,31 @@ fn security_entries_match_platform_surface() {
                     }
                 }
             }
+            security::EntryKind::TypeMethod { owner_ru, owner_en } => {
+                if !type_pair_agrees(owner_ru, owner_en) {
+                    wrong.push(format!("{owner_ru} / {owner_en}: spellings name different types"));
+                }
+                if !type_declares_pair(owner_en, entry.ru, entry.en) {
+                    wrong.push(format!(
+                        "{owner_ru}: no method {} / {} in platform data",
+                        entry.ru, entry.en
+                    ));
+                }
+            }
+        }
+    }
+
+    // Every method of the type opens or creates a file, so one the platform adds must not stay
+    // unseen.
+    let streams: Vec<_> = PlatformData::instance()
+        .all_methods()
+        .iter()
+        .filter(|m| m.type_name.as_str() == "FileStreamsManager")
+        .collect();
+    assert!(!streams.is_empty(), "platform data lost FileStreamsManager");
+    for method in streams {
+        if security::registry().lookup_type_method("FileStreamsManager", &method.name).is_none() {
+            wrong.push(format!("{}: file stream method is not registered", method.name));
         }
     }
 

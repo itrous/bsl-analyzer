@@ -19,6 +19,8 @@ pub struct SecurityRegistry {
     globals: FxHashMap<String, usize>,
     constructors: FxHashMap<String, usize>,
     module_methods: FxHashMap<String, usize>,
+    /// `<type>.<method>` in every pair of the two spellings of each.
+    type_methods: FxHashMap<String, usize>,
 }
 
 impl SecurityRegistry {
@@ -26,12 +28,21 @@ impl SecurityRegistry {
         let mut globals: FxHashMap<String, usize> = FxHashMap::default();
         let mut constructors: FxHashMap<String, usize> = FxHashMap::default();
         let mut module_methods: FxHashMap<String, usize> = FxHashMap::default();
+        let mut type_methods: FxHashMap<String, usize> = FxHashMap::default();
 
         for (idx, entry) in ENTRIES.iter().enumerate() {
             let map = match entry.kind {
                 EntryKind::GlobalMethod => &mut globals,
                 EntryKind::Constructor => &mut constructors,
                 EntryKind::ModuleMethod { .. } => &mut module_methods,
+                EntryKind::TypeMethod { owner_ru, owner_en } => {
+                    for owner in [owner_ru, owner_en] {
+                        for name in [entry.ru, entry.en] {
+                            insert_key(&mut type_methods, type_method_key(owner, name), idx);
+                        }
+                    }
+                    continue;
+                }
             };
             let ru_key = entry.ru.fold_lower();
             insert_key(map, ru_key.clone(), idx);
@@ -48,7 +59,7 @@ impl SecurityRegistry {
             }
         }
 
-        Self { entries: ENTRIES, globals, constructors, module_methods }
+        Self { entries: ENTRIES, globals, constructors, module_methods, type_methods }
     }
 
     pub fn entries(&self) -> &'static [SecurityEntry] {
@@ -100,6 +111,15 @@ impl SecurityRegistry {
         owners.iter().any(|owner| owner.fold_lower() == lc_receiver).then_some(entry)
     }
 
+    /// Resolve a method `name` called on a value of the platform type `type_name`.
+    pub fn lookup_type_method(
+        &self,
+        type_name: &str,
+        name: &str,
+    ) -> Option<&'static SecurityEntry> {
+        self.type_methods.get(&type_method_key(type_name, name)).map(|&idx| &self.entries[idx])
+    }
+
     pub fn lookup_constructor(&self, type_name: &str) -> Option<&'static SecurityEntry> {
         self.lookup_constructor_lc(&type_name.fold_lower())
     }
@@ -125,6 +145,10 @@ impl SecurityRegistry {
     ) -> Option<(&'static SecurityEntry, &'static SecurityEntry)> {
         None
     }
+}
+
+fn type_method_key(type_name: &str, method: &str) -> String {
+    format!("{}.{}", type_name.fold_lower(), method.fold_lower())
 }
 
 fn insert_key(map: &mut FxHashMap<String, usize>, key: String, idx: usize) {

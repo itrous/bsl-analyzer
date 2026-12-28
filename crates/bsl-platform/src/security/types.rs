@@ -49,6 +49,12 @@ pub enum EntryKind {
     ModuleMethod {
         owners: &'static [&'static str],
     },
+    /// Method of a platform type. The receiver is matched by its inferred type, not by its
+    /// spelling: a value of the type may be kept in a variable of any name.
+    TypeMethod {
+        owner_ru: &'static str,
+        owner_en: &'static str,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
