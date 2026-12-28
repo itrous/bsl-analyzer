@@ -337,6 +337,30 @@
    ]
   },
   {
+   "id": 17,
+   "type_name": "FormattedDocument",
+   "name": "Вставить",
+   "english_name": "Insert",
+   "min_version": "8.3.8",
+   "parameters": [
+    {
+     "name": "Закладка",
+     "is_optional": false,
+     "param_type": "ЗакладкаФорматированногоДокумента"
+    },
+    {
+     "name": "Значение",
+     "is_optional": true,
+     "param_type": "Произвольный"
+    },
+    {
+     "name": "ТипЭлемента",
+     "is_optional": true,
+     "param_type": "Тип"
+    }
+   ]
+  },
+  {
    "id": 12,
    "type_name": "Array",
    "name": "Добавить",
