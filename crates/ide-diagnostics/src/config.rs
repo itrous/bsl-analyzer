@@ -221,8 +221,10 @@ impl DiagnosticsConfig {
             DiagnosticCode::FileSystemAccess,
             DiagnosticCode::FunctionNameStartsWithGet,
             DiagnosticCode::FunctionOutParameter,
+            DiagnosticCode::IncorrectUseOfBspStrTemplate,
             DiagnosticCode::InternetAccess,
             DiagnosticCode::MissingTempStorageDeletion,
+            DiagnosticCode::NumberOfKeysInStructureConstructor,
             DiagnosticCode::QueryComplexSubqueryInVirtualTableParameters,
             DiagnosticCode::QueryTempTableWithoutIndex,
             DiagnosticCode::TernaryOperatorUsage,
@@ -231,6 +233,7 @@ impl DiagnosticsConfig {
             DiagnosticCode::TypeNameComparedAsText,
             DiagnosticCode::UnresolvedName,
             DiagnosticCode::UseSystemInformation,
+            DiagnosticCode::UsingIsInRole,
             DiagnosticCode::UsingLikeInQuery,
         ] {
             if let Some(meta) = handlers::get_metadata(code) {

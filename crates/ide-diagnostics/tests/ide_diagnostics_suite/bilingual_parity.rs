@@ -17,6 +17,7 @@ const IDENTIFIER_AWARE_CODES: &[DiagnosticCode] = &[
     DiagnosticCode::ExternalAppStarting,
     DiagnosticCode::FileSystemAccess,
     DiagnosticCode::FormDataToValue,
+    DiagnosticCode::IncorrectUseOfBspStrTemplate,
     DiagnosticCode::InternetAccess,
     DiagnosticCode::IsInRoleMethod,
     DiagnosticCode::IteratorCollidesCollection,
@@ -24,6 +25,7 @@ const IDENTIFIER_AWARE_CODES: &[DiagnosticCode] = &[
     DiagnosticCode::MissingNotifyHandler,
     DiagnosticCode::MissingTemporaryFileDeletion,
     DiagnosticCode::NestedConstructorsInStructureDeclaration,
+    DiagnosticCode::NumberOfKeysInStructureConstructor,
     DiagnosticCode::NumberOfValuesInStructureConstructor,
     DiagnosticCode::OSUsersMethod,
     DiagnosticCode::PostingWhileDataExchangeLoading,
@@ -36,6 +38,7 @@ const IDENTIFIER_AWARE_CODES: &[DiagnosticCode] = &[
     DiagnosticCode::UsingExternalCodeTools,
     DiagnosticCode::UsingFindElementByString,
     DiagnosticCode::UsingHardcodeSecretInformation,
+    DiagnosticCode::UsingIsInRole,
     DiagnosticCode::ValueIsFilledOfBoolean,
     DiagnosticCode::WrongUseFunctionProceedWithCall,
     DiagnosticCode::WrongUseOfRollbackTransactionMethod,
@@ -173,6 +176,7 @@ const EXCLUSIONS_DOCUMENTED: &[(DiagnosticCode, &str)] = &[
     (DiagnosticCode::UnusedLocalVariable, "dataflow liveness diagnostic"),
     (DiagnosticCode::UnusedLocalMethod, "symbol liveness diagnostic"),
     (DiagnosticCode::ExportVariables, "exported variable policy diagnostic"),
+    (DiagnosticCode::CommonModuleVariables, "common-module variable declaration policy; no platform identifier lookup"),
     (DiagnosticCode::MissingVariablesDescription, "documentation diagnostic"),
     (DiagnosticCode::SelfAssign, "expression-equivalence diagnostic"),
     (DiagnosticCode::ThisObjectAssign, "assignment target diagnostic"),
@@ -876,12 +880,39 @@ Procedure Test()
     Second = New CallbackDescription("Handler", ThisObject);
 EndProcedure"#,
     ),
+    (
+        DiagnosticCode::NumberOfKeysInStructureConstructor,
+        r#"Процедура Тест()
+    Данные = Новый Структура("А,Б,В,Г");
+КонецПроцедуры"#,
+        r#"Procedure Test()
+    Data = New Structure("A,B,C,D");
+EndProcedure"#,
+    ),
+    (
+        DiagnosticCode::UsingIsInRole,
+        r#"Процедура Тест()
+    Значение = РольДоступна("Оператор");
+КонецПроцедуры"#,
+        r#"Procedure Test()
+    Value = IsInRole("Operator");
+EndProcedure"#,
+    ),
+    (
+        DiagnosticCode::IncorrectUseOfBspStrTemplate,
+        r#"Процедура Тест()
+    Текст = СтроковыеФункцииКлиентСервер.ПодставитьПараметрыВСтроку("Заказ %2", 17);
+КонецПроцедуры"#,
+        r#"Procedure Test()
+    Text = StringFunctionsClientServer.SubstituteParametersInString("Order %2", 17);
+EndProcedure"#,
+    ),
 ];
 
 #[test]
 fn bilingual_inventory_has_expected_size() {
     let all = all_codes();
-    assert_eq!(all.len(), 238, "update the bilingual inventory when DiagnosticCode changes");
+    assert_eq!(all.len(), 242, "update the bilingual inventory when DiagnosticCode changes");
 }
 
 #[test]
