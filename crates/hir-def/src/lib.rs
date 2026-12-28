@@ -10,6 +10,7 @@ pub mod docs;
 pub(crate) mod dynamic_query;
 pub mod effective_module;
 pub mod execution_env;
+pub mod exported_members;
 pub mod extension_merge;
 pub mod graph_index;
 pub(crate) mod heap_estimate;
@@ -87,6 +88,7 @@ pub use sdbl_cache::{
 pub use symbol_tree::{MethodSymbol, ParamSymbol, SymbolTree, VariableSymbol};
 pub use ty::FunctionSignature;
 pub use type_ref::{BuiltinTypeRef, TypeRef};
+pub use exported_members::{file_exported_members_query, FileExportedMembers};
 pub use workspace::{is_bsl_source, ExportedMember, ModuleMembers, WorkspaceMembers};
 pub use workspace_index::{SymbolInfo, SymbolKind, WorkspaceIndex};
 

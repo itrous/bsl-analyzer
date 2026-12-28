@@ -95,8 +95,8 @@ pub use hir_def::module_structure;
 pub use hir_def::region_tree::{RegionIdx, RegionTree};
 pub use hir_def::symbol_tree::{MethodSymbol, VariableSymbol};
 pub use hir_def::{
-    module_key_for_path, module_path_segment_modes, parse_form_module_path, ConditionalTree,
-    FormKey, ItemTree, ModuleIndex, ModuleKey, SymbolTree, WorkspaceMembers,
+    file_exported_members_query, module_key_for_path, module_path_segment_modes, parse_form_module_path,
+    ConditionalTree, FileExportedMembers, FormKey, ItemTree, ModuleIndex, ModuleKey, SymbolTree, WorkspaceMembers,
 };
 
 pub use hir_def::resolver::{

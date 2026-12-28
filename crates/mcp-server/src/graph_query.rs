@@ -998,6 +998,10 @@ impl GraphDb {
             GraphBackend::PostgresOverlay(pg) => return pg.resolve(query, limit),
             GraphBackend::Sqlite(conn) => conn,
         };
+        if let Some(fast) = crate::graph_db::resolve_index::resolve_from_chunks(conn, query, limit)?
+        {
+            return Ok(fast);
+        }
         let mut ranker = ide::ResolveRanker::new(query, limit);
         // Only matched ids are remembered: storing every row of a multi-million-node
         // graph in `HashSet` + `Vec` just to rank top-`limit` matches allocates ~800 MiB

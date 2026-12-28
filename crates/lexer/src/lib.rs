@@ -638,6 +638,29 @@ pub struct Token {
     pub offset: usize,
 }
 
+/// Concrete zero-allocation iterator yielding `(TokenKind, byte_range)` over
+/// a source slice.
+pub struct SpanLexer<'a> {
+    inner: logos::Lexer<'a, TokenKind>,
+}
+
+impl Iterator for SpanLexer<'_> {
+    type Item = (TokenKind, std::ops::Range<usize>);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let result = self.inner.next()?;
+        let kind = result.unwrap_or(TokenKind::Error);
+        Some((kind, self.inner.span()))
+    }
+}
+
+/// Stream `(TokenKind, byte_range)` pairs over `input` without allocating a
+/// `Vec<Token>` or per-token `SmolStr`.
+pub fn lex_spans(input: &str) -> SpanLexer<'_> {
+    SpanLexer { inner: TokenKind::lexer(input) }
+}
+
 pub fn tokenize(input: &str) -> Vec<Token> {
     let mut lexer = TokenKind::lexer(input);
     let mut tokens = Vec::new();

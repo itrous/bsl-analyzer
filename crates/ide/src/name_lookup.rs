@@ -742,20 +742,7 @@ impl NameLookupResult {
 /// `needle_folded` must already be folded; `candidate` is the spelling as
 /// written.
 pub fn match_tier(needle_raw: &str, needle_folded: &str, candidate: &str) -> Option<NameMatchTier> {
-    if candidate == needle_raw {
-        return Some(NameMatchTier::Exact);
-    }
-    let folded = candidate.fold_lower();
-    if folded == needle_folded {
-        return Some(NameMatchTier::CaseInsensitive);
-    }
-    if folded.starts_with(needle_folded) {
-        return Some(NameMatchTier::Prefix);
-    }
-    if folded.contains(needle_folded) {
-        return Some(NameMatchTier::Substring);
-    }
-    None
+    metadata_listing::match_tier_folded(needle_raw, needle_folded, candidate, &candidate.fold_lower())
 }
 
 /// What a provider needs and what it can give — enough to decide whether asking
@@ -1174,7 +1161,12 @@ fn from_module_members(db: &RootDatabaseImpl, merge: &Merge<'_>) -> Vec<NameCand
     for module in members.modules.values() {
         db.unwind_if_revision_cancelled();
         for method in &module.methods {
-            let Some(tier) = merge.tier(method.name.as_str()) else { continue };
+            let Some(tier) = metadata_listing::match_tier_folded(
+                merge.needle_raw,
+                &merge.needle_folded,
+                method.name.as_str(),
+                method.name_lower.as_str(),
+            ) else { continue };
             // The `symbol` is not spelled here. A broad query matches tens of
             // thousands of members and publishes a few hundred; the spelling
             // costs a path parse and a `format!` each, and identity does not
@@ -1196,7 +1188,12 @@ fn from_module_members(db: &RootDatabaseImpl, merge: &Merge<'_>) -> Vec<NameCand
         }
 
         for variable in &module.variables {
-            let Some(tier) = merge.tier(variable.name.as_str()) else { continue };
+            let Some(tier) = metadata_listing::match_tier_folded(
+                merge.needle_raw,
+                &merge.needle_folded,
+                variable.name.as_str(),
+                variable.name_lower.as_str(),
+            ) else { continue };
             // No `symbol` on purpose: `symbol_info` resolves methods and
             // objects, and a module variable is neither — publishing one would
             // hand back a key that answers `not found`.

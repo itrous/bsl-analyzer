@@ -1,11 +1,12 @@
 use rustc_hash::FxHashMap;
+use smol_str::SmolStr;
 use std::sync::Arc;
 use stdx::case::CaseExt;
 use text_size::TextRange;
 use tracing::debug;
 use vfs::{FileId, FileSet};
 
-use crate::{item_tree::ModItem, DefDatabase, ModuleId, Name};
+use crate::{DefDatabase, ModuleId, Name};
 
 pub fn is_bsl_source(file_set: &FileSet, file_id: FileId) -> bool {
     let Some(vfs_path) = file_set.path_for_file(&file_id) else {
@@ -22,6 +23,9 @@ pub fn is_bsl_source(file_set: &FileSet, file_id: FileId) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportedMember {
     pub name: Name,
+    /// Pre-folded lowercase spelling of `name`, reused across `lookup_names`
+    /// queries without per-member allocation.
+    pub name_lower: SmolStr,
     pub name_range: TextRange,
     pub source_range: TextRange,
 }
@@ -56,7 +60,7 @@ pub struct WorkspaceMembers {
 /// table, each module's name, and its exported-member vectors.
 /// New heap-owning fields must be added here too.
 pub(crate) fn module_members_heap(v: &Arc<WorkspaceMembers>) -> usize {
-    use crate::heap_estimate::{map_table_bytes, name_bytes, vec_bytes};
+    use crate::heap_estimate::{map_table_bytes, name_bytes, smol_str_bytes, vec_bytes};
 
     let s = &**v;
     let mut bytes = map_table_bytes::<FileId, ModuleMembers>(s.modules.len());
@@ -64,11 +68,11 @@ pub(crate) fn module_members_heap(v: &Arc<WorkspaceMembers>) -> usize {
         bytes += name_bytes(&info.module_name);
         bytes += vec_bytes::<ExportedMember>(info.methods.len());
         for method in &info.methods {
-            bytes += name_bytes(&method.name);
+            bytes += name_bytes(&method.name) + smol_str_bytes(method.name_lower.len());
         }
         bytes += vec_bytes::<ExportedMember>(info.variables.len());
         for variable in &info.variables {
-            bytes += name_bytes(&variable.name);
+            bytes += name_bytes(&variable.name) + smol_str_bytes(variable.name_lower.len());
         }
     }
     bytes
@@ -81,37 +85,13 @@ pub fn module_members(db: &dyn DefDatabase, files: &[FileId]) -> WorkspaceMember
 
     for &file_id in files {
         let module_id = ModuleId::new(file_id);
-        let item_tree = db.item_tree_ref(file_id);
-
-        let mut methods = Vec::new();
-        let mut variables = Vec::new();
-        for item in item_tree.top_level_items() {
-            match item {
-                ModItem::Procedure(_) | ModItem::Function(_) => {
-                    let method = item_tree.method_item(item).expect("a method item");
-                    if method.is_export() {
-                        methods.push(ExportedMember {
-                            name: method.name().clone(),
-                            name_range: method.name_range(),
-                            source_range: method.source_range(),
-                        });
-                    }
-                }
-                ModItem::Variable(var_idx) => {
-                    let var = item_tree.variable(*var_idx);
-                    if var.is_export {
-                        variables.push(ExportedMember {
-                            name: var.name.clone(),
-                            name_range: var.name_range,
-                            source_range: var.source_range,
-                        });
-                    }
-                }
-            }
-        }
-        if methods.is_empty() && variables.is_empty() {
+        let exported =
+            crate::exported_members::file_exported_members_query(db, base_db::FileIdInput::new(db, file_id));
+        if exported.methods.is_empty() && exported.variables.is_empty() {
             continue;
         }
+        let methods = exported.methods.clone();
+        let variables = exported.variables.clone();
 
         let module_name = extract_module_name_from_file(db, file_id).unwrap_or_else(|| {
             debug!(

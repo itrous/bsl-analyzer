@@ -50,7 +50,8 @@ pub use graph::{
     folded_common_scope_for_path, form_key_for_path, method_graph_id, method_graph_id_in_extension,
     method_id_for_path, method_id_for_path_in_extension, module_id_of_method,
     rank_resolve_candidates, reproject_changed_modules, reproject_metadata_owners,
-    resolve_name_segment, scope_for_path, warm_batch_config_roots, write_module_id_of_method,
+    resolve_name_segment, scope_for_path, split_resolve_prefix, warm_batch_config_roots,
+    write_module_id_of_method,
     BatchDbOpener, ChunkRow, Direction, EdgeRef, FusedChunkSink, GraphBuildSummary,
     GraphBuildTicker, GraphContext, GraphDetail, GraphError, GraphIdKind, GraphOverview,
     GraphRowSink, ModuleMethod, NeighborsParams, NeighborsResult, NodeRef, NodeResult,
@@ -454,18 +455,14 @@ impl Analysis {
         }
     }
 
-    /// Memoise the item trees `module_members` folds, for `files`. The aggregate is
-    /// one query over every workspace file, so a cold one builds with every file's
-    /// syntax tree and text live until it answers; warmed in chunks with a trim between
-    /// them, it assembles from memos and no tree outlives its chunk. Reading `item_tree`
-    /// alone avoids materialising `ModuleInterface` (doc comments, preprocessor envs)
-    /// and `SymbolTree` for every workspace file. The item-tree cap is 65 536: a
-    /// workspace above that would lose part of the warm-up to eviction and the fold
-    /// would parse those files again.
+    /// Memoise the exported-member summaries `module_members` folds, for `files`.
+    /// Each file is scanned with the zero-CST lexer fast path (falling back to
+    /// `item_tree` only on malformed or ambiguous syntax), so warming a 30k-file
+    /// workspace avoids building syntax trees for valid modules.
     pub fn warm_module_members(&self, files: &[FileId]) {
-        use hir::DefDatabase;
+        use ide_db::base_db::FileIdInput;
         for &file_id in files {
-            let _ = self.db.item_tree_ref(file_id);
+            let _ = hir::file_exported_members_query(&self.db, FileIdInput::new(&self.db, file_id));
         }
     }
 
