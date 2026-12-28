@@ -76,6 +76,10 @@ pub(crate) struct Answer {
 }
 
 impl Answer {
+    pub(crate) fn has_reason(&self, code: loc::ReasonCode) -> bool {
+        self.completeness.has(code)
+    }
+
     /// Projects dictionary and anchor links into the same file universe as the resident.
     pub(crate) fn project_graph(
         &mut self,

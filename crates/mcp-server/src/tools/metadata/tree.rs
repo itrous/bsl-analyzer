@@ -11,6 +11,7 @@ use std::fmt::Write;
 use bsl_metadata::traits::MdObject;
 use bsl_metadata::{Configuration, ObjectBelonging};
 use rmcp::model::{CallToolResult, ContentBlock};
+use rmcp::ErrorData as McpError;
 use serde_json::{json, Value};
 
 use super::{
@@ -18,6 +19,72 @@ use super::{
     truncate_tree_to_wire_budget, ServiceKind,
 };
 use bsl_metadata::metadata_object::MdoType;
+
+pub(super) fn live_metadata_error(meta_type: &str, error: onec_client::Error) -> McpError {
+    if matches!(error, onec_client::Error::Status { status: 400, .. }) {
+        if let Some(plural) = live_plural_suggestion(meta_type) {
+            return McpError::internal_error(
+                format!(
+                    "Ошибка чтения метаданных 1С: {error} (в режиме infobase используйте \
+                     множественное число `{plural}`)"
+                ),
+                None,
+            );
+        }
+    }
+    McpError::internal_error(format!("Ошибка чтения метаданных 1С: {error}"), None)
+}
+
+fn live_plural_suggestion(meta_type: &str) -> Option<&'static str> {
+    let trimmed = meta_type.trim();
+    if MdoType::is_plural_form(trimmed) {
+        return None;
+    }
+    if let Ok(mdo) = trimmed.parse::<MdoType>() {
+        return mdo.russian_plural().or(match mdo {
+            MdoType::CommonModule => Some("ОбщиеМодули"),
+            MdoType::EventSubscription => Some("ПодпискиНаСобытия"),
+            MdoType::Subsystem => Some("Подсистемы"),
+            MdoType::Role => Some("Роли"),
+            MdoType::ScheduledJob => Some("РегламентныеЗадания"),
+            _ => None,
+        });
+    }
+    match stdx::case::CaseExt::fold_lower(trimmed).as_str() {
+        "httpсервис" | "httpservice" => Some("HTTPСервисы"),
+        "webсервис" | "webservice" => Some("WebСервисы"),
+        "сервисинтеграции" | "integrationservice" => Some("СервисыИнтеграции"),
+        "определяемыйтип" | "definedtype" => Some("ОпределяемыеТипы"),
+        "функциональнаяопция" | "functionaloption" => {
+            Some("ФункциональныеОпции")
+        }
+        "параметрфункциональныхопций" | "functionaloptionsparameter" => {
+            Some("ПараметрыФункциональныхОпций")
+        }
+        "общаякоманда" | "commoncommand" => Some("ОбщиеКоманды"),
+        "общаякартинка" | "commonpicture" => Some("ОбщиеКартинки"),
+        "общаяформа" | "commonform" => Some("ОбщиеФормы"),
+        "общиймакет" | "commontemplate" => Some("ОбщиеМакеты"),
+        "общийреквизит" | "commonattribute" => Some("ОбщиеРеквизиты"),
+        "журналдокументов" | "documentjournal" => Some("ЖурналыДокументов"),
+        "параметрсеанса" | "sessionparameter" => Some("ПараметрыСеанса"),
+        "группакоманд" | "commandgroup" => Some("ГруппыКоманд"),
+        "критерийотбора" | "filtercriterion" => Some("КритерииОтбора"),
+        "хранилищенастроек" | "settingsstorage" => Some("ХранилищаНастроек"),
+        "элементстиля" | "styleitem" => Some("ЭлементыСтиля"),
+        "стиль" | "style" => Some("Стили"),
+        "язык" | "language" => Some("Языки"),
+        "пакетxdto" | "xdtopackage" => Some("ПакетыXDTO"),
+        "wsссылка" | "wsreference" => Some("WSСсылки"),
+        "нумератордокументов" | "documentnumerator" => {
+            Some("НумераторыДокументов")
+        }
+        "последовательность" | "sequence" => Some("Последовательности"),
+        "бот" | "bot" => Some("Боты"),
+        "интерфейс" | "interface" => Some("Интерфейсы"),
+        _ => None,
+    }
+}
 
 pub(super) fn normalize_filter_category(raw: &str) -> String {
     let head = raw.split('.').next().unwrap_or(raw).trim();

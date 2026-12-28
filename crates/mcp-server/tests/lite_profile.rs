@@ -170,7 +170,7 @@ async fn lite_wire_surface_contract_and_refusals() {
         panic!("expected one contract text");
     };
     let doc: Value = serde_json::from_str(text).unwrap();
-    assert_eq!(doc["contract_version"], "3.14");
+    assert_eq!(doc["contract_version"], "3.15");
     let lite = &doc["mcp"]["profiles"]["lite"];
     let lite_diag = lite["tools"]
         .as_array()

@@ -1,6 +1,7 @@
 use crate::diagnostics_state::{CallOutcome, ResidentOutcome};
 use crate::state::SharedState;
 use crate::tools::response::{structured, structured_with_text, text_within_budget};
+use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 use rmcp::model::CallToolResult;
 use rmcp::ErrorData as McpError;
 use serde_json::json;
@@ -19,7 +20,7 @@ pub fn schema() -> CallToolResult {
             "query": "the SDBL text (required for validate and execute)",
             "root_id": "validate: the configuration root the query is meant for — \"\" for the configuration, an extension id otherwise. An assertion about context, not a filter: an unregistered id fails the call, a registered one is echoed in `context.asserted_root_id`, while `context.roots` names the configuration roots resolution actually drew on",
             "limit": "max rows for execute (optional, minimum 1)",
-            "parameters": "object of name → value bindings for execute (optional)",
+            "parameters": "object of name → value bindings for execute (optional; leading `&` is stripped; dates use {\"type\": \"date\", \"value\": \"YYYY-MM-DD[THH:MM:SS]\"})",
             "max_output_tokens": "output budget in tokens (~4 chars each) for execute, on top of `limit` — the rendered table is cut at a row boundary with a note (default 6000)"
         },
         "execute_error": {
@@ -595,34 +596,201 @@ pub async fn execute_query(
         ));
     }
 
+    let parameters = prepare_query_parameters(parameters)?;
+
     let limit = limit.unwrap_or(DEFAULT_QUERY_LIMIT).min(MAX_QUERY_LIMIT);
 
-    let request = onec_client::QueryRequest {
-        query: query.to_string(),
-        limit,
-        parameters: parameters.unwrap_or_default(),
-    };
+    let request = onec_client::QueryRequest { query: query.to_string(), limit, parameters };
 
-    let result =
-        client.execute_query(&request).await.map_err(|error| {
-            let phase =
-                match &error {
-                    onec_client::Error::Request(_)
-                    | onec_client::Error::UnknownExecutionState(_) => "transport",
-                    onec_client::Error::Status { .. }
-                    | onec_client::Error::EndpointUnavailable { .. } => "response",
-                    onec_client::Error::Decode(_)
-                    | onec_client::Error::ModuleCheckProtocol { .. } => "decode",
-                    onec_client::Error::Validation(_)
-                    | onec_client::Error::ModuleCheckBeforeRequest { .. } => "admission",
-                };
-            McpError::internal_error(
-                format!("Ошибка выполнения запроса в 1С: {error}"),
-                Some(json!({"phase": phase})),
-            )
-        })?;
+    let result = client.execute_query(&request).await.map_err(|error| {
+        let phase = match &error {
+            onec_client::Error::Request(_) | onec_client::Error::UnknownExecutionState(_) => {
+                "transport"
+            }
+            onec_client::Error::Status { .. }
+            | onec_client::Error::EndpointUnavailable { .. }
+            | onec_client::Error::UnexpectedHtml { .. } => "response",
+            onec_client::Error::Decode(_) | onec_client::Error::ModuleCheckProtocol { .. } => {
+                "decode"
+            }
+            onec_client::Error::Validation(_)
+            | onec_client::Error::ModuleCheckBeforeRequest { .. } => "admission",
+        };
+        McpError::internal_error(
+            format!("Ошибка выполнения запроса в 1С: {error}"),
+            Some(json!({"phase": phase})),
+        )
+    })?;
 
     Ok(render_query_result(&result, max_output_tokens))
+}
+
+fn is_valid_query_param_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first == '_' || lexer::is_identifier_letter(first))
+        && chars.all(|c| c == '_' || c.is_ascii_digit() || lexer::is_identifier_letter(c))
+}
+
+fn parse_query_iso_date(raw: &str, param_name: &str) -> Result<String, McpError> {
+    let invalid = || {
+        McpError::invalid_params(
+            format!(
+                "Неверный формат даты в параметре `{param_name}`: {raw:?}; ожидается ISO-8601 \
+                 YYYY-MM-DD или YYYY-MM-DDTHH:MM:SS (без часового пояса)"
+            ),
+            Some(json!({"phase": "admission"})),
+        )
+    };
+    let s = raw.trim();
+    let bytes = s.as_bytes();
+    let is_digits = |slice: &[u8]| slice.iter().all(u8::is_ascii_digit);
+    if bytes.len() < 10
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !is_digits(&bytes[0..4])
+        || !is_digits(&bytes[5..7])
+        || !is_digits(&bytes[8..10])
+    {
+        return Err(invalid());
+    }
+    let date = NaiveDate::parse_from_str(&s[0..10], "%Y-%m-%d").map_err(|_| invalid())?;
+    if date.year() < 1 {
+        return Err(invalid());
+    }
+    let time = match bytes.len() {
+        10 => NaiveTime::MIN,
+        16 => {
+            if !matches!(bytes[10], b'T' | b't' | b' ')
+                || bytes[13] != b':'
+                || !is_digits(&bytes[11..13])
+                || !is_digits(&bytes[14..16])
+            {
+                return Err(invalid());
+            }
+            NaiveTime::parse_from_str(&s[11..16], "%H:%M").map_err(|_| invalid())?
+        }
+        19 => {
+            if !matches!(bytes[10], b'T' | b't' | b' ')
+                || bytes[13] != b':'
+                || bytes[16] != b':'
+                || !is_digits(&bytes[11..13])
+                || !is_digits(&bytes[14..16])
+                || !is_digits(&bytes[17..19])
+            {
+                return Err(invalid());
+            }
+            let parsed =
+                NaiveTime::parse_from_str(&s[11..19], "%H:%M:%S").map_err(|_| invalid())?;
+            if parsed.nanosecond() >= 1_000_000_000 {
+                return Err(invalid());
+            }
+            parsed
+        }
+        _ => return Err(invalid()),
+    };
+    Ok(NaiveDateTime::new(date, time).format("%Y-%m-%dT%H:%M:%S").to_string())
+}
+
+fn prepare_query_parameters(
+    parameters: Option<HashMap<String, serde_json::Value>>,
+) -> Result<HashMap<String, serde_json::Value>, McpError> {
+    let Some(raw) = parameters else {
+        return Ok(HashMap::new());
+    };
+    let mut normalized = HashMap::with_capacity(raw.len());
+    let mut seen_lower = std::collections::HashSet::with_capacity(raw.len());
+    for (raw_name, value) in raw {
+        let trimmed = raw_name.trim();
+        let name = trimmed.strip_prefix('&').unwrap_or(trimmed);
+        if !is_valid_query_param_name(name) {
+            return Err(McpError::invalid_params(
+                format!(
+                    "Недопустимое имя параметра запроса {raw_name:?}; ожидается идентификатор \
+                     1С (можно с ведущим `&`)"
+                ),
+                Some(json!({"phase": "admission"})),
+            ));
+        }
+        if !seen_lower.insert(stdx::case::fold_lower_per_char(name)) {
+            return Err(McpError::invalid_params(
+                format!(
+                    "Дублирующийся параметр запроса `{name}` (имена параметров 1С \
+                     регистронезависимы и сравниваются без ведущего `&`)"
+                ),
+                Some(json!({"phase": "admission"})),
+            ));
+        }
+        let prepared = match value {
+            serde_json::Value::Object(ref map) => {
+                let type_entries: Vec<&serde_json::Value> = map
+                    .iter()
+                    .filter(|(k, _)| k.eq_ignore_ascii_case("type"))
+                    .map(|(_, v)| v)
+                    .collect();
+                if type_entries.len() > 1 {
+                    return Err(McpError::invalid_params(
+                        format!("Параметр `{name}` содержит дублирующееся поле `type`"),
+                        Some(json!({"phase": "admission"})),
+                    ));
+                }
+                match type_entries.first().copied() {
+                    Some(type_val) => match type_val.as_str() {
+                        Some(t) if t.eq_ignore_ascii_case("date") => {
+                            if map.len() != 2 {
+                                return Err(McpError::invalid_params(
+                                    format!(
+                                        "Параметр даты `{name}` должен содержать только поля \
+                                         `type` и `value`"
+                                    ),
+                                    Some(json!({"phase": "admission"})),
+                                ));
+                            }
+                            let Some(raw_date) = map
+                                .iter()
+                                .find(|(k, _)| k.eq_ignore_ascii_case("value"))
+                                .and_then(|(_, v)| v.as_str())
+                            else {
+                                return Err(McpError::invalid_params(
+                                    format!(
+                                        "Параметр даты `{name}` требует строковое поле `value` в \
+                                         формате ISO-8601"
+                                    ),
+                                    Some(json!({"phase": "admission"})),
+                                ));
+                            };
+                            let iso = parse_query_iso_date(raw_date, name)?;
+                            json!({"type": "date", "value": iso})
+                        }
+                        Some(other) => {
+                            return Err(McpError::invalid_params(
+                                format!(
+                                    "Неподдерживаемый тип параметра `{name}`: {other:?}; для даты \
+                                     используйте {{\"type\": \"date\", \"value\": \"YYYY-MM-DD[THH:MM:SS]\"}}"
+                                ),
+                                Some(json!({"phase": "admission"})),
+                            ));
+                        }
+                        None => {
+                            return Err(McpError::invalid_params(
+                                format!(
+                                    "Поле `type` параметра `{name}` должно быть строкой; для даты \
+                                     используйте {{\"type\": \"date\", \"value\": \"YYYY-MM-DD[THH:MM:SS]\"}}"
+                                ),
+                                Some(json!({"phase": "admission"})),
+                            ));
+                        }
+                    },
+                    None => value,
+                }
+            }
+            other => other,
+        };
+        normalized.insert(name.to_string(), prepared);
+    }
+    Ok(normalized)
 }
 
 /// A row cap bounds how MANY rows come back, nothing bounds how WIDE they are, so the
@@ -659,7 +827,8 @@ fn format_query_result(result: &onec_client::QueryResult) -> String {
 
     let _ = write!(out, "|");
     for col in &result.columns {
-        let _ = write!(out, " {col} |");
+        let escaped = crate::tools::metadata::escape_markdown(col);
+        let _ = write!(out, " {escaped} |");
     }
     out.push('\n');
 
@@ -672,13 +841,12 @@ fn format_query_result(result: &onec_client::QueryResult) -> String {
     for row in &result.rows {
         let _ = write!(out, "|");
         for val in row {
-            // A multiline string value would otherwise break the row into fragments that read
-            // as separate (malformed) table rows — and would turn the budget's row-boundary
-            // cut into a mid-row cut.
+            // A multiline or pipe-bearing value would otherwise split the row into extra
+            // columns or fragments and turn the budget's row-boundary cut into a mid-row cut.
             let s = match val {
                 serde_json::Value::Null => "—".to_string(),
-                serde_json::Value::String(s) => s.replace(['\n', '\r'], " "),
-                other => other.to_string(),
+                serde_json::Value::String(s) => crate::tools::metadata::escape_markdown(s),
+                other => crate::tools::metadata::escape_markdown(&other.to_string()),
             };
             let _ = write!(out, " {s} |");
         }
@@ -864,6 +1032,90 @@ mod tests {
         assert_eq!(
             zero_limit.data.as_ref().and_then(|d| d.get("phase")),
             Some(&json!("admission")),
+        );
+    }
+
+    #[test]
+    fn prepare_query_parameters_strips_ampersand_validates_names_and_typed_dates() {
+        let mut raw = HashMap::new();
+        raw.insert("&Склад".to_string(), json!(1));
+        raw.insert("Начало".to_string(), json!({"type": "date", "value": "2026-07-01"}));
+        raw.insert("Конец".to_string(), json!({"Type": "DATE", "Value": "2026-07-01T14:30:00"}));
+        let prepared = prepare_query_parameters(Some(raw)).unwrap();
+        assert_eq!(prepared.get("Склад"), Some(&json!(1)));
+        assert!(!prepared.contains_key("&Склад"));
+        assert_eq!(
+            prepared.get("Начало"),
+            Some(&json!({"type": "date", "value": "2026-07-01T00:00:00"}))
+        );
+        assert_eq!(
+            prepared.get("Конец"),
+            Some(&json!({"type": "date", "value": "2026-07-01T14:30:00"}))
+        );
+
+        for bad_name in [
+            "",
+            "&",
+            "&&Склад",
+            "1Склад",
+            "Имя-С-Дефисом",
+            "Имя С Пробелом",
+            "Ключ²",
+            "Ключ٢",
+            "КлючⅫ",
+        ] {
+            let mut m = HashMap::new();
+            m.insert(bad_name.to_string(), json!(1));
+            assert!(
+                prepare_query_parameters(Some(m)).is_err(),
+                "invalid param name {bad_name:?} must fail"
+            );
+        }
+
+        for (a, b) in
+            [("Склад", "&Склад"), ("&Склад", "склад"), ("Period", "period"), ("AΣ", "&aσ")]
+        {
+            let mut dup = HashMap::new();
+            dup.insert(a.to_string(), json!(1));
+            dup.insert(b.to_string(), json!(2));
+            assert!(prepare_query_parameters(Some(dup)).is_err(), "duplicate {a}/{b} must fail");
+        }
+
+        for bad_date in [
+            json!({"type": "date", "value": "вчера"}),
+            json!({"type": "date", "value": "2026-7-1"}),
+            json!({"type": "date", "value": "2026-07-01T14:30:60"}),
+            json!({"Type": "date", "value": "2026-07-01T14:30+03:00"}),
+            json!({"type": "date", "value": "2026-07-01", "extra": 1}),
+            json!({"type": "date", "TYPE": "date"}),
+            json!({"Type": "unknown", "value": "x"}),
+            json!({"type": 123, "value": "2026-07-01"}),
+        ] {
+            let mut m = HashMap::new();
+            m.insert("Д".to_string(), bad_date.clone());
+            assert!(
+                prepare_query_parameters(Some(m)).is_err(),
+                "invalid typed param {bad_date} must fail"
+            );
+        }
+    }
+
+    #[test]
+    fn format_query_result_escapes_pipes_backslashes_and_newlines_and_marks_null() {
+        let result = onec_client::QueryResult {
+            columns: vec!["Наименование".into(), "Количество".into(), "Пусто".into()],
+            rows: vec![
+                vec![json!("Кресло | офисное"), json!(2), serde_json::Value::Null],
+                vec![json!("Путь\\к\\файлу\nстрока2"), json!(""), json!(true)],
+            ],
+            total: 2,
+            truncated: false,
+        };
+        let rendered = format_query_result(&result);
+        assert!(rendered.contains("| Кресло \\| офисное | 2 | — |"), "rendered:\n{rendered}");
+        assert!(
+            rendered.contains("| Путь\\\\к\\\\файлу строка2 |  | true |"),
+            "rendered:\n{rendered}"
         );
     }
 
