@@ -89,6 +89,28 @@ impl<'db> SalsaProvider<'db> {
     fn weaving_for(&self, file_id: FileId) -> Option<hir::WeavingModuleId<'db>> {
         self.weaving.filter(|r| r.ext_file == file_id).map(|r| r.wid)
     }
+
+    /// A routed body (effective splice or weaving interceptor) has ids of its own, so its
+    /// flow is built from the body in hand instead of the memoised method/module-code one.
+    fn body_flow_for(
+        &self,
+        file_id: FileId,
+        owner: DefWithBodyId,
+        body: &Arc<hir::Body>,
+    ) -> hir::BodyFlow {
+        if self.effective_for(file_id).is_some() || self.weaving_for(file_id).is_some() {
+            hir::BodyFlow::detached(Arc::clone(body), matches!(owner, DefWithBodyId::Method(_)))
+        } else {
+            match owner {
+                DefWithBodyId::Method(local_id) => {
+                    let method_id = MethodId { module: ModuleId::new(file_id), local_id };
+                    let input = hir::MethodIdInput::new(self.db, method_id);
+                    hir::BodyFlow::for_method(self.db, input, body)
+                }
+                DefWithBodyId::ModuleCode => hir::BodyFlow::for_module_code(self.db, file_id, body),
+            }
+        }
+    }
 }
 
 impl AnalysisProvider for SalsaProvider<'_> {
@@ -621,20 +643,7 @@ impl AnalysisProvider for SalsaProvider<'_> {
         globals: &rustc_hash::FxHashSet<hir::ExprId>,
         operands: &[hir::ExprId],
     ) -> rustc_hash::FxHashMap<hir::ExprId, hir::TextFact> {
-        // A routed body (effective splice or weaving interceptor) has ids of its own, so its
-        // flow is built from the body in hand instead of the memoised method/module-code one.
-        let flow = if self.effective_for(file_id).is_some() || self.weaving_for(file_id).is_some() {
-            hir::BodyFlow::detached(Arc::clone(body), matches!(owner, DefWithBodyId::Method(_)))
-        } else {
-            match owner {
-                DefWithBodyId::Method(local_id) => {
-                    let method_id = MethodId { module: ModuleId::new(file_id), local_id };
-                    let input = hir::MethodIdInput::new(self.db, method_id);
-                    hir::BodyFlow::for_method(self.db, input, body)
-                }
-                DefWithBodyId::ModuleCode => hir::BodyFlow::for_module_code(self.db, file_id, body),
-            }
-        };
+        let flow = self.body_flow_for(file_id, owner, body);
         hir::text_comparison_facts(
             self.db,
             &flow,
@@ -642,6 +651,17 @@ impl AnalysisProvider for SalsaProvider<'_> {
             globals,
             operands,
         )
+    }
+
+    fn static_string_values(
+        &self,
+        file_id: FileId,
+        owner: DefWithBodyId,
+        body: &Arc<hir::Body>,
+        exprs: &[hir::ExprId],
+    ) -> rustc_hash::FxHashMap<hir::ExprId, hir::StaticStringValue> {
+        let flow = self.body_flow_for(file_id, owner, body);
+        hir::resolve_static_strings(self.db, &flow, &self.infer_owner(file_id, owner), exprs)
     }
 
     fn executed_query_texts(&self, method_id: MethodId) -> Arc<[hir::ExecutedQueryText]> {
