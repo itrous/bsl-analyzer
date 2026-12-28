@@ -7833,6 +7833,76 @@ fn an_interceptor_without_a_usable_target_is_not_exported() {
 }
 
 #[test]
+fn intercepting_an_earlier_extension_keeps_same_named_exports_from_unrelated_branches() {
+    let mut db = exports_workspace(
+        "Catalogs/Товары/Ext/ObjectModule.bsl",
+        [
+            "",
+            "Процедура Новая() Экспорт\nКонецПроцедуры\n",
+            "&Вместо(\"Новая\")\nПроцедура Замена()\nКонецПроцедуры\n",
+            "Процедура Новая(Арг) Экспорт\nКонецПроцедуры\n",
+        ],
+    );
+    let mut snapshot = (*db.workspace_configs_snapshot()).clone();
+    snapshot.topological_order = vec![0, 1, 3, 2];
+    db.set_workspace_configs_snapshot(snapshot);
+
+    let exports = crate::effective_module_exports_query(
+        &db,
+        SourceRootId(0),
+        None,
+        crate::EffectiveModuleRole::Object,
+        Some((bsl_metadata::MdoType::Catalog, "Товары".to_string())),
+        None,
+    );
+    assert_eq!(
+        exported_methods(&exports),
+        [("Новая", "Новая", Some("Чужое")), ("Новая", "Замена", Some("Позднее"))]
+    );
+}
+
+#[test]
+fn change_and_validate_on_earlier_extension_requires_matching_signature() {
+    let early = "Функция Новая(Арг) Экспорт\n    Возврат Арг;\nКонецФункции\n";
+    let mismatched =
+        "&ИзменениеИКонтроль(\"Новая\")\nПроцедура Изменение()\n#Вставка\n    А = 1;\n\
+                      #КонецВставки\nКонецПроцедуры\n";
+    let exports = object_module_exports(["", early, mismatched, ""]);
+    assert_eq!(exported_methods(&exports), [("Новая", "Новая", Some("Раннее"))]);
+    assert!(exports.methods[0].method.is_function);
+    assert_eq!(exports.methods[0].method.params.len(), 1);
+}
+
+#[test]
+fn private_base_method_does_not_hide_earlier_extension_export_from_interceptors() {
+    let base_private = "Процедура Новая()\nКонецПроцедуры\n";
+    let early_export = "Процедура Новая() Экспорт\nКонецПроцедуры\n";
+
+    let instead = "&Вместо(\"Новая\")\nПроцедура Замена()\nКонецПроцедуры\n";
+    assert_eq!(
+        exported_methods(&object_module_exports([base_private, early_export, instead, ""])),
+        [("Новая", "Замена", Some("Позднее"))]
+    );
+
+    let change = "&ИзменениеИКонтроль(\"Новая\")\nПроцедура Изменение()\n#Вставка\n    А = 1;\n\
+                  #КонецВставки\nКонецПроцедуры\n";
+    assert_eq!(
+        exported_methods(&object_module_exports([base_private, early_export, change, ""])),
+        [("Новая", "Изменение", Some("Позднее"))]
+    );
+}
+
+#[test]
+fn extension_export_matching_uses_bsl_per_char_case_folding() {
+    let early = "Процедура ΟΔΟΣ() Экспорт\nКонецПроцедуры\n";
+    let instead = "&Вместо(\"οδοσ\")\nПроцедура Замена()\nКонецПроцедуры\n";
+    assert_eq!(
+        exported_methods(&object_module_exports(["", early, instead, ""])),
+        [("οδοσ", "Замена", Some("Позднее"))]
+    );
+}
+
+#[test]
 fn an_extension_variable_replaces_the_base_one_of_the_same_name() {
     let exports = object_module_exports([
         "Перем Общая Экспорт;\nПерем Базовая Экспорт;\n",

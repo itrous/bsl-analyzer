@@ -132,6 +132,7 @@ pub(super) fn form_member_card(
             }
             if members[0].origin == SymbolMemberOrigin::Module
                 && members[0].source_extension.is_none()
+                && members[0].member_kind == "method"
             {
                 return form_handler_card(db, symbol, resolved, member, req);
             }

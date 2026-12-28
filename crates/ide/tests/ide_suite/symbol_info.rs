@@ -1037,7 +1037,19 @@ fn managed_common_form_card_shows_the_exports_of_its_extensions() {
         .map(|member| (member.name.as_str(), member.source_extension.as_deref()))
         .collect();
     assert_eq!(exports, [("Базовая", None), ("Добавленная", Some("Расширение")), ("Флаг", None)]);
+    let exact_var = by_name(&db, "ОбщаяФорма.Общая.Флаг").expect("base exported variable resolves");
+    assert_eq!(exact_var.members.len(), 1);
+    assert_eq!(exact_var.members[0].member_kind, "property");
+    assert_eq!(exact_var.members[0].source_extension, None);
     std::fs::remove_dir_all(temp_root).unwrap();
+}
+
+#[test]
+fn positional_applied_object_card_resolves_without_registered_roots() {
+    let mut db = setup_catalog();
+    db.set_all_config_paths(vec![], None);
+    assert!(by_name_at(&db, "СправочникСсылка.Справочник1.Реквизит1", FileId(3)).is_some());
+    assert!(by_name_at(&db, "СправочникОбъект.Справочник1.Реквизит1", FileId(3)).is_some());
 }
 
 #[test]

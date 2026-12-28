@@ -595,19 +595,23 @@ fn applied_facet_card(
         Some(position) => db.resolve_metadata_object_for_file(position.file_id, mdo_type, name),
         None => db.resolve_metadata_object_across_roots(mdo_type, name),
     }?;
-    let mut card = if matches!(facet, AppliedFacet::Object(_)) {
-        object_card(db, symbol, mdo_type, name, req)?
+    let mut card = SymbolInfoCard::empty(symbol.to_string(), "metadata object");
+    card.container = Some(SymbolContainer {
+        kind: facet.label().to_string(),
+        name: object.name.clone(),
+        context: None,
+    });
+    card.signature = Some(if matches!(facet, AppliedFacet::Object(_)) {
+        format!(
+            "{}.{} — {} реквизит(ов), {} табличн. част(и)",
+            mdo_type.russian_name(),
+            object.name,
+            object.attributes.len(),
+            object.tabular_sections.len()
+        )
     } else {
-        let mut card = SymbolInfoCard::empty(symbol.to_string(), "metadata object");
-        card.container = Some(SymbolContainer {
-            kind: facet.label().to_string(),
-            name: object.name.clone(),
-            context: None,
-        });
-        card.signature = Some(format!("{}.{}", facet.label(), object.name));
-        card
-    };
-    card.container.as_mut()?.kind = facet.label().to_string();
+        format!("{}.{}", facet.label(), object.name)
+    });
     let members = match facet {
         AppliedFacet::Object(_) => applied_object_members(db, mdo_type, name, req),
         AppliedFacet::Reference(_) => applied_reference_members(db, mdo_type, name, req),
