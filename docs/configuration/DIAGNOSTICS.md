@@ -224,6 +224,8 @@ LineLength = { maxLineLength = 120 }
 | `DuplicateStringLiteral` | `excludedMethods` | `["Тип", "Type", "ОписаниеТипов", "TypeDescription"]` |
 | `DuplicateStringLiteral` | `minTextLength` | `5`, меньше не бывает |
 | `DuplicatedInsertionIntoCollection` | `isAllowedMethodADD` | `true` |
+| `EmptyMethod` | `allowMethodComments` | `true` |
+| `EmptyMethod` | `excludeNames` | пусто |
 | `IdenticalExpressions` | `popularDivisors` | `60, 1024` |
 | `IfConditionComplexity` | `maxIfConditionComplexity` | `3` |
 | `LatinAndCyrillicSymbolInWord` | `allowTrailingPartsInAnotherLanguage` | `true` |
