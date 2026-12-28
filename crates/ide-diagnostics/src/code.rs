@@ -16,6 +16,7 @@ pub enum DiagnosticCode {
     ExtraCommas,
     CommentedCode,
     EmptyCodeBlock,
+    EmptyMethod,
     EmptyRegion,
     EmptyStatement,
     UnreachableCode,

@@ -89,6 +89,7 @@ const EXCLUSIONS_DOCUMENTED: &[(DiagnosticCode, &str)] = &[
     (DiagnosticCode::ExtraCommas, "punctuation diagnostic"),
     (DiagnosticCode::CommentedCode, "comment-content heuristic; no platform identifier lookup"),
     (DiagnosticCode::EmptyCodeBlock, "structural empty-block diagnostic"),
+    (DiagnosticCode::EmptyMethod, "structural empty-body diagnostic"),
     (DiagnosticCode::EmptyRegion, "region structure diagnostic"),
     (DiagnosticCode::EmptyStatement, "structural empty-statement diagnostic"),
     (DiagnosticCode::UnreachableCode, "control-flow diagnostic"),
@@ -864,7 +865,7 @@ EndProcedure"#,
 #[test]
 fn bilingual_inventory_has_expected_size() {
     let all = all_codes();
-    assert_eq!(all.len(), 233, "update the bilingual inventory when DiagnosticCode changes");
+    assert_eq!(all.len(), 234, "update the bilingual inventory when DiagnosticCode changes");
 }
 
 #[test]

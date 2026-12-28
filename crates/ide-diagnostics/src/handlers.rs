@@ -52,6 +52,7 @@ pub mod duplicate_region;
 pub mod duplicate_string_literal;
 pub mod duplicated_insertion_into_collection;
 pub mod empty_code_block;
+pub mod empty_method;
 pub mod empty_region;
 pub mod empty_statement;
 pub mod excessive_auto_test_check;
@@ -278,6 +279,7 @@ pub fn get_metadata(code: DiagnosticCode) -> Option<&'static DiagnosticMetadata>
         DiagnosticCode::ExtraCommas => Some(&extra_commas::METADATA),
         DiagnosticCode::CommentedCode => Some(&commented_code::METADATA),
         DiagnosticCode::EmptyCodeBlock => Some(&empty_code_block::METADATA),
+        DiagnosticCode::EmptyMethod => Some(&empty_method::METADATA),
         DiagnosticCode::EmptyRegion => Some(&empty_region::METADATA),
         DiagnosticCode::EmptyStatement => Some(&empty_statement::METADATA),
         DiagnosticCode::UnreachableCode => Some(&unreachable_code::METADATA),
@@ -702,6 +704,7 @@ mod metadata_tests {
             DiagnosticCode::BadWords,
             DiagnosticCode::CodeAfterAsyncCall,
             DiagnosticCode::DenyIncompleteValues,
+            DiagnosticCode::EmptyMethod,
             DiagnosticCode::FileSystemAccess,
             DiagnosticCode::FunctionNameStartsWithGet,
             DiagnosticCode::FunctionOutParameter,
@@ -811,6 +814,7 @@ mod metadata_tests {
             DiagnosticCode::BadWords,
             DiagnosticCode::CodeAfterAsyncCall,
             DiagnosticCode::DenyIncompleteValues,
+            DiagnosticCode::EmptyMethod,
             DiagnosticCode::FileSystemAccess,
             DiagnosticCode::FunctionNameStartsWithGet,
             DiagnosticCode::FunctionOutParameter,
