@@ -64,7 +64,7 @@ fn csv_field(s: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "one parameter per command-line flag of `deps`")]
 pub fn run_deps(
     source_dir: PathBuf,
     depth: u32,
@@ -514,7 +514,6 @@ pub fn run_deps(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_deps_bench(
     db: &ide::RootDatabaseImpl,
     bench_path: &Path,

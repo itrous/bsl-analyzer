@@ -285,9 +285,10 @@ impl SharedState {
     /// hook receives `(drift_pending, mark_bound)`: `mark_bound` bounds which marks
     /// the refresh may clear (only drifts this build already reflects), while `drift_pending`
     /// is a fast-path hint to skip a round when a fresher reload is imminent.
-    // Each handle is an independent owner used by the long-lived publish closure; grouping them
-    // would only move the same lifecycle dependencies behind a bag-of-fields type.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each handle is an independent owner used by the long-lived closure"
+    )]
     pub(super) fn build_publish_hook(
         search_engine: SharedSearchEngine,
         stop: super::OwnerStop,
@@ -1193,9 +1194,10 @@ impl SharedState {
     /// marks offered stay placed for the next consume. Reporting a skip as done would discharge
     /// an obligation nothing has met, so every path answers for what was DONE — never for what
     /// was asked.
-    // The test-side spelling of the call the hook makes, argument for argument; naming a
-    // struct for it would only rename the hook's own inputs.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the test-side spelling of the hook's call, argument for argument"
+    )]
     #[cfg(test)]
     fn refresh_search_contexts_after_graph(
         engine: &SharedSearchEngine,
@@ -1376,8 +1378,10 @@ impl SharedState {
     /// shared embed single-flight — the same pass workspace boot uses, so the two never race an
     /// index swap. When no embedder is configured the kick returns without claiming (lexical
     /// results, already fresh from the refresh, are the whole story).
-    // Reuse the existing owner/single-flight controls with the same frozen input profile.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the owner and single-flight controls plus the same input profile"
+    )]
     fn kick_context_reembed(
         engine: &SharedSearchEngine,
         stop: &super::OwnerStop,

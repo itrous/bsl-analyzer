@@ -1796,7 +1796,6 @@ pub fn parse_placeholder(bytes: &[u8], pos: usize) -> Option<(usize, usize)> {
     None
 }
 
-#[allow(clippy::nonminimal_bool)]
 fn compare_template_and_params(template_string: &str, used_params_count: usize) -> bool {
     let bytes = template_string.as_bytes();
     let have_params = used_params_count > 0;

@@ -78,7 +78,7 @@ Detailed reference: `docs/architecture/ARCHITECTURE.md`, `docs/contributing/DEVE
 6. **No warnings, no hook bypass**:
    - `cargo clippy --all-targets --all-features -- -D warnings` must pass.
    - `git commit --no-verify` / `git push --no-verify` are forbidden — fix the hook failure.
-   - `#[allow(...)]` requires a written rationale right next to it.
+   - `#[allow(...)]` states why it is right at that place: `reason = "..."`. Clippy (`allow_attributes_without_reason`) rejects one without it.
 
 7. **Compare with the previous release** when an MCP answer, parameter or tool, a diagnostic rule or the index changes:
    ```bash

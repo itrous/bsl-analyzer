@@ -1324,11 +1324,6 @@ impl GraphDb {
     /// shortened by the cap, and only the second is something `call_sites_truncated` may
     /// claim — so the honest answer for a file that no longer confirms its offsets is that
     /// this edge has no place, named as such.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "the inputs are the row set and the four things a place is built from; \
-                  bundling them into a struct would name the same list twice"
-    )]
     fn call_site_places(
         &self,
         rows: &[&StoredEdge],

@@ -183,7 +183,10 @@ fn build_path_target_filter(
     PathTargetFilter { match_prefixes, narrows_project }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each input is a separate fact about where the config came from"
+)]
 pub(super) fn resolve_target_filter(
     source_dir: &Path,
     project_root: &Path,

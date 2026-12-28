@@ -617,9 +617,10 @@ enum Age {
 /// exists, one whose existence cannot be checked, an identity that cannot be read, and a
 /// directory whose age cannot be measured are kept unless named by hand: each is an ambiguity a
 /// person can resolve and the tool cannot.
-// Every fact the selection rule refuses on is an explicit argument: bundling them would hide
-// which refusal takes precedence and let a caller pass a stale pair together.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "every fact the selection rule refuses on is explicit; a struct would hide precedence"
+)]
 fn select(
     claimed: bool,
     lease: &LeaseState,

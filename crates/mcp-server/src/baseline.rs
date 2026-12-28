@@ -663,7 +663,6 @@ impl BaselineRuntime {
         )
     }
 
-    #[allow(clippy::too_many_arguments, reason = "private resolution chain uses all inputs")]
     fn bootstrap_for_corpus(
         corpus: CorpusId,
         project_root: Option<&Path>,

@@ -19,6 +19,9 @@ rust-version = "1.95"
 # see docs/contributing/DEVELOPMENT_RULES.md.
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(corpus_contract)', 'cfg(timing_contract)'] }
 
+[workspace.lints.clippy]
+allow_attributes_without_reason = "warn"
+
 [workspace.dependencies]
 bsl-analyzer = { path = "crates/bsl-analyzer" }
 syntax = { path = "crates/syntax" }

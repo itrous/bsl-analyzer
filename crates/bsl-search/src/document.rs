@@ -290,7 +290,10 @@ pub(crate) fn prepare_file_documents_with_context(
     Ok(documents)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each argument is one independent field of the checked part"
+)]
 fn check_source_part(
     key: &FileKey,
     parent: &Chunk,

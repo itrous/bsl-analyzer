@@ -37,7 +37,7 @@ union MallocConfPtr {
 }
 
 #[cfg(not(target_os = "windows"))]
-#[allow(non_upper_case_globals)]
+#[allow(non_upper_case_globals, reason = "jemalloc looks the symbol up by this exact name")]
 #[export_name = "_rjem_malloc_conf"]
 pub static malloc_conf: Option<&'static core::ffi::c_char> =
     Some(unsafe { MallocConfPtr { bytes: &MALLOC_CONF_BYTES[0] }.cchar });

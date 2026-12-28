@@ -436,7 +436,7 @@ pub(crate) fn mentions_identifier(text: &str, name: &str) -> bool {
     start.is_some_and(|start| eq_ignore_case(&text[start..], name))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "one argument per fact about the checked method")]
 fn check_method_unused(
     name: &hir::Name,
     name_range: TextRange,

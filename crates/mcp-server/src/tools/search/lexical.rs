@@ -22,10 +22,6 @@ use tracing::warn;
 pub(super) const BASELINE_UNAVAILABLE: &str =
     "Baseline lexical serving is temporarily unavailable; please retry shortly.";
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the lexical modality takes the tool-dispatch inputs plus the request's cancellation; a one-use context struct would only rename them"
-)]
 pub(super) fn lexical_code_hits(
     engine: &crate::state::SharedSearchEngine,
     cancel: &CancellationToken,

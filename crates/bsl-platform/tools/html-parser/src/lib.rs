@@ -495,7 +495,10 @@ fn parse_shcntx_data(shcntx_dir: &Path) -> Result<ContextRecords> {
     Ok((types, methods, global_functions, constructors, properties))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one accumulator and one id counter per kind of help page"
+)]
 fn parse_catalog_directory(
     catalog_path: &Path,
     types: &mut Vec<TypeInfo>,

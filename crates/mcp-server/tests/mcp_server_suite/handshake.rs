@@ -17,8 +17,7 @@ use mcp_server::{serve_stream, McpProfile, McpServer, SharedState};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-// Shared helpers for the gates in this binary; not every binary uses every one.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "each test binary uses its own part of the helpers")]
 use super::common;
 /// Capabilities are profile-independent and the reference profile needs no workspace, so
 /// the handshake is answered without building anything.

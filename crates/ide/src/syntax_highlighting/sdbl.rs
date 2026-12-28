@@ -90,7 +90,10 @@ fn convert_sdbl_tokens_to_highlights(
     highlights
 }
 
-#[allow(clippy::type_complexity)]
+#[allow(
+    clippy::type_complexity,
+    reason = "borrows the two query tables exactly as they are stored"
+)]
 fn find_sdbl_entry_by_range<'a>(
     sdbl_hir_entries: &'a std::sync::Arc<
         Vec<(hir::SdblExprId, std::sync::Arc<sdbl_hir::SdblPackage>)>,

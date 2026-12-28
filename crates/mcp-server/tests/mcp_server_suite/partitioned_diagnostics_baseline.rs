@@ -12,8 +12,7 @@ use rmcp::service::{PeerRequestOptions, RunningService};
 use rmcp::{RoleClient, ServiceExt};
 use serde_json::{json, Map, Value};
 
-// Shared helpers for the gates in this binary; not every binary uses every one.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "each test binary uses its own part of the helpers")]
 use super::common;
 type Client = RunningService<RoleClient, ()>;
 

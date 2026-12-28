@@ -1737,7 +1737,10 @@ fn run_mcp_http(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)] // The caller registers the signal before taking the lease.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the caller registers the signal before taking the lease"
+)]
 async fn serve_http_until_signal(
     listener: tokio::net::TcpListener,
     server: mcp_server::McpServer,

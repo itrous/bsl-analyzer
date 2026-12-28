@@ -63,7 +63,7 @@ fn main() {
     generated.push_str("}\n\n");
 
     generated.push_str("/// Get documentation for a diagnostic code.\n");
-    generated.push_str("#[allow(unreachable_patterns)]\n");
+    generated.push_str("#[allow(unreachable_patterns, reason = \"every code may have a page\")]\n");
     generated.push_str("pub fn get_docs(code: DiagnosticCode) -> DiagnosticDocs {\n");
     generated.push_str("    match code {\n");
 
