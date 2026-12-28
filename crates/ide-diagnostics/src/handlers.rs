@@ -97,6 +97,7 @@ pub mod join_with_virtual_table;
 pub mod latin_and_cyrillic_symbol_in_word;
 pub mod line_length;
 pub mod local_call_with_query_in_cycle;
+pub mod lock_for_update_without_totals_splitting;
 pub mod logical_or_in_join_query_section;
 pub mod logical_or_in_the_where_section_of_query;
 pub mod magic_date;
@@ -388,6 +389,9 @@ pub fn get_metadata(code: DiagnosticCode) -> Option<&'static DiagnosticMetadata>
             Some(&missing_temporary_file_deletion::METADATA)
         }
         DiagnosticCode::MisplacedLoopControl => Some(&misplaced_loop_control::METADATA),
+        DiagnosticCode::LockForUpdateWithoutTotalsSplitting => {
+            Some(&lock_for_update_without_totals_splitting::METADATA)
+        }
         DiagnosticCode::ObjectModifiedInOnWrite => Some(&object_modified_in_on_write::METADATA),
         DiagnosticCode::PostingWhileDataExchangeLoading => {
             Some(&posting_while_data_exchange_loading::METADATA)

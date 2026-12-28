@@ -89,6 +89,7 @@ pub enum DiagnosticCode {
     MissingTempStorageDeletion,
     MissingTemporaryFileDeletion,
     MisplacedLoopControl,
+    LockForUpdateWithoutTotalsSplitting,
     ObjectModifiedInOnWrite,
     PostingWhileDataExchangeLoading,
     StructureKeyIsNotIdentifier,
