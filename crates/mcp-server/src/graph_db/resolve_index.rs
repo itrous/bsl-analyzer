@@ -210,7 +210,8 @@ pub(crate) fn rebuild_resolve_chunks(conn: &Connection) -> anyhow::Result<()> {
     // synthesized module ids derived from `method` rows never duplicate them.
     let mut stored_module_ids: FxHashSet<String> = FxHashSet::default();
     {
-        let mut stmt = conn.prepare("SELECT id FROM nodes WHERE id >= 'module/' AND id < 'module0'")?;
+        let mut stmt =
+            conn.prepare("SELECT id FROM nodes WHERE id >= 'module/' AND id < 'module0'")?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             let id = row.get_ref(0)?.as_str()?;
@@ -277,7 +278,8 @@ fn scan_chunk_into<'a>(
         let prefix_end = pos.checked_add(prefix_len).ok_or_else(|| anyhow::anyhow!("overflow"))?;
         let prefix_slice =
             bytes.get(pos..prefix_end).ok_or_else(|| anyhow::anyhow!("truncated prefix"))?;
-        let prefix = std::str::from_utf8(prefix_slice).context("invalid UTF-8 in resolve prefix")?;
+        let prefix =
+            std::str::from_utf8(prefix_slice).context("invalid UTF-8 in resolve prefix")?;
         pos = prefix_end;
 
         let count = read_varint(bytes, &mut pos)?;
@@ -334,30 +336,31 @@ pub(crate) fn resolve_from_chunks(
     let mut stmt = conn.prepare_cached("SELECT data FROM resolve_chunks ORDER BY chunk_id")?;
     let mut rows = stmt.query([])?;
 
-    let flush_batch = |batch: &mut Vec<Vec<u8>>, final_ranker: &mut ide::ResolveRanker| -> anyhow::Result<()> {
-        if batch.is_empty() {
-            return Ok(());
-        }
-        if batch.len() == 1 {
-            let mut suffixes_buf = Vec::new();
-            scan_chunk_into(&batch[0], final_ranker, &mut suffixes_buf)?;
-        } else {
-            let partials: Vec<anyhow::Result<ide::ResolveRanker>> = batch
-                .par_iter()
-                .map(|blob| {
-                    let mut local = ide::ResolveRanker::new(query, limit);
-                    let mut suffixes_buf = Vec::new();
-                    scan_chunk_into(blob, &mut local, &mut suffixes_buf)?;
-                    Ok(local)
-                })
-                .collect();
-            for partial in partials {
-                final_ranker.merge_from(partial?);
+    let flush_batch =
+        |batch: &mut Vec<Vec<u8>>, final_ranker: &mut ide::ResolveRanker| -> anyhow::Result<()> {
+            if batch.is_empty() {
+                return Ok(());
             }
-        }
-        batch.clear();
-        Ok(())
-    };
+            if batch.len() == 1 {
+                let mut suffixes_buf = Vec::new();
+                scan_chunk_into(&batch[0], final_ranker, &mut suffixes_buf)?;
+            } else {
+                let partials: Vec<anyhow::Result<ide::ResolveRanker>> = batch
+                    .par_iter()
+                    .map(|blob| {
+                        let mut local = ide::ResolveRanker::new(query, limit);
+                        let mut suffixes_buf = Vec::new();
+                        scan_chunk_into(blob, &mut local, &mut suffixes_buf)?;
+                        Ok(local)
+                    })
+                    .collect();
+                for partial in partials {
+                    final_ranker.merge_from(partial?);
+                }
+            }
+            batch.clear();
+            Ok(())
+        };
 
     while let Some(row) = rows.next().context("scanning resolve_chunks")? {
         let blob: Vec<u8> = row.get(0).context("reading resolve_chunks blob")?;
@@ -432,7 +435,10 @@ mod tests {
         let chunk_count: i64 = chunked_conn
             .query_row("SELECT COUNT(*) FROM resolve_chunks", [], |r| r.get(0))
             .unwrap();
-        assert!(chunk_count >= 2, "expected multiple chunks to exercise parallel path, got {chunk_count}");
+        assert!(
+            chunk_count >= 2,
+            "expected multiple chunks to exercise parallel path, got {chunk_count}"
+        );
         let chunked_db = GraphDb::from_connection(chunked_conn);
 
         for (query, limit) in [

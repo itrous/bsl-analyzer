@@ -85,8 +85,10 @@ pub fn module_members(db: &dyn DefDatabase, files: &[FileId]) -> WorkspaceMember
 
     for &file_id in files {
         let module_id = ModuleId::new(file_id);
-        let exported =
-            crate::exported_members::file_exported_members_query(db, base_db::FileIdInput::new(db, file_id));
+        let exported = crate::exported_members::file_exported_members_query(
+            db,
+            base_db::FileIdInput::new(db, file_id),
+        );
         if exported.methods.is_empty() && exported.variables.is_empty() {
             continue;
         }

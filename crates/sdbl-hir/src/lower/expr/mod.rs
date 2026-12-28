@@ -400,14 +400,18 @@ impl LoweringContext<'_> {
                 LiteralValue::String(text.trim_matches(|c| c == '"' || c == '\'').to_string()),
                 SdblType::string(),
             )
-        } else if text.eq_ignore_ascii_case("true") || text.eq_ignore_ascii_case("истина") {
+        } else if stdx::case::eq_ignore_case(&text, "true")
+            || stdx::case::eq_ignore_case(&text, "истина")
+        {
             (LiteralValue::Boolean(true), SdblType::Boolean)
-        } else if text.eq_ignore_ascii_case("false") || text.eq_ignore_ascii_case("ложь") {
+        } else if stdx::case::eq_ignore_case(&text, "false")
+            || stdx::case::eq_ignore_case(&text, "ложь")
+        {
             (LiteralValue::Boolean(false), SdblType::Boolean)
         } else if text.eq_ignore_ascii_case("null") {
             (LiteralValue::Null, SdblType::Null)
-        } else if text.eq_ignore_ascii_case("undefined")
-            || text.eq_ignore_ascii_case("неопределено")
+        } else if stdx::case::eq_ignore_case(&text, "undefined")
+            || stdx::case::eq_ignore_case(&text, "неопределено")
         {
             (LiteralValue::Undefined, SdblType::Unknown)
         } else if let Ok(n) = text.parse::<i64>() {

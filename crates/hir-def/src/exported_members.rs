@@ -755,9 +755,17 @@ mod tests {
         }
         // Verify that the parser's own `ItemTree` behavior matches expectations on
         // opaque/malformed inputs that the fast scanner deliberately delegates.
-        assert!(via_item_tree("#Удаление\nПроцедура Убрана() Экспорт\nКонецПроцедуры\n#КонецУдаления\n").methods.is_empty());
-        assert!(via_item_tree("Процедура Расчёт(Первый Второй) Экспорт\nКонецПроцедуры\n").methods.is_empty());
-        assert!(via_item_tree("Х =\nПроцедура Ложная() Экспорт\nКонецПроцедуры\n").methods.is_empty());
+        assert!(via_item_tree(
+            "#Удаление\nПроцедура Убрана() Экспорт\nКонецПроцедуры\n#КонецУдаления\n"
+        )
+        .methods
+        .is_empty());
+        assert!(via_item_tree("Процедура Расчёт(Первый Второй) Экспорт\nКонецПроцедуры\n")
+            .methods
+            .is_empty());
+        assert!(via_item_tree("Х =\nПроцедура Ложная() Экспорт\nКонецПроцедуры\n")
+            .methods
+            .is_empty());
         let bad_ann = "&Перед(\"А\" \"Б\")\nПроцедура Тест() Экспорт\nКонецПроцедуры\n";
         assert_eq!(
             usize::from(via_item_tree(bad_ann).methods[0].source_range.start()),

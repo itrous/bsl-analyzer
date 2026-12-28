@@ -913,7 +913,7 @@ pub(super) fn expanded(ty: &SdblType) -> &SdblType {
 
 /// The operands an expression evaluates directly. A nested query in `В (...)` is not an
 /// operand: it is a query of its own and every check decides separately how to treat it.
-fn direct_operands(expr: &ExprHir) -> Vec<&ExprHir> {
+pub(super) fn direct_operands(expr: &ExprHir) -> Vec<&ExprHir> {
     match expr {
         ExprHir::BinaryOp { lhs, rhs, .. } => vec![lhs, rhs],
         ExprHir::UnaryOp { expr, .. }

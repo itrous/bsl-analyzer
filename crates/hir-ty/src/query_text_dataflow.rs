@@ -2,396 +2,87 @@ use std::cell::Cell;
 use std::sync::Arc;
 use stdx::case::fold_lower_per_char;
 
-use bsl_types::kind::{Projection, TypeId, TypeKind};
 use cfg::{CfgEdgeType, CfgVertex};
-use dataflow::reaching_defs::DefSite;
-use dataflow::{DataflowSolver, Direction, Lattice, Transfer};
-use hir_def::body::{Body, BodySourceMap};
+use dataflow::{DataflowSolver, Direction, Transfer};
+use hir_def::body::Body;
 use hir_def::hir::{BinaryOp, Expr, ExprIdx, Literal, Stmt, StmtIdx};
-use hir_def::{
-    BindingId, DefWithBodyId, ExprId, IdConversion, MethodId, MethodIdInput, Name, StmtId,
-};
+use hir_def::{BindingId, ExprId, IdConversion, StmtId};
 use la_arena::RawIdx;
 use rustc_hash::{FxHashMap, FxHashSet};
-use vfs::FileId;
 
 use crate::body_flow::BodyFlow;
 use crate::db::HirDatabase;
 use crate::infer::{
     argument_passing_in_binding_for_db, classify_self_write_target, type_may_be_module_self,
-    BodyInferenceResult, InferOwnerResult, SelfWriteTarget,
+    InferOwnerResult, SelfWriteTarget,
 };
-use crate::method_lookup::{is_value_table_arm_id, projection_of_query_receiver_id};
 use crate::possible_writes::{argument_rebinding, Rebinding};
-use crate::sdbl_bridge::package_to_projections;
+use crate::query_text_dataflow_state::{
+    bounded_str_replace, const_bool_expr, is_query_type_id, is_trivial_non_raising_stmt,
+    query_constructor_args, slice_has_str_template_placeholder, str_replace_touches_span, AbsVal,
+    BitSet, EvalUse, FlowObservations, FlowState, LitOrigin, OriginState, Reach,
+};
+use crate::query_text_executed::{as_method_call, is_any_of};
 
-pub(crate) fn refine_query_at_use_site(
-    db: &dyn HirDatabase,
-    file_id: FileId,
-    owner: DefWithBodyId,
-    use_expr_id: ExprId,
-    name: &Name,
-    body: &Body,
-) -> Option<Arc<[Option<Arc<Projection>>]>> {
-    let DefWithBodyId::Method(local_id) = owner else {
-        return None;
-    };
+pub(crate) use crate::query_text_executed::refine_query_at_use_site;
+pub use crate::query_text_executed::{executed_query_texts, ExecutedQueryText};
 
-    let dispatch_stmt_id = body.enclosing_stmt(use_expr_id)?;
-    let literals = literal_text_defs(db, file_id, local_id, body, dispatch_stmt_id, name)?.literals;
-
-    let mut candidate: Option<Arc<[Option<Arc<Projection>>]>> = None;
-    for literal in literals {
-        let projections = projections_of_literal(db, file_id, owner, literal)?;
-        match &candidate {
-            None => candidate = Some(projections),
-            Some(prev) if projections_eq_ignoring_provenance(prev, &projections) => (),
-            Some(_) => return None,
-        }
-    }
-    candidate
-}
-
-struct LiteralTextDefs {
-    literals: Vec<ExprId>,
-    /// Definitions under both `Текст` and `Text` reach the statement. Reaching definitions
-    /// keep the two spellings apart, so a write under one does not kill a write under the
-    /// other, and the literals then include texts already replaced.
-    both_spellings: bool,
-}
-
-/// The string literals assigned to `<receiver>.Текст` / `.Text` by every definition reaching
-/// `stmt`. `None` when nothing reaches it or some definition is not such an assignment.
-fn literal_text_defs(
-    db: &dyn HirDatabase,
-    file_id: FileId,
-    local_id: hir_def::MethodKey,
-    body: &Body,
-    stmt: StmtId,
-    receiver: &Name,
-) -> Option<LiteralTextDefs> {
-    let receiver_lower = fold_lower_per_char(receiver.as_str());
-    let composite_ru = format!("{receiver_lower}.текст");
-    let composite_en = format!("{receiver_lower}.text");
-
-    let method_defs = db.method_reaching_definitions(MethodIdInput::new(
-        db,
-        hir_def::MethodId { module: hir_def::ModuleId::new(file_id), local_id },
-    ))?;
-
-    let mut defs = method_defs.defs_for_var_at_stmt(&composite_ru, stmt).unwrap_or_default();
-    let ru_count = defs.len();
-    if let Some(en_defs) = method_defs.defs_for_var_at_stmt(&composite_en, stmt) {
-        defs.extend(en_defs);
-    }
-    if defs.is_empty() {
-        return None;
-    }
-    let both_spellings = ru_count > 0 && defs.len() > ru_count;
-
-    let literals = defs
-        .into_iter()
-        .map(|def| {
-            let DefSite::Assignment(stmt_raw) = def.def_site else {
-                return None;
-            };
-            let Stmt::Assign { value, .. } = body.stmt(StmtId::from_raw(stmt_raw)) else {
-                return None;
-            };
-            let value_id = ExprId::from_idx(*value);
-            matches!(body.expr(value_id), Expr::Literal(Literal::String(_))).then_some(value_id)
-        })
-        .collect::<Option<Vec<_>>>()?;
-    Some(LiteralTextDefs { literals, both_spellings })
-}
-
-fn projections_eq_ignoring_provenance(
-    a: &[Option<Arc<Projection>>],
-    b: &[Option<Arc<Projection>>],
-) -> bool {
-    a.len() == b.len()
-        && a.iter().zip(b).all(|(x, y)| match (x, y) {
-            (None, None) => true,
-            (Some(x), Some(y)) => {
-                x.fields.len() == y.fields.len()
-                    && x.raw_sdbl_types == y.raw_sdbl_types
-                    && x.fields
-                        .iter()
-                        .zip(y.fields.iter())
-                        .all(|(fx, fy)| fx.name == fy.name && fx.ty == fy.ty)
-            }
-            _ => false,
-        })
-}
-
-fn projections_of_literal(
-    db: &dyn HirDatabase,
-    file_id: FileId,
-    owner: DefWithBodyId,
-    literal: ExprId,
-) -> Option<Arc<[Option<Arc<Projection>>]>> {
-    let pkg = hir_def::sdbl_package_for(db, file_id, owner, literal)?;
-
-    if pkg.queries().is_empty() {
-        return None;
-    }
-    Some(package_to_projections(db, &pkg).into())
-}
-
-/// A string literal that is the whole text of a `Запрос` object at a call executing it in this method.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExecutedQueryText {
-    pub literal: ExprId,
-    /// Parameters whose every binding on a receiver of that name in this method is a value
-    /// table, when the method binds that receiver's parameters in no other way.
-    pub value_table_parameters: Vec<Name>,
-}
-
-/// The literals that are the whole query text at an execution of a `Запрос` held in a plain
-/// name. Definitions of `<name>.Текст` follow the name, not the object, so an execution has no
-/// recovered text when the object is reachable under another name (handed to a call, assigned
-/// elsewhere) or the name is rebound between the text and the call.
-pub fn executed_query_texts(db: &dyn HirDatabase, method: MethodId) -> Vec<ExecutedQueryText> {
-    let body = db.method_body_ref(MethodIdInput::new(db, method));
-    let infer = db.infer_method(MethodIdInput::new(db, method));
-    let lower = db.method_lower(MethodIdInput::new(db, method));
-    let source_map = lower.as_deref().map(|lower| &lower.source_map);
-
-    let mut texts: Vec<ExecutedQueryText> = Vec::new();
-    for (call_id, expr) in body.exprs_iter() {
-        let Some((receiver, called, _)) = as_method_call(body, expr) else {
-            continue;
-        };
-        if !is_any_of(called, &["Выполнить", "Execute", "ВыполнитьПакет", "ExecuteBatch"])
-        {
-            continue;
-        }
-        let Expr::Path(query) = body.expr_idx(receiver) else {
-            continue;
-        };
-        let is_query_object = infer
-            .expr_types
-            .get(&ExprId::from_idx(receiver))
-            .is_some_and(|&ty| projection_of_query_receiver_id(db, ty).is_some());
-        if !is_query_object {
-            continue;
-        }
-        let Some(stmt) = body.enclosing_stmt(call_id) else {
-            continue;
-        };
-        let Some(LiteralTextDefs { literals, both_spellings }) =
-            literal_text_defs(db, method.module.file_id, method.local_id, body, stmt, query)
-        else {
-            continue;
-        };
-        if both_spellings
-            || is_shared(body, query)
-            || is_rebound_after_text(db, method, body, query, &literals, stmt)
-        {
-            continue;
-        }
-
-        let value_table_parameters =
-            value_table_parameters(db, body, &infer, source_map, query, call_id);
-        for literal in literals {
-            if texts.iter().all(|text| text.literal != literal) {
-                texts.push(ExecutedQueryText {
-                    literal,
-                    value_table_parameters: value_table_parameters.clone(),
-                });
-            }
-        }
-    }
-    texts
-}
-
-/// `receiver.method(args)`. The body spells a method call as a call of a field.
-fn as_method_call<'a>(
-    body: &'a Body,
-    expr: &'a Expr,
-) -> Option<(ExprIdx, &'a Name, &'a [ExprIdx])> {
-    match expr {
-        Expr::MethodCall { receiver, method, args } => Some((*receiver, method, args)),
-        Expr::Call { callee, args } => match body.expr_idx(*callee) {
-            Expr::Field { base, field } => Some((*base, field, args)),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-fn is_any_of(name: &Name, candidates: &[&str]) -> bool {
-    candidates.iter().any(|candidate| stdx::case::eq_ignore_case(name.as_str(), candidate))
-}
-
-fn is_path_named(body: &Body, expr: ExprIdx, name: &Name) -> bool {
-    matches!(body.expr_idx(expr), Expr::Path(path) if stdx::case::eq_ignore_case(path.as_str(), name.as_str()))
-}
-
-/// The object in `query` may change under another name: some call takes `query` or its `Текст`
-/// as an argument, or `query` is assigned to something else.
-fn is_shared(body: &Body, query: &Name) -> bool {
-    let assigned_elsewhere = body.stmts_iter().any(|(_, stmt)| {
-        matches!(stmt, Stmt::Assign { value, .. } if is_path_named(body, *value, query))
-    });
-    assigned_elsewhere
-        || body.exprs_iter().any(|(_, expr)| {
-            let args = match expr {
-                Expr::Call { args, .. }
-                | Expr::MethodCall { args, .. }
-                | Expr::New { args, .. } => args,
-                _ => return false,
-            };
-            args.iter().any(|&arg| {
-            is_path_named(body, arg, query)
-                || matches!(
-                    body.expr_idx(arg),
-                    Expr::Field { base, field }
-                        if is_path_named(body, *base, query) && is_any_of(field, &["Текст", "Text"])
-                )
-        })
-        })
-}
-
-/// `query` names another object at `call` than at some assignment of a text literal: the
-/// definitions of the name reaching the two statements differ. A definition of `<name>.Текст`
-/// survives a rebinding of the name, so without this check a text written into a replaced
-/// object would pass for the executed one.
-fn is_rebound_after_text(
-    db: &dyn HirDatabase,
-    method: MethodId,
-    body: &Body,
-    query: &Name,
-    literals: &[ExprId],
-    call: StmtId,
-) -> bool {
-    let Some(method_defs) = db.method_reaching_definitions(MethodIdInput::new(db, method)) else {
-        return true;
-    };
-    let query_lower = fold_lower_per_char(query.as_str());
-    let defs_at = |stmt| -> Option<FxHashSet<_>> {
-        Some(method_defs.defs_for_var_at_stmt(&query_lower, stmt)?.into_iter().collect())
-    };
-    let Some(at_call) = defs_at(call) else {
-        return true;
-    };
-    literals.iter().any(|&literal| {
-        body.enclosing_stmt(literal).and_then(defs_at).is_none_or(|at_text| at_text != at_call)
-    })
-}
-
-/// Parameter names that every `query.УстановитьПараметр("<Name>", Value)` of the body binds to
-/// a value table, at least one of them written before `execution`. Empty when the body binds
-/// the parameters of `query` in another way: through `Параметры` or with a name that is not a
-/// string literal.
-fn value_table_parameters(
-    db: &dyn HirDatabase,
-    body: &Body,
-    infer: &BodyInferenceResult,
-    source_map: Option<&BodySourceMap>,
-    query: &Name,
-    execution: ExprId,
-) -> Vec<Name> {
-    let execution_start =
-        source_map.and_then(|map| map.expr_range(execution)).map(|range| range.start());
-    // A binding written only after the call leaves the parameter unset at it. Text order is
-    // not control flow, so a binding before the call is required, not proven to reach it.
-    let precedes_execution = |binding: ExprId| {
-        let binding_start =
-            source_map.and_then(|map| map.expr_range(binding)).map(|range| range.start());
-        matches!((binding_start, execution_start), (Some(b), Some(e)) if b < e)
-    };
-    let mut bindings: Vec<(Name, bool, bool)> = Vec::new();
-    for (binding_id, expr) in body.exprs_iter() {
-        if let Expr::Field { base, field } = expr {
-            if is_path_named(body, *base, query) && is_any_of(field, &["Параметры", "Parameters"])
-            {
-                return Vec::new();
-            }
-            continue;
-        }
-        let Some((receiver, method, args)) = as_method_call(body, expr) else {
-            continue;
-        };
-        if !is_path_named(body, receiver, query)
-            || !is_any_of(method, &["УстановитьПараметр", "SetParameter"])
-        {
-            continue;
-        }
-        let Some(&name_arg) = args.first() else {
-            continue;
-        };
-        let Expr::Literal(Literal::String(name)) = body.expr_idx(name_arg) else {
-            return Vec::new();
-        };
-        let Some(&value_arg) = args.get(1) else {
-            continue;
-        };
-        let is_value_table = infer
-            .expr_types
-            .get(&ExprId::from_idx(value_arg))
-            .is_some_and(|&ty| is_value_table_arm_id(db, ty));
-        let precedes = precedes_execution(binding_id);
-        match bindings
-            .iter_mut()
-            .find(|(bound, _, _)| stdx::case::eq_ignore_case(bound.as_str(), name))
-        {
-            Some((_, all_value_tables, any_precedes)) => {
-                *all_value_tables &= is_value_table;
-                *any_precedes |= precedes;
-            }
-            None => bindings.push((Name::from(name.as_str()), is_value_table, precedes)),
-        }
-    }
-    bindings
-        .into_iter()
-        .filter(|(_, all_value_tables, any_precedes)| *all_value_tables && *any_precedes)
-        .map(|(name, _, _)| name)
-        .collect()
-}
-
-/// Byte ranges in `query_text` for a single `SDBL_LIKE_EXPR`:
-/// - `diag_range`: full tight `SDBL_LIKE_EXPR` span reported by `SdblDiagnostic::LikeUsage`;
-/// - `like_kw_range`: the `ПОДОБНО`/`LIKE` keyword token;
-/// - `pattern_range`: tight span of the pattern operand.
+/// How a tracked byte span inside a query string literal matches a `СтрЗаменить` search needle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SdblLikeSpan {
-    pub diag_range: (u32, u32),
-    pub like_kw_range: (u32, u32),
-    pub pattern_range: (u32, u32),
+pub enum SpanMatchKind {
+    /// Any non-empty replacement overlapping `match_range` (e.g. `SDBL_LIKE_EXPR` keyword..pattern).
+    Overlap,
+    /// A replacement matching a whole dot-separated segment (or contiguous run of segments)
+    /// inside `match_range` (e.g. `SDBL_TABLE_REF` for `QueryToMissingMetadata`).
+    WholeSegment,
+}
+
+/// A tracked byte span inside a query string literal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrackedQuerySpan {
+    /// Diagnostic key range used by callers to look up the span in [`QueryLiteralFlowFacts`].
+    pub key_range: (u32, u32),
+    /// Byte range inside `query_text` checked against `СтрЗаменить` / `СтрШаблон`.
+    pub match_range: (u32, u32),
+    /// Matching rule for `СтрЗаменить` needles.
+    pub match_kind: SpanMatchKind,
 }
 
 /// Flow-sensitive facts about a string literal holding an SDBL query in a single body
 /// (method, module code, or spliced extension body).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct QueryLiteralFlowFacts {
-    /// Sorted `diag_range` spans of `SDBL_LIKE_EXPR` nodes in this literal that reach a `Запрос` /
-    /// `Query` constructor or `<q>.Текст` / `<q>.Text` assignment.
-    pub attested_like_ranges: Box<[(u32, u32)]>,
-    /// Sorted `diag_range` spans of `SDBL_LIKE_EXPR` nodes in this literal whose `ПОДОБНО`/`LIKE`
-    /// keyword or pattern operand flows through at least one `СтрЗаменить` or `СтрШаблон`
-    /// substitution within this body with no unmodified copy escaping on any reachable path.
-    pub rewritten_like_ranges: Box<[(u32, u32)]>,
+    /// Whether the literal is rewritten in-place from its holder before the original text is
+    /// executed or escapes (`СтрЗаменить`, `СтрШаблон`, non-empty concatenation, or a helper call
+    /// reading the holder back into the same holder).
+    pub rewritten_anywhere: bool,
+    /// Sorted `key_range` spans in this literal that reach a `Запрос` / `Query` constructor or
+    /// `<q>.Текст` / `<q>.Text` assignment.
+    pub attested_ranges: Box<[(u32, u32)]>,
+    /// Sorted `key_range` spans in this literal whose `match_range` flows through at least one
+    /// matching `СтрЗаменить` or `СтрШаблон` substitution within this body with no unmodified
+    /// copy escaping on any reachable path.
+    pub rewritten_ranges: Box<[(u32, u32)]>,
 }
 
 impl QueryLiteralFlowFacts {
-    pub fn is_like_range_attested(&self, start: u32, end: u32) -> bool {
-        self.attested_like_ranges.binary_search(&(start, end)).is_ok()
+    pub fn is_range_attested(&self, start: u32, end: u32) -> bool {
+        self.attested_ranges.binary_search(&(start, end)).is_ok()
     }
 
-    pub fn is_like_range_rewritten(&self, start: u32, end: u32) -> bool {
-        self.rewritten_like_ranges.binary_search(&(start, end)).is_ok()
+    pub fn is_range_rewritten(&self, start: u32, end: u32) -> bool {
+        self.rewritten_ranges.binary_search(&(start, end)).is_ok()
     }
 }
 
 #[derive(Debug, Clone, Copy)]
-struct TrackedLikeItem {
+struct TrackedSpanItem {
     lit_idx: usize,
-    span: SdblLikeSpan,
+    span: TrackedQuerySpan,
 }
 
 const QUERY_FLOW_WORK_BUDGET: usize = 1_000_000;
-const MAX_CONST_STR_BYTES: usize = 16_384;
+pub(crate) const MAX_CONST_STR_BYTES: usize = 16_384;
 const MAX_SCAN_BYTES: usize = 16 * 1024 * 1024;
 
 /// Computes [`QueryLiteralFlowFacts`] for all `literals` of `flow` in one forward CFG fixpoint
@@ -402,6 +93,9 @@ const MAX_SCAN_BYTES: usize = 16 * 1024 * 1024;
 /// Writes to containers, arbitrary object fields, or shared `Query` aliases conservatively escape.
 ///
 /// Known deliberate boundaries (`shortcut:`):
+/// - shortcut: container elements (`Тексты[0]`) and arbitrary object fields (`Д.Шаблон`,
+///   `Д.Запрос`) conservatively escape; upgrade when `hir-ty` adds sound local container/field
+///   alias analysis.
 /// - shortcut: no path-sensitive boolean correlation (`guarded_vars`/`bool_equivs`), upgrade only
 ///   if real 1C codebases routinely route ADO SQL and SDBL through shared flag-correlated locals.
 /// - shortcut: `СтрЗаменить`/`СтрШаблон` touching a LIKE span is treated as an effective rewrite
@@ -417,7 +111,7 @@ pub fn query_literal_flow_facts(
     infer: &InferOwnerResult,
     is_method: bool,
     referenced_module_vars: &FxHashSet<String>,
-    literals: &[(ExprId, &str, &[SdblLikeSpan])],
+    literals: &[(ExprId, &str, &[TrackedQuerySpan])],
 ) -> Option<FxHashMap<ExprId, QueryLiteralFlowFacts>> {
     if literals.is_empty() {
         return Some(FxHashMap::default());
@@ -426,22 +120,16 @@ pub fn query_literal_flow_facts(
     let body = flow.body();
     let cfg = flow.cfg(db);
 
-    let mut tracked_items: Vec<TrackedLikeItem> = Vec::new();
-    let mut lit_item_ranges: FxHashMap<ExprId, std::ops::Range<usize>> = FxHashMap::default();
+    let mut tracked_items: Vec<TrackedSpanItem> = Vec::new();
+    let mut lit_meta: FxHashMap<ExprId, (usize, std::ops::Range<usize>)> = FxHashMap::default();
     let mut lit_query_texts: Vec<&str> = Vec::with_capacity(literals.len());
     for (lit_idx, &(expr_id, query_text, spans)) in literals.iter().enumerate() {
         lit_query_texts.push(query_text);
-        if spans.is_empty() {
-            continue;
-        }
         let start = tracked_items.len();
         for &span in spans {
-            tracked_items.push(TrackedLikeItem { lit_idx, span });
+            tracked_items.push(TrackedSpanItem { lit_idx, span });
         }
-        lit_item_ranges.insert(expr_id, start..tracked_items.len());
-    }
-    if tracked_items.is_empty() {
-        return Some(FxHashMap::default());
+        lit_meta.insert(expr_id, (lit_idx, start..tracked_items.len()));
     }
 
     let torn_methods = infer.text_flow().torn_methods(db);
@@ -660,6 +348,8 @@ pub fn query_literal_flow_facts(
     let mut attested = BitSet::default();
     let mut compiled_any = BitSet::default();
     let mut all_rewritten = vec![true; tracked_items.len()];
+    let mut self_rewritten_any = BitSet::default();
+    let mut unrewritten_escaped_any = BitSet::default();
 
     for compilation in &compilations {
         let label_flow =
@@ -714,7 +404,7 @@ pub fn query_literal_flow_facts(
             builtin_calls: &builtin_calls,
             arg_rebinding: &arg_rebinding,
             for_each_vars: &for_each_vars,
-            lit_item_ranges: &lit_item_ranges,
+            lit_meta: &lit_meta,
             tracked_items: &tracked_items,
             lit_query_texts: &lit_query_texts,
             dead_after_assign_stmts: &dead_after_assign_stmts,
@@ -815,6 +505,7 @@ pub fn query_literal_flow_facts(
                     for (var, val) in &state.query_texts {
                         if !ctx.query_text_read_vars.contains(var) {
                             obs.escape_origin(val);
+                            obs.escape_whole_origin(val);
                         }
                     }
                 }
@@ -829,6 +520,8 @@ pub fn query_literal_flow_facts(
             return None;
         }
         attested.union_in_place(&obs.attested);
+        self_rewritten_any.union_in_place(&obs.self_rewritten_lits);
+        unrewritten_escaped_any.union_in_place(&obs.unrewritten_escaped_lits);
         for (item_idx, item) in tracked_items.iter().enumerate() {
             let excluded = lit_enclosing[item.lit_idx]
                 .is_some_and(|stmt| compilation.excluded.contains(&stmt));
@@ -841,363 +534,32 @@ pub fn query_literal_flow_facts(
     }
 
     let mut facts = FxHashMap::default();
-    for (&expr_id, range) in &lit_item_ranges {
+    for (&expr_id, &(lit_idx, ref range)) in &lit_meta {
         let mut attested_vec: Vec<(u32, u32)> = range
             .clone()
             .filter(|&item_idx| attested.contains(item_idx))
-            .map(|item_idx| tracked_items[item_idx].span.diag_range)
+            .map(|item_idx| tracked_items[item_idx].span.key_range)
             .collect();
         attested_vec.sort_unstable();
         attested_vec.dedup();
         let mut rewritten_vec: Vec<(u32, u32)> = range
             .clone()
             .filter(|&item_idx| compiled_any.contains(item_idx) && all_rewritten[item_idx])
-            .map(|item_idx| tracked_items[item_idx].span.diag_range)
+            .map(|item_idx| tracked_items[item_idx].span.key_range)
             .collect();
         rewritten_vec.sort_unstable();
         rewritten_vec.dedup();
         facts.insert(
             expr_id,
             QueryLiteralFlowFacts {
-                attested_like_ranges: attested_vec.into_boxed_slice(),
-                rewritten_like_ranges: rewritten_vec.into_boxed_slice(),
+                rewritten_anywhere: self_rewritten_any.contains(lit_idx)
+                    && !unrewritten_escaped_any.contains(lit_idx),
+                attested_ranges: attested_vec.into_boxed_slice(),
+                rewritten_ranges: rewritten_vec.into_boxed_slice(),
             },
         );
     }
     Some(facts)
-}
-
-/// Sparse sorted bitset of tracked LIKE item indices so singletons stay O(1).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct BitSet(Vec<(u32, u64)>);
-
-impl BitSet {
-    fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    fn word_len(&self) -> usize {
-        self.0.len()
-    }
-
-    fn insert(&mut self, idx: usize) {
-        let word = (idx / 64) as u32;
-        let bit = 1u64 << (idx % 64);
-        match self.0.binary_search_by_key(&word, |&(w, _)| w) {
-            Ok(pos) => self.0[pos].1 |= bit,
-            Err(pos) => self.0.insert(pos, (word, bit)),
-        }
-    }
-
-    fn contains(&self, idx: usize) -> bool {
-        let word = (idx / 64) as u32;
-        let bit = 1u64 << (idx % 64);
-        self.0.binary_search_by_key(&word, |&(w, _)| w).is_ok_and(|pos| (self.0[pos].1 & bit) != 0)
-    }
-
-    fn union_in_place(&mut self, other: &Self) {
-        if other.0.is_empty() {
-            return;
-        }
-        if self.0.is_empty() {
-            self.0.extend_from_slice(&other.0);
-            return;
-        }
-        if other.0.len() == 1 {
-            let (word, bits) = other.0[0];
-            match self.0.binary_search_by_key(&word, |&(w, _)| w) {
-                Ok(pos) => self.0[pos].1 |= bits,
-                Err(pos) => self.0.insert(pos, (word, bits)),
-            }
-            return;
-        }
-        let mut merged = Vec::with_capacity(self.0.len() + other.0.len());
-        let (mut i, mut j) = (0, 0);
-        while i < self.0.len() && j < other.0.len() {
-            let (wa, ba) = self.0[i];
-            let (wb, bb) = other.0[j];
-            if wa < wb {
-                merged.push((wa, ba));
-                i += 1;
-            } else if wb < wa {
-                merged.push((wb, bb));
-                j += 1;
-            } else {
-                merged.push((wa, ba | bb));
-                i += 1;
-                j += 1;
-            }
-        }
-        merged.extend_from_slice(&self.0[i..]);
-        merged.extend_from_slice(&other.0[j..]);
-        self.0 = merged;
-    }
-
-    fn iter(&self) -> impl Iterator<Item = usize> + '_ {
-        self.0.iter().flat_map(|&(word, mut bits)| {
-            std::iter::from_fn(move || {
-                if bits == 0 {
-                    return None;
-                }
-                let tz = bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                Some((word as usize) * 64 + tz)
-            })
-        })
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct LitOrigin {
-    lits: BitSet,
-    templated: BitSet,
-    const_str: Option<Arc<str>>,
-    must_string: bool,
-}
-
-impl LitOrigin {
-    fn const_only(text: &str) -> Self {
-        let const_str = (text.len() <= MAX_CONST_STR_BYTES).then(|| Arc::from(text));
-        Self { lits: BitSet::default(), templated: BitSet::default(), const_str, must_string: true }
-    }
-
-    fn has_origin_facts(&self) -> bool {
-        !self.lits.is_empty()
-    }
-
-    fn has_facts(&self) -> bool {
-        self.has_origin_facts() || self.const_str.is_some()
-    }
-
-    fn work_weight(&self) -> usize {
-        1usize
-            .saturating_add(self.lits.word_len())
-            .saturating_add(self.templated.word_len())
-            .saturating_add(usize::from(self.const_str.is_some()))
-    }
-
-    fn union_in_place(&mut self, other: &Self) {
-        self.lits.union_in_place(&other.lits);
-        self.templated.union_in_place(&other.templated);
-        if self.const_str != other.const_str {
-            self.const_str = None;
-        }
-        self.must_string &= other.must_string;
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EvalUse {
-    ReadValue,
-    AliasQuery,
-    Discard,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct AbsVal {
-    text: LitOrigin,
-    query_text: LitOrigin,
-    is_query: bool,
-    is_fresh_query: bool,
-}
-
-impl AbsVal {
-    fn from_text(text: LitOrigin) -> Self {
-        Self { text, query_text: LitOrigin::default(), is_query: false, is_fresh_query: false }
-    }
-
-    fn from_fresh_query(query_text: LitOrigin) -> Self {
-        Self { text: LitOrigin::default(), query_text, is_query: true, is_fresh_query: true }
-    }
-
-    fn union_in_place(&mut self, other: &Self) {
-        self.text.union_in_place(&other.text);
-        self.query_text.union_in_place(&other.query_text);
-        self.is_query &= other.is_query;
-        self.is_fresh_query &= other.is_fresh_query;
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct OriginState {
-    vars: FxHashMap<String, LitOrigin>,
-    query_texts: FxHashMap<String, LitOrigin>,
-    must_queries: FxHashSet<String>,
-    unshared_queries: FxHashSet<String>,
-    possibly_rebound: FxHashSet<String>,
-    assigned_non_query: FxHashSet<String>,
-    module_vars_rebound: bool,
-}
-
-impl OriginState {
-    fn set_var(&mut self, var: String, val: LitOrigin) {
-        if !val.has_facts() {
-            self.vars.remove(&var);
-        } else {
-            self.vars.insert(var, val);
-        }
-    }
-
-    fn set_query_text(&mut self, var: String, val: LitOrigin) {
-        if !val.has_facts() {
-            self.query_texts.remove(&var);
-        } else {
-            self.query_texts.insert(var, val);
-        }
-    }
-
-    fn kill_var(&mut self, var: &str) {
-        self.vars.remove(var);
-        self.query_texts.remove(var);
-        self.must_queries.remove(var);
-        self.unshared_queries.remove(var);
-        self.possibly_rebound.remove(var);
-        self.assigned_non_query.remove(var);
-    }
-
-    fn read_var(&self, var: &str) -> AbsVal {
-        AbsVal {
-            text: self.vars.get(var).cloned().unwrap_or_default(),
-            query_text: self.query_texts.get(var).cloned().unwrap_or_default(),
-            is_query: self.must_queries.contains(var),
-            is_fresh_query: false,
-        }
-    }
-
-    fn join_in_place(&mut self, other: &Self) {
-        join_origin_map(&mut self.vars, &other.vars);
-        join_origin_map(&mut self.query_texts, &other.query_texts);
-        self.must_queries.retain(|v| other.must_queries.contains(v));
-        self.unshared_queries.retain(|v| other.unshared_queries.contains(v));
-        self.possibly_rebound.extend(other.possibly_rebound.iter().cloned());
-        self.assigned_non_query.extend(other.assigned_non_query.iter().cloned());
-        self.module_vars_rebound |= other.module_vars_rebound;
-    }
-
-    fn work_weight(&self) -> usize {
-        let vars_w = self.vars.values().fold(0usize, |acc, v| acc.saturating_add(v.work_weight()));
-        let qt_w =
-            self.query_texts.values().fold(0usize, |acc, v| acc.saturating_add(v.work_weight()));
-        vars_w
-            .saturating_add(qt_w)
-            .saturating_add(self.must_queries.len())
-            .saturating_add(self.unshared_queries.len())
-            .saturating_add(self.possibly_rebound.len())
-            .saturating_add(self.assigned_non_query.len())
-            .max(1)
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-enum Reach {
-    #[default]
-    Unreached,
-    Reached(Box<OriginState>),
-}
-
-impl Reach {
-    fn reached(state: OriginState) -> Self {
-        Self::Reached(Box::new(state))
-    }
-
-    fn join_in_place(&mut self, other: &Self) {
-        match (self, other) {
-            (_, Self::Unreached) => {}
-            (slot @ Self::Unreached, Self::Reached(o)) => *slot = Self::Reached(o.clone()),
-            (Self::Reached(s), Self::Reached(o)) => s.join_in_place(o),
-        }
-    }
-
-    fn work_weight(&self) -> usize {
-        match self {
-            Self::Unreached => 1,
-            Self::Reached(state) => state.work_weight(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct FlowState {
-    normal: Reach,
-    exceptional: Reach,
-    skipped: Reach,
-    const_branch: Option<bool>,
-}
-
-impl FlowState {
-    fn unreached() -> Self {
-        Self::default()
-    }
-
-    fn entering(state: Reach) -> Self {
-        Self {
-            normal: state,
-            exceptional: Reach::Unreached,
-            skipped: Reach::Unreached,
-            const_branch: None,
-        }
-    }
-}
-
-impl Lattice for FlowState {
-    fn join(&self, other: &Self) -> Self {
-        let mut result = self.clone();
-        result.join_in_place(other);
-        result
-    }
-
-    fn join_in_place(&mut self, other: &Self) {
-        self.normal.join_in_place(&other.normal);
-        self.exceptional.join_in_place(&other.exceptional);
-        self.skipped.join_in_place(&other.skipped);
-        if self.const_branch != other.const_branch {
-            self.const_branch = None;
-        }
-    }
-
-    fn work_weight(&self) -> usize {
-        self.normal
-            .work_weight()
-            .saturating_add(self.exceptional.work_weight())
-            .saturating_add(self.skipped.work_weight())
-    }
-}
-
-#[derive(Default)]
-struct FlowObservations {
-    evaluated: BitSet,
-    attested: BitSet,
-    substituted: BitSet,
-    escaped: BitSet,
-}
-
-impl FlowObservations {
-    fn mark_evaluated(&mut self, range: std::ops::Range<usize>) {
-        for idx in range {
-            self.evaluated.insert(idx);
-        }
-    }
-
-    fn mark_attested(&mut self, set: &BitSet) {
-        self.attested.union_in_place(set);
-    }
-
-    fn mark_substituted_one(&mut self, idx: usize) {
-        self.substituted.insert(idx);
-    }
-
-    fn escape(&mut self, set: &BitSet) {
-        self.escaped.union_in_place(set);
-    }
-
-    fn escape_origin(&mut self, origin: &LitOrigin) {
-        self.escaped.union_in_place(&origin.lits);
-    }
-
-    fn escape_val(&mut self, val: &AbsVal) {
-        self.escape_origin(&val.text);
-        self.escape_origin(&val.query_text);
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -1207,8 +569,8 @@ struct QueryFlowCtx<'a> {
     builtin_calls: &'a FxHashSet<ExprId>,
     arg_rebinding: &'a FxHashMap<ExprId, Rebinding>,
     for_each_vars: &'a FxHashSet<BindingId>,
-    lit_item_ranges: &'a FxHashMap<ExprId, std::ops::Range<usize>>,
-    tracked_items: &'a [TrackedLikeItem],
+    lit_meta: &'a FxHashMap<ExprId, (usize, std::ops::Range<usize>)>,
+    tracked_items: &'a [TrackedSpanItem],
     lit_query_texts: &'a [&'a str],
     dead_after_assign_stmts: &'a FxHashSet<StmtId>,
     escaping_module_vars: &'a FxHashSet<String>,
@@ -1412,27 +774,113 @@ impl QueryFlowCtx<'_> {
         for (var, val) in &state.vars {
             if vars.contains(var) {
                 obs.escape_origin(val);
+                obs.escape_whole_origin(val);
             }
         }
         for (var, val) in &state.query_texts {
             if vars.contains(var) {
                 obs.escape_origin(val);
+                obs.escape_whole_origin(val);
             }
+        }
+    }
+
+    fn pre_assign_lits(
+        &self,
+        target: ExprIdx,
+        state: &OriginState,
+        body: &Body,
+    ) -> (BitSet, Option<OwnedAssignTarget>) {
+        let (held, assign_target) = match body.expr_idx(target) {
+            Expr::Path(name) => {
+                let var = fold_lower_per_char(name.as_str());
+                (state.vars.get(&var), Some(OwnedAssignTarget::Var(var)))
+            }
+            Expr::Field { base, field }
+                if is_any_of(field, &["Текст", "Text"])
+                    && self.is_query_receiver(*base, state, body) =>
+            {
+                if let Expr::Path(q_name) = body.expr_idx(*base) {
+                    let q_var = fold_lower_per_char(q_name.as_str());
+                    if self.is_unshared_query(&q_var, state) {
+                        (state.query_texts.get(&q_var), Some(OwnedAssignTarget::QueryText(q_var)))
+                    } else {
+                        (None, None)
+                    }
+                } else {
+                    (None, None)
+                }
+            }
+            _ => (None, None),
+        };
+        let Some(origin) = held else {
+            return (BitSet::default(), None);
+        };
+        let mut out = BitSet::default();
+        for lit_idx in origin.whole_lits.iter() {
+            if !state.escaped_lits.contains(lit_idx) {
+                out.insert(lit_idx);
+            }
+        }
+        if out.is_empty() {
+            (out, None)
+        } else {
+            (out, assign_target)
         }
     }
 
     fn invalidate_module_vars_on_call(
         &self,
         state: &mut OriginState,
-        obs: Option<&mut FlowObservations>,
+        byref_target: Option<AssignTarget<'_>>,
+        mut obs: Option<&mut FlowObservations>,
     ) {
-        self.escape_vars(state, self.exit_escaping_vars, obs);
-        state
-            .vars
-            .retain(|v, _| self.local_only_vars.contains(v) && !self.byref_params.contains(v));
-        state
-            .query_texts
-            .retain(|v, _| self.local_only_vars.contains(v) && !self.byref_params.contains(v));
+        for (var, val) in &state.vars {
+            if self.exit_escaping_vars.contains(var) {
+                let skip_whole = byref_target == Some(AssignTarget::Var(var.as_str()));
+                if !skip_whole {
+                    state.escaped_lits.union_in_place(&val.whole_lits);
+                }
+                if let Some(obs) = obs.as_deref_mut() {
+                    obs.escape_origin(val);
+                    if !skip_whole {
+                        obs.escape_whole_origin(val);
+                    }
+                }
+            }
+        }
+        for (var, val) in &state.query_texts {
+            if self.exit_escaping_vars.contains(var) {
+                let skip_whole = byref_target == Some(AssignTarget::QueryText(var.as_str()));
+                if !skip_whole {
+                    state.escaped_lits.union_in_place(&val.whole_lits);
+                }
+                if let Some(obs) = obs.as_deref_mut() {
+                    obs.escape_origin(val);
+                    if !skip_whole {
+                        obs.escape_whole_origin(val);
+                    }
+                }
+            }
+        }
+        state.vars.retain(|v, val| {
+            if self.local_only_vars.contains(v) && !self.byref_params.contains(v) {
+                true
+            } else if byref_target == Some(AssignTarget::Var(v.as_str())) {
+                val.strip_for_invalidation()
+            } else {
+                false
+            }
+        });
+        state.query_texts.retain(|v, val| {
+            if self.local_only_vars.contains(v) && !self.byref_params.contains(v) {
+                true
+            } else if byref_target == Some(AssignTarget::QueryText(v.as_str())) {
+                val.strip_for_invalidation()
+            } else {
+                false
+            }
+        });
         state
             .must_queries
             .retain(|v| self.local_only_vars.contains(v) && !self.byref_params.contains(v));
@@ -1446,12 +894,20 @@ impl QueryFlowCtx<'_> {
     }
 
     fn escape_all_scope_vars(&self, state: &mut OriginState, obs: Option<&mut FlowObservations>) {
+        for val in state.vars.values() {
+            state.escaped_lits.union_in_place(&val.whole_lits);
+        }
+        for val in state.query_texts.values() {
+            state.escaped_lits.union_in_place(&val.whole_lits);
+        }
         if let Some(obs) = obs {
             for val in state.vars.values() {
                 obs.escape_origin(val);
+                obs.escape_whole_origin(val);
             }
             for val in state.query_texts.values() {
                 obs.escape_origin(val);
+                obs.escape_whole_origin(val);
             }
         }
         state.vars.clear();
@@ -1473,8 +929,10 @@ impl QueryFlowCtx<'_> {
         obs: Option<&mut FlowObservations>,
     ) {
         if let Some(existing) = state.query_texts.remove(var) {
+            state.escaped_lits.union_in_place(&existing.whole_lits);
             if let Some(obs) = obs {
                 obs.escape_origin(&existing);
+                obs.escape_whole_origin(&existing);
             }
         }
         state.unshared_queries.remove(var);
@@ -1513,6 +971,16 @@ impl QueryFlowCtx<'_> {
             }
             SelfWriteTarget::AnyDynamic => {
                 self.escape_vars(state, self.escaping_module_vars, obs);
+                for (var, val) in &state.vars {
+                    if self.escaping_module_vars.contains(var) {
+                        state.escaped_lits.union_in_place(&val.whole_lits);
+                    }
+                }
+                for (var, val) in &state.query_texts {
+                    if self.escaping_module_vars.contains(var) {
+                        state.escaped_lits.union_in_place(&val.whole_lits);
+                    }
+                }
                 state.vars.retain(|v, _| self.local_only_vars.contains(v));
                 state.query_texts.retain(|v, _| self.local_only_vars.contains(v));
                 state.must_queries.retain(|v| self.local_only_vars.contains(v));
@@ -1526,12 +994,62 @@ impl QueryFlowCtx<'_> {
         expr: ExprIdx,
         state: &mut OriginState,
         body: &Body,
+        assign_ctx: AssignRewriteCtx<'_>,
         mut obs: Option<&mut FlowObservations>,
-    ) {
-        let val = self.eval_expr(expr, state, body, EvalUse::AliasQuery, obs.as_deref_mut());
+    ) -> AbsVal {
+        let val = self.eval_expr(
+            expr,
+            state,
+            body,
+            EvalUse::AliasQuery,
+            assign_ctx.without_flow(),
+            obs.as_deref_mut(),
+        );
+        state.escaped_lits.union_in_place(&val.text.whole_lits);
+        state.escaped_lits.union_in_place(&val.query_text.whole_lits);
         if let Some(obs) = obs {
             obs.escape_val(&val);
+            obs.escape_whole_val(&val);
         }
+        val
+    }
+
+    fn escape_call_arg(
+        &self,
+        expr: ExprIdx,
+        state: &mut OriginState,
+        body: &Body,
+        assign_ctx: AssignRewriteCtx<'_>,
+        allow_flow_rewrite: bool,
+        mut obs: Option<&mut FlowObservations>,
+    ) -> AbsVal {
+        let eval_ctx = if allow_flow_rewrite { assign_ctx } else { assign_ctx.without_flow() };
+        let val =
+            self.eval_expr(expr, state, body, EvalUse::AliasQuery, eval_ctx, obs.as_deref_mut());
+        let skip = allow_flow_rewrite.then_some(assign_ctx.flow_lits).flatten();
+        state.escaped_lits.union_in_place(&val.query_text.whole_lits);
+        for lit_idx in val.text.whole_lits.iter() {
+            let pure_target_read = skip.is_some_and(|s| s.contains(lit_idx))
+                && !val.non_target_whole_lits.contains(lit_idx);
+            if !pure_target_read {
+                state.escaped_lits.insert(lit_idx);
+            }
+        }
+        if let Some(obs) = obs {
+            obs.escape_val(&val);
+            obs.escape_whole_origin(&val.query_text);
+            for lit_idx in val.text.whole_lits.iter() {
+                let pure_target_read = skip.is_some_and(|s| s.contains(lit_idx))
+                    && !val.non_target_whole_lits.contains(lit_idx);
+                if !pure_target_read
+                    && (!val.text.rewritten_branch_lits.contains(lit_idx)
+                        || val.non_target_whole_lits.contains(lit_idx))
+                {
+                    obs.unrewritten_escaped_lits.insert(lit_idx);
+                }
+            }
+        }
+        val
     }
 
     fn step_root_expr(
@@ -1544,10 +1062,20 @@ impl QueryFlowCtx<'_> {
     ) {
         let expr = ExprIdx::from_raw(expr_id.into_raw());
         let use_kind = if escape_result { EvalUse::AliasQuery } else { EvalUse::Discard };
-        let val = self.eval_expr(expr, state, body, use_kind, obs.as_deref_mut());
+        let val = self.eval_expr(
+            expr,
+            state,
+            body,
+            use_kind,
+            AssignRewriteCtx::default(),
+            obs.as_deref_mut(),
+        );
         if escape_result {
+            state.escaped_lits.union_in_place(&val.text.whole_lits);
+            state.escaped_lits.union_in_place(&val.query_text.whole_lits);
             if let Some(obs) = obs {
                 obs.escape_val(&val);
+                obs.escape_whole_val(&val);
             }
         }
     }
@@ -1563,8 +1091,34 @@ impl QueryFlowCtx<'_> {
         let stmt_idx = StmtIdx::from_raw(stmt_raw);
         match body.stmt_idx(stmt_idx) {
             Stmt::Assign { target, value } => {
-                let rhs =
-                    self.eval_expr(*value, state, body, EvalUse::AliasQuery, obs.as_deref_mut());
+                let (pre_lits, owned_target) = self.pre_assign_lits(*target, state, body);
+                let assign_target = owned_target.as_ref().map(OwnedAssignTarget::as_ref);
+                let byref_target = assign_target.filter(|t| self.byref_params.contains(t.var()));
+                let assign_ctx = AssignRewriteCtx {
+                    target: assign_target,
+                    flow_lits: (!pre_lits.is_empty()).then_some(&pre_lits),
+                    byref_target,
+                };
+                let mut rhs = self.eval_expr(
+                    *value,
+                    state,
+                    body,
+                    EvalUse::AliasQuery,
+                    assign_ctx,
+                    obs.as_deref_mut(),
+                );
+                if !pre_lits.is_empty() && !rhs.text.modified_lits.is_empty() {
+                    let mut just_self_rewritten = BitSet::default();
+                    for lit_idx in pre_lits.iter() {
+                        if rhs.text.modified_lits.contains(lit_idx) {
+                            just_self_rewritten.insert(lit_idx);
+                        }
+                    }
+                    rhs.text.rewritten_branch_lits.union_in_place(&just_self_rewritten);
+                    if let Some(obs) = obs.as_deref_mut() {
+                        obs.mark_self_rewritten(&just_self_rewritten);
+                    }
+                }
                 if let Some(exc) = exceptional.as_deref_mut() {
                     exc.join_in_place(&Reach::reached(state.clone()));
                 }
@@ -1591,8 +1145,10 @@ impl QueryFlowCtx<'_> {
                             state.kill_var(&dst_var);
                             if src_has_query {
                                 self.share_query_var(&src_var, state, obs.as_deref_mut());
-                                if let Some(obs) = obs {
+                                state.escaped_lits.union_in_place(&rhs.query_text.whole_lits);
+                                if let Some(obs) = obs.as_deref_mut() {
                                     obs.escape_origin(&rhs.query_text);
+                                    obs.escape_whole_origin(&rhs.query_text);
                                 }
                             }
                             if keep_dst {
@@ -1615,8 +1171,12 @@ impl QueryFlowCtx<'_> {
                                 state.must_queries.insert(dst_var.clone());
                                 state.unshared_queries.insert(dst_var.clone());
                                 state.set_query_text(dst_var, rhs.query_text);
-                            } else if let Some(obs) = obs {
-                                obs.escape_origin(&rhs.query_text);
+                            } else {
+                                state.escaped_lits.union_in_place(&rhs.query_text.whole_lits);
+                                if let Some(obs) = obs {
+                                    obs.escape_origin(&rhs.query_text);
+                                    obs.escape_whole_origin(&rhs.query_text);
+                                }
                             }
                         } else {
                             if keep_dst {
@@ -1629,27 +1189,42 @@ impl QueryFlowCtx<'_> {
                             } else if !rhs_is_query && self.query_typed_vars.contains(&dst_var) {
                                 state.assigned_non_query.insert(dst_var);
                             }
-                            if !rhs.query_text.lits.is_empty() {
+                            if !rhs.query_text.spans.is_empty()
+                                || !rhs.query_text.whole_lits.is_empty()
+                            {
+                                state.escaped_lits.union_in_place(&rhs.query_text.whole_lits);
                                 if let Some(obs) = obs {
                                     obs.escape_origin(&rhs.query_text);
+                                    obs.escape_whole_origin(&rhs.query_text);
                                 }
                             }
                         }
                     }
                     Expr::Field { base, field } => {
+                        if let Some(AssignTarget::QueryText(q_var)) = byref_target {
+                            if !self.is_unshared_query(q_var, state) {
+                                state.query_texts.remove(q_var);
+                            }
+                        }
                         let is_query = is_any_of(field, &["Текст", "Text"])
                             && self.is_query_receiver(*base, state, body);
                         if is_query {
                             if let Some(obs) = obs.as_deref_mut() {
-                                obs.mark_attested(&rhs.text.lits);
+                                obs.mark_attested(&rhs.text.spans);
                             }
                             if let Expr::Path(q_name) = body.expr_idx(*base) {
                                 let q_var = fold_lower_per_char(q_name.as_str());
                                 if self.is_unshared_query(&q_var, state) {
                                     state.set_query_text(q_var, rhs.text);
-                                    if !rhs.query_text.lits.is_empty() {
+                                    if !rhs.query_text.spans.is_empty()
+                                        || !rhs.query_text.whole_lits.is_empty()
+                                    {
+                                        state
+                                            .escaped_lits
+                                            .union_in_place(&rhs.query_text.whole_lits);
                                         if let Some(obs) = obs {
                                             obs.escape_origin(&rhs.query_text);
+                                            obs.escape_whole_origin(&rhs.query_text);
                                         }
                                     }
                                     return;
@@ -1669,7 +1244,10 @@ impl QueryFlowCtx<'_> {
                         }
                         if let Some(obs) = obs {
                             obs.escape_val(&rhs);
+                            obs.escape_whole_val(&rhs);
                         }
+                        state.escaped_lits.union_in_place(&rhs.query_text.whole_lits);
+                        state.escaped_lits.union_in_place(&rhs.text.whole_lits);
                     }
                     _ => {
                         self.escape_untracked_target(*target, state, body, obs.as_deref_mut());
@@ -1685,34 +1263,56 @@ impl QueryFlowCtx<'_> {
                         }
                         if let Some(obs) = obs {
                             obs.escape_val(&rhs);
+                            obs.escape_whole_val(&rhs);
                         }
+                        state.escaped_lits.union_in_place(&rhs.query_text.whole_lits);
+                        state.escaped_lits.union_in_place(&rhs.text.whole_lits);
                     }
                 }
             }
             Stmt::Expr(expr) => {
-                let _ = self.eval_expr(*expr, state, body, EvalUse::Discard, obs);
+                let _ = self.eval_expr(
+                    *expr,
+                    state,
+                    body,
+                    EvalUse::Discard,
+                    AssignRewriteCtx::default(),
+                    obs,
+                );
                 if let Some(exc) = exceptional {
                     exc.join_in_place(&Reach::reached(state.clone()));
                 }
             }
             Stmt::Return { value } | Stmt::Raise { value } => {
                 if let Some(expr) = value {
-                    self.escape_expr(*expr, state, body, obs);
+                    let _ = self.escape_expr(*expr, state, body, AssignRewriteCtx::default(), obs);
                 }
                 if let Some(exc) = exceptional {
                     exc.join_in_place(&Reach::reached(state.clone()));
                 }
             }
             Stmt::Execute { expr } => {
-                self.escape_expr(*expr, state, body, obs.as_deref_mut());
+                let _ = self.escape_expr(
+                    *expr,
+                    state,
+                    body,
+                    AssignRewriteCtx::default(),
+                    obs.as_deref_mut(),
+                );
                 self.escape_all_scope_vars(state, obs);
                 if let Some(exc) = exceptional {
                     exc.join_in_place(&Reach::reached(state.clone()));
                 }
             }
             Stmt::AddHandler { event, handler } | Stmt::RemoveHandler { event, handler } => {
-                self.escape_expr(*event, state, body, obs.as_deref_mut());
-                self.escape_expr(*handler, state, body, obs);
+                let _ = self.escape_expr(
+                    *event,
+                    state,
+                    body,
+                    AssignRewriteCtx::default(),
+                    obs.as_deref_mut(),
+                );
+                let _ = self.escape_expr(*handler, state, body, AssignRewriteCtx::default(), obs);
                 if let Some(exc) = exceptional {
                     exc.join_in_place(&Reach::reached(state.clone()));
                 }
@@ -1741,13 +1341,15 @@ impl QueryFlowCtx<'_> {
         match body.expr_idx(target) {
             Expr::Index { base, index } => {
                 self.escape_untracked_target(*base, state, body, obs.as_deref_mut());
-                self.escape_expr(*index, state, body, obs);
+                let _ = self.escape_expr(*index, state, body, AssignRewriteCtx::default(), obs);
             }
             Expr::Field { base, .. } => {
                 self.escape_untracked_target(*base, state, body, obs);
             }
             Expr::Path(_) => {}
-            _ => self.escape_expr(target, state, body, obs),
+            _ => {
+                let _ = self.escape_expr(target, state, body, AssignRewriteCtx::default(), obs);
+            }
         }
     }
 
@@ -1757,12 +1359,14 @@ impl QueryFlowCtx<'_> {
         state: &mut OriginState,
         body: &Body,
         use_kind: EvalUse,
+        assign_ctx: AssignRewriteCtx<'_>,
         mut obs: Option<&mut FlowObservations>,
     ) -> AbsVal {
         let expr_id = ExprId::from_idx(expr);
         if body.is_torn_expression(expr_id) {
             self.escape_all_scope_vars(state, obs.as_deref_mut());
-            if let Some(range) = self.lit_item_ranges.get(&expr_id) {
+            if let Some(&(lit_idx, ref range)) = self.lit_meta.get(&expr_id) {
+                state.escaped_lits.insert(lit_idx);
                 if let Some(obs) = obs {
                     obs.mark_evaluated(range.clone());
                     let mut set = BitSet::default();
@@ -1774,31 +1378,46 @@ impl QueryFlowCtx<'_> {
             }
             return AbsVal::default();
         }
-        if let Some(range) = self.lit_item_ranges.get(&expr_id) {
+        if let Some(&(lit_idx, ref range)) = self.lit_meta.get(&expr_id) {
             if let Some(obs) = obs {
                 obs.mark_evaluated(range.clone());
             }
-            let mut lits = BitSet::default();
+            let mut spans = BitSet::default();
             for item_idx in range.clone() {
-                lits.insert(item_idx);
+                spans.insert(item_idx);
             }
-            let lit_idx = self.tracked_items[range.start].lit_idx;
+            let mut whole_lits = BitSet::default();
+            whole_lits.insert(lit_idx);
             let raw_text = match body.expr_idx(expr) {
                 Expr::Literal(Literal::String(raw)) => raw.as_str(),
                 _ => self.lit_query_texts[lit_idx],
             };
             let const_str = (raw_text.len() <= MAX_CONST_STR_BYTES).then(|| Arc::from(raw_text));
-            return AbsVal::from_text(LitOrigin {
-                lits,
-                templated: BitSet::default(),
-                const_str,
-                must_string: true,
-            });
+            return AbsVal {
+                text: LitOrigin {
+                    spans,
+                    templated: BitSet::default(),
+                    whole_lits: whole_lits.clone(),
+                    modified_lits: BitSet::default(),
+                    rewritten_branch_lits: BitSet::default(),
+                    const_str,
+                    must_string: true,
+                },
+                non_target_whole_lits: whole_lits,
+                ..AbsVal::default()
+            };
         }
 
         match body.expr_idx(expr) {
             Expr::Literal(Literal::String(s)) => AbsVal::from_text(LitOrigin::const_only(s)),
-            Expr::Path(name) => state.read_var(&fold_lower_per_char(name.as_str())),
+            Expr::Path(name) => {
+                let var = fold_lower_per_char(name.as_str());
+                let mut val = state.read_var(&var);
+                if assign_ctx.target != Some(AssignTarget::Var(var.as_str())) {
+                    val.non_target_whole_lits = val.text.whole_lits.clone();
+                }
+                val
+            }
             Expr::Field { base, field } => {
                 if let Expr::Path(p) = body.expr_idx(*base) {
                     if is_any_of(p, &["Символы", "Chars"]) {
@@ -1815,21 +1434,29 @@ impl QueryFlowCtx<'_> {
                 }
                 if is_any_of(field, &["Текст", "Text"]) {
                     if let Expr::Path(q_name) = body.expr_idx(*base) {
-                        if self.is_query_receiver(*base, state, body) {
-                            let q_var = fold_lower_per_char(q_name.as_str());
-                            if self.is_unshared_query(&q_var, state) {
-                                return AbsVal::from_text(
-                                    state.query_texts.get(&q_var).cloned().unwrap_or_default(),
-                                );
+                        let q_var = fold_lower_per_char(q_name.as_str());
+                        let is_target_q =
+                            assign_ctx.target == Some(AssignTarget::QueryText(q_var.as_str()));
+                        let is_query = self.is_query_receiver(*base, state, body);
+                        if is_query || (is_target_q && state.query_texts.contains_key(&q_var)) {
+                            let origin = if self.is_unshared_query(&q_var, state) || is_target_q {
+                                state.query_texts.get(&q_var).cloned().unwrap_or_default()
+                            } else {
+                                self.eval_expr(
+                                    *base,
+                                    state,
+                                    body,
+                                    EvalUse::ReadValue,
+                                    assign_ctx.without_flow(),
+                                    obs.as_deref_mut(),
+                                )
+                                .query_text
+                            };
+                            let mut out = AbsVal::from_text(origin);
+                            if !is_target_q {
+                                out.non_target_whole_lits = out.text.whole_lits.clone();
                             }
-                            let base_val = self.eval_expr(
-                                *base,
-                                state,
-                                body,
-                                EvalUse::ReadValue,
-                                obs.as_deref_mut(),
-                            );
-                            return AbsVal::from_text(base_val.query_text);
+                            return out;
                         }
                     } else {
                         let base_val = self.eval_expr(
@@ -1837,18 +1464,29 @@ impl QueryFlowCtx<'_> {
                             state,
                             body,
                             EvalUse::ReadValue,
+                            assign_ctx.without_flow(),
                             obs.as_deref_mut(),
                         );
                         if self.is_query_receiver(*base, state, body) || base_val.is_query {
-                            return AbsVal::from_text(base_val.query_text);
+                            let mut out = AbsVal::from_text(base_val.query_text);
+                            out.non_target_whole_lits = out.text.whole_lits.clone();
+                            return out;
                         }
                         if let Some(obs) = obs {
                             obs.escape_val(&base_val);
+                            obs.escape_whole_val(&base_val);
                         }
+                        state.escaped_lits.union_in_place(&base_val.text.whole_lits);
+                        state.escaped_lits.union_in_place(&base_val.query_text.whole_lits);
                         return AbsVal::default();
                     }
                 }
-                if self.is_query_receiver(*base, state, body)
+                let is_byref_query_target = matches!(
+                    (assign_ctx.byref_target, body.expr_idx(*base)),
+                    (Some(AssignTarget::QueryText(q)), Expr::Path(p))
+                        if fold_lower_per_char(p.as_str()) == q
+                );
+                if (self.is_query_receiver(*base, state, body) || is_byref_query_target)
                     && is_any_of(
                         field,
                         &[
@@ -1860,7 +1498,14 @@ impl QueryFlowCtx<'_> {
                     )
                 {
                     if !matches!(body.expr_idx(*base), Expr::Path(_)) {
-                        let _ = self.eval_expr(*base, state, body, EvalUse::ReadValue, obs);
+                        let _ = self.eval_expr(
+                            *base,
+                            state,
+                            body,
+                            EvalUse::ReadValue,
+                            assign_ctx.without_flow(),
+                            obs,
+                        );
                     }
                     return AbsVal::default();
                 }
@@ -1874,11 +1519,13 @@ impl QueryFlowCtx<'_> {
                         ) && !self.local_only_vars.contains(norm.as_str())
                             && self.escaping_module_vars.contains(norm.as_str())
                         {
-                            return state.read_var(norm.as_str());
+                            let mut val = state.read_var(norm.as_str());
+                            val.non_target_whole_lits = val.text.whole_lits.clone();
+                            return val;
                         }
                     }
                 }
-                self.escape_expr(*base, state, body, obs);
+                let _ = self.escape_expr(*base, state, body, assign_ctx, obs);
                 AbsVal::default()
             }
             Expr::Index { base, index } => {
@@ -1897,22 +1544,32 @@ impl QueryFlowCtx<'_> {
                                 state,
                                 body,
                                 EvalUse::ReadValue,
+                                assign_ctx.without_flow(),
                                 obs.as_deref_mut(),
                             );
-                            return state.read_var(norm.as_str());
+                            let mut val = state.read_var(norm.as_str());
+                            val.non_target_whole_lits = val.text.whole_lits.clone();
+                            return val;
                         }
                     }
                 }
-                self.escape_expr(*base, state, body, obs.as_deref_mut());
-                self.escape_expr(*index, state, body, obs);
+                let _ = self.escape_expr(*base, state, body, assign_ctx, obs.as_deref_mut());
+                let _ = self.escape_expr(*index, state, body, assign_ctx, obs);
                 AbsVal::default()
             }
             Expr::Ternary { condition, then_expr, else_expr } => {
-                let _ =
-                    self.eval_expr(*condition, state, body, EvalUse::Discard, obs.as_deref_mut());
+                let _ = self.eval_expr(
+                    *condition,
+                    state,
+                    body,
+                    EvalUse::Discard,
+                    assign_ctx.without_flow(),
+                    obs.as_deref_mut(),
+                );
                 let eval_arm =
                     |arm: ExprIdx, st: &mut OriginState, mut obs: Option<&mut FlowObservations>| {
-                        let out = self.eval_expr(arm, st, body, use_kind, obs.as_deref_mut());
+                        let out =
+                            self.eval_expr(arm, st, body, use_kind, assign_ctx, obs.as_deref_mut());
                         if use_kind == EvalUse::AliasQuery {
                             if let Expr::Path(p) = body.expr_idx(arm) {
                                 let v = fold_lower_per_char(p.as_str());
@@ -1943,7 +1600,7 @@ impl QueryFlowCtx<'_> {
                 let mut terms: Vec<ExprIdx> = Vec::new();
                 let mut cur = expr;
                 while let Expr::BinaryOp { lhs, rhs, op: BinaryOp::Add } = body.expr_idx(cur) {
-                    if self.lit_item_ranges.contains_key(&ExprId::from_idx(cur)) {
+                    if self.lit_meta.contains_key(&ExprId::from_idx(cur)) {
                         break;
                     }
                     terms.push(*rhs);
@@ -1952,58 +1609,128 @@ impl QueryFlowCtx<'_> {
                 terms.push(cur);
                 terms.reverse();
 
-                let mut acc =
-                    self.eval_expr(terms[0], state, body, EvalUse::ReadValue, obs.as_deref_mut());
-                for &rhs_expr in &terms[1..] {
-                    let r = self.eval_expr(
-                        rhs_expr,
+                let mut vals: Vec<AbsVal> = Vec::with_capacity(terms.len());
+                for &term in &terms {
+                    vals.push(self.eval_expr(
+                        term,
                         state,
                         body,
                         EvalUse::ReadValue,
+                        assign_ctx,
                         obs.as_deref_mut(),
-                    );
-                    let const_str = match (&acc.text.const_str, &r.text.const_str) {
-                        (Some(a), Some(b)) if a.len() + b.len() <= MAX_CONST_STR_BYTES => {
-                            let mut s = String::with_capacity(a.len() + b.len());
-                            s.push_str(a);
-                            s.push_str(b);
-                            Some(Arc::from(s))
-                        }
-                        _ => None,
-                    };
-                    let mut lits = acc.text.lits;
-                    lits.union_in_place(&r.text.lits);
-                    let mut templated = acc.text.templated;
-                    templated.union_in_place(&r.text.templated);
-                    let must_string = acc.text.must_string && r.text.must_string;
-                    acc = AbsVal::from_text(LitOrigin { lits, templated, const_str, must_string });
+                    ));
                 }
-                acc
+                let non_empty_count =
+                    vals.iter().filter(|v| v.text.const_str.as_deref() != Some("")).count();
+                let mut spans = BitSet::default();
+                let mut templated = BitSet::default();
+                let mut whole_lits = BitSet::default();
+                let mut non_target_whole_lits = BitSet::default();
+                let mut modified_lits = BitSet::default();
+                let mut rewritten_branch_lits = BitSet::default();
+                let mut must_string = true;
+                let mut const_acc: Option<String> = Some(String::new());
+                for (&term, val) in terms.iter().zip(&vals) {
+                    spans.union_in_place(&val.text.spans);
+                    templated.union_in_place(&val.text.templated);
+                    modified_lits.union_in_place(&val.text.modified_lits);
+                    rewritten_branch_lits.union_in_place(&val.text.rewritten_branch_lits);
+                    let this_is_non_empty = val.text.const_str.as_deref() != Some("");
+                    let has_other_non_empty = non_empty_count > usize::from(this_is_non_empty);
+                    let is_initial_literal = matches!(
+                        body.expr_idx(term),
+                        Expr::Literal(_) | Expr::BinaryOp { op: BinaryOp::Add, .. }
+                    );
+                    if has_other_non_empty && !is_initial_literal {
+                        modified_lits.union_in_place(&val.text.whole_lits);
+                    } else {
+                        whole_lits.union_in_place(&val.text.whole_lits);
+                        non_target_whole_lits.union_in_place(&val.non_target_whole_lits);
+                    }
+                    must_string &= val.text.must_string;
+                    if let (Some(buf), Some(part)) = (const_acc.as_mut(), &val.text.const_str) {
+                        if buf.len().saturating_add(part.len()) <= MAX_CONST_STR_BYTES {
+                            buf.push_str(part);
+                        } else {
+                            const_acc = None;
+                        }
+                    } else {
+                        const_acc = None;
+                    }
+                }
+                AbsVal {
+                    text: LitOrigin {
+                        spans,
+                        templated,
+                        whole_lits,
+                        modified_lits,
+                        rewritten_branch_lits,
+                        const_str: const_acc.map(Arc::from),
+                        must_string,
+                    },
+                    non_target_whole_lits,
+                    ..AbsVal::default()
+                }
             }
             Expr::BinaryOp { op: op @ (BinaryOp::And | BinaryOp::Or), lhs, rhs } => {
-                let _ = self.eval_expr(*lhs, state, body, EvalUse::Discard, obs.as_deref_mut());
+                let _ = self.eval_expr(
+                    *lhs,
+                    state,
+                    body,
+                    EvalUse::Discard,
+                    assign_ctx.without_flow(),
+                    obs.as_deref_mut(),
+                );
                 let short_circuit = matches!(
                     (op, body.expr_idx(*lhs)),
                     (BinaryOp::And, Expr::Literal(Literal::Bool(false)))
                         | (BinaryOp::Or, Expr::Literal(Literal::Bool(true)))
                 );
                 if !short_circuit {
-                    let _ = self.eval_expr(*rhs, state, body, EvalUse::Discard, obs);
+                    let _ = self.eval_expr(
+                        *rhs,
+                        state,
+                        body,
+                        EvalUse::Discard,
+                        assign_ctx.without_flow(),
+                        obs,
+                    );
                 }
                 AbsVal::default()
             }
             Expr::BinaryOp { lhs, rhs, .. } => {
-                let _ = self.eval_expr(*lhs, state, body, EvalUse::Discard, obs.as_deref_mut());
-                let _ = self.eval_expr(*rhs, state, body, EvalUse::Discard, obs);
+                let _ = self.eval_expr(
+                    *lhs,
+                    state,
+                    body,
+                    EvalUse::Discard,
+                    assign_ctx.without_flow(),
+                    obs.as_deref_mut(),
+                );
+                let _ = self.eval_expr(
+                    *rhs,
+                    state,
+                    body,
+                    EvalUse::Discard,
+                    assign_ctx.without_flow(),
+                    obs,
+                );
                 AbsVal::default()
             }
             Expr::UnaryOp { expr: inner, .. } | Expr::Await { expr: inner } => {
-                let _ = self.eval_expr(*inner, state, body, EvalUse::Discard, obs);
+                let _ = self.eval_expr(
+                    *inner,
+                    state,
+                    body,
+                    EvalUse::Discard,
+                    assign_ctx.without_flow(),
+                    obs,
+                );
                 AbsVal::default()
             }
             Expr::Array(items) => {
                 for &item in items.iter() {
-                    self.escape_expr(item, state, body, obs.as_deref_mut());
+                    let _ = self.escape_expr(item, state, body, assign_ctx, obs.as_deref_mut());
                     self.share_query_if_path(item, state, body, obs.as_deref_mut());
                 }
                 AbsVal::default()
@@ -2014,31 +1741,42 @@ impl QueryFlowCtx<'_> {
                 {
                     let src = text_arg
                         .map(|arg| {
-                            self.eval_expr(arg, state, body, EvalUse::ReadValue, obs.as_deref_mut())
+                            self.eval_expr(
+                                arg,
+                                state,
+                                body,
+                                EvalUse::ReadValue,
+                                assign_ctx.without_flow(),
+                                obs.as_deref_mut(),
+                            )
                         })
                         .unwrap_or_default();
                     for &arg in &other_args {
-                        self.escape_expr(arg, state, body, obs.as_deref_mut());
+                        let _ = self.escape_expr(arg, state, body, assign_ctx, obs.as_deref_mut());
                         self.share_query_if_path(arg, state, body, obs.as_deref_mut());
                     }
+                    if use_kind == EvalUse::Discard {
+                        state.escaped_lits.union_in_place(&src.text.whole_lits);
+                    }
                     if let Some(obs) = obs {
-                        obs.mark_attested(&src.text.lits);
+                        obs.mark_attested(&src.text.spans);
                         if use_kind == EvalUse::Discard {
                             obs.escape_origin(&src.text);
+                            obs.escape_whole_origin(&src.text);
                         }
                     }
                     return AbsVal::from_fresh_query(src.text);
                 }
                 if let Expr::New { args, .. } = body.expr_idx(expr) {
                     for &arg in args.iter() {
-                        self.escape_expr(arg, state, body, obs.as_deref_mut());
+                        let _ = self.escape_expr(arg, state, body, assign_ctx, obs.as_deref_mut());
                         self.share_query_if_path(arg, state, body, obs.as_deref_mut());
                     }
                 }
                 AbsVal::default()
             }
             Expr::Call { .. } | Expr::MethodCall { .. } => {
-                self.eval_call(expr, state, body, use_kind, obs)
+                self.eval_call(expr, state, body, use_kind, assign_ctx, obs)
             }
             Expr::Missing | Expr::Literal(_) => AbsVal::default(),
         }
@@ -2063,6 +1801,7 @@ impl QueryFlowCtx<'_> {
         state: &mut OriginState,
         body: &Body,
         can_rebind_byref: bool,
+        assign_target: Option<AssignTarget<'_>>,
         obs: Option<&mut FlowObservations>,
     ) {
         let Expr::Path(name) = body.expr_idx(arg) else {
@@ -2072,7 +1811,15 @@ impl QueryFlowCtx<'_> {
         self.share_query_var(&var, state, obs);
         let rebind = self.arg_rebinding.get(&ExprId::from_idx(arg)).copied();
         if can_rebind_byref && rebind != Some(Rebinding::Cannot) {
-            state.vars.remove(&var);
+            if assign_target == Some(AssignTarget::Var(var.as_str())) {
+                if let Some(val) = state.vars.get_mut(&var) {
+                    if !val.strip_for_invalidation() {
+                        state.vars.remove(&var);
+                    }
+                }
+            } else {
+                state.vars.remove(&var);
+            }
             if state.must_queries.remove(&var) || self.query_typed_vars.contains(&var) {
                 state.possibly_rebound.insert(var);
             }
@@ -2085,6 +1832,7 @@ impl QueryFlowCtx<'_> {
         state: &mut OriginState,
         body: &Body,
         use_kind: EvalUse,
+        assign_ctx: AssignRewriteCtx<'_>,
         mut obs: Option<&mut FlowObservations>,
     ) -> AbsVal {
         let call_expr = body.expr_idx(expr);
@@ -2094,10 +1842,11 @@ impl QueryFlowCtx<'_> {
             if let Expr::Call { callee, args } = call_expr {
                 if let Expr::Path(name) = body.expr_idx(*callee) {
                     if is_any_of(name, &["СтрЗаменить", "StrReplace"]) {
-                        return self.eval_str_replace(args, state, body, use_kind, obs);
+                        return self.eval_str_replace(args, state, body, use_kind, assign_ctx, obs);
                     }
                     if is_any_of(name, &["СтрШаблон", "StrTemplate"]) {
-                        return self.eval_str_template(args, state, body, use_kind, obs);
+                        return self
+                            .eval_str_template(args, state, body, use_kind, assign_ctx, obs);
                     }
                     if args.len() == 1
                         && is_any_of(
@@ -2116,7 +1865,14 @@ impl QueryFlowCtx<'_> {
                             ],
                         )
                     {
-                        let src = self.eval_expr(args[0], state, body, EvalUse::ReadValue, obs);
+                        let src = self.eval_expr(
+                            args[0],
+                            state,
+                            body,
+                            EvalUse::ReadValue,
+                            assign_ctx,
+                            obs,
+                        );
                         if use_kind == EvalUse::Discard {
                             return AbsVal::default();
                         }
@@ -2134,12 +1890,75 @@ impl QueryFlowCtx<'_> {
                             };
                             Arc::from(folded)
                         });
-                        return AbsVal::from_text(LitOrigin {
-                            lits: src.text.lits,
-                            templated: src.text.templated,
-                            const_str,
-                            must_string: true,
-                        });
+                        return AbsVal {
+                            text: LitOrigin {
+                                spans: src.text.spans,
+                                templated: src.text.templated,
+                                whole_lits: src.text.whole_lits,
+                                modified_lits: src.text.modified_lits,
+                                rewritten_branch_lits: src.text.rewritten_branch_lits,
+                                const_str,
+                                must_string: true,
+                            },
+                            non_target_whole_lits: src.non_target_whole_lits,
+                            ..AbsVal::default()
+                        };
+                    }
+                    if matches!(args.len(), 2..=3)
+                        && is_any_of(name, &["Лев", "Left", "Прав", "Right", "Сред", "Mid"])
+                    {
+                        let src = self.eval_expr(
+                            args[0],
+                            state,
+                            body,
+                            EvalUse::ReadValue,
+                            assign_ctx,
+                            obs.as_deref_mut(),
+                        );
+                        for &arg in &args[1..] {
+                            let _ = self.eval_expr(
+                                arg,
+                                state,
+                                body,
+                                EvalUse::ReadValue,
+                                assign_ctx.without_flow(),
+                                obs.as_deref_mut(),
+                            );
+                        }
+                        state.escaped_lits.union_in_place(&src.query_text.whole_lits);
+                        if let Some(obs) = obs {
+                            obs.escape_val(&src);
+                            obs.escape_whole_origin(&src.query_text);
+                        }
+                        if use_kind == EvalUse::Discard {
+                            return AbsVal::default();
+                        }
+                        let mut whole_lits = BitSet::default();
+                        let mut non_target_whole_lits = BitSet::default();
+                        let mut modified_lits = src.text.modified_lits;
+                        for lit_idx in src.text.whole_lits.iter() {
+                            if assign_ctx.flow_lits.is_some_and(|s| s.contains(lit_idx))
+                                && !src.non_target_whole_lits.contains(lit_idx)
+                            {
+                                modified_lits.insert(lit_idx);
+                            } else {
+                                whole_lits.insert(lit_idx);
+                                non_target_whole_lits.insert(lit_idx);
+                            }
+                        }
+                        return AbsVal {
+                            text: LitOrigin {
+                                spans: BitSet::default(),
+                                templated: BitSet::default(),
+                                whole_lits,
+                                modified_lits,
+                                rewritten_branch_lits: src.text.rewritten_branch_lits,
+                                const_str: None,
+                                must_string: true,
+                            },
+                            non_target_whole_lits,
+                            ..AbsVal::default()
+                        };
                     }
                     if args.len() == 1 && is_any_of(name, &["Строка", "String"]) {
                         let arg_val = self.eval_expr(
@@ -2147,22 +1966,47 @@ impl QueryFlowCtx<'_> {
                             state,
                             body,
                             EvalUse::ReadValue,
+                            assign_ctx,
                             obs.as_deref_mut(),
                         );
                         if arg_val.text.must_string {
+                            state.escaped_lits.union_in_place(&arg_val.query_text.whole_lits);
                             if let Some(obs) = obs {
                                 obs.escape_origin(&arg_val.query_text);
+                                obs.escape_whole_origin(&arg_val.query_text);
                             }
                             return if use_kind == EvalUse::Discard {
                                 AbsVal::default()
                             } else {
-                                AbsVal::from_text(arg_val.text)
+                                AbsVal {
+                                    text: arg_val.text,
+                                    non_target_whole_lits: arg_val.non_target_whole_lits,
+                                    ..AbsVal::default()
+                                }
                             };
                         }
+                        let skip_byref_target_text = assign_ctx.byref_target.is_some()
+                            && arg_val.non_target_whole_lits.is_empty();
+                        if !skip_byref_target_text {
+                            state.escaped_lits.union_in_place(&arg_val.text.whole_lits);
+                        }
+                        state.escaped_lits.union_in_place(&arg_val.query_text.whole_lits);
                         if let Some(obs) = obs.as_deref_mut() {
                             obs.escape_val(&arg_val);
+                            obs.escape_whole_origin(&arg_val.query_text);
+                            if !skip_byref_target_text {
+                                obs.escape_whole_origin(&arg_val.text);
+                            }
                         }
                         self.share_query_if_path(args[0], state, body, obs);
+                        if use_kind != EvalUse::Discard && !arg_val.text.modified_lits.is_empty() {
+                            return AbsVal::from_text(LitOrigin {
+                                modified_lits: arg_val.text.modified_lits,
+                                rewritten_branch_lits: arg_val.text.rewritten_branch_lits,
+                                must_string: true,
+                                ..Default::default()
+                            });
+                        }
                         return AbsVal::default();
                     }
                     if is_any_of(
@@ -2198,6 +2042,7 @@ impl QueryFlowCtx<'_> {
                                 state,
                                 body,
                                 EvalUse::ReadValue,
+                                assign_ctx.without_flow(),
                                 obs.as_deref_mut(),
                             );
                         }
@@ -2209,20 +2054,20 @@ impl QueryFlowCtx<'_> {
 
         if let Some((receiver, method, args)) = as_method_call(body, call_expr) {
             let receiver_is_query = self.is_query_receiver(receiver, state, body);
-            let is_set_param =
-                is_any_of(method, &["УстановитьПараметр", "SetParameter"]) && receiver_is_query;
-            if is_set_param {
+            let is_set_param_name = is_any_of(method, &["УстановитьПараметр", "SetParameter"]);
+            if is_set_param_name && receiver_is_query {
                 if !matches!(body.expr_idx(receiver), Expr::Path(_)) {
                     let _ = self.eval_expr(
                         receiver,
                         state,
                         body,
                         EvalUse::ReadValue,
+                        assign_ctx.without_flow(),
                         obs.as_deref_mut(),
                     );
                 }
                 for &arg in args.iter() {
-                    self.escape_expr(arg, state, body, obs.as_deref_mut());
+                    let _ = self.escape_expr(arg, state, body, assign_ctx, obs.as_deref_mut());
                     self.share_query_if_path(arg, state, body, obs.as_deref_mut());
                 }
                 return AbsVal::default();
@@ -2237,25 +2082,52 @@ impl QueryFlowCtx<'_> {
                             state,
                             body,
                             EvalUse::Discard,
+                            assign_ctx.without_flow(),
                             obs.as_deref_mut(),
                         );
                     }
                     for &arg in args.iter() {
-                        self.escape_expr(arg, state, body, obs.as_deref_mut());
+                        let _ = self.escape_expr(arg, state, body, assign_ctx, obs.as_deref_mut());
                         self.share_query_if_path(arg, state, body, obs.as_deref_mut());
                     }
                     return AbsVal::default();
                 }
             }
-            self.escape_expr(receiver, state, body, obs.as_deref_mut());
+            let allow_flow = use_kind != EvalUse::Discard;
+            let mut call_modified_lits = BitSet::default();
+            let recv_val = self.escape_expr(receiver, state, body, assign_ctx, obs.as_deref_mut());
+            call_modified_lits.union_in_place(&recv_val.text.whole_lits);
+            call_modified_lits.union_in_place(&recv_val.text.modified_lits);
             for &arg in args.iter() {
-                self.escape_expr(arg, state, body, obs.as_deref_mut());
+                let arg_val = self.escape_call_arg(
+                    arg,
+                    state,
+                    body,
+                    assign_ctx,
+                    allow_flow,
+                    obs.as_deref_mut(),
+                );
+                call_modified_lits.union_in_place(&arg_val.text.whole_lits);
+                call_modified_lits.union_in_place(&arg_val.text.modified_lits);
             }
             self.share_query_if_path(receiver, state, body, obs.as_deref_mut());
             for &arg in args.iter() {
-                self.apply_arg_post_call(arg, state, body, true, obs.as_deref_mut());
+                self.apply_arg_post_call(
+                    arg,
+                    state,
+                    body,
+                    true,
+                    assign_ctx.target,
+                    obs.as_deref_mut(),
+                );
             }
-            self.invalidate_module_vars_on_call(state, obs);
+            self.invalidate_module_vars_on_call(state, assign_ctx.byref_target, obs);
+            if use_kind != EvalUse::Discard && !call_modified_lits.is_empty() {
+                return AbsVal::from_text(LitOrigin {
+                    modified_lits: call_modified_lits,
+                    ..Default::default()
+                });
+            }
             return AbsVal::default();
         }
 
@@ -2266,10 +2138,21 @@ impl QueryFlowCtx<'_> {
                     Expr::Path(name) if is_any_of(name, &["Вычислить", "Eval"])
                 );
             if !matches!(body.expr_idx(*callee), Expr::Path(_)) {
-                self.escape_expr(*callee, state, body, obs.as_deref_mut());
+                let _ = self.escape_expr(*callee, state, body, assign_ctx, obs.as_deref_mut());
             }
+            let allow_flow = !is_eval && use_kind != EvalUse::Discard;
+            let mut call_modified_lits = BitSet::default();
             for &arg in args.iter() {
-                self.escape_expr(arg, state, body, obs.as_deref_mut());
+                let arg_val = self.escape_call_arg(
+                    arg,
+                    state,
+                    body,
+                    assign_ctx,
+                    allow_flow,
+                    obs.as_deref_mut(),
+                );
+                call_modified_lits.union_in_place(&arg_val.text.whole_lits);
+                call_modified_lits.union_in_place(&arg_val.text.modified_lits);
             }
             for &arg in args.iter() {
                 self.apply_arg_post_call(
@@ -2277,13 +2160,20 @@ impl QueryFlowCtx<'_> {
                     state,
                     body,
                     !is_resolved_builtin,
+                    assign_ctx.target,
                     obs.as_deref_mut(),
                 );
             }
             if is_eval {
                 self.escape_all_scope_vars(state, obs);
             } else if !is_resolved_builtin {
-                self.invalidate_module_vars_on_call(state, obs);
+                self.invalidate_module_vars_on_call(state, assign_ctx.byref_target, obs);
+            }
+            if use_kind != EvalUse::Discard && !call_modified_lits.is_empty() {
+                return AbsVal::from_text(LitOrigin {
+                    modified_lits: call_modified_lits,
+                    ..Default::default()
+                });
             }
         }
         AbsVal::default()
@@ -2295,47 +2185,81 @@ impl QueryFlowCtx<'_> {
         state: &mut OriginState,
         body: &Body,
         use_kind: EvalUse,
+        assign_ctx: AssignRewriteCtx<'_>,
         mut obs: Option<&mut FlowObservations>,
     ) -> AbsVal {
         let src = args
             .first()
-            .map(|&a| self.eval_expr(a, state, body, EvalUse::ReadValue, obs.as_deref_mut()))
+            .map(|&a| {
+                self.eval_expr(a, state, body, EvalUse::ReadValue, assign_ctx, obs.as_deref_mut())
+            })
             .unwrap_or_default();
         let search_arg = args.get(1).map(|&a| {
-            let v = self.eval_expr(a, state, body, EvalUse::ReadValue, obs.as_deref_mut());
+            let v = self.eval_expr(
+                a,
+                state,
+                body,
+                EvalUse::ReadValue,
+                assign_ctx.without_flow(),
+                obs.as_deref_mut(),
+            );
+            state.escaped_lits.union_in_place(&v.query_text.whole_lits);
             if let Some(obs) = obs.as_deref_mut() {
                 obs.escape_origin(&v.query_text);
             }
             v
         });
         let replace_arg = args.get(2).map(|&a| {
-            let v = self.eval_expr(a, state, body, EvalUse::ReadValue, obs.as_deref_mut());
+            let v = self.eval_expr(
+                a,
+                state,
+                body,
+                EvalUse::ReadValue,
+                assign_ctx.without_flow(),
+                obs.as_deref_mut(),
+            );
+            state.escaped_lits.union_in_place(&v.query_text.whole_lits);
             if let Some(obs) = obs.as_deref_mut() {
                 obs.escape_origin(&v.query_text);
             }
             v
         });
         for &extra in args.iter().skip(3) {
-            self.escape_expr(extra, state, body, obs.as_deref_mut());
+            let _ = self.escape_expr(extra, state, body, assign_ctx, obs.as_deref_mut());
         }
         if use_kind == EvalUse::Discard {
             return AbsVal::default();
         }
         if args.len() != 3 {
-            return AbsVal::from_text(LitOrigin { must_string: false, ..src.text });
+            return AbsVal {
+                text: LitOrigin { must_string: false, ..src.text },
+                non_target_whole_lits: src.non_target_whole_lits,
+                ..AbsVal::default()
+            };
         }
 
         let needle = search_arg.as_ref().and_then(|v| v.text.const_str.as_deref());
         let rep_exact = replace_arg.as_ref().and_then(|v| v.text.const_str.as_deref());
-        let rep_has_lits = replace_arg.as_ref().is_some_and(|v| !v.text.lits.is_empty());
+        let rep_has_lits = replace_arg
+            .as_ref()
+            .is_some_and(|v| !v.text.spans.is_empty() || !v.text.whole_lits.is_empty());
+        let same_path_args = matches!(
+            (body.expr_idx(args[1]), body.expr_idx(args[2])),
+            (Expr::Path(a), Expr::Path(b)) if stdx::case::eq_ignore_case(a.as_str(), b.as_str())
+        );
 
         // Fast no-op checks: empty search needle, identical needle and replacement, or proven
         // absent needle in an exact haystack.
         if needle == Some("")
+            || same_path_args
             || (!rep_has_lits && needle.is_some() && needle == rep_exact)
             || matches!((src.text.const_str.as_deref(), needle), (Some(h), Some(n)) if !h.contains(n))
         {
-            return AbsVal::from_text(LitOrigin { must_string: true, ..src.text });
+            return AbsVal {
+                text: LitOrigin { must_string: true, ..src.text },
+                non_target_whole_lits: src.non_target_whole_lits,
+                ..AbsVal::default()
+            };
         }
 
         let folded_const = match (src.text.const_str.as_deref(), needle, rep_exact) {
@@ -2345,17 +2269,27 @@ impl QueryFlowCtx<'_> {
             _ => None,
         };
 
-        let mut passthrough = BitSet::default();
+        let mut passthrough_spans = BitSet::default();
         let mut templated = BitSet::default();
         if let Some(needle_str) = needle {
-            for item_idx in src.text.lits.iter() {
+            for item_idx in src.text.spans.iter() {
                 let item = self.tracked_items[item_idx];
                 let query_text = self.lit_query_texts[item.lit_idx];
-                let scan_cost = query_text
-                    .len()
-                    .saturating_add(src.text.const_str.as_ref().map_or(0, |s| s.len()));
+                let scan_cost = match item.span.match_kind {
+                    SpanMatchKind::Overlap => query_text
+                        .len()
+                        .saturating_add(src.text.const_str.as_ref().map_or(0, |s| s.len())),
+                    SpanMatchKind::WholeSegment => match src.text.const_str.as_deref() {
+                        Some(before) if before != query_text => {
+                            (item.span.match_range.0 as usize).saturating_add(before.len()).max(1)
+                        }
+                        _ => (item.span.match_range.1.saturating_sub(item.span.match_range.0)
+                            as usize)
+                            .max(1),
+                    },
+                };
                 if self.charge_scan(scan_cost)
-                    && str_replace_touches_like(
+                    && str_replace_touches_span(
                         query_text,
                         item.span,
                         src.text.const_str.as_deref(),
@@ -2366,28 +2300,62 @@ impl QueryFlowCtx<'_> {
                         obs.mark_substituted_one(item_idx);
                     }
                 } else {
-                    passthrough.insert(item_idx);
+                    passthrough_spans.insert(item_idx);
                     if src.text.templated.contains(item_idx) {
                         templated.insert(item_idx);
                     }
                 }
             }
         } else {
-            passthrough = src.text.lits;
+            passthrough_spans = src.text.spans;
             templated = src.text.templated;
         }
 
-        if let Some(rep) = replace_arg {
-            passthrough.union_in_place(&rep.text.lits);
-            templated.union_in_place(&rep.text.templated);
+        let mut out_whole_lits = BitSet::default();
+        let mut non_target_whole_lits = BitSet::default();
+        let mut out_modified_lits = src.text.modified_lits;
+        let mut out_rewritten_branch = src.text.rewritten_branch_lits;
+        for lit_idx in src.text.whole_lits.iter() {
+            let modified = match needle {
+                Some(needle_str) => {
+                    let hay =
+                        src.text.const_str.as_deref().unwrap_or(self.lit_query_texts[lit_idx]);
+                    self.charge_scan(hay.len()) && hay.contains(needle_str)
+                }
+                None => true,
+            };
+            if modified {
+                out_modified_lits.insert(lit_idx);
+            } else {
+                out_whole_lits.insert(lit_idx);
+                if src.non_target_whole_lits.contains(lit_idx) {
+                    non_target_whole_lits.insert(lit_idx);
+                }
+            }
         }
 
-        AbsVal::from_text(LitOrigin {
-            lits: passthrough,
-            templated,
-            const_str: folded_const,
-            must_string: true,
-        })
+        if let Some(rep) = replace_arg {
+            passthrough_spans.union_in_place(&rep.text.spans);
+            templated.union_in_place(&rep.text.templated);
+            out_whole_lits.union_in_place(&rep.text.whole_lits);
+            non_target_whole_lits.union_in_place(&rep.non_target_whole_lits);
+            out_modified_lits.union_in_place(&rep.text.modified_lits);
+            out_rewritten_branch.union_in_place(&rep.text.rewritten_branch_lits);
+        }
+
+        AbsVal {
+            text: LitOrigin {
+                spans: passthrough_spans,
+                templated,
+                whole_lits: out_whole_lits,
+                modified_lits: out_modified_lits,
+                rewritten_branch_lits: out_rewritten_branch,
+                const_str: folded_const,
+                must_string: true,
+            },
+            non_target_whole_lits,
+            ..AbsVal::default()
+        }
     }
 
     fn eval_str_template(
@@ -2396,220 +2364,144 @@ impl QueryFlowCtx<'_> {
         state: &mut OriginState,
         body: &Body,
         use_kind: EvalUse,
+        assign_ctx: AssignRewriteCtx<'_>,
         mut obs: Option<&mut FlowObservations>,
     ) -> AbsVal {
         let src = args
             .first()
-            .map(|&a| self.eval_expr(a, state, body, EvalUse::ReadValue, obs.as_deref_mut()))
+            .map(|&a| {
+                self.eval_expr(a, state, body, EvalUse::ReadValue, assign_ctx, obs.as_deref_mut())
+            })
             .unwrap_or_default();
-        let mut val_args: Vec<LitOrigin> = Vec::with_capacity(args.len().saturating_sub(1));
+        let mut val_args: Vec<(LitOrigin, BitSet)> =
+            Vec::with_capacity(args.len().saturating_sub(1));
         for &arg in args.iter().skip(1) {
-            let v = self.eval_expr(arg, state, body, EvalUse::ReadValue, obs.as_deref_mut());
+            let v = self.eval_expr(
+                arg,
+                state,
+                body,
+                EvalUse::ReadValue,
+                assign_ctx.without_flow(),
+                obs.as_deref_mut(),
+            );
+            state.escaped_lits.union_in_place(&v.query_text.whole_lits);
             if let Some(obs) = obs.as_deref_mut() {
                 obs.escape_origin(&v.query_text);
             }
-            val_args.push(v.text);
+            val_args.push((v.text, v.non_target_whole_lits));
         }
         if use_kind == EvalUse::Discard {
             return AbsVal::default();
         }
         if args.is_empty() || val_args.len() > 10 {
-            return AbsVal::from_text(LitOrigin { must_string: false, ..src.text });
+            return AbsVal {
+                text: LitOrigin { must_string: false, ..src.text },
+                non_target_whole_lits: src.non_target_whole_lits,
+                ..AbsVal::default()
+            };
         }
 
         let value_count = val_args.len();
-        let mut passthrough = BitSet::default();
+        let mut passthrough_spans = BitSet::default();
         let mut templated = BitSet::default();
-        for item_idx in src.text.lits.iter() {
+        for item_idx in src.text.spans.iter() {
             let item = self.tracked_items[item_idx];
             let query_text = self.lit_query_texts[item.lit_idx];
-            let (kw_s, pat_e) =
-                (item.span.like_kw_range.0 as usize, item.span.pattern_range.1 as usize);
+            let (m_s, m_e) = (item.span.match_range.0 as usize, item.span.match_range.1 as usize);
             let already_templated = src.text.templated.contains(item_idx);
             let substituted = !already_templated
-                && self.charge_scan(pat_e.saturating_sub(kw_s))
+                && self.charge_scan(m_e.saturating_sub(m_s).max(1))
                 && query_text
-                    .get(kw_s..pat_e)
+                    .get(m_s..m_e)
                     .is_some_and(|slice| slice_has_str_template_placeholder(slice, value_count));
             if substituted {
                 if let Some(obs) = obs.as_deref_mut() {
                     obs.mark_substituted_one(item_idx);
                 }
             } else {
-                passthrough.insert(item_idx);
+                passthrough_spans.insert(item_idx);
                 templated.insert(item_idx);
             }
         }
-        for v in val_args {
-            passthrough.union_in_place(&v.lits);
-            templated.union_in_place(&v.templated);
-        }
-
-        AbsVal::from_text(LitOrigin {
-            lits: passthrough,
-            templated,
-            const_str: None,
-            must_string: true,
-        })
-    }
-}
-
-/// Checks whether replacing `needle` in a query containing `span` overlaps the LIKE keyword or
-/// pattern operand (either directly in `query_text`, or in the evolved `const_str` after an
-/// earlier edit, concatenation, or `ВРег`/`НРег`).
-fn str_replace_touches_like(
-    query_text: &str,
-    span: SdblLikeSpan,
-    src_const: Option<&str>,
-    needle: &str,
-) -> bool {
-    if needle.is_empty() {
-        return false;
-    }
-    let (kw_s, pat_e) = (span.like_kw_range.0 as usize, span.pattern_range.1 as usize);
-    let Some(like_slice) = query_text.get(kw_s..pat_e) else {
-        return false;
-    };
-    let overlaps = |hay: &str, range_s: usize, range_e: usize| {
-        hay.match_indices(needle).any(|(pos, _)| pos < range_e && pos + needle.len() > range_s)
-    };
-    if let Some(before) = src_const {
-        if before == query_text {
-            return overlaps(query_text, kw_s, pat_e);
-        }
-        if let Some(base) = before.find(query_text) {
-            return overlaps(before, base + kw_s, base + pat_e);
-        }
-        if let Some((like_s, like_e)) = find_like_in_before(before, query_text, kw_s, like_slice) {
-            return overlaps(before, like_s, like_e);
-        }
-    }
-    overlaps(query_text, kw_s, pat_e)
-}
-
-fn find_like_in_before(
-    before: &str,
-    query_text: &str,
-    kw_s: usize,
-    like_slice: &str,
-) -> Option<(usize, usize)> {
-    let occ_idx = query_text[..kw_s].matches(like_slice).count();
-    let find_pat = |pat: &str| {
-        let mut matches = before.match_indices(pat);
-        let first = matches.next()?;
-        if occ_idx == 0 {
-            return Some((first.0, first.0 + pat.len()));
-        }
-        if let Some((pos, _)) = matches.nth(occ_idx - 1) {
-            return Some((pos, pos + pat.len()));
-        }
-        // Earlier `СтрЗаменить` may have removed preceding occurrences, leaving only this one.
-        if before.match_indices(pat).nth(1).is_none() {
-            return Some((first.0, first.0 + pat.len()));
-        }
-        None
-    };
-    find_pat(like_slice)
-        .or_else(|| find_pat(&like_slice.to_lowercase()))
-        .or_else(|| find_pat(&like_slice.to_uppercase()))
-}
-
-fn const_bool_expr(body: &Body, expr: ExprIdx) -> Option<bool> {
-    match body.expr_idx(expr) {
-        Expr::Literal(Literal::Bool(b)) => Some(*b),
-        Expr::BinaryOp { op: BinaryOp::And, lhs, .. }
-            if matches!(body.expr_idx(*lhs), Expr::Literal(Literal::Bool(false))) =>
-        {
-            Some(false)
-        }
-        Expr::BinaryOp { op: BinaryOp::Or, lhs, .. }
-            if matches!(body.expr_idx(*lhs), Expr::Literal(Literal::Bool(true))) =>
-        {
-            Some(true)
-        }
-        _ => None,
-    }
-}
-
-fn slice_has_str_template_placeholder(slice: &str, value_args: usize) -> bool {
-    if value_args == 0 {
-        return false;
-    }
-    let bytes = slice.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if bytes.get(i + 1) == Some(&b'%') {
-                i += 2;
-                continue;
-            }
-            if let Some((num, len)) = hir_def::parse_str_template_placeholder(bytes, i) {
-                if (1..=value_args).contains(&num) {
-                    return true;
+        let mut out_whole_lits = BitSet::default();
+        let mut non_target_whole_lits = BitSet::default();
+        let mut out_modified_lits = src.text.modified_lits;
+        let mut out_rewritten_branch = src.text.rewritten_branch_lits;
+        for lit_idx in src.text.whole_lits.iter() {
+            let hay = src.text.const_str.as_deref().unwrap_or(self.lit_query_texts[lit_idx]);
+            if self.charge_scan(hay.len()) && slice_has_str_template_placeholder(hay, value_count) {
+                out_modified_lits.insert(lit_idx);
+            } else {
+                out_whole_lits.insert(lit_idx);
+                if src.non_target_whole_lits.contains(lit_idx) {
+                    non_target_whole_lits.insert(lit_idx);
                 }
-                i += len;
-                continue;
             }
         }
-        i += 1;
-    }
-    false
-}
+        for (v, v_non_target) in val_args {
+            passthrough_spans.union_in_place(&v.spans);
+            templated.union_in_place(&v.templated);
+            out_whole_lits.union_in_place(&v.whole_lits);
+            non_target_whole_lits.union_in_place(&v_non_target);
+            out_modified_lits.union_in_place(&v.modified_lits);
+            out_rewritten_branch.union_in_place(&v.rewritten_branch_lits);
+        }
 
-fn bounded_str_replace(hay: &str, from: &str, to: &str, max_bytes: usize) -> Option<String> {
-    if from.is_empty() {
-        return (hay.len() <= max_bytes).then(|| hay.to_owned());
-    }
-    let mut out = String::new();
-    let mut last = 0;
-    for (start, matched) in hay.match_indices(from) {
-        let prefix_len = start - last;
-        if out.len().saturating_add(prefix_len).saturating_add(to.len()) > max_bytes {
-            return None;
-        }
-        out.push_str(&hay[last..start]);
-        out.push_str(to);
-        last = start + matched.len();
-    }
-    let tail_len = hay.len() - last;
-    if out.len().saturating_add(tail_len) > max_bytes {
-        return None;
-    }
-    out.push_str(&hay[last..]);
-    Some(out)
-}
-
-fn join_origin_map(dst: &mut FxHashMap<String, LitOrigin>, src: &FxHashMap<String, LitOrigin>) {
-    dst.retain(|var, existing| {
-        if !src.contains_key(var) {
-            existing.const_str = None;
-            existing.must_string = false;
-        }
-        existing.has_facts()
-    });
-    for (var, val) in src {
-        if let Some(existing) = dst.get_mut(var) {
-            existing.union_in_place(val);
-            if !existing.has_facts() {
-                dst.remove(var);
-            }
-        } else {
-            let mut merged = val.clone();
-            merged.const_str = None;
-            merged.must_string = false;
-            if merged.has_facts() {
-                dst.insert(var.clone(), merged);
-            }
+        AbsVal {
+            text: LitOrigin {
+                spans: passthrough_spans,
+                templated,
+                whole_lits: out_whole_lits,
+                modified_lits: out_modified_lits,
+                rewritten_branch_lits: out_rewritten_branch,
+                const_str: None,
+                must_string: true,
+            },
+            non_target_whole_lits,
+            ..AbsVal::default()
         }
     }
 }
 
-fn is_trivial_non_raising_stmt(body: &Body, stmt: StmtIdx) -> bool {
-    let Stmt::Assign { target, value } = body.stmt_idx(stmt) else {
-        return false;
-    };
-    matches!(body.expr_idx(*target), Expr::Path(_))
-        && matches!(body.expr_idx(*value), Expr::Literal(_) | Expr::Path(_))
+enum OwnedAssignTarget {
+    Var(String),
+    QueryText(String),
+}
+
+impl OwnedAssignTarget {
+    fn as_ref(&self) -> AssignTarget<'_> {
+        match self {
+            Self::Var(v) => AssignTarget::Var(v.as_str()),
+            Self::QueryText(v) => AssignTarget::QueryText(v.as_str()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AssignTarget<'a> {
+    Var(&'a str),
+    QueryText(&'a str),
+}
+
+impl<'a> AssignTarget<'a> {
+    fn var(self) -> &'a str {
+        match self {
+            Self::Var(v) | Self::QueryText(v) => v,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct AssignRewriteCtx<'a> {
+    target: Option<AssignTarget<'a>>,
+    flow_lits: Option<&'a BitSet>,
+    byref_target: Option<AssignTarget<'a>>,
+}
+
+impl AssignRewriteCtx<'_> {
+    fn without_flow(self) -> Self {
+        Self { target: self.target, flow_lits: None, byref_target: self.byref_target }
+    }
 }
 
 #[derive(Default)]
@@ -2748,65 +2640,11 @@ fn collect_loop_stmts(body: &Body, stmts: &[StmtIdx], in_loop: bool, out: &mut F
     }
 }
 
-fn query_constructor_args(
-    db: &dyn HirDatabase,
-    infer: &InferOwnerResult,
-    body: &Body,
-    expr: ExprIdx,
-) -> Option<(Option<ExprIdx>, Vec<ExprIdx>)> {
-    let Expr::New { type_name, args } = body.expr_idx(expr) else {
-        return None;
-    };
-    if let Some(name) = type_name {
-        if !is_any_of(name, &["Запрос", "Query"]) {
-            return None;
-        }
-        return Some((args.first().copied(), args.iter().skip(1).copied().collect()));
-    }
-    let is_named_query = args.first().is_some_and(|&first| {
-        matches!(
-            body.expr_idx(first),
-            Expr::Literal(Literal::String(type_str))
-                if stdx::case::eq_ignore_case(type_str.trim(), "запрос")
-                    || stdx::case::eq_ignore_case(type_str.trim(), "query")
-        )
-    });
-    let is_typed_query = is_named_query
-        || infer.type_id_of_expr(ExprId::from_idx(expr)).is_some_and(|ty| is_query_type_id(db, ty));
-    if !is_typed_query {
-        return None;
-    }
-    if let Some(&second) = args.get(1) {
-        if let Expr::Array(items) = body.expr_idx(second) {
-            let mut other_args = Vec::with_capacity(args.len() + items.len());
-            other_args.push(args[0]);
-            other_args.extend(items.iter().skip(1).copied());
-            other_args.extend(args.iter().skip(2).copied());
-            return Some((items.first().copied(), other_args));
-        }
-        if is_named_query {
-            return Some((Some(second), args.iter().skip(2).copied().collect()));
-        }
-    }
-    Some((None, args.to_vec()))
-}
-
-fn is_query_type_id(db: &dyn HirDatabase, ty: TypeId) -> bool {
-    if projection_of_query_receiver_id(db, ty).is_some() {
-        return true;
-    }
-    if let TypeKind::Union(arms) = db.lookup_type(ty) {
-        return !arms.is_empty()
-            && arms.iter().all(|&arm| projection_of_query_receiver_id(db, arm).is_some());
-    }
-    false
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{
-        slice_has_str_template_placeholder, str_replace_touches_like, BitSet,
-        QueryLiteralFlowFacts, SdblLikeSpan,
+    use super::{QueryLiteralFlowFacts, SpanMatchKind, TrackedQuerySpan};
+    use crate::query_text_dataflow_state::{
+        slice_has_str_template_placeholder, str_replace_touches_span, BitSet,
     };
 
     #[test]
@@ -2826,20 +2664,30 @@ mod tests {
     }
 
     #[test]
-    fn str_replace_and_template_helpers_match_like_spans() {
+    fn str_replace_and_template_helpers_match_overlap_and_whole_segment_spans() {
         let q = "ВЫБРАТЬ Т.Код ИЗ Справочник.Книги КАК Т ГДЕ Т.Код ПОДОБНО NULL";
         let kw_s = q.find("ПОДОБНО").unwrap() as u32;
-        let kw_e = kw_s + "ПОДОБНО".len() as u32;
-        let pat_s = q.find("NULL").unwrap() as u32;
-        let pat_e = pat_s + "NULL".len() as u32;
-        let span = SdblLikeSpan {
-            diag_range: (0, pat_e),
-            like_kw_range: (kw_s, kw_e),
-            pattern_range: (pat_s, pat_e),
+        let pat_e = (q.find("NULL").unwrap() + "NULL".len()) as u32;
+        let like_span = TrackedQuerySpan {
+            key_range: (0, pat_e),
+            match_range: (kw_s, pat_e),
+            match_kind: SpanMatchKind::Overlap,
         };
-        assert!(str_replace_touches_like(q, span, Some(q), "NULL"));
-        assert!(str_replace_touches_like(q, span, Some(q), "ПОДОБНО"));
-        assert!(!str_replace_touches_like(q, span, Some(q), "Книги"));
+        assert!(str_replace_touches_span(q, like_span, Some(q), "NULL"));
+        assert!(str_replace_touches_span(q, like_span, Some(q), "ПОДОБНО"));
+        assert!(!str_replace_touches_span(q, like_span, Some(q), "Книги"));
+
+        let tbl_s = q.find("Справочник.Книги").unwrap() as u32;
+        let tbl_e = tbl_s + "Справочник.Книги".len() as u32;
+        let table_span = TrackedQuerySpan {
+            key_range: (tbl_s, tbl_e),
+            match_range: (tbl_s, tbl_e),
+            match_kind: SpanMatchKind::WholeSegment,
+        };
+        assert!(str_replace_touches_span(q, table_span, Some(q), "Книги"));
+        assert!(str_replace_touches_span(q, table_span, Some(q), "Справочник.Книги"));
+        assert!(!str_replace_touches_span(q, table_span, Some(q), "Книг"));
+        assert!(!str_replace_touches_span(q, table_span, Some(q), "книги"));
 
         assert!(slice_has_str_template_placeholder("ПОДОБНО &Маска%1", 1));
         assert!(slice_has_str_template_placeholder("ПОДОБНО &Маска%(1)", 1));
@@ -2847,12 +2695,14 @@ mod tests {
         assert!(!slice_has_str_template_placeholder("ПОДОБНО &Маска%2", 1));
 
         let facts = QueryLiteralFlowFacts {
-            attested_like_ranges: Box::new([(10, 20), (30, 40)]),
-            rewritten_like_ranges: Box::new([(30, 40)]),
+            rewritten_anywhere: true,
+            attested_ranges: Box::new([(10, 20), (30, 40)]),
+            rewritten_ranges: Box::new([(30, 40)]),
         };
-        assert!(facts.is_like_range_attested(10, 20));
-        assert!(!facts.is_like_range_attested(20, 30));
-        assert!(facts.is_like_range_rewritten(30, 40));
-        assert!(!facts.is_like_range_rewritten(10, 20));
+        assert!(facts.rewritten_anywhere);
+        assert!(facts.is_range_attested(10, 20));
+        assert!(!facts.is_range_attested(20, 30));
+        assert!(facts.is_range_rewritten(30, 40));
+        assert!(!facts.is_range_rewritten(10, 20));
     }
 }

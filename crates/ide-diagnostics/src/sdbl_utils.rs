@@ -466,6 +466,10 @@ pub(crate) fn verdict_depends_on_names(diag: &sdbl_hir::SdblDiagnostic) -> bool 
             | D::RegisterRecorderFieldInQuery { .. }
             | D::QueryOrderByDocumentDate { .. }
             | D::QueryConditionWithoutIndex { .. }
+            | D::ParameterSourceForbiddenClause { .. }
+            | D::RegisterTotalsFromMainTable { .. }
+            | D::TempTableWithoutIndex { .. }
+            | D::ComplexSubqueryInVirtualTableParameters { .. }
     )
 }
 
@@ -482,7 +486,9 @@ pub(crate) fn suppressed_by_incomplete_fragment(
         return false;
     }
     match diag {
-        sdbl_hir::SdblDiagnostic::UnionFieldCountMismatch { .. } => true,
+        sdbl_hir::SdblDiagnostic::UnionFieldCountMismatch { .. }
+        | sdbl_hir::SdblDiagnostic::TempTableWithoutIndex { .. }
+        | sdbl_hir::SdblDiagnostic::RegisterTotalsFromMainTable { .. } => true,
         sdbl_hir::SdblDiagnostic::QueryToMissingMetadata { range, .. }
         | sdbl_hir::SdblDiagnostic::UnknownField { range, .. }
         | sdbl_hir::SdblDiagnostic::UnknownPredefinedValue { range, .. } => {
@@ -519,13 +525,12 @@ impl SdblFileCache {
     }
 }
 
-/// Per-query lazy cache shared across diagnostics of one SDBL package so dialect attestation,
-/// CFG flow facts, and rewrite checks run at most once per query literal.
+/// Per-query lazy cache shared across diagnostics of one SDBL package so dialect attestation
+/// and CFG flow facts run at most once per query literal.
 #[derive(Default)]
 pub(crate) struct SdblQueryCache {
     dialect_attested: Option<bool>,
     flow_fact: Option<Option<hir::QueryLiteralFlowFacts>>,
-    rewritten: Option<bool>,
     union_placeholders: rustc_hash::FxHashMap<(usize, usize), bool>,
 }
 
@@ -533,15 +538,10 @@ impl SdblQueryCache {
     pub(crate) fn is_rewritten(
         &mut self,
         ctx: &DiagnosticsContext,
-        query_info: &syntax::SdblQueryInfo,
+        sdbl_id: hir::SdblExprId,
+        file_cache: &mut SdblFileCache,
     ) -> bool {
-        *self.rewritten.get_or_insert_with(|| {
-            crate::handlers::query_to_missing_metadata::is_rewritten_from_itself(
-                &ctx.parse().syntax_node(),
-                query_info.bsl_literal_range,
-                &query_info.query_text,
-            )
-        })
+        self.flow_fact(ctx, sdbl_id, file_cache).is_some_and(|flow| flow.rewritten_anywhere)
     }
 
     fn has_union_placeholder(
@@ -579,11 +579,13 @@ impl SdblQueryCache {
     }
 }
 
-/// Rule-specific suppression for diagnostics shared by multiple handlers.
-/// `LikeUsage` feeds both `UsingLikeInQuery` (presence of `LIKE`) and `IncorrectUseLikeInQuery`
-/// (pattern shape); only the latter's `Computed` branch depends on the embedded literal being
-/// attested as SDBL and neither incomplete nor a template rewritten before execution.
-/// `UnionFieldCountMismatch` counts a parameter as one column, which a placeholder is not.
+/// Rule-specific suppression backed by `hir::QueryLiteralFlowFacts` and template checks:
+/// - `IncorrectUseLikeInQuery` (`Computed`): requires the embedded literal to be attested as SDBL
+///   and neither incomplete nor rewritten on the LIKE span before execution/escape;
+/// - `QueryToMissingMetadata`: suppresses when a whole segment of the table path is substituted
+///   by `СтрЗаменить`/`СтрШаблон` with no unmodified copy escaping;
+/// - `UnionFieldCountMismatch`: suppresses when an unaliased parameter has a placeholder
+///   replacement pattern in the same method.
 pub(crate) fn suppressed_for_rule(
     code: DiagnosticCode,
     diag: &sdbl_hir::SdblDiagnostic,
@@ -593,30 +595,54 @@ pub(crate) fn suppressed_for_rule(
     cache: &mut SdblQueryCache,
     file_cache: &mut SdblFileCache,
 ) -> bool {
-    if let sdbl_hir::SdblDiagnostic::UnionFieldCountMismatch { parameters, .. } = diag {
-        return code == DiagnosticCode::UnionFieldCountMismatch
-            && !parameters.is_empty()
-            && cache.has_union_placeholder(ctx, sdbl_id, parameters);
+    match (code, diag) {
+        (
+            DiagnosticCode::QueryParameterSourceForbiddenClause,
+            sdbl_hir::SdblDiagnostic::ParameterSourceForbiddenClause {
+                source_ranges, range, ..
+            },
+        ) => crate::handlers::query_to_missing_metadata::is_substituted_in_template(
+            &ctx.parse().syntax_node(),
+            query_info.bsl_literal_range,
+            |search, replacement| {
+                crate::handlers::query_parameter_source_forbidden_clause::substitution_targets_source_or_clause(
+                    &query_info.query_text,
+                    source_ranges,
+                    *range,
+                    search,
+                    replacement,
+                )
+            },
+        ),
+        (
+            DiagnosticCode::IncorrectUseLikeInQuery,
+            sdbl_hir::SdblDiagnostic::LikeUsage { range, kind: sdbl_hir::LikeUsageKind::Computed },
+        ) => {
+            if query_info.incomplete {
+                return true;
+            }
+            let Some(flow) = cache.flow_fact(ctx, sdbl_id, file_cache) else {
+                return true;
+            };
+            let attested_query_object =
+                flow.is_range_attested(u32::from(range.start()), u32::from(range.end()));
+            let rewritten =
+                flow.is_range_rewritten(u32::from(range.start()), u32::from(range.end()));
+            let attested = cache.is_dialect_attested(query_info) || attested_query_object;
+            !attested || rewritten
+        }
+        (
+            DiagnosticCode::QueryToMissingMetadata,
+            sdbl_hir::SdblDiagnostic::QueryToMissingMetadata { range, .. },
+        ) => cache.flow_fact(ctx, sdbl_id, file_cache).is_some_and(|flow| {
+            flow.is_range_rewritten(u32::from(range.start()), u32::from(range.end()))
+        }),
+        (
+            DiagnosticCode::UnionFieldCountMismatch,
+            sdbl_hir::SdblDiagnostic::UnionFieldCountMismatch { parameters, .. },
+        ) => !parameters.is_empty() && cache.has_union_placeholder(ctx, sdbl_id, parameters),
+        _ => false,
     }
-    if code != DiagnosticCode::IncorrectUseLikeInQuery {
-        return false;
-    }
-    let sdbl_hir::SdblDiagnostic::LikeUsage { range, kind: sdbl_hir::LikeUsageKind::Computed } =
-        diag
-    else {
-        return false;
-    };
-    if query_info.incomplete {
-        return true;
-    }
-    let Some(flow) = cache.flow_fact(ctx, sdbl_id, file_cache) else {
-        return true;
-    };
-    let attested_query_object =
-        flow.is_like_range_attested(u32::from(range.start()), u32::from(range.end()));
-    let rewritten = flow.is_like_range_rewritten(u32::from(range.start()), u32::from(range.end()));
-    let attested = cache.is_dialect_attested(query_info) || attested_query_object;
-    !attested || rewritten
 }
 
 /// Returns `true` when any candidate `Computed` `LIKE` diagnostic (whose mapped BSL range matches
@@ -697,7 +723,9 @@ pub fn collect_sdbl_via_dispatch(
             if suppressed_by_incomplete_fragment(hir_diag, query_info) {
                 continue;
             }
-            if verdict_depends_on_names(hir_diag) && cache.is_rewritten(ctx, query_info) {
+            if verdict_depends_on_names(hir_diag)
+                && cache.is_rewritten(ctx, sdbl_id, &mut file_cache)
+            {
                 continue;
             }
             if suppressed_for_rule(

@@ -288,9 +288,7 @@ impl ResolveRanker {
                 } else {
                     [None, None]
                 };
-                if self.id_buf == self.query
-                    || aliases.iter().flatten().any(|a| a == &self.query)
-                {
+                if self.id_buf == self.query || aliases.iter().flatten().any(|a| a == &self.query) {
                     Some((0u8, "exact"))
                 } else if stdx::case::fold_lower_into_context_free(suffix, &mut suffix_lower) {
                     self.lower_buf.clear();
@@ -424,7 +422,8 @@ mod tests {
     fn contextual_unicode_final_sigma_agrees_between_push_and_prefix_group() {
         let id = "method/file/П.bsl::Σ";
         let (prefix, suffix) = split_resolve_prefix(id);
-        for query in ["σ", "ς", "method/file/п.bsl::ς", "method/file/п.bsl::σ", "п.bsl::ς"] {
+        for query in ["σ", "ς", "method/file/п.bsl::ς", "method/file/п.bsl::σ", "п.bsl::ς"]
+        {
             let mut direct = ResolveRanker::new(query, 10);
             direct.push(id.to_owned(), "method");
             let mut grouped = ResolveRanker::new(query, 10);

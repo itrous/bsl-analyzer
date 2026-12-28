@@ -44,11 +44,11 @@ crates/hir-def/src/graph_index.rs	2830
 crates/hir-def/src/queries.rs	1950
 crates/hir-def/src/resolver.rs	1250
 crates/hir-ty/src/field_enum.rs	1150
-crates/hir-ty/src/infer.rs	12450
+crates/hir-ty/src/infer.rs	12347
 crates/hir-ty/src/narrow.rs	4250
 crates/hir-ty/src/notify_array.rs	1100
 crates/hir-ty/src/notify_targets.rs	2300
-crates/hir-ty/src/query_text_dataflow.rs	2850
+crates/hir-ty/src/query_text_dataflow.rs	2650
 crates/hir-ty/src/value_origin.rs	1100
 crates/ide-db/src/database.rs	5150
 crates/ide-db/src/metadata.rs	3950

@@ -63,6 +63,7 @@ pub use configs::{
     ApplicationModuleKind, BodySearch, CommonModuleBodies, CommonModuleBody, ConfigsDatabase,
     MdoModuleRole,
 };
+pub use exported_members::{file_exported_members_query, FileExportedMembers};
 pub use item_tree::ItemTree;
 pub use module_index::{
     module_key_for_path, module_path_segment_modes, parse_form_module_path, FormKey, ModuleIndex,
@@ -88,7 +89,6 @@ pub use sdbl_cache::{
 pub use symbol_tree::{MethodSymbol, ParamSymbol, SymbolTree, VariableSymbol};
 pub use ty::FunctionSignature;
 pub use type_ref::{BuiltinTypeRef, TypeRef};
-pub use exported_members::{file_exported_members_query, FileExportedMembers};
 pub use workspace::{is_bsl_source, ExportedMember, ModuleMembers, WorkspaceMembers};
 pub use workspace_index::{SymbolInfo, SymbolKind, WorkspaceIndex};
 

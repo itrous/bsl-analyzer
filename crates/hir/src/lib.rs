@@ -90,13 +90,12 @@ pub use hir_def::hir::{
 
 pub use hir_def::item_tree::{Annotation, AnnotationKind, Function, ModItem, Param, Procedure};
 
-pub use hir_def::is_bsl_source;
-pub use hir_def::module_structure;
 pub use hir_def::region_tree::{RegionIdx, RegionTree};
 pub use hir_def::symbol_tree::{MethodSymbol, VariableSymbol};
 pub use hir_def::{
-    file_exported_members_query, module_key_for_path, module_path_segment_modes, parse_form_module_path,
-    ConditionalTree, FileExportedMembers, FormKey, ItemTree, ModuleIndex, ModuleKey, SymbolTree, WorkspaceMembers,
+    file_exported_members_query, is_bsl_source, module_key_for_path, module_path_segment_modes,
+    module_structure, parse_form_module_path, ConditionalTree, FileExportedMembers, FormKey,
+    ItemTree, ModuleIndex, ModuleKey, SymbolTree, WorkspaceMembers,
 };
 
 pub use hir_def::resolver::{
@@ -281,7 +280,7 @@ pub use hir_ty::query_in_loop::{
 };
 pub use hir_ty::query_text_dataflow::{
     executed_query_texts, query_literal_flow_facts, ExecutedQueryText, QueryLiteralFlowFacts,
-    SdblLikeSpan,
+    SpanMatchKind, TrackedQuerySpan,
 };
 pub use hir_ty::value_origin::{
     text_comparison_facts, value_origin_of, TextFact, Unproven, ValueOrigin,
