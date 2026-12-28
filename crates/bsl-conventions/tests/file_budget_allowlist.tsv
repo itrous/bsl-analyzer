@@ -44,7 +44,7 @@ crates/hir-def/src/graph_index.rs	2830
 crates/hir-def/src/queries.rs	1950
 crates/hir-def/src/resolver.rs	1250
 crates/hir-ty/src/field_enum.rs	1150
-crates/hir-ty/src/infer.rs	12450
+crates/hir-ty/src/infer.rs	12347
 crates/hir-ty/src/narrow.rs	4250
 crates/hir-ty/src/notify_array.rs	1100
 crates/hir-ty/src/notify_targets.rs	2300
@@ -85,7 +85,7 @@ crates/mcp-server/src/state/embed.rs	1800
 crates/mcp-server/src/state/mod.rs	1550
 crates/mcp-server/src/state/sync.rs	1400
 crates/mcp-server/src/tools/diagnostics.rs	1650
-crates/mcp-server/src/tools/metadata.rs	1800
+crates/mcp-server/src/tools/metadata.rs	1594
 crates/mcp-server/src/tools/platform.rs	1950
 crates/mcp-server/src/tools/references.rs	1600
 crates/mcp-server/src/tools/search/status.rs	1150

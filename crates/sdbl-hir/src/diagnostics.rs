@@ -219,6 +219,77 @@ pub enum SdblDiagnostic {
         context: UnlimitedStringUsageContext,
         range: TextRange,
     },
+
+    /// `СГРУППИРОВАТЬ`, `ИМЕЮЩИЕ`, or `ДЛЯ ИЗМЕНЕНИЯ` in a statement that puts an external
+    /// parameter source (`ИЗ &Параметр`) into a temporary table, which the platform rejects at
+    /// run time.
+    ParameterSourceForbiddenClause {
+        parameter_name: String,
+        clause: ForbiddenParameterSourceClause,
+        source_ranges: std::sync::Arc<[TextRange]>,
+        range: TextRange,
+    },
+
+    /// `СУММА` / `КОЛИЧЕСТВО` over the main table of an accumulation or accounting register
+    /// instead of a totals virtual table (`Остатки`, `Обороты`, `ОстаткиИОбороты`, `ОборотыДтКт`),
+    /// without a recorder filter or recorder-only fields.
+    RegisterTotalsFromMainTable {
+        table_name: String,
+        mdo_type: bsl_metadata::MdoType,
+        range: TextRange,
+    },
+
+    /// `ПОМЕСТИТЬ` creating a temporary table without `ИНДЕКСИРОВАТЬ ПО`.
+    TempTableWithoutIndex {
+        table_name: String,
+        top: Option<u32>,
+        range: TextRange,
+    },
+
+    /// A subquery inside a virtual-table parameter that uses explicit joins, a tabular-section
+    /// source, or reference dereferencing (implicit join).
+    ComplexSubqueryInVirtualTableParameters {
+        table_name: String,
+        reasons: Vec<ComplexSubqueryReason>,
+        range: TextRange,
+    },
+}
+
+/// Clause forbidden by the platform in a query that creates a temporary table from an external
+/// parameter source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForbiddenParameterSourceClause {
+    GroupBy,
+    Having,
+    ForUpdate,
+}
+
+impl ForbiddenParameterSourceClause {
+    pub fn keyword_ru(self) -> &'static str {
+        match self {
+            Self::GroupBy => "СГРУППИРОВАТЬ",
+            Self::Having => "ИМЕЮЩИЕ",
+            Self::ForUpdate => "ДЛЯ ИЗМЕНЕНИЯ",
+        }
+    }
+}
+
+/// Structural reason why a subquery inside a virtual-table parameter is complex.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComplexSubqueryReason {
+    ExplicitJoin,
+    TabularSection,
+    ImplicitJoin,
+}
+
+impl ComplexSubqueryReason {
+    fn describe_ru(self) -> &'static str {
+        match self {
+            Self::ExplicitJoin => "явное соединение таблиц",
+            Self::TabularSection => "обращение к табличной части",
+            Self::ImplicitJoin => "разыменование ссылочного поля через точку (неявное соединение)",
+        }
+    }
 }
 
 /// Позиция запроса, в которой платформа запрещает поля неограниченной длины
@@ -509,6 +580,18 @@ impl SdblDiagnostic {
                     context.describe()
                 )
             }
+            Self::ParameterSourceForbiddenClause { parameter_name, clause, .. } => {
+                parameter_source_forbidden_clause_message(parameter_name, *clause)
+            }
+            Self::RegisterTotalsFromMainTable { table_name, mdo_type, .. } => {
+                register_totals_from_main_table_message(table_name, *mdo_type)
+            }
+            Self::TempTableWithoutIndex { table_name, .. } => {
+                temp_table_without_index_message(table_name)
+            }
+            Self::ComplexSubqueryInVirtualTableParameters { table_name, reasons, .. } => {
+                complex_subquery_in_vt_params_message(table_name, reasons)
+            }
         }
     }
 
@@ -547,6 +630,10 @@ impl SdblDiagnostic {
             Self::LikeUsage { range, .. } => *range,
             Self::SelectTopWithoutOrderBy { range, .. } => *range,
             Self::UnlimitedStringUsage { range, .. } => *range,
+            Self::ParameterSourceForbiddenClause { range, .. } => *range,
+            Self::RegisterTotalsFromMainTable { range, .. } => *range,
+            Self::TempTableWithoutIndex { range, .. } => *range,
+            Self::ComplexSubqueryInVirtualTableParameters { range, .. } => *range,
         }
     }
 
@@ -587,8 +674,60 @@ impl SdblDiagnostic {
             Self::LikeUsage { kind: LikeUsageKind::Incorrect, .. } => true,
             Self::SelectTopWithoutOrderBy { .. } => false,
             Self::UnlimitedStringUsage { .. } => true,
+            Self::ParameterSourceForbiddenClause { .. } => true,
+            Self::RegisterTotalsFromMainTable { .. } => false,
+            Self::TempTableWithoutIndex { .. } => false,
+            Self::ComplexSubqueryInVirtualTableParameters { .. } => false,
         }
     }
+}
+
+pub fn parameter_source_forbidden_clause_message(
+    parameter_name: &str,
+    clause: ForbiddenParameterSourceClause,
+) -> String {
+    format!(
+        "Предложение «{}» нельзя использовать в запросе, который помещает во временную таблицу \
+         внешний источник &{parameter_name}: поместите данные во временную таблицу без «{}» и \
+         выполните обработку следующим запросом пакета",
+        clause.keyword_ru(),
+        clause.keyword_ru(),
+    )
+}
+
+pub fn register_totals_from_main_table_message(
+    table_name: &str,
+    mdo_type: bsl_metadata::MdoType,
+) -> String {
+    let tables = match mdo_type {
+        bsl_metadata::MdoType::AccountingRegister => {
+            "Остатки, Обороты, ОстаткиИОбороты или ОборотыДтКт"
+        }
+        _ => "Остатки, Обороты или ОстаткиИОбороты",
+    };
+    format!(
+        "Итоги агрегируются по основной таблице регистра «{table_name}» вместо виртуальной \
+         таблицы ({tables})"
+    )
+}
+
+pub fn temp_table_without_index_message(table_name: &str) -> String {
+    format!(
+        "Временная таблица «{table_name}» создаётся без индекса: добавьте «ИНДЕКСИРОВАТЬ ПО» \
+         по полям соединения и отбора"
+    )
+}
+
+pub fn complex_subquery_in_vt_params_message(
+    table_name: &str,
+    reasons: &[ComplexSubqueryReason],
+) -> String {
+    let detail: Vec<&str> = reasons.iter().map(|r| r.describe_ru()).collect();
+    format!(
+        "Сложный подзапрос в параметрах виртуальной таблицы «{table_name}» ({}): вынесите \
+         подзапрос во временную таблицу с индексом",
+        detail.join(", "),
+    )
 }
 
 /// The one wording for a `ЗНАЧЕНИЕ` argument naming a value the object lacks, shared by the enum

@@ -466,6 +466,10 @@ pub(crate) fn verdict_depends_on_names(diag: &sdbl_hir::SdblDiagnostic) -> bool 
             | D::RegisterRecorderFieldInQuery { .. }
             | D::QueryOrderByDocumentDate { .. }
             | D::QueryConditionWithoutIndex { .. }
+            | D::ParameterSourceForbiddenClause { .. }
+            | D::RegisterTotalsFromMainTable { .. }
+            | D::TempTableWithoutIndex { .. }
+            | D::ComplexSubqueryInVirtualTableParameters { .. }
     )
 }
 
@@ -482,7 +486,9 @@ pub(crate) fn suppressed_by_incomplete_fragment(
         return false;
     }
     match diag {
-        sdbl_hir::SdblDiagnostic::UnionFieldCountMismatch { .. } => true,
+        sdbl_hir::SdblDiagnostic::UnionFieldCountMismatch { .. }
+        | sdbl_hir::SdblDiagnostic::TempTableWithoutIndex { .. }
+        | sdbl_hir::SdblDiagnostic::RegisterTotalsFromMainTable { .. } => true,
         sdbl_hir::SdblDiagnostic::QueryToMissingMetadata { range, .. }
         | sdbl_hir::SdblDiagnostic::UnknownField { range, .. }
         | sdbl_hir::SdblDiagnostic::UnknownPredefinedValue { range, .. } => {
@@ -593,6 +599,27 @@ pub(crate) fn suppressed_for_rule(
     cache: &mut SdblQueryCache,
     file_cache: &mut SdblFileCache,
 ) -> bool {
+    if code == DiagnosticCode::QueryParameterSourceForbiddenClause {
+        let sdbl_hir::SdblDiagnostic::ParameterSourceForbiddenClause {
+            source_ranges, range, ..
+        } = diag
+        else {
+            return false;
+        };
+        return crate::handlers::query_to_missing_metadata::is_substituted_in_template(
+            &ctx.parse().syntax_node(),
+            query_info.bsl_literal_range,
+            |search, replacement| {
+                crate::handlers::query_parameter_source_forbidden_clause::substitution_targets_source_or_clause(
+                    &query_info.query_text,
+                    source_ranges,
+                    *range,
+                    search,
+                    replacement,
+                )
+            },
+        );
+    }
     if let sdbl_hir::SdblDiagnostic::UnionFieldCountMismatch { parameters, .. } = diag {
         return code == DiagnosticCode::UnionFieldCountMismatch
             && !parameters.is_empty()

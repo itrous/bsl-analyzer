@@ -445,10 +445,15 @@ impl PgGraphBackend {
             }
         }
 
+        // Non-`"call"` kinds map 1:1 to stored `graph_edges.kind`, so push down to PG.
+        let pg_kinds: &[String] =
+            if kind_filter.iter().any(|k| k == "call") { &[] } else { kind_filter };
+        let snap = &self.snapshot.snapshot_id;
+
         if include_out && !pg_out_frontier.is_empty() {
             let pg_edges = self
                 .adapter
-                .directed_edges_batch(&self.snapshot.snapshot_id, &pg_out_frontier, true, false)
+                .directed_edges_batch(snap, &pg_out_frontier, true, false, pg_kinds)
                 .map_err(|e| anyhow::anyhow!("pg directed_edges_batch(out): {e}"))?;
             out_edges.extend(pg_edges.into_iter().map(pg_edge_to_stored));
         }
@@ -456,7 +461,7 @@ impl PgGraphBackend {
         if include_in {
             let pg_edges = self
                 .adapter
-                .directed_edges_batch(&self.snapshot.snapshot_id, frontier, false, true)
+                .directed_edges_batch(snap, frontier, false, true, pg_kinds)
                 .map_err(|e| anyhow::anyhow!("pg directed_edges_batch(in): {e}"))?;
             for e in pg_edges {
                 if !self.overlay.masked_node_ids.contains(&e.from_id)

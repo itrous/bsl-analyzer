@@ -231,13 +231,18 @@ impl ParameterSlot {
 
 /// The parameter list of a computed register table, in the order the platform reads it
 /// (ITS «Язык запросов 1С:Предприятия», гл. 3: «Параметры следует задавать строго в порядке их
-/// описания»). `None` where the list is not modelled — the parameter rules stay silent there.
-pub fn virtual_table_parameters(
+/// описания»), refined by whether an accounting register's chart of accounts declares extra
+/// dimensions (`MaxExtDimensionCount > 0`). When `Some(false)`, the platform omits the
+/// `Субконто` / `КорСубконто` / `СубконтоДт` / `СубконтоКт` parameter slots. `None` keeps the
+/// full list so incomplete metadata never causes false positives.
+pub fn virtual_table_parameters_for(
     mdo_type: MdoType,
     table: VirtualTableType,
+    has_ext_dimensions: Option<bool>,
 ) -> Option<&'static [ParameterSlot]> {
     use ParameterSlot::{Condition as C, Construct as K, Value as V};
     use VirtualTableType::*;
+    let without_ext_dims = has_ext_dimensions == Some(false);
     let slots: &'static [ParameterSlot] = match (mdo_type, table) {
         (MdoType::InformationRegister, SliceLast | SliceFirst) => &[V("Период"), C("Условие")],
         (MdoType::AccumulationRegister, Balance) => &[V("Период"), C("Условие")],
@@ -251,9 +256,20 @@ pub fn virtual_table_parameters(
             K("МетодДополнения"),
             C("Условие"),
         ],
+        (MdoType::AccountingRegister, Balance) if without_ext_dims => {
+            &[V("Период"), C("УсловиеСчета"), C("Условие")]
+        }
         (MdoType::AccountingRegister, Balance) => {
             &[V("Период"), C("УсловиеСчета"), V("Субконто"), C("Условие")]
         }
+        (MdoType::AccountingRegister, Turnovers) if without_ext_dims => &[
+            V("НачалоПериода"),
+            V("КонецПериода"),
+            K("Периодичность"),
+            C("УсловиеСчета"),
+            C("Условие"),
+            C("УсловиеКорСчета"),
+        ],
         (MdoType::AccountingRegister, Turnovers) => &[
             V("НачалоПериода"),
             V("КонецПериода"),
@@ -264,6 +280,14 @@ pub fn virtual_table_parameters(
             C("УсловиеКорСчета"),
             V("КорСубконто"),
         ],
+        (MdoType::AccountingRegister, DrCrTurnovers) if without_ext_dims => &[
+            V("НачалоПериода"),
+            V("КонецПериода"),
+            K("Периодичность"),
+            C("УсловиеСчетаДт"),
+            C("УсловиеСчетаКт"),
+            C("Условие"),
+        ],
         (MdoType::AccountingRegister, DrCrTurnovers) => &[
             V("НачалоПериода"),
             V("КонецПериода"),
@@ -272,6 +296,14 @@ pub fn virtual_table_parameters(
             V("СубконтоДт"),
             C("УсловиеСчетаКт"),
             V("СубконтоКт"),
+            C("Условие"),
+        ],
+        (MdoType::AccountingRegister, BalanceAndTurnovers) if without_ext_dims => &[
+            V("НачалоПериода"),
+            V("КонецПериода"),
+            K("Периодичность"),
+            K("МетодДополнения"),
+            C("УсловиеСчета"),
             C("Условие"),
         ],
         (MdoType::AccountingRegister, BalanceAndTurnovers) => &[
@@ -365,7 +397,7 @@ mod tests {
         ] {
             for table in register_table_kinds(mdo_type) {
                 assert_eq!(
-                    virtual_table_parameters(mdo_type, *table).is_some(),
+                    virtual_table_parameters_for(mdo_type, *table, None).is_some(),
                     table.takes_parameters(),
                     "{mdo_type:?}.{table:?}",
                 );

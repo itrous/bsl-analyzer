@@ -136,7 +136,10 @@ use crate::graph::input::{db_for_files_in_snapshot, GraphBatchSnapshot};
 // module where the paths join. Older graphs lack those `call` edges and hold
 // `dynamic_calls` rows in their place while the sources they were built from still match, so
 // they must be rebuilt before serving.
-pub(crate) const SCHEMA_VERSION: u32 = 41;
+// 42: composite `(from_id, kind)` / `(to_id, kind)` indexes on `edges` accelerate filtered
+// `neighbors` queries (`edge_kinds=["subsystem_membership"]`, etc.) without scanning all edges
+// of a hot node.
+pub(crate) const SCHEMA_VERSION: u32 = 42;
 
 /// One file's persisted identity in the `files` table: its complete content hash,
 /// a compact projection retained for the existing drift API, and (for `.bsl`) its
@@ -585,8 +588,8 @@ impl GraphDbWriter {
         self.conn
             .execute_batch(
                 "
-                CREATE INDEX edges_from ON edges(from_id);
-                CREATE INDEX edges_to ON edges(to_id);
+                CREATE INDEX edges_from ON edges(from_id, kind);
+                CREATE INDEX edges_to ON edges(to_id, kind);
                 CREATE INDEX nodes_kind ON nodes(kind);
 
                 INSERT INTO in_degree (id, degree)
@@ -3431,8 +3434,8 @@ mod tests {
     fn affected_in_degree_refresh_seeks_only_indexed_targets() {
         let mut conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
-            "CREATE TABLE edges (from_id TEXT NOT NULL, to_id TEXT NOT NULL);
-             CREATE INDEX edges_to ON edges(to_id);
+            "CREATE TABLE edges (from_id TEXT NOT NULL, to_id TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'call');
+             CREATE INDEX edges_to ON edges(to_id, kind);
              CREATE TABLE in_degree (id TEXT PRIMARY KEY, degree INTEGER NOT NULL) WITHOUT ROWID;
              CREATE TEMP TABLE affected_degree (id TEXT PRIMARY KEY) WITHOUT ROWID;
              INSERT INTO in_degree VALUES ('target-a', 99), ('target-b', 99), ('untouched', 7);

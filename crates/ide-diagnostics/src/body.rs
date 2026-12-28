@@ -45,6 +45,7 @@ pub(crate) const BODY_DIAGNOSTICS: &[DiagnosticCode] = &[
     DiagnosticCode::NestedStatements,
     DiagnosticCode::IfConditionComplexity,
     DiagnosticCode::MethodSize,
+    DiagnosticCode::EmptyMethod,
     DiagnosticCode::NumberOfParams,
     DiagnosticCode::NumberOfOptionalParams,
     DiagnosticCode::MultilingualStringHasAllDeclaredLanguages,
@@ -98,6 +99,7 @@ pub fn body_diagnostics(ctx: &BodyContext) -> Vec<Diagnostic<LocalRange>> {
         handlers::nested_statements::check_body(ctx, &mut acc);
         handlers::if_condition_complexity::check_body(ctx, &mut acc);
         handlers::method_size::check_body(ctx, &mut acc);
+        handlers::empty_method::check_body(ctx, &mut acc);
         handlers::number_of_params::check_body(ctx, &mut acc);
         handlers::number_of_optional_params::check_body(ctx, &mut acc);
         handlers::multilingual_string_has_all_declared_languages::check_body(ctx, &mut acc);

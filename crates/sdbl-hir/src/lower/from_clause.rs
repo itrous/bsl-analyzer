@@ -2,7 +2,7 @@ use crate::diagnostics::SdblDiagnostic;
 use crate::hir::{FieldDef, Name, ParameterSource, ResolvedTable, SdblHir, TableRef};
 use crate::standard_fields::{
     is_parameterized_virtual_table, register_has_open_table_set, register_table_kinds,
-    register_table_of_path, virtual_table_parameters, ParameterSlot, VirtualTableType,
+    register_table_of_path, ParameterSlot, VirtualTableType,
 };
 use crate::SdblType;
 use bsl_metadata::{is_standard_attribute_for, MdoType};
@@ -381,6 +381,7 @@ impl LoweringContext<'_> {
             self.check_virtual_table_params(
                 &full_name,
                 mdo_type,
+                parts.get(1).map(String::as_str),
                 vt_type,
                 &virtual_table_params,
                 table_ref.syntax(),
@@ -1463,6 +1464,7 @@ impl LoweringContext<'_> {
         &mut self,
         table_name: &str,
         mdo_type: MdoType,
+        register_name: Option<&str>,
         vt_type: VirtualTableType,
         params: &[crate::hir::ExprHir],
         table_ref_node: &syntax::SyntaxNode,
@@ -1517,7 +1519,9 @@ impl LoweringContext<'_> {
             });
         }
 
-        let Some(slots) = virtual_table_parameters(mdo_type, vt_type) else {
+        let Some((slots, short_slots)) =
+            self.virtual_table_param_slots(mdo_type, register_name, vt_type)
+        else {
             return;
         };
         let Some(arguments) = call_arguments(table_ref_node) else {
@@ -1556,6 +1560,12 @@ impl LoweringContext<'_> {
             let (ParameterSlot::Value(slot_name), Some(argument)) = (slot, argument) else {
                 continue;
             };
+            if short_slots.is_some_and(|short| {
+                arguments.len() <= short.len()
+                    && matches!(short.get(index), Some(ParameterSlot::Condition(_)))
+            }) {
+                continue;
+            }
             if is_condition(argument) {
                 self.diagnostics.push(SdblDiagnostic::InvalidVirtualTableParameters {
                     table_name: table_name.to_string(),
