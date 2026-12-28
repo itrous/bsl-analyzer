@@ -174,6 +174,54 @@ fn constructor_initial_text_rewritten_later_is_a_template() {
     assert!(!codes(code).contains(&DiagnosticCode::UnionFieldCountMismatch));
 }
 
+fn union_mismatch(query: &str, rest: &str) -> bool {
+    codes(&format!(
+        "Функция Проба(Запрос, Замены, Поля)\n\
+         \tТекст = \"{query}\";\n\
+         \t{rest}\n\
+         \tВозврат Новый Запрос(Текст);\n\
+         КонецФункции"
+    ))
+    .contains(&DiagnosticCode::UnionFieldCountMismatch)
+}
+
+const FIELD_LISTS: &str = "ВЫБРАТЬ 1 КАК Код, &Остальные ОБЪЕДИНИТЬ ВСЕ ВЫБРАТЬ &Поля";
+
+#[test]
+fn a_parameter_the_module_replaces_is_not_one_column() {
+    for rest in [
+        "Запрос.Текст = СтрЗаменить(Запрос.Текст, \"&Поля\", Поля);",
+        "Замены.Вставить(\"&Поля\", Поля);",
+        "Замены.Вставить(\"&Остальные,\", \"\");",
+        "Замены.Вставить(\", &Остальные\", \"\");",
+    ] {
+        assert!(!union_mismatch(FIELD_LISTS, rest), "{rest}");
+    }
+}
+
+#[test]
+fn a_parameter_the_module_gives_a_value_is_one_column() {
+    for rest in [
+        "",
+        "Запрос.УстановитьПараметр(\"Поля\", Поля);",
+        "Замены.Вставить(\"&ПоляОтбора\", Поля);",
+        "Замены.Вставить(\"&поля\", Поля);",
+        "Замены.Вставить(\"&Поля МЕЖДУ 1 И 2\", Поля);",
+        "КонецФункции\nФункция Другая(Замены, Поля, Текст)\nЗамены.Вставить(\"&Поля\", Поля);",
+    ] {
+        assert!(union_mismatch(FIELD_LISTS, rest), "{rest}");
+    }
+}
+
+#[test]
+fn a_placeholder_outside_the_field_list_does_not_change_the_count() {
+    let two = "ВЫБРАТЬ 1 КАК Код, 2 КАК Имя ОБЪЕДИНИТЬ ВСЕ";
+    let replaced = "Замены.Вставить(\"&Поля\", Поля);";
+    for query in ["ВЫБРАТЬ 1 ГДЕ &Поля", "ВЫБРАТЬ &Поля КАК Код"] {
+        assert!(union_mismatch(&format!("{two} {query}"), replaced), "{query}");
+    }
+}
+
 #[test]
 fn duplicate_alias_is_suppressed_when_rewritten() {
     let code = r#"Процедура Тест()

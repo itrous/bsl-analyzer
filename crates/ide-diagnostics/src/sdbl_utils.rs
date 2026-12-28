@@ -566,6 +566,7 @@ impl SdblQueryCache {
 /// `LikeUsage` feeds both `UsingLikeInQuery` (presence of `LIKE`) and `IncorrectUseLikeInQuery`
 /// (pattern shape); only the latter's `Computed` branch depends on the embedded literal being
 /// attested as SDBL and neither incomplete nor a template rewritten before execution.
+/// `UnionFieldCountMismatch` counts a parameter as one column, which a placeholder is not.
 pub(crate) fn suppressed_for_rule(
     code: DiagnosticCode,
     diag: &sdbl_hir::SdblDiagnostic,
@@ -575,6 +576,14 @@ pub(crate) fn suppressed_for_rule(
     cache: &mut SdblQueryCache,
     file_cache: &mut SdblFileCache,
 ) -> bool {
+    if let sdbl_hir::SdblDiagnostic::UnionFieldCountMismatch { parameters, .. } = diag {
+        return code == DiagnosticCode::UnionFieldCountMismatch
+            && crate::handlers::union_field_count_mismatch::has_a_placeholder(
+                &ctx.parse().syntax_node(),
+                query_info.bsl_literal_range,
+                parameters,
+            );
+    }
     if code != DiagnosticCode::IncorrectUseLikeInQuery {
         return false;
     }

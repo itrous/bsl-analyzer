@@ -1,5 +1,6 @@
 use text_size::TextRange;
 
+use crate::hir::Name;
 use crate::types::SdblType;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,10 +60,12 @@ pub enum SdblDiagnostic {
 
     /// A part of a `ОБЪЕДИНИТЬ` chain selecting a different number of columns than the first
     /// part, which the platform rejects with «Разное количество полей в объединяемых запросах».
-    /// `range` covers the select list of the offending part.
+    /// `range` covers the select list of the offending part. `parameters` are the parameters
+    /// that stand in the select lists of the chain without an alias, each counted as one column.
     UnionFieldCountMismatch {
         expected: usize,
         actual: usize,
+        parameters: Vec<Name>,
         range: TextRange,
     },
 
