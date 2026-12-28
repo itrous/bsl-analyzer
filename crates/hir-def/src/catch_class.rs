@@ -117,8 +117,8 @@ fn recovery_kind(body: &Body, expr_id: ExprIdx) -> RecoveryKind {
         Category::Transaction => RecoveryKind::Rollback,
         _ => RecoveryKind::None,
     };
-    let lookup = |name: &str| {
-        if let Some(kind) = reg.lookup_global(name).map(classify) {
+    let lookup = |entry: Option<&bsl_platform::security::SecurityEntry>, name: &str| {
+        if let Some(kind) = entry.map(classify) {
             if kind != RecoveryKind::None {
                 return kind;
             }
@@ -129,13 +129,23 @@ fn recovery_kind(body: &Body, expr_id: ExprIdx) -> RecoveryKind {
             RecoveryKind::None
         }
     };
+    // A library method counts only under a module that exports it. A platform name is accepted
+    // after a dot as well: `Сообщить` is also what sends a `СообщениеПользователю`, and an
+    // external connection offers the global context of the other infobase.
+    let qualified = |receiver: ExprIdx, method: &str| {
+        let library = match body.expr_idx(receiver) {
+            Expr::Path(module) => reg.lookup_module_method(module.as_str(), method),
+            _ => None,
+        };
+        lookup(library.or_else(|| reg.lookup_global(method)), method)
+    };
     match body.expr_idx(expr_id) {
         Expr::Call { callee, .. } => match body.expr_idx(*callee) {
-            Expr::Path(name) => lookup(name.as_str()),
-            Expr::Field { field, .. } => lookup(field.as_str()),
+            Expr::Path(name) => lookup(reg.lookup_global(name.as_str()), name.as_str()),
+            Expr::Field { base, field } => qualified(*base, field.as_str()),
             _ => RecoveryKind::None,
         },
-        Expr::MethodCall { method, .. } => lookup(method.as_str()),
+        Expr::MethodCall { receiver, method, .. } => qualified(*receiver, method.as_str()),
         _ => RecoveryKind::None,
     }
 }
@@ -399,6 +409,32 @@ mod tests {
         );
         let except = first_try_except(&body);
         assert_eq!(classify_catch_body(&body, except), CatchBodyClass::LogsOnly);
+    }
+
+    /// The method belongs to the library modules that export it. The same name on another object,
+    /// or a procedure of the module itself called bare, promises no message to anybody.
+    #[test]
+    fn a_library_message_counts_only_under_its_module() {
+        for (call, class) in [
+            ("ОбщегоНазначения.СообщитьПользователю(\"сбой\")", CatchBodyClass::LogsOnly),
+            ("ОбщегоНазначенияКлиент.СообщитьПользователю(\"сбой\")", CatchBodyClass::LogsOnly),
+            (
+                "общегоназначенияклиентсервер.сообщитьпользователю(\"сбой\")",
+                CatchBodyClass::LogsOnly,
+            ),
+            ("Common.MessageToUser(\"сбой\")", CatchBodyClass::LogsOnly),
+            ("Корзина.СообщитьПользователю(\"сбой\")", CatchBodyClass::Silent),
+            ("Контекст.ОбщегоНазначения.СообщитьПользователю(\"сбой\")", CatchBodyClass::Silent),
+            ("СообщитьПользователю(\"сбой\")", CatchBodyClass::Silent),
+            // Platform names keep counting after a dot.
+            ("Сообщение.Сообщить()", CatchBodyClass::LogsOnly),
+            ("Соединение.ОтменитьТранзакцию()", CatchBodyClass::RollbackOnly),
+        ] {
+            let body = parse_lower(&format!(
+                "Процедура Тест()\nПопытка\nДействие();\nИсключение\n{call};\nКонецПопытки;\nКонецПроцедуры\n"
+            ));
+            assert_eq!(classify_catch_body(&body, first_try_except(&body)), class, "{call}");
+        }
     }
 
     #[test]

@@ -178,7 +178,7 @@ pub const ENTRIES: &[SecurityEntry] = &[
     SecurityEntry {
         ru: "СообщитьПользователю",
         en: "MessageToUser",
-        kind: EntryKind::GlobalMethod,
+        kind: EntryKind::ModuleMethod { owners: MESSAGE_TO_USER_MODULES },
         category: Category::Logging,
         severity: Severity::Minor,
         params: NO_PARAMS,
@@ -254,6 +254,20 @@ const fn ext_app_method(ru: &'static str, en: &'static str) -> SecurityEntry {
 const RUN_PROGRAM_MODULES: &[&str] = &["ФайловаяСистема", "ФайловаяСистемаКлиент"];
 const OPEN_EXPLORER_MODULES: &[&str] = &["ФайловаяСистемаКлиент"];
 const OPEN_FILE_MODULES: &[&str] = &["ФайловаяСистемаКлиент", "РаботаСФайламиКлиент"];
+
+/// The library exports the method from three modules, the client-server one being kept for
+/// compatibility, and has English editions: `Common*` in the current one, `CommonUse*` before.
+/// `CommonUse` is the module the deprecation registry names in the replacement for `Message`.
+const MESSAGE_TO_USER_MODULES: &[&str] = &[
+    "ОбщегоНазначения",
+    "ОбщегоНазначенияКлиент",
+    "ОбщегоНазначенияКлиентСервер",
+    "Common",
+    "CommonClient",
+    "CommonClientServer",
+    "CommonUse",
+    "CommonUseClientServer",
+];
 
 const fn ext_app_module_method(ru: &'static str, owners: &'static [&'static str]) -> SecurityEntry {
     SecurityEntry {
