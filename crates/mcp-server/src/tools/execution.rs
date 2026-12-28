@@ -299,12 +299,8 @@ pub async fn eval_expression(
     })?;
 
     if result.success {
-        let value = match &result.result {
-            Some(serde_json::Value::String(s)) => s.clone(),
-            Some(v) => v.to_string(),
-            None => "Неопределено".to_string(),
-        };
         let type_name = result.type_name.unwrap_or_default();
+        let value = eval_value_display(&result.result, &type_name);
         Ok(CallToolResult::success(vec![ContentBlock::text(format_eval_result(
             &value,
             &type_name,
@@ -317,6 +313,15 @@ pub async fn eval_expression(
             max_output_tokens,
             BUDGET_NOTE,
         ))
+    }
+}
+
+fn eval_value_display(result: &Option<serde_json::Value>, type_name: &str) -> String {
+    match result {
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(v) => v.to_string(),
+        None if type_name.trim().eq_ignore_ascii_case("null") => "NULL".to_string(),
+        None => "Неопределено".to_string(),
     }
 }
 
@@ -586,6 +591,14 @@ mod tests {
     fn eval_result_within_budget_is_untouched() {
         let out = format_eval_result("42", "Число", 6000);
         assert_eq!(out, "✓ Результат: 42\nТип: Число");
+    }
+
+    #[test]
+    fn eval_value_display_distinguishes_null_from_undefined() {
+        assert_eq!(eval_value_display(&None, "Null"), "NULL");
+        assert_eq!(eval_value_display(&None, "NULL"), "NULL");
+        assert_eq!(eval_value_display(&None, "Неопределено"), "Неопределено");
+        assert_eq!(eval_value_display(&None, ""), "Неопределено");
     }
 
     #[test]

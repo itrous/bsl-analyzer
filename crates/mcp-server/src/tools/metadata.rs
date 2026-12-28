@@ -42,7 +42,7 @@ pub async fn get_live_metadata_tree(
             limit: limit.clamp(1, 1000),
         })
         .await
-        .map_err(live_metadata_error)?;
+        .map_err(|e| tree::live_metadata_error(meta_type, e))?;
     live_metadata_tree_response(connection, result, max_output_tokens)
 }
 
@@ -65,17 +65,13 @@ pub async fn get_live_metadata_object(
             name: name.to_string(),
         })
         .await
-        .map_err(live_metadata_error)?;
+        .map_err(|e| tree::live_metadata_error(meta_type, e))?;
     if let Some(code) = predefined_code {
         let result = live_metadata_object_response(connection, value, usize::MAX)?;
         bound_source_response(select_predefined_account(result, code)?, max_output_tokens)
     } else {
         live_metadata_object_response(connection, value, max_output_tokens)
     }
-}
-
-fn live_metadata_error(error: onec_client::Error) -> McpError {
-    McpError::internal_error(format!("Ошибка чтения метаданных 1С: {error}"), None)
 }
 
 // ponytail: each rejected candidate costs one full serialization, up to one pass per returned
@@ -1275,7 +1271,7 @@ fn append_type_completeness(out: &mut String, reasons: &[(String, &'static str)]
 /// `*` used to be escaped and made the names unmatchable (github#171). Only what would
 /// corrupt the emitted structure is handled: the table cell separator (and the
 /// backslash that could otherwise unescape it) and line breaks.
-fn escape_markdown(value: &str) -> String {
+pub(crate) fn escape_markdown(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len());
     for ch in value.chars() {
         match ch {
@@ -2706,6 +2702,66 @@ mod tests {
     }
 
     #[test]
+    fn live_metadata_singular_meta_type_suggests_plural_collection() {
+        for (singular, expected_plural) in [
+            ("Справочник", "Справочники"),
+            ("Catalog", "Справочники"),
+            ("Документ", "Документы"),
+            ("РегистрСведений", "РегистрыСведений"),
+            ("ОбщийМодуль", "ОбщиеМодули"),
+            ("HTTPСервис", "HTTPСервисы"),
+            ("HTTPService", "HTTPСервисы"),
+            ("WebСервис", "WebСервисы"),
+            ("ЖурналДокументов", "ЖурналыДокументов"),
+            ("DocumentJournal", "ЖурналыДокументов"),
+            ("ОбщаяФорма", "ОбщиеФормы"),
+            ("ПараметрСеанса", "ПараметрыСеанса"),
+            ("ОпределяемыйТип", "ОпределяемыеТипы"),
+            ("ФункциональнаяОпция", "ФункциональныеОпции"),
+        ] {
+            let err = tree::live_metadata_error(
+                singular,
+                onec_client::Error::Status {
+                    status: 400,
+                    body: format!("Unknown metadata type: {singular}"),
+                },
+            );
+            assert!(
+                err.message.contains(expected_plural)
+                    && err.message.contains("Unknown metadata type"),
+                "singular `{singular}` 400 error must keep server error and suggest `{expected_plural}`: {err:?}"
+            );
+        }
+        for plural in [
+            "Справочники",
+            "Документы",
+            "Catalogs",
+            "РегистрыСведений",
+            "ОбщиеМодули",
+            "HTTPСервисы",
+            "ЖурналыДокументов",
+            "ОбщиеФормы",
+        ] {
+            let err = tree::live_metadata_error(
+                plural,
+                onec_client::Error::Status { status: 400, body: "not found".into() },
+            );
+            assert!(
+                !err.message.contains("множественное число"),
+                "plural collection `{plural}` must not get a plural hint: {err:?}"
+            );
+        }
+        let server_err = tree::live_metadata_error(
+            "Справочник",
+            onec_client::Error::Status { status: 500, body: "boom".into() },
+        );
+        assert!(
+            !server_err.message.contains("множественное число"),
+            "non-400 errors must not append plural hint: {server_err:?}"
+        );
+    }
+
+    #[test]
     fn live_metadata_does_not_attest_query_schema_readiness() {
         let object =
             live_metadata_object_response(Some("test"), object_from_fixture(), 6_000).unwrap();
@@ -2858,10 +2914,10 @@ mod tests {
 
     #[test]
     fn live_service_failure_remains_an_mcp_error() {
-        let error = live_metadata_error(onec_client::Error::Status {
-            status: 500,
-            body: "service failed".to_string(),
-        });
+        let error = tree::live_metadata_error(
+            "Справочники",
+            onec_client::Error::Status { status: 500, body: "service failed".to_string() },
+        );
         assert_eq!(error.code.0, -32603);
         assert!(error.message.contains("1C returned status 500"));
     }
