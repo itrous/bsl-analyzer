@@ -183,6 +183,8 @@ const OVERLAY_ROOT_FIELDS: &[&str] = &[
     "parameter_passing_attestations",
     "call_value_effects",
     "removed_members",
+    "element_name_corrections",
+    "property_name_aliases",
 ];
 
 #[derive(Debug)]

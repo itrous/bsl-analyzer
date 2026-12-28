@@ -570,6 +570,53 @@ callee and parameter index the new findings land on is judged, and that run is w
 the one wrong record three readings of the prose had left behind. A record added on prose
 alone is not attested, it is guessed.
 
+## Element name correction schema
+
+<!-- overlay-document -->
+```json
+{
+  "schema_version": 1,
+  "method_parameter_overrides": [],
+  "element_name_corrections": [
+    {
+      "elements": [
+        {
+          "russian_name": "РусскоеИмя",
+          "english_name": "MisspeltName",
+          "platform_english_name": "PlatformName"
+        }
+      ],
+      "evidence_source": "a run that shows the platform has one name and lacks the other",
+      "rationale": "the help misspells the name, so code that works is reported"
+    }
+  ],
+  "property_name_aliases": [
+    {
+      "type": "EnglishCanonicalType",
+      "russian_name": "РусскоеИмяСвойства",
+      "english_names": ["FormerName", "CurrentName"],
+      "evidence_source": "a run that shows the platform knows both names",
+      "rationale": "a corpus carries one of the names, and code with the other is reported"
+    }
+  ]
+}
+```
+
+`element_name_corrections` replaces a name the platform does not have. An element, that is a
+type, a method, a property or a global function, is found by the pair of names the corpus
+gives it, wherever the pair occurs. `platform_english_name`, `platform_russian_name` or both
+state the right name. A type takes its members and every type list that names it along. A
+pair the corpus does not have is skipped, and so is a type whose right name another type
+already has.
+
+`property_name_aliases` is for a property the platform knows by several English names. The
+corpus gets a copy of the record for each name it lacks.
+
+Both sections are applied after all the others, so the other sections address an element by
+the name the corpus gives it. The test
+`every_corrected_name_is_a_misspelt_name_of_the_built_in_facts` tells when the source of the
+facts has been fixed and a correction is to be deleted.
+
 ## Method-local scope
 
 A fragment of a document — an illustration, not a document — is free to be
