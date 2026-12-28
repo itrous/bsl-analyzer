@@ -19,6 +19,8 @@ pub enum ParameterKind {
     NonNegative,
     Text,
     TextList,
+    /// A regular expression. One that does not compile is not applied.
+    Pattern,
 }
 
 impl RuleParameter {
@@ -37,6 +39,10 @@ impl RuleParameter {
     pub const fn text_list(name: &'static str) -> Self {
         Self { name, kind: ParameterKind::TextList }
     }
+
+    pub const fn pattern(name: &'static str) -> Self {
+        Self { name, kind: ParameterKind::Pattern }
+    }
 }
 
 /// The value as a limit or a count. The rules narrow it to types down to `i32`, so a number
@@ -54,6 +60,7 @@ impl ParameterKind {
             Self::TextList => {
                 value.as_array().is_some_and(|items| items.iter().all(serde_json::Value::is_string))
             }
+            Self::Pattern => value.as_str().is_some_and(|text| regex::Regex::new(text).is_ok()),
         }
     }
 
@@ -76,6 +83,10 @@ impl ParameterKind {
             Self::TextList => {
                 "expected an array of strings; the value is ignored and the parameter keeps its \
                  default"
+            }
+            Self::Pattern => {
+                "expected a string with a valid regular expression; the value is ignored and the \
+                 parameter keeps its default"
             }
         }
     }
@@ -182,6 +193,8 @@ mod tests {
             ("BadWords", "badWords", json!(["слово"])),
             ("ReservedParameterNames", "reservedWords", json!("слово")),
             ("ReservedParameterNames", "reservedWords", json!(["слово", 1])),
+            ("UnusedLocalVariable", "excludeNames", json!(["Шаблон_.*"])),
+            ("UnusedLocalVariable", "excludeNames", json!("Шаблон_(")),
         ] {
             let found = problems(json!({ code: { name: value } }));
             assert!(
@@ -198,6 +211,7 @@ mod tests {
             "NumberOfParams": { "maxParamsCount": 0 },
             "BadWords": { "badWords": "слово" },
             "ReservedParameterNames": { "reservedWords": ["слово"] },
+            "UnusedLocalVariable": { "excludeNames": "^Шаблон_.*$" },
             "TooManyReturns": true,
             "MethodSize": 5,
             "LineLenght": { "maxLineLength": 5 },
@@ -234,7 +248,7 @@ mod tests {
     fn read_in(source: &str) -> BTreeSet<(String, String, String)> {
         let source = test_utils::production_source::production_source(source);
         let read = regex::Regex::new(
-            r#"\b(?:get|config)_(bool|int|string|string_param|string_array)\(\s*([\w:]+),\s*(?:"(\w+)"|([\w:]+))"#,
+            r#"\b(?:get|config)_(bool|int|string|string_param|string_array|pattern)\(\s*([\w:]+),\s*(?:"(\w+)"|([\w:]+))"#,
         )
         .unwrap();
         let rule = regex::Regex::new(r"let code = DiagnosticCode::(\w+)").unwrap();
@@ -244,6 +258,7 @@ mod tests {
                     "bool" => ParameterKind::Boolean,
                     "int" => ParameterKind::NonNegative,
                     "string_array" => ParameterKind::TextList,
+                    "pattern" => ParameterKind::Pattern,
                     _ => ParameterKind::Text,
                 };
                 let name = match found.get(3) {

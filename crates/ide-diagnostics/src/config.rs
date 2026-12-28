@@ -6,6 +6,7 @@ use crate::metadata::{
 use crate::parameters::{
     assert_declared, count, parameter_problems, ParameterKind, ParameterProblem,
 };
+use crate::utils::regex_cache::cached_regex;
 use crate::{DiagnosticCode, Severity};
 use base_db::{DiagnosticsConfigInput, Locale};
 use std::collections::HashMap;
@@ -865,6 +866,17 @@ impl DiagnosticsConfig {
             .and_then(|v| v.get(param))
             .and_then(|v| v.as_array())
             .map(|arr| arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+    }
+
+    /// `None`, that is the default of the rule, for a pattern that does not compile.
+    #[track_caller]
+    pub fn get_pattern(&self, code: DiagnosticCode, param: &str) -> Option<&str> {
+        assert_declared(code, param, ParameterKind::Pattern);
+        self.parameters
+            .get(&code)
+            .and_then(|v| v.get(param))
+            .and_then(|v| v.as_str())
+            .filter(|pattern| cached_regex(pattern).is_some())
     }
 
     pub fn from_input(input: &DiagnosticsConfigInput) -> Self {
