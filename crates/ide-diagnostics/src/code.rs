@@ -176,6 +176,7 @@ pub enum DiagnosticCode {
     MissingFormEventHandler,
     MissingNotifyHandler,
     OrdinaryFormDialogUnread,
+    OrdinaryFormsInManagedApplication,
     OrdinaryAppSupport,
     PrivilegedModuleMethodCall,
     ProtectedModule,

@@ -141,6 +141,7 @@ pub mod one_statement_per_line;
 pub mod order_of_params;
 pub mod ordinary_app_support;
 pub mod ordinary_form_dialog_unread;
+pub mod ordinary_forms_in_managed_application;
 pub mod os_users_method;
 pub mod pairing_broken_transaction;
 pub mod parse_error;
@@ -493,6 +494,9 @@ pub fn get_metadata(code: DiagnosticCode) -> Option<&'static DiagnosticMetadata>
         DiagnosticCode::MultilineStringInQuery => Some(&multiline_string_in_query::METADATA),
         DiagnosticCode::OrdinaryAppSupport => Some(&ordinary_app_support::METADATA),
         DiagnosticCode::OrdinaryFormDialogUnread => Some(&ordinary_form_dialog_unread::METADATA),
+        DiagnosticCode::OrdinaryFormsInManagedApplication => {
+            Some(&ordinary_forms_in_managed_application::METADATA)
+        }
         DiagnosticCode::PrivilegedModuleMethodCall => {
             Some(&privileged_module_method_call::METADATA)
         }
