@@ -5,6 +5,7 @@ use smallvec::smallvec;
 #[macro_use]
 pub(crate) mod input;
 mod block_words;
+mod inserted_header;
 pub(crate) mod recovery;
 pub mod token_set;
 mod torn_if;
@@ -78,6 +79,7 @@ pub struct Parser<'a> {
     names_are_fields: bool,
     open_inline_inserts: u32,
     closed_inserts: std::cell::OnceCell<Vec<usize>>,
+    inserted_headers: std::cell::OnceCell<Vec<usize>>,
     open_preproc_ifs: u32,
     crossed_preproc_ifs: Vec<u32>,
     conditionals: std::cell::OnceCell<torn_if::Conditionals>,
@@ -135,6 +137,7 @@ impl<'a> Parser<'a> {
             enclosing_boundaries: Vec::new(),
             open_inline_inserts: 0,
             closed_inserts: std::cell::OnceCell::new(),
+            inserted_headers: std::cell::OnceCell::new(),
             open_preproc_ifs: 0,
             crossed_preproc_ifs: Vec::new(),
             conditionals: std::cell::OnceCell::new(),
