@@ -110,10 +110,21 @@ fn literal_node(root: &SyntaxNode, literal_range: TextRange) -> Option<SyntaxNod
         .find(|node| node.kind() == SyntaxKind::LITERAL && node.text_range() == literal_range)
 }
 
-/// Whether the query text written by the literal at `literal_range` is not the text that runs:
-/// the same method later assigns the same holder (from `holder = "..."` or `Запрос = Новый
-/// Запрос("...")`) from an expression that reads the holder (`Запрос.Текст = СтрЗаменить(...)`,
-/// `Текст = Текст + ...`) before the original text is executed or otherwise read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QueryRewriteStatus {
+    Rewritten,
+    ExecutedUnmodified,
+    Other,
+}
+
+/// Classifies the fate of the query text written by the literal at `literal_range`:
+/// - `Rewritten`: the same method later assigns the same holder (from `holder = "..."` or
+///   `Запрос = Новый Запрос("...")`) from an expression that reads the holder
+///   (`Запрос.Текст = СтрЗаменить(...)`, `Текст = Текст + ...`) before the original text is
+///   executed or otherwise read;
+/// - `ExecutedUnmodified`: the query object owning the literal executes (`Выполнить` / `Execute` /
+///   `ВыполнитьПакет` / `ExecuteBatch`) before any rewrite or non-parameter use;
+/// - `Other`: neither is proven structurally.
 ///
 /// The check is intentionally structural and conservative (no symbolic execution of loops,
 /// aliases or dataflow): it climbs enclosing statement lists so mutually exclusive branches of
@@ -122,14 +133,18 @@ fn literal_node(root: &SyntaxNode, literal_range: TextRange) -> Option<SyntaxNod
 /// empty concatenation, or `СтрЗаменить` whose literal search string cannot match `query_text`
 /// or equals its literal replacement).
 // shortcut: does not track variable aliases or loop-carried rewrites; upgrade to HIR dataflow if real modules need it
-pub(crate) fn is_rewritten_from_itself(
+pub(crate) fn query_rewrite_status(
     root: &SyntaxNode,
     literal_range: TextRange,
     query_text: &str,
-) -> bool {
-    let Some(literal) = literal_node(root, literal_range) else { return false };
+) -> QueryRewriteStatus {
+    let Some(literal) = literal_node(root, literal_range) else {
+        return QueryRewriteStatus::Other;
+    };
     let text = enclosing_text(&literal);
-    let Some((assignment, holder)) = extract_rewrite_holder(&text) else { return false };
+    let Some((assignment, holder)) = extract_rewrite_holder(&text) else {
+        return QueryRewriteStatus::Other;
+    };
     let target = RewriteTarget::new(&holder);
     let scope = assignment
         .ancestors()
@@ -138,7 +153,7 @@ pub(crate) fn is_rewritten_from_itself(
 
     let mut current = assignment;
     loop {
-        let Some(parent) = current.parent() else { return false };
+        let Some(parent) = current.parent() else { return QueryRewriteStatus::Other };
         match parent.kind() {
             SyntaxKind::STMT_LIST
             | SyntaxKind::PRE_INSERT_DIR
@@ -146,8 +161,11 @@ pub(crate) fn is_rewritten_from_itself(
             | SyntaxKind::PRE_ELSE_CLAUSE => {
                 let following = active_children(&parent).skip_while(|c| c != &current).skip(1);
                 match scan_stmts(following, &target, query_text) {
-                    ScanOutcome::Rewritten => return true,
-                    ScanOutcome::Used | ScanOutcome::Overwritten => return false,
+                    ScanOutcome::Rewritten => return QueryRewriteStatus::Rewritten,
+                    ScanOutcome::Executed => return QueryRewriteStatus::ExecutedUnmodified,
+                    ScanOutcome::Used | ScanOutcome::Overwritten => {
+                        return QueryRewriteStatus::Other;
+                    }
                     ScanOutcome::Continue => {}
                 }
             }
@@ -167,15 +185,18 @@ pub(crate) fn is_rewritten_from_itself(
                         )
                     });
                 match scan_stmts(following, &target, query_text) {
-                    ScanOutcome::Rewritten => return true,
-                    ScanOutcome::Used | ScanOutcome::Overwritten => return false,
+                    ScanOutcome::Rewritten => return QueryRewriteStatus::Rewritten,
+                    ScanOutcome::Executed => return QueryRewriteStatus::ExecutedUnmodified,
+                    ScanOutcome::Used | ScanOutcome::Overwritten => {
+                        return QueryRewriteStatus::Other;
+                    }
                     ScanOutcome::Continue => {}
                 }
             }
             _ => {}
         }
         if parent == scope {
-            return false;
+            return QueryRewriteStatus::Other;
         }
         current = parent;
     }
@@ -215,6 +236,7 @@ enum ScanOutcome {
     Rewritten,
     Overwritten,
     Used,
+    Executed,
 }
 
 /// Extracts `(enclosing ASSIGN_STMT, folded holder)` from either `holder = text` or
@@ -280,18 +302,18 @@ fn scan_stmt(stmt: &SyntaxNode, target: &RewriteTarget, query_text: &str) -> Sca
                         ScanOutcome::Rewritten
                     }
                 } else if mentions_owner(&rhs, target) {
-                    ScanOutcome::Used
+                    owner_use_outcome(&rhs, target)
                 } else {
                     ScanOutcome::Overwritten
                 }
             } else if target.is_owner(&lhs_name) {
                 if mentions_owner(&rhs, target) {
-                    ScanOutcome::Used
+                    owner_use_outcome(&rhs, target)
                 } else {
                     ScanOutcome::Overwritten
                 }
             } else if mentions_owner(&rhs, target) {
-                ScanOutcome::Used
+                owner_use_outcome(&rhs, target)
             } else {
                 ScanOutcome::Continue
             }
@@ -300,7 +322,7 @@ fn scan_stmt(stmt: &SyntaxNode, target: &RewriteTarget, query_text: &str) -> Sca
             if is_benign_owner_call(stmt, target) {
                 ScanOutcome::Continue
             } else if mentions_owner(stmt, target) {
-                ScanOutcome::Used
+                owner_use_outcome(stmt, target)
             } else {
                 ScanOutcome::Continue
             }
@@ -312,12 +334,13 @@ fn scan_stmt(stmt: &SyntaxNode, target: &RewriteTarget, query_text: &str) -> Sca
             for child in active_children(stmt) {
                 if child.kind() == SyntaxKind::STMT_LIST {
                     match scan_stmts(active_children(&child), target, query_text) {
-                        ScanOutcome::Rewritten => return ScanOutcome::Rewritten,
-                        ScanOutcome::Used => return ScanOutcome::Used,
+                        outcome @ (ScanOutcome::Rewritten
+                        | ScanOutcome::Used
+                        | ScanOutcome::Executed) => return outcome,
                         ScanOutcome::Overwritten | ScanOutcome::Continue => {}
                     }
                 } else if mentions_owner(&child, target) {
-                    return ScanOutcome::Used;
+                    return owner_use_outcome(&child, target);
                 }
             }
             ScanOutcome::Continue
@@ -338,7 +361,7 @@ fn scan_stmt(stmt: &SyntaxNode, target: &RewriteTarget, query_text: &str) -> Sca
                     _ => ScanOutcome::Continue,
                 };
                 match outcome {
-                    ScanOutcome::Used => return ScanOutcome::Used,
+                    outcome @ (ScanOutcome::Used | ScanOutcome::Executed) => return outcome,
                     ScanOutcome::Rewritten => saw_rewritten = true,
                     ScanOutcome::Overwritten | ScanOutcome::Continue => {}
                 }
@@ -358,7 +381,7 @@ fn scan_stmt(stmt: &SyntaxNode, target: &RewriteTarget, query_text: &str) -> Sca
         }
         _ => {
             if mentions_owner(stmt, target) {
-                ScanOutcome::Used
+                owner_use_outcome(stmt, target)
             } else {
                 ScanOutcome::Continue
             }
@@ -375,7 +398,7 @@ fn scan_if_stmt(if_stmt: &SyntaxNode, target: &RewriteTarget, query_text: &str) 
         match child.kind() {
             SyntaxKind::STMT_LIST => {
                 match scan_stmts(active_children(&child), target, query_text) {
-                    ScanOutcome::Used => return ScanOutcome::Used,
+                    outcome @ (ScanOutcome::Used | ScanOutcome::Executed) => return outcome,
                     ScanOutcome::Rewritten => {
                         saw_rewritten = true;
                         all_overwritten = false;
@@ -388,7 +411,9 @@ fn scan_if_stmt(if_stmt: &SyntaxNode, target: &RewriteTarget, query_text: &str) 
                 for part in active_children(&child) {
                     if part.kind() == SyntaxKind::STMT_LIST {
                         match scan_stmts(active_children(&part), target, query_text) {
-                            ScanOutcome::Used => return ScanOutcome::Used,
+                            outcome @ (ScanOutcome::Used | ScanOutcome::Executed) => {
+                                return outcome
+                            }
                             ScanOutcome::Rewritten => {
                                 saw_rewritten = true;
                                 all_overwritten = false;
@@ -397,7 +422,7 @@ fn scan_if_stmt(if_stmt: &SyntaxNode, target: &RewriteTarget, query_text: &str) 
                             ScanOutcome::Continue => all_overwritten = false,
                         }
                     } else if mentions_owner(&part, target) {
-                        return ScanOutcome::Used;
+                        return owner_use_outcome(&part, target);
                     }
                 }
             }
@@ -409,7 +434,7 @@ fn scan_if_stmt(if_stmt: &SyntaxNode, target: &RewriteTarget, query_text: &str) 
                         scan_stmts(active_children(&list), target, query_text)
                     });
                 match outcome {
-                    ScanOutcome::Used => return ScanOutcome::Used,
+                    outcome @ (ScanOutcome::Used | ScanOutcome::Executed) => return outcome,
                     ScanOutcome::Rewritten => {
                         saw_rewritten = true;
                         all_overwritten = false;
@@ -420,7 +445,7 @@ fn scan_if_stmt(if_stmt: &SyntaxNode, target: &RewriteTarget, query_text: &str) 
             }
             _ => {
                 if mentions_owner(&child, target) {
-                    return ScanOutcome::Used;
+                    return owner_use_outcome(&child, target);
                 }
             }
         }
@@ -447,14 +472,14 @@ fn scan_pre_if_dir(pre_if: &SyntaxNode, target: &RewriteTarget, query_text: &str
         }
     }
     match scan_stmts(main_stmts.into_iter(), target, query_text) {
-        ScanOutcome::Used => return ScanOutcome::Used,
+        outcome @ (ScanOutcome::Used | ScanOutcome::Executed) => return outcome,
         ScanOutcome::Rewritten => saw_rewritten = true,
         ScanOutcome::Overwritten | ScanOutcome::Continue => {}
     }
     for branch in branches {
         let stmts = active_children(&branch).filter(|c| c.kind() != SyntaxKind::PRE_EXPR);
         match scan_stmts(stmts, target, query_text) {
-            ScanOutcome::Used => return ScanOutcome::Used,
+            outcome @ (ScanOutcome::Used | ScanOutcome::Executed) => return outcome,
             ScanOutcome::Rewritten => saw_rewritten = true,
             ScanOutcome::Overwritten | ScanOutcome::Continue => {}
         }
@@ -464,6 +489,48 @@ fn scan_pre_if_dir(pre_if: &SyntaxNode, target: &RewriteTarget, query_text: &str
     } else {
         ScanOutcome::Continue
     }
+}
+
+fn owner_use_outcome(node: &SyntaxNode, target: &RewriteTarget) -> ScanOutcome {
+    if starts_with_owner_execute(node, target) {
+        ScanOutcome::Executed
+    } else {
+        ScanOutcome::Used
+    }
+}
+
+fn starts_with_owner_execute(node: &SyntaxNode, target: &RewriteTarget) -> bool {
+    if !target.has_owner {
+        return false;
+    }
+    let Some(first) = node.descendants_with_tokens().filter_map(|el| el.into_token()).find(|tok| {
+        tok.kind().is_name_token()
+            && tok.text().fold_lower() == target.owner
+            && !is_member_name(tok)
+    }) else {
+        return false;
+    };
+    let Some(dot) = std::iter::successors(first.next_token(), |t| t.next_token())
+        .find(|t| !t.kind().is_trivia())
+        .filter(|t| t.kind() == SyntaxKind::DOT)
+    else {
+        return false;
+    };
+    let Some(method) = std::iter::successors(dot.next_token(), |t| t.next_token())
+        .find(|t| !t.kind().is_trivia())
+        .filter(|t| t.kind().is_name_token())
+    else {
+        return false;
+    };
+    if !matches!(
+        method.text().fold_lower().as_str(),
+        "выполнить" | "execute" | "выполнитьпакет" | "executebatch"
+    ) {
+        return false;
+    }
+    std::iter::successors(method.next_token(), |t| t.next_token())
+        .find(|t| !t.kind().is_trivia())
+        .is_some_and(|t| t.kind() == SyntaxKind::L_PAREN)
 }
 
 /// `Запрос.УстановитьПараметр(...)` / `SetParameter(...)` configures parameters without executing

@@ -525,22 +525,40 @@ impl SdblFileCache {
 pub(crate) struct SdblQueryCache {
     dialect_attested: Option<bool>,
     flow_fact: Option<Option<hir::QueryLiteralFlowFacts>>,
-    rewritten: Option<bool>,
+    rewrite_status: Option<crate::handlers::query_to_missing_metadata::QueryRewriteStatus>,
 }
 
 impl SdblQueryCache {
-    pub(crate) fn is_rewritten(
+    fn rewrite_status(
         &mut self,
         ctx: &DiagnosticsContext,
         query_info: &syntax::SdblQueryInfo,
-    ) -> bool {
-        *self.rewritten.get_or_insert_with(|| {
-            crate::handlers::query_to_missing_metadata::is_rewritten_from_itself(
+    ) -> crate::handlers::query_to_missing_metadata::QueryRewriteStatus {
+        *self.rewrite_status.get_or_insert_with(|| {
+            crate::handlers::query_to_missing_metadata::query_rewrite_status(
                 &ctx.parse().syntax_node(),
                 query_info.bsl_literal_range,
                 &query_info.query_text,
             )
         })
+    }
+
+    pub(crate) fn is_rewritten(
+        &mut self,
+        ctx: &DiagnosticsContext,
+        query_info: &syntax::SdblQueryInfo,
+    ) -> bool {
+        self.rewrite_status(ctx, query_info)
+            == crate::handlers::query_to_missing_metadata::QueryRewriteStatus::Rewritten
+    }
+
+    fn is_executed_unmodified(
+        &mut self,
+        ctx: &DiagnosticsContext,
+        query_info: &syntax::SdblQueryInfo,
+    ) -> bool {
+        self.rewrite_status(ctx, query_info)
+            == crate::handlers::query_to_missing_metadata::QueryRewriteStatus::ExecutedUnmodified
     }
 
     fn flow_fact(
@@ -577,12 +595,24 @@ pub(crate) fn suppressed_for_rule(
     file_cache: &mut SdblFileCache,
 ) -> bool {
     if let sdbl_hir::SdblDiagnostic::UnionFieldCountMismatch { parameters, .. } = diag {
-        return code == DiagnosticCode::UnionFieldCountMismatch
-            && crate::handlers::union_field_count_mismatch::has_a_placeholder(
-                &ctx.parse().syntax_node(),
-                query_info.bsl_literal_range,
+        if code != DiagnosticCode::UnionFieldCountMismatch
+            || parameters.is_empty()
+            || cache.is_executed_unmodified(ctx, query_info)
+        {
+            return false;
+        }
+        let bodies = ctx.module_bodies();
+        let body = match sdbl_id.owner {
+            hir::DefWithBodyId::Method(local_id) => bodies.body(local_id),
+            hir::DefWithBodyId::ModuleCode => bodies.module_code(),
+        };
+        return body.is_some_and(|body| {
+            crate::handlers::union_field_count_mismatch::has_a_placeholder(
+                body,
+                sdbl_id.expr_id,
                 parameters,
-            );
+            )
+        });
     }
     if code != DiagnosticCode::IncorrectUseLikeInQuery {
         return false;

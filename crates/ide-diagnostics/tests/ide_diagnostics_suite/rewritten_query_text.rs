@@ -217,9 +217,56 @@ fn a_parameter_the_module_gives_a_value_is_one_column() {
 fn a_placeholder_outside_the_field_list_does_not_change_the_count() {
     let two = "ВЫБРАТЬ 1 КАК Код, 2 КАК Имя ОБЪЕДИНИТЬ ВСЕ";
     let replaced = "Замены.Вставить(\"&Поля\", Поля);";
-    for query in ["ВЫБРАТЬ 1 ГДЕ &Поля", "ВЫБРАТЬ &Поля КАК Код"] {
+    for query in ["ВЫБРАТЬ 1 ГДЕ &Поля", "ВЫБРАТЬ &Поля КАК Код", "ВЫБРАТЬ (&Поля).Код"]
+    {
         assert!(union_mismatch(&format!("{two} {query}"), replaced), "{query}");
     }
+}
+
+#[test]
+fn a_placeholder_inside_a_derived_table_expanded_by_asterisk_silences_the_count() {
+    let code = r#"Функция Проба()
+    Текст = "ВЫБРАТЬ Т.* ИЗ (ВЫБРАТЬ &Поля) КАК Т ОБЪЕДИНИТЬ ВСЕ ВЫБРАТЬ 3 КАК Код, 4 КАК Имя";
+    Возврат Новый Запрос(СтрЗаменить(Текст, "&Поля", "1 КАК Код, 2 КАК Имя"));
+КонецФункции"#;
+    assert!(!codes(code).contains(&DiagnosticCode::UnionFieldCountMismatch));
+}
+
+#[test]
+fn a_query_executed_before_placeholder_replacement_still_reports_union_mismatch() {
+    let code = r#"Процедура Тест()
+    Запрос = Новый Запрос("ВЫБРАТЬ 1 КАК Код, 2 КАК Имя ОБЪЕДИНИТЬ ВСЕ ВЫБРАТЬ &Поля");
+    Запрос.УстановитьПараметр("Поля", 3);
+    Запрос.Выполнить();
+    Запрос.Текст = СтрЗаменить(Запрос.Текст, "&Поля", "3, 4");
+КонецПроцедуры"#;
+    assert!(codes(code).contains(&DiagnosticCode::UnionFieldCountMismatch));
+}
+
+#[test]
+fn module_code_query_does_not_pick_up_placeholders_from_methods() {
+    let code = r#"Процедура Другая(Замены)
+    Замены.Вставить("&Поля", "1, 2");
+КонецПроцедуры
+Запрос = Новый Запрос("ВЫБРАТЬ 1 КАК Код, 2 КАК Имя ОБЪЕДИНИТЬ ВСЕ ВЫБРАТЬ &Поля");
+Запрос.УстановитьПараметр("Поля", 3);
+Запрос.Выполнить();"#;
+    assert!(codes(code).contains(&DiagnosticCode::UnionFieldCountMismatch));
+
+    let unexecuted = r#"Процедура Другая(Замены)
+    Замены.Вставить("&Поля", "1, 2");
+КонецПроцедуры
+Текст = "ВЫБРАТЬ 1 КАК Код, 2 КАК Имя ОБЪЕДИНИТЬ ВСЕ ВЫБРАТЬ &Поля";"#;
+    assert!(codes(unexecuted).contains(&DiagnosticCode::UnionFieldCountMismatch));
+}
+
+#[test]
+fn a_concat_piece_of_the_query_itself_is_not_a_replacement_placeholder() {
+    let code = r#"Функция Проба()
+    Текст = "ВЫБРАТЬ 1 КАК Код, 2 КАК Имя ОБЪЕДИНИТЬ ВСЕ ВЫБРАТЬ " + "&Поля";
+    Возврат Новый Запрос(Текст);
+КонецФункции"#;
+    assert!(codes(code).contains(&DiagnosticCode::UnionFieldCountMismatch));
 }
 
 #[test]

@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use text_size::TextRange;
 
 use crate::hir::Name;
@@ -65,7 +67,7 @@ pub enum SdblDiagnostic {
     UnionFieldCountMismatch {
         expected: usize,
         actual: usize,
-        parameters: Vec<Name>,
+        parameters: Arc<[Name]>,
         range: TextRange,
     },
 

@@ -1,8 +1,8 @@
 use crate::define_metadata;
 use crate::metadata::*;
 use crate::{Diagnostic, DiagnosticCode, DiagnosticsConfig, DiagnosticsContext};
+use hir::IdConversion;
 use sdbl_hir::{self, Name};
-use syntax::{SyntaxKind, SyntaxNode, TextRange};
 
 pub const METADATA: DiagnosticMetadata = define_metadata! {
     diagnostic_type: DiagnosticType::Error,
@@ -39,34 +39,64 @@ pub(crate) fn dispatch(
     }
 }
 
-/// Whether the method of the query at `literal_range` holds one of `parameters` as a string of its
-/// own, ampersand included: `СтрЗаменить(Текст, "&Поля", Поля)`, `Замены.Вставить("&Поля", Поля)`.
+/// Whether `body` holds one of `parameters` as a string literal of its own (outside `query_expr`
+/// and any `+` concatenation feeding it), ampersand included:
+/// `СтрЗаменить(Текст, "&Поля", Поля)`, `Замены.Вставить("&Поля", Поля)`.
 /// A parameter is given its value by the bare name, so such a string marks a place in a template,
 /// and a list of fields may come where one column was counted.
+// shortcut: scans any string literal `"&Name"` in the same body without per-query dataflow binding
+// (needed for map-stored replacements like `Замены.Вставить`); upgrade to flow analysis if real
+// methods with multiple queries hit missed mismatches.
 pub(crate) fn has_a_placeholder(
-    root: &SyntaxNode,
-    literal_range: TextRange,
+    body: &hir::Body,
+    query_expr: hir::ExprId,
     parameters: &[Name],
 ) -> bool {
     if parameters.is_empty() {
         return false;
     }
-    let method = root
-        .covering_element(literal_range)
-        .ancestors()
-        .find(|node| matches!(node.kind(), SyntaxKind::PROCEDURE_DEF | SyntaxKind::FUNCTION_DEF))
-        .unwrap_or_else(|| root.clone());
+    let concat_pieces = own_concat_exprs(body, query_expr);
     let marks = |text: &str, parameter: &Name| {
         text.trim_start_matches(|c: char| c == ',' || c.is_whitespace())
             .strip_prefix('&')
             .and_then(|text| text.strip_prefix(parameter.as_str()))
             .is_some_and(|rest| rest.chars().all(|c| c == ',' || c.is_whitespace()))
     };
-    method
-        .descendants()
-        .filter(|node| node.kind() == SyntaxKind::LITERAL)
-        .filter_map(|node| crate::sdbl_utils::extract_string_content(&node))
-        .any(|text| parameters.iter().any(|parameter| marks(&text, parameter)))
+    body.exprs_iter().any(|(expr_id, expr)| {
+        if expr_id == query_expr || concat_pieces.contains(&expr_id) {
+            return false;
+        }
+        let hir::Expr::Literal(hir::Literal::String(text)) = expr else {
+            return false;
+        };
+        parameters.iter().any(|parameter| marks(text, parameter))
+    })
+}
+
+fn own_concat_exprs(body: &hir::Body, query_expr: hir::ExprId) -> Vec<hir::ExprId> {
+    let mut root = query_expr;
+    while let Some((parent, _)) = body.exprs_iter().find(|(_, expr)| {
+        matches!(
+            expr,
+            hir::Expr::BinaryOp { lhs, rhs, op: hir::BinaryOp::Add }
+                if hir::ExprId::from_idx(*lhs) == root || hir::ExprId::from_idx(*rhs) == root
+        )
+    }) {
+        root = parent;
+    }
+    if root == query_expr {
+        return Vec::new();
+    }
+    let mut result = Vec::new();
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        result.push(id);
+        if let hir::Expr::BinaryOp { lhs, rhs, op: hir::BinaryOp::Add } = body.expr(id) {
+            stack.push(hir::ExprId::from_idx(*lhs));
+            stack.push(hir::ExprId::from_idx(*rhs));
+        }
+    }
+    result
 }
 
 pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {

@@ -299,6 +299,47 @@ fn asterisk_without_from_source_does_not_claim_zero_columns() {
 }
 
 #[test]
+fn union_mismatch_parameters_are_shared_deduplicated_and_include_derived_asterisks() {
+    let repeated = format!("SELECT 1 AS X, 2 AS Y{}", " UNION ALL SELECT &P".repeat(128));
+    let pkg = lower_sdbl_to_hir(&parser::parse_sdbl(&repeated), None);
+    let buffers: std::collections::HashMap<_, _> = pkg
+        .all_diagnostics()
+        .filter_map(|d| match d {
+            SdblDiagnostic::UnionFieldCountMismatch { parameters, .. } => {
+                Some((parameters.as_ptr(), parameters.len()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(buffers.len(), 1);
+    assert_eq!(buffers.values().sum::<usize>(), 1);
+
+    let derived =
+        "ВЫБРАТЬ Т.* ИЗ (ВЫБРАТЬ &Поля) КАК Т ОБЪЕДИНИТЬ ВСЕ ВЫБРАТЬ 3 КАК Код, 4 КАК Имя";
+    let derived_params: Vec<_> = lower_sdbl_to_hir(&parser::parse_sdbl(derived), None)
+        .all_diagnostics()
+        .filter_map(|d| match d {
+            SdblDiagnostic::UnionFieldCountMismatch { parameters, .. } => {
+                Some(parameters.iter().map(|n| n.as_str().to_string()).collect::<Vec<_>>())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(derived_params, vec![vec!["Поля".to_string()]]);
+
+    let deref =
+        "ВЫБРАТЬ 1 КАК Код, 2 КАК Имя ОБЪЕДИНИТЬ ВСЕ ВЫБРАТЬ (&Объект).Код ИЗ Справочник.Задачи КАК С";
+    let deref_params: Vec<_> = lower_sdbl_to_hir(&parser::parse_sdbl(deref), None)
+        .all_diagnostics()
+        .filter_map(|d| match d {
+            SdblDiagnostic::UnionFieldCountMismatch { parameters, .. } => Some(parameters.len()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(deref_params, vec![0]);
+}
+
+#[test]
 fn adopted_objects_without_base_stay_silent_for_values_sections_and_temp_table_hops() {
     let mut ext = Configuration::new("Ext");
 
