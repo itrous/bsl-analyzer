@@ -128,7 +128,7 @@ pub fn evaluate_applicability(
             let parameter = parameter_for_argument(signature, layout, index);
             let applicability = match parameter {
                 ArgumentParameter::Declared { ty: parameter_ty, .. } => {
-                    classify_argument(db, argument_ty, parameter_ty)
+                    classify_argument(db, argument_ty, parameter_ty, signature.from_doc_comment)
                 }
                 ArgumentParameter::MissingMetadata => ArgumentApplicability::Indeterminate(
                     ArgumentIndeterminateReason::MissingParameterMetadata,
@@ -157,6 +157,7 @@ fn classify_argument(
     db: &dyn TypeKernelDb,
     argument_ty: TypeId,
     parameter_ty: TypeId,
+    from_doc_comment: bool,
 ) -> ArgumentApplicability {
     let argument_unknown = matches!(db.lookup_type(argument_ty), TypeKind::Unknown);
     let parameter_unknown = matches!(db.lookup_type(parameter_ty), TypeKind::Unknown);
@@ -179,7 +180,15 @@ fn classify_argument(
         (false, false) if crate::subtype::is_assignable(db, argument_ty, parameter_ty) => {
             ArgumentApplicability::Assignable
         }
-        (false, false) if crate::subtype::is_coercible_to(db, argument_ty, parameter_ty) => {
+        (false, false)
+            if crate::subtype::is_coercible_to(db, argument_ty, parameter_ty)
+                || (from_doc_comment
+                    && crate::subtype::is_doc_this_object_ref_coercion(
+                        db,
+                        argument_ty,
+                        parameter_ty,
+                    )) =>
+        {
             ArgumentApplicability::ArgumentCoercion
         }
         (false, false) => ArgumentApplicability::Incompatible,

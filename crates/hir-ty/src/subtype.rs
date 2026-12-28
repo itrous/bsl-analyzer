@@ -467,15 +467,6 @@ pub fn is_coercible_to(db: &dyn TypeKernelDb, from: TypeId, to: TypeId) -> bool 
     if matches!(db.lookup_type(from), TypeKind::Number(_)) && slot_admits_boolean(db, to) {
         return true;
     }
-    // СообщитьПользователю and friends document the parameter as ЛюбаяСсылка
-    // yet are canonically called with ЭтотОбъект — БСП resolves the object to
-    // its ref internally. Argument-position policy only: in the lattice an
-    // object stays distinct from a ref.
-    if matches!(db.lookup_type(from), TypeKind::ThisObject { .. })
-        && matches!(db.lookup_type(to), TypeKind::AnyRef)
-    {
-        return true;
-    }
     // A document/catalog tabular section shares the whole row API with
     // ТаблицаЗначений (НайтиСтроки, Добавить, Итог, Свернуть, indexing), and
     // vendor helpers that fill or scan a named column routinely document the
@@ -634,10 +625,46 @@ fn slot_admits_variant_of(db: &dyn TypeKernelDb, to: TypeId, base: &str) -> bool
     }
 }
 
-/// Whether a form item of unknown kind (`ЭлементФормы`, unmapped form tag, or a platform union of
-/// generic item kinds such as `Элементы.Найти` / `Элементы.Добавить`) fits `to`. Concrete XML
-/// `FormControl` variants in a branch union and any non-item alternatives (`Неопределено`, …)
-/// must satisfy `is_assignable` on their own.
+/// `СообщитьПользователю` and friends in БСП document the parameter as `ЛюбаяСсылка` yet are
+/// canonically called with `ЭтотОбъект` from a reference-bearing object module — the helper
+/// resolves the object to its ref internally. Applies only to doc-commented user signatures
+/// (never to platform APIs like `Новый МоментВремени`) and only when the owner metadata kind has
+/// a reference type.
+pub(crate) fn is_doc_this_object_ref_coercion(
+    db: &dyn TypeKernelDb,
+    from: TypeId,
+    to: TypeId,
+) -> bool {
+    matches!(
+        db.lookup_type(from),
+        TypeKind::ThisObject { owner, .. } if is_any_ref_mdo_type(owner.mdo_type)
+    ) && matches!(db.lookup_type(to), TypeKind::AnyRef)
+}
+
+/// Bitmask of the five managed form-item kinds returned by `ВсеЭлементыФормы.{Найти,Добавить,Вставить}`
+/// and iteration over `Элементы`. Requiring the full set distinguishes a platform lookup/creation
+/// of unknown kind from a branch union of a few concrete kinds (such as `ПолеФормы | ДекорацияФормы`
+/// from two `Элементы.Добавить(..., Тип("…"))` calls).
+const MANAGED_FORM_ITEM_MASK: u8 = (1 << 5) - 1;
+
+fn managed_form_item_bit(kind: &TypeKind) -> Option<u8> {
+    use bsl_metadata::FormElementKind as K;
+    let TypeKind::PlatformObject(facet) = kind else {
+        return None;
+    };
+    [K::Field, K::Group, K::Table, K::Button, K::Decoration].iter().enumerate().find_map(
+        |(idx, k)| {
+            let (ru, en) = crate::platform_type_name::form_control_name_for(*k)?;
+            platform_name_eq_ci(&facet.name, ru, en).then_some(1u8 << idx)
+        },
+    )
+}
+
+/// Whether a form item of unknown kind (`ЭлементФормы`, unmapped form tag, or the full platform
+/// union of managed item kinds returned by `Элементы.Найти` / `Элементы.Добавить` / iteration)
+/// fits `to`. Narrow branch unions of concrete kinds (XML `FormControl` or literal
+/// `Элементы.Добавить(..., Тип("…"))`) and any non-item alternatives (`Неопределено`, …) must
+/// satisfy `is_assignable` on their own.
 pub(crate) fn is_form_item_choice(db: &dyn TypeKernelDb, from: TypeId, to: TypeId) -> bool {
     let from_kind = db.lookup_type(from);
     if is_unknown_kind_form_item(from_kind) {
@@ -646,18 +673,23 @@ pub(crate) fn is_form_item_choice(db: &dyn TypeKernelDb, from: TypeId, to: TypeI
     let TypeKind::Union(parts) = from_kind else {
         return false;
     };
+    let mut seen_kinds = 0u8;
     let mut an_item_fits = false;
     for part in parts.iter() {
         let part_kind = db.lookup_type(*part);
         if is_unknown_kind_form_item(part_kind) {
+            seen_kinds = MANAGED_FORM_ITEM_MASK;
             an_item_fits |= slot_admits_form_item(db, to);
+        } else if let Some(bit) = managed_form_item_bit(part_kind) {
+            seen_kinds |= bit;
+            an_item_fits |= is_assignable(db, *part, to);
         } else if is_generic_form_item_kind(part_kind) {
             an_item_fits |= is_assignable(db, *part, to);
         } else if !is_assignable(db, *part, to) {
             return false;
         }
     }
-    an_item_fits
+    seen_kinds == MANAGED_FORM_ITEM_MASK && an_item_fits
 }
 
 /// The slot itself, or one member of a documented union, admits a form item.
@@ -1437,12 +1469,20 @@ mod tests {
         use bsl_types::facet::FormElementFacet as K;
         let db = InMemoryDb::new();
         let object = |name: &str| db.platform_object(name.to_string());
-        let found = db.union(vec![object("ДекорацияФормы"), object("ГруппаФормы")]);
+        let all_five = [
+            object("ДекорацияФормы"),
+            object("ГруппаФормы"),
+            object("КнопкаФормы"),
+            object("ТаблицаФормы"),
+            object("ПолеФормы"),
+        ];
+        let found = db.union(all_five.to_vec());
         assert!(is_form_item_choice(&db, found, object("ГруппаФормы")));
-        assert!(!is_form_item_choice(&db, found, object("ПолеФормы")));
-        let absent = db.union(vec![object("ГруппаФормы"), db.undefined()]);
-        assert!(!is_form_item_choice(&db, absent, object("ГруппаФормы")));
-        let unset = db.union(vec![object("ДекорацияФормы"), object("ГруппаФормы"), db.undefined()]);
+        assert!(!is_form_item_choice(&db, found, db.number(None, None)));
+        let mut unset_parts = all_five.to_vec();
+        unset_parts.push(db.undefined());
+        let unset = db.union(unset_parts);
+        assert!(!is_form_item_choice(&db, unset, object("ГруппаФормы")));
         let optional = db.union(vec![object("ГруппаФормы"), db.undefined()]);
         assert!(is_form_item_choice(&db, unset, optional));
         assert!(!is_form_item_choice(
@@ -1451,7 +1491,13 @@ mod tests {
             optional
         ));
         assert!(!is_form_item_choice(&db, object("ДекорацияФормы"), object("ГруппаФормы")));
-        // A branch union of concrete XML controls keeps full-type checking.
+        // Narrow branch unions of concrete kinds (literal Тип("…") or XML controls) keep full-type checking.
+        let narrow_branch = db.union(vec![object("ПолеФормы"), object("ДекорацияФормы")]);
+        assert!(!is_form_item_choice(
+            &db,
+            narrow_branch,
+            db.union(vec![object("ПолеФормы"), db.undefined()])
+        ));
         let concrete_branch = db.union(vec![
             db.mk_form_control(K::Field, None),
             db.mk_form_control(K::Decoration, None),
@@ -1509,7 +1555,7 @@ mod tests {
     }
 
     #[test]
-    fn this_object_coercible_to_any_ref_argument_only() {
+    fn this_object_coercible_to_any_ref_only_for_documented_ref_bearing_objects() {
         let db = InMemoryDb::new();
         let owner = bsl_types::facet::MdoRefFacet::new(
             bsl_metadata::MdoType::Document,
@@ -1517,16 +1563,29 @@ mod tests {
         );
         let this_object = db.mk_this_object(bsl_types::kind::ConfigId::Root, owner.clone());
         assert!(
-            is_coercible_to(&db, this_object, db.any_ref()),
+            is_doc_this_object_ref_coercion(&db, this_object, db.any_ref()),
             "СообщитьПользователю(..., ЭтотОбъект, ...) is the canonical БСП call"
+        );
+        assert!(
+            !is_coercible_to(&db, this_object, db.any_ref()),
+            "platform signatures like Новый МоментВремени require a real ref"
         );
         assert!(
             !is_assignable(&db, this_object, db.any_ref()),
             "in the lattice an object stays distinct from a ref"
         );
+        let dp_owner = bsl_types::facet::MdoRefFacet::new(
+            bsl_metadata::MdoType::DataProcessor,
+            "ТестоваяОбработка".to_string(),
+        );
+        let dp_this_object = db.mk_this_object(bsl_types::kind::ConfigId::Root, dp_owner);
+        assert!(
+            !is_doc_this_object_ref_coercion(&db, dp_this_object, db.any_ref()),
+            "a data processor has no reference type"
+        );
         let this_manager = db.mk_this_manager(bsl_types::kind::ConfigId::Root, owner);
         assert!(
-            !is_coercible_to(&db, this_manager, db.any_ref()),
+            !is_doc_this_object_ref_coercion(&db, this_manager, db.any_ref()),
             "a manager is not a ref under any policy"
         );
     }
