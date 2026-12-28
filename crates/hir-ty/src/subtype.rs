@@ -456,6 +456,27 @@ fn is_array_bridge(db: &dyn TypeKernelDb, from: &TypeKind, to: &TypeKind) -> boo
 }
 
 pub fn is_coercible_to(db: &dyn TypeKernelDb, from: TypeId, to: TypeId) -> bool {
+    is_coercible_to_inner(db, from, to, false)
+}
+
+/// Argument-position coercion that also applies the БСП `ЭтотОбъект → ЛюбаяСсылка` convention
+/// when the callee parameter comes from a doc comment (`from_doc_comment == true`) — both for a
+/// direct `ЭтотОбъект` argument and inside inferred unions like `ЭтотОбъект | Ссылка`.
+pub(crate) fn is_coercible_to_for_signature(
+    db: &dyn TypeKernelDb,
+    from: TypeId,
+    to: TypeId,
+    from_doc_comment: bool,
+) -> bool {
+    is_coercible_to_inner(db, from, to, from_doc_comment)
+}
+
+fn is_coercible_to_inner(
+    db: &dyn TypeKernelDb,
+    from: TypeId,
+    to: TypeId,
+    allow_doc_this_object_ref: bool,
+) -> bool {
     if matches!(db.lookup_type(to), TypeKind::String(_)) {
         return true;
     }
@@ -465,6 +486,20 @@ pub fn is_coercible_to(db: &dyn TypeKernelDb, from: TypeId, to: TypeId) -> bool 
     // Boolean in the lattice, so is_assignable keeps them apart. Number only: how
     // strictly a Boolean slot treats other types differs from method to method.
     if matches!(db.lookup_type(from), TypeKind::Number(_)) && slot_admits_boolean(db, to) {
+        return true;
+    }
+    // `СообщитьПользователю` and friends in БСП document the parameter as `ЛюбаяСсылка` yet are
+    // canonically called with `ЭтотОбъект` from a reference-bearing object module — the helper
+    // resolves the object to its ref internally. Applies only to doc-commented user signatures
+    // (never to platform APIs like `Новый МоментВремени`) and only when the owner metadata kind
+    // has a reference type.
+    if allow_doc_this_object_ref
+        && matches!(
+            db.lookup_type(from),
+            TypeKind::ThisObject { owner, .. } if is_any_ref_mdo_type(owner.mdo_type)
+        )
+        && slot_admits_any_ref(db, to)
+    {
         return true;
     }
     // A document/catalog tabular section shares the whole row API with
@@ -528,7 +563,7 @@ pub fn is_coercible_to(db: &dyn TypeKernelDb, from: TypeId, to: TypeId) -> bool 
                 }
             } else {
                 has_regular = true;
-                if is_coercible_to(db, *part, to) {
+                if is_coercible_to_inner(db, *part, to, allow_doc_this_object_ref) {
                     some_regular_fits = true;
                 } else if !is_binary_data(part_kind) {
                     nonfitting_regular_all_binary = false;
@@ -625,20 +660,13 @@ fn slot_admits_variant_of(db: &dyn TypeKernelDb, to: TypeId, base: &str) -> bool
     }
 }
 
-/// `СообщитьПользователю` and friends in БСП document the parameter as `ЛюбаяСсылка` yet are
-/// canonically called with `ЭтотОбъект` from a reference-bearing object module — the helper
-/// resolves the object to its ref internally. Applies only to doc-commented user signatures
-/// (never to platform APIs like `Новый МоментВремени`) and only when the owner metadata kind has
-/// a reference type.
-pub(crate) fn is_doc_this_object_ref_coercion(
-    db: &dyn TypeKernelDb,
-    from: TypeId,
-    to: TypeId,
-) -> bool {
-    matches!(
-        db.lookup_type(from),
-        TypeKind::ThisObject { owner, .. } if is_any_ref_mdo_type(owner.mdo_type)
-    ) && matches!(db.lookup_type(to), TypeKind::AnyRef)
+/// The slot itself, or one member of a union (`ЛюбаяСсылка, Неопределено`), is `ЛюбаяСсылка`.
+fn slot_admits_any_ref(db: &dyn TypeKernelDb, to: TypeId) -> bool {
+    match db.lookup_type(to) {
+        TypeKind::AnyRef => true,
+        TypeKind::Union(parts) => parts.iter().any(|p| slot_admits_any_ref(db, *p)),
+        _ => false,
+    }
 }
 
 /// Bitmask of the five managed form-item kinds returned by `ВсеЭлементыФормы.{Найти,Добавить,Вставить}`
@@ -1562,13 +1590,23 @@ mod tests {
             "ЗаказДавальца".to_string(),
         );
         let this_object = db.mk_this_object(bsl_types::kind::ConfigId::Root, owner.clone());
+        let doc_ref = metadata_ref_id(&db, MetadataKind::DocumentRef, "ЗаказДавальца");
+        let joined = db.union(vec![this_object, doc_ref]);
         assert!(
-            is_doc_this_object_ref_coercion(&db, this_object, db.any_ref()),
+            is_coercible_to_for_signature(&db, this_object, db.any_ref(), true),
             "СообщитьПользователю(..., ЭтотОбъект, ...) is the canonical БСП call"
+        );
+        assert!(
+            is_coercible_to_for_signature(&db, joined, db.any_ref(), true),
+            "an inferred union of ЭтотОбъект and Ссылка keeps the doc-comment coercion"
         );
         assert!(
             !is_coercible_to(&db, this_object, db.any_ref()),
             "platform signatures like Новый МоментВремени require a real ref"
+        );
+        assert!(
+            !is_coercible_to_for_signature(&db, joined, db.any_ref(), false),
+            "platform signatures reject ЭтотОбъект inside a union as well"
         );
         assert!(
             !is_assignable(&db, this_object, db.any_ref()),
@@ -1580,12 +1618,12 @@ mod tests {
         );
         let dp_this_object = db.mk_this_object(bsl_types::kind::ConfigId::Root, dp_owner);
         assert!(
-            !is_doc_this_object_ref_coercion(&db, dp_this_object, db.any_ref()),
+            !is_coercible_to_for_signature(&db, dp_this_object, db.any_ref(), true),
             "a data processor has no reference type"
         );
         let this_manager = db.mk_this_manager(bsl_types::kind::ConfigId::Root, owner);
         assert!(
-            !is_doc_this_object_ref_coercion(&db, this_manager, db.any_ref()),
+            !is_coercible_to_for_signature(&db, this_manager, db.any_ref(), true),
             "a manager is not a ref under any policy"
         );
     }

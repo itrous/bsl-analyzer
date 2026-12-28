@@ -181,13 +181,12 @@ fn classify_argument(
             ArgumentApplicability::Assignable
         }
         (false, false)
-            if crate::subtype::is_coercible_to(db, argument_ty, parameter_ty)
-                || (from_doc_comment
-                    && crate::subtype::is_doc_this_object_ref_coercion(
-                        db,
-                        argument_ty,
-                        parameter_ty,
-                    )) =>
+            if crate::subtype::is_coercible_to_for_signature(
+                db,
+                argument_ty,
+                parameter_ty,
+                from_doc_comment,
+            ) =>
         {
             ArgumentApplicability::ArgumentCoercion
         }
