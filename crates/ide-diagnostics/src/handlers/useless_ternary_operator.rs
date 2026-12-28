@@ -128,31 +128,38 @@ enum BooleanValue {
     False,
 }
 
+/// The boolean constant `expr` evaluates to, if it is nothing but that literal inside
+/// `EXPR` wrappers and parentheses. A literal nested in any other construct, such as an
+/// argument of `Новый`, is not the value of the expression. The grammar builds no node
+/// for a unary sign and leaves extension markers beside the operand, so a wrapper that
+/// holds anything besides its operand is not a constant either.
 fn get_boolean_literal(expr: &SyntaxNode) -> Option<BooleanValue> {
-    for child in expr.descendants_with_tokens() {
-        if let Some(token) = child.as_token() {
-            match token.kind() {
-                SyntaxKind::KW_TRUE => return Some(BooleanValue::True),
-                SyntaxKind::KW_FALSE => return Some(BooleanValue::False),
-                _ => {}
-            }
+    let mut current = expr.clone();
+    loop {
+        let is_literal = match current.kind() {
+            SyntaxKind::EXPR | SyntaxKind::PAREN_EXPR => false,
+            SyntaxKind::LITERAL => true,
+            _ => return None,
+        };
+
+        let mut parts = current.children_with_tokens().filter(|part| {
+            let kind = part.kind();
+            !kind.is_trivia() && !matches!(kind, SyntaxKind::L_PAREN | SyntaxKind::R_PAREN)
+        });
+        let part = parts.next()?;
+        if parts.next().is_some() {
+            return None;
         }
 
-        if let Some(node) = child.as_node() {
-            let kind = node.kind();
-            if kind == SyntaxKind::BINARY_EXPR
-                || kind == SyntaxKind::CALL_EXPR
-                || kind == SyntaxKind::TERNARY_EXPR
-                || kind == SyntaxKind::UNARY_EXPR
-                || kind == SyntaxKind::FIELD_EXPR
-                || kind == SyntaxKind::INDEX_EXPR
-            {
-                return None;
-            }
+        if is_literal {
+            return match part.kind() {
+                SyntaxKind::KW_TRUE => Some(BooleanValue::True),
+                SyntaxKind::KW_FALSE => Some(BooleanValue::False),
+                _ => None,
+            };
         }
+        current = part.into_node()?;
     }
-
-    None
 }
 
 #[cfg(test)]
@@ -275,6 +282,43 @@ mod tests {
             code,
             DiagnosticCode::UselessTernaryOperator,
             expect![[r#""#]],
+        );
+    }
+
+    #[test]
+    fn test_boolean_inside_constructor_is_not_useless() {
+        let code = r#"А = ?(У, Новый Структура("П", Истина), Новый Структура("П", Ложь));
+А = ?(У, Новый Структура("П", Истина), Ложь);
+А = ?(У, Новый Структура("П", Ложь), Новый Структура("П,Р", Ложь, 5));
+А = ?(У, (Новый Структура("П", Истина)), (Новый Структура("П", Ложь)));
+А = ?(Новый Структура("П", Истина), 1, 2);"#;
+        check_diagnostics_snapshot_for(
+            code,
+            DiagnosticCode::UselessTernaryOperator,
+            expect![[r#""#]],
+        );
+        check_fix_snapshot_for(code, DiagnosticCode::UselessTernaryOperator, expect![[r#""#]]);
+    }
+
+    #[test]
+    fn test_signed_boolean_is_not_a_literal() {
+        let code = "А = ?(Б = 1, -Истина, -Ложь);";
+        check_diagnostics_snapshot_for(
+            code,
+            DiagnosticCode::UselessTernaryOperator,
+            expect![[r#""#]],
+        );
+    }
+
+    #[test]
+    fn test_parenthesized_literals_are_still_useless() {
+        let code = "А = ?(Б = 1, (Истина), ((Ложь)));";
+        check_fix_snapshot_for(
+            code,
+            DiagnosticCode::UselessTernaryOperator,
+            expect![[r#"
+                UselessTernaryOperator @ 1:5..1:33 — Заменить на условие [fix_all=true]
+                А = (Б = 1);"#]],
         );
     }
 
