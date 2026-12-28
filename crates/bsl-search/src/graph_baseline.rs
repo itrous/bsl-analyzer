@@ -1092,6 +1092,7 @@ impl PostgresGraphBaselineAdapter {
         frontier: &[String],
         include_out: bool,
         include_in: bool,
+        kind_filter: &[String],
     ) -> Result<Vec<GraphEdgeRecord>, SearchError> {
         if frontier.is_empty() || (!include_out && !include_in) {
             return Ok(Vec::new());
@@ -1099,28 +1100,33 @@ impl PostgresGraphBaselineAdapter {
         let mut client = self.conn()?;
         let edges = self.table("graph_edges");
         let mut out = Vec::new();
-        if include_out {
-            let rows = client
-                .query(
-                    &format!(
-                        "SELECT from_id, to_id, kind, provenance, call_start, call_end, call_absent, crosses \
-                         FROM {edges} WHERE snapshot_id = $1 AND from_id = ANY($2)"
-                    ),
-                    &[&snapshot_id, &frontier],
-                )
-                .map_err(|e| pg_err("batch fetching outgoing graph edges", e))?;
-            out.extend(rows.iter().map(row_to_edge));
-        }
-        if include_in {
-            let rows = client
-                .query(
-                    &format!(
-                        "SELECT from_id, to_id, kind, provenance, call_start, call_end, call_absent, crosses \
-                         FROM {edges} WHERE snapshot_id = $1 AND to_id = ANY($2)"
-                    ),
-                    &[&snapshot_id, &frontier],
-                )
-                .map_err(|e| pg_err("batch fetching incoming graph edges", e))?;
+        for (enabled, col, ctx) in [
+            (include_out, "from_id", "batch fetching outgoing graph edges"),
+            (include_in, "to_id", "batch fetching incoming graph edges"),
+        ] {
+            if !enabled {
+                continue;
+            }
+            let (sql, params): (String, Vec<&(dyn postgres::types::ToSql + Sync)>) = if kind_filter
+                .is_empty()
+            {
+                (
+                        format!(
+                            "SELECT from_id, to_id, kind, provenance, call_start, call_end, call_absent, crosses \
+                             FROM {edges} WHERE snapshot_id = $1 AND {col} = ANY($2)"
+                        ),
+                        vec![&snapshot_id, &frontier],
+                    )
+            } else {
+                (
+                        format!(
+                            "SELECT from_id, to_id, kind, provenance, call_start, call_end, call_absent, crosses \
+                             FROM {edges} WHERE snapshot_id = $1 AND {col} = ANY($2) AND kind = ANY($3)"
+                        ),
+                        vec![&snapshot_id, &frontier, &kind_filter],
+                    )
+            };
+            let rows = client.query(&sql, &params).map_err(|e| pg_err(ctx, e))?;
             out.extend(rows.iter().map(row_to_edge));
         }
         Ok(out)
