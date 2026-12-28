@@ -119,6 +119,8 @@ pub enum HirFieldOrigin {
     RegisterResource,
     RegisterAttribute,
     MetadataReference,
+    PredefinedValue,
+    ModuleVariable,
     PlatformProperty,
 }
 
@@ -135,6 +137,8 @@ impl From<FieldOrigin> for HirFieldOrigin {
             FieldOrigin::RegisterResource => Self::RegisterResource,
             FieldOrigin::RegisterAttribute => Self::RegisterAttribute,
             FieldOrigin::MetadataReference => Self::MetadataReference,
+            FieldOrigin::PredefinedValue => Self::PredefinedValue,
+            FieldOrigin::ModuleVariable => Self::ModuleVariable,
             FieldOrigin::PlatformProperty { .. } => Self::PlatformProperty,
         }
     }
@@ -278,7 +282,7 @@ impl<'db, DB: ConfigsDatabase + TypeKernelDb> Type<'db, DB> {
             let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
             for type_name in chain.iter().rev() {
                 for m in PlatformData::instance().get_type_methods(type_name) {
-                    let dto = method_dto_from_platform(self.db, m);
+                    let dto = self.method_dto(m);
                     if seen.insert(dto.name.as_str().fold_lower()) {
                         methods.push(dto);
                     }
@@ -295,13 +299,13 @@ impl<'db, DB: ConfigsDatabase + TypeKernelDb> Type<'db, DB> {
         if let Some(kind) = metadata_kind {
             return platform_methods_for_metadata_kind(kind)
                 .iter()
-                .map(|method| method_dto_from_platform(self.db, method))
+                .map(|method| self.method_dto(method))
                 .collect();
         }
         if let TypeKind::ObjectManager(facet) = self.kind() {
             return platform_methods_for_manager(facet.mdo)
                 .iter()
-                .map(|method| method_dto_from_platform(self.db, method))
+                .map(|method| self.method_dto(method))
                 .collect();
         }
 
@@ -311,8 +315,20 @@ impl<'db, DB: ConfigsDatabase + TypeKernelDb> Type<'db, DB> {
         PlatformData::instance()
             .get_type_methods(&type_key)
             .into_iter()
-            .map(|m| method_dto_from_platform(self.db, m))
+            .map(|m| self.method_dto(m))
             .collect()
+    }
+
+    /// The result type comes from the lookup [`Self::method_return_type`] uses: the catalog
+    /// alone knows `СправочникОбъект`, only the receiver knows of which catalog.
+    fn method_dto(&self, method: &PlatformMethod) -> Method {
+        let mut dto = method_dto_from_platform(self.db, method);
+        if let Some(info) = lookup_method(self.db, self.id, &dto.name) {
+            // A procedure is looked up as returning `Undefined`; listed, it returns nothing.
+            let returns = method.return_type.is_some() || info.return_ty != self.db.undefined();
+            dto.return_ty = returns.then_some(info.return_ty);
+        }
+        dto
     }
 
     pub fn fields(&self) -> Vec<Field> {
@@ -949,6 +965,49 @@ mod tests {
         assert!(t(&db, file_id, db.number(None, None)).methods().is_empty());
     }
 
+    /// The invariant of the two surfaces: a listed method and the same method looked up by
+    /// name return one type, `СправочникОбъект.X` and not a nameless `СправочникОбъект`.
+    #[test]
+    fn listed_methods_return_what_the_lookup_by_name_returns() {
+        let (db, file_id) = empty_db();
+        let manager =
+            |mdo_type| db.object_manager_with_config(mdo_type, "X".to_string(), ConfigId::Root);
+        let receivers = [
+            manager(MdoType::Catalog),
+            manager(MdoType::Document),
+            manager(MdoType::Enum),
+            manager(MdoType::InformationRegister),
+            manager(MdoType::ChartOfAccounts),
+            metadata_ref(&db, MetadataKind::CatalogRef, "X"),
+            metadata_ref(&db, MetadataKind::CatalogObject, "X"),
+            metadata_ref(&db, MetadataKind::DocumentObject, "X"),
+            metadata_ref(&db, MetadataKind::InformationRegisterRecordSet, "X"),
+            db.array(None),
+        ];
+        for receiver in receivers {
+            let receiver = t(&db, file_id, receiver);
+            let methods = receiver.methods();
+            assert!(!methods.is_empty(), "no methods on {:?}", receiver.kind());
+            for method in methods {
+                assert_eq!(
+                    method.return_ty.unwrap_or_else(|| db.undefined()),
+                    receiver.method_return_type(&method.name).id(),
+                    "{:?}.{}",
+                    receiver.kind(),
+                    method.name,
+                );
+            }
+        }
+
+        let catalog = t(&db, file_id, manager(MdoType::Catalog));
+        let create = catalog
+            .methods()
+            .into_iter()
+            .find(|method| method.name.as_str() == "СоздатьЭлемент")
+            .expect("the built-in catalog lists СоздатьЭлемент");
+        assert_eq!(create.return_ty, Some(metadata_ref(&db, MetadataKind::CatalogObject, "X")));
+    }
+
     #[test]
     fn fields_empty_without_configuration() {
         let (db, file_id) = empty_db();
@@ -980,6 +1039,7 @@ mod tests {
             &RootConfigCtx,
         );
         let fields = Type::from_id(&db, file_id, id).fields();
+        assert!(Type::from_id(&db, file_id, id).has_field(&Name::new("Реквизит2")));
         assert!(
             fields.iter().any(|f| f.name == Name::new("Реквизит2")),
             "MetadataObject receiver must surface MDO custom attributes; got {:?}",

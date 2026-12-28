@@ -4248,18 +4248,17 @@ impl hir::ConfigsDatabase for RootDatabaseImpl {
         RootDatabaseImpl::resolve_register_by_name_for_file(self, file_id, name)
     }
 
-    fn has_effective_module_variable(
+    fn effective_module_variables(
         &self,
         file_id: FileId,
         module_type: bsl_metadata::ModuleType,
         mdo_type: bsl_metadata::MdoType,
         object_name: &str,
-        variable_name: &str,
-    ) -> bool {
+    ) -> Vec<hir::Name> {
         let role = match module_type {
             bsl_metadata::ModuleType::ObjectModule => crate::EffectiveModuleRole::Object,
             bsl_metadata::ModuleType::ManagerModule => crate::EffectiveModuleRole::Manager,
-            _ => return false,
+            _ => return Vec::new(),
         };
         let source_root_id = self.file_source_root_input(file_id).source_root_id(self);
         crate::effective_module_exports_query(
@@ -4273,7 +4272,8 @@ impl hir::ConfigsDatabase for RootDatabaseImpl {
         )
         .variables
         .iter()
-        .any(|item| stdx::case::eq_ignore_case(item.variable.name.as_str(), variable_name))
+        .map(|item| item.variable.name.clone())
+        .collect()
     }
 
     fn resolve_defined_type(

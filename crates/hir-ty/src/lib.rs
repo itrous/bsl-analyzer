@@ -17,6 +17,7 @@ pub mod iteration_lookup;
 pub mod lower;
 pub mod manager_lookup;
 mod map_keys;
+mod member_enum;
 pub mod metadata_path;
 pub mod metadata_symbol;
 pub mod method_declarations;
@@ -62,7 +63,7 @@ pub use call_resolution::{
     CandidateOrigin, CandidateProvenance, CandidateRejection, CandidateScore, DuplicateCandidateId,
     PlatformSignatureSlot, TypeFallback, UserMethodId,
 };
-pub use field_enum::{enumerate_fields, FieldInfo, FieldOrigin};
+pub use field_enum::{FieldInfo, FieldOrigin};
 pub use field_lookup::lookup_field;
 pub use form_items::{
     is_form_items_collection_ty, lower_form_element_for_file, FORM_ITEMS_TYPE_EN,
@@ -86,6 +87,7 @@ pub use infer::{
 pub use lower::type_string::comment_declares_a_type;
 pub use lower::TyLoweringContext;
 pub use manager_lookup::{lookup_manager_field, ManagerMemberInfo};
+pub use member_enum::enumerate_fields;
 pub use method_environment::{
     method_has_form_context, notify_foreign_module_methods,
     notify_handler_availability_for_method_bodies_in_registration,

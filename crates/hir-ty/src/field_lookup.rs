@@ -1,6 +1,6 @@
 pub use crate::field_enum::FieldInfo;
 
-use bsl_metadata::{MdoType, ModuleType};
+use bsl_metadata::MdoType;
 use bsl_types::builders::Builders;
 use bsl_types::facet::{DescribedObject, DescribedPart, FormDataFacet};
 use bsl_types::intern::TypeKernelDb;
@@ -227,7 +227,7 @@ fn lookup_field_raw(
             let arms = arms.to_vec();
             return lookup_field_in_union_intersection(db, resolver, &arms, field_name);
         }
-        TypeKind::MetadataRef(_) => {
+        TypeKind::MetadataRef(_) | TypeKind::MetadataObject(_) => {
             let found = lookup_field_on_metadata_ref(db, resolver, effective_ty, field_name);
             // Form data proxies its object but is a platform object of its own too:
             // `Запись.ИсходныйКлючЗаписи` belongs to ДанныеФормыСтруктура, not to the
@@ -562,24 +562,7 @@ fn lookup_field_on_metadata_ref(
     if metadata_field.is_some() {
         return metadata_field;
     }
-
-    let TypeKind::MetadataRef(facet) = db.lookup_type(effective_ty) else { return None };
-    let mdo_type = crate::method_resolution::object_kind_to_mdo(facet.kind)?;
-    resolver
-        .has_effective_module_variable(
-            ModuleType::ObjectModule,
-            mdo_type,
-            facet.name.as_str(),
-            needle,
-        )
-        .then(|| FieldInfo {
-            name: field_name.clone(),
-            name_en: None,
-            ty: db.unknown(),
-            value_ty: None,
-            is_readonly: false,
-            origin: crate::field_enum::FieldOrigin::UserAttribute,
-        })
+    crate::member_enum::module_variable_field(db, resolver, effective_ty, field_name)
 }
 
 fn lookup_field_in_query_projection(
