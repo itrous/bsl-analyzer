@@ -179,6 +179,15 @@ fn a_missing_predefined_item_is_reported_and_an_existing_one_is_not() {
 }
 
 #[test]
+fn a_value_name_completed_when_the_text_is_built_proves_nothing() {
+    let whole = "ВЫБРАТЬ 1 КАК Ч ИЗ Справочник.Задачи КАК Т \
+                 ГДЕ Т.Проект = ЗНАЧЕНИЕ(Справочник.Проекты.Запасной)";
+    assert_eq!(unknown_values(whole).len(), 1);
+    assert_eq!(unknown_values(&whole.replace("Запасной)", "Запасной )")).len(), 1);
+    assert_eq!(unknown_values(&whole.replace("Запасной", "Запасной%1")), []);
+}
+
+#[test]
 fn an_unread_predefined_set_proves_nothing() {
     let mut config = config();
     let mut catalog = MetadataObject::new(MdoType::Catalog, "Склады");
@@ -287,6 +296,47 @@ fn asterisk_without_from_source_does_not_claim_zero_columns() {
     assert!(!package
         .all_diagnostics()
         .any(|d| matches!(d, SdblDiagnostic::UnionFieldCountMismatch { .. })));
+}
+
+#[test]
+fn union_mismatch_parameters_are_shared_deduplicated_and_include_derived_asterisks() {
+    let repeated = format!("SELECT 1 AS X, 2 AS Y{}", " UNION ALL SELECT &P".repeat(128));
+    let pkg = lower_sdbl_to_hir(&parser::parse_sdbl(&repeated), None);
+    let buffers: std::collections::HashMap<_, _> = pkg
+        .all_diagnostics()
+        .filter_map(|d| match d {
+            SdblDiagnostic::UnionFieldCountMismatch { parameters, .. } => {
+                Some((parameters.as_ptr(), parameters.len()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(buffers.len(), 1);
+    assert_eq!(buffers.values().sum::<usize>(), 1);
+
+    let derived =
+        "ВЫБРАТЬ Т.* ИЗ (ВЫБРАТЬ &Поля) КАК Т ОБЪЕДИНИТЬ ВСЕ ВЫБРАТЬ 3 КАК Код, 4 КАК Имя";
+    let derived_params: Vec<_> = lower_sdbl_to_hir(&parser::parse_sdbl(derived), None)
+        .all_diagnostics()
+        .filter_map(|d| match d {
+            SdblDiagnostic::UnionFieldCountMismatch { parameters, .. } => {
+                Some(parameters.iter().map(|n| n.as_str().to_string()).collect::<Vec<_>>())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(derived_params, vec![vec!["Поля".to_string()]]);
+
+    let deref =
+        "ВЫБРАТЬ 1 КАК Код, 2 КАК Имя ОБЪЕДИНИТЬ ВСЕ ВЫБРАТЬ (&Объект).Код ИЗ Справочник.Задачи КАК С";
+    let deref_params: Vec<_> = lower_sdbl_to_hir(&parser::parse_sdbl(deref), None)
+        .all_diagnostics()
+        .filter_map(|d| match d {
+            SdblDiagnostic::UnionFieldCountMismatch { parameters, .. } => Some(parameters.len()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(deref_params, vec![0]);
 }
 
 #[test]

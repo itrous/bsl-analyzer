@@ -1,9 +1,11 @@
-use rustc_hash::FxHashMap;
+use std::sync::Arc;
+
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::context::LoweringContext;
 use super::resolve_unique_source;
 use crate::diagnostics::SdblDiagnostic;
-use crate::hir::{SdblHir, TableRef};
+use crate::hir::{ExprHir, Name, SdblHir, TableRef};
 
 impl LoweringContext<'_> {
     /// Members of a `ОБЪЕДИНИТЬ` chain whose column count differs from the first member's, as
@@ -29,6 +31,16 @@ impl LoweringContext<'_> {
             return Vec::new();
         };
         let expected = counts[0];
+        if !counts[1..].iter().any(|count| *count != expected) {
+            return Vec::new();
+        }
+        let mut params = Vec::new();
+        let mut seen_names = FxHashSet::default();
+        let mut visited = FxHashSet::default();
+        for member in members {
+            collect_unaliased_parameters(member, &mut visited, &mut seen_names, &mut params);
+        }
+        let parameters: Arc<[Name]> = Arc::from(params);
         counts
             .iter()
             .enumerate()
@@ -42,10 +54,59 @@ impl LoweringContext<'_> {
                 );
                 Some((
                     index,
-                    SdblDiagnostic::UnionFieldCountMismatch { expected, actual: *count, range },
+                    SdblDiagnostic::UnionFieldCountMismatch {
+                        expected,
+                        actual: *count,
+                        parameters: Arc::clone(&parameters),
+                        range,
+                    },
                 ))
             })
             .collect()
+    }
+}
+
+/// Collects deduplicated bare unaliased `&Parameter` names from `hir`'s select list and from any
+/// derived tables expanded into it through `*` / `Source.*`, mirroring [`select_column_count`].
+fn collect_unaliased_parameters(
+    hir: &SdblHir,
+    visited: &mut FxHashSet<*const SdblHir>,
+    seen_names: &mut FxHashSet<Name>,
+    out: &mut Vec<Name>,
+) {
+    if !visited.insert(std::ptr::from_ref(hir)) {
+        return;
+    }
+    for field in &hir.select.fields {
+        if field.is_asterisk {
+            match field.asterisk_qualifier.as_deref() {
+                Some(qualifier) => {
+                    if let Some(sub) = resolve_unique_source(hir, qualifier)
+                        .and_then(|table| table.subquery.first())
+                    {
+                        collect_unaliased_parameters(sub, visited, seen_names, out);
+                    }
+                }
+                None => {
+                    for table in hir.all_tables() {
+                        if let Some(sub) = table.subquery.first() {
+                            collect_unaliased_parameters(sub, visited, seen_names, out);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        // Only a bare `&Param` spanning the entire field expression can be replaced with a column
+        // list; parenthesised expressions or member access (`(&Obj).Code`) lower to the inner
+        // `ExprHir::Parameter` with a strictly narrower range.
+        if field.alias.is_none() {
+            if let ExprHir::Parameter { name, range, .. } = &field.expr {
+                if *range == field.diagnostic_range && seen_names.insert(name.clone()) {
+                    out.push(name.clone());
+                }
+            }
+        }
     }
 }
 
