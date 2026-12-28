@@ -23,6 +23,10 @@ const DIRECT_MESSAGE: &str =
     "Выполнение запроса в цикле приводит к деградации производительности. \
      Создайте запрос один раз до цикла и изменяйте только параметры внутри цикла";
 
+const REGISTER_READ_MESSAGE: &str =
+    "Чтение регистра методом менеджера в цикле выполняет запрос к базе данных на каждом проходе. \
+     Получите данные одним обращением до цикла";
+
 /// Judged per file, not per body: the facts come from the fold of the module that the base-aware
 /// passes also read, and their ranges are placed by that same provider's source maps.
 pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
@@ -72,6 +76,9 @@ pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
         .filter_map(|candidate| {
             let (site, finding_code, message) = match candidate {
                 QueryInLoopCandidate::Execution(site) => (site, code, DIRECT_MESSAGE.to_string()),
+                QueryInLoopCandidate::RegisterRead(site) => {
+                    (site, code, REGISTER_READ_MESSAGE.to_string())
+                }
                 QueryInLoopCandidate::LocalCall { site, target } => {
                     let name = ctx.interface_method(target)?.name.clone();
                     (

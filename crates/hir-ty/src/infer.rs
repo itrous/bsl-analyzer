@@ -4928,7 +4928,9 @@ impl<'db> InferenceContext<'db> {
         bindings: &FxHashMap<ExprId, &CallArgBinding>,
         weigh_possible_writes: bool,
     ) -> Option<crate::query_in_loop::QueryExecutionKind> {
-        use crate::query_in_loop::{selected_platform_method, QueryExecutionKind};
+        use crate::query_in_loop::{
+            resolves_to_platform_method, selected_platform_method, QueryExecutionKind,
+        };
 
         let (receiver, method, args, binding) = match self.body.expr(call) {
             Expr::Call { callee, args } => {
@@ -4945,8 +4947,17 @@ impl<'db> InferenceContext<'db> {
         };
         let kind = QueryExecutionKind::of_method(method)?;
         if binding.is_some_and(|binding| {
-            !selected_platform_method(&binding.candidate.resolution.selection)
+            self.calls_with_unread_target.contains(&binding.call_expr)
+                || !selected_platform_method(&binding.candidate.resolution.selection)
         }) {
+            return None;
+        }
+        let receiver = ExprId::from_idx(receiver);
+        // Collections and query results have `Получить` and `Выбрать` too: the walked type rules
+        // them out without a solve.
+        if kind == QueryExecutionKind::RegisterRead
+            && !self.expr_types.get(&receiver).is_some_and(|ty| kind.proved_by(self.db, *ty))
+        {
             return None;
         }
 
@@ -4962,7 +4973,7 @@ impl<'db> InferenceContext<'db> {
             weigh_possible_writes,
             ..PathWalk::default()
         };
-        let receiver_types = self.types_on_every_path(ExprId::from_idx(receiver), &mut walk)?;
+        let receiver_types = self.types_on_every_path(receiver, &mut walk)?;
         if receiver_types.is_empty()
             || !receiver_types.iter().all(|ty| kind.proved_by(self.db, *ty))
         {
@@ -4980,16 +4991,8 @@ impl<'db> InferenceContext<'db> {
                         .unwrap_or_else(|| self.db.unknown())
                 })
                 .collect::<Vec<_>>();
-            let resolves = |ty: &TypeId| {
-                crate::method_lookup::lookup_method(self.db, *ty, method).is_some_and(|info| {
-                    let projection = crate::call_binding::resolve_binding(
-                        self.db,
-                        info.candidates,
-                        &argument_types,
-                    );
-                    selected_platform_method(&projection.semantic.resolution.selection)
-                })
-            };
+            let resolves =
+                |ty: &TypeId| resolves_to_platform_method(self.db, *ty, method, &argument_types);
             if !receiver_types.iter().all(resolves) {
                 return None;
             }
