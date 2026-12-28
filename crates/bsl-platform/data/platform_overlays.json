@@ -466,6 +466,14 @@
       "rationale": "Without the release of the parameter, the arity check takes the extract's widest signature for every project, so a project whose minimum platform is 8.3.17 gets no finding on a call that platform 8.3.17 refuses to compile. The record dates the parameter to 8.3.21, the first release whose signature has it, so the check can lower the accepted argument count to the project's minimum platform. It is recorded for the one parameter that was measured; no other parameter is dated by it."
     },
     {
+      "russian_name": "УстановитьКраткийЗаголовокПриложения",
+      "english_name": "SetShortApplicationCaption",
+      "parameter_index": 0,
+      "is_optional": true,
+      "evidence_source": "The platform help of 8.5.4.2072: the interface facts extracted from it (platform_facts.json at commit 3926843b7, global function id 59) carry the parameter «КраткийЗаголовок» as optional. The EDT 2026.2.2 model states minParams=\"1\".",
+      "rationale": "Where the parameter counts as mandatory, a call without arguments is reported by MismatchedArgCount although the help documents the parameter as optional."
+    },
+    {
       "russian_name": "ПоказатьПредупреждение",
       "english_name": "ShowMessageBox",
       "parameter_index": 0,

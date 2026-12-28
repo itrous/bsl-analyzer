@@ -7,7 +7,8 @@ Reads ONLY versioned `com._1c.g5.v8.dt.platform_v<ver>*.jar` archives (never
 
 Run `--verify-against <prev_facts.json> --overlays <platform_overlays.json>` to
 enforce the equivalence diff-gate across all attested member surfaces and
-8.3.27 / 8.5.1 platform coverage.
+8.3.27 / 8.5.1 platform coverage. Records the previous facts date later than the
+newest archive are carried over: EDT follows the platform with a delay.
 """
 
 from __future__ import annotations
@@ -30,6 +31,10 @@ TYPE_REF_RE = re.compile(r"/types/([^/#]+)\.type")
 FORMER_TYPE_NAMES = {"NotifyDescription"}
 FORMER_PROPERTY_KEYS = {("FileDialog", "checkfileexist")}
 CALLBACK_TYPE_NAMES = {"CallbackDescription", *FORMER_TYPE_NAMES}
+
+# The result type of an asynchronous call: `Promise` or a generic one over the type of
+# its value (`$String$Promise`). None of them has a Russian name in the archives.
+PROMISE_RE = re.compile(r"(?:\$.+\$)?Promise")
 
 # The first platform version there is an EDT archive for.
 OLDEST_ARCHIVE = "8.3.8"
@@ -158,6 +163,11 @@ def parse_param(p: ET.Element, stem_to_ru: dict[str, str]) -> dict[str, Any]:
     if p.get("varargs") == "true":
         out["is_variadic"] = True
     return out
+
+
+def mandatory_count(params: list[dict[str, Any]]) -> int:
+    """How many leading parameters of a call cannot be left out."""
+    return max((i + 1 for i, p in enumerate(params) if not p.get("is_optional")), default=0)
 
 
 def parse_param_list(
@@ -299,6 +309,8 @@ def load_jar_version(
         clean_ru = ru.replace("&lt;", "<").replace("&gt;", ">")
         stem_to_iter_ru[stem] = clean_ru
         stem_to_ru[stem] = clean_ru.split(".<", 1)[0]
+        if PROMISE_RE.fullmatch(edt_en):
+            stem_to_ru[stem] = "Обещание"
 
     enum_values_by_base: dict[str, list[ET.Element]] = {}
     for stem, root in raw_types.items():
@@ -476,6 +488,11 @@ def load_jar_version(
                     p["is_optional"] = True
             sig_key = tuple(p["name"].lower() for p in c_params)
             ru_clean = ru.replace("&lt;", "<").replace("&gt;", ">")
+            # Two constructors may differ in what is mandatory only (`CryptoManager`):
+            # the one that asks for less admits every call of the other.
+            known = ctors_out.get((en, sig_key))
+            if known and mandatory_count(known["parameters"]) < mandatory_count(c_params):
+                continue
             syntax = f"Новый {ru_clean}({', '.join('<' + p['name'] + '>' for p in c_params)})"
             ctors_out[(en, sig_key)] = {
                 "type_name": en,
@@ -615,10 +632,7 @@ def introduced_versions(
                 if owner_en not in FORMER_TYPE_NAMES:
                     kept.setdefault(owner, set()).add(key[1])
                 names[key] = (owner, key[1])
-                req = max(
-                    (i + 1 for i, p in enumerate(rec["parameters"]) if not p["is_optional"]),
-                    default=0,
-                )
+                req = mandatory_count(rec["parameters"])
                 if owner_en not in FORMER_TYPE_NAMES or (key[1], owner) not in mandatory:
                     mandatory[key[1], owner] = req
             else:
@@ -759,6 +773,48 @@ def merge_versions(
     }
 
 
+def bare_method_name(rec: dict[str, Any]) -> dict[str, Any]:
+    """The method of a template type the help files under `<Имя очереди>.Метод`."""
+    if rec["name"].startswith(("&lt;", "<")):
+        rec["name"] = rec["documentation"]["syntax"].split("(", 1)[0]
+        rec["english_name"] = rec["english_name"].rsplit(".", 1)[-1]
+    return rec
+
+
+def carry_newer_records(facts: dict[str, Any], prev: dict[str, Any], latest: str) -> int:
+    """Append the records `prev` dates later than `latest`, the newest archive.
+
+    One the archives do have, under either of its names, is left to them. The records
+    go last, so the ids of the extracted ones do not depend on them.
+    """
+
+    def keys(section: str, rec: dict[str, Any]) -> set[tuple[str, ...]]:
+        owner = (rec.get("type_name") or "").lower()
+        if section == "constructors":
+            return {(owner, *(p["name"].lower() for p in rec.get("parameters") or []))}
+        return {(owner, rec["name"].lower()), (owner, rec["english_name"].lower())}
+
+    carried = 0
+    for section, records in facts.items():
+        known = {key for rec in records for key in keys(section, rec)}
+        for rec in prev[section]:
+            version = rec.get("min_version")
+            if not re.fullmatch(r"\d+(\.\d+)*", version or ""):
+                continue
+            if version_tuple(version) <= version_tuple(latest):
+                continue
+            rec = dict(rec)
+            if section == "methods":
+                rec = bare_method_name(rec)
+            if keys(section, rec) & known:
+                continue
+            if section != "types":
+                rec["id"] = len(records)
+            records.append(rec)
+            carried += 1
+    return carried
+
+
 def verify_equivalence(
     facts: dict[str, Any],
     prev_facts_path: Path,
@@ -861,10 +917,7 @@ def verify_equivalence(
                     out[key] = version
                     titles[key] = title
                 if section == "constructors":
-                    req = max(
-                        (i + 1 for i, p in enumerate(rec["parameters"]) if not p.get("is_optional")),
-                        default=0,
-                    )
+                    req = mandatory_count(rec["parameters"])
                     ctor_mandatory[key] = min(ctor_mandatory.get(key, req), req)
         return out, titles, ctor_mandatory
 
@@ -895,6 +948,25 @@ def verify_equivalence(
         allowed = max(before, OLDEST_ARCHIVE, key=version_tuple)
         if after and version_tuple(after) > version_tuple(allowed):
             failures.append(f"{key[0]}: {prev_titles[key]} moved from {before} to {after}")
+
+    # 4. Verify that a constructor of the same parameters has not come to demand more
+    # of them.
+    def fewest_arguments(corpus: dict[str, Any]) -> dict[tuple[str, ...], int]:
+        out: dict[tuple[str, ...], int] = {}
+        for c in corpus["constructors"]:
+            key = (c["type_name"], *(p["name"] for p in c["parameters"]))
+            req = mandatory_count(c["parameters"])
+            out[key] = min(out.get(key, req), req)
+        return out
+
+    fewest_before = fewest_arguments(prev)
+    for key, req in sorted(fewest_arguments(facts).items()):
+        before = fewest_before.get(key, req)
+        if req > before:
+            failures.append(
+                f"constructors: {key[0]}({', '.join(key[1:])}) takes at least {req} "
+                f"arguments instead of {before}"
+            )
 
     if failures:
         raise SystemExit("Equivalence gate FAILED:\n  - " + "\n  - ".join(failures))
@@ -927,6 +999,9 @@ def main() -> None:
     if args.verify_against is not None:
         if args.overlays is None:
             raise SystemExit("--verify-against requires --overlays")
+        previous = json.loads(args.verify_against.read_text())
+        carried = carry_newer_records(facts, previous, version_str(jars[-1][0]))
+        print(f"Carried over {carried} records newer than {version_str(jars[-1][0])}")
         verify_equivalence(facts, args.verify_against, args.overlays)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(facts, ensure_ascii=False, indent=1) + "\n")

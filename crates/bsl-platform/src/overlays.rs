@@ -155,6 +155,15 @@ fn apply_parameter_overrides(
             .transpose()?;
         let method = &mut methods[method_index];
         validate_version_bounds(method, &overlay)?;
+        // A call is judged against the variants, which the flat list does not reach.
+        if overlay.is_optional.is_some()
+            && method.get("variants").and_then(Value::as_array).is_some_and(|v| !v.is_empty())
+        {
+            return Err(OverlayError(format!(
+                "overlay target {} has call variants, is_optional does not reach them",
+                overlay.target()
+            )));
+        }
         let parameters = match method.get_mut("parameters") {
             Some(Value::Array(parameters)) => parameters,
             None | Some(Value::Null) if overlay.parameter_min_version.is_some() => continue,
@@ -192,6 +201,9 @@ fn apply_parameter_overrides(
                 ParamPassing::ByRef => "by_ref",
             };
             parameter_object.insert("passing".to_owned(), Value::String(literal.to_owned()));
+        }
+        if let Some(is_optional) = overlay.is_optional {
+            parameter_object.insert("is_optional".to_owned(), Value::Bool(is_optional));
         }
         if let Some(follows) = overlay.result_follows_argument_text {
             parameter_object
