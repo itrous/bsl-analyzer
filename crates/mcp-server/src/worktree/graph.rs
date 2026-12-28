@@ -799,11 +799,59 @@ pub(crate) fn coverage() -> Value {
 pub(crate) fn dictionary<'a>(
     index: Option<&'a super::SessionIndex>,
     graph: &crate::graph::GraphState,
-    snapshot: Option<&'a crate::graph::GraphSnapshot>,
+    snapshot: crate::graph::OptionalGraphSnapshot<'a>,
 ) -> Box<dyn ide::ExternalNameSource + 'a> {
     match index {
-        Some(index) => Box::new(SessionNames { index, db: snapshot.map(|s| &*s.graph) }),
-        None => Box::new(crate::graph_name_source(graph, snapshot)),
+        Some(index) => Box::new(SessionNames { index, db: snapshot.snapshot().map(|s| &*s.graph) }),
+        None => Box::new(graph_name_source(graph, snapshot)),
+    }
+}
+
+fn graph_provider_state(
+    status: &crate::graph::GraphStatus,
+    has_snapshot: bool,
+) -> ide::ProviderState {
+    match status {
+        crate::graph::GraphStatus::Ready { .. } | crate::graph::GraphStatus::Loading
+            if has_snapshot =>
+        {
+            ide::ProviderState::Answered
+        }
+        crate::graph::GraphStatus::Ready { .. }
+        | crate::graph::GraphStatus::Idle
+        | crate::graph::GraphStatus::Loading => ide::ProviderState::NotReady,
+        crate::graph::GraphStatus::Failed(_) => ide::ProviderState::Failed,
+        crate::graph::GraphStatus::Disabled => ide::ProviderState::Unavailable,
+    }
+}
+
+fn graph_name_source<'a>(
+    graph: &crate::graph::GraphState,
+    snapshot: crate::graph::OptionalGraphSnapshot<'a>,
+) -> crate::graph_query::GraphNameSource<'a> {
+    match snapshot {
+        crate::graph::OptionalGraphSnapshot::Ready(snapshot)
+            if graph_provider_state(&graph.status(), true) == ide::ProviderState::Answered =>
+        {
+            crate::graph_query::GraphNameSource::answering(
+                &snapshot.graph,
+                snapshot.workspace_roots(),
+            )
+        }
+        crate::graph::OptionalGraphSnapshot::Busy { .. } => {
+            let state = match graph.status() {
+                crate::graph::GraphStatus::Failed(_) => ide::ProviderState::Failed,
+                crate::graph::GraphStatus::Disabled => ide::ProviderState::Unavailable,
+                _ => ide::ProviderState::Busy,
+            };
+            crate::graph_query::GraphNameSource::absent(state)
+        }
+        crate::graph::OptionalGraphSnapshot::Ready(_) => {
+            crate::graph_query::GraphNameSource::absent(graph_provider_state(&graph.status(), true))
+        }
+        crate::graph::OptionalGraphSnapshot::Absent => crate::graph_query::GraphNameSource::absent(
+            graph_provider_state(&graph.status(), false),
+        ),
     }
 }
 

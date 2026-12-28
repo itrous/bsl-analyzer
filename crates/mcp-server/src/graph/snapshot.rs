@@ -192,6 +192,31 @@ pub(crate) enum Admission {
     Retired,
 }
 
+/// Outcome of an enrichment-only graph read: distinguishes a ready graph whose read handles
+/// stayed busy past the wait bound from a graph with no installed snapshot.
+#[derive(Clone, Copy)]
+pub(crate) enum OptionalGraphSnapshot<'a> {
+    Ready(&'a GraphSnapshot),
+    /// All handles were busy (`handles_in_use: true`) or admission was paused past `ADMISSION_WAIT`.
+    Busy {
+        handles_in_use: bool,
+    },
+    Absent,
+}
+
+impl<'a> OptionalGraphSnapshot<'a> {
+    pub(crate) fn snapshot(self) -> Option<&'a GraphSnapshot> {
+        match self {
+            Self::Ready(snapshot) => Some(snapshot),
+            Self::Busy { .. } | Self::Absent => None,
+        }
+    }
+
+    pub(crate) fn is_handles_in_use(self) -> bool {
+        matches!(self, Self::Busy { handles_in_use: true })
+    }
+}
+
 /// Why a read of the published graph was not served. Never an empty answer: a caller that
 /// gets one reports it, or keeps its obligation for a later pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1453,12 +1478,29 @@ impl GraphState {
         self.store.has_installed()
     }
 
-    /// Run a read for which the graph is enrichment: `op` receives `None` when no handle can
-    /// be lent, and reports that state as its own rather than as an empty graph.
-    pub(crate) fn read_optional<R>(&self, op: impl FnOnce(Option<&GraphSnapshot>) -> R) -> R {
-        match self.store.checkout(None, Duration::ZERO) {
-            Ok(snapshot) => op(Some(&snapshot)),
-            Err(_) => op(None),
+    /// Run a read for which the graph is enrichment. When no snapshot is installed yet, returns
+    /// [`OptionalGraphSnapshot::Absent`] at once. On an installed graph, `wait` controls waiting
+    /// up to [`ADMISSION_WAIT`] for an in-use read handle (never on the cross-process lease),
+    /// while a brief admission pause (replacement / ownership check) still gets `ADMISSION_WAIT`
+    /// via `checkout`.
+    pub(crate) fn read_optional<R>(
+        &self,
+        wait: bool,
+        op: impl FnOnce(OptionalGraphSnapshot<'_>) -> R,
+    ) -> R {
+        if !self.has_installed_snapshot() {
+            return op(OptionalGraphSnapshot::Absent);
+        }
+        let budget = if wait { ADMISSION_WAIT } else { Duration::ZERO };
+        match self.store.checkout(None, budget) {
+            Ok(snapshot) => op(OptionalGraphSnapshot::Ready(&snapshot)),
+            Err(GraphReadError::HandlesInUse) => {
+                op(OptionalGraphSnapshot::Busy { handles_in_use: true })
+            }
+            Err(GraphReadError::Busy) if self.has_installed_snapshot() => {
+                op(OptionalGraphSnapshot::Busy { handles_in_use: false })
+            }
+            Err(_) => op(OptionalGraphSnapshot::Absent),
         }
     }
 
@@ -2335,6 +2377,69 @@ mod tests {
 
         drop(held);
         assert_eq!(graph.read(|_| ()), Ok(()), "a returned handle serves the next request");
+    }
+
+    #[test]
+    fn an_optional_read_waits_for_a_handle_and_distinguishes_busy_from_absent() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let clock = Arc::new(crate::test_clock::TestClock::default());
+        let graph = ready_graph(dir.path()).with_clock(Arc::clone(&clock));
+        let held = hold_every_handle(&graph);
+
+        let started = clock.now();
+        let outcome = graph.read_optional(true, |snapshot| match snapshot {
+            OptionalGraphSnapshot::Ready(_) => "ready",
+            OptionalGraphSnapshot::Busy { .. } => "busy",
+            OptionalGraphSnapshot::Absent => "absent",
+        });
+        assert_eq!(outcome, "busy");
+        assert!(clock.now() - started >= ADMISSION_WAIT, "read_optional gave up without waiting");
+
+        let nowait_started = clock.now();
+        let nowait = graph.read_optional(false, |snapshot| snapshot.is_handles_in_use());
+        assert!(nowait);
+        assert_eq!(clock.now(), nowait_started, "nowait must refuse at once");
+
+        drop(held);
+        let ready = graph.read_optional(true, |snapshot| snapshot.snapshot().is_some());
+        assert!(ready, "a returned handle serves the next optional read");
+
+        // A brief admission pause on an already-installed graph still gets its admission wait
+        // even when handle-wait is disabled (worktree-extension shared-graph contract).
+        // Separate tempdir so open pooled SQLite handles in `graph` do not block delete on Windows.
+        let live_dir = stdx::test_temp::tempdir().unwrap();
+        let live_graph = ready_graph(live_dir.path());
+        let Pausing::Paused(pause) = live_graph.store.pause_for_replacement(Duration::ZERO) else {
+            panic!("expected pause on idle ready store");
+        };
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(pause);
+        });
+        let served_after_pause = live_graph.read_optional(false, |s| s.snapshot().is_some());
+        crate::test_wait::join(releaser, "replacement pause dropped").unwrap();
+        assert!(
+            served_after_pause,
+            "nowait optional read must still wait out a brief replacement pause"
+        );
+
+        // An admission pause before any snapshot is installed (cold build or lease conflict)
+        // must never stall for ADMISSION_WAIT or claim the graph is ready-and-busy.
+        let cold_dir = stdx::test_temp::tempdir().unwrap();
+        let cold_clock = Arc::new(crate::test_clock::TestClock::default());
+        let cold = GraphState::for_workspace(cold_dir.path().to_path_buf())
+            .with_clock(Arc::clone(&cold_clock));
+        cold.set_loading_for_test();
+        let Pausing::Paused(_pause) = cold.store.pause_for_replacement(Duration::ZERO) else {
+            panic!("expected immediate pause on idle store");
+        };
+        assert!(!cold.has_installed_snapshot());
+        let pause_started = cold_clock.now();
+        let cold_state = cold.read_optional(true, |snapshot| {
+            crate::worktree::graph::dictionary(None, &cold, snapshot).state()
+        });
+        assert_eq!(cold_state, ide::ProviderState::NotReady);
+        assert_eq!(cold_clock.now(), pause_started, "cold admission pause must not stall");
     }
 
     #[test]

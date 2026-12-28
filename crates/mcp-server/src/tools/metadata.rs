@@ -30,7 +30,6 @@ pub async fn get_live_metadata_tree(
     limit: u32,
     max_output_tokens: usize,
 ) -> Result<CallToolResult, McpError> {
-    let meta_type = tree::validate_live_meta_type(meta_type)?;
     let selected =
         state.onec_connection(connection).map_err(|e| McpError::invalid_params(e, None))?;
     let client = selected
@@ -38,12 +37,12 @@ pub async fn get_live_metadata_tree(
         .ok_or_else(|| McpError::invalid_params("This 1C connection has no HTTP backend", None))?;
     let result = client
         .list_metadata(&onec_client::MetadataListRequest {
-            meta_type,
+            meta_type: meta_type.to_string(),
             name_mask,
             limit: limit.clamp(1, 1000),
         })
         .await
-        .map_err(tree::live_metadata_error)?;
+        .map_err(|e| tree::live_metadata_error(meta_type, e))?;
     live_metadata_tree_response(connection, result, max_output_tokens)
 }
 
@@ -55,7 +54,6 @@ pub async fn get_live_metadata_object(
     predefined_code: Option<&str>,
     max_output_tokens: usize,
 ) -> Result<CallToolResult, McpError> {
-    let meta_type = tree::validate_live_meta_type(meta_type)?;
     let selected =
         state.onec_connection(connection).map_err(|e| McpError::invalid_params(e, None))?;
     let client = selected
@@ -63,11 +61,11 @@ pub async fn get_live_metadata_object(
         .ok_or_else(|| McpError::invalid_params("This 1C connection has no HTTP backend", None))?;
     let value = client
         .metadata_structure(&onec_client::MetadataStructureRequest {
-            meta_type,
+            meta_type: meta_type.to_string(),
             name: name.to_string(),
         })
         .await
-        .map_err(tree::live_metadata_error)?;
+        .map_err(|e| tree::live_metadata_error(meta_type, e))?;
     if let Some(code) = predefined_code {
         let result = live_metadata_object_response(connection, value, usize::MAX)?;
         bound_source_response(select_predefined_account(result, code)?, max_output_tokens)
@@ -2721,10 +2719,17 @@ mod tests {
             ("ОпределяемыйТип", "ОпределяемыеТипы"),
             ("ФункциональнаяОпция", "ФункциональныеОпции"),
         ] {
-            let err = tree::validate_live_meta_type(singular).unwrap_err();
+            let err = tree::live_metadata_error(
+                singular,
+                onec_client::Error::Status {
+                    status: 400,
+                    body: format!("Unknown metadata type: {singular}"),
+                },
+            );
             assert!(
-                err.message.contains(expected_plural),
-                "singular `{singular}` must suggest `{expected_plural}`: {err:?}"
+                err.message.contains(expected_plural)
+                    && err.message.contains("Unknown metadata type"),
+                "singular `{singular}` 400 error must keep server error and suggest `{expected_plural}`: {err:?}"
             );
         }
         for plural in [
@@ -2737,11 +2742,23 @@ mod tests {
             "ЖурналыДокументов",
             "ОбщиеФормы",
         ] {
+            let err = tree::live_metadata_error(
+                plural,
+                onec_client::Error::Status { status: 400, body: "not found".into() },
+            );
             assert!(
-                tree::validate_live_meta_type(plural).is_ok(),
-                "plural collection `{plural}` must pass"
+                !err.message.contains("множественное число"),
+                "plural collection `{plural}` must not get a plural hint: {err:?}"
             );
         }
+        let server_err = tree::live_metadata_error(
+            "Справочник",
+            onec_client::Error::Status { status: 500, body: "boom".into() },
+        );
+        assert!(
+            !server_err.message.contains("множественное число"),
+            "non-400 errors must not append plural hint: {server_err:?}"
+        );
     }
 
     #[test]
@@ -2897,10 +2914,10 @@ mod tests {
 
     #[test]
     fn live_service_failure_remains_an_mcp_error() {
-        let error = tree::live_metadata_error(onec_client::Error::Status {
-            status: 500,
-            body: "service failed".to_string(),
-        });
+        let error = tree::live_metadata_error(
+            "Справочники",
+            onec_client::Error::Status { status: 500, body: "service failed".to_string() },
+        );
         assert_eq!(error.code.0, -32603);
         assert!(error.message.contains("1C returned status 500"));
     }

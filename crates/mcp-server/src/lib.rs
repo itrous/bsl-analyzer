@@ -1245,26 +1245,6 @@ fn require<T>(val: Option<T>, field: &str, action: &str) -> Result<T, McpError> 
     })
 }
 
-/// How the graph's lifecycle reads as a name-provider verdict.
-///
-/// Both entries to the name dictionary need it, and they must agree: an agent
-/// told `not_ready` by one and `failed` by the other would draw opposite
-/// conclusions about whether waiting helps.
-fn graph_provider_state(status: &GraphStatus, has_snapshot: bool) -> ide::ProviderState {
-    match status {
-        GraphStatus::Ready { .. } | GraphStatus::Loading if has_snapshot => {
-            ide::ProviderState::Answered
-        }
-        // Ready with no snapshot is a race, not a build failure: the answer is the
-        // same as still-building — ask again.
-        GraphStatus::Ready { .. } | GraphStatus::Idle | GraphStatus::Loading => {
-            ide::ProviderState::NotReady
-        }
-        GraphStatus::Failed(_) => ide::ProviderState::Failed,
-        GraphStatus::Disabled => ide::ProviderState::Unavailable,
-    }
-}
-
 /// How long a graph request waits for a hand-over between owners before it answers busy.
 const GRAPH_ADMISSION_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -1274,23 +1254,6 @@ const GRAPH_ADMISSION_WAIT: std::time::Duration = std::time::Duration::from_secs
 /// why. None of them is an empty answer.
 fn graph_refusal(reason: &'static str, message: impl Into<String>) -> McpError {
     McpError::internal_error(message.into(), Some(serde_json::json!({ "reason": reason })))
-}
-
-/// The graph as a name source for one answer: answering from the lent handle and its root
-/// table, or absent for the reason the graph's lifecycle gives.
-fn graph_name_source<'a>(
-    graph: &crate::graph::GraphState,
-    snapshot: Option<&'a crate::graph::GraphSnapshot>,
-) -> crate::graph_query::GraphNameSource<'a> {
-    match (snapshot, graph_provider_state(&graph.status(), snapshot.is_some())) {
-        (Some(snapshot), ide::ProviderState::Answered) => {
-            crate::graph_query::GraphNameSource::answering(
-                &snapshot.graph,
-                snapshot.workspace_roots(),
-            )
-        }
-        (_, state) => crate::graph_query::GraphNameSource::absent(state),
-    }
 }
 
 /// The verdict that travels with the EMPTY database when the resident did not
@@ -2454,7 +2417,8 @@ impl McpServer {
                 let _ =
                     session.read_fanout(|resident, _| resident.warm_module_members(&warm_cancel));
             }
-            graph.read_optional(|snapshot| {
+            let wait_for_graph = index.is_none() && !query.trim().is_empty();
+            graph.read_optional(wait_for_graph, |snapshot| {
                 let source = worktree::graph::dictionary(index.as_deref(), &graph, snapshot);
 
                 let served =
@@ -2520,7 +2484,7 @@ impl McpServer {
                         index.graph.project_candidates(
                             candidates,
                             &index.files,
-                            snapshot.map(|s| &*s.graph),
+                            snapshot.snapshot().map(|s| &*s.graph),
                         );
                     }
                     value["total_exact"] = serde_json::json!(false);
@@ -2661,7 +2625,8 @@ impl McpServer {
                 let gate_cancel = ct.clone();
                 let _cancel_gate =
                     stdx::read_gate::with_thread_cancel(move || gate_cancel.is_cancelled());
-                graph.read_optional(|snapshot| {
+                graph.read_optional(false, |snapshot| {
+                    let snapshot = snapshot.snapshot();
                     let response = index.graph.answer(
                         &index.files,
                         snapshot.map(|s| &*s.graph),
@@ -2974,8 +2939,13 @@ impl McpServer {
                     },
                 };
 
-                graph.read_optional(|snapshot| {
-                    let gdb = snapshot.map(|s| &*s.graph);
+                let wait_for_graph = index.is_none()
+                    && match card.as_ref() {
+                        Some(c) => !c.semantics_unavailable && c.graph_id.is_some(),
+                        None => symbol.is_some(),
+                    };
+                graph.read_optional(wait_for_graph, |snapshot| {
+                    let gdb = snapshot.snapshot().map(|s| &*s.graph);
                     // The resident card and the graph snapshot are independently
                     // published caches. A graph rebuild in flight therefore makes
                     // this cross-source answer stale even if the resident has not
@@ -3021,7 +2991,7 @@ impl McpServer {
                             }
                             Ok(tools::symbol_info::render_card(
                                 &card,
-                                gdb,
+                                snapshot.into(),
                                 tools::symbol_info::DEFAULT_TOP_MODULES,
                                 max_output_tokens,
                                 &stamp,
@@ -3183,81 +3153,94 @@ impl McpServer {
                 // memos instead of holding every workspace file's syntax tree at once.
                 let cancel = std::sync::Arc::clone(session.cancel());
                 let _ = session.read_fanout(|resident, _| resident.warm_name_indexes(&cancel));
-                graph.read_optional(|snapshot| {
-                    let graph_source =
-                        worktree::graph::dictionary(index.as_deref(), &graph, snapshot);
+                let run_with_graph = |wait: bool, allow_rescan: bool| {
+                    graph.read_optional(wait, |snapshot| {
+                        let graph_source =
+                            worktree::graph::dictionary(index.as_deref(), &graph, snapshot);
 
-                    // The whole answer is assembled under the resident read lock: the hits, the
-                    // paths they are published under and the root table that names them all
-                    // describe ONE revision, and taking any of them afterwards would stamp the
-                    // envelope of a resident that no longer produced the body. The fan-out
-                    // door, not `read`: the walk takes the resident mutably to trim between
-                    // its chunks, and takes a request handle of its own for each phase.
-                    let read = || {
-                        session.read_fanout(|resident, _generation| {
-                            let params = tools::references::Params {
-                                symbol: p.symbol.as_deref(),
-                                anchor_root_id: p.anchor_root_id.as_deref(),
-                                root_id: p.root_id.as_deref(),
-                                path: p.path.as_deref(),
-                                line: p.line,
-                                column: p.column,
-                                line_content: p.line_content.as_deref(),
-                                area_root_id: p.area_root_id.as_deref(),
-                                area_path_prefix: p.area_path_prefix.as_deref(),
-                                kinds: &p.kinds,
-                                include_declaration: p.include_declaration,
-                                limit: p.limit,
-                                max_files: p.max_files,
-                                include_preview: p.include_preview,
-                            };
-                            tools::references::answer(
-                                resident,
-                                &cancel,
-                                &params,
-                                max_output_tokens,
-                                &[&*graph_source],
-                            )
-                        })
-                    };
+                        let read = || {
+                            session.read_fanout(|resident, _generation| {
+                                let params = tools::references::Params {
+                                    symbol: p.symbol.as_deref(),
+                                    anchor_root_id: p.anchor_root_id.as_deref(),
+                                    root_id: p.root_id.as_deref(),
+                                    path: p.path.as_deref(),
+                                    line: p.line,
+                                    column: p.column,
+                                    line_content: p.line_content.as_deref(),
+                                    area_root_id: p.area_root_id.as_deref(),
+                                    area_path_prefix: p.area_path_prefix.as_deref(),
+                                    kinds: &p.kinds,
+                                    include_declaration: p.include_declaration,
+                                    limit: p.limit,
+                                    max_files: p.max_files,
+                                    include_preview: p.include_preview,
+                                };
+                                tools::references::answer(
+                                    resident,
+                                    &cancel,
+                                    &params,
+                                    max_output_tokens,
+                                    &[&*graph_source],
+                                )
+                            })
+                        };
 
-                    // This tool's miss is decided by the answer itself, not by the shape of the
-                    // request — see `warrants_rescan`.
-                    let outcome = session.read_retrying_a_stale_miss(read, |answer| {
-                    matches!(answer, Ok(answer) if tools::references::warrants_rescan(answer))
-                });
+                        let outcome = if allow_rescan {
+                            session.read_retrying_a_stale_miss(read, |answer| {
+                                matches!(answer, Ok(answer) if tools::references::warrants_rescan(answer))
+                            })
+                        } else {
+                            read()
+                        };
 
-                    match outcome {
-                        ResidentOutcome::Ready(answer, freshness) => {
-                            let mut answer = answer?;
-                            if let Some(index) = &index {
-                                answer.project_graph(index, snapshot.map(|s| &*s.graph));
-                            }
-                            Ok(tools::references::finish(
-                                answer,
-                                freshness.revision,
-                                freshness.topology,
-                                freshness.stale,
-                            ))
-                        }
-                        ResidentOutcome::Loading => {
-                            Ok(tools::references::loading(&session.status_report()))
-                        }
-                        ResidentOutcome::Disabled => Err(McpError::invalid_params(
-                            "references is only available in the workspace profile",
-                            None,
-                        )),
-                        ResidentOutcome::Failed(msg) => match session.resident_failure(&msg) {
-                            FailureAnswer::Failed { reason, data } => {
-                                Err(McpError::internal_error(
-                                    format!("references database: {reason}"),
-                                    Some(data),
+                        match outcome {
+                            ResidentOutcome::Ready(answer, freshness) => {
+                                let mut answer = answer?;
+                                let retry_busy = index.is_none()
+                                    && snapshot.is_handles_in_use()
+                                    && answer.has_reason(tools::location::ReasonCode::GraphBusy);
+                                if let Some(index) = &index {
+                                    answer.project_graph(
+                                        index,
+                                        snapshot.snapshot().map(|s| &*s.graph),
+                                    );
+                                }
+                                Ok((
+                                    tools::references::finish(
+                                        answer,
+                                        freshness.revision,
+                                        freshness.topology,
+                                        freshness.stale,
+                                    ),
+                                    retry_busy,
                                 ))
                             }
-                            FailureAnswer::Moved(report) => Ok(tools::references::loading(&report)),
-                        },
-                    }
-                })
+                            ResidentOutcome::Loading => {
+                                Ok((tools::references::loading(&session.status_report()), false))
+                            }
+                            ResidentOutcome::Disabled => Err(McpError::invalid_params(
+                                "references is only available in the workspace profile",
+                                None,
+                            )),
+                            ResidentOutcome::Failed(msg) => match session.resident_failure(&msg) {
+                                FailureAnswer::Failed { reason, data } => {
+                                    Err(McpError::internal_error(
+                                        format!("references database: {reason}"),
+                                        Some(data),
+                                    ))
+                                }
+                                FailureAnswer::Moved(report) => {
+                                    Ok((tools::references::loading(&report), false))
+                                }
+                            },
+                        }
+                    })
+                };
+                match run_with_graph(false, true)? {
+                    (result, false) => Ok(result),
+                    (_, true) => run_with_graph(true, false).map(|(result, _)| result),
+                }
             },
             move || tools::references::loading(&retry_diag.status_report()),
         )
@@ -3446,12 +3429,12 @@ impl McpServer {
                     ResidentOutcome::Ready((mut result, completeness), mut freshness) => {
                         freshness.stale |= response_graph.is_reloading();
                         if let Some(index) = &worktree_index {
-                            response_graph.read_optional(|snapshot| {
+                            response_graph.read_optional(false, |snapshot| {
                                 if let Some(findings) = result["findings"].as_array_mut() {
                                     index.graph.project_findings(
                                         findings,
                                         &index.files,
-                                        snapshot.map(|s| &*s.graph),
+                                        snapshot.snapshot().map(|s| &*s.graph),
                                     );
                                 }
                             });
@@ -6087,6 +6070,135 @@ mod graph_supersession_contract {
             let body = body.structured_content.unwrap();
             assert!(body.get("status").is_none() && body["result"].is_object(), "{action}: {body}");
         }
+        server.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn symbol_info_and_resolve_report_graph_busy_not_index_building_when_handles_are_in_use()
+    {
+        let _serialised = crate::walk_probe::WALK_GATE.lock().await;
+        let dir = stdx::test_temp::tempdir().unwrap();
+        crate::graph::test_support::sample_workspace(dir.path());
+        std::fs::write(dir.path().join("Configuration.xml"), "<Configuration/>").unwrap();
+        let state = SharedState::workspace(dir.path().to_path_buf()).unwrap();
+        state.diagnostics().ensure_loading();
+        crate::diagnostics_state::test_support::wait_ready(state.diagnostics());
+        let clock = std::sync::Arc::new(crate::test_clock::TestClock::default());
+        let graph = state.graph().clone().with_clock(std::sync::Arc::clone(&clock));
+        graph.ensure_loading();
+        crate::graph::test_support::wait_settled(&graph);
+        let server = McpServer::new(McpProfile::Workspace, state);
+        let token = tokio_util::sync::CancellationToken::new;
+
+        assert_eq!(crate::contract::document()["contract_version"], "3.15");
+        let held = crate::graph::test_support::hold_every_handle(&graph);
+
+        // Requests that do not consult the graph must not wait for a handle.
+        let before_refs = clock.now();
+        let _ = server
+            .references(references_params("Сервер.Считать"), token(), tasks::TaskCapable(false))
+            .await
+            .unwrap();
+        assert_eq!(
+            clock.now() - before_refs,
+            Duration::ZERO,
+            "unambiguous references must not wait on graph handles"
+        );
+        let before_empty = clock.now();
+        let _ = server.graph(resolve_params(""), token()).await.unwrap();
+        assert_eq!(
+            clock.now() - before_empty,
+            Duration::ZERO,
+            "empty resolve query must not wait on graph handles"
+        );
+        let mut pos_miss = symbol_params("");
+        pos_miss.0.symbol = None;
+        pos_miss.0.path = Some("CommonModules/Сервер/Ext/Module.bsl".into());
+        pos_miss.0.line = Some(99);
+        let before_pos = clock.now();
+        let _ = server.symbol_info(pos_miss, token(), tasks::TaskCapable(false)).await.unwrap();
+        assert_eq!(
+            clock.now() - before_pos,
+            Duration::ZERO,
+            "positional symbol_info miss must not wait on graph handles"
+        );
+
+        let rmcp::model::CallToolResponse::Complete(sym_busy) = server
+            .symbol_info(symbol_params("Сервер.Считать"), token(), tasks::TaskCapable(false))
+            .await
+            .unwrap()
+        else {
+            panic!("expected inline symbol_info response");
+        };
+        let sym_body = sym_busy.structured_content.unwrap();
+        assert_eq!(sym_body["usages_unavailable"], "graph busy", "{sym_body}");
+        assert_eq!(sym_body["freshness"]["completeness"]["status"], "partial", "{sym_body}");
+        let sym_codes: Vec<&str> = sym_body["freshness"]["completeness"]["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["code"].as_str())
+            .collect();
+        assert!(sym_codes.contains(&"graph_busy"), "{sym_body}");
+        assert!(!sym_codes.contains(&"index_building"), "{sym_body}");
+
+        let resolve_busy = server.graph(resolve_params("Считать"), token()).await.unwrap();
+        let resolve_body = resolve_busy.structured_content.unwrap();
+        let graph_provider = resolve_body["result"]["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["provider"] == "graph")
+            .unwrap();
+        assert_eq!(graph_provider["state"], "busy", "{resolve_body}");
+        assert_eq!(
+            resolve_body["freshness"]["completeness"]["status"], "partial",
+            "{resolve_body}"
+        );
+        let resolve_codes: Vec<&str> = resolve_body["freshness"]["completeness"]["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["code"].as_str())
+            .collect();
+        assert!(resolve_codes.contains(&"graph_busy"), "{resolve_body}");
+        assert!(!resolve_codes.contains(&"index_building"), "{resolve_body}");
+
+        drop(held);
+
+        let rmcp::model::CallToolResponse::Complete(sym_ok) = server
+            .symbol_info(symbol_params("Сервер.Считать"), token(), tasks::TaskCapable(false))
+            .await
+            .unwrap()
+        else {
+            panic!("expected inline symbol_info response");
+        };
+        let sym_ok_body = sym_ok.structured_content.unwrap();
+        assert!(sym_ok_body.get("usages_unavailable").is_none(), "{sym_ok_body}");
+        assert!(sym_ok_body["usages"].is_object(), "{sym_ok_body}");
+        assert_eq!(sym_ok_body["freshness"]["completeness"]["status"], "complete", "{sym_ok_body}");
+
+        let resolve_ok = server.graph(resolve_params("Считать"), token()).await.unwrap();
+        let resolve_ok_body = resolve_ok.structured_content.unwrap();
+        let graph_provider = resolve_ok_body["result"]["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["provider"] == "graph")
+            .unwrap();
+        assert_eq!(graph_provider["state"], "answered", "{resolve_ok_body}");
+        let resolve_ok_codes: Vec<&str> = resolve_ok_body["freshness"]["completeness"]["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["code"].as_str())
+            .collect();
+        assert!(
+            !resolve_ok_codes.contains(&"graph_busy")
+                && !resolve_ok_codes.contains(&"index_building"),
+            "{resolve_ok_body}"
+        );
+
         server.shutdown();
     }
 

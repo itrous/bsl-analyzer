@@ -20,7 +20,18 @@ use super::{
 };
 use bsl_metadata::metadata_object::MdoType;
 
-pub(super) fn live_metadata_error(error: onec_client::Error) -> McpError {
+pub(super) fn live_metadata_error(meta_type: &str, error: onec_client::Error) -> McpError {
+    if matches!(error, onec_client::Error::Status { status: 400, .. }) {
+        if let Some(plural) = live_plural_suggestion(meta_type) {
+            return McpError::internal_error(
+                format!(
+                    "Ошибка чтения метаданных 1С: {error} (в режиме infobase используйте \
+                     множественное число `{plural}`)"
+                ),
+                None,
+            );
+        }
+    }
     McpError::internal_error(format!("Ошибка чтения метаданных 1С: {error}"), None)
 }
 
@@ -73,19 +84,6 @@ fn live_plural_suggestion(meta_type: &str) -> Option<&'static str> {
         "интерфейс" | "interface" => Some("Интерфейсы"),
         _ => None,
     }
-}
-
-pub(super) fn validate_live_meta_type(meta_type: &str) -> Result<String, McpError> {
-    if let Some(plural) = live_plural_suggestion(meta_type) {
-        return Err(McpError::invalid_params(
-            format!(
-                "Неверное имя коллекции метаданных `{meta_type}` в режиме infobase: используйте \
-                 множественное число `{plural}`"
-            ),
-            None,
-        ));
-    }
-    Ok(meta_type.to_string())
 }
 
 pub(super) fn normalize_filter_category(raw: &str) -> String {
