@@ -18,6 +18,7 @@ naparnik.workspace = true
 bsl-platform.workspace = true
 bsl-search.workspace = true
 onec-client.workspace = true
+lexer.workspace = true
 parser.workspace = true
 project-model.workspace = true
 sdbl-hir.workspace = true
