@@ -304,6 +304,9 @@ pub fn dispatch_hir_diagnostic(
             handlers::using_find_element_by_string::from_hir(*range, ctx)
         }
         BodyDiagnostic::UsingGoto { range } => handlers::using_goto::from_hir(*range, ctx),
+        BodyDiagnostic::LabelWithoutGoto { name, needs_space, before_comment, range } => {
+            handlers::using_goto::label_from_hir(name, *needs_space, *before_comment, *range, ctx)
+        }
         BodyDiagnostic::UsingModalWindows { method_name, replacement, range } => {
             handlers::using_modal_windows::from_hir(method_name, replacement, *range, ctx)
         }
