@@ -601,6 +601,10 @@ pub struct MetadataObject {
     /// accounting registers kept on the chart expose exactly this many `Субконто<N>` fields.
     #[serde(default)]
     pub max_ext_dimension_count: Option<u32>,
+    /// How the object's own transactions lock data; it counts only in a configuration of the
+    /// mixed mode. `None` when the metadata does not state it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_lock_control_mode: Option<crate::DataLockControlMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uuid: Option<Uuid>,
     #[serde(default)]
@@ -1051,6 +1055,7 @@ impl MetadataObject {
             constant_type: None,
             register_records: Vec::new(),
             max_ext_dimension_count: None,
+            data_lock_control_mode: None,
             uuid: None,
             object_belonging: crate::ObjectBelonging::Own,
             extended_configuration_object: None,
@@ -1087,6 +1092,7 @@ impl MetadataObject {
             constant_type: None,
             register_records: Vec::new(),
             max_ext_dimension_count: None,
+            data_lock_control_mode: None,
             uuid: None,
             object_belonging: crate::ObjectBelonging::Own,
             extended_configuration_object: None,
@@ -1198,6 +1204,9 @@ impl MetadataObject {
         }
         if overlay.max_ext_dimension_count.is_some() {
             self.max_ext_dimension_count = overlay.max_ext_dimension_count;
+        }
+        if overlay.data_lock_control_mode.is_some() {
+            self.data_lock_control_mode = overlay.data_lock_control_mode;
         }
         if let Some(code_series) = overlay.standard_props.code_series {
             self.code_series = code_series;

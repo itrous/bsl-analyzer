@@ -640,6 +640,8 @@ impl LoweringContext<'_> {
 
             self.check_complex_subqueries_in_vt_params(&hir);
 
+            self.check_for_update_under_managed_locks(query, &hir);
+
             hir.diagnostics.extend(std::mem::take(&mut self.diagnostics));
         }
 

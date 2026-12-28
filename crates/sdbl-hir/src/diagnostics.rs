@@ -253,6 +253,14 @@ pub enum SdblDiagnostic {
         reasons: Vec<ComplexSubqueryReason>,
         range: TextRange,
     },
+
+    /// `ДЛЯ ИЗМЕНЕНИЯ` where data is locked under managed control, so the clause locks nothing.
+    /// `table_name` is the locked table when its own mode decided it, and `None` when the mode of
+    /// the whole configuration did.
+    ForUpdateUnderManagedLocks {
+        table_name: Option<String>,
+        range: TextRange,
+    },
 }
 
 /// Clause forbidden by the platform in a query that creates a temporary table from an external
@@ -592,6 +600,9 @@ impl SdblDiagnostic {
             Self::ComplexSubqueryInVirtualTableParameters { table_name, reasons, .. } => {
                 complex_subquery_in_vt_params_message(table_name, reasons)
             }
+            Self::ForUpdateUnderManagedLocks { table_name, .. } => {
+                for_update_under_managed_locks_message(table_name.as_deref())
+            }
         }
     }
 
@@ -634,6 +645,7 @@ impl SdblDiagnostic {
             Self::RegisterTotalsFromMainTable { range, .. } => *range,
             Self::TempTableWithoutIndex { range, .. } => *range,
             Self::ComplexSubqueryInVirtualTableParameters { range, .. } => *range,
+            Self::ForUpdateUnderManagedLocks { range, .. } => *range,
         }
     }
 
@@ -678,8 +690,21 @@ impl SdblDiagnostic {
             Self::RegisterTotalsFromMainTable { .. } => false,
             Self::TempTableWithoutIndex { .. } => false,
             Self::ComplexSubqueryInVirtualTableParameters { .. } => false,
+            Self::ForUpdateUnderManagedLocks { .. } => false,
         }
     }
+}
+
+pub fn for_update_under_managed_locks_message(table_name: Option<&str>) -> String {
+    let where_managed = match table_name {
+        Some(name) => format!("у таблицы «{name}»"),
+        None => "у конфигурации".to_owned(),
+    };
+    format!(
+        "«ДЛЯ ИЗМЕНЕНИЯ» действует только при автоматическом управлении блокировками, а \
+         {where_managed} режим управляемый: установите блокировку объектом `БлокировкаДанных` \
+         до выполнения запроса"
+    )
 }
 
 pub fn parameter_source_forbidden_clause_message(

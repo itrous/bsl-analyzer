@@ -470,6 +470,7 @@ pub(crate) fn verdict_depends_on_names(diag: &sdbl_hir::SdblDiagnostic) -> bool 
             | D::RegisterTotalsFromMainTable { .. }
             | D::TempTableWithoutIndex { .. }
             | D::ComplexSubqueryInVirtualTableParameters { .. }
+            | D::ForUpdateUnderManagedLocks { .. }
     )
 }
 

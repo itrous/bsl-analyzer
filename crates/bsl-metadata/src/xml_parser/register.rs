@@ -254,6 +254,10 @@ pub(crate) fn parse_register_xml_with_options(
             .schedule(schedule)
             .schedule_value(schedule_value)
             .build();
+        register.set_data_lock_control_mode(
+            edt_child_text(root, "dataLockControlMode")
+                .and_then(crate::DataLockControlMode::from_source),
+        );
         if include_read_properties {
             register.set_read_properties(super::read_properties::parse_edt_read_properties(root));
             if mdo_type == MdoType::InformationRegister {
@@ -376,6 +380,9 @@ pub(crate) fn parse_register_xml_with_options(
         .schedule(schedule)
         .schedule_value(schedule_value)
         .build();
+    register.set_data_lock_control_mode(
+        child_text(props, "DataLockControlMode").and_then(crate::DataLockControlMode::from_source),
+    );
     if include_read_properties {
         register.set_read_properties(super::read_properties::parse_read_properties(mdo));
     } else if mdo_type == MdoType::InformationRegister {

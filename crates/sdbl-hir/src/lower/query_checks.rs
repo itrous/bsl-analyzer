@@ -7,8 +7,9 @@ use crate::hir::{
 };
 use crate::standard_fields::{virtual_table_parameters_for, ParameterSlot, VirtualTableType};
 use crate::types::{MdoRef, SdblType};
-use bsl_metadata::{MdoType, QueryMetadataResolver};
+use bsl_metadata::{DataLockControlMode, MdoType, QueryMetadataResolver};
 use stdx::case::eq_ignore_case;
+use syntax::ast::AstNode;
 
 impl LoweringContext<'_> {
     /// Resolves virtual-table parameter slots for `mdo_type` / `vt_type`, taking
@@ -77,6 +78,49 @@ impl LoweringContext<'_> {
         }
     }
 
+    /// Reports `ДЛЯ ИЗМЕНЕНИЯ` where data is locked under managed control. In the mixed mode the
+    /// tables decide: the one the clause names, or every table of the query when it names none.
+    pub(super) fn check_for_update_under_managed_locks(
+        &mut self,
+        query: &syntax::ast::SdblQuery,
+        hir: &SdblHir,
+    ) {
+        let Some(resolver) = self.resolver else { return };
+        let Some(clause) = query
+            .syntax()
+            .children()
+            .find(|node| node.kind() == syntax::SyntaxKind::SDBL_FOR_UPDATE)
+        else {
+            return;
+        };
+        let table_name = match resolver.data_lock_control_mode() {
+            Some(DataLockControlMode::Managed) => None,
+            Some(DataLockControlMode::AutomaticAndManaged) => {
+                let target: Vec<String> = syntax::ast_utils::significant_tokens(&clause)
+                    .skip(2)
+                    .filter(|token| token.kind() != syntax::SyntaxKind::DOT)
+                    .map(|token| token.text().to_owned())
+                    .collect();
+                let tables: Vec<Vec<String>> = if target.is_empty() {
+                    hir.all_tables()
+                        .map(|table| table.parts.iter().map(|it| it.as_str().to_owned()).collect())
+                        .collect()
+                } else {
+                    vec![target]
+                };
+                let managed =
+                    tables.iter().all(|parts| locks_under_managed_control(resolver, parts));
+                let Some(first) = tables.first().filter(|_| managed) else { return };
+                Some(first.join("."))
+            }
+            Some(DataLockControlMode::Automatic) | None => return,
+        };
+        self.diagnostics.push(SdblDiagnostic::ForUpdateUnderManagedLocks {
+            table_name,
+            range: super::clause_keyword_range(&clause, 2),
+        });
+    }
+
     /// Reports subqueries inside virtual-table parameters that contain explicit joins,
     /// tabular-section sources (proven by metadata), or reference dereferences (proven implicit
     /// joins).
@@ -92,6 +136,18 @@ impl LoweringContext<'_> {
             }
         }
     }
+}
+
+/// Whether the metadata object behind a table states the managed mode for itself.
+fn locks_under_managed_control(resolver: &dyn QueryMetadataResolver, parts: &[String]) -> bool {
+    let [kind, name, ..] = parts else { return false };
+    let Ok(kind) = kind.parse::<MdoType>() else { return false };
+    let mode = if kind.is_register() {
+        resolver.resolve_register(kind, name).and_then(|it| it.data_lock_control_mode())
+    } else {
+        resolver.resolve_metadata_object(kind, name).and_then(|it| it.data_lock_control_mode)
+    };
+    mode == Some(DataLockControlMode::Managed)
 }
 
 fn main_totals_register_kind(table: &TableRef) -> Option<MdoType> {

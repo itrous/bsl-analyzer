@@ -241,6 +241,9 @@ pub struct Register {
     #[serde(rename = "periodAdjustmentLength", default)]
     period_adjustment_length: Option<u32>,
 
+    #[serde(rename = "dataLockControlMode", default, skip_serializing_if = "Option::is_none")]
+    data_lock_control_mode: Option<crate::DataLockControlMode>,
+
     /// Name of the schedule information register for a calculation register, without the
     /// `InformationRegister.` prefix.
     #[serde(rename = "schedule", default)]
@@ -422,6 +425,16 @@ impl Register {
         self.period_adjustment_length
     }
 
+    /// How the register's own transactions lock data; it counts only in a configuration of the
+    /// mixed mode. `None` when the metadata does not state it.
+    pub fn data_lock_control_mode(&self) -> Option<crate::DataLockControlMode> {
+        self.data_lock_control_mode
+    }
+
+    pub fn set_data_lock_control_mode(&mut self, mode: Option<crate::DataLockControlMode>) {
+        self.data_lock_control_mode = mode;
+    }
+
     pub fn schedule(&self) -> Option<&str> {
         self.schedule.as_deref()
     }
@@ -577,6 +590,9 @@ impl Register {
         }
         if overlay.period_adjustment_length.is_some() {
             self.period_adjustment_length = overlay.period_adjustment_length;
+        }
+        if overlay.data_lock_control_mode.is_some() {
+            self.data_lock_control_mode = overlay.data_lock_control_mode;
         }
         if overlay.schedule.is_some() {
             self.schedule.clone_from(&overlay.schedule);
@@ -818,6 +834,7 @@ impl RegisterBuilder {
             correspondence: self.correspondence,
             chart_of_accounts: self.chart_of_accounts,
             period_adjustment_length: self.period_adjustment_length,
+            data_lock_control_mode: None,
             schedule: self.schedule,
             schedule_value: self.schedule_value,
         }

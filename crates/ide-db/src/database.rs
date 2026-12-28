@@ -2481,7 +2481,7 @@ impl RootDatabaseImpl {
 
     /// [`Self::ordered_config_roots`] without the external objects: the designer's
     /// view, for a resolver whose language names none of them.
-    fn designer_config_roots(&self) -> Vec<String> {
+    pub(crate) fn designer_config_roots(&self) -> Vec<String> {
         let snapshot = self.workspace_configs_snapshot();
         snapshot
             .designer_order()
@@ -4140,6 +4140,10 @@ impl hir::ConfigsDatabase for RootDatabaseImpl {
 
     fn workspace_compatibility_mode(&self) -> Option<Arc<str>> {
         RootDatabaseImpl::compatibility_mode(self)
+    }
+
+    fn data_lock_control_mode(&self, file_id: FileId) -> Option<bsl_metadata::DataLockControlMode> {
+        self.data_lock_control_mode_for_file(file_id)
     }
 
     fn screen_module_notify_projection(

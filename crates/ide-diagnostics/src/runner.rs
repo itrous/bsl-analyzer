@@ -85,6 +85,7 @@ const SDBL_HIR_DIAGNOSTICS: &[DiagnosticCode] = &[
     DiagnosticCode::MultilineStringInQuery,
     DiagnosticCode::QueryComplexSubqueryInVirtualTableParameters,
     DiagnosticCode::QueryConditionWithoutIndex,
+    DiagnosticCode::QueryForUpdateUnderManagedLocks,
     DiagnosticCode::QueryNestedFieldsByDot,
     DiagnosticCode::QueryOrderByDocumentDate,
     DiagnosticCode::QueryParameterSourceForbiddenClause,
@@ -440,6 +441,10 @@ pub(crate) const SDBL_DISPATCH: &[(DiagnosticCode, crate::sdbl_utils::SdblDispat
         handlers::query_complex_subquery_in_virtual_table_parameters::dispatch,
     ),
     (DiagnosticCode::QueryConditionWithoutIndex, handlers::query_condition_without_index::dispatch),
+    (
+        DiagnosticCode::QueryForUpdateUnderManagedLocks,
+        handlers::query_for_update_under_managed_locks::dispatch,
+    ),
     (DiagnosticCode::QueryNestedFieldsByDot, handlers::query_nested_fields_by_dot::dispatch),
     (DiagnosticCode::QueryOrderByDocumentDate, handlers::query_order_by_document_date::dispatch),
     (

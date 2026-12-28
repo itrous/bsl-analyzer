@@ -63,4 +63,8 @@ impl QueryMetadataResolver for AcrossRootsQueryResolver<'_> {
     fn compatibility_mode(&self) -> Option<String> {
         self.db.compatibility_mode().map(|mode| mode.to_string())
     }
+
+    fn data_lock_control_mode(&self) -> Option<bsl_metadata::DataLockControlMode> {
+        self.db.data_lock_control_mode_across_designer_roots()
+    }
 }
