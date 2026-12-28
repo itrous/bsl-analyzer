@@ -38,20 +38,34 @@ pub(super) fn emit_labels_without_goto(ctx: &mut LoweringCtx, root: &SyntaxNode)
 }
 
 /// Whether a torn `#Если` crosses the boundary of `root`, leaving an alternative arm of the
-/// same method outside the detached tree where `goto_targets` cannot see its jumps.
+/// same body outside what `goto_targets` traverses (either outside a detached method or inside
+/// a conditionally opened/closed method skipped during module-code traversal).
 fn has_unpaired_torn_if_part(root: &SyntaxNode) -> bool {
     let mut open = 0usize;
-    for node in root.descendants().filter(|n| n.kind() == SyntaxKind::PRE_TORN_IF_PART) {
-        let first = node.first_token().map(|t| t.kind());
-        let last = node.last_token().map(|t| t.kind());
-        if first == Some(SyntaxKind::PRE_IF) {
-            if last != Some(SyntaxKind::PRE_END_IF) {
-                open += 1;
+    let mut walk = root.preorder();
+    while let Some(event) = walk.next() {
+        let syntax::WalkEvent::Enter(node) = event else { continue };
+        match node.kind() {
+            SyntaxKind::PROCEDURE_DEF | SyntaxKind::FUNCTION_DEF if &node != root => {
+                if open > 0 {
+                    return true;
+                }
+                walk.skip_subtree();
             }
-        } else if open > 0 {
-            open -= 1;
-        } else {
-            return true;
+            SyntaxKind::PRE_TORN_IF_PART => {
+                let first = node.first_token().map(|t| t.kind());
+                let last = node.last_token().map(|t| t.kind());
+                if first == Some(SyntaxKind::PRE_IF) {
+                    if last != Some(SyntaxKind::PRE_END_IF) {
+                        open += 1;
+                    }
+                } else if open > 0 {
+                    open -= 1;
+                } else {
+                    return true;
+                }
+            }
+            _ => {}
         }
     }
     open > 0

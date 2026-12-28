@@ -56,13 +56,10 @@ fn remove_label_fix(name: &str, range: LocalRange, ctx: &BodyContext) -> Option<
     }
 
     // Do not offer a deletion edit that would wipe out a comment embedded inside a multi-line label.
-    let mut multiline = false;
     let mut cursor = Some(tilde.clone());
     while let Some(tok) = cursor {
-        match tok.kind() {
-            SyntaxKind::COMMENT => return None,
-            SyntaxKind::NEWLINE => multiline = true,
-            _ => {}
+        if tok.kind() == SyntaxKind::COMMENT {
+            return None;
         }
         if tok == colon {
             break;
@@ -77,59 +74,29 @@ fn remove_label_fix(name: &str, range: LocalRange, ctx: &BodyContext) -> Option<
     let label = format!("Удалить метку \"{name}\"");
     let edits = vec![TextEdit { range, new_text }];
 
-    // Leave out of `source.fixAll` when removing the label (together with empty statements or
-    // adjacent labels on the same line) could leave a `// BSLLS-off` comment alone on the line,
-    // or when an extension controls this base method via `&ИзменениеИКонтроль`.
-    let safe = !line_exposes_comment(&tilde, &colon, multiline) && !controlled_by_extension(ctx);
+    // Leave out of `source.fixAll` when a comment (or another label that could also be removed
+    // before a comment) follows on the same line without intervening code, or when an extension
+    // controls this base method via `&ИзменениеИКонтроль`.
+    let safe = !after_label_forbids_fix_all(&colon) && !controlled_by_extension(ctx);
     let fix = if safe { Fix::safe(label, edits) } else { Fix::manual(label, edits) };
     Some(fix)
 }
 
-fn is_removable_in_fix_all(token: &SyntaxToken) -> bool {
-    matches!(token.kind(), SyntaxKind::WHITESPACE | SyntaxKind::SEMICOLON)
-        || token.parent().is_some_and(|p| p.kind() == SyntaxKind::LABEL_STMT)
-}
-
-fn line_exposes_comment(tilde: &SyntaxToken, colon: &SyntaxToken, multiline: bool) -> bool {
-    let mut has_comment = false;
-    let mut has_other_code = false;
-
+/// Checks only up to the first non-whitespace, non-`;` token on the same line, so a run of
+/// labels on one line stays linear in line length. Stopping conservatively on an adjacent
+/// `LABEL_STMT` keeps `~М1: ~М2: // BSLLS-off` out of `source.fixAll` without rescanning.
+fn after_label_forbids_fix_all(colon: &SyntaxToken) -> bool {
     let mut cur = next_token_past_empty(colon);
     while let Some(tok) = cur {
         match tok.kind() {
-            SyntaxKind::NEWLINE => break,
-            SyntaxKind::COMMENT => {
-                has_comment = true;
-                break;
-            }
-            _ => {
-                if !is_removable_in_fix_all(&tok) {
-                    has_other_code = true;
-                }
-            }
+            SyntaxKind::WHITESPACE | SyntaxKind::SEMICOLON => {}
+            SyntaxKind::COMMENT => return true,
+            SyntaxKind::NEWLINE => return false,
+            _ => return tok.parent().is_some_and(|p| p.kind() == SyntaxKind::LABEL_STMT),
         }
         cur = next_token_past_empty(&tok);
     }
-
-    if !has_comment {
-        return false;
-    }
-
-    if !multiline && !has_other_code {
-        let mut cur = syntax::prev_token_past_empty(tilde);
-        while let Some(tok) = cur {
-            if tok.kind() == SyntaxKind::NEWLINE {
-                break;
-            }
-            if !is_removable_in_fix_all(&tok) {
-                has_other_code = true;
-                break;
-            }
-            cur = syntax::prev_token_past_empty(&tok);
-        }
-    }
-
-    !has_other_code
+    false
 }
 
 fn controlled_by_extension(ctx: &BodyContext) -> bool {
@@ -302,8 +269,27 @@ mod tests {
         assert!(!safe("~М:// Пояснение"));
         assert!(!safe("~М:; // BSLLS:SelfAssign-off"));
         assert!(!safe("~М1: ~М2: // BSLLS:SelfAssign-off"));
+        assert!(!safe("А = А; ~М: // Строка"));
         assert!(safe("~М:"));
         assert!(safe("~М: Б = 1; // Пояснение"));
+    }
+
+    #[test]
+    fn label_between_statement_and_type_comment_does_not_reattach_comment_in_fix_all() {
+        let code = "Процедура П(А)\n    А = А; ~М: // Строка\nКонецПроцедуры\n";
+        let diags = check_file_diagnostics(code);
+        assert!(diags.iter().any(|d| d.code == DiagnosticCode::SelfAssign));
+        let edits: Vec<_> = diags
+            .iter()
+            .filter(|d| d.code == DiagnosticCode::UsingGoto)
+            .flat_map(|d| &d.fixes)
+            .filter(|f| f.safe_for_fix_all)
+            .flat_map(|f| f.edits.clone())
+            .collect();
+        assert!(edits.is_empty());
+        assert!(check_file_diagnostics(&apply_edits(code, &edits))
+            .iter()
+            .any(|d| d.code == DiagnosticCode::SelfAssign));
     }
 
     #[test]
@@ -376,6 +362,8 @@ mod tests {
             "#Если Не Сервер Тогда\nПроцедура П()\n    Перейти ~М;\n#Иначе\nПроцедура П()\n#КонецЕсли\n    Сообщить(1);\n    ~М: Возврат;\nКонецПроцедуры\n",
             "#Если Сервер Тогда\nПроцедура П()\n#Иначе\nПроцедура П()\n    Перейти ~М;\n#КонецЕсли\n    Сообщить(1);\n    ~М: Возврат;\nКонецПроцедуры\n",
             "Процедура П()\n    ~М: Возврат;\n#Если Не Сервер Тогда\n    Перейти ~М;\nКонецПроцедуры\n#Иначе\nКонецПроцедуры\n#КонецЕсли\n",
+            // Conditionally opened/closed method sharing a jump with module-level code.
+            "#Если Сервер Тогда\nПроцедура П()\n#КонецЕсли\nПерейти ~М;\n#Если Сервер Тогда\n~М: Возврат;\nКонецПроцедуры\n#КонецЕсли\n#Если Не Сервер Тогда\n~М: Сообщить(1);\n#КонецЕсли\n",
         ] {
             assert!(orphan_labels(code).is_empty(), "{code}");
         }
@@ -403,8 +391,23 @@ mod tests {
 
     #[test]
     fn base_method_under_extension_change_control_keeps_fix_manual() {
-        let fixture = r#"
-//- /ext/CommonModules/ОбщийМодуль/Ext/Module.bsl
+        for (ext_path, base_path) in [
+            (
+                "/ext/CommonModules/ОбщийМодуль/Ext/Module.bsl",
+                "/base/CommonModules/ОбщийМодуль/Ext/Module.bsl",
+            ),
+            (
+                "/ext/CommonCommands/Печать/Ext/CommandModule.bsl",
+                "/base/CommonCommands/Печать/Ext/CommandModule.bsl",
+            ),
+            (
+                "/ext/Catalogs/Товары/Commands/Печать/CommandModule.bsl",
+                "/base/Catalogs/Товары/Commands/Печать/Ext/CommandModule.bsl",
+            ),
+        ] {
+            let fixture = format!(
+                r#"
+//- {ext_path}
 &ИзменениеИКонтроль("Цель")
 Процедура Расш_Цель()
     #Вставка
@@ -414,21 +417,23 @@ mod tests {
     ~М: Возврат;
 КонецПроцедуры
 
-//- /base/CommonModules/ОбщийМодуль/Ext/Module.bsl
+//- {base_path}
 Процедура Цель()
     Сообщить(1);
     ~М: Возврат;
 КонецПроцедуры
-"#;
-        let diags = check_hir_diagnostic_with_fixtures(fixture);
-        let label = diags
-            .iter()
-            .find(|d| d.code == DiagnosticCode::UsingGoto)
-            .expect("orphan label reported in base");
-        assert!(!label.fixes.is_empty());
-        assert!(
-            !label.fixes[0].safe_for_fix_all,
-            "base method controlled by &ИзменениеИКонтроль must not be auto-edited in fixAll"
-        );
+"#
+            );
+            let diags = check_hir_diagnostic_with_fixtures(&fixture);
+            let label = diags
+                .iter()
+                .find(|d| d.code == DiagnosticCode::UsingGoto)
+                .unwrap_or_else(|| panic!("orphan label reported in base ({base_path})"));
+            assert!(!label.fixes.is_empty());
+            assert!(
+                !label.fixes[0].safe_for_fix_all,
+                "base method controlled by &ИзменениеИКонтроль must not be auto-edited ({base_path})"
+            );
+        }
     }
 }

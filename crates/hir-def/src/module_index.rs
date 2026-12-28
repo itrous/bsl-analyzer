@@ -23,6 +23,7 @@ enum BodyGroup {
     Object(MdoType, String),
     RecordSet(MdoType, String),
     Form(NormalizedFormKey),
+    Command(NormalizedFormKey),
 }
 
 /// Approximate live heap bytes for Salsa's `memory_usage` report: each map's
@@ -91,7 +92,7 @@ pub(crate) fn module_index_heap(v: &Arc<ModuleIndex>) -> usize {
             BodyGroup::Manager(_, name)
             | BodyGroup::Object(_, name)
             | BodyGroup::RecordSet(_, name) => name.capacity(),
-            BodyGroup::Form((owner, form_name)) => {
+            BodyGroup::Form((owner, form_name)) | BodyGroup::Command((owner, form_name)) => {
                 owner.as_ref().map(|(_, object)| object.capacity()).unwrap_or(0)
                     + form_name.capacity()
             }
@@ -102,6 +103,13 @@ pub(crate) fn module_index_heap(v: &Arc<ModuleIndex>) -> usize {
     for ((owner_key, form_name), files) in &idx.form_candidates {
         bytes += owner_key.as_ref().map_or(0, |(_, s)| s.capacity())
             + form_name.capacity()
+            + files.capacity() * std::mem::size_of::<FileId>();
+    }
+
+    bytes += map_table_bytes::<NormalizedFormKey, Vec<FileId>>(idx.command_candidates.len());
+    for ((owner_key, cmd_name), files) in &idx.command_candidates {
+        bytes += owner_key.as_ref().map_or(0, |(_, s)| s.capacity())
+            + cmd_name.capacity()
             + files.capacity() * std::mem::size_of::<FileId>();
     }
 
@@ -126,6 +134,8 @@ pub struct ModuleIndex {
 
     forms: FxHashMap<NormalizedFormKey, FileId>,
     form_candidates: FxHashMap<NormalizedFormKey, Vec<FileId>>,
+
+    command_candidates: FxHashMap<NormalizedFormKey, Vec<FileId>>,
 
     /// The place each file occupies, so a holder of a `FileId` alone can find the other
     /// bodies of the same module without first deciding what kind of module it is.
@@ -170,6 +180,12 @@ impl ModuleIndex {
                 let key = (owner, form_lower);
                 index.form_candidates.entry(key.clone()).or_default().push(file_id);
                 index.group_of_file.insert(file_id, BodyGroup::Form(key));
+                continue;
+            }
+
+            if let Some(cmd_key) = parse_command_module_key(&normalized) {
+                index.command_candidates.entry(cmd_key.clone()).or_default().push(file_id);
+                index.group_of_file.insert(file_id, BodyGroup::Command(cmd_key));
                 continue;
             }
 
@@ -319,6 +335,9 @@ impl ModuleIndex {
                 .unwrap_or_default(),
             BodyGroup::Form(key) => {
                 self.form_candidates.get(key).map(Vec::as_slice).unwrap_or_default()
+            }
+            BodyGroup::Command(key) => {
+                self.command_candidates.get(key).map(Vec::as_slice).unwrap_or_default()
             }
         };
         bodies.iter().copied().filter(|&other| other != file).collect()
@@ -629,6 +648,27 @@ pub fn parse_form_module_path(path: &str) -> Option<FormKey> {
             })
         }
     }
+}
+
+fn parse_command_module_key(normalized: &str) -> Option<NormalizedFormKey> {
+    let parsed = bsl_metadata::module_path::parse_command_module_path(normalized)?;
+    let (owner, cmd_name) = match parsed {
+        bsl_metadata::module_path::CommandModulePath::Common { command_name, .. } => {
+            (None, command_name)
+        }
+        bsl_metadata::module_path::CommandModulePath::Object {
+            collection,
+            object_name,
+            command_name,
+            ..
+        } => {
+            let mdo_type = module_path_type_from_segment(collection)?.to_mdo_type()?;
+            let object_lower = stdx::unicode::normalize_nfc(object_name).fold_lower();
+            (Some((mdo_type, object_lower)), command_name)
+        }
+    };
+    let cmd_lower = stdx::unicode::normalize_nfc(cmd_name).fold_lower();
+    Some((owner, cmd_lower))
 }
 
 fn parse_module_path(path: &str) -> Option<(ModulePathType, String, ModuleFileKind)> {
@@ -1064,6 +1104,27 @@ mod tests {
         assert_eq!(index.manager_count(), 0);
         assert_eq!(index.common_module_count(), 0);
         assert_eq!(index.record_set_module_count(), 0);
+    }
+
+    #[test]
+    fn command_module_sibling_bodies_pair_designer_and_edt() {
+        let base_common = FileId::from_raw(1);
+        let ext_common = FileId::from_raw(2);
+        let base_obj = FileId::from_raw(3);
+        let ext_obj = FileId::from_raw(4);
+        let index = ModuleIndex::build_from_paths(
+            [
+                (base_common, "/base/CommonCommands/Печать/Ext/CommandModule.bsl"),
+                (ext_common, "/ext/CommonCommands/Печать/CommandModule.bsl"),
+                (base_obj, "/base/Catalogs/Товары/Commands/Печать/Ext/CommandModule.bsl"),
+                (ext_obj, "/ext/Справочники/Товары/Команды/Печать/CommandModule.bsl"),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(index.sibling_bodies(base_common), vec![ext_common]);
+        assert_eq!(index.sibling_bodies(ext_common), vec![base_common]);
+        assert_eq!(index.sibling_bodies(base_obj), vec![ext_obj]);
+        assert_eq!(index.sibling_bodies(ext_obj), vec![base_obj]);
     }
 
     #[test]
