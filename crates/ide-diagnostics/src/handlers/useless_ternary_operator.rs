@@ -3,6 +3,7 @@ use crate::metadata::*;
 use crate::BodyContext;
 use crate::{Diagnostic, DiagnosticCode, Fix, TextEdit};
 use hir::LocalRange;
+use syntax::ast_utils::is_extension_directive;
 use syntax::{SyntaxKind, SyntaxNode};
 
 pub const METADATA: DiagnosticMetadata = define_metadata! {
@@ -82,6 +83,7 @@ fn canonical_fix(
     if condition_bool.is_some()
         || true_bool != Some(BooleanValue::True)
         || false_bool != Some(BooleanValue::False)
+        || !is_safe_fix_condition(condition)
     {
         return vec![];
     }
@@ -102,11 +104,46 @@ fn canonical_fix(
     )]
 }
 
-/// Whether the condition is a binary/unary expression (whose bare substitution could
+/// Whether `condition` can be substituted by `Fix::safe` without altering value type
+/// or operator precedence across preprocessor/extension directives.
+fn is_safe_fix_condition(condition: &SyntaxNode) -> bool {
+    if condition
+        .descendants_with_tokens()
+        .any(|el| is_extension_directive(&el) || el.kind() == SyntaxKind::ERROR)
+    {
+        return false;
+    }
+
+    let mut current = condition.clone();
+    loop {
+        match current.kind() {
+            SyntaxKind::EXPR => {
+                if current
+                    .children_with_tokens()
+                    .any(|el| matches!(el.kind(), SyntaxKind::PLUS | SyntaxKind::MINUS))
+                {
+                    return false;
+                }
+            }
+            SyntaxKind::PAREN_EXPR => {}
+            SyntaxKind::NEW_EXPR => return false,
+            _ => return true,
+        }
+        match current.children().next() {
+            Some(child) => current = child,
+            None => return false,
+        }
+    }
+}
+
+/// Whether the condition is a binary/unary/await expression (whose bare substitution could
 /// bind differently against surrounding operators). The grammar wraps operands in nested
 /// `EXPR` nodes, so peel them first to reach the real operator node.
 fn is_compound_condition(condition: &SyntaxNode) -> bool {
-    matches!(peel_expr(condition).kind(), SyntaxKind::BINARY_EXPR | SyntaxKind::UNARY_EXPR)
+    matches!(
+        peel_expr(condition).kind(),
+        SyntaxKind::BINARY_EXPR | SyntaxKind::UNARY_EXPR | SyntaxKind::AWAIT_EXPR
+    )
 }
 
 /// Descend through the nested `EXPR` wrapper nodes the grammar emits to the first
@@ -319,6 +356,36 @@ mod tests {
             expect![[r#"
                 UselessTernaryOperator @ 1:5..1:33 — Заменить на условие [fix_all=true]
                 А = (Б = 1);"#]],
+        );
+    }
+
+    #[test]
+    fn test_fix_skipped_for_unsafe_conditions() {
+        let code = r#"А = Ложь И
+?(
+#Если Клиент Тогда
+Истина
+#Иначе
+Ложь Или Истина
+#КонецЕсли
+, Истина, Ложь)
+;
+Б = ?(-Истина, Истина, Ложь);
+В = ?((-Истина), Истина, Ложь);
+Г = ?(+Флаг, Истина, Ложь);
+Д = ?(Новый Структура("П", Истина), Истина, Ложь);"#;
+        check_fix_snapshot_for(code, DiagnosticCode::UselessTernaryOperator, expect![[r#""#]]);
+    }
+
+    #[test]
+    fn test_fix_wraps_await_condition() {
+        let code = "А = ?(Ждать Проверить(), Истина, Ложь) И Б;";
+        check_fix_snapshot_for(
+            code,
+            DiagnosticCode::UselessTernaryOperator,
+            expect![[r#"
+                UselessTernaryOperator @ 1:5..1:39 — Заменить на условие [fix_all=true]
+                А = (Ждать Проверить()) И Б;"#]],
         );
     }
 
