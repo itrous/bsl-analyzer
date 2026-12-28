@@ -139,6 +139,15 @@ fn check_token_canonical(token: &SyntaxToken) -> Option<String> {
             actual,
             &["&НаКлиентеНаСервереБезКонтекста", "&AtClientAtServerNoContext"],
         ),
+        SyntaxKind::ANN_BEFORE => check_keyword(actual, &["&Перед", "&Before"]),
+        SyntaxKind::ANN_AFTER => check_keyword(actual, &["&После", "&After"]),
+        // The lexer also takes `&Instead` for this annotation. The platform documents no such
+        // spelling, so there is no canonical form to hold it to.
+        SyntaxKind::ANN_AROUND if stdx::case::eq_case_folded(actual, "&Instead") => None,
+        SyntaxKind::ANN_AROUND => check_keyword(actual, &["&Вместо", "&Around"]),
+        SyntaxKind::ANN_CHANGE_AND_VALIDATE => {
+            check_keyword(actual, &["&ИзменениеИКонтроль", "&ChangeAndValidate"])
+        }
         SyntaxKind::ANN_ON_METHOD_EXTENSION_ERROR_PROHIBIT_MODIFY_MODULE => check_keyword(
             actual,
             &[
@@ -552,6 +561,48 @@ mod tests {
         let config = DiagnosticsConfig::default();
         let diagnostics = check_body_diagnostic_with_config(code, config, check_body);
         assert_eq!(diagnostics.len(), 0);
+    }
+
+    #[test]
+    fn extension_annotations_are_held_to_their_canonical_spelling() {
+        for canonical in [
+            "&Перед",
+            "&Before",
+            "&После",
+            "&After",
+            "&Вместо",
+            "&Around",
+            "&ИзменениеИКонтроль",
+            "&ChangeAndValidate",
+        ] {
+            let check = |written: &str| {
+                let code = format!("{written}(\"Расчёт\")\nПроцедура Доп_Расчёт()\nКонецПроцедуры");
+                check_body_diagnostic_with_config(&code, DiagnosticsConfig::default(), check_body)
+            };
+
+            let clean = check(canonical);
+            assert!(clean.is_empty(), "{canonical}: {clean:?}");
+
+            for written in [canonical.to_lowercase(), canonical.to_uppercase()] {
+                let found = check(&written);
+                assert_eq!(found.len(), 1, "{written}: {found:?}");
+                assert_eq!(found[0].code, DiagnosticCode::CanonicalSpellingKeywords);
+                assert_eq!(found[0].fixes[0].edits[0].new_text, canonical, "{written}");
+            }
+        }
+    }
+
+    /// `&Instead` is accepted for compatibility only, and an unknown annotation is not the
+    /// platform's to spell.
+    #[test]
+    fn annotations_without_a_canonical_spelling_are_left_alone() {
+        for written in ["&Instead", "&instead", "&INSTEAD", "&In\u{017F}tead", "&мояаннотация"]
+        {
+            let code = format!("{written}(\"Расчёт\")\nПроцедура Доп_Расчёт()\nКонецПроцедуры");
+            let found =
+                check_body_diagnostic_with_config(&code, DiagnosticsConfig::default(), check_body);
+            assert!(found.is_empty(), "{written}: {found:?}");
+        }
     }
 
     #[test]

@@ -30,7 +30,9 @@ The analyzer resolves each call into exactly one of three mutually exclusive sel
 A writable platform property checks the entire known assigned type. In a managed
 form, `CurrentItem = List.FindByValue("")` reports the incompatible `ValueListItem`
 alternative even when both unions admit `Undefined`. A real form item or permitted
-`Undefined` remains valid. Unknown value or property types do not prove an error.
+`Undefined` remains valid. An item found by name (`Items.Find(Name)`) is valid when the
+property takes at least one kind of item, because the name decides the kind. Unknown value or
+property types do not prove an error.
 
 Form properties resolve before an assignment can introduce an implicit local.
 Other local names, explicit bindings, ordinary forms and methods without form
