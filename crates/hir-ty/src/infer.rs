@@ -1497,6 +1497,8 @@ pub struct InferenceContext<'db> {
     expr_enclosing_stmt: std::cell::OnceCell<Box<[Option<StmtId>]>>,
     /// Lazily built set of names declared as bindings or directly assigned in this body.
     body_written_names: std::cell::OnceCell<FxHashSet<NormName>>,
+    /// Lazily built index of `Для` / `Для Каждого` loop statements per loop variable name.
+    body_loop_vars: std::cell::OnceCell<FxHashMap<NormName, Vec<StmtIdx>>>,
     /// Whether the body contains any `Попытка` statement (and therefore may have
     /// possible-failure exception edges not crossed by plain reaching definitions).
     body_has_try: bool,
@@ -3148,6 +3150,7 @@ impl<'db> InferenceContext<'db> {
             proceed_base: None,
             expr_enclosing_stmt: std::cell::OnceCell::new(),
             body_written_names: std::cell::OnceCell::new(),
+            body_loop_vars: std::cell::OnceCell::new(),
             body_has_try,
             live_cfg_vertices: None,
             reaching_cfg_vertices: FxHashMap::default(),
@@ -4986,7 +4989,10 @@ impl<'db> InferenceContext<'db> {
                 };
                 let reaching = self.types_on_every_path(base_id, &mut walk)?;
                 let walked_reaches = reaching.iter().any(|ty| {
-                    !crate::query_in_loop::all_leaf_types(self.db, *ty, &mut |leaf| leaf != walked)
+                    *ty == walked
+                        || !crate::query_in_loop::all_leaf_types(self.db, *ty, &mut |leaf| {
+                            leaf != walked
+                        })
                 });
                 if !walked_reaches {
                     return None;
@@ -7391,22 +7397,19 @@ impl<'db> InferenceContext<'db> {
     /// are what can reach; outside every such loop, a loop of the name may have left its
     /// last element behind, and nothing is vouched for.
     fn enclosing_loop_rebind(&self, var_key: &str, use_stmt: StmtIdx) -> LoopRebind {
-        let target = NormName::intern(var_key);
-        let loops: Vec<StmtIdx> = self
-            .body
-            .stmts_iter()
-            .filter_map(|(id, stmt)| match stmt {
-                Stmt::For { var, .. } | Stmt::ForEach { var, .. }
-                    if NormName::intern(self.body.binding_idx(*var).name.as_str()) == target =>
-                {
-                    Some(id.to_idx())
+        let loop_vars = self.body_loop_vars.get_or_init(|| {
+            let mut map: FxHashMap<NormName, Vec<StmtIdx>> = FxHashMap::default();
+            for (id, stmt) in self.body.stmts_iter() {
+                if let Stmt::For { var, .. } | Stmt::ForEach { var, .. } = stmt {
+                    let name = NormName::intern(self.body.binding_idx(*var).name.as_str());
+                    map.entry(name).or_default().push(id.to_idx());
                 }
-                _ => None,
-            })
-            .collect();
-        if loops.is_empty() {
+            }
+            map
+        });
+        let Some(loops) = loop_vars.get(&NormName::intern(var_key)) else {
             return LoopRebind::NoLoop;
-        }
+        };
 
         let covers = |outer: StmtIdx, inner: StmtIdx| {
             crate::narrow::stmt_covers_stmt(&self.body, outer, inner)

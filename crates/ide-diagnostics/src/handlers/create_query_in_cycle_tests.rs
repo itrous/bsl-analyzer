@@ -1856,4 +1856,14 @@ fn create_query_in_cycle_register_read_control_flow_and_rebinding() {
         &[],
     );
     assert_eq!(texts_of(rebound_compound_local, &diags, CALL), Vec::<String>::new());
+
+    // A compound receiver returning a `MetadataObject | Undefined` union (such as `ПолучитьОбъект`)
+    // keeps its local call edge when the local base is unchanged.
+    let get_object_call = "Процедура ПроверитьЦены() Экспорт\n\tЗ = Новый Запрос(\"ВЫБРАТЬ 1\");\n\tЗ.Выполнить();\nКонецПроцедуры\n\nПроцедура Тест(Строки)\n\tТовар = Справочники.Товары.НайтиПоКоду(\"001\");\n\tДля Каждого Э Из Строки Цикл\n\t\tТовар.ПолучитьОбъект().ПроверитьЦены();\n\tКонецЦикла;\nКонецПроцедуры\n";
+    let diags =
+        register_diagnostics_of("Catalogs/Товары/Ext/ObjectModule.bsl", get_object_call, &[], &[]);
+    assert_eq!(
+        texts_of(get_object_call, &diags, CALL),
+        vec!["Товар.ПолучитьОбъект().ПроверитьЦены()"]
+    );
 }
