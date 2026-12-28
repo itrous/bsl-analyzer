@@ -742,20 +742,12 @@ impl NameLookupResult {
 /// `needle_folded` must already be folded; `candidate` is the spelling as
 /// written.
 pub fn match_tier(needle_raw: &str, needle_folded: &str, candidate: &str) -> Option<NameMatchTier> {
-    if candidate == needle_raw {
-        return Some(NameMatchTier::Exact);
-    }
-    let folded = candidate.fold_lower();
-    if folded == needle_folded {
-        return Some(NameMatchTier::CaseInsensitive);
-    }
-    if folded.starts_with(needle_folded) {
-        return Some(NameMatchTier::Prefix);
-    }
-    if folded.contains(needle_folded) {
-        return Some(NameMatchTier::Substring);
-    }
-    None
+    metadata_listing::match_tier_folded(
+        needle_raw,
+        needle_folded,
+        candidate,
+        &candidate.fold_lower(),
+    )
 }
 
 /// What a provider needs and what it can give — enough to decide whether asking
@@ -904,6 +896,11 @@ impl<'q> Merge<'q> {
 
     fn tier(&self, candidate: &str) -> Option<NameMatchTier> {
         match_tier(self.needle_raw, &self.needle_folded, candidate)
+    }
+
+    fn tier_folded(&self, name: &str, lower: &str) -> Option<NameMatchTier> {
+        let (r, f) = (self.needle_raw, self.needle_folded.as_str());
+        metadata_listing::match_tier_folded(r, f, name, lower)
     }
 
     /// The strongest tier across a member's spellings.
@@ -1173,44 +1170,40 @@ fn from_module_members(db: &RootDatabaseImpl, merge: &Merge<'_>) -> Vec<NameCand
     let mut out = Vec::new();
     for module in members.modules.values() {
         db.unwind_if_revision_cancelled();
-        for method in &module.methods {
-            let Some(tier) = merge.tier(method.name.as_str()) else { continue };
+        for m in &module.methods {
+            let Some(tier) = merge.tier_folded(m.name.as_str(), &m.name_lower) else { continue };
             // The `symbol` is not spelled here. A broad query matches tens of
             // thousands of members and publishes a few hundred; the spelling
             // costs a path parse and a `format!` each, and identity does not
             // need it (see `NameCandidate::identity`).
             out.push(
                 NameCandidate::new(
-                    method.name.as_str(),
+                    m.name.as_str(),
                     NameCategory::ModuleMethod,
                     tier,
                     ProviderId::ModuleMembers,
                 )
-                .with_place(NamePlace::declaration(
-                    module.file_id,
-                    method.name_range,
-                    method.source_range,
-                ))
+                .with_place(NamePlace::declaration(module.file_id, m.name_range, m.source_range))
                 .spelled_by_owning_module(),
             );
         }
 
-        for variable in &module.variables {
-            let Some(tier) = merge.tier(variable.name.as_str()) else { continue };
+        for v in &module.variables {
+            let Some(tier) = merge.tier_folded(v.name.as_str(), &v.name_lower) else { continue };
             // No `symbol` on purpose: `symbol_info` resolves methods and
             // objects, and a module variable is neither — publishing one would
             // hand back a key that answers `not found`.
             out.push(
                 NameCandidate::new(
-                    variable.name.as_str(),
+                    v.name.as_str(),
                     NameCategory::ModuleVariable,
                     tier,
                     ProviderId::ModuleMembers,
                 )
                 .with_place(NamePlace::declaration(
                     module.file_id,
-                    variable.name_range,
-                    variable.source_range,
+                    v.name_range,
+                    v.source_range,
                 )),
             );
         }

@@ -189,3 +189,25 @@ pub(crate) fn qualified_id_aliases(id: &str) -> [Option<String>; 2] {
         _ => [None, None],
     }
 }
+
+/// Match tier against a candidate whose lowercase spelling is already cached.
+pub(crate) fn match_tier_folded(
+    needle_raw: &str,
+    needle_folded: &str,
+    candidate: &str,
+    candidate_folded: &str,
+) -> Option<super::NameMatchTier> {
+    if candidate == needle_raw {
+        return Some(super::NameMatchTier::Exact);
+    }
+    if candidate_folded == needle_folded {
+        return Some(super::NameMatchTier::CaseInsensitive);
+    }
+    if candidate_folded.starts_with(needle_folded) {
+        return Some(super::NameMatchTier::Prefix);
+    }
+    if candidate_folded.contains(needle_folded) {
+        return Some(super::NameMatchTier::Substring);
+    }
+    None
+}
