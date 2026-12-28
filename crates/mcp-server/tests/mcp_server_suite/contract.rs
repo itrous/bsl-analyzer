@@ -97,7 +97,7 @@ async fn contract_is_discoverable_and_readable_over_a_session() {
         .await
         .expect("syntax_help call");
     let body = result.structured_content.expect("syntax_help structuredContent");
-    assert_eq!(body["schema_version"], "2");
+    assert_eq!(body["schema_version"], "3");
     assert_eq!(body["kind"], "type");
     assert_eq!(body["name"], "Массив");
     assert!(
@@ -417,7 +417,7 @@ async fn syntax_help_answers_by_name_and_by_reference_id_over_a_session_on_the_b
         .await
         .expect("syntax_help call by name");
     let body = by_name.structured_content.expect("syntax_help structuredContent");
-    assert_eq!(body["schema_version"], "2");
+    assert_eq!(body["schema_version"], "3");
     assert_eq!(body["kind"], "type");
     assert_eq!(body["name"], "Массив");
     assert!(
@@ -454,7 +454,7 @@ async fn syntax_help_answers_by_name_and_by_reference_id_over_a_session_on_the_b
         .await
         .expect("syntax_help call by reference_id");
     let body = by_id.structured_content.expect("syntax_help structuredContent");
-    assert_eq!(body["schema_version"], "2");
+    assert_eq!(body["schema_version"], "3");
     assert_eq!(body["kind"], "type");
     assert_eq!(body["name"], "Массив");
 

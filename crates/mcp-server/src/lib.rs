@@ -4088,6 +4088,10 @@ fn profile_instructions(profile: McpProfile) -> &'static str {
              (start at catalog to learn the codes);\n\
              - metadata objects / structure / forms → `metadata`;\n\
              - SDBL query validate/run → `query`; run/check BSL code → `execute`;\n\
+             - one platform member's signature by name or `reference_id` → `syntax_help`;\n\
+             - platform docs → `search` (`find_docs` by keyword, `search_docs` by meaning, \
+             `list_platform` for the catalog);\n\
+             - an external tool is about to rewrite the sources in bulk → `source_pause`;\n\
              - live infobase runtime events → `event_log`; live debugger session → `debug`.\n\
              Tools whose data is built lazily (metadata, graph, diagnostics, search) return a \
              retry envelope while indexing rather than an error; every response is bounded \
@@ -4840,6 +4844,38 @@ mod surface_guards {
             assert!(encoded.contains(&format!("\"{kind}\"")), "missing {kind}: {schema}");
         }
         assert!(schema["properties"].get("member_name").is_some());
+    }
+
+    /// A tool the prose leaves out is served and not known about until a client reads the list.
+    #[test]
+    fn instructions_name_every_default_tool() {
+        for profile in [McpProfile::Workspace, McpProfile::Reference, McpProfile::Lite] {
+            let prose = profile_instructions(profile);
+            let opt_in: Vec<_> = contract::opt_in_tools(profile).collect();
+            for name in contract::declared_tools(profile).filter(|name| !opt_in.contains(name)) {
+                assert!(prose.contains(&format!("`{name}`")), "{}: `{name}`", profile.as_str());
+            }
+        }
+        let workspace = profile_instructions(McpProfile::Workspace);
+        for action in ["find_docs", "search_docs", "list_platform"] {
+            assert!(workspace.contains(&format!("`{action}`")), "`{action}`");
+        }
+    }
+
+    /// One documentation request is accepted or refused alike by every profile that serves it.
+    #[test]
+    fn a_documentation_search_refuses_an_unknown_field_in_every_profile() {
+        for action in ["find_docs", "search_docs"] {
+            let known = serde_json::json!({"action": action, "query": "Массив", "limit": 5});
+            let mut unknown = known.clone();
+            unknown["surprise"] = serde_json::json!(true);
+            for (request, accepted) in [(known, true), (unknown, false)] {
+                let workspace = serde_json::from_value::<WorkspaceSearchParams>(request.clone());
+                let reference = serde_json::from_value::<ReferenceSearchParams>(request.clone());
+                assert_eq!(workspace.is_ok(), accepted, "workspace: {request}");
+                assert_eq!(reference.is_ok(), accepted, "reference: {request}");
+            }
+        }
     }
 
     /// The routing prose must not send a client to a tool this process may not be serving.
@@ -6090,7 +6126,7 @@ mod graph_supersession_contract {
         let server = McpServer::new(McpProfile::Workspace, state);
         let token = tokio_util::sync::CancellationToken::new;
 
-        assert_eq!(crate::contract::document()["contract_version"], "3.15");
+        assert_eq!(crate::contract::document()["contract_version"], "3.16");
         let held = crate::graph::test_support::hold_every_handle(&graph);
 
         // Requests that do not consult the graph must not wait for a handle.
