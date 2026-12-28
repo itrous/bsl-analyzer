@@ -39,6 +39,8 @@ use crate::method_resolution;
 mod branch_flow;
 #[path = "infer_replacement.rs"]
 mod replacement;
+#[path = "infer_search_by_literal.rs"]
+mod search_by_literal;
 pub use replacement::{replacement_applicability, ReplacementApplicability};
 
 static DEPRECATED_PLATFORM_MEMBER_OWNERS: Lazy<FxHashSet<String>> = Lazy::new(|| {
@@ -9454,39 +9456,6 @@ impl<'db> InferenceContext<'db> {
             mdo_name: mdo_name.clone(),
             args: arg_presence,
         });
-    }
-
-    /// The object may be missing from the configuration, or named by an expression, and then
-    /// the receiver has no type of its own: the collection it is taken from decides.
-    fn report_search_by_literal(
-        &mut self,
-        call_expr: ExprId,
-        callee: ExprId,
-        receiver: ExprId,
-        receiver_ty: TypeId,
-        method: &Name,
-        args: &[ExprId],
-    ) {
-        use crate::search_by_literal::{is_search_by_literal, may_be_object_manager};
-
-        if !is_search_by_literal(&self.body, method, args) {
-            return;
-        }
-        let taken_from_collection = match self.body.expr(receiver) {
-            Expr::Field { base, .. } | Expr::Index { base, .. } => {
-                self.expr_types.get(&ExprId::from_idx(*base)).is_some_and(|ty| {
-                    matches!(self.db.lookup_type(*ty), TypeKind::ManagerCollection(_))
-                })
-            }
-            _ => false,
-        };
-        if taken_from_collection || may_be_object_manager(self.db, receiver_ty) {
-            self.push_inference_diagnostic(InferenceDiagnostic::SearchByLiteral {
-                expr: call_expr,
-                callee,
-                method: method.clone(),
-            });
-        }
     }
 
     fn note_query_call_site(&mut self, call: ExprId) {
