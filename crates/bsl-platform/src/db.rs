@@ -1141,11 +1141,12 @@ const CLIENT_DEPRECATED_HTTP_CONNECTION_METHODS: &[&str] =
     &["Get", "Post", "Put", "Patch", "Delete", "Head", "CallHTTPMethod"];
 
 /// The platform ships manager methods whose pages are missing from the help
-/// archive, so HBK extraction cannot see them. Each entry pairs the manager's
-/// English type name with the method's Russian name; the synthesized method
-/// takes its whole signature from the same-named global-context function, so
-/// a regenerated corpus keeps the overlay in sync automatically, and the
-/// overlay retires itself once the archive gains the real page.
+/// archive, so HBK extraction cannot see them, or carry an empty signature. Each
+/// entry pairs the manager's English type name with the method's Russian name; the
+/// synthesized method takes its whole signature from the same-named global-context
+/// function and a documented one takes the parameters, so a regenerated corpus keeps
+/// the overlay in sync automatically, and the overlay retires itself once the archive
+/// gains the real page.
 const DOCS_GAP_MANAGER_METHODS: &[(&str, &str)] = &[
     // The `МенеджерОбработкиСтрокиXML` page says the manager both finds and
     // removes disallowed XML characters, and the "see also" of its only
@@ -1153,6 +1154,9 @@ const DOCS_GAP_MANAGER_METHODS: &[(&str, &str)] = &[
     // method — but the archive has no page for it; the runtime (and EDT)
     // accept the call.
     ("XMLStringProcessingManager", "УдалитьНедопустимыеСимволыXML"),
+    // The page of the 8.3.27 help shows the call as `()` while its text describes
+    // the string and `<ПозицияНачала>`; the runtime accepts the string.
+    ("XMLStringProcessingManager", "НайтиНедопустимыеСимволыXML"),
 ];
 
 /// The type names whose *member lists* the `DOCS_GAP_*` overlays synthesize: a
@@ -1293,18 +1297,20 @@ fn apply_docs_gap_method_overlay(
     use crate::types::MethodVariant;
 
     for (type_name, method_name) in DOCS_GAP_MANAGER_METHODS {
-        let exists = methods
-            .iter()
-            .any(|m| m.type_name == *type_name && m.name.fold_lower() == method_name.fold_lower());
-        if exists {
-            continue;
-        }
-
         let Some(source) =
             global_functions.iter().find(|f| f.name.fold_lower() == method_name.fold_lower())
         else {
             continue;
         };
+        let documented = methods
+            .iter_mut()
+            .find(|m| m.type_name == *type_name && m.name.fold_lower() == method_name.fold_lower());
+        if let Some(method) = documented {
+            if method.parameters.is_empty() && method.variants.is_empty() {
+                method.parameters = source.parameters.clone();
+            }
+            continue;
+        }
 
         // A corpus whose ids already reach the top of the range leaves no id for
         // the synthesized method; it then stays without it rather than alias one.
