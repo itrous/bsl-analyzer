@@ -961,3 +961,28 @@ fn borrowed_form_with_missing_base_dialog_or_unread_base_module_stays_silent() {
         "unreadable base Module.bsl must keep base-module bare call silent: names={unresolved_names2:?} calls={unresolved_calls2:?}"
     );
 }
+
+#[test]
+fn borrowed_form_exact_query_uses_extension_dialog_handlers() {
+    let f = setup(true);
+    let db = f.analysis.database();
+    let lookup = |file_id: FileId, name: &str| {
+        ide::symbol_info(
+            db,
+            &ide::SymbolInfoRequest {
+                symbol: Some(format!("Документ.Заказ.Форма.ФормаДокумента.{name}")),
+                position: Some(ide::SymbolPosition { file_id, line: 0, column: 0 }),
+                locale: ide::Locale::default(),
+                sections: ide::SymbolInfoSections::all(),
+                workspace_root: None,
+            },
+        )
+        .map(|card| card.members[0].member_kind)
+    };
+
+    assert_eq!(lookup(f.files.borrowed_form, "БазовыйПриОткрытии"), None);
+    assert_eq!(lookup(f.files.borrowed_form, "Расш_ПриОткрытии"), Some("handler"));
+
+    assert_eq!(lookup(f.files.base_form, "БазовыйПриОткрытии"), Some("handler"));
+    assert_eq!(lookup(f.files.base_form, "Расш_ПриОткрытии"), None);
+}

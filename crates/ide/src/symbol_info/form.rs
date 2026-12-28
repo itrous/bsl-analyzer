@@ -19,10 +19,13 @@ struct FormLookup<'a> {
 }
 
 pub(super) struct ResolvedForm {
-    /// The module of the lowest-ranked visible root: the form's structure is read from it.
+    /// The module of the lowest-ranked visible root: base exports and fallback method lookup.
     file_id: FileId,
     /// The module the request is made from, when it is another module of the same form.
     position_module: Option<FileId>,
+    /// The module whose `Form` dialog is active (`position_module` when it carries its own dialog,
+    /// otherwise `file_id`).
+    form_file_id: FileId,
     owner: Option<(MdoType, String)>,
     form_name: String,
     form: Arc<bsl_metadata::Form>,
@@ -119,7 +122,13 @@ fn resolve_form_lookup(
     let position_module =
         visibility_file.filter(|file| *file != form_file && candidates.contains(file));
     let sema = Semantics::new(db);
-    let form = sema.form(form_file)?;
+    let (form_file_id, form) = position_module
+        .and_then(|file| {
+            sema.form(file)
+                .filter(|form| form.is_managed() || form.ordinary_dialog_known())
+                .map(|form| (file, form))
+        })
+        .or_else(|| sema.form(form_file).map(|form| (form_file, form)))?;
     let path_key = file_path(db, form_file).and_then(|path| hir::parse_form_module_path(&path));
     let owner = path_key
         .as_ref()
@@ -127,7 +136,7 @@ fn resolve_form_lookup(
         .or_else(|| lookup.owner.map(|(mdo_type, object)| (mdo_type, object.to_string())));
     let form_name =
         path_key.map(|key| key.form_name).unwrap_or_else(|| lookup.form_name.to_string());
-    Some(ResolvedForm { file_id: form_file, position_module, owner, form_name, form })
+    Some(ResolvedForm { file_id: form_file, position_module, form_file_id, owner, form_name, form })
 }
 
 /// `Форма` / `Form` as the marker segment of an owned form's qualified name.
