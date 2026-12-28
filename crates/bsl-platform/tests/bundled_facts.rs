@@ -1449,15 +1449,17 @@ fn a_misspelt_replacement_type_is_reported_with_its_target() {
     let facts: Value = serde_json::from_str(FACTS).unwrap();
     let mut overlays: Value =
         serde_json::from_str(include_str!("../data/platform_overlays.json")).unwrap();
-    for (section, target) in [
-        ("method_parameter_overrides", "AppendChild"),
-        ("global_function_parameter_overrides", "WriteLogEvent"),
+    for (section, owner, target) in [
+        ("method_parameter_overrides", Some("DOMDocument"), "AppendChild"),
+        ("global_function_parameter_overrides", None, "WriteLogEvent"),
     ] {
         let entry = overlays[section]
             .as_array_mut()
             .unwrap()
             .iter_mut()
-            .find(|entry| entry["english_name"] == target)
+            .find(|entry| {
+                entry["canonical_type"].as_str() == owner && entry["english_name"] == target
+            })
             .unwrap();
         entry["parameter_index"] = 0.into();
         entry["replacement_type_list"] = serde_json::json!(["ЭлемнетHTML", "ЭлементHTML"]);
