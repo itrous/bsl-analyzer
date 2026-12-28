@@ -10,7 +10,8 @@ This diagnostic checks:
 
 - built-in language keywords;
 - preprocessor directives and preprocessor symbols;
-- compilation directives.
+- compilation directives;
+- extension annotations.
 
 Using canonical spelling keeps code visually consistent and makes mixed Russian
 and English syntax easier to read.
@@ -91,6 +92,15 @@ and English syntax easier to read.
 | НаСервереБезКонтекста          | AtServerNoContext         |
 | НаКлиентеНаСервереБезКонтекста | AtClientAtServerNoContext |
 | НаКлиентеНаСервере             | AtClientAtServer          |
+
+### Extension annotations
+
+| RU                 | EN                |
+|--------------------|-------------------|
+| Перед              | Before            |
+| После              | After             |
+| Вместо             | Around            |
+| ИзменениеИКонтроль | ChangeAndValidate |
 
 ## Sources
 
