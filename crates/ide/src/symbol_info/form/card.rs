@@ -1,4 +1,4 @@
-use hir::{form_element_type, Builders, DefDatabase, ModuleId, Name};
+use hir::{form_element_type, Builders, ModuleId, Name};
 use ide_db::base_db::Locale;
 use ide_db::EffectiveModuleRole;
 use ide_db::RootDatabaseImpl;
@@ -96,17 +96,13 @@ fn managed_form_members(
     exact_name: Option<&str>,
 ) -> Vec<SymbolMember> {
     let mut members = form_metadata_members(db, resolved, req);
-    match &resolved.owner {
-        Some((mdo_type, object_name)) => members.extend(module_export_members(
-            db,
-            EffectiveModuleRole::ManagedForm,
-            *mdo_type,
-            object_name,
-            Some(&resolved.form_name),
-            req.position.map(|position| position.file_id),
-        )),
-        None => members.extend(base_form_export_members(db, resolved.file_id)),
-    }
+    members.extend(module_export_members(
+        db,
+        EffectiveModuleRole::ManagedForm,
+        resolved.owner.as_ref().map(|(mdo_type, object_name)| (*mdo_type, object_name.as_str())),
+        Some(&resolved.form_name),
+        req.position.map(|position| position.file_id),
+    ));
     for type_name in hir::managed_form_platform_type_names(&resolved.form) {
         members.extend(platform_receiver_members(
             db,
@@ -116,28 +112,6 @@ fn managed_form_members(
         ));
     }
     collect_applied_members(members, exact_name)
-}
-
-fn base_form_export_members(db: &RootDatabaseImpl, file_id: FileId) -> Vec<SymbolMember> {
-    db.symbol_tree(ModuleId::new(file_id))
-        .exported_methods()
-        .map(|method| {
-            let params = method
-                .params
-                .iter()
-                .map(|param| param.name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            let keyword = if method.is_function { "Функция" } else { "Процедура" };
-            SymbolMember::callable(
-                method.name.as_str(),
-                "Метод",
-                "method",
-                format!("{keyword} {}({params}) Экспорт", method.name.as_str()),
-                SymbolMemberOrigin::Module,
-            )
-        })
-        .collect()
 }
 
 pub(super) fn form_member_card(

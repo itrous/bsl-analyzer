@@ -663,8 +663,7 @@ fn applied_object_members(
     members.extend(module_export_members(
         db,
         EffectiveModuleRole::Object,
-        mdo_type,
-        object_name,
+        Some((mdo_type, object_name)),
         None,
         req.position.map(|position| position.file_id),
     ));
@@ -727,8 +726,7 @@ fn applied_manager_members(
     let mut members = module_export_members(
         db,
         EffectiveModuleRole::Manager,
-        mdo_type,
-        object_name,
+        Some((mdo_type, object_name)),
         None,
         req.position.map(|position| position.file_id),
     );
@@ -744,8 +742,7 @@ fn applied_manager_members(
 fn module_export_members(
     db: &RootDatabaseImpl,
     role: EffectiveModuleRole,
-    mdo_type: MdoType,
-    object_name: &str,
+    owner: Option<(MdoType, &str)>,
     form_name: Option<&str>,
     visibility_file: Option<FileId>,
 ) -> Vec<SymbolMember> {
@@ -754,8 +751,7 @@ fn module_export_members(
         CONFIG_SOURCE_ROOT,
         visibility_file,
         role,
-        mdo_type,
-        object_name.to_string(),
+        owner.map(|(mdo_type, object_name)| (mdo_type, object_name.to_string())),
         form_name.map(str::to_owned),
     );
     let methods = exports.methods.iter().map(|candidate| {
