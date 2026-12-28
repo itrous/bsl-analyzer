@@ -10,6 +10,7 @@ pub(crate) const METADATA_DIAGNOSTICS: &[DiagnosticCode] = &[
     DiagnosticCode::CommonModuleNameGlobalClient,
     DiagnosticCode::CommonModuleNameServerCall,
     DiagnosticCode::CommonModuleNameWords,
+    DiagnosticCode::CommonModuleVariables,
     DiagnosticCode::ExportVariables,
     DiagnosticCode::SameMetadataObjectAndChildNames,
     DiagnosticCode::DenyIncompleteValues,
@@ -51,6 +52,16 @@ pub fn collect_metadata_diagnostics(ctx: &DiagnosticsContext) -> Vec<Diagnostic>
     diagnostics.extend(handlers::common_module_name_server_call::from_metadata(metadata_ref, ctx));
 
     diagnostics.extend(handlers::common_module_name_words::from_metadata(metadata_ref, ctx));
+
+    if metadata.module_type == bsl_metadata::ModuleType::CommonModule {
+        for (_, var) in ctx.item_tree().variables() {
+            if let Some(diag) =
+                handlers::common_module_variables::from_hir(var.name.as_str(), var.name_range, ctx)
+            {
+                diagnostics.push(diag);
+            }
+        }
+    }
 
     if metadata.module_type != bsl_metadata::ModuleType::FormModule {
         for var in ctx.module_bodies().module_vars() {

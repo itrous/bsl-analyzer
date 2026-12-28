@@ -614,6 +614,17 @@ pub trait AnalysisProvider {
         Default::default()
     }
 
+    /// Statically proven string and `НСтр`/`NStr` values of the requested expressions.
+    fn static_string_values(
+        &self,
+        _file_id: FileId,
+        _owner: DefWithBodyId,
+        _body: &Arc<Body>,
+        _exprs: &[hir::ExprId],
+    ) -> rustc_hash::FxHashMap<hir::ExprId, hir::StaticStringValue> {
+        Default::default()
+    }
+
     /// The query literals executed as a whole `Запрос` text in the method.
     fn executed_query_texts(&self, _method_id: MethodId) -> Arc<[hir::ExecutedQueryText]> {
         Arc::from(Vec::new())

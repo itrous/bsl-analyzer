@@ -190,7 +190,7 @@ impl<'a> IsInRoleChecker<'a> {
     }
 }
 
-fn is_is_in_role_method(name: &str) -> bool {
+pub(crate) fn is_is_in_role_method(name: &str) -> bool {
     let lower = name.fold_lower();
     matches!(lower.as_str(), "рольдоступна" | "isinrole")
 }
