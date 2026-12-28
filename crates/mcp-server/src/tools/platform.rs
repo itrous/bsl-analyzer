@@ -1365,16 +1365,14 @@ fn syntax_help_card(
     ))
 }
 
-/// The name that leads back to this very type: a Russian name shared by two types
-/// resolves to only one of them, unless the English name itself points elsewhere.
+/// The name that leads back to this very type when `ru` is shared, unless `en` points elsewhere.
 fn type_lookup_name<'a>(platform: &PlatformDataInner, ru: &'a str, en: &'a str) -> &'a str {
-    if !en.is_empty()
+    let en_ok = !en.is_empty()
         && platform.is_ambiguous_type_name(ru)
-        && platform.get_type(en).is_none_or(|resolved| {
-            display_type_name(&resolved.english_name).to_lowercase()
-                == display_type_name(en).to_lowercase()
-        })
-    {
+        && platform.get_type(en).is_none_or(|t| {
+            stdx::case::eq_ignore_case(&display_type_name(&t.english_name), &display_type_name(en))
+        });
+    if en_ok {
         en
     } else {
         ru
