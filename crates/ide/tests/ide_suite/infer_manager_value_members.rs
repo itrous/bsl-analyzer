@@ -238,3 +238,19 @@ fn the_rendered_diagnostic_names_the_manager() {
     assert_eq!(messages.len(), 1, "{messages:?}");
     assert!(messages[0].contains("'Активна'"), "{messages:?}");
 }
+
+#[test]
+fn else_branch_writing_unknown_resets_concrete_manager_from_then_branch() {
+    let found = unresolved_fields(
+        r#"Процедура Тест(Флаг, Параметр) Экспорт
+    Если Флаг Тогда
+        М = Перечисления.Состояния;
+    Иначе
+        М = Параметр;
+    КонецЕсли;
+    Сообщить(М.НетакогоЗначения);
+КонецПроцедуры
+"#,
+    );
+    assert!(found.is_empty(), "unknown else branch must reset earlier concrete branch: {found:?}");
+}
