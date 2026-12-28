@@ -1867,10 +1867,10 @@ fn create_query_in_cycle_register_read_control_flow_and_rebinding() {
         vec!["Товар.ПолучитьОбъект().ПроверитьЦены()"]
     );
 
-    // An application-module exported variable can be mutated by another method even when no
-    // earlier expression in the body forced `global_export_map` to load.
+    // An application-module exported variable can be mutated by another method even when
+    // `check_definite_init` is skipped (cold `global_export_map` cache).
     let app_export = "Перем ГлобКэш Экспорт;\n";
-    let app_var_user = "Процедура Сменить()\n\tГлобКэш = Новый Соответствие;\nКонецПроцедуры\n\nПроцедура Тест(Строки, О)\n\tГлобКэш = ЭтотОбъект;\n\tСменить();\n\tДля Каждого Э Из Строки Цикл\n\t\tИтог = ГлобКэш.Получить(О);\n\tКонецЦикла;\nКонецПроцедуры\n";
+    let app_var_user = "Процедура Сменить()\n\tГлобКэш = Новый Соответствие;\nКонецПроцедуры\n\nПроцедура Тест(Строки, О)\n\tА = ;\n\tГлобКэш = ЭтотОбъект;\n\tСменить();\n\tДля Каждого Э Из Строки Цикл\n\t\tГлобКэш.Получить(О);\n\tКонецЦикла;\nКонецПроцедуры\n";
     let diags = register_diagnostics_of(
         "InformationRegisters/Курсы/Ext/ManagerModule.bsl",
         app_var_user,
