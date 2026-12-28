@@ -101,3 +101,35 @@ fn metadata_structure_exposes_locale_independent_type_variants() {
     assert_ne!(same[0]["technicalName"], same[1]["technicalName"]);
     assert!(find("ru", "Unsupported")["typeVariants"][0]["technicalName"].is_null());
 }
+
+#[test]
+fn query_post_reads_parameters_as_map_and_strips_leading_ampersand() {
+    let module = extension_file("HTTPServices/BSLAnalyzerService/Ext/Module.bsl");
+    assert!(parser::parse(&module).errors().is_empty(), "invalid BSL syntax");
+    assert!(module.contains("ПрочитатьJSON(ЧтениеJSON, ПрочитатьВСоответствие)"));
+
+    let start = module.find("Функция ЗапросPOST(Запрос)").expect("missing ЗапросPOST");
+    let end = start + module[start..].find("КонецФункции").expect("unterminated ЗапросPOST");
+    let query_post = &module[start..end];
+
+    for required in [
+        "ПрочитатьПараметрыJSON(Запрос, ОшибкаРазбора, Истина)",
+        "ПолучитьСвойствоОбъектаJSON(Параметры, \"query\")",
+        "ПолучитьСвойствоОбъектаJSON(Параметры, \"limit\")",
+        "ПолучитьСвойствоОбъектаJSON(Параметры, \"parameters\")",
+        "ТипЗнч(ПараметрыЗапроса) = Тип(\"Соответствие\")",
+        "СтрНачинаетсяС(ИмяПараметра, \"&\")",
+        "ИмяПараметра = Сред(ИмяПараметра, 2);",
+        "УстановленныеПараметры.Получить(КлючПараметра)",
+        "ТипЗнч(ЗначениеПараметра) = Тип(\"Соответствие\")",
+        "ПолучитьСвойствоОбъектаJSON(ЗначениеПараметра, \"type\")",
+        "ПолучитьСвойствоОбъектаJSON(ЗначениеПараметра, \"value\")",
+        "Запрос1С.УстановитьПараметр(ИмяПараметра, ЗначениеПараметра);",
+    ] {
+        assert!(query_post.contains(required), "missing query parameter contract: {required}");
+    }
+    assert!(
+        !query_post.contains("Запрос1С.УстановитьПараметр(КлючИЗначение.Ключ"),
+        "ЗапросPOST must bind normalized ИмяПараметра, not raw КлючИЗначение.Ключ"
+    );
+}
