@@ -49,8 +49,8 @@ pub fn label_from_hir(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_utils::check_hir_diagnostic;
     use crate::test_utils::check_diagnostics_snapshot_for;
+    use crate::test_utils::check_hir_diagnostic;
     use expect_test::expect;
     #[test]
     fn test_using_goto() {
