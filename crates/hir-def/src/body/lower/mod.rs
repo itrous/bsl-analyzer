@@ -75,6 +75,9 @@ pub(crate) struct LoweringCtx {
     pub(crate) await_exprs: Vec<ExprIdx>,
 
     pub(crate) opaque_raises: Vec<StmtIdx>,
+
+    /// The labels of the body: the name and the statement.
+    pub(crate) labels: Vec<(syntax::SyntaxToken, SyntaxNode)>,
 }
 
 impl LoweringCtx {
@@ -107,6 +110,7 @@ impl LoweringCtx {
             except_has_raise: false,
             await_exprs: Vec::new(),
             opaque_raises: Vec::new(),
+            labels: Vec::new(),
         }
     }
 
@@ -346,6 +350,14 @@ fn has_no_context_annotation_method(method_node: &SyntaxNode) -> bool {
 }
 
 fn is_around_annotation_method(method_node: &SyntaxNode) -> bool {
+    has_annotation(method_node, SyntaxKind::ANN_AROUND)
+}
+
+fn is_change_and_validate_method(method_node: &SyntaxNode) -> bool {
+    has_annotation(method_node, SyntaxKind::ANN_CHANGE_AND_VALIDATE)
+}
+
+fn has_annotation(method_node: &SyntaxNode, kind: SyntaxKind) -> bool {
     let annotations: Vec<_> = method_node
         .children()
         .filter(|child| {
@@ -356,7 +368,7 @@ fn is_around_annotation_method(method_node: &SyntaxNode) -> bool {
     annotations.iter().any(|ann| {
         ann.descendants_with_tokens()
             .filter_map(|el| el.into_token())
-            .any(|token| token.kind() == SyntaxKind::ANN_AROUND)
+            .any(|token| token.kind() == kind)
     })
 }
 
@@ -534,6 +546,12 @@ pub fn lower_method_with_externals(
         check_function_returns_same_primitive(&mut ctx, method_node);
     }
 
+    // The text of a `&ИзменениеИКонтроль` method is the base configuration's: the platform
+    // compares it with the original, so a label left there is not the extension's to remove.
+    if !is_change_and_validate_method(method_node) {
+        stmt::emit_labels_without_goto(&mut ctx, method_node);
+    }
+
     ctx.emit_one_statement_per_line_diagnostics();
 
     if let Some(ref token) = name_token {
@@ -691,6 +709,7 @@ pub fn lower_module_code(root: &SyntaxNode, line_index: Option<Arc<LineIndex>>) 
     ctx.body.body_stmts = stmts.into_boxed_slice();
     mark_torn_expressions(&mut ctx, root);
     finalize_await_exprs(&mut ctx);
+    stmt::emit_labels_without_goto(&mut ctx, root);
 
     ctx.emit_one_statement_per_line_diagnostics();
 
