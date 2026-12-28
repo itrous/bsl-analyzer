@@ -172,6 +172,19 @@ pub(crate) fn parse_edt_extension_ownership(
     (belonging, extends)
 }
 
+/// Extract `(xml_tag, ObjectBelonging)` from a Designer XML or EDT `.mdo` descriptor without
+/// parsing attributes, tabular sections, predefined items, or common attributes.
+pub fn parse_object_belonging_from_xml(xml: &str) -> Option<(String, ObjectBelonging)> {
+    let doc = parse_xml(xml).ok()?;
+    let root = doc.root_element();
+    if is_edt_mdclass_root(root) {
+        return Some((root.tag_name().name().to_owned(), parse_edt_extension_ownership(root).0));
+    }
+    let mdo = find_mdo_element(&doc)?;
+    let props = find_child(mdo, "Properties")?;
+    Some((mdo.tag_name().name().to_owned(), parse_object_belonging(props)))
+}
+
 pub(crate) fn parse_xml(xml: &str) -> Result<roxmltree::Document<'_>> {
     let xml = xml.strip_prefix('\u{feff}').unwrap_or(xml);
     roxmltree::Document::parse(xml)
