@@ -868,15 +868,20 @@ impl DiagnosticsConfig {
             .map(|arr| arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
     }
 
-    /// `None`, that is the default of the rule, for a pattern that does not compile.
+    /// `None`, that is the default of the rule, for an empty pattern or one that does not compile.
     #[track_caller]
-    pub fn get_pattern(&self, code: DiagnosticCode, param: &str) -> Option<&str> {
+    pub fn get_pattern(
+        &self,
+        code: DiagnosticCode,
+        param: &str,
+    ) -> Option<std::sync::Arc<regex::Regex>> {
         assert_declared(code, param, ParameterKind::Pattern);
         self.parameters
             .get(&code)
             .and_then(|v| v.get(param))
             .and_then(|v| v.as_str())
-            .filter(|pattern| cached_full_match_ci(pattern).is_some())
+            .filter(|pattern| !pattern.is_empty())
+            .and_then(cached_full_match_ci)
     }
 
     pub fn from_input(input: &DiagnosticsConfigInput) -> Self {

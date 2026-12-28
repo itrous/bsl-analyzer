@@ -4,7 +4,6 @@ use stdx::case::fold_lower_per_char;
 
 use crate::define_metadata;
 use crate::metadata::*;
-use crate::utils::regex_cache::cached_full_match_ci;
 use crate::{Diagnostic, DiagnosticCode, DiagnosticsContext};
 use hir::{BindingId, IdConversion};
 use ide_db::TextRange;
@@ -453,8 +452,6 @@ fn check_module_var_declarations(
 fn is_excluded_name(name: &str, ctx: &DiagnosticsContext) -> bool {
     ctx.config
         .get_pattern(DiagnosticCode::UnusedLocalVariable, "excludeNames")
-        .filter(|pattern| !pattern.is_empty())
-        .and_then(cached_full_match_ci)
         .is_some_and(|pattern| pattern.is_match(name))
 }
 
