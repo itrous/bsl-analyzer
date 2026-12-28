@@ -152,22 +152,17 @@ pub(crate) fn query_rewrite_status(
         .unwrap_or_else(|| root.clone());
 
     let mut current = assignment;
+    let mut saw_holder_read = false;
     loop {
         let Some(parent) = current.parent() else { return QueryRewriteStatus::Other };
-        match parent.kind() {
+        let outcome = match parent.kind() {
             SyntaxKind::STMT_LIST
+            | SyntaxKind::SOURCE_FILE
             | SyntaxKind::PRE_INSERT_DIR
             | SyntaxKind::PRE_ELSIF_CLAUSE
             | SyntaxKind::PRE_ELSE_CLAUSE => {
                 let following = active_children(&parent).skip_while(|c| c != &current).skip(1);
-                match scan_stmts(following, &target, query_text) {
-                    ScanOutcome::Rewritten => return QueryRewriteStatus::Rewritten,
-                    ScanOutcome::Executed => return QueryRewriteStatus::ExecutedUnmodified,
-                    ScanOutcome::Used | ScanOutcome::Overwritten => {
-                        return QueryRewriteStatus::Other;
-                    }
-                    ScanOutcome::Continue => {}
-                }
+                scan_stmts(following, &target, query_text)
             }
             SyntaxKind::PRE_IF_DIR
                 if !matches!(
@@ -184,16 +179,22 @@ pub(crate) fn query_rewrite_status(
                             SyntaxKind::PRE_ELSIF_CLAUSE | SyntaxKind::PRE_ELSE_CLAUSE
                         )
                     });
-                match scan_stmts(following, &target, query_text) {
-                    ScanOutcome::Rewritten => return QueryRewriteStatus::Rewritten,
-                    ScanOutcome::Executed => return QueryRewriteStatus::ExecutedUnmodified,
-                    ScanOutcome::Used | ScanOutcome::Overwritten => {
-                        return QueryRewriteStatus::Other;
-                    }
-                    ScanOutcome::Continue => {}
-                }
+                scan_stmts(following, &target, query_text)
             }
-            _ => {}
+            _ => ScanOutcome::Continue,
+        };
+        match outcome {
+            ScanOutcome::Rewritten => {
+                return if saw_holder_read {
+                    QueryRewriteStatus::Other
+                } else {
+                    QueryRewriteStatus::Rewritten
+                };
+            }
+            ScanOutcome::Executed => return QueryRewriteStatus::ExecutedUnmodified,
+            ScanOutcome::HolderRead => saw_holder_read = true,
+            ScanOutcome::Used | ScanOutcome::Overwritten => return QueryRewriteStatus::Other,
+            ScanOutcome::Continue => {}
         }
         if parent == scope {
             return QueryRewriteStatus::Other;
@@ -204,6 +205,8 @@ pub(crate) fn query_rewrite_status(
 
 struct RewriteTarget {
     holders: Vec<String>,
+    /// Full path of the query object before `.текст`/`.text` (e.g. `контекст.запрос`).
+    query_owner: Option<String>,
     owner: String,
     has_owner: bool,
 }
@@ -216,9 +219,13 @@ impl RewriteTarget {
                 holders.push(format!("{stem}{to}"));
             }
         }
+        let query_owner = holder
+            .strip_suffix(".текст")
+            .or_else(|| holder.strip_suffix(".text"))
+            .map(str::to_string);
         let owner = holder.split('.').next().unwrap_or(holder).to_string();
         let has_owner = owner != holder;
-        Self { holders, owner, has_owner }
+        Self { holders, query_owner, owner, has_owner }
     }
 
     fn is_holder(&self, folded_name: &str) -> bool {
@@ -226,13 +233,15 @@ impl RewriteTarget {
     }
 
     fn is_owner(&self, folded_name: &str) -> bool {
-        self.has_owner && self.owner == folded_name
+        self.has_owner
+            && (self.owner == folded_name || self.query_owner.as_deref() == Some(folded_name))
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ScanOutcome {
     Continue,
+    HolderRead,
     Rewritten,
     Overwritten,
     Used,
@@ -277,13 +286,24 @@ fn scan_stmts(
     target: &RewriteTarget,
     query_text: &str,
 ) -> ScanOutcome {
+    let mut saw_holder_read = false;
     for stmt in stmts {
         match scan_stmt(&stmt, target, query_text) {
             ScanOutcome::Continue => {}
-            outcome => return outcome,
+            ScanOutcome::HolderRead => saw_holder_read = true,
+            ScanOutcome::Rewritten => {
+                return if saw_holder_read { ScanOutcome::Used } else { ScanOutcome::Rewritten };
+            }
+            outcome @ (ScanOutcome::Executed | ScanOutcome::Used | ScanOutcome::Overwritten) => {
+                return outcome;
+            }
         }
     }
-    ScanOutcome::Continue
+    if saw_holder_read {
+        ScanOutcome::HolderRead
+    } else {
+        ScanOutcome::Continue
+    }
 }
 
 fn scan_stmt(stmt: &SyntaxNode, target: &RewriteTarget, query_text: &str) -> ScanOutcome {
@@ -302,51 +322,66 @@ fn scan_stmt(stmt: &SyntaxNode, target: &RewriteTarget, query_text: &str) -> Sca
                         ScanOutcome::Rewritten
                     }
                 } else if mentions_owner(&rhs, target) {
-                    owner_use_outcome(&rhs, target)
+                    classify_owner_mentions(&rhs, target)
                 } else {
                     ScanOutcome::Overwritten
                 }
             } else if target.is_owner(&lhs_name) {
                 if mentions_owner(&rhs, target) {
-                    owner_use_outcome(&rhs, target)
+                    match classify_owner_mentions(&rhs, target) {
+                        ScanOutcome::Executed => ScanOutcome::Executed,
+                        _ => ScanOutcome::Used,
+                    }
                 } else {
                     ScanOutcome::Overwritten
                 }
-            } else if mentions_owner(&rhs, target) {
-                owner_use_outcome(&rhs, target)
             } else {
-                ScanOutcome::Continue
+                classify_owner_mentions(&rhs, target)
             }
         }
         SyntaxKind::CALL_STMT => {
             if is_benign_owner_call(stmt, target) {
                 ScanOutcome::Continue
-            } else if mentions_owner(stmt, target) {
-                owner_use_outcome(stmt, target)
             } else {
-                ScanOutcome::Continue
+                classify_owner_mentions(stmt, target)
             }
         }
         SyntaxKind::IF_STMT => scan_if_stmt(stmt, target, query_text),
         SyntaxKind::WHILE_STMT | SyntaxKind::FOR_STMT | SyntaxKind::FOR_EACH_STMT => {
             // Check header expressions before the body; a rewrite inside a loop may not run on
             // zero iterations, while an overwrite inside does not guarantee killing the holder.
+            let mut saw_holder_read = false;
             for child in active_children(stmt) {
                 if child.kind() == SyntaxKind::STMT_LIST {
                     match scan_stmts(active_children(&child), target, query_text) {
-                        outcome @ (ScanOutcome::Rewritten
-                        | ScanOutcome::Used
-                        | ScanOutcome::Executed) => return outcome,
+                        ScanOutcome::Rewritten => {
+                            return if saw_holder_read {
+                                ScanOutcome::Used
+                            } else {
+                                ScanOutcome::Rewritten
+                            };
+                        }
+                        outcome @ (ScanOutcome::Used | ScanOutcome::Executed) => return outcome,
+                        ScanOutcome::HolderRead => saw_holder_read = true,
                         ScanOutcome::Overwritten | ScanOutcome::Continue => {}
                     }
-                } else if mentions_owner(&child, target) {
-                    return owner_use_outcome(&child, target);
+                } else {
+                    match classify_owner_mentions(&child, target) {
+                        outcome @ (ScanOutcome::Used | ScanOutcome::Executed) => return outcome,
+                        ScanOutcome::HolderRead => saw_holder_read = true,
+                        _ => {}
+                    }
                 }
             }
-            ScanOutcome::Continue
+            if saw_holder_read {
+                ScanOutcome::HolderRead
+            } else {
+                ScanOutcome::Continue
+            }
         }
         SyntaxKind::TRY_STMT => {
             let mut saw_rewritten = false;
+            let mut saw_holder_read = false;
             for child in active_children(stmt) {
                 let outcome = match child.kind() {
                     SyntaxKind::STMT_LIST => {
@@ -363,11 +398,18 @@ fn scan_stmt(stmt: &SyntaxNode, target: &RewriteTarget, query_text: &str) -> Sca
                 match outcome {
                     outcome @ (ScanOutcome::Used | ScanOutcome::Executed) => return outcome,
                     ScanOutcome::Rewritten => saw_rewritten = true,
+                    ScanOutcome::HolderRead => saw_holder_read = true,
                     ScanOutcome::Overwritten | ScanOutcome::Continue => {}
                 }
             }
             if saw_rewritten {
-                ScanOutcome::Rewritten
+                if saw_holder_read {
+                    ScanOutcome::Used
+                } else {
+                    ScanOutcome::Rewritten
+                }
+            } else if saw_holder_read {
+                ScanOutcome::HolderRead
             } else {
                 ScanOutcome::Continue
             }
@@ -376,21 +418,19 @@ fn scan_stmt(stmt: &SyntaxNode, target: &RewriteTarget, query_text: &str) -> Sca
         SyntaxKind::PRE_INSERT_DIR | SyntaxKind::STMT_LIST => {
             scan_stmts(active_children(stmt), target, query_text)
         }
-        SyntaxKind::PRE_REGION_DIR | SyntaxKind::EMPTY_STMT | SyntaxKind::LABEL_STMT => {
-            ScanOutcome::Continue
-        }
-        _ => {
-            if mentions_owner(stmt, target) {
-                owner_use_outcome(stmt, target)
-            } else {
-                ScanOutcome::Continue
-            }
-        }
+        SyntaxKind::PRE_REGION_DIR
+        | SyntaxKind::EMPTY_STMT
+        | SyntaxKind::LABEL_STMT
+        | SyntaxKind::PROCEDURE_DEF
+        | SyntaxKind::FUNCTION_DEF
+        | SyntaxKind::VAR_DEF => ScanOutcome::Continue,
+        _ => classify_owner_mentions(stmt, target),
     }
 }
 
 fn scan_if_stmt(if_stmt: &SyntaxNode, target: &RewriteTarget, query_text: &str) -> ScanOutcome {
     let mut saw_rewritten = false;
+    let mut saw_holder_read = false;
     let mut has_else = false;
     let mut all_overwritten = true;
 
@@ -403,6 +443,10 @@ fn scan_if_stmt(if_stmt: &SyntaxNode, target: &RewriteTarget, query_text: &str) 
                         saw_rewritten = true;
                         all_overwritten = false;
                     }
+                    ScanOutcome::HolderRead => {
+                        saw_holder_read = true;
+                        all_overwritten = false;
+                    }
                     ScanOutcome::Overwritten => {}
                     ScanOutcome::Continue => all_overwritten = false,
                 }
@@ -412,17 +456,27 @@ fn scan_if_stmt(if_stmt: &SyntaxNode, target: &RewriteTarget, query_text: &str) 
                     if part.kind() == SyntaxKind::STMT_LIST {
                         match scan_stmts(active_children(&part), target, query_text) {
                             outcome @ (ScanOutcome::Used | ScanOutcome::Executed) => {
-                                return outcome
+                                return outcome;
                             }
                             ScanOutcome::Rewritten => {
                                 saw_rewritten = true;
                                 all_overwritten = false;
                             }
+                            ScanOutcome::HolderRead => {
+                                saw_holder_read = true;
+                                all_overwritten = false;
+                            }
                             ScanOutcome::Overwritten => {}
                             ScanOutcome::Continue => all_overwritten = false,
                         }
-                    } else if mentions_owner(&part, target) {
-                        return owner_use_outcome(&part, target);
+                    } else {
+                        match classify_owner_mentions(&part, target) {
+                            outcome @ (ScanOutcome::Used | ScanOutcome::Executed) => {
+                                return outcome;
+                            }
+                            ScanOutcome::HolderRead => saw_holder_read = true,
+                            _ => {}
+                        }
                     }
                 }
             }
@@ -439,22 +493,32 @@ fn scan_if_stmt(if_stmt: &SyntaxNode, target: &RewriteTarget, query_text: &str) 
                         saw_rewritten = true;
                         all_overwritten = false;
                     }
+                    ScanOutcome::HolderRead => {
+                        saw_holder_read = true;
+                        all_overwritten = false;
+                    }
                     ScanOutcome::Overwritten => {}
                     ScanOutcome::Continue => all_overwritten = false,
                 }
             }
-            _ => {
-                if mentions_owner(&child, target) {
-                    return owner_use_outcome(&child, target);
-                }
-            }
+            _ => match classify_owner_mentions(&child, target) {
+                outcome @ (ScanOutcome::Used | ScanOutcome::Executed) => return outcome,
+                ScanOutcome::HolderRead => saw_holder_read = true,
+                _ => {}
+            },
         }
     }
 
     if saw_rewritten {
-        ScanOutcome::Rewritten
+        if saw_holder_read {
+            ScanOutcome::Used
+        } else {
+            ScanOutcome::Rewritten
+        }
     } else if has_else && all_overwritten {
         ScanOutcome::Overwritten
+    } else if saw_holder_read {
+        ScanOutcome::HolderRead
     } else {
         ScanOutcome::Continue
     }
@@ -462,6 +526,7 @@ fn scan_if_stmt(if_stmt: &SyntaxNode, target: &RewriteTarget, query_text: &str) 
 
 fn scan_pre_if_dir(pre_if: &SyntaxNode, target: &RewriteTarget, query_text: &str) -> ScanOutcome {
     let mut saw_rewritten = false;
+    let mut saw_holder_read = false;
     let mut main_stmts = Vec::new();
     let mut branches = Vec::new();
     for child in active_children(pre_if) {
@@ -474,6 +539,7 @@ fn scan_pre_if_dir(pre_if: &SyntaxNode, target: &RewriteTarget, query_text: &str
     match scan_stmts(main_stmts.into_iter(), target, query_text) {
         outcome @ (ScanOutcome::Used | ScanOutcome::Executed) => return outcome,
         ScanOutcome::Rewritten => saw_rewritten = true,
+        ScanOutcome::HolderRead => saw_holder_read = true,
         ScanOutcome::Overwritten | ScanOutcome::Continue => {}
     }
     for branch in branches {
@@ -481,64 +547,123 @@ fn scan_pre_if_dir(pre_if: &SyntaxNode, target: &RewriteTarget, query_text: &str
         match scan_stmts(stmts, target, query_text) {
             outcome @ (ScanOutcome::Used | ScanOutcome::Executed) => return outcome,
             ScanOutcome::Rewritten => saw_rewritten = true,
+            ScanOutcome::HolderRead => saw_holder_read = true,
             ScanOutcome::Overwritten | ScanOutcome::Continue => {}
         }
     }
     if saw_rewritten {
-        ScanOutcome::Rewritten
+        if saw_holder_read {
+            ScanOutcome::Used
+        } else {
+            ScanOutcome::Rewritten
+        }
+    } else if saw_holder_read {
+        ScanOutcome::HolderRead
     } else {
         ScanOutcome::Continue
     }
 }
 
-fn owner_use_outcome(node: &SyntaxNode, target: &RewriteTarget) -> ScanOutcome {
-    if starts_with_owner_execute(node, target) {
-        ScanOutcome::Executed
+fn classify_owner_mentions(node: &SyntaxNode, target: &RewriteTarget) -> ScanOutcome {
+    if !target.has_owner {
+        return if mentions_owner(node, target) {
+            ScanOutcome::Used
+        } else {
+            ScanOutcome::Continue
+        };
+    }
+    let mut saw_holder_read = false;
+    for tok in node.descendants_with_tokens().filter_map(|el| el.into_token()) {
+        if !tok.kind().is_name_token()
+            || tok.text().fold_lower() != target.owner
+            || is_member_name(&tok)
+        {
+            continue;
+        }
+        if is_execute_call_at(&tok, target) {
+            return ScanOutcome::Executed;
+        }
+        if is_holder_read_at(&tok, target) {
+            saw_holder_read = true;
+            continue;
+        }
+        return ScanOutcome::Used;
+    }
+    if saw_holder_read {
+        ScanOutcome::HolderRead
     } else {
-        ScanOutcome::Used
+        ScanOutcome::Continue
     }
 }
 
-fn starts_with_owner_execute(node: &SyntaxNode, target: &RewriteTarget) -> bool {
-    if !target.has_owner {
-        return false;
-    }
-    let Some(first) = node.descendants_with_tokens().filter_map(|el| el.into_token()).find(|tok| {
-        tok.kind().is_name_token()
-            && tok.text().fold_lower() == target.owner
-            && !is_member_name(tok)
-    }) else {
+fn is_execute_call_at(tok: &SyntaxToken, target: &RewriteTarget) -> bool {
+    let Some(query_owner) = target.query_owner.as_deref() else {
         return false;
     };
-    let Some(dot) = std::iter::successors(first.next_token(), |t| t.next_token())
-        .find(|t| !t.kind().is_trivia())
-        .filter(|t| t.kind() == SyntaxKind::DOT)
-    else {
-        return false;
-    };
-    let Some(method) = std::iter::successors(dot.next_token(), |t| t.next_token())
-        .find(|t| !t.kind().is_trivia())
-        .filter(|t| t.kind().is_name_token())
-    else {
-        return false;
-    };
-    if !matches!(
-        method.text().fold_lower().as_str(),
-        "выполнить" | "execute" | "выполнитьпакет" | "executebatch"
-    ) {
-        return false;
-    }
-    std::iter::successors(method.next_token(), |t| t.next_token())
-        .find(|t| !t.kind().is_trivia())
-        .is_some_and(|t| t.kind() == SyntaxKind::L_PAREN)
+    let tok_start = tok.text_range().start();
+    tok.parent_ancestors()
+        .find(|node| {
+            node.kind() == SyntaxKind::CALL_EXPR
+                && active_children(node).next().is_some_and(|callee| {
+                    let callee = unwrap_down(&callee);
+                    significant_tokens(&callee)
+                        .next()
+                        .is_some_and(|first| first.text_range().start() == tok_start)
+                        && is_owner_execute_callee(&folded(&callee), query_owner)
+                })
+        })
+        .is_some_and(|call| {
+            active_children(&call)
+                .find(|n| n.kind() == SyntaxKind::ARG_LIST)
+                .is_none_or(|args| !mentions_owner(&args, target))
+        })
+}
+
+fn is_owner_execute_callee(callee_name: &str, query_owner: &str) -> bool {
+    callee_name.strip_prefix(query_owner).and_then(|rest| rest.strip_prefix('.')).is_some_and(
+        |method| {
+            matches!(
+                method,
+                "выполнить"
+                    | "execute"
+                    | "выполнитьпакет"
+                    | "executebatch"
+                    | "выполнитьпакетспромежуточнымиданными"
+                    | "executebatchwithintermediatedata"
+            )
+        },
+    )
+}
+
+fn is_holder_read_at(tok: &SyntaxToken, target: &RewriteTarget) -> bool {
+    let tok_start = tok.text_range().start();
+    let outermost_field = tok
+        .parent_ancestors()
+        .take_while(|node| {
+            matches!(
+                node.kind(),
+                SyntaxKind::IDENT
+                    | SyntaxKind::FIELD_EXPR
+                    | SyntaxKind::EXPR
+                    | SyntaxKind::PAREN_EXPR
+            )
+        })
+        .filter(|node| {
+            node.kind() == SyntaxKind::FIELD_EXPR
+                && significant_tokens(node)
+                    .next()
+                    .is_some_and(|first| first.text_range().start() == tok_start)
+        })
+        .last();
+    outermost_field.is_some_and(|node| target.is_holder(&folded(&node)))
 }
 
 /// `Запрос.УстановитьПараметр(...)` / `SetParameter(...)` configures parameters without executing
 /// or reading `Запрос.Текст`, unless an argument itself reads the holder/owner.
 fn is_benign_owner_call(call_stmt: &SyntaxNode, target: &RewriteTarget) -> bool {
-    if !target.has_owner {
+    let Some(query_owner) = target.query_owner.as_deref() else {
         return false;
-    }
+    };
     let Some(call) = active_children(call_stmt)
         .next()
         .map(|n| unwrap_down(&n))
@@ -548,8 +673,8 @@ fn is_benign_owner_call(call_stmt: &SyntaxNode, target: &RewriteTarget) -> bool 
     };
     let Some(callee) = active_children(&call).next() else { return false };
     let callee_name = folded(&unwrap_down(&callee));
-    let is_set_param = callee_name == format!("{}.установитьпараметр", target.owner)
-        || callee_name == format!("{}.setparameter", target.owner);
+    let is_set_param = callee_name == format!("{query_owner}.установитьпараметр")
+        || callee_name == format!("{query_owner}.setparameter");
     if !is_set_param {
         return false;
     }

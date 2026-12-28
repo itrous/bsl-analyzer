@@ -2,6 +2,7 @@ use crate::define_metadata;
 use crate::metadata::*;
 use crate::{Diagnostic, DiagnosticCode, DiagnosticsConfig, DiagnosticsContext};
 use hir::IdConversion;
+use rustc_hash::{FxHashMap, FxHashSet};
 use sdbl_hir::{self, Name};
 
 pub const METADATA: DiagnosticMetadata = define_metadata! {
@@ -73,24 +74,27 @@ pub(crate) fn has_a_placeholder(
     })
 }
 
-fn own_concat_exprs(body: &hir::Body, query_expr: hir::ExprId) -> Vec<hir::ExprId> {
+fn own_concat_exprs(body: &hir::Body, query_expr: hir::ExprId) -> FxHashSet<hir::ExprId> {
+    let mut add_parents: FxHashMap<hir::ExprId, hir::ExprId> = FxHashMap::default();
+    for (expr_id, expr) in body.exprs_iter() {
+        if let hir::Expr::BinaryOp { lhs, rhs, op: hir::BinaryOp::Add } = expr {
+            add_parents.insert(hir::ExprId::from_idx(*lhs), expr_id);
+            add_parents.insert(hir::ExprId::from_idx(*rhs), expr_id);
+        }
+    }
     let mut root = query_expr;
-    while let Some((parent, _)) = body.exprs_iter().find(|(_, expr)| {
-        matches!(
-            expr,
-            hir::Expr::BinaryOp { lhs, rhs, op: hir::BinaryOp::Add }
-                if hir::ExprId::from_idx(*lhs) == root || hir::ExprId::from_idx(*rhs) == root
-        )
-    }) {
+    while let Some(&parent) = add_parents.get(&root) {
         root = parent;
     }
     if root == query_expr {
-        return Vec::new();
+        return FxHashSet::default();
     }
-    let mut result = Vec::new();
+    let mut result = FxHashSet::default();
     let mut stack = vec![root];
     while let Some(id) = stack.pop() {
-        result.push(id);
+        if !result.insert(id) {
+            continue;
+        }
         if let hir::Expr::BinaryOp { lhs, rhs, op: hir::BinaryOp::Add } = body.expr(id) {
             stack.push(hir::ExprId::from_idx(*lhs));
             stack.push(hir::ExprId::from_idx(*rhs));

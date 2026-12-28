@@ -526,6 +526,7 @@ pub(crate) struct SdblQueryCache {
     dialect_attested: Option<bool>,
     flow_fact: Option<Option<hir::QueryLiteralFlowFacts>>,
     rewrite_status: Option<crate::handlers::query_to_missing_metadata::QueryRewriteStatus>,
+    union_placeholders: rustc_hash::FxHashMap<(usize, usize), bool>,
 }
 
 impl SdblQueryCache {
@@ -559,6 +560,29 @@ impl SdblQueryCache {
     ) -> bool {
         self.rewrite_status(ctx, query_info)
             == crate::handlers::query_to_missing_metadata::QueryRewriteStatus::ExecutedUnmodified
+    }
+
+    fn has_union_placeholder(
+        &mut self,
+        ctx: &DiagnosticsContext,
+        sdbl_id: hir::SdblExprId,
+        parameters: &[sdbl_hir::Name],
+    ) -> bool {
+        let key = (parameters.as_ptr() as usize, parameters.len());
+        *self.union_placeholders.entry(key).or_insert_with(|| {
+            let bodies = ctx.module_bodies();
+            let body = match sdbl_id.owner {
+                hir::DefWithBodyId::Method(local_id) => bodies.body(local_id),
+                hir::DefWithBodyId::ModuleCode => bodies.module_code(),
+            };
+            body.is_some_and(|body| {
+                crate::handlers::union_field_count_mismatch::has_a_placeholder(
+                    body,
+                    sdbl_id.expr_id,
+                    parameters,
+                )
+            })
+        })
     }
 
     fn flow_fact(
@@ -601,18 +625,7 @@ pub(crate) fn suppressed_for_rule(
         {
             return false;
         }
-        let bodies = ctx.module_bodies();
-        let body = match sdbl_id.owner {
-            hir::DefWithBodyId::Method(local_id) => bodies.body(local_id),
-            hir::DefWithBodyId::ModuleCode => bodies.module_code(),
-        };
-        return body.is_some_and(|body| {
-            crate::handlers::union_field_count_mismatch::has_a_placeholder(
-                body,
-                sdbl_id.expr_id,
-                parameters,
-            )
-        });
+        return cache.has_union_placeholder(ctx, sdbl_id, parameters);
     }
     if code != DiagnosticCode::IncorrectUseLikeInQuery {
         return false;

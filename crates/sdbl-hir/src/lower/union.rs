@@ -35,9 +35,10 @@ impl LoweringContext<'_> {
             return Vec::new();
         }
         let mut params = Vec::new();
+        let mut seen_names = FxHashSet::default();
         let mut visited = FxHashSet::default();
         for member in members {
-            collect_unaliased_parameters(member, &mut visited, &mut params);
+            collect_unaliased_parameters(member, &mut visited, &mut seen_names, &mut params);
         }
         let parameters: Arc<[Name]> = Arc::from(params);
         counts
@@ -70,6 +71,7 @@ impl LoweringContext<'_> {
 fn collect_unaliased_parameters(
     hir: &SdblHir,
     visited: &mut FxHashSet<*const SdblHir>,
+    seen_names: &mut FxHashSet<Name>,
     out: &mut Vec<Name>,
 ) {
     if !visited.insert(std::ptr::from_ref(hir)) {
@@ -82,13 +84,13 @@ fn collect_unaliased_parameters(
                     if let Some(sub) = resolve_unique_source(hir, qualifier)
                         .and_then(|table| table.subquery.first())
                     {
-                        collect_unaliased_parameters(sub, visited, out);
+                        collect_unaliased_parameters(sub, visited, seen_names, out);
                     }
                 }
                 None => {
                     for table in hir.all_tables() {
                         if let Some(sub) = table.subquery.first() {
-                            collect_unaliased_parameters(sub, visited, out);
+                            collect_unaliased_parameters(sub, visited, seen_names, out);
                         }
                     }
                 }
@@ -100,7 +102,7 @@ fn collect_unaliased_parameters(
         // `ExprHir::Parameter` with a strictly narrower range.
         if field.alias.is_none() {
             if let ExprHir::Parameter { name, range, .. } = &field.expr {
-                if *range == field.diagnostic_range && !out.contains(name) {
+                if *range == field.diagnostic_range && seen_names.insert(name.clone()) {
                     out.push(name.clone());
                 }
             }
