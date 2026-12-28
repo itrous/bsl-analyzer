@@ -63,3 +63,32 @@ fn a_replaced_attested_member_drops_the_attestation() {
     assert!(replaced.get_property("HTTPRequest", "Headers").is_none());
     assert!(!replaced.platform_type_member_surface_verified("HTTPRequest", MemberSurface::Fields));
 }
+
+#[test]
+fn truncated_managed_form_or_value_manager_drops_attestation() {
+    let truncated_form = served(Some("8.3.27"), |corpus| {
+        corpus["methods"].as_array_mut().unwrap().retain(|method| {
+            !(method["type_name"] == "ClientApplicationForm" && method["english_name"] == "Close")
+        });
+    });
+    assert!(truncated_form.get_method("ClientApplicationForm", "Закрыть").is_none());
+    assert!(
+        !truncated_form
+            .platform_type_member_surface_verified("ClientApplicationForm", MemberSurface::Methods),
+        "a corpus that lost ClientApplicationForm.Close must drop its method-surface attestation"
+    );
+
+    let truncated_vm = served(Some("8.3.27"), |corpus| {
+        corpus["properties"].as_array_mut().unwrap().retain(|property| {
+            !(property["type_name"]
+                .as_str()
+                .is_some_and(|t| t.starts_with("ConstantValueManager."))
+                && property["name"] == "Значение")
+        });
+    });
+    assert!(
+        !truncated_vm
+            .platform_type_member_surface_verified("ConstantValueManager", MemberSurface::Fields),
+        "a corpus that lost ConstantValueManager.Значение must drop its field-surface attestation"
+    );
+}

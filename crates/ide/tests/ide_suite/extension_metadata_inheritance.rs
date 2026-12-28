@@ -785,3 +785,179 @@ fn borrowed_form_module_types_inherited_and_overridden_attributes() {
         "the base keeps its own Number"
     );
 }
+
+#[test]
+fn borrowed_form_with_unmerged_base_form_keeps_extension_methods_resolved() {
+    let root = fixture_root();
+    let base = root.join("base");
+    let extension = root.join("extension");
+    let borrowed = FileId(0);
+    let path = extension.join("Documents/Заказ/Forms/ФормаСBaseForm/Ext/Form/Module.bsl");
+    let code = "&НаКлиенте\n\
+Процедура Расш_ПриОткрытии(Отказ)\n\
+    ВариантМодифицирован = Новый СписокЗначений;\n\
+    Записать();\n\
+    Проверка();\n\
+КонецПроцедуры\n\n\
+&НаСервере\n\
+Процедура ПроверкаСужения(Источник)\n\
+    Если ТипЗнч(Источник) <> Тип(\"Структура\") Тогда\n\
+        Источник = Документы.Заказ.ПустаяСсылка();\n\
+    Иначе\n\
+        ЕстьИмя = Источник.Свойство(\"Имя\");\n\
+    КонецЕсли;\n\
+КонецПроцедуры\n";
+
+    let mut db = RootDatabaseImpl::new();
+    let mut files = FileSet::default();
+    files.insert(borrowed, VfsPath::new(path.to_string_lossy().as_ref()));
+    db.set_source_root(SourceRootId(0), SourceRoot::new_local(files));
+    db.set_file_source_root(borrowed, SourceRootId(0));
+    db.set_file_text(borrowed, code);
+    db.set_all_config_paths(vec![(None, base), (Some("Расширение".to_string()), extension)], None);
+    db.set_type_narrowing_enabled(true);
+
+    let analysis = Analysis::from_database(db);
+    let hir_bare_calls: Vec<_> = analysis
+        .database()
+        .infer(borrowed)
+        .diagnostics
+        .iter()
+        .filter_map(|(_, diag)| match diag {
+            hir::InferenceDiagnostic::UnresolvedBareCall { name, .. } => {
+                Some(name.as_str().to_string())
+            }
+            _ => None,
+        })
+        .collect();
+    let diags = analysis.diagnostics(borrowed, &DiagnosticsConfig::all_enabled());
+    let unresolved_names: Vec<_> = diags
+        .iter()
+        .filter(|d| d.code == DiagnosticCode::UnresolvedName)
+        .map(|d| d.message.clone())
+        .collect();
+    let unresolved_methods: Vec<_> = diags
+        .iter()
+        .filter(|d| d.code == DiagnosticCode::UnresolvedMethodCall)
+        .map(|d| d.message.clone())
+        .collect();
+    assert!(
+        !unresolved_names.iter().any(|m| m.contains("Записать") || m.contains("Проверка"))
+            && !hir_bare_calls.iter().any(|n| n == "Записать" || n == "Проверка"),
+        "unpaired borrowed form with <BaseForm> must keep base-module and inherited extension bare calls silent: names={unresolved_names:?} hir_calls={hir_bare_calls:?}"
+    );
+    assert!(
+        !unresolved_methods.iter().any(|m| m.contains("Свойство")),
+        "unpaired borrowed form must keep ТипЗнч/Тип narrowing active across branches: {unresolved_methods:?}"
+    );
+    assert!(
+        !diags.iter().any(|d| d.code == DiagnosticCode::TypeMismatch),
+        "unpaired borrowed form must not treat unrelated extension properties as form properties: {diags:?}"
+    );
+}
+
+#[test]
+fn borrowed_form_with_missing_base_dialog_or_unread_base_module_stays_silent() {
+    let bare_call_config = DiagnosticsConfig::default();
+    assert!(
+        !bare_call_config.is_disabled(DiagnosticCode::UnresolvedBareCall)
+            && bare_call_config.is_disabled(DiagnosticCode::UnresolvedName),
+        "default config must run UnresolvedBareCall without UnresolvedName deduplication"
+    );
+
+    // 1. Effective `&ИзменениеИКонтроль` (`#Вставка`) when base `Ext/Form.xml` is missing:
+    //    BSL modules pair, but `base_form_merged` is false, so inherited extension call
+    //    `Записать()` stays silent in both UnresolvedName and UnresolvedBareCall.
+    let tmp = stdx::test_temp::tempdir().unwrap();
+    super::record_form_common_attributes::copy_dir(&fixture_root(), tmp.path());
+    let base = tmp.path().join("base");
+    let extension = tmp.path().join("extension");
+    std::fs::remove_file(base.join("Documents/Заказ/Forms/ФормаСBaseForm/Ext/Form.xml")).unwrap();
+
+    let base_file = FileId(0);
+    let ext_file = FileId(1);
+    let base_path = base.join("Documents/Заказ/Forms/ФормаСBaseForm/Ext/Form/Module.bsl");
+    let ext_path = extension.join("Documents/Заказ/Forms/ФормаСBaseForm/Ext/Form/Module.bsl");
+    let base_text = std::fs::read_to_string(&base_path).unwrap();
+    let ext_text = "&НаКлиенте\n\
+&ИзменениеИКонтроль(\"Проверка\")\n\
+Процедура Расш_Проверка()\n\
+#Вставка\n\
+    Записать();\n\
+#КонецВставки\n\
+    Данные = Объект;\n\
+    Значение = БазовыйРеквизитФормы;\n\
+КонецПроцедуры\n";
+
+    let mut db = RootDatabaseImpl::new();
+    let mut files = FileSet::default();
+    files.insert(base_file, VfsPath::new(base_path.to_string_lossy().as_ref()));
+    files.insert(ext_file, VfsPath::new(ext_path.to_string_lossy().as_ref()));
+    db.set_source_root(SourceRootId(0), SourceRoot::new_local(files));
+    db.set_file_source_root(base_file, SourceRootId(0));
+    db.set_file_source_root(ext_file, SourceRootId(0));
+    db.set_file_text(base_file, &base_text);
+    db.set_file_text(ext_file, ext_text);
+    db.set_all_config_paths(vec![(None, base), (Some("Расширение".to_string()), extension)], None);
+
+    let analysis = Analysis::from_database(db);
+    let unresolved_names: Vec<_> = analysis
+        .diagnostics(ext_file, &DiagnosticsConfig::all_enabled())
+        .into_iter()
+        .filter(|d| d.code == DiagnosticCode::UnresolvedName)
+        .map(|d| d.message)
+        .collect();
+    let unresolved_calls: Vec<_> = analysis
+        .diagnostics(ext_file, &bare_call_config)
+        .into_iter()
+        .filter(|d| d.code == DiagnosticCode::UnresolvedBareCall)
+        .map(|d| d.message)
+        .collect();
+    assert!(
+        !unresolved_names.iter().any(|m| m.contains("Записать"))
+            && !unresolved_calls.iter().any(|m| m.contains("Записать")),
+        "missing base Form.xml must keep #Вставка inherited extension call silent: names={unresolved_names:?} calls={unresolved_calls:?}"
+    );
+
+    // 2. Weaving with intact base `Ext/Form.xml` but unreadable base `Module.bsl`:
+    //    a call to a base-module procedure (`Проверка()`) stays silent in both channels.
+    let base2 = fixture_root().join("base");
+    let extension2 = fixture_root().join("extension");
+    let base2_path = base2.join("Documents/Заказ/Forms/ФормаСBaseForm/Ext/Form/Module.bsl");
+    let ext2_path = extension2.join("Documents/Заказ/Forms/ФормаСBaseForm/Ext/Form/Module.bsl");
+    let mut db2 = RootDatabaseImpl::new();
+    let mut files2 = FileSet::default();
+    files2.insert(base_file, VfsPath::new(base2_path.to_string_lossy().as_ref()));
+    files2.insert(ext_file, VfsPath::new(ext2_path.to_string_lossy().as_ref()));
+    db2.set_source_root(SourceRootId(0), SourceRoot::new_local(files2));
+    db2.set_file_source_root(base_file, SourceRootId(0));
+    db2.set_file_source_root(ext_file, SourceRootId(0));
+    db2.set_file_unreadable(base_file);
+    db2.set_file_text(
+        ext_file,
+        "&НаКлиенте\nПроцедура Расш_ПриОткрытии(Отказ)\n    Проверка();\nКонецПроцедуры\n",
+    );
+    db2.set_all_config_paths(
+        vec![(None, base2), (Some("Расширение".to_string()), extension2)],
+        None,
+    );
+
+    let analysis2 = Analysis::from_database(db2);
+    let unresolved_names2: Vec<_> = analysis2
+        .diagnostics(ext_file, &DiagnosticsConfig::all_enabled())
+        .into_iter()
+        .filter(|d| d.code == DiagnosticCode::UnresolvedName)
+        .map(|d| d.message)
+        .collect();
+    let unresolved_calls2: Vec<_> = analysis2
+        .diagnostics(ext_file, &bare_call_config)
+        .into_iter()
+        .filter(|d| d.code == DiagnosticCode::UnresolvedBareCall)
+        .map(|d| d.message)
+        .collect();
+    assert!(
+        !unresolved_names2.iter().any(|m| m.contains("Проверка"))
+            && !unresolved_calls2.iter().any(|m| m.contains("Проверка")),
+        "unreadable base Module.bsl must keep base-module bare call silent: names={unresolved_names2:?} calls={unresolved_calls2:?}"
+    );
+}

@@ -29,6 +29,11 @@ fn present_form_type_without_member_does_not_prove_bare_member_absent() {
     help.snapshot
         .methods
         .retain(|method| !(method.type_name == form_type && method.name == "Закрыть"));
+    // Mutating the decoded snapshot bypasses overlay member-set binding; drop the
+    // attestation for the truncated type so the loader sees an unverified surface.
+    help.snapshot
+        .member_surface_attestations
+        .retain(|attestation| !attestation.type_name.eq_ignore_ascii_case(&form_type));
     install_platform_help(help).expect("fresh process owns the platform snapshot");
 
     let data = PlatformData::instance();

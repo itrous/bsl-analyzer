@@ -1049,19 +1049,48 @@
       "type": "ОбработкаОбъект",
       "verified_against_version": "8.3.27",
       "verified_surface": [
+        "fields",
         "methods"
       ],
-      "evidence_source": "The pinned 8.3.27 corpus (PROVENANCE.md) documents ОбработкаОбъект.<Имя обработки> with 4 method records — Метаданные, ПолучитьМакет, ПолучитьФорму, ПроверитьЗаполнение — the platform's whole documented method set for this kind, and the loader restores each of the four real names from the documentation syntax (`recover_template_method_names`). The type's single property record is ЭтотОбъект, which is NOT a standard set: a data processor's properties are the attributes the configuration gives it, so `verified_surface` covers the methods ONLY. The entry names the bare kind prefix ОбработкаОбъект, the name the implicit-receiver gate asks for, and binds to the single placeholder-suffixed corpus type ОбработкаОбъект.<Имя обработки>: it is the only corpus type whose name has ОбработкаОбъект before its first dot.",
-      "rationale": "A bare call in a data processor's object module, or in an ordinary form whose main attribute is that object, rests on this method list together with the object module's own exports. With both complete, a bare call of a name in neither is a defect of the checked code — the case the platform's own module check reports and the checker stayed silent about. The property surface stays unattested, because it is the configuration's attributes and not the platform's."
+      "members": {
+        "methods": [
+          "CheckFilling",
+          "GetForm",
+          "GetTemplate",
+          "Metadata"
+        ],
+        "properties": [
+          "AttributeName",
+          "TabularSectionName",
+          "ThisObject"
+        ]
+      },
+      "evidence_source": "The pinned 8.3.27 corpus (PROVENANCE.md) documents ОбработкаОбъект.<Имя обработки> with 4 method records (Метаданные, ПолучитьМакет, ПолучитьФорму, ПроверитьЗаполнение) and 3 property records (ЭтотОбъект plus the configuration attribute/tabular-section placeholders ИмяРеквизита, ИмяТабличнойЧасти), the platform's whole documented surface for this kind. Configuration-owned attributes and tabular sections are checked separately via metadata_fields_open before any bare read is judged absent. The entry names the bare kind prefix ОбработкаОбъект and binds to ОбработкаОбъект.<Имя обработки>.",
+      "rationale": "Both bare calls and bare reads in a data processor's object module rest on this platform surface together with the object's own XML attributes, tabular sections, and module exports (guarded by metadata_fields_open). A standalone PlatformObject of this kind remains open in hir-ty because it carries no configuration metadata."
     },
     {
       "type": "ОтчетОбъект",
       "verified_against_version": "8.3.27",
       "verified_surface": [
+        "fields",
         "methods"
       ],
-      "evidence_source": "The pinned 8.3.27 corpus (PROVENANCE.md) documents ОтчетОбъект.<Имя отчета> with 6 method records — Метаданные, ПолучитьМакет, ПолучитьФорму, ПолучитьФормуНастроек, ПроверитьЗаполнение, СкомпоноватьРезультат — the platform's whole documented method set for this kind, with every real name restored from the documentation syntax (`recover_template_method_names`). Its three property records (СхемаКомпоновкиДанных, КомпоновщикНастроек, ЭтотОбъект) are not a standard set either: a report object's remaining properties are the attributes the configuration gives it, so `verified_surface` covers the methods ONLY. The entry names the bare kind prefix ОтчетОбъект and binds to the single placeholder-suffixed corpus type ОтчетОбъект.<Имя отчета>.",
-      "rationale": "The same reason as ОбработкаОбъект: a bare call in a report's object module or in an ordinary form built on it rests on this method list plus the object module's exports, and both are complete. The property surface stays unattested."
+      "members": {
+        "methods": [
+          "CheckFilling",
+          "ComposeResult",
+          "GetForm",
+          "GetSettingsForm",
+          "GetTemplate",
+          "Metadata"
+        ],
+        "properties": [
+          "DataCompositionSchema",
+          "SettingsComposer"
+        ]
+      },
+      "evidence_source": "The pinned 8.3.27 corpus (PROVENANCE.md) documents ОтчетОбъект with 6 method records (Метаданные, ПолучитьМакет, ПолучитьФорму, ПолучитьФормуНастроек, ПроверитьЗаполнение, СкомпоноватьРезультат) and its platform properties (СхемаКомпоновкиДанных, КомпоновщикНастроек, plus ЭтотОбъект on the implicit receiver and configuration attributes/tabular sections checked via metadata_fields_open).",
+      "rationale": "Both bare calls and bare reads in a report's object module rest on this platform surface together with the report's XML attributes, tabular sections, and module exports (guarded by metadata_fields_open). A standalone PlatformObject(ReportObject) stays open in hir-ty."
     },
     {
       "type": "Array",
@@ -2368,6 +2397,1135 @@
       },
       "evidence_source": "the pinned 8.3.27 corpus records 21 methods and 3 properties of БуферДвоичныхДанных. A by-name lookup of the 8.3.17 archive returns eleven further names, and the corpus owns every one of them elsewhere - global-context functions (ПолучитьБуферДвоичныхДанныхИзСтроки, СоединитьБуферыДвоичныхДанных and their kin) or methods of ЧтениеДанных and РезультатЧтенияДанных - so what the lookup widened is the page group, not the type",
       "rationale": "the buffer's surface is closed at that release, so a member missing from the extract is a defect"
+    },
+    {
+      "type": "ExternalDataProcessor",
+      "verified_against_version": "8.3.27",
+      "verified_surface": [
+        "fields",
+        "methods"
+      ],
+      "members": {
+        "methods": [
+          "CheckFilling",
+          "GetForm",
+          "GetTemplate",
+          "Metadata"
+        ],
+        "properties": [
+          "AttributeName",
+          "TabularSectionName",
+          "ThisObject",
+          "UsedFileName"
+        ]
+      },
+      "evidence_source": "The pinned 8.3.27 corpus (PROVENANCE.md) documents ВнешняяОбработка / ExternalDataProcessor with 4 methods (ПроверитьЗаполнение, ПолучитьФорму, ПолучитьМакет, Метаданные) and 4 properties (ИмяРеквизита, ИмяТабличнойЧасти, ЭтотОбъект, ИспользуемоеИмяФайла), matching the platform's documented surface for external objects. Configuration-owned attributes and tabular sections from the EPF/ERF XML are resolved alongside these platform members and gated by metadata_fields_open.",
+      "rationale": "Enables bare-call and bare-name checks in an external data processor's object module once the external object's XML and host configuration root are loaded. Standalone PlatformObject(ExternalDataProcessor/ExternalReport) stays open in hir-ty."
+    },
+    {
+      "type": "ExternalReport",
+      "verified_against_version": "8.3.27",
+      "verified_surface": [
+        "fields",
+        "methods"
+      ],
+      "members": {
+        "methods": [
+          "CheckFilling",
+          "ComposeResult",
+          "GetForm",
+          "GetSettingsForm",
+          "GetTemplate",
+          "Metadata"
+        ],
+        "properties": [
+          "AttributeName",
+          "DataCompositionSchema",
+          "SettingsComposer",
+          "TabularSectionName",
+          "ThisObject",
+          "UsedFileName"
+        ]
+      },
+      "evidence_source": "The pinned 8.3.27 corpus (PROVENANCE.md) documents ВнешнийОтчет / ExternalReport with 6 methods (ПроверитьЗаполнение, СкомпоноватьРезультат, ПолучитьФорму, ПолучитьФормуНастроек, ПолучитьМакет, Метаданные) and 6 properties (ИмяРеквизита, СхемаКомпоновкиДанных, КомпоновщикНастроек, ИмяТабличнойЧасти, ЭтотОбъект, ИспользуемоеИмяФайла), matching the platform's documented surface for external objects. Configuration-owned attributes and tabular sections from the EPF/ERF XML are resolved alongside these platform members and gated by metadata_fields_open.",
+      "rationale": "Enables bare-call and bare-name checks in an external report's object module once the external object's XML and host configuration root are loaded. Standalone PlatformObject(ExternalDataProcessor/ExternalReport) stays open in hir-ty."
+    },
+    {
+      "type": "ДокументМенеджер",
+      "verified_against_version": "8.3.27",
+      "verified_surface": [
+        "methods"
+      ],
+      "members": {
+        "methods": [
+          "CreateDocument",
+          "EmptyRef",
+          "FindByAttribute",
+          "FindByNumber",
+          "GetChoiceData",
+          "GetChoiceForm",
+          "GetForm",
+          "GetListForm",
+          "GetNewDocumentForm",
+          "GetRef",
+          "GetTemplate",
+          "Select",
+          "SelectByRefs"
+        ],
+        "properties": []
+      },
+      "evidence_source": "The pinned 8.3.27 corpus (PROVENANCE.md) documents ДокументМенеджер.&lt;Имя документа&gt; / DocumentManager.&lt;Document name&gt; with 13 methods (СоздатьДокумент, ПустаяСсылка, НайтиПоРеквизиту, НайтиПоНомеру, ПолучитьДанныеВыбора, ПолучитьФормуВыбора, ПолучитьФорму, ПолучитьФормуСписка, ПолучитьФормуНовогоДокумента, ПолучитьСсылку, ПолучитьМакет, Выбрать, ВыбратьПоСсылкам), with no truncated names. The entry names the bare kind prefix ДокументМенеджер and binds to ДокументМенеджер.&lt;Имя документа&gt;.",
+      "rationale": "A bare call in a manager module rests on ДокументМенеджер's platform methods together with the module's own exports and global context. Manager properties stay unattested here (predefined items / enum values live on qualified manager access, while ManagerModule itself has no bare implicit fields)."
+    },
+    {
+      "type": "СправочникМенеджер",
+      "verified_against_version": "8.3.27",
+      "verified_surface": [
+        "methods"
+      ],
+      "members": {
+        "methods": [
+          "CreateFolder",
+          "CreateItem",
+          "EmptyRef",
+          "FindByAttribute",
+          "FindByCode",
+          "FindByDescription",
+          "GetChoiceData",
+          "GetChoiceForm",
+          "GetFolderChoiceForm",
+          "GetForm",
+          "GetListForm",
+          "GetNewFolderForm",
+          "GetNewItemForm",
+          "GetPredefinedDataInitialization",
+          "GetPredefinedDataUpdate",
+          "GetPredefinedItemName",
+          "GetRef",
+          "GetTemplate",
+          "Select",
+          "SelectByRefs",
+          "SelectHierarchically",
+          "SetPredefinedDataInitialization",
+          "SetPredefinedDataUpdate"
+        ],
+        "properties": [
+          "NameOfAPredefinedCatalogItem"
+        ]
+      },
+      "evidence_source": "The pinned 8.3.27 corpus (PROVENANCE.md) documents СправочникМенеджер.&lt;Имя справочника&gt; / CatalogManager.&lt;Catalog name&gt; with 23 methods (СоздатьГруппу, СоздатьЭлемент, ПустаяСсылка, НайтиПоРеквизиту, НайтиПоКоду, НайтиПоНаименованию, ПолучитьДанныеВыбора, ПолучитьФормуВыбора, ПолучитьФормуВыбораГруппы, ПолучитьФорму, ПолучитьФормуСписка, ПолучитьФормуНовойГруппы, ПолучитьФормуНовогоЭлемента, ПолучитьИнициализациюПредопределенныхДанных, ПолучитьОбновлениеПредопределенныхДанных, ПолучитьИмяПредопределенного, ПолучитьСсылку, ПолучитьМакет, Выбрать, ВыбратьПоСсылкам, ВыбратьИерархически, УстановитьИнициализациюПредопределенныхДанных, УстановитьОбновлениеПредопределенныхДанных), with no truncated names. The entry names the bare kind prefix СправочникМенеджер and binds to СправочникМенеджер.&lt;Имя справочника&gt;.",
+      "rationale": "A bare call in a manager module rests on СправочникМенеджер's platform methods together with the module's own exports and global context. Manager properties stay unattested here (predefined items / enum values live on qualified manager access, while ManagerModule itself has no bare implicit fields)."
+    },
+    {
+      "type": "ОбработкаМенеджер",
+      "verified_against_version": "8.3.27",
+      "verified_surface": [
+        "methods"
+      ],
+      "members": {
+        "methods": [
+          "Create",
+          "GetForm",
+          "GetTemplate"
+        ],
+        "properties": []
+      },
+      "evidence_source": "The pinned 8.3.27 corpus (PROVENANCE.md) documents ОбработкаМенеджер.&lt;Имя обработки&gt; / DataProcessorManager.&lt;Data processor name&gt; with 3 methods (Создать, ПолучитьФорму, ПолучитьМакет), with no truncated names. The entry names the bare kind prefix ОбработкаМенеджер and binds to ОбработкаМенеджер.&lt;Имя обработки&gt;.",
+      "rationale": "A bare call in a manager module rests on ОбработкаМенеджер's platform methods together with the module's own exports and global context. Manager properties stay unattested here (predefined items / enum values live on qualified manager access, while ManagerModule itself has no bare implicit fields)."
+    },
+    {
+      "type": "ОтчетМенеджер",
+      "verified_against_version": "8.3.27",
+      "verified_surface": [
+        "methods"
+      ],
+      "members": {
+        "methods": [
+          "Create",
+          "GetForm",
+          "GetTemplate"
+        ],
+        "properties": []
+      },
+      "evidence_source": "The pinned 8.3.27 corpus (PROVENANCE.md) documents ОтчетМенеджер.&lt;Имя отчета&gt; / ReportManager.&lt;Report name&gt; with 3 methods (Создать, ПолучитьФорму, ПолучитьМакет), with no truncated names. The entry names the bare kind prefix ОтчетМенеджер and binds to ОтчетМенеджер.&lt;Имя отчета&gt;.",
+      "rationale": "A bare call in a manager module rests on ОтчетМенеджер's platform methods together with the module's own exports and global context. Manager properties stay unattested here (predefined items / enum values live on qualified manager access, while ManagerModule itself has no bare implicit fields)."
+    },
+    {
+      "type": "РегистрСведенийМенеджер",
+      "verified_against_version": "8.3.27",
+      "verified_surface": [
+        "methods"
+      ],
+      "members": {
+        "methods": [
+          "CreateRecordKey",
+          "CreateRecordManager",
+          "CreateRecordSet",
+          "EmptyKey",
+          "Get",
+          "GetFirst",
+          "GetForm",
+          "GetLast",
+          "GetListForm",
+          "GetRecordEditingForm",
+          "GetTemplate",
+          "GetTotalsUsing",
+          "RecalcTotals",
+          "Select",
+          "SelectByRecorder",
+          "SetTotalsUsing",
+          "SliceFirst",
+          "SliceLast"
+        ],
+        "properties": []
+      },
+      "evidence_source": "The pinned 8.3.27 corpus (PROVENANCE.md) documents РегистрСведенийМенеджер.&lt;Имя регистра сведений&gt; / InformationRegisterManager.&lt;Information register name&gt; with 18 methods (СоздатьКлючЗаписи, СоздатьМенеджерЗаписи, СоздатьНаборЗаписей, ПустойКлюч, Получить, ПолучитьПервое, ПолучитьФорму, ПолучитьПоследнее, ПолучитьФормуСписка, ПолучитьФормуРедактированияЗаписи, ПолучитьМакет, ПолучитьИспользованиеИтогов, ПересчитатьИтоги, Выбрать, ВыбратьПоРегистратору, УстановитьИспользованиеИтогов, СрезПервых, СрезПоследних), with no truncated names. The entry names the bare kind prefix РегистрСведенийМенеджер and binds to РегистрСведенийМенеджер.&lt;Имя регистра сведений&gt;.",
+      "rationale": "A bare call in a manager module rests on РегистрСведенийМенеджер's platform methods together with the module's own exports and global context. Manager properties stay unattested here (predefined items / enum values live on qualified manager access, while ManagerModule itself has no bare implicit fields)."
+    },
+    {
+      "type": "РегистрНакопленияМенеджер",
+      "verified_against_version": "8.3.27",
+      "verified_surface": [
+        "methods"
+      ],
+      "members": {
+        "methods": [
+          "AggregatesIsFilled",
+          "Balance",
+          "ClearAggregates",
+          "CreateRecordKey",
+          "CreateRecordSet",
+          "DetermineOptimalAggregates",
+          "GetAggregates",
+          "GetAggregatesMode",
+          "GetAggregatesUsing",
+          "GetForm",
+          "GetListForm",
+          "GetMaxTotalsPeriod",
+          "GetMinTotalsPeriod",
+          "GetPresentTotalsUsing",
+          "GetTemplate",
+          "GetTotalsPeriod",
+          "GetTotalsSplittingMode",
+          "GetTotalsUsing",
+          "RebuildAggregatesUsing",
+          "RecalcPresentTotals",
+          "RecalcTotals",
+          "RecalcTotalsForPeriod",
+          "Select",
+          "SelectByRecorder",
+          "SetAggregatesMode",
+          "SetAggregatesUsing",
+          "SetMaxTotalsPeriod",
+          "SetMinAndMaxTotalsPeriods",
+          "SetMinTotalsPeriod",
+          "SetPresentTotalsUsing",
+          "SetTotalsSplittingMode",
+          "SetTotalsUsing",
+          "Turnovers",
+          "UpdateAggregates"
+        ],
+        "properties": []
+      },
+      "evidence_source": "The pinned 8.3.27 corpus (PROVENANCE.md) documents РегистрНакопленияМенеджер.&lt;Имя регистра накопления&gt; / AccumulationRegisterManager.&lt;Accumulation register name&gt; with 34 methods (АгрегатыЗаполнены, Остатки, ОчиститьАгрегаты, СоздатьКлючЗаписи, СоздатьНаборЗаписей, ОпределитьОптимальныеАгрегаты, ПолучитьАгрегаты, ПолучитьРежимАгрегатов, ПолучитьИспользованиеАгрегатов, ПолучитьФорму, ПолучитьФормуСписка, ПолучитьМаксимальныйПериодРассчитанныхИтогов, ПолучитьМинимальныйПериодРассчитанныхИтогов, ПолучитьИспользованиеТекущихИтогов, ПолучитьМакет, GetTotalsPeriod, ПолучитьРежимРазделенияИтогов, ПолучитьИспользованиеИтогов, ПерестроитьИспользованиеАгрегатов, ПересчитатьТекущиеИтоги, ПересчитатьИтоги, ПересчитатьИтогиЗаПериод, Выбрать, ВыбратьПоРегистратору, УстановитьРежимАгрегатов, УстановитьИспользованиеАгрегатов, УстановитьМаксимальныйПериодРассчитанныхИтогов, УстановитьМинимальныйИМаксимальныйПериодыРассчитанныхИтогов, УстановитьМинимальныйПериодРассчитанныхИтогов, УстановитьИспользованиеТекущихИтогов, УстановитьРежимРазделенияИтогов, УстановитьИспользованиеИтогов, Обороты, ОбновитьАгрегаты), with no truncated names. The entry names the bare kind prefix РегистрНакопленияМенеджер and binds to РегистрНакопленияМенеджер.&lt;Имя регистра накопления&gt;.",
+      "rationale": "A bare call in a manager module rests on РегистрНакопленияМенеджер's platform methods together with the module's own exports and global context. Manager properties stay unattested here (predefined items / enum values live on qualified manager access, while ManagerModule itself has no bare implicit fields)."
+    },
+    {
+      "type": "РегистрБухгалтерииМенеджер",
+      "verified_against_version": "8.3.27",
+      "verified_surface": [
+        "methods"
+      ],
+      "members": {
+        "methods": [
+          "Balance",
+          "CreateRecordKey",
+          "CreateRecordSet",
+          "DrCrTurnovers",
+          "GetForm",
+          "GetListForm",
+          "GetMaxTotalsPeriod",
+          "GetMinTotalsPeriod",
+          "GetPresentTotalsUsing",
+          "GetTemplate",
+          "GetTotalsPeriod",
+          "GetTotalsSplittingMode",
+          "GetTotalsUsing",
+          "RecalcPresentTotals",
+          "RecalcTotals",
+          "RecalcTotalsForPeriod",
+          "Select",
+          "SelectByRecorder",
+          "SetMaxTotalsPeriod",
+          "SetMinAndMaxTotalsPeriods",
+          "SetMinTotalsPeriod",
+          "SetPresentTotalsUsing",
+          "SetTotalsSplittingMode",
+          "SetTotalsUsing",
+          "Turnovers"
+        ],
+        "properties": []
+      },
+      "evidence_source": "The pinned 8.3.27 corpus (PROVENANCE.md) documents РегистрБухгалтерииМенеджер.&lt;Имя регистра бухгалтерии&gt; / AccountingRegisterManager.&lt;Accounting register name&gt; with 25 methods (Остатки, СоздатьКлючЗаписи, СоздатьНаборЗаписей, ОборотыДтКт, ПолучитьФорму, ПолучитьФормуСписка, ПолучитьМаксимальныйПериодРассчитанныхИтогов, ПолучитьМинимальныйПериодРассчитанныхИтогов, ПолучитьИспользованиеТекущихИтогов, ПолучитьМакет, GetTotalsPeriod, ПолучитьРежимРазделенияИтогов, ПолучитьИспользованиеИтогов, ПересчитатьТекущиеИтоги, ПересчитатьИтоги, ПересчитатьИтогиЗаПериод, Выбрать, ВыбратьПоРегистратору, УстановитьМаксимальныйПериодРассчитанныхИтогов, УстановитьМинимальныйИМаксимальныйПериодыРассчитанныхИтогов, УстановитьМинимальныйПериодРассчитанныхИтогов, УстановитьИспользованиеТекущихИтогов, УстановитьРежимРазделенияИтогов, УстановитьИспользованиеИтогов, Обороты), with no truncated names. The entry names the bare kind prefix РегистрБухгалтерииМенеджер and binds to РегистрБухгалтерииМенеджер.&lt;Имя регистра бухгалтерии&gt;.",
+      "rationale": "A bare call in a manager module rests on РегистрБухгалтерииМенеджер's platform methods together with the module's own exports and global context. Manager properties stay unattested here (predefined items / enum values live on qualified manager access, while ManagerModule itself has no bare implicit fields)."
+    },
+    {
+      "type": "РегистрРасчетаМенеджер",
+      "verified_against_version": "8.3.27",
+      "verified_surface": [
+        "methods"
+      ],
+      "members": {
+        "methods": [
+          "CreateRecordKey",
+          "CreateRecordSet",
+          "GetBase",
+          "GetForm",
+          "GetListForm",
+          "GetScheduleData",
+          "GetTemplate",
+          "Select",
+          "SelectByRecorder"
+        ],
+        "properties": [
+          "Recalculations"
+        ]
+      },
+      "evidence_source": "The pinned 8.3.27 corpus (PROVENANCE.md) documents РегистрРасчетаМенеджер.&lt;Имя регистра расчета&gt; / CalculationRegisterManager.&lt;Calculation register name&gt; with 9 methods (СоздатьКлючЗаписи, СоздатьНаборЗаписей, ПолучитьБазу, ПолучитьФорму, ПолучитьФормуСписка, ПолучитьДанныеГрафика, ПолучитьМакет, Выбрать, ВыбратьПоРегистратору), with no truncated names. The entry names the bare kind prefix РегистрРасчетаМенеджер and binds to РегистрРасчетаМенеджер.&lt;Имя регистра расчета&gt;.",
+      "rationale": "A bare call in a manager module rests on РегистрРасчетаМенеджер's platform methods together with the module's own exports and global context. Manager properties stay unattested here (predefined items / enum values live on qualified manager access, while ManagerModule itself has no bare implicit fields)."
+    },
+    {
+      "type": "ПланВидовХарактеристикМенеджер",
+      "verified_against_version": "8.3.27",
+      "verified_surface": [
+        "methods"
+      ],
+      "members": {
+        "methods": [
+          "CreateFolder",
+          "CreateItem",
+          "EmptyRef",
+          "FindByAttribute",
+          "FindByCode",
+          "FindByDescription",
+          "GetChoiceData",
+          "GetChoiceForm",
+          "GetFolderChoiceForm",
+          "GetForm",
+          "GetListForm",
+          "GetNewFolderForm",
+          "GetNewItemForm",
+          "GetPredefinedDataInitialization",
+          "GetPredefinedDataUpdate",
+          "GetPredefinedItemName",
+          "GetRef",
+          "GetTemplate",
+          "Select",
+          "SelectByRefs",
+          "SelectHierarchically",
+          "SetPredefinedDataInitialization",
+          "SetPredefinedDataUpdate"
+        ],
+        "properties": [
+          "PredefinedCharacteristicTypeName"
+        ]
+      },
+      "evidence_source": "The pinned 8.3.27 corpus (PROVENANCE.md) documents ПланВидовХарактеристикМенеджер.&lt;Имя плана видов характеристик&gt; / ChartOfCharacteristicTypesManager.&lt;Chart of characteristic types name&gt; with 23 methods (СоздатьГруппу, СоздатьЭлемент, ПустаяСсылка, НайтиПоРеквизиту, НайтиПоКоду, НайтиПоНаименованию, ПолучитьДанныеВыбора, ПолучитьФормуВыбора, ПолучитьФормуВыбораГруппы, ПолучитьФорму, ПолучитьФормуСписка, ПолучитьФормуНовойГруппы, ПолучитьФормуНовогоЭлемента, ПолучитьИнициализациюПредопределенныхДанных, ПолучитьОбновлениеПредопределенныхДанных, ПолучитьИмяПредопределенного, ПолучитьСсылку, ПолучитьМакет, Выбрать, ВыбратьПоСсылкам, ВыбратьИерархически, УстановитьИнициализациюПредопределенныхДанных, УстановитьОбновлениеПредопределенныхДанных), with no truncated names. The entry names the bare kind prefix ПланВидовХарактеристикМенеджер and binds to ПланВидовХарактеристикМенеджер.&lt;Имя плана видов характеристик&gt;.",
+      "rationale": "A bare call in a manager module rests on ПланВидовХарактеристикМенеджер's platform methods together with the module's own exports and global context. Manager properties stay unattested here (predefined items / enum values live on qualified manager access, while ManagerModule itself has no bare implicit fields)."
+    },
+    {
+      "type": "ПланСчетовМенеджер",
+      "verified_against_version": "8.3.27",
+      "verified_surface": [
+        "methods"
+      ],
+      "members": {
+        "methods": [
+          "CreateAccount",
+          "EmptyRef",
+          "FindByAttribute",
+          "FindByCode",
+          "FindByDescription",
+          "GetChoiceData",
+          "GetChoiceForm",
+          "GetForm",
+          "GetListForm",
+          "GetNewAccountForm",
+          "GetPredefinedDataInitialization",
+          "GetPredefinedDataUpdate",
+          "GetPredefinedItemName",
+          "GetRef",
+          "GetTemplate",
+          "Select",
+          "SelectByRefs",
+          "SelectHierarchically",
+          "SetPredefinedDataInitialization",
+          "SetPredefinedDataUpdate"
+        ],
+        "properties": [
+          "PredefinedAccountName"
+        ]
+      },
+      "evidence_source": "The pinned 8.3.27 corpus (PROVENANCE.md) documents ПланСчетовМенеджер.&lt;Имя плана счетов&gt; / ChartOfAccountsManager.&lt;Chart of accounts name&gt; with 20 methods (СоздатьСчет, ПустаяСсылка, НайтиПоРеквизиту, НайтиПоКоду, НайтиПоНаименованию, ПолучитьДанныеВыбора, ПолучитьФормуВыбора, ПолучитьФорму, ПолучитьФормуСписка, ПолучитьФормуНовогоСчета, ПолучитьИнициализациюПредопределенныхДанных, ПолучитьОбновлениеПредопределенныхДанных, ПолучитьИмяПредопределенного, ПолучитьСсылку, ПолучитьМакет, Выбрать, ВыбратьПоСсылкам, ВыбратьИерархически, УстановитьИнициализациюПредопределенныхДанных, УстановитьОбновлениеПредопределенныхДанных), with no truncated names. The entry names the bare kind prefix ПланСчетовМенеджер and binds to ПланСчетовМенеджер.&lt;Имя плана счетов&gt;.",
+      "rationale": "A bare call in a manager module rests on ПланСчетовМенеджер's platform methods together with the module's own exports and global context. Manager properties stay unattested here (predefined items / enum values live on qualified manager access, while ManagerModule itself has no bare implicit fields)."
+    },
+    {
+      "type": "ПланВидовРасчетаМенеджер",
+      "verified_against_version": "8.3.27",
+      "verified_surface": [
+        "methods"
+      ],
+      "members": {
+        "methods": [
+          "CreateCalculationType",
+          "EmptyRef",
+          "FindByAttribute",
+          "FindByCode",
+          "FindByDescription",
+          "GetChoiceData",
+          "GetChoiceForm",
+          "GetForm",
+          "GetListForm",
+          "GetNewCalculationTypeForm",
+          "GetPredefinedDataInitialization",
+          "GetPredefinedDataUpdate",
+          "GetPredefinedItemName",
+          "GetRef",
+          "Select",
+          "SelectByRefs",
+          "SetPredefinedDataInitialization",
+          "SetPredefinedDataUpdate"
+        ],
+        "properties": [
+          "TheNameOfAPredefinedObject"
+        ]
+      },
+      "evidence_source": "The pinned 8.3.27 corpus (PROVENANCE.md) documents ПланВидовРасчетаМенеджер.&lt;Имя плана видов расчета&gt; / ChartOfCalculationTypesManager.&lt;Chart of calculation types name&gt; with 18 methods (СоздатьВидРасчета, ПустаяСсылка, НайтиПоРеквизиту, НайтиПоКоду, НайтиПоНаименованию, ПолучитьДанныеВыбора, ПолучитьФормуВыбора, ПолучитьФорму, ПолучитьФормуСписка, ПолучитьФормуНовогоВидаРасчета, ПолучитьИнициализациюПредопределенныхДанных, ПолучитьОбновлениеПредопределенныхДанных, ПолучитьИмяПредопределенного, ПолучитьСсылку, Выбрать, ВыбратьПоСсылкам, УстановитьИнициализациюПредопределенныхДанных, УстановитьОбновлениеПредопределенныхДанных), with no truncated names. The entry names the bare kind prefix ПланВидовРасчетаМенеджер and binds to ПланВидовРасчетаМенеджер.&lt;Имя плана видов расчета&gt;.",
+      "rationale": "A bare call in a manager module rests on ПланВидовРасчетаМенеджер's platform methods together with the module's own exports and global context. Manager properties stay unattested here (predefined items / enum values live on qualified manager access, while ManagerModule itself has no bare implicit fields)."
+    },
+    {
+      "type": "ПланОбменаМенеджер",
+      "verified_against_version": "8.3.27",
+      "verified_surface": [
+        "methods"
+      ],
+      "members": {
+        "methods": [
+          "CreateNode",
+          "EmptyRef",
+          "FindByAttribute",
+          "FindByCode",
+          "FindByDescription",
+          "GetChoiceData",
+          "GetChoiceForm",
+          "GetForm",
+          "GetListForm",
+          "GetNewNodeForm",
+          "GetRef",
+          "GetTemplate",
+          "Select",
+          "SelectByRefs",
+          "ThisNode"
+        ],
+        "properties": []
+      },
+      "evidence_source": "The pinned 8.3.27 corpus (PROVENANCE.md) documents ПланОбменаМенеджер.&lt;Имя плана обмена&gt; / ExchangePlanManager.&lt;Exchange plan name&gt; with 15 methods (СоздатьУзел, ПустаяСсылка, НайтиПоРеквизиту, НайтиПоКоду, НайтиПоНаименованию, ПолучитьДанныеВыбора, ПолучитьФормуВыбора, ПолучитьФорму, ПолучитьФормуСписка, ПолучитьФормуНовогоУзла, ПолучитьСсылку, ПолучитьМакет, Выбрать, ВыбратьПоСсылкам, ЭтотУзел), with no truncated names. The entry names the bare kind prefix ПланОбменаМенеджер and binds to ПланОбменаМенеджер.&lt;Имя плана обмена&gt;.",
+      "rationale": "A bare call in a manager module rests on ПланОбменаМенеджер's platform methods together with the module's own exports and global context. Manager properties stay unattested here (predefined items / enum values live on qualified manager access, while ManagerModule itself has no bare implicit fields)."
+    },
+    {
+      "type": "БизнесПроцессМенеджер",
+      "verified_against_version": "8.3.27",
+      "verified_surface": [
+        "methods"
+      ],
+      "members": {
+        "methods": [
+          "CreateBusinessProcess",
+          "EmptyRef",
+          "EmptyRoutePointRef",
+          "FindByAttribute",
+          "FindByNumber",
+          "GetChoiceData",
+          "GetChoiceForm",
+          "GetFlowchart",
+          "GetForm",
+          "GetListForm",
+          "GetNewBusinessProcessForm",
+          "GetRef",
+          "GetTemplate",
+          "Select",
+          "SelectByRefs"
+        ],
+        "properties": [
+          "RoutePoints"
+        ]
+      },
+      "evidence_source": "The pinned 8.3.27 corpus (PROVENANCE.md) documents БизнесПроцессМенеджер.&lt;Имя бизнес-процесса&gt; / BusinessProcessManager.&lt;Business process name&gt; with 15 methods (СоздатьБизнесПроцесс, ПустаяСсылка, ПустаяСсылкаНаТочкуМаршрута, НайтиПоРеквизиту, НайтиПоНомеру, ПолучитьДанныеВыбора, ПолучитьФормуВыбора, ПолучитьКартуМаршрута, ПолучитьФорму, ПолучитьФормуСписка, ПолучитьФормуНовогоБизнесПроцесса, ПолучитьСсылку, ПолучитьМакет, Выбрать, ВыбратьПоСсылкам), with no truncated names. The entry names the bare kind prefix БизнесПроцессМенеджер and binds to БизнесПроцессМенеджер.&lt;Имя бизнес-процесса&gt;.",
+      "rationale": "A bare call in a manager module rests on БизнесПроцессМенеджер's platform methods together with the module's own exports and global context. Manager properties stay unattested here (predefined items / enum values live on qualified manager access, while ManagerModule itself has no bare implicit fields)."
+    },
+    {
+      "type": "ЗадачаМенеджер",
+      "verified_against_version": "8.3.27",
+      "verified_surface": [
+        "methods"
+      ],
+      "members": {
+        "methods": [
+          "CreateTask",
+          "EmptyRef",
+          "FindByAttribute",
+          "FindByDescription",
+          "FindByNumber",
+          "GetChoiceData",
+          "GetChoiceForm",
+          "GetForm",
+          "GetListForm",
+          "GetNewTaskForm",
+          "GetRef",
+          "GetTemplate",
+          "Select",
+          "SelectByRefs"
+        ],
+        "properties": []
+      },
+      "evidence_source": "The pinned 8.3.27 corpus (PROVENANCE.md) documents ЗадачаМенеджер.&lt;Имя задачи&gt; / TaskManager.&lt;Task name&gt; with 14 methods (СоздатьЗадачу, ПустаяСсылка, НайтиПоРеквизиту, НайтиПоНаименованию, НайтиПоНомеру, ПолучитьДанныеВыбора, ПолучитьФормуВыбора, ПолучитьФорму, ПолучитьФормуСписка, ПолучитьФормуНовойЗадачи, ПолучитьСсылку, ПолучитьМакет, Выбрать, ВыбратьПоСсылкам), with no truncated names. The entry names the bare kind prefix ЗадачаМенеджер and binds to ЗадачаМенеджер.&lt;Имя задачи&gt;.",
+      "rationale": "A bare call in a manager module rests on ЗадачаМенеджер's platform methods together with the module's own exports and global context. Manager properties stay unattested here (predefined items / enum values live on qualified manager access, while ManagerModule itself has no bare implicit fields)."
+    },
+    {
+      "type": "ПеречислениеМенеджер",
+      "verified_against_version": "8.3.27",
+      "verified_surface": [
+        "methods"
+      ],
+      "members": {
+        "methods": [
+          "Count",
+          "EmptyRef",
+          "Get",
+          "GetChoiceData",
+          "GetChoiceForm",
+          "GetForm",
+          "GetListForm",
+          "GetTemplate",
+          "IndexOf"
+        ],
+        "properties": [
+          "EnumValueName"
+        ]
+      },
+      "evidence_source": "The pinned 8.3.27 corpus (PROVENANCE.md) documents ПеречислениеМенеджер.&lt;Имя перечисления&gt; / EnumManager.&lt;Enumeration name&gt; with 9 methods (Количество, ПустаяСсылка, Получить, ПолучитьДанныеВыбора, ПолучитьФормуВыбора, ПолучитьФорму, ПолучитьФормуСписка, ПолучитьМакет, Индекс), with no truncated names. The entry names the bare kind prefix ПеречислениеМенеджер and binds to ПеречислениеМенеджер.&lt;Имя перечисления&gt;.",
+      "rationale": "A bare call in a manager module rests on ПеречислениеМенеджер's platform methods together with the module's own exports and global context. Manager properties stay unattested here (predefined items / enum values live on qualified manager access, while ManagerModule itself has no bare implicit fields)."
+    },
+    {
+      "type": "КонстантаМенеджер",
+      "verified_against_version": "8.3.27",
+      "verified_surface": [
+        "methods"
+      ],
+      "members": {
+        "methods": [
+          "CreateValueKey",
+          "CreateValueManager",
+          "Get",
+          "Set"
+        ],
+        "properties": []
+      },
+      "evidence_source": "The pinned 8.3.27 corpus (PROVENANCE.md) documents КонстантаМенеджер.&lt;Имя константы&gt; / ConstantManager.&lt;Constant Name&gt; with 4 methods (СоздатьКлючЗначения, СоздатьМенеджерЗначения, Получить, Установить), with no truncated names. The entry names the bare kind prefix КонстантаМенеджер and binds to КонстантаМенеджер.&lt;Имя константы&gt;.",
+      "rationale": "A bare call in a manager module rests on КонстантаМенеджер's platform methods together with the module's own exports and global context. Manager properties stay unattested here (predefined items / enum values live on qualified manager access, while ManagerModule itself has no bare implicit fields)."
+    },
+    {
+      "type": "РегистрСведенийНаборЗаписей",
+      "verified_against_version": "8.3.27",
+      "verified_surface": [
+        "fields",
+        "methods"
+      ],
+      "members": {
+        "methods": [
+          "Add",
+          "CheckFilling",
+          "Clear",
+          "Count",
+          "Delete",
+          "Fill",
+          "Get",
+          "GetForm",
+          "IndexOf",
+          "Insert",
+          "Load",
+          "LoadColumn",
+          "Metadata",
+          "Modified",
+          "Move",
+          "Read",
+          "Selected",
+          "SetActive",
+          "SetDataHistoryVersionComment",
+          "Total",
+          "Unload",
+          "UnloadColumn",
+          "UnloadColumns",
+          "Write"
+        ],
+        "properties": [
+          "AdditionalProperties",
+          "DataExchange",
+          "ExtendedReplaceMode",
+          "Filter",
+          "ThisObject",
+          "Write",
+          "WriteDataHistory"
+        ]
+      },
+      "evidence_source": "The pinned 8.3.27 corpus (PROVENANCE.md) documents РегистрСведенийНаборЗаписей.&lt;Имя регистра сведений&gt; / InformationRegisterRecordSet.&lt;Information register name&gt; with 24 methods (Добавить, ПроверитьЗаполнение, Очистить, Количество, Удалить, Заполнить, Получить, ПолучитьФорму, Индекс, Вставить, Загрузить, ЗагрузитьКолонку, Метаданные, Модифицированность, Сдвинуть, Прочитать, Выбран, УстановитьАктивность, УстановитьКомментарийВерсииИсторииДанных, Итог, Выгрузить, ВыгрузитьКолонку, ВыгрузитьКолонки, Записать) and 7 properties (ДополнительныеСвойства, ОбменДанными, РасширенныеРежимыЗамещения, Отбор, ЭтотОбъект, Записывать, ЗаписьИсторииДанных), with no truncated names. The entry names the bare kind prefix РегистрСведенийНаборЗаписей and binds to РегистрСведенийНаборЗаписей.&lt;Имя регистра сведений&gt;.",
+      "rationale": "Enables bare-call and bare-name checks in the corresponding module whose implicit receiver is РегистрСведенийНаборЗаписей; configuration-owned fields remain guarded by metadata_fields_open and standalone PlatformObject stays open."
+    },
+    {
+      "type": "РегистрНакопленияНаборЗаписей",
+      "verified_against_version": "8.3.27",
+      "verified_surface": [
+        "fields",
+        "methods"
+      ],
+      "members": {
+        "methods": [
+          "Add",
+          "AddExpense",
+          "AddReceipt",
+          "CheckFilling",
+          "Clear",
+          "Count",
+          "Delete",
+          "Get",
+          "GetForm",
+          "IndexOf",
+          "Insert",
+          "Load",
+          "LoadColumn",
+          "Metadata",
+          "Modified",
+          "Move",
+          "Read",
+          "Selected",
+          "SetActive",
+          "Total",
+          "Unload",
+          "UnloadColumn",
+          "UnloadColumns",
+          "Write"
+        ],
+        "properties": [
+          "AdditionalProperties",
+          "DataExchange",
+          "ExtendedReplaceMode",
+          "Filter",
+          "LockForUpdate",
+          "ThisObject",
+          "Write"
+        ]
+      },
+      "evidence_source": "The pinned 8.3.27 corpus (PROVENANCE.md) documents РегистрНакопленияНаборЗаписей.&lt;Имя регистра накопления&gt; / AccumulationRegisterRecordSet.&lt;Accumulation register name&gt; with 24 methods (Добавить, ДобавитьРасход, ДобавитьПриход, ПроверитьЗаполнение, Очистить, Количество, Удалить, Получить, ПолучитьФорму, Индекс, Вставить, Загрузить, ЗагрузитьКолонку, Метаданные, Модифицированность, Сдвинуть, Прочитать, Выбран, УстановитьАктивность, Итог, Выгрузить, ВыгрузитьКолонку, ВыгрузитьКолонки, Записать) and 7 properties (ДополнительныеСвойства, ОбменДанными, РасширенныеРежимыЗамещения, Отбор, БлокироватьДляИзменения, ЭтотОбъект, Записывать), with no truncated names. The entry names the bare kind prefix РегистрНакопленияНаборЗаписей and binds to РегистрНакопленияНаборЗаписей.&lt;Имя регистра накопления&gt;.",
+      "rationale": "Enables bare-call and bare-name checks in the corresponding module whose implicit receiver is РегистрНакопленияНаборЗаписей; configuration-owned fields remain guarded by metadata_fields_open and standalone PlatformObject stays open."
+    },
+    {
+      "type": "РегистрБухгалтерииНаборЗаписей",
+      "verified_against_version": "8.3.27",
+      "verified_surface": [
+        "fields",
+        "methods"
+      ],
+      "members": {
+        "methods": [
+          "Add",
+          "AddCredit",
+          "AddDebit",
+          "CheckFilling",
+          "Clear",
+          "Count",
+          "Delete",
+          "Get",
+          "GetForm",
+          "IndexOf",
+          "Insert",
+          "Load",
+          "LoadColumn",
+          "Metadata",
+          "Modified",
+          "Move",
+          "Read",
+          "Selected",
+          "SetActive",
+          "Total",
+          "Unload",
+          "UnloadColumn",
+          "UnloadColumns",
+          "Write"
+        ],
+        "properties": [
+          "AdditionalProperties",
+          "DataExchange",
+          "Filter",
+          "LockForUpdate",
+          "ThisObject",
+          "Write"
+        ]
+      },
+      "evidence_source": "The pinned 8.3.27 corpus (PROVENANCE.md) documents РегистрБухгалтерииНаборЗаписей.&lt;Имя регистра бухгалтерии&gt; / AccountingRegisterRecordSet.&lt;Accounting register name&gt; with 24 methods (Добавить, ДобавитьКредит, ДобавитьДебет, ПроверитьЗаполнение, Очистить, Количество, Удалить, Получить, ПолучитьФорму, Индекс, Вставить, Загрузить, ЗагрузитьКолонку, Метаданные, Модифицированность, Сдвинуть, Прочитать, Выбран, УстановитьАктивность, Итог, Выгрузить, ВыгрузитьКолонку, ВыгрузитьКолонки, Записать) and 6 properties (ДополнительныеСвойства, ОбменДанными, Отбор, БлокироватьДляИзменения, ЭтотОбъект, Записывать), with no truncated names. The entry names the bare kind prefix РегистрБухгалтерииНаборЗаписей and binds to РегистрБухгалтерииНаборЗаписей.&lt;Имя регистра бухгалтерии&gt;.",
+      "rationale": "Enables bare-call and bare-name checks in the corresponding module whose implicit receiver is РегистрБухгалтерииНаборЗаписей; configuration-owned fields remain guarded by metadata_fields_open and standalone PlatformObject stays open."
+    },
+    {
+      "type": "РегистрРасчетаНаборЗаписей",
+      "verified_against_version": "8.3.27",
+      "verified_surface": [
+        "fields",
+        "methods"
+      ],
+      "members": {
+        "methods": [
+          "Add",
+          "CheckFilling",
+          "Clear",
+          "Count",
+          "Delete",
+          "Get",
+          "GetAddition",
+          "GetAdjustedEffectivePeriod",
+          "GetForm",
+          "IndexOf",
+          "Insert",
+          "Load",
+          "LoadColumn",
+          "Metadata",
+          "Modified",
+          "Move",
+          "Read",
+          "Selected",
+          "SetActive",
+          "Total",
+          "Unload",
+          "UnloadColumn",
+          "UnloadColumns",
+          "Write"
+        ],
+        "properties": [
+          "AdditionalProperties",
+          "DataExchange",
+          "Filter",
+          "ThisObject",
+          "Write"
+        ]
+      },
+      "evidence_source": "The pinned 8.3.27 corpus (PROVENANCE.md) documents РегистрРасчетаНаборЗаписей.&lt;Имя регистра расчета&gt; / CalculationRegisterRecordSet.&lt;Calculation register name&gt; with 24 methods (Добавить, ПроверитьЗаполнение, Очистить, Количество, Удалить, Получить, ПолучитьДополнение, ПолучитьФактическийПериодДействия, ПолучитьФорму, Индекс, Вставить, Загрузить, ЗагрузитьКолонку, Метаданные, Модифицированность, Сдвинуть, Прочитать, Выбран, УстановитьАктивность, Итог, Выгрузить, ВыгрузитьКолонку, ВыгрузитьКолонки, Записать) and 5 properties (ДополнительныеСвойства, ОбменДанными, Отбор, ЭтотОбъект, Записывать), with no truncated names. The entry names the bare kind prefix РегистрРасчетаНаборЗаписей and binds to РегистрРасчетаНаборЗаписей.&lt;Имя регистра расчета&gt;.",
+      "rationale": "Enables bare-call and bare-name checks in the corresponding module whose implicit receiver is РегистрРасчетаНаборЗаписей; configuration-owned fields remain guarded by metadata_fields_open and standalone PlatformObject stays open."
+    },
+    {
+      "type": "КонстантаМенеджерЗначения",
+      "verified_against_version": "8.3.27",
+      "verified_surface": [
+        "fields",
+        "methods"
+      ],
+      "members": {
+        "methods": [
+          "CheckFilling",
+          "Metadata",
+          "Read",
+          "SetDataHistoryVersionComment",
+          "Write"
+        ],
+        "properties": [
+          "AdditionalProperties",
+          "CommonAttributeName",
+          "DataExchange",
+          "ThisObject",
+          "Value",
+          "WriteDataHistory"
+        ]
+      },
+      "evidence_source": "The pinned 8.3.27 corpus (PROVENANCE.md) documents КонстантаМенеджерЗначения.&lt;Имя константы&gt; / ConstantValueManager.&lt;Constant name&gt; with 5 methods (ПроверитьЗаполнение, Метаданные, Прочитать, УстановитьКомментарийВерсииИсторииДанных, Записать) and 6 properties (ДополнительныеСвойства, ИмяОбщегоРеквизита, ОбменДанными, ЭтотОбъект, Значение, ЗаписьИсторииДанных), with no truncated names. The entry names the bare kind prefix КонстантаМенеджерЗначения and binds to КонстантаМенеджерЗначения.&lt;Имя константы&gt;.",
+      "rationale": "Enables bare-call and bare-name checks in the corresponding module whose implicit receiver is КонстантаМенеджерЗначения; configuration-owned fields remain guarded by metadata_fields_open and standalone PlatformObject stays open."
+    },
+    {
+      "type": "ClientApplicationForm",
+      "verified_against_version": "8.3.27",
+      "verified_surface": [
+        "methods"
+      ],
+      "members": {
+        "methods": [
+          "Activate",
+          "AttachIdleHandler",
+          "BeginEditingItem",
+          "BeginGetConversation",
+          "ChangeAttributes",
+          "CheckFilling",
+          "ChooseFromList",
+          "ChooseFromListAsync",
+          "ChooseFromMenu",
+          "ChooseFromMenuAsync",
+          "ClearMarkIncomplete",
+          "Close",
+          "DetachIdleHandler",
+          "DoModal",
+          "ExecuteNavigation",
+          "FillOnReopenFromOtherServer",
+          "FormAttributeToValue",
+          "GetAction",
+          "GetAttributes",
+          "GetConversationAsync",
+          "GetFormFunctionalOption",
+          "GetFormFunctionalOptionParameters",
+          "IsInputAvailable",
+          "IsOpen",
+          "LockFormDataForEdit",
+          "NotifyActivate",
+          "NotifyChoice",
+          "NotifyWritingNew",
+          "Open",
+          "OpenFormHelp",
+          "RefreshDataRepresentation",
+          "ReopenFromOtherServer",
+          "RepresentDataChange",
+          "SetAction",
+          "SetEventHandlersExecution",
+          "SetExecutionAfterEventHandlers",
+          "SetFormFunctionalOptionParameters",
+          "ShowChooseFromList",
+          "ShowChooseFromMenu",
+          "UnlockFormDataForEdit",
+          "ValueToFormAttribute"
+        ],
+        "properties": [
+          "AttributeName",
+          "AutoFillCheck",
+          "AutoSaveDataInSettings",
+          "AutoTitle",
+          "AutoURL",
+          "CallbackDescriptionOnClose",
+          "ChildItems",
+          "ChildItemsHorizontalAlign",
+          "ChildItemsTitleLocation",
+          "ChildItemsVerticalAlign",
+          "CloseOnChoice",
+          "CloseOnOwnerClose",
+          "CollapseItemsByImportance",
+          "CommandBar",
+          "CommandBarLocation",
+          "Commands",
+          "ConditionalAppearance",
+          "ConversationsRepresentation",
+          "CreateButtonsGroupPicture",
+          "CreateButtonsGroupTitle",
+          "CurrentItem",
+          "Enabled",
+          "EnterKeyBehavior",
+          "FormName",
+          "FormOwner",
+          "Group",
+          "Height",
+          "HorizontalSpacing",
+          "Items",
+          "ItemsAndTitlesAlign",
+          "MobileDeviceCommandBarContent",
+          "ModalMode",
+          "Modified",
+          "OnCloseNotifyDescription",
+          "OnWindowOpenLockMode",
+          "Parameters",
+          "PurposeUseKey",
+          "ReadOnly",
+          "SaveDataInSettings",
+          "SavedInSettingsDataModified",
+          "Scale",
+          "ScaleVariant",
+          "ShowCloseButton",
+          "ShowCommandBar",
+          "ShowTitle",
+          "SlaveItemsWidth",
+          "ThisObject",
+          "Title",
+          "UniqueKey",
+          "URL",
+          "UsedFormServer",
+          "UUID",
+          "VerticalScroll",
+          "VerticalSpacing",
+          "Width",
+          "Window",
+          "WindowOpeningMode",
+          "WindowOptionsKey",
+          "WindowViewMode",
+          "FormWindowOpeningMode"
+        ]
+      },
+      "evidence_source": "The pinned 8.3.27 corpus (PROVENANCE.md) documents ФормаКлиентскогоПриложения / ClientApplicationForm with 41 methods (Активизировать, ПодключитьОбработчикОжидания, НачатьРедактированиеЭлемента, НачатьПолучениеОбсуждения, ИзменитьРеквизиты, ПроверитьЗаполнение, ВыбратьИзСписка, ВыбратьИзСпискаАсинх, ВыбратьИзМеню, ВыбратьИзМенюАсинх, ОтключитьОтметкуНезаполненного, Закрыть, ОтключитьОбработчикОжидания, ОткрытьМодально, ВыполнитьПереход, ЗаполнитьПриПереоткрытииСДругогоСервера, РеквизитФормыВЗначение, ПолучитьДействие, ПолучитьРеквизиты, ПолучитьОбсуждениеАсинх, ПолучитьФункциональнуюОпциюФормы, ПолучитьПараметрыФункциональныхОпцийФормы, ВводДоступен, Открыта, ЗаблокироватьДанныеФормыДляРедактирования, ОповеститьОбАктивизации, ОповеститьОВыборе, ОповеститьОЗаписиНового, Открыть, ОткрытьСправкуФормы, ОбновитьОтображениеДанных, ПереоткрытьСДругогоСервера, ОтобразитьИзменениеДанных, УстановитьДействие, УстановитьВыполнениеОбработчиковСобытия, УстановитьВыполнениеПослеОбработчиковСобытия, УстановитьПараметрыФункциональныхОпцийФормы, ПоказатьВыборИзСписка, ПоказатьВыборИзМеню, РазблокироватьДанныеФормыДляРедактирования, ЗначениеВРеквизитФормы) and 60 properties (59 in platform_facts.json plus WindowOpeningMode via type_property_additions); platform_facts.json + shipped overlays hold exactly those records and no docs-gap overlay synthesizes or withholds a member of it.",
+      "rationale": "ФормаКлиентскогоПриложения contributes its platform methods to a managed form module's implicit receiver (unioned with the form's main-attribute extension in form_self.rs). Its properties stay open per properties_stay_open (form attributes, dynamic ChangeAttributes, and configuration extensions), and standalone PlatformObject remains open in hir-ty."
+    },
+    {
+      "type": "Client application form extension for catalogs",
+      "verified_against_version": "8.3.27",
+      "verified_surface": [
+        "methods"
+      ],
+      "members": {
+        "methods": [
+          "GetObjectURL",
+          "Read",
+          "Write"
+        ],
+        "properties": [
+          "ChoiceAvailable",
+          "ChoiceMode",
+          "ChoiceParameters",
+          "UseForFoldersAndItems"
+        ]
+      },
+      "evidence_source": "The pinned 8.3.27 corpus (PROVENANCE.md) documents Расширение формы клиентского приложения для справочника / Client application form extension for catalogs with 3 methods (ПолучитьНавигационнуюСсылкуОбъекта, Прочитать, Записать) and 4 properties; platform_facts.json holds exactly those records and no docs-gap overlay synthesizes or withholds a member of it.",
+      "rationale": "Расширение формы клиентского приложения для справочника contributes its platform methods to a managed form module's implicit receiver (unioned with the form's main-attribute extension in form_self.rs). Its properties stay open per properties_stay_open (form attributes, dynamic ChangeAttributes, and configuration extensions), and standalone PlatformObject remains open in hir-ty."
+    },
+    {
+      "type": "Client application form extension for documents",
+      "verified_against_version": "8.3.27",
+      "verified_surface": [
+        "methods"
+      ],
+      "members": {
+        "methods": [
+          "GetObjectURL",
+          "Read",
+          "Write"
+        ],
+        "properties": [
+          "AutoTime",
+          "ChoiceAvailable",
+          "ChoiceMode",
+          "ChoiceParameters",
+          "RepostOnWrite",
+          "UsePostingMode"
+        ]
+      },
+      "evidence_source": "The pinned 8.3.27 corpus (PROVENANCE.md) documents Расширение формы клиентского приложения для документа / Client application form extension for documents with 3 methods (ПолучитьНавигационнуюСсылкуОбъекта, Прочитать, Записать) and 6 properties; platform_facts.json holds exactly those records and no docs-gap overlay synthesizes or withholds a member of it.",
+      "rationale": "Расширение формы клиентского приложения для документа contributes its platform methods to a managed form module's implicit receiver (unioned with the form's main-attribute extension in form_self.rs). Its properties stay open per properties_stay_open (form attributes, dynamic ChangeAttributes, and configuration extensions), and standalone PlatformObject remains open in hir-ty."
+    },
+    {
+      "type": "Client application form extension for chart of characteristics types",
+      "verified_against_version": "8.3.27",
+      "verified_surface": [
+        "methods"
+      ],
+      "members": {
+        "methods": [
+          "GetObjectURL",
+          "Read",
+          "Write"
+        ],
+        "properties": [
+          "ChoiceAvailable",
+          "ChoiceMode",
+          "ChoiceParameters",
+          "UseForFoldersAndItems"
+        ]
+      },
+      "evidence_source": "The pinned 8.3.27 corpus (PROVENANCE.md) documents Расширение формы клиентского приложения для плана видов характеристик / Client application form extension for chart of characteristics types with 3 methods (ПолучитьНавигационнуюСсылкуОбъекта, Прочитать, Записать) and 4 properties; platform_facts.json holds exactly those records and no docs-gap overlay synthesizes or withholds a member of it.",
+      "rationale": "Расширение формы клиентского приложения для плана видов характеристик contributes its platform methods to a managed form module's implicit receiver (unioned with the form's main-attribute extension in form_self.rs). Its properties stay open per properties_stay_open (form attributes, dynamic ChangeAttributes, and configuration extensions), and standalone PlatformObject remains open in hir-ty."
+    },
+    {
+      "type": "Client application form extension for business processes",
+      "verified_against_version": "8.3.27",
+      "verified_surface": [
+        "methods"
+      ],
+      "members": {
+        "methods": [
+          "GetObjectURL",
+          "Read",
+          "Write"
+        ],
+        "properties": [
+          "ChoiceAvailable",
+          "ChoiceMode",
+          "ChoiceParameters"
+        ]
+      },
+      "evidence_source": "The pinned 8.3.27 corpus (PROVENANCE.md) documents Расширение формы клиентского приложения для бизнес-процесса / Client application form extension for business processes with 3 methods (ПолучитьНавигационнуюСсылкуОбъекта, Прочитать, Записать) and 3 properties; platform_facts.json holds exactly those records and no docs-gap overlay synthesizes or withholds a member of it.",
+      "rationale": "Расширение формы клиентского приложения для бизнес-процесса contributes its platform methods to a managed form module's implicit receiver (unioned with the form's main-attribute extension in form_self.rs). Its properties stay open per properties_stay_open (form attributes, dynamic ChangeAttributes, and configuration extensions), and standalone PlatformObject remains open in hir-ty."
+    },
+    {
+      "type": "Managed form extension for tasks",
+      "verified_against_version": "8.3.27",
+      "verified_surface": [
+        "methods"
+      ],
+      "members": {
+        "methods": [
+          "GetObjectURL",
+          "Read",
+          "Write"
+        ],
+        "properties": [
+          "ChoiceAvailable",
+          "ChoiceMode",
+          "ChoiceParameters"
+        ]
+      },
+      "evidence_source": "The pinned 8.3.27 corpus (PROVENANCE.md) documents Расширение формы клиентского приложения для задачи / Managed form extension for tasks with 3 methods (ПолучитьНавигационнуюСсылкуОбъекта, Прочитать, Записать) and 3 properties; platform_facts.json holds exactly those records and no docs-gap overlay synthesizes or withholds a member of it.",
+      "rationale": "Расширение формы клиентского приложения для задачи contributes its platform methods to a managed form module's implicit receiver (unioned with the form's main-attribute extension in form_self.rs). Its properties stay open per properties_stay_open (form attributes, dynamic ChangeAttributes, and configuration extensions), and standalone PlatformObject remains open in hir-ty."
+    },
+    {
+      "type": "Client application form extension for processings",
+      "verified_against_version": "8.3.27",
+      "verified_surface": [
+        "methods"
+      ],
+      "members": {
+        "methods": [
+          "GetDataProcessorURL"
+        ],
+        "properties": []
+      },
+      "evidence_source": "The pinned 8.3.27 corpus (PROVENANCE.md) documents Расширение формы клиентского приложения для обработки / Client application form extension for processings with 1 methods (ПолучитьНавигационнуюСсылкуОбработки) and 0 properties; platform_facts.json holds exactly those records and no docs-gap overlay synthesizes or withholds a member of it.",
+      "rationale": "Расширение формы клиентского приложения для обработки contributes its platform methods to a managed form module's implicit receiver (unioned with the form's main-attribute extension in form_self.rs). Its properties stay open per properties_stay_open (form attributes, dynamic ChangeAttributes, and configuration extensions), and standalone PlatformObject remains open in hir-ty."
+    },
+    {
+      "type": "Client application form extension for reports",
+      "verified_against_version": "8.3.27",
+      "verified_surface": [
+        "methods"
+      ],
+      "members": {
+        "methods": [
+          "ComposeResult",
+          "CreateUserSettingsFormItems",
+          "GetCurrentReportSettingsURL",
+          "GetCurrentReportVariantURL",
+          "GetCurrentResultViewMode",
+          "GetReportURL",
+          "GetResultViewMode",
+          "GetToolTip",
+          "SetCurrentUserSettings",
+          "SetCurrentVariant",
+          "SetResultViewMode"
+        ],
+        "properties": [
+          "AutoShowState",
+          "CurrentUserSettingsKey",
+          "CurrentUserSettingsPresentation",
+          "CurrentVariantKey",
+          "CurrentVariantPresentation",
+          "ReportFormType",
+          "ResultViewMode",
+          "UserSettingsModified",
+          "VariantModified",
+          "ViewModeApplicationOnSetResult"
+        ]
+      },
+      "evidence_source": "The pinned 8.3.27 corpus (PROVENANCE.md) documents Расширение формы клиентского приложения для отчета / Client application form extension for reports with 11 methods (СкомпоноватьРезультат, СоздатьЭлементыФормыПользовательскихНастроек, ПолучитьНавигационнуюСсылкуТекущихНастроекОтчета, ПолучитьНавигационнуюСсылкуТекущегоВариантаОтчета, ПолучитьТекущийРежимОтображенияРезультата, ПолучитьНавигационнуюСсылкуОтчета, ПолучитьРежимОтображенияРезультата, ПолучитьПодсказку, УстановитьТекущиеПользовательскиеНастройки, УстановитьТекущийВариант, УстановитьРежимОтображенияРезультата) and 10 properties; platform_facts.json holds exactly those records and no docs-gap overlay synthesizes or withholds a member of it.",
+      "rationale": "Расширение формы клиентского приложения для отчета contributes its platform methods to a managed form module's implicit receiver (unioned with the form's main-attribute extension in form_self.rs). Its properties stay open per properties_stay_open (form attributes, dynamic ChangeAttributes, and configuration extensions), and standalone PlatformObject remains open in hir-ty."
+    },
+    {
+      "type": "Client application form extension for constants",
+      "verified_against_version": "8.3.27",
+      "verified_surface": [
+        "methods"
+      ],
+      "members": {
+        "methods": [
+          "Read",
+          "Write"
+        ],
+        "properties": []
+      },
+      "evidence_source": "The pinned 8.3.27 corpus (PROVENANCE.md) documents Расширение формы клиентского приложения для констант / Client application form extension for constants with 2 methods (Прочитать, Записать) and 0 properties; platform_facts.json holds exactly those records and no docs-gap overlay synthesizes or withholds a member of it.",
+      "rationale": "Расширение формы клиентского приложения для констант contributes its platform methods to a managed form module's implicit receiver (unioned with the form's main-attribute extension in form_self.rs). Its properties stay open per properties_stay_open (form attributes, dynamic ChangeAttributes, and configuration extensions), and standalone PlatformObject remains open in hir-ty."
+    },
+    {
+      "type": "Managed form extension for record set",
+      "verified_against_version": "8.3.27",
+      "verified_surface": [
+        "methods"
+      ],
+      "members": {
+        "methods": [
+          "Read",
+          "Write"
+        ],
+        "properties": []
+      },
+      "evidence_source": "The pinned 8.3.27 corpus (PROVENANCE.md) documents Расширение формы клиентского приложения для набора записей / Managed form extension for record set with 2 methods (Прочитать, Записать) and 0 properties; platform_facts.json holds exactly those records and no docs-gap overlay synthesizes or withholds a member of it.",
+      "rationale": "Расширение формы клиентского приложения для набора записей contributes its platform methods to a managed form module's implicit receiver (unioned with the form's main-attribute extension in form_self.rs). Its properties stay open per properties_stay_open (form attributes, dynamic ChangeAttributes, and configuration extensions), and standalone PlatformObject remains open in hir-ty."
+    },
+    {
+      "type": "Client application form extension for information register records",
+      "verified_against_version": "8.3.27",
+      "verified_surface": [
+        "methods"
+      ],
+      "members": {
+        "methods": [
+          "GetRecordURL",
+          "Read",
+          "Write"
+        ],
+        "properties": []
+      },
+      "evidence_source": "The pinned 8.3.27 corpus (PROVENANCE.md) documents Расширение формы клиентского приложения для записи регистра сведений / Client application form extension for information register records with 3 methods (ПолучитьНавигационнуюСсылкуЗаписи, Прочитать, Записать) and 0 properties; platform_facts.json holds exactly those records and no docs-gap overlay synthesizes or withholds a member of it.",
+      "rationale": "Расширение формы клиентского приложения для записи регистра сведений contributes its platform methods to a managed form module's implicit receiver (unioned with the form's main-attribute extension in form_self.rs). Its properties stay open per properties_stay_open (form attributes, dynamic ChangeAttributes, and configuration extensions), and standalone PlatformObject remains open in hir-ty."
+    },
+    {
+      "type": "Client application form extension for objects",
+      "verified_against_version": "8.3.27",
+      "verified_surface": [
+        "methods"
+      ],
+      "members": {
+        "methods": [
+          "GetObjectURL",
+          "Read",
+          "Write"
+        ],
+        "properties": [
+          "ChoiceAvailable",
+          "ChoiceMode",
+          "ChoiceParameters"
+        ]
+      },
+      "evidence_source": "The pinned 8.3.27 corpus (PROVENANCE.md) documents Расширение формы клиентского приложения для объектов / Client application form extension for objects with 3 methods (ПолучитьНавигационнуюСсылкуОбъекта, Прочитать, Записать) and 3 properties; platform_facts.json holds exactly those records and no docs-gap overlay synthesizes or withholds a member of it.",
+      "rationale": "Расширение формы клиентского приложения для объектов contributes its platform methods to a managed form module's implicit receiver (unioned with the form's main-attribute extension in form_self.rs). Its properties stay open per properties_stay_open (form attributes, dynamic ChangeAttributes, and configuration extensions), and standalone PlatformObject remains open in hir-ty."
+    },
+    {
+      "type": "Client application form extension for dynamic lists",
+      "verified_against_version": "8.3.27",
+      "verified_surface": [
+        "methods"
+      ],
+      "members": {
+        "methods": [
+          "GetCurrentListSettingsURL",
+          "GetListURL"
+        ],
+        "properties": []
+      },
+      "evidence_source": "The pinned 8.3.27 corpus (PROVENANCE.md) documents Расширение формы клиентского приложения для динамического списка / Client application form extension for dynamic lists with 2 methods (ПолучитьНавигационнуюСсылкуТекущихНастроекСписка, ПолучитьНавигационнуюСсылкуСписка) and 0 properties; platform_facts.json holds exactly those records and no docs-gap overlay synthesizes or withholds a member of it.",
+      "rationale": "Расширение формы клиентского приложения для динамического списка contributes its platform methods to a managed form module's implicit receiver (unioned with the form's main-attribute extension in form_self.rs). Its properties stay open per properties_stay_open (form attributes, dynamic ChangeAttributes, and configuration extensions), and standalone PlatformObject remains open in hir-ty."
+    },
+    {
+      "type": "Client application form extension for settings composer",
+      "verified_against_version": "8.3.27",
+      "verified_surface": [
+        "methods"
+      ],
+      "members": {
+        "methods": [
+          "CreateUserSettingsFormItems"
+        ],
+        "properties": [
+          "SettingsModified",
+          "UserSettingsModified"
+        ]
+      },
+      "evidence_source": "The pinned 8.3.27 corpus (PROVENANCE.md) documents Расширение формы клиентского приложения для компоновщика настроек / Client application form extension for settings composer with 1 methods (СоздатьЭлементыФормыПользовательскихНастроек) and 2 properties; platform_facts.json holds exactly those records and no docs-gap overlay synthesizes or withholds a member of it.",
+      "rationale": "Расширение формы клиентского приложения для компоновщика настроек contributes its platform methods to a managed form module's implicit receiver (unioned with the form's main-attribute extension in form_self.rs). Its properties stay open per properties_stay_open (form attributes, dynamic ChangeAttributes, and configuration extensions), and standalone PlatformObject remains open in hir-ty."
     }
   ],
   "parameter_passing_attestations": [

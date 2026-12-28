@@ -270,6 +270,10 @@ pub struct Form {
     /// The dialog carries `<BaseForm>`: a form borrowed by an extension, whose
     /// bindings also name the base form's handlers, which live in the base module.
     pub has_base_form: bool,
+    /// `true` once [`Self::apply_extension_overlay`] merged the base form's dialog
+    /// attributes beneath this overlay. `has_base_form && !base_form_merged` marks
+    /// a borrowed form whose base dialog was not merged.
+    pub base_form_merged: bool,
     /// An ORDINARY form whose dialog was read from its `Ext/Form/Form.json` sidecar.
     /// Elements and attributes come from the sidecar; version 1 without
     /// `form.handlers` still uses default names for the form's own events.
@@ -299,6 +303,7 @@ impl Form {
             command_handlers: Vec::new(),
             attributes: Vec::new(),
             has_base_form: false,
+            base_form_merged: false,
             ordinary_dialog_known: false,
             ordinary_bindings_known: false,
             ordinary_main_attribute_known: false,
@@ -322,6 +327,7 @@ impl Form {
             command_handlers: Vec::new(),
             attributes: Vec::new(),
             has_base_form: false,
+            base_form_merged: false,
             ordinary_dialog_known: false,
             ordinary_bindings_known: false,
             ordinary_main_attribute_known: false,
@@ -347,6 +353,7 @@ impl Form {
             command_handlers,
             attributes: Vec::new(),
             has_base_form: false,
+            base_form_merged: false,
             ordinary_dialog_known: false,
             ordinary_bindings_known: false,
             ordinary_main_attribute_known: false,
@@ -410,6 +417,10 @@ impl Form {
 
     pub fn has_base_form(&self) -> bool {
         self.has_base_form
+    }
+
+    pub fn base_form_merged(&self) -> bool {
+        self.base_form_merged
     }
 
     pub fn ordinary_dialog_known(&self) -> bool {
@@ -525,6 +536,7 @@ impl Form {
             }
         }
         self.attributes = attributes;
+        self.base_form_merged = true;
         self.ordinary_main_attribute_known =
             inherited.ordinary_main_attribute_known && overlay.ordinary_main_attribute_known;
     }
@@ -813,6 +825,7 @@ mod tests {
 
         let mut expected = overlay.clone();
         expected.attributes = base.attributes.iter().chain(&overlay.attributes).cloned().collect();
+        expected.base_form_merged = true;
         assert_eq!(merged, expected);
         assert!(merged.find_element("БазовоеПоле").is_none());
         assert!(!merged.is_handler("БазовыйПриОткрытии"));
