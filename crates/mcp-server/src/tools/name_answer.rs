@@ -10,6 +10,24 @@ use serde_json::{json, Map, Value};
 
 use crate::tools::location as loc;
 
+/// Availability of the call graph when enriching a resolved `symbol_info` card.
+#[derive(Clone, Copy)]
+pub(crate) enum GraphUsagesSource<'a> {
+    Ready(&'a crate::graph_query::GraphDb),
+    Busy,
+    Indexing,
+}
+
+impl<'a> From<crate::graph::OptionalGraphSnapshot<'a>> for GraphUsagesSource<'a> {
+    fn from(snapshot: crate::graph::OptionalGraphSnapshot<'a>) -> Self {
+        match snapshot {
+            crate::graph::OptionalGraphSnapshot::Ready(s) => Self::Ready(&s.graph),
+            crate::graph::OptionalGraphSnapshot::Busy { .. } => Self::Busy,
+            crate::graph::OptionalGraphSnapshot::Absent => Self::Indexing,
+        }
+    }
+}
+
 /// A rendered lookup: what a tool puts in its body, and how complete it is.
 pub(crate) struct NameAnswer {
     pub candidates: Vec<Value>,
@@ -37,13 +55,22 @@ impl NameAnswer {
             .map(|r| json!({ "provider": r.provider.as_str(), "state": r.state.as_str() }))
             .collect::<Vec<_>>();
 
+        let incomplete = found.incomplete_providers();
+        let (busy, building): (Vec<_>, Vec<_>) =
+            incomplete.into_iter().partition(|r| r.state == ide::ProviderState::Busy);
+
         let completeness = loc::Completeness::complete()
             .when(
                 found.truncated,
                 loc::ReasonCode::ResultCap,
                 "candidate list capped; raise the limit or refine the query",
             )
-            .when(found.is_partial(), loc::ReasonCode::IndexBuilding, incomplete_detail(found));
+            .when(
+                !building.is_empty(),
+                loc::ReasonCode::IndexBuilding,
+                incomplete_detail(&building),
+            )
+            .when(!busy.is_empty(), loc::ReasonCode::GraphBusy, busy_detail(&busy));
 
         Self {
             candidates,
@@ -80,13 +107,20 @@ impl NameAnswer {
 /// Which indexes were missing, by name. The reason code says an index was
 /// building; only this says which, and guessing from an empty candidate list is
 /// what the field exists to replace.
-fn incomplete_detail(found: &ide::NameLookupResult) -> String {
-    let named: Vec<String> = found
-        .incomplete_providers()
+fn incomplete_detail(providers: &[ide::ProviderReport]) -> String {
+    let named: Vec<String> = providers
         .iter()
         .map(|r| format!("{}: {}", r.provider.as_str(), r.state.as_str()))
         .collect();
     format!("some name sources could not be consulted ({})", named.join(", "))
+}
+
+fn busy_detail(providers: &[ide::ProviderReport]) -> String {
+    let named: Vec<String> = providers
+        .iter()
+        .map(|r| format!("{}: {}", r.provider.as_str(), r.state.as_str()))
+        .collect();
+    format!("some name sources were busy ({}); retry shortly", named.join(", "))
 }
 
 /// One candidate, with every address that works and no address that does not.
