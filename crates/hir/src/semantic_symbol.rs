@@ -1,3 +1,5 @@
+mod field_fast_path;
+
 use std::cell::{OnceCell, RefCell};
 use std::sync::Arc;
 
@@ -153,8 +155,18 @@ pub struct FileSymbolCtx<'db, DB: HirDatabase + base_db::RootQueryDb> {
     /// resolving it per path token is quadratic in the body size; the paired
     /// index replaces `containing_vertex`'s per-lookup CFG scan.
     narrow_cache: RefCell<FxHashMap<DefWithBodyId, NarrowEntry>>,
-    shadowed_field_bases:
-        RefCell<FxHashMap<Option<MethodKey>, rustc_hash::FxHashSet<hir_def::ExprId>>>,
+    module_item_scopes: OnceCell<hir_def::ModuleItemScopes>,
+    shadowed_field_bases: RefCell<ShadowedFieldBasesCache>,
+}
+
+type ShadowedFieldBasesCache =
+    FxHashMap<(Option<MethodKey>, bool), rustc_hash::FxHashSet<hir_def::ExprId>>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FieldRootShadow {
+    LiveUnshadowed,
+    ShadowedOrDead,
+    NoExpr,
 }
 
 type NarrowEntry = Option<(Arc<NarrowSolution>, Arc<NarrowExprIndex>)>;
@@ -193,6 +205,7 @@ impl<'db, DB: HirDatabase + base_db::RootQueryDb> FileSymbolCtx<'db, DB> {
             module_vars: RefCell::new(FxHashMap::default()),
             global_exports: OnceCell::new(),
             narrow_cache: RefCell::new(FxHashMap::default()),
+            module_item_scopes: OnceCell::new(),
             shadowed_field_bases: RefCell::new(FxHashMap::default()),
         }
     }
@@ -255,11 +268,28 @@ impl<'db, DB: HirDatabase + base_db::RootQueryDb> FileSymbolCtx<'db, DB> {
         token: &syntax::SyntaxToken,
         is_call: bool,
     ) -> Option<SemanticSymbol> {
+        if is_call {
+            if let Some(definition) =
+                self.try_resolve_unshadowed_common_module_call(receiver, token)
+            {
+                return Some(symbol_from_definition(self.db(), definition, None));
+            }
+        }
+        let receiver_id = self.type_of_expr(receiver);
+        let receiver_known = !matches!(self.db().lookup_type(receiver_id), TypeKind::Unknown);
         let method = || {
-            self.resolve_method_call_to_definition(token)
+            receiver_known
+                .then(|| self.resolve_method_call_with_receiver_ty(token, receiver_id))
+                .flatten()
                 .map(|definition| symbol_from_definition(self.db(), definition, None))
         };
-        let property = || self.symbol_for_typed_property(receiver, token);
+        let property = || {
+            receiver_known
+                .then(|| {
+                    self.symbol_for_typed_property_with_receiver_ty(receiver, token, receiver_id)
+                })
+                .flatten()
+        };
 
         if is_call {
             method().or_else(property).or_else(|| {
@@ -274,16 +304,12 @@ impl<'db, DB: HirDatabase + base_db::RootQueryDb> FileSymbolCtx<'db, DB> {
         }
     }
 
-    fn symbol_for_typed_property(
+    fn symbol_for_typed_property_with_receiver_ty(
         &self,
         receiver: &syntax::SyntaxNode,
         token: &syntax::SyntaxToken,
+        receiver_id: TypeId,
     ) -> Option<SemanticSymbol> {
-        let receiver_id = self.type_of_expr(receiver);
-        if matches!(self.db().lookup_type(receiver_id), TypeKind::Unknown) {
-            return None;
-        }
-
         let obj_resolver = hir_ty::DbObjectResolver::new(self.db(), self.file_id);
         let name = Name::new(token.text());
         let field = hir_ty::lookup_field(self.db(), &obj_resolver, receiver_id, &name)?;
@@ -337,8 +363,22 @@ impl<'db, DB: HirDatabase + base_db::RootQueryDb> FileSymbolCtx<'db, DB> {
         }
 
         let receiver_node = crate::field_name_receiver(token)?;
+        if let Some(def) = self.try_resolve_unshadowed_common_module_call(&receiver_node, token) {
+            return Some(def);
+        }
         let receiver_id = self.type_of_expr(&receiver_node);
         if matches!(self.db().lookup_type(receiver_id), TypeKind::Unknown) {
+            return None;
+        }
+        self.resolve_method_call_with_receiver_ty(token, receiver_id)
+    }
+
+    fn resolve_method_call_with_receiver_ty(
+        &self,
+        token: &syntax::SyntaxToken,
+        receiver_id: TypeId,
+    ) -> Option<Definition> {
+        if !token.kind().is_name_token() {
             return None;
         }
 
@@ -494,28 +534,6 @@ impl<'db, DB: HirDatabase + base_db::RootQueryDb> FileSymbolCtx<'db, DB> {
         self.resolve_local_to_definition(token).is_some()
             || self.module_method(&name).is_some()
             || self.module_variable(&name).is_some()
-    }
-
-    fn is_field_expr_root_shadowed(&self, token: &syntax::SyntaxToken) -> bool {
-        let Some(root) = field_expr_root_name_token(token) else { return false };
-        let owner = self.enclosing_method(&root).map(|(_, lid)| lid);
-        let bodies = self.db().module_bodies_ref(self.module_id);
-        let expr_id = match owner {
-            Some(lid) => bodies.source_map(lid).and_then(|sm| sm.expr_at_range(root.text_range())),
-            None => bodies
-                .module_code_result()
-                .and_then(|r| r.source_map().expr_at_range(root.text_range())),
-        };
-        let Some(expr_id) = expr_id else { return false };
-        let mut cache = self.shadowed_field_bases.borrow_mut();
-        cache
-            .entry(owner)
-            .or_insert_with(|| {
-                let meta = self.db().module_metadata(self.module_id);
-                let tree = self.db().item_tree(self.file_id);
-                hir_def::shadowed_field_bases(bodies, &tree, owner, Some(meta.as_ref()))
-            })
-            .contains(&expr_id)
     }
 
     fn global_export_definition(&self, token: &syntax::SyntaxToken) -> Option<Definition> {
@@ -961,34 +979,6 @@ fn definition_source_range(
     method_id: MethodId,
 ) -> Option<TextRange> {
     Definition::Method(method_id).source_range(db)
-}
-
-fn field_expr_root_name_token(token: &syntax::SyntaxToken) -> Option<syntax::SyntaxToken> {
-    for ancestor in token.parent()?.ancestors() {
-        if let Some(field_expr) = syntax::ast::FieldExpr::cast(ancestor.clone()) {
-            let mut cur = field_expr.syntax().children().next()?;
-            while cur.kind() == SyntaxKind::FIELD_EXPR {
-                cur = cur.children().next()?;
-            }
-            return matches!(cur.kind(), SyntaxKind::IDENT | SyntaxKind::EXPR)
-                .then(|| {
-                    cur.children_with_tokens()
-                        .filter_map(|it| it.into_token())
-                        .find(|it| it.kind().is_name_token())
-                })
-                .flatten();
-        }
-        if matches!(
-            ancestor.kind(),
-            SyntaxKind::STMT_LIST
-                | SyntaxKind::SOURCE_FILE
-                | SyntaxKind::PROCEDURE_DEF
-                | SyntaxKind::FUNCTION_DEF
-        ) {
-            break;
-        }
-    }
-    None
 }
 
 #[cfg(test)]

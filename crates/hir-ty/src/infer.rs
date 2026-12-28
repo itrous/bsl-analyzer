@@ -2612,7 +2612,7 @@ pub(crate) fn active_local_bindings_for_preproc(
 /// Possible execution environments of `owner` in `file_id`, along with the environments
 /// compatible with `Сервер = true` and `Сервер = false` respectively (constrained by any
 /// module-level `#Если` enclosing `owner`).
-pub(crate) fn owner_possible_env_modes(
+pub fn owner_possible_env_modes(
     db: &dyn HirDatabase,
     file_id: FileId,
     owner: DefWithBodyId,
@@ -11504,7 +11504,7 @@ pub(crate) fn assignment_target_base(body: &Body, target: ExprId) -> Option<(Exp
 }
 
 /// Spellings that denote the module's own object or form, both languages.
-fn is_self_name(name_lower: &str) -> bool {
+pub fn is_self_name(name_lower: &str) -> bool {
     matches!(name_lower, "этотобъект" | "thisobject" | "этаформа" | "thisform")
 }
 

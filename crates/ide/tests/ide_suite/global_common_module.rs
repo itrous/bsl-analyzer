@@ -259,3 +259,79 @@ fn shadowed_type_function_is_not_a_type_name_wrapper() {
         "a global export named Тип shadows the platform function, so the literal says nothing"
     );
 }
+
+#[test]
+fn dead_client_branch_in_server_module_does_not_resolve_private_self_qualified_call() {
+    let mut db = build_db("");
+    let id = FileId::from_raw(NONGLOBAL_ID);
+    let src = "\
+Процедура Внутренний()
+КонецПроцедуры
+
+Процедура Тест()
+    #Если ТонкийКлиент Тогда
+        ПервыйОбщийМодуль.Внутренний();
+    #КонецЕсли
+КонецПроцедуры
+";
+    db.set_file_text(id, src);
+    let pos = src.rfind("Внутренний").unwrap() as u32;
+    assert!(
+        hir::Semantics::new(&db).symbol_at(id, pos.into()).is_none(),
+        "private self-qualified call inside a dead client branch must not resolve"
+    );
+}
+
+#[test]
+fn dead_non_client_and_mobile_server_branches_in_client_module_do_not_resolve_private_self_call() {
+    let live_src = "\
+Процедура Внутренний()
+КонецПроцедуры
+
+Процедура Тест()
+    КлиентскийОбщийМодуль.Внутренний();
+КонецПроцедуры
+";
+    let mut db = build_db(live_src);
+    let id = FileId::from_raw(CALLER_ID);
+    let pos = live_src.rfind("Внутренний").unwrap() as u32;
+    assert!(
+        hir::Semantics::new(&db).symbol_at(id, pos.into()).is_some(),
+        "positive control: live private self-qualified call resolves"
+    );
+
+    let dead_not_client = "\
+Процедура Внутренний()
+КонецПроцедуры
+
+Процедура Тест()
+    #Если НЕ Клиент Тогда
+        КлиентскийОбщийМодуль.Внутренний();
+    #КонецЕсли
+КонецПроцедуры
+";
+    db.set_file_text(id, dead_not_client);
+    let pos = dead_not_client.rfind("Внутренний").unwrap() as u32;
+    assert!(
+        hir::Semantics::new(&db).symbol_at(id, pos.into()).is_none(),
+        "private self-qualified call under #Если НЕ Клиент in a client common module must not resolve"
+    );
+
+    let dead_mobile_server = "\
+Процедура Внутренний()
+КонецПроцедуры
+
+&НаКлиенте
+Процедура Тест()
+    #Если МобильноеПриложениеСервер Тогда
+        КлиентскийОбщийМодуль.Внутренний();
+    #КонецЕсли
+КонецПроцедуры
+";
+    db.set_file_text(id, dead_mobile_server);
+    let pos = dead_mobile_server.rfind("Внутренний").unwrap() as u32;
+    assert!(
+        hir::Semantics::new(&db).symbol_at(id, pos.into()).is_none(),
+        "private self-qualified call under #Если МобильноеПриложениеСервер in a client method must not resolve"
+    );
+}
