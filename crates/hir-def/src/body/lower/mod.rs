@@ -1,6 +1,7 @@
 mod control_flow;
 mod diagnostics;
 mod expr;
+mod labels;
 
 pub use expr::parse_placeholder as parse_str_template_placeholder;
 
@@ -549,7 +550,7 @@ pub fn lower_method_with_externals(
     // The text of a `&ИзменениеИКонтроль` method is the base configuration's: the platform
     // compares it with the original, so a label left there is not the extension's to remove.
     if !is_change_and_validate_method(method_node) {
-        stmt::emit_labels_without_goto(&mut ctx, method_node);
+        labels::emit_labels_without_goto(&mut ctx, method_node);
     }
 
     ctx.emit_one_statement_per_line_diagnostics();
@@ -709,7 +710,7 @@ pub fn lower_module_code(root: &SyntaxNode, line_index: Option<Arc<LineIndex>>) 
     ctx.body.body_stmts = stmts.into_boxed_slice();
     mark_torn_expressions(&mut ctx, root);
     finalize_await_exprs(&mut ctx);
-    stmt::emit_labels_without_goto(&mut ctx, root);
+    labels::emit_labels_without_goto(&mut ctx, root);
 
     ctx.emit_one_statement_per_line_diagnostics();
 
