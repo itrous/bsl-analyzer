@@ -4018,7 +4018,11 @@ impl<'db> InferenceContext<'db> {
             return None;
         };
         let type_param = self.db.type_descriptor();
-        let position = signature.params.iter().position(|param| param.ty == type_param)?;
+        let admits_type_param = |ty: TypeId| {
+            ty == type_param
+                || matches!(self.db.lookup_type(ty), TypeKind::Union(arms) if arms.contains(&type_param))
+        };
+        let position = signature.params.iter().position(|param| admits_type_param(param.ty))?;
         let named = self.literal_type_argument(body, *args.get(position)?)?;
         members
             .iter()

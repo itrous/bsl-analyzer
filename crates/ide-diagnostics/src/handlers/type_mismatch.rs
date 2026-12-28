@@ -232,7 +232,7 @@ mod tests {
                   message: Несоответствие типов: ожидалось 'ОписаниеТипов', получено 'Строка'
                   severity: Major
                 TypeMismatch @ 6:46..6:50
-                  message: Несоответствие типов: ожидалось 'КвалификаторыСтроки', получено 'Строка'
+                  message: Несоответствие типов: ожидалось 'КвалификаторыДаты | КвалификаторыДвоичныхДанных | КвалификаторыСтроки | … и ещё 1', получено 'Строка'
                   severity: Major"#]],
         );
     }
@@ -269,8 +269,119 @@ mod tests {
             DiagnosticCode::PossiblyUndefinedValue,
             expect![[r#"
                 PossiblyUndefinedValue @ 19:42..19:76
-                  message: Значение может быть 'Неопределено': ожидалось 'КвалификаторыДаты', получено 'КвалификаторыДаты | Неопределено'
+                  message: Значение может быть 'Неопределено': ожидалось 'КвалификаторыДаты | КвалификаторыДвоичныхДанных | КвалификаторыСтроки | КвалификаторыЧисла', получено 'КвалификаторыДаты | Неопределено'
                   severity: Hint"#]],
+        );
+    }
+
+    #[test]
+    fn type_description_accepts_qualifiers_in_any_order_and_rejects_unrelated_types() {
+        if !built_in_facts_are_served() {
+            return;
+        }
+        let ok = r#"
+Процедура Тест()
+    О1 = Новый ОписаниеТипов("Строка", Новый КвалификаторыСтроки(80));
+    О2 = Новый ОписаниеТипов("Дата", Новый КвалификаторыДаты(ЧастиДаты.Дата));
+    О3 = Новый ОписаниеТипов("Строка,Число", Новый КвалификаторыСтроки(80), Новый КвалификаторыЧисла(10, 2));
+    О4 = Новый ОписаниеТипов("ДвоичныеДанные", Новый КвалификаторыДвоичныхДанных(16));
+    О5 = New TypeDescription("String", New StringQualifiers(80));
+    О6 = Новый ОписаниеТипов(О1, , , Новый КвалификаторыДаты(ЧастиДаты.Дата));
+КонецПроцедуры
+"#;
+        check_diagnostics_snapshot_for(ok, DiagnosticCode::TypeMismatch, expect![[""]]);
+
+        let bad = r#"
+Процедура Тест()
+    О1 = Новый ОписаниеТипов("Строка", Новый Структура);
+КонецПроцедуры
+"#;
+        check_diagnostics_snapshot_for(
+            bad,
+            DiagnosticCode::TypeMismatch,
+            expect![[r#"
+                TypeMismatch @ 3:40..3:55
+                  message: Несоответствие типов: ожидалось 'КвалификаторыДаты | КвалификаторыДвоичныхДанных | КвалификаторыСтроки | … и ещё 1', получено 'Структура'
+                  severity: Major"#]],
+        );
+    }
+
+    #[test]
+    fn formatted_document_add_accepts_item_type_enum_and_rejects_unrelated_type() {
+        if !built_in_facts_are_served() {
+            return;
+        }
+        let ok = r#"
+// Параметры:
+//   Значение - ТекстФорматированногоДокумента - текст.
+Процедура ПринятьТекст(Значение) Экспорт
+КонецПроцедуры
+
+Процедура Тест()
+    Док = Новый ФорматированныйДокумент;
+    Док.Добавить("Текст", ТипЭлементаФорматированногоДокумента.Текст);
+    ПринятьТекст(Док.Добавить("Текст", Тип("ТекстФорматированногоДокумента")));
+КонецПроцедуры
+"#;
+        check_diagnostics_snapshot_for(ok, DiagnosticCode::TypeMismatch, expect![[""]]);
+        check_diagnostics_snapshot_for(ok, DiagnosticCode::TypeMismatchByDocComment, expect![[""]]);
+
+        let bad = r#"
+Процедура Тест()
+    Док = Новый ФорматированныйДокумент;
+    Док.Добавить("Текст", 123);
+КонецПроцедуры
+"#;
+        check_diagnostics_snapshot_for(
+            bad,
+            DiagnosticCode::TypeMismatch,
+            expect![[r#"
+                TypeMismatch @ 4:27..4:30
+                  message: Несоответствие типов: ожидалось 'ТипЭлементаФорматированногоДокумента | Тип', получено 'Число'
+                  severity: Major"#]],
+        );
+    }
+
+    #[test]
+    fn formatted_string_accepts_explicit_undefined_for_font_and_text_color() {
+        if !built_in_facts_are_served() {
+            return;
+        }
+        let ok = r#"
+Функция ПроверитьШрифт() Экспорт
+    Значок = БиблиотекаКартинок.ФорматированнаяСтрока;
+    ШрифтТекста = Неопределено;
+    Возврат Новый ФорматированнаяСтрока(Значок, ШрифтТекста, WebЦвета.Красный);
+КонецФункции
+
+Функция ПроверитьЦвет() Экспорт
+    ЦветТекста = Неопределено;
+    Возврат Новый ФорматированнаяСтрока("Текст", , ЦветТекста, WebЦвета.Белый);
+КонецФункции
+
+Функция ПроверитьАнгл() Экспорт
+    Возврат New FormattedString("Text", Undefined, Undefined, WebColors.White);
+КонецФункции
+"#;
+        check_diagnostics_snapshot_for(ok, DiagnosticCode::TypeMismatch, expect![[""]]);
+        check_diagnostics_snapshot_for(ok, DiagnosticCode::PossiblyUndefinedValue, expect![[""]]);
+
+        let bad = r#"
+Процедура Тест()
+    С1 = Новый ФорматированнаяСтрока("Текст", 123, WebЦвета.Красный);
+    С2 = Новый ФорматированнаяСтрока("Текст", , 123, WebЦвета.Белый);
+КонецПроцедуры
+"#;
+        check_diagnostics_snapshot_for(
+            bad,
+            DiagnosticCode::TypeMismatch,
+            expect![[r#"
+                TypeMismatch @ 3:47..3:50
+                  message: Несоответствие типов: ожидалось 'Шрифт | Неопределено', получено 'Число'
+                  severity: Major
+                TypeMismatch @ 4:49..4:52
+                  message: Несоответствие типов: ожидалось 'Цвет | Неопределено', получено 'Число'
+                  severity: Major"#]],
         );
     }
 

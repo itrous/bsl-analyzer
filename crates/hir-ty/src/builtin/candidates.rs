@@ -1,4 +1,5 @@
 use bsl_platform::PlatformConstructor;
+use bsl_types::builders::Builders;
 use bsl_types::intern::TypeKernelDb;
 use hir_def::execution_env::EnvFlags;
 use rustc_hash::FxHashMap;
@@ -29,11 +30,67 @@ pub(crate) fn constructor_candidates(
         constructors
             .iter()
             .map(|constructor| {
-                descriptor_from_params(&constructor.parameters, ReturnTypeSpec::Unknown)
-                    .to_constructor_call_signature(db, constructor, environment)
+                let mut signature =
+                    descriptor_from_params(&constructor.parameters, ReturnTypeSpec::Unknown)
+                        .to_constructor_call_signature(db, constructor, environment);
+                widen_constructor_params(db, constructor, &mut signature);
+                signature
             })
             .collect::<Vec<_>>(),
     )
+}
+
+/// Platform runtime acceptances for constructors that the help documents more narrowly:
+/// - `ОписаниеТипов` accepts qualifier objects (`КвалификаторыЧисла`, `КвалификаторыСтроки`,
+///   `КвалификаторыДаты`, `КвалификаторыДвоичныхДанных`) in any order (verified on 8.3.24/8.3.27).
+/// - `ФорматированнаяСтрока` accepts explicit `Неопределено` for `Шрифт` and `ЦветТекста`
+///   just as omitting those optional parameters (verified on 8.3.27.1859).
+fn widen_constructor_params(
+    db: &dyn TypeKernelDb,
+    constructor: &PlatformConstructor,
+    signature: &mut CallSignature,
+) {
+    let lower = |raw: &str| crate::lower::type_string::lower_param_type_string_typeid(db, raw);
+    let unknown = db.unknown();
+    let type_lc = constructor.type_name.fold_lower();
+    if matches!(type_lc.as_str(), "typedescription" | "описаниетипов") {
+        let qualifiers: Vec<_> = [
+            lower("КвалификаторыЧисла"),
+            lower("КвалификаторыСтроки"),
+            lower("КвалификаторыДаты"),
+            lower("КвалификаторыДвоичныхДанных"),
+        ]
+        .into_iter()
+        .filter(|&q| q != unknown)
+        .collect();
+        if qualifiers.len() >= 2 {
+            let any_qualifier = db.union(qualifiers.clone());
+            for param in &mut signature.params {
+                if qualifiers.contains(&param.ty) {
+                    param.ty = any_qualifier;
+                }
+            }
+        }
+    } else if matches!(type_lc.as_str(), "formattedstring" | "форматированнаястрока")
+    {
+        let font = lower("Шрифт");
+        let color = lower("Цвет");
+        let undefined = db.undefined();
+        if font != unknown {
+            if let Some(param) = signature.params.get_mut(1) {
+                if param.ty == font {
+                    param.ty = db.union(vec![font, undefined]);
+                }
+            }
+        }
+        if color != unknown {
+            if let Some(param) = signature.params.get_mut(2) {
+                if param.ty == color {
+                    param.ty = db.union(vec![color, undefined]);
+                }
+            }
+        }
+    }
 }
 
 impl BuiltinSignature {
