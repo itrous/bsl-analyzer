@@ -7519,8 +7519,7 @@ fn ba010_effective_module_variables_resolve_for_object_and_manager_facets() {
     use bsl_types::testing::RootConfigCtx;
     use hir::{Builders, HirDatabase, InferenceDiagnostic, MetadataKind, Name};
     use hir_ty::{
-        enumerate_fields, lookup_field, lookup_manager_field, module_implicit_fields,
-        DbObjectResolver, FieldOrigin,
+        enumerate_fields, lookup_field, lookup_manager_field, DbObjectResolver, FieldOrigin,
     };
 
     const BASE_OBJECT: &str = "Перем БазоваяОбъекта Экспорт; Перем ПриватнаяБазоваяОбъекта;";
@@ -7664,12 +7663,6 @@ fn ba010_effective_module_variables_resolve_for_object_and_manager_facets() {
     let object_ref =
         db.metadata_ref(MetadataKind::CatalogRef, "Товары".to_string(), &RootConfigCtx);
     assert!(listed(FileId(2), object_ref).is_empty(), "a reference has no module variables");
-    assert!(
-        module_implicit_fields(&db, FileId(2))
-            .iter()
-            .all(|field| field.origin != FieldOrigin::ModuleVariable),
-        "a module's own variables are not its owner's attributes"
-    );
 
     let unresolved: Vec<_> = db
         .infer(FileId(2))

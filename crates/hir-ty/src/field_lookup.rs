@@ -231,11 +231,15 @@ fn lookup_field_raw(
             let found = lookup_field_on_metadata_ref(db, resolver, effective_ty, field_name);
             // Form data proxies its object but is a platform object of its own too:
             // `Запись.ИсходныйКлючЗаписи` belongs to ДанныеФормыСтруктура, not to the
-            // register record behind it.
-            if found.is_none() && projected_ty != receiver {
-                return lookup_field_via_platform_property(db, receiver, field_name);
+            // register record behind it. The object's module does not run behind form
+            // data, so its exported variables are not among the members.
+            if projected_ty != receiver {
+                return found
+                    .or_else(|| lookup_field_via_platform_property(db, receiver, field_name));
             }
-            return found;
+            return found.or_else(|| {
+                crate::member_enum::module_variable_field(db, resolver, effective_ty, field_name)
+            });
         }
         _ => {}
     }
@@ -555,14 +559,10 @@ fn lookup_field_on_metadata_ref(
     field_name: &Name,
 ) -> Option<FieldInfo> {
     let needle = field_name.as_str();
-    let metadata_field = enumerate_fields_inner(db, resolver, effective_ty).into_iter().find(|f| {
+    enumerate_fields_inner(db, resolver, effective_ty).into_iter().find(|f| {
         stdx::case::eq_ignore_case(f.name.as_str(), needle)
             || f.name_en.as_ref().is_some_and(|en| stdx::case::eq_ignore_case(en.as_str(), needle))
-    });
-    if metadata_field.is_some() {
-        return metadata_field;
-    }
-    crate::member_enum::module_variable_field(db, resolver, effective_ty, field_name)
+    })
 }
 
 fn lookup_field_in_query_projection(

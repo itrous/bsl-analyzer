@@ -1104,6 +1104,40 @@ mod tests {
         assert_eq!(attr.ty, db.string(None, false));
     }
 
+    /// An exported variable is a member of the object, but neither a bare name of its owner's
+    /// attributes nor a member of the form data that mirrors the object.
+    #[test]
+    fn an_exported_module_variable_belongs_to_the_object_alone() {
+        let config_path = designer_fixture_path();
+        let module_path = config_path.join("DataProcessors/ТестоваяОбработка/Ext/ObjectModule.bsl");
+        let (mut db, file_id) = db_at_with_configuration(module_path, config_path);
+        db.set_file_text(file_id, "Перем Флаг Экспорт;");
+        let attribute = Name::new("АдресСайта");
+        let variable = Name::new("Флаг");
+        let owner = "ТестоваяОбработка";
+
+        let form_data = db.mk_form_data(
+            FormDataFacet::Structure,
+            Some(MdoRefFacet::new(MdoType::DataProcessor, owner.to_string())),
+        );
+        for (receiver, has_variable) in [
+            (metadata_ref(&db, MetadataKind::DataProcessorObject, owner), true),
+            (form_data, false),
+        ] {
+            let receiver = t(&db, file_id, receiver);
+            let fields = receiver.fields();
+            for (name, expected) in [(&attribute, true), (&variable, has_variable)] {
+                let listed = fields.iter().any(|field| field.name.eq_ignore_case(name));
+                assert_eq!(listed, expected, "{name} listed on {:?}", receiver.kind());
+                assert_eq!(receiver.has_field(name), expected, "{name} on {:?}", receiver.kind());
+            }
+        }
+
+        let implicit = module_implicit_fields(&db, file_id);
+        assert!(implicit.iter().any(|field| field.name == attribute));
+        assert!(implicit.iter().all(|field| field.name != variable));
+    }
+
     #[test]
     fn module_implicit_fields_record_set_module_yields_dimensions_and_resources() {
         let fixture = TempFixture::information_register_with_resource();
