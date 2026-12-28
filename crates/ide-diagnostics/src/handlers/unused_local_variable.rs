@@ -4,7 +4,7 @@ use stdx::case::fold_lower_per_char;
 
 use crate::define_metadata;
 use crate::metadata::*;
-use crate::utils::regex_cache::cached_regex;
+use crate::utils::regex_cache::cached_full_match_ci;
 use crate::{Diagnostic, DiagnosticCode, DiagnosticsContext};
 use hir::{BindingId, IdConversion};
 use ide_db::TextRange;
@@ -453,7 +453,8 @@ fn check_module_var_declarations(
 fn is_excluded_name(name: &str, ctx: &DiagnosticsContext) -> bool {
     ctx.config
         .get_pattern(DiagnosticCode::UnusedLocalVariable, "excludeNames")
-        .and_then(|pattern| cached_regex(&format!("(?i)^(?:{pattern})$")))
+        .filter(|pattern| !pattern.is_empty())
+        .and_then(cached_full_match_ci)
         .is_some_and(|pattern| pattern.is_match(name))
 }
 
@@ -1235,6 +1236,16 @@ mod tests {
         assert_eq!(reported_with_exclusion(code, Some("tmp")), ["TmpValue", "Знач_Tmp"]);
         assert_eq!(reported_with_exclusion(code, Some("tmp|tmpvalue")), ["Знач_Tmp"]);
         assert!(reported_with_exclusion(code, Some(".*tmp.*")).is_empty());
+    }
+
+    #[test]
+    fn verbose_pattern_with_trailing_comment_is_accepted_and_applied() {
+        let pattern = "(?x)tmp # temporary";
+        assert!(!crate::DiagnosticsConfig::ignores_parameters(&serde_json::json!({
+            "parameters": { "UnusedLocalVariable": { "excludeNames": pattern } }
+        })));
+        let code = "Procedure Test()\n    Tmp = 1;\n    TmpValue = 1;\nEndProcedure\n";
+        assert_eq!(reported_with_exclusion(code, Some(pattern)), ["TmpValue"]);
     }
 
     /// A bare-assignment local that is first written inside a nested block

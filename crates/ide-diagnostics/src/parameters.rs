@@ -60,7 +60,9 @@ impl ParameterKind {
             Self::TextList => {
                 value.as_array().is_some_and(|items| items.iter().all(serde_json::Value::is_string))
             }
-            Self::Pattern => value.as_str().is_some_and(|text| regex::Regex::new(text).is_ok()),
+            Self::Pattern => value.as_str().is_some_and(|text| {
+                crate::utils::regex_cache::compile_full_match_ci(text).is_some()
+            }),
         }
     }
 
@@ -195,6 +197,8 @@ mod tests {
             ("ReservedParameterNames", "reservedWords", json!(["слово", 1])),
             ("UnusedLocalVariable", "excludeNames", json!(["Шаблон_.*"])),
             ("UnusedLocalVariable", "excludeNames", json!("Шаблон_(")),
+            ("UnusedLocalVariable", "excludeNames", json!("a)b(c")),
+            ("UnusedLocalVariable", "excludeNames", json!(r"Шаблон_\")),
         ] {
             let found = problems(json!({ code: { name: value } }));
             assert!(

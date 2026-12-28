@@ -6,7 +6,7 @@ use crate::metadata::{
 use crate::parameters::{
     assert_declared, count, parameter_problems, ParameterKind, ParameterProblem,
 };
-use crate::utils::regex_cache::cached_regex;
+use crate::utils::regex_cache::cached_full_match_ci;
 use crate::{DiagnosticCode, Severity};
 use base_db::{DiagnosticsConfigInput, Locale};
 use std::collections::HashMap;
@@ -876,7 +876,7 @@ impl DiagnosticsConfig {
             .get(&code)
             .and_then(|v| v.get(param))
             .and_then(|v| v.as_str())
-            .filter(|pattern| cached_regex(pattern).is_some())
+            .filter(|pattern| cached_full_match_ci(pattern).is_some())
     }
 
     pub fn from_input(input: &DiagnosticsConfigInput) -> Self {
