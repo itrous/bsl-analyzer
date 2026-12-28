@@ -712,7 +712,8 @@ EndFunction
 
     #[test]
     fn test_reference_replaces_purpose() {
-        for reference in ["См. ДругойМодуль.Обработать", "See OtherModule.Process"] {
+        for reference in ["См. ДругойМодуль.Обработать", "See OtherModule.Process"]
+        {
             for sections in ["", "// Параметры:\n//  Код - Число - Код.\n"] {
                 let code = format!(
                     "#Область Public\n// {reference}\n{sections}\
