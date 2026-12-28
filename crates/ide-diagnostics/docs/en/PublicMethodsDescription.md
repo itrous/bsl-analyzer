@@ -19,8 +19,8 @@ has its own message, and a method without a comment is not reported twice.
 The purpose does not count as empty if:
 
 - the comment starts with a `См.` / `See` reference or consists of it;
-- the comment has an `Устарела` / `Deprecated` mark: the text after it belongs to
-  the mark, and a purpose written there is not recognised;
+- the comment starts with an `Устарела` / `Deprecated` mark: the text after it
+  belongs to the mark, and a purpose written there is not recognised;
 - any other text precedes the sections, a suppression directive included.
 
 ## Parameters

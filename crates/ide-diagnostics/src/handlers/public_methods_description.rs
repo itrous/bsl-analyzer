@@ -114,10 +114,10 @@ fn check_method(
 }
 
 /// The comment goes straight to its sections. A `См.` / `See` reference stands for the whole
-/// description, and the text after `Устарела` / `Deprecated` is parsed as the deprecation note,
-/// so a purpose written there is not told apart from it.
+/// description, and when a comment starts with `Устарела` / `Deprecated` the text after the mark
+/// is parsed as the deprecation note, so a purpose written there is not told apart from it.
 fn lacks_purpose(docs: &MethodDocs) -> bool {
-    docs.purpose.is_none() && !docs.is_hyperlink() && !docs.is_deprecated()
+    docs.purpose.is_none() && !docs.is_hyperlink() && !docs.starts_with_deprecation()
 }
 
 fn is_public_api_region(name: &str) -> bool {
@@ -738,6 +738,61 @@ EndFunction
             );
             assert_eq!(check_empty_purpose(&code), "", "{code}");
         }
+    }
+
+    #[test]
+    fn test_purpose_starting_with_returns_negative_value() {
+        let code = r#"
+#Region Public
+
+// Returns -1 if A is less than B, 0 if equal, and 1 otherwise.
+// Parameters:
+//  A - Number - First operand.
+//  B - Number - Second operand.
+// Returns:
+//  Number - Comparison result.
+Function CompareNumbers(A, B) Export
+    Return ?(A < B, -1, ?(A > B, 1, 0));
+EndFunction
+
+#EndRegion
+"#;
+        assert_eq!(check_empty_purpose(code), "");
+    }
+
+    #[test]
+    fn test_deprecated_word_inside_section_does_not_suppress_empty_purpose() {
+        let english = r#"
+#Region Public
+
+// Parameters:
+//  IncludeDeprecated - Boolean - Include obsolete items.
+Procedure LoadItems(IncludeDeprecated) Export
+EndProcedure
+
+#EndRegion
+"#;
+        expect![[r#"
+            PublicMethodsDescription @ 6:11..6:20
+              message: Опишите назначение метода: в его комментарии есть только служебные секции
+              severity: Hint"#]]
+        .assert_eq(&check_empty_purpose(english));
+
+        let russian = r#"
+#Область ПрограммныйИнтерфейс
+
+// Параметры:
+//  Код - Число - признак устарела ли запись.
+Процедура Обработать(Код) Экспорт
+КонецПроцедуры
+
+#КонецОбласти
+"#;
+        expect![[r#"
+            PublicMethodsDescription @ 6:11..6:21
+              message: Опишите назначение метода: в его комментарии есть только служебные секции
+              severity: Hint"#]]
+        .assert_eq(&check_empty_purpose(russian));
     }
 
     #[test]
