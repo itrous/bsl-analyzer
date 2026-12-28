@@ -630,7 +630,7 @@ impl WorkspaceRoots {
     /// is, and an extension alias can be retargeted. A rebound id keeps its key space, so matching
     /// bytes may keep their rows — but nothing learned from the old directory about a key whose
     /// new bytes were not compared may be kept.
-    pub(crate) fn rebound_root_ids(&self, next: &Self) -> std::collections::HashSet<String> {
+    pub fn rebound_root_ids(&self, next: &Self) -> std::collections::HashSet<String> {
         self.roots
             .iter()
             .filter(|root| {

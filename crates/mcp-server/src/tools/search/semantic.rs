@@ -189,12 +189,12 @@ pub(super) fn semantic_code_hits(
     // lock is `set_vector_index` (the background pass swapping in the populated index, built from
     // the same config), which preserves model and dimension. So the captured embedder/model_id/dim
     // stay consistent with the engine the second guard sees. (If a model-reconfiguration path is
-    // ever added, re-validate identity under the second guard.)
-    let (embedder, roots, model_id, dim) = {
+    // ever added, re-validate identity under the second guard.) The root table is not among them:
+    // a live transition replaces it, so it is read under the second guard, beside the hits.
+    let (embedder, model_id, dim) = {
         let engine = guard.as_ref().expect("checked is_none above");
         (
             engine.embedder_clone(),
-            engine.workspace_roots().cloned(),
             engine.embedding_storage_identity().map(str::to_owned),
             engine.embedding_dimension(),
         )
@@ -280,6 +280,7 @@ pub(super) fn semantic_code_hits(
     if !engine.has_semantic() {
         return Ok(CodeHits::Unavailable(SemanticUnavailable::NotConfigured));
     }
+    let roots = engine.workspace_roots().cloned();
 
     if let Some(DirectResolve::Ready { snapshot, model_id: ref mid, dim: d }) = resolved_baseline {
         // `external_baseline` is still live (the Arc was not consumed); borrow the service for
@@ -882,6 +883,57 @@ mod tests {
         .unwrap();
 
         assert!(matches!(outcome, CodeHits::Unavailable(SemanticUnavailable::EmbeddingFailed(_))));
+    }
+
+    /// The query embed runs off the engine lock, and a live root transition can land inside it.
+    /// The hits are read after it, so the table that comes with them has to be the one they were
+    /// read under, not the one from before the embed.
+    #[test]
+    fn hits_come_with_the_roots_they_were_read_under() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let workspace = dir.path().canonicalize().unwrap();
+        let (configuration, extension) = (workspace.join("cf"), workspace.join("ext"));
+        std::fs::create_dir_all(&configuration).unwrap();
+        std::fs::create_dir_all(&extension).unwrap();
+        let (url, latch) =
+            crate::state::test_support::spawn_latched_embedding_server(vec![1.0, 0.0, 0.0]);
+        let config = crate::state::test_support::mock_semantic_config(&url);
+        let mut engine = SearchEngine::new(&workspace.join("search.db"), config).unwrap();
+        let build = |extensions: &[std::path::PathBuf]| {
+            bsl_search::WorkspaceRoots::build(&workspace, &configuration, extensions).0
+        };
+        engine.set_workspace_roots(build(&[]));
+        let shared = crate::state::shared_engine(Some(engine));
+
+        let search = std::thread::spawn({
+            let shared = Arc::clone(&shared);
+            move || {
+                semantic_code_hits(
+                    &shared,
+                    &tokio_util::sync::CancellationToken::new(),
+                    &Arc::new(Mutex::new(SemanticRuntimeStatus::Ready)),
+                    WorkspaceSearchMode::SqliteLocal,
+                    None,
+                    None,
+                    "обработка проведения документа",
+                    10,
+                )
+                .unwrap()
+            }
+        });
+        latch.wait_for_request();
+        {
+            let mut guard = shared.lock().unwrap();
+            let engine = guard.as_mut().unwrap();
+            engine.set_workspace_roots(build(&[extension]));
+            assert!(engine.workspace_roots().unwrap().contains_id("ext"), "the root arrived");
+        }
+        latch.release();
+
+        let CodeHits::Ready { roots, .. } = search.join().unwrap() else {
+            panic!("the semantic search answers")
+        };
+        assert!(roots.expect("the engine has a table").contains_id("ext"));
     }
 
     #[test]

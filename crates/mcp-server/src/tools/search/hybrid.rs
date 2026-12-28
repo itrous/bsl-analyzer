@@ -1,12 +1,12 @@
 use super::lexical::{lexical_code_hits, DottedMethodQuery, BASELINE_UNAVAILABLE};
 use super::render::{
-    code_hit_blocks, failure_hits_response, format_code_hits, hits_response, no_hits_response,
-    not_ready_with_failure, Envelope, WorkspaceFacts,
+    code_hit_blocks, failure_hits_response, format_rooted_code_hits, hits_response,
+    no_hits_response, not_ready_with_failure, Envelope, WorkspaceFacts,
 };
 use super::semantic::semantic_code_hits;
 use super::status::search_not_ready;
 use super::types::{
-    CodeHits, MissingIndex, SearchFailure, SemanticUnavailable, HYBRID_FETCH_MULTIPLIER,
+    CodeHits, HitRoots, MissingIndex, SearchFailure, SemanticUnavailable, HYBRID_FETCH_MULTIPLIER,
     INDEX_BUILDING,
 };
 use crate::baseline::{ConfiguredBaselineStatus, ExternalBaselineService};
@@ -106,7 +106,7 @@ pub fn hybrid_code_cancellable(
         query,
         fetch,
     )?;
-    let (lex_hits, roots, overlay) = match lexical {
+    let (lex_hits, lex_roots, overlay) = match lexical {
         CodeHits::Ready { hits, roots, overlay } => (hits, roots, overlay),
         // Lexical is the floor: if it cannot serve yet, the whole search cannot — return a
         // structured not-ready envelope (machine status + live counters + retry hint),
@@ -160,9 +160,17 @@ pub fn hybrid_code_cancellable(
         )?
     };
 
+    let mut sem_roots = None;
     let (mut hits, sem_hits, note): (Vec<FusedHit>, Vec<bsl_search::SearchHit>, Option<String>) =
         match semantic {
-            CodeHits::Ready { hits: sem_hits, .. } => {
+            CodeHits::Ready { hits: mut sem_hits, roots, .. } => {
+                sem_roots = roots;
+                drop_votes_for_moved_files(
+                    &lex_hits,
+                    lex_roots.as_ref(),
+                    &mut sem_hits,
+                    sem_roots.as_ref(),
+                );
                 let fused = fuse_smart(&lex_hits, &sem_hits, query, limit);
                 (fused, sem_hits, None)
             }
@@ -189,6 +197,7 @@ pub fn hybrid_code_cancellable(
         };
     promote_dotted_method_definitions(query, &lex_hits, &sem_hits, &mut hits, limit);
     hits.truncate(limit);
+    let roots = HitRoots { lexical: lex_roots.as_ref(), semantic: sem_roots.as_ref() };
     let (pending, unread) = overlay.unwrap_or_default();
     // Unknown is not zero: an answer served past the overlay cannot vouch for what it owes.
     let overlay_unknown = overlay.is_none() && watch.drift_watch.is_some();
@@ -196,7 +205,7 @@ pub fn hybrid_code_cancellable(
 
     if let Some(failure) = failure {
         return Ok(failure_hits_response(
-            code_hit_blocks(&hits, roots.as_ref()),
+            code_hit_blocks(&hits, roots),
             MODALITY_LEGEND,
             note.as_deref(),
             Envelope::Yes,
@@ -214,7 +223,32 @@ pub fn hybrid_code_cancellable(
         return Ok(no_hits_response(note.as_deref(), Envelope::Yes, "search_code", Some(&facts)));
     }
 
-    Ok(assemble_code_response(&hits, roots.as_ref(), note.as_deref(), max_output_tokens, &facts))
+    Ok(assemble_code_response(&hits, roots, note.as_deref(), max_output_tokens, &facts))
+}
+
+/// What makes two hits one: the same chunk of the same file.
+fn hit_key(hit: &bsl_search::SearchHit) -> (&str, &str, &str, &str, u32, u32) {
+    (&hit.collection, &hit.root_id, &hit.file_path, &hit.symbol_name, hit.line_start, hit.line_end)
+}
+
+/// Drop the semantic hits that would confirm a lexical hit of another file.
+///
+/// A root keeps its id when its directory changes, so after a transition between the two
+/// modalities one key names a file of the old directory in the lexical answer and a file of the
+/// new one in the semantic answer. Only one record per key is shown, and it is the lexical one.
+fn drop_votes_for_moved_files(
+    lex_hits: &[bsl_search::SearchHit],
+    lex_roots: Option<&bsl_search::WorkspaceRoots>,
+    sem_hits: &mut Vec<bsl_search::SearchHit>,
+    sem_roots: Option<&bsl_search::WorkspaceRoots>,
+) {
+    let (Some(lex_roots), Some(sem_roots)) = (lex_roots, sem_roots) else { return };
+    let moved = lex_roots.rebound_root_ids(sem_roots);
+    if moved.is_empty() {
+        return;
+    }
+    let found: std::collections::HashSet<_> = lex_hits.iter().map(hit_key).collect();
+    sem_hits.retain(|hit| !moved.contains(&hit.root_id) || !found.contains(&hit_key(hit)));
 }
 
 /// Promote exact method definitions for a lone dotted `Module.Method` query to the top of
@@ -278,7 +312,7 @@ fn promote_dotted_method_definitions(
 /// ceiling checked only against the short notes is a ceiling checked at one point.
 fn assemble_code_response(
     hits: &[FusedHit],
-    roots: Option<&bsl_search::WorkspaceRoots>,
+    roots: HitRoots<'_>,
     note: Option<&str>,
     max_output_tokens: usize,
     facts: &WorkspaceFacts,
@@ -286,7 +320,8 @@ fn assemble_code_response(
     // Explain the per-hit modality tag once, up front — a leading line does not shift the
     // per-hit `graph_id:` parsing (which is relative to each `#N` line).
     let mut out = String::from(MODALITY_LEGEND);
-    let rendered = format_code_hits(hits, roots, hits_budget(max_output_tokens, note, facts));
+    let rendered =
+        format_rooted_code_hits(hits, roots, hits_budget(max_output_tokens, note, facts));
     out.push_str(&rendered.text);
     if let Some(note) = note {
         // Append AFTER the hit lines — never before — so a client parsing `graph_id:` lines
@@ -301,7 +336,7 @@ pub(super) mod tests {
     use super::super::lexical::lexical_code_hits;
     use super::super::semantic::semantic_code_hits;
     use super::super::test_support::{code_hit, retryable_postgres_source};
-    use super::{assemble_code_response, hybrid_code};
+    use super::{assemble_code_response, drop_votes_for_moved_files, hybrid_code};
     use crate::baseline::ConfiguredBaselineStatus;
     use crate::state::{SemanticRuntimeStatus, WorkspaceSearchMode};
     use bsl_search::{FileKey, FusedHit, IndexProgress, Modality, SearchEngine};
@@ -404,6 +439,30 @@ pub(super) mod tests {
         let snapshot = engine.workspace_overlay_snapshot().unwrap();
         assert!(snapshot.lexical_documents.iter().any(|doc| doc.symbol_name == "Предыдущая"));
         assert!(!snapshot.lexical_documents.iter().any(|doc| doc.symbol_name == "Новая"));
+    }
+
+    /// The configuration keeps its id wherever its directory is, so the two answers below name
+    /// two files by one key and the semantic one confirms nothing. A key the lexical answer does
+    /// not hold stays, and so does everything when both answers come from one table.
+    #[test]
+    fn a_semantic_hit_of_a_moved_root_does_not_confirm_a_lexical_one() {
+        let root = std::path::Path::new("/repo");
+        let (before, _) = bsl_search::WorkspaceRoots::build(root, &root.join("old"), &[]);
+        let (after, _) = bsl_search::WorkspaceRoots::build(root, &root.join("new"), &[]);
+        let hit = |symbol: &str| code_hit("CommonModules/М/Ext/Module.bsl", symbol, "procedure");
+        let lexical = [hit("Общий")];
+        let kept = |semantic_roots| {
+            let mut semantic = vec![hit("Общий"), hit("Другой")];
+            drop_votes_for_moved_files(
+                &lexical,
+                Some(&before),
+                &mut semantic,
+                Some(semantic_roots),
+            );
+            semantic.into_iter().map(|hit| hit.symbol_name).collect::<Vec<_>>()
+        };
+        assert_eq!(kept(&after), ["Другой"]);
+        assert_eq!(kept(&before), ["Общий", "Другой"], "control: nothing moved");
     }
 
     #[test]
@@ -542,7 +601,7 @@ pub(super) mod tests {
             for budget in (50usize..=2000).step_by(25) {
                 let result = assemble_code_response(
                     &hits,
-                    None,
+                    super::HitRoots::default(),
                     Some(&note),
                     budget,
                     &super::WorkspaceFacts::default(),
