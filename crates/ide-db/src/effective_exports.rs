@@ -15,6 +15,7 @@ use crate::{effective_target, weaving_target, RootDatabase};
 pub enum EffectiveModuleRole {
     Object,
     Manager,
+    RecordSet,
     ManagedForm,
 }
 
@@ -78,6 +79,9 @@ fn candidate_files(
         EffectiveModuleRole::Manager => ManagerType::from_mdo_type(mdo_type)
             .map(|manager| index.manager_candidates(manager, object_name).to_vec())
             .unwrap_or_default(),
+        EffectiveModuleRole::RecordSet => {
+            index.record_set_candidates(mdo_type, object_name).to_vec()
+        }
         EffectiveModuleRole::ManagedForm => form_name
             .map(|form| index.form_module_candidates(Some((mdo_type, object_name)), form).to_vec())
             .unwrap_or_default(),
