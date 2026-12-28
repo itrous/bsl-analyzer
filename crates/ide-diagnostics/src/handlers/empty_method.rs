@@ -1,5 +1,4 @@
 use hir::LocalRange;
-use syntax::ast::{self, AstNode};
 use syntax::{SyntaxKind, SyntaxNode};
 
 use crate::define_metadata;
@@ -34,11 +33,14 @@ pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
     let (Some(decl), Some(name_range)) = (ctx.decl(), ctx.method_name_range()) else {
         return;
     };
+    if decl.directives.contains(&hir::AnnotationKind::ChangeAndValidate) {
+        return;
+    }
     let method = ctx.root();
     let Some(body) = method.children().find(|node| node.kind() == SyntaxKind::STMT_LIST) else {
         return;
     };
-    if has_content(&body) || is_change_and_validate(method) || has_parse_error(method) {
+    if has_content(&body) || has_parse_error(method) {
         return;
     }
 
@@ -78,15 +80,6 @@ fn has_content(block: &SyntaxNode) -> bool {
     })
 }
 
-/// The body of such a method repeats the base one, so an empty body is the base's to judge.
-fn is_change_and_validate(method: &SyntaxNode) -> bool {
-    method
-        .children()
-        .filter_map(ast::Annotation::cast)
-        .filter_map(|annotation| annotation.kind_token())
-        .any(|token| token.kind() == SyntaxKind::ANN_CHANGE_AND_VALIDATE)
-}
-
 /// A header or a closing word that is not there leaves the extent of the body unknown.
 fn has_parse_error(method: &SyntaxNode) -> bool {
     method.descendants_with_tokens().any(|element| element.kind() == SyntaxKind::ERROR)
@@ -96,26 +89,38 @@ fn has_parse_error(method: &SyntaxNode) -> bool {
 /// of the method, not of its statement list, and so are those between an annotation and the
 /// header, which do not count.
 fn has_body_comment(method: &SyntaxNode) -> bool {
-    let header_end = method
+    let Some(header_end) = method
         .children_with_tokens()
         .take_while(|element| element.kind() != SyntaxKind::STMT_LIST)
         .filter(|element| !element.kind().is_trivia())
         .last()
-        .map(|element| element.text_range().end());
+        .map(|element| element.text_range().end())
+    else {
+        return false;
+    };
     method.descendants_with_tokens().any(|element| {
-        element.kind() == SyntaxKind::COMMENT && Some(element.text_range().start()) >= header_end
+        element.kind() == SyntaxKind::COMMENT && element.text_range().start() >= header_end
     })
 }
 
 /// Whether the project keeps this name out of the rule. The pattern is held to the whole name
 /// and, like the names of the language, ignores case.
 fn is_excluded_name(name: &str, ctx: &BodyContext) -> bool {
-    let Some(pattern) = ctx.config.get_string(DiagnosticCode::EmptyMethod, "excludeNames") else {
+    let Some(pattern) = ctx
+        .config
+        .get_string(DiagnosticCode::EmptyMethod, "excludeNames")
+        .filter(|pattern| !pattern.is_empty())
+    else {
         return false;
     };
     // The pattern is compiled on its own first: the group around it would balance `a)|(b`.
-    let whole_name = format!("(?i)^(?:{pattern})$");
-    let Some(compiled) = cached_regex(pattern).and_then(|_| cached_regex(&whole_name)) else {
+    // A trailing `#` comment under `(?x)` swallows the closing `)$`, so end that comment with
+    // a newline once the raw pattern itself has compiled.
+    let compiled = cached_regex(pattern).and_then(|_| {
+        cached_regex(&format!("(?i)^(?:{pattern})$"))
+            .or_else(|| cached_regex(&format!("(?i)^(?:{pattern}\n)$")))
+    });
+    let Some(compiled) = compiled else {
         tracing::warn!(pattern = %pattern, "Invalid excludeNames regex, no name is excluded");
         return false;
     };
@@ -203,6 +208,7 @@ EndFunction
             check_diagnostics_for_with_config(code, config, DiagnosticCode::EmptyMethod).len()
         };
         assert_eq!(found(DiagnosticsConfig::default()), 0);
+        assert_eq!(found(DiagnosticsConfig::all_enabled()), 1);
         let mut config = DiagnosticsConfig::default();
         config.enabled.push(DiagnosticCode::EmptyMethod);
         assert_eq!(found(config), 1);
@@ -278,13 +284,15 @@ EndFunction
             let code = format!("{annotation}(\"Метод\")\nПроцедура Расш_А()\nКонецПроцедуры\n");
             assert_eq!(reported(&code, json!({})), ["Расш_А"], "{code}");
         }
-        for body in ["", ";", "#Удаление\n    Записать();\n    #КонецУдаления"]
-        {
-            let code = format!(
-                "&ИзменениеИКонтроль(\"Обработать\")\nПроцедура Расш_Метод()\n    {body}\n\
-                 КонецПроцедуры\n"
-            );
-            assert!(!is_reported(&code, json!({})), "{code}");
+        for annotation in ["&ИзменениеИКонтроль", "&ChangeAndValidate"] {
+            for body in ["", ";", "#Удаление\n    Записать();\n    #КонецУдаления"]
+            {
+                let code = format!(
+                    "{annotation}(\"Обработать\")\nПроцедура Расш_Метод()\n    {body}\n\
+                     КонецПроцедуры\n"
+                );
+                assert!(!is_reported(&code, json!({})), "{code}");
+            }
         }
     }
 
@@ -315,6 +323,7 @@ EndProcedure
         let excluding = |pattern: &str| reported(code, json!({ "excludeNames": pattern }));
         assert_eq!(excluding("приоткрытии"), ["ПриОткрытииФормы", "OnOpen"]);
         assert_eq!(excluding("ПриОткрытии|ONOPEN"), ["ПриОткрытииФормы"]);
+        assert_eq!(excluding("(?x) ПриОткрытии | ONOPEN # form events"), ["ПриОткрытииФормы"]);
         assert_eq!(excluding("^При.*$"), ["OnOpen"]);
         assert_eq!(excluding("Открытии"), all, "the pattern is held to the whole name");
         assert_eq!(excluding(""), all, "an empty pattern");

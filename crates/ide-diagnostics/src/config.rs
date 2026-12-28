@@ -216,6 +216,7 @@ impl DiagnosticsConfig {
             DiagnosticCode::BadWords,
             DiagnosticCode::CodeAfterAsyncCall,
             DiagnosticCode::DenyIncompleteValues,
+            DiagnosticCode::EmptyMethod,
             DiagnosticCode::FileSystemAccess,
             DiagnosticCode::FunctionNameStartsWithGet,
             DiagnosticCode::FunctionOutParameter,
