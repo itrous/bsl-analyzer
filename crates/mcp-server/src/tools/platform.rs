@@ -1777,14 +1777,13 @@ fn format_type_info(platform: &PlatformDataInner, pt: &bsl_platform::PlatformTyp
     let lookup = type_lookup_name(platform, &pt.name, &pt.english_name);
     let mut out = format!("# {display_ru} / {display_en}\n\n");
 
-    let constructors = platform.get_constructors(lookup);
-    format_constructors(&mut out, platform, &pt.name, &constructors);
+    format_constructors(&mut out, platform, &pt.name, lookup);
 
     let methods = platform.get_type_methods(lookup);
     if methods.is_empty() {
         // Only call a type method-less if it also has no constructor surface — otherwise
         // the constructor section above already carries its real API.
-        if constructors.is_empty() {
+        if platform.get_constructors(lookup).is_empty() {
             let _ = writeln!(out, "Методов нет.");
         }
     } else {
@@ -1887,18 +1886,14 @@ fn format_doc_body(
 /// Render a type's constructors (`Новый Тип(…)`). A type whose entire API is its
 /// constructor (`ОписаниеОповещения`, `Граница`, `ОписаниеТипов`) would otherwise show
 /// only "Методов нет." and hide its real surface.
-fn format_constructors(
-    out: &mut String,
-    platform: &PlatformDataInner,
-    type_name: &str,
-    constructors: &[&bsl_platform::PlatformConstructor],
-) {
+fn format_constructors(out: &mut String, platform: &PlatformDataInner, name: &str, lookup: &str) {
+    let constructors = platform.get_constructors(lookup);
     if constructors.is_empty() {
         return;
     }
     let _ = writeln!(out, "## Конструкторы ({})\n", constructors.len());
     let many = constructors.len() > 1;
-    for ctor in constructors {
+    for ctor in &constructors {
         if many {
             if let Some(ref variant) = ctor.variant_name {
                 let _ = writeln!(out, "### {variant}\n");
@@ -1909,7 +1904,7 @@ fn format_constructors(
             Some(d) => {
                 let _ = writeln!(out, "```bsl\n{}\n```\n", d.syntax);
             }
-            None => format_constructor_signature(out, type_name, &ctor.parameters),
+            None => format_constructor_signature(out, name, &ctor.parameters),
         }
         if let Some(d) = docs.as_ref() {
             format_doc_body(out, &d.description, &d.params, &d.examples, d.notes.as_deref());
