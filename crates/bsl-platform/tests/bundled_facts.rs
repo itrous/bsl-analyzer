@@ -1395,6 +1395,84 @@ fn every_method_parameter_override_names_a_built_in_method() {
     }
 }
 
+/// Names a parameter may state that the extract does not list as types: the
+/// analyzer knows them itself.
+const TYPES_OUTSIDE_THE_EXTRACT: &[&str] = &["ЛюбаяСсылка"];
+
+/// The entries of `replacement_type_list` that name no type of `facts`, each with
+/// the correction it stands in. A `Семейство: *` entry is resolved at load time.
+fn unknown_replacement_types(facts: &Value, overlays: &Value) -> Vec<String> {
+    let known: std::collections::HashSet<&str> = facts["types"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|ty| [&ty["name"], &ty["english_name"]])
+        .filter_map(Value::as_str)
+        .chain(TYPES_OUTSIDE_THE_EXTRACT.iter().copied())
+        .collect();
+    let mut unknown = Vec::new();
+    for section in ["method_parameter_overrides", "global_function_parameter_overrides"] {
+        for entry in overlays[section].as_array().unwrap() {
+            let owner = entry["canonical_type"].as_str().unwrap_or("Global context");
+            let method = entry["english_name"].as_str().unwrap();
+            let index = &entry["parameter_index"];
+            for name in entry["replacement_type_list"].as_array().into_iter().flatten() {
+                let name = name.as_str().unwrap();
+                if !name.ends_with(": *") && !known.contains(name) {
+                    unknown.push(format!("{owner}.{method} parameter {index}: {name}"));
+                }
+            }
+        }
+    }
+    unknown
+}
+
+/// A misspelt type name makes the analyzer skip the check of that parameter, or
+/// compare arguments with a type that does not exist. Loading cannot refuse it: the
+/// help of an older platform lacks the types added later, so the names are held to
+/// the built-in facts here.
+#[test]
+fn every_replacement_type_is_a_built_in_type() {
+    let facts: Value = serde_json::from_str(FACTS).unwrap();
+    let overlays: Value =
+        serde_json::from_str(include_str!("../data/platform_overlays.json")).unwrap();
+    let unknown = unknown_replacement_types(&facts, &overlays);
+    assert!(
+        unknown.is_empty(),
+        "replacement_type_list names no built-in type:\n{}",
+        unknown.join("\n")
+    );
+}
+
+#[test]
+fn a_misspelt_replacement_type_is_reported_with_its_target() {
+    let facts: Value = serde_json::from_str(FACTS).unwrap();
+    let mut overlays: Value =
+        serde_json::from_str(include_str!("../data/platform_overlays.json")).unwrap();
+    for (section, owner, target) in [
+        ("method_parameter_overrides", Some("DOMDocument"), "AppendChild"),
+        ("global_function_parameter_overrides", None, "WriteLogEvent"),
+    ] {
+        let entry = overlays[section]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|entry| {
+                entry["canonical_type"].as_str() == owner && entry["english_name"] == target
+            })
+            .unwrap();
+        entry["parameter_index"] = 0.into();
+        entry["replacement_type_list"] = serde_json::json!(["ЭлемнетHTML", "ЭлементHTML"]);
+    }
+    assert_eq!(
+        unknown_replacement_types(&facts, &overlays),
+        [
+            "DOMDocument.AppendChild parameter 0: ЭлемнетHTML",
+            "Global context.WriteLogEvent parameter 0: ЭлемнетHTML",
+        ]
+    );
+}
+
 /// Every version correction must resolve to a record of the built-in facts that
 /// is served with the date the entry names: a correction of an absent target is
 /// skipped at load time, so a misspelt or stale entry would otherwise go unnoticed.
