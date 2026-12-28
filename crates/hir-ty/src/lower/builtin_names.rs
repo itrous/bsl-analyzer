@@ -63,6 +63,8 @@ mod tests {
             ("Соответствие", db.map(None, None)),
             ("ТаблицаЗначений", db.value_table(None, TableSource::Unknown)),
             ("ЛюбаяСсылка", db.any_ref()),
+            ("СсылкаНаОбъектИнформационнойБазы", db.any_ref()),
+            ("ReferenceToObjectOfInformationBase", db.any_ref()),
             ("Запрос", db.unknown()),
             ("", db.unknown()),
         ] {
