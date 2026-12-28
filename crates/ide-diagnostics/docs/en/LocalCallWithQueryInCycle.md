@@ -44,6 +44,9 @@ Procedure FillRows(Table, Values)
 EndProcedure
 ```
 
+Reading a register through its manager, such as `InformationRegisters.Rates.GetLast()`, also counts
+as a query execution. The full list is in [CreateQueryInCycle](CreateQueryInCycle.md).
+
 ## Analysis boundaries
 
 This is a reachability candidate, not a proven query on every iteration: the called method may reach
