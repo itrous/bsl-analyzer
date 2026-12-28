@@ -12596,6 +12596,85 @@ extensions = [
         );
     }
 
+    /// An idle handler resolves to the only global common module that exports its name, so the
+    /// module that attaches it is reprojected whichever global module gains or loses the export.
+    /// The handler declared beside the call is the control: that case never needed a reference.
+    #[test]
+    fn caller_delta_update_matches_full_rebuild_for_an_idle_handler_of_a_global_module() {
+        const WITH: &str =
+            "&НаКлиенте\nПроцедура М() Экспорт КонецПроцедуры\nПроцедура Тик() Экспорт КонецПроцедуры";
+        const WITHOUT: &str = "&НаКлиенте\nПроцедура М() Экспорт КонецПроцедуры";
+        const ATTACH: &str =
+            "&НаКлиенте\nПроцедура Шаг() Экспорт\nПодключитьОбработчикОжидания(\"Тик\", 1);\nКонецПроцедуры";
+        const ATTACH_OWN: &str =
+            "&НаКлиенте\nПроцедура Шаг() Экспорт\nПодключитьОбработчикОжидания(\"Тик\", 1);\nКонецПроцедуры\n\
+             Процедура Тик() Экспорт КонецПроцедуры";
+        // (bodies of the two global modules before, module that changes, its new body, target)
+        type Case =
+            (&'static str, [&'static str; 2], &'static str, &'static str, Option<&'static str>);
+        let cases: [Case; 4] = [
+            ("the first exporter appears", [WITHOUT, WITHOUT], "Первый", WITH, Some("Первый")),
+            ("a second exporter appears", [WITH, WITHOUT], "Второй", WITH, None),
+            ("one of two exporters goes", [WITH, WITH], "Второй", WITHOUT, Some("Первый")),
+            ("the caller gets its own", [WITHOUT, WITHOUT], "Форма", ATTACH_OWN, Some("Форма")),
+        ];
+        for (what, [first, second], edited, body, target) in cases {
+            let dir = stdx::test_temp::tempdir().unwrap();
+            let root = dir.path();
+            std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
+            write_common_module(root, "Форма", false, ATTACH);
+            for (name, body) in [("Первый", first), ("Второй", second)] {
+                write_common_module(root, name, false, body);
+                let descriptor = format!("CommonModules/{name}.xml");
+                let xml = std::fs::read_to_string(root.join(&descriptor)).unwrap();
+                write(root, &descriptor, &xml.replace("<Global>false<", "<Global>true<"));
+            }
+            let meta = crate::graph_db::GraphMeta {
+                revision: 1,
+                fingerprint: crate::graph_db::GraphFp::default(),
+                files: 0,
+                built_at: "t".to_string(),
+                publication_id: "test-1".to_owned(),
+            };
+            let db_pre = root.join(".build/pre.db");
+            fs::create_dir_all(db_pre.parent().unwrap()).unwrap();
+            build_whole_graph(root, &db_pre, 1, &meta).expect("pre build");
+
+            write(root, &format!("CommonModules/{edited}/Ext/Module.bsl"), body);
+            let path =
+                root.join(format!("CommonModules/{edited}/Ext/Module.bsl")).canonicalize().unwrap();
+            let key = path.to_string_lossy().into_owned();
+            let profiles = recompute_profiles_for_test(root, std::slice::from_ref(&path)).unwrap();
+            let project = crate::graph::ProjectSnapshot::load(root);
+            let mut changed = crate::graph_db::caller_delta_plan(
+                &db_pre,
+                &[(key.as_str(), profiles.get(&key).unwrap())],
+                project.search_roots.as_ref(),
+            )
+            .unwrap()
+            .expect("the caller is found by reference, without a full rebuild");
+            changed.push(path);
+
+            let db_inc = root.join(".build/inc.db");
+            update_bodies_for_test(root, &db_pre, &db_inc, &changed, 1, &meta).unwrap();
+            let db_full = root.join(".build/full.db");
+            build_whole_graph(root, &db_full, 1, &meta).expect("full rebuild");
+            let incremental = dump_data(&db_inc);
+            assert_eq!(incremental, dump_data(&db_full), "{what}");
+
+            let handlers: Vec<&String> =
+                incremental.1.iter().filter(|edge| edge.contains("idle_handler")).collect();
+            match target {
+                Some(module) => assert!(
+                    handlers.len() == 1
+                        && handlers[0].contains(&format!("method/common/{module}/Тик")),
+                    "{what}: {handlers:?}"
+                ),
+                None => assert!(handlers.is_empty(), "{what}: {handlers:?}"),
+            }
+        }
+    }
+
     /// IB-3b: ADDING an exported method must reproject the callers whose previously-
     /// unresolved `Ядро.Новый()` now resolves — found via the `unresolved_calls`
     /// reverse index, not `edges_to`. Byte-identical to a full rebuild.

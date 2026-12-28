@@ -1158,9 +1158,9 @@ pub(crate) fn build_pg_graph_overlay(
         }
 
         let mut target_scopes: Vec<String> = Vec::new();
-        let mut added_method_lowers: Vec<String> = Vec::new();
+        let mut moved_method_lowers: Vec<String> = Vec::new();
         for (pair, canonical) in &sig_changed_existing {
-            let mut old_exported: HashSet<String> = HashSet::new();
+            let mut old_exported = std::collections::BTreeSet::new();
             if let Some(old_list) = old_methods_by_file.get(pair) {
                 let mut seen_lowers: HashSet<&str> = HashSet::with_capacity(old_list.len());
                 for (lower, is_exp) in old_list {
@@ -1177,34 +1177,40 @@ pub(crate) fn build_pg_graph_overlay(
             }
             let key_str = canonical.to_string_lossy().into_owned();
             if let Some(profile) = profiles.get(&key_str) {
-                let newly_exported: Vec<String> = profile
-                    .exported_lower
-                    .iter()
-                    .filter(|m| !old_exported.contains(*m))
-                    .cloned()
-                    .collect();
-                if !newly_exported.is_empty() {
-                    let norm = canonical.to_string_lossy().replace('\\', "/");
-                    let Some(scope) = ide::scope_for_path(&norm) else {
-                        return Ok(PgOverlayOutcome::Fallback(format!(
-                            "sig-changed module {} added exports on non-indexable scope",
-                            pair.1
-                        )));
-                    };
+                // A name that went matters too: an idle handler resolves to the only global
+                // module that exports its name, so it may have been two until now.
+                let gained = profile.exported_lower.iter().any(|m| !old_exported.contains(m));
+                let moved: Vec<String> =
+                    profile.exported_lower.symmetric_difference(&old_exported).cloned().collect();
+                let norm = canonical.to_string_lossy().replace('\\', "/");
+                let scope = ide::scope_for_path(&norm);
+                if gained && scope.is_none() {
+                    return Ok(PgOverlayOutcome::Fallback(format!(
+                        "sig-changed module {} added exports on non-indexable scope",
+                        pair.1
+                    )));
+                }
+                if let Some(scope) = scope.filter(|_| !moved.is_empty()) {
                     target_scopes.push(scope.clone());
                     if let Some(folded) = ide::folded_common_scope_for_path(&norm) {
                         if folded != scope {
                             target_scopes.push(folded);
                         }
                     }
-                    added_method_lowers.extend(newly_exported);
+                    moved_method_lowers.extend(moved);
                 }
             }
         }
+        for pair in &deleted_bsl {
+            let Some(old_list) = old_methods_by_file.get(pair) else { continue };
+            target_scopes.extend(ide::folded_common_scope_for_path(&pair.1));
+            target_scopes.extend(ide::scope_for_path(&pair.1));
+            moved_method_lowers.extend(old_list.iter().map(|(name, _)| name.clone()));
+        }
         target_scopes.sort();
         target_scopes.dedup();
-        added_method_lowers.sort();
-        added_method_lowers.dedup();
+        moved_method_lowers.sort();
+        moved_method_lowers.dedup();
         healed_scopes.sort();
         healed_scopes.dedup();
 
@@ -1213,7 +1219,7 @@ pub(crate) fn build_pg_graph_overlay(
                 &snapshot.snapshot_id,
                 &changed_node_ids,
                 &target_scopes,
-                &added_method_lowers,
+                &moved_method_lowers,
             )
             .map_err(|e| anyhow::anyhow!("querying PG affected callers: {e}"))?;
         let bsl_ext = bsl_conventions::BSL_EXTENSION;
