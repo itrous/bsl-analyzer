@@ -60,10 +60,11 @@ fn scan_consecutive_empty_lines(
     // A line break at the very end of the text opens no further line of the module.
     let num_lines = line_index.len_lines() - u32::from(text.ends_with(['\n', '\r']));
 
+    let has_leading_bom = LineIndex::bom_len(text, 0) > 0;
     let mut consecutive_empty = 0usize;
     let mut empty_start_line: Option<u32> = None;
     let mut excess_start = line_index.line_start(0);
-    let mut prev_line_comment = false;
+    let mut prev_line_has_comment = false;
 
     for line in 0..num_lines {
         let line_start = line_index.line_start(line);
@@ -96,9 +97,11 @@ fn scan_consecutive_empty_lines(
         } else {
             if consecutive_empty > allowed {
                 if let Some(start_line) = empty_start_line {
-                    // At limit 0 deleting every blank line after a comment would attach it
-                    // directly to the next line (retargeting `disable-next-line` or doc comments).
-                    let safe_for_fix_all = allowed > 0 || !prev_line_comment;
+                    // At limit 0 deleting every blank line can join a comment (or trailing `//`)
+                    // with the next line, or move a leading comment onto the file BOM.
+                    let attaches_comment = prev_line_has_comment
+                        || (start_line == 0 && has_leading_bom && trimmed.starts_with("//"));
+                    let safe_for_fix_all = allowed > 0 || !attaches_comment;
                     diagnostics.push(create_diagnostic(
                         TextRange::new(
                             line_index.line_start(start_line),
@@ -115,7 +118,7 @@ fn scan_consecutive_empty_lines(
             }
             consecutive_empty = 0;
             empty_start_line = None;
-            prev_line_comment = allowed == 0 && is_comment_or_next_line_directive(trimmed);
+            prev_line_has_comment = allowed == 0 && trimmed.contains("//");
         }
     }
 
@@ -139,12 +142,6 @@ fn scan_consecutive_empty_lines(
     tracing::debug!(count = diagnostics.len(), "ConsecutiveEmptyLines diagnostics found");
 
     diagnostics
-}
-
-fn is_comment_or_next_line_directive(trimmed: &str) -> bool {
-    trimmed.starts_with("//")
-        || (trimmed.contains("//")
-            && crate::suppression::contains_ignore_ascii_case(trimmed, "disable-next-line"))
 }
 
 /// `excess` covers the empty lines past the allowed ones, line breaks included: deleting it
@@ -264,8 +261,20 @@ mod tests {
         assert_eq!(diags.len(), 1);
         assert!(!diags[0].fixes[0].safe_for_fix_all);
 
-        // Code-to-code, EOF after comment, and limit >= 1 remain safe for fixAll.
+        let trailing_comment_before_comment =
+            "Процедура П()\nА = 1; // Пример: начальное значение\n\n// Б = 2;\nКонецПроцедуры";
+        let diags = check_with_limit(trailing_comment_before_comment, 0);
+        assert_eq!(diags.len(), 1);
+        assert!(!diags[0].fixes[0].safe_for_fix_all);
+
+        let bom_before_comment = "\u{feff}\n// Описание\nПерем Данные;";
+        let diags = check_with_limit(bom_before_comment, 0);
+        assert_eq!(diags.len(), 1);
+        assert!(!diags[0].fixes[0].safe_for_fix_all);
+
+        // Code-to-code, BOM-to-code, EOF after comment, and limit >= 1 remain safe for fixAll.
         assert!(check_with_limit("А = 1;\n\nБ = 2;\n", 0)[0].fixes[0].safe_for_fix_all);
+        assert!(check_with_limit("\u{feff}\nА = 1;", 0)[0].fixes[0].safe_for_fix_all);
         assert!(check_with_limit("// Комментарий\n\n", 0)[0].fixes[0].safe_for_fix_all);
         assert!(
             check_with_limit(
