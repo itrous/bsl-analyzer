@@ -13,7 +13,6 @@ use rmcp::service::RunningService;
 use rmcp::{RoleClient, ServiceExt};
 use serde_json::{json, Map, Value};
 
-#[allow(dead_code, reason = "each test binary uses its own part of the helpers")]
 use super::common;
 type Client = RunningService<RoleClient, ()>;
 static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());

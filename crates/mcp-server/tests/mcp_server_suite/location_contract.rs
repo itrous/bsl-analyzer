@@ -16,7 +16,6 @@ use rmcp::{RoleClient, ServiceExt};
 use serde_json::{Map, Value};
 use tempfile::TempDir;
 
-#[allow(dead_code, reason = "each test binary uses its own part of the helpers")]
 use super::common;
 type Client = RunningService<RoleClient, ()>;
 

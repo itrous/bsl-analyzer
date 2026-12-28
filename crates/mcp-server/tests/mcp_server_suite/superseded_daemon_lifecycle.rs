@@ -1,4 +1,3 @@
-#[allow(dead_code, reason = "each test binary uses its own part of the helpers")]
 use super::common;
 use std::os::unix::fs::MetadataExt;
 use std::time::{Duration, UNIX_EPOCH};

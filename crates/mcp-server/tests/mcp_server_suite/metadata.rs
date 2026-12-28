@@ -25,7 +25,6 @@ use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
-#[allow(dead_code, reason = "each test binary uses its own part of the helpers")]
 use super::common;
 type Client = RunningService<RoleClient, ()>;
 

@@ -97,7 +97,6 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
-#[allow(clippy::large_enum_variant, reason = "CLI command enum should stay unboxed")]
 enum Commands {
     /// Run diagnostics over a source tree and report the findings.
     Analyze {

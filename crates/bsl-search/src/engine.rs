@@ -2194,10 +2194,6 @@ impl SearchEngine {
             // one batch is held per worker, so peak RAM stays bounded by the batch size.
             let (task_tx, task_rx) =
                 crossbeam_channel::bounded::<Vec<(i64, String, String)>>(concurrency * 2);
-            #[allow(
-                clippy::type_complexity,
-                reason = "one batch of (row, key, vector) or its error"
-            )]
             let (result_tx, result_rx) = crossbeam_channel::bounded::<
                 Result<Vec<(i64, String, Vec<f32>)>, SearchError>,
             >(concurrency * 2);
