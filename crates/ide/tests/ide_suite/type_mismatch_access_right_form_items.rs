@@ -320,3 +320,26 @@ fn an_item_documented_as_a_form_item_is_accepted() {
     let actual: Vec<String> = mismatches(&db, file_id).into_iter().map(|(_, a)| a).collect();
     assert_eq!(actual, ["ЭлементФормы"], "only the number slot reports the item");
 }
+
+#[test]
+fn branch_union_of_concrete_form_controls_still_reports_incompatible_property_write() {
+    let (_temp, db, file_id) = setup_form_module(
+        "&НаКлиенте
+Процедура Тест(Флаг)
+    Если Флаг Тогда
+        Выбор = Элементы.Поле;
+    Иначе
+        Выбор = Элементы.Надпись;
+    КонецЕсли;
+    ТекущийЭлемент = Выбор;
+КонецПроцедуры
+",
+    );
+    let prop_mismatches = db
+        .infer(file_id)
+        .diagnostics
+        .iter()
+        .filter(|(_, d)| matches!(d, InferenceDiagnostic::PropertyAssignmentTypeMismatch { .. }))
+        .count();
+    assert_eq!(prop_mismatches, 1);
+}

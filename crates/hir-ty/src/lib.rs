@@ -36,7 +36,6 @@ pub mod platform_manager_lookup;
 pub mod platform_property_lookup;
 pub mod platform_resolution;
 pub mod platform_type_name;
-mod platform_variants;
 mod possible_writes;
 pub mod proc_signature;
 pub mod proc_signature_lookup;

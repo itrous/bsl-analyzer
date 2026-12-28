@@ -305,10 +305,58 @@ fn a_point_in_time_takes_a_reference_to_any_object() {
 &НаСервере
 Процедура Проверить(Документ)
     Момент = Новый МоментВремени(ТекущаяДата(), Документ);
+    ПустойМомент = Новый МоментВремени(ТекущаяДата(), Null);
     Ошибочный = Новый МоментВремени(ТекущаяДата(), Новый Массив);
 КонецПроцедуры"#;
     let (db, file) = setup(source);
     let found = reports(&db, file, DiagnosticCode::TypeMismatch);
     assert_eq!(found.len(), 1, "{found:?}");
-    assert_eq!(source[..usize::from(found[0].range.start())].lines().count(), 6);
+    assert_eq!(source[..usize::from(found[0].range.start())].lines().count(), 7);
+}
+
+#[test]
+fn html_and_dom_nodes_do_not_cross_into_each_others_single_family_slots() {
+    let source = r#"&НаСервере
+Процедура Проверить()
+    Страница = Новый ДокументHTML;
+    Дерево = Новый ДокументDOM;
+    Дерево.ВставитьПеред(Страница.СоздатьЭлемент("div"), Дерево);
+    Для Каждого Узел Из Дерево.ДочерниеУзлы Цикл
+        Страница.ДобавитьДочерний(Узел);
+    КонецЦикла;
+КонецПроцедуры"#;
+    let (db, file) = setup(source);
+    assert_eq!(reports(&db, file, DiagnosticCode::TypeMismatch).len(), 2);
+}
+
+#[test]
+fn plain_xml_record_object_is_rejected_where_xml_writer_is_required() {
+    let source = r#"&НаСервере
+Процедура Проверить()
+    Запись = Новый ОбъектЗаписиXML;
+    ЗаписатьXML(Запись, 42);
+КонецПроцедуры"#;
+    let (db, file) = setup(source);
+    assert_eq!(reports(&db, file, DiagnosticCode::TypeMismatch).len(), 1);
+}
+
+#[test]
+fn possibly_undefined_stream_variant_reports_hint_not_type_mismatch() {
+    let source = r#"&НаСервере
+Функция ПодготовитьПоток(Флаг)
+    Если Флаг Тогда
+        Возврат Новый ПотокВПамяти;
+    КонецЕсли;
+    Возврат Неопределено;
+КонецФункции
+
+&НаСервере
+Процедура Проверить(Флаг)
+    Источник = ПодготовитьПоток(Флаг);
+    Запись = Новый ЗаписьXML;
+    Запись.ОткрытьПоток(Источник);
+КонецПроцедуры"#;
+    let (db, file) = setup(source);
+    assert_eq!(reports(&db, file, DiagnosticCode::TypeMismatch).len(), 0);
+    assert_eq!(reports(&db, file, DiagnosticCode::PossiblyUndefinedValue).len(), 1);
 }
