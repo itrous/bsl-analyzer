@@ -7,6 +7,7 @@ pub mod configuration;
 pub mod declaration_identity;
 pub mod defined_type;
 pub mod dimension;
+pub mod document_posting;
 pub mod enums;
 pub mod error;
 pub mod event_subscription;
@@ -46,6 +47,7 @@ pub use common_module::{
 pub use configuration::Configuration;
 pub use defined_type::{DefinedType, DefinedTypeBuilder};
 pub use dimension::{Dimension, DimensionBuilder};
+pub use document_posting::DocumentPosting;
 pub use enums::{
     CodeSeries, ExtensionScope, FormType, ModuleType, ObjectBelonging, ReturnValueReuse,
 };

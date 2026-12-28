@@ -208,6 +208,7 @@ pub fn standards(code: DiagnosticCode) -> &'static [u16] {
         DiagnosticCode::CommonModuleNameWords => &[469],
         DiagnosticCode::CommonModuleVariables => &[],
         DiagnosticCode::DenyIncompleteValues => &[],
+        DiagnosticCode::DocumentRealTimePostingOfCalculations => &[],
         DiagnosticCode::ForbiddenMetadataName => &[474],
         DiagnosticCode::MetadataObjectNameLength => &[474],
         DiagnosticCode::MissingCommonModuleMethod => &[],

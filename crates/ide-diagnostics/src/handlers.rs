@@ -45,6 +45,7 @@ pub mod deprecated_platform_api;
 mod deprecated_platform_facts;
 pub mod deprecated_type_managed_form;
 pub mod disable_safe_mode;
+pub mod document_real_time_posting_of_calculations;
 pub mod double_negatives;
 pub mod duplicate_alias_in_query;
 pub mod duplicate_interception;
@@ -257,6 +258,9 @@ pub fn get_metadata(code: DiagnosticCode) -> Option<&'static DiagnosticMetadata>
         DiagnosticCode::BadWords => Some(&bad_words::METADATA),
         DiagnosticCode::CodeAfterAsyncCall => Some(&code_after_async_call::METADATA),
         DiagnosticCode::DenyIncompleteValues => Some(&deny_incomplete_values::METADATA),
+        DiagnosticCode::DocumentRealTimePostingOfCalculations => {
+            Some(&document_real_time_posting_of_calculations::METADATA)
+        }
         DiagnosticCode::ForbiddenMetadataName => Some(&forbidden_metadata_name::METADATA),
         DiagnosticCode::FieldsFromJoinsWithoutIsNull => {
             Some(&fields_from_joins_without_is_null::METADATA)

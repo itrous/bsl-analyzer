@@ -597,6 +597,9 @@ pub struct MetadataObject {
     pub constant_type: Option<AttributeType>,
     #[serde(default)]
     pub register_records: Vec<(MdoType, Name)>,
+    /// Filled for documents only.
+    #[serde(default)]
+    pub document_posting: crate::DocumentPosting,
     /// `МаксКоличествоСубконто` of a chart of accounts; `None` for every other kind. The
     /// accounting registers kept on the chart expose exactly this many `Субконто<N>` fields.
     #[serde(default)]
@@ -1050,6 +1053,7 @@ impl MetadataObject {
             code_series: crate::enums::CodeSeries::default(),
             constant_type: None,
             register_records: Vec::new(),
+            document_posting: crate::DocumentPosting::default(),
             max_ext_dimension_count: None,
             uuid: None,
             object_belonging: crate::ObjectBelonging::Own,
@@ -1086,6 +1090,7 @@ impl MetadataObject {
             code_series: crate::enums::CodeSeries::default(),
             constant_type: None,
             register_records: Vec::new(),
+            document_posting: crate::DocumentPosting::default(),
             max_ext_dimension_count: None,
             uuid: None,
             object_belonging: crate::ObjectBelonging::Own,
@@ -1196,6 +1201,7 @@ impl MetadataObject {
                 self.register_records.push((*kind, name.clone()));
             }
         }
+        self.document_posting.apply_overlay(overlay.document_posting);
         if overlay.max_ext_dimension_count.is_some() {
             self.max_ext_dimension_count = overlay.max_ext_dimension_count;
         }
