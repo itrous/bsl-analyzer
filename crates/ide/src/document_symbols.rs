@@ -2,8 +2,8 @@ use hir::ModItem;
 use vfs::FileId;
 
 use crate::{
-    AnnotationKind, DocumentSymbol, MethodDetail, OutlineMode, ParamDefault, ParamDetail,
-    SymbolDetail, VariableDetail,
+    AnnotationKind, BodyRegion, DocumentSymbol, MethodDetail, OutlineMode, ParamDefault,
+    ParamDetail, SymbolDetail, VariableDetail,
 };
 
 pub(crate) fn document_symbols(
@@ -92,6 +92,49 @@ pub(crate) fn file_outline(
         OutlineMode::Full => symbols,
         OutlineMode::RegionsOnly => regions_only(symbols),
     }
+}
+
+/// The regions the map leaves out, each with the method that opens it, in file order.
+pub(crate) fn body_regions(db: &dyn ide_db::RootDatabase, file_id: FileId) -> Vec<BodyRegion> {
+    let region_tree = db.region_tree(file_id);
+    let mut local: Vec<_> =
+        region_tree.regions().map(|(_, region)| region).filter(|r| r.is_method_local).collect();
+    if local.is_empty() {
+        return Vec::new();
+    }
+    local.sort_by_key(|region| region.range.start());
+
+    let item_tree = db.item_tree(file_id);
+    let methods: Vec<_> = item_tree
+        .top_level_items()
+        .iter()
+        .filter_map(|item| match *item {
+            ModItem::Procedure(idx) => {
+                let method = item_tree.procedure(idx);
+                Some((&method.name, method.source_range))
+            }
+            ModItem::Function(idx) => {
+                let method = item_tree.function(idx);
+                Some((&method.name, method.source_range))
+            }
+            ModItem::Variable(_) => None,
+        })
+        .collect();
+
+    local
+        .into_iter()
+        .filter_map(|region| {
+            // The start alone: the range of an unbalanced region can cover the next method too.
+            let (method, _) =
+                methods.iter().find(|(_, range)| range.contains(region.range.start()))?;
+            Some(BodyRegion {
+                method: method.as_str().to_string(),
+                name: region.name.as_str().to_string(),
+                range: region.range,
+                name_range: region.name_range,
+            })
+        })
+        .collect()
 }
 
 fn regions_only(symbols: Vec<DocumentSymbol>) -> Vec<DocumentSymbol> {
@@ -396,6 +439,36 @@ mod tests {
         assert_eq!(region_names(by_label["Ф10 модульная область под метод-локальной"]), ["B"]);
         // ...and the module-level parent survives its method-local child.
         assert_eq!(region_names(by_label["Ф6 метод-локальная область под модульной"]), ["Внешняя"]);
+    }
+
+    /// What the map leaves out is still answerable, and every such region is named with the
+    /// method that opens it, however far its range reaches.
+    #[test]
+    fn a_region_the_map_leaves_out_is_named_with_its_method() {
+        let regions_of = |code: &str| -> Vec<(String, String)> {
+            let (db, file_id) = setup_db(code);
+            body_regions(&db, file_id).into_iter().map(|r| (r.method, r.name)).collect()
+        };
+        let pair = |method: &str, name: &str| (method.to_string(), name.to_string());
+        let by_label: std::collections::HashMap<&str, &str> = corpus().into_iter().collect();
+
+        assert_eq!(regions_of(by_label["Ф5 область внутри метода"]), [pair("П", "Внутри")]);
+        assert_eq!(
+            regions_of(by_label["Ф6 метод-локальная область под модульной"]),
+            [pair("П", "Внутри")]
+        );
+        assert_eq!(
+            regions_of(by_label["Ф7 область из тела накрывает чужой метод"]),
+            [pair("П", "A")]
+        );
+        assert_eq!(
+            regions_of(by_label["Ф10 модульная область под метод-локальной"]),
+            [pair("П", "A")]
+        );
+        assert!(regions_of(by_label["Ф11 вложенные модульные области"]).is_empty());
+
+        let two_methods = "Процедура П()\n#Область А\n#Область Б\n#КонецОбласти\n#КонецОбласти\nКонецПроцедуры\nФункция Ф()\n#Область В\n#КонецОбласти\nКонецФункции";
+        assert_eq!(regions_of(two_methods), [pair("П", "А"), pair("П", "Б"), pair("Ф", "В")]);
     }
 
     /// The map is a map of a FILE, so each level reads in the order the file declares —
