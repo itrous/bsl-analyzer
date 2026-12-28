@@ -43,8 +43,8 @@ pub(crate) fn constructor_candidates(
 /// Platform runtime acceptances for constructors that the help documents more narrowly:
 /// - `ОписаниеТипов` accepts qualifier objects (`КвалификаторыЧисла`, `КвалификаторыСтроки`,
 ///   `КвалификаторыДаты`, `КвалификаторыДвоичныхДанных`) in any order (verified on 8.3.24/8.3.27).
-/// - `ФорматированнаяСтрока` accepts explicit `Неопределено` for `Шрифт` and `ЦветТекста`
-///   just as omitting those optional parameters (verified on 8.3.27.1859).
+/// - `ФорматированнаяСтрока` accepts explicit `Неопределено` for all four optional parameters
+///   (`Шрифт`, `ЦветТекста`, `ЦветФона`, `Ссылка`) just as omitting them (verified on 8.3.27.2214).
 fn widen_constructor_params(
     db: &dyn TypeKernelDb,
     constructor: &PlatformConstructor,
@@ -73,20 +73,15 @@ fn widen_constructor_params(
         }
     } else if matches!(type_lc.as_str(), "formattedstring" | "форматированнаястрока")
     {
-        let font = lower("Шрифт");
         let color = lower("Цвет");
         let undefined = db.undefined();
-        if font != unknown {
-            if let Some(param) = signature.params.get_mut(1) {
-                if param.ty == font {
-                    param.ty = db.union(vec![font, undefined]);
-                }
-            }
-        }
-        if color != unknown {
-            if let Some(param) = signature.params.get_mut(2) {
-                if param.ty == color {
-                    param.ty = db.union(vec![color, undefined]);
+        for (index, expected) in [(1, lower("Шрифт")), (2, color), (3, color), (4, lower("Строка"))]
+        {
+            if expected != unknown {
+                if let Some(param) = signature.params.get_mut(index) {
+                    if param.ty == expected {
+                        param.ty = db.union(vec![expected, undefined]);
+                    }
                 }
             }
         }

@@ -1736,22 +1736,13 @@ impl McpServer {
                             root_id.as_deref(),
                         );
                         let result: Result<CallToolResult, McpError> = (|| match action.as_str() {
-                            "info" => {
-                                let (config, extensions) =
-                                    tools::metadata::configs_from_db_with_roots(db, Some(ws_roots));
-                                tools::metadata::get_configuration_info(&config, &extensions)
-                            }
-                            "tree" => {
-                                let (config, extensions) =
-                                    tools::metadata::configs_from_db_with_roots(db, Some(ws_roots));
-                                tools::metadata::get_metadata_tree(
-                                    db,
-                                    &config,
-                                    &extensions,
-                                    filter.clone(),
-                                    max_output_tokens,
-                                )
-                            }
+                            "info" => tools::metadata::info_from_db(db, Some(ws_roots)),
+                            "tree" => tools::metadata::tree_from_db(
+                                db,
+                                Some(ws_roots),
+                                filter.clone(),
+                                max_output_tokens,
+                            ),
                             "form" => tools::metadata::form_from_db_in(
                                 db,
                                 Some(ws_roots),

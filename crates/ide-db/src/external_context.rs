@@ -107,6 +107,16 @@ impl RootDatabaseImpl {
         Some(Arc::new(context))
     }
 
+    /// Parsed `Configuration.xml` / `Configuration.mdo` header for `root` (including
+    /// `declared_child_objects` and configuration properties), cached in Salsa without loading
+    /// any child metadata object XMLs.
+    pub fn configuration_header_for_root(
+        &self,
+        root: &Path,
+    ) -> Option<Arc<bsl_metadata::Configuration>> {
+        self.compilation_configuration_header(root)
+    }
+
     fn compilation_configuration_header(
         &self,
         root: &Path,

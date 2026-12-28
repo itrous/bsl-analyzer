@@ -7,6 +7,7 @@ mod expr;
 mod from_clause;
 mod join_clause;
 mod missing_row;
+mod query_checks;
 #[cfg(test)]
 mod query_source_checks_tests;
 #[cfg(test)]
@@ -118,6 +119,7 @@ fn lower_sdbl_to_hir_impl(
 
         let has_union_siblings = subquery.union_clauses().next().is_some();
         let first_member = sdbl_queries.len();
+        let mut member_asts = Vec::new();
 
         if let Some(main_query) = subquery.main_query() {
             ctx.scope.push_frame();
@@ -159,6 +161,7 @@ fn lower_sdbl_to_hir_impl(
                 );
             }
 
+            member_asts.push(main_query);
             sdbl_queries.push(crate::hir::SdblQuery { hir: query_hir, range });
         }
 
@@ -232,6 +235,7 @@ fn lower_sdbl_to_hir_impl(
                     );
                 }
 
+                member_asts.push(union_query);
                 sdbl_queries.push(crate::hir::SdblQuery { hir: query_hir, range });
             }
         }
@@ -243,6 +247,10 @@ fn lower_sdbl_to_hir_impl(
         };
         for (index, diagnostic) in mismatches {
             sdbl_queries[first_member + index].hir.diagnostics.push(diagnostic);
+        }
+
+        if !ctx.graph_only {
+            check_statement_into_rules(&member_asts, &mut sdbl_queries[first_member..]);
         }
 
         collect_parameter_sources(
@@ -371,6 +379,125 @@ fn copies_declared_attribute(hir: &SdblHir, expr: &crate::hir::ExprHir) -> bool 
         ResolvedTable::Metadata { .. } | ResolvedTable::Register { .. } => true,
         ResolvedTable::TempTable { .. } => table.subquery.is_empty() && field.declared_type,
     }
+}
+
+/// Statement-level checks for `ПОМЕСТИТЬ` (`INTO`):
+/// - `СГРУППИРОВАТЬ`, `ИМЕЮЩИЕ`, and `ДЛЯ ИЗМЕНЕНИЯ` are rejected by the platform when the query
+///   puts an external parameter source (`ИЗ &Параметр`) into a temporary table.
+/// - A temporary table created without `ИНДЕКСИРОВАТЬ ПО` is recorded for the opt-in index rule.
+fn check_statement_into_rules(
+    member_asts: &[syntax::ast::SdblQuery],
+    members: &mut [crate::hir::SdblQuery],
+) {
+    use crate::diagnostics::{ForbiddenParameterSourceClause, SdblDiagnostic};
+    use syntax::SyntaxKind;
+
+    let Some(into_member_idx) = members.iter().position(|q| q.hir.into_table.is_some()) else {
+        return;
+    };
+
+    let statement_params: Vec<crate::hir::ParameterSource> = members
+        .iter()
+        .flat_map(|q| q.hir.all_tables().filter_map(|t| t.parameter.clone()))
+        .collect();
+
+    if !statement_params.is_empty() {
+        let source_ranges: std::sync::Arc<[text_size::TextRange]> =
+            statement_params.iter().map(|p| p.range).collect();
+        let fallback_param = &statement_params[0];
+        for (ast, member) in member_asts.iter().zip(members.iter_mut()) {
+            let member_param = member.hir.all_tables().find_map(|t| t.parameter.clone());
+            let param = member_param.as_ref().unwrap_or(fallback_param);
+
+            for child in ast.syntax().children() {
+                match child.kind() {
+                    SyntaxKind::SDBL_GROUP_CLAUSE => {
+                        member.hir.diagnostics.push(
+                            SdblDiagnostic::ParameterSourceForbiddenClause {
+                                parameter_name: param.name.to_string(),
+                                clause: ForbiddenParameterSourceClause::GroupBy,
+                                source_ranges: std::sync::Arc::clone(&source_ranges),
+                                range: clause_keyword_range(&child, 2),
+                            },
+                        );
+                    }
+                    SyntaxKind::SDBL_HAVING_CLAUSE => {
+                        member.hir.diagnostics.push(
+                            SdblDiagnostic::ParameterSourceForbiddenClause {
+                                parameter_name: param.name.to_string(),
+                                clause: ForbiddenParameterSourceClause::Having,
+                                source_ranges: std::sync::Arc::clone(&source_ranges),
+                                range: clause_keyword_range(&child, 1),
+                            },
+                        );
+                    }
+                    SyntaxKind::SDBL_FOR_UPDATE => {
+                        member.hir.diagnostics.push(
+                            SdblDiagnostic::ParameterSourceForbiddenClause {
+                                parameter_name: param.name.to_string(),
+                                clause: ForbiddenParameterSourceClause::ForUpdate,
+                                source_ranges: std::sync::Arc::clone(&source_ranges),
+                                range: clause_keyword_range(&child, 2),
+                            },
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let has_index_by = member_asts
+        .iter()
+        .any(|ast| ast.syntax().children().any(|n| n.kind() == SyntaxKind::SDBL_INDEX_BY));
+    if !has_index_by {
+        let has_unbounded = member_asts.iter().zip(members.iter()).any(|(ast, member)| {
+            member.hir.select.top.is_none()
+                && !ast.syntax().children().any(|n| {
+                    n.kind() == SyntaxKind::SDBL_LIMITATIONS
+                        && n.children().any(|c| c.kind() == SyntaxKind::SDBL_TOP_CLAUSE)
+                })
+        });
+        let top = if has_unbounded {
+            None
+        } else {
+            // Every branch carries a `TOP` clause. Literal bounds sum to the known floor;
+            // dynamic `TOP &Param` branches contribute 0 so the table stays silent unless the
+            // known branches alone already reach `maxTop` (or `maxTop == 0`).
+            Some(members.iter().filter_map(|m| m.hir.select.top).fold(0u32, u32::saturating_add))
+        };
+        let table_name = members[into_member_idx]
+            .hir
+            .into_table
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_default();
+        let range = member_asts
+            .get(into_member_idx)
+            .and_then(|ast| {
+                let into =
+                    ast.syntax().children().find(|n| n.kind() == SyntaxKind::SDBL_INTO_CLAUSE)?;
+                into.children()
+                    .find(|n| n.kind() == SyntaxKind::SDBL_TEMP_TABLE_NAME)
+                    .map(|n| n.text_range())
+                    .or_else(|| Some(into.text_range()))
+            })
+            .unwrap_or(members[into_member_idx].range);
+        members[into_member_idx].hir.diagnostics.push(SdblDiagnostic::TempTableWithoutIndex {
+            table_name,
+            top,
+            range,
+        });
+    }
+}
+
+fn clause_keyword_range(node: &syntax::SyntaxNode, words: usize) -> text_size::TextRange {
+    let mut tokens = syntax::ast_utils::significant_tokens(node).take(words);
+    let Some(first) = tokens.next() else {
+        return node.text_range();
+    };
+    let last = tokens.last().unwrap_or(first.clone());
+    text_size::TextRange::new(first.text_range().start(), last.text_range().end())
 }
 
 /// Records the parameter sources of one batch statement. `INTO` and `TOTALS` belong to the
@@ -508,6 +635,10 @@ impl LoweringContext<'_> {
             self.check_order_by_document_date(&hir);
 
             self.check_unlimited_string_usage(&hir);
+
+            self.check_register_totals_from_main_table(&hir);
+
+            self.check_complex_subqueries_in_vt_params(&hir);
 
             hir.diagnostics.extend(std::mem::take(&mut self.diagnostics));
         }

@@ -85,7 +85,7 @@ crates/mcp-server/src/state/embed.rs	1800
 crates/mcp-server/src/state/mod.rs	1550
 crates/mcp-server/src/state/sync.rs	1400
 crates/mcp-server/src/tools/diagnostics.rs	1650
-crates/mcp-server/src/tools/metadata.rs	1800
+crates/mcp-server/src/tools/metadata.rs	1594
 crates/mcp-server/src/tools/platform.rs	1950
 crates/mcp-server/src/tools/references.rs	1600
 crates/mcp-server/src/tools/search/status.rs	1150

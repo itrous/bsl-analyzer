@@ -8,11 +8,13 @@ use std::fmt::Write;
 mod budget;
 mod disk_probe;
 mod inspection_cards;
+mod listing_tree;
 mod source_cards;
 mod tree;
 pub use budget::bound_source_response;
 pub(crate) use disk_probe::{object_may_exist_on_disk, resolve_metadata_root};
 pub(crate) use inspection_cards::{form_from_db_in, role_from_db_in, template_from_db_in};
+pub(crate) use listing_tree::{info_from_db, tree_from_db};
 pub use source_cards::select_predefined_account;
 use source_cards::{
     append_read_properties, is_scheduled_job, source_metadata_object_response,
@@ -384,6 +386,7 @@ fn kind_without_card(object_type: &str) -> Option<&'static str> {
     }
     parse_source_mdo_type(object_type)
         .ok()
+        .or_else(|| MdoType::from_plural(object_type))
         .filter(|kind| *kind == MdoType::ExternalDataSource)
         .map(|kind| kind.russian_name())
 }
@@ -476,6 +479,7 @@ where
 
 /// A filtered listing must also enumerate the extension configurations: a base-only
 /// answer looks complete, so an extension's own object reads as nonexistent.
+#[cfg(test)]
 pub(crate) fn get_metadata_tree(
     db: &ide::RootDatabaseImpl,
     config: &Configuration,
@@ -483,148 +487,46 @@ pub(crate) fn get_metadata_tree(
     filter: Option<String>,
     max_output_tokens: usize,
 ) -> Result<CallToolResult, McpError> {
+    let ext_refs: Vec<(&str, &Configuration)> =
+        extensions.iter().map(|(name, cfg)| (name.as_str(), cfg)).collect();
+    get_metadata_tree_refs(db, config, &ext_refs, filter, max_output_tokens)
+}
+
+pub(super) fn get_metadata_tree_refs(
+    db: &ide::RootDatabaseImpl,
+    config: &Configuration,
+    extensions: &[(&str, &Configuration)],
+    filter: Option<String>,
+    max_output_tokens: usize,
+) -> Result<CallToolResult, McpError> {
     let Some(ref raw_filter) = filter else {
-        return Ok(tree::build_summary_tree_response(db, config, extensions, max_output_tokens));
-    };
-
-    let has_card = kind_without_card(&normalize_filter_category(raw_filter)).is_none();
-    let note_for = |card_ok: bool| {
-        if card_ok {
-            "\n-- список усечён под max_output_tokens; повысьте бюджет или запросите объект действием `object` --\n"
-        } else {
-            "\n-- список усечён под max_output_tokens; повысьте бюджет для полного списка --\n"
-        }
-    };
-
-    // 1. Try exact/plural category match across base + extensions.
-    if !extensions.is_empty() {
-        let mut out = String::new();
-        let mut sections = Vec::new();
-        let mut all_items = Vec::new();
-        for (label, source) in std::iter::once((None, config))
-            .chain(extensions.iter().map(|(name, config)| (Some(name.as_str()), config)))
-        {
-            if let Ok((listing, mut items)) = format_filtered_tree(db, source, raw_filter, label) {
-                let scope = label.map_or_else(
-                    || format!("Базовая конфигурация {}", source.name()),
-                    |name| format!("Расширение {name}"),
-                );
-                let start = out.len();
-                let _ = writeln!(out, "## {scope}\n");
-                out.push_str(&listing);
-                sections.push((start, scope));
-                all_items.append(&mut items);
-            }
-        }
-        if !out.is_empty() {
-            let before = out.len();
-            truncate_sections_to_budget(&mut out, &sections, max_output_tokens, has_card);
-            let truncated = out.len() != before;
-            if truncated {
-                let kept_rows = out.lines().filter(|line| line.starts_with("- ")).count();
-                all_items.truncate(kept_rows);
-            }
-            return Ok(tree::finalize_filtered_tree_response(
-                out,
-                raw_filter,
-                "category",
-                all_items,
-                truncated,
-                max_output_tokens,
-            ));
-        }
-    } else if let Ok((mut out, mut items)) = format_filtered_tree(db, config, raw_filter, None) {
-        let before = out.len();
-        truncate_tree_to_wire_budget(&mut out, max_output_tokens, note_for(has_card));
-        let truncated = out.len() != before;
-        if truncated {
-            let kept_rows = out.lines().filter(|line| line.starts_with("- ")).count();
-            items.truncate(kept_rows);
-        }
-        return Ok(tree::finalize_filtered_tree_response(
-            out,
-            raw_filter,
-            "category",
-            items,
-            truncated,
+        return Ok(tree::build_summary_tree_response_refs(
+            db,
+            config,
+            extensions,
             max_output_tokens,
         ));
-    }
+    };
 
-    // 2. Fallback: case-insensitive substring match over object names across base + extensions.
-    let mut sub_out = String::new();
-    let mut sub_sections = Vec::new();
-    let mut sub_items = Vec::new();
-    for (label, source) in std::iter::once((None, config))
-        .chain(extensions.iter().map(|(name, config)| (Some(name.as_str()), config)))
-    {
-        if let Some((listing, mut items)) =
-            tree::format_substring_matches(db, source, raw_filter, label)
-        {
-            if !extensions.is_empty() {
-                let scope = label.map_or_else(
-                    || format!("Базовая конфигурация {}", source.name()),
-                    |name| format!("Расширение {name}"),
-                );
-                let start = sub_out.len();
-                let _ = writeln!(sub_out, "## {scope}\n");
-                sub_out.push_str(&listing);
-                sub_sections.push((start, scope));
-            } else {
-                sub_out.push_str(&listing);
-            }
-            sub_items.append(&mut items);
-        }
-    }
-    if !sub_out.is_empty() {
-        let sub_has_card = sub_items.iter().any(|item| {
-            item.get("category")
-                .and_then(serde_json::Value::as_str)
-                .is_none_or(|cat| kind_without_card(cat).is_none())
-        });
-        let before = sub_out.len();
-        if sub_sections.is_empty() {
-            truncate_tree_to_wire_budget(&mut sub_out, max_output_tokens, note_for(sub_has_card));
-        } else {
-            truncate_sections_to_budget(
-                &mut sub_out,
-                &sub_sections,
-                max_output_tokens,
-                sub_has_card,
+    let roots: Vec<(Option<&str>, &Configuration)> = std::iter::once((None, config))
+        .chain(extensions.iter().map(|(name, ext)| (Some(*name), *ext)))
+        .collect();
+    tree::assemble_filtered_tree_response(
+        raw_filter,
+        &roots,
+        !extensions.is_empty(),
+        max_output_tokens,
+        |(label, source)| {
+            let heading = label.map_or_else(
+                || format!("Базовая конфигурация {}", source.name()),
+                |name| format!("Расширение {name}"),
             );
-        }
-        let truncated = sub_out.len() != before;
-        if truncated {
-            let kept_rows = sub_out.lines().filter(|line| line.starts_with("- ")).count();
-            sub_items.truncate(kept_rows);
-        }
-        return Ok(tree::finalize_filtered_tree_response(
-            sub_out,
-            raw_filter,
-            "substring",
-            sub_items,
-            truncated,
-            max_output_tokens,
-        ));
-    }
-
-    let mut available: Vec<String> =
-        tree::configuration_category_counts(Some(db), config).into_keys().collect();
-    for (_, ext) in extensions {
-        for key in tree::configuration_category_counts(Some(db), ext).into_keys() {
-            if !available.contains(&key) {
-                available.push(key);
-            }
-        }
-    }
-    available.sort();
-    Err(McpError::invalid_params(
-        format!(
-            "По фильтру '{raw_filter}' не найдены ни категория, ни объекты. Доступные категории: {}. Вызовите metadata с action=\"tree\" без фильтра для списка категорий.",
-            if available.is_empty() { "нет".to_owned() } else { available.join(", ") }
-        ),
-        None,
-    ))
+            (*label, heading)
+        },
+        |(_, source), label| format_filtered_tree(db, source, raw_filter, label).ok(),
+        |(_, source), label| tree::format_substring_matches(db, source, raw_filter, label),
+        |(_, source)| tree::configuration_category_counts(Some(db), source).into_keys().collect(),
+    )
 }
 
 fn json_byte_len(byte: u8) -> usize {
@@ -781,7 +683,7 @@ fn format_filtered_tree(
     let unknown = belonging_mark(extension, ObjectBelonging::Unknown);
     let unknown_belonging = extension.then_some(ObjectBelonging::Unknown);
 
-    if let Ok(mdo_type) = category.parse::<MdoType>() {
+    if let Some(mdo_type) = tree::parse_category_mdo_type(category) {
         // The SELECTION walks the whole configuration too, and for a category with no
         // objects the listing loop below never runs — so the checkpoint has to be here,
         // not only on what survives the filter.
@@ -1487,106 +1389,57 @@ fn register_type(
     })
 }
 
+#[cfg(test)]
 pub fn get_configuration_info(
     config: &Configuration,
     extensions: &[(String, Configuration)],
 ) -> Result<CallToolResult, McpError> {
-    let base_categories = tree::configuration_category_counts(None, config);
-    let total_objects: usize = base_categories.values().sum();
+    let ext_refs: Vec<(&str, &Configuration)> =
+        extensions.iter().map(|(name, cfg)| (name.as_str(), cfg)).collect();
+    get_configuration_info_refs(config, &ext_refs)
+}
 
-    let mut out = format!("# Конфигурация: {}\n\n", config.name());
-    let _ = writeln!(out, "- UUID: {}", config.uuid());
-    if let Some(version) = config.version() {
-        let _ = writeln!(out, "- Версия: {}", escape_markdown(version));
-    }
-    if let Some(vendor) = config.vendor() {
-        let _ = writeln!(out, "- Поставщик: {}", escape_markdown(vendor));
-    }
-    if let Some(script_variant) = config.script_variant() {
-        let _ = writeln!(out, "- Вариант встроенного языка: {}", escape_markdown(script_variant));
-    }
-    let _ = writeln!(out, "- Всего объектов метаданных: {total_objects}");
-    let _ = writeln!(out, "- Общие модули: {}", config.common_modules().len());
-    let _ = writeln!(out, "- Объекты метаданных: {}", config.metadata_objects().len());
-    let _ = writeln!(out, "- Регистры: {}", config.registers().len());
-    let _ = writeln!(out, "- Подписки на события: {}", config.event_subscriptions().len());
-    let _ = writeln!(out, "- Определяемые типы: {}", config.defined_types().len());
-    let _ = writeln!(out, "- Регламентные задания: {}", config.scheduled_jobs().len());
-    let _ = writeln!(out, "- Роли: {}", config.roles().len());
-    let _ = writeln!(out, "- Подсистемы: {}", config.subsystems().len());
-    for kind in bsl_metadata::read_object::ReadObjectKind::ALL {
-        let _ = writeln!(
-            out,
-            "- {}: {}",
-            kind.russian_name(),
-            config.read_objects().iter().filter(|object| object.kind == kind).count()
-        );
-    }
-    let _ = writeln!(out, "- HTTP-сервисы: {}", config.http_services().len());
-    let _ = writeln!(out, "- Web-сервисы: {}", config.web_services().len());
-    let _ = writeln!(out, "- Сервисы интеграции: {}", config.integration_services().len());
-    for (category, count) in &base_categories {
-        if bsl_metadata::xml_parser::extra_child_kind_alias(category).is_some() {
-            let _ = writeln!(out, "- {category}: {count}");
-        }
-    }
+pub(super) fn get_configuration_info_refs(
+    config: &Configuration,
+    extensions: &[(&str, &Configuration)],
+) -> Result<CallToolResult, McpError> {
+    use bsl_metadata::read_object::ReadObjectKind;
 
-    let mut ext_json = Vec::new();
-    if !extensions.is_empty() {
-        let _ = writeln!(out, "\n## Расширения ({})\n", extensions.len());
-        for (name, ext_config) in extensions {
-            let ext_objects: usize =
-                tree::configuration_category_counts(None, ext_config).values().sum();
-            match ext_config.version() {
-                Some(ver) => {
-                    let _ = writeln!(
-                        out,
-                        "- **{name}** (v{}): {ext_objects} объектов",
-                        escape_markdown(ver)
-                    );
-                }
-                None => {
-                    let _ = writeln!(out, "- **{name}**: {ext_objects} объектов");
-                }
-            }
-            ext_json.push(serde_json::json!({
-                "name": name,
-                "version": ext_config.version(),
-                "total_objects": ext_objects,
-            }));
-        }
-    }
-
-    let compatibility = config.compatibility_mode();
-    let modality = config.modality_use_mode();
-    let _ = writeln!(
-        out,
-        "\nCompatibilityMode: {}\nModalityUseMode: {}\nИсточник: source",
-        compatibility.unwrap_or("unknown"),
-        modality.unwrap_or("unknown")
-    );
-    let mut reasons = Vec::new();
-    if compatibility.is_none() {
-        reasons.push(serde_json::json!({"code":"property_unavailable","path":"/configuration/compatibility_mode"}));
-    }
-    if modality.is_none() {
-        reasons.push(serde_json::json!({"code":"property_unavailable","path":"/configuration/modality_use_mode"}));
-    }
-    Ok(crate::tools::response::structured_with_text(
-        out,
-        serde_json::json!({
-            "schema_version":"2", "source":"source", "configuration": {
-                "name":config.name(),
-                "version":config.version(),
-                "vendor":config.vendor(),
-                "script_variant":config.script_variant(),
-                "total_objects":total_objects,
-                "compatibility_mode":compatibility,
-                "modality_use_mode":modality,
-                "extensions":ext_json,
-            }, "completeness":{"status":if reasons.is_empty() {"complete"} else {"partial"},"reasons":reasons},"truncated":false
-        }),
-    ))
+    let read_object_counts = ReadObjectKind::ALL.map(|kind| {
+        let count = config.read_objects().iter().filter(|object| object.kind == kind).count();
+        (kind, count)
+    });
+    let ext_views = extensions
+        .iter()
+        .map(|(name, ext_config)| tree::ExtensionInfoView {
+            name,
+            version: ext_config.version(),
+            total_objects: tree::configuration_category_counts(None, ext_config).values().sum(),
+        })
+        .collect();
+    Ok(tree::render_configuration_info(tree::ConfigurationInfoView {
+        name: config.name(),
+        uuid: config.uuid().to_string(),
+        version: config.version(),
+        vendor: config.vendor(),
+        script_variant: config.script_variant(),
+        compatibility_mode: config.compatibility_mode(),
+        modality_use_mode: config.modality_use_mode(),
+        categories: tree::configuration_category_counts(None, config),
+        common_modules: config.common_modules().len(),
+        metadata_objects: config.metadata_objects().len(),
+        registers: config.registers().len(),
+        event_subscriptions: config.event_subscriptions().len(),
+        defined_types: config.defined_types().len(),
+        scheduled_jobs: config.scheduled_jobs().len(),
+        roles: config.roles().len(),
+        subsystems: config.subsystems().len(),
+        read_object_counts,
+        http_services: config.http_services().len(),
+        web_services: config.web_services().len(),
+        integration_services: config.integration_services().len(),
+        extensions: ext_views,
+    }))
 }
 
 /// Read forms from disk. `source_root` MUST be the configuration root (the
@@ -1938,21 +1791,22 @@ fn service_from_db(
 pub(crate) fn configs_from_db(
     db: &ide::RootDatabaseImpl,
 ) -> (Configuration, Vec<(String, Configuration)>) {
-    configs_from_db_with_roots(db, None)
+    let (base, extensions) = configs_arcs_from_db_with_roots(db, None);
+    ((*base).clone(), extensions.into_iter().map(|(name, cfg)| (name, (*cfg).clone())).collect())
 }
 
-pub(crate) fn configs_from_db_with_roots(
+pub(super) fn configs_arcs_from_db_with_roots(
     db: &ide::RootDatabaseImpl,
     workspace_roots: Option<&bsl_search::WorkspaceRoots>,
-) -> (Configuration, Vec<(String, Configuration)>) {
+) -> (std::sync::Arc<Configuration>, Vec<(String, std::sync::Arc<Configuration>)>) {
     let paths = db.designer_config_paths();
     let snapshot = db.workspace_configs_snapshot();
     let effective_ids = disk_probe::effective_root_ids(&snapshot, workspace_roots);
     let base = paths
         .iter()
         .find(|(label, _)| label.is_none())
-        .map(|(_, p)| (*db.configuration_for_root(p)).clone())
-        .unwrap_or_else(|| Configuration::new("Configuration"));
+        .map(|(_, p)| db.configuration_for_root(p))
+        .unwrap_or_else(|| std::sync::Arc::new(Configuration::new("Configuration")));
     let extensions = paths
         .iter()
         .filter_map(|(label, p)| label.as_deref().map(|name| (name, p)))
@@ -1963,7 +1817,7 @@ pub(crate) fn configs_from_db_with_roots(
                 .position(|(_, sp)| sp == p)
                 .map(|idx| effective_ids[idx].clone())
                 .unwrap_or_else(|| name.to_owned());
-            (display, (*db.configuration_for_root(p)).clone())
+            (display, db.configuration_for_root(p))
         })
         .collect();
     (base, extensions)
