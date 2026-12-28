@@ -147,4 +147,94 @@ mod tests {
     fn the_same_suffix_on_a_stored_table_is_not_a_virtual_table_call() {
         check("ВЫБРАТЬ Т.Реквизит1 КАК Н ИЗ Документ.Документ1.Остатки КАК Т", expect![[r#""#]]);
     }
+
+    fn accounting_config(max_ext_dimensions: Option<u32>) -> bsl_metadata::Configuration {
+        use bsl_metadata::{Configuration, MdoType, MetadataObject, Register};
+
+        let mut cfg = Configuration::new("Тест");
+        let mut coa = MetadataObject::new(MdoType::ChartOfAccounts, "Управленческий");
+        coa.set_max_ext_dimension_count(max_ext_dimensions);
+        cfg.add_metadata_object(coa);
+
+        let reg = Register::builder()
+            .name("Управленческий")
+            .mdo_type(MdoType::AccountingRegister)
+            .chart_of_accounts(Some("Управленческий".into()))
+            .build();
+        cfg.add_register(reg);
+        cfg
+    }
+
+    fn check_with_resolver(
+        resolver: &dyn bsl_metadata::QueryMetadataResolver,
+        query: &str,
+        expected: Expect,
+    ) {
+        let config = DiagnosticsConfig::all_enabled();
+        let diagnostics: Vec<_> = validate_query_text(&config, Some(resolver), query)
+            .into_iter()
+            .filter(|d| d.code == DiagnosticCode::InvalidVirtualTableParameters)
+            .collect();
+        expected.assert_eq(&format_diags(query, &diagnostics));
+    }
+
+    #[test]
+    fn accounting_register_without_ext_dimensions_omits_subconto_slots() {
+        let cfg = accounting_config(Some(0));
+
+        check_with_resolver(
+            &cfg,
+            "ВЫБРАТЬ О.СуммаОстаток КАК Сумма ИЗ РегистрБухгалтерии.Управленческий.Остатки(&Момент, Счет = &Счет, , Склад = &Склад) КАК О",
+            expect![[r#"
+                InvalidVirtualTableParameters @ 1:104..1:118
+                  message: Неверные параметры виртуальной таблицы "РегистрБухгалтерии.Управленческий.Остатки": передано 4, а у таблицы 3 (Период, УсловиеСчета, Условие). Условия внутри одного параметра соединяются через И, а не запятой
+                  severity: Blocker"#]],
+        );
+
+        // 3 parameters: slot 3 is `Условие`, so a condition there is valid.
+        check_with_resolver(
+            &cfg,
+            "ВЫБРАТЬ О.СуммаОстаток КАК Сумма ИЗ РегистрБухгалтерии.Управленческий.Остатки(&Момент, Счет = &Счет, Склад = &Склад) КАК О",
+            expect![[r#""#]],
+        );
+
+        check_with_resolver(
+            &cfg,
+            "ВЫБРАТЬ О.СуммаОборот КАК Сумма ИЗ РегистрБухгалтерии.Управленческий.ОборотыДтКт(&Начало, &Конец, , СчетДт = &СчетДт, , СчетКт = &СчетКт, , ) КАК О",
+            expect![[r#"
+                InvalidVirtualTableParameters @ 1:36..1:142
+                  message: Неверные параметры виртуальной таблицы "РегистрБухгалтерии.Управленческий.ОборотыДтКт": передано 8, а у таблицы 6 (НачалоПериода, КонецПериода, Периодичность, УсловиеСчетаДт, УсловиеСчетаКт, Условие). Условия внутри одного параметра соединяются через И, а не запятой
+                  severity: Blocker"#]],
+        );
+
+        check_with_resolver(
+            &cfg,
+            "ВЫБРАТЬ О.СуммаОборот КАК Сумма ИЗ РегистрБухгалтерии.Управленческий.ОборотыДтКт(&Начало, &Конец, , СчетДт = &СчетДт, СчетКт = &СчетКт, Склад = &Склад) КАК О",
+            expect![[r#""#]],
+        );
+    }
+
+    #[test]
+    fn accounting_register_with_ext_dimensions_or_unknown_count_keeps_full_slots() {
+        let with_ext = accounting_config(Some(2));
+        check_with_resolver(
+            &with_ext,
+            "ВЫБРАТЬ О.СуммаОстаток КАК Сумма ИЗ РегистрБухгалтерии.Управленческий.Остатки(&Момент, Счет = &Счет, , Склад = &Склад) КАК О",
+            expect![[r#""#]],
+        );
+
+        let unknown = accounting_config(None);
+        check_with_resolver(
+            &unknown,
+            "ВЫБРАТЬ О.СуммаОстаток КАК Сумма ИЗ РегистрБухгалтерии.Управленческий.Остатки(&Момент, Счет = &Счет, , Склад = &Склад) КАК О",
+            expect![[r#""#]],
+        );
+        // With unknown MaxExtDimensionCount, a 3-arg call placing a condition in slot 3 is also
+        // accepted because the chart of accounts may have no extra dimensions.
+        check_with_resolver(
+            &unknown,
+            "ВЫБРАТЬ О.СуммаОстаток КАК Сумма ИЗ РегистрБухгалтерии.Управленческий.Остатки(&Момент, Счет = &Счет, Склад = &Склад) КАК О",
+            expect![[r#""#]],
+        );
+    }
 }

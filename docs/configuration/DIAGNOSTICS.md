@@ -258,7 +258,10 @@ LineLength = { maxLineLength = 120 }
 | `PairingBrokenTransaction` | `maxTransactionLevel` | `32` |
 | `PrivilegedModuleMethodCall` | `validateNestedCalls` | `true` |
 | `PublicMethodsDescription` | `checkAllRegion` | `false` |
+| `QueryComplexSubqueryInVirtualTableParameters` | `excludeTableNamePattern` | `""` |
 | `QueryNestedFieldsByDot` | `minPathDepth` | `3` |
+| `QueryTempTableWithoutIndex` | `excludeTableNamePattern` | `""` |
+| `QueryTempTableWithoutIndex` | `maxTop` | `1000` |
 | `RedundantAccessToObject` | `checkFormModule` | `true` |
 | `RedundantAccessToObject` | `checkObjectModule` | `true` |
 | `RedundantAccessToObject` | `checkRecordSetModule` | `true` |

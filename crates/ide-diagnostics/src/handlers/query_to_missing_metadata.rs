@@ -65,6 +65,16 @@ pub(crate) fn is_substituted_template(
     literal_range: TextRange,
     table_name: &str,
 ) -> bool {
+    is_substituted_in_template(root, literal_range, |search, replacement| {
+        table_name.split('.').any(|segment| segment == search) && replacement != Some(search)
+    })
+}
+
+pub(crate) fn is_substituted_in_template(
+    root: &SyntaxNode,
+    literal_range: TextRange,
+    mut matches_call: impl FnMut(&str, Option<&str>) -> bool,
+) -> bool {
     let Some(literal) = literal_node(root, literal_range) else { return false };
     let text = enclosing_text(&literal);
     let Some(parent) = text.parent() else { return false };
@@ -91,16 +101,17 @@ pub(crate) fn is_substituted_template(
         }
         _ => return false,
     };
-    // Each used result may be the text that runs, so every one of them has to replace a whole
-    // segment of this path, and by something other than the search string itself.
     let mut used = calls.iter().filter(|call| result_is_used(call)).peekable();
     used.peek().is_some()
         && used.all(|call| {
             let Some(search) = argument(call, 1).and_then(|arg| string_literal(&arg)) else {
                 return false;
             };
-            table_name.split('.').any(|segment| segment == search)
-                && argument(call, 2).and_then(|arg| string_literal(&arg)).as_ref() != Some(&search)
+            let replacement = match argument(call, 2) {
+                None => Some(String::new()),
+                Some(arg) => string_literal(&arg),
+            };
+            matches_call(&search, replacement.as_deref())
         })
 }
 

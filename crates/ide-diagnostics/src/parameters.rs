@@ -11,6 +11,7 @@ use crate::{handlers, DiagnosticCode};
 pub struct RuleParameter {
     pub name: &'static str,
     pub kind: ParameterKind,
+    pub is_regex: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,19 +24,23 @@ pub enum ParameterKind {
 
 impl RuleParameter {
     pub const fn boolean(name: &'static str) -> Self {
-        Self { name, kind: ParameterKind::Boolean }
+        Self { name, kind: ParameterKind::Boolean, is_regex: false }
     }
 
     pub const fn non_negative(name: &'static str) -> Self {
-        Self { name, kind: ParameterKind::NonNegative }
+        Self { name, kind: ParameterKind::NonNegative, is_regex: false }
     }
 
     pub const fn text(name: &'static str) -> Self {
-        Self { name, kind: ParameterKind::Text }
+        Self { name, kind: ParameterKind::Text, is_regex: false }
+    }
+
+    pub const fn regex(name: &'static str) -> Self {
+        Self { name, kind: ParameterKind::Text, is_regex: true }
     }
 
     pub const fn text_list(name: &'static str) -> Self {
-        Self { name, kind: ParameterKind::TextList }
+        Self { name, kind: ParameterKind::TextList, is_regex: false }
     }
 }
 
@@ -117,6 +122,17 @@ pub(crate) fn parameter_problems(
                         && code != DiagnosticCode::DeprecatedPlatformApi =>
                 {
                     ParameterProblem::InvalidValue(parameter.kind.refusal(value))
+                }
+                Some(parameter)
+                    if parameter.is_regex
+                        && value
+                            .as_str()
+                            .is_some_and(|s| !s.is_empty() && regex::Regex::new(s).is_err()) =>
+                {
+                    ParameterProblem::InvalidValue(
+                        "expected a valid regular expression; the value is ignored and the \
+                         parameter keeps its default",
+                    )
                 }
                 Some(_) => continue,
             };

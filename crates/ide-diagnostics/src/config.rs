@@ -228,6 +228,8 @@ impl DiagnosticsConfig {
             DiagnosticCode::UnresolvedName,
             DiagnosticCode::UseSystemInformation,
             DiagnosticCode::UsingLikeInQuery,
+            DiagnosticCode::QueryTempTableWithoutIndex,
+            DiagnosticCode::QueryComplexSubqueryInVirtualTableParameters,
         ] {
             if let Some(meta) = handlers::get_metadata(code) {
                 if !meta.activated_by_default {

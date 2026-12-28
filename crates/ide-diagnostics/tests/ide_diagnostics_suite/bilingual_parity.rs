@@ -265,6 +265,22 @@ const EXCLUSIONS_DOCUMENTED: &[(DiagnosticCode, &str)] = &[
         DiagnosticCode::QueryConditionWithoutIndex,
         "needs accumulation register metadata with dimensions; a bare query text resolves no register",
     ),
+    (
+        DiagnosticCode::QueryParameterSourceForbiddenClause,
+        "SDBL clause check; bilingual RU/EN coverage lives in the handler tests",
+    ),
+    (
+        DiagnosticCode::QueryRegisterTotalsFromMainTable,
+        "SDBL register main-table aggregation check; bilingual RU/EN coverage lives in the handler tests",
+    ),
+    (
+        DiagnosticCode::QueryTempTableWithoutIndex,
+        "opt-in SDBL temporary-table index check; bilingual RU/EN coverage lives in the handler tests",
+    ),
+    (
+        DiagnosticCode::QueryComplexSubqueryInVirtualTableParameters,
+        "opt-in SDBL virtual-table subquery check; bilingual RU/EN coverage lives in the handler tests",
+    ),
     (DiagnosticCode::WrongDataPathForFormElements, "form metadata path diagnostic"),
     (DiagnosticCode::PublicMethodsDescription, "documentation/region diagnostic"),
     (DiagnosticCode::CachedPublic, "metadata return-value-reuse policy"),
@@ -864,7 +880,7 @@ EndProcedure"#,
 #[test]
 fn bilingual_inventory_has_expected_size() {
     let all = all_codes();
-    assert_eq!(all.len(), 233, "update the bilingual inventory when DiagnosticCode changes");
+    assert_eq!(all.len(), 237, "update the bilingual inventory when DiagnosticCode changes");
 }
 
 #[test]
