@@ -525,41 +525,23 @@ impl SdblFileCache {
 pub(crate) struct SdblQueryCache {
     dialect_attested: Option<bool>,
     flow_fact: Option<Option<hir::QueryLiteralFlowFacts>>,
-    rewrite_status: Option<crate::handlers::query_to_missing_metadata::QueryRewriteStatus>,
+    rewritten: Option<bool>,
     union_placeholders: rustc_hash::FxHashMap<(usize, usize), bool>,
 }
 
 impl SdblQueryCache {
-    fn rewrite_status(
-        &mut self,
-        ctx: &DiagnosticsContext,
-        query_info: &syntax::SdblQueryInfo,
-    ) -> crate::handlers::query_to_missing_metadata::QueryRewriteStatus {
-        *self.rewrite_status.get_or_insert_with(|| {
-            crate::handlers::query_to_missing_metadata::query_rewrite_status(
-                &ctx.parse().syntax_node(),
-                query_info.bsl_literal_range,
-                &query_info.query_text,
-            )
-        })
-    }
-
     pub(crate) fn is_rewritten(
         &mut self,
         ctx: &DiagnosticsContext,
         query_info: &syntax::SdblQueryInfo,
     ) -> bool {
-        self.rewrite_status(ctx, query_info)
-            == crate::handlers::query_to_missing_metadata::QueryRewriteStatus::Rewritten
-    }
-
-    fn is_executed_unmodified(
-        &mut self,
-        ctx: &DiagnosticsContext,
-        query_info: &syntax::SdblQueryInfo,
-    ) -> bool {
-        self.rewrite_status(ctx, query_info)
-            == crate::handlers::query_to_missing_metadata::QueryRewriteStatus::ExecutedUnmodified
+        *self.rewritten.get_or_insert_with(|| {
+            crate::handlers::query_to_missing_metadata::is_rewritten_from_itself(
+                &ctx.parse().syntax_node(),
+                query_info.bsl_literal_range,
+                &query_info.query_text,
+            )
+        })
     }
 
     fn has_union_placeholder(
@@ -570,18 +552,11 @@ impl SdblQueryCache {
     ) -> bool {
         let key = (parameters.as_ptr() as usize, parameters.len());
         *self.union_placeholders.entry(key).or_insert_with(|| {
-            let bodies = ctx.module_bodies();
-            let body = match sdbl_id.owner {
-                hir::DefWithBodyId::Method(local_id) => bodies.body(local_id),
-                hir::DefWithBodyId::ModuleCode => bodies.module_code(),
-            };
-            body.is_some_and(|body| {
-                crate::handlers::union_field_count_mismatch::has_a_placeholder(
-                    body,
-                    sdbl_id.expr_id,
-                    parameters,
-                )
-            })
+            crate::handlers::union_field_count_mismatch::has_a_placeholder(
+                &ctx.module_bodies(),
+                sdbl_id,
+                parameters,
+            )
         })
     }
 
@@ -619,13 +594,9 @@ pub(crate) fn suppressed_for_rule(
     file_cache: &mut SdblFileCache,
 ) -> bool {
     if let sdbl_hir::SdblDiagnostic::UnionFieldCountMismatch { parameters, .. } = diag {
-        if code != DiagnosticCode::UnionFieldCountMismatch
-            || parameters.is_empty()
-            || cache.is_executed_unmodified(ctx, query_info)
-        {
-            return false;
-        }
-        return cache.has_union_placeholder(ctx, sdbl_id, parameters);
+        return code == DiagnosticCode::UnionFieldCountMismatch
+            && !parameters.is_empty()
+            && cache.has_union_placeholder(ctx, sdbl_id, parameters);
     }
     if code != DiagnosticCode::IncorrectUseLikeInQuery {
         return false;

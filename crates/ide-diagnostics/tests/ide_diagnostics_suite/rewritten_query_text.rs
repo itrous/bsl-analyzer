@@ -268,11 +268,61 @@ fn a_query_executed_before_placeholder_replacement_still_reports_union_mismatch(
 КонецПроцедуры"#;
     assert!(codes(compound_owner).contains(&DiagnosticCode::UnionFieldCountMismatch));
 
+    let sibling_param = compound_owner
+        .replace("Структура(\"Запрос\")", "Структура(\"Запрос, Поля\", Неопределено, 1)")
+        .replace("(\"Поля\", 1)", "(\"Поля\", Контекст.Поля)");
+    assert!(codes(&sibling_param).contains(&DiagnosticCode::UnionFieldCountMismatch));
+
+    let text_read_in_param = r#"Процедура Тест()
+    З = Новый Запрос("ВЫБРАТЬ 1 КАК Код, 2 КАК Имя ОБЪЕДИНИТЬ ВСЕ ВЫБРАТЬ &Поля");
+    З.УстановитьПараметр("Поля", СтрДлина(З.Текст));
+    З.Выполнить();
+    З.Текст = СтрЗаменить(З.Текст, "&Поля", "3, 4");
+КонецПроцедуры"#;
+    assert!(codes(text_read_in_param).contains(&DiagnosticCode::UnionFieldCountMismatch));
+
     let module_code = r#"Запрос = Новый Запрос("ВЫБРАТЬ 1 КАК Код, 2 КАК Имя ОБЪЕДИНИТЬ ВСЕ ВЫБРАТЬ &Поля");
 Запрос.УстановитьПараметр("Поля", 3);
 Запрос.Выполнить();
 Запрос.Текст = СтрЗаменить(Запрос.Текст, "&Поля", "3, 4");"#;
     assert!(codes(module_code).contains(&DiagnosticCode::UnionFieldCountMismatch));
+
+    let module_code_with_map = r#"Запрос = Новый Запрос("ВЫБРАТЬ 1 КАК Код, 2 КАК Имя ОБЪЕДИНИТЬ ВСЕ ВЫБРАТЬ &Поля");
+Замены.Вставить("&Поля", "3, 4");
+Запрос.Выполнить();"#;
+    assert!(codes(module_code_with_map).contains(&DiagnosticCode::UnionFieldCountMismatch));
+
+    let read_then_overwrite_in_branch = r#"Процедура Тест(Флаг)
+    З = Новый Запрос("ВЫБРАТЬ 1 КАК Ч ОБЪЕДИНИТЬ ВСЕ ВЫБРАТЬ 2 КАК Ч, 3 КАК Доп");
+    Если Флаг Тогда
+        Копия = Новый Запрос(З.Текст);
+        Копия.Выполнить();
+        З.Текст = "ВЫБРАТЬ 1";
+    КонецЕсли;
+    З.Текст = СтрЗаменить(З.Текст, ", 3 КАК Доп", "");
+КонецПроцедуры"#;
+    assert!(codes(read_then_overwrite_in_branch).contains(&DiagnosticCode::UnionFieldCountMismatch));
+
+    let intermediate_owner_replaced = r#"Процедура Тест(Контекст, НовыеДанные, Флаг)
+    Контекст.Данные.Запрос = Новый Запрос("ВЫБРАТЬ 1 КАК Ч ОБЪЕДИНИТЬ ВСЕ ВЫБРАТЬ 2 КАК Ч, &Доп КАК Доп");
+    Контекст.Данные.Запрос.УстановитьПараметр("Доп", 3);
+    Если Флаг Тогда
+        Контекст.Данные = НовыеДанные;
+        Контекст.Данные.Запрос.Текст = СтрЗаменить(Контекст.Данные.Запрос.Текст, ", &Доп КАК Доп", "");
+    КонецЕсли;
+    Контекст.Данные.Запрос.Выполнить();
+КонецПроцедуры"#;
+    assert!(codes(intermediate_owner_replaced).contains(&DiagnosticCode::UnionFieldCountMismatch));
+
+    let module_proc_executes_before_rewrite = r#"Перем Запрос, Маркер;
+Запрос = Новый Запрос("ВЫБРАТЬ 1 КАК Код, 2 КАК Имя ОБЪЕДИНИТЬ ВСЕ ВЫБРАТЬ &Поля");
+ВыполнитьЗапрос();
+Запрос.Текст = СтрЗаменить(Запрос.Текст, Маркер, "3, 4");
+Процедура ВыполнитьЗапрос()
+    Запрос.Выполнить();
+КонецПроцедуры"#;
+    assert!(codes(module_proc_executes_before_rewrite)
+        .contains(&DiagnosticCode::UnionFieldCountMismatch));
 }
 
 #[test]
