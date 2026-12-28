@@ -780,7 +780,8 @@ struct QueryParams {
     /// `execute`: cap on returned rows (optional, minimum 1).
     #[schemars(range(min = 1))]
     limit: Option<u32>,
-    /// `execute`: named SDBL query parameters (`&Param` → value) (optional).
+    /// `execute`: named SDBL query parameters (`Param` or `&Param` → value; for dates pass
+    /// `{"type": "date", "value": "YYYY-MM-DD[THH:MM:SS]"}` or use `ДАТАВРЕМЯ(...)` in SQL) (optional).
     parameters: Option<std::collections::HashMap<String, serde_json::Value>>,
     /// Named live 1C connection (optional when only one/default connection exists).
     connection: Option<String>,
@@ -6954,7 +6955,8 @@ mod tool_descriptions {
             `limit` bounds how many rows come back, nothing bounds how wide they are. An
             over-budget table is truncated at a row boundary with a note (default 6000); when the
             row cap fired too, the note says raising the budget alone will not help.
-              - parameters: `execute`: named SDBL query parameters (`&Param` → value) (optional).
+              - parameters: `execute`: named SDBL query parameters (`Param` or `&Param` → value; for dates pass
+            `{"type": "date", "value": "YYYY-MM-DD[THH:MM:SS]"}` or use `ДАТАВРЕМЯ(...)` in SQL) (optional).
               - query: SDBL text — required for `validate`/`execute`, omitted for `schema`.
               - root_id: `validate`: the configuration root the query is meant for — `""` for the configuration,
             an extension's id otherwise. An assertion about context, not a narrowing knob: an id

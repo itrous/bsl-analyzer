@@ -260,6 +260,7 @@ LineLength = { maxLineLength = 120 }
 | `PairingBrokenTransaction` | `maxTransactionLevel` | `32` |
 | `PrivilegedModuleMethodCall` | `validateNestedCalls` | `true` |
 | `PublicMethodsDescription` | `checkAllRegion` | `false` |
+| `PublicMethodsDescription` | `checkEmptyPurpose` | `false` |
 | `QueryComplexSubqueryInVirtualTableParameters` | `excludeTableNamePattern` | `""` |
 | `QueryNestedFieldsByDot` | `minPathDepth` | `3` |
 | `QueryTempTableWithoutIndex` | `excludeTableNamePattern` | `""` |

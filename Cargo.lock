@@ -3208,6 +3208,7 @@ dependencies = [
  "intern",
  "interprocess",
  "jsonschema",
+ "lexer",
  "libc",
  "line-index",
  "naparnik",

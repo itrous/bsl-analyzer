@@ -21,6 +21,9 @@ pub enum Error {
     #[error("1C connection '{connection}': HTTP 404 with an empty body; the HTTP service or endpoint may be missing or unpublished; check the selected connection and service publication")]
     EndpointUnavailable { connection: String },
 
+    #[error("1C connection '{connection}': received HTML instead of JSON; check the service URL (/hs/...) and publication")]
+    UnexpectedHtml { connection: String },
+
     #[error("invalid JSON response from 1C: {0}")]
     Decode(#[from] serde_json::Error),
 
@@ -224,6 +227,11 @@ impl Client {
         };
         let resp = req.send().await.map_err(transport_error)?;
         let status = resp.status();
+        let content_type = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
         if !status.is_success() {
             let body = resp.text().await.map_err(transport_error)?;
             if status.as_u16() == 404 && body.trim().is_empty() {
@@ -231,17 +239,60 @@ impl Client {
                     connection: self.connection_name.clone(),
                 });
             }
-            let mut body = self.redact_error_body(body);
-            let mut end = body.len().min(4096);
-            while !body.is_char_boundary(end) {
-                end -= 1;
+            if matches!(status.as_u16(), 401 | 403) {
+                let hint = if status.as_u16() == 401 {
+                    "не пройдена авторизация в 1С; проверьте имя пользователя и пароль подключения (user/password)"
+                } else {
+                    "доступ запрещён; проверьте права и роль пользователя 1С для HTTP-сервиса расширения"
+                };
+                let detail = if let Some(json_err) = extract_json_error(&body) {
+                    self.redact_and_truncate_error_body(json_err)
+                } else if is_html_response(content_type.as_deref(), &body) {
+                    String::new()
+                } else {
+                    self.redact_and_truncate_error_body(body.trim().to_owned())
+                };
+                let detail = detail.trim();
+                let message =
+                    if detail.is_empty() { hint.to_string() } else { format!("{detail} ({hint})") };
+                return Err(Error::Status { status: status.as_u16(), body: message });
             }
-            body.truncate(end);
-            return Err(Error::Status { status: status.as_u16(), body });
+            if let Some(json_err) = extract_json_error(&body) {
+                return Err(Error::Status {
+                    status: status.as_u16(),
+                    body: self.redact_and_truncate_error_body(json_err),
+                });
+            }
+            if is_html_response(content_type.as_deref(), &body) {
+                return Err(Error::Status {
+                    status: status.as_u16(),
+                    body: "по этому адресу отвечает HTML-страница, а не JSON HTTP-сервиса расширения 1С; проверьте адрес публикации (/hs/...)".to_string(),
+                });
+            }
+            return Err(Error::Status {
+                status: status.as_u16(),
+                body: self.redact_and_truncate_error_body(body),
+            });
         }
 
         let body = resp.bytes().await.map_err(transport_error)?;
-        decode_json(&body)
+        match decode_json(&body) {
+            Ok(parsed) => Ok(parsed),
+            Err(decode_err) => {
+                if is_html_response(content_type.as_deref(), &String::from_utf8_lossy(&body)) {
+                    Err(Error::UnexpectedHtml { connection: self.connection_name.clone() })
+                } else {
+                    Err(decode_err)
+                }
+            }
+        }
+    }
+
+    fn redact_and_truncate_error_body(&self, raw: String) -> String {
+        let mut body = self.redact_error_body(raw);
+        let end = body.floor_char_boundary(body.len().min(4096));
+        body.truncate(end);
+        body
     }
 
     fn redact_error_body(&self, mut body: String) -> String {
@@ -263,6 +314,23 @@ impl Client {
         }
         body
     }
+}
+
+fn is_html_response(content_type: Option<&str>, body: &str) -> bool {
+    if content_type.is_some_and(|ct| ct.to_ascii_lowercase().contains("text/html")) {
+        return true;
+    }
+    let trimmed = body.trim_start_matches('\u{feff}').trim_start();
+    let prefix: String = trimmed.chars().take(15).collect();
+    let lower = prefix.to_ascii_lowercase();
+    lower.starts_with("<!doctype html") || lower.starts_with("<html")
+}
+
+fn extract_json_error(body: &str) -> Option<String> {
+    let stripped = body.strip_prefix('\u{feff}').unwrap_or(body);
+    let value: serde_json::Value = serde_json::from_str(stripped).ok()?;
+    let message = value.as_object()?.get("error")?.as_str()?.trim();
+    (!message.is_empty()).then(|| message.to_string())
 }
 
 fn decode_json<R: for<'de> Deserialize<'de>>(body: &[u8]) -> Result<R, Error> {
@@ -766,11 +834,22 @@ mod tests {
         body: &str,
         delay: Duration,
     ) -> (String, std::thread::JoinHandle<Result<usize, String>>) {
+        http_response_with_content_type(status, None, body, delay)
+    }
+
+    fn http_response_with_content_type(
+        status: &str,
+        content_type: Option<&str>,
+        body: &str,
+        delay: Duration,
+    ) -> (String, std::thread::JoinHandle<Result<usize, String>>) {
         use std::io::Write;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
+        let ct_header =
+            content_type.map(|ct| format!("Content-Type: {ct}\r\n")).unwrap_or_default();
         let response = format!(
-            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "HTTP/1.1 {status}\r\n{ct_header}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
         let handle = std::thread::spawn(move || {
@@ -1079,6 +1158,167 @@ mod tests {
         ] {
             assert!(!redacted.contains(secret));
         }
+    }
+
+    #[tokio::test]
+    async fn status_401_403_html_and_json_errors_produce_actionable_messages() {
+        let html = "<!DOCTYPE html><html><body><h1>Доступ запрещён</h1></body></html>";
+        for (status_line, expected_status, expected_word) in [
+            ("401 Unauthorized", 401u16, "парол"),
+            ("403 Forbidden", 403u16, "роль"),
+            ("500 Internal Server Error", 500u16, "HTML"),
+        ] {
+            let (url, server) = http_response(status_line, html, Duration::ZERO);
+            let err = Client::new(&url, "u", "p")
+                .execute_query(&QueryRequest {
+                    query: "ВЫБРАТЬ 1".into(),
+                    limit: 1,
+                    parameters: HashMap::new(),
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(server.join().unwrap().unwrap(), 1);
+            let Error::Status { status, body } = err else {
+                panic!("expected Error::Status for {status_line}, got {err:?}");
+            };
+            assert_eq!(status, expected_status);
+            assert!(body.contains(expected_word), "missing hint `{expected_word}` in `{body}`");
+            assert!(!body.contains("<html"), "raw HTML must not be echoed: `{body}`");
+        }
+
+        let (url, server) = http_response("200 OK", html, Duration::ZERO);
+        let err = Client::new(&url, "u", "p")
+            .with_connection_name("dev")
+            .execute_query(&QueryRequest {
+                query: "ВЫБРАТЬ 1".into(),
+                limit: 1,
+                parameters: HashMap::new(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(server.join().unwrap().unwrap(), 1);
+        assert!(matches!(err, Error::UnexpectedHtml { .. }), "got {err:?}");
+        assert!(err.to_string().contains("HTML") && err.to_string().contains("/hs/"));
+
+        let (url, server) = http_response(
+            "400 Bad Request",
+            r#"{"error": "{(1, 9)}: Поле не найдено \"Т.Нет\""}"#,
+            Duration::ZERO,
+        );
+        let err = Client::new(&url, "", "")
+            .execute_query(&QueryRequest {
+                query: "ВЫБРАТЬ 1".into(),
+                limit: 1,
+                parameters: HashMap::new(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(server.join().unwrap().unwrap(), 1);
+        let Error::Status { status: 400, body } = err else {
+            panic!("expected Error::Status 400, got {err:?}");
+        };
+        assert_eq!(body, r#"{(1, 9)}: Поле не найдено "Т.Нет""#);
+
+        let broken_json = r#"{"error": "{(1, 9)}: Поле не найдено "Т.Нет""}"#;
+        let (url, server) = http_response("400 Bad Request", broken_json, Duration::ZERO);
+        let err = Client::new(&url, "", "")
+            .execute_query(&QueryRequest {
+                query: "ВЫБРАТЬ 1".into(),
+                limit: 1,
+                parameters: HashMap::new(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(server.join().unwrap().unwrap(), 1);
+        let Error::Status { status: 400, body } = err else {
+            panic!("expected Error::Status 400, got {err:?}");
+        };
+        assert_eq!(body, broken_json);
+
+        // Non-HTML 403 preserves redacted server message alongside actionable hint,
+        // even when a proxy mislabels a valid JSON error with Content-Type: text/html.
+        let (url, server) = http_response_with_content_type(
+            "403 Forbidden",
+            Some("text/html; charset=utf-8"),
+            r#"{"error": "Доступ к базе временно заблокирован администратором"}"#,
+            Duration::ZERO,
+        );
+        let err = Client::new(&url, "u", "p")
+            .execute_query(&QueryRequest {
+                query: "ВЫБРАТЬ 1".into(),
+                limit: 1,
+                parameters: HashMap::new(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(server.join().unwrap().unwrap(), 1);
+        let Error::Status { status: 403, body } = err else {
+            panic!("expected Error::Status 403, got {err:?}");
+        };
+        assert!(
+            body.contains("Доступ к базе временно заблокирован администратором")
+                && body.contains("роль"),
+            "403 must keep server message and hint: `{body}`"
+        );
+
+        let (url, server) = http_response(
+            "403 Forbidden",
+            &format!("{}База заблокирована", " ".repeat(4096)),
+            Duration::ZERO,
+        );
+        let err = Client::new(&url, "u", "p")
+            .execute_query(&QueryRequest {
+                query: "ВЫБРАТЬ 1".into(),
+                limit: 1,
+                parameters: HashMap::new(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(server.join().unwrap().unwrap(), 1);
+        let Error::Status { status: 403, body } = err else {
+            panic!("expected Error::Status 403, got {err:?}");
+        };
+        assert!(
+            body.contains("База заблокирована") && body.contains("роль"),
+            "leading spaces must not hide 403 error message: `{body}`"
+        );
+
+        // Valid JSON on HTTP 200 succeeds even if a proxy sets Content-Type: text/html.
+        let (url, server) = http_response_with_content_type(
+            "200 OK",
+            Some("text/html; charset=utf-8"),
+            r#"{"columns":["X"],"rows":[[1]],"total":1,"truncated":false}"#,
+            Duration::ZERO,
+        );
+        let res = Client::new(&url, "", "")
+            .execute_query(&QueryRequest {
+                query: "ВЫБРАТЬ 1 КАК X".into(),
+                limit: 1,
+                parameters: HashMap::new(),
+            })
+            .await
+            .expect("valid JSON with text/html Content-Type must still decode");
+        assert_eq!(server.join().unwrap().unwrap(), 1);
+        assert_eq!(res.total, 1);
+
+        // Invalid JSON with Content-Type: text/html reports UnexpectedHtml.
+        let (url, server) = http_response_with_content_type(
+            "200 OK",
+            Some("text/html; charset=utf-8"),
+            "Gateway login required",
+            Duration::ZERO,
+        );
+        let err = Client::new(&url, "", "")
+            .with_connection_name("dev")
+            .execute_query(&QueryRequest {
+                query: "ВЫБРАТЬ 1".into(),
+                limit: 1,
+                parameters: HashMap::new(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(server.join().unwrap().unwrap(), 1);
+        assert!(matches!(err, Error::UnexpectedHtml { .. }), "got {err:?}");
     }
 
     #[test]
