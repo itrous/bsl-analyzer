@@ -40,7 +40,7 @@ pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
 
     let file_text = ctx.file_text();
 
-    if file_text.is_empty() {
+    if file_text.len() == LineIndex::bom_len(&file_text, 0) as usize {
         return Vec::new();
     }
 
@@ -63,6 +63,7 @@ fn scan_consecutive_empty_lines(
     let mut consecutive_empty = 0usize;
     let mut empty_start_line: Option<u32> = None;
     let mut excess_start = line_index.line_start(0);
+    let mut prev_line_comment = false;
 
     for line in 0..num_lines {
         let line_start = line_index.line_start(line);
@@ -70,31 +71,34 @@ fn scan_consecutive_empty_lines(
         if line_index.is_cr_crlf_tail(line) {
             continue;
         }
-        let line_range = line_index.line_range(line);
+        let line_range = line_index.line_text_range(text, line);
 
-        let is_empty = if let Some(range) = line_range {
-            let line_text = &text[usize::from(range.start())..usize::from(range.end())];
-            line_text.trim().is_empty()
+        let trimmed = if let Some(range) = line_range {
+            text[usize::from(range.start())..usize::from(range.end())].trim()
         } else {
             let start: usize = line_start.into();
             if start < text.len() {
-                text[start..].trim().is_empty()
+                text[start..].trim()
             } else {
-                true
+                ""
             }
         };
 
-        if is_empty {
+        if trimmed.is_empty() {
             if consecutive_empty == 0 {
                 empty_start_line = Some(line);
             }
             if consecutive_empty == allowed {
-                excess_start = line_start;
+                // Keep a leading BOM intact when removing excess lines from line 0.
+                excess_start = line_range.map_or(line_start, |r| r.start());
             }
             consecutive_empty += 1;
         } else {
             if consecutive_empty > allowed {
                 if let Some(start_line) = empty_start_line {
+                    // At limit 0 deleting every blank line after a comment would attach it
+                    // directly to the next line (retargeting `disable-next-line` or doc comments).
+                    let safe_for_fix_all = allowed > 0 || !prev_line_comment;
                     diagnostics.push(create_diagnostic(
                         TextRange::new(
                             line_index.line_start(start_line),
@@ -103,6 +107,7 @@ fn scan_consecutive_empty_lines(
                         TextRange::new(excess_start, line_start),
                         consecutive_empty,
                         allowed,
+                        safe_for_fix_all,
                         code,
                         ctx,
                     ));
@@ -110,6 +115,7 @@ fn scan_consecutive_empty_lines(
             }
             consecutive_empty = 0;
             empty_start_line = None;
+            prev_line_comment = is_comment_or_next_line_directive(trimmed);
         }
     }
 
@@ -123,6 +129,7 @@ fn scan_consecutive_empty_lines(
                 TextRange::new(excess_start, line_index.text_len()),
                 consecutive_empty,
                 allowed,
+                true,
                 code,
                 ctx,
             ));
@@ -134,6 +141,11 @@ fn scan_consecutive_empty_lines(
     diagnostics
 }
 
+fn is_comment_or_next_line_directive(trimmed: &str) -> bool {
+    trimmed.starts_with("//")
+        || (trimmed.contains("//") && trimmed.to_ascii_lowercase().contains("disable-next-line"))
+}
+
 /// `excess` covers the empty lines past the allowed ones, line breaks included: deleting it
 /// leaves exactly the allowed number.
 fn create_diagnostic(
@@ -141,10 +153,14 @@ fn create_diagnostic(
     excess: TextRange,
     count: usize,
     allowed: usize,
+    safe_for_fix_all: bool,
     code: DiagnosticCode,
     ctx: &DiagnosticsContext,
 ) -> Diagnostic {
     let message = format!("Найдено {} подряд идущих пустых строк (максимум: {})", count, allowed);
+    let label = "Удалить лишние пустые строки";
+    let edits = vec![TextEdit { range: excess, new_text: String::new() }];
+    let fix = if safe_for_fix_all { Fix::safe(label, edits) } else { Fix::manual(label, edits) };
 
     Diagnostic {
         code,
@@ -152,10 +168,7 @@ fn create_diagnostic(
         severity: ctx.severity(code),
         range,
         tags: ctx.tags(code),
-        fixes: vec![Fix::safe(
-            "Удалить лишние пустые строки",
-            vec![TextEdit { range: excess, new_text: String::new() }],
-        )],
+        fixes: vec![fix],
     }
 }
 
@@ -217,10 +230,50 @@ mod tests {
             ("А = 1;\r\r\n", 0),
             ("А = 1;\n\n", 1),
             ("\n", 1),
+            ("\u{feff}", 0),
+            ("\u{feff}", 1),
         ] {
             let found = check_with_limit(text, allowed);
             assert!(found.is_empty(), "{text:?} with limit {allowed}: {found:?}");
         }
+    }
+
+    #[test]
+    fn test_leading_bom_counts_empty_first_line_and_is_preserved() {
+        assert_fixed("\u{feff}\n\n\n\nА = 1;", 2, "\u{feff}\n\nА = 1;");
+        assert_fixed("\u{feff}\n\nА = 1;", 0, "\u{feff}А = 1;");
+        assert_fixed("\u{feff}\n\n", 1, "\u{feff}\n");
+        assert_fixed("\u{feff}\n", 0, "\u{feff}");
+    }
+
+    #[test]
+    fn test_zero_limit_fix_after_comment_is_manual() {
+        let with_directive = "Процедура Тест()\n    // bsl-analyzer:disable-next-line SelfAssign\n\n    А = А;\nКонецПроцедуры";
+        let diags = check_with_limit(with_directive, 0);
+        assert_eq!(diags.len(), 1);
+        assert!(!diags[0].fixes[0].safe_for_fix_all);
+
+        let with_trailing = "А = 1; // bsl-analyzer:disable-next-line SelfAssign\n\nБ = Б;";
+        let diags = check_with_limit(with_trailing, 0);
+        assert_eq!(diags.len(), 1);
+        assert!(!diags[0].fixes[0].safe_for_fix_all);
+
+        let detached_doc = "// Описание\n\nПроцедура Тест()\nКонецПроцедуры";
+        let diags = check_with_limit(detached_doc, 0);
+        assert_eq!(diags.len(), 1);
+        assert!(!diags[0].fixes[0].safe_for_fix_all);
+
+        // Code-to-code, EOF after comment, and limit >= 1 remain safe for fixAll.
+        assert!(check_with_limit("А = 1;\n\nБ = 2;\n", 0)[0].fixes[0].safe_for_fix_all);
+        assert!(check_with_limit("// Комментарий\n\n", 0)[0].fixes[0].safe_for_fix_all);
+        assert!(
+            check_with_limit(
+                "Процедура Тест()\n    // bsl-analyzer:disable-next-line SelfAssign\n\n\n    А = А;\nКонецПроцедуры",
+                1
+            )[0]
+            .fixes[0]
+                .safe_for_fix_all
+        );
     }
 
     #[test]
