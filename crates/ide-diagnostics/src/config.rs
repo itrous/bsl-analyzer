@@ -223,6 +223,8 @@ impl DiagnosticsConfig {
             DiagnosticCode::FunctionOutParameter,
             DiagnosticCode::InternetAccess,
             DiagnosticCode::MissingTempStorageDeletion,
+            DiagnosticCode::QueryComplexSubqueryInVirtualTableParameters,
+            DiagnosticCode::QueryTempTableWithoutIndex,
             DiagnosticCode::TernaryOperatorUsage,
             DiagnosticCode::TooManyReturns,
             DiagnosticCode::TypeMismatchByDocComment,
