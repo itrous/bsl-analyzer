@@ -1817,7 +1817,7 @@ fn create_query_in_cycle_register_read_control_flow_and_rebinding() {
     assert_eq!(texts_of(dead_chain, &diags, CALL), Vec::<String>::new());
 
     // A dead branch assigning the current manager module must not bind a local call edge when
-    // the reaching value is a collection.
+    // the reaching value is a collection (even after an opaque index write).
     let dead_local_manager = "Функция Получить(О) Экспорт\n\tВозврат РегистрыСведений.Цены.Получить(О);\nКонецФункции\n\nПроцедура Тест(Строки, О, Флаг)\n\tМ = Новый Соответствие;\n\tЕсли Флаг Тогда\n\t\tМ = РегистрыСведений.Курсы;\n\t\tВозврат;\n\tКонецЕсли;\n\tДля Каждого Э Из Строки Цикл\n\t\tИтог = М.Получить(О);\n\tКонецЦикла;\nКонецПроцедуры\n";
     let diags = register_diagnostics_of(
         "InformationRegisters/Курсы/Ext/ManagerModule.bsl",
@@ -1826,4 +1826,24 @@ fn create_query_in_cycle_register_read_control_flow_and_rebinding() {
         &[],
     );
     assert_eq!(texts_of(dead_local_manager, &diags, CALL), Vec::<String>::new());
+
+    let dead_local_manager_indexed = dead_local_manager
+        .replace("М = Новый Соответствие;", "М = Новый Соответствие;\n\tМ[0] = 1;");
+    let diags = register_diagnostics_of(
+        "InformationRegisters/Курсы/Ext/ManagerModule.bsl",
+        &dead_local_manager_indexed,
+        &[],
+        &[],
+    );
+    assert_eq!(texts_of(&dead_local_manager_indexed, &diags, CALL), Vec::<String>::new());
+
+    // A fresh query written into a module-level `Перем` on each iteration stays reported.
+    let module_query = "Перем З;\n\nПроцедура Тест(Строки)\n\tДля Каждого Э Из Строки Цикл\n\t\tЗ = Новый Запрос(\"ВЫБРАТЬ 1\");\n\t\tЗ.Выполнить();\n\tКонецЦикла;\nКонецПроцедуры\n";
+    let diags =
+        register_diagnostics_of("Catalogs/Товары/Ext/ObjectModule.bsl", module_query, &[], &[]);
+    assert_eq!(texts_of(module_query, &diags, CODE), vec!["З.Выполнить()"]);
+
+    // Register manager copied through a local alias still fires, while a collection alias stays silent.
+    let alias_read = "Процедура Тест(Строки, О)\n\tМ = РегистрыСведений.Курсы;\n\tН = М;\n\tДанные = Новый Соответствие;\n\tКэш = Данные;\n\tДля Каждого Э Из Строки Цикл\n\t\tИтог = Н.Получить(О);\n\t\tКлюч = Кэш.Получить(О);\n\tКонецЦикла;\nКонецПроцедуры\n";
+    assert_eq!(register_reads(alias_read), vec!["Н.Получить(О)"]);
 }

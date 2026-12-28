@@ -270,6 +270,8 @@ struct PathWalk {
     weigh_possible_writes: bool,
     /// An initial path with no value defeats a proof about the receiver of a platform call.
     require_known_on_every_path: bool,
+    /// Refuse module-level `Перем` and application-module exports that another method can mutate.
+    reject_shared_vars: bool,
     /// Call bindings by callee expression, also used while proving earlier calls harmless.
     call_bindings: FxHashMap<ExprId, usize>,
 }
@@ -286,19 +288,12 @@ enum DefinitionSource {
     Opaque,
 }
 
-/// Per-body local write summary used to rule out non-register locals in `O(1)` during
-/// [`InferenceContext::query_facts`].
-struct RegisterLocalScan {
-    written_names: FxHashSet<NormName>,
-    possible_register_vars: FxHashSet<NormName>,
-}
-
 /// Memoised body-level properties shared across call sites inside [`InferenceContext::query_facts`].
 #[derive(Default)]
 struct QueryFactsCache {
     has_unresolved_jump: Option<bool>,
     has_exits: Option<bool>,
-    register_local_scan: Option<RegisterLocalScan>,
+    possible_register_vars: Option<FxHashSet<NormName>>,
 }
 
 impl QueryFactsCache {
@@ -323,12 +318,8 @@ impl QueryFactsCache {
         })
     }
 
-    fn register_local_scan(&mut self, ctx: &InferenceContext<'_>) -> &RegisterLocalScan {
-        self.register_local_scan.get_or_insert_with(|| ctx.build_register_local_scan())
-    }
-
-    fn writes_name(&mut self, ctx: &InferenceContext<'_>, name: &hir_def::Name) -> bool {
-        self.register_local_scan(ctx).written_names.contains(&NormName::intern(name.as_str()))
+    fn possible_register_vars(&mut self, ctx: &InferenceContext<'_>) -> &FxHashSet<NormName> {
+        self.possible_register_vars.get_or_insert_with(|| ctx.build_possible_register_vars())
     }
 }
 
@@ -1504,6 +1495,8 @@ pub struct InferenceContext<'db> {
     proceed_base: Option<hir_def::MethodId>,
     /// Lazily built dense `ExprId -> Option<StmtId>` table (matches `Body::enclosing_stmt`).
     expr_enclosing_stmt: std::cell::OnceCell<Box<[Option<StmtId>]>>,
+    /// Lazily built set of names declared as bindings or directly assigned in this body.
+    body_written_names: std::cell::OnceCell<FxHashSet<NormName>>,
     /// Whether the body contains any `Попытка` statement (and therefore may have
     /// possible-failure exception edges not crossed by plain reaching definitions).
     body_has_try: bool,
@@ -3154,6 +3147,7 @@ impl<'db> InferenceContext<'db> {
             body_stmt_scopes,
             proceed_base: None,
             expr_enclosing_stmt: std::cell::OnceCell::new(),
+            body_written_names: std::cell::OnceCell::new(),
             body_has_try,
             live_cfg_vertices: None,
             reaching_cfg_vertices: FxHashMap::default(),
@@ -4978,29 +4972,26 @@ impl<'db> InferenceContext<'db> {
         if let Expr::Field { base, .. } = self.body.expr(callee) {
             let base_id = ExprId::from_idx(*base);
             if !self.checked_receivers.contains_key(&base_id)
-                && matches!(self.body.expr(base_id), Expr::Path(name) if cache.writes_name(self, name))
-                && !cache.has_unresolved_jump(self)
+                && matches!(self.body.expr(base_id), Expr::Path(name) if self.body_writes_name(name))
             {
-                if let Some(own_defs) = self.executable_reaching_defs() {
-                    let mut walk = PathWalk {
-                        inferred_leaves: true,
-                        own_defs: Some(own_defs),
-                        weigh_possible_writes: false,
-                        ..PathWalk::default()
-                    };
-                    if let (Some(walked), Some(reaching)) = (
-                        self.expr_types.get(&base_id).copied(),
-                        self.types_on_every_path(base_id, &mut walk),
-                    ) {
-                        let walked_reaches = reaching.iter().any(|ty| {
-                            !crate::query_in_loop::all_leaf_types(self.db, *ty, &mut |leaf| {
-                                leaf != walked
-                            })
-                        });
-                        if !walked_reaches {
-                            return None;
-                        }
-                    }
+                if cache.has_unresolved_jump(self) {
+                    return None;
+                }
+                let own_defs = self.executable_reaching_defs()?;
+                let walked = self.expr_types.get(&base_id).copied()?;
+                let mut walk = PathWalk {
+                    inferred_leaves: true,
+                    own_defs: Some(own_defs),
+                    weigh_possible_writes: true,
+                    reject_shared_vars: true,
+                    ..PathWalk::default()
+                };
+                let reaching = self.types_on_every_path(base_id, &mut walk)?;
+                let walked_reaches = reaching.iter().any(|ty| {
+                    !crate::query_in_loop::all_leaf_types(self.db, *ty, &mut |leaf| leaf != walked)
+                });
+                if !walked_reaches {
+                    return None;
                 }
             }
         }
@@ -5052,10 +5043,8 @@ impl<'db> InferenceContext<'db> {
             let may_be_register = if let Some(checked) = self.checked_receivers.get(&receiver) {
                 kind.proved_by(self.db, *checked)
             } else if let Expr::Path(name) = self.body.expr(receiver) {
-                let scan = cache.register_local_scan(self);
-                let key = NormName::intern(name.as_str());
-                if scan.written_names.contains(&key) {
-                    scan.possible_register_vars.contains(&key)
+                if self.body_writes_name(name) {
+                    cache.possible_register_vars(self).contains(&NormName::intern(name.as_str()))
                 } else {
                     self.expr_types.get(&receiver).is_some_and(|ty| kind.proved_by(self.db, *ty))
                 }
@@ -5080,6 +5069,7 @@ impl<'db> InferenceContext<'db> {
             inferred_leaves: true,
             own_defs: Some(own_defs),
             weigh_possible_writes,
+            reject_shared_vars: kind == QueryExecutionKind::RegisterRead,
             ..PathWalk::default()
         };
         let receiver_types = self.types_on_every_path(receiver, &mut walk)?;
@@ -5134,49 +5124,52 @@ impl<'db> InferenceContext<'db> {
         Some(kind)
     }
 
-    fn build_register_local_scan(&self) -> RegisterLocalScan {
+    /// Local names that can hold a register manager on some path: directly seeded by a
+    /// register-manager type and propagated across `dst = src` / `Для Каждого dst Из src` copies.
+    fn build_possible_register_vars(&self) -> FxHashSet<NormName> {
+        use std::collections::VecDeque;
+
         use crate::query_in_loop::may_yield_register_manager;
 
-        let mut written_names = FxHashSet::default();
-        let mut possible_register_vars = FxHashSet::default();
+        let mut possible = FxHashSet::default();
+        let mut copy_edges: FxHashMap<NormName, Vec<NormName>> = FxHashMap::default();
         for (id, binding) in self.body.bindings_iter() {
-            let key = NormName::intern(binding.name.as_str());
-            written_names.insert(key);
             if self
                 .binding_types
                 .get(&id)
                 .is_some_and(|ty| may_yield_register_manager(self.db, *ty))
             {
-                possible_register_vars.insert(key);
+                possible.insert(NormName::intern(binding.name.as_str()));
             }
         }
         for (_, stmt) in self.body.stmts_iter() {
             match stmt {
                 Stmt::Assign { target, value } => {
                     if let Expr::Path(written) = self.body.expr_idx(*target) {
-                        let key = NormName::intern(written.as_str());
-                        written_names.insert(key);
+                        let dst = NormName::intern(written.as_str());
                         let value_id = ExprId::from_idx(*value);
-                        if matches!(self.body.expr(value_id), Expr::Path(_))
-                            || self
-                                .expr_types
-                                .get(&value_id)
-                                .is_some_and(|ty| may_yield_register_manager(self.db, *ty))
+                        if self
+                            .expr_types
+                            .get(&value_id)
+                            .is_some_and(|ty| may_yield_register_manager(self.db, *ty))
                         {
-                            possible_register_vars.insert(key);
+                            possible.insert(dst);
+                        } else if let Expr::Path(src) = self.body.expr(value_id) {
+                            copy_edges.entry(NormName::intern(src.as_str())).or_default().push(dst);
                         }
                     }
                 }
                 Stmt::ForEach { var, collection, .. } => {
-                    let key = NormName::intern(self.body.binding_idx(*var).name.as_str());
+                    let dst = NormName::intern(self.body.binding_idx(*var).name.as_str());
                     let coll_id = ExprId::from_idx(*collection);
-                    if matches!(self.body.expr(coll_id), Expr::Path(_))
-                        || self
-                            .expr_types
-                            .get(&coll_id)
-                            .is_some_and(|ty| may_yield_register_manager(self.db, *ty))
+                    if self
+                        .expr_types
+                        .get(&coll_id)
+                        .is_some_and(|ty| may_yield_register_manager(self.db, *ty))
                     {
-                        possible_register_vars.insert(key);
+                        possible.insert(dst);
+                    } else if let Expr::Path(src) = self.body.expr(coll_id) {
+                        copy_edges.entry(NormName::intern(src.as_str())).or_default().push(dst);
                     }
                 }
                 _ => {}
@@ -5185,11 +5178,24 @@ impl<'db> InferenceContext<'db> {
         for (&expr, &ty) in &self.checked_receivers {
             if let Expr::Path(name) = self.body.expr(expr) {
                 if may_yield_register_manager(self.db, ty) {
-                    possible_register_vars.insert(NormName::intern(name.as_str()));
+                    possible.insert(NormName::intern(name.as_str()));
                 }
             }
         }
-        RegisterLocalScan { written_names, possible_register_vars }
+        if possible.is_empty() {
+            return possible;
+        }
+        let mut queue: VecDeque<NormName> = possible.iter().copied().collect();
+        while let Some(src) = queue.pop_front() {
+            if let Some(dsts) = copy_edges.get(&src) {
+                for &dst in dsts {
+                    if possible.insert(dst) {
+                        queue.push_back(dst);
+                    }
+                }
+            }
+        }
+        possible
     }
 
     fn record_candidate_call_arg_binding(
@@ -7168,19 +7174,21 @@ impl<'db> InferenceContext<'db> {
                 // A module-level `Перем` or application-module export (not shadowed by a local
                 // declaration or parameter) can be mutated by any call without being passed as
                 // an argument, so intraprocedural reaching definitions cannot vouch for its type.
-                let read_scope = self
-                    .enclosing_stmt_of(expr)
-                    .and_then(|stmt| self.body_stmt_scopes.get(&stmt).copied());
-                let shadowed_by_local = !matches!(self.owner, DefWithBodyId::ModuleCode)
-                    && self.body_definitely_declares_binding_at(name, read_scope);
-                if !shadowed_by_local
-                    && (self.get_resolver().resolve_module_variable(self.db, name).is_some()
-                        || self
-                            .global_read_exports
-                            .as_ref()
-                            .is_some_and(|e| e.contains_key(&NormName::intern(name.as_str()))))
-                {
-                    return None;
+                if walk.reject_shared_vars {
+                    let read_scope = self
+                        .enclosing_stmt_of(expr)
+                        .and_then(|stmt| self.body_stmt_scopes.get(&stmt).copied());
+                    let shadowed_by_local = !matches!(self.owner, DefWithBodyId::ModuleCode)
+                        && self.body_definitely_declares_binding_at(name, read_scope);
+                    if !shadowed_by_local
+                        && (self.get_resolver().resolve_module_variable(self.db, name).is_some()
+                            || self
+                                .global_read_exports
+                                .as_ref()
+                                .is_some_and(|e| e.contains_key(&NormName::intern(name.as_str()))))
+                    {
+                        return None;
+                    }
                 }
                 if !self.body_writes_name(name) {
                     // Not a local: only the configuration root and an attested system
@@ -7321,13 +7329,21 @@ impl<'db> InferenceContext<'db> {
     /// Whether the body declares `name` or writes it, i.e. whether it names a local rather
     /// than a global.
     fn body_writes_name(&self, name: &hir_def::Name) -> bool {
-        let target = NormName::intern(name.as_str());
-        self.body_declares_binding(name)
-            || self.body.stmts_iter().any(|(_, stmt)| {
-                matches!(stmt, Stmt::Assign { target: lhs, .. }
-                    if matches!(self.body.expr_idx(*lhs), Expr::Path(written)
-                        if NormName::intern(written.as_str()) == target))
-            })
+        let written = self.body_written_names.get_or_init(|| {
+            let mut names = FxHashSet::default();
+            for (_, binding) in self.body.bindings_iter() {
+                names.insert(NormName::intern(binding.name.as_str()));
+            }
+            for (_, stmt) in self.body.stmts_iter() {
+                if let Stmt::Assign { target, .. } = stmt {
+                    if let Expr::Path(written) = self.body.expr_idx(*target) {
+                        names.insert(NormName::intern(written.as_str()));
+                    }
+                }
+            }
+            names
+        });
+        written.contains(&NormName::intern(name.as_str()))
     }
 
     /// The statement at which reaching definitions are taken for a read in `stmt`.
