@@ -1285,6 +1285,40 @@ fn a_task_description_is_a_field_of_its_query_table() {
     assert_eq!(unknown_fields(0), ["Наименование", "НетТакогоПоля"]);
 }
 
+#[test]
+fn an_exchange_plan_query_table_has_the_message_fields_and_no_predefined_data() {
+    let mut config = bsl_metadata::Configuration::new("TestConfig");
+    config.add_metadata_object(
+        bsl_metadata::xml_parser::parse_exchange_plan_xml(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+    <ExchangePlan uuid="00000000-0000-0000-0000-000000000000">
+        <Properties>
+            <Name>Филиалы</Name>
+        </Properties>
+    </ExchangePlan>
+</MetaDataObject>"#,
+        )
+        .unwrap(),
+    );
+
+    let query = "ВЫБРАТЬ Узлы.НомерОтправленного, Узлы.НомерПринятого, Узлы.ДатаОбмена, \
+                 Узлы.ЭтотУзел, Узлы.Предопределенный, Узлы.ИмяПредопределенныхДанных \
+                 ИЗ ПланОбмена.Филиалы КАК Узлы";
+    let package = lower_sdbl_to_hir(&parser::parse_sdbl(query), Some(std::sync::Arc::new(config)));
+    let unknown: Vec<String> = package
+        .all_diagnostics()
+        .filter_map(|diag| match diag {
+            crate::diagnostics::SdblDiagnostic::UnknownField { field_name, .. } => {
+                Some(field_name.to_string())
+            }
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(unknown, ["Предопределенный", "ИмяПредопределенныхДанных"]);
+}
+
 const CHART_OF_CALCULATION_TYPES_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:v8="http://v8.1c.ru/8.1/data/core" version="2.10">
     <ChartOfCalculationTypes uuid="b1c40e57-2a31-44f0-9c91-1d70f25ad301">
@@ -2551,19 +2585,24 @@ fn collect_resolved_attributes_first_hop_skips_standard() {
     let ast = parser::parse_sdbl("ВЫБРАТЬ Валюты.Курс, Валюты.Код ИЗ Справочник.Валюты КАК Валюты");
     let package = lower_sdbl_to_hir(&ast, Some(Arc::new(config)));
 
-    let mut attrs: Vec<(MdoType, String, String)> = Vec::new();
+    let mut attrs = Vec::new();
     for query in package.queries() {
         SdblHir::collect_resolved_attributes(&query.hir, &mut attrs);
     }
 
     // Курс (user attribute, qualified by alias) resolves to its attribute node.
     assert!(
-        attrs.iter().any(|(t, o, a)| *t == MdoType::Catalog && o == "Валюты" && a == "Курс"),
+        attrs.contains(&crate::AttributeRead {
+            mdo_type: MdoType::Catalog,
+            object_name: "Валюты".to_string(),
+            section_name: None,
+            attr_name: "Курс".to_string(),
+        }),
         "user attribute Валюты.Курс must resolve: {attrs:?}"
     );
     // Код is a standard (platform) attribute → skipped.
     assert!(
-        !attrs.iter().any(|(_, _, a)| a == "Код"),
+        !attrs.iter().any(|read| read.attr_name == "Код"),
         "standard attribute Код must be skipped: {attrs:?}"
     );
 }
@@ -2659,22 +2698,107 @@ fn collect_resolved_attributes_maps_virtual_table_fields_to_their_resources() {
         ),
     ] {
         let package = lower_sdbl_to_hir(&parser::parse_sdbl(code), Some(config.clone()));
-        let mut attrs: Vec<(MdoType, String, String)> = Vec::new();
+        let mut attrs = Vec::new();
         for query in package.queries() {
             SdblHir::collect_resolved_attributes(&query.hir, &mut attrs);
         }
         let mut names: Vec<&str> = attrs
             .iter()
-            .inspect(|(t, o, _)| {
-                assert_eq!((*t, o.as_str()), (MdoType::AccumulationRegister, "ТоварыНаСкладах"))
+            .inspect(|read| {
+                assert_eq!(
+                    (read.mdo_type, read.object_name.as_str(), &read.section_name),
+                    (MdoType::AccumulationRegister, "ТоварыНаСкладах", &None)
+                )
             })
-            .map(|(_, _, a)| a.as_str())
+            .map(|read| read.attr_name.as_str())
             .collect();
         names.sort_unstable();
         names.dedup();
         let mut expected = expected;
         expected.sort_unstable();
         assert_eq!(names, expected, "{code}");
+    }
+}
+
+/// A column of a tabular section is read as a column of that section, whatever the object
+/// itself declares under the same name, and the section is named as the metadata declares it.
+#[test]
+fn collect_resolved_attributes_names_the_tabular_section_of_a_column() {
+    use bsl_metadata::{
+        tabular_section::{TabularSection, TabularSectionAttribute},
+        Attribute, AttributeType, Configuration, MdoType, MetadataObject,
+    };
+
+    let mut config = Configuration::new("Test");
+    let mut catalog = MetadataObject::new(MdoType::Catalog, "Товары");
+    for name in ["Артикул", "Комментарий"] {
+        catalog.add_attribute(Attribute {
+            name: name.to_string(),
+            name_en: None,
+            attr_type: AttributeType::String { length: Some(10) },
+        });
+    }
+    let mut section = TabularSection::new(Default::default(), "Цены");
+    section.set_name_en(Some("Prices".to_string()));
+    section.set_attributes(
+        ["Приоритет", "Комментарий", "Aσ"]
+            .map(|name| {
+                TabularSectionAttribute::new(
+                    Default::default(),
+                    name,
+                    AttributeType::String { length: Some(10) },
+                )
+            })
+            .to_vec(),
+    );
+    catalog.add_tabular_section(section);
+    config.add_metadata_object(catalog);
+    let config = std::sync::Arc::new(config);
+
+    let object = |attr: &'static str| (None, attr);
+    let column = |attr: &'static str| (Some("Цены"), attr);
+    for (code, expected) in [
+        ("ВЫБРАТЬ Ц.Приоритет ИЗ Справочник.Товары.Цены КАК Ц", vec![column("Приоритет")]),
+        ("ВЫБРАТЬ приоритет ИЗ Справочник.Товары.ЦЕНЫ", vec![column("Приоритет")]),
+        ("SELECT P.Приоритет FROM Catalog.Товары.Prices AS P", vec![column("Приоритет")]),
+        ("ВЫБРАТЬ Т.Комментарий ИЗ Справочник.Товары КАК Т", vec![object("Комментарий")]),
+        (
+            "ВЫБРАТЬ Т.Комментарий, Ц.Комментарий ИЗ Справочник.Товары КАК Т \
+             ВНУТРЕННЕЕ СОЕДИНЕНИЕ Справочник.Товары.Цены КАК Ц ПО Ц.Ссылка = Т.Ссылка",
+            vec![object("Комментарий"), column("Комментарий")],
+        ),
+        ("ВЫБРАТЬ Ц.Ссылка, Ц.НомерСтроки ИЗ Справочник.Товары.Цены КАК Ц", vec![]),
+        ("ВЫБРАТЬ Т.Цены.(Комментарий) ИЗ Справочник.Товары КАК Т", vec![]),
+        (
+            "ВЫБРАТЬ Ц.Ссылка.Комментарий КАК Комментарий ИЗ Справочник.Товары.Цены КАК Ц \
+             УПОРЯДОЧИТЬ ПО Комментарий",
+            vec![],
+        ),
+        (
+            "ВЫБРАТЬ 1 КАК Приоритет ИЗ Справочник.Товары.Цены КАК Ц УПОРЯДОЧИТЬ ПО Приоритет",
+            vec![],
+        ),
+        ("ВЫБРАТЬ 1 КАК AΣ ИЗ Справочник.Товары.Цены КАК Ц УПОРЯДОЧИТЬ ПО Aσ", vec![]),
+        (
+            "ВЫБРАТЬ Ц.Приоритет ИЗ Справочник.Товары.Цены КАК Ц УПОРЯДОЧИТЬ ПО Комментарий",
+            vec![column("Приоритет"), column("Комментарий")],
+        ),
+        (
+            "ВЫБРАТЬ ВЫРАЗИТЬ(Ц.Приоритет КАК Справочник.Комментарий) \
+             ИЗ Справочник.Товары.Цены КАК Ц УПОРЯДОЧИТЬ ПО Комментарий",
+            vec![column("Приоритет"), column("Комментарий")],
+        ),
+    ] {
+        let package = lower_sdbl_to_hir(&parser::parse_sdbl(code), Some(config.clone()));
+        let mut attrs = Vec::new();
+        for query in package.queries() {
+            query.hir.collect_resolved_attributes(&mut attrs);
+        }
+        let reads: Vec<(Option<&str>, &str)> = attrs
+            .iter()
+            .map(|read| (read.section_name.as_deref(), read.attr_name.as_str()))
+            .collect();
+        assert_eq!(reads, expected, "{code}");
     }
 }
 

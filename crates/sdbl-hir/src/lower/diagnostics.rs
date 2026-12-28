@@ -540,10 +540,6 @@ impl LoweringContext<'_> {
         self.check_ref_overuse_in_having(hir);
         self.check_ref_overuse_in_order_by(hir);
         self.check_ref_overuse_in_joins(hir);
-
-        for union in &hir.unions {
-            self.check_ref_overuse(&union.query);
-        }
     }
 
     fn check_ref_overuse_in_select(&mut self, hir: &SdblHir) {
@@ -622,20 +618,16 @@ impl LoweringContext<'_> {
                 }
             }
 
-            ExprHir::Subquery { query, .. } => {
-                self.check_ref_overuse(query);
-            }
+            // Subqueries (including their UNION branches) already ran `check_ref_overuse` in their
+            // own scope inside `lower_query`; re-walking them here would duplicate findings and
+            // resolve inner aliases against the outer scope.
+            ExprHir::Subquery { .. } => {}
 
             ExprHir::In { expr: inner, values, .. } => {
                 self.check_expr_for_ref_overuse(inner);
-                match values {
-                    crate::hir::InValues::List(items) => {
-                        for item in items {
-                            self.check_expr_for_ref_overuse(item);
-                        }
-                    }
-                    crate::hir::InValues::Subquery(sq) => {
-                        self.check_ref_overuse(sq);
+                if let crate::hir::InValues::List(items) = values {
+                    for item in items {
+                        self.check_expr_for_ref_overuse(item);
                     }
                 }
             }
@@ -964,14 +956,14 @@ fn direct_operands(expr: &ExprHir) -> Vec<&ExprHir> {
 
 /// One join with the sources of its two operands: everything joined so far on the left, the
 /// joined source with the joins nested in it on the right.
-struct JoinOperands<'h> {
+pub(super) struct JoinOperands<'h> {
     join: &'h JoinHir,
     left: Vec<&'h TableRef>,
     right: Vec<&'h TableRef>,
 }
 
 impl JoinOperands<'_> {
-    fn makes_optional(&self, source: &TableRef) -> bool {
+    pub(super) fn makes_optional(&self, source: &TableRef) -> bool {
         let contains = |sources: &[&TableRef]| sources.iter().any(|s| std::ptr::eq(*s, source));
         match self.join.join_type {
             JoinType::Inner | JoinType::Cross => false,
@@ -1034,7 +1026,7 @@ fn owners_present_for_every_row<'h>(
 
 /// Records the joins of `source`, nested ones first, and returns all the sources under it.
 /// `None` when a join has no HIR or no source of its own.
-fn collect_join_operands<'h>(
+pub(super) fn collect_join_operands<'h>(
     source: &syntax::ast::SdblDataSource,
     table: &'h TableRef,
     hir: &'h SdblHir,

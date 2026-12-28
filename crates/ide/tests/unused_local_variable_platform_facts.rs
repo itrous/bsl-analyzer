@@ -186,9 +186,10 @@ fn test_mode(mode: &str) {
         !messages.iter().any(|message| message.contains("ДополнительныеСвойства")),
         "a value-manager context write is not an unused local ({mode}): {messages:?}"
     );
-    assert!(
-        !messages.iter().any(|message| message.contains("МертваяЛокаль")),
-        "the value-manager surface is not attested complete, so a miss cannot prove local ownership ({mode}): {messages:?}"
+    assert_eq!(
+        messages.iter().any(|message| message.contains("МертваяЛокаль")),
+        mode != "none",
+        "the value-manager surface is attested in bundled facts and unattested in none mode ({mode}): {messages:?}"
     );
 
     if mode == "bundled" {

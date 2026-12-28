@@ -18,6 +18,9 @@ pub enum SdblDiagnostic {
     VirtualTableCallWithoutParameters {
         table_name: String,
         expected_params: Vec<String>,
+        /// Set when the virtual table has other parameters filled, its `Условие` slot is empty,
+        /// and a movable top-level `WHERE` conjunct filters on this dimension.
+        filter_in_where: Option<String>,
         range: TextRange,
     },
 
@@ -89,6 +92,9 @@ pub enum SdblDiagnostic {
 
     UnknownFunction {
         function_name: String,
+        /// Platform release that introduced this query function when the function exists
+        /// in newer platforms but is unavailable in the configured compatibility mode.
+        available_since: Option<&'static str>,
         range: TextRange,
     },
 
@@ -326,13 +332,22 @@ impl SdblDiagnostic {
                     table_name, virtual_table_type
                 )
             }
-            Self::VirtualTableCallWithoutParameters { table_name, expected_params, .. } => {
-                format!(
+            Self::VirtualTableCallWithoutParameters {
+                table_name,
+                expected_params,
+                filter_in_where,
+                ..
+            } => match filter_in_where {
+                Some(dim) => format!(
+                    "Условие отбора по измерению '{}' виртуальной таблицы '{}' следует перенести в параметр 'Условие'",
+                    dim, table_name
+                ),
+                None => format!(
                     "Виртуальная таблица '{}' требует параметры: {}",
                     table_name,
                     expected_params.join(", ")
-                )
-            }
+                ),
+            },
             Self::CalculationRegisterVirtualTableWithoutRecorder { table_name, .. } => {
                 format!("В условии виртуальной таблицы \"{}\" нет отбора по регистратору", table_name)
             }
@@ -364,7 +379,13 @@ impl SdblDiagnostic {
                     context, expected, actual
                 )
             }
-            Self::UnknownFunction { function_name, .. } => {
+            Self::UnknownFunction { function_name, available_since: Some(since), .. } => {
+                format!(
+                    "Функция '{}' языка запросов недоступна в текущем режиме совместимости (доступна с версии {})",
+                    function_name, since
+                )
+            }
+            Self::UnknownFunction { function_name, available_since: None, .. } => {
                 format!("Неизвестная функция '{}'", function_name)
             }
             Self::InvalidArgumentCount { function_name, expected, actual, .. } => {

@@ -1230,10 +1230,22 @@ mod tests {
 
         let ep = parse_exchange_plan_xml(xml).unwrap();
 
-        assert!(ep.find_attribute("Ссылка").is_some());
-        assert!(ep.find_attribute("Код").is_some());
-        assert!(ep.find_attribute("Наименование").is_some());
-        assert!(ep.find_attribute("ЭтотУзел").is_some());
+        let shown: Vec<(&str, String)> =
+            ep.attributes.iter().map(|a| (a.name.as_str(), a.attr_type.to_string())).collect();
+        let shown: Vec<(&str, &str)> = shown.iter().map(|(n, t)| (*n, t.as_str())).collect();
+        assert_eq!(
+            shown,
+            [
+                ("Ссылка", "ПланОбмена.ОбменДанными"),
+                ("ПометкаУдаления", "Булево"),
+                ("Код", "Строка(9)"),
+                ("Наименование", "Строка(150)"),
+                ("ЭтотУзел", "Булево"),
+                ("НомерОтправленного", "Число(10, 0)"),
+                ("НомерПринятого", "Число(10, 0)"),
+                ("ДатаОбмена", "ДатаВремя"),
+            ],
+        );
     }
 
     #[test]

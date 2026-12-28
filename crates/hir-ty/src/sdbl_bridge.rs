@@ -474,6 +474,7 @@ mod tests {
             metadata: Some(ResolvedTable::Metadata {
                 mdo_type: MdoType::Catalog,
                 name: full_name.to_string(),
+                tabular_section: None,
                 fields,
                 field_model_complete: false,
             }),

@@ -2,6 +2,7 @@ use smol_str::SmolStr;
 use stdx::case::CaseExt;
 use text_size::{TextRange, TextSize};
 
+use crate::attribute_read::{resolve_column_attribute, AttributeRead};
 use crate::diagnostics::SdblDiagnostic;
 use crate::types::{MdoRef, SdblType};
 use bsl_metadata::MdoType;
@@ -110,7 +111,7 @@ impl SdblHir {
     }
 }
 
-type AliasMap<'a> = std::collections::HashMap<String, Option<&'a ResolvedTable>>;
+pub(crate) type AliasMap<'a> = std::collections::HashMap<String, Option<&'a ResolvedTable>>;
 
 impl SdblHir {
     /// Metadata-object attributes read by this query, resolved per query level
@@ -118,16 +119,15 @@ impl SdblHir {
     /// start a fresh scope). Conservative first-hop only: an explicit `alias.field`,
     /// or an unqualified `field` that matches exactly one table in scope (ambiguous
     /// matches are skipped). Register dimension/resource/attribute columns count.
-    /// Standard (platform) fields are skipped. Returns `(mdo_type, object_name, attr_name)`
-    /// with declared metadata names.
-    pub fn collect_resolved_attributes(&self, out: &mut Vec<(MdoType, String, String)>) {
+    /// Standard (platform) fields are skipped.
+    pub fn collect_resolved_attributes(&self, out: &mut Vec<AttributeRead>) {
         self.collect_resolved_attributes_with_outer(&AliasMap::new(), out);
     }
 
     fn collect_resolved_attributes_with_outer<'a>(
         &'a self,
         outer_by_alias: &AliasMap<'a>,
-        out: &mut Vec<(MdoType, String, String)>,
+        out: &mut Vec<AttributeRead>,
     ) {
         let tables: Vec<&TableRef> = self.all_tables().collect();
         let mut by_alias = outer_by_alias.clone();
@@ -137,13 +137,64 @@ impl SdblHir {
 
         let mut cols: Vec<&[Name]> = Vec::new();
         let mut subqueries: Vec<&SdblHir> = Vec::new();
-        for expr in self.level_exprs() {
-            walk_level_expr(expr, &mut cols, &mut subqueries, true);
+        for field in &self.select.fields {
+            walk_level_expr(&field.expr, &mut cols, &mut subqueries, true);
+        }
+        for join in &self.joins {
+            if let Some(cond) = &join.condition {
+                walk_level_expr(cond, &mut cols, &mut subqueries, true);
+            }
+        }
+        if let Some(where_expr) = &self.where_clause {
+            walk_level_expr(where_expr, &mut cols, &mut subqueries, true);
+        }
+        if let Some(group_by) = &self.group_by {
+            for expr in &group_by.exprs {
+                walk_level_expr(expr, &mut cols, &mut subqueries, true);
+            }
+        }
+        if let Some(having) = &self.having {
+            walk_level_expr(having, &mut cols, &mut subqueries, true);
+        }
+        let mut order_by_cols: Vec<&[Name]> = Vec::new();
+        if let Some(order_by) = &self.order_by {
+            for item in &order_by.items {
+                walk_level_expr(&item.expr, &mut order_by_cols, &mut subqueries, true);
+            }
         }
 
         for parts in cols {
             if let Some(attr) = resolve_column_attribute(parts, &by_alias, &resolved) {
                 out.push(attr);
+            }
+        }
+
+        if !order_by_cols.is_empty() {
+            // In `ORDER BY`, an unqualified name resolves to a `SELECT` output column before
+            // source tables, so a result alias sharing a name with a source column does not
+            // read that source column. Only explicit aliases and plain column references name
+            // a result column (`raw_name` on arbitrary expressions such as `ВЫРАЗИТЬ(... КАК Тип)`
+            // is only the trailing identifier token).
+            let select_outputs: Vec<&str> = self
+                .select
+                .fields
+                .iter()
+                .filter_map(|field| {
+                    field.alias.as_ref().or_else(|| field.expr.column_name()).map(Name::as_str)
+                })
+                .collect();
+            for parts in order_by_cols {
+                if let [field] = parts {
+                    if select_outputs
+                        .iter()
+                        .any(|output| stdx::case::eq_ignore_case(output, field.as_str()))
+                    {
+                        continue;
+                    }
+                }
+                if let Some(attr) = resolve_column_attribute(parts, &by_alias, &resolved) {
+                    out.push(attr);
+                }
             }
         }
 
@@ -302,11 +353,14 @@ fn collect_expr_objects(expr: &ExprHir, out: &mut Vec<(MdoType, String)>) {
             if let Some(target) = cast_target {
                 out.push((target.mdo_type, target.name.clone()));
             }
-            if matches!(function, FunctionKind::Value) {
+            if matches!(function, FunctionKind::Value | FunctionKind::Type) {
                 if let Some(ExprHir::ColumnRef { parts, .. }) = args.first() {
-                    if let [kind, object, ..] = parts.as_slice() {
-                        if let Ok(mdo_type) = kind.as_str().parse::<MdoType>() {
-                            out.push((mdo_type, object.as_str().to_string()));
+                    let valid_len = matches!(function, FunctionKind::Value) || parts.len() == 2;
+                    if valid_len {
+                        if let [kind, object, ..] = parts.as_slice() {
+                            if let Ok(mdo_type) = kind.as_str().parse::<MdoType>() {
+                                out.push((mdo_type, object.as_str().to_string()));
+                            }
                         }
                     }
                 }
@@ -384,7 +438,7 @@ fn collect_expr_objects(expr: &ExprHir, out: &mut Vec<(MdoType, String)>) {
 
 /// Search every field bucket of a resolved table (a register keeps dimensions,
 /// resources, and attributes separate from `fields`).
-fn find_attr_field<'a>(table: &'a ResolvedTable, col: &str) -> Option<&'a FieldDef> {
+pub(crate) fn find_attr_field<'a>(table: &'a ResolvedTable, col: &str) -> Option<&'a FieldDef> {
     let in_bucket = |bucket: &'a [FieldDef]| bucket.iter().find(|f| f.matches_name(col));
     match table {
         ResolvedTable::Metadata { fields, .. } | ResolvedTable::TempTable { fields, .. } => {
@@ -399,56 +453,10 @@ fn find_attr_field<'a>(table: &'a ResolvedTable, col: &str) -> Option<&'a FieldD
     }
 }
 
-/// The (mdo_type, declared object name, declared attribute name) for a resolved
-/// field, or `None` for temp tables (no metadata object) and standard fields. A
-/// virtual-table field names the declared member it is derived from.
-fn attribute_of(table: &ResolvedTable, field: &FieldDef) -> Option<(MdoType, String, String)> {
-    if field.is_standard {
-        return None;
-    }
-    let (mdo_type, name) = match table {
-        ResolvedTable::Metadata { mdo_type, name, .. }
-        | ResolvedTable::Register { mdo_type, name, .. } => (*mdo_type, name),
-        ResolvedTable::TempTable { .. } => return None,
-    };
-    Some((mdo_type, name.clone(), field.source.clone().unwrap_or_else(|| field.name.clone())))
-}
-
-/// Resolve a column reference to a metadata attribute, first hop only. Qualified
-/// `alias.field` binds via the alias; unqualified `field` binds only when exactly
-/// one table in scope has it (ambiguity → `None`).
-fn resolve_column_attribute(
-    parts: &[Name],
-    by_alias: &std::collections::HashMap<String, Option<&ResolvedTable>>,
-    resolved: &[&ResolvedTable],
-) -> Option<(MdoType, String, String)> {
-    match parts {
-        [] => None,
-        [field] => {
-            let mut hit: Option<(&ResolvedTable, &FieldDef)> = None;
-            for table in resolved {
-                if let Some(f) = find_attr_field(table, field.as_str()) {
-                    if hit.is_some() {
-                        return None; // ambiguous across tables
-                    }
-                    hit = Some((table, f));
-                }
-            }
-            let (table, f) = hit?;
-            attribute_of(table, f)
-        }
-        [alias, field, ..] => {
-            let table = (*by_alias.get(&alias.as_str().fold_lower())?)?;
-            let f = find_attr_field(table, field.as_str())?;
-            attribute_of(table, f)
-        }
-    }
-}
-
 /// Gather this query level's column-ref paths and the nested subqueries to recurse
 /// into. Descends ordinary expressions but stops at subquery boundaries — those
 /// resolve against their own scope.
-fn walk_level_expr<'a>(
+pub(crate) fn walk_level_expr<'a>(
     expr: &'a ExprHir,
     cols: &mut Vec<&'a [Name]>,
     subqueries: &mut Vec<&'a SdblHir>,
@@ -476,9 +484,6 @@ fn walk_level_expr<'a>(
             walk_level_expr(inner, cols, subqueries, descend_inline_tables)
         }
         ExprHir::FunctionCall { function: FunctionKind::Value | FunctionKind::Type, .. } => {}
-        ExprHir::FunctionCall { function: FunctionKind::Unknown(name), .. }
-            if stdx::case::eq_ignore_case(name, "ТИП")
-                || stdx::case::eq_ignore_case(name, "TYPE") => {}
         ExprHir::FunctionCall { args, .. } => {
             for arg in args {
                 walk_level_expr(arg, cols, subqueries, descend_inline_tables);
@@ -730,6 +735,9 @@ pub enum ResolvedTable {
     Metadata {
         mdo_type: MdoType,
         name: String,
+        /// The declared name of the tabular section whose rows this table holds. `None` when
+        /// the table is the object itself, or when its third segment names no declared section.
+        tabular_section: Option<String>,
         fields: Vec<FieldDef>,
         field_model_complete: bool,
     },

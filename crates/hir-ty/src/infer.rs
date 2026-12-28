@@ -829,9 +829,6 @@ enum ImplicitSelfSurface {
     /// A receiver this crate types only for member access, not as a value: its
     /// surface is the methods the platform catalog lists under these type names.
     PlatformTypes(Vec<&'static str>),
-    /// A receiver whose methods the platform catalog files under a per-object
-    /// prefix (`КонстантаМенеджерЗначения.<Имя>`), the same for every object.
-    PlatformPrefix(&'static str),
     /// The module of an ORDINARY form: the form type and its extensions, then the
     /// platform type of the object the form's MAIN ATTRIBUTE holds and the methods
     /// that object's module declares. The owner comes from the attribute, not from
@@ -861,10 +858,6 @@ fn ordinary_read_surface(main: crate::form_self::OrdinaryFormReadMain) -> Implic
         main,
     }
 }
-
-/// The catalog prefix of a constant's value manager — the receiver of its
-/// `ValueManagerModule`.
-const CONSTANT_VALUE_MANAGER_PREFIX: &str = "ConstantValueManager";
 
 /// Global functions the platform still compiles although neither its help nor the
 /// bundled catalog lists them: 8.2-era names kept for compatibility. Checked live on
@@ -963,6 +956,10 @@ fn platform_object_surface_is_closed(
     if platform_ty.is_templated()
         || platform_ty.is_extension_target()
         || platform_ty.is_extension_type()
+        || matches!(
+            platform_ty.english_name.as_str(),
+            "ReportObject" | "ExternalDataProcessor" | "ExternalReport"
+        )
     {
         return false;
     }
@@ -2615,7 +2612,7 @@ pub(crate) fn active_local_bindings_for_preproc(
 /// Possible execution environments of `owner` in `file_id`, along with the environments
 /// compatible with `Сервер = true` and `Сервер = false` respectively (constrained by any
 /// module-level `#Если` enclosing `owner`).
-pub(crate) fn owner_possible_env_modes(
+pub fn owner_possible_env_modes(
     db: &dyn HirDatabase,
     file_id: FileId,
     owner: DefWithBodyId,
@@ -8675,7 +8672,9 @@ impl<'db> InferenceContext<'db> {
     /// channel leaves that callee undiagnosed.
     fn bare_callee_spared_by_call_channel(&self, name: &hir_def::Name) -> bool {
         self.reading_bare_call_callee
-            && (self.bare_module_method_exists(name) || self.implicit_receiver_call_is_silent(name))
+            && (self.bare_module_method_exists(name)
+                || is_undocumented_platform_global(name.as_str())
+                || self.implicit_receiver_call_is_silent(name))
     }
 
     fn resolve_bare_name(
@@ -9168,12 +9167,43 @@ impl<'db> InferenceContext<'db> {
         let data = bsl_platform::PlatformData::instance();
         match receiver_surface {
             ImplicitSelfSurface::PlatformTypes(type_names) => {
+                // A borrowed managed form (`<BaseForm>`) needs both its merged base
+                // dialog (for inherited main-attribute extensions) and a readable paired
+                // base module (for base-module procedures) before a missing bare call or
+                // name can be proved absent.
+                let base_form_incomplete = self.get_resolver().module_id().is_some_and(|id| {
+                    self.db.module_metadata(id).form.as_deref().is_some_and(|form| {
+                        if !form.has_base_form() {
+                            return false;
+                        }
+                        if !form.base_form_merged() {
+                            return true;
+                        }
+                        match (self.weaving_base, self.effective_extension) {
+                            (Some(base_module), _) => self.db.file_is_unread(base_module.file_id),
+                            // Effective inference only runs once the base module was read and spliced.
+                            (None, Some(_)) => false,
+                            (None, None) => true,
+                        }
+                    })
+                });
+                if base_form_incomplete {
+                    return true;
+                }
                 // A missing candidate may still own the name even if another type is known.
                 // Present type records are not enough: the corpus must also attest that
                 // their member lists are complete before a missing bare member is absent.
                 !platform_types_surface_attested(data, &type_names, surface)
             }
             ImplicitSelfSurface::Receiver(receiver_ty) => {
+                // Manager modules have no bare implicit context fields (`module_implicit.rs`,
+                // `implicit_self_surface_has_bare_fields`), so a bare value read never depends
+                // on the manager's property surface.
+                if surface == MemberSurface::Fields
+                    && matches!(self.db.lookup_type(receiver_ty), TypeKind::ThisManager { .. })
+                {
+                    return false;
+                }
                 let platform_missing =
                     match implicit_receiver_platform_type_name(self.db, receiver_ty) {
                         Some(type_name) => {
@@ -9195,9 +9225,6 @@ impl<'db> InferenceContext<'db> {
                     }
                 }
                 false
-            }
-            ImplicitSelfSurface::PlatformPrefix(prefix) => {
-                !platform_member_surface_is_complete(data, prefix, surface)
             }
             ImplicitSelfSurface::OrdinaryForm { types, owner } => {
                 let form_surface_missing = !platform_types_surface_attested(data, &types, surface);
@@ -10334,8 +10361,7 @@ impl<'db> InferenceContext<'db> {
         match self.implicit_self_surface() {
             ImplicitSelfSurface::None
             | ImplicitSelfSurface::Receiver(_)
-            | ImplicitSelfSurface::PlatformTypes(_)
-            | ImplicitSelfSurface::PlatformPrefix(_) => false,
+            | ImplicitSelfSurface::PlatformTypes(_) => false,
             ImplicitSelfSurface::OrdinaryForm { owner, .. } => {
                 self.get_resolver().object_module_has_unread_body(self.db, owner.0, &owner.1)
             }
@@ -10469,9 +10495,6 @@ impl<'db> InferenceContext<'db> {
                 let data = bsl_platform::PlatformData::instance();
                 type_names.iter().any(|ty| data.get_method(ty, name.as_str()).is_some())
             }
-            ImplicitSelfSurface::PlatformPrefix(prefix) => {
-                !bsl_platform::find_prefixed_methods(prefix, name.as_str()).is_empty()
-            }
             ImplicitSelfSurface::OrdinaryForm { types, owner } => {
                 let data = bsl_platform::PlatformData::instance();
                 types.iter().any(|ty| data.get_method(ty, name.as_str()).is_some())
@@ -10531,7 +10554,6 @@ impl<'db> InferenceContext<'db> {
             (ImplicitSelfSurface::Receiver(_) | ImplicitSelfSurface::Unreadable, Some(_))
             | (
                 ImplicitSelfSurface::PlatformTypes(_)
-                | ImplicitSelfSurface::PlatformPrefix(_)
                 | ImplicitSelfSurface::OrdinaryForm { .. }
                 | ImplicitSelfSurface::OrdinaryFormRead { .. },
                 Some(_),
@@ -10635,12 +10657,16 @@ impl<'db> InferenceContext<'db> {
 
             // Only a constant owns a value-manager module; its receiver is
             // `КонстантаМенеджерЗначения.<Имя>`.
-            ModuleType::ValueManagerModule => match metadata.mdo.as_deref() {
-                Some(mdo) if mdo.mdo_type == bsl_metadata::MdoType::Constant => {
-                    ImplicitSelfSurface::PlatformPrefix(CONSTANT_VALUE_MANAGER_PREFIX)
+            ModuleType::ValueManagerModule => {
+                match crate::this_object::resolve_this_value_manager_owner(self.db, &resolver) {
+                    Some(name) => ImplicitSelfSurface::Receiver(self.db.metadata_ref(
+                        hir_def::ty::MetadataKind::ConstantValueManager,
+                        name.as_str().to_string(),
+                        &RootConfigCtx,
+                    )),
+                    None => ImplicitSelfSurface::Unreadable,
                 }
-                _ => ImplicitSelfSurface::Unreadable,
-            },
+            }
 
             ModuleType::Unknown => ImplicitSelfSurface::Unreadable,
         }
@@ -11478,7 +11504,7 @@ pub(crate) fn assignment_target_base(body: &Body, target: ExprId) -> Option<(Exp
 }
 
 /// Spellings that denote the module's own object or form, both languages.
-fn is_self_name(name_lower: &str) -> bool {
+pub fn is_self_name(name_lower: &str) -> bool {
     matches!(name_lower, "этотобъект" | "thisobject" | "этаформа" | "thisform")
 }
 
@@ -12949,6 +12975,20 @@ mod tests {
             "Catalog item form extension",
             "Расширение формы списка справочника",
             "Catalog list form extension",
+            "ФормаКлиентскогоПриложения",
+            "ClientApplicationForm",
+            "Расширение формы клиентского приложения для документа",
+            "Client application form extension for documents",
+            "ОтчетОбъект",
+            "ReportObject",
+            "ВнешняяОбработка",
+            "ExternalDataProcessor",
+            "ВнешнийОтчет",
+            "ExternalReport",
+            "ДокументМенеджер",
+            "DocumentManager",
+            "РегистрСведенийНаборЗаписей",
+            "КонстантаМенеджерЗначения",
         ] {
             assert!(
                 platform.platform_type_member_surface_verified(name, MemberSurface::Methods),

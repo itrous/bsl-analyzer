@@ -858,14 +858,63 @@ fn the_object_kinds_are_attested_for_both_surfaces() {
     for kind in ["CatalogObject", "DocumentObject", "BusinessProcessObject", "TaskObject"] {
         assert_eq!(surfaces_of(&data, kind), BOTH, "{kind}");
     }
-    for kind in ["ОбработкаОбъект", "ОтчетОбъект"] {
-        // A data processor's and a report's properties ARE the configuration's attributes,
-        // so only their method surface is the platform's own.
-        assert_eq!(
-            surfaces_of(&data, kind),
-            METHODS_ONLY,
-            "{kind}: its property list is not a standard set"
-        );
+    for kind in [
+        "ОбработкаОбъект",
+        "ОтчетОбъект",
+        "DataProcessorObject",
+        "ReportObject",
+        "ВнешняяОбработка",
+        "ExternalDataProcessor",
+        "ВнешнийОтчет",
+        "ExternalReport",
+        "КонстантаМенеджерЗначения",
+        "ConstantValueManager",
+        "РегистрСведенийНаборЗаписей",
+        "InformationRegisterRecordSet",
+        "РегистрНакопленияНаборЗаписей",
+        "AccumulationRegisterRecordSet",
+        "РегистрБухгалтерииНаборЗаписей",
+        "AccountingRegisterRecordSet",
+        "РегистрРасчетаНаборЗаписей",
+        "CalculationRegisterRecordSet",
+    ] {
+        assert_eq!(surfaces_of(&data, kind), BOTH, "{kind}");
+    }
+    for manager in [
+        "ДокументМенеджер",
+        "DocumentManager",
+        "СправочникМенеджер",
+        "CatalogManager",
+        "ОбработкаМенеджер",
+        "DataProcessorManager",
+        "ОтчетМенеджер",
+        "ReportManager",
+        "РегистрСведенийМенеджер",
+        "InformationRegisterManager",
+        "РегистрНакопленияМенеджер",
+        "AccumulationRegisterManager",
+        "РегистрБухгалтерииМенеджер",
+        "AccountingRegisterManager",
+        "РегистрРасчетаМенеджер",
+        "CalculationRegisterManager",
+        "ПланВидовХарактеристикМенеджер",
+        "ChartOfCharacteristicTypesManager",
+        "ПланСчетовМенеджер",
+        "ChartOfAccountsManager",
+        "ПланВидовРасчетаМенеджер",
+        "ChartOfCalculationTypesManager",
+        "ПланОбменаМенеджер",
+        "ExchangePlanManager",
+        "БизнесПроцессМенеджер",
+        "BusinessProcessManager",
+        "ЗадачаМенеджер",
+        "TaskManager",
+        "ПеречислениеМенеджер",
+        "EnumManager",
+        "КонстантаМенеджер",
+        "ConstantManager",
+    ] {
+        assert_eq!(surfaces_of(&data, manager), METHODS_ONLY, "{manager}");
     }
 }
 
@@ -1120,14 +1169,31 @@ fn the_ordinary_form_family_is_attested_for_its_methods_only() {
         );
     }
 
-    // The managed form and its extensions are a separate family and nobody attests
-    // them, so a bare call in a managed form module stays unjudgeable.
+    // The managed form and all 13 of its main-attribute extensions are attested for
+    // their methods only: their properties stay open per `properties_stay_open`.
     for name in [
         "ClientApplicationForm",
         "ФормаКлиентскогоПриложения",
+        "Расширение формы клиентского приложения для справочника",
+        "Расширение формы клиентского приложения для документа",
         "Client application form extension for documents",
+        "Расширение формы клиентского приложения для плана видов характеристик",
+        "Расширение формы клиентского приложения для бизнес-процесса",
+        "Расширение формы клиентского приложения для задачи",
+        "Расширение формы клиентского приложения для обработки",
+        "Расширение формы клиентского приложения для отчета",
+        "Расширение формы клиентского приложения для констант",
+        "Расширение формы клиентского приложения для набора записей",
+        "Расширение формы клиентского приложения для записи регистра сведений",
+        "Расширение формы клиентского приложения для объектов",
+        "Расширение формы клиентского приложения для динамического списка",
+        "Расширение формы клиентского приложения для компоновщика настроек",
     ] {
-        assert_eq!(surfaces_of(&data, name), NEITHER, "{name} is not attested");
+        assert_eq!(
+            surfaces_of(&data, name),
+            METHODS_ONLY,
+            "{name} is attested for its methods only"
+        );
     }
 }
 /// The extension rules are only worth their names if they catch the corpus spellings and

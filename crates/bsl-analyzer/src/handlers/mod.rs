@@ -1,6 +1,7 @@
 pub mod dispatch;
 pub mod notification;
 pub mod request;
+mod target_buffer;
 pub mod workspace_batch;
 
 pub use dispatch::{NotificationDispatcher, RequestDispatcher};

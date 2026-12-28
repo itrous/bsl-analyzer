@@ -240,6 +240,16 @@ pub struct Register {
     /// state it. Zero means the records carry no `УточнениеПериода`.
     #[serde(rename = "periodAdjustmentLength", default)]
     period_adjustment_length: Option<u32>,
+
+    /// Name of the schedule information register for a calculation register, without the
+    /// `InformationRegister.` prefix.
+    #[serde(rename = "schedule", default)]
+    schedule: Option<String>,
+
+    /// Name of the schedule resource from `<ScheduleValue>` (`InformationRegister.<R>.Resource.<V>`),
+    /// used to synthesize `ДанныеГрафика` fields (`<V>ПериодДействия`, ...).
+    #[serde(rename = "scheduleValue", default)]
+    schedule_value: Option<String>,
 }
 
 impl Register {
@@ -412,6 +422,14 @@ impl Register {
         self.period_adjustment_length
     }
 
+    pub fn schedule(&self) -> Option<&str> {
+        self.schedule.as_deref()
+    }
+
+    pub fn schedule_value(&self) -> Option<&str> {
+        self.schedule_value.as_deref()
+    }
+
     /// Overlay an extension's adopted copy of this register onto the base: merge
     /// dimensions, resources, and attributes by name (1C lets an extension add new
     /// measurements/resources/attributes to a borrowed register, or replace a
@@ -427,6 +445,7 @@ impl Register {
                 .iter()
                 .find(|existing| stdx::case::eq_ignore_case(existing.name(), dimension.name()))
             {
+                dimension.set_name(existing.name().to_owned());
                 // Omitted Balance, Indexing, Master, DenyIncompleteValues, or unstated adopted
                 // type is "the XML did not say", not a reset; preserve the base value until the
                 // extension states one explicitly.
@@ -460,6 +479,7 @@ impl Register {
                 .iter()
                 .find(|existing| stdx::case::eq_ignore_case(existing.name(), resource.name()))
             {
+                resource.name = existing.name.clone();
                 if resource.balance().is_none() {
                     resource.set_balance(existing.balance());
                 }
@@ -476,12 +496,13 @@ impl Register {
         }
         for attribute in &overlay.attributes {
             let mut attribute = attribute.clone();
-            if attribute.attr_type().is_none() {
-                if let Some(existing) = self
-                    .attributes
-                    .iter()
-                    .find(|existing| stdx::case::eq_ignore_case(existing.name(), attribute.name()))
-                {
+            if let Some(existing) = self
+                .attributes
+                .iter()
+                .find(|existing| stdx::case::eq_ignore_case(existing.name(), attribute.name()))
+            {
+                attribute.name = existing.name.clone();
+                if attribute.attr_type().is_none() {
                     if let Some(existing_type) = existing.attr_type() {
                         attribute.set_attr_type(existing_type.clone());
                         attribute.set_type_str(existing.type_str().to_owned());
@@ -557,6 +578,12 @@ impl Register {
         if overlay.period_adjustment_length.is_some() {
             self.period_adjustment_length = overlay.period_adjustment_length;
         }
+        if overlay.schedule.is_some() {
+            self.schedule.clone_from(&overlay.schedule);
+        }
+        if overlay.schedule_value.is_some() {
+            self.schedule_value.clone_from(&overlay.schedule_value);
+        }
         crate::common_attribute::merge_common_attribute_fields(
             &mut self.common_attributes,
             &overlay.common_attributes,
@@ -604,6 +631,8 @@ impl Register {
         self.name.capacity()
             + self.read_properties.estimated_heap_size()
             + self.chart_of_accounts.as_ref().map_or(0, String::capacity)
+            + self.schedule.as_ref().map_or(0, String::capacity)
+            + self.schedule_value.as_ref().map_or(0, String::capacity)
             + stdx::heap::vec_bytes::<Dimension>(self.dimensions.len())
             + self.dimensions.iter().map(Dimension::estimated_heap_size).sum::<usize>()
             + stdx::heap::vec_bytes::<RegisterResource>(self.resources.len())
@@ -661,6 +690,8 @@ pub struct RegisterBuilder {
     correspondence: Option<bool>,
     chart_of_accounts: Option<String>,
     period_adjustment_length: Option<u32>,
+    schedule: Option<String>,
+    schedule_value: Option<String>,
 }
 
 impl RegisterBuilder {
@@ -756,6 +787,16 @@ impl RegisterBuilder {
         self
     }
 
+    pub fn schedule(mut self, schedule: Option<String>) -> Self {
+        self.schedule = schedule;
+        self
+    }
+
+    pub fn schedule_value(mut self, schedule_value: Option<String>) -> Self {
+        self.schedule_value = schedule_value;
+        self
+    }
+
     pub fn build(self) -> Register {
         Register {
             read_properties: Default::default(),
@@ -777,6 +818,8 @@ impl RegisterBuilder {
             correspondence: self.correspondence,
             chart_of_accounts: self.chart_of_accounts,
             period_adjustment_length: self.period_adjustment_length,
+            schedule: self.schedule,
+            schedule_value: self.schedule_value,
         }
     }
 }
@@ -895,10 +938,12 @@ mod tests {
         let overlay = Register::builder()
             .name("Бухгалтерия1")
             .mdo_type(MdoType::AccountingRegister)
-            .dimensions(vec![Dimension::builder().name("Измерение1").build()])
-            .resources(vec![RegisterResource::new(Uuid::new_v4(), "Ресурс1")])
+            .dimensions(vec![Dimension::builder().name("ИЗМЕРЕНИЕ1").build()])
+            .resources(vec![RegisterResource::new(Uuid::new_v4(), "РЕСУРС1")])
             .build();
         base.apply_extension_overlay(&overlay);
+        assert_eq!(base.dimensions()[0].name(), "Измерение1");
+        assert_eq!(base.resources()[0].name(), "Ресурс1");
         assert_eq!(base.dimensions()[0].balance(), Some(false));
         assert_eq!(base.resources()[0].balance(), Some(false));
 

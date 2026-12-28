@@ -110,6 +110,14 @@ pub(crate) fn parse_register_xml_with_options(
             } else {
                 (None, None, None)
             };
+        let (schedule, schedule_value) = if mdo_type == MdoType::CalculationRegister {
+            (
+                edt_child_text(root, "schedule").and_then(parse_schedule_register_ref),
+                edt_child_text(root, "scheduleValue").and_then(parse_schedule_value_ref),
+            )
+        } else {
+            (None, None)
+        };
 
         let mut dimensions = Vec::new();
         let mut resources = Vec::new();
@@ -243,6 +251,8 @@ pub(crate) fn parse_register_xml_with_options(
             .correspondence(correspondence)
             .chart_of_accounts(chart_of_accounts)
             .period_adjustment_length(period_adjustment_length)
+            .schedule(schedule)
+            .schedule_value(schedule_value)
             .build();
         if include_read_properties {
             register.set_read_properties(super::read_properties::parse_edt_read_properties(root));
@@ -290,6 +300,14 @@ pub(crate) fn parse_register_xml_with_options(
         } else {
             (None, None, None)
         };
+    let (schedule, schedule_value) = if mdo_type == MdoType::CalculationRegister {
+        (
+            child_text(props, "Schedule").and_then(parse_schedule_register_ref),
+            child_text(props, "ScheduleValue").and_then(parse_schedule_value_ref),
+        )
+    } else {
+        (None, None)
+    };
 
     let mut attributes = Vec::new();
     match mdo_type {
@@ -355,6 +373,8 @@ pub(crate) fn parse_register_xml_with_options(
         .correspondence(correspondence)
         .chart_of_accounts(chart_of_accounts)
         .period_adjustment_length(period_adjustment_length)
+        .schedule(schedule)
+        .schedule_value(schedule_value)
         .build();
     if include_read_properties {
         register.set_read_properties(super::read_properties::parse_read_properties(mdo));
@@ -459,6 +479,28 @@ fn parse_register_attr_node(
 
     attributes.push(attribute);
     Ok(())
+}
+
+/// Extract the schedule information register name from `InformationRegister.<Name>`.
+fn parse_schedule_register_ref(raw: &str) -> Option<String> {
+    let (prefix, name) = raw.trim().split_once('.')?;
+    let name = name.trim();
+    (prefix.eq_ignore_ascii_case("InformationRegister") && !name.is_empty())
+        .then(|| name.to_string())
+}
+
+/// Extract the schedule resource name from `InformationRegister.<Register>.Resource.<Resource>`.
+fn parse_schedule_value_ref(raw: &str) -> Option<String> {
+    let parts: Vec<&str> = raw.trim().split('.').collect();
+    if parts.len() == 4
+        && parts[0].eq_ignore_ascii_case("InformationRegister")
+        && parts[2].eq_ignore_ascii_case("Resource")
+        && !parts[3].trim().is_empty()
+    {
+        Some(parts[3].trim().to_string())
+    } else {
+        None
+    }
 }
 
 /// A boolean property that only some register kinds carry: absent stays `None`, so a consumer
@@ -770,6 +812,8 @@ mod tests {
 
         let calc_edt = r#"<mdclass:CalculationRegister xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000027">
             <name>Начисления</name>
+            <schedule>InformationRegister.ГрафикиРаботы</schedule>
+            <scheduleValue>InformationRegister.ГрафикиРаботы.Resource.Часы</scheduleValue>
             <dimensions uuid="00000000-0000-0000-0000-000000000028"><name>Сотрудник</name><type><types>CatalogRef.Сотрудники</types></type></dimensions>
             <resources uuid="00000000-0000-0000-0000-000000000029"><name>Результат</name><type><types>Number</types><numberQualifiers><precision>15</precision><scale>2</scale></numberQualifiers></type></resources>
         </mdclass:CalculationRegister>"#;
@@ -777,5 +821,22 @@ mod tests {
         assert_eq!(calc.mdo_type(), MdoType::CalculationRegister);
         assert_eq!(calc.dimensions().len(), 1);
         assert_eq!(calc.resources().len(), 1);
+        assert_eq!(calc.schedule(), Some("ГрафикиРаботы"));
+        assert_eq!(calc.schedule_value(), Some("Часы"));
+
+        let calc_designer = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses">
+            <CalculationRegister uuid="00000000-0000-0000-0000-00000000002a">
+                <Properties>
+                    <Name>Начисления</Name>
+                    <Schedule>InformationRegister.ГрафикиРаботы</Schedule>
+                    <ScheduleValue>InformationRegister.ГрафикиРаботы.Resource.Часы</ScheduleValue>
+                </Properties>
+                <ChildObjects/>
+            </CalculationRegister>
+        </MetaDataObject>"#;
+        let calc_d = parse_calculation_register_xml(calc_designer).unwrap();
+        assert_eq!(calc_d.schedule(), Some("ГрафикиРаботы"));
+        assert_eq!(calc_d.schedule_value(), Some("Часы"));
     }
 }

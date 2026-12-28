@@ -285,6 +285,7 @@ impl LoweringContext<'_> {
                             .map(|(mdo_type, _)| mdo_type)
                             .unwrap_or(MdoType::AccumulationRegister),
                         name: String::new(),
+                        tabular_section: None,
                         fields: r.fields().to_vec(),
                         field_model_complete: false,
                     }),
@@ -453,7 +454,7 @@ impl LoweringContext<'_> {
                     Some(ResolvedTable::TempTable {
                         name: temp_table.name.clone(),
                         fields: temp_table.fields.clone(),
-                        field_model_complete: false,
+                        field_model_complete: temp_table.field_model_complete,
                     }),
                 );
             }
@@ -578,6 +579,7 @@ impl LoweringContext<'_> {
                     Some(ResolvedTable::Metadata {
                         mdo_type,
                         name: object_name.clone(),
+                        tabular_section: None,
                         fields: Vec::new(),
                         field_model_complete: false,
                     }),
@@ -605,6 +607,7 @@ impl LoweringContext<'_> {
                 Some(ResolvedTable::Metadata {
                     mdo_type,
                     name: object_name.clone(),
+                    tabular_section: None,
                     fields: Vec::new(),
                     field_model_complete: false,
                 }),
@@ -633,6 +636,7 @@ impl LoweringContext<'_> {
                 Some(ResolvedTable::Metadata {
                     mdo_type,
                     name: object_name.clone(),
+                    tabular_section: None,
                     fields: Vec::new(),
                     field_model_complete: false,
                 })
@@ -641,16 +645,27 @@ impl LoweringContext<'_> {
         }
 
         let mut fields = Vec::new();
-        let complete = if self.resolver.is_some() {
-            self.add_metadata_fields(
-                mdo_type,
-                object_name,
-                tabular_section_name,
-                &full_name_for_logging,
-                &mut fields,
-            )
-        } else {
-            false
+        let (complete, tabular_section) = match (self.resolver.is_some(), tabular_section_name) {
+            (true, Some(ts_name)) => {
+                let section = self.add_tabular_section_fields(
+                    mdo_type,
+                    object_name,
+                    ts_name,
+                    &full_name_for_logging,
+                    &mut fields,
+                );
+                (section.is_some(), section)
+            }
+            (true, None) => (
+                self.add_metadata_fields(
+                    mdo_type,
+                    object_name,
+                    &full_name_for_logging,
+                    &mut fields,
+                ),
+                None,
+            ),
+            (false, _) => (false, None),
         };
 
         tracing::debug!(
@@ -663,6 +678,7 @@ impl LoweringContext<'_> {
         let resolved = ResolvedTable::Metadata {
             mdo_type,
             name: object_name.clone(),
+            tabular_section,
             fields,
             field_model_complete: complete,
         };
@@ -819,6 +835,9 @@ impl LoweringContext<'_> {
             field_model_complete,
         };
         Some(match table {
+            Some(VirtualTableType::ScheduleData) if mdo_type == MdoType::CalculationRegister => {
+                self.build_schedule_data_table(&register, main)
+            }
             Some(table) => Self::transform_for_virtual_table(main, table),
             None => main,
         })
@@ -1134,7 +1153,6 @@ impl LoweringContext<'_> {
         &self,
         mdo_type: MdoType,
         object_name: &str,
-        tabular_section_name: Option<&str>,
         full_name: &str,
         fields: &mut Vec<FieldDef>,
     ) -> bool {
@@ -1142,16 +1160,6 @@ impl LoweringContext<'_> {
             tracing::debug!("No metadata available for field resolution");
             return false;
         };
-
-        if let Some(ts_name) = tabular_section_name {
-            return self.add_tabular_section_fields(
-                mdo_type,
-                object_name,
-                ts_name,
-                full_name,
-                fields,
-            );
-        }
 
         match mdo_type {
             MdoType::Catalog
@@ -1238,8 +1246,8 @@ impl LoweringContext<'_> {
         }
     }
 
-    /// Returns `true` only when both the parent object and the named tabular
-    /// section resolved (the field set is then exhaustive).
+    /// Returns the declared tabular section name when both the parent object and the named
+    /// tabular section resolved (in which case the field set is exhaustive).
     pub(in crate::lower) fn add_tabular_section_fields(
         &self,
         mdo_type: MdoType,
@@ -1247,10 +1255,10 @@ impl LoweringContext<'_> {
         tabular_section_name: &str,
         full_name: &str,
         fields: &mut Vec<FieldDef>,
-    ) -> bool {
+    ) -> Option<String> {
         let Some(resolver) = self.resolver else {
             tracing::debug!("No metadata available for tabular section resolution");
-            return false;
+            return None;
         };
 
         tracing::debug!(
@@ -1277,7 +1285,7 @@ impl LoweringContext<'_> {
                     tabular_section_name = %tabular_section_name,
                     "MDO type does not support tabular sections"
                 );
-                return false;
+                return None;
             }
         }
 
@@ -1287,7 +1295,7 @@ impl LoweringContext<'_> {
                 object_name = %object_name,
                 "Parent object not found in metadata (may be from extension)"
             );
-            return false;
+            return None;
         };
 
         let Some(tabular_section) = parent_obj.find_tabular_section(tabular_section_name) else {
@@ -1300,7 +1308,7 @@ impl LoweringContext<'_> {
                     .collect::<Vec<_>>(),
                 "Tabular section not found in parent object (may be from extension)"
             );
-            return false;
+            return None;
         };
 
         tracing::debug!(
@@ -1343,7 +1351,7 @@ impl LoweringContext<'_> {
             "Added tabular section fields"
         );
 
-        true
+        Some(tabular_section.name().to_string())
     }
 
     fn resolve_external_data_source(
@@ -1471,6 +1479,7 @@ impl LoweringContext<'_> {
             self.diagnostics.push(SdblDiagnostic::VirtualTableCallWithoutParameters {
                 table_name: table_name.to_string(),
                 expected_params: vec!["Период".to_string(), "Условие".to_string()],
+                filter_in_where: None,
                 range,
             });
             return;
@@ -1494,14 +1503,16 @@ impl LoweringContext<'_> {
         // the diagnostic's concern; only all-blank argument lists are flagged.
         // A data-composition argument such as `{(&Период)}` is an argument too, although it
         // lowers to nothing.
-        let has_argument = params.iter().any(|p| !matches!(p, ExprHir::Missing { .. }))
-            || table_ref_node
-                .children()
-                .any(|child| child.kind() == syntax::SyntaxKind::SDBL_QUERY_EXTENSION);
+        let has_extension = table_ref_node
+            .children()
+            .any(|child| child.kind() == syntax::SyntaxKind::SDBL_QUERY_EXTENSION);
+        let has_argument =
+            params.iter().any(|p| !matches!(p, ExprHir::Missing { .. })) || has_extension;
         if !has_argument {
             self.diagnostics.push(SdblDiagnostic::VirtualTableCallWithoutParameters {
                 table_name: table_name.to_string(),
                 expected_params: vec!["Период".to_string(), "Условие".to_string()],
+                filter_in_where: None,
                 range,
             });
         }
@@ -1512,6 +1523,17 @@ impl LoweringContext<'_> {
         let Some(arguments) = call_arguments(table_ref_node) else {
             return;
         };
+
+        if has_argument && !has_extension {
+            if let Some(cond_idx) =
+                slots.iter().position(|slot| matches!(slot, ParameterSlot::Condition("Условие")))
+            {
+                if arguments.get(cond_idx).and_then(|arg| arg.as_ref()).is_none() {
+                    let expected = slots.iter().map(|slot| slot.name().to_string()).collect();
+                    self.empty_condition_vt_ranges.push((range, expected));
+                }
+            }
+        }
 
         // The platform reads parameters by position, so one surplus comma shifts every later
         // argument into the wrong slot — and it answers that with «Неверные параметры», not with

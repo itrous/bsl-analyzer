@@ -70,13 +70,12 @@ pub fn parse_form_xml(xml: &str) -> Result<Form> {
             commands
                 .children()
                 .filter(|n| n.is_element() && n.tag_name().name() == "Command")
-                .filter_map(|cmd| {
-                    cmd.children()
-                        .find(|n| n.is_element() && n.tag_name().name() == "Action")
-                        .and_then(|n| n.text())
-                        .filter(|t| !t.trim().is_empty())
-                        .map(|t| t.trim().to_string())
-                })
+                .flat_map(|cmd| cmd.children())
+                .filter(|n| n.is_element() && n.tag_name().name() == "Action")
+                .filter_map(|n| n.text())
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_string)
                 .collect()
         })
         .unwrap_or_default();
@@ -1152,6 +1151,25 @@ mod tests {
         assert!(form.is_handler("присозданиинасервере"));
         assert!(form.is_handler("Ок"));
         assert!(!form.is_handler("НеСуществующийОбработчик"));
+    }
+
+    #[test]
+    fn a_command_keeps_every_action_an_extension_gives_it() {
+        let xml = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.17">
+    <Commands>
+        <Command name="Печать" id="1">
+            <Action callType="Before">др_ПечатьПеред</Action>
+            <Action callType="After">др_ПечатьПосле</Action>
+        </Command>
+        <Command name="Пустая" id="2">
+            <Action> </Action>
+        </Command>
+    </Commands>
+</Form>"#;
+
+        let form = parse_form_xml(xml).unwrap();
+
+        assert_eq!(form.command_handlers(), ["др_ПечатьПеред", "др_ПечатьПосле"]);
     }
 
     #[test]

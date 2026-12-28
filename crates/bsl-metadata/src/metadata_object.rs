@@ -1129,15 +1129,16 @@ impl MetadataObject {
 
         for attr in &overlay.attributes {
             let mut attr = attr.clone();
-            if overlay
-                .inherited_type_attributes
+            if let Some(existing) = self
+                .attributes
                 .iter()
-                .any(|name| stdx::case::eq_ignore_case(name, &attr.name))
+                .find(|existing| stdx::case::eq_ignore_case(&existing.name, &attr.name))
             {
-                if let Some(existing) = self
-                    .attributes
+                attr.name = existing.name.clone();
+                if overlay
+                    .inherited_type_attributes
                     .iter()
-                    .find(|existing| stdx::case::eq_ignore_case(&existing.name, &attr.name))
+                    .any(|name| stdx::case::eq_ignore_case(name, &attr.name))
                 {
                     attr.attr_type = existing.attr_type.clone();
                 }
@@ -2052,6 +2053,22 @@ mod tests {
         assert!(is_standard_attribute_for(MdoType::AccountingRegister, "Активность"));
         assert!(!is_standard_attribute_for(MdoType::AccountingRegister, "Период"));
         assert!(!is_standard_attribute_for(MdoType::AccumulationRegister, "Количество"));
+    }
+
+    /// The names an exchange plan does not reserve are free for the configuration, so an
+    /// attribute called one of them is the user's own and reaches the graph and the queries.
+    #[test]
+    fn an_exchange_plan_reserves_its_message_fields_and_no_catalog_names() {
+        for name in ["НомерОтправленного", "SentNo", "НомерПринятого", "ReceivedNo", "ДатаОбмена"]
+        {
+            assert!(is_standard_attribute_for(MdoType::ExchangePlan, name), "{name}");
+            assert!(!is_standard_attribute_for(MdoType::Catalog, name), "{name}");
+        }
+        for name in ["Владелец", "Родитель", "ЭтоГруппа", "Предопределенный"]
+        {
+            assert!(!is_standard_attribute_for(MdoType::ExchangePlan, name), "{name}");
+            assert!(is_standard_attribute_for(MdoType::Catalog, name), "{name}");
+        }
     }
 
     #[test]

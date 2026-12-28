@@ -1915,13 +1915,10 @@ impl GraphDb {
                 {
                     calls.push(name);
                 }
-                Ok(GraphIdKind::Mdo { mdo_type, object }) if is_read_edge(&edge.kind) => {
-                    reads.push(format!("{}.{}", mdo_type.russian_name(), object));
-                }
-                Ok(GraphIdKind::Attribute { mdo_type, object, attr })
-                    if is_read_edge(&edge.kind) =>
-                {
-                    reads.push(format!("{}.{}.{}", mdo_type.russian_name(), object, attr));
+                Ok(kind) if is_read_edge(&edge.kind) => {
+                    if let Some(label) = kind.read_label() {
+                        reads.push(label);
+                    }
                 }
                 _ => {}
             }
@@ -1950,7 +1947,9 @@ impl GraphDb {
     /// stored contexts go stale when the object's `.xml` changes, so this is the reverse
     /// lookup that finds the REFERENCING modules to re-context — owned modules resolve by
     /// path convention, but a module that merely reads the object is only discoverable
-    /// through the persisted read edges.
+    /// through the persisted read edges. A read of a tabular-section column needs no range
+    /// of its own: the query that makes it reads the object too, so the method also carries
+    /// an edge to the object node.
     ///
     /// Index-backed on `edges_to`: a `UNION` of two arms, each constraining `edges.to_id`
     /// with a SINGLE indexable predicate — an equality on the object node, and a half-open

@@ -44,6 +44,27 @@ pub fn diagnostics_result_id(diagnostics: &[Diagnostic]) -> String {
     hasher.finalize().to_hex().to_string()
 }
 
+/// [`diagnostics_result_id`] tagged with whether a leading U+FEFF on line 0 was counted
+/// as a column in the published LSP coordinates.
+///
+/// Closed files skip a leading disk BOM, while an open client buffer that carries U+FEFF
+/// counts it. Tagging the id only when BOM is actively counted preserves the exact hash
+/// for closed files and BOM-free buffers, while forcing a `Full` report when a BOM file
+/// transitions between closed and open with BOM retained.
+pub fn diagnostics_result_id_for_bom(
+    diagnostics: &[Diagnostic],
+    count_leading_bom: bool,
+) -> String {
+    let base = diagnostics_result_id(diagnostics);
+    if !count_leading_bom {
+        return base;
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"bom-counted:");
+    hasher.update(base.as_bytes());
+    hasher.finalize().to_hex().to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

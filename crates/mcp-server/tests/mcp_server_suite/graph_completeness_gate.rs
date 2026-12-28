@@ -186,7 +186,7 @@ async fn graph_completeness_gate_never_returns_empty_complete_on_dynamic_constru
     );
     write(
         "src/cf/CommonModules/ЦеныМодуль/Ext/Module.bsl",
-        "Процедура Пересчитать() Экспорт\nКонецПроцедуры\n\nПроцедура Подключиться()\nКонецПроцедуры\n\nПроцедура КоллизияВТомЖеМодуле(ЦеныМодуль) Экспорт\n\tЦеныМодуль.Подключиться();\nКонецПроцедуры\n",
+        "Процедура Пересчитать() Экспорт\nКонецПроцедуры\n\nПроцедура Обновить() Экспорт\nКонецПроцедуры\n\nПроцедура Подключиться()\nКонецПроцедуры\n\nПроцедура КоллизияВТомЖеМодуле(ЦеныМодуль) Экспорт\n\tЦеныМодуль.Подключиться();\nКонецПроцедуры\n",
     );
     write(
         "src/cf/DataProcessors/Обмен/Ext/ObjectModule.bsl",
@@ -196,6 +196,24 @@ async fn graph_completeness_gate_never_returns_empty_complete_on_dynamic_constru
         "src/cf/CommonModules/Запуск/Ext/Module.bsl",
         r#"Процедура Цепочкой() Экспорт
 	ОбщегоНазначения.ОбщийМодуль("ЦеныМодуль").Пересчитать();
+КонецПроцедуры
+
+Процедура ПослеНеопределено(Включено) Экспорт
+	Модуль = Неопределено;
+	Если Включено Тогда
+		Модуль = ОбщегоНазначения.ОбщийМодуль("ЦеныМодуль");
+	КонецЕсли;
+	Если Модуль <> Неопределено Тогда
+		Модуль.Пересчитать();
+	КонецЕсли;
+КонецПроцедуры
+
+Процедура ПослеДругогоЗначения(Включено, Запасной) Экспорт
+	Модуль = Запасной;
+	Если Включено Тогда
+		Модуль = ОбщегоНазначения.ОбщийМодуль("ЦеныМодуль");
+	КонецЕсли;
+	Модуль.Обновить();
 КонецПроцедуры
 
 Процедура ЗатененныйВладелец() Экспорт
@@ -371,17 +389,56 @@ async fn graph_completeness_gate_never_returns_empty_complete_on_dynamic_constru
         "inline CommonModule(\"ЦеныМодуль\").Пересчитать() must appear in callees: {callees_chain}"
     );
 
+    // `Неопределено` on the other path neither hides the edge nor leaves the call counted as
+    // dynamic; any other value there still does.
+    assert!(
+        edge_endpoints(&callers_recalc)
+            .contains(&"method/common/Запуск/ПослеНеопределено".to_string()),
+        "a module variable first set to Неопределено must appear in callers: {callers_recalc}"
+    );
+    let callees_undefined = call_tool(
+        &client,
+        "graph",
+        json!({"action": "callees", "id": "method/common/Запуск/ПослеНеопределено"}),
+    )
+    .await;
+    assert!(
+        edge_endpoints(&callees_undefined)
+            .contains(&"method/common/ЦеныМодуль/Пересчитать".to_string()),
+        "a module variable first set to Неопределено must appear in callees: {callees_undefined}"
+    );
+    assert_eq!(
+        callees_undefined["freshness"]["completeness"]["status"], "complete",
+        "the resolved call must not stay counted as dynamic: {callees_undefined}"
+    );
+    let callees_other_value = call_tool(
+        &client,
+        "graph",
+        json!({"action": "callees", "id": "method/common/Запуск/ПослеДругогоЗначения"}),
+    )
+    .await;
+    assert!(
+        !edge_endpoints(&callees_other_value)
+            .contains(&"method/common/ЦеныМодуль/Обновить".to_string()),
+        "an unknown value on the other path must not resolve to ЦеныМодуль.Обновить: {callees_other_value}"
+    );
+    assert!(
+        reason_codes(&callees_other_value).contains(&"unresolved_dynamic_calls"),
+        "an unknown value on the other path keeps the call dynamic: {callees_other_value}"
+    );
+
     let refs_recalc =
         call_tool(&client, "references", json!({"symbol": "ЦеныМодуль.Пересчитать"})).await;
-    let ref_paths: Vec<&str> = refs_recalc["references"]
+    let launch_ref_lines: Vec<u64> = refs_recalc["references"]
         .as_array()
         .expect("references array")
         .iter()
-        .filter_map(|r| r["location"]["path"].as_str())
+        .filter(|r| r["location"]["path"].as_str().is_some_and(|p| p.contains("Запуск")))
+        .filter_map(|r| r["location"]["range"]["start_line"].as_u64())
         .collect();
     assert!(
-        ref_paths.iter().any(|p| p.contains("Запуск")),
-        "references must find inline CommonModule(\"ЦеныМодуль\").Пересчитать(): {refs_recalc}"
+        launch_ref_lines.contains(&1),
+        "references must find inline CommonModule(\"ЦеныМодуль\").Пересчитать() on line 1: {refs_recalc}"
     );
 
     // 2. SDBL `ССЫЛКА` and `REFS` yield `query_ref` edges and stay `complete`.
@@ -688,6 +745,98 @@ async fn graph_completeness_gate_never_returns_empty_complete_on_dynamic_constru
         "method/common/Запросы/КусокВСкобках",
         "dynamic_query_text",
     );
+
+    client.cancel().await.ok();
+}
+
+/// A dynamically assembled query text may read anything a static query can, so the incoming
+/// side of an attribute, of a tabular section and of its column all have to say so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn graph_completeness_gate_incoming_reads_of_every_query_target_admit_dynamic_queries() {
+    let dir = stdx::test_temp::tempdir().expect("scratch workspace");
+    let root = dir.path();
+    let write = |rel: &str, text: &str| {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+
+    write("bsl-analyzer.toml", "[source]\nroot = \"src/cf\"\nextensions = []\n");
+    write(
+        "src/cf/Configuration.xml",
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+  <Configuration uuid="10000000-0000-0000-0000-000000000001">
+    <Properties><Name>Демо</Name></Properties>
+    <ChildObjects>
+      <Catalog>Товары</Catalog>
+      <CommonModule>Запросы</CommonModule>
+    </ChildObjects>
+  </Configuration>
+</MetaDataObject>"#,
+    );
+    write(
+        "src/cf/Catalogs/Товары.xml",
+        r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+  <Catalog uuid="10000000-0000-0000-0000-000000000002">
+    <Properties><Name>Товары</Name></Properties>
+    <ChildObjects>
+      <Attribute uuid="10000000-0000-0000-0000-000000000020"><Properties><Name>Артикул</Name><Type><v8:Type xmlns:v8="http://v8.1c.ru/8.1/data/core">xs:string</v8:Type></Type></Properties></Attribute>
+      <TabularSection uuid="10000000-0000-0000-0000-000000000021">
+        <Properties><Name>Цены</Name></Properties>
+        <ChildObjects>
+          <Attribute uuid="10000000-0000-0000-0000-000000000022"><Properties><Name>Приоритет</Name><Type><v8:Type xmlns:v8="http://v8.1c.ru/8.1/data/core">xs:string</v8:Type></Type></Properties></Attribute>
+        </ChildObjects>
+      </TabularSection>
+    </ChildObjects>
+  </Catalog>
+</MetaDataObject>"#,
+    );
+    write(
+        "src/cf/CommonModules/Запросы.xml",
+        r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+  <CommonModule uuid="10000000-0000-0000-0000-000000000010"><Properties><Name>Запросы</Name><Server>true</Server></Properties></CommonModule>
+</MetaDataObject>"#,
+    );
+    write(
+        "src/cf/CommonModules/Запросы/Ext/Module.bsl",
+        r#"Функция Реквизит() Экспорт
+	Возврат "ВЫБРАТЬ Т.Артикул ИЗ Справочник.Товары КАК Т";
+КонецФункции
+
+Функция Колонка() Экспорт
+	Возврат "ВЫБРАТЬ Ц.Приоритет ИЗ Справочник.Товары.Цены КАК Ц";
+КонецФункции
+
+Функция Собранный(Источник) Экспорт
+	Возврат Новый Запрос("ВЫБРАТЬ * ИЗ " + Источник);
+КонецФункции
+"#,
+    );
+
+    let client = workspace_client(root).await;
+    wait_ready(&client).await;
+
+    for (id, reader) in [
+        ("attribute/Catalog/Товары/Артикул", Some("method/common/Запросы/Реквизит")),
+        ("tabular_section/Catalog/Товары/Цены", None),
+        ("ts_attr/Catalog/Товары/Цены/Приоритет", Some("method/common/Запросы/Колонка")),
+    ] {
+        let incoming = |edge_kind: &'static str| {
+            call_tool(
+                &client,
+                "graph",
+                json!({"action": "neighbors", "id": id, "dir": "in", "edge_kinds": [edge_kind]}),
+            )
+        };
+        let reads = incoming("query_ref").await;
+        assert_eq!(edge_endpoints(&reads), Vec::from_iter(reader), "{id}: {reads}");
+        assert_eq!(reads["freshness"]["completeness"]["status"], "partial", "{id}: {reads}");
+        assert_eq!(reason_codes(&reads), ["dynamic_query_text"], "{id}: {reads}");
+
+        let owner = incoming("contains").await;
+        assert_eq!(owner["freshness"]["completeness"]["status"], "complete", "{id}: {owner}");
+    }
 
     client.cancel().await.ok();
 }

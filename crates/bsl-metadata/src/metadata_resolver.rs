@@ -40,11 +40,21 @@ pub trait QueryMetadataResolver: MetadataResolver {
     fn document_journal_exists(&self, _name: &str) -> Option<bool> {
         None
     }
+
+    /// Effective compatibility mode of the configuration (`"Version8_3_17"`, `"8.3.17"`, `"DontUse"`, ...).
+    /// `None` when unknown or unconfigured (no version gating applied).
+    fn compatibility_mode(&self) -> Option<String> {
+        None
+    }
 }
 
 impl QueryMetadataResolver for Configuration {
     fn document_journal_exists(&self, name: &str) -> Option<bool> {
         self.has_document_journal(name)
+    }
+
+    fn compatibility_mode(&self) -> Option<String> {
+        self.compatibility_mode().map(str::to_owned)
     }
 
     fn resolve_metadata_object(
