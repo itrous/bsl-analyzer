@@ -18,7 +18,7 @@ pub fn schema() -> CallToolResult {
         "params": {
             "query": "the SDBL text (required for validate and execute)",
             "root_id": "validate: the configuration root the query is meant for — \"\" for the configuration, an extension id otherwise. An assertion about context, not a filter: an unregistered id fails the call, a registered one is echoed in `context.asserted_root_id`, while `context.roots` names the configuration roots resolution actually drew on",
-            "limit": "max rows for execute (optional)",
+            "limit": "max rows for execute (optional, minimum 1)",
             "parameters": "object of name → value bindings for execute (optional)",
             "max_output_tokens": "output budget in tokens (~4 chars each) for execute, on top of `limit` — the rendered table is cut at a row boundary with a note (default 6000)"
         },
@@ -565,6 +565,13 @@ pub async fn execute_query(
     connection: Option<&str>,
     max_output_tokens: usize,
 ) -> Result<CallToolResult, McpError> {
+    if limit == Some(0) {
+        return Err(McpError::invalid_params(
+            "Параметр `limit` должен быть не меньше 1",
+            Some(json!({"phase": "admission"})),
+        ));
+    }
+
     // Same reading of an empty name as `validate`: `connection` is one parameter of one tool,
     // and two actions must not disagree about what an unset value means.
     let selected = state
@@ -845,6 +852,18 @@ mod tests {
             exec_omitted.map(|_| ()).map_err(|e| e.to_string()),
             exec_empty.map(|_| ()).map_err(|e| e.to_string()),
             "`execute` must read an empty connection name exactly as an omitted one",
+        );
+
+        let zero_limit = rt
+            .block_on(execute_query(&state, "ВЫБРАТЬ 1", Some(0), None, None, 6000))
+            .expect_err("limit: 0 must be rejected before calling 1C");
+        assert!(
+            zero_limit.message.contains("limit"),
+            "unexpected error for limit=0: {zero_limit:?}"
+        );
+        assert_eq!(
+            zero_limit.data.as_ref().and_then(|d| d.get("phase")),
+            Some(&json!("admission")),
         );
     }
 

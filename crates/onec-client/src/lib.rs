@@ -350,7 +350,7 @@ pub struct EvalResult {
 /// Filters for a read of the 1C event log (журнал регистрации). Dates are ISO-8601
 /// strings; every filter is optional and omitted from the payload when `None` so the
 /// 1C side falls back to no restriction on that dimension.
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Serialize)]
 pub struct EventLogRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub date_from: Option<String>,
@@ -367,6 +367,21 @@ pub struct EventLogRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub contains: Option<String>,
     pub limit: u32,
+}
+
+impl Default for EventLogRequest {
+    fn default() -> Self {
+        Self {
+            date_from: None,
+            date_to: None,
+            level: None,
+            user: None,
+            event: None,
+            metadata: None,
+            contains: None,
+            limit: 100,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
