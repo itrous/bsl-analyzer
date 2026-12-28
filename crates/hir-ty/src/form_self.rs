@@ -362,6 +362,7 @@ mod tests {
             name: "Объект".to_string(),
             attr_type,
             is_main: true,
+            is_object: true,
             columns: vec![],
             additional_columns: vec![],
         });
