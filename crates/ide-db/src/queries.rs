@@ -800,38 +800,65 @@ pub fn module_cyclomatic_query<'db>(
     Arc::new(ModuleCyclomatic { methods })
 }
 
-fn sdbl_like_spans(query: &syntax::SdblQuery) -> Vec<hir::SdblLikeSpan> {
+fn sdbl_tracked_spans(query: &syntax::SdblQuery) -> Vec<hir::TrackedQuerySpan> {
     let Some(ast) = &query.query_ast else {
         return Vec::new();
     };
-    ast.syntax_node()
-        .descendants()
-        .filter(|n| n.kind() == syntax::SyntaxKind::SDBL_LIKE_EXPR)
-        .map(|node| {
-            let diag = syntax::ast_utils::tight_text_range(&node);
-            let like_kw = node
-                .children_with_tokens()
-                .filter_map(|el| el.into_token())
-                .find(|tok| {
-                    !tok.kind().is_trivia()
-                        && (tok.text().eq_ignore_ascii_case("LIKE")
-                            || stdx::case::eq_ignore_case(tok.text(), "подобно"))
-                })
-                .map(|tok| tok.text_range())
-                .unwrap_or(diag);
-            let mut children = node.children();
-            let _lhs = children.next();
-            let pattern = children
-                .next()
-                .map(|pat| syntax::ast_utils::tight_text_range(&pat))
-                .unwrap_or(like_kw);
-            hir::SdblLikeSpan {
-                diag_range: (u32::from(diag.start()), u32::from(diag.end())),
-                like_kw_range: (u32::from(like_kw.start()), u32::from(like_kw.end())),
-                pattern_range: (u32::from(pattern.start()), u32::from(pattern.end())),
+    let mut spans = Vec::new();
+    for node in ast.syntax_node().descendants() {
+        match node.kind() {
+            syntax::SyntaxKind::SDBL_LIKE_EXPR => {
+                let diag = syntax::ast_utils::tight_text_range(&node);
+                let like_kw = node
+                    .children_with_tokens()
+                    .filter_map(|el| el.into_token())
+                    .find(|tok| {
+                        !tok.kind().is_trivia()
+                            && (tok.text().eq_ignore_ascii_case("LIKE")
+                                || stdx::case::eq_ignore_case(tok.text(), "подобно"))
+                    })
+                    .map(|tok| tok.text_range())
+                    .unwrap_or(diag);
+                let mut children = node.children();
+                let _lhs = children.next();
+                let pattern = children
+                    .next()
+                    .map(|pat| syntax::ast_utils::tight_text_range(&pat))
+                    .unwrap_or(like_kw);
+                spans.push(hir::TrackedQuerySpan {
+                    key_range: (u32::from(diag.start()), u32::from(diag.end())),
+                    match_range: (u32::from(like_kw.start()), u32::from(pattern.end())),
+                    match_kind: hir::SpanMatchKind::Overlap,
+                });
             }
-        })
-        .collect()
+            syntax::SyntaxKind::SDBL_TABLE_REF => {
+                let mut name_tokens = node
+                    .children_with_tokens()
+                    .filter_map(|el| el.into_token())
+                    .filter(|tok| tok.kind().is_name_token());
+                let Some(first) = name_tokens.next() else {
+                    continue;
+                };
+                let Some(mut last) = name_tokens.next() else {
+                    continue;
+                };
+                for tok in name_tokens {
+                    last = tok;
+                }
+                let key = node.text_range();
+                spans.push(hir::TrackedQuerySpan {
+                    key_range: (u32::from(key.start()), u32::from(key.end())),
+                    match_range: (
+                        u32::from(first.text_range().start()),
+                        u32::from(last.text_range().end()),
+                    ),
+                    match_kind: hir::SpanMatchKind::WholeSegment,
+                });
+            }
+            _ => {}
+        }
+    }
+    spans
 }
 
 /// Memoised per-owner query-text flow facts so `file_diagnostics_result`, `apply_extension_merge`,
@@ -866,14 +893,14 @@ fn compute_query_literal_flow_facts<'db>(
         }?
     };
 
-    let lit_owned: Vec<(hir::ExprId, &str, Vec<hir::SdblLikeSpan>)> = body
+    let lit_owned: Vec<(hir::ExprId, &str, Vec<hir::TrackedQuerySpan>)> = body
         .sdbl_exprs()
-        .map(|(expr_id, _, query)| (expr_id, query.query_text.as_str(), sdbl_like_spans(query)))
+        .map(|(expr_id, _, query)| (expr_id, query.query_text.as_str(), sdbl_tracked_spans(query)))
         .collect();
     if lit_owned.is_empty() {
         return Some(Arc::new(FxHashMap::default()));
     }
-    let literals: Vec<(hir::ExprId, &str, &[hir::SdblLikeSpan])> =
+    let literals: Vec<(hir::ExprId, &str, &[hir::TrackedQuerySpan])> =
         lit_owned.iter().map(|(id, text, spans)| (*id, *text, spans.as_slice())).collect();
 
     let (flow, infer) = if let Some(eid) = effective {
