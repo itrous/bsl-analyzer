@@ -1,7 +1,7 @@
 use crate::define_metadata;
 use crate::metadata::*;
 use crate::{Diagnostic, DiagnosticCode, DiagnosticsContext};
-use hir::{MethodId, ModItem, RegionTree};
+use hir::{MethodDocs, MethodId, ModItem, RegionTree};
 use ide_db::TextRange;
 use stdx::case::CaseExt;
 
@@ -20,6 +20,7 @@ pub const METADATA: DiagnosticMetadata = define_metadata! {
     clean_code_attribute: CleanCodeAttribute::Intentional,
     parameters: &[
         RuleParameter::boolean("checkAllRegion"),
+        RuleParameter::boolean("checkEmptyPurpose"),
     ],
 };
 
@@ -34,6 +35,10 @@ pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
         .config
         .get_bool(DiagnosticCode::PublicMethodsDescription, "checkAllRegion")
         .unwrap_or(false);
+    let check_empty_purpose = ctx
+        .config
+        .get_bool(DiagnosticCode::PublicMethodsDescription, "checkEmptyPurpose")
+        .unwrap_or(false);
 
     let region_tree = ctx.region_tree();
     let item_tree = ctx.item_tree();
@@ -42,9 +47,15 @@ pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
 
     for method_id in module_data.procedures.iter().chain(module_data.functions.iter()) {
-        if let Some(diag) =
-            check_method(ctx, *method_id, &item_tree, &region_tree, check_all_region, code)
-        {
+        if let Some(diag) = check_method(
+            ctx,
+            *method_id,
+            &item_tree,
+            &region_tree,
+            check_all_region,
+            check_empty_purpose,
+            code,
+        ) {
             diagnostics.push(diag);
         }
     }
@@ -58,6 +69,7 @@ fn check_method(
     item_tree: &hir::ItemTree,
     region_tree: &RegionTree,
     check_all_region: bool,
+    check_empty_purpose: bool,
     code: DiagnosticCode,
 ) -> Option<Diagnostic> {
     let (is_export, name_range, source_range) =
@@ -78,14 +90,16 @@ fn check_method(
     }
 
     let docs = ctx.method_docs(method_id);
-    let has_description = docs.as_ref().is_some_and(|d| !d.raw.is_empty());
-
-    if has_description {
-        return None;
-    }
+    let message = match docs.as_deref().filter(|docs| !docs.raw.is_empty()) {
+        None => "Добавьте описание метода программного интерфейса",
+        Some(docs) if check_empty_purpose && lacks_purpose(docs) => {
+            "Опишите назначение метода: в его комментарии есть только служебные секции"
+        }
+        Some(_) => return None,
+    };
 
     if check_all_region {
-        return Some(create_diagnostic(name_range, code, ctx));
+        return Some(create_diagnostic(name_range, message, code, ctx));
     }
 
     let region_idx = region_tree.region_containing(source_range)?;
@@ -93,10 +107,17 @@ fn check_method(
     let root_region = region_tree.region(root_idx);
 
     if is_public_api_region(root_region.name.as_str()) {
-        return Some(create_diagnostic(name_range, code, ctx));
+        return Some(create_diagnostic(name_range, message, code, ctx));
     }
 
     None
+}
+
+/// The comment goes straight to its sections. A `См.` / `See` reference stands for the whole
+/// description, and the text after `Устарела` / `Deprecated` is parsed as the deprecation note,
+/// so a purpose written there is not told apart from it.
+fn lacks_purpose(docs: &MethodDocs) -> bool {
+    docs.purpose.is_none() && !docs.is_hyperlink() && !docs.is_deprecated()
 }
 
 fn is_public_api_region(name: &str) -> bool {
@@ -106,12 +127,13 @@ fn is_public_api_region(name: &str) -> bool {
 
 fn create_diagnostic(
     range: TextRange,
+    message: &str,
     code: DiagnosticCode,
     ctx: &DiagnosticsContext,
 ) -> Diagnostic {
     Diagnostic {
         code,
-        message: "Добавьте описание метода программного интерфейса".to_string(),
+        message: message.to_string(),
         severity: ctx.severity(code),
         range,
         tags: ctx.tags(code),
@@ -546,5 +568,210 @@ EndFunction
             DiagnosticCode::PublicMethodsDescription,
             expect![[r#""#]],
         );
+    }
+
+    fn check_empty_purpose(code: &str) -> String {
+        let mut config = DiagnosticsConfig::default();
+        config.parameters.insert(
+            DiagnosticCode::PublicMethodsDescription,
+            serde_json::json!({"checkEmptyPurpose": true}),
+        );
+        format_diags(code, &check_ast_diagnostic_with_config(code, config, check))
+    }
+
+    const WITHOUT_PURPOSE: &str = r#"
+#Область ПрограммныйИнтерфейс
+
+// Параметры:
+//  Код - Число - Код.
+Процедура Обработать(Код) Экспорт
+КонецПроцедуры
+
+#КонецОбласти
+"#;
+
+    #[test]
+    fn test_empty_purpose_is_not_reported_by_default() {
+        let diagnostics =
+            check_ast_diagnostic_with_config(WITHOUT_PURPOSE, DiagnosticsConfig::default(), check);
+        assert_eq!(format_diags(WITHOUT_PURPOSE, &diagnostics), "");
+    }
+
+    #[test]
+    fn test_empty_purpose() {
+        expect![[r#"
+            PublicMethodsDescription @ 6:11..6:21
+              message: Опишите назначение метода: в его комментарии есть только служебные секции
+              severity: Hint"#]]
+        .assert_eq(&check_empty_purpose(WITHOUT_PURPOSE));
+    }
+
+    #[test]
+    fn test_purpose_before_sections() {
+        let code = r#"
+#Область ПрограммныйИнтерфейс
+
+// Обрабатывает запись с указанным кодом.
+// Параметры:
+//  Код - Число - Код.
+Процедура Обработать(Код) Экспорт
+КонецПроцедуры
+
+#КонецОбласти
+"#;
+        assert_eq!(check_empty_purpose(code), "");
+    }
+
+    #[test]
+    fn test_empty_purpose_english() {
+        let code = r#"
+#Region PUBLIC
+
+// PARAMETERS:
+//  Code - Number - Code.
+//
+// Returns:
+//  Boolean - True if processed.
+Function Process(Code) Export
+    Return True;
+EndFunction
+
+// Processes the record with the given code.
+//
+// Parameters:
+//  Code - Number - Code.
+//
+// Returns:
+//  Boolean - True if processed.
+Function ProcessDescribed(Code) Export
+    Return True;
+EndFunction
+
+#EndRegion
+"#;
+        expect![[r#"
+            PublicMethodsDescription @ 9:10..9:17
+              message: Опишите назначение метода: в его комментарии есть только служебные секции
+              severity: Hint"#]]
+        .assert_eq(&check_empty_purpose(code));
+    }
+
+    #[test]
+    fn test_empty_purpose_with_other_sections() {
+        let code = r#"
+#Область ПрограммныйИнтерфейс
+
+//
+// Возвращаемое значение:
+//  Число - Код.
+&НаСервере
+Функция Код() Экспорт
+    Возврат 1;
+КонецФункции
+
+// Пример:
+//  Модуль.Выполнить();
+Процедура Выполнить() Экспорт
+КонецПроцедуры
+
+#КонецОбласти
+"#;
+        expect![[r#"
+            PublicMethodsDescription @ 8:9..8:12
+              message: Опишите назначение метода: в его комментарии есть только служебные секции
+              severity: Hint
+            PublicMethodsDescription @ 14:11..14:20
+              message: Опишите назначение метода: в его комментарии есть только служебные секции
+              severity: Hint"#]]
+        .assert_eq(&check_empty_purpose(code));
+    }
+
+    #[test]
+    fn test_missing_comment_keeps_its_message_with_empty_purpose_check() {
+        let code = r#"
+#Область ПрограммныйИнтерфейс
+
+Процедура БезКомментария() Экспорт
+КонецПроцедуры
+
+//
+Процедура СПустымКомментарием() Экспорт
+КонецПроцедуры
+
+#КонецОбласти
+"#;
+        expect![[r#"
+            PublicMethodsDescription @ 4:11..4:25
+              message: Добавьте описание метода программного интерфейса
+              severity: Hint
+            PublicMethodsDescription @ 8:11..8:30
+              message: Добавьте описание метода программного интерфейса
+              severity: Hint"#]]
+        .assert_eq(&check_empty_purpose(code));
+    }
+
+    #[test]
+    fn test_reference_replaces_purpose() {
+        for reference in ["См. ДругойМодуль.Обработать", "See OtherModule.Process"]
+        {
+            for sections in ["", "// Параметры:\n//  Код - Число - Код.\n"] {
+                let code = format!(
+                    "#Область Public\n// {reference}\n{sections}\
+                     Процедура Обработать(Код) Экспорт\nКонецПроцедуры\n#КонецОбласти\n"
+                );
+                assert_eq!(check_empty_purpose(&code), "", "{code}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_deprecated_method_without_purpose() {
+        for deprecation in [
+            "Устарела. Следует использовать НовыйМетод.",
+            "Устарела.",
+            "Deprecated. Use NewMethod instead.",
+        ] {
+            let code = format!(
+                "#Область Public\n// {deprecation}\n// Обрабатывает запись.\n\
+                 // Параметры:\n//  Код - Число - Код.\n\
+                 Процедура Обработать(Код) Экспорт\nКонецПроцедуры\n#КонецОбласти\n"
+            );
+            assert_eq!(check_empty_purpose(&code), "", "{code}");
+        }
+    }
+
+    #[test]
+    fn test_suppression_directive_is_not_an_empty_purpose() {
+        for directive in ["BSLLS:MethodSize-off", "bsl-analyzer:off MethodSize"] {
+            let code = format!(
+                "#Область Public\n// {directive}\n\
+                 Процедура Обработать() Экспорт\nКонецПроцедуры\n#КонецОбласти\n"
+            );
+            assert_eq!(check_empty_purpose(&code), "", "{code}");
+        }
+    }
+
+    #[test]
+    fn test_empty_purpose_non_export_method() {
+        let code = WITHOUT_PURPOSE.replace(" Экспорт", "");
+        assert_eq!(check_empty_purpose(&code), "");
+    }
+
+    #[test]
+    fn test_empty_purpose_follows_check_all_region() {
+        let code = WITHOUT_PURPOSE.replace("ПрограммныйИнтерфейс", "СлужебныеПроцедурыИФункции");
+        assert_eq!(check_empty_purpose(&code), "");
+
+        let mut config = DiagnosticsConfig::default();
+        config.parameters.insert(
+            DiagnosticCode::PublicMethodsDescription,
+            serde_json::json!({"checkAllRegion": true, "checkEmptyPurpose": true}),
+        );
+        let diagnostics = check_ast_diagnostic_with_config(&code, config, check);
+        expect![[r#"
+            PublicMethodsDescription @ 6:11..6:21
+              message: Опишите назначение метода: в его комментарии есть только служебные секции
+              severity: Hint"#]]
+        .assert_eq(&format_diags(&code, &diagnostics));
     }
 }

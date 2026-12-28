@@ -258,6 +258,7 @@ LineLength = { maxLineLength = 120 }
 | `PairingBrokenTransaction` | `maxTransactionLevel` | `32` |
 | `PrivilegedModuleMethodCall` | `validateNestedCalls` | `true` |
 | `PublicMethodsDescription` | `checkAllRegion` | `false` |
+| `PublicMethodsDescription` | `checkEmptyPurpose` | `false` |
 | `QueryNestedFieldsByDot` | `minPathDepth` | `3` |
 | `RedundantAccessToObject` | `checkFormModule` | `true` |
 | `RedundantAccessToObject` | `checkObjectModule` | `true` |
