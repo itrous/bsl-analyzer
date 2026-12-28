@@ -143,7 +143,7 @@ fn check_token_canonical(token: &SyntaxToken) -> Option<String> {
         SyntaxKind::ANN_AFTER => check_keyword(actual, &["&После", "&After"]),
         // The lexer also takes `&Instead` for this annotation. The platform documents no such
         // spelling, so there is no canonical form to hold it to.
-        SyntaxKind::ANN_AROUND if actual.eq_ignore_ascii_case("&Instead") => None,
+        SyntaxKind::ANN_AROUND if stdx::case::eq_case_folded(actual, "&Instead") => None,
         SyntaxKind::ANN_AROUND => check_keyword(actual, &["&Вместо", "&Around"]),
         SyntaxKind::ANN_CHANGE_AND_VALIDATE => {
             check_keyword(actual, &["&ИзменениеИКонтроль", "&ChangeAndValidate"])
@@ -596,7 +596,8 @@ mod tests {
     /// platform's to spell.
     #[test]
     fn annotations_without_a_canonical_spelling_are_left_alone() {
-        for written in ["&Instead", "&instead", "&INSTEAD", "&мояаннотация"] {
+        for written in ["&Instead", "&instead", "&INSTEAD", "&In\u{017F}tead", "&мояаннотация"]
+        {
             let code = format!("{written}(\"Расчёт\")\nПроцедура Доп_Расчёт()\nКонецПроцедуры");
             let found =
                 check_body_diagnostic_with_config(&code, DiagnosticsConfig::default(), check_body);
