@@ -10025,6 +10025,7 @@ fn borrowed_form_inherits_base_attributes_across_the_fixture_matrix() {
         assert!(local.attributes().is_empty());
         let mut expected_dialog = local.clone();
         expected_dialog.attributes = direct.attributes.clone();
+        expected_dialog.base_form_merged = true;
         assert_eq!(*direct, expected_dialog, "the dialog is the extension's alone");
         assert!(direct.find_element("БазовоеПоле").is_none());
         assert!(direct.is_handler("Расш_ПриОткрытии"));

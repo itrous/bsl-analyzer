@@ -1008,11 +1008,9 @@ mod tests {
                     kind.collection
                 );
             }
-            let fields_attested = !matches!(kind.collection, "DataProcessors" | "Reports");
-            assert_eq!(
+            assert!(
                 value_read_is_unresolved(&source, &diagnostics, "ЭтоНовый"),
-                fields_attested,
-                "{}: bare value read of a method spelling follows the Fields surface attestation (fields_attested={fields_attested}): {unresolved:?}",
+                "{}: bare value read of a method spelling is unresolved once Fields are attested: {unresolved:?}",
                 kind.collection
             );
             if kind.methods.contains(&"ЭтоНовый") {
@@ -1077,10 +1075,10 @@ mod tests {
         assert!(diagnostics.iter().all(|diag| diag.code != DiagnosticCode::UnresolvedBareCall));
     }
 
-    /// An export root has no collection directory. The call channel still
-    /// looks up known methods of `ExternalDataProcessor` / `ExternalReport` once
-    /// the owner is attached; absent-call claims wait for a complete member
-    /// surface, which this fixture does not attest.
+    /// An export root has no collection directory. Both `ExternalDataProcessor` and
+    /// `ExternalReport` carry attested method and field surfaces, so their own platform
+    /// methods, `ИспользуемоеИмяФайла`, and XML attributes stay resolved while unknown
+    /// bare calls and unknown bare reads are reported.
     #[test]
     fn external_object_module_bare_method_is_not_an_unresolved_name() {
         for (element, kind) in [
@@ -1100,16 +1098,22 @@ mod tests {
                     "{element}: bare {method}() is a method of the export: {unresolved:?}"
                 );
             }
-            assert!(
-                !unresolved.iter().any(|token| token == "Сумма"),
-                "{element}: own attribute must stay resolved: {unresolved:?}"
-            );
-            for call in ["ЭтоНовый", "СовсемНеизвестныйВызов"] {
+            for prop in ["Сумма", "ИспользуемоеИмяФайла"] {
                 assert!(
-                    !is_call_callee(&source, &diagnostics, DiagnosticCode::UnresolvedName, call),
-                    "{element}: incomplete implicit receiver data cannot prove {call}() absent: {unresolved:?}"
+                    !unresolved.iter().any(|token| token == prop),
+                    "{element}: {prop} must stay resolved: {unresolved:?}"
                 );
             }
+            for call in ["ЭтоНовый", "СовсемНеизвестныйВызов"] {
+                assert!(
+                    is_call_callee(&source, &diagnostics, DiagnosticCode::UnresolvedName, call),
+                    "{element}: attested implicit receiver surface proves {call}() absent: {unresolved:?}"
+                );
+            }
+            assert!(
+                value_read_is_unresolved(&source, &diagnostics, "НеизвестноеИмя"),
+                "{element}: unknown bare read must be reported: {unresolved:?}"
+            );
         }
     }
 
@@ -1119,6 +1123,8 @@ mod tests {
     ПроверитьЗаполнение();
     ПолучитьМакет();
     Значение = Сумма;
+    Файл = ИспользуемоеИмяФайла;
+    Промах = НеизвестноеИмя;
     ЭтоНовый();
     СовсемНеизвестныйВызов();
 КонецПроцедуры

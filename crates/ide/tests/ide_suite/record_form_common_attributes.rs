@@ -8,7 +8,7 @@ use ide_db::RootDatabaseImpl;
 use std::path::{Path, PathBuf};
 use vfs::{FileId, FileSet, VfsPath};
 
-fn copy_dir(from: &Path, to: &Path) {
+pub(super) fn copy_dir(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).expect("mkdir");
     for entry in std::fs::read_dir(from).expect("read_dir") {
         let entry = entry.expect("entry");

@@ -185,3 +185,33 @@ fn separator_is_still_missing_on_a_constant_outside_its_composition() {
     assert_eq!(value_manager_field("Константа3", "Разделитель1").len(), 2);
     assert_eq!(value_manager_field("Константа3", "Разделитель2").len(), 2);
 }
+
+#[test]
+fn value_manager_module_keeps_bare_reads_and_writes_silent_when_common_attributes_are_open() {
+    let dir = stdx::test_temp::tempdir().unwrap();
+    let root = dir.path();
+    configuration(root);
+    write(root, "CommonAttributes/Разделитель1.xml", "<broken");
+    let rel = "Constants/Константа2/Ext/ValueManagerModule.bsl";
+    let code = "Процедура Тест()\n    А = Разделитель1;\n    Разделитель1 = 1;\nКонецПроцедуры\n";
+    write(root, rel, code);
+
+    let file_id = FileId(0);
+    let mut db = RootDatabaseImpl::new();
+    db.set_all_config_paths(vec![(None, root.to_path_buf())], None);
+    let mut file_set = FileSet::default();
+    file_set.insert(file_id, VfsPath::new(root.join(rel).to_string_lossy().as_ref()));
+    db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
+    db.set_file_source_root(file_id, SourceRootId(0));
+    db.set_file_text(file_id, code);
+
+    let found: Vec<String> = Analysis::from_database(db)
+        .diagnostics(file_id, &DiagnosticsConfig::all_enabled())
+        .into_iter()
+        .map(|d| format!("{:?}: {}", d.code, d.message))
+        .collect();
+    assert!(
+        mentioning(&found, "Разделитель1").is_empty(),
+        "open common attributes must suppress both UnresolvedName and UnusedLocalVariable: {found:?}"
+    );
+}

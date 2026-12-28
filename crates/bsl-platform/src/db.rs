@@ -286,6 +286,23 @@ impl PlatformDataInner {
             .and_then(|origin| origin.platform_version.as_deref())
             .and_then(crate::overlays::parse_version);
 
+        let recovered_names = recover_template_method_names(&mut methods, &method_docs);
+
+        // Before the docs-gap overlays: `apply_docs_gap_method_overlay` copies a global
+        // function's parameters into a manager method, and the copy must carry the verdict.
+        apply_parameter_passing_attestations(
+            &mut global_functions,
+            &parameter_passing_attestations,
+            served_platform_version.as_deref(),
+        );
+        apply_docs_gap_method_overlay(&mut methods, &global_functions);
+        apply_docs_gap_cloned_method_overlay(&mut methods);
+        let synthesized_predefined_managers =
+            apply_docs_gap_predefined_item_name_overlay(&mut methods);
+        apply_docs_gap_method_variant_overlay(&mut methods);
+        apply_docs_gap_member_context_overlay(&mut methods, &mut global_functions, &types);
+        apply_docs_gap_property_context_overlay(&mut properties);
+
         let mut member_surface_versions: FxHashMap<
             SmolStr,
             (Vec<u32>, crate::snapshot::AttestedSurfaces),
@@ -303,6 +320,9 @@ impl PlatformDataInner {
                 .filter(|(_, ty)| ty.english_name.fold_lower() == english_key);
             let Some((ty_idx, ty)) = named.next() else { continue };
             if named.next().is_some() {
+                continue;
+            }
+            if synthesized_predefined_managers.iter().any(|&patched| patched == ty.english_name) {
                 continue;
             }
             // Both spellings of the type name reach the receiver alike, so both
@@ -324,22 +344,6 @@ impl PlatformDataInner {
                 member_surface_versions.insert(folded, (version.clone(), attestation.surfaces));
             }
         }
-
-        let recovered_names = recover_template_method_names(&mut methods, &method_docs);
-
-        // Before the docs-gap overlays: `apply_docs_gap_method_overlay` copies a global
-        // function's parameters into a manager method, and the copy must carry the verdict.
-        apply_parameter_passing_attestations(
-            &mut global_functions,
-            &parameter_passing_attestations,
-            served_platform_version.as_deref(),
-        );
-        apply_docs_gap_method_overlay(&mut methods, &global_functions);
-        apply_docs_gap_cloned_method_overlay(&mut methods);
-        apply_docs_gap_predefined_item_name_overlay(&mut methods);
-        apply_docs_gap_method_variant_overlay(&mut methods);
-        apply_docs_gap_member_context_overlay(&mut methods, &mut global_functions, &types);
-        apply_docs_gap_property_context_overlay(&mut properties);
 
         let mut methods_by_name = FxHashMap::default();
         let mut methods_by_type: FxHashMap<SmolStr, Vec<usize>> = FxHashMap::default();
@@ -1160,11 +1164,13 @@ const DOCS_GAP_MANAGER_METHODS: &[(&str, &str)] = &[
 /// member availability rather than the member list, so a member-surface
 /// attestation is not disqualified by them.
 pub fn docs_gap_synthesized_member_types() -> Vec<&'static str> {
+    // `DOCS_GAP_PREDEFINED_ITEM_NAME_MANAGERS` already carries `GetPredefinedItemName` in the
+    // bundled 8.3.27 EDT corpus; older HBK corpuses that actually synthesize it drop those
+    // manager attestations dynamically in `PlatformData::from_help`.
     DOCS_GAP_MANAGER_METHODS
         .iter()
         .map(|(type_name, _)| *type_name)
         .chain(DOCS_GAP_CLONED_METHODS.iter().map(|(type_name, _, _)| *type_name))
-        .chain(DOCS_GAP_PREDEFINED_ITEM_NAME_MANAGERS.iter().copied())
         .collect()
 }
 
@@ -1227,12 +1233,15 @@ const DOCS_GAP_PREDEFINED_ITEM_NAME_MANAGERS: &[&str] = &[
     "ChartOfCalculationTypesManager.&lt;Chart of calculation types name&gt;",
 ];
 
-fn apply_docs_gap_predefined_item_name_overlay(methods: &mut Vec<PlatformMethod>) {
+fn apply_docs_gap_predefined_item_name_overlay(
+    methods: &mut Vec<PlatformMethod>,
+) -> Vec<&'static str> {
     use crate::types::MethodParam;
 
     const RUSSIAN: &str = "ПолучитьИмяПредопределенного";
     const ENGLISH: &str = "GetPredefinedItemName";
 
+    let mut synthesized = Vec::new();
     for type_name in DOCS_GAP_PREDEFINED_ITEM_NAME_MANAGERS {
         let exists = methods.iter().any(|m| {
             m.type_name == *type_name
@@ -1272,7 +1281,9 @@ fn apply_docs_gap_predefined_item_name_overlay(methods: &mut Vec<PlatformMethod>
             removed_in: None,
             context,
         });
+        synthesized.push(*type_name);
     }
+    synthesized
 }
 
 fn apply_docs_gap_method_overlay(

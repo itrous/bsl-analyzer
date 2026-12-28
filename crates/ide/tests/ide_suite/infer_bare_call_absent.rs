@@ -302,22 +302,119 @@ fn a_list_form_keeps_its_supported_extension_call_control() {
 }
 
 /// A record form's `Запись` is an information register record manager, and its type
-/// names the form's extension exactly. Keep positive controls for methods known to
-/// resolve, but do not report other extension methods or arbitrary names absent while
-/// the form receiver surface is incomplete.
+/// names the form's extension. Under the versionless corpus profile the completeness
+/// gate is shut by contract, so this test checks the positive extension controls only.
 #[test]
 #[cfg_attr(not(corpus_contract), ignore = "corpus contract: needs the platform help corpus")]
 fn a_record_form_keeps_its_supported_extension_call_controls() {
     let text = "&НаКлиенте\nПроцедура Тест()\n    Записать();\n    Прочитать();\n    \
+                Ссылка = ПолучитьНавигационнуюСсылкуЗаписи();\nКонецПроцедуры\n";
+    let (db, file_id) = setup_at(RECORD_FORM_MODULE, text);
+    assert!(
+        absent_bare_calls(&db, file_id).is_empty(),
+        "the record-form extension methods must resolve: {:?}",
+        absent_bare_calls(&db, file_id)
+    );
+}
+
+#[test]
+#[cfg_attr(
+    corpus_contract,
+    ignore = "the corpus profile serves a versionless corpus: the completeness gate is shut by contract"
+)]
+fn managed_forms_managers_record_sets_and_value_managers_report_absent_bare_calls_and_reads() {
+    // 1. Managed forms (document, data processor, list): bare unknown call is reported by both
+    // UnresolvedBareCall and UnresolvedName, while bare unknown value read stays silent (form
+    // properties remain open).
+    let form_code = "&НаСервере\nПроцедура Тест()\n    НетТакойПроцедуры(1);\n    А = НеизвестноеИмя;\nКонецПроцедуры\n";
+    for form in [DOCUMENT_FORM_MODULE, DATA_PROCESSOR_FORM_MODULE, CATALOG_LIST_FORM_MODULE] {
+        let (db, file_id) = setup_at(form, form_code);
+        assert_eq!(
+            absent_bare_calls(&db, file_id),
+            vec!["НетТакойПроцедуры".to_string()],
+            "{form}: bare unknown call must be reported"
+        );
+        assert_eq!(
+            absent_names(&db, file_id),
+            vec!["НетТакойПроцедуры".to_string()],
+            "{form}: only the bare call is reported; bare read stays conservative while form fields are open"
+        );
+    }
+
+    // 1b. A record form resolves its own extension methods while reporting unrelated
+    // extension methods and unknown calls.
+    let record_form_code = "&НаКлиенте\nПроцедура Тест()\n    Записать();\n    Прочитать();\n    \
                 Ссылка = ПолучитьНавигационнуюСсылкуЗаписи();\n    \
                 Ссылка = ПолучитьНавигационнуюСсылкуОбъекта();\n    \
                 Ссылка = ПолучитьНавигационнуюСсылкуСписка();\n    \
                 СовсемНеизвестныйВызов();\nКонецПроцедуры\n";
-    let (db, file_id) = setup_at(RECORD_FORM_MODULE, text);
+    let (db, file_id) = setup_at(RECORD_FORM_MODULE, record_form_code);
+    assert_eq!(
+        absent_bare_calls(&db, file_id),
+        vec![
+            "ПолучитьНавигационнуюСсылкуОбъекта".to_string(),
+            "ПолучитьНавигационнуюСсылкуСписка".to_string(),
+            "СовсемНеизвестныйВызов".to_string(),
+        ],
+        "record form resolves its own extension methods and reports unrelated extension methods"
+    );
+
+    // 1c. Undocumented legacy platform globals stay silent in BOTH UnresolvedBareCall and
+    // UnresolvedName once managed-form methods are attested.
+    let legacy_global_code =
+        "&НаСервере\nПроцедура Тест()\n    Код = КодЛокализации();\nКонецПроцедуры\n";
+    let (db, file_id) = setup_at(DOCUMENT_FORM_MODULE, legacy_global_code);
     assert!(
         absent_bare_calls(&db, file_id).is_empty(),
-        "the supported record-extension methods remain positive resolution controls: {:?}",
-        absent_bare_calls(&db, file_id)
+        "undocumented platform global must stay silent in UnresolvedBareCall"
+    );
+    assert!(
+        absent_names(&db, file_id).is_empty(),
+        "undocumented platform global must stay silent in UnresolvedName"
+    );
+
+    // 2. Manager modules (catalog, data processor): both bare unknown call and bare unknown
+    // read are reported, while implicit manager methods and self-names stay resolved.
+    let manager_code = "Процедура Тест()\n    ПолучитьМакет(\"М\");\n    НетТакойПроцедуры(1);\n    А = НеизвестноеИмя;\n    Б = ЭтотОбъект;\nКонецПроцедуры\n";
+    for manager in [CATALOG_MANAGER_MODULE, DATA_PROCESSOR_MANAGER_MODULE] {
+        let (db, file_id) = setup_at(manager, manager_code);
+        assert_eq!(
+            absent_bare_calls(&db, file_id),
+            vec!["НетТакойПроцедуры".to_string()],
+            "{manager}: bare unknown call must be reported"
+        );
+        assert_eq!(
+            absent_names(&db, file_id),
+            vec!["НетТакойПроцедуры".to_string(), "НеизвестноеИмя".to_string()],
+            "{manager}: bare unknown call and bare unknown read must both be reported"
+        );
+    }
+
+    // 3. Record-set and constant value-manager modules: both bare unknown call and bare
+    // unknown read are reported, while their own platform methods and properties stay silent.
+    let rs_code = "Процедура Тест()\n    Прочитать();\n    А = Отбор;\n    НетТакойПроцедуры(1);\n    Б = НеизвестноеИмя;\nКонецПроцедуры\n";
+    let (db, file_id) = setup_at(REGISTER_RECORD_SET_MODULE, rs_code);
+    assert_eq!(absent_bare_calls(&db, file_id), vec!["НетТакойПроцедуры".to_string()]);
+    assert_eq!(
+        absent_names(&db, file_id),
+        vec!["НетТакойПроцедуры".to_string(), "НеизвестноеИмя".to_string()]
+    );
+
+    let vm_code = "Процедура Тест()\n    Прочитать();\n    А = Значение;\n    НетТакойПроцедуры(1);\n    Б = НеизвестноеИмя;\nКонецПроцедуры\n";
+    let (db, file_id) = setup_at(CONSTANT_VALUE_MANAGER_MODULE, vm_code);
+    assert_eq!(absent_bare_calls(&db, file_id), vec!["НетТакойПроцедуры".to_string()]);
+    assert_eq!(
+        absent_names(&db, file_id),
+        vec!["НетТакойПроцедуры".to_string(), "НеизвестноеИмя".to_string()]
+    );
+
+    // 4. Data processor object module: both bare unknown call and bare unknown read are reported.
+    let dp_code = "Процедура Тест()\n    ПолучитьМакет(\"М\");\n    НетТакойПроцедуры(1);\n    А = НеизвестноеИмя;\nКонецПроцедуры\n";
+    let (db, file_id) = setup_at(DATA_PROCESSOR_OBJECT_MODULE, dp_code);
+    assert_eq!(absent_bare_calls(&db, file_id), vec!["НетТакойПроцедуры".to_string()]);
+    assert_eq!(
+        absent_names(&db, file_id),
+        vec!["НетТакойПроцедуры".to_string(), "НеизвестноеИмя".to_string()]
     );
 }
 
