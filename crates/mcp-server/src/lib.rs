@@ -777,7 +777,8 @@ struct QueryParams {
     action: String,
     /// SDBL text — required for `validate`/`execute`, omitted for `schema`.
     query: Option<String>,
-    /// `execute`: cap on returned rows (optional).
+    /// `execute`: cap on returned rows (optional, minimum 1).
+    #[schemars(range(min = 1))]
     limit: Option<u32>,
     /// `execute`: named SDBL query parameters (`&Param` → value) (optional).
     parameters: Option<std::collections::HashMap<String, serde_json::Value>>,
@@ -819,7 +820,8 @@ struct ExecuteParams {
 struct EventLogParams {
     /// Lower time bound (inclusive), ISO-8601, e.g. `2026-07-05T00:00:00` or `2026-07-05`.
     date_from: Option<String>,
-    /// Upper time bound (inclusive), ISO-8601.
+    /// Upper time bound (inclusive), ISO-8601; a date without time (e.g. `2026-07-05`) covers
+    /// the end of that day (`23:59:59`).
     date_to: Option<String>,
     /// Severity: Информация/Предупреждение/Ошибка/Примечание or Information/Warning/Error/Note.
     level: Option<String>,
@@ -833,7 +835,8 @@ struct EventLogParams {
     /// platform read — so it narrows the already-`limit`-capped newest window, it does not
     /// scan the whole log. Widen `limit` if a match may lie deeper.
     contains: Option<String>,
-    /// Max records (newest first), default 100, capped at 1000.
+    /// Max records (newest first), default 100, minimum 1, capped at 1000.
+    #[schemars(range(min = 1))]
     limit: Option<u32>,
     /// Named live 1C connection (optional when only one/default connection exists).
     connection: Option<String>,
@@ -6699,10 +6702,11 @@ mod tool_descriptions {
             platform read — so it narrows the already-`limit`-capped newest window, it does not
             scan the whole log. Widen `limit` if a match may lie deeper.
               - date_from: Lower time bound (inclusive), ISO-8601, e.g. `2026-07-05T00:00:00` or `2026-07-05`.
-              - date_to: Upper time bound (inclusive), ISO-8601.
+              - date_to: Upper time bound (inclusive), ISO-8601; a date without time (e.g. `2026-07-05`) covers
+            the end of that day (`23:59:59`).
               - event: Event name, e.g. `_$Session$_.Authentication` or a metadata event like `_$Data$_.Post`.
               - level: Severity: Информация/Предупреждение/Ошибка/Примечание or Information/Warning/Error/Note.
-              - limit: Max records (newest first), default 100, capped at 1000.
+              - limit: Max records (newest first), default 100, minimum 1, capped at 1000.
               - max_output_tokens: Output budget in tokens (~4 chars each) on top of the `limit` record cap — `limit`
             counts records, it does not bound their size. An over-budget read drops the oldest
             records, flags `budget_exhausted: true` and carries a `budget_hint` (default 6000);
@@ -6833,7 +6837,7 @@ mod tool_descriptions {
             on top of `limit` and appends a truncation note.
               - action: validate | execute | schema.
               - connection: Named live 1C connection (optional when only one/default connection exists).
-              - limit: `execute`: cap on returned rows (optional).
+              - limit: `execute`: cap on returned rows (optional, minimum 1).
               - max_output_tokens: `execute`: output budget in tokens (~4 chars each) on top of the `limit` row cap —
             `limit` bounds how many rows come back, nothing bounds how wide they are. An
             over-budget table is truncated at a row boundary with a note (default 6000); when the
@@ -8167,6 +8171,17 @@ mod platform_catalog_calls {
 
         workspace.shutdown();
         reference.shutdown();
+    }
+
+    #[test]
+    fn event_log_and_query_limit_schemas_require_at_least_one() {
+        for (name, schema) in [
+            ("event_log", serde_json::to_value(schemars::schema_for!(EventLogParams)).unwrap()),
+            ("query", serde_json::to_value(schemars::schema_for!(QueryParams)).unwrap()),
+        ] {
+            let minimum = schema["properties"]["limit"]["minimum"].as_u64();
+            assert_eq!(minimum, Some(1), "{name}.limit schema must have minimum: 1: {schema}");
+        }
     }
 }
 

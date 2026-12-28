@@ -179,7 +179,7 @@ if mode == "self-test":
     kind, crates = resolve_affected(["docs/CI_REPORTERS.md"])
     assert kind == "crates" and crates == ["bsl-analyzer"], (kind, crates)
 
-    print("test-affected.sh self-test: ok")
+    print("test-affected.sh resolver self-test: ok")
     sys.exit(0)
 
 changed = [line for line in sys.stdin.read().splitlines() if line.strip()]
@@ -189,8 +189,180 @@ for c in crates:
     print(c)
 '
 
+RUNNER_PY='
+import concurrent.futures, json, os, pathlib, subprocess, sys, threading
+
+def resolve_jobs(env):
+    raw = (env.get("TEST_AFFECTED_JOBS") or "").strip()
+    if raw:
+        val = int(raw)
+        if val < 1:
+            raise ValueError(f"TEST_AFFECTED_JOBS must be >= 1, got {raw!r}")
+        return val
+    if env.get("CI"):
+        return 1
+    cpus = os.cpu_count() or 4
+    return min(4, max(1, cpus // 4))
+
+def order_tests_lpt(tests):
+    def key(item):
+        pkg_name, target_name, _pkg_dir, exe = item
+        try:
+            size = os.path.getsize(exe)
+        except OSError:
+            size = 0
+        return (-size, pkg_name, target_name)
+    return sorted(tests, key=key)
+
+def run_test_binaries(tests, bin_exes, extra, jobs):
+    ordered = order_tests_lpt(tests)
+    if jobs <= 1 or len(ordered) <= 1:
+        for pkg_name, target_name, pkg_dir, exe in ordered:
+            print(f"=== Running {pkg_name}::{target_name} ({exe}) ===", flush=True)
+            env = os.environ.copy()
+            env.update(bin_exes)
+            if pkg_dir:
+                env["CARGO_MANIFEST_DIR"] = pkg_dir
+            env["CARGO_PKG_NAME"] = pkg_name
+            run = subprocess.run([exe, *extra], cwd=pkg_dir or None, env=env)
+            if run.returncode != 0:
+                return run.returncode
+        return 0
+
+    print(
+        f"test-affected: running {len(ordered)} test binaries with jobs={jobs}",
+        flush=True,
+    )
+    failed = threading.Event()
+
+    def run_one(item):
+        pkg_name, target_name, pkg_dir, exe = item
+        if failed.is_set():
+            return None
+        env = os.environ.copy()
+        env.update(bin_exes)
+        if pkg_dir:
+            env["CARGO_MANIFEST_DIR"] = pkg_dir
+        env["CARGO_PKG_NAME"] = pkg_name
+        proc = subprocess.run(
+            [exe, *extra],
+            cwd=pkg_dir or None,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        return (pkg_name, target_name, exe, proc.returncode, proc.stdout or "")
+
+    first_err = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+        futures = [pool.submit(run_one, item) for item in ordered]
+        for fut in concurrent.futures.as_completed(futures):
+            res = fut.result()
+            if res is None:
+                continue
+            pkg_name, target_name, exe, rc, output = res
+            print(f"=== Running {pkg_name}::{target_name} ({exe}) ===", flush=True)
+            if output:
+                sys.stdout.write(output)
+                if not output.endswith("\n"):
+                    sys.stdout.write("\n")
+                sys.stdout.flush()
+            if rc != 0 and first_err == 0:
+                first_err = rc
+                failed.set()
+                for pending in futures:
+                    pending.cancel()
+    return first_err
+
+if sys.argv[1] == "--self-test":
+    assert resolve_jobs({"TEST_AFFECTED_JOBS": "3"}) == 3
+    assert resolve_jobs({"CI": "1"}) == 1
+    assert 1 <= resolve_jobs({}) <= 4
+    py = sys.executable
+    rc_ok = run_test_binaries(
+        [("p1", "t1", "", py), ("p2", "t2", "", py)],
+        {},
+        ["-c", "print(\"ok\")"],
+        jobs=2,
+    )
+    assert rc_ok == 0, rc_ok
+    rc_fail = run_test_binaries(
+        [("p1", "fail", "", py), ("p2", "ok", "", py)],
+        {},
+        ["-c", "import os, sys; sys.exit(7 if os.environ.get(\"CARGO_PKG_NAME\") == \"p1\" else 0)"],
+        jobs=2,
+    )
+    assert rc_fail == 7, rc_fail
+    print("test-affected.sh self-test: ok")
+    sys.exit(0)
+
+n_crates = int(sys.argv[1])
+selected = set(sys.argv[2:2 + n_crates])
+extra = sys.argv[2 + n_crates:]
+if extra and extra[0] == "--":
+    extra = extra[1:]
+
+meta = json.loads(
+    subprocess.check_output(
+        ["cargo", "metadata", "--no-deps", "--format-version", "1"],
+        text=True,
+    )
+)
+manifest_to_pkg = {
+    str(pathlib.Path(pkg["manifest_path"]).resolve()): pkg["name"]
+    for pkg in meta["packages"]
+}
+
+proc = subprocess.Popen(
+    ["cargo", "test", "--workspace", "--no-run", "--message-format=json-render-diagnostics"],
+    stdout=subprocess.PIPE,
+    text=True,
+)
+
+tests = []
+bin_exes = {}
+assert proc.stdout is not None
+for line in proc.stdout:
+    line = line.strip()
+    if not line.startswith("{"):
+        continue
+    try:
+        msg = json.loads(line)
+    except json.JSONDecodeError:
+        continue
+    if msg.get("reason") != "compiler-artifact":
+        continue
+    exe = msg.get("executable")
+    if not exe:
+        continue
+    target = msg.get("target") or {}
+    profile = msg.get("profile") or {}
+    manifest_path = msg.get("manifest_path") or ""
+    resolved_manifest = str(pathlib.Path(manifest_path).resolve()) if manifest_path else ""
+    pkg_dir = str(pathlib.Path(resolved_manifest).parent) if resolved_manifest else ""
+    pkg_name = manifest_to_pkg.get(resolved_manifest, "")
+    if not profile.get("test") and "bin" in (target.get("kind") or []):
+        bin_name = target.get("name")
+        if bin_name:
+            bin_exes[f"CARGO_BIN_EXE_{bin_name}"] = exe
+    if profile.get("test") and pkg_name in selected:
+        tests.append((pkg_name, target.get("name", ""), pkg_dir, exe))
+
+rc = proc.wait()
+if rc != 0:
+    sys.exit(rc)
+
+if not tests:
+    print(f"test-affected: no test binaries compiled for {sorted(selected)}", file=sys.stderr)
+    sys.exit(1)
+
+sys.exit(run_test_binaries(tests, bin_exes, extra, resolve_jobs(os.environ)))
+'
+
 if [ "$SELF_TEST" -eq 1 ]; then
     python3 -c "$RESOLVER_PY" self-test "$REPO_ROOT"
+    python3 -c "$RUNNER_PY" --self-test
     exit 0
 fi
 
@@ -296,80 +468,7 @@ if [ "$RUN_CLIPPY" -eq 1 ]; then
 fi
 
 if [ "$RUN_WORKSPACE_BINARIES" -eq 1 ]; then
-    python3 - "${#CRATES[@]}" "${CRATES[@]}" "${EXTRA_ARGS[@]}" <<'PY'
-import json, os, pathlib, subprocess, sys
-
-n_crates = int(sys.argv[1])
-selected = set(sys.argv[2:2 + n_crates])
-extra = sys.argv[2 + n_crates:]
-if extra and extra[0] == "--":
-    extra = extra[1:]
-
-meta = json.loads(
-    subprocess.check_output(
-        ["cargo", "metadata", "--no-deps", "--format-version", "1"],
-        text=True,
-    )
-)
-manifest_to_pkg = {
-    str(pathlib.Path(pkg["manifest_path"]).resolve()): pkg["name"]
-    for pkg in meta["packages"]
-}
-
-proc = subprocess.Popen(
-    ["cargo", "test", "--workspace", "--no-run", "--message-format=json-render-diagnostics"],
-    stdout=subprocess.PIPE,
-    text=True,
-)
-
-tests = []
-bin_exes = {}
-assert proc.stdout is not None
-for line in proc.stdout:
-    line = line.strip()
-    if not line.startswith("{"):
-        continue
-    try:
-        msg = json.loads(line)
-    except json.JSONDecodeError:
-        continue
-    if msg.get("reason") != "compiler-artifact":
-        continue
-    exe = msg.get("executable")
-    if not exe:
-        continue
-    target = msg.get("target") or {}
-    profile = msg.get("profile") or {}
-    manifest_path = msg.get("manifest_path") or ""
-    resolved_manifest = str(pathlib.Path(manifest_path).resolve()) if manifest_path else ""
-    pkg_dir = str(pathlib.Path(resolved_manifest).parent) if resolved_manifest else ""
-    pkg_name = manifest_to_pkg.get(resolved_manifest, "")
-    if not profile.get("test") and "bin" in (target.get("kind") or []):
-        bin_name = target.get("name")
-        if bin_name:
-            bin_exes[f"CARGO_BIN_EXE_{bin_name}"] = exe
-    if profile.get("test") and pkg_name in selected:
-        tests.append((pkg_name, target.get("name", ""), pkg_dir, exe))
-
-rc = proc.wait()
-if rc != 0:
-    sys.exit(rc)
-
-if not tests:
-    print(f"test-affected: no test binaries compiled for {sorted(selected)}", file=sys.stderr)
-    sys.exit(1)
-
-for pkg_name, target_name, pkg_dir, exe in tests:
-    print(f"=== Running {pkg_name}::{target_name} ({exe}) ===", flush=True)
-    env = os.environ.copy()
-    env.update(bin_exes)
-    if pkg_dir:
-        env["CARGO_MANIFEST_DIR"] = pkg_dir
-    env["CARGO_PKG_NAME"] = pkg_name
-    run = subprocess.run([exe, *extra], cwd=pkg_dir or None, env=env)
-    if run.returncode != 0:
-        sys.exit(run.returncode)
-PY
+    python3 -c "$RUNNER_PY" "${#CRATES[@]}" "${CRATES[@]}" "${EXTRA_ARGS[@]}"
 else
     "${TEST_CMD[@]}"
 fi

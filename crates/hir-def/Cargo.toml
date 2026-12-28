@@ -7,6 +7,7 @@ rust-version.workspace = true
 
 [dependencies]
 bsl-conventions.workspace = true
+lexer.workspace = true
 stdx.workspace = true
 cfg-types.workspace = true
 base-db.workspace = true
@@ -35,7 +36,6 @@ indexmap.workspace = true
 
 [dev-dependencies]
 expect-test.workspace = true
-lexer.workspace = true
 parser.workspace = true
 ide-db.workspace = true
 

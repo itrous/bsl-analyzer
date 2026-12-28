@@ -10,6 +10,7 @@ pub mod docs;
 pub(crate) mod dynamic_query;
 pub mod effective_module;
 pub mod execution_env;
+pub mod exported_members;
 pub mod extension_merge;
 pub mod graph_index;
 pub(crate) mod heap_estimate;
@@ -62,6 +63,7 @@ pub use configs::{
     ApplicationModuleKind, BodySearch, CommonModuleBodies, CommonModuleBody, ConfigsDatabase,
     MdoModuleRole,
 };
+pub use exported_members::{file_exported_members_query, FileExportedMembers};
 pub use item_tree::ItemTree;
 pub use module_index::{
     module_key_for_path, module_path_segment_modes, parse_form_module_path, FormKey, ModuleIndex,
