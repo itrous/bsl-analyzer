@@ -9463,6 +9463,15 @@ impl<'db> InferenceContext<'db> {
                 self.infer_expr(*arg);
             }
 
+            self.report_search_by_literal(
+                call_expr,
+                callee,
+                base_id,
+                receiver_ty,
+                &method_name,
+                args,
+            );
+
             let workspace_receiver_ty =
                 crate::this_object::coerce_to_metadata_ref_id(self.db, receiver_ty)
                     .unwrap_or(receiver_ty);
@@ -9523,14 +9532,6 @@ impl<'db> InferenceContext<'db> {
                 self.expr_types.insert(callee, self.db.unknown());
                 return return_ty;
             }
-            self.report_search_by_literal(
-                call_expr,
-                callee,
-                base_id,
-                receiver_ty,
-                &method_name,
-                args,
-            );
             // The spelled-out-chain report belongs to the manager receiver, not to
             // whether a user method answers, so it fires before resolution — the
             // same position it held when this was three separate branches.

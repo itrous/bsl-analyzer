@@ -329,4 +329,166 @@ EndProcedure
             ["1", "2", "3", "4"].map(|value| format!("НайтиПоКоду(\"{value}\")"))
         );
     }
+
+    #[test]
+    fn non_search_collections_and_palette_colors_are_silent() {
+        for code in [
+            "Процедура Тест()\n    ЦветаПалитры.Синий.НайтиПоКоду(\"1\");\nКонецПроцедуры\n",
+            "Процедура Тест(Имя)\n    ЦветаПалитры[Имя].НайтиПоКоду(\"1\");\nКонецПроцедуры\n",
+            "Процедура Тест()\n    Обработки.Помощник.НайтиПоКоду(\"1\");\nКонецПроцедуры\n",
+            "Процедура Тест()\n    Константы.Основная.НайтиПоКоду(\"1\");\nКонецПроцедуры\n",
+            "Процедура Тест()\n    Документы.Счет.НайтиПоКоду(\"1\");\nКонецПроцедуры\n",
+        ] {
+            assert_eq!(found(code), Vec::<&str>::new(), "{code}");
+        }
+    }
+
+    #[test]
+    fn generic_manager_return_from_docs_is_checked_by_platform_methods() {
+        let catalog_manager = r#"// Возвращаемое значение:
+//   СправочникМенеджер - менеджер справочника
+Функция ПолучитьМенеджер()
+    Возврат Неопределено;
+КонецФункции
+
+Процедура Тест()
+    Менеджер = ПолучитьМенеджер();
+    Менеджер.НайтиПоКоду("840");
+КонецПроцедуры
+"#;
+        assert_eq!(found(catalog_manager), [r#"НайтиПоКоду("840")"#]);
+
+        let processor_manager = r#"// Возвращаемое значение:
+//   ОбработкаМенеджер - менеджер обработки
+Функция ПолучитьМенеджер()
+    Возврат Неопределено;
+КонецФункции
+
+Процедура Тест()
+    Менеджер = ПолучитьМенеджер();
+    Менеджер.НайтиПоКоду("840");
+КонецПроцедуры
+"#;
+        assert_eq!(found(processor_manager), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn parenthesised_callee_keeps_valid_method_range() {
+        let code =
+            "Процедура Тест()\n    Х = ( Справочники.Валюты.НайтиПоКоду)(\"1\");\nКонецПроцедуры\n";
+        assert_eq!(found(code), [r#"НайтиПоКоду)("1")"#]);
+    }
+
+    #[test]
+    fn collection_union_and_reaching_assignments_decide_the_receiver() {
+        let union_collection = r#"Процедура Тест(Условие, Имя)
+    Если Условие Тогда
+        К = Справочники;
+    Иначе
+        К = Документы;
+    КонецЕсли;
+    К[Имя].НайтиПоКоду("1");
+КонецПроцедуры
+"#;
+        assert_eq!(found(union_collection), [r#"НайтиПоКоду("1")"#]);
+
+        const MODULE: &str = "CommonModules/Тестовый/Ext/Module.bsl";
+        let code = r#"Функция Тест(Флаг)
+    М = Справочники.Валюты;
+    Если Флаг Тогда
+        М = МойМодуль;
+        Возврат М.НайтиПоКоду("0");
+    КонецЕсли;
+    Возврат М.НайтиПоКоду("1");
+КонецФункции
+
+Функция ТестМертвойВетки(Флаг)
+    М = Новый Массив;
+    Если Флаг Тогда
+        М = Справочники.Валюты;
+        Возврат М.НайтиПоКоду("2");
+    КонецЕсли;
+    Возврат М.НайтиПоКоду("3");
+КонецФункции
+"#;
+        let configuration = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+    <Configuration uuid="00000000-0000-0000-0000-000000000001">
+        <Properties><Name>Тест</Name></Properties>
+        <ChildObjects>
+            <Catalog>Валюты</Catalog>
+            <CommonModule>МойМодуль</CommonModule>
+            <CommonModule>Тестовый</CommonModule>
+        </ChildObjects>
+    </Configuration>
+</MetaDataObject>"#;
+        let catalog = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+    <Catalog uuid="00000000-0000-0000-0000-000000000002">
+        <Properties><Name>Валюты</Name></Properties>
+        <ChildObjects/>
+    </Catalog>
+</MetaDataObject>"#;
+        let common_module = |name: &str, id: u32| {
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+    <CommonModule uuid="00000000-0000-0000-0000-00000000000{id}">
+        <Properties><Name>{name}</Name><Server>true</Server></Properties>
+    </CommonModule>
+</MetaDataObject>"#
+            )
+        };
+        let other_xml = common_module("МойМодуль", 3);
+        let self_xml = common_module("Тестовый", 4);
+        let files = [
+            ("Configuration.xml", configuration),
+            ("Catalogs/Валюты.xml", catalog),
+            ("CommonModules/МойМодуль.xml", other_xml.as_str()),
+            (
+                "CommonModules/МойМодуль/Ext/Module.bsl",
+                "Функция НайтиПоКоду(Код) Экспорт Возврат Неопределено; КонецФункции",
+            ),
+            ("CommonModules/Тестовый.xml", self_xml.as_str()),
+            (MODULE, code),
+        ];
+        assert_eq!(
+            texts(code, check_config_files(&files, MODULE)),
+            [r#"НайтиПоКоду("1")"#, r#"НайтиПоКоду("2")"#]
+        );
+    }
+
+    #[test]
+    fn user_method_in_manager_module_is_not_a_platform_search() {
+        const MODULE: &str = "Catalogs/Валюты/Ext/ManagerModule.bsl";
+        let code = r#"Функция НайтиПоКоду(Код) Экспорт
+    Возврат Неопределено;
+КонецФункции
+
+Процедура Тест()
+    Справочники.Валюты.НайтиПоКоду("1");
+    ЭтотОбъект.НайтиПоКоду("2");
+КонецПроцедуры
+"#;
+        let configuration = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+    <Configuration uuid="00000000-0000-0000-0000-000000000001">
+        <Properties><Name>Тест</Name></Properties>
+        <ChildObjects><Catalog>Валюты</Catalog></ChildObjects>
+    </Configuration>
+</MetaDataObject>"#;
+        let catalog = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+    <Catalog uuid="00000000-0000-0000-0000-000000000002">
+        <Properties><Name>Валюты</Name></Properties>
+        <ChildObjects/>
+    </Catalog>
+</MetaDataObject>"#;
+        let files = [
+            ("Configuration.xml", configuration),
+            ("Catalogs/Валюты.xml", catalog),
+            (MODULE, code),
+        ];
+        assert_eq!(texts(code, check_config_files(&files, MODULE)), Vec::<&str>::new());
+    }
 }

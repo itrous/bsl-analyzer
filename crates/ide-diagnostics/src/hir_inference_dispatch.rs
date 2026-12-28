@@ -147,8 +147,10 @@ fn diagnostic_range(source_map: &BodySourceMap, diag: &InferenceDiagnostic) -> O
     let InferenceDiagnostic::SearchByLiteral { callee, method, .. } = diag else {
         return Some(range);
     };
-    // The call and its callee start together, and the callee ends with the method name.
-    let arguments = range.len().checked_sub(source_map.expr_range(*callee)?.len())?;
+    // Measure from the end of `callee` rather than subtracting lengths: a parenthesised
+    // callee starts inside `range`, while `callee` always ends right at the method name.
+    let callee_end = source_map.expr_range(*callee)?.in_root().end();
+    let arguments = range.in_root().end().checked_sub(callee_end)?;
     Some(range.suffix(TextSize::of(method.as_str()) + arguments))
 }
 
