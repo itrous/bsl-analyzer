@@ -1,7 +1,8 @@
 use crate::define_metadata;
 use crate::metadata::*;
 use crate::{Diagnostic, DiagnosticCode, DiagnosticsConfig, DiagnosticsContext};
-use sdbl_hir;
+use sdbl_hir::{self, Name};
+use syntax::{SyntaxKind, SyntaxNode, TextRange};
 
 pub const METADATA: DiagnosticMetadata = define_metadata! {
     diagnostic_type: DiagnosticType::Error,
@@ -24,7 +25,8 @@ pub(crate) fn dispatch(
     query_text: &str,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    if let sdbl_hir::SdblDiagnostic::UnionFieldCountMismatch { expected, actual, range } = diag {
+    if let sdbl_hir::SdblDiagnostic::UnionFieldCountMismatch { expected, actual, range, .. } = diag
+    {
         let code = DiagnosticCode::UnionFieldCountMismatch;
         diagnostics.push(Diagnostic {
             code,
@@ -35,6 +37,36 @@ pub(crate) fn dispatch(
             fixes: vec![],
         });
     }
+}
+
+/// Whether the method of the query at `literal_range` holds one of `parameters` as a string of its
+/// own, ampersand included: `СтрЗаменить(Текст, "&Поля", Поля)`, `Замены.Вставить("&Поля", Поля)`.
+/// A parameter is given its value by the bare name, so such a string marks a place in a template,
+/// and a list of fields may come where one column was counted.
+pub(crate) fn has_a_placeholder(
+    root: &SyntaxNode,
+    literal_range: TextRange,
+    parameters: &[Name],
+) -> bool {
+    if parameters.is_empty() {
+        return false;
+    }
+    let method = root
+        .covering_element(literal_range)
+        .ancestors()
+        .find(|node| matches!(node.kind(), SyntaxKind::PROCEDURE_DEF | SyntaxKind::FUNCTION_DEF))
+        .unwrap_or_else(|| root.clone());
+    let marks = |text: &str, parameter: &Name| {
+        text.trim_start_matches(|c: char| c == ',' || c.is_whitespace())
+            .strip_prefix('&')
+            .and_then(|text| text.strip_prefix(parameter.as_str()))
+            .is_some_and(|rest| rest.chars().all(|c| c == ',' || c.is_whitespace()))
+    };
+    method
+        .descendants()
+        .filter(|node| node.kind() == SyntaxKind::LITERAL)
+        .filter_map(|node| crate::sdbl_utils::extract_string_content(&node))
+        .any(|text| parameters.iter().any(|parameter| marks(&text, parameter)))
 }
 
 pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {

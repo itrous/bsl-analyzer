@@ -3,7 +3,7 @@ use rustc_hash::FxHashMap;
 use super::context::LoweringContext;
 use super::resolve_unique_source;
 use crate::diagnostics::SdblDiagnostic;
-use crate::hir::{SdblHir, TableRef};
+use crate::hir::{ExprHir, SdblHir, TableRef};
 
 impl LoweringContext<'_> {
     /// Members of a `ОБЪЕДИНИТЬ` chain whose column count differs from the first member's, as
@@ -29,6 +29,15 @@ impl LoweringContext<'_> {
             return Vec::new();
         };
         let expected = counts[0];
+        let parameters: Vec<_> = members
+            .iter()
+            .flat_map(|member| &member.select.fields)
+            .filter(|field| field.alias.is_none())
+            .filter_map(|field| match &field.expr {
+                ExprHir::Parameter { name, .. } => Some(name.clone()),
+                _ => None,
+            })
+            .collect();
         counts
             .iter()
             .enumerate()
@@ -42,7 +51,12 @@ impl LoweringContext<'_> {
                 );
                 Some((
                     index,
-                    SdblDiagnostic::UnionFieldCountMismatch { expected, actual: *count, range },
+                    SdblDiagnostic::UnionFieldCountMismatch {
+                        expected,
+                        actual: *count,
+                        parameters: parameters.clone(),
+                        range,
+                    },
                 ))
             })
             .collect()

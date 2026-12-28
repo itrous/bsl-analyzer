@@ -179,6 +179,15 @@ fn a_missing_predefined_item_is_reported_and_an_existing_one_is_not() {
 }
 
 #[test]
+fn a_value_name_completed_when_the_text_is_built_proves_nothing() {
+    let whole = "ВЫБРАТЬ 1 КАК Ч ИЗ Справочник.Задачи КАК Т \
+                 ГДЕ Т.Проект = ЗНАЧЕНИЕ(Справочник.Проекты.Запасной)";
+    assert_eq!(unknown_values(whole).len(), 1);
+    assert_eq!(unknown_values(&whole.replace("Запасной)", "Запасной )")).len(), 1);
+    assert_eq!(unknown_values(&whole.replace("Запасной", "Запасной%1")), []);
+}
+
+#[test]
 fn an_unread_predefined_set_proves_nothing() {
     let mut config = config();
     let mut catalog = MetadataObject::new(MdoType::Catalog, "Склады");
