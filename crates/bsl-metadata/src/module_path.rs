@@ -75,35 +75,30 @@ pub fn collection_directory(segment: &str) -> Option<MdoType> {
     MdoType::from_plural(canonical)
 }
 
+/// Canonical English directory name for any known 1C metadata collection directory
+/// (including collections without an `MdoType`, such as `DocumentJournals` and `FilterCriteria`).
+pub fn canonical_collection_dir(segment: &str) -> Option<&'static str> {
+    if let Some(en) = crate::source_layout::english_collection_for_alias(segment) {
+        return Some(en);
+    }
+    if let Some(mdo) = collection_directory(segment) {
+        return Some(mdo.english_name());
+    }
+    let composed = stdx::unicode::normalize_nfc(segment).fold_lower();
+    match composed.as_str() {
+        "sequences" | "последовательности" => Some("Sequences"),
+        "recalculations" | "перерасчеты" | "перерасчёты" => {
+            Some("Recalculations")
+        }
+        _ => None,
+    }
+}
+
 /// Whether `segment` names any known 1C metadata collection directory (including
 /// collections that have no dedicated `MdoType` yet, such as `DocumentJournals`,
 /// `FilterCriteria`, `SettingsStorages`, `Sequences`, `Recalculations`).
 pub fn is_known_collection_dir(segment: &str) -> bool {
-    if collection_directory(segment).is_some() {
-        return true;
-    }
-    let composed = stdx::unicode::normalize_nfc(segment).fold_lower();
-    matches!(
-        composed.as_str(),
-        "documentjournals"
-            | "журналыдокументов"
-            | "eventsubscriptions"
-            | "подпискинасобытия"
-            | "externaldataprocessors"
-            | "внешниеобработки"
-            | "externalreports"
-            | "внешниеотчеты"
-            | "внешниеотчёты"
-            | "filtercriteria"
-            | "критерииотбора"
-            | "settingsstorages"
-            | "хранилищанастроек"
-            | "sequences"
-            | "последовательности"
-            | "recalculations"
-            | "перерасчеты"
-            | "перерасчёты"
-    )
+    canonical_collection_dir(segment).is_some()
 }
 
 /// Whether a normalized (`/`-separated) path is the manager module of a settings storage.
@@ -315,21 +310,28 @@ pub fn parse_command_module_path<'a>(normalized_path: &'a str) -> Option<Command
     }
 
     // Designer layout: …/<Container>/<Cmd>/Ext/CommandModule.bsl
+    // An object named `CommonCommands` or `Commands` with an EDT command named `Ext`
+    // (`…/<KnownCollection>/CommonCommands/Commands/Ext/CommandModule.bsl`) matches the
+    // 4-segment Designer tail too; `parts[n - 5]` being a known collection proves the EDT shape.
     if n >= 4 && conventional_of(parts[n - 2]) == Some(Conv::Ext) {
-        let command_name = parts[n - 3];
-        let container = parts[n - 4];
-        if is_common_commands_dir(container) {
-            return Some(CommandModulePath::Common { command_name, is_edt: false });
-        }
-        if conventional_of(container) == Some(Conv::Commands) && n >= 6 {
-            let object_name = parts[n - 5];
-            let collection = parts[n - 6];
-            return Some(CommandModulePath::Object {
-                collection,
-                object_name,
-                command_name,
-                is_edt: false,
-            });
+        let is_edt_object_named_ext =
+            n >= 5 && is_commands_dir(parts[n - 3]) && is_known_collection_dir(parts[n - 5]);
+        if !is_edt_object_named_ext {
+            let command_name = parts[n - 3];
+            let container = parts[n - 4];
+            if is_common_commands_dir(container) {
+                return Some(CommandModulePath::Common { command_name, is_edt: false });
+            }
+            if conventional_of(container) == Some(Conv::Commands) && n >= 6 {
+                let object_name = parts[n - 5];
+                let collection = parts[n - 6];
+                return Some(CommandModulePath::Object {
+                    collection,
+                    object_name,
+                    command_name,
+                    is_edt: false,
+                });
+            }
         }
     }
 
@@ -813,6 +815,19 @@ mod tests {
                 command_name: "Ext",
                 is_edt: true,
             })
+        );
+        assert_eq!(
+            parse_command_module_path("src/Catalogs/CommonCommands/Commands/Ext/CommandModule.bsl"),
+            Some(CommandModulePath::Object {
+                collection: "Catalogs",
+                object_name: "CommonCommands",
+                command_name: "Ext",
+                is_edt: true,
+            })
+        );
+        assert_eq!(
+            parse_command_module_path("src/CommonCommands/Commands/Ext/CommandModule.bsl"),
+            Some(CommandModulePath::Common { command_name: "Commands", is_edt: false })
         );
         assert_eq!(
             substrate_listed_family(std::path::Path::new("src/CommonModules/Ext/Module.bsl")),

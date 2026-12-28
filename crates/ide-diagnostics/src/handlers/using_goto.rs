@@ -404,6 +404,10 @@ mod tests {
                 "/ext/Catalogs/Товары/Commands/Печать/CommandModule.bsl",
                 "/base/Catalogs/Товары/Commands/Печать/Ext/CommandModule.bsl",
             ),
+            (
+                "/ext/DocumentJournals/Продажи/Commands/Печать/CommandModule.bsl",
+                "/base/DocumentJournals/Продажи/Commands/Печать/Ext/CommandModule.bsl",
+            ),
         ] {
             let fixture = format!(
                 r#"
