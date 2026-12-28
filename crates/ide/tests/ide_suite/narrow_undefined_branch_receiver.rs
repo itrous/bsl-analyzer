@@ -681,3 +681,37 @@ fn foreach_loop_rebinds_variable_across_consecutive_register_sets() {
         "second ForEach loop must bind to the second register's record type, not the first"
     );
 }
+
+/// Each pass of a loop binds its variable anew, so what a branch of the previous pass assigned
+/// to it says nothing about the element this pass reads. The control calls the same missing
+/// method where that assignment does reach the call.
+#[test]
+fn a_loop_variable_does_not_carry_the_previous_pass_into_the_next() {
+    if !has_platform_data() {
+        return;
+    }
+    let looped = |created: &str| {
+        format!(
+            r#"
+//- /test.bsl
+Процедура Тест(Массив) Экспорт
+    Для Каждого Счет Из Массив Цикл
+        Если Счет = Неопределено Тогда
+            Счет = Справочники.Справочник1.СоздатьЭлемент();
+{created}
+        Иначе
+            Счет = Счет.ПолучитьОбъект();
+        КонецЕсли;
+    КонецЦикла;
+КонецПроцедуры
+"#
+        )
+    };
+    let (db, file_id) = setup(&looped(""));
+    assert_eq!(unresolved(&db, file_id), vec![]);
+
+    let (db, file_id) = setup(&looped("            Счет.ПолучитьОбъект();"));
+    let reported = unresolved(&db, file_id);
+    assert_eq!(reported.len(), 1, "{reported:?}");
+    assert!(reported[0].0.starts_with("ПолучитьОбъект у СправочникОбъект"), "{reported:?}");
+}
