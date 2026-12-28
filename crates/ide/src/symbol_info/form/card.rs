@@ -105,7 +105,7 @@ fn managed_form_members(
             Some(&resolved.form_name),
             req.position.map(|position| position.file_id),
         )),
-        None => members.extend(base_form_export_members(db, resolved.file_id)),
+        None => members.extend(base_form_export_members(db, resolved.form_file_id)),
     }
     for type_name in hir::managed_form_platform_type_names(&resolved.form) {
         members.extend(platform_receiver_members(
@@ -177,8 +177,11 @@ pub(super) fn form_member_card(
             // An exported variable has no method card and is answered as a candidate below.
             // A base exported method resolves in `resolved.file_id` directly so a same-named
             // private method in `position_module` cannot shadow the exported candidate.
+            // For common forms (`owner == None`), exports were read from `resolved.form_file_id`.
             if is_module_method(&members[0]) && members[0].source_extension.is_none() {
-                return form_method_card_in(db, symbol, resolved, resolved.file_id, member, req);
+                let module =
+                    if resolved.owner.is_some() { resolved.file_id } else { resolved.form_file_id };
+                return form_method_card_in(db, symbol, resolved, module, member, req);
             }
         }
         if members.is_empty() {
@@ -207,6 +210,13 @@ pub(super) fn form_member_card(
     }
     if let Some(element) = resolved.form.find_element(member) {
         return Some(form_item_card(db, symbol, resolved, element, req));
+    }
+    if db
+        .symbol_tree(ModuleId::new(resolved.file_id))
+        .find_method(&Name::new(member))
+        .is_some_and(|method| method.is_export)
+    {
+        return form_method_card_in(db, symbol, resolved, resolved.file_id, member, req);
     }
     form_handler_card(db, symbol, resolved, member, req)
 }

@@ -1156,6 +1156,77 @@ fn managed_form_base_exported_method_is_not_shadowed_by_extension_private_method
 }
 
 #[test]
+fn managed_form_extension_ignores_historical_base_form_events() {
+    let (db, temp_root) = setup_form_resolution_visibility(true);
+    std::fs::copy(
+        designer_fixture_path().parent().unwrap().join("inspection/managed.xml"),
+        temp_root.join("extension-a/Documents/Документ1/Forms/ФормаДокумента/Ext/Form.xml"),
+    )
+    .unwrap();
+
+    assert!(
+        by_name_at(&db, "Документ.Документ1.Форма.ФормаДокумента.Historical", FileId(3)).is_none()
+    );
+    let active = by_name_at(&db, "Документ.Документ1.Форма.ФормаДокумента.PrepareAfter", FileId(3))
+        .expect("current extension event binding remains answerable");
+    assert_eq!(active.members[0].member_kind, "handler");
+    std::fs::remove_dir_all(temp_root).unwrap();
+}
+
+#[test]
+fn common_form_extension_position_uses_its_own_dialog_and_exports() {
+    let temp_root = stdx::test_temp::unique_dir("bsl-analyzer-common-form-extension");
+    let base = temp_root.join("base");
+    let extension = temp_root.join("extension");
+    for (root, form_xml) in [
+        (&base, DOCUMENT_FORM_XML),
+        (
+            &extension,
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core" version="2.18">
+    <Attributes>
+        <Attribute name="РеквизитРасширения" id="1">
+            <Type><v8:Type>xs:string</v8:Type></Type>
+        </Attribute>
+    </Attributes>
+</Form>"#,
+        ),
+    ] {
+        let ext = root.join("CommonForms/ОбщаяФорма/Ext");
+        std::fs::create_dir_all(ext.join("Form")).unwrap();
+        std::fs::write(ext.join("Form.xml"), form_xml).unwrap();
+    }
+
+    let mut db = RootDatabaseImpl::new();
+    let (base_file, ext_file) = (FileId(0), FileId(1));
+    let mut file_set = FileSet::new();
+    file_set
+        .insert(base_file, VfsPath::from(base.join("CommonForms/ОбщаяФорма/Ext/Form/Module.bsl")));
+    file_set.insert(
+        ext_file,
+        VfsPath::from(extension.join("CommonForms/ОбщаяФорма/Ext/Form/Module.bsl")),
+    );
+    db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
+    db.set_file_source_root(base_file, SourceRootId(0));
+    db.set_file_source_root(ext_file, SourceRootId(0));
+    db.set_file_text(base_file, "Процедура БазовыйЭкспорт() Экспорт\nКонецПроцедуры\n");
+    db.set_file_text(ext_file, "Процедура РасшЭкспорт() Экспорт\nКонецПроцедуры\n");
+    db.set_all_config_paths(
+        vec![(None, base.clone()), (Some("Расширение".to_string()), extension.clone())],
+        Some(bsl_metadata::ExtensionScope::InfoBase),
+    );
+
+    let full = by_name_at(&db, "ОбщаяФорма.ОбщаяФорма", ext_file).unwrap();
+    assert!(full.members.iter().any(|m| m.name == "РасшЭкспорт"));
+    assert!(full.members.iter().all(|m| m.name != "БазовыйЭкспорт"));
+
+    let exact = by_name_at(&db, "ОбщаяФорма.ОбщаяФорма.РасшЭкспорт", ext_file).unwrap();
+    assert_eq!(exact.kind, "procedure", "{exact:?}");
+    assert!(exact.definition_path.as_deref().is_some_and(|p| p.contains("/extension/")));
+    std::fs::remove_dir_all(temp_root).unwrap();
+}
+
+#[test]
 fn symbol_info_whole_common_form_card_resolves_by_common_form_keyword() {
     // Given: a resident db with a real common form fixture.
     let db = setup_forms();
