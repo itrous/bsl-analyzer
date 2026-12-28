@@ -1992,4 +1992,103 @@ mod tests {
         assert!(is_assignable(&db, bare, goods));
         assert!(is_assignable(&db, goods, partners));
     }
+
+    #[test]
+    fn type_algebra_union_is_commutative_and_unknown_monotonic() {
+        let db = InMemoryDb::new();
+        let catalog_ref = db.metadata_ref(
+            hir_def::ty::MetadataKind::CatalogRef,
+            "Справочник1".to_string(),
+            &bsl_types::testing::RootConfigCtx,
+        );
+        let doc_obj = db.metadata_ref(
+            hir_def::ty::MetadataKind::DocumentObject,
+            "Документ1".to_string(),
+            &bsl_types::testing::RootConfigCtx,
+        );
+        let samples = [
+            db.number(None, None),
+            db.string(None, false),
+            db.boolean(),
+            db.date(bsl_types::facet::DateComponent::DateTime),
+            db.undefined(),
+            db.null(),
+            db.array(None),
+            db.structure(None),
+            catalog_ref,
+            doc_obj,
+            db.platform_object("ЗаписьJSON".to_string()),
+            db.any(),
+        ];
+        let unknown = db.unknown();
+
+        // Commutativity of Union under both assignability and coercibility.
+        for &a in &samples {
+            for &b in &samples {
+                let ab = db.union(vec![a, b]);
+                let ba = db.union(vec![b, a]);
+                assert!(is_assignable(&db, ab, ba), "union({a:?}, {b:?}) <= union({b:?}, {a:?})");
+                assert!(is_assignable(&db, ba, ab), "union({b:?}, {a:?}) <= union({a:?}, {b:?})");
+                for &target in &samples {
+                    assert_eq!(
+                        is_assignable(&db, ab, target),
+                        is_assignable(&db, ba, target),
+                        "assignable LHS order must not matter for ({a:?}, {b:?}) -> {target:?}"
+                    );
+                    assert_eq!(
+                        is_assignable(&db, target, ab),
+                        is_assignable(&db, target, ba),
+                        "assignable RHS order must not matter for {target:?} -> ({a:?}, {b:?})"
+                    );
+                    assert_eq!(
+                        is_coercible_to(&db, ab, target),
+                        is_coercible_to(&db, ba, target),
+                        "coercible LHS order must not matter for ({a:?}, {b:?}) -> {target:?}"
+                    );
+                    assert_eq!(
+                        is_coercible_to(&db, target, ab),
+                        is_coercible_to(&db, target, ba),
+                        "coercible RHS order must not matter for {target:?} -> ({a:?}, {b:?})"
+                    );
+                }
+            }
+        }
+
+        // Unknown stays universally compatible and order-independent in Union,
+        // and Any absorbs any sibling arm.
+        let any = db.any();
+        for &a in &samples {
+            assert_eq!(
+                db.union(vec![a, unknown]),
+                db.union(vec![unknown, a]),
+                "Union with Unknown must be order-independent for {a:?}"
+            );
+            assert_eq!(db.union(vec![a, any]), any, "Union({a:?}, Any) must absorb into Any");
+            assert_eq!(db.union(vec![any, a]), any, "Union(Any, {a:?}) must absorb into Any");
+            assert!(is_assignable(&db, unknown, a), "Unknown must be assignable to {a:?}");
+            assert!(is_assignable(&db, a, unknown), "{a:?} must be assignable to Unknown");
+            assert!(is_coercible_to(&db, unknown, a), "Unknown must be coercible to {a:?}");
+            assert!(is_coercible_to(&db, a, unknown), "{a:?} must be coercible to Unknown");
+        }
+
+        // Target-union monotonicity for the subtyping lattice: widening an expected
+        // slot `a` to `Union(a, b)` must never reject a value that `a` alone already
+        // accepts. (Argument-boundary `is_coercible_to` intentionally restricts bare
+        // `String` auto-stringification to non-union `String` slots.)
+        for &from in &samples {
+            for &a in &samples {
+                if !is_assignable(&db, from, a) {
+                    continue;
+                }
+                for &b in &samples {
+                    let ab = db.union(vec![a, b]);
+                    let ba = db.union(vec![b, a]);
+                    assert!(
+                        is_assignable(&db, from, ab) && is_assignable(&db, from, ba),
+                        "widening target {a:?} with {b:?} must preserve assignability of {from:?}"
+                    );
+                }
+            }
+        }
+    }
 }

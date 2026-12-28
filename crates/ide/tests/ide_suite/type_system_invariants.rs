@@ -187,3 +187,81 @@ fn single_field_lookup_path_agrees_across_infer_and_facade() {
          designer fixture XML — drift here indicates the XML changed",
     );
 }
+
+#[test]
+fn if_branch_flow_preserves_elsif_condition_explicit_rewrites_and_reset_summary() {
+    // Side effects in an `ИначеЕсли` condition (`Структура.Свойство`) carry onto its false edge.
+    let (db, id) = setup(
+        "//- /test.bsl\n\
+         Процедура Тест(Флаг)\n\
+             С = Новый Структура(\"Ключ\", 42);\n\
+             Х = \"старое\";\n\
+             Если Флаг Тогда\n\
+                 Возврат;\n\
+             ИначеЕсли Не С.Свойство(\"Ключ\", Х) Тогда\n\
+                 Возврат;\n\
+             Иначе\n\
+                 Р = Х;\n\
+             КонецЕсли;\n\
+         КонецПроцедуры\n",
+    );
+    assert_eq!(db.infer(id).var_types.get("р").copied(), Some(db.number(None, None)));
+
+    // An explicit write in `Иначе` matching the pre-`If` type overrides an earlier sibling write.
+    let (db, id) = setup(
+        "//- /test.bsl\n\
+         Процедура Тест(Знач Флаг)\n\
+             Х = 1;\n\
+             Если Флаг Тогда\n\
+                 Х = \"текст\";\n\
+             Иначе\n\
+                 Х = 2;\n\
+             КонецЕсли;\n\
+             Если Флаг Тогда\n\
+                 Возврат;\n\
+             КонецЕсли;\n\
+             Р = Х + 1;\n\
+         КонецПроцедуры\n",
+    );
+    assert_eq!(db.infer(id).var_types.get("р").copied(), Some(db.number(None, None)));
+
+    // `ИначеЕсли` condition write participates in textual merge order after earlier branch writes.
+    let (db, id) = setup(
+        "//- /test.bsl\n\
+         Процедура Тест(Знач Флаг)\n\
+             С = Новый Структура(\"Ключ\", 42);\n\
+             Х = \"старое\";\n\
+             Если Флаг Тогда\n\
+                 Х = \"другое\";\n\
+             ИначеЕсли С.Свойство(\"Ключ\", Х) Тогда\n\
+                 Результат = Истина;\n\
+             Иначе\n\
+                 Возврат;\n\
+             КонецЕсли;\n\
+             Если Флаг Тогда\n\
+                 Возврат;\n\
+             КонецЕсли;\n\
+             Р = Х;\n\
+         КонецПроцедуры\n",
+    );
+    assert_eq!(db.infer(id).var_types.get("р").copied(), Some(db.number(None, None)));
+
+    // A branch that assigns a new type then resets to an unknown value updates the
+    // exported summary type while still reading as `Unknown`.
+    let (db, id) = setup(
+        "//- /test.bsl\n\
+         Процедура Тест(Флаг, Параметр)\n\
+             Х = \"старое\";\n\
+             Если Флаг Тогда\n\
+                 Х = 1;\n\
+                 Х = Параметр;\n\
+             Иначе\n\
+                 Возврат;\n\
+             КонецЕсли;\n\
+             Р = Х;\n\
+         КонецПроцедуры\n",
+    );
+    let result = db.infer(id);
+    assert_eq!(result.var_types.get("р"), None);
+    assert_eq!(result.var_types.get("х").copied(), Some(db.number(None, None)));
+}
