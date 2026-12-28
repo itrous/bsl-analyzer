@@ -9668,28 +9668,7 @@ impl<'db> InferenceContext<'db> {
                         }
                     }
                     let ret = self.record_candidate_call_arg_binding(callee, args, candidates);
-                    if self.loop_depth > 0
-                        && !self.calls_with_unread_target.contains(&callee)
-                        && matches!(self.db.lookup_type(receiver_ty), TypeKind::ObjectManager(_))
-                        && [
-                            ("НайтиПоКоду", "FindByCode"),
-                            ("НайтиПоНаименованию", "FindByDescription"),
-                            ("НайтиПоНомеру", "FindByNumber"),
-                            ("НайтиПоРеквизиту", "FindByAttribute"),
-                        ]
-                        .iter()
-                        .any(|(ru, en)| {
-                            crate::method_lookup::is_platform_name_str(method_name.as_str(), ru, en)
-                        })
-                        && self.platform_read_call_is_resolved(callee, false)
-                    {
-                        self.push_inference_diagnostic(InferenceDiagnostic::ImplicitDatabaseRead {
-                            expr: call_expr,
-                            kind: ImplicitDatabaseReadKind::ManagerFind {
-                                method: method_name.clone(),
-                            },
-                        });
-                    }
+                    self.report_search_in_loop(call_expr, callee, receiver_ty, &method_name);
                     ret
                 }
                 None => {
