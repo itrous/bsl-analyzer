@@ -199,6 +199,11 @@ bsl-analyzer search baseline publish \
 - `--commit`
 - `--parent-snapshot-id`
 - `--allow-non-policy-branch`
+- `--configuration-root`, `--extension`, `--extension-depends-on`, `--no-extensions`,
+  `--external`, `--external-depends-on`, `--no-externals` — состав исходников, как у
+  `mcp serve` (см. [PROJECT_CONFIGURATION.md](../configuration/PROJECT_CONFIGURATION.md)).
+  Если сервер запущен с этими флагами, снимок нужно публиковать с теми же: от состава зависят
+  ключи строк. С `--corpus reference` они не принимаются.
 
 ## Просмотр и аудит
 
