@@ -441,6 +441,7 @@ fn setup_form_resolution_visibility() -> (RootDatabaseImpl, PathBuf) {
     let extension_b_xml = FileId(2);
     let extension_a = FileId(3);
     let extension_b = FileId(4);
+    let base = FileId(5);
     let mut file_set = FileSet::new();
     file_set.insert(xml, VfsPath::from(roots[0].join("Documents/Документ1.xml")));
     file_set.insert(extension_a_xml, VfsPath::from(roots[1].join("Documents/Документ1.xml")));
@@ -457,15 +458,31 @@ fn setup_form_resolution_visibility() -> (RootDatabaseImpl, PathBuf) {
             roots[2].join("Documents/Документ1/Forms/ФормаДокумента/Ext/Form/Module.bsl"),
         ),
     );
+    file_set.insert(
+        base,
+        VfsPath::from(
+            roots[0].join("Documents/Документ1/Forms/ФормаДокумента/Ext/Form/Module.bsl"),
+        ),
+    );
     db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
-    for file in [xml, extension_a_xml, extension_b_xml, extension_a, extension_b] {
+    for file in [xml, extension_a_xml, extension_b_xml, extension_a, extension_b, base] {
         db.set_file_source_root(file, SourceRootId(0));
     }
     db.set_file_text(xml, DOCUMENT_XML);
     db.set_file_text(extension_a_xml, DOCUMENT_XML);
     db.set_file_text(extension_b_xml, DOCUMENT_XML);
-    db.set_file_text(extension_a, "Процедура ЛокальныйА()\nКонецПроцедуры\n");
-    db.set_file_text(extension_b, "Процедура ЛокальныйБ()\nКонецПроцедуры\n");
+    db.set_file_text(
+        extension_a,
+        "Процедура ЛокальныйА()\nКонецПроцедуры\nПроцедура Одноименный()\nКонецПроцедуры\n",
+    );
+    db.set_file_text(
+        extension_b,
+        "Процедура ЛокальныйБ()\nКонецПроцедуры\nПроцедура Одноименный()\nКонецПроцедуры\n",
+    );
+    db.set_file_text(
+        base,
+        "Процедура ЛокальныйОсновной()\nКонецПроцедуры\nПроцедура Одноименный()\nКонецПроцедуры\n",
+    );
     db.set_metadata_listing(
         &roots[0].to_string_lossy(),
         MetadataListingData {
@@ -789,14 +806,29 @@ fn managed_form_position_excludes_an_invisible_extension_module() {
 #[test]
 fn managed_form_position_resolves_only_a_visible_form_module() {
     let (db, temp_root) = setup_form_resolution_visibility();
+    let (extension_a, extension_b, base) = (FileId(3), FileId(4), FileId(5));
+    let found = |method: &str, position: FileId| {
+        by_name_at(&db, &format!("Документ.Документ1.Форма.ФормаДокумента.{method}"), position)
+            .map(|card| card.definition_path.expect("a method card names its module"))
+    };
+    let module = |root: &str| {
+        let root = temp_root.join(root).to_string_lossy().replace('\\', "/");
+        move |path: Option<String>| path.is_some_and(|path| path.replace('\\', "/").contains(&root))
+    };
+    let (in_a, in_b, in_base) = (module("extension-a"), module("extension-b"), module("base"));
 
-    assert!(by_name(&db, "Документ.Документ1.Форма.ФормаДокумента.ЛокальныйА").is_some());
-    assert!(
-        by_name_at(&db, "Документ.Документ1.Форма.ФормаДокумента.ЛокальныйБ", FileId(4),).is_some()
-    );
-    assert!(
-        by_name_at(&db, "Документ.Документ1.Форма.ФормаДокумента.ЛокальныйА", FileId(4),).is_none()
-    );
+    assert!(in_a(found("ЛокальныйА", extension_a)));
+    assert!(in_b(found("ЛокальныйБ", extension_b)));
+    assert_eq!(found("ЛокальныйА", extension_b), None);
+    assert_eq!(found("ЛокальныйБ", extension_a), None);
+    assert_eq!(found("ЛокальныйА", base), None);
+
+    for position in [extension_a, extension_b, base] {
+        assert!(in_base(found("ЛокальныйОсновной", position)), "{position:?}");
+    }
+    assert!(in_a(found("Одноименный", extension_a)));
+    assert!(in_b(found("Одноименный", extension_b)));
+    assert!(in_base(found("Одноименный", base)));
     std::fs::remove_dir_all(temp_root).unwrap();
 }
 
@@ -973,6 +1005,54 @@ fn symbol_info_non_event_form_module_method_resolves_without_xml_handler() {
         "graph_id was {:?}",
         card.graph_id
     );
+}
+
+#[test]
+fn managed_form_exact_query_answers_an_xml_handler_the_module_does_not_declare() {
+    let mut db = setup_forms();
+    db.set_file_text(FileId(0), "");
+
+    let full = by_name(&db, "Документ.Документ1.Форма.ФормаДокумента").unwrap();
+    let listed = full
+        .members
+        .iter()
+        .find(|member| member.name == "ПриЗаписиНаСервере")
+        .expect("the full card lists the binding of Form.xml");
+
+    let exact = by_name(&db, "Документ.Документ1.Форма.ФормаДокумента.ПриЗаписиНаСервере")
+        .expect("the exact query knows what the full card shows");
+    assert_eq!(exact.kind, "member candidates");
+    assert_eq!(exact.members.len(), 1, "{:?}", exact.members);
+    assert_eq!(exact.members[0].member_kind, listed.member_kind);
+    assert_eq!(exact.members[0].origin, listed.origin);
+}
+
+#[test]
+fn managed_form_exported_handler_is_answered_by_its_method_alone() {
+    let mut db = setup_forms();
+    db.set_file_text(FileId(0), "Процедура ПриЗаписиНаСервере() Экспорт\nКонецПроцедуры\n");
+
+    let exact = by_name(&db, "Документ.Документ1.Форма.ФормаДокумента.ПриЗаписиНаСервере").unwrap();
+    assert_eq!(exact.kind, "procedure", "{exact:?}");
+    assert!(exact.graph_id.is_some());
+}
+
+#[test]
+fn managed_form_exact_query_answers_an_exported_module_variable() {
+    let mut db = setup_forms();
+    db.set_file_text(FileId(0), "Перем ФлагФормы Экспорт;\nПерем Закрытая;\n");
+
+    let full = by_name(&db, "Документ.Документ1.Форма.ФормаДокумента").unwrap();
+    assert!(full.members.iter().any(|member| member.name == "ФлагФормы"));
+
+    let exact = by_name(&db, "Документ.Документ1.Форма.ФормаДокумента.ФлагФормы")
+        .expect("the exact query knows what the full card shows");
+    assert_eq!(exact.kind, "member candidates");
+    assert_eq!(exact.members.len(), 1, "{:?}", exact.members);
+    assert_eq!(exact.members[0].member_kind, "property");
+    assert_eq!(exact.members[0].origin, ide::SymbolMemberOrigin::Module);
+
+    assert!(by_name(&db, "Документ.Документ1.Форма.ФормаДокумента.Закрытая").is_none());
 }
 
 #[test]
