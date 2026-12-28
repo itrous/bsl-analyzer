@@ -1,9 +1,11 @@
+use std::sync::Arc;
+
 use hir::ModItem;
 use vfs::FileId;
 
 use crate::{
     AnnotationKind, BodyRegion, DocumentSymbol, MethodDetail, OutlineMode, ParamDefault,
-    ParamDetail, SymbolDetail, VariableDetail,
+    ParamDetail, SymbolDetail, TextRange, VariableDetail,
 };
 
 pub(crate) fn document_symbols(
@@ -105,30 +107,30 @@ pub(crate) fn body_regions(db: &dyn ide_db::RootDatabase, file_id: FileId) -> Ve
     local.sort_by_key(|region| region.range.start());
 
     let item_tree = db.item_tree(file_id);
-    let methods: Vec<_> = item_tree
-        .top_level_items()
-        .iter()
-        .filter_map(|item| match *item {
-            ModItem::Procedure(idx) => {
-                let method = item_tree.procedure(idx);
-                Some((&method.name, method.source_range))
-            }
-            ModItem::Function(idx) => {
-                let method = item_tree.function(idx);
-                Some((&method.name, method.source_range))
-            }
-            ModItem::Variable(_) => None,
-        })
-        .collect();
+    // `ItemTree::methods()` follows CST pre-order, so ranges are ordered by start with any
+    // enclosing method before a nested one; a stack gives the innermost owner in one linear pass.
+    let mut methods = item_tree.methods().peekable();
+    let mut active: Vec<(TextRange, &str, Option<Arc<str>>)> = Vec::new();
 
     local
         .into_iter()
         .filter_map(|region| {
             // The start alone: the range of an unbalanced region can cover the next method too.
-            let (method, _) =
-                methods.iter().find(|(_, range)| range.contains(region.range.start()))?;
+            let pos = region.range.start();
+            while active.last().is_some_and(|(range, _, _)| range.end() <= pos) {
+                active.pop();
+            }
+            while let Some(method) = methods.next_if(|method| method.source_range().start() <= pos)
+            {
+                let range = method.source_range();
+                if range.end() > pos {
+                    active.push((range, method.name().as_str(), None));
+                }
+            }
+            let (_, name, shared) = active.last_mut()?;
+            let method = Arc::clone(shared.get_or_insert_with(|| Arc::from(*name)));
             Some(BodyRegion {
-                method: method.as_str().to_string(),
+                method,
                 name: region.name.as_str().to_string(),
                 range: region.range,
                 name_range: region.name_range,
@@ -447,7 +449,7 @@ mod tests {
     fn a_region_the_map_leaves_out_is_named_with_its_method() {
         let regions_of = |code: &str| -> Vec<(String, String)> {
             let (db, file_id) = setup_db(code);
-            body_regions(&db, file_id).into_iter().map(|r| (r.method, r.name)).collect()
+            body_regions(&db, file_id).into_iter().map(|r| (r.method.to_string(), r.name)).collect()
         };
         let pair = |method: &str, name: &str| (method.to_string(), name.to_string());
         let by_label: std::collections::HashMap<&str, &str> = corpus().into_iter().collect();
@@ -468,7 +470,21 @@ mod tests {
         assert!(regions_of(by_label["Ф11 вложенные модульные области"]).is_empty());
 
         let two_methods = "Процедура П()\n#Область А\n#Область Б\n#КонецОбласти\n#КонецОбласти\nКонецПроцедуры\nФункция Ф()\n#Область В\n#КонецОбласти\nКонецФункции";
-        assert_eq!(regions_of(two_methods), [pair("П", "А"), pair("П", "Б"), pair("Ф", "В")]);
+        let (db, file_id) = setup_db(two_methods);
+        let rows = body_regions(&db, file_id);
+        assert_eq!(
+            rows.iter().map(|r| (r.method.as_ref(), r.name.as_str())).collect::<Vec<_>>(),
+            [("П", "А"), ("П", "Б"), ("Ф", "В")]
+        );
+        assert!(Arc::ptr_eq(&rows[0].method, &rows[1].method));
+
+        // Nested method declarations inside `#Если` belong to the innermost enclosing method,
+        // and regions after the nested method return to the outer owner.
+        let nested_in_preproc = "Процедура П()\n#Если Сервер Тогда\nПроцедура В()\n#Область Внутр\n#КонецОбласти\nКонецПроцедуры\n#КонецЕсли\n#Область Снаружи\n#КонецОбласти\nКонецПроцедуры\n";
+        assert_eq!(regions_of(nested_in_preproc), [pair("В", "Внутр"), pair("П", "Снаружи")]);
+
+        let unclosed_outer = "Процедура Первая()\n#Если Сервер Тогда\nФункция Вторая()\n#Область Расчет\nВозврат 1;\n#КонецОбласти\nКонецФункции\n#КонецЕсли\n";
+        assert_eq!(regions_of(unclosed_outer), [pair("Вторая", "Расчет")]);
     }
 
     /// The map is a map of a FILE, so each level reads in the order the file declares —

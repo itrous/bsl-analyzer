@@ -765,7 +765,7 @@ impl DocumentSymbol {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BodyRegion {
     /// The method whose body opens the region.
-    pub method: String,
+    pub method: Arc<str>,
     pub name: String,
     /// Paired by the markers alone, so an unbalanced region can reach past its method.
     pub range: TextRange,

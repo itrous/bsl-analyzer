@@ -352,7 +352,7 @@ impl<'a> Walk<'a> {
                 break;
             }
             let value = json!({
-                "method": region.method,
+                "method": region.method.as_ref(),
                 "name": region.name,
                 "range": self.project(region.name_range)?.to_value(),
                 "enclosing_range": self.project(region.range)?.to_value(),
@@ -570,16 +570,24 @@ pub(crate) fn answer(
     let mut walk = Walk::new(&text, &index, mode, max_output_tokens.saturating_mul(4));
     let internal = |detail: String| McpError::internal_error(detail, None);
     let level = walk.level(&symbols).map_err(internal)?;
-    let in_bodies = analysis.body_regions(file_id);
-    let body_regions = walk.body_regions(&in_bodies).map_err(internal)?;
+    let map_truncated = walk.dropped || (walk.kept > 0 && walk.used > walk.budget);
+    let (body_regions, has_body_regions) = if map_truncated {
+        let needed_for_hint = mode == OutlineMode::Full && !any_region(&symbols);
+        (Vec::new(), needed_for_hint && !analysis.body_regions(file_id).is_empty())
+    } else {
+        let in_bodies = analysis.body_regions(file_id);
+        let has_any = !in_bodies.is_empty();
+        (walk.body_regions(&in_bodies).map_err(internal)?, has_any)
+    };
 
     let truncated = walk.truncated();
+    let budget_detail = if !map_truncated && has_body_regions {
+        "body_regions did not fit the output budget, so it is partial or omitted"
+    } else {
+        "the map did not fit the output budget, so it stops partway through the file"
+    };
     let completeness = loc::Completeness::complete()
-        .when(
-            truncated,
-            loc::ReasonCode::OutputBudget,
-            "the map did not fit the output budget, so it stops partway through the file",
-        )
+        .when(truncated, loc::ReasonCode::OutputBudget, budget_detail)
         .when(
             walk.capped_text,
             loc::ReasonCode::ResultCap,
@@ -605,7 +613,7 @@ pub(crate) fn answer(
         map.insert("body_regions".into(), Value::Array(body_regions));
     }
     if truncated {
-        let file_has_regions = any_region(&symbols) || !in_bodies.is_empty();
+        let file_has_regions = any_region(&symbols) || has_body_regions;
         map.insert("budget_hint".into(), json!(budget_hint(mode, file_has_regions)));
     }
     Ok(structured(body))
@@ -872,6 +880,20 @@ mod tests {
         assert!((1..100).contains(&published), "{published}");
         assert_eq!(body["truncated"], true, "{body}");
         assert_eq!(body["freshness"]["completeness"]["status"], "partial", "{body}");
+        let detail = body["freshness"]["completeness"]["reasons"][0]["detail"].as_str().unwrap();
+        assert!(detail.contains("body_regions"), "only body_regions was cut: {detail}");
+
+        // When the map fits completely and not even one body_region fits, the key is omitted
+        // and the reason still identifies `body_regions` rather than claiming the map stopped.
+        let (_dir, small_ws) = stand(
+            "Procedure P()\n#Region R\n#EndRegion\nEndProcedure\nProcedure Q()\nEndProcedure\n",
+        );
+        let omitted = call(&small_ws, None, MODULE_REL, OutlineMode::Full, 150);
+        assert_eq!(names(&omitted["members"]), ["P", "Q"], "{omitted}");
+        assert!(omitted.get("body_regions").is_none(), "{omitted}");
+        assert_eq!(omitted["truncated"], true, "{omitted}");
+        let detail = omitted["freshness"]["completeness"]["reasons"][0]["detail"].as_str().unwrap();
+        assert!(detail.contains("body_regions"), "only body_regions was omitted: {detail}");
     }
 
     /// И9. The budget drops whole nodes and leaves a tree, never a cut string.
