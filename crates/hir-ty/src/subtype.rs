@@ -4,6 +4,8 @@ use bsl_types::intern::TypeKernelDb;
 use bsl_types::kind::{MetadataKind, TypeId, TypeKind};
 use stdx::case::CaseExt;
 
+use crate::platform_variants::is_variant_of;
+
 fn as_platform_metadata_collection(db: &dyn TypeKernelDb, ty: TypeId) -> TypeId {
     match db.lookup_type(ty) {
         TypeKind::MetadataObjectCollection(_) => {
@@ -104,7 +106,9 @@ pub fn is_assignable(db: &dyn TypeKernelDb, from: TypeId, to: TypeId) -> bool {
         return true;
     }
 
-    if matches!(to_kind, TypeKind::AnyRef) && is_any_ref_member(from_kind) {
+    if (matches!(to_kind, TypeKind::AnyRef) || is_infobase_object_ref(to_kind))
+        && (is_any_ref_member(from_kind) || is_infobase_object_ref(from_kind))
+    {
         return true;
     }
     if let TypeKind::AnyMetadataRef { mdo_type } = to_kind {
@@ -206,6 +210,18 @@ fn is_any_ref_member(kind: &TypeKind) -> bool {
         TypeKind::AnyRef => true,
         _ => false,
     }
+}
+
+/// The platform facts call a reference to any object `СсылкаНаОбъектИнформационнойБазы`: the
+/// second argument of `Новый МоментВремени`, the result of `ПредопределенноеЗначение`. It is
+/// `ЛюбаяСсылка` under another name.
+fn is_infobase_object_ref(kind: &TypeKind) -> bool {
+    matches!(kind, TypeKind::PlatformObject(facet)
+    if platform_name_eq_ci(
+        &facet.name,
+        "СсылкаНаОбъектИнформационнойБазы",
+        "ReferenceToObjectOfInformationBase",
+    ))
 }
 
 fn is_ref_kind(kind: &TypeKind) -> bool {
@@ -400,6 +416,9 @@ fn is_platform_object_supertype_bridge(from: &TypeKind, to: &TypeKind) -> bool {
             return true;
         }
     }
+    if is_variant_of(&from_facet.name, &to_facet.name) {
+        return true;
+    }
     const SUPERTYPES: &[(&str, &str, &str, &str)] = &[(
         "ФормаКлиентскогоПриложения",
         "ClientApplicationForm",
@@ -495,6 +514,18 @@ pub fn is_coercible_to(db: &dyn TypeKernelDb, from: TypeId, to: TypeId) -> bool 
     // lattice the base type stays wider than each concrete kind.
     if is_unknown_kind_form_item(db.lookup_type(from)) && slot_admits_form_item(db, to) {
         return true;
+    }
+    // `УзелHTML`, `КомпонентаСхемыXML` and the like only describe what a value can do: the value
+    // itself is one of the variants. Where the slot names one of them, the author knows which it
+    // is. `Поток` is not such a type: `ОткрытьПотокДляЧтения` returns a plain stream, and it has
+    // no `ЗакрытьИПолучитьДвоичныеДанные` of `ПотокВПамяти`. Argument-position policy only: in
+    // the lattice the broader type stays wider.
+    if let TypeKind::PlatformObject(facet) = db.lookup_type(from) {
+        if !platform_name_eq_ci(&facet.name, "Поток", "Stream")
+            && slot_admits_variant_of(db, to, &facet.name)
+        {
+            return true;
+        }
     }
     // An argument of a union type is an over-approximation: at runtime exactly
     // one member flows in. Yet a blanket "any member fits" rule would mask
@@ -615,6 +646,35 @@ fn slot_admits_boolean(db: &dyn TypeKernelDb, to: TypeId) -> bool {
 fn is_binary_data(kind: &TypeKind) -> bool {
     matches!(kind, TypeKind::PlatformObject(facet)
         if platform_name_eq_ci(&facet.name, "ДвоичныеДанные", "BinaryData"))
+}
+
+/// The slot itself, or one member of a documented union, is a variant of the platform type `base`.
+fn slot_admits_variant_of(db: &dyn TypeKernelDb, to: TypeId, base: &str) -> bool {
+    match db.lookup_type(to) {
+        TypeKind::Union(parts) => parts.iter().any(|p| slot_admits_variant_of(db, *p, base)),
+        TypeKind::PlatformObject(facet) => is_variant_of(&facet.name, base),
+        _ => false,
+    }
+}
+
+/// Whether a form item the analyzer cannot tell the kind of may be written to a property: the
+/// value is a union of item kinds (`Элементы.Найти`), and the property takes one of them. The
+/// name of the item decides the kind, and only the author knows it. Anything beside the items
+/// (`Неопределено`) must fit the property itself.
+pub fn is_form_item_choice(db: &dyn TypeKernelDb, from: TypeId, to: TypeId) -> bool {
+    let TypeKind::Union(parts) = db.lookup_type(from) else {
+        return false;
+    };
+    let mut an_item_fits = false;
+    for part in parts.iter() {
+        let fits = is_assignable(db, *part, to);
+        if is_form_item_kind(db.lookup_type(*part)) {
+            an_item_fits |= fits;
+        } else if !fits {
+            return false;
+        }
+    }
+    an_item_fits
 }
 
 /// The slot itself, or one member of a documented union, admits a form item.
@@ -1323,6 +1383,61 @@ mod tests {
             !is_assignable(&db, form, db.platform_object("Структура".to_string())),
             "the bridge must not open unrelated platform objects"
         );
+    }
+
+    #[test]
+    fn a_reference_to_an_infobase_object_is_any_reference() {
+        use bsl_metadata::MdoType;
+        let db = InMemoryDb::new();
+        let any = db.platform_object("СсылкаНаОбъектИнформационнойБазы".to_string());
+        assert!(is_assignable(&db, db.any_metadata_ref(MdoType::Document), any));
+        assert!(is_assignable(&db, db.any_ref(), any));
+        assert!(is_assignable(&db, any, db.any_ref()));
+        assert!(!is_assignable(&db, any, db.any_metadata_ref(MdoType::Document)));
+        assert!(!is_assignable(&db, db.any_metadata_ref(MdoType::InformationRegister), any));
+    }
+
+    #[test]
+    fn a_variant_fits_its_broader_platform_type() {
+        let db = InMemoryDb::new();
+        let object = |name: &str| db.platform_object(name.to_string());
+        let reader = object("ОбъектЧтенияXML");
+        assert!(is_assignable(&db, object("ЧтениеXML"), reader));
+        assert!(!is_assignable(&db, object("ЗаписьXML"), reader));
+        assert!(!is_coercible_to(&db, object("ЗаписьXML"), reader));
+
+        let node = object("УзелHTML");
+        let attribute = object("АтрибутHTML");
+        assert!(
+            is_coercible_to(&db, node, attribute),
+            "a node read from the document may be the attribute the slot names"
+        );
+        assert!(!is_assignable(&db, node, attribute), "the lattice keeps the broader type wider");
+        assert!(!is_coercible_to(&db, object("ТекстHTML"), attribute));
+
+        let in_memory = object("ПотокВПамяти");
+        assert!(is_assignable(&db, in_memory, object("Поток")));
+        assert!(!is_coercible_to(&db, object("Поток"), in_memory), "a plain stream exists");
+    }
+
+    #[test]
+    fn a_form_item_choice_is_made_of_items_and_one_of_them_fits() {
+        let db = InMemoryDb::new();
+        let object = |name: &str| db.platform_object(name.to_string());
+        let found = db.union(vec![object("ДекорацияФормы"), object("ГруппаФормы")]);
+        assert!(is_form_item_choice(&db, found, object("ГруппаФормы")));
+        assert!(!is_form_item_choice(&db, found, object("ПолеФормы")));
+        let absent = db.union(vec![object("ГруппаФормы"), db.undefined()]);
+        assert!(!is_form_item_choice(&db, absent, object("ГруппаФормы")));
+        let unset = db.union(vec![object("ДекорацияФормы"), object("ГруппаФормы"), db.undefined()]);
+        let optional = db.union(vec![object("ГруппаФормы"), db.undefined()]);
+        assert!(is_form_item_choice(&db, unset, optional));
+        assert!(!is_form_item_choice(
+            &db,
+            db.union(vec![object("ДекорацияФормы"), db.undefined()]),
+            optional
+        ));
+        assert!(!is_form_item_choice(&db, object("ДекорацияФормы"), object("ГруппаФормы")));
     }
 
     #[test]

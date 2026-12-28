@@ -250,3 +250,65 @@ fn a_tree_column_and_a_copy_target_of_another_type_are_still_reported() {
     let (db, file) = setup(source);
     assert_eq!(reports(&db, file, DiagnosticCode::TypeMismatch).len(), 2);
 }
+
+#[test]
+fn a_reader_a_writer_a_stream_and_a_node_fit_the_broader_type_of_the_parameter() {
+    let source = r#"&НаСервере
+Процедура Проверить()
+    Чтение = Новый ЧтениеXML;
+    Чтение.УстановитьСтроку("<a/>");
+    Объект = ФабрикаXDTO.ПрочитатьXML(Чтение);
+    Поток = Новый ПотокВПамяти;
+    Запись = Новый ЗаписьXML;
+    Запись.ОткрытьПоток(Поток);
+    СериализаторXDTO.ЗаписатьXML(Запись, Объект);
+    Документ = Новый ДокументDOM;
+    ЗаписьДом = Новый ЗаписьDOM;
+    ЗаписьДом.Записать(Документ, Запись);
+КонецПроцедуры"#;
+    let (db, file) = setup(source);
+    let found = reports(&db, file, DiagnosticCode::TypeMismatch);
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[test]
+fn a_schema_component_takes_either_kind_of_type_definition() {
+    let source = r#"&НаСервере
+Процедура Проверить()
+    Объявление = Новый ОбъявлениеЭлементаXS;
+    Объявление.АнонимноеОпределениеТипа = Новый ОпределениеСоставногоТипаXS;
+    Объявление.АнонимноеОпределениеТипа = Новый ОпределениеПростогоТипаXS;
+    Объявление.АнонимноеОпределениеТипа = Новый АннотацияXS;
+КонецПроцедуры"#;
+    let (db, file) = setup(source);
+    let found = reports(&db, file, DiagnosticCode::TypeMismatch);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(source[..usize::from(found[0].range.start())].lines().count(), 6);
+}
+
+#[test]
+fn a_value_outside_the_family_of_the_parameter_is_still_reported() {
+    let source = r#"&НаСервере
+Процедура Проверить()
+    Объект = ФабрикаXDTO.ПрочитатьXML(Новый ЗаписьXML);
+    Запись = Новый ЗаписьXML;
+    Запись.ОткрытьПоток(Новый Массив);
+КонецПроцедуры"#;
+    let (db, file) = setup(source);
+    assert_eq!(reports(&db, file, DiagnosticCode::TypeMismatch).len(), 2);
+}
+
+#[test]
+fn a_point_in_time_takes_a_reference_to_any_object() {
+    let source = r#"// Параметры:
+//  Документ - ДокументСсылка - документ, на который берётся момент времени.
+&НаСервере
+Процедура Проверить(Документ)
+    Момент = Новый МоментВремени(ТекущаяДата(), Документ);
+    Ошибочный = Новый МоментВремени(ТекущаяДата(), Новый Массив);
+КонецПроцедуры"#;
+    let (db, file) = setup(source);
+    let found = reports(&db, file, DiagnosticCode::TypeMismatch);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(source[..usize::from(found[0].range.start())].lines().count(), 6);
+}
