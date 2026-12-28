@@ -37,6 +37,12 @@ A = ?(B = 0, 0, False);
 
 Only one branch is boolean here, so the current detector skips it.
 
+```Bsl
+Parameters = ?(Full, New Structure("Full", True), New Structure("Full", False));
+```
+
+`True` and `False` are constructor arguments here, and the branches return different objects.
+
 ## Sources
 
 - Generic simplification guidance for boolean expressions.

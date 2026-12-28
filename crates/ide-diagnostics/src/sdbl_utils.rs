@@ -526,6 +526,7 @@ pub(crate) struct SdblQueryCache {
     dialect_attested: Option<bool>,
     flow_fact: Option<Option<hir::QueryLiteralFlowFacts>>,
     rewritten: Option<bool>,
+    union_placeholders: rustc_hash::FxHashMap<(usize, usize), bool>,
 }
 
 impl SdblQueryCache {
@@ -539,6 +540,22 @@ impl SdblQueryCache {
                 &ctx.parse().syntax_node(),
                 query_info.bsl_literal_range,
                 &query_info.query_text,
+            )
+        })
+    }
+
+    fn has_union_placeholder(
+        &mut self,
+        ctx: &DiagnosticsContext,
+        sdbl_id: hir::SdblExprId,
+        parameters: &[sdbl_hir::Name],
+    ) -> bool {
+        let key = (parameters.as_ptr() as usize, parameters.len());
+        *self.union_placeholders.entry(key).or_insert_with(|| {
+            crate::handlers::union_field_count_mismatch::has_a_placeholder(
+                &ctx.module_bodies(),
+                sdbl_id,
+                parameters,
             )
         })
     }
@@ -566,6 +583,7 @@ impl SdblQueryCache {
 /// `LikeUsage` feeds both `UsingLikeInQuery` (presence of `LIKE`) and `IncorrectUseLikeInQuery`
 /// (pattern shape); only the latter's `Computed` branch depends on the embedded literal being
 /// attested as SDBL and neither incomplete nor a template rewritten before execution.
+/// `UnionFieldCountMismatch` counts a parameter as one column, which a placeholder is not.
 pub(crate) fn suppressed_for_rule(
     code: DiagnosticCode,
     diag: &sdbl_hir::SdblDiagnostic,
@@ -575,6 +593,11 @@ pub(crate) fn suppressed_for_rule(
     cache: &mut SdblQueryCache,
     file_cache: &mut SdblFileCache,
 ) -> bool {
+    if let sdbl_hir::SdblDiagnostic::UnionFieldCountMismatch { parameters, .. } = diag {
+        return code == DiagnosticCode::UnionFieldCountMismatch
+            && !parameters.is_empty()
+            && cache.has_union_placeholder(ctx, sdbl_id, parameters);
+    }
     if code != DiagnosticCode::IncorrectUseLikeInQuery {
         return false;
     }

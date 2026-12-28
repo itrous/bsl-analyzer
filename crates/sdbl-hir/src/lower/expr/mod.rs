@@ -832,9 +832,11 @@ impl LoweringContext<'_> {
 
                 // An enumeration that lists no values at all is not proof that it has none, so only a
                 // non-empty list can show a value to be absent; a catalog or chart is proven by
-                // `predefined_set_known`, which the verdict above already required.
+                // `predefined_set_known`, which the verdict above already required. An argument that
+                // goes on after the name (`Основной%1`) spells only a part of the value.
                 let proven_absent = !is_valid
                     && !self.graph_only
+                    && is_plain_value_path
                     && self
                         .resolver
                         .and_then(|r| r.resolve_metadata_object(mdo_type, object_name))

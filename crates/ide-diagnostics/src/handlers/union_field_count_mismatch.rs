@@ -1,7 +1,9 @@
 use crate::define_metadata;
 use crate::metadata::*;
 use crate::{Diagnostic, DiagnosticCode, DiagnosticsConfig, DiagnosticsContext};
-use sdbl_hir;
+use hir::IdConversion;
+use rustc_hash::{FxHashMap, FxHashSet};
+use sdbl_hir::{self, Name};
 
 pub const METADATA: DiagnosticMetadata = define_metadata! {
     diagnostic_type: DiagnosticType::Error,
@@ -24,7 +26,8 @@ pub(crate) fn dispatch(
     query_text: &str,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    if let sdbl_hir::SdblDiagnostic::UnionFieldCountMismatch { expected, actual, range } = diag {
+    if let sdbl_hir::SdblDiagnostic::UnionFieldCountMismatch { expected, actual, range, .. } = diag
+    {
         let code = DiagnosticCode::UnionFieldCountMismatch;
         diagnostics.push(Diagnostic {
             code,
@@ -35,6 +38,76 @@ pub(crate) fn dispatch(
             fixes: vec![],
         });
     }
+}
+
+/// Whether the owner body of `sdbl_id` holds one of `parameters` as a string literal of its own
+/// (outside the query literal itself and any `+` concatenation feeding it), ampersand included:
+/// `СтрЗаменить(Текст, "&Поля", Поля)`, `Замены.Вставить("&Поля", Поля)`.
+/// A parameter is given its value by the bare name, so such a string marks a place in a template,
+/// and a list of fields may come where one column was counted.
+// shortcut: scans any string literal `"&Name"` in the same body without per-query dataflow or
+// execution-order binding (needed for map-stored replacements like `Замены.Вставить`); upgrade to
+// flow analysis if real methods with multiple queries or execute-before-replace hit missed errors.
+pub(crate) fn has_a_placeholder(
+    bodies: &hir::ModuleBodies,
+    sdbl_id: hir::SdblExprId,
+    parameters: &[Name],
+) -> bool {
+    if parameters.is_empty() {
+        return false;
+    }
+    let Some(body) = (match sdbl_id.owner {
+        hir::DefWithBodyId::Method(local_id) => bodies.body(local_id),
+        hir::DefWithBodyId::ModuleCode => bodies.module_code(),
+    }) else {
+        return false;
+    };
+    let query_expr = sdbl_id.expr_id;
+    let concat_pieces = own_concat_exprs(body, query_expr);
+    let marks = |text: &str, parameter: &Name| {
+        text.trim_start_matches(|c: char| c == ',' || c.is_whitespace())
+            .strip_prefix('&')
+            .and_then(|text| text.strip_prefix(parameter.as_str()))
+            .is_some_and(|rest| rest.chars().all(|c| c == ',' || c.is_whitespace()))
+    };
+    body.exprs_iter().any(|(expr_id, expr)| {
+        if expr_id == query_expr || concat_pieces.contains(&expr_id) {
+            return false;
+        }
+        let hir::Expr::Literal(hir::Literal::String(text)) = expr else {
+            return false;
+        };
+        parameters.iter().any(|parameter| marks(text, parameter))
+    })
+}
+
+fn own_concat_exprs(body: &hir::Body, query_expr: hir::ExprId) -> FxHashSet<hir::ExprId> {
+    let mut add_parents: FxHashMap<hir::ExprId, hir::ExprId> = FxHashMap::default();
+    for (expr_id, expr) in body.exprs_iter() {
+        if let hir::Expr::BinaryOp { lhs, rhs, op: hir::BinaryOp::Add } = expr {
+            add_parents.insert(hir::ExprId::from_idx(*lhs), expr_id);
+            add_parents.insert(hir::ExprId::from_idx(*rhs), expr_id);
+        }
+    }
+    let mut root = query_expr;
+    while let Some(&parent) = add_parents.get(&root) {
+        root = parent;
+    }
+    if root == query_expr {
+        return FxHashSet::default();
+    }
+    let mut result = FxHashSet::default();
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if !result.insert(id) {
+            continue;
+        }
+        if let hir::Expr::BinaryOp { lhs, rhs, op: hir::BinaryOp::Add } = body.expr(id) {
+            stack.push(hir::ExprId::from_idx(*lhs));
+            stack.push(hir::ExprId::from_idx(*rhs));
+        }
+    }
+    result
 }
 
 pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {

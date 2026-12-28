@@ -35,6 +35,8 @@ use crate::definite_init;
 use crate::lower::TyLoweringContext;
 use crate::method_resolution;
 
+#[path = "infer_branch_flow.rs"]
+mod branch_flow;
 #[path = "infer_replacement.rs"]
 mod replacement;
 pub use replacement::{replacement_applicability, ReplacementApplicability};
@@ -1398,6 +1400,11 @@ pub struct InferenceContext<'db> {
     /// describes the value, and checks made against it accused valid code. `var_types`
     /// itself keeps the older type so the exported per-body summary does not change.
     reset_vars: rustc_hash::FxHashSet<NormName>,
+
+    /// Nesting depth of active `infer_if_stmt` branch bodies whose local writes
+    /// are recorded in `branch_write_log` for rollback and live-branch merge.
+    branch_write_depth: u32,
+    branch_write_log: Vec<branch_flow::BranchWriteEntry>,
 
     implicit_locals: FxHashMap<String, ImplicitLocalInfo>,
 
@@ -3077,6 +3084,8 @@ impl<'db> InferenceContext<'db> {
             reaching_defs_since_cancel: Cell::new(0),
             var_types: FxHashMap::default(),
             reset_vars: rustc_hash::FxHashSet::default(),
+            branch_write_depth: 0,
+            branch_write_log: Vec::new(),
             implicit_locals: FxHashMap::default(),
             assigned_var_names: rustc_hash::FxHashSet::default(),
             assignment_target_names,
@@ -3676,6 +3685,14 @@ impl<'db> InferenceContext<'db> {
 
     /// A write that gives the local `ty` from here on in walk order.
     fn record_local_type(&mut self, name: NormName, ty: TypeId) {
+        if self.branch_write_depth > 0 {
+            self.branch_write_log.push(branch_flow::BranchWriteEntry {
+                name,
+                prev_ty: self.var_types.get(&name).copied(),
+                prev_reset: self.reset_vars.contains(&name),
+                kind: branch_flow::BranchWriteKind::Typed(ty),
+            });
+        }
         self.reset_vars.remove(&name);
         self.var_types.insert(name, ty);
     }
@@ -3683,6 +3700,14 @@ impl<'db> InferenceContext<'db> {
     /// A write whose value has no type. The local stops reading as whatever an earlier
     /// write made it; a local never typed before is left to bare-name resolution as it was.
     fn reset_local_type(&mut self, name: NormName) {
+        if self.branch_write_depth > 0 {
+            self.branch_write_log.push(branch_flow::BranchWriteEntry {
+                name,
+                prev_ty: self.var_types.get(&name).copied(),
+                prev_reset: self.reset_vars.contains(&name),
+                kind: branch_flow::BranchWriteKind::Reset,
+            });
+        }
         if self.var_types.contains_key(&name) {
             self.reset_vars.insert(name);
         }
@@ -3993,7 +4018,11 @@ impl<'db> InferenceContext<'db> {
             return None;
         };
         let type_param = self.db.type_descriptor();
-        let position = signature.params.iter().position(|param| param.ty == type_param)?;
+        let admits_type_param = |ty: TypeId| {
+            ty == type_param
+                || matches!(self.db.lookup_type(ty), TypeKind::Union(arms) if arms.contains(&type_param))
+        };
+        let position = signature.params.iter().position(|param| admits_type_param(param.ty))?;
         let named = self.literal_type_argument(body, *args.get(position)?)?;
         members
             .iter()
@@ -5670,74 +5699,6 @@ impl<'db> InferenceContext<'db> {
                     .and_then(|stmt| self.body_stmt_scopes.get(&stmt))
                     .is_some_and(|scope| scope.may_overlap(read_scope))
         })
-    }
-
-    /// True when the receiver is a reassigned local variable and the definitions
-    /// that actually reach this use leave the miss unprovable. Sequential
-    /// inference records the textually-last assignment type, so at a use inside a
-    /// sibling branch the receiver type may be a cross-branch artefact; reaching
-    /// definitions restore the flow facts and keep the diagnostic alive when the
-    /// stale type is the only one that reaches (e.g. straight-line reassignment).
-    fn method_resolves_on_alternate_assignment(
-        &self,
-        receiver_expr: ExprId,
-        receiver_ty: TypeId,
-        method_name: &hir_def::Name,
-    ) -> bool {
-        let Expr::Path(name) = self.body.expr(receiver_expr) else {
-            return false;
-        };
-        let key = name.as_str().fold_lower();
-        let Some(info) = self.implicit_locals.get(&key) else {
-            return false;
-        };
-        if info.assignments.len() < 2 {
-            return false;
-        }
-
-        let resolves =
-            |ty: TypeId| crate::method_lookup::lookup_method(self.db, ty, method_name).is_some();
-        let is_wildcard = |ty: TypeId| matches!(self.db.lookup_type(ty), TypeKind::Any);
-
-        // Without flow facts a non-reaching assignment must not vouch for the
-        // call (it would hide a real error after a straight-line
-        // reassignment), so no reaching definitions — no suppression.
-        let name = name.clone();
-        let Some(reaching) = self.reaching_assignment_types(receiver_expr, name.as_str()) else {
-            return false;
-        };
-
-        // One definition that resolves the method, or that inference could not
-        // type at all, is enough: it also puts the types recorded for the other
-        // paths in doubt, so nothing here is provable.
-        let vouches_alone = |ty: TypeId| ty != receiver_ty && (self.is_unknown(ty) || resolves(ty));
-        if reaching.iter().any(|def| match def.ty {
-            Some(ty) => vouches_alone(ty),
-            // A reaching definition inference could not type (e.g. a loop
-            // back-edge not seen yet) — "method not found" is unprovable.
-            None => true,
-        }) {
-            return true;
-        }
-
-        // A declared wildcard — `Произвольный`, or a bare metadata-kind name that
-        // documents a family rather than an object (`lower_bare_name_id` lowers a
-        // documented `СправочникСсылка` with no catalog behind it to exactly this)
-        // — carries no arms, so it cannot witness that a method is absent either.
-        // Unlike `Unknown` it is a type inference did record, and it leaves the
-        // other paths' types standing: where a definition reaching this very use
-        // carries a type of its own that lacks the method, the miss is provable on
-        // that path and stays reported.
-        let mut wildcard_reaches = false;
-        let every_path_unprovable = reaching.iter().all(|def| match def.ty {
-            Some(ty) if is_wildcard(ty) => {
-                wildcard_reaches = true;
-                true
-            }
-            Some(ty) => resolves(ty),
-            None => true,
-        });
-        every_path_unprovable && wildcard_reaches
     }
 
     /// The type an enclosing `Если ТипЗнч(Х) = Тип("Т")` fixes for the receiver `Х` of a call
@@ -7995,15 +7956,7 @@ impl<'db> InferenceContext<'db> {
             }
 
             Stmt::If(if_stmt) => {
-                self.infer_expr(ExprId::from_idx(if_stmt.condition));
-                self.infer_stmts(&if_stmt.then_branch);
-                for (cond, branch) in if_stmt.elsif_branches.iter() {
-                    self.infer_expr(ExprId::from_idx(*cond));
-                    self.infer_stmts(branch);
-                }
-                if let Some(else_branch) = &if_stmt.else_branch {
-                    self.infer_stmts(else_branch);
-                }
+                self.infer_if_stmt(if_stmt);
             }
 
             Stmt::PreprocIf(preproc) => {

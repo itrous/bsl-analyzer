@@ -3,6 +3,7 @@ use crate::metadata::*;
 use crate::BodyContext;
 use crate::{Diagnostic, DiagnosticCode, Fix, TextEdit};
 use hir::LocalRange;
+use syntax::ast_utils::is_extension_directive;
 use syntax::{SyntaxKind, SyntaxNode};
 
 pub const METADATA: DiagnosticMetadata = define_metadata! {
@@ -82,6 +83,7 @@ fn canonical_fix(
     if condition_bool.is_some()
         || true_bool != Some(BooleanValue::True)
         || false_bool != Some(BooleanValue::False)
+        || !is_safe_fix_condition(condition)
     {
         return vec![];
     }
@@ -102,11 +104,67 @@ fn canonical_fix(
     )]
 }
 
-/// Whether the condition is a binary/unary expression (whose bare substitution could
+/// Whether `condition` can be substituted by `Fix::safe` without altering value type
+/// or operator precedence across preprocessor/extension directives.
+///
+/// Rejects expressions that are syntactically guaranteed to produce a non-boolean value
+/// (non-boolean literals, constructors, unary numeric signs, arithmetic binary expressions)
+/// and expressions with inline directives or parse errors.
+// shortcut: single-pass CST check has no type inference, so identifiers/calls/fields/
+// indices/await/ternary keep the existing fix; upgrade if this rule moves to HIR typing.
+fn is_safe_fix_condition(condition: &SyntaxNode) -> bool {
+    if condition
+        .descendants_with_tokens()
+        .any(|el| is_extension_directive(&el) || el.kind() == SyntaxKind::ERROR)
+    {
+        return false;
+    }
+
+    let mut current = condition.clone();
+    loop {
+        match current.kind() {
+            SyntaxKind::EXPR => {
+                if current
+                    .children_with_tokens()
+                    .any(|el| matches!(el.kind(), SyntaxKind::PLUS | SyntaxKind::MINUS))
+                {
+                    return false;
+                }
+            }
+            SyntaxKind::PAREN_EXPR => {}
+            SyntaxKind::LITERAL | SyntaxKind::NEW_EXPR => return false,
+            SyntaxKind::BINARY_EXPR => {
+                return current.children_with_tokens().any(|el| {
+                    matches!(
+                        el.kind(),
+                        SyntaxKind::KW_OR
+                            | SyntaxKind::KW_AND
+                            | SyntaxKind::EQ
+                            | SyntaxKind::NEQ
+                            | SyntaxKind::LT
+                            | SyntaxKind::LE
+                            | SyntaxKind::GT
+                            | SyntaxKind::GE
+                    )
+                });
+            }
+            _ => return true,
+        }
+        match current.children().next() {
+            Some(child) => current = child,
+            None => return false,
+        }
+    }
+}
+
+/// Whether the condition is a binary/unary/await expression (whose bare substitution could
 /// bind differently against surrounding operators). The grammar wraps operands in nested
 /// `EXPR` nodes, so peel them first to reach the real operator node.
 fn is_compound_condition(condition: &SyntaxNode) -> bool {
-    matches!(peel_expr(condition).kind(), SyntaxKind::BINARY_EXPR | SyntaxKind::UNARY_EXPR)
+    matches!(
+        peel_expr(condition).kind(),
+        SyntaxKind::BINARY_EXPR | SyntaxKind::UNARY_EXPR | SyntaxKind::AWAIT_EXPR
+    )
 }
 
 /// Descend through the nested `EXPR` wrapper nodes the grammar emits to the first
@@ -128,31 +186,38 @@ enum BooleanValue {
     False,
 }
 
+/// The boolean constant `expr` evaluates to, if it is nothing but that literal inside
+/// `EXPR` wrappers and parentheses. A literal nested in any other construct, such as an
+/// argument of `Новый`, is not the value of the expression. The grammar builds no node
+/// for a unary sign and leaves extension markers beside the operand, so a wrapper that
+/// holds anything besides its operand is not a constant either.
 fn get_boolean_literal(expr: &SyntaxNode) -> Option<BooleanValue> {
-    for child in expr.descendants_with_tokens() {
-        if let Some(token) = child.as_token() {
-            match token.kind() {
-                SyntaxKind::KW_TRUE => return Some(BooleanValue::True),
-                SyntaxKind::KW_FALSE => return Some(BooleanValue::False),
-                _ => {}
-            }
+    let mut current = expr.clone();
+    loop {
+        let is_literal = match current.kind() {
+            SyntaxKind::EXPR | SyntaxKind::PAREN_EXPR => false,
+            SyntaxKind::LITERAL => true,
+            _ => return None,
+        };
+
+        let mut parts = current.children_with_tokens().filter(|part| {
+            let kind = part.kind();
+            !kind.is_trivia() && !matches!(kind, SyntaxKind::L_PAREN | SyntaxKind::R_PAREN)
+        });
+        let part = parts.next()?;
+        if parts.next().is_some() {
+            return None;
         }
 
-        if let Some(node) = child.as_node() {
-            let kind = node.kind();
-            if kind == SyntaxKind::BINARY_EXPR
-                || kind == SyntaxKind::CALL_EXPR
-                || kind == SyntaxKind::TERNARY_EXPR
-                || kind == SyntaxKind::UNARY_EXPR
-                || kind == SyntaxKind::FIELD_EXPR
-                || kind == SyntaxKind::INDEX_EXPR
-            {
-                return None;
-            }
+        if is_literal {
+            return match part.kind() {
+                SyntaxKind::KW_TRUE => Some(BooleanValue::True),
+                SyntaxKind::KW_FALSE => Some(BooleanValue::False),
+                _ => None,
+            };
         }
+        current = part.into_node()?;
     }
-
-    None
 }
 
 #[cfg(test)]
@@ -275,6 +340,91 @@ mod tests {
             code,
             DiagnosticCode::UselessTernaryOperator,
             expect![[r#""#]],
+        );
+    }
+
+    #[test]
+    fn test_boolean_inside_constructor_is_not_useless() {
+        let code = r#"А = ?(У, Новый Структура("П", Истина), Новый Структура("П", Ложь));
+А = ?(У, Новый Структура("П", Истина), Ложь);
+А = ?(У, Новый Структура("П", Ложь), Новый Структура("П,Р", Ложь, 5));
+А = ?(У, (Новый Структура("П", Истина)), (Новый Структура("П", Ложь)));
+А = ?(Новый Структура("П", Истина), 1, 2);"#;
+        check_diagnostics_snapshot_for(
+            code,
+            DiagnosticCode::UselessTernaryOperator,
+            expect![[r#""#]],
+        );
+        check_fix_snapshot_for(code, DiagnosticCode::UselessTernaryOperator, expect![[r#""#]]);
+    }
+
+    #[test]
+    fn test_signed_boolean_is_not_a_literal() {
+        let code = "А = ?(Б = 1, -Истина, -Ложь);";
+        check_diagnostics_snapshot_for(
+            code,
+            DiagnosticCode::UselessTernaryOperator,
+            expect![[r#""#]],
+        );
+    }
+
+    #[test]
+    fn test_parenthesized_literals_are_still_useless() {
+        let code = "А = ?(Б = 1, (Истина), ((Ложь)));";
+        check_fix_snapshot_for(
+            code,
+            DiagnosticCode::UselessTernaryOperator,
+            expect![[r#"
+                UselessTernaryOperator @ 1:5..1:33 — Заменить на условие [fix_all=true]
+                А = (Б = 1);"#]],
+        );
+    }
+
+    #[test]
+    fn test_fix_skipped_for_unsafe_conditions() {
+        let code = r#"А = Ложь И
+?(
+#Если Клиент Тогда
+Истина
+#Иначе
+Ложь Или Истина
+#КонецЕсли
+, Истина, Ложь)
+;
+Б = ?(-Истина, Истина, Ложь);
+В = ?((-Истина), Истина, Ложь);
+Г = ?(+Флаг, Истина, Ложь);
+Д = ?(Новый Структура("П", Истина), Истина, Ложь);
+Е = ?(0, Истина, Ложь);
+Ж = ?(1, Истина, Ложь);
+З = ?("1", Истина, Ложь);
+И = ?(Неопределено, Истина, Ложь);
+К = ?(А + Б, Истина, Ложь);
+Л = ?((А - Б), Истина, Ложь);"#;
+        check_fix_snapshot_for(code, DiagnosticCode::UselessTernaryOperator, expect![[r#""#]]);
+    }
+
+    #[test]
+    fn test_fix_keeps_comparison_with_arithmetic_operand() {
+        let code = "А = ?(Б + В = 0, Истина, Ложь);";
+        check_fix_snapshot_for(
+            code,
+            DiagnosticCode::UselessTernaryOperator,
+            expect![[r#"
+                UselessTernaryOperator @ 1:5..1:31 — Заменить на условие [fix_all=true]
+                А = (Б + В = 0);"#]],
+        );
+    }
+
+    #[test]
+    fn test_fix_wraps_await_condition() {
+        let code = "А = ?(Ждать Проверить(), Истина, Ложь) И Б;";
+        check_fix_snapshot_for(
+            code,
+            DiagnosticCode::UselessTernaryOperator,
+            expect![[r#"
+                UselessTernaryOperator @ 1:5..1:39 — Заменить на условие [fix_all=true]
+                А = (Ждать Проверить()) И Б;"#]],
         );
     }
 

@@ -8,7 +8,9 @@ use stdx::case::CaseExt;
 
 pub mod inspection;
 mod services;
+mod supplemental;
 pub use services::*;
+pub use supplemental::*;
 
 fn inspection_origin(db: &dyn base_db::SourceDatabase, id: vfs::FileId) -> String {
     inspection_origin_query(db, base_db::FileIdInput::new(db, id))

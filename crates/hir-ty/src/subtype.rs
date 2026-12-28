@@ -232,7 +232,7 @@ fn is_tabular_row_bridge(a: &TypeKind, b: &TypeKind) -> bool {
     }
     fn is_row_platform_object(ty: &TypeKind) -> bool {
         matches!(ty, TypeKind::PlatformObject(facet)
-            if crate::platform_type_name::is_tabular_row_name(&facet.name))
+            if crate::platform_type_name::is_row_like_platform_type_name(&facet.name))
     }
     (is_row_metadata_ref(a) && is_row_platform_object(b))
         || (is_row_platform_object(a) && is_row_metadata_ref(b))
@@ -585,6 +585,15 @@ fn is_coercible_to_inner(
 /// separator (`ПолеФормы:Реквизит -> Число | Строка` is one form control). The labels use one
 /// fixed locale so that the answer does not depend on the language of the message.
 pub fn type_sets_overlap(db: &dyn TypeKernelDb, expected: TypeId, actual: TypeId) -> bool {
+    let expected_members = union_members(db, expected);
+    let actual_members = union_members(db, actual);
+    if actual_members.iter().any(|&a| {
+        expected_members
+            .iter()
+            .any(|&e| is_tabular_row_bridge(db.lookup_type(a), db.lookup_type(e)))
+    }) {
+        return true;
+    }
     let expected = member_labels(db, expected);
     let actual = member_labels(db, actual);
     actual.iter().any(|actual_label| {
@@ -593,6 +602,15 @@ pub fn type_sets_overlap(db: &dyn TypeKernelDb, expected: TypeId, actual: TypeId
                 || is_platform_type_variant_of(actual_label, expected_label)
         })
     })
+}
+
+fn union_members(db: &dyn TypeKernelDb, ty: TypeId) -> Vec<TypeId> {
+    match db.lookup_type(ty) {
+        TypeKind::Union(members) => {
+            members.iter().flat_map(|member| union_members(db, *member)).collect()
+        }
+        _ => vec![ty],
+    }
 }
 
 fn member_labels(db: &dyn TypeKernelDb, ty: TypeId) -> Vec<String> {
@@ -954,6 +972,8 @@ mod tests {
             "Line of a tabular section",
             "СтрокаТабличнойЧасти",
             "TabularSectionRow",
+            "ДанныеФормыЭлементКоллекции",
+            "FormDataCollectionItem",
         ] {
             assert!(
                 is_assignable(&db, row, db.platform_object(name.to_string())),
@@ -970,8 +990,11 @@ mod tests {
             MetadataKind::TabularSectionRow { parent: bsl_metadata::MdoType::Document },
             "X.Y",
         );
-        let generic = db.platform_object("Строка табличной части".to_string());
-        assert!(is_assignable(&db, generic, row));
+        for name in ["Строка табличной части", "ДанныеФормыЭлементКоллекции"]
+        {
+            let generic = db.platform_object(name.to_string());
+            assert!(is_assignable(&db, generic, row), "{name:?} must be assignable to row");
+        }
     }
 
     #[test]
@@ -1991,5 +2014,104 @@ mod tests {
         assert!(is_assignable(&db, goods, bare));
         assert!(is_assignable(&db, bare, goods));
         assert!(is_assignable(&db, goods, partners));
+    }
+
+    #[test]
+    fn type_algebra_union_is_commutative_and_unknown_monotonic() {
+        let db = InMemoryDb::new();
+        let catalog_ref = db.metadata_ref(
+            hir_def::ty::MetadataKind::CatalogRef,
+            "Справочник1".to_string(),
+            &bsl_types::testing::RootConfigCtx,
+        );
+        let doc_obj = db.metadata_ref(
+            hir_def::ty::MetadataKind::DocumentObject,
+            "Документ1".to_string(),
+            &bsl_types::testing::RootConfigCtx,
+        );
+        let samples = [
+            db.number(None, None),
+            db.string(None, false),
+            db.boolean(),
+            db.date(bsl_types::facet::DateComponent::DateTime),
+            db.undefined(),
+            db.null(),
+            db.array(None),
+            db.structure(None),
+            catalog_ref,
+            doc_obj,
+            db.platform_object("ЗаписьJSON".to_string()),
+            db.any(),
+        ];
+        let unknown = db.unknown();
+
+        // Commutativity of Union under both assignability and coercibility.
+        for &a in &samples {
+            for &b in &samples {
+                let ab = db.union(vec![a, b]);
+                let ba = db.union(vec![b, a]);
+                assert!(is_assignable(&db, ab, ba), "union({a:?}, {b:?}) <= union({b:?}, {a:?})");
+                assert!(is_assignable(&db, ba, ab), "union({b:?}, {a:?}) <= union({a:?}, {b:?})");
+                for &target in &samples {
+                    assert_eq!(
+                        is_assignable(&db, ab, target),
+                        is_assignable(&db, ba, target),
+                        "assignable LHS order must not matter for ({a:?}, {b:?}) -> {target:?}"
+                    );
+                    assert_eq!(
+                        is_assignable(&db, target, ab),
+                        is_assignable(&db, target, ba),
+                        "assignable RHS order must not matter for {target:?} -> ({a:?}, {b:?})"
+                    );
+                    assert_eq!(
+                        is_coercible_to(&db, ab, target),
+                        is_coercible_to(&db, ba, target),
+                        "coercible LHS order must not matter for ({a:?}, {b:?}) -> {target:?}"
+                    );
+                    assert_eq!(
+                        is_coercible_to(&db, target, ab),
+                        is_coercible_to(&db, target, ba),
+                        "coercible RHS order must not matter for {target:?} -> ({a:?}, {b:?})"
+                    );
+                }
+            }
+        }
+
+        // Unknown stays universally compatible and order-independent in Union,
+        // and Any absorbs any sibling arm.
+        let any = db.any();
+        for &a in &samples {
+            assert_eq!(
+                db.union(vec![a, unknown]),
+                db.union(vec![unknown, a]),
+                "Union with Unknown must be order-independent for {a:?}"
+            );
+            assert_eq!(db.union(vec![a, any]), any, "Union({a:?}, Any) must absorb into Any");
+            assert_eq!(db.union(vec![any, a]), any, "Union(Any, {a:?}) must absorb into Any");
+            assert!(is_assignable(&db, unknown, a), "Unknown must be assignable to {a:?}");
+            assert!(is_assignable(&db, a, unknown), "{a:?} must be assignable to Unknown");
+            assert!(is_coercible_to(&db, unknown, a), "Unknown must be coercible to {a:?}");
+            assert!(is_coercible_to(&db, a, unknown), "{a:?} must be coercible to Unknown");
+        }
+
+        // Target-union monotonicity for the subtyping lattice: widening an expected
+        // slot `a` to `Union(a, b)` must never reject a value that `a` alone already
+        // accepts. (Argument-boundary `is_coercible_to` intentionally restricts bare
+        // `String` auto-stringification to non-union `String` slots.)
+        for &from in &samples {
+            for &a in &samples {
+                if !is_assignable(&db, from, a) {
+                    continue;
+                }
+                for &b in &samples {
+                    let ab = db.union(vec![a, b]);
+                    let ba = db.union(vec![b, a]);
+                    assert!(
+                        is_assignable(&db, from, ab) && is_assignable(&db, from, ba),
+                        "widening target {a:?} with {b:?} must preserve assignability of {from:?}"
+                    );
+                }
+            }
+        }
     }
 }
