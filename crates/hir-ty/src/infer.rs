@@ -41,6 +41,8 @@ mod branch_flow;
 mod query_facts;
 #[path = "infer_replacement.rs"]
 mod replacement;
+#[path = "infer_search_by_literal.rs"]
+mod search_by_literal;
 pub use replacement::{replacement_applicability, ReplacementApplicability};
 
 static DEPRECATED_PLATFORM_MEMBER_OWNERS: Lazy<FxHashSet<String>> = Lazy::new(|| {
@@ -1215,6 +1217,13 @@ pub enum InferenceDiagnostic {
     GuardedCall {
         expr: ExprId,
         category: bsl_platform::security::Category,
+    },
+    /// A manager's search by a value written in the code. `callee` and `method` place the
+    /// finding: it starts at the method name, not at the receiver.
+    SearchByLiteral {
+        expr: ExprId,
+        callee: ExprId,
+        method: Name,
     },
     /// A read of an implicit local that some executable path reaches with no
     /// assignment to it; `path` names what that path does.
@@ -3567,6 +3576,7 @@ impl<'db> InferenceContext<'db> {
             InferenceDiagnostic::PlatformMemberHiddenByCompatibilityMode { expr, .. } => *expr,
             InferenceDiagnostic::ModuleAccessibility { expr, .. } => *expr,
             InferenceDiagnostic::GuardedCall { expr, .. } => *expr,
+            InferenceDiagnostic::SearchByLiteral { expr, .. } => *expr,
             InferenceDiagnostic::UninitializedRead { expr, .. } => *expr,
         };
         if self.body.is_recovered(key) {
@@ -9513,6 +9523,14 @@ impl<'db> InferenceContext<'db> {
                 self.expr_types.insert(callee, self.db.unknown());
                 return return_ty;
             }
+            self.report_search_by_literal(
+                call_expr,
+                callee,
+                base_id,
+                receiver_ty,
+                &method_name,
+                args,
+            );
             // The spelled-out-chain report belongs to the manager receiver, not to
             // whether a user method answers, so it fires before resolution — the
             // same position it held when this was three separate branches.
@@ -9650,28 +9668,7 @@ impl<'db> InferenceContext<'db> {
                         }
                     }
                     let ret = self.record_candidate_call_arg_binding(callee, args, candidates);
-                    if self.loop_depth > 0
-                        && !self.calls_with_unread_target.contains(&callee)
-                        && matches!(self.db.lookup_type(receiver_ty), TypeKind::ObjectManager(_))
-                        && [
-                            ("НайтиПоКоду", "FindByCode"),
-                            ("НайтиПоНаименованию", "FindByDescription"),
-                            ("НайтиПоНомеру", "FindByNumber"),
-                            ("НайтиПоРеквизиту", "FindByAttribute"),
-                        ]
-                        .iter()
-                        .any(|(ru, en)| {
-                            crate::method_lookup::is_platform_name_str(method_name.as_str(), ru, en)
-                        })
-                        && self.platform_read_call_is_resolved(callee, false)
-                    {
-                        self.push_inference_diagnostic(InferenceDiagnostic::ImplicitDatabaseRead {
-                            expr: call_expr,
-                            kind: ImplicitDatabaseReadKind::ManagerFind {
-                                method: method_name.clone(),
-                            },
-                        });
-                    }
+                    self.report_search_in_loop(call_expr, callee, receiver_ty, &method_name);
                     ret
                 }
                 None => {

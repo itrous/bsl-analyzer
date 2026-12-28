@@ -106,6 +106,12 @@ impl LocalRange {
         LocalRange(self.0.cover(other.0))
     }
 
+    /// The last `len` of the range, or all of it when it is shorter.
+    pub fn suffix(self, len: TextSize) -> LocalRange {
+        let end = self.0.end();
+        LocalRange(TextRange::new(end - len.min(self.len()), end))
+    }
+
     /// The range in the coordinates of the body's own root — for slicing the
     /// detached root's text or walking its tree, never for the file.
     pub fn in_root(self) -> TextRange {
@@ -159,6 +165,8 @@ mod tests {
         assert_eq!(inner.cover(outer), outer);
         assert_eq!(inner.len(), TextSize::new(2));
         assert!(LocalRange::empty(inner.start()).is_empty());
+        assert_eq!(outer.suffix(TextSize::new(3)).in_root(), range(7, 10));
+        assert_eq!(outer.suffix(TextSize::new(30)), outer);
         assert!(inner.start() < inner.end());
     }
 }
