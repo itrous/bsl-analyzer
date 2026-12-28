@@ -4971,9 +4971,7 @@ impl<'db> InferenceContext<'db> {
         }
         if let Expr::Field { base, .. } = self.body.expr(callee) {
             let base_id = ExprId::from_idx(*base);
-            if !self.checked_receivers.contains_key(&base_id)
-                && matches!(self.body.expr(base_id), Expr::Path(name) if self.body_writes_name(name))
-            {
+            if self.receiver_depends_on_written_local(base_id) {
                 if cache.has_unresolved_jump(self) {
                     return None;
                 }
@@ -4996,6 +4994,28 @@ impl<'db> InferenceContext<'db> {
             }
         }
         Some(target)
+    }
+
+    /// Whether `expr` starts from a local name written in this body (walking through field, index
+    /// and method/field-call receiver chains, matching `types_on_every_path`).
+    fn receiver_depends_on_written_local(&self, mut expr: ExprId) -> bool {
+        loop {
+            if self.checked_receivers.contains_key(&expr) {
+                return false;
+            }
+            match self.body.expr(expr) {
+                Expr::Path(name) => return self.body_writes_name(name),
+                Expr::Field { base, .. } | Expr::Index { base, .. } => {
+                    expr = ExprId::from_idx(*base);
+                }
+                Expr::MethodCall { receiver, .. } => expr = ExprId::from_idx(*receiver),
+                Expr::Call { callee, .. } => match self.body.expr_idx(*callee) {
+                    Expr::Field { base, .. } => expr = ExprId::from_idx(*base),
+                    _ => return false,
+                },
+                _ => return false,
+            }
+        }
     }
 
     /// The operation a call proves to execute. Reaching definitions are solved on the first call

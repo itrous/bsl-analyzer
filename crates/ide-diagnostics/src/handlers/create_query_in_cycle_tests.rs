@@ -1846,4 +1846,14 @@ fn create_query_in_cycle_register_read_control_flow_and_rebinding() {
     // Register manager copied through a local alias still fires, while a collection alias stays silent.
     let alias_read = "Процедура Тест(Строки, О)\n\tМ = РегистрыСведений.Курсы;\n\tН = М;\n\tДанные = Новый Соответствие;\n\tКэш = Данные;\n\tДля Каждого Э Из Строки Цикл\n\t\tИтог = Н.Получить(О);\n\t\tКлюч = Кэш.Получить(О);\n\tКонецЦикла;\nКонецПроцедуры\n";
     assert_eq!(register_reads(alias_read), vec!["Н.Получить(О)"]);
+
+    // A compound receiver whose local base was rebound by reference must not bind a local call edge.
+    let rebound_compound_local = "Функция Получить(О) Экспорт\n\tВозврат РегистрыСведений.Цены.Получить(О);\nКонецФункции\n\nПроцедура Подменить(Х)\n\tХ = Новый Структура(\"Курсы\", Новый Соответствие);\nКонецПроцедуры\n\nПроцедура Тест(Строки, О)\n\tМ = РегистрыСведений;\n\tПодменить(М);\n\tДля Каждого Э Из Строки Цикл\n\t\tИтог = М.Курсы.Получить(О);\n\tКонецЦикла;\nКонецПроцедуры\n";
+    let diags = register_diagnostics_of(
+        "InformationRegisters/Курсы/Ext/ManagerModule.bsl",
+        rebound_compound_local,
+        &[],
+        &[],
+    );
+    assert_eq!(texts_of(rebound_compound_local, &diags, CALL), Vec::<String>::new());
 }
