@@ -1366,9 +1366,15 @@ fn syntax_help_card(
 }
 
 /// The name that leads back to this very type: a Russian name shared by two types
-/// resolves to only one of them.
+/// resolves to only one of them, unless the English name itself points elsewhere.
 fn type_lookup_name<'a>(platform: &PlatformDataInner, ru: &'a str, en: &'a str) -> &'a str {
-    if !en.is_empty() && platform.is_ambiguous_type_name(ru) {
+    if !en.is_empty()
+        && platform.is_ambiguous_type_name(ru)
+        && platform.get_type(en).is_none_or(|resolved| {
+            display_type_name(&resolved.english_name).to_lowercase()
+                == display_type_name(en).to_lowercase()
+        })
+    {
         en
     } else {
         ru
@@ -2759,6 +2765,52 @@ mod tests {
         }
         let card = bsl_syntax_help("Array", None, 50_000).unwrap();
         assert!(extract_text(&card).contains("type_name=\"Массив\""));
+    }
+
+    #[test]
+    fn type_lookup_keeps_russian_name_when_english_key_points_to_another_type() {
+        let cases = [
+            (
+                r#"{"types":[{"name":"Тёзка","english_name":"Peer"},{"name":"Тёзка","english_name":"Widget"},{"name":"Widget","english_name":"Other"}],"methods":[{"id":1,"type_name":"Widget","name":"Свой","english_name":"Own"},{"id":2,"type_name":"Other","name":"Чужой","english_name":"Foreign"}]}"#,
+                "Тёзка",
+            ),
+            (
+                r#"{"types":[{"name":"Widget","english_name":"Other"},{"name":"Тёзка","english_name":"Widget"},{"name":"Тёзка","english_name":"Peer"}],"methods":[{"id":1,"type_name":"Widget","name":"Свой","english_name":"Own"},{"id":2,"type_name":"Other","name":"Чужой","english_name":"Foreign"}]}"#,
+                "Widget",
+            ),
+        ];
+        for (src, expected_lookup) in cases {
+            let mut help = bsl_platform::PlatformHelp::missing(
+                bsl_platform::PlatformHelpRequest::Unselected,
+                "fixture",
+            );
+            help.snapshot = bsl_platform::PlatformSnapshot::from_corpus_json_with_overlays(
+                src.as_bytes(),
+                r#"{"schema_version":1,"method_parameter_overrides":[],"global_function_parameter_overrides":[]}"#,
+            )
+            .expect("valid snapshot");
+            let platform = PlatformDataInner::from_help(help);
+            let widget = platform
+                .all_types()
+                .iter()
+                .find(|item| item.english_name == "Widget")
+                .expect("Widget type");
+            assert_eq!(
+                type_lookup_name(&platform, &widget.name, &widget.english_name),
+                expected_lookup
+            );
+            let (text, card) = type_card(&platform, widget);
+            assert_eq!(serde_json::to_value(card).unwrap()["methods"][0]["english_name"], "Own");
+            assert!(text.contains(&format!("type_name=\"{expected_lookup}\"")), "{text}");
+
+            let docs = build_reference_documents_from(&platform);
+            let doc = docs
+                .iter()
+                .find(|doc| doc.kind == "type" && doc.title == "Тёзка / Widget")
+                .expect("Widget document");
+            assert!(doc.body.contains("Свой / Own"), "{}", doc.body);
+            assert!(!doc.body.contains("Чужой / Foreign"), "{}", doc.body);
+        }
     }
 
     #[test]
