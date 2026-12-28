@@ -456,14 +456,13 @@ pub(crate) fn resolve_card(
     Ok(ide::symbol_info(db, &req))
 }
 
+use crate::tools::name_answer::GraphUsagesSource;
+
 /// Serialize a resolved card, enriching it with a graph-derived `usages` summary when the
-/// graph is available. `graph` is `None` when the call graph is not `Ready` — the core card is
-/// still returned, stamped with `usages_unavailable`. The symbol is bridged to the graph by the
-/// durable id the resident resolution already produced (`card.graph_id`), so no fuzzy
-/// re-resolution is needed and a dotted `Module.Method` name resolves its fan-in reliably.
+/// graph is available.
 pub(crate) fn render_card(
     card: &SymbolInfoCard,
-    graph: Option<&GraphDb>,
+    graph: GraphUsagesSource<'_>,
     top_modules: usize,
     max_output_tokens: usize,
     stamp: &ResidentStamp<'_>,
@@ -477,23 +476,28 @@ pub(crate) fn render_session_card(
     max_output_tokens: usize,
     stamp: &ResidentStamp<'_>,
 ) -> CallToolResult {
-    render_card_with_graph(card, None, Some(graph), DEFAULT_TOP_MODULES, max_output_tokens, stamp)
+    render_card_with_graph(
+        card,
+        GraphUsagesSource::Indexing,
+        Some(graph),
+        DEFAULT_TOP_MODULES,
+        max_output_tokens,
+        stamp,
+    )
 }
 
 fn render_card_with_graph(
     card: &SymbolInfoCard,
-    graph: Option<&GraphDb>,
+    graph: GraphUsagesSource<'_>,
     session: Option<&crate::worktree::graph::SessionGraph>,
     top_modules: usize,
     max_output_tokens: usize,
     stamp: &ResidentStamp<'_>,
 ) -> CallToolResult {
     let mut body = card_to_value(card);
-    // Three states, not one flag: the resident lost the symbol's semantics, the graph is
-    // still indexing, or the graph answered and does not know this symbol. They call for
-    // different reactions — retry, retry later, don't retry — so they get different codes.
     let mut degraded = card.semantics_unavailable;
     let mut indexing = false;
+    let mut busy = false;
 
     // The node's durable id, published whether or not the graph is up. It is derived from the
     // declaration, so it is knowable while the graph still indexes — and `references` prints
@@ -516,18 +520,24 @@ fn render_card_with_graph(
         }
     } else if !card.semantics_unavailable {
         match (card.graph_id.as_deref(), graph) {
-            (Some(graph_id), Some(graph)) => match usages(graph, graph_id, top_modules) {
-                Some(u) => {
-                    body["usages"] = u;
+            (Some(graph_id), GraphUsagesSource::Ready(graph)) => {
+                match usages(graph, graph_id, top_modules) {
+                    Some(u) => {
+                        body["usages"] = u;
+                    }
+                    None => {
+                        body["usages_unavailable"] = json!("symbol not in call graph");
+                        degraded = true;
+                    }
                 }
-                None => {
-                    body["usages_unavailable"] = json!("symbol not in call graph");
-                    degraded = true;
-                }
-            },
+            }
             // Cards without a graph id (metadata objects/attributes, platform members) carry no
             // usages summary; only note the graph being unavailable for graph-addressable symbols.
-            (Some(_), None) => {
+            (Some(_), GraphUsagesSource::Busy) => {
+                body["usages_unavailable"] = json!("graph busy");
+                busy = true;
+            }
+            (Some(_), GraphUsagesSource::Indexing) => {
                 body["usages_unavailable"] = json!("graph indexing");
                 indexing = true;
             }
@@ -559,6 +569,11 @@ fn render_card_with_graph(
                 indexing,
                 ReasonCode::IndexBuilding,
                 "the call graph is still indexing, so usages are not counted yet",
+            )
+            .when(
+                busy,
+                ReasonCode::GraphBusy,
+                "the call graph is busy serving other requests; retry shortly",
             )
         // Deliberately NOT stamped here: the workspace-wide unread counter. This answer is
         // one resolved symbol, and a hole in an unrelated module does not make it less
@@ -1300,9 +1315,15 @@ mod tests {
         card.members =
             vec![SymbolMember::metadata("Товары", "ТабличнаяЧасть", "tabular_section", None)];
         let roots = stand_roots();
-        let body = render_card(&card, None, DEFAULT_TOP_MODULES, 6000, &stamp(&roots))
-            .structured_content
-            .expect("card structuredContent");
+        let body = render_card(
+            &card,
+            GraphUsagesSource::Indexing,
+            DEFAULT_TOP_MODULES,
+            6000,
+            &stamp(&roots),
+        )
+        .structured_content
+        .expect("card structuredContent");
 
         let member = &body["members"][0];
         assert!(
@@ -1364,7 +1385,13 @@ mod tests {
     fn render_card_without_graph_stamps_usages_unavailable() {
         let card = method_card();
         let roots = stand_roots();
-        let result = render_card(&card, None, DEFAULT_TOP_MODULES, 6000, &stamp(&roots));
+        let result = render_card(
+            &card,
+            GraphUsagesSource::Indexing,
+            DEFAULT_TOP_MODULES,
+            6000,
+            &stamp(&roots),
+        );
         let body = result.structured_content.unwrap();
         serde_json::from_value::<SymbolInfoOutput>(body.clone()).expect("ok output schema shape");
         assert_eq!(body["kind"], "function");
@@ -1378,6 +1405,22 @@ mod tests {
         assert_eq!(body["freshness"]["completeness"]["reasons"][0]["code"], "index_building");
     }
 
+    #[test]
+    fn render_card_with_busy_graph_stamps_graph_busy_not_index_building() {
+        let card = method_card();
+        let roots = stand_roots();
+        let result =
+            render_card(&card, GraphUsagesSource::Busy, DEFAULT_TOP_MODULES, 6000, &stamp(&roots));
+        let body = result.structured_content.unwrap();
+        serde_json::from_value::<SymbolInfoOutput>(body.clone()).expect("ok output schema shape");
+        assert_eq!(body["usages_unavailable"], "graph busy");
+        assert!(body.get("usages").is_none());
+        assert_eq!(body["freshness"]["completeness"]["status"], "partial");
+        let reasons = body["freshness"]["completeness"]["reasons"].as_array().unwrap();
+        assert_eq!(reasons.len(), 1);
+        assert_eq!(reasons[0]["code"], "graph_busy");
+    }
+
     /// The card keeps its legacy 1-based `definition.line` AND gains the contract location:
     /// both are asserted together, because dropping either is the failure this step exists
     /// to prevent.
@@ -1386,9 +1429,15 @@ mod tests {
     fn a_card_carries_both_the_old_line_and_the_new_location() {
         let card = method_card();
         let roots = stand_roots();
-        let body = render_card(&card, None, DEFAULT_TOP_MODULES, 6000, &stamp(&roots))
-            .structured_content
-            .unwrap();
+        let body = render_card(
+            &card,
+            GraphUsagesSource::Indexing,
+            DEFAULT_TOP_MODULES,
+            6000,
+            &stamp(&roots),
+        )
+        .structured_content
+        .unwrap();
 
         assert_eq!(body["definition"]["line"], 3);
         assert_eq!(body["definition"]["path"], "/ws/src/cf/CommonModules/МойМодуль/Ext/Module.bsl");
@@ -1417,7 +1466,9 @@ mod tests {
         let stamp =
             ResidentStamp { roots: None, revision: 7, topology: 1, stale: false, unread_files: 0 };
         let body =
-            render_card(&card, None, DEFAULT_TOP_MODULES, 6000, &stamp).structured_content.unwrap();
+            render_card(&card, GraphUsagesSource::Indexing, DEFAULT_TOP_MODULES, 6000, &stamp)
+                .structured_content
+                .unwrap();
 
         assert_eq!(body["definitions"][0]["location_unavailable"], "roots_unavailable");
         assert!(body["definitions"][0].get("location").is_none());
@@ -1441,8 +1492,20 @@ mod tests {
         card.doc = Some("Документация".repeat(2_000));
         card.definition.as_mut().unwrap().snippet = Some("Фрагмент".repeat(2_000));
         let roots = stand_roots();
-        let first = render_card(&card, None, DEFAULT_TOP_MODULES, 1_000, &stamp(&roots));
-        let second = render_card(&card, None, DEFAULT_TOP_MODULES, 1_000, &stamp(&roots));
+        let first = render_card(
+            &card,
+            GraphUsagesSource::Indexing,
+            DEFAULT_TOP_MODULES,
+            1_000,
+            &stamp(&roots),
+        );
+        let second = render_card(
+            &card,
+            GraphUsagesSource::Indexing,
+            DEFAULT_TOP_MODULES,
+            1_000,
+            &stamp(&roots),
+        );
         assert!(serialized_bytes(&first) <= 4_000);
         let body = first.structured_content.unwrap();
         serde_json::from_value::<SymbolInfoOutput>(body.clone())
@@ -1458,7 +1521,8 @@ mod tests {
         let text = first.content[0].as_text().expect("JSON text mirror").text.as_str();
         assert_eq!(serde_json::from_str::<Value>(text).unwrap(), body);
 
-        let tiny = render_card(&card, None, DEFAULT_TOP_MODULES, 1, &stamp(&roots));
+        let tiny =
+            render_card(&card, GraphUsagesSource::Indexing, DEFAULT_TOP_MODULES, 1, &stamp(&roots));
         let tiny_body = tiny.structured_content.unwrap();
         assert_eq!(
             tiny_body
@@ -2005,7 +2069,13 @@ mod tests {
                             legacy_render_card(&card, None, DEFAULT_TOP_MODULES, budget, &stamp);
                         shapes.insert(shape(&expected));
                         assert_eq!(
-                            wire(&render_card(&card, None, DEFAULT_TOP_MODULES, budget, &stamp)),
+                            wire(&render_card(
+                                &card,
+                                GraphUsagesSource::Indexing,
+                                DEFAULT_TOP_MODULES,
+                                budget,
+                                &stamp
+                            )),
                             wire(&expected),
                             "{label} card, symbol padding {padding:?}, {budget} tokens",
                         );
@@ -2025,10 +2095,15 @@ mod tests {
             let roots = stand_roots();
             for padding in SYMBOL_PADDINGS {
                 let (_, card) = cards(padding).into_iter().next().unwrap();
-                let mut body =
-                    render_card(&card, None, DEFAULT_TOP_MODULES, usize::MAX, &stamp(&roots))
-                        .structured_content
-                        .unwrap();
+                let mut body = render_card(
+                    &card,
+                    GraphUsagesSource::Indexing,
+                    DEFAULT_TOP_MODULES,
+                    usize::MAX,
+                    &stamp(&roots),
+                )
+                .structured_content
+                .unwrap();
                 body["usages"] = json!({
                     "count": 12,
                     "top_modules": [

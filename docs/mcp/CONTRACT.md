@@ -30,7 +30,7 @@ uri: bsl-analyzer://contract
 
 ```jsonc
 {
-  "contract_version": "3.14",
+  "contract_version": "3.15",
   "build_version": "0.2.80",
   "mcp": {
     "profiles": {
@@ -265,6 +265,13 @@ assert major == "3" and int(minor) >= 2
 
 `build_version` остаётся в документе, но для feature-detection он не нужен —
 именно ради этого и введена отдельная версия.
+
+В контракте `3.15` обогащающие чтения готового графа в `symbol_info`, `graph(action="resolve")`
+и `references` ждут свободный дескриптор до двух секунд вместо немедленного отказа и, если
+дескрипторы остались заняты, сообщают `graph_busy` в `freshness.completeness.reasons` (вместе с
+`providers[].state = "busy"` в словаре имён и `usages_unavailable: "graph busy"` в карточке
+`symbol_info`), а не `index_building`. Запросы, не обращающиеся к графу, дескриптор не ждут.
+Версии `outputSchema` не менялись.
 
 В контракте `3.14` содержательные действия `graph` на готовом графе, все дескрипторы чтения
 которого заняты другими запросами, ждут свободный до двух секунд и затем возвращают ошибку MCP

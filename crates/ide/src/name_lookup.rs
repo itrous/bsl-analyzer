@@ -126,6 +126,8 @@ name_vocabulary! {
         Answered => "answered";
         /// Exists but is still being built. Retrying later can change the answer.
         NotReady => "not_ready";
+        /// Exists and is ready, but every read handle was busy. Retrying shortly can change it.
+        Busy => "busy";
         /// Not consulted, because the caller narrowed the question past
         /// everything this provider can supply. Not a gap in the answer.
         NotAsked => "not_asked";
@@ -718,23 +720,21 @@ impl NameLookupResult {
     /// `not_asked` and `unavailable` do not count: the first is the caller's own
     /// narrowing, the second a property of the configuration.
     pub fn is_partial(&self) -> bool {
-        self.providers
-            .iter()
-            .any(|r| matches!(r.state, ProviderState::NotReady | ProviderState::Failed))
+        self.providers.iter().any(|r| is_incomplete_provider(r.state))
     }
 
     /// The providers that made it partial, for the reason detail.
     pub fn incomplete_providers(&self) -> Vec<ProviderReport> {
-        self.providers
-            .iter()
-            .copied()
-            .filter(|r| matches!(r.state, ProviderState::NotReady | ProviderState::Failed))
-            .collect()
+        self.providers.iter().copied().filter(|r| is_incomplete_provider(r.state)).collect()
     }
 
     pub fn state_of(&self, provider: ProviderId) -> Option<ProviderState> {
         self.providers.iter().find(|r| r.provider == provider).map(|r| r.state)
     }
+}
+
+fn is_incomplete_provider(state: ProviderState) -> bool {
+    matches!(state, ProviderState::NotReady | ProviderState::Busy | ProviderState::Failed)
 }
 
 /// Which tier a plain name lands in, or `None` when it does not match at all.

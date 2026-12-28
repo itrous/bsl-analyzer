@@ -276,6 +276,8 @@ reason_code! {
     ResultCap => "result_cap";
     /// An index needed for part of the answer is still being built.
     IndexBuilding => "index_building";
+    /// The call graph is ready, but every read handle was busy; retry shortly.
+    GraphBusy => "graph_busy";
     /// Some files could not be read.
     UnreadableFiles => "unreadable_files";
     /// Part of the request lies outside the configured analysis scope.
@@ -337,6 +339,10 @@ impl Completeness {
 
     pub fn partial(code: ReasonCode, detail: impl Into<String>) -> Self {
         Self { reasons: vec![Reason { code, detail: detail.into() }] }
+    }
+
+    pub fn has(&self, code: ReasonCode) -> bool {
+        self.reasons.iter().any(|reason| reason.code == code)
     }
 
     /// Record a reason when `present` holds. Takes the flag rather than being called

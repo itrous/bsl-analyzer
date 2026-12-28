@@ -686,7 +686,11 @@ JSON-экранирование, модель, dimensions и provider routing. �
 
 ## Совместимость indexing
 
-Текущий machine contract — `3.14`: готовый граф, все дескрипторы которого заняты, отвечает
+Текущий machine contract — `3.15`: `symbol_info`, `graph(action="resolve")` и `references`
+при занятых дескрипторах готового графа ждут свободный до двух секунд и при исчерпании
+возвращают `graph_busy` / `providers[].state = "busy"` / `usages_unavailable: "graph busy"`
+вместо `index_building`;
+в `3.14` готовый граф, все дескрипторы которого заняты, отвечает
 ошибкой `graph_busy`, а не `loading`;
 в `3.13` для терминальных отказов `search_code` добавлены
 коды ошибок `data.reasonCode` (`native_failure`, `cache_unavailable`) и `unreadable_files`

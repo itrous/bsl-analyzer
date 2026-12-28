@@ -47,8 +47,8 @@ pub(crate) use scan::{classify_changes, FileStat, WorkspaceDiff};
     reason = "the stable graph facade preserves crate::graph snapshot paths while implementation stays private"
 )]
 pub(crate) use snapshot::{
-    BackgroundSnapshotError, GraphReadError, GraphSnapshot, GraphStore, PooledGraphDb,
-    BACKGROUND_READ_WAIT,
+    BackgroundSnapshotError, GraphReadError, GraphSnapshot, GraphStore, OptionalGraphSnapshot,
+    PooledGraphDb, BACKGROUND_READ_WAIT,
 };
 pub(crate) use state::{GraphState, OwedContextMarks};
 #[allow(

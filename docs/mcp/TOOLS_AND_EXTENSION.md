@@ -103,7 +103,7 @@
 `list_platform` имеет версию `1`; `status` обоих профилей имеет версию `4` и форму
 `{action:"status",schema_version:"4",profile,state,indexing}` с необязательными
 `semantic_failure` и `embedding_profile`; профиль содержит `wire_model`, `storage_identity`
-и `dimension`. `state` — `ready|loading|busy|failed`. Машинный контракт имеет версию `3.14` (`3.14` заменяет `loading` на ошибку `graph_busy`, когда все дескрипторы готового графа заняты, `3.13` добавляет `data.reasonCode` `native_failure`/`cache_unavailable` для терминальных отказов `search_code` и `unreadable_files` с первого запуска, `3.12` — поле `snippet_truncated` в находку `search_code`, `3.11` — CLI-флаг `analyze --only-externals`, `3.10` — `analyze --target`); профиль `lite` (с `3.8`) добавляет `bsl-analyzer://platform-help` с провенансом активной справки и не строит проектный кеш/граф/индекс кода. `metadata` live object возвращает `schema_version="2"`
+и `dimension`. `state` — `ready|loading|busy|failed`. Машинный контракт имеет версию `3.15` (`3.15` добавляет `graph_busy` в словарь причин неполноты и `busy` в словарь состояний провайдеров, чтобы `symbol_info`, `graph(action="resolve")` и `references` при занятых дескрипторах готового графа ждали свободный и не называли граф строящимся, `3.14` заменяет `loading` на ошибку `graph_busy`, когда все дескрипторы готового графа заняты, `3.13` добавляет `data.reasonCode` `native_failure`/`cache_unavailable` для терминальных отказов `search_code` и `unreadable_files` с первого запуска, `3.12` — поле `snippet_truncated` в находку `search_code`, `3.11` — CLI-флаг `analyze --only-externals`, `3.10` — `analyze --target`); профиль `lite` (с `3.8`) добавляет `bsl-analyzer://platform-help` с провенансом активной справки и не строит проектный кеш/граф/индекс кода. `metadata` live object возвращает `schema_version="2"`
 с `completeness` и `truncated`; live `tree` и `object` учитывают общий `max_output_tokens`.
 Оба live-ответа дополнительно возвращают `query_schema_readiness="not_checked"`
 в конверте версии `2`, включая ответы с усечением. Полнота карточки описывает
@@ -757,9 +757,10 @@ retry_after_ms, failed_age_ms}`: причина там называется `rea
   агрегируются по ограниченной выборке вызывающих; расхождение помечается
   `top_modules_sampled: true`. Полный обход — `graph action=callers` по возвращённому
   `graph_id`.
-- **Отсутствие `usages` бывает трёх разных видов, и они не взаимозаменяемы.** Поля нет вовсе —
+- **Отсутствие `usages` бывает четырёх разных видов, и они не взаимозаменяемы.** Поля нет вовсе —
   у символа нет адресуемого узла графа (объекты метаданных, реквизиты, платформенные члены);
-  `usages_unavailable: "graph indexing"` — граф ещё строится, ответ стоит повторить;
+  `usages_unavailable: "graph indexing"` (причина `index_building`) — граф ещё строится, ответ стоит повторить после готовности;
+  `usages_unavailable: "graph busy"` (причина `graph_busy`) — граф уже готов, но все дескрипторы чтения были заняты другими запросами, повторите сам запрос чуть позже без опроса `status`;
   `usages_unavailable: "symbol not in call graph"` — граф готов и символа в нём нет.
 - **`semantics_unavailable: true`** — граф знает символ, а резидентная база уже нет
   (устаревший кандидат). Карточка при этом пустая, и содержимое считать достоверным нельзя.
@@ -911,7 +912,8 @@ retry_after_ms, failed_age_ms}`: причина там называется `rea
   `module_members`, `graph`.
 - **`providers` — состояние каждого источника, поимённо.** Закрытый словарь: `answered` —
   спрошен и ответил; `not_ready` — существует, но ещё строится, повтор запроса может
-  изменить ответ; `not_asked` — не спрошен, потому что вопрос сужен мимо всего, что этот
+  изменить ответ; `busy` — готов, но все дескрипторы чтения были заняты другими запросами,
+  повтор запроса чуть позже может вернуть полный ответ; `not_asked` — не спрошен, потому что вопрос сужен мимо всего, что этот
   источник даёт; `unavailable` — в этой конфигурации отсутствует по построению; `failed` —
   сборка провалилась, и ждать бесполезно.
 - **Пустой запрос спрашивает всех и никого.** На пустой строке ни один источник не
@@ -919,7 +921,8 @@ retry_after_ms, failed_age_ms}`: причина там называется `rea
   не ссылается, и доказанным нулём это не является.
 - **Пустой список сам по себе ничего не доказывает.** Доказанный ноль — это пустой список
   ПРИ всех источниках в `answered`. Если хоть один в `not_ready` или `failed`, конверт несёт
-  `index_building`, а `detail` перечисляет, какие именно. `not_asked` и `unavailable`
+  `index_building`, а `detail` перечисляет, какие именно; если источник в `busy`, конверт
+  несёт `graph_busy` (граф уже готов, повторять сам запрос без опроса `status`). `not_asked` и `unavailable`
   полноту не портят: первое — выбор вызывающего, второе — свойство конфигурации.
 - **`total` и `total_exact` — про счёт, а не про длину списка.** `total` — сколько нашлось
   до предела. Пока никто не упёрся в свой предел, `total_exact: true` и это точное число.
@@ -1606,7 +1609,7 @@ connection URL и учётные данные не записывают.
 
 ### Структурированный прогресс индексации
 
-Machine contract `3.14` публикуется через `bsl-analyzer contract` и ресурс
+Machine contract `3.15` публикуется через `bsl-analyzer contract` и ресурс
 `bsl-analyzer://contract`; схемы доступны в `tools/list`. Версии: search hits/not-ready
 `10` для `search_code` и `6` для docs-действий, search status `4`, graph schema
 descriptor `37`, indexing `1`;
