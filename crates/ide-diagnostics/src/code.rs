@@ -170,6 +170,7 @@ pub enum DiagnosticCode {
     CommonModuleVariables,
     DenyIncompleteValues,
     ForbiddenMetadataName,
+    DocumentWritesModifiedRegisterRecords,
     MetadataObjectNameLength,
     MissingCommonModuleMethod,
     MissingEventSubscriptionHandler,

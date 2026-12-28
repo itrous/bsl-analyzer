@@ -249,6 +249,10 @@ pub(crate) fn parse_metadata_object_xml_with_options(
     }
     if mdo_type == MdoType::Document {
         mdo.set_register_records(parse_register_records(props_node));
+        mdo.register_records_writing = crate::RegisterRecordsWriting::of_document(
+            child_text(props_node, "Posting"),
+            child_text(props_node, "RegisterRecordsWritingOnPost"),
+        );
     }
     if mdo_type == MdoType::ChartOfAccounts {
         mdo.set_max_ext_dimension_count(child_u32(props_node, "MaxExtDimensionCount"));
@@ -639,6 +643,10 @@ fn parse_edt_metadata_object_node(
             })
             .collect();
         mdo.set_register_records(records);
+        mdo.register_records_writing = crate::RegisterRecordsWriting::of_document(
+            child_text(root, "posting"),
+            child_text(root, "registerRecordsWritingOnPost"),
+        );
     }
     if mdo_type == MdoType::ChartOfAccounts {
         mdo.set_max_ext_dimension_count(
