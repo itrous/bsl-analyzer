@@ -106,6 +106,12 @@ fn canonical_fix(
 
 /// Whether `condition` can be substituted by `Fix::safe` without altering value type
 /// or operator precedence across preprocessor/extension directives.
+///
+/// Rejects expressions that are syntactically guaranteed to produce a non-boolean value
+/// (non-boolean literals, constructors, unary numeric signs, arithmetic binary expressions)
+/// and expressions with inline directives or parse errors.
+// shortcut: single-pass CST check has no type inference, so identifiers/calls/fields/
+// indices/await/ternary keep the existing fix; upgrade if this rule moves to HIR typing.
 fn is_safe_fix_condition(condition: &SyntaxNode) -> bool {
     if condition
         .descendants_with_tokens()
@@ -126,7 +132,22 @@ fn is_safe_fix_condition(condition: &SyntaxNode) -> bool {
                 }
             }
             SyntaxKind::PAREN_EXPR => {}
-            SyntaxKind::NEW_EXPR => return false,
+            SyntaxKind::LITERAL | SyntaxKind::NEW_EXPR => return false,
+            SyntaxKind::BINARY_EXPR => {
+                return current.children_with_tokens().any(|el| {
+                    matches!(
+                        el.kind(),
+                        SyntaxKind::KW_OR
+                            | SyntaxKind::KW_AND
+                            | SyntaxKind::EQ
+                            | SyntaxKind::NEQ
+                            | SyntaxKind::LT
+                            | SyntaxKind::LE
+                            | SyntaxKind::GT
+                            | SyntaxKind::GE
+                    )
+                });
+            }
             _ => return true,
         }
         match current.children().next() {
@@ -373,8 +394,26 @@ mod tests {
 Б = ?(-Истина, Истина, Ложь);
 В = ?((-Истина), Истина, Ложь);
 Г = ?(+Флаг, Истина, Ложь);
-Д = ?(Новый Структура("П", Истина), Истина, Ложь);"#;
+Д = ?(Новый Структура("П", Истина), Истина, Ложь);
+Е = ?(0, Истина, Ложь);
+Ж = ?(1, Истина, Ложь);
+З = ?("1", Истина, Ложь);
+И = ?(Неопределено, Истина, Ложь);
+К = ?(А + Б, Истина, Ложь);
+Л = ?((А - Б), Истина, Ложь);"#;
         check_fix_snapshot_for(code, DiagnosticCode::UselessTernaryOperator, expect![[r#""#]]);
+    }
+
+    #[test]
+    fn test_fix_keeps_comparison_with_arithmetic_operand() {
+        let code = "А = ?(Б + В = 0, Истина, Ложь);";
+        check_fix_snapshot_for(
+            code,
+            DiagnosticCode::UselessTernaryOperator,
+            expect![[r#"
+                UselessTernaryOperator @ 1:5..1:31 — Заменить на условие [fix_all=true]
+                А = (Б + В = 0);"#]],
+        );
     }
 
     #[test]
