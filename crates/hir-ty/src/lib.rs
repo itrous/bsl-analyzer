@@ -43,6 +43,7 @@ pub mod query_in_loop;
 pub mod query_text_dataflow;
 pub mod query_unload_refinement;
 pub mod sdbl_bridge;
+mod search_by_literal;
 pub mod structure_keys;
 pub mod structure_param_keys;
 pub mod subtype;

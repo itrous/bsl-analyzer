@@ -1212,6 +1212,13 @@ pub enum InferenceDiagnostic {
         expr: ExprId,
         category: bsl_platform::security::Category,
     },
+    /// A manager's search by a value written in the code. `callee` and `method` place the
+    /// finding: it starts at the method name, not at the receiver.
+    SearchByLiteral {
+        expr: ExprId,
+        callee: ExprId,
+        method: Name,
+    },
     /// A read of an implicit local that some executable path reaches with no
     /// assignment to it; `path` names what that path does.
     UninitializedRead {
@@ -3557,6 +3564,7 @@ impl<'db> InferenceContext<'db> {
             InferenceDiagnostic::PlatformMemberHiddenByCompatibilityMode { expr, .. } => *expr,
             InferenceDiagnostic::ModuleAccessibility { expr, .. } => *expr,
             InferenceDiagnostic::GuardedCall { expr, .. } => *expr,
+            InferenceDiagnostic::SearchByLiteral { expr, .. } => *expr,
             InferenceDiagnostic::UninitializedRead { expr, .. } => *expr,
         };
         if self.body.is_recovered(key) {
@@ -9448,6 +9456,39 @@ impl<'db> InferenceContext<'db> {
         });
     }
 
+    /// The object may be missing from the configuration, or named by an expression, and then
+    /// the receiver has no type of its own: the collection it is taken from decides.
+    fn report_search_by_literal(
+        &mut self,
+        call_expr: ExprId,
+        callee: ExprId,
+        receiver: ExprId,
+        receiver_ty: TypeId,
+        method: &Name,
+        args: &[ExprId],
+    ) {
+        use crate::search_by_literal::{is_search_by_literal, may_be_object_manager};
+
+        if !is_search_by_literal(&self.body, method, args) {
+            return;
+        }
+        let taken_from_collection = match self.body.expr(receiver) {
+            Expr::Field { base, .. } | Expr::Index { base, .. } => {
+                self.expr_types.get(&ExprId::from_idx(*base)).is_some_and(|ty| {
+                    matches!(self.db.lookup_type(*ty), TypeKind::ManagerCollection(_))
+                })
+            }
+            _ => false,
+        };
+        if taken_from_collection || may_be_object_manager(self.db, receiver_ty) {
+            self.push_inference_diagnostic(InferenceDiagnostic::SearchByLiteral {
+                expr: call_expr,
+                callee,
+                method: method.clone(),
+            });
+        }
+    }
+
     fn note_query_call_site(&mut self, call: ExprId) {
         if !self.in_dead_branch {
             self.query_call_sites.push((call, self.loop_depth > 0));
@@ -9565,6 +9606,14 @@ impl<'db> InferenceContext<'db> {
                 self.expr_types.insert(callee, self.db.unknown());
                 return return_ty;
             }
+            self.report_search_by_literal(
+                call_expr,
+                callee,
+                base_id,
+                receiver_ty,
+                &method_name,
+                args,
+            );
             // The spelled-out-chain report belongs to the manager receiver, not to
             // whether a user method answers, so it fires before resolution — the
             // same position it held when this was three separate branches.
