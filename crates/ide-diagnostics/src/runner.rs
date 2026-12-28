@@ -534,18 +534,9 @@ fn collect_sdbl_hir_single_pass(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
                 continue;
             }
             if crate::sdbl_utils::verdict_depends_on_names(hir_diag)
-                && cache.is_rewritten(ctx, query_info)
+                && cache.is_rewritten(ctx, sdbl_id, &mut file_cache)
             {
                 continue;
-            }
-            if let sdbl_hir::SdblDiagnostic::QueryToMissingMetadata { table_name, .. } = hir_diag {
-                if handlers::query_to_missing_metadata::is_substituted_template(
-                    &ctx.parse().syntax_node(),
-                    query_info.bsl_literal_range,
-                    table_name,
-                ) {
-                    continue;
-                }
             }
             for (code, dispatch_fn) in &enabled {
                 if crate::sdbl_utils::suppressed_for_rule(

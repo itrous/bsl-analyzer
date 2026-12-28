@@ -281,7 +281,7 @@ pub use hir_ty::query_in_loop::{
 };
 pub use hir_ty::query_text_dataflow::{
     executed_query_texts, query_literal_flow_facts, ExecutedQueryText, QueryLiteralFlowFacts,
-    SdblLikeSpan,
+    SpanMatchKind, TrackedQuerySpan,
 };
 pub use hir_ty::value_origin::{
     text_comparison_facts, value_origin_of, TextFact, Unproven, ValueOrigin,
