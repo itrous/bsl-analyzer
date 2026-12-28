@@ -6,6 +6,7 @@ pub mod deprecation;
 mod global_catalog;
 pub mod help;
 mod parameter_series;
+mod platform_variants;
 pub mod security;
 mod snapshot;
 pub mod standard_mdo_attributes;
@@ -52,6 +53,7 @@ pub use help::{
     PlatformHelpStatus, RestartRequired, BUNDLED_PLATFORM_VERSION, CORPUS_ENV,
 };
 pub use parameter_series::ParameterSeries;
+pub use platform_variants::{is_abstract_platform_family, is_platform_type_variant_of};
 pub use snapshot::{
     AttestedSurfaces, MemberSurface, MemberSurfaceAttestation, ParameterPassingAttestationRecord,
     PlatformSnapshot, SnapshotDecodeError,

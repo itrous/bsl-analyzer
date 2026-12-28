@@ -644,3 +644,41 @@ fn form_module_does_not_get_object_implicit_self() {
     ));
     assert_unknown_var(&db, file_id, "р");
 }
+
+#[test]
+fn point_in_time_rejects_this_object_in_data_processor_and_document_modules() {
+    let text =
+        "Процедура Тест()\n    М = Новый МоментВремени(ТекущаяДата(), ЭтотОбъект);\nКонецПроцедуры";
+    for (db, file_id) in [setup_data_processor(text), setup_document(text)] {
+        let mismatches = db
+            .arg_diagnostics(file_id)
+            .iter()
+            .filter(|(_, d)| matches!(d, InferenceDiagnostic::TypeMismatch { .. }))
+            .count();
+        assert_eq!(mismatches, 1);
+    }
+}
+
+#[test]
+fn documented_any_ref_still_accepts_this_object_joined_with_ref() {
+    let text = "// Параметры:
+//   Адресат - ЛюбаяСсылка - объект сообщения.
+Процедура Уведомить(Адресат) Экспорт
+КонецПроцедуры
+
+Процедура Тест(Флаг)
+    Если Флаг Тогда
+        Получатель = ЭтотОбъект;
+    Иначе
+        Получатель = Ссылка;
+    КонецЕсли;
+    Уведомить(Получатель);
+КонецПроцедуры";
+    let (db, file_id) = setup_catalog(text);
+    let mismatches = db
+        .arg_diagnostics(file_id)
+        .iter()
+        .filter(|(_, d)| matches!(d, InferenceDiagnostic::TypeMismatch { .. }))
+        .count();
+    assert_eq!(mismatches, 0);
+}
