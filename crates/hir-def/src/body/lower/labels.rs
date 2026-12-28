@@ -32,9 +32,13 @@ pub(super) fn emit_labels_without_goto(ctx: &mut LoweringCtx, root: &SyntaxNode)
         };
         let needs_space = tilde.prev_token().is_some_and(|t| !t.kind().is_trivia())
             && colon.next_token().is_some_and(|t| !t.kind().is_trivia());
+        let before_comment = std::iter::successors(colon.next_token(), |t| t.next_token())
+            .find(|t| t.kind() != SyntaxKind::WHITESPACE)
+            .is_some_and(|t| t.kind() == SyntaxKind::COMMENT);
         ctx.emit(BodyDiagnostic::LabelWithoutGoto {
             name: name.text().to_string(),
             needs_space,
+            before_comment,
             range: TextRange::new(tilde.text_range().start(), colon.text_range().end()),
         });
     }

@@ -914,6 +914,8 @@ pub enum BodyDiagnostic<R = TextRange> {
         name: String,
         /// The label stands flush between two tokens, so removing it must leave a space.
         needs_space: bool,
+        /// A comment stands behind the label on the same line.
+        before_comment: bool,
         range: R,
     },
 
@@ -1180,8 +1182,13 @@ impl<R> BodyDiagnostic<R> {
                 BodyDiagnostic::UsingFindElementByString { range: f(range) }
             }
             BodyDiagnostic::UsingGoto { range } => BodyDiagnostic::UsingGoto { range: f(range) },
-            BodyDiagnostic::LabelWithoutGoto { name, needs_space, range } => {
-                BodyDiagnostic::LabelWithoutGoto { name, needs_space, range: f(range) }
+            BodyDiagnostic::LabelWithoutGoto { name, needs_space, before_comment, range } => {
+                BodyDiagnostic::LabelWithoutGoto {
+                    name,
+                    needs_space,
+                    before_comment,
+                    range: f(range),
+                }
             }
             BodyDiagnostic::UsingModalWindows { method_name, replacement, range } => {
                 BodyDiagnostic::UsingModalWindows { method_name, replacement, range: f(range) }

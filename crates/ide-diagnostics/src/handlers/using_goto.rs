@@ -31,6 +31,7 @@ pub fn from_hir(range: LocalRange, ctx: &AnalysisContext) -> Option<Diagnostic<L
 pub fn label_from_hir(
     name: &str,
     needs_space: bool,
+    before_comment: bool,
     range: LocalRange,
     ctx: &AnalysisContext,
 ) -> Option<Diagnostic<LocalRange>> {
@@ -41,8 +42,12 @@ pub fn label_from_hir(
         ctx,
     )?;
     let new_text = if needs_space { " ".to_string() } else { String::new() };
-    diagnostic.fixes =
-        vec![Fix::safe(format!("Удалить метку \"{name}\""), vec![TextEdit { range, new_text }])];
+    let label = format!("Удалить метку \"{name}\"");
+    let edits = vec![TextEdit { range, new_text }];
+    // Without the label the comment can be left alone on its line, and a suppression directive
+    // in it then covers the code below instead of that line.
+    let fix = if before_comment { Fix::manual(label, edits) } else { Fix::safe(label, edits) };
+    diagnostic.fixes = vec![fix];
     Some(diagnostic)
 }
 
@@ -156,6 +161,21 @@ mod tests {
         let found = orphan_labels(code);
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(found[0].1.contains("Тогда А();"), "{}", found[0].1);
+    }
+
+    /// `BSLLS-off` behind code mutes its own line, and alone on a line everything below it.
+    #[test]
+    fn a_label_before_a_comment_is_not_removed_in_a_batch() {
+        let safe = |line: &str| {
+            let code = format!("Процедура Тест()\n    {line}\n    А = 1;\nКонецПроцедуры\n");
+            let found = check_hir_diagnostic(&code);
+            let label = found.iter().find(|d| d.code == DiagnosticCode::UsingGoto);
+            label.expect("the label is reported").fixes[0].safe_for_fix_all
+        };
+        assert!(!safe("~М: // BSLLS:MagicNumber-off"));
+        assert!(!safe("~М:// Пояснение"));
+        assert!(safe("~М:"));
+        assert!(safe("~М: Б = 1; // Пояснение"));
     }
 
     #[test]
