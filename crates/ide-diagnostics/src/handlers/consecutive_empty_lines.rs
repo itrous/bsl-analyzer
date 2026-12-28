@@ -115,7 +115,7 @@ fn scan_consecutive_empty_lines(
             }
             consecutive_empty = 0;
             empty_start_line = None;
-            prev_line_comment = is_comment_or_next_line_directive(trimmed);
+            prev_line_comment = allowed == 0 && is_comment_or_next_line_directive(trimmed);
         }
     }
 
@@ -143,7 +143,8 @@ fn scan_consecutive_empty_lines(
 
 fn is_comment_or_next_line_directive(trimmed: &str) -> bool {
     trimmed.starts_with("//")
-        || (trimmed.contains("//") && trimmed.to_ascii_lowercase().contains("disable-next-line"))
+        || (trimmed.contains("//")
+            && crate::suppression::contains_ignore_ascii_case(trimmed, "disable-next-line"))
 }
 
 /// `excess` covers the empty lines past the allowed ones, line breaks included: deleting it
