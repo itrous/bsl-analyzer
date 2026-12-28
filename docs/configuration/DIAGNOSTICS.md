@@ -228,6 +228,7 @@ LineLength = { maxLineLength = 120 }
 | `EmptyMethod` | `excludeNames` | пусто |
 | `IdenticalExpressions` | `popularDivisors` | `60, 1024` |
 | `IfConditionComplexity` | `maxIfConditionComplexity` | `3` |
+| `IncorrectUseOfBspStrTemplate` | `templateFunctions` | `["СтроковыеФункцииКлиентСервер.ПодставитьПараметрыВСтроку", "StringFunctionsClientServer.SubstituteParametersInString"]` |
 | `LatinAndCyrillicSymbolInWord` | `allowTrailingPartsInAnotherLanguage` | `true` |
 | `LatinAndCyrillicSymbolInWord` | `excludeWords` | встроенный список имён платформы (`ЧтениеXML`, `HTTPЗапрос` и другие) |
 | `LineLength` | `checkMethodDescription` | `true` |
@@ -254,6 +255,7 @@ LineLength = { maxLineLength = 120 }
 | `NestedFunctionInParameters` | `allowedMethodNames` | `НСтр,NStr,ПредопределенноеЗначение,PredefinedValue` |
 | `NestedStatements` | `maxAllowedLevel` | `4` |
 | `NonExportMethodsInApiRegion` | `skipAnnotatedMethods` | `false` |
+| `NumberOfKeysInStructureConstructor` | `maxKeysCount` | `3` |
 | `NumberOfOptionalParams` | `maxOptionalParamsCount` | `3` |
 | `NumberOfParams` | `maxParamsCount` | `7` |
 | `NumberOfValuesInStructureConstructor` | `maxValuesCount` | `3` |
@@ -285,6 +287,7 @@ LineLength = { maxLineLength = 120 }
 | `UsingHardcodeNetworkAddress` | `searchWordsExclusion` | `Верси`, `ЗапуститьПриложение`, `Пространств`, `Драйвер` и их английские имена, через `\|` |
 | `UsingHardcodePath` | `searchWordsStdPathsUnix` | корневые каталоги Unix (`bin`, `etc`, `home`, `tmp`, `var` и другие), через `\|` |
 | `UsingHardcodeSecretInformation` | `searchWords` | `Пароль\|Password` |
+| `UsingIsInRole` | `exceptionRoles` | `[]` |
 | `UsingServiceTag` | `serviceTags` | встроенный набор служебных отметок |
 
 Числа целые, от 0 до 2147483647. Списки в `[...]` пишутся массивом строк, остальные
