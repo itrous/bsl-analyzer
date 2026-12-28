@@ -300,3 +300,58 @@ fn findrows_chain_no_unresolved_method_call() {
         kinds
     );
 }
+
+#[test]
+fn form_tabular_section_row_fits_delete_and_index_without_type_mismatch() {
+    if !has_platform_data() {
+        eprintln!("Skipping: no platform data available");
+        return;
+    }
+
+    let bsl = "\
+Процедура Тест(Отбор)
+    НайденныеСтроки = Объект.НастройкиЭксель.НайтиСтроки(Отбор);
+    Объект.НастройкиЭксель.Удалить(НайденныеСтроки[0]);
+    ИндексСтроки = Объект.НастройкиЭксель.Индекс(НайденныеСтроки[0]);
+    ПлохойВызов = Объект.НастройкиЭксель.Индекс(Новый Структура);
+КонецПроцедуры
+";
+    let (db, file_id) = setup_form_module(data_processor_module_path(), bsl);
+    let mismatches: Vec<_> = ide_diagnostics::file_diagnostics(
+        &db,
+        file_id,
+        &ide_diagnostics::DiagnosticsConfig::all_enabled(),
+    )
+    .into_iter()
+    .filter(|d| d.code == ide_diagnostics::DiagnosticCode::TypeMismatch)
+    .map(|d| (bsl[..usize::from(d.range.start())].matches('\n').count() + 1, d.message))
+    .collect();
+    assert_eq!(
+        mismatches.len(),
+        1,
+        "only unrelated Структура must produce TypeMismatch: {mismatches:?}"
+    );
+    assert_eq!(mismatches[0].0, 5, "expected mismatch on line 5: {mismatches:?}");
+
+    // Nullable tabular-section row (`НайтиПоИдентификатору` -> `СтрокаТабличнойЧасти | Неопределено`)
+    // overlaps `ДанныеФормыЭлементКоллекции`, producing `PossiblyUndefinedValue` instead of `TypeMismatch`.
+    let nullable_bsl = "\
+Процедура Тест()
+    И = Объект.НастройкиЭксель.Индекс(Объект.НастройкиЭксель.НайтиПоИдентификатору(1));
+КонецПроцедуры
+";
+    let (db, file_id) = setup_form_module(data_processor_module_path(), nullable_bsl);
+    let diags = ide_diagnostics::file_diagnostics(
+        &db,
+        file_id,
+        &ide_diagnostics::DiagnosticsConfig::all_enabled(),
+    );
+    assert!(
+        !diags.iter().any(|d| d.code == ide_diagnostics::DiagnosticCode::TypeMismatch),
+        "nullable form row must not emit TypeMismatch: {diags:?}"
+    );
+    assert!(
+        diags.iter().any(|d| d.code == ide_diagnostics::DiagnosticCode::PossiblyUndefinedValue),
+        "nullable form row must emit PossiblyUndefinedValue: {diags:?}"
+    );
+}

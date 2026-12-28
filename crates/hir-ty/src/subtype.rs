@@ -232,7 +232,7 @@ fn is_tabular_row_bridge(a: &TypeKind, b: &TypeKind) -> bool {
     }
     fn is_row_platform_object(ty: &TypeKind) -> bool {
         matches!(ty, TypeKind::PlatformObject(facet)
-            if crate::platform_type_name::is_tabular_row_name(&facet.name))
+            if crate::platform_type_name::is_row_like_platform_type_name(&facet.name))
     }
     (is_row_metadata_ref(a) && is_row_platform_object(b))
         || (is_row_platform_object(a) && is_row_metadata_ref(b))
@@ -585,6 +585,15 @@ fn is_coercible_to_inner(
 /// separator (`ПолеФормы:Реквизит -> Число | Строка` is one form control). The labels use one
 /// fixed locale so that the answer does not depend on the language of the message.
 pub fn type_sets_overlap(db: &dyn TypeKernelDb, expected: TypeId, actual: TypeId) -> bool {
+    let expected_members = union_members(db, expected);
+    let actual_members = union_members(db, actual);
+    if actual_members.iter().any(|&a| {
+        expected_members
+            .iter()
+            .any(|&e| is_tabular_row_bridge(db.lookup_type(a), db.lookup_type(e)))
+    }) {
+        return true;
+    }
     let expected = member_labels(db, expected);
     let actual = member_labels(db, actual);
     actual.iter().any(|actual_label| {
@@ -593,6 +602,15 @@ pub fn type_sets_overlap(db: &dyn TypeKernelDb, expected: TypeId, actual: TypeId
                 || is_platform_type_variant_of(actual_label, expected_label)
         })
     })
+}
+
+fn union_members(db: &dyn TypeKernelDb, ty: TypeId) -> Vec<TypeId> {
+    match db.lookup_type(ty) {
+        TypeKind::Union(members) => {
+            members.iter().flat_map(|member| union_members(db, *member)).collect()
+        }
+        _ => vec![ty],
+    }
 }
 
 fn member_labels(db: &dyn TypeKernelDb, ty: TypeId) -> Vec<String> {
@@ -954,6 +972,8 @@ mod tests {
             "Line of a tabular section",
             "СтрокаТабличнойЧасти",
             "TabularSectionRow",
+            "ДанныеФормыЭлементКоллекции",
+            "FormDataCollectionItem",
         ] {
             assert!(
                 is_assignable(&db, row, db.platform_object(name.to_string())),
@@ -970,8 +990,11 @@ mod tests {
             MetadataKind::TabularSectionRow { parent: bsl_metadata::MdoType::Document },
             "X.Y",
         );
-        let generic = db.platform_object("Строка табличной части".to_string());
-        assert!(is_assignable(&db, generic, row));
+        for name in ["Строка табличной части", "ДанныеФормыЭлементКоллекции"]
+        {
+            let generic = db.platform_object(name.to_string());
+            assert!(is_assignable(&db, generic, row), "{name:?} must be assignable to row");
+        }
     }
 
     #[test]
