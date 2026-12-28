@@ -4912,16 +4912,21 @@ impl<'db> InferenceContext<'db> {
 
     /// The query executions of the finished body. Judged only now: a local's type at a
     /// call is read off the definitions that reach it, some of which the walk meets later.
-    fn query_facts(&self) -> crate::query_in_loop::BodyQueryFacts {
-        let bindings: FxHashMap<ExprId, &CallArgBinding> =
-            self.call_arg_bindings.iter().map(|binding| (binding.call_expr, binding)).collect();
+    fn query_facts(&mut self) -> crate::query_in_loop::BodyQueryFacts {
+        let bindings: FxHashMap<ExprId, usize> = self
+            .call_arg_bindings
+            .iter()
+            .enumerate()
+            .map(|(index, binding)| (binding.call_expr, index))
+            .collect();
         let module = self
             .local_symbols
             .as_ref()
             .map_or(hir_def::ModuleId::new(self.context_file_id), |symbols| symbols.module_id());
         let mut facts = crate::query_in_loop::BodyQueryFacts::default();
         let mut cache = QueryFactsCache::default();
-        for &(call, in_loop_body) in &self.query_call_sites {
+        for idx in 0..self.query_call_sites.len() {
+            let (call, in_loop_body) = self.query_call_sites[idx];
             if self.body.is_recovered(call) {
                 continue;
             }
@@ -4958,28 +4963,32 @@ impl<'db> InferenceContext<'db> {
     /// The local user method of `module` a call resolved to, verified against the reaching
     /// receiver types when the callee is a field call on a written local.
     fn called_user_method(
-        &self,
+        &mut self,
         call: ExprId,
-        bindings: &FxHashMap<ExprId, &CallArgBinding>,
+        bindings: &FxHashMap<ExprId, usize>,
         module: hir_def::ModuleId,
         cache: &mut QueryFactsCache,
     ) -> Option<hir_def::MethodId> {
         let Expr::Call { callee, .. } = self.body.expr(call) else { return None };
         let callee = ExprId::from_idx(*callee);
-        let binding = bindings.get(&callee)?;
+        let binding = &self.call_arg_bindings[*bindings.get(&callee)?];
         let target =
             crate::query_in_loop::selected_user_method(&binding.candidate.resolution.selection)?;
         if target.module != module {
             return None;
         }
-        if let Expr::Field { base, .. } = self.body.expr(callee) {
-            let base_id = ExprId::from_idx(*base);
+        let base_id = match self.body.expr(callee) {
+            Expr::Field { base, .. } => Some(ExprId::from_idx(*base)),
+            _ => None,
+        };
+        if let Some(base_id) = base_id {
             if self.receiver_depends_on_written_local(base_id) {
                 if cache.has_unresolved_jump(self) {
                     return None;
                 }
                 let own_defs = self.executable_reaching_defs()?;
                 let walked = self.expr_types.get(&base_id).copied()?;
+                self.global_export_map();
                 let mut walk = PathWalk {
                     inferred_leaves: true,
                     own_defs: Some(own_defs),
@@ -5031,9 +5040,9 @@ impl<'db> InferenceContext<'db> {
     /// `weigh_possible_writes` decides whether a call or `Выполнить` that may rebind the
     /// receiver first leaves it unproved.
     fn query_execution_kind(
-        &self,
+        &mut self,
         call: ExprId,
-        bindings: &FxHashMap<ExprId, &CallArgBinding>,
+        bindings: &FxHashMap<ExprId, usize>,
         weigh_possible_writes: bool,
         cache: &mut QueryFactsCache,
     ) -> Option<crate::query_in_loop::QueryExecutionKind> {
@@ -5042,27 +5051,31 @@ impl<'db> InferenceContext<'db> {
             QueryExecutionKind,
         };
 
-        let (receiver, method, args, binding) = match self.body.expr(call) {
-            Expr::Call { callee, args } => {
+        let (receiver, kind, binding_idx) = match self.body.expr(call) {
+            Expr::Call { callee, .. } => {
                 let callee = ExprId::from_idx(*callee);
                 let Expr::Field { base, field } = self.body.expr(callee) else { return None };
                 if self.body.is_recovered(callee) {
                     return None;
                 }
                 // Bound to the callee, so a nested call in an argument cannot answer for it.
-                (*base, field, args, bindings.get(&callee))
+                (
+                    ExprId::from_idx(*base),
+                    QueryExecutionKind::of_method(field)?,
+                    bindings.get(&callee).copied(),
+                )
             }
-            Expr::MethodCall { receiver, method, args } => (*receiver, method, args, None),
+            Expr::MethodCall { receiver, method, .. } => {
+                (ExprId::from_idx(*receiver), QueryExecutionKind::of_method(method)?, None)
+            }
             _ => return None,
         };
-        let kind = QueryExecutionKind::of_method(method)?;
         // Unlike `Query.Execute`, register read names (`Получить`, `Выбрать`, ...) are ordinary
         // methods on collections and query selections too, so a receiver that may have been
         // rebound by a call or `Выполнить` cannot prove a register read even for callers.
         if kind == QueryExecutionKind::RegisterRead && !weigh_possible_writes {
             return None;
         }
-        let receiver = ExprId::from_idx(receiver);
         // Collections and query results have `Получить` and `Выбрать` too: skip the reaching-defs
         // solve when the receiver cannot hold a register manager on any path.
         if kind == QueryExecutionKind::RegisterRead {
@@ -5091,6 +5104,9 @@ impl<'db> InferenceContext<'db> {
         if own_defs.proves_unreachable(call) {
             return None;
         }
+        if kind == QueryExecutionKind::RegisterRead {
+            self.global_export_map();
+        }
         let mut walk = PathWalk {
             inferred_leaves: true,
             own_defs: Some(own_defs),
@@ -5107,19 +5123,29 @@ impl<'db> InferenceContext<'db> {
         // Only reuse the forward walk's binding when it was resolved on the exact single
         // non-union type proved to reach this call; otherwise check every reaching leaf type
         // (including manager-module user overrides and unread bodies for register reads).
-        let binding_matches_receiver = binding.is_some()
+        let binding_matches_receiver = binding_idx.is_some()
             && !self.checked_receivers.contains_key(&receiver)
             && receiver_types.len() == 1
             && self.expr_types.get(&receiver) == Some(&receiver_types[0])
             && !matches!(self.db.lookup_type(receiver_types[0]), TypeKind::Union(_));
         if binding_matches_receiver {
-            let binding = binding.unwrap();
+            let binding = &self.call_arg_bindings[binding_idx.unwrap()];
             if self.calls_with_unread_target.contains(&binding.call_expr)
                 || !selected_platform_method(&binding.candidate.resolution.selection)
             {
                 return None;
             }
         } else {
+            let (method, args) = match self.body.expr(call) {
+                Expr::Call { callee, args } => {
+                    let Expr::Field { field, .. } = self.body.expr_idx(*callee) else {
+                        return None;
+                    };
+                    (field, args)
+                }
+                Expr::MethodCall { method, args, .. } => (method, args),
+                _ => return None,
+            };
             let argument_types = args
                 .iter()
                 .map(|arg| {
