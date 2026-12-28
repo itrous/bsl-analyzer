@@ -1,3 +1,4 @@
+mod chained_in;
 mod clauses;
 mod context;
 mod diagnostics;
@@ -639,6 +640,8 @@ impl LoweringContext<'_> {
             self.check_register_totals_from_main_table(&hir);
 
             self.check_complex_subqueries_in_vt_params(&hir);
+
+            self.check_chained_in_predicates(query);
 
             hir.diagnostics.extend(std::mem::take(&mut self.diagnostics));
         }

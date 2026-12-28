@@ -72,6 +72,7 @@ const SDBL_HIR_DIAGNOSTICS: &[DiagnosticCode] = &[
     DiagnosticCode::AmbiguousFieldInQuery,
     DiagnosticCode::AssignAliasFieldsInQuery,
     DiagnosticCode::CalculationRegisterVirtualTableWithoutRecorder,
+    DiagnosticCode::ChainedInPredicateInQuery,
     DiagnosticCode::DuplicateAliasInQuery,
     DiagnosticCode::UnavailableAliasInQuery,
     DiagnosticCode::FieldsFromJoinsWithoutIsNull,
@@ -414,6 +415,7 @@ pub(crate) const SDBL_DISPATCH: &[(DiagnosticCode, crate::sdbl_utils::SdblDispat
         DiagnosticCode::CalculationRegisterVirtualTableWithoutRecorder,
         handlers::calculation_register_virtual_table_without_recorder::dispatch,
     ),
+    (DiagnosticCode::ChainedInPredicateInQuery, handlers::chained_in_predicate_in_query::dispatch),
     (
         DiagnosticCode::FieldsFromJoinsWithoutIsNull,
         handlers::fields_from_joins_without_is_null::dispatch,

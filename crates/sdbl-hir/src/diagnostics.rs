@@ -253,6 +253,12 @@ pub enum SdblDiagnostic {
         reasons: Vec<ComplexSubqueryReason>,
         range: TextRange,
     },
+
+    /// `В (...)`, `В ИЕРАРХИИ (...)` or `МЕЖДУ` over a positive `В (...)`: the query parses and
+    /// ends with «Ошибка SDBL» when it runs. `range` covers the outer predicate.
+    ChainedInPredicate {
+        range: TextRange,
+    },
 }
 
 /// Clause forbidden by the platform in a query that creates a temporary table from an external
@@ -592,6 +598,7 @@ impl SdblDiagnostic {
             Self::ComplexSubqueryInVirtualTableParameters { table_name, reasons, .. } => {
                 complex_subquery_in_vt_params_message(table_name, reasons)
             }
+            Self::ChainedInPredicate { .. } => CHAINED_IN_PREDICATE_MESSAGE.to_owned(),
         }
     }
 
@@ -634,6 +641,7 @@ impl SdblDiagnostic {
             Self::RegisterTotalsFromMainTable { range, .. } => *range,
             Self::TempTableWithoutIndex { range, .. } => *range,
             Self::ComplexSubqueryInVirtualTableParameters { range, .. } => *range,
+            Self::ChainedInPredicate { range } => *range,
         }
     }
 
@@ -678,9 +686,14 @@ impl SdblDiagnostic {
             Self::RegisterTotalsFromMainTable { .. } => false,
             Self::TempTableWithoutIndex { .. } => false,
             Self::ComplexSubqueryInVirtualTableParameters { .. } => false,
+            Self::ChainedInPredicate { .. } => true,
         }
     }
 }
+
+pub const CHAINED_IN_PREDICATE_MESSAGE: &str =
+    "Запрос завершится ошибкой выполнения «Ошибка SDBL»: слева от предиката стоит условие \
+     «В (...)». Сравните его результат через «=» или разделите условия";
 
 pub fn parameter_source_forbidden_clause_message(
     parameter_name: &str,
