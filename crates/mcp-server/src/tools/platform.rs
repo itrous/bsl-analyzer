@@ -329,6 +329,7 @@ pub fn build_reference_documents_from(platform: &PlatformDataInner) -> Vec<bsl_s
     let mut documents = Vec::new();
 
     for item in platform.all_types() {
+        let lookup = type_lookup_name(platform, &item.name, &item.english_name);
         let names = |values: Vec<String>| values.join(", ");
         documents.push(bsl_search::Document {
             title: format!("{} / {}", item.name, item.english_name),
@@ -338,7 +339,7 @@ pub fn build_reference_documents_from(platform: &PlatformDataInner) -> Vec<bsl_s
                 item.english_name,
                 names(
                     platform
-                        .get_type_methods(&item.name)
+                        .get_type_methods(lookup)
                         .iter()
                         .map(|value| format!("{} / {}", value.name, value.english_name))
                         .collect(),
@@ -355,7 +356,7 @@ pub fn build_reference_documents_from(platform: &PlatformDataInner) -> Vec<bsl_s
                 ),
                 names(
                     platform
-                        .get_constructors(&item.name)
+                        .get_constructors(lookup)
                         .iter()
                         .map(|value| {
                             value.variant_name.as_deref().unwrap_or("Новый").to_owned()
@@ -1059,18 +1060,8 @@ impl CardRefusal {
             },
             SyntaxHelpItem::Type { name, english_name, methods, .. } => {
                 let platform = PlatformDataInner::instance();
-                let (lookup, has_methods) =
-                    if !english_name.is_empty() && platform.is_ambiguous_type_name(name) {
-                        // shortcut: #1199 — type_card populates methods via ambiguous item.name;
-                        // replace with `!methods.is_empty()` once type_card queries by english_name.
-                        (
-                            display_type_name(english_name),
-                            !platform.get_type_methods(english_name).is_empty(),
-                        )
-                    } else {
-                        (display_type_name(name), !methods.is_empty())
-                    };
-                if !has_methods {
+                let lookup = display_type_name(type_lookup_name(platform, name, english_name));
+                if methods.is_empty() {
                     return whole(lookup);
                 }
                 Self {
@@ -1374,10 +1365,21 @@ fn syntax_help_card(
     ))
 }
 
+/// The name that leads back to this very type: a Russian name shared by two types
+/// resolves to only one of them.
+fn type_lookup_name<'a>(platform: &PlatformDataInner, ru: &'a str, en: &'a str) -> &'a str {
+    if !en.is_empty() && platform.is_ambiguous_type_name(ru) {
+        en
+    } else {
+        ru
+    }
+}
+
 fn type_card(
     platform: &PlatformDataInner,
     item: &bsl_platform::PlatformType,
 ) -> (String, SyntaxHelpItem) {
+    let lookup = type_lookup_name(platform, &item.name, &item.english_name);
     (
         format_type_info(platform, item),
         SyntaxHelpItem::Type {
@@ -1392,15 +1394,11 @@ fn type_card(
                 .collect(),
             xdto_name: item.xdto_name.as_ref().map(ToString::to_string),
             constructors: platform
-                .get_constructors(&item.name)
+                .get_constructors(lookup)
                 .into_iter()
                 .map(|constructor| callable_from_constructor(platform, constructor))
                 .collect(),
-            methods: platform
-                .get_type_methods(&item.name)
-                .into_iter()
-                .map(method_summary)
-                .collect(),
+            methods: platform.get_type_methods(lookup).into_iter().map(method_summary).collect(),
             properties: platform
                 .all_properties()
                 .iter()
@@ -1776,15 +1774,16 @@ fn format_global_function(
 fn format_type_info(platform: &PlatformDataInner, pt: &bsl_platform::PlatformType) -> String {
     let display_ru = display_type_name(&pt.name);
     let display_en = display_type_name(&pt.english_name);
+    let lookup = type_lookup_name(platform, &pt.name, &pt.english_name);
     let mut out = format!("# {display_ru} / {display_en}\n\n");
 
-    format_constructors(&mut out, platform, &pt.name);
+    format_constructors(&mut out, platform, &pt.name, lookup);
 
-    let methods = platform.get_type_methods(&pt.name);
+    let methods = platform.get_type_methods(lookup);
     if methods.is_empty() {
         // Only call a type method-less if it also has no constructor surface — otherwise
         // the constructor section above already carries its real API.
-        if platform.get_constructors(&pt.name).is_empty() {
+        if platform.get_constructors(lookup).is_empty() {
             let _ = writeln!(out, "Методов нет.");
         }
     } else {
@@ -1795,7 +1794,7 @@ fn format_type_info(platform: &PlatformDataInner, pt: &bsl_platform::PlatformTyp
             let ret = m.return_type.as_deref().unwrap_or("—");
             let _ = writeln!(out, "| {} | {} | {ret} |", m.name, m.english_name);
         }
-        let _ = writeln!(out, "\nИспользуйте `bsl_syntax_help(name=\"ИмяМетода\", type_name=\"{display_ru}\")` для подробной справки.");
+        let _ = writeln!(out, "\nИспользуйте `bsl_syntax_help(name=\"ИмяМетода\", type_name=\"{}\")` для подробной справки.", display_type_name(lookup));
     }
 
     out
@@ -1887,8 +1886,8 @@ fn format_doc_body(
 /// Render a type's constructors (`Новый Тип(…)`). A type whose entire API is its
 /// constructor (`ОписаниеОповещения`, `Граница`, `ОписаниеТипов`) would otherwise show
 /// only "Методов нет." and hide its real surface.
-fn format_constructors(out: &mut String, platform: &PlatformDataInner, type_name: &str) {
-    let constructors = platform.get_constructors(type_name);
+fn format_constructors(out: &mut String, platform: &PlatformDataInner, name: &str, lookup: &str) {
+    let constructors = platform.get_constructors(lookup);
     if constructors.is_empty() {
         return;
     }
@@ -1905,7 +1904,7 @@ fn format_constructors(out: &mut String, platform: &PlatformDataInner, type_name
             Some(d) => {
                 let _ = writeln!(out, "```bsl\n{}\n```\n", d.syntax);
             }
-            None => format_constructor_signature(out, type_name, &ctor.parameters),
+            None => format_constructor_signature(out, name, &ctor.parameters),
         }
         if let Some(d) = docs.as_ref() {
             format_doc_body(out, &d.description, &d.params, &d.examples, d.notes.as_deref());
@@ -2700,29 +2699,66 @@ mod tests {
             assert_eq!(structured(&follow_up)["matches"][0]["owner_type"], owner);
         }
 
-        // Homonym without methods of its own must not suggest querying a method even when
-        // the card's method list was populated through the ambiguous Russian name.
-        let methodless_homonym = SyntaxHelpItem::Type {
-            name: "ПустаяЗаписьNDEF".to_owned(),
-            english_name: "EmptyNDEFRecord".to_owned(),
-            min_version: None,
-            contexts: Vec::new(),
-            iterable_element_types: Vec::new(),
-            xdto_name: None,
-            constructors: Vec::new(),
-            methods: vec![SyntaxMethodSummary {
-                name: "ЧужойМетод".to_owned(),
-                english_name: "OtherMethod".to_owned(),
-                return_type: None,
-                min_version: None,
-                contexts: Vec::new(),
-            }],
-            properties: Vec::new(),
-        };
+        let platform = PlatformDataInner::instance();
+        let methodless = platform.get_type("EmptyNDEFRecord").unwrap();
+        let (_, methodless_homonym) = type_card(platform, methodless);
         assert_eq!(
             CardRefusal::new(&methodless_homonym).text(400),
             "Карточка EmptyNDEFRecord не помещается в max_output_tokens. Повысьте бюджет.\n"
         );
+    }
+
+    #[test]
+    fn a_type_that_shares_its_russian_name_is_shown_with_its_own_methods() {
+        let platform = PlatformDataInner::instance();
+        let documents = build_reference_documents_from(platform);
+        for (owner, has_add) in [("Controls", true), ("FormItems", false)] {
+            let card = bsl_syntax_help(owner, None, 50_000).unwrap();
+            let mut listed: Vec<_> = structured(&card)["methods"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|method| method["english_name"].as_str().unwrap())
+                .collect();
+            listed.sort_unstable();
+            let mut own: Vec<_> = platform
+                .all_methods()
+                .iter()
+                .filter(|method| method.type_name == owner)
+                .map(|method| method.english_name.as_str())
+                .collect();
+            own.sort_unstable();
+            assert_eq!(listed, own, "{owner}");
+            assert_eq!(own.contains(&"Add"), has_add, "{owner}");
+
+            let text = extract_text(&card);
+            assert_eq!(text.contains("| Добавить | Add |"), has_add, "{text}");
+            assert!(text.contains(&format!("type_name=\"{owner}\"")), "{text}");
+
+            let title = format!("ЭлементыФормы / {owner}");
+            let document = documents
+                .iter()
+                .find(|document| document.kind == "type" && document.title == title)
+                .unwrap();
+            assert_eq!(document.body.contains("Добавить / Add"), has_add, "{}", document.body);
+        }
+    }
+
+    #[test]
+    fn only_a_type_with_a_shared_russian_name_is_addressed_in_english() {
+        let platform = PlatformDataInner::instance();
+        for (ru, en, expected) in [
+            ("Массив", "Array", "Массив"),
+            ("ЭлементыФормы", "Controls", "Controls"),
+            ("ЭлементыФормы", "FormItems", "FormItems"),
+            ("ПустаяЗаписьNDEF", "EmptyNDEFRecord", "EmptyNDEFRecord"),
+            ("ПустаяЗаписьNDEF", "EmptyRecordNDEF", "EmptyRecordNDEF"),
+            ("ЭлементыФормы", "", "ЭлементыФормы"),
+        ] {
+            assert_eq!(type_lookup_name(platform, ru, en), expected, "{ru} / {en}");
+        }
+        let card = bsl_syntax_help("Array", None, 50_000).unwrap();
+        assert!(extract_text(&card).contains("type_name=\"Массив\""));
     }
 
     #[test]
