@@ -14,10 +14,13 @@ mod types;
 pub use attribute_read::AttributeRead;
 pub use context_detector::{detect_context, is_mdo_type, parse_nested_column_ref};
 pub use diagnostics::{
-    ambiguous_qualified_head_message, invalid_virtual_table_parameters_message,
+    ambiguous_qualified_head_message, complex_subquery_in_vt_params_message,
+    invalid_virtual_table_parameters_message, parameter_source_forbidden_clause_message,
     query_condition_without_index_message, query_order_by_document_date_message,
-    union_field_count_mismatch_message, unknown_predefined_value_message, LikeUsageKind,
-    SdblDiagnostic, VirtualTableParameterProblem, SCHEDULE_DATA_NULL_MESSAGE,
+    register_totals_from_main_table_message, temp_table_without_index_message,
+    union_field_count_mismatch_message, unknown_predefined_value_message, ComplexSubqueryReason,
+    ForbiddenParameterSourceClause, LikeUsageKind, SdblDiagnostic, VirtualTableParameterProblem,
+    SCHEDULE_DATA_NULL_MESSAGE,
 };
 pub use hir::{
     ExprHir, FieldDef, FieldHir, FunctionKind, GroupByHir, InValues, JoinHir, JoinType, Name,

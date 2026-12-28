@@ -192,6 +192,18 @@
       ],
       "evidence_source": "platform_facts.json: FormattedDocument.Add (id 3098), parameter «ТипЭлемента» lists only «Тип». Run on 8.3.27.2214: FormattedDocument.Add(text, FormattedDocumentItemType.Text) adds the text; passing an unrelated string raises Invalid parameter value (parameter number '2').",
       "rationale": "The platform accepts both Тип and ТипЭлементаФорматированногоДокумента for the second parameter of FormattedDocument.Add."
+    },
+    {
+      "canonical_type": "FormattedDocument",
+      "russian_name": "Вставить",
+      "english_name": "Insert",
+      "parameter_index": 2,
+      "replacement_type_list": [
+        "Тип",
+        "ТипЭлементаФорматированногоДокумента"
+      ],
+      "evidence_source": "platform_facts.json: FormattedDocument.Insert (id 3111), parameter «ТипЭлемента» lists only «Тип». Run on 8.3.27.2214: FormattedDocument.Insert(bookmark, text, FormattedDocumentItemType.Text) and FormattedDocument.Insert(bookmark, , FormattedDocumentItemType.Linefeed) insert the corresponding element.",
+      "rationale": "The platform accepts both Тип and ТипЭлементаФорматированногоДокумента for the third parameter of FormattedDocument.Insert, matching FormattedDocument.Add."
     }
   ],
   "global_function_parameter_overrides": [

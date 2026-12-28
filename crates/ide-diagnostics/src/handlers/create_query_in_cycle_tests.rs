@@ -1468,3 +1468,414 @@ fn create_query_in_cycle_i24_moving_only_one_side_of_the_edge() {
         }
     }
 }
+
+const REGISTERS_MODULE: &str = "CommonModules/Проба/Ext/Module.bsl";
+
+/// Diagnostics of the common module `Проба` in a configuration with a register of every kind.
+/// `extra_bodies` are further `.bsl` files; `unreadable` names those that could not be read.
+fn register_diagnostics(
+    source: &str,
+    extra_bodies: &[(&str, &str)],
+    unreadable: &[&str],
+) -> Vec<crate::Diagnostic> {
+    register_diagnostics_of(REGISTERS_MODULE, source, extra_bodies, unreadable)
+}
+
+fn register_diagnostics_of(
+    module: &str,
+    source: &str,
+    extra_bodies: &[(&str, &str)],
+    unreadable: &[&str],
+) -> Vec<crate::Diagnostic> {
+    let object = |kind: &str, name: &str, number: u32| {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+    <{kind} uuid="00000000-0000-0000-0000-00000000000{number}">
+        <Properties><Name>{name}</Name></Properties>
+        <ChildObjects/>
+    </{kind}>
+</MetaDataObject>"#
+        )
+    };
+    let common_module = |name: &str, number: u32| {
+        object("CommonModule", name, number).replace("</Name>", "</Name><Server>true</Server>")
+    };
+    let configuration = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+    <Configuration uuid="00000000-0000-0000-0000-000000000001">
+        <Properties><Name>Тест</Name></Properties>
+        <ChildObjects>
+            <Catalog>Товары</Catalog>
+            <InformationRegister>Курсы</InformationRegister>
+            <InformationRegister>Цены</InformationRegister>
+            <AccumulationRegister>Запасы</AccumulationRegister>
+            <AccountingRegister>Учет</AccountingRegister>
+            <CalculationRegister>Начисления</CalculationRegister>
+            <CommonModule>Проба</CommonModule>
+            <CommonModule>МойМодуль</CommonModule>
+        </ChildObjects>
+    </Configuration>
+</MetaDataObject>"#;
+    let catalog = object("Catalog", "Товары", 2);
+    let information = object("InformationRegister", "Курсы", 3);
+    let prices = object("InformationRegister", "Цены", 9);
+    let accumulation = object("AccumulationRegister", "Запасы", 4);
+    let accounting = object("AccountingRegister", "Учет", 5);
+    let calculation = object("CalculationRegister", "Начисления", 6);
+    let probe = common_module("Проба", 7);
+    let other = common_module("МойМодуль", 8);
+    let mut files = vec![
+        ("Configuration.xml", configuration),
+        ("Catalogs/Товары.xml", catalog.as_str()),
+        ("InformationRegisters/Курсы.xml", information.as_str()),
+        ("InformationRegisters/Цены.xml", prices.as_str()),
+        ("AccumulationRegisters/Запасы.xml", accumulation.as_str()),
+        ("AccountingRegisters/Учет.xml", accounting.as_str()),
+        ("CalculationRegisters/Начисления.xml", calculation.as_str()),
+        ("CommonModules/Проба.xml", probe.as_str()),
+        ("CommonModules/МойМодуль.xml", other.as_str()),
+        (module, source),
+    ];
+    files.extend_from_slice(extra_bodies);
+    crate::test_utils::check_config_files_with_unreadable(&files, module, unreadable)
+}
+
+/// The text of each finding of `code`, in file order.
+fn texts_of(source: &str, diags: &[crate::Diagnostic], code: DiagnosticCode) -> Vec<String> {
+    let mut found: Vec<_> = diags.iter().filter(|d| d.code == code).collect();
+    found.sort_by_key(|d| d.range.start());
+    found.into_iter().map(|d| source[d.range].to_string()).collect()
+}
+
+fn register_reads(source: &str) -> Vec<String> {
+    texts_of(source, &register_diagnostics(source, &[], &[]), CODE)
+}
+
+#[test]
+fn create_query_in_cycle_register_base_in_a_loop() {
+    let source = r#"Процедура БазаВЦикле(Набор, Регистратор, Ресурсы, Измерения)
+	Для Каждого Запись Из Набор Цикл
+		Отбор = Новый Структура("Регистратор, НомерСтроки", Регистратор, Запись.НомерСтроки);
+		База = РегистрыРасчета.Начисления.ПолучитьБазу(Отбор, Ресурсы, Измерения);
+	КонецЦикла;
+КонецПроцедуры
+
+Процедура БазаОднимВызовом(Набор, Регистратор, Ресурсы, Измерения)
+	Отбор = Новый Структура("Регистратор", Регистратор);
+	База = РегистрыРасчета.Начисления.ПолучитьБазу(Отбор, Ресурсы, Измерения);
+	Для Каждого Запись Из Набор Цикл
+		Строка = База.Найти(Запись.НомерСтроки, "НомерСтроки");
+	КонецЦикла;
+КонецПроцедуры
+"#;
+    let diags = register_diagnostics(source, &[], &[]);
+    assert_eq!(
+        texts_of(source, &diags, CODE),
+        vec!["РегистрыРасчета.Начисления.ПолучитьБазу(Отбор, Ресурсы, Измерения)"]
+    );
+    let message = &diags.iter().find(|d| d.code == CODE).unwrap().message;
+    assert_eq!(
+        message,
+        "Чтение регистра методом менеджера в цикле выполняет запрос к базе данных на каждом \
+         проходе. Получите данные одним обращением до цикла"
+    );
+}
+
+#[test]
+fn create_query_in_cycle_register_read_through_a_helper() {
+    let source = r#"Процедура Рассчитать(Начисления)
+	Для Каждого Строка Из Начисления Цикл
+		РассчитатьТариф(Строка);
+	КонецЦикла;
+КонецПроцедуры
+
+Процедура РассчитатьТариф(Строка)
+	Отбор = Новый Структура("Сотрудник", Строка.Сотрудник);
+	Ставка = РегистрыСведений.Курсы.ПолучитьПоследнее(Строка.ДатаНачала, Отбор).Ставка;
+КонецПроцедуры
+"#;
+    let diags = register_diagnostics(source, &[], &[]);
+    assert_eq!(texts_of(source, &diags, CALL), vec!["РассчитатьТариф(Строка)"]);
+    assert_eq!(texts_of(source, &diags, CODE), Vec::<String>::new());
+
+    let suppressed = source.replace("\tСтавка = ", &format!("\t{NEXT_LINE}\tСтавка = "));
+    let diags = register_diagnostics(&suppressed, &[], &[]);
+    assert_eq!(texts_of(&suppressed, &diags, CALL), Vec::<String>::new());
+}
+
+#[test]
+fn create_query_in_cycle_register_reads_in_both_languages() {
+    let calls = [
+        ("РегистрыСведений.Курсы.Получить(О)", "InformationRegisters.Курсы.Get(О)"),
+        ("РегистрыСведений.Курсы.ПолучитьПервое(Д)", "InformationRegisters.Курсы.GetFirst(Д)"),
+        ("РегистрыСведений.Курсы.ПолучитьПоследнее(Д)", "InformationRegisters.Курсы.GetLast(Д)"),
+        ("РегистрыСведений.Курсы.СрезПервых(Д)", "InformationRegisters.Курсы.SliceFirst(Д)"),
+        ("РегистрыСведений.Курсы.СрезПоследних(Д)", "InformationRegisters.Курсы.SliceLast(Д)"),
+        ("РегистрыСведений.Курсы.Выбрать(О)", "InformationRegisters.Курсы.Select(О)"),
+        (
+            "РегистрыСведений.Курсы.ВыбратьПоРегистратору(Р)",
+            "InformationRegisters.Курсы.SelectByRecorder(Р)",
+        ),
+        ("РегистрыНакопления.Запасы.Остатки(Д)", "AccumulationRegisters.Запасы.Balance(Д)"),
+        ("РегистрыНакопления.Запасы.Обороты(Д)", "AccumulationRegisters.Запасы.Turnovers(Д)"),
+        ("РегистрыБухгалтерии.Учет.ОборотыДтКт(Д)", "AccountingRegisters.Учет.DrCrTurnovers(Д)"),
+        (
+            "РегистрыРасчета.Начисления.ПолучитьБазу(О, Р, Р)",
+            "CalculationRegisters.Начисления.GetBase(О, Р, Р)",
+        ),
+        (
+            "РегистрыРасчета.Начисления.ПолучитьДанныеГрафика(О, В)",
+            "CalculationRegisters.Начисления.GetScheduleData(О, В)",
+        ),
+    ];
+    for calls in [calls.map(|(ru, _)| ru), calls.map(|(_, en)| en)] {
+        let body: String = calls.iter().map(|call| format!("\t\tИтог = {call};\n")).collect();
+        let source = format!("Процедура Тест(Строки, О, Д, Р, В)\n\tДля Каждого Э Из Строки Цикл\n{body}\tКонецЦикла;\nКонецПроцедуры\n");
+        let diags = register_diagnostics(&source, &[], &[]);
+        assert_eq!(texts_of(&source, &diags, CODE), calls);
+        // One read is one finding: the rule for implicit reads leaves these calls alone.
+        let implicit = texts_of(&source, &diags, DiagnosticCode::ImplicitDatabaseReadInCycle);
+        assert_eq!(implicit, Vec::<String>::new());
+
+        let outside = format!("Процедура Тест(Строки, О, Д, Р, В)\n{body}КонецПроцедуры\n");
+        assert_eq!(register_reads(&outside), Vec::<String>::new());
+    }
+}
+
+#[test]
+fn create_query_in_cycle_register_manager_held_in_a_local() {
+    let looped = |before: &str| {
+        format!("Процедура Тест(Строки, О, П)\n{before}\tДля Каждого Э Из Строки Цикл\n\t\tМ.Выбрать();\n\tКонецЦикла;\nКонецПроцедуры\n")
+    };
+    let known = looped("\tМ = РегистрыСведений.Курсы;\n");
+    assert_eq!(register_reads(&known), vec!["М.Выбрать()"]);
+    let two_registers = looped("\tЕсли П Тогда\n\t\tМ = РегистрыСведений.Курсы;\n\tИначе\n\t\tМ = РегистрыРасчета.Начисления;\n\tКонецЕсли;\n");
+    assert_eq!(register_reads(&two_registers), vec!["М.Выбрать()"]);
+    for unproved in [
+        "\tМ = РегистрыСведений.Курсы;\n\tМ = П;\n",
+        "\tЕсли П Тогда\n\t\tМ = П;\n\tИначе\n\t\tМ = РегистрыСведений.Курсы;\n\tКонецЕсли;\n",
+        "\tМ = Справочники.Товары;\n",
+    ] {
+        assert_eq!(register_reads(&looped(unproved)), Vec::<String>::new(), "{unproved}");
+    }
+}
+
+#[test]
+fn create_query_in_cycle_register_names_of_other_receivers_are_silent() {
+    let source = r#"Процедура Тест(Строки, Параметр, О, Д)
+	Кэш = Новый Соответствие;
+	Поля = Новый Структура;
+	Для Каждого Э Из Строки Цикл
+		Итог = Кэш.Получить(Э);
+		Итог = Поля.ПолучитьБазу(О, О, О);
+		Итог = Параметр.СрезПоследних(Д, О);
+		Итог = МойМодуль.ПолучитьПоследнее(Д, О);
+		Итог = Справочники.Товары.Выбрать();
+		Итог = РегистрыСведений.Курсы.СоздатьНаборЗаписей();
+		Итог = РегистрыСведений.Курсы.ПолучитьМакет("Макет");
+		Итог = РегистрыНакопления.Запасы.ПолучитьМаксимальныйПериодРассчитанныхИтогов();
+	КонецЦикла;
+	Для Каждого Э Из РегистрыСведений.Курсы.СрезПоследних(Д, О) Цикл
+		Итог = Э;
+	КонецЦикла;
+КонецПроцедуры
+"#;
+    let module = "Функция ПолучитьПоследнее(Дата, Отбор) Экспорт\n\tВозврат Отбор;\nКонецФункции\n";
+    let extra = [("CommonModules/МойМодуль/Ext/Module.bsl", module)];
+    let diags = register_diagnostics(source, &extra, &[]);
+    assert_eq!(texts_of(source, &diags, CODE), Vec::<String>::new());
+
+    // The selection of an executed query stays one finding, on the execution.
+    let query = in_procedure("\tЗ = Новый Запрос;\n\tДля Каждого Э Из Коллекция Цикл\n\t\tВ = З.Выполнить().Выбрать();\n\tКонецЦикла;");
+    assert_eq!(reported(&query), vec!["З.Выполнить()"]);
+}
+
+#[test]
+fn create_query_in_cycle_register_manager_module() {
+    const MANAGER: &str = "InformationRegisters/Курсы/Ext/ManagerModule.bsl";
+    let source = "Процедура Тест(Строки, О)\n\tДля Каждого Э Из Строки Цикл\n\t\tИтог = РегистрыСведений.Курсы.Получить(О);\n\tКонецЦикла;\nКонецПроцедуры\n";
+    let found = |body: &str, unreadable: &[&str]| {
+        texts_of(source, &register_diagnostics(source, &[(MANAGER, body)], unreadable), CODE)
+    };
+    assert_eq!(found("", &[]), vec!["РегистрыСведений.Курсы.Получить(О)"]);
+    // The module's own method answers first; an unread module may hold one.
+    let own = "Функция Получить(Отбор) Экспорт\n\tВозврат Отбор;\nКонецФункции\n";
+    assert_eq!(found(own, &[]), Vec::<String>::new());
+    assert_eq!(found("", &[MANAGER]), Vec::<String>::new());
+
+    let inside = source.replace("РегистрыСведений.Курсы", "ЭтотОбъект");
+    let diags = register_diagnostics_of(MANAGER, &inside, &[], &[]);
+    assert_eq!(texts_of(&inside, &diags, CODE), vec!["ЭтотОбъект.Получить(О)"]);
+}
+
+#[test]
+fn create_query_in_cycle_register_manager_resolved_per_reaching_arm() {
+    const CALC_MANAGER: &str = "CalculationRegisters/Начисления/Ext/ManagerModule.bsl";
+    const INFO_MANAGER: &str = "InformationRegisters/Курсы/Ext/ManagerModule.bsl";
+    let own = "Функция Получить(Отбор) Экспорт\n\tВозврат Отбор;\nКонецФункции\n";
+
+    // The dead `Курсы` branch never reaches the loop; the reaching `Начисления` owns `Получить`.
+    let dead_branch = "Процедура Тест(Строки, О, Флаг)\n\tМ = РегистрыРасчета.Начисления;\n\tЕсли Флаг Тогда\n\t\tМ = РегистрыСведений.Курсы;\n\t\tВозврат;\n\tКонецЕсли;\n\tДля Каждого Э Из Строки Цикл\n\t\tИтог = М.Получить(О);\n\tКонецЦикла;\nКонецПроцедуры\n";
+    let diags = register_diagnostics(dead_branch, &[(CALC_MANAGER, own)], &[]);
+    assert_eq!(texts_of(dead_branch, &diags, CODE), Vec::<String>::new());
+
+    // Conversely, a user override or unread module on a dead branch must not hide a reaching read.
+    let dead_override = "Процедура Тест(Строки, О, Флаг)\n\tМ = РегистрыСведений.Цены;\n\tЕсли Флаг Тогда\n\t\tМ = РегистрыСведений.Курсы;\n\t\tВозврат;\n\tКонецЕсли;\n\tДля Каждого Э Из Строки Цикл\n\t\tИтог = М.Получить(О);\n\tКонецЦикла;\nКонецПроцедуры\n";
+    let diags = register_diagnostics(dead_override, &[(INFO_MANAGER, own)], &[]);
+    assert_eq!(texts_of(dead_override, &diags, CODE), vec!["М.Получить(О)"]);
+    let diags = register_diagnostics(dead_override, &[(INFO_MANAGER, "")], &[INFO_MANAGER]);
+    assert_eq!(texts_of(dead_override, &diags, CODE), vec!["М.Получить(О)"]);
+
+    // Mixed register kinds where only one branch owns the platform method stay silent.
+    let mixed_kinds = "Процедура Тест(Строки, Д, П)\n\tЕсли П Тогда\n\t\tМ = РегистрыСведений.Курсы;\n\tИначе\n\t\tМ = РегистрыНакопления.Запасы;\n\tКонецЕсли;\n\tДля Каждого Э Из Строки Цикл\n\t\tИтог = М.Остатки(Д);\n\tКонецЦикла;\nКонецПроцедуры\n";
+    assert_eq!(register_reads(mixed_kinds), Vec::<String>::new());
+
+    // Two branches of the same register kind: a user override or unread module on the earlier
+    // branch must still bar the finding.
+    let two_info = "Процедура Тест(Строки, О, П)\n\tЕсли П Тогда\n\t\tМ = РегистрыСведений.Курсы;\n\tИначе\n\t\tМ = РегистрыСведений.Цены;\n\tКонецЕсли;\n\tДля Каждого Э Из Строки Цикл\n\t\tИтог = М.Получить(О);\n\tКонецЦикла;\nКонецПроцедуры\n";
+    assert_eq!(register_reads(two_info), vec!["М.Получить(О)"]);
+    let diags = register_diagnostics(two_info, &[(INFO_MANAGER, own)], &[]);
+    assert_eq!(texts_of(two_info, &diags, CODE), Vec::<String>::new());
+    let diags = register_diagnostics(two_info, &[(INFO_MANAGER, "")], &[INFO_MANAGER]);
+    assert_eq!(texts_of(two_info, &diags, CODE), Vec::<String>::new());
+
+    // Union receivers returned from a helper must check every arm for platform support, user
+    // overrides and unread manager modules.
+    let union_of = |first: &str, second: &str, call: &str| {
+        format!(
+            "Функция Менеджер(П)\n\tЕсли П Тогда\n\t\tВозврат {first};\n\tИначе\n\t\tВозврат {second};\n\tКонецЕсли;\nКонецФункции\n\nПроцедура Тест(Строки, О, П)\n\tМ = Менеджер(П);\n\tДля Каждого Э Из Строки Цикл\n\t\tИтог = М.{call};\n\tКонецЦикла;\nКонецПроцедуры\n"
+        )
+    };
+    let union_mixed = union_of("РегистрыСведений.Курсы", "РегистрыНакопления.Запасы", "Остатки(О)");
+    assert_eq!(register_reads(&union_mixed), Vec::<String>::new());
+
+    let union_same = union_of("РегистрыСведений.Курсы", "РегистрыСведений.Цены", "Получить(О)");
+    assert_eq!(register_reads(&union_same), vec!["М.Получить(О)"]);
+    let diags = register_diagnostics(&union_same, &[(INFO_MANAGER, own)], &[]);
+    assert_eq!(texts_of(&union_same, &diags, CODE), Vec::<String>::new());
+    let diags = register_diagnostics(&union_same, &[(INFO_MANAGER, "")], &[INFO_MANAGER]);
+    assert_eq!(texts_of(&union_same, &diags, CODE), Vec::<String>::new());
+}
+
+#[test]
+fn create_query_in_cycle_register_read_control_flow_and_rebinding() {
+    // An unreachable register read after an unconditional exit is not a finding and does not
+    // mark a helper for callers.
+    let dead_direct = "Процедура Тест(Строки, О)\n\tДля Каждого Э Из Строки Цикл\n\t\tВозврат;\n\t\tИтог = РегистрыСведений.Курсы.Получить(О);\n\tКонецЦикла;\nКонецПроцедуры\n";
+    assert_eq!(register_reads(dead_direct), Vec::<String>::new());
+
+    let dead_helper = "Процедура Помощник(О)\n\tВозврат;\n\tИтог = РегистрыСведений.Курсы.Получить(О);\nКонецПроцедуры\n\nПроцедура Тест(Строки)\n\tДля Каждого Э Из Строки Цикл\n\t\tПомощник(Э);\n\tКонецЦикла;\nКонецПроцедуры\n";
+    let diags = register_diagnostics(dead_helper, &[], &[]);
+    assert_eq!(texts_of(dead_helper, &diags, CALL), Vec::<String>::new());
+
+    // Rebinding a local register manager through a by-ref parameter can turn it into a collection
+    // whose `Получить` does not hit the database, so neither direct nor helper calls fire.
+    let rebound_helper = "Процедура Подменить(Значение)\n\tЗначение = Новый Соответствие;\nКонецПроцедуры\n\nПроцедура Помощник(О)\n\tМ = РегистрыСведений.Курсы;\n\tПодменить(М);\n\tИтог = М.Получить(О);\nКонецПроцедуры\n\nПроцедура Тест(Строки)\n\tДля Каждого Э Из Строки Цикл\n\t\tПомощник(Э);\n\tКонецЦикла;\nКонецПроцедуры\n";
+    let diags = register_diagnostics(rebound_helper, &[], &[]);
+    assert_eq!(texts_of(rebound_helper, &diags, CALL), Vec::<String>::new());
+
+    // A write behind `Прервать` inside the loop cannot reach `М.Выбрать()`.
+    let after_break = "Процедура Тест(Строки, Флаг)\n\tМ = РегистрыСведений.Курсы;\n\tДля Каждого Э Из Строки Цикл\n\t\tЕсли Флаг Тогда\n\t\t\tМ = Новый Массив;\n\t\t\tПрервать;\n\t\tКонецЕсли;\n\t\tМ.Выбрать();\n\tКонецЦикла;\nКонецПроцедуры\n";
+    assert_eq!(register_reads(after_break), vec!["М.Выбрать()"]);
+
+    // Passing the local to a by-value (`Знач`) parameter cannot rebind it.
+    let by_value = "Процедура Тест(Строки, О)\n\tМ = РегистрыСведений.Курсы;\n\tПроверить(М);\n\tДля Каждого Э Из Строки Цикл\n\t\tМ.Получить(О);\n\tКонецЦикла;\nКонецПроцедуры\n\nПроцедура Проверить(Знач М)\nКонецПроцедуры\n";
+    assert_eq!(register_reads(by_value), vec!["М.Получить(О)"]);
+
+    // Storing a register manager into an array/map element does not replace the collection itself.
+    let index_write = "Процедура Тест(Строки, Индекс)\n\tКэш = Новый Массив(1);\n\tКэш[0] = РегистрыСведений.Курсы;\n\tДля Каждого Э Из Строки Цикл\n\t\tИтог = Кэш.Получить(Индекс);\n\tКонецЦикла;\nКонецПроцедуры\n";
+    assert_eq!(register_reads(index_write), Vec::<String>::new());
+
+    // A module-level `Перем` can be mutated by another method without passing it as an argument.
+    let module_var = "Перем Кэш;\n\nПроцедура Сменить()\n\tКэш = Новый Соответствие;\nКонецПроцедуры\n\nПроцедура Тест(Строки, О)\n\tКэш = РегистрыСведений.Курсы;\n\tСменить();\n\tДля Каждого Э Из Строки Цикл\n\t\tИтог = Кэш.Получить(О);\n\tКонецЦикла;\nКонецПроцедуры\n";
+    let diags =
+        register_diagnostics_of("Catalogs/Товары/Ext/ObjectModule.bsl", module_var, &[], &[]);
+    assert_eq!(texts_of(module_var, &diags, CODE), Vec::<String>::new());
+
+    // A qualified call's `Знач` from a dead branch must not excuse a reaching by-ref receiver.
+    let dead_byval = "Процедура Помощник(О, Флаг)\n\tМ = РегистрыСведений.Курсы;\n\tОбработчик = РегистрыСведений.Курсы;\n\tЕсли Флаг Тогда\n\t\tОбработчик = РегистрыСведений.Цены;\n\t\tМ = Новый Соответствие;\n\t\tВозврат;\n\tКонецЕсли;\n\tОбработчик.Подменить(М);\n\tИтог = М.Получить(О);\nКонецПроцедуры\n\nПроцедура Тест(Строки, Флаг)\n\tДля Каждого Э Из Строки Цикл\n\t\tПомощник(Э, Флаг);\n\tКонецЦикла;\nКонецПроцедуры\n";
+    let diags = register_diagnostics(
+        dead_byval,
+        &[
+            (
+                "InformationRegisters/Курсы/Ext/ManagerModule.bsl",
+                "Процедура Подменить(Х) Экспорт\n\tХ = Новый Соответствие;\nКонецПроцедуры\n",
+            ),
+            (
+                "InformationRegisters/Цены/Ext/ManagerModule.bsl",
+                "Процедура Подменить(Знач Х) Экспорт\nКонецПроцедуры\n",
+            ),
+        ],
+        &[],
+    );
+    assert_eq!(texts_of(dead_byval, &diags, CALL), Vec::<String>::new());
+
+    // An unreachable local call after `Возврат;` does not form a call-chain edge.
+    let dead_chain = "Процедура Чтение(О)\n\tИтог = РегистрыСведений.Курсы.Получить(О);\nКонецПроцедуры\n\nПроцедура Помощник(О)\n\tВозврат;\n\tЧтение(О);\nКонецПроцедуры\n\nПроцедура Тест(Строки)\n\tДля Каждого Э Из Строки Цикл\n\t\tПомощник(Э);\n\tКонецЦикла;\nКонецПроцедуры\n";
+    let diags = register_diagnostics(dead_chain, &[], &[]);
+    assert_eq!(texts_of(dead_chain, &diags, CALL), Vec::<String>::new());
+
+    // A dead branch assigning the current manager module must not bind a local call edge when
+    // the reaching value is a collection (even after an opaque index write).
+    let dead_local_manager = "Функция Получить(О) Экспорт\n\tВозврат РегистрыСведений.Цены.Получить(О);\nКонецФункции\n\nПроцедура Тест(Строки, О, Флаг)\n\tМ = Новый Соответствие;\n\tЕсли Флаг Тогда\n\t\tМ = РегистрыСведений.Курсы;\n\t\tВозврат;\n\tКонецЕсли;\n\tДля Каждого Э Из Строки Цикл\n\t\tИтог = М.Получить(О);\n\tКонецЦикла;\nКонецПроцедуры\n";
+    let diags = register_diagnostics_of(
+        "InformationRegisters/Курсы/Ext/ManagerModule.bsl",
+        dead_local_manager,
+        &[],
+        &[],
+    );
+    assert_eq!(texts_of(dead_local_manager, &diags, CALL), Vec::<String>::new());
+
+    let dead_local_manager_indexed = dead_local_manager
+        .replace("М = Новый Соответствие;", "М = Новый Соответствие;\n\tМ[0] = 1;");
+    let diags = register_diagnostics_of(
+        "InformationRegisters/Курсы/Ext/ManagerModule.bsl",
+        &dead_local_manager_indexed,
+        &[],
+        &[],
+    );
+    assert_eq!(texts_of(&dead_local_manager_indexed, &diags, CALL), Vec::<String>::new());
+
+    // A fresh query written into a module-level `Перем` on each iteration stays reported.
+    let module_query = "Перем З;\n\nПроцедура Тест(Строки)\n\tДля Каждого Э Из Строки Цикл\n\t\tЗ = Новый Запрос(\"ВЫБРАТЬ 1\");\n\t\tЗ.Выполнить();\n\tКонецЦикла;\nКонецПроцедуры\n";
+    let diags =
+        register_diagnostics_of("Catalogs/Товары/Ext/ObjectModule.bsl", module_query, &[], &[]);
+    assert_eq!(texts_of(module_query, &diags, CODE), vec!["З.Выполнить()"]);
+
+    // Register manager copied through a local alias still fires, while a collection alias stays silent.
+    let alias_read = "Процедура Тест(Строки, О)\n\tМ = РегистрыСведений.Курсы;\n\tН = М;\n\tДанные = Новый Соответствие;\n\tКэш = Данные;\n\tДля Каждого Э Из Строки Цикл\n\t\tИтог = Н.Получить(О);\n\t\tКлюч = Кэш.Получить(О);\n\tКонецЦикла;\nКонецПроцедуры\n";
+    assert_eq!(register_reads(alias_read), vec!["Н.Получить(О)"]);
+
+    // A compound receiver whose local base was rebound by reference must not bind a local call edge.
+    let rebound_compound_local = "Функция Получить(О) Экспорт\n\tВозврат РегистрыСведений.Цены.Получить(О);\nКонецФункции\n\nПроцедура Подменить(Х)\n\tХ = Новый Структура(\"Курсы\", Новый Соответствие);\nКонецПроцедуры\n\nПроцедура Тест(Строки, О)\n\tМ = РегистрыСведений;\n\tПодменить(М);\n\tДля Каждого Э Из Строки Цикл\n\t\tИтог = М.Курсы.Получить(О);\n\tКонецЦикла;\nКонецПроцедуры\n";
+    let diags = register_diagnostics_of(
+        "InformationRegisters/Курсы/Ext/ManagerModule.bsl",
+        rebound_compound_local,
+        &[],
+        &[],
+    );
+    assert_eq!(texts_of(rebound_compound_local, &diags, CALL), Vec::<String>::new());
+
+    // A compound receiver returning a `MetadataObject | Undefined` union (such as `ПолучитьОбъект`)
+    // keeps its local call edge when the local base is unchanged.
+    let get_object_call = "Процедура ПроверитьЦены() Экспорт\n\tЗ = Новый Запрос(\"ВЫБРАТЬ 1\");\n\tЗ.Выполнить();\nКонецПроцедуры\n\nПроцедура Тест(Строки)\n\tТовар = Справочники.Товары.НайтиПоКоду(\"001\");\n\tДля Каждого Э Из Строки Цикл\n\t\tТовар.ПолучитьОбъект().ПроверитьЦены();\n\tКонецЦикла;\nКонецПроцедуры\n";
+    let diags =
+        register_diagnostics_of("Catalogs/Товары/Ext/ObjectModule.bsl", get_object_call, &[], &[]);
+    assert_eq!(
+        texts_of(get_object_call, &diags, CALL),
+        vec!["Товар.ПолучитьОбъект().ПроверитьЦены()"]
+    );
+
+    // An application-module exported variable can be mutated by another method even when
+    // `check_definite_init` is skipped (cold `global_export_map` cache).
+    let app_export = "Перем ГлобКэш Экспорт;\n";
+    let app_var_user = "Процедура Сменить()\n\tГлобКэш = Новый Соответствие;\nКонецПроцедуры\n\nПроцедура Тест(Строки, О)\n\tА = ;\n\tГлобКэш = ЭтотОбъект;\n\tСменить();\n\tДля Каждого Э Из Строки Цикл\n\t\tГлобКэш.Получить(О);\n\tКонецЦикла;\nКонецПроцедуры\n";
+    let diags = register_diagnostics_of(
+        "InformationRegisters/Курсы/Ext/ManagerModule.bsl",
+        app_var_user,
+        &[("Ext/ManagedApplicationModule.bsl", app_export)],
+        &[],
+    );
+    assert_eq!(texts_of(app_var_user, &diags, CODE), Vec::<String>::new());
+}
