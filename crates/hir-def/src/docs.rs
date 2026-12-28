@@ -583,15 +583,7 @@ fn parse_section_payload_after_keyword(line: &str, keyword_len: usize) -> Option
     }
 
     if let Some(payload) = rest.strip_prefix('-') {
-        let header = returns_header_from_payload(payload.trim_start_matches('-'));
-        return match &header {
-            ReturnsHeader::WithPayload(text)
-                if parse_returns(std::slice::from_ref(text)).is_empty() =>
-            {
-                None
-            }
-            _ => Some(header),
-        };
+        return Some(returns_header_from_payload(payload.trim_start_matches('-')));
     }
 
     if let Some(payload) = rest.strip_prefix(';') {
@@ -1584,44 +1576,6 @@ mod tests {
         assert_eq!(docs.returned_value.len(), 1);
         assert_eq!(docs.returned_value[0].name, "соответствие");
         assert_eq!(docs.returned_value[0].description, None);
-    }
-
-    #[test]
-    fn test_parse_returns_unary_minus_is_not_returns_section() {
-        for first_line in [
-            "Returns -1 if A is less than B, 0 if equal, and 1 otherwise.",
-            "Returns - 1 if not found.",
-        ] {
-            let comments = vec![
-                first_line.to_string(),
-                "Parameters:".to_string(),
-                "  A - Number - First operand.".to_string(),
-                "Returns:".to_string(),
-                "  Number - Comparison result.".to_string(),
-            ];
-
-            let docs = parse_method_docs(&comments).unwrap();
-
-            assert_eq!(docs.purpose.as_deref(), Some(first_line));
-            assert_eq!(docs.parameters.len(), 1);
-            assert_eq!(docs.returned_value.len(), 1);
-            assert_eq!(docs.returned_value[0].name, "Number");
-        }
-    }
-
-    #[test]
-    fn test_parse_return_value_compact_dash_header_keeps_type() {
-        let comments = vec![
-            "Получает код записи.".to_string(),
-            "Возвращаемое значение -Число - Код записи.".to_string(),
-        ];
-
-        let docs = parse_method_docs(&comments).unwrap();
-
-        assert_eq!(docs.purpose.as_deref(), Some("Получает код записи."));
-        assert_eq!(docs.returned_value.len(), 1);
-        assert_eq!(docs.returned_value[0].name, "Число");
-        assert_eq!(docs.returned_value[0].description.as_deref(), Some("Код записи."));
     }
 
     #[test]
