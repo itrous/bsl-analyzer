@@ -77,6 +77,7 @@ impl SdblSourceMap {
         let builtin_iter =
             self.builtin_functions.iter().map(|t| (t, TokenCategory::BuiltinFunction));
 
+        let mdo_type_iter = self.mdo_types.iter().map(|t| (t, TokenCategory::MdoType));
         let table_name_iter = self.table_names.iter().map(|t| (t, TokenCategory::TableName));
         let unresolved_table_iter =
             self.unresolved_table_names.iter().map(|t| (t, TokenCategory::UnresolvedTableName));
@@ -93,6 +94,7 @@ impl SdblSourceMap {
             .chain(modifier_iter)
             .chain(agg_iter)
             .chain(builtin_iter)
+            .chain(mdo_type_iter)
             .chain(table_name_iter)
             .chain(unresolved_table_iter)
             .chain(table_alias_iter)
@@ -304,6 +306,34 @@ mod tests {
         assert_eq!(map.clause_keywords.len(), 1);
         assert_eq!(map.clause_keywords[0].text, "SELECT");
         assert_eq!(map.all_tokens().count(), 1);
+    }
+
+    #[test]
+    fn all_tokens_yields_every_category() {
+        use TokenCategory::*;
+        let categories = [
+            ClauseKeyword,
+            Operator,
+            SpecialKeyword,
+            JoinKeyword,
+            Modifier,
+            AggregateFunction,
+            BuiltinFunction,
+            MdoType,
+            TableName,
+            UnresolvedTableName,
+            TableAlias,
+            FieldName,
+            UnresolvedFieldName,
+            FieldAlias,
+        ];
+        let mut map = SdblSourceMap::new();
+        for (start, category) in (0u32..).zip(categories) {
+            let range = TextRange::new(start.into(), (start + 1).into());
+            map.add_token(TokenInfo::new(range, SyntaxKind::IDENT, "x"), category);
+        }
+        let listed: Vec<_> = map.all_tokens().map(|(_, category)| category).collect();
+        assert_eq!(listed, categories);
     }
 
     #[test]
