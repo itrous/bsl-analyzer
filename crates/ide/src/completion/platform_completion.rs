@@ -723,6 +723,12 @@ pub(super) fn render_platform_property(
         })
         .filter(|s| !s.is_empty());
 
+    let mut filter_text = format!("{} {}", prop.name, prop.english_name);
+    for alias in &prop.english_aliases {
+        filter_text.push(' ');
+        filter_text.push_str(alias);
+    }
+
     CompletionItem {
         label: prop.name.to_string(),
         detail: Some(detail),
@@ -730,7 +736,7 @@ pub(super) fn render_platform_property(
         insert_text: prop.name.to_string(),
         documentation,
         sort_text: None,
-        filter_text: Some(format!("{} {}", prop.name, prop.english_name)),
+        filter_text: Some(filter_text),
         source: None,
     }
 }
@@ -1295,6 +1301,36 @@ mod tests {
                 "sort_text mismatch for {kind:?}"
             );
         }
+    }
+
+    #[test]
+    fn complete_platform_methods_for_file_dialog_keeps_single_multiselect_with_alias_filter() {
+        use bsl_platform::PlatformDataInner;
+        let data = PlatformDataInner::instance();
+        if data.all_properties().is_empty() {
+            println!("Skipping: no platform property data available");
+            return;
+        }
+
+        let (db, _) = make_db_with_file();
+        let items = complete_platform_methods(
+            &db,
+            "ДиалогВыбораФайла",
+            ide_db::base_db::Locale::Ru,
+            &EnvFilter::permissive(),
+        );
+        let multiselect: Vec<&CompletionItem> =
+            items.iter().filter(|i| i.label == "МножественныйВыбор").collect();
+        assert_eq!(
+            multiselect.len(),
+            1,
+            "property alias must not duplicate completion items for МножественныйВыбор"
+        );
+        let filter = multiselect[0].filter_text.as_deref().unwrap_or("");
+        assert!(
+            filter.contains("Multiselect") && filter.contains("MultipleChoice"),
+            "expected filter_text to include primary and aliased English names, got: {filter:?}"
+        );
     }
 
     #[test]

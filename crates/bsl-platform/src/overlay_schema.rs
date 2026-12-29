@@ -184,6 +184,8 @@ const OVERLAY_ROOT_FIELDS: &[&str] = &[
     "call_value_effects",
     "removed_members",
     "system_enum_environment_corrections",
+    "element_name_corrections",
+    "property_name_aliases",
 ];
 
 #[derive(Debug)]
@@ -278,6 +280,18 @@ pub(crate) fn system_enum_environment_entries(
     overlay_source: &str,
 ) -> Result<Vec<Value>, OverlayError> {
     section_entries(overlay_source, "system_enum_environment_corrections")
+}
+
+pub(crate) fn element_name_correction_entries(
+    overlay_source: &str,
+) -> Result<Vec<Value>, OverlayError> {
+    section_entries(overlay_source, "element_name_corrections")
+}
+
+pub(crate) fn property_name_alias_entries(
+    overlay_source: &str,
+) -> Result<Vec<Value>, OverlayError> {
+    section_entries(overlay_source, "property_name_aliases")
 }
 
 fn section_entries(overlay_source: &str, section: &str) -> Result<Vec<Value>, OverlayError> {

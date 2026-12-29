@@ -5,6 +5,7 @@ use std::fmt;
 use std::str::FromStr;
 use stdx::case::CaseExt;
 
+use crate::element_names::ElementNames;
 use crate::system_enum_environments::SystemEnumEnvironments;
 use crate::{
     generated, ContextAvailability, PlatformDataInner, RawPlatformGlobalKind,
@@ -153,7 +154,7 @@ impl fmt::Display for PlatformVersionParseError {
 
 impl std::error::Error for PlatformVersionParseError {}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PlatformGlobalKind {
     Function,
     Property,
@@ -325,6 +326,8 @@ impl PlatformGlobalCatalog {
 
         let environments = SystemEnumEnvironments::parse(crate::snapshot::CURATED_OVERLAYS)
             .expect("the curated overlays are part of the build and checked by its tests");
+        let element_names = ElementNames::parse(crate::snapshot::CURATED_OVERLAYS)
+            .expect("the curated overlays are part of the build and checked by its tests");
         let mut releases = Vec::with_capacity(raw_releases.len());
         for raw_rel in raw_releases {
             let meta = raw_rel.metadata;
@@ -350,8 +353,18 @@ impl PlatformGlobalCatalog {
                 by_name: FxHashMap::default(),
                 ambiguous_names: FxHashSet::default(),
             };
+            let mut seen_pairs: FxHashSet<(PlatformGlobalKind, SmolStr, SmolStr)> =
+                FxHashSet::default();
             for raw in raw_rel.symbols {
-                let sym = Self::materialize(raw, platform, &environments);
+                let sym = Self::materialize(raw, platform, &environments, &element_names);
+                let pair_key = (
+                    sym.kind,
+                    SmolStr::from(sym.canonical_ru.as_str().fold_lower()),
+                    SmolStr::from(sym.canonical_en.as_str().fold_lower()),
+                );
+                if !seen_pairs.insert(pair_key) {
+                    continue;
+                }
                 let idx = rel.symbols.len();
                 let aliases = [sym.canonical_ru.clone(), sym.canonical_en.clone()];
                 rel.symbols.push(sym);
@@ -383,17 +396,37 @@ impl PlatformGlobalCatalog {
         // Populate default index with the primary release first, then append any
         // symbols introduced in newer attested releases (e.g. 8.5.1) so bare
         // `lookup()` recognizes all attested globals without losing 8.3.27 precedence.
+        let mut pushed_pairs: FxHashSet<(PlatformGlobalKind, SmolStr, SmolStr)> =
+            FxHashSet::default();
         for raw in raw_releases[0].symbols {
-            catalog.push(Self::materialize(raw, platform, &environments));
+            let sym = Self::materialize(raw, platform, &environments, &element_names);
+            let pair_key = (
+                sym.kind,
+                SmolStr::from(sym.canonical_ru.as_str().fold_lower()),
+                SmolStr::from(sym.canonical_en.as_str().fold_lower()),
+            );
+            if pushed_pairs.insert(pair_key) {
+                catalog.push(sym);
+            }
         }
         for raw_rel in &raw_releases[1..] {
             for raw in raw_rel.symbols {
-                let ru_key = SmolStr::from(raw.canonical_ru.fold_lower());
-                let en_key = SmolStr::from(raw.canonical_en.fold_lower());
+                let (ru, en) =
+                    element_names.correct_global_symbol(raw.canonical_ru, raw.canonical_en);
+                let ru_key = SmolStr::from(ru.fold_lower());
+                let en_key = SmolStr::from(en.fold_lower());
                 let exists = (!ru_key.is_empty() && catalog.by_name.contains_key(&ru_key))
                     || (!en_key.is_empty() && catalog.by_name.contains_key(&en_key));
                 if !exists {
-                    catalog.push(Self::materialize(raw, platform, &environments));
+                    let sym = Self::materialize(raw, platform, &environments, &element_names);
+                    let pair_key = (
+                        sym.kind,
+                        SmolStr::from(sym.canonical_ru.as_str().fold_lower()),
+                        SmolStr::from(sym.canonical_en.as_str().fold_lower()),
+                    );
+                    if pushed_pairs.insert(pair_key) {
+                        catalog.push(sym);
+                    }
                 }
             }
         }
@@ -404,13 +437,16 @@ impl PlatformGlobalCatalog {
         raw: &RawPlatformGlobalSymbol,
         platform: &PlatformDataInner,
         environments: &SystemEnumEnvironments,
+        element_names: &ElementNames,
     ) -> PlatformGlobalSymbol {
         let mut context = context_from_mask(raw.environment_mask);
+        let (canonical_ru, canonical_en) =
+            element_names.correct_global_symbol(raw.canonical_ru, raw.canonical_en);
         let (kind, capabilities, min_version, value_type) = match raw.kind {
             RawPlatformGlobalKind::Function => {
                 let details = platform
-                    .get_global_function(raw.canonical_ru)
-                    .or_else(|| platform.get_global_function(raw.canonical_en));
+                    .get_global_function(canonical_ru)
+                    .or_else(|| platform.get_global_function(canonical_en));
                 (
                     PlatformGlobalKind::Function,
                     PlatformSymbolCapabilities {
@@ -424,8 +460,8 @@ impl PlatformGlobalCatalog {
             }
             RawPlatformGlobalKind::Property => {
                 let details = platform
-                    .get_global_property(raw.canonical_ru)
-                    .or_else(|| platform.get_global_property(raw.canonical_en));
+                    .get_global_property(canonical_ru)
+                    .or_else(|| platform.get_global_property(canonical_en));
                 (
                     PlatformGlobalKind::Property,
                     PlatformSymbolCapabilities {
@@ -441,9 +477,8 @@ impl PlatformGlobalCatalog {
                 environments
                     .apply(raw.canonical_ru, raw.canonical_en, &mut context)
                     .expect("the curated overlays are part of the build and checked by its tests");
-                let details = platform
-                    .get_type(raw.canonical_ru)
-                    .or_else(|| platform.get_type(raw.canonical_en));
+                let details =
+                    platform.get_type(canonical_ru).or_else(|| platform.get_type(canonical_en));
                 (
                     PlatformGlobalKind::SystemEnum,
                     PlatformSymbolCapabilities {
@@ -452,17 +487,17 @@ impl PlatformGlobalCatalog {
                         assignable: Some(false),
                     },
                     details.and_then(|ty| ty.min_version.clone()),
-                    Some(SmolStr::new(if raw.canonical_ru.is_empty() {
-                        raw.canonical_en
+                    Some(SmolStr::new(if canonical_ru.is_empty() {
+                        canonical_en
                     } else {
-                        raw.canonical_ru
+                        canonical_ru
                     })),
                 )
             }
         };
         PlatformGlobalSymbol {
-            canonical_ru: raw.canonical_ru.into(),
-            canonical_en: raw.canonical_en.into(),
+            canonical_ru: canonical_ru.into(),
+            canonical_en: canonical_en.into(),
             kind,
             capabilities,
             context: Some(context),
@@ -675,9 +710,9 @@ mod tests {
             }
             (functions, properties, enums)
         };
-        assert_eq!(count(catalog.symbols_for_target(Some("8.3.27"))), (507, 100, 628));
-        assert_eq!(count(catalog.symbols_for_target(Some("8.5.1"))), (513, 100, 668));
-        assert_eq!(count(catalog.symbols()), (514, 100, 668));
+        assert_eq!(count(catalog.symbols_for_target(Some("8.3.27"))), (506, 100, 628));
+        assert_eq!(count(catalog.symbols_for_target(Some("8.5.1"))), (512, 100, 668));
+        assert_eq!(count(catalog.symbols()), (513, 100, 668));
         assert!(catalog
             .lookup_for_target(Some("8.3.27"), "УдалитьНедопустимыеСимволыXML")
             .is_some());
