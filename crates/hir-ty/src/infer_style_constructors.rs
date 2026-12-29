@@ -77,20 +77,15 @@ fn types_are_spreadsheet_parts(db: &dyn TypeKernelDb, types: &[TypeId]) -> bool 
     saw_part
 }
 
-/// Whether `expr` yields `wanted` directly or through non-torn `?(…)` branches.
-fn yields_non_torn(body: &Body, expr: ExprId, wanted: ExprId) -> bool {
-    if body.is_torn_expression(expr) {
-        return false;
-    }
-    if expr == wanted {
-        return true;
-    }
-    matches!(
-        body.expr(expr),
-        Expr::Ternary { then_expr, else_expr, .. }
-            if yields_non_torn(body, ExprId::from_idx(*then_expr), wanted)
-                || yields_non_torn(body, ExprId::from_idx(*else_expr), wanted)
-    )
+/// Whether `expr` yields `wanted` directly or through `?(…)` branches.
+fn yields(body: &Body, expr: ExprId, wanted: ExprId) -> bool {
+    expr == wanted
+        || matches!(
+            body.expr(expr),
+            Expr::Ternary { then_expr, else_expr, .. }
+                if yields(body, ExprId::from_idx(*then_expr), wanted)
+                    || yields(body, ExprId::from_idx(*else_expr), wanted)
+        )
 }
 
 fn defs_at_point(
@@ -106,7 +101,7 @@ fn defs_at_point(
 }
 
 struct VarUseSummary {
-    /// Reads reached by each assignment statement, stored as `(read_expr, read_point)`.
+    /// Non-empty list of `(read_expr, read_point)` reached by each assignment statement.
     reads_by_def: FxHashMap<StmtId, Vec<(ExprId, EvalPoint)>>,
     /// Assignment statements whose value may be read dynamically by `Выполнить` or `Вычислить`/`Eval`.
     dynamic_tainted_defs: FxHashSet<StmtId>,
@@ -115,7 +110,7 @@ struct VarUseSummary {
 }
 
 struct LocalFlowIndex {
-    read_index: StatementReadIndex,
+    read_index: Arc<StatementReadIndex>,
     /// Per variable: `(read_expr, read_point)` for every non-direct-write `Expr::Path`.
     reads_by_var: FxHashMap<NormName, Vec<(ExprId, EvalPoint)>>,
     /// Points where `Stmt::Execute` or `Вычислить`/`Eval` can inspect local variables by name.
@@ -125,7 +120,11 @@ struct LocalFlowIndex {
 }
 
 impl LocalFlowIndex {
-    fn new(body: &Body, own_defs: Arc<ReachingDefsResult>) -> Self {
+    fn new(
+        body: &Body,
+        own_defs: &ReachingDefsResult,
+        read_index: Arc<StatementReadIndex>,
+    ) -> Self {
         let mut reads_by_var: FxHashMap<NormName, Vec<(ExprId, EvalPoint)>> = FxHashMap::default();
         let mut dynamic_eval_points = Vec::new();
         for stmt_events in own_defs.events().stmts() {
@@ -155,7 +154,6 @@ impl LocalFlowIndex {
                 }
             }
         }
-        let read_index = StatementReadIndex::new(own_defs);
         Self { read_index, reads_by_var, dynamic_eval_points, var_summaries: FxHashMap::default() }
     }
 
@@ -211,6 +209,14 @@ impl LocalFlowIndex {
 }
 
 impl<'db> InferenceContext<'db> {
+    pub(super) fn is_open_call_expr(&self, expr: ExprId) -> bool {
+        match self.body.expr(expr) {
+            Expr::Call { callee, .. } => self.call_result_open(ExprId::from_idx(*callee)),
+            Expr::MethodCall { .. } => self.call_result_open(expr),
+            _ => false,
+        }
+    }
+
     /// Style constructors (`Новый Цвет/Шрифт/Рамка`) proven to go exclusively to properties of a
     /// spreadsheet document or its parts on every reaching path (directly or through a private
     /// local variable). Sorted for binary search.
@@ -218,20 +224,23 @@ impl<'db> InferenceContext<'db> {
         &mut self,
         local_writes: &FxHashSet<ExprId>,
     ) -> Box<[ExprId]> {
+        // Any torn `#Если` drops alternate branches from the AST, so an unseen write to the
+        // receiver or an unseen read of a local style value could exist outside HIR.
+        if hir_def::body::events::hir_suppressed(&self.body) || self.body.has_torn_conditionals() {
+            return Box::default();
+        }
         let candidates: Vec<ExprId> = self
             .body
             .exprs_iter()
-            .filter_map(|(id, expr)| {
-                (is_style_element_candidate(&self.body, expr) && !self.body.is_torn_expression(id))
-                    .then_some(id)
-            })
+            .filter_map(|(id, expr)| is_style_element_candidate(&self.body, expr).then_some(id))
             .collect();
-        if candidates.is_empty() || hir_def::body::events::hir_suppressed(&self.body) {
+        if candidates.is_empty() {
             return Box::default();
         }
         let Some(own_defs) = self.executable_reaching_defs() else {
             return Box::default();
         };
+        let read_index = Arc::new(StatementReadIndex::new(Arc::clone(&own_defs)));
         self.global_export_map();
         let mut walk = PathWalk {
             inferred_leaves: true,
@@ -239,7 +248,8 @@ impl<'db> InferenceContext<'db> {
             weigh_possible_writes: true,
             reject_shared_vars: true,
             reject_by_ref_params: true,
-            reject_torn_exprs: true,
+            reject_open_calls: true,
+            stmt_reads: Some(Arc::clone(&read_index)),
             require_known_on_every_path: true,
             ..PathWalk::default()
         };
@@ -251,6 +261,7 @@ impl<'db> InferenceContext<'db> {
                 new_expr,
                 local_writes,
                 &own_defs,
+                &read_index,
                 &mut local_flow,
                 &mut walk,
             ) {
@@ -262,33 +273,29 @@ impl<'db> InferenceContext<'db> {
     }
 
     fn constructor_decorates_spreadsheet(
-        &mut self,
+        &self,
         new_expr: ExprId,
         local_writes: &FxHashSet<ExprId>,
-        own_defs: &Arc<ReachingDefsResult>,
+        own_defs: &ReachingDefsResult,
+        read_index: &Arc<StatementReadIndex>,
         local_flow: &mut Option<LocalFlowIndex>,
         walk: &mut PathWalk,
     ) -> bool {
         let Some((assign_stmt, target)) = self.assign_storing(new_expr) else {
             return false;
         };
-        if self.body.is_torn_expression(target) {
-            return false;
-        }
-        match self.body.expr(target).clone() {
+        match self.body.expr(target) {
             Expr::Field { .. } => self.is_spreadsheet_property_target(target, walk),
             Expr::Path(var_name) => {
-                // Any torn `#Если` in the body drops alternate branches, so an unseen read of the
-                // local variable could exist outside the surviving AST.
-                if self.body.has_torn_conditionals()
-                    || !local_writes.contains(&target)
+                if !local_writes.contains(&target)
                     || self.param_names.contains(&NormName::intern(var_name.as_str()))
                 {
                     return false;
                 }
-                let flow = local_flow
-                    .get_or_insert_with(|| LocalFlowIndex::new(&self.body, Arc::clone(own_defs)));
-                let summary = flow.summary_for(&var_name, own_defs);
+                let flow = local_flow.get_or_insert_with(|| {
+                    LocalFlowIndex::new(&self.body, own_defs, Arc::clone(read_index))
+                });
+                let summary = flow.summary_for(var_name, own_defs);
                 if summary.has_unproved_point || summary.dynamic_tainted_defs.contains(&assign_stmt)
                 {
                     return false;
@@ -296,11 +303,7 @@ impl<'db> InferenceContext<'db> {
                 let Some(reads) = summary.reads_by_def.get(&assign_stmt) else {
                     return false;
                 };
-                if reads.is_empty() {
-                    return false;
-                }
-                let reads: Vec<(ExprId, EvalPoint)> = reads.clone();
-                reads.into_iter().all(|(node, point)| {
+                reads.iter().all(|&(node, point)| {
                     let EvalPoint::Stmt(sink_stmt) = point else {
                         return false;
                     };
@@ -309,7 +312,7 @@ impl<'db> InferenceContext<'db> {
                     else {
                         return false;
                     };
-                    yields_non_torn(&self.body, ExprId::from_idx(sink_value), node)
+                    yields(&self.body, ExprId::from_idx(sink_value), node)
                         && self.is_spreadsheet_property_target(ExprId::from_idx(sink_target), walk)
                 })
             }
@@ -318,28 +321,19 @@ impl<'db> InferenceContext<'db> {
     }
 
     fn assign_storing(&self, expr: ExprId) -> Option<(StmtId, ExprId)> {
-        self.body.stmts_iter().find_map(|(stmt_id, stmt)| match stmt {
-            Stmt::Assign { target, value }
-                if yields_non_torn(&self.body, ExprId::from_idx(*value), expr) =>
-            {
-                Some((stmt_id, ExprId::from_idx(*target)))
-            }
-            _ => None,
-        })
+        let stmt_id = self.enclosing_stmt_of(expr)?;
+        let Stmt::Assign { target, value } = *self.body.stmt(stmt_id) else {
+            return None;
+        };
+        yields(&self.body, ExprId::from_idx(value), expr)
+            .then_some((stmt_id, ExprId::from_idx(target)))
     }
 
-    fn is_spreadsheet_property_target(&mut self, target: ExprId, walk: &mut PathWalk) -> bool {
-        if self.body.is_torn_expression(target) {
-            return false;
-        }
+    fn is_spreadsheet_property_target(&self, target: ExprId, walk: &mut PathWalk) -> bool {
         let Expr::Field { base, .. } = *self.body.expr(target) else {
             return false;
         };
-        let base = ExprId::from_idx(base);
-        if self.body.is_torn_expression(base) || self.receiver_may_hold_open_result(base) {
-            return false;
-        }
-        self.types_on_every_path(base, walk)
+        self.types_on_every_path(ExprId::from_idx(base), walk)
             .is_some_and(|types| types_are_spreadsheet_parts(self.db, &types))
     }
 }

@@ -277,7 +277,8 @@ struct PathWalk {
     /// Refuse module-level `Перем` and application-module exports that another method can mutate.
     reject_shared_vars: bool,
     reject_by_ref_params: bool,
-    reject_torn_exprs: bool,
+    reject_open_calls: bool,
+    stmt_reads: Option<Arc<dataflow::reaching_defs::StatementReadIndex>>,
     /// Call bindings by callee expression, also used while proving earlier calls harmless.
     call_bindings: FxHashMap<ExprId, usize>,
 }
@@ -6851,7 +6852,7 @@ impl<'db> InferenceContext<'db> {
     /// when [`PathWalk::weigh_possible_writes`] is set, and is passed over otherwise.
     fn types_on_every_path(&self, expr: ExprId, walk: &mut PathWalk) -> Option<Vec<TypeId>> {
         const MAX_DEPTH: usize = 16;
-        if walk.reject_torn_exprs && self.body.is_torn_expression(expr) {
+        if walk.reject_open_calls && self.is_open_call_expr(expr) {
             return None;
         }
         // A branch that checked the type fixed it on every path reaching the use inside it.
@@ -6927,12 +6928,13 @@ impl<'db> InferenceContext<'db> {
                 let reaching = match walk.own_defs.clone() {
                     Some(defs) => {
                         let mut found = if walk.weigh_possible_writes {
-                            crate::possible_writes::defs_reaching_read(
+                            crate::possible_writes::defs_reaching_read_with_index(
                                 &self.body,
                                 &defs,
                                 name.as_str(),
                                 expr,
                                 use_stmt,
+                                walk.stmt_reads.as_deref(),
                             )?
                         } else {
                             use hir_def::body::events::EvalPoint;
