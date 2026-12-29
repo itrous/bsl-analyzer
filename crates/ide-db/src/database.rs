@@ -4259,6 +4259,7 @@ impl hir::ConfigsDatabase for RootDatabaseImpl {
         let role = match module_type {
             bsl_metadata::ModuleType::ObjectModule => crate::EffectiveModuleRole::Object,
             bsl_metadata::ModuleType::ManagerModule => crate::EffectiveModuleRole::Manager,
+            bsl_metadata::ModuleType::RecordSetModule => crate::EffectiveModuleRole::RecordSet,
             _ => return false,
         };
         let source_root_id = self.file_source_root_input(file_id).source_root_id(self);

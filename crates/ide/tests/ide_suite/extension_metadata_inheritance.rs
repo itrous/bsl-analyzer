@@ -46,6 +46,11 @@ fn fixture_root() -> PathBuf {
 }
 
 fn setup(external_sees_extension: bool) -> Fixture {
+    let (db, files) = setup_db(external_sees_extension);
+    Fixture { analysis: Analysis::from_database(db), files }
+}
+
+fn setup_db(external_sees_extension: bool) -> (RootDatabaseImpl, Files) {
     let root = fixture_root();
     let base = root.join("base");
     let extension = root.join("extension");
@@ -156,7 +161,7 @@ fn setup(external_sees_extension: bool) -> Fixture {
         source_exclusions: Default::default(),
     });
 
-    Fixture { analysis: Analysis::from_database(db), files }
+    (db, files)
 }
 
 fn diagnostics(fixture: &Fixture, file: FileId, code: DiagnosticCode) -> Vec<Diagnostic> {
@@ -959,5 +964,62 @@ fn borrowed_form_with_missing_base_dialog_or_unread_base_module_stays_silent() {
         !unresolved_names2.iter().any(|m| m.contains("Проверка"))
             && !unresolved_calls2.iter().any(|m| m.contains("Проверка")),
         "unreadable base Module.bsl must keep base-module bare call silent: names={unresolved_names2:?} calls={unresolved_calls2:?}"
+    );
+}
+
+#[test]
+fn borrowed_form_exact_query_uses_extension_dialog_handlers() {
+    let f = setup(true);
+    let db = f.analysis.database();
+    let lookup = |file_id: FileId, name: &str| {
+        ide::symbol_info(
+            db,
+            &ide::SymbolInfoRequest {
+                symbol: Some(format!("Документ.Заказ.Форма.ФормаДокумента.{name}")),
+                position: Some(ide::SymbolPosition { file_id, line: 0, column: 0 }),
+                locale: ide::Locale::default(),
+                sections: ide::SymbolInfoSections::all(),
+                workspace_root: None,
+            },
+        )
+        .map(|card| card.members[0].member_kind)
+    };
+
+    assert_eq!(lookup(f.files.borrowed_form, "БазовыйПриОткрытии"), None);
+    assert_eq!(lookup(f.files.borrowed_form, "Расш_ПриОткрытии"), Some("handler"));
+
+    assert_eq!(lookup(f.files.base_form, "БазовыйПриОткрытии"), Some("handler"));
+    assert_eq!(lookup(f.files.base_form, "Расш_ПриОткрытии"), None);
+}
+
+#[test]
+fn borrowed_ordinary_form_base_exported_method_is_not_shadowed_by_extension_private_method() {
+    let (mut db, files) = setup_db(true);
+    db.set_file_text(files.base_ordinary_form, "Процедура Замещаемый() Экспорт\nКонецПроцедуры\n");
+    db.set_file_text(
+        files.borrowed_ordinary_form,
+        "Функция Замещаемый()\nВозврат 1;\nКонецФункции\n",
+    );
+
+    let card = ide::symbol_info(
+        &db,
+        &ide::SymbolInfoRequest {
+            symbol: Some("Документ.Заказ.Форма.ОбычнаяФорма.Замещаемый".to_string()),
+            position: Some(ide::SymbolPosition {
+                file_id: files.borrowed_ordinary_form,
+                line: 0,
+                column: 0,
+            }),
+            locale: ide::Locale::default(),
+            sections: ide::SymbolInfoSections::all(),
+            workspace_root: None,
+        },
+    )
+    .expect("base exported method on an ordinary form remains answerable");
+    assert_eq!(card.kind, "procedure", "{card:?}");
+    assert!(
+        card.definition_path.as_deref().is_some_and(|path| path.contains("/base/")),
+        "expected base ordinary form definition path, got {:?}",
+        card.definition_path
     );
 }

@@ -8,8 +8,8 @@ use vfs::FileId;
 use super::ResolvedForm;
 use crate::symbol_info::{
     card_from_method_sig, collect_applied_members, file_path, module_export_members, name_eq,
-    platform_receiver_members, type_label, SymbolContainer, SymbolInfoCard, SymbolInfoRequest,
-    SymbolMember, SymbolMemberOrigin,
+    platform_receiver_members, root_label, type_label, SymbolContainer, SymbolInfoCard,
+    SymbolInfoRequest, SymbolMember, SymbolMemberOrigin,
 };
 
 pub(super) fn form_card(
@@ -45,7 +45,7 @@ fn form_metadata_members(
     resolved: &ResolvedForm,
     req: &SymbolInfoRequest,
 ) -> Vec<SymbolMember> {
-    let fields = hir::module_implicit_fields(db, resolved.file_id);
+    let fields = hir::module_implicit_fields(db, resolved.form_file_id);
     let mut members = Vec::new();
     for attr in resolved.form.attributes() {
         members.push(SymbolMember::metadata(
@@ -110,7 +110,7 @@ fn managed_form_members(
     for type_name in hir::managed_form_platform_type_names(&resolved.form) {
         members.extend(platform_receiver_members(
             db,
-            resolved.file_id,
+            resolved.form_file_id,
             db.platform_object(type_name.to_string()),
             req,
         ));
@@ -119,6 +119,7 @@ fn managed_form_members(
 }
 
 fn base_form_export_members(db: &RootDatabaseImpl, file_id: FileId) -> Vec<SymbolMember> {
+    let source_extension = root_label(db, file_id);
     db.symbol_tree(ModuleId::new(file_id))
         .exported_methods()
         .map(|method| {
@@ -129,15 +130,21 @@ fn base_form_export_members(db: &RootDatabaseImpl, file_id: FileId) -> Vec<Symbo
                 .collect::<Vec<_>>()
                 .join(", ");
             let keyword = if method.is_function { "Функция" } else { "Процедура" };
-            SymbolMember::callable(
+            let mut member = SymbolMember::callable(
                 method.name.as_str(),
                 "Метод",
                 "method",
                 format!("{keyword} {}({params}) Экспорт", method.name.as_str()),
                 SymbolMemberOrigin::Module,
-            )
+            );
+            member.source_extension = source_extension.clone();
+            member
         })
         .collect()
+}
+
+fn is_module_method(member: &SymbolMember) -> bool {
+    member.origin == SymbolMemberOrigin::Module && member.member_kind == "method"
 }
 
 pub(super) fn form_member_card(
@@ -148,7 +155,21 @@ pub(super) fn form_member_card(
     req: &SymbolInfoRequest,
 ) -> Option<SymbolInfoCard> {
     if resolved.form.is_managed() {
-        let members = managed_form_members(db, resolved, req, Some(member));
+        let mut members = managed_form_members(db, resolved, req, Some(member));
+        let is_attr_or_element = resolved.form.find_attribute(member).is_some()
+            || resolved.form.find_element(member).is_some();
+        // A binding of `Form.xml` names a method, so an exported method already stands for it,
+        // and an attribute or form item keeps priority over a same-named XML handler.
+        // One handler may serve several events, and an exact answer names it once.
+        if !is_attr_or_element && !members.iter().any(is_module_method) {
+            if let Some(handler) = form_handler_members(resolved)
+                .into_iter()
+                .find(|handler| name_eq(&handler.name, member))
+            {
+                members.push(handler);
+                members = collect_applied_members(members, None);
+            }
+        }
         if members.len() == 1 {
             if let Some(attr) = resolved.form.find_attribute(member) {
                 return Some(form_attribute_card(db, symbol, resolved, attr, req));
@@ -156,10 +177,15 @@ pub(super) fn form_member_card(
             if let Some(element) = resolved.form.find_element(member) {
                 return Some(form_item_card(db, symbol, resolved, element, req));
             }
-            if members[0].origin == SymbolMemberOrigin::Module
-                && members[0].source_extension.is_none()
+            // An exported variable has no method card and is answered as a candidate below.
+            // A base exported method resolves in `resolved.file_id` directly so a same-named
+            // private method in `position_module` cannot shadow the exported candidate.
+            // A common form reads its exports directly from `resolved.file_id`, so a single
+            // exported method resolves to its method card regardless of root label.
+            if is_module_method(&members[0])
+                && (resolved.owner.is_none() || members[0].source_extension.is_none())
             {
-                return form_handler_card(db, symbol, resolved, member, req);
+                return form_method_card_in(db, symbol, resolved, resolved.file_id, member, req);
             }
         }
         if members.is_empty() {
@@ -168,13 +194,11 @@ pub(super) fn form_member_card(
         // A name the module declares itself stays answerable even when the managed surface
         // carries the same one: the platform form type alone brings dozens of names a handler
         // routinely reuses (`Закрыть`, `Открыть`, `ПроверитьЗаполнение`), and answering with
-        // candidates alone drops the method's signature and its usages id. Module-origin
-        // candidates are left to the branches above — those are the effective exports whose
-        // composition the extension answers for.
-        if resolved.form.find_attribute(member).is_none()
-            && resolved.form.find_element(member).is_none()
-            && members.iter().all(|candidate| candidate.origin != SymbolMemberOrigin::Module)
-        {
+        // candidates alone drops the method's signature and its usages id. Exported module
+        // methods are left to the branches above — those are the effective exports whose
+        // composition the extension answers for — while an exported variable shares a separate
+        // BSL namespace and must not hide a same-named private method.
+        if !is_attr_or_element && !members.iter().any(is_module_method) {
             if let Some(card) = form_handler_card(db, symbol, resolved, member, req) {
                 return Some(card);
             }
@@ -191,6 +215,13 @@ pub(super) fn form_member_card(
     if let Some(element) = resolved.form.find_element(member) {
         return Some(form_item_card(db, symbol, resolved, element, req));
     }
+    if db
+        .symbol_tree(ModuleId::new(resolved.file_id))
+        .find_method(&Name::new(member))
+        .is_some_and(|method| method.is_export)
+    {
+        return form_method_card_in(db, symbol, resolved, resolved.file_id, member, req);
+    }
     form_handler_card(db, symbol, resolved, member, req)
 }
 
@@ -204,7 +235,7 @@ fn form_attribute_card(
     let mut card = SymbolInfoCard::empty(symbol.to_string(), "form attribute");
     card.container = Some(form_container(resolved));
     if req.sections.type_ {
-        let fields = hir::module_implicit_fields(db, resolved.file_id);
+        let fields = hir::module_implicit_fields(db, resolved.form_file_id);
         card.return_type = form_attribute_type_from_fields(db, &fields, &attr.name, req.locale);
     }
     if attr.is_main {
@@ -241,15 +272,27 @@ fn form_handler_card(
     member: &str,
     req: &SymbolInfoRequest,
 ) -> Option<SymbolInfoCard> {
-    let module_id = ModuleId::new(resolved.file_id);
-    let method = Name::new(member);
-    let callee = CalleeKind::LocalMethod { module_id, method };
-    let sigs = build_signature(db, resolved.file_id, &callee)?;
+    resolved
+        .method_modules()
+        .find_map(|module| form_method_card_in(db, symbol, resolved, module, member, req))
+}
+
+fn form_method_card_in(
+    db: &RootDatabaseImpl,
+    symbol: &str,
+    resolved: &ResolvedForm,
+    module: FileId,
+    member: &str,
+    req: &SymbolInfoRequest,
+) -> Option<SymbolInfoCard> {
+    let callee =
+        CalleeKind::LocalMethod { module_id: ModuleId::new(module), method: Name::new(member) };
+    let sigs = build_signature(db, module, &callee)?;
     let sig = sigs.first()?;
     let mut card = card_from_method_sig(db, symbol, sig, Some(form_container(resolved)), req);
-    card.definition_path = file_path(db, resolved.file_id);
+    card.definition_path = file_path(db, module);
     card.graph_id =
-        form_handler_graph_id(db, resolved.file_id, &sig.name_russian, req.workspace_root.as_ref());
+        form_handler_graph_id(db, module, &sig.name_russian, req.workspace_root.as_ref());
     Some(card)
 }
 
@@ -307,7 +350,7 @@ fn form_element_type_label(
     element: &bsl_metadata::FormElement,
     locale: Locale,
 ) -> Option<String> {
-    let ty = form_element_type(db, resolved.file_id, &resolved.form, element);
+    let ty = form_element_type(db, resolved.form_file_id, &resolved.form, element);
     type_label(db, ty, locale)
 }
 
