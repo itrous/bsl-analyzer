@@ -203,7 +203,9 @@ bsl-analyzer search baseline publish \
   `--external`, `--external-depends-on`, `--no-externals` — состав исходников, как у
   `mcp serve` (см. [PROJECT_CONFIGURATION.md](../configuration/PROJECT_CONFIGURATION.md)).
   Если сервер запущен с этими флагами, снимок нужно публиковать с теми же: от состава зависят
-  ключи строк. С `--corpus reference` они не принимаются.
+  ключи строк. Все публикуемые корни должны лежать внутри `--source-dir`: корни вне каталога
+  проекта имеют непортируемый абсолютный `root_id` и публикатором отклоняются.
+  С `--corpus reference` флаги состава не принимаются.
 
 ## Просмотр и аудит
 

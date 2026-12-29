@@ -874,6 +874,86 @@ mod tests {
         assert_eq!(with_flags, keys_under(&served, &roots));
     }
 
+    /// A relative `--source-dir` with an active token policy must still produce the same keys as
+    /// the server: `walked_file_key` treats a relative walked path as relative to the
+    /// configuration root, so leaving `--source-dir` uncanonicalized would fold extension files
+    /// into the base root under a doubled prefix.
+    #[test]
+    fn relative_source_dir_with_token_policy_matches_server_keys() {
+        const CHILD: &str = "BSL_PUBLISH_RELATIVE_TOKEN_POLICY_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "cli::search_baseline::documents::tests::relative_source_dir_with_token_policy_matches_server_keys",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"));
+            return;
+        }
+
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path().join("project");
+        for owner in ["base", "vendor/addons/extra"] {
+            let owner_root = root.join(owner);
+            write(&owner_root.join("Configuration.xml"), "<MetaDataObject/>");
+            write(&owner_root.join("M.bsl"), &module("Модуль"));
+        }
+        write(
+            &root.join("tokenizer.json"),
+            r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":{"type":"Whitespace"},"post_processor":null,"decoder":null,"model":{"type":"WordLevel","vocab":{"[UNK]":0,"document":1,"query":2,"extra":3,"hello":4},"unk_token":"[UNK]"}}"#,
+        );
+        write(
+            &root.join("bsl-analyzer.toml"),
+            "[search.baseline.embedding]\n\
+             model = \"test\"\n\
+             url = \"http://127.0.0.1:9/v1\"\n\
+             maxInputTokens = 8192\n\
+             tokenizerFile = \"tokenizer.json\"\n\
+             tokenizerSha256 = \"a58e529fb53e63963f904605eee152d54676591a555ca3072b51bdb680e993c9\"\n",
+        );
+
+        std::env::set_current_dir(dir.path()).unwrap();
+        let source_set = crate::cli::source_set::SourceSetArgs {
+            configuration_root: Some("base".to_owned()),
+            extensions: vec!["EXTRA=vendor/addons/extra".to_owned()],
+            ..Default::default()
+        };
+
+        let project = super::super::postgres::load_project_with_source_set(
+            Path::new("project"),
+            None,
+            &source_set,
+        )
+        .unwrap();
+        let published: Keys = build_workspace_code(&project)
+            .unwrap()
+            .documents
+            .into_iter()
+            .map(|document| (document.root_id, document.path))
+            .collect();
+
+        let canonical_root = root.canonicalize().unwrap();
+        assert!(mcp_server::project::set_source_set_override(
+            source_set.resolve(&canonical_root).unwrap()
+        ));
+        let served = mcp_server::project::at(&canonical_root).unwrap();
+        let (roots, rejected) = mcp_server::project::workspace_roots(&served, &[]);
+        assert!(rejected.is_empty());
+        assert_eq!(published, keys_under(&served, &roots));
+        assert_eq!(
+            published,
+            Keys::from([
+                (String::new(), "M.bsl".to_owned()),
+                ("vendor/addons/extra".to_owned(), "M.bsl".to_owned()),
+            ])
+        );
+    }
+
     #[test]
     fn a_root_that_is_itself_a_file_publishes_nothing() {
         let dir = stdx::test_temp::tempdir().unwrap();

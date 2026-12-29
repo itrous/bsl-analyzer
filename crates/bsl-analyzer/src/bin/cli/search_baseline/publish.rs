@@ -511,6 +511,59 @@ mod tests {
         assert!(error.to_string().starts_with("--corpus reference does not accept"), "{error}");
     }
 
+    /// `publish::run` itself must forward `args.source_set` when loading the workspace project:
+    /// testing `load_project_with_source_set` in isolation would not catch a dropped argument at
+    /// the command entrypoint.
+    #[cfg(unix)]
+    #[test]
+    fn publish_run_forwards_source_set_flags_to_workspace_corpus() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path().join("project");
+        let outside = dir.path().join("outside_ext");
+        for owner_root in [root.join("base"), outside] {
+            write(&owner_root.join("Configuration.xml"), "<MetaDataObject/>");
+            write(&owner_root.join("CommonModules/Видимый/Ext/Module.bsl"), &module("Видимый"));
+        }
+        write(
+            &root.join("bsl-analyzer.toml"),
+            "[search.baseline.postgres]\n\
+             host = \"127.0.0.1\"\n\
+             port = 1\n\
+             dbname = \"unreachable\"\n\
+             schema = \"bsl_search\"\n\
+             vault_role_base = \"probe\"\n\
+             [search.baseline.postgres.credential_helper]\n\
+             program = \"/bin/sh\"\n\
+             args = [\"-c\", \"cat > /dev/null; printf '{\\\"protocol\\\":\\\"bsl-analyzer.postgres-helper.v1\\\",\\\"ok\\\":true,\\\"url\\\":\\\"postgres://u:p@127.0.0.1:1/unreachable\\\"}'\"]\n",
+        );
+
+        let error = run(
+            SearchBaselinePublishArgs {
+                corpus: SearchBaselineCorpusCli::WorkspaceCode,
+                source_dir: root,
+                snapshot_id: Some("probe:source-set".to_owned()),
+                branch: None,
+                commit: None,
+                parent_snapshot_id: Some("probe:parent".to_owned()),
+                allow_non_policy_branch: true,
+                source_set: crate::cli::source_set::SourceSetArgs {
+                    configuration_root: Some("base".to_owned()),
+                    extensions: vec!["OUT=../outside_ext".to_owned()],
+                    ..Default::default()
+                },
+                keep_superseded_serving: false,
+            },
+            None,
+        )
+        .expect_err("an extension outside the project directory must be refused before PostgreSQL");
+
+        let message = error.to_string();
+        assert!(
+            message.contains("outside the project directory"),
+            "publish::run must apply args.source_set before building the corpus; got: {message}"
+        );
+    }
+
     /// The report tells the operator how many files went out. Two files at one relative path
     /// under two roots is what the composite key exists for, so a count that folds them into
     /// one understates the publish by exactly the rows an operator would come looking for.
