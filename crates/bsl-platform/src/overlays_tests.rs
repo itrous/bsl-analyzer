@@ -1226,6 +1226,11 @@ fn the_documented_examples_load_as_they_stand() {
             super::overlay_schema::parse_overrides(block).is_ok(),
             "an example on the page is not a loadable overlay document:\n{block}"
         );
+        if let Err(error) = crate::system_enum_environments::SystemEnumEnvironments::parse(block) {
+            panic!(
+                "an example on the page has invalid system_enum_environment_corrections: {error}\n{block}"
+            );
+        }
         let entries = super::overlay_schema::parse_overrides(block).unwrap().len()
             + super::overlay_schema::parse_global_function_overrides(block).unwrap().len()
             + super::overlay_schema::parse_property_additions(block).unwrap().len()
@@ -1236,13 +1241,7 @@ fn the_documented_examples_load_as_they_stand() {
             + super::overlay_schema::parse_member_surface_attestations(block).unwrap().len()
             + super::overlay_schema::parse_parameter_passing_attestations(block).unwrap().len()
             + super::overlay_schema::call_value_effect_entries(block).unwrap().len()
-            + crate::system_enum_environments::SystemEnumEnvironments::parse(block)
-                .unwrap_or_else(|error| {
-                    panic!(
-                        "an example on the page has invalid system_enum_environment_corrections: {error}\n{block}"
-                    )
-                })
-                .entry_count();
+            + super::overlay_schema::system_enum_environment_entries(block).unwrap().len();
         assert!(entries > 0, "an example documents no section entry:\n{block}");
     }
 }

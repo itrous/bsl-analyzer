@@ -49,14 +49,12 @@ struct EnvironmentCorrection {
 pub(crate) struct SystemEnumEnvironments {
     by_name: FxHashMap<SmolStr, Vec<EnvironmentCorrection>>,
     order: Vec<SmolStr>,
-    entry_count: usize,
 }
 
 impl SystemEnumEnvironments {
     pub(crate) fn parse(overlays: &str) -> Result<Self, OverlayError> {
         let mut parsed = Self::default();
         for (index, entry) in system_enum_environment_entries(overlays)?.iter().enumerate() {
-            parsed.entry_count += 1;
             let context = format!("system enum environment correction {index}");
             let invalid = |message: &str| OverlayError(format!("{context} {message}"));
             let entry = entry.as_object().ok_or_else(|| invalid("must be an object"))?;
@@ -103,10 +101,6 @@ impl SystemEnumEnvironments {
             }
         }
         Ok(parsed)
-    }
-
-    pub(crate) fn entry_count(&self) -> usize {
-        self.entry_count
     }
 
     /// Corrects the availability of the enumeration known by either of the two names.
