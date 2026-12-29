@@ -52,6 +52,7 @@ pub mod doc_comment_field_in_description_suggestion;
 pub mod doc_comment_field_name;
 pub mod doc_comment_parameter_in_description_suggestion;
 pub mod doc_comment_use_minus;
+pub mod document_writes_modified_register_records;
 pub mod double_negatives;
 pub mod duplicate_alias_in_query;
 pub mod duplicate_interception;
@@ -266,6 +267,9 @@ pub fn get_metadata(code: DiagnosticCode) -> Option<&'static DiagnosticMetadata>
         DiagnosticCode::CodeAfterAsyncCall => Some(&code_after_async_call::METADATA),
         DiagnosticCode::DenyIncompleteValues => Some(&deny_incomplete_values::METADATA),
         DiagnosticCode::ForbiddenMetadataName => Some(&forbidden_metadata_name::METADATA),
+        DiagnosticCode::DocumentWritesModifiedRegisterRecords => {
+            Some(&document_writes_modified_register_records::METADATA)
+        }
         DiagnosticCode::FieldsFromJoinsWithoutIsNull => {
             Some(&fields_from_joins_without_is_null::METADATA)
         }

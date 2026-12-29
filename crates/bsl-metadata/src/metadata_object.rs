@@ -597,6 +597,10 @@ pub struct MetadataObject {
     pub constant_type: Option<AttributeType>,
     #[serde(default)]
     pub register_records: Vec<(MdoType, Name)>,
+    /// How posting of a document writes its records; `None` for the other kinds, for a
+    /// document that cannot be posted, and when the metadata does not state it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub register_records_writing: Option<crate::RegisterRecordsWriting>,
     /// `МаксКоличествоСубконто` of a chart of accounts; `None` for every other kind. The
     /// accounting registers kept on the chart expose exactly this many `Субконто<N>` fields.
     #[serde(default)]
@@ -1050,6 +1054,7 @@ impl MetadataObject {
             code_series: crate::enums::CodeSeries::default(),
             constant_type: None,
             register_records: Vec::new(),
+            register_records_writing: None,
             max_ext_dimension_count: None,
             uuid: None,
             object_belonging: crate::ObjectBelonging::Own,
@@ -1086,6 +1091,7 @@ impl MetadataObject {
             code_series: crate::enums::CodeSeries::default(),
             constant_type: None,
             register_records: Vec::new(),
+            register_records_writing: None,
             max_ext_dimension_count: None,
             uuid: None,
             object_belonging: crate::ObjectBelonging::Own,
@@ -1195,6 +1201,9 @@ impl MetadataObject {
             }) {
                 self.register_records.push((*kind, name.clone()));
             }
+        }
+        if overlay.register_records_writing.is_some() {
+            self.register_records_writing = overlay.register_records_writing;
         }
         if overlay.max_ext_dimension_count.is_some() {
             self.max_ext_dimension_count = overlay.max_ext_dimension_count;

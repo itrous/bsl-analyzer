@@ -11,7 +11,10 @@ use crate::{DiagnosticCode, Severity};
 use base_db::{DiagnosticsConfigInput, Locale};
 use std::collections::HashMap;
 use std::path::Path;
-use stdx::case::CaseExt;
+
+mod override_values;
+
+use override_values::{parse_diagnostic_type, parse_metadata_tag, parse_severity_level};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MetadataOverride {
@@ -297,51 +300,6 @@ const ACCEPTED_DIAGNOSTIC_TYPES: &[&str] =
     &["Error", "CodeSmell", "Vulnerability", "SecurityHotspot"];
 
 const ACCEPTED_SEVERITY_LEVELS: &[&str] = &["Info", "Minor", "Major", "Critical", "Blocker"];
-
-fn compact_name(s: &str) -> String {
-    s.fold_lower().chars().filter(|c| *c != '_').collect()
-}
-
-fn parse_diagnostic_type(s: &str) -> Option<DiagnosticType> {
-    match compact_name(s).as_str() {
-        "error" => Some(DiagnosticType::Error),
-        "codesmell" => Some(DiagnosticType::CodeSmell),
-        "vulnerability" => Some(DiagnosticType::Vulnerability),
-        "securityhotspot" => Some(DiagnosticType::SecurityHotspot),
-        _ => None,
-    }
-}
-
-fn parse_severity_level(s: &str) -> Option<DiagnosticSeverityLevel> {
-    match compact_name(s).as_str() {
-        "info" => Some(DiagnosticSeverityLevel::Info),
-        "minor" => Some(DiagnosticSeverityLevel::Minor),
-        "major" => Some(DiagnosticSeverityLevel::Major),
-        "critical" => Some(DiagnosticSeverityLevel::Critical),
-        "blocker" => Some(DiagnosticSeverityLevel::Blocker),
-        _ => None,
-    }
-}
-
-fn parse_metadata_tag(s: &str) -> Option<MetadataTag> {
-    match compact_name(s).as_str() {
-        "standard" => Some(MetadataTag::Standard),
-        "lockinos" => Some(MetadataTag::Lockinos),
-        "sql" => Some(MetadataTag::Sql),
-        "performance" => Some(MetadataTag::Performance),
-        "brainoverload" => Some(MetadataTag::Brainoverload),
-        "badpractice" => Some(MetadataTag::Badpractice),
-        "clumsy" => Some(MetadataTag::Clumsy),
-        "design" => Some(MetadataTag::Design),
-        "suspicious" => Some(MetadataTag::Suspicious),
-        "unpredictable" => Some(MetadataTag::Unpredictable),
-        "deprecated" => Some(MetadataTag::Deprecated),
-        "unused" => Some(MetadataTag::Unused),
-        "error" => Some(MetadataTag::Error),
-        "localize" => Some(MetadataTag::Localize),
-        _ => None,
-    }
-}
 
 fn known_override_field(name: &str) -> bool {
     matches!(
