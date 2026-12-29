@@ -61,14 +61,14 @@
       }
     },
     "graph_resolve_s": {
-      "value": 1.8165377959994657,
+      "value": 0.7758279340005174,
       "unit": "s",
       "aggregate": "median_A",
-      "record_sha": "d8399442a8780dfbd22529cb5d509b34cf5a5a15",
-      "measured_at": "2026-12-17T00:06:48+00:00",
+      "record_sha": "ed121715e09e97af5b18a2f8d9b9d510c41ae9b3",
+      "measured_at": "2026-12-28T23:32:11+00:00",
       "evidence": {
-        "kind": "initial",
-        "summary": "remote/control-3c-20261216T224352Z/summary.json",
+        "kind": "ratchet",
+        "summary": "remote/row-2026-12-29-agy/summary.json",
         "role": "candidate",
         "series": "A",
         "runs": [
@@ -76,7 +76,12 @@
           "crm/A-c2",
           "crm/A-c3"
         ],
-        "confirmation": null
+        "confirmation": null,
+        "vm": {
+          "flavor": "STD3-16-32",
+          "server_id": "d36991f3-1e32-4f0c-aeea-47f4f3d29620"
+        },
+        "base_sha": "4e595548285746e10c2fe4386ada5ac434d80a34"
       }
     },
     "diagnostics_workspace_s": {
@@ -99,14 +104,14 @@
       }
     },
     "graph_ready_cpu_s": {
-      "value": 104.52,
+      "value": 96.08,
       "unit": "s",
       "aggregate": "median_A",
-      "record_sha": "d8399442a8780dfbd22529cb5d509b34cf5a5a15",
-      "measured_at": "2026-12-17T00:06:48+00:00",
+      "record_sha": "ed121715e09e97af5b18a2f8d9b9d510c41ae9b3",
+      "measured_at": "2026-12-28T23:32:11+00:00",
       "evidence": {
-        "kind": "initial",
-        "summary": "remote/control-3c-20261216T224352Z/summary.json",
+        "kind": "ratchet",
+        "summary": "remote/row-2026-12-29-agy/summary.json",
         "role": "candidate",
         "series": "A",
         "runs": [
@@ -114,7 +119,12 @@
           "crm/A-c2",
           "crm/A-c3"
         ],
-        "confirmation": null
+        "confirmation": null,
+        "vm": {
+          "flavor": "STD3-16-32",
+          "server_id": "d36991f3-1e32-4f0c-aeea-47f4f3d29620"
+        },
+        "base_sha": "4e595548285746e10c2fe4386ada5ac434d80a34"
       }
     },
     "hwm_kb": {
