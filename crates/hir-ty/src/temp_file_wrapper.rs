@@ -67,7 +67,7 @@ pub fn deleted_by_wrapper_calls(
             if !known_vars.contains(&lower) {
                 continue;
             }
-            if has_conflicting_sibling_args(db, body, &bindings, args, position, &lower, None) {
+            if sibling_args_mention_var(body, args, position, &lower) {
                 continue;
             }
             if search.targets_delete(&targets, position).0 {
@@ -141,14 +141,19 @@ impl Search<'_, '_> {
         let mut deleting_calls = FxHashSet::default();
         let mut try_entry_direct_deletions = FxHashSet::default();
         let mut rebinding_calls = FxHashSet::default();
+        let mut non_guard_calls = FxHashSet::default();
         let mut dep_cycle = false;
 
         for (call, expr) in body.exprs_iter() {
+            let call_idx = call.to_idx();
+            if matches!(expr, Expr::New { .. }) && expr_mentions_var(body, call_idx, &param) {
+                non_guard_calls.insert(call_idx);
+                continue;
+            }
             let args = call_args(expr);
             if args.is_empty() {
                 continue;
             }
-            let call_idx = call.to_idx();
             let binding = binding_for_call(&bindings, body, call);
             if binding.is_some_and(|b| b.in_dead_branch) {
                 continue;
@@ -181,15 +186,7 @@ impl Search<'_, '_> {
                         if !is_var(body, arg, &param) {
                             continue;
                         }
-                        if has_conflicting_sibling_args(
-                            self.db,
-                            body,
-                            &bindings,
-                            args,
-                            arg_pos,
-                            &param,
-                            Some((method, position)),
-                        ) {
+                        if sibling_args_mention_var(body, args, arg_pos, &param) {
                             continue;
                         }
                         let (deletes, cycle) = self.targets_delete(&targets, arg_pos);
@@ -204,6 +201,10 @@ impl Search<'_, '_> {
             if call_deletes_param {
                 deleting_calls.insert(call_idx);
                 continue;
+            }
+
+            if expr_mentions_var(body, call_idx, &param) && !is_platform_global_call(binding) {
+                non_guard_calls.insert(call_idx);
             }
 
             // Non-deletion call: check whether passing `param` bare may rebind it by reference.
@@ -224,8 +225,13 @@ impl Search<'_, '_> {
 
         let cfg = BodyFlow::for_method(self.db, input, body).cfg(self.db);
         let exit_block = cfg.exit();
-        let transfer =
-            WrapperTransfer { param, deleting_calls, try_entry_direct_deletions, rebinding_calls };
+        let transfer = WrapperTransfer {
+            param,
+            deleting_calls,
+            try_entry_direct_deletions,
+            rebinding_calls,
+            non_guard_calls,
+        };
         let mut solver = DataflowSolver::new(cfg, Arc::as_ref(body).clone(), transfer);
         solver.set_direction(Direction::Forward);
         solver.set_bottom_factory(WrapperParamState::bottom);
@@ -276,40 +282,25 @@ fn call_may_rebind_param(
         != Some(bsl_platform::ParamPassing::ByVal)
 }
 
-/// True when another argument of the same call either passes `var_lower` again (creating a
-/// second alias to the same path inside the callee) or calls a helper that may rebind `var_lower`.
-fn has_conflicting_sibling_args(
-    db: &dyn HirDatabase,
+/// True when any other argument expression mentions `var_lower` (which could either alias the
+/// same path in a second parameter or mutate `var_lower` while evaluating the sibling argument).
+fn sibling_args_mention_var(
     body: &Body,
-    bindings: &FxHashMap<ExprId, &CallArgBinding>,
     args: &[ExprIdx],
     position: usize,
     var_lower: &str,
-    current_self: Option<(MethodId, usize)>,
 ) -> bool {
-    for (other_pos, &other_arg) in args.iter().enumerate() {
-        if other_pos == position {
-            continue;
-        }
-        if is_var(body, other_arg, var_lower) {
-            return true;
-        }
-        let nested_rebind = any_expr_in(body, other_arg, &mut |sub| {
-            let sub_args = call_args(body.expr_idx(sub));
-            if sub_args.is_empty() {
-                return false;
-            }
-            let sub_binding = binding_for_call(bindings, body, ExprId::from_idx(sub));
-            sub_args.iter().enumerate().any(|(sub_pos, &sub_arg)| {
-                is_var(body, sub_arg, var_lower)
-                    && call_may_rebind_param(db, sub_binding, sub_pos, current_self)
-            })
-        });
-        if nested_rebind {
-            return true;
-        }
-    }
-    false
+    args.iter().enumerate().any(|(other_pos, &other_arg)| {
+        other_pos != position && expr_mentions_var(body, other_arg, var_lower)
+    })
+}
+
+fn is_platform_global_call(binding: Option<&CallArgBinding>) -> bool {
+    let Some(binding) = binding else { return false };
+    matches!(
+        binding.candidate.resolution.selection.sole_candidate(),
+        Some(CandidateId::Builtin { callable: BuiltinCallableId::PlatformGlobal(_), .. })
+    )
 }
 
 /// Bitset of abstract path states for the tracked parameter inside a wrapper body.
@@ -422,6 +413,7 @@ struct WrapperTransfer {
     deleting_calls: FxHashSet<ExprIdx>,
     try_entry_direct_deletions: FxHashSet<ExprIdx>,
     rebinding_calls: FxHashSet<ExprIdx>,
+    non_guard_calls: FxHashSet<ExprIdx>,
 }
 
 impl WrapperTransfer {
@@ -515,6 +507,8 @@ impl Transfer<WrapperParamState> for WrapperTransfer {
             next.on_delete();
         } else if self.expr_has_rebind(body, value) {
             next.on_rebind();
+        } else if any_expr_in(body, value, &mut |e| self.non_guard_calls.contains(&e)) {
+            next.on_mention();
         } else if expr_mentions_var(body, value, &self.param) {
             next.on_mention_after_delete();
         }

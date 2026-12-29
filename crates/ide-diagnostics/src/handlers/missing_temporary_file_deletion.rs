@@ -1126,18 +1126,36 @@ mod tests {
 КонецПроцедуры
 ";
         assert!(reported_wrapper("Убрать(Имя, Имя)", own, &[]));
+
+        let ternary_alias = r#"
+Процедура Выгрузить(Перезаписать) Экспорт
+    Имя = ПолучитьИмяВременногоФайла();
+    Убрать(Имя, ?(Перезаписать, Имя, "архив.txt"));
+КонецПроцедуры
+Процедура Убрать(Путь, Знач Копия)
+    УдалитьФайлы(Путь);
+    Запись = Новый ЗаписьТекста(Копия);
+    Запись.Закрыть();
+КонецПроцедуры
+"#;
+        assert!(reported_wrapper_in(ternary_alias, &[]));
     }
 
     #[test]
     fn nested_derived_deletion_in_branch_without_primary_delete_is_not_cleanup() {
-        let code = r#"
+        for branch_body in [
+            "Сообщить(Стереть(Путь + \".bak\"));",
+            "Если ЗначениеЗаполнено(Стереть(Путь + \".bak\")) Тогда\n            Сообщить(\"Готово\");\n        КонецЕсли;",
+        ] {
+            let code = format!(
+                "\
 Процедура Выгрузить()
     Имя = ПолучитьИмяВременногоФайла();
     Убрать(Имя, Истина);
 КонецПроцедуры
 Процедура Убрать(Путь, ТолькоКопия)
     Если ТолькоКопия Тогда
-        Сообщить(Стереть(Путь + ".bak"));
+        {branch_body}
         Возврат;
     КонецЕсли;
     УдалитьФайлы(Путь);
@@ -1146,14 +1164,16 @@ mod tests {
     УдалитьФайлы(ИмяФайла);
     Возврат Истина;
 КонецФункции
-"#;
-        let mut config = DiagnosticsConfig::default();
-        config.parameters.insert(
-            DiagnosticCode::MissingTemporaryFileDeletion,
-            serde_json::json!({ "searchDeleteFileMethod": "УдалитьФайлы|Стереть" }),
-        );
-        let diagnostics = check_body_diagnostic_with_config(code, config, check_body);
-        assert_eq!(diagnostics.len(), 1);
+"
+            );
+            let mut config = DiagnosticsConfig::default();
+            config.parameters.insert(
+                DiagnosticCode::MissingTemporaryFileDeletion,
+                serde_json::json!({ "searchDeleteFileMethod": "УдалитьФайлы|Стереть" }),
+            );
+            let diagnostics = check_body_diagnostic_with_config(&code, config, check_body);
+            assert_eq!(diagnostics.len(), 1, "{branch_body}");
+        }
     }
 
     #[test]
