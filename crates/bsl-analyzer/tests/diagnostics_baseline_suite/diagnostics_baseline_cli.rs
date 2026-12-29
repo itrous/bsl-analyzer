@@ -383,6 +383,38 @@ fn finality_scoped_baseline() {
     }
 }
 
+/// Findings hidden by directives obey the scope whether the line gate runs inside the
+/// analysis or, with a baseline, after it.
+#[test]
+fn suppressed_findings_outside_the_scope_are_not_counted() {
+    let hidden = "Процедура Тест()\n    А = А; // bsl-analyzer:disable-line SelfAssign\n    А = А; // bsl-analyzer:disable-line SelfAssign\nКонецПроцедуры\n";
+    for baseline in ["[diagnostics.baseline]\npath = \".bsl-diagnostics-baseline.json\"\n", ""] {
+        let temp = finality_project(baseline);
+        let root = temp.path();
+        if !baseline.is_empty() {
+            assert_success(&run(root, &["diagnostics", "baseline", "create", "-s", "."]));
+        }
+        fs::write(root.join(FINALITY_MODULE), hidden).unwrap();
+        fs::write(
+            root.join("diff-report.json"),
+            format!(
+                r#"{{"base_ref": "vendor", "head_ref": "HEAD", "files": {{"{FINALITY_MODULE}": {{"hunks": [[3, 3]]}}}}}}"#
+            ),
+        )
+        .unwrap();
+        let count = |args: &[&str]| {
+            let output = run(root, &[&["analyze", "-s", "."][..], args].concat());
+            assert_success(&output);
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let summary = stdout.lines().find(|line| line.starts_with("Suppressed by")).unwrap();
+            let (_, codes) = summary.split_once("SelfAssign: ").expect("SelfAssign in the summary");
+            codes.chars().take_while(char::is_ascii_digit).collect::<String>()
+        };
+        assert_eq!(count(&[]), "2", "{baseline}");
+        assert_eq!(count(&["--diff-filter", "diff-report.json"]), "1", "{baseline}");
+    }
+}
+
 /// Runs git in `dir` without the ambient `GIT_*` environment: inside a pre-commit hook it
 /// would point at the real repository instead of the fixture.
 fn run_git(dir: &Path, args: &[&str]) {

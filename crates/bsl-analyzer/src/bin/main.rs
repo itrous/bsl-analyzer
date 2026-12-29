@@ -166,6 +166,11 @@ enum Commands {
         )]
         only_externals: bool,
 
+        /// Keep the findings hidden by in-code directives (`// bsl-analyzer:off` and others) in
+        /// the SARIF report, marked with `suppressions`. Other reports stay without them.
+        #[arg(long)]
+        sarif_suppressed: bool,
+
         #[command(flatten)]
         source_set: cli::source_set::SourceSetArgs,
     },
@@ -442,6 +447,7 @@ fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
             ignored_authors,
             targets,
             only_externals,
+            sarif_suppressed,
             source_set,
         }) => analyze(
             source_dir,
@@ -461,6 +467,7 @@ fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
             targets,
             only_externals,
             source_set,
+            sarif_suppressed,
         ),
         Some(Commands::CheckConfig { config, source_set }) => {
             let root = config.parent().map(Path::to_path_buf).unwrap_or_default();
@@ -702,6 +709,7 @@ mod contract_surface {
                 output-dir (-o) [outputDir]
                 quiet (-q) [silent]
                 reporters (-r) [reporter]
+                sarif-suppressed
                 source-dir (-s) [srcDir, src, project]
                 target !only-externals
                 workers

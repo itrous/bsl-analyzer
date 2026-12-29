@@ -329,6 +329,46 @@ fn author_filter_summary_states_the_counts_it_actually_dropped() {
     );
 }
 
+#[test]
+fn suppressed_findings_of_an_ignored_author_are_not_counted() {
+    const HIDDEN: &str = "Процедура Тест()\n    // bsl-analyzer:disable-next-line SelfAssign\n    А = А;\nКонецПроцедуры\n";
+    let temp = setup_repo();
+    let root = temp.path();
+    fs::write(root.join("VendorHidden.bsl"), HIDDEN).expect("vendor file");
+    run_git_as(root, VENDOR_NAME, VENDOR_EMAIL, &["add", "VendorHidden.bsl"]);
+    run_git_as(root, VENDOR_NAME, VENDOR_EMAIL, &["commit", "-q", "-m", "vendor hidden"]);
+    fs::write(root.join("OwnHidden.bsl"), HIDDEN).expect("own file");
+
+    let summary = |args: &[&str]| {
+        let (ok, _, stdout, stderr) = run_analyze_verbose(root, args, false);
+        assert!(ok, "stderr: {stderr}");
+        stdout.lines().find(|line| line.starts_with("Suppressed by")).map(str::to_owned)
+    };
+    assert_eq!(summary(&[]).unwrap(), "Suppressed by in-code directives: 2 (SelfAssign: 2)");
+    assert_eq!(
+        summary(&["--ignored-author", VENDOR_NAME]).unwrap(),
+        "Suppressed by in-code directives: 1 (SelfAssign: 1)"
+    );
+}
+
+/// A file with nothing but hidden findings is blamed only for a run that shows them.
+#[test]
+fn a_file_with_only_suppressed_findings_is_blamed_on_demand() {
+    let temp = setup_repo();
+    let root = temp.path();
+    let hidden = "Процедура Тест()\n    // bsl-analyzer:disable-next-line SelfAssign\n    А = А;\nКонецПроцедуры\n";
+    fs::write(root.join("VendorHidden.bsl"), hidden).expect("vendor file");
+    run_git_as(root, VENDOR_NAME, VENDOR_EMAIL, &["add", "VendorHidden.bsl"]);
+    run_git_as(root, VENDOR_NAME, VENDOR_EMAIL, &["commit", "-q", "-m", "vendor hidden"]);
+    corrupt_blame_source(root, "VendorHidden.bsl");
+
+    let args = ["--only-diagnostic", "SelfAssign", "--ignored-author", VENDOR_NAME];
+    let (ok, _, stderr) = run_analyze(root, &args);
+    assert!(ok, "stderr: {stderr}");
+    let (ok, _, stderr) = run_analyze(root, &[&args[..], &["--sarif-suppressed"]].concat());
+    assert!(!ok && stderr.contains("author filter"), "stderr: {stderr}");
+}
+
 /// Runs `analyze` with the Code Quality reporter and pairs every finding with its
 /// fingerprint, keyed by rule and line so the two runs can be matched up.
 fn code_quality_findings(root: &Path, extra_args: &[&str]) -> Vec<((String, u64), String)> {

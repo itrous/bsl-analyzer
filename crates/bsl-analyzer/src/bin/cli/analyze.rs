@@ -8,6 +8,7 @@ use std::{
 use clap::ValueEnum;
 use ide_db::metadata;
 
+mod suppressed;
 mod targets;
 use targets::{resolve_target_filter, select_only_externals_files, TargetFilter};
 
@@ -205,6 +206,7 @@ pub fn analyze(
     targets: Vec<PathBuf>,
     only_externals: bool,
     source_set: super::source_set::SourceSetArgs,
+    sarif_suppressed: bool,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     analyze_salsa(
         source_dir,
@@ -221,6 +223,7 @@ pub fn analyze(
         targets,
         only_externals,
         source_set,
+        sarif_suppressed,
         None,
     )
 }
@@ -244,6 +247,7 @@ pub fn diagnostics_baseline(
         Vec::new(),
         false,
         super::source_set::SourceSetArgs::default(),
+        false,
         Some(command),
     )
 }
@@ -479,6 +483,7 @@ fn analyze_salsa(
     targets: Vec<PathBuf>,
     only_externals: bool,
     source_set: super::source_set::SourceSetArgs,
+    sarif_suppressed: bool,
     baseline_command: Option<super::diagnostics_baseline::DiagnosticsBaselineCommand>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     use std::{
@@ -926,8 +931,9 @@ fn analyze_salsa(
         && !config.is_disabled(ide::DiagnosticCode::CognitiveComplexity)
         && !config.is_disabled(ide::DiagnosticCode::CyclomaticComplexity);
 
-    // The last member is the deferred scope's verdict per finding of the file, index-aligned
-    // with its diagnostics; present only when the line gate was deferred.
+    // The mask is the deferred scope's verdict per finding of the file, index-aligned with its
+    // diagnostics; present only when the line gate was deferred. The last member holds the
+    // findings hidden by in-code directives, already inside the scope.
     type FileResult = (
         Option<FileAnalysis>,
         Option<FileTiming>,
@@ -935,7 +941,10 @@ fn analyze_salsa(
         Option<FileError>,
         Option<Vec<bool>>,
         Option<ide::DiagnosticsCompleteness>,
+        Vec<ide::DiagnosticOutput>,
     );
+    // Nobody reads them otherwise, and a file with nothing else to report stays unread.
+    let keep_hidden = !jsonl && (sarif_suppressed || !quiet);
     let mut results: Vec<FileResult> = Vec::with_capacity(file_ids.len());
     let report_mem = std::env::var_os("BSL_MEM_REPORT").is_some();
     let chunk_profile = std::env::var_os("BSL_CHUNK_PROFILE").is_some();
@@ -1027,6 +1036,7 @@ fn analyze_salsa(
                             Some(FileError::read(error.clone())),
                             None,
                             None,
+                            Vec::new(),
                         );
                     }
                     if let Some(min) = prime_giants {
@@ -1043,7 +1053,7 @@ fn analyze_salsa(
                     // Standalone pass, then the `&ИзменениеИКонтроль` effective merge — both
                     // reuse the run-global `config_path_input` + `file_set` so the effective
                     // pass resolves metadata/cross-module context exactly as the standalone one.
-                    let diagnostics = match catch_unwind(AssertUnwindSafe(|| {
+                    let merged = match catch_unwind(AssertUnwindSafe(|| {
                         let standalone = ide::compute_diagnostics(&ctx);
                         // Under `BSL_SLAB_VERIFY=1` the memoised assembly is run
                         // as well, so that its self-check covers every module of
@@ -1051,7 +1061,7 @@ fn analyze_salsa(
                         if slab_verify {
                             let _ = ide::file_diagnostics(db_snapshot, *file_id, &config);
                         }
-                        ide::apply_extension_merge(
+                        ide::apply_extension_merge_with_suppressed(
                             db_snapshot,
                             *file_id,
                             &config,
@@ -1071,9 +1081,13 @@ fn analyze_salsa(
                                 Some(FileError::analysis(message)),
                                 None,
                                 None,
+                                Vec::new(),
                             );
                         }
                     };
+
+                    let diagnostics = merged.reported;
+                    let hidden = if keep_hidden { merged.suppressed } else { Vec::new() };
 
                     let completeness =
                         ide::diagnostics_completeness(db_snapshot, *file_id, &config);
@@ -1119,7 +1133,8 @@ fn analyze_salsa(
                         ));
                     }
 
-                    let (file_analysis, scope_mask) = if !diagnostics.is_empty() {
+                    let has_findings = !diagnostics.is_empty() || !hidden.is_empty();
+                    let (file_analysis, scope_mask, hidden) = if has_findings {
                         let file_text = match fs::read_to_string(path) {
                             Ok(text) => text,
                             Err(e) => {
@@ -1137,6 +1152,7 @@ fn analyze_salsa(
                                     ))),
                                     None,
                                     Some(completeness),
+                                    Vec::new(),
                                 );
                             }
                         };
@@ -1147,24 +1163,28 @@ fn analyze_salsa(
                             .iter()
                             .map(|d| d.to_output_with_index(&file_text, &file_line_index))
                             .collect();
+                        let in_scope = |diagnostic: &ide::Diagnostic| {
+                            ide::diagnostic_in_scope(
+                                config.scope.as_deref(),
+                                Some(path),
+                                &file_line_index,
+                                diagnostic,
+                            )
+                        };
                         // Only marked here, not removed: the baseline numbers findings over
                         // the whole file, and the mask is applied after it has.
-                        let scope_mask = config.defer_scope_line_gate.then(|| {
-                            diagnostics
-                                .iter()
-                                .map(|diagnostic| {
-                                    ide::diagnostic_in_scope(
-                                        config.scope.as_deref(),
-                                        Some(path),
-                                        &file_line_index,
-                                        diagnostic,
-                                    )
-                                })
-                                .collect::<Vec<_>>()
-                        });
+                        let scope_mask = config
+                            .defer_scope_line_gate
+                            .then(|| diagnostics.iter().map(in_scope).collect::<Vec<_>>());
+                        // No baseline numbers these, so a deferred gate applies at once.
+                        let hidden: Vec<_> = hidden
+                            .iter()
+                            .filter(|d| !config.defer_scope_line_gate || in_scope(d))
+                            .map(|d| d.to_output_with_index(&file_text, &file_line_index))
+                            .collect();
 
                         if diagnostic_outputs.is_empty() {
-                            (None, None)
+                            (None, None, hidden)
                         } else {
                             // Capture the source line per finding while the text is
                             // still hot (this pass runs in parallel across files),
@@ -1210,13 +1230,13 @@ fn analyze_salsa(
                                 line_snippets,
                                 occurrences,
                             };
-                            (Some(analysis), scope_mask)
+                            (Some(analysis), scope_mask, hidden)
                         }
                     } else {
-                        (None, None)
+                        (None, None, Vec::new())
                     };
 
-                    (file_analysis, timing, metrics, None, scope_mask, Some(completeness))
+                    (file_analysis, timing, metrics, None, scope_mask, Some(completeness), hidden)
                 })
                 .collect()
         };
@@ -1294,7 +1314,8 @@ fn analyze_salsa(
     let mut errors_list: Vec<Option<FileError>> = Vec::with_capacity(results.len());
     let mut scope_masks: Vec<Option<Vec<bool>>> = Vec::with_capacity(results.len());
     let mut completeness_list = Vec::with_capacity(results.len());
-    for ((analysis, timing, metrics, error, scope_mask, completeness), (_, path)) in
+    let mut suppressed_list = Vec::with_capacity(results.len());
+    for ((analysis, timing, metrics, error, scope_mask, completeness, suppressed), (_, path)) in
         results.into_iter().zip(&file_ids)
     {
         file_analyses.push(analysis);
@@ -1306,6 +1327,7 @@ fn analyze_salsa(
             .push(error.or_else(|| unreadable_errors.get(path).cloned().map(FileError::read)));
         scope_masks.push(scope_mask);
         completeness_list.push(completeness);
+        suppressed_list.push(suppressed);
     }
 
     let incomplete_files: Vec<_> = file_ids
@@ -1387,8 +1409,11 @@ fn analyze_salsa(
             .par_iter_mut()
             .zip(file_ids.par_iter())
             .zip(errors_list.par_iter_mut())
-            .for_each(|((analysis, (_, path)), error_slot)| {
-                let Some(file) = analysis.as_mut() else { return };
+            .zip(suppressed_list.par_iter_mut())
+            .for_each(|(((analysis, (_, path)), error_slot), suppressed)| {
+                if analysis.is_none() && suppressed.is_empty() {
+                    return;
+                }
                 let bytes = match fs::read(path) {
                     Ok(bytes) => bytes,
                     Err(error) => {
@@ -1419,21 +1444,20 @@ fn analyze_salsa(
                 };
                 author_blame_us
                     .fetch_add(blame_start.elapsed().as_micros() as u64, Ordering::Relaxed);
-                let before = file.diagnostics.len();
                 let line_index = line_index::LineIndex::new(&String::from_utf8_lossy(&bytes));
-                let kept: Vec<_> = file
-                    .diagnostics
-                    .iter()
-                    .map(|diagnostic| {
-                        let (start, end) = diagnostic_author_lines(
-                            &line_index,
-                            diagnostic.start_line,
-                            diagnostic.end_line,
-                            diagnostic.end_column,
-                        );
-                        keep.range_survives(start, end)
-                    })
-                    .collect();
+                let survives = |diagnostic: &ide::DiagnosticOutput| {
+                    let (start, end) = diagnostic_author_lines(
+                        &line_index,
+                        diagnostic.start_line,
+                        diagnostic.end_line,
+                        diagnostic.end_column,
+                    );
+                    keep.range_survives(start, end)
+                };
+                suppressed.retain(survives);
+                let Some(file) = analysis.as_mut() else { return };
+                let before = file.diagnostics.len();
+                let kept: Vec<_> = file.diagnostics.iter().map(survives).collect();
                 file.retain_findings(|index| kept[index]);
                 author_seen.fetch_add(before, Ordering::Relaxed);
                 author_dropped.fetch_add(before - file.diagnostics.len(), Ordering::Relaxed);
@@ -1519,6 +1543,9 @@ fn analyze_salsa(
     if let Some(message) = author_fatal_msg {
         return Err(message.into());
     }
+    if !quiet {
+        suppressed::print_summary(&suppressed_list);
+    }
 
     let all_diagnostics: Vec<FileAnalysis> = file_analyses.into_iter().flatten().collect();
     let failed_file_count = errors_list.iter().filter(|error| error.is_some()).count();
@@ -1580,6 +1607,8 @@ fn analyze_salsa(
         failed_files,
         source_dir: source_dir.clone(),
         workspace_dir: workspace_dir.clone(),
+        suppressed: sarif_suppressed
+            .then(|| suppressed::by_file(&file_ids, suppressed_list, &workspace_dir)),
         baseline: baseline_summary
             .unwrap_or_else(ide::diagnostics_baseline::DiagnosticsBaselineSummary::disabled),
     };
