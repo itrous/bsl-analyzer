@@ -1,5 +1,4 @@
-use hir::{Expr, ExprId, ExprIdx, IdConversion, LocalRange};
-use stdx::case::fold_lower_per_char;
+use hir::{Expr, ExprId, LocalRange};
 
 use crate::define_metadata;
 use crate::metadata::*;
@@ -19,17 +18,18 @@ pub const METADATA: DiagnosticMetadata = define_metadata! {
     lsp_severity_override: "",
 };
 
-const MESSAGE: &str = "У данных формы нет метода Метаданные(): получать метаданные на сервере - Объект.Ссылка.Метаданные() в &НаСервере либо Метаданные.<Коллекция>[ИмяОбъекта]";
-
-/// Lowercased spellings (Russian and English) of the method the predicate matches.
-const METADATA_METHOD: &[&str] = &["метаданные", "metadata"];
+const MESSAGE_OBJECT: &str = "У данных формы нет метода Метаданные(): получать метаданные на сервере - Объект.Ссылка.Метаданные() в &НаСервере либо Метаданные.<Коллекция>[ИмяОбъекта]";
+const MESSAGE_VIA_REF: &str = "У данных формы нет метода Метаданные(): получать метаданные на сервере - через свойство Ссылка в &НаСервере либо Метаданные.<Коллекция>[ИмяОбъекта]";
+const MESSAGE_NO_REF: &str = "У данных формы нет метода Метаданные(): получать метаданные на сервере - через Метаданные.<Коллекция>[ИмяОбъекта] либо после преобразования данных формы в объект в &НаСервере";
+const MESSAGE_UNKNOWN_REF: &str = "У данных формы нет метода Метаданные(): получать метаданные на сервере - через свойство Ссылка (при наличии) в &НаСервере либо Метаданные.<Коллекция>[ИмяОбъекта]";
 
 /// Reports a call of `Метаданные` / `Metadata` on a receiver whose inferred type is the data of
 /// a form's object attribute (`ДанныеФормыСтруктура`): that type has no such method, so the
 /// call raises an unknown-method error at runtime.
 ///
-/// The receiver is judged by its TYPE, never by its name: a parameter called `Объект` that holds
-/// a real reference keeps the method, and a receiver of unknown or union type yields nothing.
+/// The receiver is judged by its TYPE across every executable path reaching the call, never by
+/// its name: a parameter called `Объект` that holds a real reference keeps the method, and a
+/// receiver of unknown, union or non-reaching form-data type yields nothing.
 pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
     let code = DiagnosticCode::FormDataHasNoMetadataMethod;
 
@@ -42,30 +42,14 @@ pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
     if body.is_lowering_incomplete() {
         return;
     }
-    let mut calls: Vec<ExprId> = Vec::new();
-    for (id, expr) in body.exprs_iter() {
-        let (receiver, method) = match expr {
-            Expr::MethodCall { receiver, method, args } if args.is_empty() => {
-                (*receiver, method.as_str())
-            }
-            Expr::Call { callee, args } if args.is_empty() => {
-                let Expr::Field { base, field } = body.expr_idx(*callee) else { continue };
-                (*base, field.as_str())
-            }
-            _ => continue,
-        };
-        if is_metadata_method(method) && receiver_is_form_data_structure(ctx, receiver) {
-            calls.push(id);
-        }
-    }
 
-    for call in calls {
-        let Some(range) = ctx.source_map().expr_range(call) else {
+    for entry in ctx.infer().form_data_metadata_calls() {
+        let Some(range) = ctx.source_map().expr_range(entry.call) else {
             continue;
         };
         acc.push(Diagnostic {
             code,
-            message: MESSAGE.to_string(),
+            message: diagnostic_message(body, entry.receiver, entry.underlying_has_ref),
             severity: ctx.severity(code),
             range,
             tags: ctx.tags(code),
@@ -74,16 +58,28 @@ pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
     }
 }
 
-fn is_metadata_method(name: &str) -> bool {
-    METADATA_METHOD.contains(&fold_lower_per_char(name).as_str())
-}
-
-/// The receiver is typed by the inference engine and must come out as exactly form data of an
-/// object attribute (not a union, not unknown).
-fn receiver_is_form_data_structure(ctx: &BodyContext, receiver: ExprIdx) -> bool {
-    ctx.infer()
-        .type_id_of_expr(ExprId::from_idx(receiver))
-        .is_some_and(|ty| ctx.kernel_type_is_form_data_structure(ty))
+fn diagnostic_message(
+    body: &hir::Body,
+    receiver: ExprId,
+    underlying_has_ref: Option<bool>,
+) -> String {
+    let receiver_name = match body.expr(receiver) {
+        Expr::Path(name) => Some(name.as_str()),
+        _ => None,
+    };
+    if receiver_name.is_some_and(|name| stdx::case::eq_ignore_case(name, "Объект")) {
+        return MESSAGE_OBJECT.to_string();
+    }
+    match underlying_has_ref {
+        Some(true) => match receiver_name {
+            Some(name) => format!(
+                "У данных формы нет метода Метаданные(): получать метаданные на сервере - {name}.Ссылка.Метаданные() в &НаСервере либо Метаданные.<Коллекция>[ИмяОбъекта]"
+            ),
+            None => MESSAGE_VIA_REF.to_string(),
+        },
+        Some(false) => MESSAGE_NO_REF.to_string(),
+        None => MESSAGE_UNKNOWN_REF.to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -131,6 +127,7 @@ mod tests {
 Процедура Тест()
     Имя = Второй.Метаданные().Имя;
     Значение = Второй.Реквизит;
+    ЕстьСвойство = Второй.Свойство(\"Реквизит\");
 КонецПроцедуры
 ";
         let all = check_form_with_owner_xml(source, FORM_XML, OWNER_XML);
@@ -145,6 +142,126 @@ mod tests {
             })
             .collect();
         assert_eq!(codes, [DiagnosticCode::FormDataHasNoMetadataMethod], "{all:?}");
+        let msg = &all
+            .iter()
+            .find(|d| d.code == DiagnosticCode::FormDataHasNoMetadataMethod)
+            .unwrap()
+            .message;
+        assert!(
+            !msg.contains("Объект.Ссылка.Метаданные()") && !msg.contains(".Ссылка."),
+            "data processor attribute has no Ref and is not Объект: {msg}"
+        );
+    }
+
+    #[test]
+    fn missing_members_on_non_main_object_attribute_keep_unresolved_diagnostics() {
+        let source = "&НаСервере
+Процедура Тест()
+    Х = Второй.Реквизт;
+    Второй.НетТакогоМетода();
+    Второй.Свойство(\"Реквизит\");
+КонецПроцедуры
+";
+        let all = check_form_with_owner_xml(source, FORM_XML, OWNER_XML);
+        let unresolved: Vec<DiagnosticCode> = all
+            .iter()
+            .map(|d| d.code)
+            .filter(|code| {
+                matches!(
+                    code,
+                    DiagnosticCode::UnresolvedField | DiagnosticCode::UnresolvedMethodCall
+                )
+            })
+            .collect();
+        assert_eq!(
+            unresolved,
+            [DiagnosticCode::UnresolvedField, DiagnosticCode::UnresolvedMethodCall],
+            "{all:?}"
+        );
+    }
+
+    #[test]
+    fn unreachable_form_data_write_does_not_flag_metadata_call_on_reference() {
+        let xml = r#"<Form xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:cfg="http://v8.1c.ru/8.1/data/enterprise/current-config">
+            <Attributes>
+                <Attribute name="СсылкаЗаказа" id="1"><Type><v8:Type>cfg:DocumentRef.Заказ</v8:Type></Type></Attribute>
+                <Attribute name="ДанныеЗаказа" id="2"><Type><v8:Type>cfg:DocumentObject.Заказ</v8:Type></Type></Attribute>
+            </Attributes>
+        </Form>"#;
+        let returning_branch = "&НаСервере
+Процедура Тест(Флаг)
+    ЛокПолучатель = СсылкаЗаказа;
+    Если Флаг Тогда
+        ЛокПолучатель = ДанныеЗаказа;
+        Сообщить(ЛокПолучатель.Дата);
+        Возврат;
+    КонецЕсли;
+    Имя = ЛокПолучатель.Метаданные().Имя;
+КонецПроцедуры
+";
+        let ds = check_form_with_owner_xml(returning_branch, xml, OWNER_XML);
+        assert_eq!(
+            ds.iter().filter(|d| d.code == DiagnosticCode::FormDataHasNoMetadataMethod).count(),
+            0,
+            "returning branch write does not reach Метаданные(): {ds:?}"
+        );
+
+        let mixed_paths = "&НаСервере
+Процедура Тест(Флаг)
+    ЛокПолучатель = СсылкаЗаказа;
+    Если Флаг Тогда
+        ЛокПолучатель = ДанныеЗаказа;
+    КонецЕсли;
+    Имя = ЛокПолучатель.Метаданные().Имя;
+КонецПроцедуры
+";
+        let ds = check_form_with_owner_xml(mixed_paths, xml, OWNER_XML);
+        assert_eq!(
+            ds.iter().filter(|d| d.code == DiagnosticCode::FormDataHasNoMetadataMethod).count(),
+            0,
+            "mixed reference/form-data paths must stay silent: {ds:?}"
+        );
+
+        let straight_line = "&НаСервере
+Процедура Тест()
+    ЛокПолучатель = СсылкаЗаказа;
+    ЛокПолучатель = ДанныеЗаказа;
+    Имя = ЛокПолучатель.Метаданные().Имя;
+КонецПроцедуры
+";
+        let ds = check_form_with_owner_xml(straight_line, xml, OWNER_XML);
+        let flagged: Vec<_> =
+            ds.iter().filter(|d| d.code == DiagnosticCode::FormDataHasNoMetadataMethod).collect();
+        assert_eq!(flagged.len(), 1, "straight-line reassignment reaches as form data: {ds:?}");
+        assert!(
+            flagged[0].message.contains("ЛокПолучатель.Ссылка.Метаданные()"),
+            "should name the actual receiver: {}",
+            flagged[0].message
+        );
+    }
+
+    #[test]
+    fn message_for_non_main_reference_object_attribute_names_its_receiver() {
+        let xml = FORM_XML.replace(
+            "name=\"Второй\" id=\"2\">\n            <Type><v8:Type>cfg:DataProcessorObject.Товары",
+            "name=\"Второй\" id=\"2\">\n            <Type><v8:Type>cfg:DocumentObject.Заказ",
+        );
+        let ds = check_form_with_owner_xml(
+            "&НаСервере\nПроцедура Тест()\n    Имя = Второй.Метаданные().Имя;\nКонецПроцедуры\n",
+            &xml,
+            OWNER_XML,
+        );
+        let d = ds.iter().find(|d| d.code == DiagnosticCode::FormDataHasNoMetadataMethod).unwrap();
+        assert!(
+            !d.message.contains("Объект.Ссылка.Метаданные()"),
+            "must not point to Объект: {}",
+            d.message
+        );
+        assert!(
+            d.message.contains("Второй.Ссылка.Метаданные()"),
+            "should point to Второй.Ссылка.Метаданные(): {}",
+            d.message
+        );
     }
 
     #[test]

@@ -80,10 +80,10 @@ pub use hir_def::ConfigsDatabase;
 pub use infer::{
     owner_possible_env_modes, unshadowed_platform_global_calls, ArgCountVersionLimit, BareNameGap,
     BareNameOrigin, BareNameResolution, BareNameUse, BodyInferenceResult, CallArgBinding,
-    CandidateCallBinding, EnvCalleeKind, EnvMemberKind, ImplicitDatabaseReadKind,
-    ImplicitLocalAssignment, ImplicitLocalInfo, InferOwnerResult, InferenceContext,
-    InferenceDiagnostic, InferenceResult, ModuleCodeInferenceResult, RefPresentationCause,
-    UninitializedPath, UnresolvedMethodKind,
+    CandidateCallBinding, EnvCalleeKind, EnvMemberKind, FormDataMetadataCall,
+    ImplicitDatabaseReadKind, ImplicitLocalAssignment, ImplicitLocalInfo, InferOwnerResult,
+    InferenceContext, InferenceDiagnostic, InferenceResult, ModuleCodeInferenceResult,
+    RefPresentationCause, UninitializedPath, UnresolvedMethodKind,
 };
 pub use lower::type_string::comment_declares_a_type;
 pub use lower::TyLoweringContext;

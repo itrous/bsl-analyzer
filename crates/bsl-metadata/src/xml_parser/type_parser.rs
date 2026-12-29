@@ -596,13 +596,13 @@ fn parse_reference_type_with_object_flag(type_str: &str) -> Result<(AttributeTyp
     }
 
     let parts: Vec<&str> = type_str.split('.').collect();
-    if parts.len() != 2 {
+    if parts.len() != 2 || parts[1].trim().is_empty() {
         tracing::warn!(type_str = %type_str, "invalid reference type format");
         return Ok((AttributeType::UnknownNamed(type_str.to_string()), false));
     }
 
     let ref_type = parts[0];
-    let name = parts[1].to_string();
+    let name = parts[1].trim().to_string();
 
     if let Some((_, mdo_type)) = REF_TYPE_MAP.iter().find(|(k, _)| *k == ref_type) {
         return Ok((

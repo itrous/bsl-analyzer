@@ -37,6 +37,7 @@ use crate::method_resolution;
 
 #[path = "infer_branch_flow.rs"]
 mod branch_flow;
+pub use branch_flow::FormDataMetadataCall;
 #[path = "infer_form_self.rs"]
 mod form_self_members;
 #[path = "infer_query_facts.rs"]
@@ -2042,6 +2043,7 @@ pub struct BodyInferenceResult {
     pub reaching_defs_work_spent: usize,
 
     pub(crate) return_expr_ids: Vec<ExprId>,
+    pub(crate) form_data_metadata_calls: Vec<FormDataMetadataCall>,
     /// Some value the method returns may have no known type. The return type cannot say so: an
     /// unknown arm is absorbed by the concrete arms of the union, so the result typed as one
     /// reference may still hold whatever that arm produced.
@@ -2072,6 +2074,7 @@ impl BodyInferenceResult {
             reaching_defs_incomplete: false,
             reaching_defs_work_spent: 0,
             return_expr_ids: Vec::new(),
+            form_data_metadata_calls: Vec::new(),
             open_result: false,
         }
     }
@@ -2105,6 +2108,7 @@ pub struct ModuleCodeInferenceResult {
     pub reaching_defs_incomplete: bool,
     /// See [`BodyInferenceResult::reaching_defs_work_spent`].
     pub reaching_defs_work_spent: usize,
+    pub form_data_metadata_calls: Vec<FormDataMetadataCall>,
 }
 
 impl Default for ModuleCodeInferenceResult {
@@ -2129,6 +2133,7 @@ impl Default for ModuleCodeInferenceResult {
             query_facts_incomplete: false,
             reaching_defs_incomplete: false,
             reaching_defs_work_spent: 0,
+            form_data_metadata_calls: Vec::new(),
         }
     }
 }
@@ -2159,6 +2164,7 @@ impl ModuleCodeInferenceResult {
             query_facts_incomplete: body.query_facts_incomplete,
             reaching_defs_incomplete: body.reaching_defs_incomplete,
             reaching_defs_work_spent: body.reaching_defs_work_spent,
+            form_data_metadata_calls: body.form_data_metadata_calls,
         }
     }
 }
@@ -2303,6 +2309,15 @@ impl InferOwnerResult {
         match self {
             InferOwnerResult::Method(r) => &r.binding_types,
             InferOwnerResult::ModuleCode(r) => &r.binding_types,
+        }
+    }
+
+    /// Zero-argument `Метаданные()` / `Metadata()` calls whose receiver holds a form-data
+    /// structure on every executable path reaching the call.
+    pub fn form_data_metadata_calls(&self) -> &[FormDataMetadataCall] {
+        match self {
+            InferOwnerResult::Method(r) => &r.form_data_metadata_calls,
+            InferOwnerResult::ModuleCode(r) => &r.form_data_metadata_calls,
         }
     }
 
@@ -4701,6 +4716,7 @@ impl<'db> InferenceContext<'db> {
     pub fn finish(mut self) -> BodyInferenceResult {
         let notify_receiver_resolutions = self.finish_notify_receiver_resolutions();
         let notify_receiver_indeterminate = self.finish_notify_receiver_indeterminate();
+        let form_data_metadata_calls = self.finish_form_data_metadata_calls();
         let shadow_facts = crate::static_string::CallShadowFacts::collect(
             &self.user_call_targets,
             &self.bare_name_resolutions,
@@ -4767,6 +4783,7 @@ impl<'db> InferenceContext<'db> {
             reaching_defs_incomplete,
             reaching_defs_work_spent,
             return_expr_ids: self.return_expr_ids,
+            form_data_metadata_calls,
             open_result,
         }
     }
@@ -6775,6 +6792,7 @@ impl<'db> InferenceContext<'db> {
                 !crate::field_enum::metadata_fields_open(self.db, &obj_resolver, ty)
                     && self.lacks_field(ty, field)
             }
+            TypeKind::FormData { .. } => self.form_data_certainly_lacks_field(ty, field),
             _ => false,
         }
     }
@@ -8248,8 +8266,13 @@ impl<'db> InferenceContext<'db> {
                     // latest write; after `Если … ИначеЕсли` another branch may have written an
                     // object of another kind that owns the field, so the miss must hold for
                     // every write reaching the read.
+                    let form_data_projected =
+                        crate::field_lookup::project_form_data_for_fields_id(self.db, base_ty);
                     let closed_metadata_object = match base_kind {
                         TypeKind::MetadataRef(_) | TypeKind::ThisObject { .. } => {
+                            self.metadata_miss_holds_on_every_write(base_id, field)
+                        }
+                        _ if form_data_projected.is_some() => {
                             self.metadata_miss_holds_on_every_write(base_id, field)
                         }
                         _ => true,
@@ -8271,15 +8294,13 @@ impl<'db> InferenceContext<'db> {
                             &obj_resolver,
                             base_ty,
                         )
-                        || (crate::field_lookup::is_record_manager_form_data(self.db, base_ty)
-                            && !crate::field_enum::metadata_fields_open(
+                        || form_data_projected.is_some_and(|projected| {
+                            !crate::field_enum::metadata_fields_open(
                                 self.db,
                                 &obj_resolver,
-                                crate::field_lookup::project_form_data_for_fields_id(
-                                    self.db, base_ty,
-                                )
-                                .unwrap_or(base_ty),
-                            ))
+                                projected,
+                            ) && closed_metadata_object
+                        })
                         || closed_platform_object;
                     // `Метаданные.Справочники` is closed on the same grounds as the manager
                     // collection, but only where the configuration is visible: an external
@@ -11449,6 +11470,12 @@ fn receiver_display_name(db: &dyn TypeKernelDb, receiver_ty: TypeId) -> Option<h
         // run time as on any other known receiver.
         TypeKind::FormData { kind: FormDataFacet::Collection, underlying: None } => {
             Some(hir_def::Name::new("ДанныеФормыКоллекция"))
+        }
+        TypeKind::FormData { kind: FormDataFacet::Structure, .. } => {
+            Some(hir_def::Name::new("ДанныеФормыСтруктура"))
+        }
+        TypeKind::FormData { kind: FormDataFacet::StructureWithCollection, .. } => {
+            Some(hir_def::Name::new("ДанныеФормыСтруктураСКоллекцией"))
         }
         _ => None,
     }

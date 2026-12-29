@@ -1,5 +1,18 @@
 use super::*;
 
+/// A zero-argument `Метаданные()` / `Metadata()` call whose receiver is proven to hold a
+/// form-data structure (`ДанныеФормыСтруктура`, with or without a collection) on every
+/// executable path reaching the call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FormDataMetadataCall {
+    pub call: ExprId,
+    pub receiver: ExprId,
+    /// `Some(true)` when every reachable path's underlying object kind has a reference
+    /// (`.Ссылка`), `Some(false)` when none of them does (e.g. a data processor, report or
+    /// information register record manager), and `None` when unknown or mixed across paths.
+    pub underlying_has_ref: Option<bool>,
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum BranchWriteKind {
     Typed(TypeId),
@@ -224,6 +237,120 @@ impl<'db> InferenceContext<'db> {
             None => true,
         });
         every_path_unprovable && wildcard_reaches
+    }
+
+    /// Collects zero-argument `Метаданные()` / `Metadata()` calls in this body whose receiver
+    /// holds a form-data structure on every executable path reaching the call.
+    ///
+    /// Runs at the end of body inference so loop back-edges and branch guards are all settled,
+    /// and invokes reaching definitions only for calls whose receiver is read through a local
+    /// written in this body.
+    pub(super) fn finish_form_data_metadata_calls(&mut self) -> Vec<FormDataMetadataCall> {
+        let mut candidates = Vec::new();
+        for (call_id, expr) in self.body.exprs_iter() {
+            let (receiver_idx, method) = match expr {
+                Expr::MethodCall { receiver, method, args } if args.is_empty() => {
+                    (*receiver, method.as_str())
+                }
+                Expr::Call { callee, args } if args.is_empty() => {
+                    let Expr::Field { base, field } = self.body.expr_idx(*callee) else {
+                        continue;
+                    };
+                    (*base, field.as_str())
+                }
+                _ => continue,
+            };
+            if !is_metadata_method_name(method) {
+                continue;
+            }
+            let receiver = ExprId::from_idx(receiver_idx);
+            let Some(&receiver_ty) = self.expr_types.get(&receiver) else {
+                continue;
+            };
+            if form_data_structure_has_ref(self.db, receiver_ty).is_some() {
+                candidates.push((call_id, receiver, receiver_ty));
+            }
+        }
+        let mut calls = Vec::with_capacity(candidates.len());
+        for (call, receiver, receiver_ty) in candidates {
+            if let Some(underlying_has_ref) =
+                self.form_data_structure_has_ref_on_every_path(receiver, receiver_ty)
+            {
+                calls.push(FormDataMetadataCall { call, receiver, underlying_has_ref });
+            }
+        }
+        calls
+    }
+
+    fn form_data_structure_has_ref_on_every_path(
+        &mut self,
+        receiver: ExprId,
+        receiver_ty: TypeId,
+    ) -> Option<Option<bool>> {
+        let direct_has_ref = form_data_structure_has_ref(self.db, receiver_ty)?;
+        if let Some(&checked) = self.checked_receivers.get(&receiver) {
+            return form_data_structure_has_ref(self.db, checked);
+        }
+        if self.branch_guard_rules_out_every_reaching_def(receiver) {
+            return None;
+        }
+        if !self.read_through_local(receiver) {
+            return Some(direct_has_ref);
+        }
+        let own_defs = self.executable_reaching_defs()?;
+        let mut walk = PathWalk {
+            inferred_leaves: true,
+            own_defs: Some(own_defs),
+            weigh_possible_writes: true,
+            require_known_on_every_path: true,
+            reject_shared_vars: true,
+            ..PathWalk::default()
+        };
+        let types = self.types_on_every_path(receiver, &mut walk)?;
+        if types.is_empty() {
+            return None;
+        }
+        let mut combined: Option<Option<bool>> = None;
+        for ty in types {
+            let path_has_ref = form_data_structure_has_ref(self.db, ty)?;
+            combined = match combined {
+                None => Some(path_has_ref),
+                Some(prev) if prev == path_has_ref => Some(prev),
+                Some(_) => Some(None),
+            };
+        }
+        combined
+    }
+
+    pub(super) fn form_data_certainly_lacks_field(
+        &self,
+        ty: TypeId,
+        field: &hir_def::Name,
+    ) -> bool {
+        crate::field_lookup::project_form_data_for_fields_id(self.db, ty).is_some_and(|projected| {
+            let obj_resolver =
+                crate::object_resolver::DbObjectResolver::new(self.db, self.context_file_id);
+            !crate::field_enum::metadata_fields_open(self.db, &obj_resolver, projected)
+                && self.lacks_field(ty, field)
+        })
+    }
+}
+
+fn is_metadata_method_name(name: &str) -> bool {
+    stdx::case::eq_ignore_case(name, "метаданные") || name.eq_ignore_ascii_case("metadata")
+}
+
+fn form_data_structure_has_ref(db: &dyn TypeKernelDb, ty: TypeId) -> Option<Option<bool>> {
+    match db.lookup_type(ty) {
+        TypeKind::FormData {
+            kind: FormDataFacet::Structure | FormDataFacet::StructureWithCollection,
+            underlying,
+        } => Some(
+            underlying
+                .as_ref()
+                .map(|owner| hir_def::ty::MetadataKind::ref_kind_for(owner.mdo_type).is_some()),
+        ),
+        _ => None,
     }
 }
 

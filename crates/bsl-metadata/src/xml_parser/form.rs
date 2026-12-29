@@ -1486,6 +1486,8 @@ mod tests {
         <Attribute name="ЧужойNs" id="4"><Type xmlns:cfg="urn:other"><v8:Type>cfg:DocumentObject.Заказ</v8:Type></Type></Attribute>
         <Attribute name="ОбъектСписка" id="5"><Type><v8:Type>cfg:CatalogObject</v8:Type></Type></Attribute>
         <Attribute name="ПланСчетовБезИмени" id="6"><Type><v8:Type>cfg:ChartOfAccountsObject</v8:Type></Type></Attribute>
+        <Attribute name="ПустоеИмя" id="7"><Type><v8:Type>cfg:DocumentObject.</v8:Type></Type></Attribute>
+        <Attribute name="ПробельноеИмя" id="8"><Type><v8:Type>cfg:DocumentObject.   </v8:Type></Type></Attribute>
     </Attributes>
 </Form>"#;
         let form = parse_form_xml(designer).unwrap();
@@ -1500,8 +1502,18 @@ mod tests {
                 ("ЧужойNs", false),
                 ("ОбъектСписка", true),
                 ("ПланСчетовБезИмени", false),
+                ("ПустоеИмя", false),
+                ("ПробельноеИмя", false),
             ]
         );
+        assert!(matches!(
+            form.find_attribute("ПустоеИмя").unwrap().attr_type,
+            crate::metadata_object::AttributeType::UnknownNamed(_)
+        ));
+        assert!(matches!(
+            form.find_attribute("ПробельноеИмя").unwrap().attr_type,
+            crate::metadata_object::AttributeType::UnknownNamed(_)
+        ));
 
         let edt = r#"<?xml version="1.0" encoding="UTF-8"?>
 <form:Form xmlns:form="http://g5.1c.ru/v8/dt/form" xmlns:other="urn:other">
@@ -1521,14 +1533,27 @@ mod tests {
     <name>Битый</name>
     <valueType><types>CatalogObject.А.Б</types></valueType>
   </attributes>
+  <attributes>
+    <name>ПустоеИмя</name>
+    <valueType><types>DocumentObject.   </types></valueType>
+  </attributes>
 </form:Form>"#;
         let form_edt = parse_form_xml(edt).unwrap();
         let edt_flags: Vec<(&str, bool)> =
             form_edt.attributes().iter().map(|a| (a.name.as_str(), a.is_object)).collect();
         assert_eq!(
             edt_flags,
-            [("СПробеломИЧужимТегом", true), ("ЧужойТегКонфигуратора", false), ("Битый", false),]
+            [
+                ("СПробеломИЧужимТегом", true),
+                ("ЧужойТегКонфигуратора", false),
+                ("Битый", false),
+                ("ПустоеИмя", false),
+            ]
         );
+        assert!(matches!(
+            form_edt.find_attribute("ПустоеИмя").unwrap().attr_type,
+            crate::metadata_object::AttributeType::UnknownNamed(_)
+        ));
     }
 
     #[test]
