@@ -67,9 +67,7 @@ pub fn deleted_by_wrapper_calls(
             if !known_vars.contains(&lower) {
                 continue;
             }
-            if has_conflicting_sibling_args(
-                db, body, &bindings, binding, args, position, &lower, None,
-            ) {
+            if has_conflicting_sibling_args(db, body, &bindings, args, position, &lower, None) {
                 continue;
             }
             if search.targets_delete(&targets, position).0 {
@@ -142,7 +140,6 @@ impl Search<'_, '_> {
 
         let mut deleting_calls = FxHashSet::default();
         let mut try_entry_direct_deletions = FxHashSet::default();
-        let mut auxiliary_deletion_calls = FxHashSet::default();
         let mut rebinding_calls = FxHashSet::default();
         let mut dep_cycle = false;
 
@@ -174,15 +171,6 @@ impl Search<'_, '_> {
                     }
                     continue;
                 }
-                let mentions_move_destination = source_only.is_some_and(|src_idx| {
-                    args.iter()
-                        .enumerate()
-                        .any(|(idx, &arg)| idx != src_idx && expr_mentions_var(body, arg, &param))
-                });
-                let args_are_pure = args.iter().all(|&arg| is_pure_path_expr(body, arg));
-                if !mentions_move_destination && args_are_pure {
-                    auxiliary_deletion_calls.insert(call_idx);
-                }
             }
 
             let mut call_deletes_param = false;
@@ -197,7 +185,6 @@ impl Search<'_, '_> {
                             self.db,
                             body,
                             &bindings,
-                            binding,
                             args,
                             arg_pos,
                             &param,
@@ -237,13 +224,8 @@ impl Search<'_, '_> {
 
         let cfg = BodyFlow::for_method(self.db, input, body).cfg(self.db);
         let exit_block = cfg.exit();
-        let transfer = WrapperTransfer {
-            param,
-            deleting_calls,
-            try_entry_direct_deletions,
-            auxiliary_deletion_calls,
-            rebinding_calls,
-        };
+        let transfer =
+            WrapperTransfer { param, deleting_calls, try_entry_direct_deletions, rebinding_calls };
         let mut solver = DataflowSolver::new(cfg, Arc::as_ref(body).clone(), transfer);
         solver.set_direction(Direction::Forward);
         solver.set_bottom_factory(WrapperParamState::bottom);
@@ -294,31 +276,23 @@ fn call_may_rebind_param(
         != Some(bsl_platform::ParamPassing::ByVal)
 }
 
-/// True when another argument of the same call either aliases `var_lower` through a non-`ByVal`
-/// parameter (e.g. `Убрать(Имя, Имя)`) or calls a helper that may rebind `var_lower` by reference.
-#[allow(clippy::too_many_arguments)] // All inputs describe one call site and its binding table.
+/// True when another argument of the same call either passes `var_lower` again (creating a
+/// second alias to the same path inside the callee) or calls a helper that may rebind `var_lower`.
 fn has_conflicting_sibling_args(
     db: &dyn HirDatabase,
     body: &Body,
     bindings: &FxHashMap<ExprId, &CallArgBinding>,
-    call_binding: &CallArgBinding,
     args: &[ExprIdx],
     position: usize,
     var_lower: &str,
     current_self: Option<(MethodId, usize)>,
 ) -> bool {
-    let target_by_val = argument_passing_in_binding_for_db(db, call_binding, position)
-        == Some(bsl_platform::ParamPassing::ByVal);
     for (other_pos, &other_arg) in args.iter().enumerate() {
         if other_pos == position {
             continue;
         }
         if is_var(body, other_arg, var_lower) {
-            let other_by_val = argument_passing_in_binding_for_db(db, call_binding, other_pos)
-                == Some(bsl_platform::ParamPassing::ByVal);
-            if !target_by_val && !other_by_val {
-                return true;
-            }
+            return true;
         }
         let nested_rebind = any_expr_in(body, other_arg, &mut |sub| {
             let sub_args = call_args(body.expr_idx(sub));
@@ -447,7 +421,6 @@ struct WrapperTransfer {
     param: String,
     deleting_calls: FxHashSet<ExprIdx>,
     try_entry_direct_deletions: FxHashSet<ExprIdx>,
-    auxiliary_deletion_calls: FxHashSet<ExprIdx>,
     rebinding_calls: FxHashSet<ExprIdx>,
 }
 
@@ -465,29 +438,13 @@ impl WrapperTransfer {
             state.on_rebind();
             return;
         }
-        if self.expr_mentions_var_outside_aux(body, value) {
+        if expr_mentions_var(body, value, &self.param) {
             state.on_mention();
         }
     }
 
     fn expr_has_rebind(&self, body: &Body, expr: ExprIdx) -> bool {
         any_expr_in(body, expr, &mut |e| self.rebinding_calls.contains(&e))
-    }
-
-    fn expr_mentions_var_outside_aux(&self, body: &Body, root: ExprIdx) -> bool {
-        if self.auxiliary_deletion_calls.contains(&root) {
-            return false;
-        }
-        if is_var(body, root, &self.param) {
-            return true;
-        }
-        let mut found = false;
-        for_each_expr_child(body, root, &mut |child| {
-            if !found && self.expr_mentions_var_outside_aux(body, child) {
-                found = true;
-            }
-        });
-        found
     }
 }
 
@@ -558,7 +515,7 @@ impl Transfer<WrapperParamState> for WrapperTransfer {
             next.on_delete();
         } else if self.expr_has_rebind(body, value) {
             next.on_rebind();
-        } else if self.expr_mentions_var_outside_aux(body, value) {
+        } else if expr_mentions_var(body, value, &self.param) {
             next.on_mention_after_delete();
         }
         next
@@ -778,15 +735,6 @@ fn is_var(body: &Body, expr: ExprIdx, var_lower: &str) -> bool {
 
 fn is_simple_non_throwing_arg(body: &Body, expr: ExprIdx) -> bool {
     matches!(body.expr_idx(expr), Expr::Path(_) | Expr::Literal(_) | Expr::Missing)
-}
-
-fn is_pure_path_expr(body: &Body, expr: ExprIdx) -> bool {
-    !any_expr_in(body, expr, &mut |e| {
-        matches!(
-            body.expr_idx(e),
-            Expr::Call { .. } | Expr::MethodCall { .. } | Expr::New { .. } | Expr::Await { .. }
-        )
-    })
 }
 
 fn expr_mentions_var(body: &Body, expr: ExprIdx, var_lower: &str) -> bool {

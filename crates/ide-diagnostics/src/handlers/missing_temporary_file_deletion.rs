@@ -1117,28 +1117,47 @@ mod tests {
     }
 
     #[test]
-    fn companion_derived_deletion_after_deleting_param_keeps_cleanup() {
+    fn duplicate_argument_alias_even_byval_is_not_cleanup() {
         let own = "\
-Процедура Убрать(Путь)
+Процедура Убрать(Путь, Знач Копия)
     УдалитьФайлы(Путь);
-    УдалитьФайлы(Путь + \".bak\");
+    Запись = Новый ЗаписьТекста(Копия);
+    Запись.Закрыть();
 КонецПроцедуры
 ";
-        assert!(!reported_wrapper("Убрать(Имя)", own, &[]));
-
-        let own_cond = "\
-Процедура Убрать(Путь)
-    УдалитьФайлы(Путь);
-    Если НачатьУдалениеФайлов(, Путь + \".bak\") <> Неопределено Тогда
-        Возврат;
-    КонецЕсли;
-КонецПроцедуры
-";
-        assert!(!reported_wrapper("Убрать(Имя)", own_cond, &[]));
+        assert!(reported_wrapper("Убрать(Имя, Имя)", own, &[]));
     }
 
     #[test]
-    fn side_effectful_arg_of_auxiliary_deletion_invalidates_cleanup() {
+    fn nested_derived_deletion_in_branch_without_primary_delete_is_not_cleanup() {
+        let code = r#"
+Процедура Выгрузить()
+    Имя = ПолучитьИмяВременногоФайла();
+    Убрать(Имя, Истина);
+КонецПроцедуры
+Процедура Убрать(Путь, ТолькоКопия)
+    Если ТолькоКопия Тогда
+        Сообщить(Стереть(Путь + ".bak"));
+        Возврат;
+    КонецЕсли;
+    УдалитьФайлы(Путь);
+КонецПроцедуры
+Функция Стереть(Знач ИмяФайла)
+    УдалитьФайлы(ИмяФайла);
+    Возврат Истина;
+КонецФункции
+"#;
+        let mut config = DiagnosticsConfig::default();
+        config.parameters.insert(
+            DiagnosticCode::MissingTemporaryFileDeletion,
+            serde_json::json!({ "searchDeleteFileMethod": "УдалитьФайлы|Стереть" }),
+        );
+        let diagnostics = check_body_diagnostic_with_config(code, config, check_body);
+        assert_eq!(diagnostics.len(), 1);
+    }
+
+    #[test]
+    fn side_effectful_receiver_or_arg_after_delete_invalidates_cleanup() {
         let own = "\
 Процедура Убрать(Путь)
     УдалитьФайлы(Путь);
@@ -1151,16 +1170,24 @@ mod tests {
 КонецФункции
 ";
         assert!(reported_wrapper("Убрать(Имя)", own, &[]));
-    }
 
-    #[test]
-    fn byval_sibling_alias_keeps_cleanup() {
-        let own = "\
-Процедура Убрать(Путь, Знач Копия)
-    Копия = \"другой\";
-    УдалитьФайлы(Путь);
+        let receiver_code = r#"
+Процедура Выгрузить(Сервис) Экспорт
+    Имя = ПолучитьИмяВременногоФайла();
+    Убрать(Имя, Сервис);
 КонецПроцедуры
-";
-        assert!(!reported_wrapper("Убрать(Имя, Имя)", own, &[]));
+Процедура Убрать(Путь, Сервис)
+    УдалитьФайлы(Путь);
+    Если Восстановить(Путь, Сервис).УдалитьФайлы("копия.bak") Тогда
+        Возврат;
+    КонецЕсли;
+КонецПроцедуры
+Функция Восстановить(Знач Путь, Знач Сервис)
+    Запись = Новый ЗаписьТекста(Путь);
+    Запись.Закрыть();
+    Возврат Сервис;
+КонецФункции
+"#;
+        assert!(reported_wrapper_in(receiver_code, &[]));
     }
 }
