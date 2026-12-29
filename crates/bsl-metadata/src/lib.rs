@@ -100,7 +100,7 @@ pub use register::{
     AccumulationRegisterType, Register, RegisterAttribute, RegisterBuilder, RegisterPeriodicity,
     RegisterResource,
 };
-pub use register_records_writing::RegisterRecordsWriting;
+pub use register_records_writing::{DocumentPosting, RegisterRecordsWriting};
 pub use role::{Role, RoleData, RoleObjectRef};
 pub use roxmltree;
 pub use scheduled_job::{ScheduledJob, ScheduledJobHandler};

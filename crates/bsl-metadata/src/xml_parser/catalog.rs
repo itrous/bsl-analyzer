@@ -4,7 +4,9 @@ use crate::tabular_section::{TabularSection, TabularSectionAttribute};
 use std::str::FromStr;
 
 use super::helpers::{
-    child_text, child_u32, find_child, find_mdo_element, is_edt_mdclass_root, parse_uuid, parse_xml,
+    child_text, child_u32, edt_child_text, find_child, find_mdo_element, is_edt_mdclass_root,
+    parse_designer_document_posting, parse_edt_document_posting, parse_uuid, parse_xml,
+    same_ns_child_text,
 };
 use super::standard_attributes::{
     add_standard_attributes_from_spec, parse_code_series, MdoProperties,
@@ -249,10 +251,10 @@ pub(crate) fn parse_metadata_object_xml_with_options(
     }
     if mdo_type == MdoType::Document {
         mdo.set_register_records(parse_register_records(props_node));
-        mdo.register_records_writing = crate::RegisterRecordsWriting::of_document(
-            child_text(props_node, "Posting"),
-            child_text(props_node, "RegisterRecordsWritingOnPost"),
-        );
+        mdo.posting = parse_designer_document_posting(props_node);
+        mdo.register_records_writing =
+            same_ns_child_text(props_node, "RegisterRecordsWritingOnPost")
+                .and_then(crate::RegisterRecordsWriting::parse);
     }
     if mdo_type == MdoType::ChartOfAccounts {
         mdo.set_max_ext_dimension_count(child_u32(props_node, "MaxExtDimensionCount"));
@@ -643,10 +645,9 @@ fn parse_edt_metadata_object_node(
             })
             .collect();
         mdo.set_register_records(records);
-        mdo.register_records_writing = crate::RegisterRecordsWriting::of_document(
-            child_text(root, "posting"),
-            child_text(root, "registerRecordsWritingOnPost"),
-        );
+        mdo.posting = parse_edt_document_posting(root);
+        mdo.register_records_writing = edt_child_text(root, "registerRecordsWritingOnPost")
+            .and_then(crate::RegisterRecordsWriting::parse);
     }
     if mdo_type == MdoType::ChartOfAccounts {
         mdo.set_max_ext_dimension_count(

@@ -1,6 +1,32 @@
-//! How posting writes the register records of a document.
+//! Document posting and register-records writing properties.
 
 use serde::{Deserialize, Serialize};
+
+/// `Проведение` of a document (`Разрешить` / `Запретить`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DocumentPosting {
+    /// `Разрешить` (`Allow`): the document can be posted.
+    Allow,
+    /// `Запретить` (`Deny`): the document cannot be posted.
+    Deny,
+}
+
+impl DocumentPosting {
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "Allow" => Some(Self::Allow),
+            "Deny" => Some(Self::Deny),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Allow => "Allow",
+            Self::Deny => "Deny",
+        }
+    }
+}
 
 /// `ЗаписьДвиженийПриПроведении` of a document.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -12,16 +38,154 @@ pub enum RegisterRecordsWriting {
 }
 
 impl RegisterRecordsWriting {
-    /// The property from the values that the Designer and EDT write for `Проведение` and for the
-    /// property itself. A document that denies posting writes no records, so it has none.
-    pub(crate) fn of_document(posting: Option<&str>, writing: Option<&str>) -> Option<Self> {
-        if posting.is_some_and(|text| text.trim() == "Deny") {
-            return None;
-        }
-        match writing?.trim() {
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
             "WriteModified" => Some(Self::Modified),
             "WriteSelected" => Some(Self::Selected),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DocumentPosting, RegisterRecordsWriting};
+    use crate::xml_parser::parse_document_xml;
+
+    const BASE_UUID: &str = "00000000-0000-0000-0000-000000000001";
+    const EXT_UUID: &str = "00000000-0000-0000-0000-000000000002";
+
+    fn designer(uuid: &str, properties: &str) -> String {
+        format!(
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><Document uuid="{uuid}"><Properties><Name>Sample</Name>{properties}</Properties><ChildObjects/></Document></MetaDataObject>"#
+        )
+    }
+
+    fn edt(uuid: &str, body: &str) -> String {
+        format!(
+            r#"<mdclass:Document xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="{uuid}"><name>Sample</name>{body}</mdclass:Document>"#
+        )
+    }
+
+    fn designer_adopts(properties: &str) -> String {
+        designer(
+            EXT_UUID,
+            &format!(
+                "<ObjectBelonging>Adopted</ObjectBelonging><ExtendedConfigurationObject>{BASE_UUID}</ExtendedConfigurationObject>{properties}"
+            ),
+        )
+    }
+
+    fn edt_adopts(body: &str) -> String {
+        edt(
+            EXT_UUID,
+            &format!(
+                "<objectBelonging>Adopted</objectBelonging><extendedConfigurationObject>{BASE_UUID}</extendedConfigurationObject>{body}"
+            ),
+        )
+    }
+
+    #[test]
+    fn designer_and_edt_ignore_foreign_namespace_posting_and_writing() {
+        let designer_xml = designer(
+            BASE_UUID,
+            r#"<v:Posting xmlns:v="urn:vendor">Allow</v:Posting><Posting>Deny</Posting><v:RegisterRecordsWritingOnPost xmlns:v="urn:vendor">WriteSelected</v:RegisterRecordsWritingOnPost><RegisterRecordsWritingOnPost>WriteModified</RegisterRecordsWritingOnPost>"#,
+        );
+        let doc = parse_document_xml(&designer_xml).unwrap();
+        assert_eq!(doc.posting, Some(DocumentPosting::Deny));
+        assert_eq!(doc.read_properties.posting.as_deref(), Some("Deny"));
+        assert_eq!(doc.register_records_writing, Some(RegisterRecordsWriting::Modified));
+        assert_eq!(doc.effective_register_records_writing(), None);
+
+        let designer_only_foreign = designer(
+            BASE_UUID,
+            r#"<Posting>Allow</Posting><v:RegisterRecordsWritingOnPost xmlns:v="urn:vendor">WriteModified</v:RegisterRecordsWritingOnPost>"#,
+        );
+        let doc_foreign = parse_document_xml(&designer_only_foreign).unwrap();
+        assert_eq!(doc_foreign.posting, Some(DocumentPosting::Allow));
+        assert_eq!(doc_foreign.register_records_writing, None);
+        assert_eq!(doc_foreign.effective_register_records_writing(), None);
+
+        let edt_xml = edt(
+            BASE_UUID,
+            r#"<v:posting xmlns:v="urn:vendor">Deny</v:posting><posting>Allow</posting><v:registerRecordsWritingOnPost xmlns:v="urn:vendor">WriteSelected</v:registerRecordsWritingOnPost><registerRecordsWritingOnPost>WriteModified</registerRecordsWritingOnPost>"#,
+        );
+        let edt_doc = parse_document_xml(&edt_xml).unwrap();
+        assert_eq!(edt_doc.posting, Some(DocumentPosting::Allow));
+        assert_eq!(edt_doc.read_properties.posting.as_deref(), Some("Allow"));
+        assert_eq!(edt_doc.register_records_writing, Some(RegisterRecordsWriting::Modified));
+        assert_eq!(
+            edt_doc.effective_register_records_writing(),
+            Some(RegisterRecordsWriting::Modified)
+        );
+
+        let edt_only_foreign = edt(
+            BASE_UUID,
+            r#"<v:registerRecordsWritingOnPost xmlns:v="urn:vendor">WriteModified</v:registerRecordsWritingOnPost>"#,
+        );
+        let edt_foreign = parse_document_xml(&edt_only_foreign).unwrap();
+        assert_eq!(edt_foreign.posting, Some(DocumentPosting::Allow));
+        assert_eq!(edt_foreign.register_records_writing, None);
+        assert_eq!(edt_foreign.effective_register_records_writing(), None);
+    }
+
+    #[test]
+    fn extension_overlay_keeps_posting_and_writing_orthogonal() {
+        // Base Allow + WriteModified, adopted overlay denies posting -> effective None.
+        let mut base = parse_document_xml(&designer(
+            BASE_UUID,
+            "<Posting>Allow</Posting><RegisterRecordsWritingOnPost>WriteModified</RegisterRecordsWritingOnPost>",
+        ))
+        .unwrap();
+        let deny_ext = parse_document_xml(&designer_adopts("<Posting>Deny</Posting>")).unwrap();
+        assert!(deny_ext.adopts(&base));
+        base.apply_extension_overlay(&deny_ext);
+        assert_eq!(base.posting, Some(DocumentPosting::Deny));
+        assert_eq!(base.read_properties.posting.as_deref(), Some("Deny"));
+        assert_eq!(base.effective_register_records_writing(), None);
+
+        // Second overlay re-allows posting without repeating writing mode -> inherits Modified.
+        let allow_ext = parse_document_xml(&designer_adopts("<Posting>Allow</Posting>")).unwrap();
+        base.apply_extension_overlay(&allow_ext);
+        assert_eq!(base.posting, Some(DocumentPosting::Allow));
+        assert_eq!(
+            base.effective_register_records_writing(),
+            Some(RegisterRecordsWriting::Modified)
+        );
+
+        // Base Deny + WriteModified, EDT overlay resets posting to default Allow via <extension>.
+        let mut base_denied = parse_document_xml(&designer(
+            BASE_UUID,
+            "<Posting>Deny</Posting><RegisterRecordsWritingOnPost>WriteModified</RegisterRecordsWritingOnPost>",
+        ))
+        .unwrap();
+        assert_eq!(base_denied.effective_register_records_writing(), None);
+        let edt_allow =
+            parse_document_xml(&edt_adopts("<extension><posting>Extended</posting></extension>"))
+                .unwrap();
+        base_denied.apply_extension_overlay(&edt_allow);
+        assert_eq!(base_denied.posting, Some(DocumentPosting::Allow));
+        assert_eq!(
+            base_denied.effective_register_records_writing(),
+            Some(RegisterRecordsWriting::Modified)
+        );
+
+        // Base Deny + WriteSelected, overlay sets WriteModified without Posting -> stays denied.
+        let mut base_denied_selected = parse_document_xml(&designer(
+            BASE_UUID,
+            "<Posting>Deny</Posting><RegisterRecordsWritingOnPost>WriteSelected</RegisterRecordsWritingOnPost>",
+        ))
+        .unwrap();
+        let ext_modified = parse_document_xml(&designer_adopts(
+            "<RegisterRecordsWritingOnPost>WriteModified</RegisterRecordsWritingOnPost>",
+        ))
+        .unwrap();
+        base_denied_selected.apply_extension_overlay(&ext_modified);
+        assert_eq!(base_denied_selected.posting, Some(DocumentPosting::Deny));
+        assert_eq!(
+            base_denied_selected.register_records_writing,
+            Some(RegisterRecordsWriting::Modified)
+        );
+        assert_eq!(base_denied_selected.effective_register_records_writing(), None);
     }
 }

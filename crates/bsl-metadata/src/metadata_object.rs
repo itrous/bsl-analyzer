@@ -597,8 +597,13 @@ pub struct MetadataObject {
     pub constant_type: Option<AttributeType>,
     #[serde(default)]
     pub register_records: Vec<(MdoType, Name)>,
-    /// How posting of a document writes its records; `None` for the other kinds, for a
-    /// document that cannot be posted, and when the metadata does not state it.
+    /// Declared `Проведение` of a document (`Allow` / `Deny`); `None` for other kinds or when
+    /// the layer does not state it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub posting: Option<crate::DocumentPosting>,
+    /// Declared `ЗаписьДвиженийПриПроведении` of a document; `None` for other kinds or when the
+    /// layer does not state it. Use [`Self::effective_register_records_writing`] to account for
+    /// `posting`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub register_records_writing: Option<crate::RegisterRecordsWriting>,
     /// `МаксКоличествоСубконто` of a chart of accounts; `None` for every other kind. The
@@ -1054,6 +1059,7 @@ impl MetadataObject {
             code_series: crate::enums::CodeSeries::default(),
             constant_type: None,
             register_records: Vec::new(),
+            posting: None,
             register_records_writing: None,
             max_ext_dimension_count: None,
             uuid: None,
@@ -1091,6 +1097,7 @@ impl MetadataObject {
             code_series: crate::enums::CodeSeries::default(),
             constant_type: None,
             register_records: Vec::new(),
+            posting: None,
             register_records_writing: None,
             max_ext_dimension_count: None,
             uuid: None,
@@ -1112,6 +1119,16 @@ impl MetadataObject {
 
     pub fn set_register_records(&mut self, records: Vec<(MdoType, Name)>) {
         self.register_records = records;
+    }
+
+    /// Effective register-record writing mode on posting: `None` when the object is not a
+    /// document, denies posting, or does not state the mode.
+    pub fn effective_register_records_writing(&self) -> Option<crate::RegisterRecordsWriting> {
+        if self.mdo_type != MdoType::Document || self.posting == Some(crate::DocumentPosting::Deny)
+        {
+            return None;
+        }
+        self.register_records_writing
     }
 
     pub fn set_max_ext_dimension_count(&mut self, count: Option<u32>) {
@@ -1201,6 +1218,9 @@ impl MetadataObject {
             }) {
                 self.register_records.push((*kind, name.clone()));
             }
+        }
+        if overlay.posting.is_some() {
+            self.posting = overlay.posting;
         }
         if overlay.register_records_writing.is_some() {
             self.register_records_writing = overlay.register_records_writing;

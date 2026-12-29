@@ -5,9 +5,9 @@
 An opt-in diagnostic of the posting technique: it finds a document that can be posted, has register
 records, and has the "Register records writing on posting" property set to "Write modified".
 
-In this mode the platform writes every changed record set itself. The `Write` flag and the order of
-writing in the posting handler no longer have any effect. With "Write selected" only the sets with
-`Write = True` are written.
+In this mode the platform automatically writes every changed record set on posting, so the `Write`
+flag has no effect on automatic writing by the platform. With "Write selected" the platform
+automatically writes only the sets with `Write = True` (explicit `Write()` calls are unaffected).
 
 The finding is placed at the start of the object module of the document. An adopted document is not
 reported in the module of an extension. When the dump does not state the property, its value is
@@ -18,8 +18,9 @@ The diagnostic is off by default.
 ## How to fix
 
 1. Set "Register records writing on posting" of the document to "Write selected".
-2. Set `RegisterRecords.<Register>.Write = True` for every record set that the posting handler
-   fills. Without it the records are not written.
+2. Set `RegisterRecords.<Register>.Write = True` for every record set that the platform should
+   write automatically on posting (when not written explicitly with `Write()`). Without it the
+   platform does not write the set automatically.
 
 ## Sources
 
