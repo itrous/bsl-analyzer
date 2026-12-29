@@ -266,11 +266,6 @@ impl<'db> InferenceContext<'db> {
             if !is_metadata_method_name(method) {
                 continue;
             }
-            if self.enclosing_stmt_of(call_id).is_some_and(|stmt| {
-                self.is_dead_stmt(stmt) || self.uncompiled_stmts.contains(&stmt)
-            }) {
-                continue;
-            }
             let receiver = ExprId::from_idx(receiver_idx);
             let Some(&receiver_ty) = self.expr_types.get(&receiver) else {
                 continue;
@@ -278,7 +273,7 @@ impl<'db> InferenceContext<'db> {
             if form_data_structure_has_ref(self.db, receiver_ty).is_some() {
                 has_form_data = true;
                 candidates.push((call_id, receiver, receiver_ty));
-            } else if self.read_through_local(receiver) {
+            } else if self.read_through_local_or_ternary(receiver) {
                 candidates.push((call_id, receiver, receiver_ty));
             }
         }
@@ -293,8 +288,20 @@ impl<'db> InferenceContext<'db> {
         {
             return Vec::new();
         }
+        let skipped_stmts: FxHashSet<StmtId> =
+            if self.dead_stmts.is_empty() && self.uncompiled_stmts.is_empty() {
+                FxHashSet::default()
+            } else {
+                self.dead_stmts.iter().chain(self.uncompiled_stmts.iter()).copied().collect()
+            };
         let mut calls = Vec::with_capacity(candidates.len());
         for (call, receiver, receiver_ty) in candidates {
+            if self.enclosing_stmt_of(call).is_some_and(|stmt| {
+                skipped_stmts.contains(&stmt)
+                    || self.body_stmt_scopes.get(&stmt).is_some_and(|scope| scope.dead_mode)
+            }) {
+                continue;
+            }
             if let Some(underlying_has_ref) =
                 self.form_data_structure_has_ref_on_every_path(receiver, receiver_ty)
             {
@@ -317,7 +324,7 @@ impl<'db> InferenceContext<'db> {
         {
             return None;
         }
-        if !self.read_through_local(receiver) {
+        if !self.read_through_local_or_ternary(receiver) {
             return form_data_structure_has_ref(self.db, receiver_ty);
         }
         let own_defs = self.executable_reaching_defs()?;
@@ -360,7 +367,7 @@ impl<'db> InferenceContext<'db> {
         if crate::field_enum::metadata_fields_open(self.db, obj_resolver, projected) {
             return false;
         }
-        if !self.read_through_local(base_id) {
+        if !self.read_through_local_or_ternary(base_id) {
             return true;
         }
         let Some(own_defs) = self.executable_reaching_defs() else {
@@ -388,7 +395,7 @@ impl<'db> InferenceContext<'db> {
     ) -> bool {
         if form_data_structure_has_ref(self.db, receiver_ty).is_none()
             || self.checked_receivers.contains_key(&base_id)
-            || !self.read_through_local(base_id)
+            || !self.read_through_local_or_ternary(base_id)
         {
             return true;
         }
@@ -413,24 +420,36 @@ impl<'db> InferenceContext<'db> {
             })
     }
 
-    /// Whether `expr` is a local written in this body, or a member, an index, a ternary or a
-    /// method call whose receiver chain starts at one.
+    /// Whether `expr` is a local written in this body, or a member, an index or a method call
+    /// whose receiver chain starts at one.
     pub(super) fn read_through_local(&self, expr: ExprId) -> bool {
+        self.read_through_local_inner(expr, false)
+    }
+
+    /// Like [`Self::read_through_local`], also descending into `Expr::Ternary` arms for
+    /// callers whose `PathWalk` expands ternaries with `weigh_possible_writes = true`.
+    fn read_through_local_or_ternary(&self, expr: ExprId) -> bool {
+        self.read_through_local_inner(expr, true)
+    }
+
+    fn read_through_local_inner(&self, expr: ExprId, include_ternary: bool) -> bool {
         match self.body.expr(expr) {
             Expr::Path(name) => self.body_writes_name(name),
             Expr::Field { base, .. } | Expr::Index { base, .. } => {
-                self.read_through_local(ExprId::from_idx(*base))
+                self.read_through_local_inner(ExprId::from_idx(*base), include_ternary)
             }
             Expr::MethodCall { receiver, .. } => {
-                self.read_through_local(ExprId::from_idx(*receiver))
+                self.read_through_local_inner(ExprId::from_idx(*receiver), include_ternary)
             }
             Expr::Call { callee, .. } => match self.body.expr_idx(*callee) {
-                Expr::Field { base, .. } => self.read_through_local(ExprId::from_idx(*base)),
+                Expr::Field { base, .. } => {
+                    self.read_through_local_inner(ExprId::from_idx(*base), include_ternary)
+                }
                 _ => false,
             },
-            Expr::Ternary { then_expr, else_expr, .. } => {
-                self.read_through_local(ExprId::from_idx(*then_expr))
-                    || self.read_through_local(ExprId::from_idx(*else_expr))
+            Expr::Ternary { then_expr, else_expr, .. } if include_ternary => {
+                self.read_through_local_inner(ExprId::from_idx(*then_expr), include_ternary)
+                    || self.read_through_local_inner(ExprId::from_idx(*else_expr), include_ternary)
             }
             _ => false,
         }

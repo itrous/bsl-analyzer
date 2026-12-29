@@ -431,6 +431,20 @@ mod tests {
             "ternary object local rebound by-ref must stay silent: {ds:?}"
         );
 
+        let direct_ternary_miss = "&НаСервере
+Процедура Тест(Флаг)
+    Левый = РеквизитФормыВЗначение(\"Объект\");
+    Правый = РеквизитФормыВЗначение(\"Второй\");
+    Х = ?(Флаг, Левый, Правый).Реквизт;
+КонецПроцедуры
+";
+        let ds = check_form_with_owner_xml(direct_ternary_miss, FORM_XML, OWNER_XML);
+        assert_eq!(
+            ds.iter().filter(|d| d.code == DiagnosticCode::UnresolvedField).count(),
+            1,
+            "direct ternary over closed object locals must keep UnresolvedField: {ds:?}"
+        );
+
         let open_in_try_except = "&НаСервере
 Функция ПолучательДляТеста(Флаг, Запасной)
     Если Флаг Тогда
