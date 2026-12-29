@@ -100,8 +100,8 @@ fn security_entries_match_platform_surface() {
             // platform does not. A method name colliding with a platform one is
             // expected and is the very reason this kind carries owners:
             // `ОткрытьФайл` is also spelled by nine serializers.
-            security::EntryKind::ModuleMethod { owners } => {
-                for owner in owners {
+            security::EntryKind::ModuleMethod { ru_owners, en_owners } => {
+                for owner in ru_owners.iter().chain(en_owners.iter()) {
                     if is_known_type(owner) {
                         wrong.push(format!(
                             "{}: owner {owner} is a platform type, not a library module",
