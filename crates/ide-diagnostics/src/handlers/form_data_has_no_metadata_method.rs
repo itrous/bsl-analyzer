@@ -110,6 +110,9 @@ mod tests {
             <Type><v8:Type>cfg:DataProcessorObject.Товары</v8:Type></Type>
             <MainAttribute>true</MainAttribute>
         </Attribute>
+        <Attribute name="Второй" id="2">
+            <Type><v8:Type>cfg:DataProcessorObject.Товары</v8:Type></Type>
+        </Attribute>
     </Attributes>
 </Form>"#;
 
@@ -118,6 +121,30 @@ mod tests {
             .into_iter()
             .filter(|d| d.code == DiagnosticCode::FormDataHasNoMetadataMethod)
             .collect()
+    }
+
+    /// Any attribute of an object type holds form data, the main one or not; its fields
+    /// stay those of the object.
+    #[test]
+    fn metadata_call_on_another_object_attribute_of_a_form_is_flagged() {
+        let source = "&НаСервере
+Процедура Тест()
+    Имя = Второй.Метаданные().Имя;
+    Значение = Второй.Реквизит;
+КонецПроцедуры
+";
+        let all = check_form_with_owner_xml(source, FORM_XML, OWNER_XML);
+        let codes: Vec<DiagnosticCode> = all
+            .iter()
+            .map(|d| d.code)
+            .filter(|code| {
+                matches!(
+                    code,
+                    DiagnosticCode::FormDataHasNoMetadataMethod | DiagnosticCode::UnresolvedField
+                )
+            })
+            .collect();
+        assert_eq!(codes, [DiagnosticCode::FormDataHasNoMetadataMethod], "{all:?}");
     }
 
     #[test]

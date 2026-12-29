@@ -407,6 +407,21 @@ pub(crate) fn parse_type_xml(type_node: roxmltree::Node<'_, '_>) -> Result<Attri
     }
 }
 
+/// Whether a type description names exactly one applied object, `CatalogObject.X`.
+/// The parsed [`AttributeType::Ref`] no longer tells it from a reference. Reads both
+/// formats: Designer prefixes the token with `cfg:`, EDT writes it bare.
+pub(crate) fn names_applied_object(type_node: roxmltree::Node<'_, '_>) -> bool {
+    let mut tokens = type_node
+        .children()
+        .filter(|n| n.is_element() && matches!(n.tag_name().name(), "Type" | "TypeSet" | "types"))
+        .filter_map(|n| n.text().map(|raw| canonical_type_name(n, raw)));
+    let (Some(token), None) = (tokens.next(), tokens.next()) else { return false };
+    let token = token.strip_prefix("cfg:").unwrap_or(&token);
+    let kind = token.split_once('.').map_or(token, |(kind, _)| kind);
+    kind.ends_with("Object")
+        && REF_TYPE_MAP.iter().any(|(known, _)| known.strip_prefix("cfg:") == Some(kind))
+}
+
 fn canonical_type_name(node: roxmltree::Node<'_, '_>, raw: &str) -> String {
     let raw = raw.trim();
     let Some((prefix, local)) = raw.split_once(':') else {
