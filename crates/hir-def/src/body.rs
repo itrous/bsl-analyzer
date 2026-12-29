@@ -909,6 +909,12 @@ pub enum BodyDiagnostic<R = TextRange> {
         range: R,
     },
 
+    /// A label no `Перейти` of the same body names.
+    LabelWithoutGoto {
+        name: String,
+        range: R,
+    },
+
     UsingModalWindows {
         method_name: String,
         replacement: String,
@@ -1172,6 +1178,9 @@ impl<R> BodyDiagnostic<R> {
                 BodyDiagnostic::UsingFindElementByString { range: f(range) }
             }
             BodyDiagnostic::UsingGoto { range } => BodyDiagnostic::UsingGoto { range: f(range) },
+            BodyDiagnostic::LabelWithoutGoto { name, range } => {
+                BodyDiagnostic::LabelWithoutGoto { name, range: f(range) }
+            }
             BodyDiagnostic::UsingModalWindows { method_name, replacement, range } => {
                 BodyDiagnostic::UsingModalWindows { method_name, replacement, range: f(range) }
             }
@@ -1494,6 +1503,7 @@ impl<R: Copy> BodyDiagnostic<R> {
             BodyDiagnostic::UsingExternalCodeTools { range } => *range,
             BodyDiagnostic::UsingFindElementByString { range } => *range,
             BodyDiagnostic::UsingGoto { range } => *range,
+            BodyDiagnostic::LabelWithoutGoto { range, .. } => *range,
             BodyDiagnostic::UsingModalWindows { range, .. } => *range,
             BodyDiagnostic::UsingSynchronousCalls { range, .. } => *range,
             BodyDiagnostic::UsingThisForm { range } => *range,
