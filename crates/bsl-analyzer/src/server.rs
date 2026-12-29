@@ -301,8 +301,6 @@ fn run_shared_initialized(
         client_supports_workspace_diagnostic_refresh(&raw_capabilities);
     state.supports_semantic_tokens_refresh =
         client_supports_semantic_tokens_refresh(&initialize_params.capabilities);
-    state.supports_work_done_progress =
-        client_supports_work_done_progress(&initialize_params.capabilities);
     state.init_empty_source_root();
     state.lsp_locale = initialize_params.locale.as_deref().map(parse_lsp_locale);
     state.workspace_root = workspace_root.clone();

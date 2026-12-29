@@ -72,6 +72,7 @@ pub(crate) fn load_beside_the_event_loop(
     if let Some(exclusions) = initial_exclusions.as_ref() {
         state.source_exclusions = Arc::new(exclusions.clone());
     }
+    state.pending_help_workspace_root = workspace_root.clone();
     begin_help_progress(state);
     let help_root =
         workspace_root.clone().or_else(|| std::env::current_dir().ok()).unwrap_or_default();
@@ -84,7 +85,34 @@ pub(crate) fn load_beside_the_event_loop(
 }
 
 fn workspace_open_paused(root: &Path) -> bool {
-    stdx::read_gate::is_paused_tree(root) || project_model::workspace_config_extends_paused(root)
+    stdx::read_gate::is_paused_fresh(root)
+        || stdx::read_gate::is_paused_tree(root)
+        || project_model::workspace_config_extends_paused(root)
+}
+
+/// Applies a project config saved before the workspace opens so documents opened
+/// before vs. after the save follow the same exclusion asymmetry as a live reload.
+pub(crate) fn refresh_pending_exclusions(state: &mut GlobalState, root: &Path, saved_path: &Path) {
+    let _refuse = stdx::read_gate::refuse_pause_on_this_thread();
+    if stdx::read_gate::is_paused_fresh(saved_path) || workspace_open_paused(root) {
+        return;
+    }
+    let loaded = ProjectConfig::load(root);
+    if stdx::read_gate::take_pause_refusal() {
+        return;
+    }
+    let Ok(config) = loaded else { return };
+    let new_exclusions = match config {
+        Some(cfg) => match cfg.source_exclusions(root) {
+            Ok(exclusions) => exclusions,
+            Err(_) => return,
+        },
+        None => ExcludedPaths::default(),
+    };
+    state.source_exclusions = Arc::new(new_exclusions);
+    crate::handlers::notification::forget_lifted_client_named(state);
+    state.evict_excluded_sources();
+    state.sync_detached_sources();
 }
 
 fn finish_open_workspace(
@@ -92,15 +120,26 @@ fn finish_open_workspace(
     root: PathBuf,
     initial_exclusions: ExcludedPaths,
 ) {
-    if let Err(e) = state.set_workspace_root(root) {
-        state.show_error_message(format!(
-            "bsl-analyzer: invalid project, analysis unavailable: {e}"
-        ));
-        // Keep the readiness gate closed: this workspace was rejected, so no
-        // loader completion can establish a valid analysis substrate.
-        state.update_diagnostics_config();
-        return;
+    match state.try_set_workspace_root_unless_paused(root.clone()) {
+        Ok(false) => {
+            tracing::info!(?root, "workspace open deferred while source pause is active");
+            state.pending_paused_workspace_open =
+                Some(PendingWorkspaceOpen { root, initial_exclusions });
+            return;
+        }
+        Ok(true) => {}
+        Err(e) => {
+            state.pending_help_workspace_root = None;
+            state.show_error_message(format!(
+                "bsl-analyzer: invalid project, analysis unavailable: {e}"
+            ));
+            // Keep the readiness gate closed: this workspace was rejected, so no
+            // loader completion can establish a valid analysis substrate.
+            state.update_diagnostics_config();
+            return;
+        }
     }
+    state.pending_help_workspace_root = None;
     crate::handlers::notification::forget_lifted_client_named(state);
     crate::handlers::notification::name_documents_excluded_at_startup(state, &initial_exclusions);
     // Evict both excluded files closed while the help was loading and open buffers
@@ -121,9 +160,11 @@ pub(crate) fn open_workspace(
         state.help_progress_active = false;
     }
     if state.shutdown_requested {
+        state.pending_help_workspace_root = None;
         return;
     }
     let Some(root) = workspace_root else {
+        state.pending_help_workspace_root = None;
         tracing::warn!("No workspace root provided by client");
         state.update_diagnostics_config();
         // Without a workspace root no VFS loader runs, so no `Finished` event
@@ -134,13 +175,6 @@ pub(crate) fn open_workspace(
         return;
     };
     let initial_exclusions = initial_exclusions.unwrap_or_default();
-    stdx::read_gate::register(&root);
-    if workspace_open_paused(&root) {
-        tracing::info!(?root, "workspace open deferred while source pause is active");
-        state.pending_paused_workspace_open =
-            Some(PendingWorkspaceOpen { root, initial_exclusions });
-        return;
-    }
     finish_open_workspace(state, root, initial_exclusions);
 }
 
@@ -148,6 +182,7 @@ pub(crate) fn open_workspace(
 pub(crate) fn flush_paused_workspace_open(state: &mut GlobalState) {
     if state.shutdown_requested {
         state.pending_paused_workspace_open = None;
+        state.pending_help_workspace_root = None;
         return;
     }
     let Some(pending) = state.pending_paused_workspace_open.as_ref() else {
@@ -424,5 +459,92 @@ mod tests {
                     && n.params["token"] == "bslAnalyzer/Platform help"
                     && n.params["value"]["kind"] == "end"
         )));
+    }
+
+    /// A document reopened (or opened) after `didSave` added an exclusion during the help
+    /// wait was opened under that exclusion, so it remains client-named after `open_workspace`.
+    #[test]
+    fn a_document_opened_after_did_save_exclusion_during_the_wait_is_named_by_the_client() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("copy")).unwrap();
+        let module = dir.path().join("copy").join("Module.bsl");
+        std::fs::write(&module, MODULE).unwrap();
+        let uri = Url::from_file_path(&module).unwrap();
+        let (mut state, _receiver) = waiting_session(&uri);
+        state.pending_help_workspace_root = Some(dir.path().to_path_buf());
+
+        let config_path = dir.path().join("bsl-analyzer.toml");
+        std::fs::write(&config_path, "[source]\nexclude = [\"copy\"]\n").unwrap();
+        crate::handlers::handle_did_save(
+            &mut state,
+            lsp_types::DidSaveTextDocumentParams {
+                text_document: TextDocumentIdentifier {
+                    uri: Url::from_file_path(&config_path).unwrap(),
+                },
+                text: None,
+            },
+        )
+        .unwrap();
+        crate::handlers::handle_did_close(
+            &mut state,
+            DidCloseTextDocumentParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+            },
+        )
+        .unwrap();
+        crate::handlers::handle_did_open(
+            &mut state,
+            DidOpenTextDocumentParams {
+                text_document: TextDocumentItem::new(uri.clone(), "bsl".into(), 2, MODULE.into()),
+            },
+        )
+        .unwrap();
+
+        open_workspace(
+            &mut state,
+            Some(dir.path().to_path_buf()),
+            Some(project_model::ExcludedPaths::default()),
+        );
+
+        assert!(state.client_named_excluded.contains(&uri));
+        let file_id = state.vfs_file_for_url(&uri).expect("reopened excluded doc stays in VFS");
+        assert!(state.vfs.read().exists(file_id));
+    }
+
+    /// Even when an existing `PauseGate` still caches a negative answer within its TTL
+    /// and the project uses `.bsl-analyzer.json` (no TOML), `open_workspace` checks the
+    /// signal freshly and defers without waiting out the pause.
+    #[test]
+    fn a_fresh_pause_with_a_stale_cached_gate_defers_open_without_waiting() {
+        use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+        let dir = stdx::test_temp::tempdir().unwrap();
+        std::fs::write(dir.path().join("Module.bsl"), MODULE).unwrap();
+        std::fs::write(dir.path().join(".bsl-analyzer.json"), "{}").unwrap();
+        let pause_file = stdx::read_gate::signal_path(dir.path());
+        std::fs::create_dir_all(pause_file.parent().unwrap()).unwrap();
+
+        let (sender, _receiver) = crossbeam_channel::unbounded();
+        let mut state = GlobalState::new(sender);
+        state.init_empty_source_root();
+
+        let gate = stdx::read_gate::register_gate(stdx::read_gate::PauseGate::with_ttl(
+            dir.path(),
+            Duration::from_secs(5),
+        ));
+        assert!(gate.deadline_fresh().is_none());
+        let end = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() + 10;
+        std::fs::write(&pause_file, end.to_string()).unwrap();
+
+        let started = Instant::now();
+        open_workspace(
+            &mut state,
+            Some(dir.path().to_path_buf()),
+            Some(project_model::ExcludedPaths::default()),
+        );
+        assert!(started.elapsed() < Duration::from_secs(2), "open_workspace waited out the pause");
+        assert!(state.pending_paused_workspace_open.is_some());
+        assert!(state.project.is_none());
+        assert!(!state.project_rejected);
     }
 }

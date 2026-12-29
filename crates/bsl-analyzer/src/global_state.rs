@@ -676,6 +676,9 @@ pub struct GlobalState {
     /// document not in this set is an unsaved overlay whose fallback must survive a
     /// missing/deleted disk file after close.
     pub(crate) open_disk_existing: std::collections::HashSet<vfs::FileId>,
+    /// Workspace root whose initial open is waiting on the background platform help
+    /// load (or on an active source pause after it finishes).
+    pub(crate) pending_help_workspace_root: Option<PathBuf>,
     /// Initial workspace open deferred because a source pause covered the root
     /// when the background platform help load finished.
     pub(crate) pending_paused_workspace_open: Option<crate::help_bootstrap::PendingWorkspaceOpen>,
@@ -911,6 +914,7 @@ impl GlobalState {
             open_file_uri_ids: HashMap::new(),
             pending_closed_rekeys: Vec::new(),
             open_disk_existing: std::collections::HashSet::new(),
+            pending_help_workspace_root: None,
             pending_paused_workspace_open: None,
             pending_paused_watch_only: Vec::new(),
             pending_paused_config_reload: false,

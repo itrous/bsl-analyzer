@@ -112,6 +112,7 @@ pub(crate) fn name_documents_excluded_at_startup(
         .into_iter()
         .filter(|uri| {
             is_handled_uri(uri)
+                && crate::lsp::file_id(state, uri).is_ok_and(|id| state.open_files.contains(&id))
                 && path_matches_source_exclusion(state, uri)
                 && uri.to_file_path().is_ok_and(|path| {
                     initial.is_excluded_resolved(&path)
@@ -1251,18 +1252,33 @@ pub fn handle_did_save(state: &mut GlobalState, params: DidSaveTextDocumentParam
     let mut config_reloaded = false;
     if let Ok(path) = uri.to_file_path() {
         if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            let pending_root = state
+                .workspace_root
+                .is_none()
+                .then(|| state.pending_help_workspace_root.clone())
+                .flatten();
             let config_input = project_model::is_project_input_file_name(name)
-                || state.is_config_extends_path(&path);
+                || state.is_config_extends_path(&path)
+                || pending_root.as_deref().is_some_and(|root| {
+                    let _refuse = stdx::read_gate::refuse_pause_on_this_thread();
+                    !stdx::read_gate::is_paused_fresh(root)
+                        && !project_model::workspace_config_extends_paused(root)
+                        && project_model::workspace_config_extends_paths(root).contains(&path)
+                });
             if config_input {
-                let paused = stdx::read_gate::is_paused(&path) || state.config_reload_paused();
-                if paused {
-                    // The main loop must not wait out a source pause; retry the reload once
-                    // the pause covering the project config ends.
-                    state.pending_paused_config_reload = true;
-                } else if state.reload_project_config() {
-                    config_reloaded = true;
-                    for uri in state.opened_document_uris() {
-                        schedule_diagnostics(state, &uri);
+                if let Some(root) = pending_root {
+                    crate::help_bootstrap::refresh_pending_exclusions(state, &root, &path);
+                } else {
+                    let paused = stdx::read_gate::is_paused(&path) || state.config_reload_paused();
+                    if paused {
+                        // The main loop must not wait out a source pause; retry the reload once
+                        // the pause covering the project config ends.
+                        state.pending_paused_config_reload = true;
+                    } else if state.reload_project_config() {
+                        config_reloaded = true;
+                        for uri in state.opened_document_uris() {
+                            schedule_diagnostics(state, &uri);
+                        }
                     }
                 }
             }
