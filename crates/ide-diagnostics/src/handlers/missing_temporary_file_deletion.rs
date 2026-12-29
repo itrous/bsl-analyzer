@@ -12,8 +12,6 @@ use crate::metadata::*;
 use crate::utils::regex_cache::cached_regex;
 use crate::{BodyContext, Diagnostic, DiagnosticCode};
 
-mod wrapper;
-
 pub const METADATA: DiagnosticMetadata = define_metadata! {
     diagnostic_type: DiagnosticType::Error,
     severity: DiagnosticSeverityLevel::Major,
@@ -124,7 +122,9 @@ fn check_body_resources(
         tracked: &tracked,
         known_vars: &known_vars,
         returned: &returned,
-        wrapped: wrapper::deleted_by_wrappers(ctx, &config.deletion_methods, &known_vars),
+        wrapped: ctx.temp_file_wrapper_deletions(&known_vars, &|path| {
+            config.deletion_methods.is_match(path)
+        }),
     };
     let Some(result) = analyze_open_resources::<_, String>(body, cfg, provider) else {
         return diagnostics;
@@ -208,7 +208,7 @@ struct TempFileProvider<'a> {
 }
 
 impl TempFileProvider<'_> {
-    fn deleted_vars(&self, body: &Body, expr_idx: ExprIdx) -> FxHashSet<String> {
+    fn direct_deleted_vars(&self, body: &Body, expr_idx: ExprIdx) -> FxHashSet<String> {
         let mut closed: FxHashSet<String> = FxHashSet::default();
         let (callee_path, args) = match body.expr_idx(expr_idx) {
             Expr::Call { callee, args } => (extract_call_path(body, *callee), args),
@@ -216,12 +216,20 @@ impl TempFileProvider<'_> {
             _ => return closed,
         };
         if !self.deletion_methods.is_match(&callee_path) {
-            return self.wrapped.get(&expr_idx).cloned().unwrap_or_default();
+            return closed;
         }
         for &arg in args.iter() {
             collect_referenced_vars(body, arg, self.known_vars, &mut closed);
         }
         closed
+    }
+
+    fn deleted_vars(&self, body: &Body, expr_idx: ExprIdx) -> FxHashSet<String> {
+        let direct = self.direct_deleted_vars(body, expr_idx);
+        if !direct.is_empty() {
+            return direct;
+        }
+        self.wrapped.get(&expr_idx).cloned().unwrap_or_default()
     }
 }
 
@@ -248,7 +256,7 @@ impl<'a> ResourceProvider<String> for TempFileProvider<'a> {
         let Stmt::Try { body: protected, .. } = body.stmt(try_stmt) else { return Vec::new() };
         let Some(&first) = protected.first() else { return Vec::new() };
         let Stmt::Expr(call) = body.stmt_idx(first) else { return Vec::new() };
-        self.deleted_vars(body, *call).into_iter().collect()
+        self.direct_deleted_vars(body, *call).into_iter().collect()
     }
 }
 
@@ -869,5 +877,167 @@ mod tests {
               message: Нужно добавить удаление временного файла после использования
               severity: Warning"#]]
         .assert_eq(&format_diags(code, &diagnostics));
+    }
+
+    /// Whether the rule reports the file that `Выгрузить` hands to `call`.
+    fn reported_wrapper(call: &str, own: &str, modules: &[(&str, &str)]) -> bool {
+        let code = format!(
+            "Процедура Выгрузить() Экспорт\nИмя = ПолучитьИмяВременногоФайла();\n{call};\nКонецПроцедуры\n{own}"
+        );
+        reported_wrapper_in(&code, modules)
+    }
+
+    fn reported_wrapper_in(code: &str, modules: &[(&str, &str)]) -> bool {
+        let mut fixture = test_fixture::CfeFixtureBuilder::new("");
+        for (name, text) in modules {
+            fixture.add_base_module(name, text);
+        }
+        crate::test_utils::check_with_cfe(code, fixture.build())
+            .iter()
+            .any(|diagnostic| diagnostic.code == DiagnosticCode::MissingTemporaryFileDeletion)
+    }
+
+    #[test]
+    fn a_project_procedure_that_deletes_its_parameter_is_cleanup() {
+        for body in [
+            "УдалитьФайлы(Путь);",
+            "Попытка\nУдалитьФайлы(Путь);\nИсключение\nСбой = Истина;\nКонецПопытки;",
+            "Если Путь <> \"\" Тогда\nУдалитьФайлы(Путь);\nКонецЕсли;",
+            "Если НЕ ЗначениеЗаполнено(Путь) Тогда\nВозврат;\nКонецЕсли;\nУдалитьФайлы(Путь);",
+            "ПереместитьФайл(Путь, \"архив\");",
+            "Размер = Путь;\nУдалитьФайлы(Путь);",
+        ] {
+            let own = format!("Процедура Убрать(Путь)\n{body}\nКонецПроцедуры\n");
+            assert!(!reported_wrapper("Убрать(Имя)", &own, &[]), "{own}");
+
+            let common = format!("Процедура Убрать(Путь) Экспорт\n{body}\nКонецПроцедуры\n");
+            assert!(!reported_wrapper("Файлы.Убрать(Имя)", "", &[("Файлы", &common)]), "{common}");
+        }
+    }
+
+    #[test]
+    fn a_chain_of_project_procedures_is_followed() {
+        let first = "Процедура Убрать(Путь) Экспорт\nУбрать(Путь);\nСлужебный.Стереть(0, Путь);\nКонецПроцедуры\n";
+        let last = "Процедура Стереть(Режим, Путь) Экспорт\nУдалитьФайлы(Путь);\nКонецПроцедуры\n";
+        let modules = [("Файлы", first), ("Служебный", last)];
+        assert!(!reported_wrapper("Файлы.Убрать(Имя)", "", &modules));
+    }
+
+    #[test]
+    fn a_function_that_returns_the_result_of_a_deletion_is_followed() {
+        let own = "Функция Убрать(Путь)\nВозврат Стереть(Путь);\nКонецФункции\nФункция Стереть(Путь)\nУдалитьФайлы(Путь);\nВозврат Истина;\nКонецФункции\n";
+        assert!(!reported_wrapper("Готово = Убрать(Имя)", own, &[]));
+    }
+
+    #[test]
+    fn a_project_procedure_that_does_not_delete_the_file_is_not_cleanup() {
+        for body in [
+            "Размер = Путь;",
+            "Убрать(Путь);",
+            "УдалитьФайлы(Другой);",
+            "УдалитьФайлы(Путь + \".bak\");",
+            "ПереместитьФайл(Другой, Путь);",
+            "УдалитьФайлы(Путь);\nЗапись = Новый ЗаписьТекста(Путь);",
+            "УдалитьФайлы(Путь);\nТекущий = ?(Другой <> \"\", Путь, \"резерв.txt\");\nЗапись = Новый ЗаписьТекста(Текущий);",
+            "Путь = \"другой\";\nУдалитьФайлы(Путь);",
+            "Для Путь = 1 По 2 Цикл\nКонецЦикла;\nУдалитьФайлы(Путь);",
+            "Возврат;\nУдалитьФайлы(Путь);",
+            "Если Другой <> \"\" Тогда\nЗаписать = Новый ЗаписьТекста(Путь);\nИначе\nУдалитьФайлы(Путь);\nКонецЕсли;",
+            "Попытка\nРазмер = Путь;\nИсключение\nУдалитьФайлы(Путь);\nКонецПопытки;",
+            "Попытка\nДанные = Новый ДвоичныеДанные(Путь);\nУдалитьФайлы(Путь);\nИсключение\nВозврат;\nКонецПопытки;",
+        ] {
+            let own = format!("Процедура Убрать(Путь, Другой = \"\")\n{body}\nКонецПроцедуры\n");
+            assert!(reported_wrapper("Убрать(Имя)", &own, &[]), "{own}");
+        }
+        assert!(reported_wrapper("Убрать(Имя)", "", &[]), "a procedure nobody declares");
+    }
+
+    #[test]
+    fn a_wrapper_with_byref_helper_before_deletion_is_not_cleanup() {
+        let own = "\
+Процедура Убрать(Путь)
+    Подменить(Путь);
+    УдалитьФайлы(Путь);
+КонецПроцедуры
+Процедура Подменить(Путь)
+    Путь = \"другой\";
+КонецПроцедуры
+";
+        assert!(reported_wrapper("Убрать(Имя)", own, &[]));
+    }
+
+    #[test]
+    fn a_wrapper_rejected_by_arity_is_not_cleanup() {
+        let own = "Процедура Убрать(Путь)\nУдалитьФайлы(Путь);\nКонецПроцедуры\n";
+        assert!(reported_wrapper("Убрать(Имя, 1, 2)", own, &[]));
+    }
+
+    #[test]
+    fn a_wrapper_call_as_first_try_statement_still_needs_handler_cleanup() {
+        let code_throwing_arg = "\
+Процедура Выгрузить() Экспорт
+    Имя = ПолучитьИмяВременногоФайла();
+    Попытка
+        Убрать(Имя, Число(\"не число\"));
+    Исключение
+        Сбой = Истина;
+    КонецПопытки;
+КонецПроцедуры
+Процедура Убрать(Путь, Режим)
+    УдалитьФайлы(Путь);
+КонецПроцедуры
+";
+        assert!(reported_wrapper_in(code_throwing_arg, &[]));
+
+        let code_work_before_delete = "\
+Процедура Выгрузить() Экспорт
+    Имя = ПолучитьИмяВременногоФайла();
+    Попытка
+        Убрать(Имя);
+    Исключение
+        Сбой = Истина;
+    КонецПопытки;
+КонецПроцедуры
+Процедура Убрать(Путь)
+    Запись = Новый ЗаписьТекста(Путь + \".log\");
+    Запись.Закрыть();
+    УдалитьФайлы(Путь);
+КонецПроцедуры
+";
+        assert!(reported_wrapper_in(code_work_before_delete, &[]));
+    }
+
+    #[test]
+    fn custom_qualified_move_method_in_config_accepts_non_first_arg() {
+        let code = "\
+Процедура Выгрузить()
+    Имя = ПолучитьИмяВременногоФайла();
+    Убрать(Имя);
+КонецПроцедуры
+Процедура Убрать(Путь)
+    МойМодуль.ПереместитьФайл(1, Путь);
+КонецПроцедуры
+";
+        let mut config = DiagnosticsConfig::default();
+        config.parameters.insert(
+            DiagnosticCode::MissingTemporaryFileDeletion,
+            serde_json::json!({
+                "searchDeleteFileMethod": "УдалитьФайлы|МойМодуль.ПереместитьФайл"
+            }),
+        );
+        let diagnostics = check_body_diagnostic_with_config(code, config, check_body);
+        assert!(diagnostics.is_empty(), "expected no diagnostics, got: {diagnostics:?}");
+    }
+
+    #[test]
+    fn a_wrapper_only_on_the_success_path_leaves_the_handler_path_open() {
+        let own = "Процедура Убрать(Путь)\nУдалитьФайлы(Путь);\nКонецПроцедуры\n";
+        let export = |handler: &str| {
+            format!(
+                "Процедура Выгрузить(Данные) Экспорт\nИмя = ПолучитьИмяВременногоФайла();\nПопытка\nДанные.Записать(Имя);\nУбрать(Имя);\nИсключение\n{handler}\nКонецПопытки;\nКонецПроцедуры\n{own}"
+            )
+        };
+        assert!(reported_wrapper_in(&export("Сбой = Истина;"), &[]));
+        assert!(!reported_wrapper_in(&export("Убрать(Имя);"), &[]));
     }
 }

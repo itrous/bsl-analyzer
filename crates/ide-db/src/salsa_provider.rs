@@ -668,6 +668,18 @@ impl AnalysisProvider for SalsaProvider<'_> {
         hir::resolve_static_strings(self.db, &flow, &self.infer_owner(file_id, owner), exprs)
     }
 
+    fn temp_file_wrapper_deletions(
+        &self,
+        file_id: FileId,
+        owner: DefWithBodyId,
+        body: &hir::Body,
+        known_vars: &rustc_hash::FxHashSet<String>,
+        is_deletion_call: &dyn Fn(&str) -> bool,
+    ) -> rustc_hash::FxHashMap<hir::ExprIdx, rustc_hash::FxHashSet<String>> {
+        let inference = self.infer_owner(file_id, owner);
+        hir::deleted_by_wrapper_calls(self.db, body, &inference, known_vars, is_deletion_call)
+    }
+
     fn executed_query_texts(&self, method_id: MethodId) -> Arc<[hir::ExecutedQueryText]> {
         hir::executed_query_texts(self.db, method_id).into()
     }

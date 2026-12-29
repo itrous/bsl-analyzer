@@ -283,6 +283,7 @@ pub use hir_ty::query_text_dataflow::{
     executed_query_texts, query_literal_flow_facts, ExecutedQueryText, QueryLiteralFlowFacts,
     SpanMatchKind, TrackedQuerySpan,
 };
+pub use hir_ty::temp_file_wrapper::deleted_by_wrapper_calls;
 pub use hir_ty::value_origin::{
     text_comparison_facts, value_origin_of, TextFact, Unproven, ValueOrigin,
 };
