@@ -100,6 +100,10 @@ const EXCLUSIONS_DOCUMENTED: &[(DiagnosticCode, &str)] = &[
         DiagnosticCode::MisplacedLoopControl,
         "structural keyword-context diagnostic (Прервать/Продолжить вне цикла); no platform identifier lookup",
     ),
+    (
+        DiagnosticCode::AwaitOutsideAsync,
+        "structural keyword-context diagnostic (Ждать без Асинх); no platform identifier lookup",
+    ),
     (DiagnosticCode::CodeBlockBeforeSub, "module layout diagnostic"),
     (DiagnosticCode::CodeOutOfRegion, "region placement diagnostic"),
     (DiagnosticCode::MagicNumber, "literal-value diagnostic"),
@@ -912,7 +916,7 @@ EndProcedure"#,
 #[test]
 fn bilingual_inventory_has_expected_size() {
     let all = all_codes();
-    assert_eq!(all.len(), 242, "update the bilingual inventory when DiagnosticCode changes");
+    assert_eq!(all.len(), 243, "update the bilingual inventory when DiagnosticCode changes");
 }
 
 #[test]

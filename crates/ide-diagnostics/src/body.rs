@@ -64,6 +64,7 @@ pub(crate) const BODY_DIAGNOSTICS: &[DiagnosticCode] = &[
     DiagnosticCode::DuplicateStringLiteral,
     DiagnosticCode::GlobalContextMethodConflict,
     DiagnosticCode::PlatformMemberNewerThanMinVersion,
+    DiagnosticCode::AwaitOutsideAsync,
 ];
 
 pub fn body_diagnostics(ctx: &BodyContext) -> Vec<Diagnostic<LocalRange>> {
@@ -120,6 +121,7 @@ pub fn body_diagnostics(ctx: &BodyContext) -> Vec<Diagnostic<LocalRange>> {
         handlers::duplicate_string_literal::check_body(ctx, &mut acc);
         handlers::global_context_method_conflict::check_body(ctx, &mut acc);
         handlers::platform_member_newer_than_min_version::check_body(ctx, &mut acc);
+        handlers::await_outside_async::check_body(ctx, &mut acc);
     }
     acc
 }
