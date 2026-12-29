@@ -1,17 +1,26 @@
+mod selection;
+
+pub use selection::effective_baseline_schemas;
+pub(crate) use selection::{
+    baseline_description, BaselineIndexingPublication, BaselineSemanticDetails,
+    ConfiguredBaselineStatus, ExternalBaselineState,
+};
+use selection::{
+    local_baseline_description, resolve_baseline_selection, resolve_schema, resolve_schema_vec,
+    resolve_workspace_support_status,
+};
+
 use bsl_search::{
-    fingerprint_documents, BaselineRef, CorpusId, Document, ExternalBaselineAdapter,
-    ExternalBaselineBackend, ExternalBaselineConfig, IndexedDocument, ResolvedView,
-    SnapshotCatalog, SnapshotContentStore, WorkspaceBaselineManifest,
+    baseline_ref_from_config, fingerprint_documents, BaselineRef, CorpusId, Document,
+    ExternalBaselineAdapter, ExternalBaselineBackend, ExternalBaselineConfig, IndexedDocument,
+    ResolvedView, SnapshotCatalog, SnapshotContentStore, WorkspaceBaselineManifest,
 };
 use project_model::{
-    current_git_branch, evaluate_workspace_baseline_support_now, parse_timestamp_utc,
-    resolve_postgres_url, resolve_workspace_branch_policy, PostgresAccessMode, ProjectConfig,
-    ResolvedWorkspaceBaselineSupport, SearchBaselineBackend, SearchBaselineConfig,
-    SearchBaselinePolicyConfig, SearchBaselineSupportState, SearchBaselineTargetConfig,
+    resolve_postgres_url, PostgresAccessMode, ProjectConfig, SearchBaselineBackend,
+    SearchBaselineConfig, SearchBaselinePolicyConfig, SearchBaselineTargetConfig,
     SearchPostgresConfig,
 };
 use std::collections::HashMap;
-use std::env;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -881,14 +890,16 @@ impl ExternalBaselineService {
                 limit,
                 reply,
             } => {
-                let _ = reply.send(source.delegate(|s| {
+                let result = source.delegate(|s| {
                     s.adapter.find_code_definitions_baseline(
                         &snapshot_id,
                         &symbol_name,
                         &path_segment,
                         limit,
                     )
-                }));
+                });
+                source.invalidate_pruned_snapshot_cache(&snapshot_id, &result);
+                let _ = reply.send(result);
             }
             BaselineRequestKind::SemanticSearch {
                 snapshot_id,
@@ -1613,6 +1624,28 @@ impl RefreshableExternalBaselineSource {
         })
     }
 
+    fn invalidate_pruned_snapshot_cache<T>(
+        &self,
+        snapshot_id: &str,
+        result: &Result<T, bsl_search::SearchError>,
+    ) {
+        if result.as_ref().err().is_some_and(|err| {
+            matches!(
+                err.reason_code(),
+                Some(
+                    "serving_pruned"
+                        | "serving_lexical_unavailable"
+                        | "serving_semantic_unavailable"
+                )
+            )
+        }) {
+            let mut cache = self.snapshot_cache.lock().expect("baseline snapshot cache poisoned");
+            if cache.as_ref().is_some_and(|(_, _, (_, snap))| snap.id.0 == snapshot_id) {
+                *cache = None;
+            }
+        }
+    }
+
     pub(crate) fn lexical_search(
         &self,
         snapshot_id: &str,
@@ -1620,7 +1653,10 @@ impl RefreshableExternalBaselineSource {
         collection: Option<&str>,
         limit: usize,
     ) -> Result<Vec<bsl_search::LexicalHit>, bsl_search::SearchError> {
-        self.delegate(|source| source.lexical_search(snapshot_id, query, collection, limit))
+        let result =
+            self.delegate(|source| source.lexical_search(snapshot_id, query, collection, limit));
+        self.invalidate_pruned_snapshot_cache(snapshot_id, &result);
+        result
     }
 
     pub(crate) fn semantic_search(
@@ -1632,7 +1668,7 @@ impl RefreshableExternalBaselineSource {
         collection: Option<&str>,
         limit: usize,
     ) -> Result<Vec<bsl_search::SemanticHit>, bsl_search::SearchError> {
-        self.delegate(|source| {
+        let result = self.delegate(|source| {
             source.semantic_search(
                 snapshot_id,
                 query_embedding,
@@ -1641,7 +1677,9 @@ impl RefreshableExternalBaselineSource {
                 collection,
                 limit,
             )
-        })
+        });
+        self.invalidate_pruned_snapshot_cache(snapshot_id, &result);
+        result
     }
 
     pub(crate) fn probe_status(&self) -> ExternalBaselineStatus {
@@ -1963,18 +2001,30 @@ impl ExternalBaselineSource {
                         (0, 0, None)
                     }
                 };
+                let state = if documents > 0
+                    && self.adapter.is_superseded_serving_pruned(&snapshot_id_str)?
+                {
+                    ExternalBaselineState::Error(format!(
+                        "serving_pruned: snapshot '{}' is no longer an active branch head and \
+                         its serving index was pruned; select a branch head or republish with \
+                         --keep-superseded-serving",
+                        snapshot.id.0,
+                    ))
+                } else {
+                    ExternalBaselineState::Ready {
+                        snapshot_id: snapshot.id.0,
+                        fingerprint: snapshot.fingerprint,
+                        documents,
+                        files,
+                    }
+                };
                 Ok(ExternalBaselineStatus {
                     backend,
                     schema,
                     selection,
                     resolved: Some(baseline_description(&resolved_baseline)),
                     semantic_details,
-                    state: ExternalBaselineState::Ready {
-                        snapshot_id: snapshot.id.0,
-                        fingerprint: snapshot.fingerprint,
-                        documents,
-                        files,
-                    },
+                    state,
                 })
             }
             None => Ok(ExternalBaselineStatus {
@@ -2070,205 +2120,6 @@ pub(crate) struct ExternalBaselineStatus {
     pub resolved: Option<String>,
     pub state: ExternalBaselineState,
     pub semantic_details: Option<BaselineSemanticDetails>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct BaselineSemanticDetails {
-    pub snapshot_id: String,
-    pub fingerprint: Option<String>,
-    pub publication: Option<bsl_search::BaselineSemanticPublication>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum BaselineIndexingPublication {
-    Ready,
-    UnverifiedIdentity,
-    UnverifiedCoverage,
-    Stale,
-    Unavailable,
-    SnapshotUnavailable,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ExternalBaselineState {
-    Ready { snapshot_id: String, fingerprint: Option<String>, documents: usize, files: usize },
-    Missing,
-    Error(String),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ConfiguredBaselineStatus {
-    pub backend: &'static str,
-    pub selection: String,
-    pub issue: Option<String>,
-    pub support: Option<ResolvedWorkspaceBaselineSupport>,
-}
-
-impl ConfiguredBaselineStatus {
-    pub fn search_is_expired(&self) -> bool {
-        self.support
-            .as_ref()
-            .is_some_and(|support| matches!(support.state, SearchBaselineSupportState::Expired))
-    }
-}
-
-pub(crate) fn baseline_description(baseline: &BaselineRef) -> String {
-    if let Some(snapshot_id) = &baseline.snapshot_id {
-        return format!("snapshot {}", snapshot_id.0);
-    }
-    if let (Some(branch), Some(commit)) = (&baseline.branch, &baseline.commit) {
-        return format!("branch {branch} @ {commit}");
-    }
-    if let Some(branch) = &baseline.branch {
-        return format!("branch {branch}");
-    }
-    if let Some(commit) = &baseline.commit {
-        return format!("commit {commit}");
-    }
-    format!("latest {}", baseline.corpus.as_str())
-}
-
-fn local_baseline_description(corpus: &CorpusId) -> String {
-    match corpus {
-        CorpusId::WorkspaceCode => "local workspace index".to_owned(),
-        CorpusId::Reference => "local reference index".to_owned(),
-        CorpusId::Custom(id) => format!("local {id} index"),
-    }
-}
-
-fn baseline_ref_from_config(
-    corpus: CorpusId,
-    selection_prefix: &str,
-    target: &SearchBaselineTargetConfig,
-) -> BaselineRef {
-    BaselineRef {
-        corpus,
-        snapshot_id: env::var(format!("{selection_prefix}_SNAPSHOT_ID"))
-            .ok()
-            .filter(|value| !value.trim().is_empty())
-            .or_else(|| target.snapshot_id.clone())
-            .map(bsl_search::SnapshotId::new),
-        branch: env::var(format!("{selection_prefix}_BRANCH"))
-            .ok()
-            .filter(|value| !value.trim().is_empty())
-            .or_else(|| target.branch.clone()),
-        commit: env::var(format!("{selection_prefix}_COMMIT"))
-            .ok()
-            .filter(|value| !value.trim().is_empty())
-            .or_else(|| target.commit.clone()),
-    }
-}
-
-fn resolve_baseline_selection(
-    corpus: &CorpusId,
-    project_root: Option<&Path>,
-    selection_prefix: &str,
-    target: &SearchBaselineTargetConfig,
-    explicit_baseline: &BaselineRef,
-) -> (Vec<BaselineRef>, String) {
-    if baseline_has_explicit_selection(explicit_baseline) {
-        return (vec![explicit_baseline.clone()], baseline_description(explicit_baseline));
-    }
-
-    if matches!(corpus, CorpusId::WorkspaceCode) && target.policy.is_configured() {
-        if let Some(policy_selection) =
-            resolve_workspace_policy_selection(project_root, &target.policy)
-        {
-            let baselines = policy_selection
-                .candidate_branches()
-                .into_iter()
-                .map(|branch| BaselineRef {
-                    corpus: corpus.clone(),
-                    snapshot_id: None,
-                    branch: Some(branch),
-                    commit: None,
-                })
-                .collect::<Vec<_>>();
-            return (baselines, policy_selection.selection_description());
-        }
-    }
-
-    let baseline = baseline_ref_from_config(corpus.clone(), selection_prefix, target);
-    (vec![baseline.clone()], baseline_description(&baseline))
-}
-
-fn baseline_has_explicit_selection(baseline: &BaselineRef) -> bool {
-    baseline.snapshot_id.is_some() || baseline.branch.is_some() || baseline.commit.is_some()
-}
-
-fn resolve_workspace_policy_selection(
-    project_root: Option<&Path>,
-    policy: &SearchBaselinePolicyConfig,
-) -> Option<project_model::ResolvedWorkspaceBranchPolicy> {
-    let workspace_branch = resolve_workspace_branch(project_root);
-    resolve_workspace_branch_policy(policy, workspace_branch.as_deref())
-}
-
-fn resolve_workspace_branch(project_root: Option<&Path>) -> Option<String> {
-    project_root
-        .and_then(current_git_branch)
-        .or_else(|| resolve_env_value(&["CI_COMMIT_BRANCH", "CI_COMMIT_REF_NAME"]))
-}
-
-fn resolve_workspace_support_status(
-    project_root: Option<&Path>,
-    policy: &SearchBaselinePolicyConfig,
-    source: &RefreshableExternalBaselineSource,
-) -> Option<ResolvedWorkspaceBaselineSupport> {
-    if !policy.is_configured() {
-        return None;
-    }
-
-    let workspace_branch = resolve_workspace_branch(project_root);
-    let (resolved_baseline, snapshot) = source.resolve_snapshot().ok().flatten()?;
-    let details = source.snapshot_details(&snapshot.id.0).ok().flatten()?;
-    let snapshot_created_at = parse_timestamp_utc(&details.snapshot.created_at);
-    let selected_branch =
-        resolved_baseline.branch.as_deref().or(details.snapshot.branch.as_deref());
-
-    evaluate_workspace_baseline_support_now(
-        policy,
-        workspace_branch.as_deref(),
-        selected_branch,
-        snapshot_created_at,
-    )
-}
-
-/// The schemas both corpora actually connect to: the environment override first,
-/// then the merged configuration.
-///
-/// Shared with the broker identity, which must change whenever a corpus would land
-/// in a different schema. The fallback chain is the one the bootstrap uses; a second
-/// copy for identity would drift from it.
-pub fn effective_baseline_schemas(
-    config: &project_model::SearchBaselineConfig,
-) -> (Option<String>, Option<String>) {
-    let workspace = resolve_schema(&["BSL_SEARCH_BASELINE_PG_SCHEMA"], &config.postgres);
-    let reference = resolve_schema(
-        &["BSL_SEARCH_REFERENCE_PG_SCHEMA", "BSL_SEARCH_BASELINE_PG_SCHEMA"],
-        &config.postgres,
-    );
-    (workspace, reference)
-}
-
-fn resolve_schema(schema_keys: &[&str], postgres: &SearchPostgresConfig) -> Option<String> {
-    resolve_env_value(schema_keys)
-        .filter(|v| !v.trim().is_empty())
-        .or_else(|| postgres.schema.clone())
-}
-
-fn resolve_schema_vec(schema_keys: &[String], postgres: &SearchPostgresConfig) -> Option<String> {
-    resolve_env_value_from_vec(schema_keys)
-        .filter(|v| !v.trim().is_empty())
-        .or_else(|| postgres.schema.clone())
-}
-
-fn resolve_env_value_from_vec(keys: &[String]) -> Option<String> {
-    keys.iter().find_map(|key| env::var(key.as_str()).ok().filter(|value| !value.trim().is_empty()))
-}
-
-fn resolve_env_value(keys: &[&str]) -> Option<String> {
-    keys.iter().find_map(|key| env::var(key).ok().filter(|value| !value.trim().is_empty()))
 }
 
 fn platform_reference_documents() -> Vec<Document> {

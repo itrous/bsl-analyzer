@@ -22,6 +22,7 @@ pub struct AnalysisContext<'a> {
 pub struct DiagnosticsContext<'a> {
     analysis: AnalysisContext<'a>,
     method_declaration_conflicts: OnceLock<Arc<hir::MethodDeclarationConflicts>>,
+    method_doc_structures: OnceLock<Arc<hir::ModuleDocStructures>>,
 }
 
 impl<'a> std::ops::Deref for DiagnosticsContext<'a> {
@@ -41,6 +42,7 @@ impl<'a> DiagnosticsContext<'a> {
         Self {
             analysis: AnalysisContext::new(config, file_id, provider),
             method_declaration_conflicts: OnceLock::new(),
+            method_doc_structures: OnceLock::new(),
         }
     }
 
@@ -77,6 +79,17 @@ impl<'a> DiagnosticsContext<'a> {
     pub fn method_declaration_conflicts(&self) -> &hir::MethodDeclarationConflicts {
         self.method_declaration_conflicts
             .get_or_init(|| self.analysis.provider.method_declaration_conflicts(self.file_id))
+    }
+
+    /// Spanned structural view of a method's leading BSLDoc comment, delegated to the
+    /// domain layer and memoised lazily per file when any BSLDoc structural check runs.
+    pub fn method_doc_structure(
+        &self,
+        method_id: hir::MethodId,
+    ) -> Option<&hir::MethodDocStructure> {
+        self.method_doc_structures
+            .get_or_init(|| self.analysis.provider.module_doc_structures(self.file_id))
+            .get(&method_id)
     }
 
     pub fn notify_candidates(&self) -> Arc<Vec<hir::NotifyCandidate>> {
@@ -163,6 +176,13 @@ impl<'a> AnalysisContext<'a> {
     /// this module's function, several name one of another module of the project.
     pub fn reference_names_a_value(&self, target: &hir::QualifiedName) -> bool {
         self.query(|p| p.reference_names_a_value(self.file_id, target))
+    }
+
+    pub fn resolve_doc_see_target(
+        &self,
+        target: &hir::QualifiedName,
+    ) -> hir::DocSeeTargetResolution {
+        self.query(|p| p.resolve_doc_see_target(self.file_id, target))
     }
 
     /// The first module variable of this file's module named `name`.

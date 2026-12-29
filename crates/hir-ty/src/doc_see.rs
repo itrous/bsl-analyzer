@@ -121,6 +121,76 @@ impl SeeTargets for WorkspaceTargets<'_> {
     }
 }
 
+/// Three-state resolution of a `См.` / `See` documentation reference target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DocSeeTargetResolution {
+    /// Confirmed to name an existing function or method parameter in the workspace.
+    Resolved,
+    /// Confirmed not to resolve in the known workspace.
+    Unresolved,
+    /// Target module or body is unread/incomplete, so neither presence nor absence is proven.
+    Incomplete,
+}
+
+/// Resolves whether a reference standing in `from` names a value in the project, preserving
+/// `Incomplete` when target declarations could not be read.
+pub fn resolve_reference_value<'db>(
+    db: &'db dyn HirDatabase,
+    from: ModuleId,
+    target: &QualifiedName,
+    effective: Option<EffectiveModuleId<'db>>,
+    weaving: Option<WeavingModuleId<'db>>,
+) -> DocSeeTargetResolution {
+    if target.is_empty()
+        || !target
+            .segments()
+            .iter()
+            .all(|segment| crate::lower::type_string::is_identifier_shaped(segment.as_str()))
+    {
+        return DocSeeTargetResolution::Unresolved;
+    }
+    if let [method] = target.segments() {
+        let has_function = |module| {
+            db.module_interface_ref(module)
+                .find_methods(method)
+                .into_iter()
+                .any(|symbol| symbol.is_function)
+        };
+        if has_function(from) {
+            return DocSeeTargetResolution::Resolved;
+        }
+        if let Some(eid) = effective {
+            if module_interface_effective(db, eid)
+                .find_methods(method)
+                .into_iter()
+                .any(|symbol| symbol.is_function)
+            {
+                return DocSeeTargetResolution::Resolved;
+            }
+        }
+        if let Some(wid) = weaving {
+            if has_function(ModuleId::new(wid.base_file(db))) {
+                return DocSeeTargetResolution::Resolved;
+            }
+        }
+        return DocSeeTargetResolution::Unresolved;
+    }
+    let resolver = Resolver::with_workspace_scope(from);
+    let (resolution, param) = match target.segments() {
+        [module, method] => {
+            (resolver.resolve_qualified_method_declarations(db, module, method), None)
+        }
+        [kind, object, method] if MdoType::from_plural(kind.as_str()).is_some() => {
+            (resolver.resolve_three_level_method_declarations(db, kind, object, method), None)
+        }
+        [module, method, param] => {
+            (resolver.resolve_qualified_method_declarations(db, module, method), Some(param))
+        }
+        _ => return DocSeeTargetResolution::Unresolved,
+    };
+    declarations_resolution(db, resolution, param)
+}
+
 /// Whether a reference standing in `from` names a value the project has: the result of a function
 /// in this module (`Функция`), a common module (`Модуль.Функция`) or an object's manager module
 /// (`Справочники.Валюты.Функция`), or a parameter of a common module's method
@@ -134,63 +204,17 @@ pub fn reference_names_a_value<'db>(
     effective: Option<EffectiveModuleId<'db>>,
     weaving: Option<WeavingModuleId<'db>>,
 ) -> bool {
-    if target.is_empty()
-        || !target
-            .segments()
-            .iter()
-            .all(|segment| crate::lower::type_string::is_identifier_shaped(segment.as_str()))
-    {
-        return false;
-    }
-    if let [method] = target.segments() {
-        let has_function = |module| {
-            db.module_interface_ref(module)
-                .find_methods(method)
-                .into_iter()
-                .any(|symbol| symbol.is_function)
-        };
-        // Own declarations stay visible inside `#Вставка` and weaving bodies alike; an
-        // extension's effective or weaving pairing adds the base module's functions.
-        if has_function(from) {
-            return true;
-        }
-        if let Some(eid) = effective {
-            if module_interface_effective(db, eid)
-                .find_methods(method)
-                .into_iter()
-                .any(|symbol| symbol.is_function)
-            {
-                return true;
-            }
-        }
-        if let Some(wid) = weaving {
-            if has_function(ModuleId::new(wid.base_file(db))) {
-                return true;
-            }
-        }
-        return false;
-    }
-    let resolver = Resolver::with_workspace_scope(from);
-    let (resolution, param) = match target.segments() {
-        [module, method] => {
-            (resolver.resolve_qualified_method_declarations(db, module, method), None)
-        }
-        [kind, object, method] if MdoType::from_plural(kind.as_str()).is_some() => {
-            (resolver.resolve_three_level_method_declarations(db, kind, object, method), None)
-        }
-        [module, method, param] => {
-            (resolver.resolve_qualified_method_declarations(db, module, method), Some(param))
-        }
-        _ => return false,
-    };
-    declarations_name_a_value(db, resolution, param)
+    !matches!(
+        resolve_reference_value(db, from, target, effective, weaving),
+        DocSeeTargetResolution::Unresolved
+    )
 }
 
-fn declarations_name_a_value(
+fn declarations_resolution(
     db: &dyn HirDatabase,
     resolution: Result<QualifiedMethodDeclarations, QualifiedMethodError>,
     param: Option<&Name>,
-) -> bool {
+) -> DocSeeTargetResolution {
     match resolution {
         Ok(found) => {
             let matched = found.bodies.into_iter().flatten().any(|method_id| {
@@ -199,9 +223,16 @@ fn declarations_name_a_value(
                     None => symbol.is_function,
                 })
             });
-            matched || found.incomplete_tail
+            if matched {
+                DocSeeTargetResolution::Resolved
+            } else if found.incomplete_tail {
+                DocSeeTargetResolution::Incomplete
+            } else {
+                DocSeeTargetResolution::Unresolved
+            }
         }
-        Err(error) => error == QualifiedMethodError::BodyUnread,
+        Err(QualifiedMethodError::BodyUnread) => DocSeeTargetResolution::Incomplete,
+        Err(_) => DocSeeTargetResolution::Unresolved,
     }
 }
 

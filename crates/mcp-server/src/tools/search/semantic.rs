@@ -23,6 +23,7 @@ use tracing::warn;
 /// Produce semantic (pgvector) code hits, separated from presentation. Hard policy/terminal
 /// failures are `Err`; a still-warming index is `Pending`; a semantic shortfall that
 /// `hybrid_code` can degrade past is `Unavailable`.
+#[cfg(test)]
 #[allow(
     clippy::too_many_arguments,
     reason = "semantic search has the lexical inputs plus its runtime status; a one-use context struct would only rename them"
@@ -36,6 +37,34 @@ pub(super) fn semantic_code_hits(
     external_baseline: Option<Arc<ExternalBaselineService>>,
     query: &str,
     limit: usize,
+) -> Result<CodeHits, SearchFailure> {
+    semantic_code_hits_with_snapshot(
+        engine,
+        cancel,
+        semantic_runtime,
+        workspace_search_mode,
+        configured_baseline,
+        external_baseline,
+        query,
+        limit,
+        None,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "semantic search has the lexical inputs plus its runtime status and optional pinned snapshot from the lexical half of hybrid search"
+)]
+pub(super) fn semantic_code_hits_with_snapshot(
+    engine: &crate::state::SharedSearchEngine,
+    cancel: &CancellationToken,
+    semantic_runtime: &Arc<Mutex<SemanticRuntimeStatus>>,
+    workspace_search_mode: WorkspaceSearchMode,
+    configured_baseline: Option<&ConfiguredBaselineStatus>,
+    external_baseline: Option<Arc<ExternalBaselineService>>,
+    query: &str,
+    limit: usize,
+    pinned_snapshot: Option<bsl_search::Snapshot>,
 ) -> Result<CodeHits, SearchFailure> {
     let Ok(_disk_read) = engine.disk_gate.try_read() else {
         if engine.disk_gate.recovery_required() {
@@ -211,7 +240,7 @@ pub(super) fn semantic_code_hits(
     // correct BaselineNotReady). `resolve_direct_semantic` uses the model_id/dim captured above.
     let resolved_baseline: Option<DirectResolve> = if let Some(ref source) = external_baseline {
         let resolve_start = std::time::Instant::now();
-        let r = resolve_direct_semantic(source, cancel, model_id.as_deref(), dim);
+        let r = resolve_direct_semantic(source, cancel, model_id.as_deref(), dim, pinned_snapshot);
         tracing::debug!(
             elapsed_ms = resolve_start.elapsed().as_millis() as u64,
             "search.code: resolve_direct_semantic"
@@ -328,18 +357,23 @@ fn resolve_direct_semantic(
     cancel: &CancellationToken,
     model_id: Option<&str>,
     dim: Option<usize>,
+    pinned_snapshot: Option<bsl_search::Snapshot>,
 ) -> DirectResolve {
-    let snapshot = match source.resolve_snapshot(cancel) {
-        Ok(Some((_, s))) => s,
-        Ok(None) => return DirectResolve::Unavailable,
-        Err(BaselineCall::Withdrawn) => return DirectResolve::Cancelled,
-        Err(BaselineCall::Failed(e)) => {
-            if e.is_terminal() {
-                warn!("direct semantic: terminal snapshot resolution error: {e}");
-                return DirectResolve::Terminal(e);
+    let snapshot = if let Some(snapshot) = pinned_snapshot {
+        snapshot
+    } else {
+        match source.resolve_snapshot(cancel) {
+            Ok(Some((_, s))) => s,
+            Ok(None) => return DirectResolve::Unavailable,
+            Err(BaselineCall::Withdrawn) => return DirectResolve::Cancelled,
+            Err(BaselineCall::Failed(e)) => {
+                if e.is_terminal() {
+                    warn!("direct semantic: terminal snapshot resolution error: {e}");
+                    return DirectResolve::Terminal(e);
+                }
+                warn!("direct semantic: snapshot resolution failed: {e}");
+                return DirectResolve::Unavailable;
             }
-            warn!("direct semantic: snapshot resolution failed: {e}");
-            return DirectResolve::Unavailable;
         }
     };
     let Some(model_id) = model_id else {
