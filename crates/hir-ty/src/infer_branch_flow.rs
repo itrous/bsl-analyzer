@@ -235,6 +235,203 @@ impl<'db> InferenceContext<'db> {
         });
         every_path_unprovable && wildcard_reaches
     }
+
+    /// Expands in-place index writes (`Об[k] = v`) on `var_name` back to the reaching
+    /// definitions that actually bound `var_name`, visiting each index-write statement at most
+    /// once via [`dataflow::reaching_defs::StatementReadIndex::before`] so mutually reaching
+    /// writes in loops and long blocks stay linear without replaying block prefixes.
+    pub(super) fn expand_in_place_index_writes(
+        &self,
+        defs: &Arc<dataflow::reaching_defs::ReachingDefsResult>,
+        var_name: &str,
+        initial: Vec<ReachingDef>,
+        walk: &PathWalk,
+    ) -> Option<Vec<ReachingDef>> {
+        let mut queue: std::collections::VecDeque<ReachingDef> = initial.into_iter().collect();
+        let mut visited_index_stmts: FxHashSet<StmtId> = FxHashSet::default();
+        let mut seen_real: FxHashSet<ReachingDef> = FxHashSet::default();
+        let mut real_defs: Vec<ReachingDef> = Vec::new();
+        while let Some(def) = queue.pop_front() {
+            if let Some(stmt) = def.stmt {
+                if let Stmt::Assign { target, .. } = self.body.stmt(stmt) {
+                    let target_id = ExprId::from_idx(*target);
+                    if !matches!(self.body.expr(target_id), Expr::Path(_))
+                        && assignment_target_base(&self.body, target_id).is_some()
+                    {
+                        if visited_index_stmts.insert(stmt) {
+                            let read_index = self.executable_stmt_reads.get_or_init(|| {
+                                dataflow::reaching_defs::StatementReadIndex::new(Arc::clone(defs))
+                            });
+                            let mut prev_raw = read_index.before(var_name, stmt)?;
+                            if !walk.require_known_on_every_path {
+                                prev_raw.retain(|d| {
+                                    !matches!(d.def_site, dataflow::reaching_defs::DefSite::Unknown)
+                                });
+                            }
+                            prev_raw.retain(|d| {
+                                !matches!(d.def_site, dataflow::reaching_defs::DefSite::MayWrite(_))
+                            });
+                            queue.extend(self.reaching_defs_of(prev_raw));
+                        }
+                        continue;
+                    }
+                }
+            }
+            if seen_real.insert(def) {
+                real_defs.push(def);
+            }
+        }
+        Some(real_defs)
+    }
+
+    pub(super) fn types_of_definitions(
+        &self,
+        sources: &[DefinitionSource],
+        walk: &mut PathWalk,
+    ) -> Option<Vec<TypeId>> {
+        let mut types = Vec::new();
+        for source in sources {
+            match *source {
+                DefinitionSource::Value(value) => {
+                    types.extend(self.types_on_every_path(value, walk)?);
+                }
+                DefinitionSource::LoopElement(collection) => {
+                    // An index write into the collection (`Список[0] = ...`) can replace its
+                    // element type, so do not look through index writes when typing elements.
+                    let prev_follow = walk.follow_in_place_writes;
+                    walk.follow_in_place_writes = false;
+                    let collection_types = self.types_on_every_path(collection, walk);
+                    walk.follow_in_place_writes = prev_follow;
+                    for collection_ty in collection_types? {
+                        // An untyped container (e.g. `Новый Массив`) yields `Any` as its platform
+                        // element type, which means the runtime element type is unknown on that
+                        // path rather than an explicitly annotated wildcard.
+                        let element = self
+                            .register_records_element_ty(collection, collection_ty)
+                            .or_else(|| {
+                                crate::iteration_lookup::resolve_iter_element_ty(
+                                    self.db,
+                                    collection_ty,
+                                )
+                            })
+                            .filter(|ty| {
+                                !self.is_unknown(*ty)
+                                    && !matches!(self.db.lookup_type(*ty), TypeKind::Any)
+                            })?;
+                        types.push(element);
+                    }
+                }
+                DefinitionSource::Binding(ty) => types.push(ty),
+                DefinitionSource::Opaque => return None,
+            }
+        }
+        let mut seen = FxHashSet::default();
+        types.retain(|ty| seen.insert(*ty));
+        Some(types)
+    }
+
+    pub(super) fn body_loop_vars_map(&self) -> &FxHashMap<NormName, Vec<StmtIdx>> {
+        self.body_loop_vars.get_or_init(|| {
+            let mut map: FxHashMap<NormName, Vec<StmtIdx>> = FxHashMap::default();
+            for (id, stmt) in self.body.stmts_iter() {
+                if let Stmt::For { var, .. } | Stmt::ForEach { var, .. } = stmt {
+                    let name = NormName::intern(self.body.binding_idx(*var).name.as_str());
+                    map.entry(name).or_default().push(id.to_idx());
+                }
+            }
+            map
+        })
+    }
+
+    pub(super) fn loop_stmt_of_binding(&self, binding: BindingId) -> Option<StmtId> {
+        let name = NormName::intern(self.body.binding(binding).name.as_str());
+        self.body_loop_vars_map().get(&name)?.iter().copied().find_map(|stmt_idx| {
+            let stmt_id = StmtId::from_idx(stmt_idx);
+            match self.body.stmt(stmt_id) {
+                Stmt::For { var, .. } | Stmt::ForEach { var, .. }
+                    if BindingId::from_idx(*var) == binding =>
+                {
+                    Some(stmt_id)
+                }
+                _ => None,
+            }
+        })
+    }
+
+    /// Where the definitions of `var_key` reaching `use_stmt` take their values, with loop
+    /// variables put back. `None` when no set can be vouched for.
+    ///
+    /// Reaching definitions name the loop that bound the variable, not the collection its
+    /// element comes from, so the element is put back from the loop itself. Inside the
+    /// innermost such loop the element and the writes made in that loop's body are what can
+    /// reach; outside every such loop, a loop of the name may have left its last element
+    /// behind, and nothing is vouched for.
+    pub(super) fn enclosing_loop_rebind(&self, var_key: &str, use_stmt: StmtIdx) -> LoopRebind {
+        let Some(loops) = self.body_loop_vars_map().get(&NormName::intern(var_key)) else {
+            return LoopRebind::NoLoop;
+        };
+
+        let covers = |outer: StmtIdx, inner: StmtIdx| {
+            crate::narrow::stmt_covers_stmt(&self.body, outer, inner)
+        };
+        // The loop's own statement owns its collection expression, which is read before
+        // the variable is rebound, so a read there is not inside the loop.
+        let enclosing: Vec<StmtIdx> = loops
+            .iter()
+            .copied()
+            .filter(|loop_stmt| *loop_stmt != use_stmt && covers(*loop_stmt, use_stmt))
+            .collect();
+        let Some(innermost) = enclosing
+            .iter()
+            .copied()
+            .find(|candidate| enclosing.iter().all(|other| covers(*other, *candidate)))
+        else {
+            return LoopRebind::Ambiguous;
+        };
+        if loops.iter().any(|other| *other != innermost && covers(innermost, *other)) {
+            return LoopRebind::Ambiguous;
+        }
+        LoopRebind::Inside(innermost)
+    }
+
+    pub(super) fn loop_aware_definitions(
+        &self,
+        var_key: &str,
+        use_stmt: StmtIdx,
+        reaching: Vec<ReachingDef>,
+    ) -> Option<Vec<DefinitionSource>> {
+        let innermost = match self.enclosing_loop_rebind(var_key, use_stmt) {
+            LoopRebind::NoLoop => {
+                return Some(reaching.iter().map(|def| self.definition_source(def)).collect());
+            }
+            LoopRebind::Ambiguous => return None,
+            LoopRebind::Inside(innermost) => innermost,
+        };
+        let covers = |outer: StmtIdx, inner: StmtIdx| {
+            crate::narrow::stmt_covers_stmt(&self.body, outer, inner)
+        };
+
+        let element = match self.body.stmt_idx(innermost) {
+            Stmt::ForEach { collection, .. } => {
+                DefinitionSource::LoopElement(ExprId::from_idx(*collection))
+            }
+            _ => DefinitionSource::Opaque,
+        };
+        let mut definitions = vec![element];
+        definitions.extend(
+            reaching
+                .iter()
+                // A possible write comes only from the executable solution, where the loop
+                // header rebinds the name outright: one reaching a read inside the loop was
+                // made in it.
+                .filter(|def| {
+                    def.possible_write
+                        || def.stmt.is_some_and(|stmt| covers(innermost, stmt.to_idx()))
+                })
+                .map(|def| self.definition_source(def)),
+        );
+        Some(definitions)
+    }
 }
 
 fn collect_final_writes(entries: &[BranchWriteEntry]) -> Vec<(NormName, BranchFinalWrite)> {
