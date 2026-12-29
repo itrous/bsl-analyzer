@@ -5,7 +5,7 @@
 
 use cfg::CfgEdgeType;
 use dataflow::{DataflowSolver, Direction, Lattice, Transfer, DEFAULT_MAX_ITERATIONS};
-use hir_def::body::events::for_each_expr_child;
+use hir_def::body::events::{for_each_expr_child, for_each_stmt_expr_root};
 use hir_def::body::Body;
 use hir_def::hir::{BinaryOp, Expr, ExprIdx, Stmt};
 use hir_def::{BindingId, DefWithBodyId, ExprId, IdConversion, MethodId, MethodIdInput, StmtId};
@@ -179,7 +179,8 @@ impl Search<'_, '_> {
                         .enumerate()
                         .any(|(idx, &arg)| idx != src_idx && expr_mentions_var(body, arg, &param))
                 });
-                if !mentions_move_destination {
+                let args_are_pure = args.iter().all(|&arg| is_pure_path_expr(body, arg));
+                if !mentions_move_destination && args_are_pure {
                     auxiliary_deletion_calls.insert(call_idx);
                 }
             }
@@ -315,7 +316,7 @@ fn has_conflicting_sibling_args(
         if is_var(body, other_arg, var_lower) {
             let other_by_val = argument_passing_in_binding_for_db(db, call_binding, other_pos)
                 == Some(bsl_platform::ParamPassing::ByVal);
-            if !target_by_val || !other_by_val {
+            if !target_by_val && !other_by_val {
                 return true;
             }
         }
@@ -464,16 +465,29 @@ impl WrapperTransfer {
             state.on_rebind();
             return;
         }
-        if self.auxiliary_deletion_calls.contains(&inner) {
-            return;
-        }
-        if expr_mentions_var(body, value, &self.param) {
+        if self.expr_mentions_var_outside_aux(body, value) {
             state.on_mention();
         }
     }
 
     fn expr_has_rebind(&self, body: &Body, expr: ExprIdx) -> bool {
         any_expr_in(body, expr, &mut |e| self.rebinding_calls.contains(&e))
+    }
+
+    fn expr_mentions_var_outside_aux(&self, body: &Body, root: ExprIdx) -> bool {
+        if self.auxiliary_deletion_calls.contains(&root) {
+            return false;
+        }
+        if is_var(body, root, &self.param) {
+            return true;
+        }
+        let mut found = false;
+        for_each_expr_child(body, root, &mut |child| {
+            if !found && self.expr_mentions_var_outside_aux(body, child) {
+                found = true;
+            }
+        });
+        found
     }
 }
 
@@ -544,7 +558,7 @@ impl Transfer<WrapperParamState> for WrapperTransfer {
             next.on_delete();
         } else if self.expr_has_rebind(body, value) {
             next.on_rebind();
-        } else if expr_mentions_var(body, value, &self.param) {
+        } else if self.expr_mentions_var_outside_aux(body, value) {
             next.on_mention_after_delete();
         }
         next
@@ -593,19 +607,13 @@ impl Transfer<WrapperParamState> for WrapperTransfer {
 /// (skipping branches of `?(...)` and the right-hand side of short-circuit `И`/`ИЛИ`).
 fn unconditional_calls(body: &Body) -> Vec<ExprIdx> {
     let mut out = Vec::new();
-    for (_, stmt) in body.stmts_iter() {
+    for (stmt_id, stmt) in body.stmts_iter() {
+        for_each_stmt_expr_root(body, stmt_id.to_idx(), &mut |root| {
+            collect_unconditional_calls_in_expr(body, root, &mut out);
+        });
         match stmt {
-            Stmt::Expr(e)
-            | Stmt::Return { value: Some(e) }
-            | Stmt::Raise { value: Some(e) }
-            | Stmt::Execute { expr: e }
-            | Stmt::While { condition: e, .. }
-            | Stmt::ForEach { collection: e, .. } => {
+            Stmt::While { condition: e, .. } | Stmt::ForEach { collection: e, .. } => {
                 collect_unconditional_calls_in_expr(body, *e, &mut out);
-            }
-            Stmt::Assign { target, value } => {
-                collect_unconditional_calls_in_expr(body, *target, &mut out);
-                collect_unconditional_calls_in_expr(body, *value, &mut out);
             }
             Stmt::For { from, to, .. } => {
                 collect_unconditional_calls_in_expr(body, *from, &mut out);
@@ -616,10 +624,6 @@ fn unconditional_calls(body: &Body) -> Vec<ExprIdx> {
                 for &(cond, _) in branches.elsif_branches.iter() {
                     collect_unconditional_calls_in_expr(body, cond, &mut out);
                 }
-            }
-            Stmt::AddHandler { event, handler } | Stmt::RemoveHandler { event, handler } => {
-                collect_unconditional_calls_in_expr(body, *event, &mut out);
-                collect_unconditional_calls_in_expr(body, *handler, &mut out);
             }
             _ => {}
         }
@@ -774,6 +778,15 @@ fn is_var(body: &Body, expr: ExprIdx, var_lower: &str) -> bool {
 
 fn is_simple_non_throwing_arg(body: &Body, expr: ExprIdx) -> bool {
     matches!(body.expr_idx(expr), Expr::Path(_) | Expr::Literal(_) | Expr::Missing)
+}
+
+fn is_pure_path_expr(body: &Body, expr: ExprIdx) -> bool {
+    !any_expr_in(body, expr, &mut |e| {
+        matches!(
+            body.expr_idx(e),
+            Expr::Call { .. } | Expr::MethodCall { .. } | Expr::New { .. } | Expr::Await { .. }
+        )
+    })
 }
 
 fn expr_mentions_var(body: &Body, expr: ExprIdx, var_lower: &str) -> bool {
