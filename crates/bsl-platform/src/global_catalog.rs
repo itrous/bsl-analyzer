@@ -438,7 +438,9 @@ impl PlatformGlobalCatalog {
                 )
             }
             RawPlatformGlobalKind::SystemEnum => {
-                environments.apply(raw.canonical_ru, raw.canonical_en, &mut context);
+                environments
+                    .apply(raw.canonical_ru, raw.canonical_en, &mut context)
+                    .expect("the curated overlays are part of the build and checked by its tests");
                 let details = platform
                     .get_type(raw.canonical_ru)
                     .or_else(|| platform.get_type(raw.canonical_en));

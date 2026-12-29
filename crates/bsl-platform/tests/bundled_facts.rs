@@ -461,7 +461,14 @@ fn every_system_enum_environment_correction_is_needed_and_served() {
                     .as_array()
                     .unwrap()
                     .iter()
-                    .find(|symbol| symbol["kind"] == "system_enum" && symbol["en"] == name)
+                    .find(|symbol| {
+                        symbol["kind"] == "system_enum"
+                            && ["en", "ru"].iter().any(|field| {
+                                symbol[*field].as_str().is_some_and(|candidate| {
+                                    stdx::case::eq_ignore_case(candidate, name)
+                                })
+                            })
+                    })
                     .unwrap_or_else(|| panic!("{name} is no system enumeration of {version}"));
                 assert_ne!(
                     symbol["environment_mask"].as_u64().unwrap() & bit != 0,

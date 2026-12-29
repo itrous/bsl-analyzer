@@ -209,7 +209,8 @@ impl PlatformSnapshot {
         let mut snapshot = decode(&data)?;
         crate::system_enum_environments::SystemEnumEnvironments::parse(overlays)
             .map_err(overlay_error)?
-            .apply_to_types(&mut snapshot.types);
+            .apply_to_types(&mut snapshot.types)
+            .map_err(overlay_error)?;
         snapshot.member_surface_attestations = member_surface_attestations
             .into_iter()
             .map(|attestation| MemberSurfaceAttestation {
