@@ -48,12 +48,9 @@ async fn worktree_outline_and_query_use_the_session_roots() {
     let reply = answer(&client, "query", validate(root_id)).await;
     assert_eq!(&reply["context"]["asserted_root_id"], root_id, "{reply}");
     let hidden = validate(&json!("extensions/provider-a"));
-    let error = client
-        .call_tool(
-            CallToolRequestParams::new("query").with_arguments(hidden.as_object().unwrap().clone()),
-        )
-        .await
-        .unwrap_err();
+    let request =
+        CallToolRequestParams::new("query").with_arguments(hidden.as_object().unwrap().clone());
+    let error = settled(&client, request).await.unwrap_err();
     let rmcp::ServiceError::McpError(data) = error else { panic!("{error}") };
     assert_eq!(data.code, rmcp::model::ErrorCode::INVALID_PARAMS);
     assert!(data.message.contains("extensions/provider-a"), "{data:?}");
