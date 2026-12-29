@@ -483,7 +483,7 @@ pub(crate) fn lower_stmt(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Option<Stm
         return None;
     };
     let stmt_id = ctx.alloc_stmt(stmt, range);
-    if node.kind() == SyntaxKind::RAISE_STMT && node.children().nth(1).is_some() {
+    if node.kind() == SyntaxKind::RAISE_STMT && active_children(node).nth(1).is_some() {
         ctx.opaque_raises.push(stmt_id);
     }
     Some(stmt_id)
@@ -1005,7 +1005,7 @@ fn lower_try_stmt(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Option<Stmt> {
 }
 
 fn lower_raise_stmt(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Option<Stmt> {
-    let value = node.children().next().map(|n| lower_expr_node(ctx, &n));
+    let value = active_children(node).next().map(|n| lower_expr_node(ctx, &n));
     Some(Stmt::Raise { value })
 }
 
