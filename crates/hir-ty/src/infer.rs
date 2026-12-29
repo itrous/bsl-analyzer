@@ -1508,7 +1508,6 @@ pub struct InferenceContext<'db> {
     checked_receivers: FxHashMap<ExprId, TypeId>,
 
     call_arg_bindings: Vec<CallArgBinding>,
-    search_by_literal_candidates: Vec<search_by_literal::SearchByLiteralCandidate>,
 
     /// Execution environments this body runs in (module base ∩ compilation
     /// directive). Empty = unknown → availability checks are skipped.
@@ -3139,7 +3138,6 @@ impl<'db> InferenceContext<'db> {
             calls_with_unread_target: rustc_hash::FxHashSet::default(),
             checked_receivers: FxHashMap::default(),
             call_arg_bindings: Vec::new(),
-            search_by_literal_candidates: Vec::new(),
             return_expr_ids: Vec::new(),
             user_call_targets: FxHashMap::default(),
             body_env,
@@ -4704,7 +4702,6 @@ impl<'db> InferenceContext<'db> {
     }
 
     pub fn finish(mut self) -> BodyInferenceResult {
-        self.finish_search_by_literal();
         let notify_receiver_resolutions = self.finish_notify_receiver_resolutions();
         let notify_receiver_indeterminate = self.finish_notify_receiver_indeterminate();
         let query_facts_incomplete = self.query_facts_deferred;
@@ -5173,8 +5170,27 @@ impl<'db> InferenceContext<'db> {
                 types.push(self.db.unknown());
                 continue;
             }
-            if !self.reaching_def_overlaps_scope(&definition, read_scope) {
-                continue;
+            if let Some(stmt) = definition.stmt {
+                let Some(scope) = self.body_stmt_scopes.get(&stmt).copied() else {
+                    continue;
+                };
+                if !scope.may_overlap(read_scope) {
+                    continue;
+                }
+            }
+            if let Some(binding) = definition.binding {
+                match self.body_binding_scope_stmts.get(&binding) {
+                    Some(stmt) => {
+                        let Some(scope) = self.body_stmt_scopes.get(stmt).copied() else {
+                            continue;
+                        };
+                        if !scope.may_overlap(read_scope) {
+                            continue;
+                        }
+                    }
+                    None if self.body.params().any(|param| param == binding) => {}
+                    None => continue,
+                }
             }
             types.push(definition.ty.unwrap_or_else(|| self.db.unknown()));
         }
@@ -9447,15 +9463,6 @@ impl<'db> InferenceContext<'db> {
                 self.infer_expr(*arg);
             }
 
-            self.record_search_by_literal_candidate(
-                call_expr,
-                callee,
-                base_id,
-                receiver_ty,
-                &method_name,
-                args,
-            );
-
             let workspace_receiver_ty =
                 crate::this_object::coerce_to_metadata_ref_id(self.db, receiver_ty)
                     .unwrap_or(receiver_ty);
@@ -9591,6 +9598,15 @@ impl<'db> InferenceContext<'db> {
                 }
                 crate::method_resolution::UserCallTarget::NotUserMethod => {}
             }
+
+            self.report_search_by_literal(
+                call_expr,
+                callee,
+                base_id,
+                receiver_ty,
+                &method_name,
+                args,
+            );
 
             let refine_ctx = crate::method_lookup::RefineCtx {
                 db: self.db,

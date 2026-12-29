@@ -4,21 +4,15 @@
 //! The spelling is syntax, but whether the receiver searches the database at all is its type's
 //! to say: a structure or a common module may have a method of the same name.
 
-use std::sync::Arc;
-
 use bsl_metadata::MdoType;
+use bsl_types::intern::TypeKernelDb;
 use bsl_types::kind::{TypeId, TypeKind};
-use dataflow::reaching_defs::{ExecutionChoices, ReachingDefsResult, StatementReadIndex};
 use hir_def::body::Body;
-use hir_def::hir::{Expr, Literal, Stmt};
+use hir_def::hir::{Expr, Literal};
 use hir_def::resolver::Resolver;
-use hir_def::{ExprId, IdConversion, Name, StmtId};
-use rustc_hash::FxHashSet;
+use hir_def::{ExprId, IdConversion, Name};
 
-use super::{
-    BareNameUse, CompileEnvScope, HirDatabase, ImplicitDatabaseReadKind, InferenceContext,
-    InferenceDiagnostic, ReachingDef, TextFlow,
-};
+use super::{HirDatabase, ImplicitDatabaseReadKind, InferenceContext, InferenceDiagnostic};
 use crate::method_lookup::is_platform_name;
 use crate::method_resolution::{resolve_user_call, UserCallTarget};
 use crate::object_resolver::DbObjectResolver;
@@ -30,36 +24,13 @@ const SEARCHES: [(&str, &str); 3] = [
     ("НайтиПоНомеру", "FindByNumber"),
 ];
 
-pub(super) struct SearchByLiteralCandidate {
-    call_expr: ExprId,
-    callee: ExprId,
-    receiver: ExprId,
-    receiver_ty: TypeId,
-    method: Name,
-}
-
-struct ReachingPlan {
-    excluded: FxHashSet<StmtId>,
-    reaching: Option<ReachingIndex>,
-    compiled: bool,
-}
-
-struct ReachingIndex {
-    defs: Arc<ReachingDefsResult>,
-    index: StatementReadIndex,
-}
-
-impl ReachingIndex {
-    fn new(defs: Arc<ReachingDefsResult>) -> Self {
-        let index = StatementReadIndex::new(Arc::clone(&defs));
-        Self { defs, index }
-    }
-}
-
 impl InferenceContext<'_> {
-    /// Collects literal-search calls for post-inference resolution so loop back-edges have their
-    /// RHS types populated and reaching definitions can be indexed once per body/compilation.
-    pub(super) fn record_search_by_literal_candidate(
+    /// The object may be missing from the configuration, or named by an expression, and then
+    /// the receiver has no type of its own: the collection it is taken from decides.
+    ///
+    /// Called after `resolve_user_call`, so a user method in `ManagerModule.bsl` has already
+    /// answered the call and an unread manager module is marked in `calls_with_unread_target`.
+    pub(super) fn report_search_by_literal(
         &mut self,
         call_expr: ExprId,
         callee: ExprId,
@@ -68,299 +39,50 @@ impl InferenceContext<'_> {
         method: &Name,
         args: &[ExprId],
     ) {
-        if !is_search_by_literal(&self.body, method, args) {
+        if self.calls_with_unread_target.contains(&callee)
+            || !is_search_by_literal(&self.body, method, args)
+        {
             return;
         }
-        self.search_by_literal_candidates.push(SearchByLiteralCandidate {
-            call_expr,
-            callee,
-            receiver,
-            receiver_ty,
-            method: method.clone(),
-        });
-    }
-
-    /// Evaluates every collected literal-search call once all expression types are inferred.
-    pub(super) fn finish_search_by_literal(&mut self) {
-        if self.search_by_literal_candidates.is_empty() {
-            return;
-        }
-        let candidates = std::mem::take(&mut self.search_by_literal_candidates);
-        let plans = self.build_search_reaching_plans();
-        for candidate in candidates {
-            let call_stmt = self.enclosing_stmt_of(candidate.call_expr);
-            let torn = self.body.is_torn_expression(candidate.call_expr);
-            let reported = plans.iter().any(|plan| {
-                if !plan.excluded.is_empty()
-                    && (torn || call_stmt.is_some_and(|stmt| plan.excluded.contains(&stmt)))
-                {
-                    return false;
-                }
-                self.candidate_is_search(&candidate, plan)
-            });
-            if reported {
-                self.push_inference_diagnostic(InferenceDiagnostic::SearchByLiteral {
-                    expr: candidate.call_expr,
-                    callee: candidate.callee,
-                    method: candidate.method,
-                });
-            }
-        }
-    }
-
-    fn build_search_reaching_plans(&mut self) -> Vec<ReachingPlan> {
-        let has_preproc =
-            self.body.stmts_iter().any(|(_, stmt)| matches!(stmt, Stmt::PreprocIf(_)));
-        if has_preproc {
-            let text_flow = TextFlow {
-                local_writes: self.local_writes(),
-                environments: self.text_environments(),
-                context_file: Some(self.context_file_id),
-                paired_base: self.paired_base(),
-                proceed_base: self.proceed_base,
-                torn_exports: self.torn_exports.clone().into_boxed_slice(),
-            };
-            let compilations =
-                text_flow.compilations(&self.body, self.owner, &self.implicit_locals);
-            if !compilations.is_empty() {
-                let mut fallback: Option<Option<Arc<ReachingDefsResult>>> = None;
-                return compilations
-                    .into_iter()
-                    .map(|compilation| {
-                        let solved = self.flow.compiled_reaching_defs(
-                            self.db,
-                            ExecutionChoices {
-                                branches: Some(compilation.choices),
-                                argument_may_write: &|_| true,
-                            },
-                        );
-                        if let Some(defs) = solved {
-                            ReachingPlan {
-                                excluded: compilation.excluded,
-                                reaching: Some(ReachingIndex::new(defs)),
-                                compiled: true,
-                            }
-                        } else {
-                            let defs = fallback
-                                .get_or_insert_with(|| self.executable_reaching_defs())
-                                .clone();
-                            ReachingPlan {
-                                excluded: compilation.excluded,
-                                reaching: defs.map(ReachingIndex::new),
-                                compiled: false,
-                            }
-                        }
-                    })
-                    .collect();
-            }
-        }
-        vec![ReachingPlan {
-            excluded: FxHashSet::default(),
-            reaching: self.executable_reaching_defs().map(ReachingIndex::new),
-            compiled: !has_preproc,
-        }]
-    }
-
-    fn candidate_is_search(
-        &mut self,
-        candidate: &SearchByLiteralCandidate,
-        plan: &ReachingPlan,
-    ) -> bool {
+        // shortcut: uses the sequential receiver type from `infer_expr`, inheriting
+        // `infer_if_stmt`'s text-order branch replay; upgrade when `infer` adopts CFG
+        // fixed-point typing.
         let resolver = self.get_resolver();
-        let obj_resolver = DbObjectResolver::new(self.db, self.context_file_id);
-        if !self.checked_receivers.contains_key(&candidate.receiver) {
-            match self.body.expr(candidate.receiver).clone() {
-                Expr::Field { base, field } => {
-                    let base_id = ExprId::from_idx(base);
-                    if let Some(base_types) = self.reaching_local_types(base_id, plan) {
-                        return base_types.into_iter().any(|base_ty| {
-                            self.field_on_base_is_search(
-                                &resolver,
-                                &obj_resolver,
-                                base_ty,
-                                &field,
-                                &candidate.method,
-                            )
-                        });
-                    }
-                    if self.is_unknown(candidate.receiver_ty) {
-                        return self.expr_types.get(&base_id).copied().is_some_and(|base_ty| {
-                            self.field_on_base_is_search(
-                                &resolver,
-                                &obj_resolver,
-                                base_ty,
-                                &field,
-                                &candidate.method,
-                            )
-                        });
-                    }
-                }
+        let is_manager = may_be_search_manager(self.db, &resolver, receiver_ty, method);
+        let taken_from_collection = !is_manager && self.is_unknown(receiver_ty) && {
+            let obj_resolver = DbObjectResolver::new(self.db, self.context_file_id);
+            match self.body.expr(receiver) {
+                Expr::Field { base, .. } => self
+                    .expr_types
+                    .get(&ExprId::from_idx(*base))
+                    .copied()
+                    .is_some_and(|base_ty| may_be_search_collection(self.db, base_ty, method)),
                 Expr::Index { base, index } => {
-                    let base_id = ExprId::from_idx(base);
-                    let literal_name = match self.body.expr(ExprId::from_idx(index)) {
+                    let literal_name = match self.body.expr(ExprId::from_idx(*index)) {
                         Expr::Literal(Literal::String(name)) => Some(Name::new(name)),
                         _ => None,
                     };
-                    if let Some(base_types) = self.reaching_local_types(base_id, plan) {
-                        return base_types.into_iter().any(|base_ty| {
-                            self.index_on_base_is_search(
-                                &resolver,
-                                &obj_resolver,
-                                base_ty,
-                                literal_name.as_ref(),
-                                &candidate.method,
-                            )
-                        });
-                    }
-                    if self.is_unknown(candidate.receiver_ty) {
-                        return self.expr_types.get(&base_id).copied().is_some_and(|base_ty| {
-                            self.index_on_base_is_search(
-                                &resolver,
-                                &obj_resolver,
-                                base_ty,
-                                literal_name.as_ref(),
-                                &candidate.method,
-                            )
-                        });
-                    }
+                    self.expr_types.get(&ExprId::from_idx(*base)).copied().is_some_and(|base_ty| {
+                        index_on_collection_is_search(
+                            self.db,
+                            &resolver,
+                            &obj_resolver,
+                            base_ty,
+                            literal_name.as_ref(),
+                            method,
+                        )
+                    })
                 }
-                _ => {}
+                _ => false,
             }
-        }
-        let candidates = self
-            .reaching_local_types(candidate.receiver, plan)
-            .unwrap_or_else(|| vec![candidate.receiver_ty]);
-        candidates
-            .into_iter()
-            .any(|ty| may_be_search_manager(self.db, &resolver, ty, &candidate.method))
-    }
-
-    fn field_on_base_is_search(
-        &self,
-        resolver: &Resolver,
-        obj_resolver: &DbObjectResolver<'_, dyn HirDatabase>,
-        base_ty: TypeId,
-        field: &Name,
-        method: &Name,
-    ) -> bool {
-        let base_ty =
-            crate::method_resolution::data_object_or_empty(self.db, base_ty).unwrap_or(base_ty);
-        match self.db.lookup_type(base_ty) {
-            TypeKind::Union(arms) => arms.iter().any(|arm| {
-                self.field_on_base_is_search(resolver, obj_resolver, *arm, field, method)
-            }),
-            TypeKind::ManagerCollection(mdo) => {
-                if let Some(info) = crate::manager_lookup::lookup_manager_field(
-                    self.db,
-                    obj_resolver,
-                    base_ty,
-                    field,
-                ) {
-                    may_be_search_manager(self.db, resolver, info.ty, method)
-                } else {
-                    mdo_supports_search(*mdo, method)
-                }
-            }
-            _ => crate::field_lookup::lookup_field(self.db, obj_resolver, base_ty, field)
-                .is_some_and(|info| may_be_search_manager(self.db, resolver, info.ty, method)),
-        }
-    }
-
-    fn index_on_base_is_search(
-        &self,
-        resolver: &Resolver,
-        obj_resolver: &DbObjectResolver<'_, dyn HirDatabase>,
-        base_ty: TypeId,
-        literal_name: Option<&Name>,
-        method: &Name,
-    ) -> bool {
-        match self.db.lookup_type(base_ty) {
-            TypeKind::Union(arms) => arms.iter().any(|arm| {
-                self.index_on_base_is_search(resolver, obj_resolver, *arm, literal_name, method)
-            }),
-            TypeKind::ManagerCollection(mdo) => {
-                if let Some(obj_name) = literal_name {
-                    if let Some(info) = crate::manager_lookup::lookup_manager_field(
-                        self.db,
-                        obj_resolver,
-                        base_ty,
-                        obj_name,
-                    ) {
-                        return may_be_search_manager(self.db, resolver, info.ty, method);
-                    }
-                }
-                mdo_supports_search(*mdo, method)
-            }
-            TypeKind::Array(facet) => facet
-                .element
-                .is_some_and(|elem| may_be_search_manager(self.db, resolver, elem, method)),
-            _ => false,
-        }
-    }
-
-    /// Reaching types for a body-owned local at `expr` (including condition/loop headers).
-    /// Returns `None` when `expr` is not a local or has no reaching-definitions state, so the
-    /// caller falls back to the sequentially inferred type.
-    fn reaching_local_types(&mut self, expr: ExprId, plan: &ReachingPlan) -> Option<Vec<TypeId>> {
-        if self.checked_receivers.contains_key(&expr) {
-            return None;
-        }
-        let Expr::Path(name) = self.body.expr(expr).clone() else {
-            return None;
         };
-        if !self.body_owns_bare_name_at(&name, expr, BareNameUse::ReadValue).assigned_in_body {
-            return None;
+        if is_manager || taken_from_collection {
+            self.push_inference_diagnostic(InferenceDiagnostic::SearchByLiteral {
+                expr: call_expr,
+                callee,
+                method: method.clone(),
+            });
         }
-        let reaching = plan.reaching.as_ref()?;
-        let stmt = self.enclosing_stmt_of(expr)?;
-        let raw_defs = crate::possible_writes::defs_reaching_read_with_index(
-            &self.body,
-            &reaching.defs,
-            name.as_str(),
-            expr,
-            stmt,
-            Some(&reaching.index),
-        )?;
-        let read_scope = (!plan.compiled).then(|| self.compile_scope_at_expr(expr));
-        Some(
-            self.reaching_defs_of(raw_defs)
-                .into_iter()
-                .filter(|def| {
-                    read_scope.is_none_or(|scope| self.reaching_def_overlaps_scope(def, scope))
-                })
-                .filter_map(|def| (!def.possible_write).then_some(def.ty).flatten())
-                .collect(),
-        )
-    }
-
-    pub(super) fn reaching_def_overlaps_scope(
-        &self,
-        definition: &ReachingDef,
-        read_scope: CompileEnvScope,
-    ) -> bool {
-        if let Some(stmt) = definition.stmt {
-            let Some(scope) = self.body_stmt_scopes.get(&stmt).copied() else {
-                return false;
-            };
-            if !scope.may_overlap(read_scope) {
-                return false;
-            }
-        }
-        if let Some(binding) = definition.binding {
-            match self.body_binding_scope_stmts.get(&binding) {
-                Some(stmt) => {
-                    let Some(scope) = self.body_stmt_scopes.get(stmt).copied() else {
-                        return false;
-                    };
-                    if !scope.may_overlap(read_scope) {
-                        return false;
-                    }
-                }
-                None if self.body.params().any(|param| param == binding) => {}
-                None => return false,
-            }
-        }
-        true
     }
 
     /// A manager's platform search inside a loop reads the database on every pass. A user method
@@ -400,37 +122,9 @@ fn is_search_by_literal(body: &Body, method: &Name, args: &[ExprId]) -> bool {
 }
 
 fn mdo_supports_search(mdo: MdoType, method: &Name) -> bool {
-    let Some(prefix) = mdo.manager_type_prefix() else {
-        return false;
-    };
-    if !bsl_platform::PlatformData::instance().all_methods().is_empty() {
-        return !bsl_platform::find_prefixed_methods(prefix, method.as_str()).is_empty();
-    }
-    if is_platform_name(method, "НайтиПоКоду", "FindByCode") {
-        return matches!(
-            mdo,
-            MdoType::Catalog
-                | MdoType::ChartOfAccounts
-                | MdoType::ChartOfCalculationTypes
-                | MdoType::ChartOfCharacteristicTypes
-                | MdoType::ExchangePlan
-        );
-    }
-    if is_platform_name(method, "НайтиПоНаименованию", "FindByDescription") {
-        return matches!(
-            mdo,
-            MdoType::Catalog
-                | MdoType::ChartOfAccounts
-                | MdoType::ChartOfCalculationTypes
-                | MdoType::ChartOfCharacteristicTypes
-                | MdoType::ExchangePlan
-                | MdoType::Task
-        );
-    }
-    if is_platform_name(method, "НайтиПоНомеру", "FindByNumber") {
-        return matches!(mdo, MdoType::Document | MdoType::BusinessProcess | MdoType::Task);
-    }
-    false
+    mdo.manager_type_prefix().is_some_and(|prefix| {
+        !bsl_platform::find_prefixed_methods(prefix, method.as_str()).is_empty()
+    })
 }
 
 /// Whether a value of type `ty` can be a metadata manager whose platform search `method` runs.
@@ -463,6 +157,40 @@ fn may_be_search_manager(
         TypeKind::Union(arms) => {
             arms.iter().any(|arm| may_be_search_manager(db, resolver, *arm, method))
         }
+        _ => false,
+    }
+}
+
+fn may_be_search_collection(db: &dyn TypeKernelDb, ty: TypeId, method: &Name) -> bool {
+    match db.lookup_type(ty) {
+        TypeKind::ManagerCollection(mdo) => mdo_supports_search(*mdo, method),
+        TypeKind::Union(arms) => arms.iter().any(|arm| may_be_search_collection(db, *arm, method)),
+        _ => false,
+    }
+}
+
+fn index_on_collection_is_search(
+    db: &dyn HirDatabase,
+    resolver: &Resolver,
+    obj_resolver: &DbObjectResolver<'_, dyn HirDatabase>,
+    base_ty: TypeId,
+    literal_name: Option<&Name>,
+    method: &Name,
+) -> bool {
+    match db.lookup_type(base_ty) {
+        TypeKind::ManagerCollection(mdo) => {
+            if let Some(obj_name) = literal_name {
+                if let Some(info) =
+                    crate::manager_lookup::lookup_manager_field(db, obj_resolver, base_ty, obj_name)
+                {
+                    return may_be_search_manager(db, resolver, info.ty, method);
+                }
+            }
+            mdo_supports_search(*mdo, method)
+        }
+        TypeKind::Union(arms) => arms.iter().any(|arm| {
+            index_on_collection_is_search(db, resolver, obj_resolver, *arm, literal_name, method)
+        }),
         _ => false,
     }
 }

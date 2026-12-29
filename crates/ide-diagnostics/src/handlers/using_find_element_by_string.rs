@@ -291,9 +291,9 @@ EndProcedure
     М = Справочники.Валюты;
     М.НайтиПоКоду("1");
     Если Условие Тогда
-        Н = Справочники.Валюты;
-    Иначе
         Н = Документы.Счет;
+    Иначе
+        Н = Справочники.Валюты;
     КонецЕсли;
     Н.НайтиПоКоду("2");
     ЭтотОбъект.НайтиПоКоду("3");
@@ -380,87 +380,35 @@ EndProcedure
     }
 
     #[test]
-    fn collection_union_and_reaching_assignments_decide_the_receiver() {
-        let union_collection = r#"Процедура Тест(Условие, Имя)
+    fn union_receivers_are_checked() {
+        let union_collection = r#"Функция ВыбратьКоллекцию(Условие)
     Если Условие Тогда
-        К = Справочники;
+        Возврат Справочники;
     Иначе
-        К = Документы;
+        Возврат Документы;
     КонецЕсли;
+КонецФункции
+
+Процедура Тест(Условие, Имя)
+    К = ВыбратьКоллекцию(Условие);
     К[Имя].НайтиПоКоду("1");
+    К.Валюты.НайтиПоКоду("2");
 КонецПроцедуры
 "#;
-        assert_eq!(found(union_collection), [r#"НайтиПоКоду("1")"#]);
+        assert_eq!(found(union_collection), [r#"НайтиПоКоду("1")"#, r#"НайтиПоКоду("2")"#]);
 
         const MODULE: &str = "CommonModules/Тестовый/Ext/Module.bsl";
-        let code = r#"Функция Тест(Флаг)
-    М = Справочники.Валюты;
-    Если Флаг Тогда
-        М = МойМодуль;
-        Возврат М.НайтиПоКоду("0");
+        let code = r#"Функция ВыбратьМенеджер(Условие)
+    Если Условие Тогда
+        Возврат Справочники.Валюты;
+    Иначе
+        Возврат Документы.Счет;
     КонецЕсли;
-    Возврат М.НайтиПоКоду("1");
 КонецФункции
 
-Функция ТестМертвойВетки(Флаг)
-    М = Новый Массив;
-    Если Флаг Тогда
-        М = Справочники.Валюты;
-        Возврат М.НайтиПоКоду("2");
-    КонецЕсли;
-    Возврат М.НайтиПоКоду("3");
-КонецФункции
-
-Функция ТестУсловия(Флаг)
-    М = МойМодуль;
-    Если Флаг Тогда
-        М = Справочники.Валюты;
-        Возврат 0;
-    КонецЕсли;
-    Если М.НайтиПоКоду("4") <> Неопределено Тогда
-        Возврат 1;
-    КонецЕсли;
-    Возврат 0;
-КонецФункции
-
-Функция ТестУсловияСМенеджером(Флаг)
-    М = Справочники.Валюты;
-    Если Флаг Тогда
-        М = МойМодуль;
-        Возврат 0;
-    КонецЕсли;
-    Если М.НайтиПоКоду("5") <> Неопределено Тогда
-        Возврат 1;
-    КонецЕсли;
-    Возврат 0;
-КонецФункции
-
-Функция ТестБазыПоля(Флаг)
-    К = Новый Структура("Валюты", МойМодуль);
-    Если Флаг Тогда
-        К = Справочники;
-        Возврат 0;
-    КонецЕсли;
-    Возврат К.Валюты.НайтиПоКоду("6");
-КонецФункции
-
-Функция ТестПрепроцессора()
-    М = Справочники.Валюты;
-#Если Сервер Тогда
-    М = МойМодуль;
-#КонецЕсли
-#Если Сервер Тогда
-    Возврат М.НайтиПоКоду("7");
-#КонецЕсли
-    Возврат 0;
-КонецФункции
-
-Процедура ТестОбратногоРебраЦикла()
-    М = МойМодуль;
-    Для Счетчик = 1 По 2 Цикл
-        М.НайтиПоКоду("8");
-        М = Справочники.Валюты;
-    КонецЦикла;
+Процедура Тест(Условие)
+    Н = ВыбратьМенеджер(Условие);
+    Н.НайтиПоКоду("1");
 КонецПроцедуры
 "#;
         let configuration = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -469,7 +417,7 @@ EndProcedure
         <Properties><Name>Тест</Name></Properties>
         <ChildObjects>
             <Catalog>Валюты</Catalog>
-            <CommonModule>МойМодуль</CommonModule>
+            <Document>Счет</Document>
             <CommonModule>Тестовый</CommonModule>
         </ChildObjects>
     </Configuration>
@@ -481,38 +429,31 @@ EndProcedure
         <ChildObjects/>
     </Catalog>
 </MetaDataObject>"#;
-        let common_module = |name: &str, id: u32| {
-            format!(
-                r#"<?xml version="1.0" encoding="UTF-8"?>
+        let document = r#"<?xml version="1.0" encoding="UTF-8"?>
 <MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
-    <CommonModule uuid="00000000-0000-0000-0000-00000000000{id}">
-        <Properties><Name>{name}</Name><Server>true</Server></Properties>
+    <Document uuid="00000000-0000-0000-0000-000000000003">
+        <Properties><Name>Счет</Name></Properties>
+        <ChildObjects/>
+    </Document>
+</MetaDataObject>"#;
+        let common_module = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+    <CommonModule uuid="00000000-0000-0000-0000-000000000004">
+        <Properties>
+            <Name>Тестовый</Name>
+            <Server>true</Server>
+            <ClientManagedApplication>true</ClientManagedApplication>
+        </Properties>
     </CommonModule>
-</MetaDataObject>"#
-            )
-        };
-        let other_xml = common_module("МойМодуль", 3);
-        let self_xml = common_module("Тестовый", 4);
+</MetaDataObject>"#;
         let files = [
             ("Configuration.xml", configuration),
             ("Catalogs/Валюты.xml", catalog),
-            ("CommonModules/МойМодуль.xml", other_xml.as_str()),
-            (
-                "CommonModules/МойМодуль/Ext/Module.bsl",
-                "Функция НайтиПоКоду(Код) Экспорт Возврат Неопределено; КонецФункции",
-            ),
-            ("CommonModules/Тестовый.xml", self_xml.as_str()),
+            ("Documents/Счет.xml", document),
+            ("CommonModules/Тестовый.xml", common_module),
             (MODULE, code),
         ];
-        assert_eq!(
-            texts(code, check_config_files(&files, MODULE)),
-            [
-                r#"НайтиПоКоду("1")"#,
-                r#"НайтиПоКоду("2")"#,
-                r#"НайтиПоКоду("5")"#,
-                r#"НайтиПоКоду("8")"#,
-            ]
-        );
+        assert_eq!(texts(code, check_config_files(&files, MODULE)), [r#"НайтиПоКоду("1")"#]);
     }
 
     #[test]
