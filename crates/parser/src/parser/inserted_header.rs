@@ -31,6 +31,67 @@ impl Parser<'_> {
             .binary_search(&pos)
             .is_ok()
     }
+
+    /// Skips closing/deleted inline directives (`#КонецВставки` while an inline
+    /// insert is open, torn `#Если` branch ends, closed `#Удаление..#КонецУдаления`),
+    /// and optionally `#Вставка` markers already chosen as inline code by
+    /// `inserted_header`. Returns `None` if an unclosed `#Удаление` reaches EOF.
+    fn skip_closing_inline_directives(&self, include_inserted_headers: bool) -> Option<usize> {
+        let mut open = self.open_inline_inserts;
+        let mut pending = Vec::new();
+        let mut n = 0;
+        loop {
+            if self.nth(n) != Some(T![PreIf]) {
+                if let Some(resume) = self.torn_if_skip(n, &mut pending) {
+                    n = resume;
+                    continue;
+                }
+            }
+            match self.nth(n) {
+                Some(T![PreInsert])
+                    if include_inserted_headers && self.is_inserted_header_at(self.pos + n) =>
+                {
+                    open += 1;
+                    n += 1;
+                }
+                Some(T![PreEndInsert]) if open > 0 => {
+                    open -= 1;
+                    n += 1;
+                }
+                Some(T![PreDelete]) => loop {
+                    n += 1;
+                    match self.nth(n) {
+                        Some(T![PreEndDelete]) => {
+                            n += 1;
+                            break;
+                        }
+                        Some(_) => {}
+                        None => return None,
+                    }
+                },
+                _ => return Some(n),
+            }
+        }
+    }
+
+    /// Whether closing/deleted inline directives (or an `#Вставка` already
+    /// classified as code by `inserted_header`) lead directly to a token
+    /// satisfying `continues`.
+    pub(crate) fn at_closing_inline_directives_before(
+        &self,
+        continues: impl Fn(Sig) -> bool,
+    ) -> bool {
+        self.skip_closing_inline_directives(true)
+            .is_some_and(|n| n > 0 && self.nth(n).is_some_and(continues))
+    }
+
+    /// Whether a complete (closed) run of closing/deleted inline directives
+    /// stands here (`#КонецВставки` while an inline insert is open, torn `#Если`
+    /// branch ends, closed `#Удаление..#КонецУдаления`). Returns `false` when
+    /// none stand here or when an unclosed `#Удаление` reaches EOF.
+    pub(crate) fn at_closed_closing_inline_directives(&self) -> bool {
+        self.skip_closing_inline_directives(false).is_some_and(|n| n > 0)
+    }
 }
 
 /// The scope (method or module code) being walked.
