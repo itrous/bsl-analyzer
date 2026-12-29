@@ -6848,6 +6848,10 @@ impl<'db> InferenceContext<'db> {
                 through_receiver(receiver, walk)
             }
             Expr::Call { callee, .. } if walk.inferred_leaves => {
+                let callee_id = ExprId::from_idx(*callee);
+                if walk.weigh_possible_writes && self.call_result_open(callee_id) {
+                    return None;
+                }
                 match self.body.expr_idx(*callee) {
                     Expr::Field { base, .. } => through_receiver(base, walk),
                     _ => Some(vec![self.expr_types.get(&expr).copied()?]),
@@ -6856,7 +6860,9 @@ impl<'db> InferenceContext<'db> {
             Expr::Literal(_) | Expr::New { .. } | Expr::Array(_) if walk.inferred_leaves => {
                 Some(vec![self.expr_types.get(&expr).copied()?])
             }
-            Expr::Ternary { then_expr, else_expr, .. } if walk.inferred_leaves => {
+            Expr::Ternary { then_expr, else_expr, .. }
+                if walk.inferred_leaves && walk.weigh_possible_writes =>
+            {
                 let mut out = self.types_on_every_path(ExprId::from_idx(*then_expr), walk)?;
                 out.extend(self.types_on_every_path(ExprId::from_idx(*else_expr), walk)?);
                 Some(out)

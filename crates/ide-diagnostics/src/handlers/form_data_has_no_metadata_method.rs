@@ -402,6 +402,63 @@ mod tests {
             "record manager has no Ref property: {}",
             d.message
         );
+
+        let dead_preproc = "&НаСервере
+Процедура Тест()
+    ЛокДанные = Объект;
+#Если Сервер И Не Сервер Тогда
+    Х = ЛокДанные.Метаданные();
+#КонецЕсли
+КонецПроцедуры
+";
+        assert!(run_in_form(dead_preproc).is_empty(), "dead preprocessor branch must stay silent");
+
+        let ternary_by_ref = "&НаСервере
+Процедура Подменить(Приемник)
+    Приемник = Новый Структура(\"Маркер\", 1);
+КонецПроцедуры
+
+&НаСервере
+Процедура Тест(Флаг)
+    ЛокДанные = ?(Флаг, РеквизитФормыВЗначение(\"Объект\"), РеквизитФормыВЗначение(\"Второй\"));
+    Подменить(ЛокДанные);
+    Х = ЛокДанные.Маркер;
+КонецПроцедуры
+";
+        let ds = check_form_with_owner_xml(ternary_by_ref, FORM_XML, OWNER_XML);
+        assert!(
+            !ds.iter().any(|d| d.code == DiagnosticCode::UnresolvedField),
+            "ternary object local rebound by-ref must stay silent: {ds:?}"
+        );
+
+        let open_in_try_except = "&НаСервере
+Функция ПолучательДляТеста(Флаг, Запасной)
+    Если Флаг Тогда
+        Возврат ДанныеЗаказа;
+    КонецЕсли;
+    Возврат Запасной;
+КонецФункции
+
+&НаСервере
+Процедура Тест(Пропустить)
+    ЛокПолучатель = ДанныеЗаказа;
+    Попытка
+        ЛокПолучатель = ПолучательДляТеста(Ложь, СсылкаЗаказа);
+        Частное = 1 / 0;
+    Исключение
+        Если Пропустить Тогда
+            ЛокПолучатель = СсылкаЗаказа;
+            Возврат;
+        КонецЕсли;
+        Имя = ЛокПолучатель.Метаданные().Имя;
+    КонецПопытки;
+КонецПроцедуры
+";
+        let ds = check_form_with_owner_xml(open_in_try_except, xml, OWNER_XML);
+        assert!(
+            !ds.iter().any(|d| d.code == DiagnosticCode::FormDataHasNoMetadataMethod),
+            "open function result reaching Except must not flag: {ds:?}"
+        );
     }
 
     #[test]

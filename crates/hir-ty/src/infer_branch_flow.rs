@@ -245,6 +245,9 @@ impl<'db> InferenceContext<'db> {
     /// Runs at the end of body inference so loop back-edges and branch guards are all settled.
     /// Bodies without any form-data structure expression skip reaching definitions entirely.
     pub(super) fn finish_form_data_metadata_calls(&mut self) -> Vec<FormDataMetadataCall> {
+        if self.owner_is_dead {
+            return Vec::new();
+        }
         let mut candidates = Vec::new();
         let mut has_form_data = false;
         for (call_id, expr) in self.body.exprs_iter() {
@@ -261,6 +264,11 @@ impl<'db> InferenceContext<'db> {
                 _ => continue,
             };
             if !is_metadata_method_name(method) {
+                continue;
+            }
+            if self.enclosing_stmt_of(call_id).is_some_and(|stmt| {
+                self.is_dead_stmt(stmt) || self.uncompiled_stmts.contains(&stmt)
+            }) {
                 continue;
             }
             let receiver = ExprId::from_idx(receiver_idx);
@@ -338,7 +346,7 @@ impl<'db> InferenceContext<'db> {
     }
 
     pub(super) fn closed_form_data_field_receiver(
-        &mut self,
+        &self,
         base_id: ExprId,
         base_ty: TypeId,
         obj_resolver: &dyn crate::object_resolver::MetadataResolution,
@@ -350,9 +358,6 @@ impl<'db> InferenceContext<'db> {
             return false;
         };
         if crate::field_enum::metadata_fields_open(self.db, obj_resolver, projected) {
-            return false;
-        }
-        if self.receiver_may_hold_open_result(base_id) {
             return false;
         }
         if !self.read_through_local(base_id) {
