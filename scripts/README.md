@@ -83,10 +83,14 @@ python3 -B -m unittest discover -s scripts/perf-nightly/tests
 `gate` — гейт скорости и памяти ночного релиза. Меряет на клоне ЕРП из `corpora.toml`
 (на коммите манифеста, без изменённых отслеживаемых файлов, иначе `source_mismatch`) с
 его закоммиченным конфигом, свежим `BSL_CACHE_DIR` на прогон и порядком вызовов и пауз
-прежнего протокола релиза. Измеряемый процесс не получает переменных `BSL_*` и
+протокола релиза. Измеряемый процесс не получает переменных `BSL_*` и
 `EMBEDDING_*` вызывающего: замер идёт без эмбеддера. Серия A — три пары база/кандидат с чередованием: время
 `graph_ready_s` от запуска до первого `graph ready`, CPU прогона к этому моменту
-`graph_ready_cpu_s`, затем `graph resolve` (`graph_resolve_s`) и свип `diagnostics
+`graph_ready_cpu_s`, затем `graph resolve` (`graph_resolve_s` и доп. `resolve`), у кандидата три быстрых вызова
+до первого `diagnostics file` (`metadata tree` с фильтром `Справочник` → `metadata_tree_s`,
+`metadata object` по подсистеме `СтандартныеПодсистемы` → `metadata_subsystem_s` и
+`graph neighbors` по `mdo/CommonModule/ОбщегоНазначения` с `edge_kinds=[subsystem_membership]` →
+`graph_neighbors_s`; база и калибровка `v0.4.2` их не выполняют) и свип `diagnostics
 workspace` на 5000 файлов (`diagnostics_workspace_s`); серия B — кандидат ×3 с
 `--enable-tool references` (после готовности графа — только три вызова `references`
 с паузами 5 / 10 с, без дублирования вызовов серии A и записи ответов). Δ — медиана кандидата к медиане базы минус 1, ν — шум из
@@ -97,7 +101,7 @@ workspace` на 5000 файлов (`diagnostics_workspace_s`); серия B — 
 | `graph_resolve_s`, `diagnostics_workspace_s` | ν нет — `no_noise`; ν > 5 % — `noisy`; Δ > 5 % — `block`, кроме случая размена: стена `graph_ready_s` того же сравнения сократилась не меньше, чем выросла метрика (`growth_traded`); иначе `growth_not_repaid` |
 | `graph_ready_cpu_s` | наблюдение: значение, Δ и ν видны в отчёте (`observation`), а вердикт, второй раунд и предложения рекорда от них не зависят; нехватка его данных названа в строке и неполноты не создаёт |
 | `graph_ready_s` | ν нет — `no_noise`; ν > 40 % — `noisy`; Δ ≤ max(5 %, ν) — не блок; выше при ν ≤ 5 % — `block`, при ν > 5 % — подтверждающий раунд из трёх пар и `block`, только если и его Δ′ > max(5 %, ν) |
-| `hwm_kb` кандидата (обе серии), references серии B | больше 7168 МиБ, 67,7 / 32,3 / 59,5 с — `block` |
+| `hwm_kb` кандидата (обе серии), references серии B, быстрые вызовы серии A (`metadata_tree_s`, `metadata_subsystem_s`, `graph_neighbors_s`) | больше 7168 МиБ, 67,7 / 32,3 / 59,5 с, 0,5 / 0,5 / 0,5 с — `block` |
 | ответы `graph resolve` каждой пары | записи различны при всех опрошенных источниках — `block` (`answers_differ`); у первого прогона кандидата два разных непустых доп. resolve не получены — `answers_control`; источник не опрошен (`not_ready`/`failed` или `index_building`) — ответ не сравнивается, `incomplete` (`answers_unconsulted`) |
 | `aggregates` свипа | вердикт не меняют; в отчёте и `summary.json` — «новые», «исчезнувшие» и «изменённые» коды (корректность диагностик судят тесты проекта и CHANGELOG, гейт — время и память) |
 | сбой или невалидный прогон | кандидата — `block`; базы или недобор прогонов — `incomplete` |

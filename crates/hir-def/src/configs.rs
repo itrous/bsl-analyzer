@@ -281,8 +281,8 @@ pub trait ConfigsDatabase: DefDatabase {
     /// per-MDO granularity and base + own-extension scoping as [`resolve_register`].
     fn resolve_register_by_name(&self, file_id: FileId, name: &str) -> Option<Arc<Register>>;
 
-    /// The variables the metadata object's effective object or manager module exports
-    /// to `file_id`.
+    /// The variables the metadata object's effective object, manager or record-set module
+    /// exports to `file_id`.
     fn effective_module_variables(
         &self,
         file_id: FileId,

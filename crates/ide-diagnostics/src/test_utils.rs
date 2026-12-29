@@ -823,6 +823,16 @@ impl ide_db::provider::AnalysisProvider for MetadataTestProvider {
             .text_comparison_facts(file_id, owner, body, globals, operands)
     }
 
+    fn static_string_values(
+        &self,
+        file_id: vfs::FileId,
+        owner: hir::DefWithBodyId,
+        body: &std::sync::Arc<hir::Body>,
+        exprs: &[hir::ExprId],
+    ) -> rustc_hash::FxHashMap<hir::ExprId, hir::StaticStringValue> {
+        ide_db::SalsaProvider::new(&self.db, None).static_string_values(file_id, owner, body, exprs)
+    }
+
     fn executed_query_texts(
         &self,
         method_id: hir::MethodId,

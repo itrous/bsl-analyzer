@@ -19,13 +19,25 @@ struct FormLookup<'a> {
 }
 
 pub(super) struct ResolvedForm {
+    /// The module of the lowest-ranked visible root: base exports and fallback method lookup.
     file_id: FileId,
+    /// The module the request is made from, when it is another module of the same form.
+    position_module: Option<FileId>,
+    /// The module whose `Form` dialog is active (`position_module` when it carries its own dialog,
+    /// otherwise `file_id`).
+    form_file_id: FileId,
     owner: Option<(MdoType, String)>,
     form_name: String,
     form: Arc<bsl_metadata::Form>,
 }
 
 impl ResolvedForm {
+    /// The modules a method of the form is looked up in. The one the request is made from comes
+    /// first: its private methods are visible there and nowhere else.
+    fn method_modules(&self) -> impl Iterator<Item = FileId> {
+        self.position_module.into_iter().chain([self.file_id])
+    }
+
     fn container_name(&self) -> String {
         match &self.owner {
             Some((_mdo_type, object)) => format!("{object}.{}", self.form_name),
@@ -90,8 +102,8 @@ fn resolve_form_lookup(
     let owner =
         lookup.owner.zip(object_name.as_ref()).map(|((mdo_type, _), object)| (mdo_type, object));
     let visible_ranks = visibility_file.and_then(|file| db.visible_config_root_ranks(file));
-    let form_file = module_index
-        .form_module_candidates(owner, &form_name)
+    let candidates = module_index.form_module_candidates(owner, &form_name);
+    let form_file = candidates
         .iter()
         .filter(|&&file| {
             visible_ranks.as_ref().is_none_or(|ranks| {
@@ -107,16 +119,32 @@ fn resolve_form_lookup(
                 .is_none()
                 .then(|| module_index.resolve_form_module(owner, &form_name))?
         })?;
+    let position_module =
+        visibility_file.filter(|file| *file != form_file && candidates.contains(file));
     let sema = Semantics::new(db);
-    let form = sema.form(form_file)?;
-    let path_key = file_path(db, form_file).and_then(|path| hir::parse_form_module_path(&path));
+    let (form_file_id, form) = position_module
+        .and_then(|file| {
+            sema.form(file)
+                .filter(|form| form.is_managed() || form.ordinary_dialog_known())
+                .map(|form| (file, form))
+        })
+        .or_else(|| sema.form(form_file).map(|form| (form_file, form)))?;
+    // A common form in an extension keeps its own dialog without inheriting from the base
+    // configuration, so when the active dialog comes from `position_module`, that module is
+    // the form's sole module for exports and method lookups alike.
+    let (file_id, position_module) = if lookup.owner.is_none() && form_file_id != form_file {
+        (form_file_id, None)
+    } else {
+        (form_file, position_module)
+    };
+    let path_key = file_path(db, file_id).and_then(|path| hir::parse_form_module_path(&path));
     let owner = path_key
         .as_ref()
         .and_then(|key| key.owner.clone())
         .or_else(|| lookup.owner.map(|(mdo_type, object)| (mdo_type, object.to_string())));
     let form_name =
         path_key.map(|key| key.form_name).unwrap_or_else(|| lookup.form_name.to_string());
-    Some(ResolvedForm { file_id: form_file, owner, form_name, form })
+    Some(ResolvedForm { file_id, position_module, form_file_id, owner, form_name, form })
 }
 
 /// `Форма` / `Form` as the marker segment of an owned form's qualified name.

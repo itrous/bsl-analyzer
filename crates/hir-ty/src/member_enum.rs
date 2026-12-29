@@ -10,7 +10,7 @@ use bsl_types::kind::{TypeId, TypeKind};
 use hir_def::Name;
 
 use crate::field_enum::{enumerate_fields_inner, push_unique, FieldInfo, FieldOrigin};
-use crate::method_resolution::object_kind_to_mdo;
+use crate::method_resolution::{object_kind_to_mdo, record_set_kind_to_mdo};
 use crate::object_resolver::{MetadataResolution, ObjectResolver};
 
 pub fn enumerate_fields(
@@ -59,19 +59,20 @@ pub(crate) fn module_variable_fields(
     resolver: &dyn ObjectResolver,
     receiver: TypeId,
 ) -> Vec<FieldInfo> {
-    let (module_type, mdo_type, name) = match db.lookup_type(receiver) {
-        TypeKind::MetadataRef(facet) => {
-            (ModuleType::ObjectModule, object_kind_to_mdo(facet.kind), facet.name.as_str())
-        }
-        TypeKind::MetadataObject(facet) => {
-            (ModuleType::ObjectModule, object_kind_to_mdo(facet.kind), facet.name.as_str())
-        }
+    let module_of = |kind| {
+        object_kind_to_mdo(kind).map(|mdo_type| (ModuleType::ObjectModule, mdo_type)).or_else(
+            || record_set_kind_to_mdo(kind).map(|mdo_type| (ModuleType::RecordSetModule, mdo_type)),
+        )
+    };
+    let (module, name) = match db.lookup_type(receiver) {
+        TypeKind::MetadataRef(facet) => (module_of(facet.kind), facet.name.as_str()),
+        TypeKind::MetadataObject(facet) => (module_of(facet.kind), facet.name.as_str()),
         TypeKind::ObjectManager(facet) => {
-            (ModuleType::ManagerModule, Some(facet.mdo), facet.name.as_str())
+            (Some((ModuleType::ManagerModule, facet.mdo)), facet.name.as_str())
         }
         _ => return Vec::new(),
     };
-    let Some(mdo_type) = mdo_type else { return Vec::new() };
+    let Some((module_type, mdo_type)) = module else { return Vec::new() };
     resolver
         .effective_module_variables(module_type, mdo_type, name)
         .into_iter()

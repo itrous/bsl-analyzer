@@ -46,6 +46,7 @@ mod query_text_dataflow_state;
 mod query_text_executed;
 pub mod query_unload_refinement;
 pub mod sdbl_bridge;
+pub mod static_string;
 pub mod structure_keys;
 pub mod structure_param_keys;
 pub mod subtype;
@@ -119,4 +120,5 @@ pub use platform_property_lookup::{lookup_platform_property, PlatformPropertyRes
 pub use platform_resolution::{
     resolve_method, PlatformMethodHandle, PlatformMethodOrigin, ResolvedPlatformMethod,
 };
+pub use static_string::{extract_language_entries, resolve_static_strings, StaticStringValue};
 pub use subtype::{is_assignable, is_coercible_to, is_ref_ty};

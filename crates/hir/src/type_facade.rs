@@ -1139,6 +1139,24 @@ mod tests {
     }
 
     #[test]
+    fn an_exported_variable_of_a_record_set_module_is_listed_and_found() {
+        let config_path = designer_fixture_path();
+        let module_path =
+            config_path.join("InformationRegisters/РегистрСведений1/Ext/RecordSetModule.bsl");
+        let (mut db, file_id) = db_at_with_configuration(module_path, config_path);
+        db.set_file_text(file_id, "Перем Флаг Экспорт;\nПерем Скрытая;");
+
+        let kind = MetadataKind::InformationRegisterRecordSet;
+        let record_set = t(&db, file_id, metadata_ref(&db, kind, "РегистрСведений1"));
+        let fields = record_set.fields();
+        for (name, expected) in [("Флаг", true), ("Скрытая", false)] {
+            let name = Name::new(name);
+            assert_eq!(fields.iter().any(|field| field.name == name), expected, "{name}");
+            assert_eq!(record_set.has_field(&name), expected, "{name}");
+        }
+    }
+
+    #[test]
     fn module_implicit_fields_record_set_module_yields_dimensions_and_resources() {
         let fixture = TempFixture::information_register_with_resource();
         let config_path = fixture.path();

@@ -779,7 +779,7 @@ def graph_busy(result) -> bool:
     return False
 
 
-def check_tool_result(result) -> str | None:
+def check_tool_result(result, *, check_error: bool = False) -> str | None:
     """None when the answer is a real result (invariant И9), else why not."""
     if not isinstance(result, dict):
         return "no result"
@@ -793,6 +793,12 @@ def check_tool_result(result) -> str | None:
     for doc in _documents(result):
         if doc.get("state") in BAD_STATES or doc.get("status") == "loading":
             return text or json.dumps(doc, ensure_ascii=False)
+        if check_error:
+            if doc.get("error"):
+                return f"in-band error: {doc['error']}"
+            inner = doc.get("result")
+            if isinstance(inner, dict) and inner.get("error"):
+                return f"in-band error: {inner['error']}"
     return None
 
 
