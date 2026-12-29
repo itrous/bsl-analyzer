@@ -648,8 +648,11 @@ fn parse_section_payload_after_keyword(line: &str, keyword_len: usize) -> Option
 
     if let Some(payload) = rest.strip_prefix('-') {
         let payload = payload.trim_start_matches('-').trim_start();
-        // No type name starts with a digit, so the dash is the minus of `Returns -1 if …`.
-        if payload.starts_with(|c: char| c.is_ascii_digit()) {
+        let number_candidate = payload.strip_prefix(['-', '+']).unwrap_or(payload);
+        // No type name starts with a digit, so the dash is the minus of `Returns -1 if …`
+        // (or a spaced dash before a signed number like `Returns - -1 …`). A trailing `:`
+        // still marks an introductory section header such as `Returns - 2 possible types:`.
+        if !payload.ends_with(':') && number_candidate.starts_with(|c: char| c.is_ascii_digit()) {
             return None;
         }
         return Some(returns_header_from_payload(payload));
@@ -1561,6 +1564,8 @@ mod tests {
             "Returns - 1 if A is less than B.",
             "Return value -1 means that A is less than B.",
             "Возвращаемое значение -1 означает, что А меньше Б.",
+            "Возвращаемое значение - -1 означает, что А меньше Б.",
+            "Returns - +1 if A is greater than B.",
         ] {
             let comments = [
                 purpose,
@@ -1588,6 +1593,7 @@ mod tests {
             ("Возвращаемое значение -Число - Код записи.", "Число - Код записи."),
             ("Returns --String", "String"),
             ("Возвращаемое значение - возможные варианты:", "возможные варианты:"),
+            ("Returns - 2 possible types:", "2 possible types:"),
         ] {
             assert_eq!(
                 returns_section_header(header),
@@ -1596,6 +1602,21 @@ mod tests {
             );
         }
         assert_eq!(returns_section_header("Returns -"), ReturnsHeader::NoPayload);
+
+        let docs = parse_method_docs(
+            &[
+                "Looks up a key.",
+                "Parameters:",
+                " Key - String - Search key.",
+                "Returns - 2 possible types:",
+                " String - Stored value.",
+                " Undefined - Key not found.",
+            ]
+            .map(str::to_owned),
+        )
+        .unwrap();
+        assert_eq!(docs.parameters.len(), 1);
+        assert_eq!(docs.returned_value.len(), 2);
     }
 
     #[test]
