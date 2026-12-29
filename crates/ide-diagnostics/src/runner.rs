@@ -93,6 +93,7 @@ const SDBL_HIR_DIAGNOSTICS: &[DiagnosticCode] = &[
     DiagnosticCode::QueryToMissingMetadata,
     DiagnosticCode::QueryParameterSourceWithoutInto,
     DiagnosticCode::QueryTotalsInValueTableInto,
+    DiagnosticCode::QueryParameterNotSet,
     DiagnosticCode::UnknownFieldInQuery,
     DiagnosticCode::UnionFieldCountMismatch,
     DiagnosticCode::UnknownPredefinedValueInQuery,
@@ -398,6 +399,11 @@ pub fn collect_sdbl_hir_diagnostics(ctx: &DiagnosticsContext) -> Vec<Diagnostic>
         "QueryTotalsInValueTableInto",
         ctx,
         handlers::query_totals_in_value_table_into::check,
+    ));
+    diagnostics.extend(run_diagnostic(
+        "QueryParameterNotSet",
+        ctx,
+        handlers::query_parameter_not_set::check,
     ));
 
     diagnostics.extend(collect_sdbl_hir_single_pass(ctx));

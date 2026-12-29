@@ -157,6 +157,7 @@ pub mod query_complex_subquery_in_virtual_table_parameters;
 pub mod query_condition_without_index;
 pub mod query_nested_fields_by_dot;
 pub mod query_order_by_document_date;
+pub mod query_parameter_not_set;
 pub mod query_parameter_source_forbidden_clause;
 pub mod query_parameter_source_without_into;
 pub mod query_parse_error;
@@ -523,6 +524,7 @@ pub fn get_metadata(code: DiagnosticCode) -> Option<&'static DiagnosticMetadata>
         DiagnosticCode::QueryTotalsInValueTableInto => {
             Some(&query_totals_in_value_table_into::METADATA)
         }
+        DiagnosticCode::QueryParameterNotSet => Some(&query_parameter_not_set::METADATA),
         DiagnosticCode::AmbiguousFieldInQuery => Some(&ambiguous_field_in_query::METADATA),
         DiagnosticCode::DuplicateAliasInQuery => Some(&duplicate_alias_in_query::METADATA),
         DiagnosticCode::UnavailableAliasInQuery => Some(&unavailable_alias_in_query::METADATA),

@@ -235,6 +235,7 @@ pub enum DiagnosticCode {
     QueryToMissingMetadata,
     QueryParameterSourceWithoutInto,
     QueryTotalsInValueTableInto,
+    QueryParameterNotSet,
     UnknownFieldInQuery,
     UnionFieldCountMismatch,
     UnknownPredefinedValueInQuery,
