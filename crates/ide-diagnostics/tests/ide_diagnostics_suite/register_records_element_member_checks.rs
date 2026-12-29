@@ -94,6 +94,25 @@ fn reassigned_loop_variable_over_movements_still_reports_missing_method() {
     );
 }
 
+#[test]
+fn alternate_record_set_branch_resolves_record_set_module_export() {
+    let found = method_misses(
+        OBJECT_MODULE,
+        "Процедура Тест(Исходный)
+    Набор = Исходный;
+    Для Каждого Набор Из Движения Цикл
+        Если Набор = Движения.Регистр2 Тогда
+            Набор = РегистрыНакопления.Регистр2.СоздатьНаборЗаписей();
+        Иначе
+            Набор.Пересчитать();
+        КонецЕсли;
+    КонецЦикла;
+КонецПроцедуры
+",
+    );
+    assert!(found.is_empty(), "{found:?}");
+}
+
 /// The members every record set has, a method only one register's record set module
 /// exports (an arm owns it, so the call may well succeed), a document that writes to no
 /// register and a collection whose document is unknown all stay silent.

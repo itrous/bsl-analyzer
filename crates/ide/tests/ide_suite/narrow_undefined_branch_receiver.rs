@@ -835,3 +835,79 @@ fn loop_over_untyped_or_typed_array_without_reassignments_stays_silent() {
     let (db, file_id) = setup(code);
     assert_eq!(unresolved(&db, file_id), vec![]);
 }
+
+#[test]
+fn loop_variable_uses_eval_point_and_executable_paths() {
+    if !has_platform_data() {
+        return;
+    }
+    // `ИначеЕсли` condition reads only the loop binding, not the sibling `Тогда` write.
+    assert!(
+        unresolved_names(
+            r#"
+//- /test.bsl
+// Возвращаемое значение:
+//  Массив из СправочникСсылка.Справочник1 - ссылки.
+Функция Ссылки()
+    Результат = Новый Массив;
+    Результат.Добавить(Справочники.Справочник1.ПустаяСсылка());
+    Возврат Результат;
+КонецФункции
+
+Процедура Тест(Флаг) Экспорт
+    Для Каждого Счет Из Ссылки() Цикл
+        Если Флаг Тогда
+            Счет = Справочники.Справочник1.СоздатьЭлемент();
+        ИначеЕсли Счет.ПолучитьОбъект() <> Неопределено Тогда
+            Продолжить;
+        КонецЕсли;
+    КонецЦикла;
+КонецПроцедуры
+"#,
+        )
+        .is_empty(),
+        "loop binding reaching elsif condition must resolve ПолучитьОбъект",
+    );
+
+    // After `Продолжить` on the sibling branch, only the created object reaches the call.
+    assert_eq!(
+        unresolved_names(
+            r#"
+//- /test.bsl
+Процедура Тест(Список, Флаг) Экспорт
+    Для Каждого Счет Из Список Цикл
+        Если Флаг Тогда
+            Продолжить;
+        Иначе
+            Счет = Справочники.Справочник1.СоздатьЭлемент();
+        КонецЕсли;
+        Счет.ПолучитьОбъект();
+    КонецЦикла;
+КонецПроцедуры
+"#,
+        ),
+        vec!["ПолучитьОбъект у СправочникОбъект.Справочник1".to_string()],
+    );
+
+    // Copying a local into the loop variable inside `Иначе` preserves the source's executable type.
+    assert!(
+        unresolved_names(
+            r#"
+//- /test.bsl
+Процедура Тест(Флаг) Экспорт
+    Для Каждого Элемент Из Метаданные.Справочники Цикл
+        Источник = Документы.Документ1.СоздатьДокумент();
+        Если Флаг Тогда
+            Источник = Документы.Документ1.ПустаяСсылка();
+        Иначе
+            Элемент = Источник;
+            Элемент.Записать();
+        КонецЕсли;
+    КонецЦикла;
+КонецПроцедуры
+"#,
+        )
+        .is_empty(),
+        "copying a local into a loop variable must follow executable defs of the source",
+    );
+}

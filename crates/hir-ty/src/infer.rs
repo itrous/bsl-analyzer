@@ -272,6 +272,9 @@ struct PathWalk {
     require_known_on_every_path: bool,
     /// Refuse module-level `Перем` and application-module exports that another method can mutate.
     reject_shared_vars: bool,
+    /// True when the top-level local read itself had no executable reaching-definition state
+    /// (for example in unreachable code), as opposed to reaching an untyped or opaque path.
+    no_flow_state: bool,
     /// Call bindings by callee expression, also used while proving earlier calls harmless.
     call_bindings: FxHashMap<ExprId, usize>,
 }
@@ -283,6 +286,8 @@ enum DefinitionSource {
     Value(ExprId),
     /// The collection a `Для Каждого` iterates.
     LoopElement(ExprId),
+    /// A parameter or `Для` counter whose type is already recorded on the binding.
+    Binding(TypeId),
     /// A parameter, a declaration, a `Для` counter or anything else whose value is not an
     /// expression of this body.
     Opaque,
@@ -6561,11 +6566,7 @@ impl<'db> InferenceContext<'db> {
     /// cannot see, one an extension adopts (the extension may add registers), one that
     /// writes to no register, or a listed register the configuration does not have leaves
     /// the element unknown.
-    fn register_records_element_ty(
-        &mut self,
-        collection: ExprId,
-        coll_ty: TypeId,
-    ) -> Option<TypeId> {
+    fn register_records_element_ty(&self, collection: ExprId, coll_ty: TypeId) -> Option<TypeId> {
         let TypeKind::PlatformObject(facet) = self.db.lookup_type(coll_ty) else {
             return None;
         };
@@ -6590,10 +6591,9 @@ impl<'db> InferenceContext<'db> {
                 }
             }
             Expr::Path(name) if is_register_records_name(name.as_str()) => {
-                let name = name.clone();
                 if !matches!(
-                    self.resolve_bare_name(&name, collection, BareNameUse::ReadValue),
-                    BareNameResolution::Resolved { origin: BareNameOrigin::ObjectMember, .. }
+                    self.bare_name_resolutions.get(&collection),
+                    Some((BareNameOrigin::ObjectMember, _))
                 ) {
                     return None;
                 }
@@ -6854,6 +6854,13 @@ impl<'db> InferenceContext<'db> {
                     _ => Some(vec![self.expr_types.get(&expr).copied()?]),
                 }
             }
+            Expr::Ternary { then_expr, else_expr, .. } if walk.inferred_leaves => {
+                let mut types = self.types_on_every_path(ExprId::from_idx(*then_expr), walk)?;
+                types.extend(self.types_on_every_path(ExprId::from_idx(*else_expr), walk)?);
+                let mut seen = FxHashSet::default();
+                types.retain(|ty| seen.insert(*ty));
+                Some(types)
+            }
             Expr::Literal(_) | Expr::New { .. } | Expr::Array(_) if walk.inferred_leaves => {
                 Some(vec![self.expr_types.get(&expr).copied()?])
             }
@@ -6896,26 +6903,32 @@ impl<'db> InferenceContext<'db> {
                 let use_stmt = self.enclosing_stmt_of(expr)?;
                 let reaching = match walk.own_defs.clone() {
                     Some(defs) => {
-                        let mut found = if walk.weigh_possible_writes {
+                        let found_opt = if walk.weigh_possible_writes {
                             crate::possible_writes::defs_reaching_read(
                                 &self.body,
                                 &defs,
                                 name.as_str(),
                                 expr,
                                 use_stmt,
-                            )?
+                            )
                         } else {
                             use hir_def::body::events::EvalPoint;
                             let point =
                                 defs.events().point_of(expr).unwrap_or(EvalPoint::Stmt(use_stmt));
                             match point {
                                 EvalPoint::Header(header) => {
-                                    defs.defs_for_var_at_header(name.as_str(), header)?
+                                    defs.defs_for_var_at_header(name.as_str(), header)
                                 }
                                 EvalPoint::Stmt(_) => {
-                                    defs.defs_for_var_at_stmt(name.as_str(), use_stmt)?
+                                    defs.defs_for_var_at_stmt(name.as_str(), use_stmt)
                                 }
                             }
+                        };
+                        let Some(mut found) = found_opt else {
+                            if walk.active.is_empty() {
+                                walk.no_flow_state = true;
+                            }
+                            return None;
                         };
                         // A path that never assigns the local gives no value of its own: what
                         // the walk vouches for is the values the body gives it.
@@ -6976,7 +6989,14 @@ impl<'db> InferenceContext<'db> {
                     return None;
                 }
                 let use_stmt = use_stmt.to_idx();
-                let sources = self.loop_aware_definitions(name.as_str(), use_stmt, reaching)?;
+                // Executable reaching definitions already track `ForLoop` / `ForEachLoop`
+                // bindings along executable edges and kill them on reassignment or `Continue`/
+                // `Break`, so translate them directly rather than synthesizing a loop header def.
+                let sources = if walk.own_defs.is_some() {
+                    reaching.iter().map(|def| self.definition_source(def)).collect()
+                } else {
+                    self.loop_aware_definitions(name.as_str(), use_stmt, reaching)?
+                };
                 walk.active.push(expr);
                 let types = self.types_of_definitions(&sources, walk);
                 walk.active.pop();
@@ -6984,6 +7004,9 @@ impl<'db> InferenceContext<'db> {
                 types
             }
             Expr::New { type_name: Some(_), .. } => {
+                Some(vec![self.expr_types.get(&expr).copied()?])
+            }
+            _ if walk.inferred_leaves && !self.read_through_local(expr) => {
                 Some(vec![self.expr_types.get(&expr).copied()?])
             }
             _ => None,
@@ -7003,14 +7026,25 @@ impl<'db> InferenceContext<'db> {
                 }
                 DefinitionSource::LoopElement(collection) => {
                     for collection_ty in self.types_on_every_path(collection, walk)? {
-                        let element = crate::iteration_lookup::resolve_iter_element_ty(
-                            self.db,
-                            collection_ty,
-                        )
-                        .filter(|ty| !self.is_unknown(*ty))?;
+                        // An untyped container (e.g. `Новый Массив`) yields `Any` as its platform
+                        // element type, which means the runtime element type is unknown on that
+                        // path rather than an explicitly annotated wildcard.
+                        let element = self
+                            .register_records_element_ty(collection, collection_ty)
+                            .or_else(|| {
+                                crate::iteration_lookup::resolve_iter_element_ty(
+                                    self.db,
+                                    collection_ty,
+                                )
+                            })
+                            .filter(|ty| {
+                                !self.is_unknown(*ty)
+                                    && !matches!(self.db.lookup_type(*ty), TypeKind::Any)
+                            })?;
                         types.push(element);
                     }
                 }
+                DefinitionSource::Binding(ty) => types.push(ty),
                 DefinitionSource::Opaque => return None,
             }
         }
@@ -7198,6 +7232,17 @@ impl<'db> InferenceContext<'db> {
     fn definition_source(&self, def: &ReachingDef) -> DefinitionSource {
         if def.possible_write {
             return DefinitionSource::Opaque;
+        }
+        if let Some(binding) = def.binding {
+            if let Some(loop_stmt) = self.loop_stmt_of_binding(binding) {
+                if let Stmt::ForEach { collection, .. } = self.body.stmt(loop_stmt) {
+                    return DefinitionSource::LoopElement(ExprId::from_idx(*collection));
+                }
+            }
+            return match def.ty {
+                Some(ty) if !self.is_unknown(ty) => DefinitionSource::Binding(ty),
+                _ => DefinitionSource::Opaque,
+            };
         }
         match def.stmt.map(|stmt| self.body.stmt(stmt)) {
             Some(Stmt::Assign { target, value })
