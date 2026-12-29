@@ -81,9 +81,10 @@ pub fn statement(p: &mut Parser) -> bool {
         }
         Some(T![PreDelete]) => super::preprocessor_delete(p),
         Some(T![PreInsert]) => super::preprocessor_insert(p),
-        // The closer of an insertion that tore apart the statement before this
-        // one, when the statement ended inside it — a literal whose closing
-        // line was inserted takes its `;` along.
+        // The closer of an insertion that opened the construct around this list,
+        // or tore apart the statement before this one, when the statement ended
+        // inside it — a literal whose closing line was inserted takes its `;`
+        // along.
         Some(T![PreEndInsert]) if p.inline_insert_open() => {
             p.bump_inline_insert_marker();
             if p.unterminated_expr() {

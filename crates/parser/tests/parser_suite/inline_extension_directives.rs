@@ -201,3 +201,62 @@ fn real_syntax_errors_and_malformed_markers_remain_visible() {
         parsed.errors()
     );
 }
+
+fn has_node(parsed: &syntax::Parse<syntax::SyntaxNode>, kind: SyntaxKind) -> bool {
+    parsed.syntax_node().descendants().any(|node| node.kind() == kind)
+}
+
+#[test]
+fn a_replaced_header_shares_the_body_and_the_closer_of_the_base() {
+    for (header, closer, kind) in [
+        ("Если А Тогда", "КонецЕсли", SyntaxKind::IF_STMT),
+        ("Пока А Цикл", "КонецЦикла", SyntaxKind::WHILE_STMT),
+        ("Для Каждого Х Из А Цикл", "КонецЦикла", SyntaxKind::FOR_EACH_STMT),
+    ] {
+        let source = format!(
+            "Процедура Тест()\n#Удаление\n{header}\n#КонецУдаления\n#Вставка\n{header}\n\
+             #КонецВставки\n    Б = Истина;\n{closer};\n    В = 1;\nКонецПроцедуры"
+        );
+        let parsed = assert_clean_lossless(&source);
+        assert!(!has_node(&parsed, SyntaxKind::PRE_INSERT_DIR), "{source}");
+        let construct = parsed
+            .syntax_node()
+            .descendants()
+            .find(|node| node.kind() == kind)
+            .unwrap_or_else(|| panic!("no {kind:?} in {source}"));
+        let text = construct.text().to_string();
+        assert!(text.contains("Б = Истина;") && !text.contains("В = 1;"), "{text}");
+    }
+}
+
+#[test]
+fn a_replaced_header_is_read_inside_another_construct_and_a_conditional() {
+    for source in [
+        "Процедура Тест()\nЕсли Г Тогда\n#Удаление\nЕсли А Тогда\n#КонецУдаления\n#Вставка\n\
+         Если Б Тогда\n#КонецВставки\nВ = 1;\nИначе\nВ = 2;\nКонецЕсли;\nКонецЕсли;\nКонецПроцедуры",
+        "Процедура Тест()\n#Если Сервер Тогда\n#Вставка\nД = 1;\nЕсли Б Тогда\n#КонецВставки\n\
+         В = 1;\nКонецЕсли;\n#КонецЕсли\nКонецПроцедуры",
+    ] {
+        let parsed = assert_clean_lossless(source);
+        assert!(!has_node(&parsed, SyntaxKind::PRE_INSERT_DIR), "{source}");
+    }
+}
+
+/// The first insertion opens the construct and the second closes it: neither needs the other
+/// text to be read, and both stay opaque.
+#[test]
+fn a_construct_two_insertions_put_around_the_base_text_stays_opaque() {
+    let source = "Процедура Тест()\n#Вставка\nЕсли Б Тогда\n#КонецВставки\nВ = 1;\n#Вставка\n\
+                  КонецЕсли;\n#КонецВставки\nКонецПроцедуры";
+    let parsed = assert_clean_lossless(source);
+    assert!(has_node(&parsed, SyntaxKind::PRE_INSERT_DIR));
+    assert!(!has_node(&parsed, SyntaxKind::IF_STMT));
+}
+
+#[test]
+fn a_replaced_header_without_a_closer_is_reported() {
+    let source = "Процедура Тест()\n#Удаление\nЕсли А Тогда\n#КонецУдаления\n#Вставка\n\
+                  Если Б Тогда\n#КонецВставки\nВ = 1;\n#Удаление\nКонецЕсли;\n#КонецУдаления\n\
+                  КонецПроцедуры";
+    assert!(parser::parse(source).has_errors());
+}
