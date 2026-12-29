@@ -65,7 +65,17 @@ pub(super) fn run(
         SnapshotPublishMetadata,
     };
 
-    let project = postgres::load_project(&args.source_dir, external)?;
+    if matches!(args.corpus, SearchBaselineCorpusCli::Reference) && !args.source_set.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--corpus reference does not accept source-set flags \
+             (--configuration-root/--extension/--extension-depends-on/--no-extensions/...): \
+             the platform reference is not built from the sources of a project",
+        )
+        .into());
+    }
+    let project =
+        postgres::load_project_with_source_set(&args.source_dir, external, &args.source_set)?;
     let embedder = postgres::embedder_config(&project)?.map(Embedder::new);
     let branch = publish_policy::resolve_publish_branch(args.branch.as_deref(), &project.root);
     let commit = publish_policy::resolve_publish_commit(args.commit.as_deref(), &project.root);
@@ -457,6 +467,7 @@ mod tests {
                     commit: None,
                     parent_snapshot_id: None,
                     allow_non_policy_branch: false,
+                    source_set: Default::default(),
                     keep_superseded_serving: false,
                 },
                 None,
@@ -471,6 +482,33 @@ mod tests {
         }
         std::env::remove_var("EMBEDDING_MODEL");
         assert!(postgres::embedder_config(&project).unwrap().is_none());
+    }
+
+    /// A flag typed by hand either works or stops the command: the reference corpus has no
+    /// sources a source set could describe.
+    #[test]
+    fn the_reference_corpus_refuses_a_source_set() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let error = run(
+            SearchBaselinePublishArgs {
+                corpus: SearchBaselineCorpusCli::Reference,
+                source_dir: dir.path().to_path_buf(),
+                snapshot_id: None,
+                branch: None,
+                commit: None,
+                parent_snapshot_id: None,
+                allow_non_policy_branch: false,
+                source_set: crate::cli::source_set::SourceSetArgs {
+                    no_extensions: true,
+                    ..Default::default()
+                },
+                keep_superseded_serving: false,
+            },
+            None,
+        )
+        .expect_err("a source set must not be dropped in silence");
+
+        assert!(error.to_string().starts_with("--corpus reference does not accept"), "{error}");
     }
 
     /// The report tells the operator how many files went out. Two files at one relative path
@@ -673,6 +711,7 @@ mod tests {
                 commit: None,
                 parent_snapshot_id: None,
                 allow_non_policy_branch: true,
+                source_set: Default::default(),
                 keep_superseded_serving: false,
             },
             None,
@@ -732,6 +771,7 @@ mod tests {
                 commit: None,
                 parent_snapshot_id: Some("probe:parent".to_owned()),
                 allow_non_policy_branch: true,
+                source_set: Default::default(),
                 keep_superseded_serving: false,
             },
             None,
@@ -905,6 +945,7 @@ mod tests {
                 commit: None,
                 parent_snapshot_id: None,
                 allow_non_policy_branch: true,
+                source_set: Default::default(),
                 keep_superseded_serving: false,
             },
             None,

@@ -302,14 +302,17 @@ mod tests {
     /// disagree with one on a tree with them — which is exactly the case this exists for.
     fn consumed_keys(root: &Path) -> Keys {
         let project = project_at(root);
-        let roots = publisher_roots(&project);
+        keys_under(&project, &publisher_roots(&project))
+    }
+
+    fn keys_under(project: &project_model::Project, roots: &bsl_search::WorkspaceRoots) -> Keys {
         let declared: Vec<std::path::PathBuf> =
             roots.entries().map(|(_, path)| path.to_path_buf()).collect();
         project_model::SourceSet::scan_in_scope(&declared, &[], project.source_exclusions())
             .files
             .iter()
             .filter(|file| file.role == project_model::FileRole::Source)
-            .filter_map(|file| bsl_search::workspace_file_key_in(&roots, &file.walked))
+            .filter_map(|file| bsl_search::workspace_file_key_in(roots, &file.walked))
             .map(|key| (key.root_id, key.path))
             .collect()
     }
@@ -806,6 +809,69 @@ mod tests {
             "the publisher must key its rows through the project's root table, or the baseline \
              it writes has keys the daemon reading it cannot derive"
         );
+    }
+
+    /// A source set given by flags alone reaches the publisher and the server alike.
+    ///
+    /// The consumer here is the server's own path: the process-wide override and
+    /// `mcp_server::project::at`. The override can be installed once per process, so the test
+    /// runs in a process of its own. Without the flags the parity would hold for any
+    /// implementation, since both sides read the config; that half is the control.
+    #[test]
+    fn a_source_set_given_by_flags_alone_gives_the_publisher_the_keys_of_the_server() {
+        const CHILD: &str = "BSL_PUBLISH_SOURCE_SET_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "cli::search_baseline::documents::tests::a_source_set_given_by_flags_alone_gives_the_publisher_the_keys_of_the_server",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"));
+            return;
+        }
+
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path().join("project");
+        for owner in ["base", "vendor/addons/extra"] {
+            let owner_root = root.join(owner);
+            write(&owner_root.join("Configuration.xml"), "<MetaDataObject/>");
+            write(&owner_root.join("CommonModules/Общий/Ext/Module.bsl"), &module("Общий"));
+        }
+        let source_set = crate::cli::source_set::SourceSetArgs {
+            configuration_root: Some("base".to_owned()),
+            extensions: vec!["EXTRA=vendor/addons/extra".to_owned()],
+            ..Default::default()
+        };
+        let published = |source_set: &crate::cli::source_set::SourceSetArgs| -> Keys {
+            let project =
+                super::super::postgres::load_project_with_source_set(&root, None, source_set)
+                    .unwrap();
+            build_workspace_code(&project)
+                .unwrap()
+                .documents
+                .into_iter()
+                .map(|document| (document.root_id, document.path))
+                .collect()
+        };
+
+        let with_flags = published(&source_set);
+        assert_ne!(
+            published(&Default::default()),
+            with_flags,
+            "the fixture must not be discovered without the flags, or it proves nothing"
+        );
+        assert_eq!(with_flags.len(), 2, "one module per declared root: {with_flags:?}");
+
+        assert!(mcp_server::project::set_source_set_override(source_set.resolve(&root).unwrap()));
+        let served = mcp_server::project::at(&root).unwrap();
+        let (roots, rejected) = mcp_server::project::workspace_roots(&served, &[]);
+        assert!(rejected.is_empty());
+        assert_eq!(with_flags, keys_under(&served, &roots));
     }
 
     #[test]
