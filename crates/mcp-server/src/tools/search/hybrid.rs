@@ -227,11 +227,6 @@ pub fn hybrid_code_cancellable(
     Ok(assemble_code_response(&hits, roots, note.as_deref(), max_output_tokens, &facts))
 }
 
-/// What makes two hits one: the same chunk of the same file.
-fn hit_key(hit: &bsl_search::SearchHit) -> (&str, &str, &str, &str, u32, u32) {
-    (&hit.collection, &hit.root_id, &hit.file_path, &hit.symbol_name, hit.line_start, hit.line_end)
-}
-
 /// Drop the semantic hits that would confirm a lexical hit of another file.
 ///
 /// A root keeps its id when its directory changes, so after a transition between the two
@@ -243,13 +238,19 @@ fn drop_votes_for_moved_files(
     sem_hits: &mut Vec<bsl_search::SearchHit>,
     sem_roots: Option<&bsl_search::WorkspaceRoots>,
 ) {
+    if lex_hits.is_empty() || sem_hits.is_empty() {
+        return;
+    }
     let (Some(lex_roots), Some(sem_roots)) = (lex_roots, sem_roots) else { return };
-    let moved = lex_roots.rebound_root_ids(sem_roots);
+    let moved = lex_roots.moved_directory_root_ids(sem_roots);
     if moved.is_empty() {
         return;
     }
-    let found: std::collections::HashSet<_> = lex_hits.iter().map(hit_key).collect();
-    sem_hits.retain(|hit| !moved.contains(&hit.root_id) || !found.contains(&hit_key(hit)));
+    let found: std::collections::HashSet<_> = lex_hits.iter().map(bsl_search::fusion_key).collect();
+    sem_hits.retain(|hit| {
+        let key = bsl_search::fusion_key(hit);
+        !moved.contains(&key.1.root_id) || !found.contains(&key)
+    });
 }
 
 /// Promote exact method definitions for a lone dotted `Module.Method` query to the top of
@@ -270,21 +271,12 @@ fn promote_dotted_method_definitions(
     if defs.is_empty() {
         return;
     }
-    let key = |h: &bsl_search::SearchHit| {
-        (
-            h.collection.clone(),
-            h.root_id.clone(),
-            h.file_path.clone(),
-            h.symbol_name.clone(),
-            h.line_start,
-            h.line_end,
-        )
-    };
-    let semantic_keys: std::collections::HashSet<_> = sem_hits.iter().map(key).collect();
+    let semantic_keys: std::collections::HashSet<_> =
+        sem_hits.iter().map(bsl_search::fusion_key).collect();
     let mut seen = std::collections::HashSet::new();
     let mut ordered = Vec::with_capacity(fused.len() + defs.len());
     for def in defs {
-        let k = key(def);
+        let k = bsl_search::fusion_key(def);
         if seen.insert(k.clone()) {
             let modality = if semantic_keys.contains(&k) {
                 bsl_search::Modality::Both
@@ -295,7 +287,7 @@ fn promote_dotted_method_definitions(
         }
     }
     for item in std::mem::take(fused) {
-        if seen.insert(key(&item.hit)) {
+        if seen.insert(bsl_search::fusion_key(&item.hit)) {
             ordered.push(item);
         }
     }
@@ -464,6 +456,78 @@ pub(super) mod tests {
         };
         assert_eq!(kept(&after), ["Другой"]);
         assert_eq!(kept(&before), ["Общий", "Другой"], "control: nothing moved");
+    }
+
+    /// Renaming an extension without moving its canonical directory still points at the same file:
+    /// the semantic hit must keep confirming the lexical hit and keep its semantic rank.
+    #[test]
+    fn renaming_an_extension_without_moving_its_directory_preserves_semantic_confirmation() {
+        let workspace = std::path::Path::new("/repo");
+        let ext = workspace.join("ext");
+        let (base, _) = bsl_search::WorkspaceRoots::build(
+            workspace,
+            &workspace.join("cf"),
+            std::slice::from_ref(&ext),
+        );
+        let named =
+            |name: &str| base.clone().with_extension_names(&[(name.to_owned(), ext.clone())]);
+
+        let mut hit_a = code_hit("CommonModules/М/Ext/Module.bsl", "А", "procedure");
+        hit_a.root_id = "ext".to_owned();
+        let lexical = [hit_a.clone()];
+        let mut semantic =
+            vec![hit_a, code_hit("CommonModules/Б/Ext/Module.bsl", "Б", "procedure")];
+        drop_votes_for_moved_files(
+            &lexical,
+            Some(&named("Fix")),
+            &mut semantic,
+            Some(&named("Patch")),
+        );
+        let fused = bsl_search::fuse_smart(&lexical, &semantic, "проведение документа", 1);
+        assert_eq!(fused.len(), 1);
+        assert_eq!(fused[0].hit.symbol_name, "А");
+        assert_eq!(fused[0].modality, Modality::Both);
+    }
+
+    /// End-to-end fusion and rendering across a moved configuration root: the colliding hit stays
+    /// lexical-only and anchors under the lexical table, while a unique semantic hit anchors under
+    /// the semantic table.
+    #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "the fixture spells POSIX absolute paths, which are not absolute on Windows"
+    )]
+    fn moved_root_keeps_colliding_hit_lexical_and_anchors_each_modality_to_its_own_table() {
+        let workspace = std::path::Path::new("/repo");
+        let (before, _) = bsl_search::WorkspaceRoots::build(workspace, &workspace.join("old"), &[]);
+        let (after, _) = bsl_search::WorkspaceRoots::build(workspace, &workspace.join("new"), &[]);
+        let module = "CommonForms/Форма/Ext/Form/Module.bsl";
+        let lexical = [code_hit(module, "Общий", "procedure")];
+        let mut semantic =
+            vec![code_hit(module, "Общий", "procedure"), code_hit(module, "Новый", "procedure")];
+
+        drop_votes_for_moved_files(&lexical, Some(&before), &mut semantic, Some(&after));
+        let fused = bsl_search::fuse_smart(&lexical, &semantic, "форма модуля", 10);
+        assert_eq!(fused.len(), 2);
+        assert_eq!(fused[0].hit.symbol_name, "Новый");
+        assert_eq!(fused[0].modality, Modality::Semantic);
+        assert_eq!(fused[1].hit.symbol_name, "Общий");
+        assert_eq!(fused[1].modality, Modality::Lexical);
+
+        let rendered = super::super::render::format_rooted_code_hits(
+            &fused,
+            super::HitRoots { lexical: Some(&before), semantic: Some(&after) },
+            usize::MAX,
+        );
+        let ids: Vec<_> =
+            rendered.hits.iter().map(|hit| hit["graph_id"].as_str().map(str::to_owned)).collect();
+        assert_eq!(
+            ids,
+            [
+                Some(format!("method/file/new/{module}::Новый")),
+                Some(format!("method/file/old/{module}::Общий")),
+            ]
+        );
     }
 
     #[test]

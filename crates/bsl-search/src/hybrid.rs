@@ -48,9 +48,9 @@ pub struct FusedHit {
 
 /// A hit's identity across modalities: the same chunk found by lexical and semantic search
 /// must collapse to one fused result. Mirrors [`crate::merge`]'s dedup key.
-type FusionKey = (String, FileKey, String, u32, u32);
+pub type FusionKey = (String, FileKey, String, u32, u32);
 
-fn fusion_key(hit: &SearchHit) -> FusionKey {
+pub fn fusion_key(hit: &SearchHit) -> FusionKey {
     (
         hit.collection.clone(),
         FileKey::new(&hit.root_id, &hit.file_path),
