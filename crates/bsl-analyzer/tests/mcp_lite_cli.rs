@@ -589,7 +589,7 @@ async fn lite_help_is_isolated_per_snapshot_over_one_shared_user_cache() {
     let card = call(&session_a.client, "syntax_help", json!({"reference_id": reference_id}))
         .await
         .expect("syntax_help by reference_id");
-    assert_eq!(card.structured_content.as_ref().unwrap()["schema_version"], "2");
+    assert_eq!(card.structured_content.as_ref().unwrap()["schema_version"], "3");
     let semantic =
         call(&session_a.client, "search", json!({"action": "search_docs", "query": "Массив"}))
             .await
