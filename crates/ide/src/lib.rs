@@ -319,6 +319,12 @@ impl Analysis {
         document_symbols::file_outline(&self.db, file_id, mode)
     }
 
+    /// The regions opened inside method bodies, in file order. They mark up a body rather than
+    /// the module, so [`Self::document_symbols`] and [`Self::file_outline`] leave them out.
+    pub fn body_regions(&self, file_id: FileId) -> Vec<BodyRegion> {
+        document_symbols::body_regions(&self.db, file_id)
+    }
+
     /// Refactorings offered at the cursor, independent of any diagnostic.
     pub fn code_actions(&self, file_id: FileId, range: TextRange) -> Vec<Assist> {
         convert_method::convert_method_assists(&self.db, file_id, range)
@@ -753,6 +759,17 @@ impl DocumentSymbol {
     pub fn kind(&self) -> SymbolKind {
         self.detail.kind()
     }
+}
+
+/// A region opened inside a method body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BodyRegion {
+    /// The method whose body opens the region.
+    pub method: Arc<str>,
+    pub name: String,
+    /// Paired by the markers alone, so an unbalanced region can reach past its method.
+    pub range: TextRange,
+    pub name_range: TextRange,
 }
 
 /// What a map node is, together with everything the parsed item already knows about it.

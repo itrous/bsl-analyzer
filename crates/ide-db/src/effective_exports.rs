@@ -15,6 +15,7 @@ use crate::{effective_target, weaving_target, RootDatabase};
 pub enum EffectiveModuleRole {
     Object,
     Manager,
+    RecordSet,
     ManagedForm,
 }
 
@@ -89,6 +90,9 @@ fn candidate_files(
         EffectiveModuleRole::Manager => owner.and_then(|(mdo_type, object)| {
             Some(index.manager_candidates(ManagerType::from_mdo_type(mdo_type)?, object))
         }),
+        EffectiveModuleRole::RecordSet => {
+            owner.map(|(mdo_type, object)| index.record_set_candidates(mdo_type, object))
+        }
         EffectiveModuleRole::ManagedForm => {
             form_name.map(|form| index.form_module_candidates(owner, form))
         }
@@ -96,7 +100,7 @@ fn candidate_files(
     candidates.unwrap_or_default().to_vec()
 }
 
-/// Exported object/manager/managed-form surface composed from direct
+/// Exported object/manager/record-set/managed-form surface composed from direct
 /// `ModuleIndex` candidates in workspace topology order. All parsing and merge
 /// semantics route through the existing symbol-tree, effective and weaving
 /// queries; this query never scans the workspace or rereads XML.
@@ -148,6 +152,7 @@ pub fn effective_module_exports_query(
             }));
             result.variables.extend(
                 tree.exported_variables()
+                    .filter(|variable| !variable.preproc_contradiction)
                     .cloned()
                     .map(|variable| EffectiveVariableExport { variable, source_extension: None }),
             );
@@ -237,7 +242,9 @@ pub fn effective_module_exports_query(
             }
         }
         added.append(&mut added_here);
-        for variable in tree.exported_variables().cloned() {
+        let variables =
+            tree.exported_variables().filter(|variable| !variable.preproc_contradiction);
+        for variable in variables.cloned() {
             replace_variable(
                 &mut result.variables,
                 EffectiveVariableExport { variable, source_extension: source_extension.clone() },

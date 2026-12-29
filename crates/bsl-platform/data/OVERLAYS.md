@@ -71,6 +71,11 @@ It is meant for a parameter documented as a whole family: listing some seventy
 kinds by hand in each override would repeat them and drift from the extract when
 it is regenerated. A wildcard that matches no extracted type is rejected.
 
+Every other entry must be the name of a type in `platform_facts.json`, or `ЛюбаяСсылка`,
+which the analyzer knows itself. Loading does not check this, because the help of an
+older platform lacks the types added later; the test
+`every_replacement_type_is_a_built_in_type` does.
+
 The global-function entry is the same as a method parameter override, without `canonical_type`:
 global-context functions are extracted apart from type methods and resolve by
 their RU/EN names alone. The section is optional; validation and the effect of

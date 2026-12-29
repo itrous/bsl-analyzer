@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 
 use bsl_search::WorkspaceRoots;
 use ide::{
-    Analysis, DocumentSymbol, OutlineMode, ParamDefault, ParamDetail, RootDatabaseImpl,
+    Analysis, BodyRegion, DocumentSymbol, OutlineMode, ParamDefault, ParamDetail, RootDatabaseImpl,
     SymbolDetail, TextRange,
 };
 use line_index::LineIndex;
@@ -343,6 +343,35 @@ impl<'a> Walk<'a> {
         Ok(Some(Value::Object(body)))
     }
 
+    /// The regions inside method bodies, which are not nodes of the map: a flat list, priced
+    /// after the map so that they never push a node out of it.
+    fn body_regions(&mut self, regions: &[BodyRegion]) -> Result<Vec<Value>, String> {
+        let mut published = Vec::new();
+        for region in regions {
+            if self.dropped {
+                break;
+            }
+            let value = json!({
+                "method": region.method.as_ref(),
+                "name": region.name,
+                "range": self.project(region.name_range)?.to_value(),
+                "enclosing_range": self.project(region.range)?.to_value(),
+            });
+            let mut cost = serde_json::to_string(&value).map(|json| json.len()).unwrap_or(0) + 1;
+            if published.is_empty() {
+                cost += "body_regions".len() + QUOTED_KEY_FRAMING + EMPTY_ARRAY;
+            }
+            if self.kept > 0 && self.used + cost > self.budget {
+                self.dropped = true;
+                break;
+            }
+            self.used += cost;
+            self.kept += 1;
+            published.push(value);
+        }
+        Ok(published)
+    }
+
     /// A node's span in the units the location contract publishes.
     ///
     /// The failure is an error rather than an omitted range: the span comes from a parse of
@@ -376,7 +405,7 @@ fn budget_hint(mode: OutlineMode, file_has_regions: bool) -> &'static str {
         }
         (OutlineMode::RegionsOnly, _) => {
             "raise `max_output_tokens`: this is already the narrowest question, and the \
-             region skeleton alone does not fit"
+             file's regions alone do not fit"
         }
     }
 }
@@ -539,15 +568,26 @@ pub(crate) fn answer(
     let index = LineIndex::new(&text);
     // The same "1 token ≈ 4 characters" convention every other tool of this crate budgets by.
     let mut walk = Walk::new(&text, &index, mode, max_output_tokens.saturating_mul(4));
-    let level = walk.level(&symbols).map_err(|detail| McpError::internal_error(detail, None))?;
+    let internal = |detail: String| McpError::internal_error(detail, None);
+    let level = walk.level(&symbols).map_err(internal)?;
+    let map_truncated = walk.dropped || (walk.kept > 0 && walk.used > walk.budget);
+    let (body_regions, has_body_regions) = if map_truncated {
+        let needed_for_hint = mode == OutlineMode::Full && !any_region(&symbols);
+        (Vec::new(), needed_for_hint && !analysis.body_regions(file_id).is_empty())
+    } else {
+        let in_bodies = analysis.body_regions(file_id);
+        let has_any = !in_bodies.is_empty();
+        (walk.body_regions(&in_bodies).map_err(internal)?, has_any)
+    };
 
     let truncated = walk.truncated();
+    let budget_detail = if !map_truncated && has_body_regions {
+        "body_regions did not fit the output budget, so it is partial or omitted"
+    } else {
+        "the map did not fit the output budget, so it stops partway through the file"
+    };
     let completeness = loc::Completeness::complete()
-        .when(
-            truncated,
-            loc::ReasonCode::OutputBudget,
-            "the map did not fit the output budget, so it stops partway through the file",
-        )
+        .when(truncated, loc::ReasonCode::OutputBudget, budget_detail)
         .when(
             walk.capped_text,
             loc::ReasonCode::ResultCap,
@@ -569,8 +609,12 @@ pub(crate) fn answer(
     if mode == OutlineMode::Full {
         map.insert("members".into(), Value::Array(level.members));
     }
+    if !body_regions.is_empty() {
+        map.insert("body_regions".into(), Value::Array(body_regions));
+    }
     if truncated {
-        map.insert("budget_hint".into(), json!(budget_hint(mode, any_region(&symbols))));
+        let file_has_regions = any_region(&symbols) || has_body_regions;
+        map.insert("budget_hint".into(), json!(budget_hint(mode, file_has_regions)));
     }
     Ok(structured(body))
 }
@@ -791,6 +835,65 @@ mod tests {
         for node in walk_nodes(&skeleton["regions"]) {
             assert!(node.get("members").is_none(), "a narrowed answer has no members key: {node}");
         }
+    }
+
+    /// A region inside a method body stays out of the tree, and the answer says it is there:
+    /// the same list in both modes, each region under the name of its method.
+    #[test]
+    fn a_region_inside_a_body_is_named_beside_the_map() {
+        const COLUMNS: &str = "Функция Пересчитать() Экспорт\n\t#Область Колонки\n\tА = 1;\n\t#КонецОбласти\n\tВозврат А;\nКонецФункции\n";
+        let expected = json!([{
+            "method": "Пересчитать",
+            "name": "Колонки",
+            "range": { "start_line": 1, "start_character": 10, "end_line": 1, "end_character": 17 },
+            "enclosing_range":
+                { "start_line": 1, "start_character": 1, "end_line": 3, "end_character": 14 },
+        }]);
+        let (_dir, workspace) = stand(COLUMNS);
+        for mode in [OutlineMode::Full, OutlineMode::RegionsOnly] {
+            let body = call(&workspace, None, MODULE_REL, mode, 100_000);
+            assert_eq!(body["regions"], json!([]), "{body}");
+            assert_eq!(body["body_regions"], expected, "{body}");
+            assert_eq!(body["freshness"]["completeness"]["status"], "complete", "{body}");
+        }
+
+        let without = map_of(EXPORT_AND_DIRECTIVES);
+        assert!(without.get("body_regions").is_none(), "nothing to name, no key: {without}");
+    }
+
+    /// The regions inside bodies are priced after the map: a budget that holds the map alone
+    /// keeps every node of it and says that the answer is cut.
+    #[test]
+    fn regions_inside_bodies_do_not_push_the_map_out_of_the_budget() {
+        let mut inner = String::new();
+        for i in 0..100 {
+            inner.push_str(&format!("#Область Часть_{i}\n#КонецОбласти\n"));
+        }
+        let source = format!(
+            "Процедура Первая()\n{inner}КонецПроцедуры\nПроцедура Вторая()\nКонецПроцедуры\n"
+        );
+        let (_dir, workspace) = stand(&source);
+
+        let body = call(&workspace, None, MODULE_REL, OutlineMode::Full, 1_000);
+        assert_eq!(names(&body["members"]), ["Первая", "Вторая"], "{body}");
+        let published = body["body_regions"].as_array().expect("some of them fit").len();
+        assert!((1..100).contains(&published), "{published}");
+        assert_eq!(body["truncated"], true, "{body}");
+        assert_eq!(body["freshness"]["completeness"]["status"], "partial", "{body}");
+        let detail = body["freshness"]["completeness"]["reasons"][0]["detail"].as_str().unwrap();
+        assert!(detail.contains("body_regions"), "only body_regions was cut: {detail}");
+
+        // When the map fits completely and not even one body_region fits, the key is omitted
+        // and the reason still identifies `body_regions` rather than claiming the map stopped.
+        let (_dir, small_ws) = stand(
+            "Procedure P()\n#Region R\n#EndRegion\nEndProcedure\nProcedure Q()\nEndProcedure\n",
+        );
+        let omitted = call(&small_ws, None, MODULE_REL, OutlineMode::Full, 150);
+        assert_eq!(names(&omitted["members"]), ["P", "Q"], "{omitted}");
+        assert!(omitted.get("body_regions").is_none(), "{omitted}");
+        assert_eq!(omitted["truncated"], true, "{omitted}");
+        let detail = omitted["freshness"]["completeness"]["reasons"][0]["detail"].as_str().unwrap();
+        assert!(detail.contains("body_regions"), "only body_regions was omitted: {detail}");
     }
 
     /// И9. The budget drops whole nodes and leaves a tree, never a cut string.
