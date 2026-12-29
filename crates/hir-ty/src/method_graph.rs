@@ -21,6 +21,22 @@ pub(crate) fn return_type_depth_exceeded() -> bool {
     RETURN_TYPE_INFER_DEPTH.with(|depth| depth.get() >= MAX_RETURN_TYPE_INFER_DEPTH)
 }
 
+/// While held, the type of a user call comes from its documentation alone, as past the depth cap.
+/// No tracked query reached from there reads the cap, so none memoises a degraded answer.
+pub(crate) struct ReturnInferenceSuspended(usize);
+
+impl ReturnInferenceSuspended {
+    pub(crate) fn enter() -> Self {
+        Self(RETURN_TYPE_INFER_DEPTH.with(|depth| depth.replace(MAX_RETURN_TYPE_INFER_DEPTH)))
+    }
+}
+
+impl Drop for ReturnInferenceSuspended {
+    fn drop(&mut self) {
+        RETURN_TYPE_INFER_DEPTH.with(|depth| depth.set(self.0));
+    }
+}
+
 struct ReturnTypeDepthGuard;
 
 impl ReturnTypeDepthGuard {

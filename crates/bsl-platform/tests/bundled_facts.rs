@@ -981,8 +981,11 @@ fn the_attested_object_kind_methods_resolve_under_their_real_names() {
 /// hand. Each entry carries the type's English canonical name.
 #[test]
 fn curated_attestations_stay_off_types_the_extract_cannot_complete() {
-    const ELEMENTS_ADDRESSED_BY_NAME: &[&str] =
-        &["SpreadsheetDocumentDrawingCollection", "StandardAttributeDescriptions"];
+    const ELEMENTS_ADDRESSED_BY_NAME: &[&str] = &[
+        "QueryResultSelection",
+        "SpreadsheetDocumentDrawingCollection",
+        "StandardAttributeDescriptions",
+    ];
 
     let document: Value =
         serde_json::from_str(include_str!("../data/platform_overlays.json")).expect("overlay JSON");
