@@ -1855,6 +1855,32 @@ fn test_value_function_mdo_type_and_table_name_tokens() {
     );
 }
 
+#[test]
+fn cast_and_refs_preserve_object_token_kind_and_sort_mdo_types() {
+    let keyword_name_ast =
+        parser::parse_sdbl("ВЫБРАТЬ ВЫРАЗИТЬ(&Х КАК Справочник.В) ГДЕ &Х ССЫЛКА Справочник.В");
+    let keyword_name_pkg = lower_sdbl_to_hir(&keyword_name_ast, None);
+    let kinds: Vec<_> = keyword_name_pkg
+        .source_map
+        .tokens_by_category(crate::source_map::TokenCategory::TableName)
+        .iter()
+        .map(|t| t.kind)
+        .collect();
+    assert_eq!(kinds, [syntax::SyntaxKind::KW_IN, syntax::SyntaxKind::KW_IN]);
+
+    let order_ast = parser::parse_sdbl(
+        "ВЫБРАТЬ ВЫРАЗИТЬ(Т.Предмет КАК Документ.Заказ) ИЗ Справочник.Товары КАК Т",
+    );
+    let order_pkg = lower_sdbl_to_hir(&order_ast, None);
+    let mdo_types: Vec<_> = order_pkg
+        .source_map
+        .tokens_by_category(crate::source_map::TokenCategory::MdoType)
+        .iter()
+        .map(|t| t.text.as_str())
+        .collect();
+    assert_eq!(mdo_types, ["Документ", "Справочник"]);
+}
+
 fn create_config_with_catalog_predefined() -> bsl_metadata::Configuration {
     use bsl_metadata::{metadata_object::PredefinedItem, MdoType, MetadataObject};
 

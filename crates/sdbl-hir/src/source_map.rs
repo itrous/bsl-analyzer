@@ -230,6 +230,7 @@ impl SdblSourceMap {
         self.modifiers.sort_by_key(|t| t.range.start());
         self.aggregate_functions.sort_by_key(|t| t.range.start());
         self.builtin_functions.sort_by_key(|t| t.range.start());
+        self.mdo_types.sort_by_key(|t| t.range.start());
         self.table_names.sort_by_key(|t| t.range.start());
         self.unresolved_table_names.sort_by_key(|t| t.range.start());
         self.table_aliases.sort_by_key(|t| t.range.start());
@@ -384,12 +385,22 @@ mod tests {
             TokenInfo::new(TextRange::new(10.into(), 14.into()), SyntaxKind::IDENT, "FROM"),
             TokenCategory::ClauseKeyword,
         );
+        map.add_token(
+            TokenInfo::new(TextRange::new(30.into(), 40.into()), SyntaxKind::IDENT, "Справочник"),
+            TokenCategory::MdoType,
+        );
+        map.add_token(
+            TokenInfo::new(TextRange::new(15.into(), 23.into()), SyntaxKind::IDENT, "Документ"),
+            TokenCategory::MdoType,
+        );
 
         map.finalize();
 
         assert_eq!(map.clause_keywords[0].text, "SELECT");
         assert_eq!(map.clause_keywords[1].text, "FROM");
         assert_eq!(map.clause_keywords[2].text, "WHERE");
+        assert_eq!(map.mdo_types[0].text, "Документ");
+        assert_eq!(map.mdo_types[1].text, "Справочник");
     }
 
     #[test]

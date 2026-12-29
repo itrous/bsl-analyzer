@@ -641,7 +641,7 @@ impl LoweringContext<'_> {
             return SdblType::Unknown;
         };
 
-        let mut name_parts: Vec<(TextRange, String)> = Vec::new();
+        let mut name_tokens: Vec<syntax::SyntaxToken> = Vec::new();
         let mut decimals: Vec<u32> = Vec::new();
         let mut in_parens = false;
 
@@ -649,7 +649,7 @@ impl LoweringContext<'_> {
             let Some(token) = child.into_token() else { continue };
             match token.kind() {
                 kind if kind.is_name_token() && !in_parens => {
-                    name_parts.push((token.text_range(), token.text().to_string()));
+                    name_tokens.push(token);
                 }
                 syntax::SyntaxKind::L_PAREN => in_parens = true,
                 syntax::SyntaxKind::R_PAREN => in_parens = false,
@@ -662,29 +662,25 @@ impl LoweringContext<'_> {
             }
         }
 
-        if name_parts.is_empty() {
+        if name_tokens.is_empty() {
             return SdblType::Unknown;
         }
 
-        if name_parts.len() == 1 {
-            return classify_primitive_cast_target(&name_parts[0].1, &decimals);
+        if name_tokens.len() == 1 {
+            return classify_primitive_cast_target(name_tokens[0].text(), &decimals);
         }
 
-        if name_parts.len() == 2 {
-            if let Ok(mdo_type) = name_parts[0].1.parse::<bsl_metadata::MdoType>() {
-                let (object_range, object_name) = &name_parts[1];
-                self.record_expression_metadata_object_ref(mdo_type, object_name, *object_range);
-                if !self.graph_only {
-                    for ((range, text), category) in name_parts.iter().zip([
-                        crate::source_map::TokenCategory::MdoType,
-                        crate::source_map::TokenCategory::TableName,
-                    ]) {
-                        let kind = syntax::SyntaxKind::IDENT;
-                        let token = crate::source_map::TokenInfo::new(*range, kind, text);
-                        self.source_map.add_token(token, category);
-                    }
-                }
-                return SdblType::reference(mdo_type, object_name);
+        if name_tokens.len() == 2 {
+            if let Ok(mdo_type) = name_tokens[0].text().parse::<bsl_metadata::MdoType>() {
+                let object_token = &name_tokens[1];
+                self.record_expression_metadata_object_ref(
+                    mdo_type,
+                    object_token.text(),
+                    object_token.text_range(),
+                );
+                self.record_token(&name_tokens[0], crate::source_map::TokenCategory::MdoType);
+                self.record_token(object_token, crate::source_map::TokenCategory::TableName);
+                return SdblType::reference(mdo_type, object_token.text());
             }
         }
 
