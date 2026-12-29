@@ -167,6 +167,12 @@ impl Drop for Attribution {
     }
 }
 
+/// Whether an [`attribute_to`] guard is alive. Stable only for a caller that serialises every
+/// attribution of its binary.
+pub fn is_attributed() -> bool {
+    lock_recover(&ATTRIBUTED_TO).is_some()
+}
+
 pub fn entered() -> usize {
     WALKED.load(Ordering::SeqCst)
 }
@@ -310,7 +316,9 @@ mod tests {
             "a counted walk released attribution before selecting its gate"
         );
 
+        assert!(!is_attributed(), "nothing claimed the walks yet");
         let _attributed = attribute_to("ours/Module.bsl");
+        assert!(is_attributed(), "the live guard claims the walks");
         reset();
         let held = hold_walk_start();
 
@@ -326,6 +334,7 @@ mod tests {
 
         let old_parent = tracing::info_span!("request", uri = "file:///ours/Module.bsl");
         drop(_attributed);
+        assert!(!is_attributed(), "a dropped guard still claims the walks");
         let _next = attribute_to("next/Module.bsl");
         reset();
         {
