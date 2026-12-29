@@ -988,8 +988,12 @@ pub fn extract_unresolved_refs(
     let mut out = Vec::new();
     let mut push = |candidates: crate::resolver::CommonModuleCandidates, name: &Name| {
         let candidates = candidates.reflagged(|m| index.is_unread(m));
+        let targets = reference_targets(&candidates, |m| index.find_method(m, name));
+        if targets.is_empty() {
+            return;
+        }
         let lower = stdx::case::fold_lower_per_char(name.as_str());
-        for target in reference_targets(&candidates, |m| index.find_method(m, name)) {
+        for target in targets {
             out.push((target, lower.clone()));
         }
     };
