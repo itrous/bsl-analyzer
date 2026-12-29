@@ -66,6 +66,15 @@ GATE_BAR = 0.05
 GATE_FOREIGN_CORES = 2.0
 GATE_HWM_LIMIT_KB = 7168 * 1024
 GATE_REFS_LIMITS_S = {"references_1_s": 67.7, "references_2_same_s": 32.3, "references_3_other_s": 59.5}
+# Series-A fast-path ceilings (median of 3 candidate runs): absolute bounds at or
+# above `LOAD_MIN_WINDOW_S` (0.5 s) so `LoadWatch` judges foreign load on any
+# violating call and a regression back to whole-config loading or unindexed graph
+# scans blocks immediately without noisy 5% comparisons.
+GATE_FAST_PATH_LIMITS_S = {
+    "metadata_tree_s": 0.5,
+    "metadata_subsystem_s": 0.5,
+    "graph_neighbors_s": 0.5,
+}
 GATE_OBSERVED = ("graph_ready_cpu_s",)
 GATE_DECISIVE = ("graph_resolve_s", "diagnostics_workspace_s")
 GATE_WALL = ("graph_ready_s",)
