@@ -295,7 +295,7 @@ impl PlatformDataInner {
             &parameter_passing_attestations,
             served_platform_version.as_deref(),
         );
-        apply_docs_gap_method_overlay(&mut methods, &global_functions);
+        apply_docs_gap_method_overlay(&mut methods, &global_functions, &types);
         apply_docs_gap_cloned_method_overlay(&mut methods);
         let synthesized_predefined_managers =
             apply_docs_gap_predefined_item_name_overlay(&mut methods);
@@ -1171,11 +1171,17 @@ pub fn docs_gap_synthesized_member_types() -> Vec<&'static str> {
     // `DOCS_GAP_PREDEFINED_ITEM_NAME_MANAGERS` already carries `GetPredefinedItemName` in the
     // bundled 8.3.27 EDT corpus; older HBK corpuses that actually synthesize it drop those
     // manager attestations dynamically in `PlatformData::from_help`.
-    DOCS_GAP_MANAGER_METHODS
+    let mut types = Vec::new();
+    for type_name in DOCS_GAP_MANAGER_METHODS
         .iter()
         .map(|(type_name, _)| *type_name)
         .chain(DOCS_GAP_CLONED_METHODS.iter().map(|(type_name, _, _)| *type_name))
-        .collect()
+    {
+        if !types.contains(&type_name) {
+            types.push(type_name);
+        }
+    }
+    types
 }
 
 /// Methods the platform runs on a type whose help page does not list them,
@@ -1293,21 +1299,44 @@ fn apply_docs_gap_predefined_item_name_overlay(
 fn apply_docs_gap_method_overlay(
     methods: &mut Vec<PlatformMethod>,
     global_functions: &[GlobalFunction],
+    types: &[PlatformType],
 ) {
     use crate::types::MethodVariant;
 
     for (type_name, method_name) in DOCS_GAP_MANAGER_METHODS {
-        let Some(source) =
-            global_functions.iter().find(|f| f.name.fold_lower() == method_name.fold_lower())
+        let type_key = type_name.fold_lower();
+        let Some(owner_type_name) = types
+            .iter()
+            .find(|t| t.english_name.fold_lower() == type_key)
+            .map(|t| t.english_name.clone())
         else {
             continue;
         };
-        let documented = methods
-            .iter_mut()
-            .find(|m| m.type_name == *type_name && m.name.fold_lower() == method_name.fold_lower());
+        let method_key = method_name.fold_lower();
+        let Some(source) = global_functions.iter().find(|f| f.name.fold_lower() == method_key)
+        else {
+            continue;
+        };
+        let variants = || {
+            source
+                .variants
+                .iter()
+                .map(|v| MethodVariant {
+                    variant_name: v.variant_name.clone(),
+                    parameters: v.parameters.clone(),
+                })
+                .collect()
+        };
+        let source_en_key = source.english_name.fold_lower();
+        let documented = methods.iter_mut().find(|m| {
+            m.type_name.fold_lower() == type_key
+                && (m.name.fold_lower() == method_key
+                    || (!source_en_key.is_empty() && m.english_name.fold_lower() == source_en_key))
+        });
         if let Some(method) = documented {
             if method.parameters.is_empty() && method.variants.is_empty() {
                 method.parameters = source.parameters.clone();
+                method.variants = variants();
             }
             continue;
         }
@@ -1319,19 +1348,12 @@ fn apply_docs_gap_method_overlay(
         };
         methods.push(PlatformMethod {
             id: next_id,
-            type_name: SmolStr::new(*type_name),
+            type_name: owner_type_name,
             name: source.name.clone(),
             english_name: source.english_name.clone(),
             return_type: source.return_type.clone(),
             parameters: source.parameters.clone(),
-            variants: source
-                .variants
-                .iter()
-                .map(|v| MethodVariant {
-                    variant_name: v.variant_name.clone(),
-                    parameters: v.parameters.clone(),
-                })
-                .collect(),
+            variants: variants(),
             min_version: source.min_version.clone(),
             removed_in: source.removed_in.clone(),
             context: source.context,
