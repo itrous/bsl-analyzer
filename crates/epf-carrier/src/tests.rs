@@ -224,3 +224,10 @@ fn a_bom_inside_the_module_is_an_unsupported_declaration_form() {
         AdmissionReason::UnsupportedDeclaration
     );
 }
+
+#[test]
+fn inline_inserted_header_directives_are_still_rejected() {
+    let source = "Процедура Проверка()\nЕсли Истина Тогда\nВозврат;\n#Вставка\nКонецЕсли;\n\
+                  Если Ложь Тогда\n#КонецВставки\nВозврат;\nКонецЕсли;\nКонецПроцедуры";
+    assert_eq!(admit(&request(source)).unwrap_err().reason, AdmissionReason::UnsupportedDirective);
+}

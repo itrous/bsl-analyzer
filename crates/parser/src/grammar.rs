@@ -520,6 +520,13 @@ pub(super) fn preprocessor_delete(p: &mut Parser) {
 }
 
 pub(super) fn preprocessor_insert(p: &mut Parser) {
+    // The header of a construct whose closer is not inserted: what follows the
+    // marker is read as code, and the closer stands inside the construct.
+    if p.at_inserted_header() {
+        p.bump_inline_insert_marker();
+        return;
+    }
+
     let m = p.start();
     p.bump();
 
