@@ -16,7 +16,8 @@ use crate::overlays::{
     required_string, OverlayError,
 };
 use crate::snapshot::PlatformSnapshot;
-use crate::types::MethodParam;
+use crate::types::{MethodParam, PlatformProperty, PlatformType};
+use crate::MemberSurfaceAttestation;
 
 /// A misspelt pair of names: `(russian_name, english_name)` as the corpus has them.
 type NamePair = (String, String);
@@ -125,7 +126,7 @@ impl ElementNames {
                             "{context} english_names must be two or more non-empty strings"
                         ))
                     })?;
-                if !seen.insert(name.to_ascii_lowercase()) {
+                if !seen.insert(name.fold_lower()) {
                     return Err(OverlayError(format!("{context} english_names repeats {name}")));
                 }
                 english_names.push(name.to_owned());
@@ -177,12 +178,13 @@ impl ElementNames {
 
     fn correct_types(&self, snapshot: &mut PlatformSnapshot) {
         let mut source_en_counts: FxHashMap<String, usize> = FxHashMap::default();
-        let mut taken_ru: FxHashMap<String, usize> = FxHashMap::default();
-        let mut taken_en: FxHashMap<String, usize> = FxHashMap::default();
+        let mut taken: FxHashMap<String, usize> = FxHashMap::default();
         for ty in &snapshot.types {
-            *source_en_counts.entry(ty.english_name.to_ascii_lowercase()).or_default() += 1;
-            *taken_ru.entry(ty.name.as_str().fold_lower()).or_default() += 1;
-            *taken_en.entry(ty.english_name.to_ascii_lowercase()).or_default() += 1;
+            let ru_key = ty.name.as_str().fold_lower();
+            let en_key = ty.english_name.as_str().fold_lower();
+            *source_en_counts.entry(en_key.clone()).or_default() += 1;
+            *taken.entry(ru_key).or_default() += 1;
+            *taken.entry(en_key).or_default() += 1;
         }
 
         let mut owner_en_renames: FxHashMap<String, SmolStr> = FxHashMap::default();
@@ -193,38 +195,43 @@ impl ElementNames {
             let pair = (ty.name.to_string(), ty.english_name.to_string());
             let Some(corrected) = self.corrections.get(&pair) else { continue };
             let old_ru_key = ty.name.as_str().fold_lower();
-            let old_en_key = ty.english_name.to_ascii_lowercase();
+            let old_en_key = ty.english_name.as_str().fold_lower();
             let new_ru_key = corrected.russian.as_str().fold_lower();
-            let new_en_key = corrected.english.to_ascii_lowercase();
+            let new_en_key = corrected.english.as_str().fold_lower();
 
-            let ru_changed = old_ru_key != new_ru_key;
-            let en_changed = old_en_key != new_en_key;
+            let ru_str_changed = corrected.russian != ty.name.as_str();
+            let en_str_changed = corrected.english != ty.english_name.as_str();
+            let ru_key_changed = old_ru_key != new_ru_key;
+            let en_key_changed = old_en_key != new_en_key;
 
             // Cannot safely re-parent members if two corpus types share the old English name.
-            if en_changed && source_en_counts.get(&old_en_key).copied().unwrap_or(0) > 1 {
+            if en_str_changed && source_en_counts.get(&old_en_key).copied().unwrap_or(0) > 1 {
                 continue;
             }
-            // Only guard names that actually change, against the live (updated) taken set.
-            if ru_changed && taken_ru.get(&new_ru_key).copied().unwrap_or(0) > 0 {
+            if ru_key_changed && key_collides(&taken, &new_ru_key, &old_ru_key, &old_en_key) {
                 continue;
             }
-            if en_changed && taken_en.get(&new_en_key).copied().unwrap_or(0) > 0 {
+            if en_key_changed && key_collides(&taken, &new_en_key, &old_ru_key, &old_en_key) {
                 continue;
             }
 
-            if ru_changed {
-                decrement_count(&mut taken_ru, &old_ru_key);
-                *taken_ru.entry(new_ru_key).or_default() += 1;
+            if ru_key_changed {
+                decrement_count(&mut taken, &old_ru_key);
+                *taken.entry(new_ru_key).or_default() += 1;
+            }
+            if en_key_changed {
+                decrement_count(&mut taken, &old_en_key);
+                *taken.entry(new_en_key).or_default() += 1;
+            }
+            if ru_str_changed {
                 type_refs.insert(pair.0.clone(), SmolStr::new(&corrected.russian));
             }
-            if en_changed {
-                decrement_count(&mut taken_en, &old_en_key);
-                *taken_en.entry(new_en_key).or_default() += 1;
+            if en_str_changed {
                 owner_en_renames.insert(pair.1.clone(), SmolStr::new(&corrected.english));
                 type_refs.insert(pair.1.clone(), SmolStr::new(&corrected.english));
             }
             let new_en = SmolStr::new(&corrected.english);
-            if ru_changed {
+            if ru_str_changed {
                 ctor_syntax_renames.insert(new_en.clone(), (pair.0, corrected.russian.clone()));
             }
             ty.name = SmolStr::new(&corrected.russian);
@@ -255,6 +262,7 @@ impl ElementNames {
         }
 
         if !type_refs.is_empty() {
+            recompute_bare_aliases(&snapshot.types, &mut snapshot.member_surface_attestations);
             for ty in &mut snapshot.types {
                 rewrite_smol_list(&mut ty.iter_element_types, &type_refs);
             }
@@ -286,47 +294,49 @@ impl ElementNames {
             for docs in &mut snapshot.constructor_docs {
                 let Some(owner) = ctor_owner.get(&docs.constructor_id) else { continue };
                 if let Some((old_ru, new_ru)) = ctor_syntax_renames.get(owner) {
-                    docs.syntax = replace_identifier_token(&docs.syntax, old_ru, new_ru, true);
+                    docs.syntax = replace_identifier_token(&docs.syntax, old_ru, new_ru);
                 }
             }
         }
     }
 
     fn correct_methods(&self, snapshot: &mut PlatformSnapshot) {
-        let mut taken_ru: FxHashMap<(String, String), usize> = FxHashMap::default();
-        let mut taken_en: FxHashMap<(String, String), usize> = FxHashMap::default();
+        let mut taken: FxHashMap<(String, String), usize> = FxHashMap::default();
         for m in &snapshot.methods {
-            let owner = m.type_name.to_ascii_lowercase();
-            *taken_ru.entry((owner.clone(), m.name.as_str().fold_lower())).or_default() += 1;
-            *taken_en.entry((owner, m.english_name.to_ascii_lowercase())).or_default() += 1;
+            let owner = m.type_name.as_str().fold_lower();
+            *taken.entry((owner.clone(), m.name.as_str().fold_lower())).or_default() += 1;
+            *taken.entry((owner, m.english_name.as_str().fold_lower())).or_default() += 1;
         }
 
         let mut syntax_renames: FxHashMap<u32, (String, String)> = FxHashMap::default();
         for m in &mut snapshot.methods {
             let pair = (m.name.to_string(), m.english_name.to_string());
             let Some(corrected) = self.corrections.get(&pair) else { continue };
-            let owner = m.type_name.to_ascii_lowercase();
+            let owner = m.type_name.as_str().fold_lower();
             let old_ru_key = (owner.clone(), m.name.as_str().fold_lower());
-            let old_en_key = (owner.clone(), m.english_name.to_ascii_lowercase());
+            let old_en_key = (owner.clone(), m.english_name.as_str().fold_lower());
             let new_ru_key = (owner.clone(), corrected.russian.as_str().fold_lower());
-            let new_en_key = (owner, corrected.english.to_ascii_lowercase());
+            let new_en_key = (owner, corrected.english.as_str().fold_lower());
 
-            let ru_changed = old_ru_key.1 != new_ru_key.1;
-            let en_changed = old_en_key.1 != new_en_key.1;
-            if ru_changed && taken_ru.get(&new_ru_key).copied().unwrap_or(0) > 0 {
+            let ru_str_changed = corrected.russian != m.name.as_str();
+            let ru_key_changed = old_ru_key.1 != new_ru_key.1;
+            let en_key_changed = old_en_key.1 != new_en_key.1;
+            if ru_key_changed && key_collides(&taken, &new_ru_key, &old_ru_key, &old_en_key) {
                 continue;
             }
-            if en_changed && taken_en.get(&new_en_key).copied().unwrap_or(0) > 0 {
+            if en_key_changed && key_collides(&taken, &new_en_key, &old_ru_key, &old_en_key) {
                 continue;
             }
-            if ru_changed {
-                decrement_count(&mut taken_ru, &old_ru_key);
-                *taken_ru.entry(new_ru_key).or_default() += 1;
+            if ru_key_changed {
+                decrement_count(&mut taken, &old_ru_key);
+                *taken.entry(new_ru_key).or_default() += 1;
+            }
+            if en_key_changed {
+                decrement_count(&mut taken, &old_en_key);
+                *taken.entry(new_en_key).or_default() += 1;
+            }
+            if ru_str_changed {
                 syntax_renames.insert(m.id, (pair.0, corrected.russian.clone()));
-            }
-            if en_changed {
-                decrement_count(&mut taken_en, &old_en_key);
-                *taken_en.entry(new_en_key).or_default() += 1;
             }
             m.name = SmolStr::new(&corrected.russian);
             m.english_name = SmolStr::new(&corrected.english);
@@ -335,47 +345,52 @@ impl ElementNames {
         if !syntax_renames.is_empty() {
             for docs in &mut snapshot.method_docs {
                 if let Some((old_ru, new_ru)) = syntax_renames.get(&docs.method_id) {
-                    docs.syntax = replace_identifier_token(&docs.syntax, old_ru, new_ru, true);
+                    docs.syntax = replace_identifier_token(&docs.syntax, old_ru, new_ru);
                 }
             }
         }
     }
 
     fn correct_global_functions(&self, snapshot: &mut PlatformSnapshot) {
-        let mut taken_ru: FxHashMap<String, usize> = FxHashMap::default();
-        let mut taken_en: FxHashMap<String, usize> = FxHashMap::default();
+        let mut taken: FxHashMap<String, usize> = FxHashMap::default();
         for f in &snapshot.global_functions {
-            *taken_ru.entry(f.name.as_str().fold_lower()).or_default() += 1;
-            *taken_en.entry(f.english_name.to_ascii_lowercase()).or_default() += 1;
+            *taken.entry(f.name.as_str().fold_lower()).or_default() += 1;
+            *taken.entry(f.english_name.as_str().fold_lower()).or_default() += 1;
         }
 
         let mut syntax_renames: FxHashMap<u32, (String, String)> = FxHashMap::default();
-        let mut ru_renames: FxHashMap<String, String> = FxHashMap::default();
+        let mut ru_renames: FxHashMap<String, Vec<String>> = FxHashMap::default();
         for f in &mut snapshot.global_functions {
             let pair = (f.name.to_string(), f.english_name.to_string());
             let Some(corrected) = self.corrections.get(&pair) else { continue };
             let old_ru_key = f.name.as_str().fold_lower();
-            let old_en_key = f.english_name.to_ascii_lowercase();
+            let old_en_key = f.english_name.as_str().fold_lower();
             let new_ru_key = corrected.russian.as_str().fold_lower();
-            let new_en_key = corrected.english.to_ascii_lowercase();
+            let new_en_key = corrected.english.as_str().fold_lower();
 
-            let ru_changed = old_ru_key != new_ru_key;
-            let en_changed = old_en_key != new_en_key;
-            if ru_changed && taken_ru.get(&new_ru_key).copied().unwrap_or(0) > 0 {
+            let ru_str_changed = corrected.russian != f.name.as_str();
+            let ru_key_changed = old_ru_key != new_ru_key;
+            let en_key_changed = old_en_key != new_en_key;
+            if ru_key_changed && key_collides(&taken, &new_ru_key, &old_ru_key, &old_en_key) {
                 continue;
             }
-            if en_changed && taken_en.get(&new_en_key).copied().unwrap_or(0) > 0 {
+            if en_key_changed && key_collides(&taken, &new_en_key, &old_ru_key, &old_en_key) {
                 continue;
             }
-            if ru_changed {
-                decrement_count(&mut taken_ru, &old_ru_key);
-                *taken_ru.entry(new_ru_key).or_default() += 1;
+            if ru_key_changed {
+                decrement_count(&mut taken, &old_ru_key);
+                *taken.entry(new_ru_key).or_default() += 1;
+            }
+            if en_key_changed {
+                decrement_count(&mut taken, &old_en_key);
+                *taken.entry(new_en_key).or_default() += 1;
+            }
+            if ru_str_changed {
                 syntax_renames.insert(f.id, (pair.0, corrected.russian.clone()));
-                ru_renames.insert(old_ru_key, corrected.russian.clone());
-            }
-            if en_changed {
-                decrement_count(&mut taken_en, &old_en_key);
-                *taken_en.entry(new_en_key).or_default() += 1;
+                let targets = ru_renames.entry(old_ru_key).or_default();
+                if !targets.iter().any(|t| eq_ignore_case(t, &corrected.russian)) {
+                    targets.push(corrected.russian.clone());
+                }
             }
             f.name = SmolStr::new(&corrected.russian);
             f.english_name = SmolStr::new(&corrected.english);
@@ -384,15 +399,36 @@ impl ElementNames {
         if !syntax_renames.is_empty() {
             for docs in &mut snapshot.global_function_docs {
                 if let Some((old_ru, new_ru)) = syntax_renames.get(&docs.method_id) {
-                    docs.syntax = replace_identifier_token(&docs.syntax, old_ru, new_ru, true);
+                    docs.syntax = replace_identifier_token(&docs.syntax, old_ru, new_ru);
                 }
             }
         }
         if !ru_renames.is_empty() {
+            let mut remaining_ru: FxHashMap<String, usize> = FxHashMap::default();
+            for f in &snapshot.global_functions {
+                *remaining_ru.entry(f.name.as_str().fold_lower()).or_default() += 1;
+            }
             for attestation in &mut snapshot.parameter_passing_attestations {
+                let mut additions = Vec::new();
                 for name in &mut attestation.unverified_functions {
-                    if let Some(new_ru) = ru_renames.get(&name.as_str().fold_lower()) {
-                        *name = new_ru.clone();
+                    let old_key = name.as_str().fold_lower();
+                    let Some(new_names) = ru_renames.get(&old_key) else { continue };
+                    let namesake_remains = remaining_ru.get(&old_key).copied().unwrap_or(0) > 0;
+                    if !namesake_remains && new_names.len() == 1 {
+                        *name = new_names[0].clone();
+                    } else {
+                        for new_name in new_names {
+                            additions.push(new_name.clone());
+                        }
+                    }
+                }
+                for added in additions {
+                    if !attestation
+                        .unverified_functions
+                        .iter()
+                        .any(|existing| eq_ignore_case(existing, &added))
+                    {
+                        attestation.unverified_functions.push(added);
                     }
                 }
             }
@@ -400,38 +436,37 @@ impl ElementNames {
     }
 
     fn correct_properties(&self, snapshot: &mut PlatformSnapshot) {
-        let mut taken_ru: FxHashMap<(String, String), usize> = FxHashMap::default();
-        let mut taken_en: FxHashMap<(String, String), usize> = FxHashMap::default();
+        let mut taken: FxHashMap<(String, String), usize> = FxHashMap::default();
         for p in &snapshot.properties {
-            let owner = p.type_name.to_ascii_lowercase();
-            *taken_ru.entry((owner.clone(), p.name.as_str().fold_lower())).or_default() += 1;
-            *taken_en.entry((owner, p.english_name.to_ascii_lowercase())).or_default() += 1;
+            let owner = p.type_name.as_str().fold_lower();
+            *taken.entry((owner.clone(), p.name.as_str().fold_lower())).or_default() += 1;
+            *taken.entry((owner, p.english_name.as_str().fold_lower())).or_default() += 1;
         }
 
         for p in &mut snapshot.properties {
             let pair = (p.name.to_string(), p.english_name.to_string());
             let Some(corrected) = self.corrections.get(&pair) else { continue };
-            let owner = p.type_name.to_ascii_lowercase();
+            let owner = p.type_name.as_str().fold_lower();
             let old_ru_key = (owner.clone(), p.name.as_str().fold_lower());
-            let old_en_key = (owner.clone(), p.english_name.to_ascii_lowercase());
+            let old_en_key = (owner.clone(), p.english_name.as_str().fold_lower());
             let new_ru_key = (owner.clone(), corrected.russian.as_str().fold_lower());
-            let new_en_key = (owner, corrected.english.to_ascii_lowercase());
+            let new_en_key = (owner, corrected.english.as_str().fold_lower());
 
-            let ru_changed = old_ru_key.1 != new_ru_key.1;
-            let en_changed = old_en_key.1 != new_en_key.1;
-            if ru_changed && taken_ru.get(&new_ru_key).copied().unwrap_or(0) > 0 {
+            let ru_key_changed = old_ru_key.1 != new_ru_key.1;
+            let en_key_changed = old_en_key.1 != new_en_key.1;
+            if ru_key_changed && key_collides(&taken, &new_ru_key, &old_ru_key, &old_en_key) {
                 continue;
             }
-            if en_changed && taken_en.get(&new_en_key).copied().unwrap_or(0) > 0 {
+            if en_key_changed && key_collides(&taken, &new_en_key, &old_ru_key, &old_en_key) {
                 continue;
             }
-            if ru_changed {
-                decrement_count(&mut taken_ru, &old_ru_key);
-                *taken_ru.entry(new_ru_key).or_default() += 1;
+            if ru_key_changed {
+                decrement_count(&mut taken, &old_ru_key);
+                *taken.entry(new_ru_key).or_default() += 1;
             }
-            if en_changed {
-                decrement_count(&mut taken_en, &old_en_key);
-                *taken_en.entry(new_en_key).or_default() += 1;
+            if en_key_changed {
+                decrement_count(&mut taken, &old_en_key);
+                *taken.entry(new_en_key).or_default() += 1;
             }
             p.name = SmolStr::new(&corrected.russian);
             p.english_name = SmolStr::new(&corrected.english);
@@ -442,28 +477,130 @@ impl ElementNames {
     /// duplicate property rows or shadowing any other property of the same owner type.
     fn add_property_aliases(&self, snapshot: &mut PlatformSnapshot) {
         for alias in &self.aliases {
-            let mut owner_taken_en: FxHashSet<String> = snapshot
+            let mut owner_taken: FxHashSet<String> = snapshot
                 .properties
                 .iter()
-                .filter(|p| p.type_name.eq_ignore_ascii_case(&alias.owner))
+                .filter(|p| eq_ignore_case(p.type_name.as_str(), &alias.owner))
                 .flat_map(|p| {
-                    std::iter::once(p.english_name.to_ascii_lowercase())
-                        .chain(p.english_aliases.iter().map(|a| a.to_ascii_lowercase()))
+                    [p.name.as_str().fold_lower(), p.english_name.as_str().fold_lower()]
+                        .into_iter()
+                        .chain(p.english_aliases.iter().map(|a| a.as_str().fold_lower()))
                 })
                 .collect();
 
             let Some(target) = snapshot.properties.iter_mut().find(|p| {
-                p.type_name.eq_ignore_ascii_case(&alias.owner)
+                eq_ignore_case(p.type_name.as_str(), &alias.owner)
                     && eq_ignore_case(p.name.as_str(), &alias.russian)
             }) else {
                 continue;
             };
             for name in &alias.english_names {
-                if owner_taken_en.insert(name.to_ascii_lowercase()) {
+                if owner_taken.insert(name.fold_lower()) {
                     target.english_aliases.push(SmolStr::new(name));
                 }
             }
         }
+    }
+}
+
+/// Indexes additional English property aliases after primary property names so an alias never
+/// shadows another property's primary name.
+pub(crate) fn index_property_aliases(
+    properties: &[PlatformProperty],
+    type_en_to_ru: &FxHashMap<SmolStr, SmolStr>,
+    properties_by_name: &mut FxHashMap<(SmolStr, SmolStr), usize>,
+) {
+    for (idx, prop) in properties.iter().enumerate() {
+        if prop.english_aliases.is_empty() {
+            continue;
+        }
+        let en_type_key: SmolStr = prop.type_name.fold_lower().into();
+        let ru_type_key = type_en_to_ru.get(&en_type_key);
+        for alias in &prop.english_aliases {
+            let alias_key: SmolStr = alias.fold_lower().into();
+            properties_by_name.entry((en_type_key.clone(), alias_key.clone())).or_insert(idx);
+            if let Some(ru_type_key) = ru_type_key {
+                properties_by_name.entry((ru_type_key.clone(), alias_key)).or_insert(idx);
+            }
+        }
+    }
+}
+
+/// Indexes additional English aliases of global-context properties without shadowing primary names.
+pub(crate) fn index_global_property_aliases(
+    properties: &[PlatformProperty],
+    global_owner: &str,
+    global_properties_by_name: &mut FxHashMap<SmolStr, usize>,
+) {
+    for (idx, prop) in properties.iter().enumerate() {
+        if prop.type_name.as_str() != global_owner || prop.english_aliases.is_empty() {
+            continue;
+        }
+        for alias in &prop.english_aliases {
+            let alias_key: SmolStr = alias.fold_lower().into();
+            global_properties_by_name.entry(alias_key).or_insert(idx);
+        }
+    }
+}
+
+fn key_collides<K: Eq + std::hash::Hash>(
+    taken: &FxHashMap<K, usize>,
+    new_key: &K,
+    old_ru_key: &K,
+    old_en_key: &K,
+) -> bool {
+    let self_count = usize::from(new_key == old_ru_key) + usize::from(new_key == old_en_key);
+    taken.get(new_key).copied().unwrap_or(0) > self_count
+}
+
+fn recompute_bare_aliases(types: &[PlatformType], attestations: &mut [MemberSurfaceAttestation]) {
+    if !attestations.iter().any(|att| !att.bare_aliases.is_empty()) {
+        return;
+    }
+    let mut exact_names: FxHashSet<String> = FxHashSet::default();
+    let mut prefix_counts: FxHashMap<String, usize> = FxHashMap::default();
+    for ty in types {
+        let mut seen_prefixes: Vec<String> = Vec::with_capacity(2);
+        for raw in [ty.name.as_str(), ty.english_name.as_str()] {
+            if raw.is_empty() {
+                continue;
+            }
+            exact_names.insert(raw.fold_lower());
+            if let Some((head, _)) = raw.split_once('.') {
+                if !head.is_empty() {
+                    let folded = head.fold_lower();
+                    if !seen_prefixes.contains(&folded) {
+                        seen_prefixes.push(folded.clone());
+                        *prefix_counts.entry(folded).or_default() += 1;
+                    }
+                }
+            }
+        }
+    }
+    for att in attestations {
+        if att.bare_aliases.is_empty() {
+            continue;
+        }
+        let Some(ty) = types.iter().find(|t| t.english_name.as_str() == att.type_name.as_str())
+        else {
+            continue;
+        };
+        let mut heads = Vec::with_capacity(2);
+        for raw in [ty.name.as_str(), ty.english_name.as_str()] {
+            let Some((head, _)) = raw.split_once('.') else { continue };
+            if head.is_empty() {
+                continue;
+            }
+            let folded = head.fold_lower();
+            if exact_names.contains(&folded)
+                || prefix_counts.get(&folded) != Some(&1)
+                || heads.contains(&folded)
+            {
+                continue;
+            }
+            heads.push(folded);
+        }
+        att.bare_aliases = heads;
     }
 }
 
@@ -533,9 +670,9 @@ fn is_ident_char(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '_'
 }
 
-/// Replaces `old` with `new` only at identifier boundaries (and optionally skips `<...>`
-/// parameter placeholders in syntax templates).
-fn replace_identifier_token(text: &str, old: &str, new: &str, skip_angle_brackets: bool) -> String {
+/// Replaces `old` with `new` only at identifier boundaries outside `<...>` parameter placeholders
+/// in syntax templates.
+fn replace_identifier_token(text: &str, old: &str, new: &str) -> String {
     if old.is_empty() || !text.contains(old) {
         return text.to_owned();
     }
@@ -545,19 +682,17 @@ fn replace_identifier_token(text: &str, old: &str, new: &str, skip_angle_bracket
     let bytes = text.as_bytes();
     while pos < bytes.len() {
         let ch = text[pos..].chars().next().expect("valid utf-8 boundary");
-        if skip_angle_brackets {
-            if ch == '<' {
-                depth += 1;
-                out.push(ch);
-                pos += ch.len_utf8();
-                continue;
-            }
-            if ch == '>' {
-                depth = depth.saturating_sub(1);
-                out.push(ch);
-                pos += ch.len_utf8();
-                continue;
-            }
+        if ch == '<' {
+            depth += 1;
+            out.push(ch);
+            pos += ch.len_utf8();
+            continue;
+        }
+        if ch == '>' {
+            depth = depth.saturating_sub(1);
+            out.push(ch);
+            pos += ch.len_utf8();
+            continue;
         }
         if depth == 0 && text[pos..].starts_with(old) {
             let prev_is_ident = text[..pos].chars().next_back().is_some_and(is_ident_char);
@@ -842,6 +977,11 @@ mod tests {
                 "property name alias 0 english_names repeats a",
             ),
             (
+                json!([pair.clone()]),
+                alias_with(json!(["ОbjectEnd", "оbjectEnd"])),
+                "property name alias 0 english_names repeats оbjectEnd",
+            ),
+            (
                 json!([pair]),
                 alias_with(json!(["A", "  "])),
                 "property name alias 0 english_names must be two or more non-empty strings",
@@ -850,5 +990,105 @@ mod tests {
             let error = ElementNames::parse(&overlay_doc(elements, aliases)).unwrap_err();
             assert_eq!(error.to_string(), message);
         }
+    }
+
+    #[test]
+    fn case_only_rename_updates_member_owners_and_refs() {
+        let overlays = overlay_doc(
+            json!([{"russian_name": "МеткаNDEF", "english_name": "TagNDEF", "platform_english_name": "TagNdef"}]),
+            json!([]),
+        );
+        let snapshot =
+            PlatformSnapshot::from_corpus_json_with_overlays(&corpus_json(), &overlays).unwrap();
+        assert_eq!(snapshot.types[0].english_name, "TagNdef");
+        assert_eq!(snapshot.methods[0].type_name, "TagNdef");
+        assert_eq!(snapshot.constructors[0].type_name, "TagNdef");
+    }
+
+    #[test]
+    fn bilingual_collision_space_and_attestation_namesakes_and_bare_aliases_are_preserved() {
+        let cross_lang = json!({
+            "types": [{"name": "Менеджер", "english_name": "Manager"}],
+            "properties": [
+                {"id": 7, "type_name": "Manager", "name": "LeftBottom", "english_name": "Other"},
+                {"id": 8, "type_name": "Manager", "name": "ЛевоНиз", "english_name": "BottomLeft"}
+            ]
+        });
+        let overlays = overlay_doc(
+            json!([{"russian_name": "ЛевоНиз", "english_name": "BottomLeft", "platform_english_name": "LeftBottom"}]),
+            json!([]),
+        );
+        let snapshot = PlatformSnapshot::from_corpus_json_with_overlays(
+            cross_lang.to_string().as_bytes(),
+            &overlays,
+        )
+        .unwrap();
+        let data = PlatformData::from_help(crate::help::PlatformHelp {
+            request: crate::help::PlatformHelpRequest::Bundled,
+            snapshot,
+            origin: None,
+            missing_reason: None,
+        });
+        assert_eq!(data.get_property("Manager", "LeftBottom").unwrap().id, 7);
+
+        let namesake_corpus = json!({
+            "global_functions": [
+                {"id": 1, "name": "Проба", "english_name": "First"},
+                {"id": 2, "name": "Проба", "english_name": "Second", "parameters": [{"name": "Х"}]}
+            ]
+        });
+        let namesake_overlays = json!({
+            "schema_version": 1,
+            "method_parameter_overrides": [],
+            "parameter_passing_attestations": [{
+                "scope": "global_context",
+                "verified_against_version": "8.3.27",
+                "unverified_functions": ["Second"],
+                "evidence_source": "run",
+                "rationale": "test"
+            }],
+            "element_name_corrections": [{
+                "elements": [{"russian_name": "Проба", "english_name": "First", "platform_russian_name": "Новая"}],
+                "evidence_source": "run",
+                "rationale": "test"
+            }]
+        });
+        let namesake_snapshot = PlatformSnapshot::from_corpus_json_with_overlays(
+            namesake_corpus.to_string().as_bytes(),
+            &namesake_overlays.to_string(),
+        )
+        .unwrap();
+        assert!(namesake_snapshot.parameter_passing_attestations[0]
+            .unverified_functions
+            .iter()
+            .any(|n| n == "Проба"));
+
+        let template_corpus = json!({
+            "types": [{"name": "Объект.<Имя>", "english_name": "Old.<Name>"}]
+        });
+        let template_overlays = json!({
+            "schema_version": 1,
+            "method_parameter_overrides": [],
+            "type_member_surface_attestations": [{
+                "type": "Объект",
+                "verified_against_version": "8.3.27",
+                "evidence_source": "run",
+                "rationale": "test"
+            }],
+            "element_name_corrections": [{
+                "elements": [{"russian_name": "Объект.<Имя>", "english_name": "Old.<Name>", "platform_english_name": "New.<Name>"}],
+                "evidence_source": "run",
+                "rationale": "test"
+            }]
+        });
+        let template_snapshot = PlatformSnapshot::from_corpus_json_with_overlays(
+            template_corpus.to_string().as_bytes(),
+            &template_overlays.to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            template_snapshot.member_surface_attestations[0].bare_aliases,
+            ["объект", "new"]
+        );
     }
 }

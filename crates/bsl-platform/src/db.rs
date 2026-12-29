@@ -465,22 +465,11 @@ impl PlatformDataInner {
                 properties_by_name.insert((ru_type_key.clone(), en_prop_key), idx);
             }
         }
-        // Index additional English aliases after primary property names so an alias never
-        // shadows another property's primary name.
-        for (idx, prop) in properties.iter().enumerate() {
-            if prop.english_aliases.is_empty() {
-                continue;
-            }
-            let en_type_key: SmolStr = prop.type_name.fold_lower().into();
-            let ru_type_key = type_en_to_ru.get(&en_type_key);
-            for alias in &prop.english_aliases {
-                let alias_key: SmolStr = alias.fold_lower().into();
-                properties_by_name.entry((en_type_key.clone(), alias_key.clone())).or_insert(idx);
-                if let Some(ru_type_key) = ru_type_key {
-                    properties_by_name.entry((ru_type_key.clone(), alias_key)).or_insert(idx);
-                }
-            }
-        }
+        crate::element_names::index_property_aliases(
+            &properties,
+            &type_en_to_ru,
+            &mut properties_by_name,
+        );
 
         let mut property_docs_by_id = FxHashMap::default();
         for (idx, docs) in property_docs.iter().enumerate() {
@@ -497,15 +486,11 @@ impl PlatformDataInner {
             global_properties_by_name.insert(ru_key, idx);
             global_properties_by_name.insert(en_key, idx);
         }
-        for (idx, prop) in properties.iter().enumerate() {
-            if prop.type_name.as_str() != GLOBAL_CONTEXT_OWNER || prop.english_aliases.is_empty() {
-                continue;
-            }
-            for alias in &prop.english_aliases {
-                let alias_key: SmolStr = alias.fold_lower().into();
-                global_properties_by_name.entry(alias_key).or_insert(idx);
-            }
-        }
+        crate::element_names::index_global_property_aliases(
+            &properties,
+            GLOBAL_CONTEXT_OWNER,
+            &mut global_properties_by_name,
+        );
 
         // `ВариантМодифицирован` and the rest of the per-MDO extension surface
         // live on `… form extension …` types, not on the base form contract.

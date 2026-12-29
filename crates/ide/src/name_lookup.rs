@@ -1144,7 +1144,12 @@ fn from_platform(db: &RootDatabaseImpl, merge: &mut Merge<'_>) -> Vec<NameCandid
 
     for entry in hir::platform_name_entries() {
         db.unwind_if_revision_cancelled();
-        let Some(tier) = merge.best_tier(&[entry.name, entry.english_name]) else {
+        let Some(tier) = merge
+            .best_tier(&[entry.name, entry.english_name])
+            .into_iter()
+            .chain(entry.english_aliases().filter_map(|alias| merge.tier(alias)))
+            .min()
+        else {
             continue;
         };
         let canonical = entry.name;
@@ -2453,5 +2458,27 @@ mod tests {
         assert!(unbuilt.candidates.is_empty());
         assert!(unbuilt.is_partial());
         assert_eq!(unbuilt.state_of(ProviderId::ModuleMembers), Some(ProviderState::NotReady));
+    }
+
+    #[test]
+    fn platform_property_english_aliases_are_found_as_exact_matches() {
+        let db = build(&[]);
+        for (alias, expected_ru) in [
+            ("MultipleChoice", "МножественныйВыбор"),
+            ("CheckFileExist", "ПроверятьСуществованиеФайла"),
+        ] {
+            let query = NameQuery::new(alias, 50).with_categories(&[NameCategory::PlatformMember]);
+            let found = look(&db, &query);
+            assert!(
+                found.candidates.iter().any(|c| {
+                    c.display == expected_ru
+                        && c.platform_ref.as_ref().and_then(|r| r.type_name.as_deref())
+                            == Some("ДиалогВыбораФайла")
+                        && c.match_tier == NameMatchTier::Exact
+                }),
+                "expected exact match for `{alias}` -> `ДиалогВыбораФайла.{expected_ru}`, got: {:?}",
+                found.candidates
+            );
+        }
     }
 }

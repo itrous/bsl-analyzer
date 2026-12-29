@@ -41,6 +41,7 @@ pub struct PlatformNameEntry<'a> {
     pub kind: PlatformNameKind,
     pub name: &'a str,
     pub english_name: &'a str,
+    property: Option<&'a bsl_platform::PlatformProperty>,
     type_name: &'a str,
 }
 
@@ -49,6 +50,11 @@ impl<'a> PlatformNameEntry<'a> {
     /// name first, and the owner is only worth a type lookup for the ones that survive.
     pub fn owner(&self) -> Option<&'a str> {
         platform_owner_display(PlatformData::instance(), self.type_name)
+    }
+
+    /// Additional English spellings accepted by the platform alongside [`Self::english_name`].
+    pub fn english_aliases(&self) -> impl Iterator<Item = &'a str> {
+        self.property.into_iter().flat_map(|prop| prop.english_aliases.iter().map(|s| s.as_str()))
     }
 }
 
@@ -75,24 +81,28 @@ pub fn platform_name_entries() -> &'static [PlatformNameEntry<'static>] {
             kind: PlatformNameKind::GlobalFunction,
             name: &function.name,
             english_name: &function.english_name,
+            property: None,
             type_name: "",
         }));
         entries.extend(platform.all_types().iter().map(|ty| PlatformNameEntry {
             kind: PlatformNameKind::Type,
             name: &ty.name,
             english_name: &ty.english_name,
+            property: None,
             type_name: "",
         }));
         entries.extend(platform.all_methods().iter().map(|method| PlatformNameEntry {
             kind: PlatformNameKind::Method,
             name: &method.name,
             english_name: &method.english_name,
+            property: None,
             type_name: &method.type_name,
         }));
         entries.extend(platform.all_properties().iter().map(|property| PlatformNameEntry {
             kind: PlatformNameKind::Property,
             name: &property.name,
             english_name: &property.english_name,
+            property: Some(property),
             type_name: &property.type_name,
         }));
         entries
