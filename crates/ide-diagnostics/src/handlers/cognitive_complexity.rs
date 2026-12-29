@@ -84,11 +84,11 @@ mod tests {
         expected.assert_eq(&format_diags(code, &diagnostics));
     }
 
-    /// Counted by hand with the current formula (`hir-def` metrics): a structure adds
-    /// 1 + nesting, every `И`/`ИЛИ` adds 1, `ИначеЕсли`/`Иначе` add 1 and nest their
-    /// bodies two levels below the `Если`. Если 1, Для 1, Если 2 (nesting 1),
-    /// Пока 3 (nesting 2), ИначеЕсли 1, `И` 1, Иначе 1, Исключение 4 (inside Иначе:
-    /// nesting 3), `?()` 1 — 15, the default threshold.
+    /// Counted by hand by the SonarSource specification: a structure adds 1 + nesting, a
+    /// sequence of like `И`/`ИЛИ` adds 1, `ИначеЕсли`/`Иначе` add 1 and nest their bodies
+    /// one level, as the `Если` does. Если 1, Для 1, Если 2 (nesting 1), Пока 3 (nesting 2),
+    /// ИначеЕсли 1, `И` 1, `ИЛИ` 1, Иначе 1, Исключение 3 (nesting 2), `?()` 1 — 15, the
+    /// default threshold.
     const AT_THRESHOLD: &str = r#"Функция РазложитьПосылки(Посылки, Режим)
 	Если Посылки = Неопределено Тогда
 		Возврат 0;
@@ -99,7 +99,7 @@ mod tests {
 			Пока Посылка.НеПроверена() Цикл
 				Посылка.Проверить();
 			КонецЦикла;
-		ИначеЕсли Посылка.Тяжелая И Режим = 1 Тогда
+		ИначеЕсли Посылка.Тяжелая И Режим = 1 ИЛИ Посылка.Срочная Тогда
 			Разложено = Разложено + 2;
 		Иначе
 			Попытка
@@ -137,8 +137,13 @@ mod tests {
 
     #[test]
     fn test_composition_over_threshold() {
-        // One more logical operator: 16.
-        let code = AT_THRESHOLD.replace("И Режим = 1 Тогда", "И Режим = 1 И Посылка.Длинная Тогда");
+        // One more operator of the same sequence changes nothing, a new sequence makes 16.
+        let same =
+            AT_THRESHOLD.replace("ИЛИ Посылка.Срочная", "ИЛИ Посылка.Срочная ИЛИ Посылка.Длинная");
+        assert_ne!(same, AT_THRESHOLD);
+        check_diagnostics_snapshot_for(&same, DiagnosticCode::CognitiveComplexity, expect![""]);
+        let code =
+            AT_THRESHOLD.replace("ИЛИ Посылка.Срочная", "ИЛИ Посылка.Срочная И Посылка.Длинная");
         check_diagnostics_snapshot_for(
             &code,
             DiagnosticCode::CognitiveComplexity,

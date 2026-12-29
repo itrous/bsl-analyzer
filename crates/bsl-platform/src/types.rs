@@ -180,6 +180,24 @@ impl GlobalFunction {
         crate::PlatformVersion::is_removed_in_target(self.removed_in.as_deref(), target)
     }
 
+    /// Zero-based index of the source-path parameter when this global function moves a file
+    /// (leaving the destination path as a created file rather than a deleted one).
+    pub fn move_source_param_index(&self) -> Option<usize> {
+        if self.english_name.eq_ignore_ascii_case("MoveFile")
+            || self.english_name.eq_ignore_ascii_case("MoveFileAsync")
+            || stdx::case::eq_ignore_case(&self.name, "ПереместитьФайл")
+            || stdx::case::eq_ignore_case(&self.name, "ПереместитьФайлАсинх")
+        {
+            Some(0)
+        } else if self.english_name.eq_ignore_ascii_case("BeginMovingFile")
+            || stdx::case::eq_ignore_case(&self.name, "НачатьПеремещениеФайла")
+        {
+            Some(1)
+        } else {
+            None
+        }
+    }
+
     /// Heap bytes owned by this global function, memoised by `bsl-platform`'s
     /// `global_function_query` for Salsa's `heap_size` hook: its name/version
     /// `SmolStr`s plus the parameter and overload-variant vecs. New
@@ -237,6 +255,8 @@ pub struct PlatformProperty {
     pub type_name: SmolStr,
     pub name: SmolStr,
     pub english_name: SmolStr,
+    /// Additional English lookup names the platform recognizes for this property.
+    pub english_aliases: Vec<SmolStr>,
     pub property_types: Vec<SmolStr>,
     pub is_readonly: bool,
     pub min_version: Option<SmolStr>,
@@ -257,6 +277,12 @@ impl PlatformProperty {
         stdx::heap::smol_str_bytes(self.type_name.len())
             + stdx::heap::smol_str_bytes(self.name.len())
             + stdx::heap::smol_str_bytes(self.english_name.len())
+            + stdx::heap::vec_bytes::<SmolStr>(self.english_aliases.len())
+            + self
+                .english_aliases
+                .iter()
+                .map(|s| stdx::heap::smol_str_bytes(s.len()))
+                .sum::<usize>()
             + stdx::heap::vec_bytes::<SmolStr>(self.property_types.len())
             + self.property_types.iter().map(|s| stdx::heap::smol_str_bytes(s.len())).sum::<usize>()
             + self.min_version.as_ref().map_or(0, |s| stdx::heap::smol_str_bytes(s.len()))

@@ -651,6 +651,19 @@ pub trait AnalysisProvider {
         Default::default()
     }
 
+    /// Variables of `known_vars` handed to a project procedure proven to delete the temporary file
+    /// named by that argument, keyed by call expression.
+    fn temp_file_wrapper_deletions(
+        &self,
+        _file_id: FileId,
+        _owner: DefWithBodyId,
+        _body: &Body,
+        _known_vars: &rustc_hash::FxHashSet<String>,
+        _is_deletion_call: &dyn Fn(&str) -> bool,
+    ) -> rustc_hash::FxHashMap<hir::ExprIdx, rustc_hash::FxHashSet<String>> {
+        Default::default()
+    }
+
     /// The query literals executed as a whole `Запрос` text in the method.
     fn executed_query_texts(&self, _method_id: MethodId) -> Arc<[hir::ExecutedQueryText]> {
         Arc::from(Vec::new())

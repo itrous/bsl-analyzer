@@ -647,7 +647,15 @@ fn parse_section_payload_after_keyword(line: &str, keyword_len: usize) -> Option
     }
 
     if let Some(payload) = rest.strip_prefix('-') {
-        return Some(returns_header_from_payload(payload.trim_start_matches('-')));
+        let payload = payload.trim_start_matches('-').trim_start();
+        let number_candidate = payload.strip_prefix(['-', '+']).unwrap_or(payload);
+        // No type name starts with a digit, so the dash is the minus of `Returns -1 if …`
+        // (or a spaced dash before a signed number like `Returns - -1 …`). A trailing `:`
+        // still marks an introductory section header such as `Returns - 2 possible types:`.
+        if !payload.ends_with(':') && number_candidate.starts_with(|c: char| c.is_ascii_digit()) {
+            return None;
+        }
+        return Some(returns_header_from_payload(payload));
     }
 
     if let Some(payload) = rest.strip_prefix(';') {
@@ -1547,6 +1555,68 @@ mod tests {
         assert_eq!(docs.returned_value.len(), 1);
         assert_eq!(docs.returned_value[0].name, "соответствие");
         assert_eq!(docs.returned_value[0].description, None);
+    }
+
+    #[test]
+    fn a_negative_number_after_returns_is_prose_of_the_purpose() {
+        for purpose in [
+            "Returns -1 if A is less than B, 0 if equal, and 1 otherwise.",
+            "Returns - 1 if A is less than B.",
+            "Return value -1 means that A is less than B.",
+            "Возвращаемое значение -1 означает, что А меньше Б.",
+            "Возвращаемое значение - -1 означает, что А меньше Б.",
+            "Returns - +1 if A is greater than B.",
+        ] {
+            let comments = [
+                purpose,
+                "Parameters:",
+                " A - Number - First operand.",
+                " B - Number - Second operand.",
+                "Returns:",
+                " Number - Comparison result.",
+            ]
+            .map(str::to_owned);
+
+            let docs = parse_method_docs(&comments).unwrap();
+
+            assert_eq!(docs.purpose.as_deref(), Some(purpose));
+            assert_eq!(docs.parameters.len(), 2, "{purpose}");
+            assert_eq!(docs.returned_value.len(), 1, "{purpose}");
+            assert_eq!(docs.returned_value[0].name, "Number");
+        }
+    }
+
+    #[test]
+    fn a_dash_before_a_type_or_prose_still_opens_the_returns_section() {
+        for (header, payload) in [
+            ("Возвращаемое значение - соответствие.", "соответствие."),
+            ("Возвращаемое значение -Число - Код записи.", "Число - Код записи."),
+            ("Returns --String", "String"),
+            ("Возвращаемое значение - возможные варианты:", "возможные варианты:"),
+            ("Returns - 2 possible types:", "2 possible types:"),
+        ] {
+            assert_eq!(
+                returns_section_header(header),
+                ReturnsHeader::WithPayload(payload.to_owned()),
+                "{header}"
+            );
+        }
+        assert_eq!(returns_section_header("Returns -"), ReturnsHeader::NoPayload);
+
+        let docs = parse_method_docs(
+            &[
+                "Looks up a key.",
+                "Parameters:",
+                " Key - String - Search key.",
+                "Returns - 2 possible types:",
+                " String - Stored value.",
+                " Undefined - Key not found.",
+            ]
+            .map(str::to_owned),
+        )
+        .unwrap();
+        assert_eq!(docs.parameters.len(), 1);
+        assert_eq!(docs.returned_value.len(), 2);
     }
 
     #[test]
