@@ -3,7 +3,6 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     error::Error,
     fmt::{self, Write as _},
-    io,
     ops::ControlFlow,
 };
 
@@ -22,21 +21,17 @@ pub(super) fn run(
     external: Option<&postgres::ExternalBaseline>,
 ) -> CliResult<()> {
     let project = postgres::load_project(&args.source_dir, external)?;
-    let policy = &project.config.search.baseline.workspace_code.policy;
-    if !policy.is_configured() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "workspace baseline policy is not configured in .bsl-analyzer.json",
-        )
-        .into());
-    }
+    let policy = retention::resolve_effective_policy(
+        &project.config.search.baseline.workspace_code.policy,
+        &args.retention,
+    )?;
     let adapter = postgres::build_project_adapter_for_project(
         &project,
         project_model::PostgresAccessMode::Migrator,
     )?;
     perform(
         &adapter,
-        policy,
+        &policy,
         Utc::now(),
         args.execute,
         |text| print!("{text}"),
@@ -491,8 +486,8 @@ pub(super) fn plan(
     }
 
     let records = retention::records_from_catalog(catalog, None);
-    let assessments = retention::analyze(policy, &records, now);
     let heads: HashSet<&str> = catalog.heads.iter().map(|head| head.snapshot_id.as_str()).collect();
+    let assessments = retention::analyze_with_heads(policy, &records, &heads, now);
     let mut delete = Vec::new();
     let mut kept_by_analysis = HashMap::new();
     for assessment in &assessments {

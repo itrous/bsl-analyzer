@@ -129,6 +129,11 @@ pub struct SnapshotPublishStats {
     pub deleted_files: usize,
     pub reused_documents: usize,
     pub written_documents: usize,
+    /// Previous branch head displaced atomically by this `publish_snapshot` transaction, if any.
+    pub superseded_head: Option<String>,
+    /// Row version (`xmin::TEXT`) of `superseded_head` at the moment it was displaced, so delayed
+    /// serving cleanup does not touch a newer publication that reused the same snapshot id.
+    pub superseded_head_xmin: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

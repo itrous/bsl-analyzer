@@ -212,6 +212,7 @@ pub(crate) mod reason {
         ReasonCode("serving_lexical_unavailable");
     pub(crate) const SERVING_SEMANTIC_UNAVAILABLE: ReasonCode =
         ReasonCode("serving_semantic_unavailable");
+    pub(crate) const SERVING_PRUNED: ReasonCode = ReasonCode("serving_pruned");
     pub(crate) const ROOT_ID_NOT_PORTABLE: ReasonCode = ReasonCode("root_id_not_portable");
     pub(crate) const SNAPSHOT_REPUBLISHED_WHILE_PUBLISHING: ReasonCode =
         ReasonCode("snapshot_republished_while_publishing");
@@ -262,6 +263,7 @@ const KNOWN_REASON_CODES: &[ReasonCode] = &[
     reason::REFRESH_RETRY_EXHAUSTED,
     reason::SERVING_LEXICAL_UNAVAILABLE,
     reason::SERVING_SEMANTIC_UNAVAILABLE,
+    reason::SERVING_PRUNED,
     reason::ROOT_ID_NOT_PORTABLE,
     reason::SNAPSHOT_REPUBLISHED_WHILE_PUBLISHING,
     reason::SCHEMA_NAME_TOO_LONG,
@@ -564,6 +566,15 @@ mod tests {
         assert!(!err.is_retryable());
         assert!(!err.is_terminal());
         assert_eq!(err.reason_code(), Some("serving_semantic_unavailable"));
+    }
+
+    #[test]
+    fn serving_pruned_is_terminal() {
+        let err =
+            SearchError::named(reason::SERVING_PRUNED, "snapshot 's1' serving index was pruned");
+        assert!(!err.is_retryable());
+        assert!(err.is_terminal());
+        assert_eq!(err.reason_code(), Some("serving_pruned"));
     }
 
     #[test]

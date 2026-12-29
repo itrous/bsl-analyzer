@@ -22,6 +22,7 @@ use tracing::warn;
 pub(super) const BASELINE_UNAVAILABLE: &str =
     "Baseline lexical serving is temporarily unavailable; please retry shortly.";
 
+#[cfg(test)]
 #[allow(
     clippy::too_many_arguments,
     reason = "the lexical modality takes the tool-dispatch inputs plus the request's cancellation; a one-use context struct would only rename them"
@@ -35,6 +36,31 @@ pub(super) fn lexical_code_hits(
     query: &str,
     limit: usize,
 ) -> Result<CodeHits, SearchFailure> {
+    lexical_code_hits_with_snapshot(
+        engine,
+        cancel,
+        workspace_search_mode,
+        configured_baseline,
+        external_baseline,
+        query,
+        limit,
+    )
+    .map(|(hits, _)| hits)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the lexical modality takes the tool-dispatch inputs plus the request's cancellation; a one-use context struct would only rename them"
+)]
+pub(super) fn lexical_code_hits_with_snapshot(
+    engine: &crate::state::SharedSearchEngine,
+    cancel: &CancellationToken,
+    workspace_search_mode: WorkspaceSearchMode,
+    configured_baseline: Option<&ConfiguredBaselineStatus>,
+    external_baseline: Option<Arc<ExternalBaselineService>>,
+    query: &str,
+    limit: usize,
+) -> Result<(CodeHits, Option<bsl_search::Snapshot>), SearchFailure> {
     let Ok(_disk_read) = engine.disk_gate.try_read() else {
         if engine.disk_gate.recovery_required() {
             return Err(McpError::internal_error(
@@ -43,8 +69,11 @@ pub(super) fn lexical_code_hits(
             )
             .into());
         }
-        return Ok(CodeHits::Pending(
-            "Workspace filesystem transaction is in progress; retry shortly.".to_owned(),
+        return Ok((
+            CodeHits::Pending(
+                "Workspace filesystem transaction is in progress; retry shortly.".to_owned(),
+            ),
+            None,
         ));
     };
     ensure_workspace_search_allowed(configured_baseline)?;
@@ -53,25 +82,38 @@ pub(super) fn lexical_code_hits(
         configured_baseline,
         external_baseline.as_ref(),
     )?;
+    let mut resolved_baseline_snapshot = None;
     let guard = match try_acquire_engine(engine, cancel) {
         Ok(g) => g,
         Err(AcquireFailure::Poisoned) => return Err(engine_lock_poisoned_error().into()),
         Err(AcquireFailure::Cancelled) => return Err(SearchFailure::Cancelled),
         Err(AcquireFailure::TimedOut) => {
             if let Some(source) = external_baseline {
-                match try_direct_lexical_code_no_overlay(&source, cancel, query, limit) {
+                match try_direct_lexical_code_no_overlay(
+                    &source,
+                    cancel,
+                    query,
+                    limit,
+                    &mut resolved_baseline_snapshot,
+                ) {
                     DirectResult::Found(hits) => {
                         if hits.is_empty() {
-                            return Ok(CodeHits::Pending(
-                                "No results found (overlay is warming up, only baseline search available)."
-                                    .to_owned(),
+                            return Ok((
+                                CodeHits::Pending(
+                                    "No results found (overlay is warming up, only baseline search available)."
+                                        .to_owned(),
+                                ),
+                                resolved_baseline_snapshot,
                             ));
                         }
                         // Engine lock is busy, so these are external-baseline direct hits
                         // with no reachable workspace root. Module-keyed methods still get a
                         // graph_id (root-independent); a path-fallback hit would be dropped,
                         // which is fine here — baseline paths are relative, not absolute.
-                        return Ok(CodeHits::Ready { hits, roots: None, overlay: None });
+                        return Ok((
+                            CodeHits::Ready { hits, roots: None, overlay: None },
+                            resolved_baseline_snapshot,
+                        ));
                     }
                     DirectResult::Terminal(error) => {
                         return Err(external_baseline_mcp_error(&error).into());
@@ -80,9 +122,12 @@ pub(super) fn lexical_code_hits(
                     DirectResult::Unavailable => {}
                 }
             }
-            return Ok(CodeHits::Pending(
-                "Search index is busy (a long operation is holding it); please try again in a moment."
-                    .to_owned(),
+            return Ok((
+                CodeHits::Pending(
+                    "Search index is busy (a long operation is holding it); please try again in a moment."
+                        .to_owned(),
+                ),
+                None,
             ));
         }
     };
@@ -91,7 +136,14 @@ pub(super) fn lexical_code_hits(
         match guard.as_ref() {
             Some(engine) => {
                 let direct_start = std::time::Instant::now();
-                let direct = try_direct_lexical_code(engine, &source, cancel, query, limit);
+                let direct = try_direct_lexical_code(
+                    engine,
+                    &source,
+                    cancel,
+                    query,
+                    limit,
+                    &mut resolved_baseline_snapshot,
+                );
                 tracing::debug!(
                     elapsed_ms = direct_start.elapsed().as_millis() as u64,
                     query_len = query.len(),
@@ -121,7 +173,7 @@ pub(super) fn lexical_code_hits(
                             workspace_search_mode,
                             WorkspaceSearchMode::PostgresRemoteOverlay
                         ) {
-                            return Ok(CodeHits::Pending(BASELINE_UNAVAILABLE.to_owned()));
+                            return Ok((CodeHits::Pending(BASELINE_UNAVAILABLE.to_owned()), None));
                         }
                         let fallback_start = std::time::Instant::now();
                         let mut hits =
@@ -138,18 +190,24 @@ pub(super) fn lexical_code_hits(
                     }
                 }
             }
-            None => match try_direct_lexical_code_no_overlay(&source, cancel, query, limit) {
+            None => match try_direct_lexical_code_no_overlay(
+                &source,
+                cancel,
+                query,
+                limit,
+                &mut resolved_baseline_snapshot,
+            ) {
                 DirectResult::Found(hits) => hits,
                 DirectResult::Terminal(error) => {
                     return Err(external_baseline_mcp_error(&error).into());
                 }
                 DirectResult::Cancelled => return Err(SearchFailure::Cancelled),
-                DirectResult::Unavailable => return Ok(CodeHits::NoIndex),
+                DirectResult::Unavailable => return Ok((CodeHits::NoIndex, None)),
             },
         }
     } else {
         let Some(engine) = guard.as_ref() else {
-            return Ok(CodeHits::NoIndex);
+            return Ok((CodeHits::NoIndex, None));
         };
         let mut hits = engine
             .text_search_read_only(query, limit, Some("code"))
@@ -163,7 +221,7 @@ pub(super) fn lexical_code_hits(
     let overlay = overlay_debt_for_answer(
         guard.as_ref().and_then(|engine| engine.workspace_overlay_debt().ok()),
     );
-    Ok(CodeHits::Ready { hits, roots, overlay })
+    Ok((CodeHits::Ready { hits, roots, overlay }, resolved_baseline_snapshot))
 }
 
 /// A lone dotted `Module.Method` (or `<Kind>.<Object>.<Method>`) code-search query whose own
@@ -341,12 +399,14 @@ fn try_direct_lexical_code_no_overlay(
     cancel: &CancellationToken,
     query: &str,
     limit: usize,
+    resolved_out: &mut Option<bsl_search::Snapshot>,
 ) -> DirectResult {
     let snapshot =
         match resolved_snapshot(source.resolve_snapshot(cancel), "direct lexical (no overlay)") {
             Ok(snapshot) => snapshot,
             Err(outcome) => return outcome,
         };
+    *resolved_out = Some(snapshot.clone());
     let mut hits =
         match source.lexical_search(cancel, snapshot.id.0.as_str(), query, Some("code"), limit) {
             Ok(hits) => hits.iter().map(SearchHit::from_lexical).collect(),
@@ -384,11 +444,13 @@ fn try_direct_lexical_code(
     cancel: &CancellationToken,
     query: &str,
     limit: usize,
+    resolved_out: &mut Option<bsl_search::Snapshot>,
 ) -> DirectResult {
     let snapshot = match resolved_snapshot(source.resolve_snapshot(cancel), "direct lexical") {
         Ok(snapshot) => snapshot,
         Err(outcome) => return outcome,
     };
+    *resolved_out = Some(snapshot.clone());
     let (overlay_hits, hidden_paths) =
         match engine.workspace_overlay_lexical_hits_read_only(query, limit) {
             Ok(r) => r,
