@@ -103,7 +103,7 @@ pub(crate) fn parse_edt_read_properties(root: roxmltree::Node<'_, '_>) -> Object
     // An adopted document without the tag inherits the base value, unless its `<extension>`
     // marks the property as controlled: then the omitted tag means the default.
     let posting = (kind == "Document")
-        .then(|| parse_edt_document_posting(root))
+        .then(|| parse_edt_document_posting(root, prop_active("posting")))
         .flatten()
         .map(|value| value.as_str().to_owned());
     let mut result = ObjectReadProperties {

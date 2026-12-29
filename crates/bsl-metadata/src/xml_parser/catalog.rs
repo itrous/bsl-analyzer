@@ -4,9 +4,9 @@ use crate::tabular_section::{TabularSection, TabularSectionAttribute};
 use std::str::FromStr;
 
 use super::helpers::{
-    child_text, child_u32, edt_child_text, find_child, find_mdo_element, is_edt_mdclass_root,
-    parse_designer_document_posting, parse_edt_document_posting, parse_uuid, parse_xml,
-    same_ns_child_text,
+    child_text, child_u32, edt_child_text, edt_extension_node, edt_extension_prop_active,
+    find_child, find_mdo_element, is_edt_mdclass_root, parse_designer_document_posting,
+    parse_edt_document_posting, parse_uuid, parse_xml, same_ns_child_text, same_ns_find_child,
 };
 use super::standard_attributes::{
     add_standard_attributes_from_spec, parse_code_series, MdoProperties,
@@ -358,13 +358,19 @@ fn build_calculation_type_dependency_sections(chart_name: &str) -> Vec<TabularSe
 }
 
 fn parse_register_records(props_node: roxmltree::Node<'_, '_>) -> Vec<(MdoType, String)> {
-    let Some(records_node) = find_child(props_node, "RegisterRecords") else {
+    const XR_NS: &str = "http://v8.1c.ru/8.3/xcf/readable";
+    let Some(records_node) = same_ns_find_child(props_node, "RegisterRecords") else {
         return Vec::new();
     };
 
     records_node
         .children()
-        .filter(|n| n.is_element() && n.tag_name().name() == "Item")
+        .filter(|n| {
+            n.is_element()
+                && n.tag_name().name() == "Item"
+                && (n.tag_name().namespace() == records_node.tag_name().namespace()
+                    || n.tag_name().namespace() == Some(XR_NS))
+        })
         .filter_map(|item| {
             let raw = item.text()?.trim();
             let (prefix, name) = raw.split_once('.')?;
@@ -633,7 +639,11 @@ fn parse_edt_metadata_object_node(
     if mdo_type == MdoType::Document {
         let records: Vec<(MdoType, String)> = root
             .children()
-            .filter(|n| n.is_element() && n.tag_name().name() == "registerRecords")
+            .filter(|n| {
+                n.is_element()
+                    && n.tag_name().namespace().is_none()
+                    && n.tag_name().name() == "registerRecords"
+            })
             .filter_map(|item| {
                 let raw = item.text()?.trim();
                 let (prefix, name) = raw.split_once('.')?;
@@ -645,7 +655,9 @@ fn parse_edt_metadata_object_node(
             })
             .collect();
         mdo.set_register_records(records);
-        mdo.posting = parse_edt_document_posting(root);
+        let posting_active = properties.object_belonging == crate::ObjectBelonging::Own
+            || edt_extension_prop_active(edt_extension_node(root), "posting");
+        mdo.posting = parse_edt_document_posting(root, posting_active);
         mdo.register_records_writing = edt_child_text(root, "registerRecordsWritingOnPost")
             .and_then(crate::RegisterRecordsWriting::parse);
     }

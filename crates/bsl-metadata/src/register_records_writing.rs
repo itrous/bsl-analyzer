@@ -121,12 +121,13 @@ mod tests {
 
         let edt_only_foreign = edt(
             BASE_UUID,
-            r#"<v:registerRecordsWritingOnPost xmlns:v="urn:vendor">WriteModified</v:registerRecordsWritingOnPost>"#,
+            r#"<v:registerRecordsWritingOnPost xmlns:v="urn:vendor">WriteModified</v:registerRecordsWritingOnPost><v:registerRecords xmlns:v="urn:vendor">AccumulationRegister.Партии</v:registerRecords>"#,
         );
         let edt_foreign = parse_document_xml(&edt_only_foreign).unwrap();
         assert_eq!(edt_foreign.posting, Some(DocumentPosting::Allow));
         assert_eq!(edt_foreign.register_records_writing, None);
         assert_eq!(edt_foreign.effective_register_records_writing(), None);
+        assert!(edt_foreign.register_records().is_empty());
     }
 
     #[test]

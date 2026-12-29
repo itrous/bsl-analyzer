@@ -142,6 +142,12 @@ mod tests {
             format!(
                 r#"<Posting>Allow</Posting><v:RegisterRecordsWritingOnPost xmlns:v="urn:vendor">WriteModified</v:RegisterRecordsWritingOnPost>{RECORDS}"#
             ),
+            format!(
+                r#"<v:Posting xmlns:v="urn:vendor">Deny</v:Posting><Posting>Allow</Posting>{modified}<v:RegisterRecords xmlns:v="urn:vendor"><xr:Item>AccumulationRegister.Партии</xr:Item></v:RegisterRecords><RegisterRecords/>"#
+            ),
+            format!(
+                r#"<Posting>Allow</Posting>{modified}<RegisterRecords><v:Item xmlns:v="urn:vendor">AccumulationRegister.Партии</v:Item></RegisterRecords>"#
+            ),
         ] {
             let found = check(&properties);
             assert!(found.is_empty(), "{properties}: {found:#?}");
