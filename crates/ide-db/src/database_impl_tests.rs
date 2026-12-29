@@ -7903,6 +7903,29 @@ fn extension_export_matching_uses_bsl_per_char_case_folding() {
 }
 
 #[test]
+fn intercepting_one_conditional_declaration_preserves_the_sibling_branch() {
+    let early = "#Если Сервер Тогда\nПроцедура Новая(Арг) Экспорт\nКонецПроцедуры\n\
+                 #Иначе\nПроцедура Новая() Экспорт\nКонецПроцедуры\n#КонецЕсли\n";
+    let late = "#Если Не Сервер Тогда\n&Вместо(\"Новая\")\nПроцедура Замена()\nКонецПроцедуры\n\
+                #КонецЕсли\n";
+    let exports = object_module_exports(["", early, late, ""]);
+    assert_eq!(
+        exported_methods(&exports),
+        [("Новая", "Новая", Some("Раннее")), ("Новая", "Замена", Some("Позднее"))]
+    );
+    assert_eq!(exports.methods[0].method.params.len(), 1);
+    assert_eq!(exports.methods[1].method.params.len(), 0);
+}
+
+#[test]
+fn duplicate_exported_variable_in_same_module_keeps_the_first_declaration() {
+    let exports = object_module_exports(["Перем Флаг Экспорт;\nПерем ФЛАГ Экспорт;\n", "", "", ""]);
+    assert_eq!(exports.variables.len(), 1);
+    assert_eq!(exports.variables[0].variable.id.local_id, 0);
+    assert_eq!(exports.variables[0].variable.name.as_str(), "Флаг");
+}
+
+#[test]
 fn an_extension_variable_replaces_the_base_one_of_the_same_name() {
     let exports = object_module_exports([
         "Перем Общая Экспорт;\nПерем Базовая Экспорт;\n",

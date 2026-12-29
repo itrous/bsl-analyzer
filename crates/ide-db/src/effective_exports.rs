@@ -1,10 +1,11 @@
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
 use base_db::SourceRootId;
 use bsl_metadata::MdoType;
 use hir::{
     extract_change_and_validate, interception_effective, interceptor_target, InterceptionKind,
-    ManagerType, MethodSymbol, ModuleId, Name, VariableSymbol,
+    ManagerType, MethodId, MethodSymbol, ModuleId, Name, SymbolTree, VariableSymbol,
 };
 use intern::NormName;
 use rustc_hash::FxHashMap;
@@ -38,7 +39,7 @@ pub struct EffectiveMethodExport {
     pub source_extension: Option<String>,
     pub composition: ExportComposition,
     replaces_effective: bool,
-    origin_rank: usize,
+    target_id: MethodId,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,17 +56,25 @@ pub struct EffectiveModuleExports {
 
 fn replace_effective(methods: &mut Vec<EffectiveMethodExport>, candidate: EffectiveMethodExport) {
     methods.retain(|existing| {
-        !(existing.replaces_effective
-            && existing.origin_rank == candidate.origin_rank
-            && existing.name.eq_ignore_case(&candidate.name))
+        !(existing.replaces_effective && existing.target_id == candidate.target_id)
     });
     methods.push(candidate);
 }
 
-/// A method an extension adds to the module. Later extensions that see its root may intercept it.
-struct AddedMethod {
-    rank: usize,
-    method: MethodSymbol,
+fn find_exported_target(
+    symbols: &SymbolTree,
+    target: &Name,
+    kind: InterceptionKind,
+    interceptor: &MethodSymbol,
+) -> Option<MethodId> {
+    symbols
+        .methods()
+        .find(|symbol| {
+            symbol.is_export
+                && symbol.name.eq_ignore_case(target)
+                && interception_effective(kind, interceptor, symbol)
+        })
+        .map(|symbol| symbol.id)
 }
 
 fn candidate_files(
@@ -121,15 +130,27 @@ pub fn effective_module_exports_query(
     });
 
     let mut result = EffectiveModuleExports::default();
-    let mut added: Vec<AddedMethod> = Vec::new();
+    let mut added: Vec<(usize, Vec<MethodSymbol>)> = Vec::new();
     let mut variable_slots: Vec<Option<EffectiveVariableExport>> = Vec::new();
-    let mut variable_index: FxHashMap<NormName, usize> = FxHashMap::default();
-    let mut push_variable = |export: EffectiveVariableExport| {
+    let mut variable_index: FxHashMap<NormName, (usize, FileId)> = FxHashMap::default();
+    let mut push_variable = |file: FileId, export: EffectiveVariableExport| {
         let key = NormName::intern(export.variable.name.as_str());
-        if let Some(prev) = variable_index.insert(key, variable_slots.len()) {
-            variable_slots[prev] = None;
+        match variable_index.entry(key) {
+            Entry::Occupied(mut occupied) => {
+                let (prev_slot, prev_file) = *occupied.get();
+                if prev_file == file {
+                    // Within one module HIR resolves the first declaration.
+                    return;
+                }
+                variable_slots[prev_slot] = None;
+                occupied.insert((variable_slots.len(), file));
+                variable_slots.push(Some(export));
+            }
+            Entry::Vacant(vacant) => {
+                vacant.insert((variable_slots.len(), file));
+                variable_slots.push(Some(export));
+            }
         }
-        variable_slots.push(Some(export));
     };
 
     for file in files {
@@ -144,44 +165,39 @@ pub fn effective_module_exports_query(
             result.methods.extend(tree.exported_methods().cloned().map(|method| {
                 EffectiveMethodExport {
                     name: method.name.clone(),
+                    target_id: method.id,
                     method,
                     source_extension: None,
                     composition: ExportComposition::Base,
                     replaces_effective: true,
-                    origin_rank: rank,
                 }
             }));
             for variable in tree.exported_variables().cloned() {
-                push_variable(EffectiveVariableExport { variable, source_extension: None });
+                push_variable(file, EffectiveVariableExport { variable, source_extension: None });
             }
             continue;
         }
 
-        let effective_base = effective_target(db, file).map(|id| {
-            let base_rank = db
-                .config_root_rank_and_label(id.base_file(db))
-                .map(|(r, _)| r)
-                .unwrap_or(usize::MAX);
-            (base_rank, hir::symbol_tree_effective(db, id))
-        });
-        let weaving_base = weaving_target(db, file).map(|id| {
-            let base_file = id.base_file(db);
-            let base_rank =
-                db.config_root_rank_and_label(base_file).map(|(r, _)| r).unwrap_or(usize::MAX);
-            (base_rank, db.symbol_tree(ModuleId::new(base_file)))
-        });
+        let effective_tree =
+            effective_target(db, file).map(|id| hir::symbol_tree_effective(db, id));
+        let base_tree =
+            weaving_target(db, file).map(|id| db.symbol_tree(ModuleId::new(id.base_file(db))));
         let parse = db.parse_ref(file);
         // A method the base does not declare may come from an extension this one builds on.
         let visible_ranks = db.visible_config_root_ranks(file);
-        let added_before = |target: &Name| {
+        let added_before = |target: &Name, kind: InterceptionKind, interceptor: &MethodSymbol| {
             added
                 .iter()
                 .rev()
-                .filter(|earlier| {
-                    visible_ranks.as_ref().is_none_or(|ranks| ranks.contains(&earlier.rank))
+                .filter(|(earlier_rank, _)| {
+                    visible_ranks.as_ref().is_none_or(|ranks| ranks.contains(earlier_rank))
                 })
-                .find(|earlier| earlier.method.name.eq_ignore_case(target))
-                .map(|earlier| (earlier.rank, &earlier.method))
+                .flat_map(|(_, methods)| methods.iter())
+                .find(|earlier| {
+                    earlier.name.eq_ignore_case(target)
+                        && interception_effective(kind, interceptor, earlier)
+                })
+                .map(|earlier| earlier.id)
         };
         let mut added_here = Vec::new();
 
@@ -189,19 +205,13 @@ pub fn effective_module_exports_query(
             let node = method.syntax_node(parse);
             if let Some(change) = node.as_ref().and_then(extract_change_and_validate) {
                 let target = Name::new(&change.target);
-                if let Some((origin_rank, _)) = effective_base
+                let target_id = effective_tree
                     .as_ref()
-                    .and_then(|(base_rank, symbols)| {
-                        symbols
-                            .find_method(&target)
-                            .filter(|symbol| symbol.is_export)
-                            .map(|symbol| (*base_rank, symbol))
+                    .and_then(|symbols| {
+                        find_exported_target(symbols, &target, InterceptionKind::Around, method)
                     })
-                    .or_else(|| added_before(&target))
-                    .filter(|(_, symbol)| {
-                        interception_effective(InterceptionKind::Around, method, symbol)
-                    })
-                {
+                    .or_else(|| added_before(&target, InterceptionKind::Around, method));
+                if let Some(target_id) = target_id {
                     replace_effective(
                         &mut result.methods,
                         EffectiveMethodExport {
@@ -210,7 +220,7 @@ pub fn effective_module_exports_query(
                             source_extension: source_extension.clone(),
                             composition: ExportComposition::ChangeAndValidate,
                             replaces_effective: true,
-                            origin_rank,
+                            target_id,
                         },
                     );
                 }
@@ -219,17 +229,13 @@ pub fn effective_module_exports_query(
 
             if let Some(interception) = node.as_ref().and_then(interceptor_target) {
                 let target = Name::new(&interception.target);
-                if let Some((origin_rank, _)) = weaving_base
+                let target_id = base_tree
                     .as_ref()
-                    .and_then(|(base_rank, symbols)| {
-                        symbols
-                            .find_method(&target)
-                            .filter(|symbol| symbol.is_export)
-                            .map(|symbol| (*base_rank, symbol))
+                    .and_then(|symbols| {
+                        find_exported_target(symbols, &target, interception.kind, method)
                     })
-                    .or_else(|| added_before(&target))
-                    .filter(|(_, base)| interception_effective(interception.kind, method, base))
-                {
+                    .or_else(|| added_before(&target, interception.kind, method));
+                if let Some(target_id) = target_id {
                     let (composition, replaces_effective) = match interception.kind {
                         InterceptionKind::Around => (ExportComposition::Instead, true),
                         InterceptionKind::Before => (ExportComposition::Before, false),
@@ -241,7 +247,7 @@ pub fn effective_module_exports_query(
                         source_extension: source_extension.clone(),
                         composition,
                         replaces_effective,
-                        origin_rank,
+                        target_id,
                     };
                     if replaces_effective {
                         replace_effective(&mut result.methods, candidate);
@@ -255,21 +261,23 @@ pub fn effective_module_exports_query(
             if method.is_export {
                 result.methods.push(EffectiveMethodExport {
                     name: method.name.clone(),
+                    target_id: method.id,
                     method: method.clone(),
                     source_extension: source_extension.clone(),
                     composition: ExportComposition::Added,
                     replaces_effective: true,
-                    origin_rank: rank,
                 });
-                added_here.push(AddedMethod { rank, method: method.clone() });
+                added_here.push(method.clone());
             }
         }
-        added.append(&mut added_here);
+        if !added_here.is_empty() {
+            added.push((rank, added_here));
+        }
         for variable in tree.exported_variables().cloned() {
-            push_variable(EffectiveVariableExport {
-                variable,
-                source_extension: source_extension.clone(),
-            });
+            push_variable(
+                file,
+                EffectiveVariableExport { variable, source_extension: source_extension.clone() },
+            );
         }
     }
 

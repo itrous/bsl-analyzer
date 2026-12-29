@@ -1053,6 +1053,16 @@ fn positional_applied_object_card_resolves_without_registered_roots() {
 }
 
 #[test]
+fn exact_export_lookup_matches_bsl_per_char_case_folding() {
+    let mut db = setup_applied_visibility();
+    db.set_file_text(FileId(3), "Перем ΟΔΟΣ Экспорт;\n");
+    db.set_file_text(FileId(4), "Перем οδοσ Экспорт;\n");
+    let card = by_name(&db, "СправочникОбъект.Товары.ΟΔΟΣ").expect("exact export resolves");
+    assert_eq!(card.members.len(), 1);
+    assert_eq!(card.members[0].source_extension.as_deref(), Some("РасширениеА"));
+}
+
+#[test]
 fn ordinary_form_keeps_legacy_full_card_and_exact_local_method() {
     let mut db = setup_forms();
     db.set_file_text(FileId(1), "Процедура ОбычныйHelper()\nКонецПроцедуры\n");

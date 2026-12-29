@@ -1318,7 +1318,7 @@ fn parse_mdo_type(s: &str) -> Option<MdoType> {
 /// Unicode-aware case-insensitive name match (BSL identifiers are case-insensitive and
 /// bilingual identifiers include Cyrillic, which ASCII folding would miss).
 fn name_eq(a: &str, b: &str) -> bool {
-    a.to_lowercase() == b.to_lowercase()
+    stdx::case::eq_ignore_case(a, b)
 }
 
 fn module_context(db: &RootDatabaseImpl, module_id: ModuleId) -> Option<String> {
