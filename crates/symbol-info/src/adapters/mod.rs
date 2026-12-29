@@ -66,7 +66,16 @@ pub fn selected_signature_index(
     binding: &hir::CandidateCallBinding,
     signatures: &[SymbolSignature],
 ) -> Option<usize> {
-    match binding.resolution.selection {
+    selected_signature_index_for_resolution(&binding.resolution, signatures)
+}
+
+/// Same as [`selected_signature_index`], accepting a bare [`hir::CallResolution`]
+/// when the caller rendered signatures outside a `CandidateCallBinding`.
+pub fn selected_signature_index_for_resolution(
+    resolution: &hir::CallResolution,
+    signatures: &[SymbolSignature],
+) -> Option<usize> {
+    match resolution.selection {
         hir::CallSelection::Unique { candidate } => match candidate {
             hir::CandidateId::Platform {
                 method_id,

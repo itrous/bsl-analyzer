@@ -5,7 +5,7 @@
 #[test]
 fn every_source_read_goes_through_the_gate() {
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let found = stdx::read_gate::unmarked_raw_reads(&src, &[]);
+    let found = test_utils::read_gate::unmarked_raw_reads(&src, &[]);
     assert!(
         found.is_empty(),
         "raw content reads that neither use stdx::read_gate nor say `gate-exempt: <why>`:\n{}",
@@ -20,13 +20,14 @@ fn the_source_text_read_waits_out_a_pause_and_reads_normally_without_one() {
     std::fs::write(&file, "Процедура А() КонецПроцедуры").unwrap();
 
     let control = file.clone();
-    let text = stdx::read_gate::assert_reads_unpaused(dir.path(), move || {
+    let text = test_utils::read_gate::assert_reads_unpaused(dir.path(), move || {
         base_db::read_disk_text(&control)
     })
     .unwrap();
-    let paused =
-        stdx::read_gate::assert_waits_for_pause(dir.path(), move || base_db::read_disk_text(&file))
-            .unwrap();
+    let paused = test_utils::read_gate::assert_waits_for_pause(dir.path(), move || {
+        base_db::read_disk_text(&file)
+    })
+    .unwrap();
     assert_eq!(paused, text);
 }
 
@@ -36,6 +37,6 @@ fn the_source_text_read_waits_out_a_pause_and_reads_normally_without_one() {
 #[test]
 fn every_exemption_names_its_read_and_gives_a_reason() {
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let defects = stdx::read_gate::exemption_defects(&src, &[]);
+    let defects = test_utils::read_gate::exemption_defects(&src, &[]);
     assert!(defects.is_empty(), "exemptions that do not hold up:\n{}", defects.join("\n"));
 }

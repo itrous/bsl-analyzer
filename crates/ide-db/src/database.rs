@@ -5036,6 +5036,15 @@ impl RootDatabase for RootDatabaseImpl {
         RootDatabaseImpl::visible_roots_for_file(self, file_id)
     }
 
+    fn indexed_metadata_reference_file_id(
+        &self,
+        config_root: &str,
+        kind: bsl_types::kind::MetadataReferenceKind,
+        name: &str,
+    ) -> Option<FileId> {
+        crate::vfs_helpers::indexed_metadata_reference_file_id(self, config_root, kind, name)
+    }
+
     fn metadata_snapshot_only(&self) -> bool {
         self.try_source_root_input(base_db::METADATA_SOURCE_ROOT).is_some()
             && (self.disk_file_opener().is_some()
