@@ -8,6 +8,8 @@ Such code is tied to data from a specific database and may stop working after de
 
 The current implementation primarily detects direct literal arguments and empty calls such as `FindByDescription()`.
 
+Only calls on the manager of a metadata object are checked: `Catalogs.Currencies`, `Catalogs[Name]`, or a variable the analyzer knows to hold such a manager. A method of the same name on a collection, a structure, a common module, or a value of unknown type is not reported.
+
 ## Examples
 
 Incorrect:
