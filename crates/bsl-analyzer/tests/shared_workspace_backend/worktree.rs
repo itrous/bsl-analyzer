@@ -41,8 +41,13 @@ fn position(source: &str, name: &str) -> (u64, usize) {
 }
 
 fn is_worktree_loading(error: &rmcp::ServiceError) -> bool {
-    matches!(error, rmcp::ServiceError::McpError(error)
-        if error.data.as_ref().is_some_and(|data| data["code"] == "worktree_loading"))
+    matches!(
+        error,
+        rmcp::ServiceError::McpError(error)
+            if error.data.as_ref().is_some_and(|data| {
+                data["code"] == "worktree_loading" && data["retry"] == true
+            })
+    )
 }
 
 /// The answer of the tool itself. A session republishes its view in the background, and a call
@@ -51,7 +56,7 @@ async fn settled(
     client: &Client,
     request: CallToolRequestParams,
 ) -> Result<rmcp::model::CallToolResult, rmcp::ServiceError> {
-    tokio::time::timeout(test_utils::wait::ceiling(Duration::from_secs(60)), async {
+    tokio::time::timeout(test_utils::wait::hang_guard(Duration::from_secs(60)), async {
         loop {
             match client.call_tool(request.clone()).await {
                 Err(error) if is_worktree_loading(&error) => {}
