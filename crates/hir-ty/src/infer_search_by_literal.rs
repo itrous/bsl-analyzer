@@ -5,7 +5,6 @@
 //! to say: a structure or a common module may have a method of the same name.
 
 use bsl_metadata::MdoType;
-use bsl_types::intern::TypeKernelDb;
 use bsl_types::kind::{TypeId, TypeKind};
 use hir_def::body::Body;
 use hir_def::hir::{Expr, Literal};
@@ -48,22 +47,31 @@ impl InferenceContext<'_> {
         // `infer_if_stmt`'s text-order branch replay; upgrade when `infer` adopts CFG
         // fixed-point typing.
         let resolver = self.get_resolver();
-        let is_manager = may_be_search_manager(self.db, &resolver, receiver_ty, method);
+        // Top-level `ObjectManager`/`ThisManager` already passed `resolve_user_call` in
+        // `infer_call` (user methods returned early; unread modules are in `calls_with_unread_target`).
+        let is_manager = may_be_search_manager(self.db, &resolver, receiver_ty, method, false);
         let taken_from_collection = !is_manager && self.is_unknown(receiver_ty) && {
             let obj_resolver = DbObjectResolver::new(self.db, self.context_file_id);
             match self.body.expr(receiver) {
-                Expr::Field { base, .. } => self
-                    .expr_types
-                    .get(&ExprId::from_idx(*base))
-                    .copied()
-                    .is_some_and(|base_ty| may_be_search_collection(self.db, base_ty, method)),
+                Expr::Field { base, field } => {
+                    self.expr_types.get(&ExprId::from_idx(*base)).copied().is_some_and(|base_ty| {
+                        collection_member_is_search(
+                            self.db,
+                            &resolver,
+                            &obj_resolver,
+                            base_ty,
+                            Some(field),
+                            method,
+                        )
+                    })
+                }
                 Expr::Index { base, index } => {
                     let literal_name = match self.body.expr(ExprId::from_idx(*index)) {
                         Expr::Literal(Literal::String(name)) => Some(Name::new(name)),
                         _ => None,
                     };
                     self.expr_types.get(&ExprId::from_idx(*base)).copied().is_some_and(|base_ty| {
-                        index_on_collection_is_search(
+                        collection_member_is_search(
                             self.db,
                             &resolver,
                             &obj_resolver,
@@ -134,63 +142,81 @@ fn may_be_search_manager(
     resolver: &Resolver,
     ty: TypeId,
     method: &Name,
+    check_user_call: bool,
 ) -> bool {
     match db.lookup_type(ty) {
         TypeKind::ObjectManager(facet) => {
             mdo_supports_search(facet.mdo, method)
-                && matches!(
-                    resolve_user_call(db, ty, method, resolver),
-                    UserCallTarget::NotUserMethod
-                )
+                && (!check_user_call
+                    || matches!(
+                        resolve_user_call(db, ty, method, resolver),
+                        UserCallTarget::NotUserMethod
+                    ))
         }
         TypeKind::ThisManager { owner, .. } => {
             mdo_supports_search(owner.mdo_type, method)
-                && matches!(
-                    resolve_user_call(db, ty, method, resolver),
-                    UserCallTarget::NotUserMethod
-                )
+                && (!check_user_call
+                    || matches!(
+                        resolve_user_call(db, ty, method, resolver),
+                        UserCallTarget::NotUserMethod
+                    ))
         }
         TypeKind::PlatformObject(facet) => MANAGER_NAMES
             .iter()
             .find(|(_, ru, en)| name_eq_ci(&facet.name, ru, en))
             .is_some_and(|(mdo, _, _)| mdo_supports_search(*mdo, method)),
         TypeKind::Union(arms) => {
-            arms.iter().any(|arm| may_be_search_manager(db, resolver, *arm, method))
+            arms.iter().any(|arm| may_be_search_manager(db, resolver, *arm, method, true))
         }
         _ => false,
     }
 }
 
-fn may_be_search_collection(db: &dyn TypeKernelDb, ty: TypeId, method: &Name) -> bool {
-    match db.lookup_type(ty) {
-        TypeKind::ManagerCollection(mdo) => mdo_supports_search(*mdo, method),
-        TypeKind::Union(arms) => arms.iter().any(|arm| may_be_search_collection(db, *arm, method)),
-        _ => false,
-    }
-}
-
-fn index_on_collection_is_search(
+fn collection_member_is_search(
     db: &dyn HirDatabase,
     resolver: &Resolver,
     obj_resolver: &DbObjectResolver<'_, dyn HirDatabase>,
     base_ty: TypeId,
-    literal_name: Option<&Name>,
+    member_name: Option<&Name>,
     method: &Name,
 ) -> bool {
     match db.lookup_type(base_ty) {
         TypeKind::ManagerCollection(mdo) => {
-            if let Some(obj_name) = literal_name {
+            if let Some(obj_name) = member_name {
                 if let Some(info) =
                     crate::manager_lookup::lookup_manager_field(db, obj_resolver, base_ty, obj_name)
                 {
-                    return may_be_search_manager(db, resolver, info.ty, method);
+                    return may_be_search_manager(db, resolver, info.ty, method, true);
                 }
             }
             mdo_supports_search(*mdo, method)
         }
-        TypeKind::Union(arms) => arms.iter().any(|arm| {
-            index_on_collection_is_search(db, resolver, obj_resolver, *arm, literal_name, method)
-        }),
+        TypeKind::Union(arms) => {
+            if let Some(obj_name) = member_name {
+                let mut resolved = false;
+                for &arm in arms.iter() {
+                    if matches!(db.lookup_type(arm), TypeKind::ManagerCollection(_)) {
+                        if let Some(info) = crate::manager_lookup::lookup_manager_field(
+                            db,
+                            obj_resolver,
+                            arm,
+                            obj_name,
+                        ) {
+                            resolved = true;
+                            if may_be_search_manager(db, resolver, info.ty, method, true) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                if resolved {
+                    return false;
+                }
+            }
+            arms.iter().any(|arm| {
+                collection_member_is_search(db, resolver, obj_resolver, *arm, member_name, method)
+            })
+        }
         _ => false,
     }
 }
