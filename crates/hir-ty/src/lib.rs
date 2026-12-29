@@ -49,6 +49,7 @@ pub mod static_string;
 pub mod structure_keys;
 pub mod structure_param_keys;
 pub mod subtype;
+pub mod temp_file_wrapper;
 pub mod this_object;
 pub mod this_object_attr;
 mod type_literal;
@@ -120,3 +121,4 @@ pub use platform_resolution::{
 };
 pub use static_string::{extract_language_entries, resolve_static_strings, StaticStringValue};
 pub use subtype::{is_assignable, is_coercible_to, is_ref_ty};
+pub use temp_file_wrapper::deleted_by_wrapper_calls;
