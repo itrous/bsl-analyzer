@@ -685,11 +685,11 @@ fn enclosing_node(
     node
 }
 
-pub const MOBILE_APP_CLIENT: u8 = 1 << 0;
-pub const MOBILE_APP_SERVER: u8 = 1 << 1;
-pub const MOBILE_STANDALONE_SERVER: u8 = 1 << 2;
-pub const MOBILE_SERVER: u8 = MOBILE_APP_SERVER | MOBILE_STANDALONE_SERVER;
-pub const MOBILE_ALL: u8 = MOBILE_APP_CLIENT | MOBILE_SERVER;
+pub(crate) const MOBILE_APP_CLIENT: u8 = 1 << 0;
+pub(crate) const MOBILE_APP_SERVER: u8 = 1 << 1;
+pub(crate) const MOBILE_STANDALONE_SERVER: u8 = 1 << 2;
+pub(crate) const MOBILE_SERVER: u8 = MOBILE_APP_SERVER | MOBILE_STANDALONE_SERVER;
+pub(crate) const MOBILE_ALL: u8 = MOBILE_APP_CLIENT | MOBILE_SERVER;
 
 pub(crate) const MOBILE_RUNTIMES: [(u8, PreprocSymbol); 3] = [
     (MOBILE_APP_CLIENT, PreprocSymbol::MobileAppClient),
@@ -707,17 +707,8 @@ pub struct CompilationModes {
 }
 
 impl CompilationModes {
-    pub const ALL: Self = Self { desktop: [EnvFlags::ALL; 2], mobile: MOBILE_ALL };
-    pub const EMPTY: Self = Self { desktop: [EnvFlags::EMPTY; 2], mobile: 0 };
-
     pub const fn is_empty(self) -> bool {
         self.desktop[0].is_empty() && self.desktop[1].is_empty() && self.mobile == 0
-    }
-
-    pub const fn intersects(self, other: Self) -> bool {
-        self.desktop[0].intersects(other.desktop[0])
-            || self.desktop[1].intersects(other.desktop[1])
-            || (self.mobile & other.mobile) != 0
     }
 
     pub const fn intersection(self, other: Self) -> Self {
@@ -727,16 +718,6 @@ impl CompilationModes {
                 self.desktop[1].intersection(other.desktop[1]),
             ],
             mobile: self.mobile & other.mobile,
-        }
-    }
-
-    pub const fn union(self, other: Self) -> Self {
-        Self {
-            desktop: [
-                self.desktop[0].union(other.desktop[0]),
-                self.desktop[1].union(other.desktop[1]),
-            ],
-            mobile: self.mobile | other.mobile,
         }
     }
 
@@ -799,11 +780,8 @@ impl ModeEnvs {
         let env = if env.is_empty() { EnvFlags::ALL } else { env };
         let (server_true, server_false) = initial_server_mode_envs(env);
         let mobile_base =
-            match (env.intersects(EnvFlags::ALL_CLIENTS), env.intersects(EnvFlags::SERVER_SIDE)) {
-                (false, true) => MOBILE_SERVER,
-                (true, false) => MOBILE_APP_CLIENT,
-                _ => MOBILE_ALL,
-            };
+            if env.intersects(EnvFlags::MOBILE_CLIENT) { MOBILE_APP_CLIENT } else { 0 }
+                | if env.intersects(EnvFlags::SERVER) { MOBILE_SERVER } else { 0 };
         let definite = CompilationModes {
             desktop: [self.definite[0] & server_false, self.definite[1] & server_true],
             mobile: self.definite_mobile & mobile_base,

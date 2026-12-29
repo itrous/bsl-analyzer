@@ -7996,6 +7996,29 @@ fn replacing_only_a_subset_of_multi_target_interceptor_keeps_other_targets() {
 }
 
 #[test]
+fn object_module_full_environment_cover_replaces_base_and_preserves_unrelated_empty_exports() {
+    // Covering all object-module desktop/server environments also covers its mobile servers
+    // (an object module does not compile on MobileAppClient).
+    let covered = object_module_exports([
+        "Процедура Новая() Экспорт\nКонецПроцедуры\n",
+        "#Если Сервер Или ВнешнееСоединение Или ТолстыйКлиентОбычноеПриложение Или ТолстыйКлиентУправляемоеПриложение Тогда\n\
+         &Вместо(\"Новая\")\nПроцедура Замена()\nКонецПроцедуры\n#КонецЕсли\n",
+        "",
+        "",
+    ]);
+    assert_eq!(exported_methods(&covered), [("Новая", "Замена", Some("Раннее"))]);
+
+    // Replacing one method does not drop unrelated methods with empty active modes regardless of order.
+    let base = "Процедура База() Экспорт\nКонецПроцедуры\n";
+    let thin_only =
+        "#Если ТонкийКлиент Тогда\nПроцедура ТолькоТонкий() Экспорт\nКонецПроцедуры\n#КонецЕсли\n";
+    let replace = "&Вместо(\"База\")\nПроцедура Замена()\nКонецПроцедуры\n";
+    let first = object_module_exports([base, &format!("{thin_only}{replace}"), "", ""]);
+    let second = object_module_exports([base, &format!("{replace}{thin_only}"), "", ""]);
+    assert_eq!(first.methods.len(), second.methods.len());
+}
+
+#[test]
 fn duplicate_exported_variable_in_same_module_keeps_the_first_declaration() {
     let exports = object_module_exports(["Перем Флаг Экспорт;\nПерем ФЛАГ Экспорт;\n", "", "", ""]);
     assert_eq!(exports.variables.len(), 1);
