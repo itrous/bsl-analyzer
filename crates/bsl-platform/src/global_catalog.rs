@@ -5,6 +5,7 @@ use std::fmt;
 use std::str::FromStr;
 use stdx::case::CaseExt;
 
+use crate::system_enum_environments::SystemEnumEnvironments;
 use crate::{
     generated, ContextAvailability, PlatformDataInner, RawPlatformGlobalKind,
     RawPlatformGlobalSymbol,
@@ -322,6 +323,8 @@ impl PlatformGlobalCatalog {
             };
         }
 
+        let environments = SystemEnumEnvironments::parse(crate::snapshot::CURATED_OVERLAYS)
+            .expect("the curated overlays are part of the build and checked by its tests");
         let mut releases = Vec::with_capacity(raw_releases.len());
         for raw_rel in raw_releases {
             let meta = raw_rel.metadata;
@@ -348,7 +351,7 @@ impl PlatformGlobalCatalog {
                 ambiguous_names: FxHashSet::default(),
             };
             for raw in raw_rel.symbols {
-                let sym = Self::materialize(raw, platform);
+                let sym = Self::materialize(raw, platform, &environments);
                 let idx = rel.symbols.len();
                 let aliases = [sym.canonical_ru.clone(), sym.canonical_en.clone()];
                 rel.symbols.push(sym);
@@ -381,7 +384,7 @@ impl PlatformGlobalCatalog {
         // symbols introduced in newer attested releases (e.g. 8.5.1) so bare
         // `lookup()` recognizes all attested globals without losing 8.3.27 precedence.
         for raw in raw_releases[0].symbols {
-            catalog.push(Self::materialize(raw, platform));
+            catalog.push(Self::materialize(raw, platform, &environments));
         }
         for raw_rel in &raw_releases[1..] {
             for raw in raw_rel.symbols {
@@ -390,7 +393,7 @@ impl PlatformGlobalCatalog {
                 let exists = (!ru_key.is_empty() && catalog.by_name.contains_key(&ru_key))
                     || (!en_key.is_empty() && catalog.by_name.contains_key(&en_key));
                 if !exists {
-                    catalog.push(Self::materialize(raw, platform));
+                    catalog.push(Self::materialize(raw, platform, &environments));
                 }
             }
         }
@@ -400,8 +403,9 @@ impl PlatformGlobalCatalog {
     fn materialize(
         raw: &RawPlatformGlobalSymbol,
         platform: &PlatformDataInner,
+        environments: &SystemEnumEnvironments,
     ) -> PlatformGlobalSymbol {
-        let context = Some(context_from_mask(raw.environment_mask));
+        let mut context = context_from_mask(raw.environment_mask);
         let (kind, capabilities, min_version, value_type) = match raw.kind {
             RawPlatformGlobalKind::Function => {
                 let details = platform
@@ -434,6 +438,9 @@ impl PlatformGlobalCatalog {
                 )
             }
             RawPlatformGlobalKind::SystemEnum => {
+                environments
+                    .apply(raw.canonical_ru, raw.canonical_en, &mut context)
+                    .expect("the curated overlays are part of the build and checked by its tests");
                 let details = platform
                     .get_type(raw.canonical_ru)
                     .or_else(|| platform.get_type(raw.canonical_en));
@@ -458,7 +465,7 @@ impl PlatformGlobalCatalog {
             canonical_en: raw.canonical_en.into(),
             kind,
             capabilities,
-            context,
+            context: Some(context),
             min_version,
             value_type,
         }

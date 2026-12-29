@@ -451,7 +451,8 @@ fn push_literal_text(
     base: TextSize,
 ) -> bool {
     let relative = |offset: TextSize| u32::from(offset - base);
-    let mut started = false;
+    let mut has_segment = false;
+    let mut open_multiline = false;
     let mut line_break_start = None;
 
     for child in literal.children_with_tokens() {
@@ -464,17 +465,19 @@ fn push_literal_text(
         };
         let start = relative(token.text_range().start());
         match token.kind() {
-            SyntaxKind::STRING if !started => {
+            SyntaxKind::STRING if !open_multiline => {
                 let text = token.text();
                 let content = text[1..].strip_suffix('"').unwrap_or(&text[1..]);
                 builder.push_content(content, start + 1);
-                return true;
+                has_segment = true;
+                line_break_start = None;
             }
-            SyntaxKind::STRING_START if !started => {
-                started = true;
+            SyntaxKind::STRING_START if !open_multiline => {
+                open_multiline = true;
+                has_segment = true;
                 builder.push_content(&token.text()[1..], start + 1);
             }
-            SyntaxKind::STRING_PART | SyntaxKind::STRING_TAIL if started => {
+            SyntaxKind::STRING_PART | SyntaxKind::STRING_TAIL if open_multiline => {
                 let text = token.text();
                 let break_start = line_break_start.take().unwrap_or(start);
                 builder.push_unit('\n', break_start, start + 1 - break_start);
@@ -486,7 +489,7 @@ fn push_literal_text(
                 };
                 builder.push_content(content, start + 1);
                 if token.kind() == SyntaxKind::STRING_TAIL {
-                    break;
+                    open_multiline = false;
                 }
             }
             SyntaxKind::NEWLINE => line_break_start = Some(start),
@@ -496,7 +499,7 @@ fn push_literal_text(
         }
     }
 
-    started
+    has_segment
 }
 
 #[derive(Default)]

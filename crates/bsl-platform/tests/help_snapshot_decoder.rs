@@ -465,3 +465,27 @@ fn undated_show_message_box_and_show_value_still_decode() {
         );
     }
 }
+
+#[test]
+fn system_enum_environment_restriction_applies_to_unmarked_type() {
+    let mut corpus = fixture_value();
+    corpus["types"].as_array_mut().unwrap().push(json!({
+        "name": "ТипИнтернетСоединения",
+        "english_name": "InternetConnectionType"
+    }));
+
+    let snapshot = decode(&corpus).expect("corpus with unmarked enum type must decode");
+    let ty = snapshot
+        .types
+        .iter()
+        .find(|ty| ty.english_name == "InternetConnectionType")
+        .expect("InternetConnectionType decoded");
+    let availability = bsl_platform::ContextAvailability::effective(ty.context.as_ref());
+    assert!(!availability.thin_client && !availability.server);
+    assert!(
+        availability.thick_client
+            && availability.web_client
+            && availability.mobile_client
+            && availability.external_connection
+    );
+}

@@ -4,8 +4,10 @@
 not generated. The analyzer loads it at runtime and applies it to every help
 corpus it serves — the built-in interface facts (`platform_facts.json`), an
 installed platform, or a corpus package — so a correction reaches whichever
-source is configured. `build.rs` does not take part in it: the crate's build
-step generates the EDT global catalog only. The base `platform_facts.json`
+source is configured. One section corrects the EDT global catalog as well, also
+at runtime (see "System enumeration environment correction schema"). `build.rs`
+does not take part in it: the crate's build step generates the catalog from its
+file as it stands. The base `platform_facts.json`
 remains an unchanged extract of the 1C platform help archives.
 
 ## Method parameter override schema
@@ -410,6 +412,38 @@ uncorrected, because neither would be the right pick. An entry whose type or
 member a corpus does not have does not apply to it, two entries resolving to
 one record are refused, and the curated entries are guarded by
 `crates/bsl-platform/tests/bundled_facts.rs`.
+
+## System enumeration environment correction schema
+
+<!-- overlay-document -->
+```json
+{
+  "schema_version": 1,
+  "method_parameter_overrides": [],
+  "system_enum_environment_corrections": [
+    {
+      "environment": "thin_client",
+      "available": true,
+      "enumerations": ["ArchiveFileCompressionMethod", "DataLockMode"],
+      "evidence_source": "a runtime probe evaluates the names in the thin client of both releases",
+      "rationale": "the EDT model leaves the environment out"
+    }
+  ]
+}
+```
+
+States whether system enumerations are available in one environment, against the
+EDT model that says the opposite. Two records carry the availability of an
+enumeration, and both take the correction: the symbol of `global_catalog.json`,
+in every release of it, which the `UnavailableInEnvironment` check reads, and
+the type record of the served corpus, which `syntax_help` and hover show.
+`environment` is `thin_client` or `server`, the two a probe has covered; the
+other environments of the record keep what the model says. A name may be spelled
+in either language. A name a corpus does not have does not apply to it, and a
+name repeated for one environment is refused. The curated entries are guarded by
+`crates/bsl-platform/tests/bundled_facts.rs`: every name must be a system
+enumeration of the catalog, and an entry the regenerated catalog already agrees
+with fails there and is to be removed.
 
 ## Type member surface attestation schema
 
