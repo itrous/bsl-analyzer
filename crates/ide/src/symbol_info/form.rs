@@ -129,14 +129,22 @@ fn resolve_form_lookup(
                 .map(|form| (file, form))
         })
         .or_else(|| sema.form(form_file).map(|form| (form_file, form)))?;
-    let path_key = file_path(db, form_file).and_then(|path| hir::parse_form_module_path(&path));
+    // A common form in an extension keeps its own dialog without inheriting from the base
+    // configuration, so when the active dialog comes from `position_module`, that module is
+    // the form's sole module for exports and method lookups alike.
+    let (file_id, position_module) = if lookup.owner.is_none() && form_file_id != form_file {
+        (form_file_id, None)
+    } else {
+        (form_file, position_module)
+    };
+    let path_key = file_path(db, file_id).and_then(|path| hir::parse_form_module_path(&path));
     let owner = path_key
         .as_ref()
         .and_then(|key| key.owner.clone())
         .or_else(|| lookup.owner.map(|(mdo_type, object)| (mdo_type, object.to_string())));
     let form_name =
         path_key.map(|key| key.form_name).unwrap_or_else(|| lookup.form_name.to_string());
-    Some(ResolvedForm { file_id: form_file, position_module, form_file_id, owner, form_name, form })
+    Some(ResolvedForm { file_id, position_module, form_file_id, owner, form_name, form })
 }
 
 /// `Форма` / `Form` as the marker segment of an owned form's qualified name.

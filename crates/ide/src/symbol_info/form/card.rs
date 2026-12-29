@@ -8,8 +8,8 @@ use vfs::FileId;
 use super::ResolvedForm;
 use crate::symbol_info::{
     card_from_method_sig, collect_applied_members, file_path, module_export_members, name_eq,
-    platform_receiver_members, type_label, SymbolContainer, SymbolInfoCard, SymbolInfoRequest,
-    SymbolMember, SymbolMemberOrigin,
+    platform_receiver_members, root_label, type_label, SymbolContainer, SymbolInfoCard,
+    SymbolInfoRequest, SymbolMember, SymbolMemberOrigin,
 };
 
 pub(super) fn form_card(
@@ -105,7 +105,7 @@ fn managed_form_members(
             Some(&resolved.form_name),
             req.position.map(|position| position.file_id),
         )),
-        None => members.extend(base_form_export_members(db, resolved.form_file_id)),
+        None => members.extend(base_form_export_members(db, resolved.file_id)),
     }
     for type_name in hir::managed_form_platform_type_names(&resolved.form) {
         members.extend(platform_receiver_members(
@@ -119,6 +119,7 @@ fn managed_form_members(
 }
 
 fn base_form_export_members(db: &RootDatabaseImpl, file_id: FileId) -> Vec<SymbolMember> {
+    let source_extension = root_label(db, file_id);
     db.symbol_tree(ModuleId::new(file_id))
         .exported_methods()
         .map(|method| {
@@ -129,13 +130,15 @@ fn base_form_export_members(db: &RootDatabaseImpl, file_id: FileId) -> Vec<Symbo
                 .collect::<Vec<_>>()
                 .join(", ");
             let keyword = if method.is_function { "Функция" } else { "Процедура" };
-            SymbolMember::callable(
+            let mut member = SymbolMember::callable(
                 method.name.as_str(),
                 "Метод",
                 "method",
                 format!("{keyword} {}({params}) Экспорт", method.name.as_str()),
                 SymbolMemberOrigin::Module,
-            )
+            );
+            member.source_extension = source_extension.clone();
+            member
         })
         .collect()
 }
@@ -177,11 +180,12 @@ pub(super) fn form_member_card(
             // An exported variable has no method card and is answered as a candidate below.
             // A base exported method resolves in `resolved.file_id` directly so a same-named
             // private method in `position_module` cannot shadow the exported candidate.
-            // For common forms (`owner == None`), exports were read from `resolved.form_file_id`.
-            if is_module_method(&members[0]) && members[0].source_extension.is_none() {
-                let module =
-                    if resolved.owner.is_some() { resolved.file_id } else { resolved.form_file_id };
-                return form_method_card_in(db, symbol, resolved, module, member, req);
+            // A common form reads its exports directly from `resolved.file_id`, so a single
+            // exported method resolves to its method card regardless of root label.
+            if is_module_method(&members[0])
+                && (resolved.owner.is_none() || members[0].source_extension.is_none())
+            {
+                return form_method_card_in(db, symbol, resolved, resolved.file_id, member, req);
             }
         }
         if members.is_empty() {

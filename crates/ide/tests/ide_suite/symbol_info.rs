@@ -1210,7 +1210,10 @@ fn common_form_extension_position_uses_its_own_dialog_and_exports() {
     db.set_file_source_root(base_file, SourceRootId(0));
     db.set_file_source_root(ext_file, SourceRootId(0));
     db.set_file_text(base_file, "Процедура БазовыйЭкспорт() Экспорт\nКонецПроцедуры\n");
-    db.set_file_text(ext_file, "Процедура РасшЭкспорт() Экспорт\nКонецПроцедуры\n");
+    db.set_file_text(
+        ext_file,
+        "Процедура РасшЭкспорт() Экспорт\nКонецПроцедуры\nПроцедура РеквизитРасширения() Экспорт\nКонецПроцедуры\n",
+    );
     db.set_all_config_paths(
         vec![(None, base.clone()), (Some("Расширение".to_string()), extension.clone())],
         Some(bsl_metadata::ExtensionScope::InfoBase),
@@ -1223,6 +1226,16 @@ fn common_form_extension_position_uses_its_own_dialog_and_exports() {
     let exact = by_name_at(&db, "ОбщаяФорма.ОбщаяФорма.РасшЭкспорт", ext_file).unwrap();
     assert_eq!(exact.kind, "procedure", "{exact:?}");
     assert!(exact.definition_path.as_deref().is_some_and(|p| p.contains("/extension/")));
+    assert!(by_name_at(&db, "ОбщаяФорма.ОбщаяФорма.БазовыйЭкспорт", ext_file).is_none());
+
+    let collision = by_name_at(&db, "ОбщаяФорма.ОбщаяФорма.РеквизитРасширения", ext_file).unwrap();
+    assert_eq!(collision.kind, "member candidates", "{collision:?}");
+    let method = collision.members.iter().find(|m| m.member_kind == "method").unwrap();
+    assert_eq!(method.source_extension.as_deref(), Some("Расширение"));
+
+    let from_base = by_name_at(&db, "ОбщаяФорма.ОбщаяФорма.БазовыйЭкспорт", base_file).unwrap();
+    assert_eq!(from_base.kind, "procedure", "{from_base:?}");
+    assert!(from_base.definition_path.as_deref().is_some_and(|p| p.contains("/base/")));
     std::fs::remove_dir_all(temp_root).unwrap();
 }
 
