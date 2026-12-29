@@ -418,6 +418,17 @@ fn raise_stmt(p: &mut Parser) {
 
     if p.at(T![LParen]) && !paren_continues_as_expression(p) {
         parse_raise_call_args(p);
+        while (p.at(T![PreEndInsert]) && p.inline_insert_open())
+            || ((p.at_torn_if_end() || p.at_torn_if_inline())
+                && expressions::at_inline_directives_before(p, |kind| kind == T![Semicolon]))
+        {
+            p.check_iteration_limit();
+            if p.at(T![PreEndInsert]) && p.inline_insert_open() {
+                p.bump_inline_insert_marker();
+            } else {
+                expressions::inline_directives(p);
+            }
+        }
     } else if !at_end_of_statement(p) {
         expressions::expression(p);
     }

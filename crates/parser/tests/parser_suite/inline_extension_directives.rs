@@ -355,7 +355,10 @@ fn raise_call_args_after_closing_or_deleted_directives_parse_cleanly() {
         "Процедура П(А, Б)\nЕсли А Тогда\nХ = 1;\n#Вставка\n#Если Сервер Тогда\nИначе\n\
          ВызватьИсключение\n#Иначе\nИначеЕсли Б Тогда\nВызватьИсключение\n#КонецЕсли\n\
          (\"Ошибка\", КатегорияОшибки.ОшибкаСети);\n#КонецВставки\nКонецЕсли;\nКонецПроцедуры",
+        "Процедура П(Данные)\nВызватьИсключение\n#Удаление\nСтрока\n#КонецУдаления\n(Данные)\n\
+         #Если Не Сервер Тогда\n.Описание\n#КонецЕсли\n;\nКонецПроцедуры",
     ] {
-        assert_clean_lossless(source);
+        let parsed = assert_clean_lossless(source);
+        assert!(!has_node(&parsed, SyntaxKind::EMPTY_STMT), "{source}");
     }
 }
