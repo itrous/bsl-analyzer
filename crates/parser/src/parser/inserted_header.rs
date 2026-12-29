@@ -1,110 +1,179 @@
-//! Insertions (`#Вставка … #КонецВставки`) that open a construct the text around them closes.
+//! Insertions (`#Вставка … #КонецВставки`) that share a construct with text outside of
+//! insertions.
 //!
-//! An extension replaces the header of a statement by deleting it and inserting its own; the body
-//! and the closing word stay in the text of the base. Such an insertion cannot be kept as an
-//! opaque part: the closing word would be left without a construct. It is read as code instead,
-//! its two markers standing among the statements.
+//! An extension replaces the header of a statement by deleting it and inserting its own, or
+//! splits/closes a base construct; the rest of the construct stays in the text of the base. Such
+//! an insertion (and any other insertion coupled to it by a shared construct) cannot be kept as
+//! an opaque part: the remaining part in the base would be left unmatched. It is read as code
+//! instead, its two markers standing among the statements.
 //!
-//! An insertion whose construct is closed by another insertion stays opaque, as both of them do.
+//! An insertion whose constructs are closed only by other insertions, with no link to base text,
+//! stays opaque, as all of them do.
 
 use crate::parser::block_words::{block_word, Block, BlockWord};
 use crate::parser::input::Sig;
-use crate::parser::Parser;
+use crate::parser::{torn_if, Parser, MAX_NESTING_DEPTH};
 
 impl Parser<'_> {
-    /// Whether the `#Вставка` here opens a construct that is closed outside of insertions or
-    /// never. Decided once for the whole input, as the pairs of markers are.
+    /// Whether the `#Вставка` here participates in a construct whose other end is outside of
+    /// insertions or missing. Decided once for the whole input, as the pairs of markers are.
     pub(crate) fn at_inserted_header(&self) -> bool {
         self.inserted_headers
-            .get_or_init(|| inserted_headers(|pos| self.input.kind(pos)))
+            .get_or_init(|| {
+                inserted_headers(|pos| self.input.kind(pos), self.conditionals(), self.input.len())
+            })
             .binary_search(&self.pos)
             .is_ok()
     }
 }
 
-/// The method being walked.
+/// The scope (method or module code) being walked.
 #[derive(Default)]
-struct Method {
+struct Scope {
     /// The constructs open here, each with the insertion that opened it.
     blocks: Vec<(Block, Option<usize>)>,
-    /// How many constructs were open at each `#Если` still open.
-    groups: Vec<usize>,
     /// The insertion being read.
     insertion: Option<usize>,
-    /// An insertion that left a construct open, and whether the text of the base closes it.
-    left_open: Vec<(usize, bool)>,
-    /// The constructs of the method do not pair up, so nothing is concluded about it.
+    /// Insertions anchored directly to base text (opening a base-closed or unclosed construct,
+    /// or closing a base-opened construct).
+    anchored: Vec<usize>,
+    /// Undirected coupling edges between insertions that share a construct.
+    coupled: Vec<(usize, usize)>,
+    /// The constructs of the scope do not pair up, so nothing is concluded about it.
     unpaired: bool,
 }
 
-impl Method {
+impl Scope {
     fn close(&mut self, block: Block) {
         match self.blocks.pop() {
-            Some((opened, by)) if opened == block => {
-                if let Some(by) = by.filter(|_| by != self.insertion) {
-                    self.left_open.push((by, self.insertion.is_none()));
+            Some((opened, opened_by)) if opened == block => match (opened_by, self.insertion) {
+                (Some(open_ins), None) => self.anchored.push(open_ins),
+                (None, Some(close_ins)) => self.anchored.push(close_ins),
+                (Some(open_ins), Some(close_ins)) if open_ins != close_ins => {
+                    self.coupled.push((open_ins, close_ins));
                 }
-            }
+                _ => {}
+            },
             _ => self.unpaired = true,
         }
-        self.unpaired |= self.groups.last().is_some_and(|&open| self.blocks.len() < open);
     }
 
-    /// Branches of a `#Если` are alternatives, so a construct torn by one has no single closer.
-    fn end_branch(&mut self) {
-        self.unpaired |= self.groups.last().is_some_and(|&open| self.blocks.len() != open);
-    }
-
-    fn headers(mut self) -> impl Iterator<Item = usize> {
+    fn headers(mut self) -> Vec<usize> {
         if self.unpaired || self.insertion.is_some() {
-            self.left_open.clear();
-        } else {
-            let never_closed = self.blocks.iter().filter_map(|&(_, by)| by);
-            self.left_open.extend(never_closed.map(|by| (by, true)));
+            return Vec::new();
         }
-        self.left_open.sort_unstable();
-        // The construct another insertion closes sorts first and decides for the insertion.
-        self.left_open.dedup_by_key(|&mut (by, _)| by);
-        self.left_open.into_iter().filter(|&(_, by_base)| by_base).map(|(by, _)| by)
+        for &(_, opened_by) in &self.blocks {
+            if let Some(open_ins) = opened_by {
+                self.anchored.push(open_ins);
+            }
+        }
+        self.anchored.sort_unstable();
+        self.anchored.dedup();
+        if self.anchored.is_empty() || self.coupled.is_empty() {
+            return self.anchored;
+        }
+        // Propagate base-anchoring across every insertion coupled by a shared construct so no
+        // half of an insertion-to-insertion pair stays opaque while the other is parsed as code.
+        let mut active = self.anchored;
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &(a, b) in &self.coupled {
+                let has_a = active.binary_search(&a).is_ok();
+                let has_b = active.binary_search(&b).is_ok();
+                if has_a != has_b {
+                    let missing = if has_a { b } else { a };
+                    if let Err(idx) = active.binary_search(&missing) {
+                        active.insert(idx, missing);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        active
     }
 }
 
-fn inserted_headers(kind: impl Fn(usize) -> Option<Sig>) -> Vec<usize> {
+fn inserted_headers(
+    kind: impl Fn(usize) -> Option<Sig>,
+    conditionals: &torn_if::Conditionals,
+    len: usize,
+) -> Vec<usize> {
     let mut found = Vec::new();
-    let mut method = Method::default();
-    let mut pos = 0;
-    while let Some(word) = kind(pos) {
+    let mut scope = Scope::default();
+    walk_range(&kind, conditionals, (0, len), &mut scope, &mut found, 0);
+    found.extend(scope.headers());
+    found.sort_unstable();
+    found.dedup();
+    found
+}
+
+fn walk_range(
+    kind: &impl Fn(usize) -> Option<Sig>,
+    conditionals: &torn_if::Conditionals,
+    range: (usize, usize),
+    scope: &mut Scope,
+    found: &mut Vec<usize>,
+    depth: u32,
+) {
+    let mut pos = range.0;
+    while pos < range.1 {
+        let Some(word) = kind(pos) else { break };
         match word {
             T![PreInsert] => {
-                method.unpaired |= method.insertion.is_some();
-                method.insertion = Some(pos);
+                scope.unpaired |= scope.insertion.is_some();
+                scope.insertion = Some(pos);
             }
-            T![PreEndInsert] => method.insertion = None,
+            T![PreEndInsert] => {
+                scope.unpaired |= scope.insertion.is_none();
+                scope.insertion = None;
+            }
             T![PreDelete] => {
-                while !matches!(kind(pos + 1), Some(T![PreEndDelete]) | None) {
+                while pos + 1 < range.1 && !matches!(kind(pos + 1), Some(T![PreEndDelete]) | None) {
                     pos += 1;
                 }
                 pos += 1;
             }
-            T![PreIf] => method.groups.push(method.blocks.len()),
-            T![PreElsIf] | T![PreElse] => method.end_branch(),
-            T![PreEndIf] => {
-                method.end_branch();
-                method.groups.pop();
+            T![PreIf] => {
+                if scope.insertion.is_none() && depth < MAX_NESTING_DEPTH {
+                    if let Some(group) = conditionals.at(pos) {
+                        if group.balanced {
+                            for &branch in conditionals.branches_of(group) {
+                                let mut branch_scope = Scope::default();
+                                walk_range(
+                                    kind,
+                                    conditionals,
+                                    branch,
+                                    &mut branch_scope,
+                                    found,
+                                    depth + 1,
+                                );
+                                found.extend(branch_scope.headers());
+                            }
+                        } else if let Some(branch) = group.active {
+                            walk_range(kind, conditionals, branch, scope, found, depth + 1);
+                        }
+                        pos = group.close + 1;
+                        continue;
+                    }
+                }
+                scope.unpaired = true;
             }
-            _ => match block_word(word, pos.checked_sub(1).and_then(&kind)) {
+            T![PreElsIf] | T![PreElse] | T![PreEndIf] => {
+                scope.unpaired = true;
+            }
+            _ => match block_word(word, pos.checked_sub(1).and_then(kind)) {
                 Some(BlockWord::Opens(Block::Procedure | Block::Function)) => {
-                    method = Method::default();
+                    found.extend(std::mem::take(scope).headers());
                 }
                 Some(BlockWord::Closes(Block::Procedure | Block::Function)) => {
-                    found.extend(std::mem::take(&mut method).headers());
+                    found.extend(std::mem::take(scope).headers());
                 }
-                Some(BlockWord::Opens(block)) => method.blocks.push((block, method.insertion)),
-                Some(BlockWord::Closes(block)) => method.close(block),
+                Some(BlockWord::Opens(block)) => scope.blocks.push((block, scope.insertion)),
+                Some(BlockWord::Closes(block)) => scope.close(block),
                 Some(BlockWord::Continues(_)) | None => {}
             },
         }
         pos += 1;
     }
-    found
 }

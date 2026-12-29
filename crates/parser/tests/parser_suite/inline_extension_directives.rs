@@ -260,3 +260,38 @@ fn a_replaced_header_without_a_closer_is_reported() {
                   КонецПроцедуры";
     assert!(parser::parse(source).has_errors());
 }
+
+#[test]
+fn coupled_insertions_and_inserted_closers_parse_cleanly() {
+    for source in [
+        // Insertion 1 opens a loop closed by insertion 2, which also closes the base If and opens
+        // a new If closed by the base: both insertions must be parsed as code together.
+        "Процедура П()\nЕсли А Тогда\n#Вставка\nПока Б Цикл\n#КонецВставки\nХ = 1;\n#Вставка\n\
+         КонецЦикла;\nКонецЕсли;\nЕсли В Тогда\n#КонецВставки\nХ = 2;\nКонецЕсли;\nКонецПроцедуры",
+        // Insertion 1 opens an inner If closed by the base; insertion 2 closes the outer base If.
+        "Процедура Тест()\nЕсли Х Тогда\n#Вставка\nЕсли Б Тогда\n#КонецВставки\nВ = 1;\n\
+         КонецЕсли;\n#Вставка\nКонецЕсли;\n#КонецВставки\nКонецПроцедуры",
+        // Bare Return/Raise right before `#КонецВставки` followed by an enclosing closer.
+        "Процедура П()\nЕсли А Тогда\nХ = 1;\n#Вставка\nКонецЕсли;\nЕсли Б Тогда\nВозврат\n\
+         #КонецВставки\nКонецЕсли;\nКонецПроцедуры",
+        "Процедура П()\nЕсли А Тогда\nХ = 1;\n#Вставка\nКонецЕсли;\nЕсли Б Тогда\n\
+         ВызватьИсключение\n#КонецВставки\nКонецЕсли;\nКонецПроцедуры",
+        // Adjacent string literal segments split across `#КонецВставки`.
+        "Процедура П()\nЕсли А Тогда\nХ = 1;\n#Удаление\nТекст = \"старое\"\n#КонецУдаления\n\
+         #Вставка\nКонецЕсли;\nЕсли Б Тогда\nТекст = \"новое\"\n#КонецВставки\n\"хвост\";\n\
+         КонецЕсли;\nКонецПроцедуры",
+        // Unrelated torn `#Если` in the same method must not disable an inserted loop header.
+        "Процедура П()\n#Если Сервер Тогда\nЕсли А Тогда\n#Иначе\nЕсли Б Тогда\n#КонецЕсли\n\
+         Х = 1;\nКонецЕсли;\n#Удаление\nПока А Цикл\n#КонецУдаления\n#Вставка\nПока Б Цикл\n\
+         #КонецВставки\nХ = 2;\nКонецЦикла;\nКонецПроцедуры",
+        // Torn `#Если` whose branches each insert a header for a shared base closer.
+        "Процедура Тест()\n#Если Сервер Тогда\n#Вставка\nЕсли Б Тогда\n#КонецВставки\n#Иначе\n\
+         #Вставка\nЕсли В Тогда\n#КонецВставки\n#КонецЕсли\nВ = 1;\nКонецЕсли;\nКонецПроцедуры",
+        // Module-level code outside any procedure/function.
+        "#Удаление\nЕсли А Тогда\n#КонецУдаления\n#Вставка\nЕсли Б Тогда\n#КонецВставки\n\
+         В = 1;\nКонецЕсли;",
+    ] {
+        let parsed = assert_clean_lossless(source);
+        assert!(!has_node(&parsed, SyntaxKind::PRE_INSERT_DIR), "{source}");
+    }
+}

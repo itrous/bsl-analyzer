@@ -151,6 +151,9 @@ pub(super) fn expect_stmt_list_terminator(p: &mut Parser, terminator: Sig, close
 fn return_stmt(p: &mut Parser) {
     let m = p.start();
     p.bump();
+    while p.at(T![PreEndInsert]) && p.inline_insert_open() {
+        p.bump_inline_insert_marker();
+    }
 
     // `Возврат` may carry a value or not, and what says it does not is the
     // end of the statement or the end of something enclosing it. The blocks
@@ -383,6 +386,9 @@ fn try_stmt(p: &mut Parser) {
 fn raise_stmt(p: &mut Parser) {
     let m = p.start();
     p.bump();
+    while p.at(T![PreEndInsert]) && p.inline_insert_open() {
+        p.bump_inline_insert_marker();
+    }
 
     if p.at(T![LParen]) && !paren_continues_as_expression(p) {
         parse_raise_call_args(p);

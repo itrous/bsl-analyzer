@@ -343,9 +343,14 @@ fn string_literal(p: &mut Parser) -> CompletedMarker {
             _ => break,
         }
 
-        if !at_adjacent_string_literal(p) {
-            break;
+        if at_adjacent_string_literal(p) {
+            continue;
         }
+        if at_inline_directives_before(p, |kind| matches!(kind, T![String] | T![StringStart])) {
+            inline_directives(p);
+            continue;
+        }
+        break;
     }
 
     m.complete(p, NodeKind::Literal)
