@@ -35,11 +35,7 @@ fn manager_create_item_on_catalog_returns_catalog_object() {
 
     assert_eq!(
         res.return_ty,
-        db.metadata_ref(
-            MetadataKind::CatalogObject,
-            "Номенклатура".to_string(),
-            &RootConfigCtx
-        )
+        db.metadata_ref(MetadataKind::CatalogObject, "Номенклатура".to_string(), &RootConfigCtx)
     );
 }
 
@@ -231,4 +227,18 @@ fn manager_create_record_set_on_calculation_register_returns_record_set() {
             &RootConfigCtx,
         )
     );
+}
+
+#[test]
+fn a_selection_is_bound_only_to_the_kind_it_selects() {
+    let selection = map_generic_metadata_return_type;
+    for (raw, parent) in [
+        ("СправочникВыборка", MdoType::Catalog),
+        ("CatalogSelection", MdoType::Catalog),
+        ("ПланВидовРасчетаВыборка", MdoType::ChartOfCalculationTypes),
+    ] {
+        assert_eq!(selection(raw, parent), Some(MetadataKind::Selection { parent }));
+    }
+    assert_eq!(selection("ДокументВыборка", MdoType::Catalog), None);
+    assert_eq!(selection("РегистрСведенийВыборка", MdoType::InformationRegister), None);
 }

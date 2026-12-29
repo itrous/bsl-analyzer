@@ -239,7 +239,8 @@ impl<'db, DB: ConfigsDatabase + TypeKernelDb> Type<'db, DB> {
             | MetadataKind::RegisterAttribute { .. }
             | MetadataKind::RegisterFilter { .. }
             | MetadataKind::TabularSection { .. }
-            | MetadataKind::TabularSectionRow { .. } => return None,
+            | MetadataKind::TabularSectionRow { .. }
+            | MetadataKind::Selection { .. } => return None,
         };
 
         let id = self.db.object_manager_with_config(mdo_type, name, config_id);
@@ -467,9 +468,13 @@ pub fn kernel_type_is_boolean(db: &dyn TypeKernelDb, id: TypeId) -> bool {
 }
 
 /// Whether the type is a reference to a metadata object (a catalog item, a document and the
-/// like), known by kind or only by object kind; a union is not.
+/// like), known by kind or only by object kind; a union is not, nor is a selection of objects.
 pub fn kernel_type_is_metadata_reference(db: &dyn TypeKernelDb, id: TypeId) -> bool {
-    matches!(db.lookup_type(id), TypeKind::MetadataRef(_) | TypeKind::AnyMetadataRef { .. })
+    match db.lookup_type(id) {
+        TypeKind::MetadataRef(facet) => !matches!(facet.kind, MetadataKind::Selection { .. }),
+        TypeKind::AnyMetadataRef { .. } => true,
+        _ => false,
+    }
 }
 
 fn field_from_info(info: FieldInfo) -> Field {
@@ -828,6 +833,15 @@ mod tests {
         assert_eq!(t.display_name(Locale::En), "Number");
         assert_eq!(t.display_name(Locale::Ru), "Число");
         assert_eq!(t.canonical_name(), "Number");
+    }
+
+    #[test]
+    fn a_selection_is_not_a_metadata_reference() {
+        let (db, _) = empty_db();
+        let selection = MetadataKind::Selection { parent: MdoType::Catalog };
+        assert!(!kernel_type_is_metadata_reference(&db, metadata_ref(&db, selection, "X")));
+        let reference = metadata_ref(&db, MetadataKind::CatalogRef, "X");
+        assert!(kernel_type_is_metadata_reference(&db, reference));
     }
 
     #[test]

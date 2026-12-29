@@ -350,6 +350,9 @@ fn is_concrete_to_generic_platform_bridge(from: &TypeKind, to: &TypeKind) -> boo
                 matches(("КонстантаМенеджерЗначения", "ConstantValueManager"))
             }
             MetadataKind::QueueMessage => matches(("ОчередьСообщение", "QueueMessage")),
+            MetadataKind::Selection { parent } => {
+                MetadataKind::selection_type_names(parent).is_some_and(matches)
+            }
             kind => object_mdo_of_kind(kind).and_then(generic_object_names).is_some_and(matches),
         },
         TypeKind::FormControl { kind, .. } => {
@@ -893,6 +896,25 @@ mod tests {
         assert!(is_coercible_to(&db, specific, generic));
         // not the reverse — a generic `ОбщийМодуль` is not a specific module
         assert!(!is_assignable(&db, generic, specific));
+    }
+
+    #[test]
+    fn a_selection_is_its_generic_platform_type() {
+        let db = InMemoryDb::new();
+        let selection =
+            |parent, name| metadata_ref_id(&db, MetadataKind::Selection { parent }, name);
+        let goods = selection(bsl_metadata::MdoType::Catalog, "Товары");
+        for generic in ["СправочникВыборка", "CatalogSelection"] {
+            let generic = db.platform_object(generic.to_string());
+            assert!(is_assignable(&db, goods, generic));
+            assert!(!is_assignable(
+                &db,
+                selection(bsl_metadata::MdoType::Document, "Заказ"),
+                generic
+            ));
+        }
+        let goods_ref = metadata_ref_id(&db, MetadataKind::CatalogRef, "Товары");
+        assert!(!is_assignable(&db, goods, goods_ref), "a selection is not the reference");
     }
 
     #[test]

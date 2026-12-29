@@ -102,7 +102,8 @@ pub(crate) fn object_kind_to_mdo(kind: hir_def::ty::MetadataKind) -> Option<bsl_
         | MetadataKind::RegisterAttribute { .. }
         | MetadataKind::RegisterFilter { .. }
         | MetadataKind::TabularSection { .. }
-        | MetadataKind::TabularSectionRow { .. } => return None,
+        | MetadataKind::TabularSectionRow { .. }
+        | MetadataKind::Selection { .. } => return None,
     })
 }
 
@@ -154,7 +155,8 @@ pub(crate) fn record_set_kind_to_mdo(
         | MetadataKind::RegisterAttribute { .. }
         | MetadataKind::RegisterFilter { .. }
         | MetadataKind::TabularSection { .. }
-        | MetadataKind::TabularSectionRow { .. } => return None,
+        | MetadataKind::TabularSectionRow { .. }
+        | MetadataKind::Selection { .. } => return None,
     })
 }
 

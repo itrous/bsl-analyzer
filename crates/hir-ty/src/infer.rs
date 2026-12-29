@@ -11517,7 +11517,8 @@ fn mdo_kind_to_receiver_label(kind: hir_def::ty::MetadataKind) -> Option<&'stati
         MetadataKind::RegisterDimension { .. }
         | MetadataKind::RegisterResource { .. }
         | MetadataKind::RegisterAttribute { .. }
-        | MetadataKind::RegisterFilter { .. } => return None,
+        | MetadataKind::RegisterFilter { .. }
+        | MetadataKind::Selection { .. } => return None,
     };
     mdo_receiver_label(mdo)
 }

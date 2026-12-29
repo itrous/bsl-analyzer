@@ -429,7 +429,23 @@ fn enumerate_mdo_fields(
         |_| None,
     );
 
+    if matches!(kind, MetadataKind::Selection { .. }) {
+        make_selection_fields_readonly(kind, &mut out);
+    }
+
     out
+}
+
+/// A selection only reads the object it stands on: an attribute or a tabular section has no
+/// platform record of its own and cannot be written, a standard one is as the platform says.
+fn make_selection_fields_readonly(kind: MetadataKind, fields: &mut [FieldInfo]) {
+    let Some(prefix) = kind.platform_prefix() else { return };
+    let data = PlatformData::instance();
+    for field in fields {
+        field.is_readonly = data
+            .find_prefixed_property(prefix, field.name.as_str())
+            .is_none_or(|property| property.is_readonly);
+    }
 }
 
 fn enumerate_register_fields(
@@ -859,6 +875,7 @@ pub(crate) fn mdo_type_for_kind(kind: MetadataKind) -> Option<MdoType> {
         MetadataKind::ChartOfCalculationTypesRef | MetadataKind::ChartOfCalculationTypesObject => {
             Some(MdoType::ChartOfCalculationTypes)
         }
+        MetadataKind::Selection { parent } => Some(parent),
         MetadataKind::InformationRegisterRecordManager
         | MetadataKind::InformationRegisterRecordSet
         | MetadataKind::InformationRegisterRecord

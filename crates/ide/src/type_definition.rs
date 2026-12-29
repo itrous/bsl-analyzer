@@ -121,7 +121,8 @@ fn mdo_type_of_kind(kind: MetadataKind) -> Option<MdoType> {
         | MetadataKind::RegisterDimension { parent }
         | MetadataKind::RegisterResource { parent }
         | MetadataKind::RegisterAttribute { parent }
-        | MetadataKind::RegisterFilter { parent } => parent,
+        | MetadataKind::RegisterFilter { parent }
+        | MetadataKind::Selection { parent } => parent,
         _ => return None,
     })
 }
