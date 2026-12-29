@@ -20,11 +20,15 @@ impl Parser<'_> {
     /// Whether the `#Вставка` here participates in a construct whose other end is outside of
     /// insertions or missing. Decided once for the whole input, as the pairs of markers are.
     pub(crate) fn at_inserted_header(&self) -> bool {
+        self.is_inserted_header_at(self.pos)
+    }
+
+    pub(crate) fn is_inserted_header_at(&self, pos: usize) -> bool {
         self.inserted_headers
             .get_or_init(|| {
-                inserted_headers(|pos| self.input.kind(pos), self.conditionals(), self.input.len())
+                inserted_headers(|at| self.input.kind(at), self.conditionals(), self.input.len())
             })
-            .binary_search(&self.pos)
+            .binary_search(&pos)
             .is_ok()
     }
 }
@@ -84,8 +88,6 @@ impl Scope {
             return Vec::new();
         }
         if self.coupled.is_empty() {
-            self.anchored.sort_unstable();
-            self.anchored.dedup();
             return self.anchored;
         }
         // Linear-time BFS across coupled insertions so every component with at least one
@@ -111,9 +113,7 @@ impl Scope {
                 }
             }
         }
-        let mut active: Vec<usize> = visited.into_iter().collect();
-        active.sort_unstable();
-        active
+        visited.into_iter().collect()
     }
 }
 
@@ -122,37 +122,54 @@ fn inserted_headers(
     conditionals: &torn_if::Conditionals,
     len: usize,
 ) -> Vec<usize> {
+    let insert_markers = insert_marker_prefix_counts(&kind, len);
     let mut found = Vec::new();
     let mut scope = Scope::default();
-    walk_range(&kind, conditionals, (0, len), &mut scope, &mut found, 0);
+    walk_range(&kind, conditionals, &insert_markers, (0, len), &mut scope, &mut found, 0);
     found.extend(scope.headers());
     found.sort_unstable();
     found.dedup();
     found
 }
 
-fn contains_insert_marker(kind: &impl Fn(usize) -> Option<Sig>, start: usize, end: usize) -> bool {
-    let mut pos = start;
-    while pos <= end {
+/// Prefix count of active `#Вставка`/`#КонецВставки` markers (ignoring removed `#Удаление` spans),
+/// so checking whether a `#Если..#КонецЕсли` range crosses an insertion boundary is O(1).
+fn insert_marker_prefix_counts(kind: &impl Fn(usize) -> Option<Sig>, len: usize) -> Vec<u32> {
+    let mut counts = vec![0u32; len + 1];
+    let mut count = 0u32;
+    let mut pos = 0;
+    while pos < len {
         match kind(pos) {
-            Some(T![PreInsert] | T![PreEndInsert]) => return true,
-            Some(T![PreDelete]) => {
-                while pos < end && !matches!(kind(pos + 1), Some(T![PreEndDelete]) | None) {
-                    pos += 1;
-                }
+            Some(T![PreInsert] | T![PreEndInsert]) => {
+                count += 1;
+                counts[pos + 1] = count;
                 pos += 1;
             }
-            None => break,
-            _ => {}
+            Some(T![PreDelete]) => {
+                counts[pos + 1] = count;
+                pos += 1;
+                while pos < len {
+                    let is_end = kind(pos) == Some(T![PreEndDelete]);
+                    counts[pos + 1] = count;
+                    pos += 1;
+                    if is_end {
+                        break;
+                    }
+                }
+            }
+            _ => {
+                counts[pos + 1] = count;
+                pos += 1;
+            }
         }
-        pos += 1;
     }
-    false
+    counts
 }
 
 fn walk_range(
     kind: &impl Fn(usize) -> Option<Sig>,
     conditionals: &torn_if::Conditionals,
+    insert_markers: &[u32],
     range: (usize, usize),
     scope: &mut Scope,
     found: &mut Vec<usize>,
@@ -186,6 +203,7 @@ fn walk_range(
                                     walk_range(
                                         kind,
                                         conditionals,
+                                        insert_markers,
                                         branch,
                                         &mut branch_scope,
                                         found,
@@ -194,17 +212,33 @@ fn walk_range(
                                     found.extend(branch_scope.headers());
                                 }
                             } else if let Some(branch) = group.active {
-                                walk_range(kind, conditionals, branch, scope, found, depth + 1);
+                                walk_range(
+                                    kind,
+                                    conditionals,
+                                    insert_markers,
+                                    branch,
+                                    scope,
+                                    found,
+                                    depth + 1,
+                                );
                             }
                             pos = group.close + 1;
                             continue;
-                        } else if !contains_insert_marker(kind, pos, group.close) {
+                        } else if insert_markers[group.close + 1] == insert_markers[pos] {
                             // A conditional group entirely inside one insertion: balanced branches
                             // stay local to that insertion, while a torn one contributes its active
                             // branch under the same `scope.insertion`.
                             if !group.balanced {
                                 if let Some(branch) = group.active {
-                                    walk_range(kind, conditionals, branch, scope, found, depth + 1);
+                                    walk_range(
+                                        kind,
+                                        conditionals,
+                                        insert_markers,
+                                        branch,
+                                        scope,
+                                        found,
+                                        depth + 1,
+                                    );
                                 }
                             }
                             pos = group.close + 1;

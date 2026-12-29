@@ -583,14 +583,11 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Like [`Parser::skip_inline_directives_at`], but crosses only directives
-    /// that close or skip already-open spans (`#КонецВставки`, torn `#Если`
-    /// branch ends, `#Удаление..#КонецУдаления`) without opening a new `#Вставка`
-    /// or `#Если`.
-    pub(crate) fn at_closing_inline_directives_before(
-        &self,
-        continues: impl Fn(Sig) -> bool,
-    ) -> bool {
+    /// Skips closing/deleted inline directives (`#КонецВставки` while an inline
+    /// insert is open, torn `#Если` branch ends, closed `#Удаление..#КонецУдаления`),
+    /// and optionally `#Вставка` markers already chosen as inline code by
+    /// `inserted_header`. Returns `None` if an unclosed `#Удаление` reaches EOF.
+    fn skip_closing_inline_directives(&self, include_inserted_headers: bool) -> Option<usize> {
         let mut open = self.open_inline_inserts;
         let mut pending = Vec::new();
         let mut n = 0;
@@ -602,6 +599,12 @@ impl<'a> Parser<'a> {
                 }
             }
             match self.nth(n) {
+                Some(T![PreInsert])
+                    if include_inserted_headers && self.is_inserted_header_at(self.pos + n) =>
+                {
+                    open += 1;
+                    n += 1;
+                }
                 Some(T![PreEndInsert]) if open > 0 => {
                     open -= 1;
                     n += 1;
@@ -614,13 +617,40 @@ impl<'a> Parser<'a> {
                             break;
                         }
                         Some(_) => {}
-                        None => return false,
+                        None => return None,
                     }
                 },
-                _ => break,
+                _ => return Some(n),
             }
         }
-        n > 0 && self.nth(n).is_some_and(continues)
+    }
+
+    /// Whether closing/deleted inline directives (or an `#Вставка` already
+    /// classified as code by `inserted_header`) lead directly to a token
+    /// satisfying `continues`.
+    pub(crate) fn at_closing_inline_directives_before(
+        &self,
+        continues: impl Fn(Sig) -> bool,
+    ) -> bool {
+        self.skip_closing_inline_directives(true)
+            .is_some_and(|n| n > 0 && self.nth(n).is_some_and(continues))
+    }
+
+    /// Whether closing/deleted inline directives here lead directly to the end
+    /// of the statement (`;`, EOF, or an enclosing boundary). An unclosed
+    /// `#Удаление` returns `false` so the caller still reports its error.
+    pub(crate) fn at_end_of_statement_across_closing_directives(&mut self) -> bool {
+        let Some(n) = self.skip_closing_inline_directives(false) else {
+            return false;
+        };
+        if n == 0 {
+            return false;
+        }
+        let saved = self.pos;
+        self.pos += n;
+        let at_end = self.at(T![Semicolon]) || self.at_end() || self.at_enclosing_boundary();
+        self.pos = saved;
+        at_end
     }
 
     /// Consumes, as text not compiled in the variant read, every token before

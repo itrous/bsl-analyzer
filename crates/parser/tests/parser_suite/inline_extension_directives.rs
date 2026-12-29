@@ -332,3 +332,18 @@ fn extract_torn_literal_joins_adjacent_segments_across_insert_end() {
     let (text, _) = syntax::sdbl_query::extract_torn_literal(&literal).expect("torn literal text");
     assert_eq!(text, "новоехвост");
 }
+
+#[test]
+fn string_tail_inside_base_anchored_insertion_joins_cleanly() {
+    let source = "Процедура П()\nЕсли А Тогда\nТекст = \"начало\"\n#Удаление\n\"старое\";\n\
+                  #КонецУдаления\n#Вставка\n\"новое\";\nИначе\nТекст = \"резерв\";\n\
+                  #КонецВставки\nКонецЕсли;\nКонецПроцедуры";
+    let parsed = assert_clean_lossless(source);
+    assert!(!has_node(&parsed, SyntaxKind::PRE_INSERT_DIR));
+}
+
+#[test]
+fn unclosed_delete_after_bare_raise_still_reports_error() {
+    let source = "ВызватьИсключение\n#Удаление\n\"Ошибка\";\nСообщить(\"следующий\");";
+    assert!(parser::parse(source).has_errors());
+}

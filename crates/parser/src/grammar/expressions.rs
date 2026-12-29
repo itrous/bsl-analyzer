@@ -349,7 +349,8 @@ fn string_literal(p: &mut Parser) -> CompletedMarker {
         if p.at_closing_inline_directives_before(|kind| {
             matches!(kind, T![String] | T![StringStart])
         }) {
-            while (p.at(T![PreEndInsert]) && p.inline_insert_open())
+            while (p.at(T![PreInsert]) && p.at_inserted_header())
+                || (p.at(T![PreEndInsert]) && p.inline_insert_open())
                 || p.at_torn_if_end()
                 || p.at(T![PreDelete])
             {
