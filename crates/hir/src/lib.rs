@@ -10,11 +10,9 @@ pub use bsl_types::intern::TypeKernelDb;
 pub use bsl_types::kind::{MetadataReferenceKind, TypeId, TypeKind};
 pub use definition::{Definition, ReferenceScope};
 pub use hir_ty::builtin::builtin_functions;
-pub use hir_ty::comment_declares_a_type;
-pub use hir_ty::compat_mode;
-pub use hir_ty::infer::platform_call_effects;
 pub use hir_ty::infer::{
-    replacement_applicability, CandidateCallBinding, ReplacementApplicability,
+    platform_call_effects, replacement_applicability, CandidateCallBinding,
+    ReplacementApplicability,
 };
 pub use hir_ty::metadata_path::{
     parse_metadata_path_refs, MetadataPathFunction, MissingMetadata, StringMetadataRef,
@@ -24,15 +22,16 @@ pub use hir_ty::method_declarations::{
     MethodDeclarationConflicts,
 };
 pub use hir_ty::method_lookup::platform_type_key_id;
-pub use hir_ty::min_platform;
 pub use hir_ty::subtype::type_sets_overlap;
 pub use hir_ty::this_object::coerce_to_metadata_ref_id;
-pub use hir_ty::unshadowed_platform_global_calls;
-pub use hir_ty::BodyFlow;
-pub use hir_ty::TyLoweringContext;
 pub use hir_ty::{
     bare_global_name_claim, manager_collection_env, resolve_platform_global_property_type,
     BareGlobalClaim, BodyShadowScope,
+};
+pub use hir_ty::{comment_declares_a_type, compat_mode, min_platform};
+pub use hir_ty::{
+    extract_language_entries, resolve_static_strings, unshadowed_platform_global_calls, BodyFlow,
+    StaticStringValue, TyLoweringContext,
 };
 pub use hir_ty::{is_form_items_collection_ty, FORM_ITEMS_TYPE_EN, FORM_ITEMS_TYPE_RU};
 pub use hir_ty::{

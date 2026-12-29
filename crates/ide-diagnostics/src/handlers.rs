@@ -26,6 +26,7 @@ pub mod common_module_name_global;
 pub mod common_module_name_global_client;
 pub mod common_module_name_server_call;
 pub mod common_module_name_words;
+pub mod common_module_variables;
 pub mod compilation_directive_lost;
 pub mod compilation_directive_need_less;
 pub mod consecutive_empty_lines;
@@ -84,6 +85,7 @@ pub mod if_else_if_ends_with_else;
 pub mod implicit_database_read_in_cycle;
 pub mod incorrect_line_break;
 pub mod incorrect_use_like_in_query;
+pub mod incorrect_use_of_bsp_str_template;
 pub mod incorrect_use_of_str_template;
 pub mod internet_access;
 pub mod invalid_character_in_file;
@@ -130,6 +132,7 @@ pub mod nested_statements;
 pub mod nested_ternary_operator;
 pub mod non_export_methods_in_api_region;
 pub mod non_standard_region;
+pub mod number_of_keys_in_structure_constructor;
 pub mod number_of_optional_params;
 pub mod number_of_params;
 pub mod number_of_values_in_structure_constructor;
@@ -228,6 +231,7 @@ pub mod using_goto;
 pub mod using_hardcode_network_address;
 pub mod using_hardcode_path;
 pub mod using_hardcode_secret_information;
+pub mod using_is_in_role;
 pub mod using_like_in_query;
 pub mod using_modal_windows;
 pub mod using_object_not_available_unix;
@@ -279,6 +283,9 @@ pub fn get_metadata(code: DiagnosticCode) -> Option<&'static DiagnosticMetadata>
         DiagnosticCode::SemicolonPresence => Some(&semicolon_presence::METADATA),
         DiagnosticCode::SpaceAtStartComment => Some(&space_at_start_comment::METADATA),
         DiagnosticCode::IncorrectLineBreak => Some(&incorrect_line_break::METADATA),
+        DiagnosticCode::IncorrectUseOfBspStrTemplate => {
+            Some(&incorrect_use_of_bsp_str_template::METADATA)
+        }
         DiagnosticCode::IncorrectUseOfStrTemplate => Some(&incorrect_use_of_str_template::METADATA),
         DiagnosticCode::ExtraCommas => Some(&extra_commas::METADATA),
         DiagnosticCode::CommentedCode => Some(&commented_code::METADATA),
@@ -343,6 +350,9 @@ pub fn get_metadata(code: DiagnosticCode) -> Option<&'static DiagnosticMetadata>
         }
         DiagnosticCode::NumberOfParams => Some(&number_of_params::METADATA),
         DiagnosticCode::NumberOfOptionalParams => Some(&number_of_optional_params::METADATA),
+        DiagnosticCode::NumberOfKeysInStructureConstructor => {
+            Some(&number_of_keys_in_structure_constructor::METADATA)
+        }
         DiagnosticCode::NumberOfValuesInStructureConstructor => {
             Some(&number_of_values_in_structure_constructor::METADATA)
         }
@@ -462,6 +472,7 @@ pub fn get_metadata(code: DiagnosticCode) -> Option<&'static DiagnosticMetadata>
             Some(&common_module_name_server_call::METADATA)
         }
         DiagnosticCode::CommonModuleNameWords => Some(&common_module_name_words::METADATA),
+        DiagnosticCode::CommonModuleVariables => Some(&common_module_variables::METADATA),
         DiagnosticCode::FullOuterJoinQuery => Some(&full_outer_join_query::METADATA),
         DiagnosticCode::IncorrectUseLikeInQuery => Some(&incorrect_use_like_in_query::METADATA),
         DiagnosticCode::JoinWithSubQuery => Some(&join_with_sub_query::METADATA),
@@ -588,6 +599,7 @@ pub fn get_metadata(code: DiagnosticCode) -> Option<&'static DiagnosticMetadata>
         DiagnosticCode::UsingHardcodeSecretInformation => {
             Some(&using_hardcode_secret_information::METADATA)
         }
+        DiagnosticCode::UsingIsInRole => Some(&using_is_in_role::METADATA),
         DiagnosticCode::UsingModalWindows => Some(&using_modal_windows::METADATA),
         DiagnosticCode::UsingObjectNotAvailableUnix => {
             Some(&using_object_not_available_unix::METADATA)

@@ -18,8 +18,10 @@ use crate::{
 pub(crate) const BODY_DIAGNOSTICS: &[DiagnosticCode] = &[
     DiagnosticCode::InternetAccess,
     DiagnosticCode::IsInRoleMethod,
+    DiagnosticCode::UsingIsInRole,
     DiagnosticCode::TimeoutsInExternalResources,
     DiagnosticCode::UsingHardcodeSecretInformation,
+    DiagnosticCode::NumberOfKeysInStructureConstructor,
     DiagnosticCode::NumberOfValuesInStructureConstructor,
     DiagnosticCode::NestedConstructorsInStructureDeclaration,
     DiagnosticCode::UsingHardcodeNetworkAddress,
@@ -27,6 +29,7 @@ pub(crate) const BODY_DIAGNOSTICS: &[DiagnosticCode] = &[
     DiagnosticCode::IdenticalExpressions,
     DiagnosticCode::NestedFunctionInParameters,
     DiagnosticCode::DuplicatedInsertionIntoCollection,
+    DiagnosticCode::IncorrectUseOfBspStrTemplate,
     DiagnosticCode::IncorrectUseOfStrTemplate,
     DiagnosticCode::PairingBrokenTransaction,
     DiagnosticCode::UnreachableCode,
@@ -72,8 +75,10 @@ pub fn body_diagnostics(ctx: &BodyContext) -> Vec<Diagnostic<LocalRange>> {
     if ctx.config.any_enabled(BODY_DIAGNOSTICS) {
         handlers::internet_access::check_body(ctx, &mut acc);
         handlers::is_in_role_method::check_body(ctx, &mut acc);
+        handlers::using_is_in_role::check_body(ctx, &mut acc);
         handlers::timeouts_in_external_resources::check_body(ctx, &mut acc);
         handlers::using_hardcode_secret_information::check_body(ctx, &mut acc);
+        handlers::number_of_keys_in_structure_constructor::check_body(ctx, &mut acc);
         handlers::number_of_values_in_structure_constructor::check_body(ctx, &mut acc);
         handlers::nested_constructors_in_structure_declaration::check_body(ctx, &mut acc);
         handlers::using_hardcode_network_address::check_body(ctx, &mut acc);
@@ -81,6 +86,7 @@ pub fn body_diagnostics(ctx: &BodyContext) -> Vec<Diagnostic<LocalRange>> {
         handlers::identical_expressions::check_body(ctx, &mut acc);
         handlers::nested_function_in_parameters::check_body(ctx, &mut acc);
         handlers::duplicated_insertion_into_collection::check_body(ctx, &mut acc);
+        handlers::incorrect_use_of_bsp_str_template::check_body(ctx, &mut acc);
         handlers::incorrect_use_of_str_template::check_body(ctx, &mut acc);
         handlers::pairing_broken_transaction::check_body(ctx, &mut acc);
         handlers::unreachable_code::check_body(ctx, &mut acc);

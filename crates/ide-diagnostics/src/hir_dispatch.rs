@@ -300,6 +300,9 @@ pub fn dispatch_hir_diagnostic(
             handlers::using_external_code_tools::from_hir(*range, ctx)
         }
         BodyDiagnostic::UsingGoto { range } => handlers::using_goto::from_hir(*range, ctx),
+        BodyDiagnostic::LabelWithoutGoto { name, range } => {
+            handlers::using_goto::label_from_hir(name, *range, ctx)
+        }
         BodyDiagnostic::UsingModalWindows { method_name, replacement, range } => {
             handlers::using_modal_windows::from_hir(method_name, replacement, *range, ctx)
         }
