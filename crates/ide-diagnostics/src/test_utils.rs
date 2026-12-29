@@ -622,11 +622,6 @@ impl ide_db::provider::AnalysisProvider for MetadataTestProvider {
     fn kernel_type_is_form_data_structure(&self, id: hir::TypeId) -> bool {
         hir::kernel_type_is_form_data_structure(&self.db, id)
     }
-
-    fn kernel_type_is_spreadsheet_part(&self, id: hir::TypeId) -> bool {
-        hir::kernel_type_is_spreadsheet_part(&self.db, id)
-    }
-
     fn kernel_type_is_boolean(&self, id: hir::TypeId) -> bool {
         hir::kernel_type_is_boolean(&self.db, id)
     }

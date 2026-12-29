@@ -274,11 +274,6 @@ impl<'a> AnalysisContext<'a> {
     pub fn kernel_type_is_form_data_structure(&self, id: hir::TypeId) -> bool {
         self.provider.kernel_type_is_form_data_structure(id)
     }
-
-    pub fn kernel_type_is_spreadsheet_part(&self, id: hir::TypeId) -> bool {
-        self.provider.kernel_type_is_spreadsheet_part(id)
-    }
-
     pub fn kernel_type_is_boolean(&self, id: hir::TypeId) -> bool {
         self.provider.kernel_type_is_boolean(id)
     }

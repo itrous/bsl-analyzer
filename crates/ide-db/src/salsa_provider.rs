@@ -380,11 +380,6 @@ impl AnalysisProvider for SalsaProvider<'_> {
     fn kernel_type_is_form_data_structure(&self, id: bsl_types::kind::TypeId) -> bool {
         hir::kernel_type_is_form_data_structure(self.db, id)
     }
-
-    fn kernel_type_is_spreadsheet_part(&self, id: bsl_types::kind::TypeId) -> bool {
-        hir::kernel_type_is_spreadsheet_part(self.db, id)
-    }
-
     fn kernel_type_is_boolean(&self, id: bsl_types::kind::TypeId) -> bool {
         hir::kernel_type_is_boolean(self.db, id)
     }

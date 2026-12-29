@@ -1,7 +1,7 @@
 use crate::define_metadata;
 use crate::metadata::*;
 use crate::{BodyContext, Diagnostic, DiagnosticCode};
-use hir::{Body, Expr, ExprId, IdConversion, LocalRange, Name, Stmt};
+use hir::{Body, Expr, ExprId, IdConversion, LocalRange};
 use stdx::case::eq_ignore_case;
 
 pub const METADATA: DiagnosticMetadata = define_metadata! {
@@ -28,14 +28,13 @@ pub fn from_hir(
     if ctx.is_disabled_with_metadata(code) {
         return None;
     }
-    let constructor = ctx.body().exprs_iter().find_map(|(id, expr)| {
-        let here = matches!(expr, Expr::New { .. }) && ctx.source_map().expr_range(id)? == range;
-        here.then_some(id)
-    });
-    if constructor.is_some_and(|new| {
-        is_computed_color(ctx.body(), new, type_name) || decorates_spreadsheet(ctx, new)
-    }) {
-        return None;
+    if let Some(new) = ctx.source_map().expr_at_range(range) {
+        if !ctx.body().is_torn_expression(new)
+            && (is_computed_color(ctx.body(), new, type_name)
+                || ctx.infer().is_spreadsheet_style_constructor(new))
+        {
+            return None;
+        }
     }
 
     Some(Diagnostic {
@@ -71,72 +70,12 @@ fn is_constant(body: &Body, expr: ExprId) -> bool {
     }
 }
 
-/// Whether the value goes to a property of a spreadsheet document and nowhere else: directly or
-/// through a local variable. A document is saved to a file and printed, so its look is a part of
-/// the data, while style items are for the interface.
-fn decorates_spreadsheet(ctx: &BodyContext, new: ExprId) -> bool {
-    let body = ctx.body();
-    let Some(target) = assigned_to(body, new) else { return false };
-    let Expr::Path(variable) = body.expr(target) else {
-        return is_spreadsheet_property(ctx, target);
-    };
-    if is_visible_outside(ctx, variable) {
-        return false;
-    }
-    let mut reads = body
-        .exprs_iter()
-        .filter(|(id, expr)| {
-            matches!(expr, Expr::Path(name) if name.eq_ignore_case(variable))
-                && !is_assignment_target(body, *id)
-        })
-        .peekable();
-    reads.peek().is_some()
-        && reads.all(|(read, _)| {
-            assigned_to(body, read).is_some_and(|target| is_spreadsheet_property(ctx, target))
-        })
-}
-
-fn is_spreadsheet_property(ctx: &BodyContext, target: ExprId) -> bool {
-    let Expr::Field { base, .. } = ctx.body().expr(target) else { return false };
-    ctx.infer()
-        .type_id_of_expr(ExprId::from_idx(*base))
-        .is_some_and(|ty| ctx.kernel_type_is_spreadsheet_part(ty))
-}
-
-/// The left side of the assignment that stores the value of `expr`.
-fn assigned_to(body: &Body, expr: ExprId) -> Option<ExprId> {
-    body.stmts_iter().find_map(|(_, stmt)| match stmt {
-        Stmt::Assign { target, value } if yields(body, ExprId::from_idx(*value), expr) => {
-            Some(ExprId::from_idx(*target))
-        }
-        _ => None,
-    })
-}
-
-/// Whether `expr` is `wanted` itself or a `?(…)` with it in a branch.
-fn yields(body: &Body, expr: ExprId, wanted: ExprId) -> bool {
-    expr == wanted
-        || matches!(body.expr(expr), Expr::Ternary { then_expr, else_expr, .. }
-            if yields(body, ExprId::from_idx(*then_expr), wanted)
-                || yields(body, ExprId::from_idx(*else_expr), wanted))
-}
-
-fn is_assignment_target(body: &Body, expr: ExprId) -> bool {
-    body.stmts_iter().any(|(_, stmt)| {
-        matches!(stmt, Stmt::Assign { target, .. } if ExprId::from_idx(*target) == expr)
-    })
-}
-
-/// A parameter hands its value back to the caller, a module variable to the other methods.
-fn is_visible_outside(ctx: &BodyContext, name: &Name) -> bool {
-    ctx.body().params().any(|param| ctx.body().binding(param).name.eq_ignore_case(name))
-        || ctx.interface_variable_named(name).is_some()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_utils::{check_diagnostics_for, check_diagnostics_snapshot_for};
+    use crate::test_utils::{
+        check_diagnostics_for, check_diagnostics_snapshot_for, check_form_with_form_xml,
+    };
     use expect_test::expect;
 
     #[test]
@@ -451,5 +390,75 @@ EndProcedure
 КонецФункции
 "#;
         assert_eq!(reported(code), ["Новый Цвет(255, 128 + 1, -0)", "Новый Шрифт(, Размер)"]);
+    }
+
+    #[test]
+    fn branch_mixed_receiver_and_overwritten_local_are_reported() {
+        let code = r#"Процедура Оформить(Надпись, Печать)
+	ТабДок = Новый ТабличныйДокумент;
+	Ячейка = ТабДок.Область(1, 1, 1, 1);
+	Получатель = Надпись;
+	Если Печать Тогда
+		Получатель = Ячейка;
+	КонецЕсли;
+	Получатель.ЦветТекста = Новый Цвет(1, 2, 3);
+	Тон = Новый Цвет(4, 5, 6);
+	Тон = Новый Цвет(7, 8, 9);
+	Ячейка.ЦветФона = Тон;
+КонецПроцедуры
+"#;
+        assert_eq!(reported(code), ["Новый Цвет(1, 2, 3)", "Новый Цвет(4, 5, 6)"]);
+    }
+
+    #[test]
+    fn torn_if_computed_color_branch_is_not_suppressed() {
+        let code = r#"Процедура Оформить(Надпись, Красный)
+	Надпись.ЦветТекста = Новый Цвет(
+		#Если Сервер Тогда
+		Красный, 0, 0
+		#Иначе
+		255, 0, 0
+		#КонецЕсли
+	);
+КонецПроцедуры
+"#;
+        assert_eq!(reported(code).len(), 1);
+    }
+
+    #[test]
+    fn execute_reaching_local_color_is_reported() {
+        let code = r#"Процедура Оформить()
+	ТабДок = Новый ТабличныйДокумент;
+	Ячейка = ТабДок.Область(1, 1, 1, 1);
+	Тон = Новый Цвет(1, 2, 3);
+	Выполнить("Элементы.Поле.ЦветТекста = Тон;");
+	Ячейка.ЦветФона = Тон;
+КонецПроцедуры
+"#;
+        assert_eq!(reported(code), ["Новый Цвет(1, 2, 3)"]);
+    }
+
+    #[test]
+    fn form_attribute_assigned_in_method_is_visible_outside() {
+        let form_xml = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.10"><Attributes><Attribute name="ЦветЗаголовка" id="1"/></Attributes></Form>"#;
+        let src = r#"&НаСервере
+Процедура Оформить()
+	ТабДок = Новый ТабличныйДокумент;
+	Ячейка = ТабДок.Область(1, 1, 1, 1);
+	ЦветЗаголовка = Новый Цвет(1, 2, 3);
+	Ячейка.ЦветТекста = ЦветЗаголовка;
+КонецПроцедуры
+
+&НаСервере
+Процедура Показать(Элемент)
+	Элемент.ЦветТекста = ЦветЗаголовка;
+КонецПроцедуры
+"#;
+        let hits: Vec<_> = check_form_with_form_xml(src, form_xml)
+            .into_iter()
+            .filter(|d| d.code == DiagnosticCode::StyleElementConstructors)
+            .collect();
+        assert_eq!(hits.len(), 1, "{hits:#?}");
+        assert_eq!(&src[hits[0].range], "Новый Цвет(1, 2, 3)");
     }
 }
