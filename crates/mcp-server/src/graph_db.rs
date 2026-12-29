@@ -2951,27 +2951,33 @@ fn plan_caller_delta(
             Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(0) != 0))
         })?;
         let mut old_lowers: Vec<String> = Vec::new();
+        let mut old_declared: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
         let mut old_exported: std::collections::BTreeSet<String> =
             std::collections::BTreeSet::new();
         for row in rows {
             let (name, exported) = row?;
-            let lower = name.to_lowercase();
+            let lower = stdx::case::fold_lower_per_char(&name);
             if exported {
                 old_exported.insert(lower.clone());
             }
+            old_declared.insert(lower.clone());
             old_lowers.push(lower);
         }
-        let old_collision =
-            old_lowers.iter().collect::<std::collections::HashSet<_>>().len() != old_lowers.len();
+        let old_collision = old_declared.len() != old_lowers.len();
         if old_collision {
             return Ok(None);
         }
-        // Names whose export came or went: a call unanswered until now was dropped from
-        // `edges`, so find it through the reverse index by scope+name. A name that went
-        // matters to an idle handler alone, which one exporter answers and two do not.
+        // Names whose export or declaration came or went: an unanswered call was dropped from
+        // `edges`, so find it through the reverse index by scope+name. Both lost exports (unique
+        // global idle handler) and gained/lost non-exported declarations (priority shadowing
+        // across extension overlay bodies) can flip resolution.
         let gained = profile.exported_lower.iter().any(|name| !old_exported.contains(name));
-        let moved: Vec<&String> =
-            profile.exported_lower.symmetric_difference(&old_exported).collect();
+        let moved: std::collections::BTreeSet<&String> = profile
+            .exported_lower
+            .symmetric_difference(&old_exported)
+            .chain(profile.declared_lower.symmetric_difference(&old_declared))
+            .collect();
         let scope = ide::scope_for_path(file);
         if gained && scope.is_none() {
             return Ok(None); // not name-keyed → its callers aren't indexable
@@ -3587,6 +3593,7 @@ mod tests {
         let profile = ModuleProfile {
             sig_hash: 999,
             exported_lower: std::collections::BTreeSet::new(),
+            declared_lower: std::collections::BTreeSet::new(),
             has_collision: false,
             unread: false,
         };

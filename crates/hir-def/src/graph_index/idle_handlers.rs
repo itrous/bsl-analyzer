@@ -2,19 +2,25 @@
 //!
 //! A handler the registering module does not declare is looked up in the global common modules,
 //! and only a UNIQUE exporter answers (`resolve_callback_edges`). So the answer depends on every
-//! global module: another one that starts exporting the name takes the edge away, and one of two
-//! exporters that stops gives it back.
+//! global module — including every extension overlay body and any global module without a `.bsl`
+//! file yet: adding or removing an export, or adding or removing a non-export declaration in a
+//! higher-priority body, can change or drop the edge.
+//!
+//! Every entry is keyed by the folded common-module scope (`common/<folded>`) and per-char folded
+//! method name (`fold_lower_per_char`, matching `intern::NormName` / `GraphIndex::find_method`),
+//! so the reverse-index rows stay identical across body creation, directory case renames, and
+//! multi-body extension overlays.
 
-use rustc_hash::FxHashSet;
-use stdx::case::CaseExt;
+use stdx::case::{fold_lower_per_char, CaseExt};
 
 use super::GraphIndex;
 use crate::{
     call_graph::ModuleCallSummary, configs::ConfigsDatabase, name::Name, resolver::Resolver,
-    BodySearch, MethodId, ModuleId,
+    ModuleId,
 };
 
-/// The handler names `module` attaches and does not declare itself.
+/// The handler names `module` attaches and does not declare itself, skipping impossible names
+/// (empty or containing NUL, which cannot be a BSL identifier and cannot enter PostgreSQL TEXT).
 fn names_left_to_global_modules<'a>(
     module: ModuleId,
     summary: &'a ModuleCallSummary,
@@ -24,54 +30,13 @@ fn names_left_to_global_modules<'a>(
         .idle_handler_regs
         .iter()
         .map(|reg| &reg.handler_name)
+        .filter(|name| !name.as_str().is_empty() && !name.as_str().contains('\0'))
         .filter(move |name| index.find_method(module, name).is_none())
 }
 
-/// The bodies whose exports decide what an idle handler of `module` resolves to, except those
-/// the stored edge already leads to.
+/// Folded `(caller, "common/<folded>", method_norm)` reverse references for every global common
+/// module visible to `module` that can affect an idle handler registration.
 pub(super) fn extract_idle_handler_refs(
-    db: &dyn ConfigsDatabase,
-    module: ModuleId,
-    summary: &ModuleCallSummary,
-    index: &GraphIndex,
-) -> Vec<(ModuleId, String)> {
-    let mut out = Vec::new();
-    let mut names = names_left_to_global_modules(module, summary, index).peekable();
-    if names.peek().is_none() {
-        return out;
-    }
-    let resolver = Resolver::with_workspace_scope(module);
-    let global_modules: Vec<_> = resolver
-        .global_common_module_names(db)
-        .iter()
-        .filter_map(|name| resolver.locate_common_module_candidates(db, name).ok())
-        .map(|candidates| candidates.reflagged(|m| index.is_unread(m)))
-        .collect();
-    for name in names {
-        let answers: Vec<Option<MethodId>> = global_modules
-            .iter()
-            .map(|candidates| {
-                match candidates.search(|m| index.find_method(m, name).map(|hit| (m, hit))) {
-                    BodySearch::Found((target, hit)) if hit.is_export => {
-                        Some(MethodId { module: target, local_id: hit.local_id })
-                    }
-                    _ => None,
-                }
-            })
-            .collect();
-        let resolved = answers.iter().flatten().collect::<FxHashSet<_>>().len() == 1;
-        for (candidates, answer) in global_modules.iter().zip(&answers) {
-            if resolved && answer.is_some() {
-                continue;
-            }
-            out.extend(candidates.all_for_reference().map(|m| (m, name.as_str().fold_lower())));
-        }
-    }
-    out
-}
-
-/// The global common modules an idle handler of `module` may come from once they get a body.
-pub(super) fn extract_missing_idle_handler_refs(
     db: &dyn ConfigsDatabase,
     module: ModuleId,
     summary: &ModuleCallSummary,
@@ -82,19 +47,20 @@ pub(super) fn extract_missing_idle_handler_refs(
         return Vec::new();
     }
     let resolver = Resolver::with_workspace_scope(module);
-    let without_body: Vec<_> = resolver
+    let scopes: Vec<String> = resolver
         .global_common_module_names(db)
         .into_iter()
-        .filter(|name| {
-            resolver.locate_common_module_candidates(db, name).is_err()
-                && db.resolve_common_module(module.file_id, name.as_str()).is_some()
-        })
         .map(|name| format!("common/{}", name.as_str().fold_lower()))
         .collect();
-    names
-        .flat_map(|name| {
-            let method = name.as_str().fold_lower();
-            without_body.iter().map(move |scope| (module, scope.clone(), method.clone()))
-        })
-        .collect()
+    if scopes.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for name in names {
+        let method = fold_lower_per_char(name.as_str());
+        for scope in &scopes {
+            out.push((module, scope.clone(), method.clone()));
+        }
+    }
+    out
 }

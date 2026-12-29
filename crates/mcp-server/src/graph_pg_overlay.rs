@@ -161,8 +161,10 @@ impl PgGraphOverlay {
         if self.masked_node_ids.contains(&node.id) || self.nodes.contains_key(&node.id) {
             return true;
         }
-        if let (Some(ref rid), Some(ref path)) = (&node.file_root_id, &node.file_path) {
-            return self.masked_files.contains(&(rid.clone(), path.clone()));
+        if matches!(node.kind.as_str(), "method" | "module") {
+            if let (Some(ref rid), Some(ref path)) = (&node.file_root_id, &node.file_path) {
+                return self.masked_files.contains(&(rid.clone(), path.clone()));
+            }
         }
         false
     }
@@ -996,10 +998,10 @@ pub(crate) fn build_pg_graph_overlay(
             changed_node_ids.push(n.id.clone());
             if n.kind == "method" {
                 if let (Some(ref r), Some(ref p)) = (&n.file_root_id, &n.file_path) {
-                    old_methods_by_file
-                        .entry((r.clone(), p.clone()))
-                        .or_default()
-                        .push((n.name.to_lowercase(), n.is_export.unwrap_or(false)));
+                    old_methods_by_file.entry((r.clone(), p.clone())).or_default().push((
+                        stdx::case::fold_lower_per_char(&n.name),
+                        n.is_export.unwrap_or(false),
+                    ));
                 }
             }
         }
@@ -1007,11 +1009,11 @@ pub(crate) fn build_pg_graph_overlay(
         let mut target_scopes: Vec<String> = Vec::new();
         let mut moved_method_lowers: Vec<String> = Vec::new();
         for (pair, canonical) in &sig_changed_existing {
+            let mut old_declared = std::collections::BTreeSet::new();
             let mut old_exported = std::collections::BTreeSet::new();
             if let Some(old_list) = old_methods_by_file.get(pair) {
-                let mut seen_lowers: HashSet<&str> = HashSet::with_capacity(old_list.len());
                 for (lower, is_exp) in old_list {
-                    if !seen_lowers.insert(lower.as_str()) {
+                    if !old_declared.insert(lower.clone()) {
                         return Ok(PgOverlayOutcome::Fallback(format!(
                             "old baseline module {} had method name collision",
                             pair.1
@@ -1024,11 +1026,15 @@ pub(crate) fn build_pg_graph_overlay(
             }
             let key_str = canonical.to_string_lossy().into_owned();
             if let Some(profile) = profiles.get(&key_str) {
-                // A name that went matters too: an idle handler resolves to the only global
-                // module that exports its name, so it may have been two until now.
+                // Both lost exports (unique global idle handler) and gained/lost non-exported
+                // declarations (priority shadowing across extension overlay bodies) can flip
+                // resolution.
                 let gained = profile.exported_lower.iter().any(|m| !old_exported.contains(m));
-                let moved: Vec<String> =
-                    profile.exported_lower.symmetric_difference(&old_exported).cloned().collect();
+                let moved: std::collections::BTreeSet<&String> = profile
+                    .exported_lower
+                    .symmetric_difference(&old_exported)
+                    .chain(profile.declared_lower.symmetric_difference(&old_declared))
+                    .collect();
                 let norm = canonical.to_string_lossy().replace('\\', "/");
                 let scope = ide::scope_for_path(&norm);
                 if gained && scope.is_none() {
@@ -1044,7 +1050,7 @@ pub(crate) fn build_pg_graph_overlay(
                             target_scopes.push(folded);
                         }
                     }
-                    moved_method_lowers.extend(moved);
+                    moved_method_lowers.extend(moved.into_iter().cloned());
                 }
             }
         }
@@ -1124,10 +1130,16 @@ pub(crate) fn build_pg_graph_overlay(
     }
     let masked_files_vec: Vec<(String, String)> = masked_files.iter().cloned().collect();
 
-    // Fetch masked PG baseline nodes and outgoing edges in two batched queries.
-    let masked_pg_nodes = adapter
+    // Fetch masked PG baseline body-derived (`method`/`module`) nodes and their outgoing edges
+    // in two batched queries. Metadata (`mdo`/`form`) nodes stay unmasked, matching SQLite's
+    // `WHERE n.kind IN ('method', 'module')` filter during incremental body reprojection, because
+    // `reproject_changed_modules` does not re-emit subsystem/metadata structure nodes.
+    let masked_pg_nodes: Vec<GraphNodeRecord> = adapter
         .nodes_for_files(&snapshot.snapshot_id, &masked_files_vec)
-        .map_err(|e| anyhow::anyhow!("loading masked PG baseline nodes: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("loading masked PG baseline nodes: {e}"))?
+        .into_iter()
+        .filter(|n| matches!(n.kind.as_str(), "method" | "module"))
+        .collect();
     let masked_node_ids: Vec<String> = masked_pg_nodes.iter().map(|n| n.id.clone()).collect();
     let masked_pg_edges = adapter
         .outgoing_edges_for_nodes(&snapshot.snapshot_id, &masked_node_ids)
@@ -1203,10 +1215,11 @@ pub(crate) fn build_pg_graph_overlay(
             ));
         }
 
-        // Separate file-owned nodes vs aux nodes (`mdo`, `attribute`, `platform`, etc.).
+        // Separate body-owned nodes (`method`/`module` with a file) vs aux/metadata nodes
+        // (`mdo`, `attribute`, `platform`, etc.), which stay unmasked in PG baseline.
         let mut aux_ids: Vec<String> = Vec::new();
         for row in &rows.nodes {
-            if row.file.is_none() {
+            if row.file.is_none() || !matches!(row.kind, "method" | "module") {
                 aux_ids.push(row.id.clone());
             }
         }
@@ -1218,8 +1231,10 @@ pub(crate) fn build_pg_graph_overlay(
 
         let mut seen_new_ids: HashSet<String> = HashSet::with_capacity(rows.nodes.len());
         for row in rows.nodes {
-            if row.file.is_none() && existing_aux.contains(&row.id) {
-                // Aux node already exists unmasked in PG baseline; do not duplicate or alter count.
+            if (row.file.is_none() || !matches!(row.kind, "method" | "module"))
+                && existing_aux.contains(&row.id)
+            {
+                // Aux/metadata node already exists unmasked in PG baseline; do not duplicate or alter count.
                 continue;
             }
             if !seen_new_ids.insert(row.id.clone()) {
@@ -1919,5 +1934,55 @@ mod tests {
         assert!(pruned.executed);
         assert_eq!(pruned.pruned_snapshot_ids, vec!["graph:develop:v1".to_owned()]);
         assert_eq!(adapter.list_snapshots().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn pg_overlay_does_not_mask_metadata_nodes_on_reprojected_bsl_files() {
+        let file = ("base".to_owned(), "CommonModules/Сервер/Ext/Module.bsl".to_owned());
+        let masked_files: HashSet<(String, String)> = [file.clone()].into_iter().collect();
+        let method_node = GraphNodeRecord {
+            id: "method/common/Сервер/Шаг".to_owned(),
+            kind: "method".to_owned(),
+            name: "Шаг".to_owned(),
+            qualified: "ОбщийМодуль.Сервер.Шаг".to_owned(),
+            module: Some("common/Сервер".to_owned()),
+            file_root_id: Some(file.0.clone()),
+            file_path: Some(file.1.clone()),
+            name_offset: Some(0),
+            sig_end: Some(10),
+            src_start: Some(0),
+            src_end: Some(20),
+            dispatch: None,
+            is_export: Some(true),
+            addressable: true,
+        };
+        let mdo_node = GraphNodeRecord {
+            id: "mdo/CommonModule/Сервер".to_owned(),
+            kind: "mdo".to_owned(),
+            name: "Сервер".to_owned(),
+            qualified: "ОбщийМодуль.Сервер".to_owned(),
+            module: Some("common/Сервер".to_owned()),
+            file_root_id: Some(file.0),
+            file_path: Some(file.1),
+            name_offset: None,
+            sig_end: None,
+            src_start: None,
+            src_end: None,
+            dispatch: None,
+            is_export: None,
+            addressable: true,
+        };
+        let overlay = PgGraphOverlay::from_reprojected(
+            masked_files,
+            std::slice::from_ref(&method_node),
+            &[],
+            Vec::new(),
+            Vec::new(),
+        );
+        assert!(overlay.is_pg_node_masked(&method_node), "method node on masked file is masked");
+        assert!(
+            !overlay.is_pg_node_masked(&mdo_node),
+            "mdo node sharing the BSL path must stay unmasked"
+        );
     }
 }
