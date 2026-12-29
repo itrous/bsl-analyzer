@@ -22,7 +22,7 @@ use crate::GLOBAL_CONTEXT_OWNER;
 use crate::{CallValueEffect, CallValueEffectTarget};
 
 /// The curated overlay the analyzer applies to every corpus it loads.
-const CURATED_OVERLAYS: &str = include_str!("../data/platform_overlays.json");
+pub(crate) const CURATED_OVERLAYS: &str = include_str!("../data/platform_overlays.json");
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PlatformSnapshot {
@@ -207,6 +207,10 @@ impl PlatformSnapshot {
                 .map_err(overlay_error)?;
 
         let mut snapshot = decode(&data)?;
+        crate::system_enum_environments::SystemEnumEnvironments::parse(overlays)
+            .map_err(overlay_error)?
+            .apply_to_types(&mut snapshot.types)
+            .map_err(overlay_error)?;
         snapshot.member_surface_attestations = member_surface_attestations
             .into_iter()
             .map(|attestation| MemberSurfaceAttestation {

@@ -146,7 +146,9 @@ catalogs structurally extracted from 1C:EDT platform resources:
 Each release entry attests complete **name/kind/availability** coverage of the
 global context and system-enumeration surface for its release line. A few
 compatibility aliases intentionally collide; deterministic platform precedence
-is retained and a collision can never turn a known spelling into an absence.
+is retained and a collision can never turn a known spelling into an absence. The
+availability of 99 system enumerations contradicts the platform and is corrected at
+runtime by `system_enum_environment_corrections` of `platform_overlays.json`.
 
 Capabilities are derived from the model plus the EDT compile probe documented in
 `docs/architecture/UNRESOLVED_NAME_SEMANTICS.md`: functions are callable but not

@@ -425,6 +425,70 @@ fn system_enum_values_carry_no_availability_of_their_own() {
     }
 }
 
+/// Every curated correction of where a system enumeration is available names an
+/// enumeration of the catalog, still disagrees with the EDT model in each of its releases,
+/// and is what both the catalog and the type record serve. A correction the regenerated
+/// catalog already agrees with has nothing left to correct.
+#[test]
+fn every_system_enum_environment_correction_is_needed_and_served() {
+    let overlays: Value =
+        serde_json::from_str(include_str!("../data/platform_overlays.json")).unwrap();
+    let model: Value = serde_json::from_str(include_str!("../data/global_catalog.json")).unwrap();
+    let data = PlatformData::from_help(
+        PlatformHelp::without_io(&PlatformHelpRequest::Bundled).expect("built-in facts"),
+    );
+    let catalog = PlatformGlobalCatalog::instance();
+
+    let mut checked = 0;
+    for entry in overlays["system_enum_environment_corrections"].as_array().unwrap() {
+        let environment = entry["environment"].as_str().unwrap();
+        let available = entry["available"].as_bool().unwrap();
+        let served = |context: Option<bsl_platform::ContextAvailability>| {
+            let context = context.expect("an enumeration carries its availability");
+            match environment {
+                "thin_client" => context.thin_client,
+                "server" => context.server,
+                other => panic!("no such environment: {other}"),
+            }
+        };
+        for name in entry["enumerations"].as_array().unwrap() {
+            let name = name.as_str().unwrap();
+            for release in model["releases"].as_array().unwrap() {
+                let source = &release["source"];
+                let version = source["platform_version"].as_str().unwrap();
+                let bit = source["environment_mask_bits"][environment].as_u64().unwrap();
+                let symbol = release["symbols"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|symbol| {
+                        symbol["kind"] == "system_enum"
+                            && ["en", "ru"].iter().any(|field| {
+                                symbol[*field].as_str().is_some_and(|candidate| {
+                                    stdx::case::eq_ignore_case(candidate, name)
+                                })
+                            })
+                    })
+                    .unwrap_or_else(|| panic!("{name} is no system enumeration of {version}"));
+                assert_ne!(
+                    symbol["environment_mask"].as_u64().unwrap() & bit != 0,
+                    available,
+                    "{name}, {environment}: the model of {version} needs no correction"
+                );
+                let symbol = catalog.lookup_for_target(Some(version), name).unwrap();
+                assert_eq!(served(symbol.context), available, "{name}, {environment}, {version}");
+            }
+            let symbol = catalog.lookup(name).unwrap();
+            assert_eq!(symbol.kind, PlatformGlobalKind::SystemEnum, "{name}");
+            assert_eq!(served(symbol.context), available, "{name}, {environment}");
+            let ty = data.get_type(name).unwrap_or_else(|| panic!("{name} is a built-in type"));
+            assert_eq!(served(ty.context), available, "{name}, {environment}: the type record");
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 105);
+}
+
 /// The curated corrections and attestations of `platform_overlays.json` are
 /// authored against the built-in facts, and a typo in either would leave them
 /// silently unapplied — the overlay skips a target its corpus does not have.
