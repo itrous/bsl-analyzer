@@ -6843,9 +6843,9 @@ impl<'db> InferenceContext<'db> {
             matches!(
                 self.db.lookup_type(ty),
                 TypeKind::MetadataRef(_)
-                    | TypeKind::ThisObject(_)
+                    | TypeKind::ThisObject { .. }
                     | TypeKind::ObjectManager(_)
-                    | TypeKind::ThisManager(_)
+                    | TypeKind::ThisManager { .. }
                     | TypeKind::CommonModule(_)
             )
         };
