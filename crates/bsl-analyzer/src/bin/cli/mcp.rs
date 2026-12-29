@@ -232,6 +232,9 @@ pub struct McpServeArgs {
     /// localhost, 127.0.0.1 and ::1 entirely, so name them again if the server must keep
     /// answering its own machine. A wildcard bind address such as 0.0.0.0 is not a Host
     /// value and allows nothing that a client normally sends.
+    ///
+    /// A browser also sends an Origin header; the address of its page must be in the same
+    /// list. Clients that send no Origin are not affected.
     #[arg(long = "allowed_hosts", num_args = 1.., value_name = "HOST")]
     allowed_hosts: Vec<String>,
 
