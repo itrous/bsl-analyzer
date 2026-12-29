@@ -10,10 +10,18 @@ use syntax::{
 
 mod fields;
 mod reshape;
+pub mod structure;
+mod structure_lines;
 mod tokens;
 mod type_expr;
 
 pub use reshape::doc_lines_reshaped_by_replacement;
+pub use structure::{
+    analyze_method_doc_lines, collect_module_doc_structures, compute_method_doc_structure,
+    is_bsl_identifier, is_forbidden_dash, split_leading_param_candidate, DescriptionSpan,
+    DocEntrySpan, DocFieldSpan, DocMapEntrySpan, DocSeeLinkSpan, DocTypeSlot, DocTypeSpan,
+    MethodDocStructure, ModuleDocStructures,
+};
 pub use tokens::{doc_comment_tokens, DocCommentToken, DocCommentTokenKind};
 pub use type_expr::*;
 
@@ -85,7 +93,7 @@ impl MethodDocs {
         let Some(first) = self.raw.lines().map(str::trim).find(|line| !line.is_empty()) else {
             return false;
         };
-        matches!(section_header(first, false), Some((Section::Deprecated, _)))
+        matches!(section_header(first, None), Some((Section::Deprecated, _)))
     }
 }
 
@@ -384,15 +392,8 @@ fn parse_method_docs(comments: &[String]) -> Option<MethodDocs> {
         }
     }
 
-    let mut section_indices = Vec::new();
-    let mut in_parameters = false;
-    for (i, line) in comments.iter().enumerate() {
-        let trimmed = line.trim();
-        if let Some((section, payload)) = section_header(trimmed, in_parameters) {
-            in_parameters = section == Section::Parameters;
-            section_indices.push(SectionMarker::new(i, section, payload));
-        }
-    }
+    let line_refs: Vec<&str> = comments.iter().map(String::as_str).collect();
+    let section_indices = split_section_markers(&line_refs);
 
     let purpose_end = section_indices.first().map(|marker| marker.index).unwrap_or(comments.len());
     if purpose_end > 0 {
@@ -450,10 +451,26 @@ enum Section {
     Deprecated,
 }
 
+/// Splits documentation lines into section markers using the single `section_header` grammar.
+fn split_section_markers(lines: &[&str]) -> Vec<SectionMarker> {
+    let mut section_indices = Vec::new();
+    let mut current_section = None;
+    for (i, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if let Some((section, payload)) = section_header(trimmed, current_section) {
+            current_section = Some(section);
+            section_indices.push(SectionMarker::new(i, section, payload));
+        }
+    }
+    section_indices
+}
+
 /// Keeps structural documentation and its source tokens on the same section rules.
-fn section_header(line: &str, in_parameters: bool) -> Option<(Section, Option<String>)> {
+fn section_header(line: &str, current: Option<Section>) -> Option<(Section, Option<String>)> {
     let lower = line.fold_lower();
     let returns_header = returns_section_header(line);
+    let in_parameters = current == Some(Section::Parameters);
+    let in_code_section = matches!(current, Some(Section::Examples | Section::CallOptions));
     if is_parameters_keyword(&lower) {
         Some((Section::Parameters, None))
     } else if returns_header != ReturnsHeader::NotReturns
@@ -468,11 +485,58 @@ fn section_header(line: &str, in_parameters: bool) -> Option<(Section, Option<St
         Some((Section::Examples, None))
     } else if is_call_options_keyword(&lower) {
         Some((Section::CallOptions, None))
-    } else if is_deprecated_keyword(&lower) {
+    } else if if in_code_section {
+        is_standalone_deprecated_header(&lower)
+    } else if matches!(current, Some(Section::Parameters | Section::Returns))
+        && lower.trim_start().starts_with('*')
+    {
+        false
+    } else {
+        is_deprecated_keyword(&lower)
+    } {
         Some((Section::Deprecated, None))
     } else {
         None
     }
+}
+
+/// Inside code sections (`Examples` / `CallOptions`), only a standalone line-start
+/// `Устарела` / `Deprecated` header closes the code block. Rejects obvious BSL code
+/// statement starts (including multiline `Deprecated(\n...`, `Deprecated.Метод(\n...`,
+/// `Deprecated = ...`, `Deprecated[...]`) and delegates full-line statement recognition to
+/// the real BSL parser, while keeping prose headers (`Устарела. См. …`, `Устарела, …`,
+/// `Устарела (см. Модуль.Метод)` including NBSP).
+fn is_standalone_deprecated_header(lower_line: &str) -> bool {
+    let line = lower_line.trim();
+    for kw in ["устарела", "deprecated"] {
+        let Some(rest) = line.strip_prefix(kw) else {
+            continue;
+        };
+        if rest.chars().next().is_some_and(|c| c.is_alphanumeric() || c == '_') {
+            continue;
+        }
+        let trimmed = rest.trim_start();
+        if rest.starts_with('(')
+            || trimmed.starts_with(['=', '['])
+            || (rest.starts_with('.')
+                && !rest[1..].is_empty()
+                && !rest[1..].starts_with(char::is_whitespace))
+        {
+            return false;
+        }
+        if rest.starts_with(char::is_whitespace) {
+            if trimmed.starts_with('.') {
+                return false;
+            }
+            if let Some(inner) = trimmed.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+                if is_hyperlink_line(inner.trim()) {
+                    return true;
+                }
+            }
+        }
+        return !parser::parse(line).errors().is_empty();
+    }
+    false
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -622,100 +686,7 @@ fn is_deprecated_keyword(lower_line: &str) -> bool {
     lower_line.contains("устарела") || lower_line.contains("deprecated")
 }
 
-fn is_hyperlink_line(line: &str) -> bool {
-    let lower = line.fold_lower();
-    lower.starts_with("см.") || lower.starts_with("see ")
-}
-
-/// Whether the text contains a `См.` / `See` cross-reference (not only at the start of a
-/// line), e.g. `Продолжение процедуры (см. выше)`. Mirrors bsl-ls, which parses such
-/// references as documentation links. Delegates to the same scanner that collects link
-/// targets, so detection and collection cannot drift apart: a reference counts only when
-/// a plausible target follows the marker.
-fn contains_see_reference(text: &str) -> bool {
-    let mut targets = Vec::new();
-    for line in text.lines() {
-        append_see_targets(line, &mut targets);
-        if !targets.is_empty() {
-            return true;
-        }
-    }
-    false
-}
-
-/// Collect `см.` / `see` reference targets from a single line, applying the
-/// word-boundary guards that make the marker a real cross-reference: a
-/// Russian `см.` counts anywhere except after a letter (compound word) or a
-/// number (the unit abbreviation `5 см.`), and it must be followed by a
-/// plausible target; the English `see` only at line start, so the common
-/// verb mid-sentence is not matched.
-fn append_see_targets(line: &str, out: &mut Vec<String>) {
-    out.extend(see_reference_ranges(line).into_iter().map(|(_, target)| line[target].to_string()));
-}
-
-/// Byte ranges keep link detection and editor highlighting on the same boundaries.
-fn see_reference_ranges(line: &str) -> Vec<(std::ops::Range<usize>, std::ops::Range<usize>)> {
-    let mut out = Vec::new();
-    let offsets: Vec<_> = line.char_indices().map(|(i, _)| i).chain([line.len()]).collect();
-    let chars: Vec<char> = line.chars().collect();
-
-    let mut i = 0;
-    while i < chars.len() {
-        let is_marker = i + 2 < chars.len()
-            && chars[i].to_lowercase().eq(['с'])
-            && chars[i + 1].to_lowercase().eq(['м'])
-            && chars[i + 2] == '.';
-        if !is_marker {
-            i += 1;
-            continue;
-        }
-
-        let preceded_by_letter = i > 0 && chars[i - 1].is_alphabetic();
-        let preceded_by_number =
-            chars[..i].iter().rev().find(|c| !c.is_whitespace()).is_some_and(|c| c.is_numeric());
-        if preceded_by_letter || preceded_by_number {
-            i += 1;
-            continue;
-        }
-
-        let mut j = i + 3;
-        while j < chars.len() && chars[j].is_whitespace() {
-            j += 1;
-        }
-        if !chars.get(j).is_some_and(|c| c.is_alphabetic()) {
-            i += 1;
-            continue;
-        }
-
-        let start = j;
-        while j < chars.len() && (chars[j].is_alphanumeric() || chars[j] == '_' || chars[j] == '.')
-        {
-            j += 1;
-        }
-        let target: String = chars[start..j].iter().collect();
-        let target = target.trim_end_matches('.');
-        if !target.is_empty() {
-            out.push((offsets[i]..offsets[i + 3], offsets[start]..offsets[start] + target.len()));
-        }
-        i = j;
-    }
-
-    let trimmed = line.trim_start();
-    if trimmed.is_char_boundary(4) && trimmed[..4].eq_ignore_ascii_case("see ") {
-        let target: String = trimmed[4..]
-            .trim_start()
-            .chars()
-            .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '.')
-            .collect();
-        let target = target.trim_end_matches('.');
-        if target.chars().next().is_some_and(char::is_alphabetic) {
-            let marker_start = line.len() - trimmed.len();
-            let target_start = line.len() - trimmed[4..].trim_start().len();
-            out.push((marker_start..marker_start + 3, target_start..target_start + target.len()));
-        }
-    }
-    out
-}
+use type_expr::{contains_see_reference, is_hyperlink_line, see_reference_ranges};
 
 fn parse_parameters(lines: &[String]) -> Vec<ParameterDoc> {
     parse_parameters_with_roles(lines, None)
@@ -1884,6 +1855,53 @@ mod tests {
 
         assert!(docs.is_deprecated());
         assert!(docs.starts_with_deprecation());
+    }
+
+    #[test]
+    fn test_parse_deprecated_punctuation_headers_after_examples() {
+        for header in [
+            "Устарела, используйте НовыйМетод.",
+            "Deprecated (use NewMethod).",
+            "Устарела (см. Модуль.Метод)",
+            "Устарела\u{00A0}(см. Модуль.Метод)",
+            "Устарела. См. Схемы.НовыйМетод.",
+            "Устарела. См. НовыйМетод.",
+            "Устарела. (см. НовыйМетод)",
+            "Устарела. Используйте НовыйМетод();",
+        ] {
+            let comments =
+                vec!["Пример:".to_string(), "  Сообщить(1);".to_string(), header.to_string()];
+            let docs = parse_method_docs(&comments).unwrap();
+            assert!(docs.is_deprecated(), "expected deprecation for header: {header}");
+            assert_eq!(docs.examples, vec!["Сообщить(1);"]);
+        }
+
+        for code_line in [
+            "Deprecated();",
+            "Deprecated(",
+            "Deprecated.Метод(",
+            "Deprecated = Новый Структура(",
+            "Deprecated (1); // вызов",
+            "Deprecated .Метод(); // вызов",
+            "Deprecated .Метод()",
+            "Deprecated .Метод",
+            "Deprecated. Метод();",
+            "Deprecated = Истина;",
+        ] {
+            let comments = vec![
+                "Пример:".to_string(),
+                "  Сообщить(1);".to_string(),
+                format!("  {code_line}"),
+                "  Сообщить(2);".to_string(),
+            ];
+            let docs = parse_method_docs(&comments).unwrap();
+            assert!(!docs.is_deprecated(), "unexpected deprecation for code: {code_line}");
+            assert_eq!(docs.examples.len(), 3, "truncated examples for code: {code_line}");
+        }
+
+        let prose = "из базы загружаются только активные записи.";
+        let ty = TypeDoc::simple("ФиксированнаяКоллекция".into(), Some(prose.into()));
+        assert_eq!(ty.type_label_and_description(), ("ФиксированнаяКоллекция".into(), Some(prose)));
     }
 
     #[test]

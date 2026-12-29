@@ -219,10 +219,10 @@ impl Block<'_> {
 
         let mut ways = Vec::with_capacity(self.lines.len());
         let mut section = None;
-        let mut in_parameters = false;
+        let mut current_section = None;
         for (index, (line, new_line)) in self.lines.iter().zip(self.replaced).enumerate() {
-            let kind = section_header(line.trim(), in_parameters).map(|(kind, _)| kind);
-            let new_kind = section_header(new_line.trim(), in_parameters).map(|(kind, _)| kind);
+            let kind = section_header(line.trim(), current_section).map(|(kind, _)| kind);
+            let new_kind = section_header(new_line.trim(), current_section).map(|(kind, _)| kind);
             let decides_link = Some(index) == first_filled || Some(index) == last_filled;
             ways.push(if line == new_line {
                 JudgingWay::Window
@@ -236,7 +236,7 @@ impl Block<'_> {
                 JudgingWay::Window
             });
             if let Some(kind) = kind {
-                in_parameters = kind == Section::Parameters;
+                current_section = Some(kind);
                 section = match (kind, section) {
                     (Section::Parameters, _) => Some(index + 1..self.lines.len()),
                     (_, Some(open)) if open.end == self.lines.len() => Some(open.start..index),
