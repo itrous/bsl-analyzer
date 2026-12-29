@@ -3392,9 +3392,16 @@ mod tests {
         let dir = stdx::test_temp::tempdir().unwrap();
         let root = &dir.path().canonicalize().unwrap();
         sample_workspace(root);
-        let (state, hub) = state_with_hub(root);
+        let (mut state, hub) = state_with_hub(root);
+        state.without_idle_sweeper();
+        state.drift_interval = Duration::from_secs(60);
         state.ensure_loading();
         wait_ready(&state);
+
+        // Warm the scan cache before the edit so only the failed reload's explicit cache
+        // invalidation and forced scan (not `hub_armed = false` alone) can walk the tree.
+        state.force_scan.store(true, Ordering::SeqCst);
+        let _ = state.read(|_, _| ());
 
         let observer = hub.subscribe();
         let module = root.join("CommonModules/Сервер/Ext/Module.bsl");
