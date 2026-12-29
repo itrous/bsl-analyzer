@@ -591,7 +591,7 @@ fn safe_collect(name: &str, f: impl FnOnce() -> Vec<Diagnostic>) -> Vec<Diagnost
 const SUPERSEDED_ON_THE_SAME_STATEMENT: &[(DiagnosticCode, DiagnosticCode)] =
     &[(DiagnosticCode::SelfAssign, DiagnosticCode::GlobalPropertyNotWritable)];
 
-/// Drop findings that a more precise finding on the same statement supersedes.
+/// Drop findings that a more precise finding on the same statement or call supersedes.
 ///
 /// Runs at the pipeline exit and nowhere else: the winner may be a base-sensitive
 /// diagnostic that a paired base module later withdraws, and a loser dropped before
@@ -605,6 +605,23 @@ fn supersede_dominated(diagnostics: &mut Vec<Diagnostic>) {
         }
         diagnostics.retain(|d| {
             d.code != *superseded || !winners.iter().any(|w| d.range.contains_range(*w))
+        });
+    }
+    // `FormDataHasNoMetadataMethod` spans the whole call (`Объект.Метаданные()`) and gives
+    // the exact explanation for why `Метаданные()` is missing; drop the general
+    // `UnresolvedMethodCall` on the same call's callee (`Объект.Метаданные`, same start
+    // offset inside the call) so only the specialized finding is shown when both are enabled.
+    let metadata_calls: Vec<_> = diagnostics
+        .iter()
+        .filter(|d| d.code == DiagnosticCode::FormDataHasNoMetadataMethod)
+        .map(|d| d.range)
+        .collect();
+    if !metadata_calls.is_empty() {
+        diagnostics.retain(|d| {
+            d.code != DiagnosticCode::UnresolvedMethodCall
+                || !metadata_calls
+                    .iter()
+                    .any(|w| d.range.start() == w.start() && w.contains_range(d.range))
         });
     }
 }

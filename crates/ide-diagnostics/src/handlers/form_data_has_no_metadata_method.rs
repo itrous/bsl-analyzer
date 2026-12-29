@@ -18,7 +18,6 @@ pub const METADATA: DiagnosticMetadata = define_metadata! {
     lsp_severity_override: "",
 };
 
-const MESSAGE_OBJECT: &str = "У данных формы нет метода Метаданные(): получать метаданные на сервере - Объект.Ссылка.Метаданные() в &НаСервере либо Метаданные.<Коллекция>[ИмяОбъекта]";
 const MESSAGE_VIA_REF: &str = "У данных формы нет метода Метаданные(): получать метаданные на сервере - через свойство Ссылка в &НаСервере либо Метаданные.<Коллекция>[ИмяОбъекта]";
 const MESSAGE_NO_REF: &str = "У данных формы нет метода Метаданные(): получать метаданные на сервере - через Метаданные.<Коллекция>[ИмяОбъекта] либо после преобразования данных формы в объект в &НаСервере";
 const MESSAGE_UNKNOWN_REF: &str = "У данных формы нет метода Метаданные(): получать метаданные на сервере - через свойство Ссылка (при наличии) в &НаСервере либо Метаданные.<Коллекция>[ИмяОбъекта]";
@@ -67,9 +66,6 @@ fn diagnostic_message(
         Expr::Path(name) => Some(name.as_str()),
         _ => None,
     };
-    if receiver_name.is_some_and(|name| stdx::case::eq_ignore_case(name, "Объект")) {
-        return MESSAGE_OBJECT.to_string();
-    }
     match underlying_has_ref {
         Some(true) => match receiver_name {
             Some(name) => format!(
@@ -273,12 +269,139 @@ mod tests {
 ";
         let d = run_in_form(source);
         assert_eq!(d.len(), 1, "{d:?}");
-        assert_eq!(
-            d[0].message,
-            "У данных формы нет метода Метаданные(): получать метаданные на сервере - Объект.Ссылка.Метаданные() в &НаСервере либо Метаданные.<Коллекция>[ИмяОбъекта]"
+        assert_eq!(d[0].message, super::MESSAGE_NO_REF);
+        assert!(
+            !d[0].message.contains("Объект.Ссылка.Метаданные()"),
+            "data processor has no Ref: {}",
+            d[0].message
         );
         let (line, start, _, end) = range_to_line_col(source, d[0].range);
         assert_eq!((line, start, end), (2, 10, 29), "{:?}", d[0]);
+
+        let doc_form =
+            FORM_XML.replace("cfg:DataProcessorObject.Товары", "cfg:DocumentObject.Заказ");
+        let doc_diags = check_form_with_owner_xml(source, &doc_form, OWNER_XML);
+        let doc_codes: Vec<_> = doc_diags
+            .iter()
+            .filter(|d| {
+                matches!(
+                    d.code,
+                    DiagnosticCode::FormDataHasNoMetadataMethod
+                        | DiagnosticCode::UnresolvedMethodCall
+                )
+            })
+            .collect();
+        assert_eq!(
+            doc_codes.len(),
+            1,
+            "must not duplicate with UnresolvedMethodCall: {doc_diags:?}"
+        );
+        assert_eq!(doc_codes[0].code, DiagnosticCode::FormDataHasNoMetadataMethod);
+        assert_eq!(
+            doc_codes[0].message,
+            "У данных формы нет метода Метаданные(): получать метаданные на сервере - Объект.Ссылка.Метаданные() в &НаСервере либо Метаданные.<Коллекция>[ИмяОбъекта]"
+        );
+    }
+
+    #[test]
+    fn by_ref_rebind_ternary_open_result_reverse_reach_and_record_manager_are_handled() {
+        let by_ref = "&НаСервере
+Процедура Подменить(Приемник)
+    Приемник = Новый Структура(\"Маркер\", 1);
+КонецПроцедуры
+
+&НаСервере
+Процедура Тест()
+    ЛокДанные = Объект;
+    Подменить(ЛокДанные);
+    Х = ЛокДанные.Маркер;
+    ЛокДанные.Вставить(\"Другой\", 2);
+КонецПроцедуры
+";
+        let ds = check_form_with_owner_xml(by_ref, FORM_XML, OWNER_XML);
+        assert!(
+            !ds.iter().any(|d| matches!(
+                d.code,
+                DiagnosticCode::UnresolvedField | DiagnosticCode::UnresolvedMethodCall
+            )),
+            "by-ref call may rebind local: {ds:?}"
+        );
+
+        let xml = r#"<Form xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:cfg="http://v8.1c.ru/8.1/data/enterprise/current-config">
+            <Attributes>
+                <Attribute name="СсылкаЗаказа" id="1"><Type><v8:Type>cfg:DocumentRef.Заказ</v8:Type></Type></Attribute>
+                <Attribute name="ДанныеЗаказа" id="2"><Type><v8:Type>cfg:DocumentObject.Заказ</v8:Type></Type></Attribute>
+            </Attributes>
+        </Form>"#;
+
+        let ternary_unreachable = "&НаСервере
+Процедура Тест(Флаг, Выбор)
+    Левый = СсылкаЗаказа;
+    Правый = СсылкаЗаказа;
+    Если Флаг Тогда
+        Левый = ДанныеЗаказа;
+        Правый = ДанныеЗаказа;
+        Возврат;
+    КонецЕсли;
+    Имя = ?(Выбор, Левый, Правый).Метаданные().Имя;
+КонецПроцедуры
+";
+        let ds = check_form_with_owner_xml(ternary_unreachable, xml, OWNER_XML);
+        assert!(
+            !ds.iter().any(|d| d.code == DiagnosticCode::FormDataHasNoMetadataMethod),
+            "unreachable writes in ternary branches must not flag: {ds:?}"
+        );
+
+        let open_result = "&НаСервере
+Функция ПолучательДляТеста(Флаг, Запасной)
+    Если Флаг Тогда
+        Возврат ДанныеЗаказа;
+    КонецЕсли;
+    Возврат Запасной;
+КонецФункции
+
+&НаСервере
+Процедура Тест()
+    Имя = ПолучательДляТеста(Ложь, СсылкаЗаказа).Метаданные().Имя;
+КонецПроцедуры
+";
+        let ds = check_form_with_owner_xml(open_result, xml, OWNER_XML);
+        assert!(
+            !ds.iter().any(|d| d.code == DiagnosticCode::FormDataHasNoMetadataMethod),
+            "open function result is not proven form data: {ds:?}"
+        );
+
+        let reverse_unreachable = "&НаСервере
+Процедура Тест(Флаг)
+    ЛокПолучатель = ДанныеЗаказа;
+    Если Флаг Тогда
+        ЛокПолучатель = СсылкаЗаказа;
+        Возврат;
+    КонецЕсли;
+    Имя = ЛокПолучатель.Метаданные().Имя;
+КонецПроцедуры
+";
+        let ds = check_form_with_owner_xml(reverse_unreachable, xml, OWNER_XML);
+        assert_eq!(
+            ds.iter().filter(|d| d.code == DiagnosticCode::FormDataHasNoMetadataMethod).count(),
+            1,
+            "unreachable ref write must not hide reachable form data: {ds:?}"
+        );
+
+        let record_xml = FORM_XML
+            .replace("cfg:DataProcessorObject.Товары", "cfg:InformationRegisterRecordManager.Цены")
+            .replace("Второй", "Запись");
+        let ds = check_form_with_owner_xml(
+            "&НаСервере\nПроцедура Тест()\n    Имя = Запись.Метаданные().Имя;\nКонецПроцедуры\n",
+            &record_xml,
+            OWNER_XML,
+        );
+        let d = ds.iter().find(|d| d.code == DiagnosticCode::FormDataHasNoMetadataMethod).unwrap();
+        assert!(
+            !d.message.contains("Запись.Ссылка."),
+            "record manager has no Ref property: {}",
+            d.message
+        );
     }
 
     #[test]

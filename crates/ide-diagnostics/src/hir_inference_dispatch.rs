@@ -3,7 +3,8 @@ use crate::{
 };
 use hir::SecurityCategory;
 use hir::{
-    BodySourceMap, DefWithBodyId, ExprId, InferenceDiagnostic, LocalRange, RedundantAccessKind,
+    BodySourceMap, DefWithBodyId, ExprId, IdConversion, InferenceDiagnostic, LocalRange,
+    RedundantAccessKind,
 };
 use syntax::TextSize;
 
@@ -43,7 +44,40 @@ pub fn collect_body_inference_diagnostics(
         return;
     }
     let infer = ctx.infer();
-    dispatch_local(ctx, ctx.source_map(), infer.diagnostics(), acc);
+    let suppressed = form_data_metadata_callees(ctx);
+    if suppressed.is_empty() {
+        dispatch_local(ctx, ctx.source_map(), infer.diagnostics(), acc);
+        return;
+    }
+    for diag in infer.diagnostics() {
+        if matches!(
+            diag,
+            InferenceDiagnostic::UnresolvedMethodCall { expr, .. } if suppressed.contains(expr)
+        ) {
+            continue;
+        }
+        dispatch_local(ctx, ctx.source_map(), std::slice::from_ref(diag), acc);
+    }
+}
+
+fn form_data_metadata_callees(ctx: &BodyContext) -> Vec<ExprId> {
+    if ctx.is_disabled_with_metadata(DiagnosticCode::FormDataHasNoMetadataMethod)
+        || ctx.module_metadata().module_type != bsl_metadata::ModuleType::FormModule
+    {
+        return Vec::new();
+    }
+    let body = ctx.body();
+    if body.is_lowering_incomplete() {
+        return Vec::new();
+    }
+    ctx.infer()
+        .form_data_metadata_calls()
+        .iter()
+        .filter_map(|entry| match body.expr(entry.call) {
+            hir::Expr::Call { callee, .. } => Some(ExprId::from_idx(*callee)),
+            _ => None,
+        })
+        .collect()
 }
 
 pub fn collect_body_arg_diagnostics(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {

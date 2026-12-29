@@ -558,6 +558,7 @@ fn list_type_of(type_name: &str) -> Option<AttributeType> {
 
 fn split_type_name(type_name: &str) -> Option<(&str, &str)> {
     let (prefix, name) = type_name.trim().split_once('.')?;
+    let name = name.trim();
     (!name.is_empty() && !name.contains('.')).then_some((prefix, name))
 }
 
@@ -880,6 +881,15 @@ pub(crate) mod tests {
         let record_set = form.find_attribute("НаборНеОсновной").unwrap();
         assert!(!record_set.is_object);
         assert_eq!(record_set.attr_type, AttributeType::Unknown);
+
+        let blank_name = parse_ordinary_form_sidecar(
+            r#"{"schema":14,"attributes":[{"name":"Пустой","type":"ДокументОбъект.   "}],"controls":[]}"#,
+            "Ф",
+        )
+        .unwrap();
+        let blank = blank_name.find_attribute("Пустой").unwrap();
+        assert_eq!(blank.attr_type, AttributeType::Unknown);
+        assert!(!blank.is_object);
     }
 
     #[test]

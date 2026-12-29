@@ -242,11 +242,11 @@ impl<'db> InferenceContext<'db> {
     /// Collects zero-argument `Метаданные()` / `Metadata()` calls in this body whose receiver
     /// holds a form-data structure on every executable path reaching the call.
     ///
-    /// Runs at the end of body inference so loop back-edges and branch guards are all settled,
-    /// and invokes reaching definitions only for calls whose receiver is read through a local
-    /// written in this body.
+    /// Runs at the end of body inference so loop back-edges and branch guards are all settled.
+    /// Bodies without any form-data structure expression skip reaching definitions entirely.
     pub(super) fn finish_form_data_metadata_calls(&mut self) -> Vec<FormDataMetadataCall> {
         let mut candidates = Vec::new();
+        let mut has_form_data = false;
         for (call_id, expr) in self.body.exprs_iter() {
             let (receiver_idx, method) = match expr {
                 Expr::MethodCall { receiver, method, args } if args.is_empty() => {
@@ -268,8 +268,22 @@ impl<'db> InferenceContext<'db> {
                 continue;
             };
             if form_data_structure_has_ref(self.db, receiver_ty).is_some() {
+                has_form_data = true;
+                candidates.push((call_id, receiver, receiver_ty));
+            } else if self.read_through_local(receiver) {
                 candidates.push((call_id, receiver, receiver_ty));
             }
+        }
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        if !has_form_data
+            && !self
+                .expr_types
+                .values()
+                .any(|ty| form_data_structure_has_ref(self.db, *ty).is_some())
+        {
+            return Vec::new();
         }
         let mut calls = Vec::with_capacity(candidates.len());
         for (call, receiver, receiver_ty) in candidates {
@@ -287,15 +301,16 @@ impl<'db> InferenceContext<'db> {
         receiver: ExprId,
         receiver_ty: TypeId,
     ) -> Option<Option<bool>> {
-        let direct_has_ref = form_data_structure_has_ref(self.db, receiver_ty)?;
         if let Some(&checked) = self.checked_receivers.get(&receiver) {
             return form_data_structure_has_ref(self.db, checked);
         }
-        if self.branch_guard_rules_out_every_reaching_def(receiver) {
+        if self.branch_guard_rules_out_every_reaching_def(receiver)
+            || self.receiver_may_hold_open_result(receiver)
+        {
             return None;
         }
         if !self.read_through_local(receiver) {
-            return Some(direct_has_ref);
+            return form_data_structure_has_ref(self.db, receiver_ty);
         }
         let own_defs = self.executable_reaching_defs()?;
         let mut walk = PathWalk {
@@ -322,6 +337,100 @@ impl<'db> InferenceContext<'db> {
         combined
     }
 
+    pub(super) fn closed_form_data_field_receiver(
+        &mut self,
+        base_id: ExprId,
+        base_ty: TypeId,
+        obj_resolver: &dyn crate::object_resolver::MetadataResolution,
+        field: &hir_def::Name,
+    ) -> bool {
+        let Some(projected) =
+            crate::field_lookup::project_form_data_for_fields_id(self.db, base_ty)
+        else {
+            return false;
+        };
+        if crate::field_enum::metadata_fields_open(self.db, obj_resolver, projected) {
+            return false;
+        }
+        if self.receiver_may_hold_open_result(base_id) {
+            return false;
+        }
+        if !self.read_through_local(base_id) {
+            return true;
+        }
+        let Some(own_defs) = self.executable_reaching_defs() else {
+            return false;
+        };
+        let mut walk = PathWalk {
+            inferred_leaves: true,
+            own_defs: Some(own_defs),
+            weigh_possible_writes: true,
+            require_known_on_every_path: true,
+            reject_shared_vars: true,
+            ..PathWalk::default()
+        };
+        let Some(types) = self.types_on_every_path(base_id, &mut walk) else {
+            return false;
+        };
+        !types.is_empty() && types.iter().all(|ty| self.value_certainly_lacks_field(*ty, field))
+    }
+
+    pub(super) fn form_data_method_miss_allowed(
+        &self,
+        base_id: ExprId,
+        receiver_ty: TypeId,
+        method_name: &hir_def::Name,
+    ) -> bool {
+        if form_data_structure_has_ref(self.db, receiver_ty).is_none()
+            || self.checked_receivers.contains_key(&base_id)
+            || !self.read_through_local(base_id)
+        {
+            return true;
+        }
+        let Some(own_defs) = self.executable_reaching_defs() else {
+            return false;
+        };
+        let mut walk = PathWalk {
+            inferred_leaves: true,
+            own_defs: Some(own_defs),
+            weigh_possible_writes: true,
+            require_known_on_every_path: true,
+            reject_shared_vars: true,
+            ..PathWalk::default()
+        };
+        let Some(types) = self.types_on_every_path(base_id, &mut walk) else {
+            return false;
+        };
+        !types.is_empty()
+            && types.iter().all(|ty| {
+                form_data_structure_has_ref(self.db, *ty).is_some()
+                    && crate::method_lookup::lookup_method(self.db, *ty, method_name).is_none()
+            })
+    }
+
+    /// Whether `expr` is a local written in this body, or a member, an index, a ternary or a
+    /// method call whose receiver chain starts at one.
+    pub(super) fn read_through_local(&self, expr: ExprId) -> bool {
+        match self.body.expr(expr) {
+            Expr::Path(name) => self.body_writes_name(name),
+            Expr::Field { base, .. } | Expr::Index { base, .. } => {
+                self.read_through_local(ExprId::from_idx(*base))
+            }
+            Expr::MethodCall { receiver, .. } => {
+                self.read_through_local(ExprId::from_idx(*receiver))
+            }
+            Expr::Call { callee, .. } => match self.body.expr_idx(*callee) {
+                Expr::Field { base, .. } => self.read_through_local(ExprId::from_idx(*base)),
+                _ => false,
+            },
+            Expr::Ternary { then_expr, else_expr, .. } => {
+                self.read_through_local(ExprId::from_idx(*then_expr))
+                    || self.read_through_local(ExprId::from_idx(*else_expr))
+            }
+            _ => false,
+        }
+    }
+
     pub(super) fn form_data_certainly_lacks_field(
         &self,
         ty: TypeId,
@@ -345,11 +454,10 @@ fn form_data_structure_has_ref(db: &dyn TypeKernelDb, ty: TypeId) -> Option<Opti
         TypeKind::FormData {
             kind: FormDataFacet::Structure | FormDataFacet::StructureWithCollection,
             underlying,
-        } => Some(
-            underlying
-                .as_ref()
-                .map(|owner| hir_def::ty::MetadataKind::ref_kind_for(owner.mdo_type).is_some()),
-        ),
+        } => Some(underlying.as_ref().map(|owner| {
+            !owner.mdo_type.is_register()
+                && hir_def::ty::MetadataKind::ref_kind_for(owner.mdo_type).is_some()
+        })),
         _ => None,
     }
 }
