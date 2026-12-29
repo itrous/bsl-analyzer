@@ -860,11 +860,20 @@ def carry_newer_records(facts: dict[str, Any], prev: dict[str, Any], latest: str
             if section == "constructors":
                 existing_idx = carried_ctors.get(rec_exact)
                 if existing_idx is not None:
+                    existing = records[existing_idx]
+                    earliest = min(
+                        existing["min_version"],
+                        rec["min_version"],
+                        key=version_tuple,
+                    )
                     if mandatory_count(rec.get("parameters") or []) < mandatory_count(
-                        records[existing_idx].get("parameters") or []
+                        existing.get("parameters") or []
                     ):
-                        rec["id"] = records[existing_idx]["id"]
+                        rec["id"] = existing["id"]
+                        rec["min_version"] = earliest
                         records[existing_idx] = rec
+                    else:
+                        existing["min_version"] = earliest
                     continue
                 rec["id"] = len(records)
                 carried_ctors[rec_exact] = len(records)

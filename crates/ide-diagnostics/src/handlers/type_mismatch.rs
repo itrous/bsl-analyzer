@@ -1129,5 +1129,28 @@ mod tests {
             narrowed_diags.is_empty(),
             "narrowing must not restore Обещание after Ждать: {narrowed_diags:?}"
         );
+
+        let branch_merged = r#"&НаКлиенте
+Асинх Процедура Тест(ИзКеша)
+    П = СоздатьДвоичныеДанныеИзФайлаАсинх("a.txt");
+    Если ИзКеша Тогда
+        П = "кэш";
+    КонецЕсли;
+    Если ТипЗнч(П) = Тип("Обещание") Тогда
+        Текст1 = ПолучитьСтрокуИзДвоичныхДанных(Ждать П);
+        Данные = Ждать П;
+        Текст2 = ПолучитьСтрокуИзДвоичныхДанных(Данные);
+    КонецЕсли;
+КонецПроцедуры
+"#;
+        let branch_diags = crate::test_utils::check_diagnostics_for_with_config(
+            branch_merged,
+            crate::DiagnosticsConfig::all_enabled(),
+            DiagnosticCode::TypeMismatch,
+        );
+        assert!(
+            branch_diags.is_empty(),
+            "awaited promise in narrowed branch must not fall back to excluded-branch type: {branch_diags:?}"
+        );
     }
 }

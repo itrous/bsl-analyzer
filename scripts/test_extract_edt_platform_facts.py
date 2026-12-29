@@ -467,24 +467,28 @@ class DatesOfRenamedElements(unittest.TestCase):
         self.assertEqual(sorted(m["english_name"] for m in now["methods"]), ["Fetch", "Get"])
         self.assertIsNone(self.refusal(now, prev))
 
-        ctor_now = self.facts(("8.5.1", [platform_type("Manager", "Менеджер")]))
-        ctor_prev = json.loads(json.dumps(ctor_now))
-        ctor_prev["constructors"] = [
-            {
-                "id": i,
-                "type_name": "Manager",
-                "variant_name": str(i),
-                "min_version": "8.5.4",
-                "parameters": [{"name": "Режим", "is_optional": bool(i)}],
-            }
-            for i in range(2)
-        ]
-        extractor.carry_newer_records(ctor_now, ctor_prev, "8.5.1")
-        self.assertEqual(
-            [extractor.mandatory_count(c["parameters"]) for c in ctor_now["constructors"]],
-            [0],
-        )
-        self.assertIsNone(self.refusal(ctor_now, ctor_prev))
+        for versions in (("8.5.2", "8.5.4"), ("8.5.4", "8.5.2")):
+            ctor_now = self.facts(("8.5.1", [platform_type("Manager", "Менеджер")]))
+            ctor_prev = json.loads(json.dumps(ctor_now))
+            ctor_prev["constructors"] = [
+                {
+                    "id": i,
+                    "type_name": "Manager",
+                    "variant_name": str(i),
+                    "min_version": versions[i],
+                    "parameters": [{"name": "Режим", "is_optional": bool(i)}],
+                }
+                for i in range(2)
+            ]
+            extractor.carry_newer_records(ctor_now, ctor_prev, "8.5.1")
+            self.assertEqual(
+                [
+                    (extractor.mandatory_count(c["parameters"]), c["min_version"])
+                    for c in ctor_now["constructors"]
+                ],
+                [(0, "8.5.2")],
+            )
+            self.assertIsNone(self.refusal(ctor_now, ctor_prev))
 
     def test_the_gate_keeps_shared_russian_type_owners_apart(self):
         find = member("methods", "Find", "Найти")

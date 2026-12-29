@@ -855,9 +855,9 @@ impl<'db> NarrowingTransfer<'db> {
                 };
                 NarrowValue::Narrowed(arm_set_from_type_id(self.db, id))
             }
-            Expr::Path(name) if !body.is_await_expression(value) => {
+            Expr::Path(name) => {
                 let folded = fold_name(name);
-                if let Some(val) = state.narrowed.get(&folded) {
+                let val = if let Some(val) = state.narrowed.get(&folded) {
                     match val {
                         NarrowValue::Base(arms) => NarrowValue::Narrowed(arms.clone()),
                         other => other.clone(),
@@ -871,6 +871,11 @@ impl<'db> NarrowingTransfer<'db> {
                     }
                 } else {
                     NarrowValue::Opaque(Box::new([]))
+                };
+                if body.is_await_expression(value) {
+                    self.unwrap_awaited_narrow_value(val)
+                } else {
+                    val
                 }
             }
             _ => {
@@ -883,6 +888,20 @@ impl<'db> NarrowingTransfer<'db> {
             }
         }
     }
+    fn unwrap_awaited_narrow_value(&self, val: NarrowValue) -> NarrowValue {
+        let has_promise = |arms: &[TypeId]| {
+            arms.iter()
+                .any(|&arm| crate::platform_type_name::unwrap_awaited_promise(self.db, arm) != arm)
+        };
+        match val {
+            NarrowValue::Narrowed(arms) | NarrowValue::Base(arms) if has_promise(&arms) => {
+                NarrowValue::Narrowed(unknown_arms())
+            }
+            NarrowValue::Opaque(arms) if has_promise(&arms) => NarrowValue::Opaque(unknown_arms()),
+            other => other,
+        }
+    }
+
     fn set_and_notify(
         &self,
         state: &mut NarrowState,
@@ -2791,10 +2810,10 @@ fn narrowed_expr_type<DB: TypeKernelDb + ?Sized>(
 ) -> Option<TypeId> {
     let ty = narrowed_arms_type(db, arms);
     if body.is_await_expression(expr_idx) {
-        let unwrapped = crate::platform_type_name::unwrap_awaited_promise(db, ty);
-        return (unwrapped != db.unknown()).then_some(unwrapped);
+        Some(crate::platform_type_name::unwrap_awaited_promise(db, ty))
+    } else {
+        Some(ty)
     }
-    Some(ty)
 }
 
 /// The type an arm set stands for; the empty set is the unknown type (see [`unknown_arms`]).
