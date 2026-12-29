@@ -16,6 +16,7 @@ use intern::NormName;
 
 mod field_callee;
 
+pub(crate) use field_callee::merge_implicit_member_shadows;
 pub use field_callee::shadowed_field_bases;
 use field_callee::{resolve_inline_common_module_calls, DeadExprFilter};
 

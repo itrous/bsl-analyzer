@@ -203,7 +203,7 @@ pub(super) fn push_field_call_edge<'a>(
 /// owning metadata object (attributes, tabular sections, common attributes, form
 /// attributes, register fields). In 1C BSL these members shadow global common modules
 /// of the same name (`Цены.Очистить()` on a document tabular section `Цены`).
-pub(super) fn merge_implicit_member_shadows<'a>(
+pub(crate) fn merge_implicit_member_shadows<'a>(
     module_var_scopes: &'a VarScopeMap,
     module_metadata: Option<&crate::ModuleMetadata>,
 ) -> (std::borrow::Cow<'a, VarScopeMap>, Option<VarScopeMap>) {
