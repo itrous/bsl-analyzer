@@ -7,6 +7,8 @@ use crate::define_metadata;
 use crate::metadata::*;
 use crate::{BodyContext, Diagnostic, DiagnosticCode};
 
+mod address;
+
 pub const METADATA: DiagnosticMetadata = define_metadata! {
     diagnostic_type: DiagnosticType::CodeSmell,
     severity: DiagnosticSeverityLevel::Critical,
@@ -39,8 +41,10 @@ fn check_body_resources(
     code: DiagnosticCode,
     ctx: &BodyContext,
 ) -> Vec<Diagnostic<LocalRange>> {
-    let Some(result) = analyze_open_resources::<_, CanonExpr>(body, cfg, TempStorageProvider)
-    else {
+    let (reads, deletions) = storage_calls(body);
+    let addresses = address::addresses(ctx, &reads, &deletions);
+    let provider = TempStorageProvider { addresses: &addresses };
+    let Some(result) = analyze_open_resources::<_, CanonExpr>(body, cfg, provider) else {
         return Vec::new();
     };
 
@@ -69,9 +73,31 @@ fn check_body_resources(
         .collect()
 }
 
-struct TempStorageProvider;
+type StorageCalls = Vec<(ExprIdx, ExprIdx)>;
 
-impl ResourceProvider<CanonExpr> for TempStorageProvider {
+/// Reads and deletions, each with its address argument.
+fn storage_calls(body: &Body) -> (StorageCalls, StorageCalls) {
+    let mut reads = Vec::new();
+    let mut deletions = Vec::new();
+    for (call, expr) in body.exprs_iter() {
+        let Expr::Call { callee, args } = expr else { continue };
+        let (Expr::Path(name), Some(&address)) = (body.expr_idx(*callee), args.first()) else {
+            continue;
+        };
+        if is_get_from_temp_storage(name.as_str()) {
+            reads.push((call.to_idx(), address));
+        } else if is_delete_from_temp_storage(name.as_str()) {
+            deletions.push((call.to_idx(), address));
+        }
+    }
+    (reads, deletions)
+}
+
+struct TempStorageProvider<'a> {
+    addresses: &'a address::Addresses,
+}
+
+impl ResourceProvider<CanonExpr> for TempStorageProvider<'_> {
     fn classify(&self, body: &Body, expr_idx: ExprIdx) -> Option<ResourceEvent<CanonExpr>> {
         let Expr::Call { callee, args } = body.expr_idx(expr_idx) else {
             return None;
@@ -93,6 +119,17 @@ impl ResourceProvider<CanonExpr> for TempStorageProvider {
         } else {
             Some(ResourceEvent::Close(canon))
         }
+    }
+
+    fn classify_many(&self, body: &Body, expr_idx: ExprIdx) -> Vec<ResourceEvent<CanonExpr>> {
+        if self.addresses.kept.contains(&expr_idx) {
+            return Vec::new();
+        }
+        let released = self.addresses.released.get(&expr_idx).into_iter().flatten();
+        self.classify(body, expr_idx)
+            .into_iter()
+            .chain(released.cloned().map(ResourceEvent::Close))
+            .collect()
     }
 }
 

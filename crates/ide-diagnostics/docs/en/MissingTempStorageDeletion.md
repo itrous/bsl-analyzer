@@ -12,7 +12,15 @@ The current implementation is narrower than the full lifecycle guidance around t
 
 That structural comparison allows cases such as `Result.AddressResult` to match correctly.
 
-The implementation does not attempt to prove broader storage-lifetime correctness or model every reusable-storage scenario from platform recommendations.
+No deletion is required when the address stays in use after the method:
+
+- it is kept in an attribute of the form or the object, in a module variable or in a field of one, also when it is read through a local copy;
+- the address that was read is stored in such an attribute or returned to the caller;
+- it is a field of a value of the type `DataCompositionDetailsProcessDescription`.
+
+When the method puts another address in the attribute, the previous one has to be deleted, because nothing keeps it any more. A deletion through a copy of the previous address and a deletion under `IsTempStorageURL(Address)` or `ValueIsFilled(Address)` count.
+
+The implementation does not attempt to prove broader storage-lifetime correctness and models no other reuse of an address than the cases above.
 
 ## Examples
 
