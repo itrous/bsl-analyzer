@@ -10,6 +10,7 @@ mod platform_variants;
 pub mod security;
 mod snapshot;
 pub mod standard_mdo_attributes;
+mod system_enum_environments;
 mod types;
 
 mod overlays;
