@@ -180,6 +180,14 @@ fn legacy_recognizer_parity() {
         ("файловаясистемаклиент", "открытьпроводник"),
         ("файловаясистемаклиент", "открытьфайл"),
         ("работасфайламиклиент", "открытьфайл"),
+        ("общегоназначения", "сообщитьпользователю"),
+        ("общегоназначенияклиент", "сообщитьпользователю"),
+        ("общегоназначенияклиентсервер", "сообщитьпользователю"),
+        ("common", "messagetouser"),
+        ("commonclient", "messagetouser"),
+        ("commonclientserver", "messagetouser"),
+        ("commonuse", "messagetouser"),
+        ("commonuseclientserver", "messagetouser"),
     ] {
         assert!(
             reg.lookup_module_method_lc(owner, name).is_some(),

@@ -45,7 +45,7 @@ pub enum EntryKind {
     GlobalMethod,
     Constructor,
     /// Method of a library common module, callable only as `<owner>.<name>`.
-    /// Owners are Russian-only — the libraries shipping them are.
+    /// An owner is listed under every name the editions of its library give it.
     ModuleMethod {
         owners: &'static [&'static str],
     },
