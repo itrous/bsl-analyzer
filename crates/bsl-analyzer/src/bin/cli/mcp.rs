@@ -263,6 +263,11 @@ impl McpCommand {
         matches!(self, Self::Serve(args) if !args.worktree.bindings.is_empty() || args.worktree_vector_budget.is_some())
     }
 
+    /// Whether this command is a server, whose stderr a client or a service manager may hold.
+    pub fn is_serve(&self) -> bool {
+        matches!(self, Self::Serve(_))
+    }
+
     pub fn is_daemon(&self) -> bool {
         matches!(self, Self::Serve(args) if matches!(args.mode, Some(McpServeMode::Daemon)))
     }

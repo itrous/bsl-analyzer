@@ -1201,6 +1201,9 @@ fn spawn_build_watchdog(
                     }
                     if abort_on_stall {
                         tracing::error!("BSL_GRAPH_STALL_ABORT=1: aborting the stalled process");
+                        // Stderr of a stdio server is written by its own thread; the report
+                        // needs a moment to leave.
+                        std::thread::sleep(std::time::Duration::from_millis(200));
                         std::process::abort();
                     }
                 }

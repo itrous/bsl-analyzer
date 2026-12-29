@@ -53,6 +53,7 @@ mod cli;
 use std::{
     env,
     error::Error,
+    io::IsTerminal,
     path::{Path, PathBuf},
 };
 
@@ -371,10 +372,13 @@ fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
     let json_profile_filter =
         cli.profile_json.clone().or_else(|| non_empty_env("BSL_PROFILE_JSON"));
 
-    let _journal_guard = start_logging(
+    let client_stderr = matches!(&cli.command, Some(Commands::Mcp { command }) if command.is_serve())
+        && !std::io::stderr().is_terminal();
+    let logging = start_logging(
         log_file.clone(),
         default_log,
         daemon,
+        client_stderr,
         pid_log_pattern,
         profile_filter.clone(),
         json_profile_filter.clone(),
@@ -389,6 +393,7 @@ fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
     // thread not currently executing a query; hangs are out of reach entirely
     // (the query stack lives on the stuck thread's thread-local, not ours). The
     // per-request panic log in `handlers::dispatch` is complementary, not replaced.
+    let panic_queue = logging.stderr_queue().cloned();
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         if daemon {
@@ -397,7 +402,12 @@ fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
         if let Some(backtrace) = salsa::Backtrace::capture() {
             tracing::error!(query_backtrace = %backtrace, "panic inside salsa query");
         }
-        prev_hook(info);
+        // The standard hook writes to stderr itself and would wait for a client that does not
+        // read, so its text goes through the queue.
+        match &panic_queue {
+            Some(queue) => queue.push(panic_text(info).as_bytes()),
+            None => prev_hook(info),
+        }
     }));
 
     if log_file.is_some() {
@@ -522,7 +532,25 @@ fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
     if let (true, Err(error)) = (daemon, &result) {
         tracing::error!(error = %error, "broker daemon stopped with an error");
     }
+    if let (Some(queue), Err(error)) = (logging.stderr_queue(), &result) {
+        // Returned from `main`, the error would be printed by a direct write to stderr.
+        queue.push(format!("Error: {error:?}\n").as_bytes());
+        drop(logging);
+        std::process::exit(1);
+    }
     result
+}
+
+/// The text the standard panic hook prints.
+fn panic_text(info: &std::panic::PanicHookInfo<'_>) -> String {
+    let thread = std::thread::current();
+    let name = thread.name().unwrap_or("<unnamed>");
+    let backtrace = std::backtrace::Backtrace::capture();
+    let backtrace = match backtrace.status() {
+        std::backtrace::BacktraceStatus::Captured => format!("stack backtrace:\n{backtrace}"),
+        _ => String::new(),
+    };
+    format!("\nthread '{name}' {info}\n{backtrace}")
 }
 
 #[cfg(test)]
