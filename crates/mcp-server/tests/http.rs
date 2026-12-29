@@ -293,6 +293,19 @@ async fn an_origin_is_held_to_the_allowlist_of_the_host() {
         .expect("request should receive an HTTP response");
     assert_eq!(health.status(), reqwest::StatusCode::FORBIDDEN, "/health sits behind the gate");
 
+    let mixed_origins = client
+        .get(server.health_url())
+        .header(ORIGIN, "http://127.0.0.1")
+        .header(ORIGIN, "https://app.example.test")
+        .send()
+        .await
+        .expect("request should receive an HTTP response");
+    assert_eq!(
+        mixed_origins.status(),
+        reqwest::StatusCode::FORBIDDEN,
+        "any disallowed Origin header must refuse the request"
+    );
+
     server.stop().await;
 }
 

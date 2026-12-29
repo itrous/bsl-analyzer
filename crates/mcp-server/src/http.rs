@@ -99,6 +99,12 @@ fn host_is_allowed(host_header: &str, allowed_hosts: &[String]) -> bool {
         .is_some_and(|(host, port)| authority_is_allowed(&host, port, allowed_hosts))
 }
 
+fn is_valid_uri_scheme(scheme: &str) -> bool {
+    let mut bytes = scheme.bytes();
+    bytes.next().is_some_and(|first| first.is_ascii_alphabetic())
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
 /// Whether the page behind an `Origin` header is served from an allowed authority. The
 /// scheme takes no part beyond the port it implies, which a browser leaves out. `null`, the
 /// origin of a sandboxed page or a local file, names no authority and is refused, and so is a
@@ -107,18 +113,29 @@ fn origin_is_allowed(origin: &str, allowed_hosts: &[String]) -> bool {
     let Some((scheme, authority)) = origin.trim().split_once("://") else {
         return false;
     };
-    if authority.contains('@') {
+    if !is_valid_uri_scheme(scheme)
+        || authority.is_empty()
+        || authority.contains('@')
+        || authority.ends_with(':')
+    {
         return false;
     }
-    let Some((host, port)) = parse_request_authority(authority) else {
+    let Ok(parsed) = Authority::try_from(authority) else {
         return false;
     };
-    let port = port.or(match scheme.to_ascii_lowercase().as_str() {
-        "http" => Some(80),
-        "https" => Some(443),
-        _ => None,
-    });
-    authority_is_allowed(&host, port, allowed_hosts)
+    let port = if parsed.port().is_some() {
+        let Some(explicit) = parsed.port_u16() else {
+            return false;
+        };
+        Some(explicit)
+    } else if scheme.eq_ignore_ascii_case("http") {
+        Some(80)
+    } else if scheme.eq_ignore_ascii_case("https") {
+        Some(443)
+    } else {
+        None
+    };
+    authority_is_allowed(&normalize_host(parsed.host()), port, allowed_hosts)
 }
 
 fn authority_is_allowed(host: &str, port: Option<u16>, allowed_hosts: &[String]) -> bool {
@@ -469,7 +486,17 @@ mod tests {
             "",
             "null",
             "localhost",
+            "://localhost",
+            "foo bar://localhost",
+            "http ://localhost",
+            "123://localhost",
             "http://",
+            "http:// localhost",
+            "http://\tlocalhost",
+            "http://localhost:",
+            "http://[::1]:",
+            "http://localhost:999999",
+            "http://localhost:abc",
             "http://evil.example",
             "http://localhost.evil.example",
             "http://evil.example@localhost",
@@ -489,6 +516,11 @@ mod tests {
         assert!(origin_is_allowed("http://mcp.example.test", &allowed("mcp.example.test:80")));
         assert!(!origin_is_allowed("http://mcp.example.test", &allowed("mcp.example.test:443")));
         assert!(!origin_is_allowed("https://mcp.example.test", &allowed("mcp.example.test:8021")));
+        assert!(!origin_is_allowed(
+            "http://mcp.example.test:999999",
+            &allowed("mcp.example.test:80")
+        ));
+        assert!(!origin_is_allowed("http://mcp.example.test:", &allowed("mcp.example.test:80")));
     }
 
     #[test]
