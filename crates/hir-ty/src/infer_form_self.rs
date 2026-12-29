@@ -13,6 +13,9 @@ impl InferenceContext<'_> {
     /// somewhere else, and resolving it against THIS module's methods would
     /// invent members it does not have.
     pub(super) fn form_self_receiver_name(&mut self, base_id: ExprId) -> Option<Name> {
+        if self.in_dead_branch {
+            return None;
+        }
         let Expr::Path(name) = self.body.expr(base_id) else { return None };
         let name = name.clone();
         if !is_self_name(&name.as_str().fold_lower()) {

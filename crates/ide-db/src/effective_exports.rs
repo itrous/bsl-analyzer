@@ -88,7 +88,7 @@ fn candidate_files(
     }
 }
 
-/// Exported object/manager/managed-form surface composed from direct
+/// Exported object/manager/record-set/managed-form surface composed from direct
 /// `ModuleIndex` candidates in workspace topology order. All parsing and merge
 /// semantics route through the existing symbol-tree, effective and weaving
 /// queries; this query never scans the workspace or rereads XML.
@@ -137,6 +137,7 @@ pub fn effective_module_exports_query(
             }));
             result.variables.extend(
                 tree.exported_variables()
+                    .filter(|variable| !variable.preproc_contradiction)
                     .cloned()
                     .map(|variable| EffectiveVariableExport { variable, source_extension: None }),
             );
@@ -210,9 +211,15 @@ pub fn effective_module_exports_query(
                 });
             }
         }
-        result.variables.extend(tree.exported_variables().cloned().map(|variable| {
-            EffectiveVariableExport { variable, source_extension: source_extension.clone() }
-        }));
+        result.variables.extend(
+            tree.exported_variables()
+                .filter(|variable| !variable.preproc_contradiction)
+                .cloned()
+                .map(|variable| EffectiveVariableExport {
+                    variable,
+                    source_extension: source_extension.clone(),
+                }),
+        );
     }
 
     Arc::new(result)

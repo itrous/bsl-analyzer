@@ -179,26 +179,29 @@ pub(crate) fn resolve_form_self_property(
     resolver: &Resolver,
     name: &Name,
 ) -> Option<PlatformPropertyResolution> {
-    own_managed_form_types(db, resolver)?
+    let form = own_managed_form(db, resolver)?;
+    managed_form_self_types(&form)
         .into_iter()
         .find_map(|type_name| lookup_platform_property_by_type(db, type_name, name))
 }
 
 /// A property the main attribute's extension adds to the module's managed form. The form's
 /// own properties belong to the platform type of `ЭтотОбъект` and are looked up on it.
+///
+/// Only the extension proven by the main attribute is consulted: an opaque main attribute
+/// widens to every extension only to prove a bare name absent, never to assign a concrete
+/// type or read-only verdict to `ЭтотОбъект.<Поле>`.
 pub(crate) fn form_extension_property(
     db: &dyn HirDatabase,
     resolver: &Resolver,
     name: &Name,
 ) -> Option<FieldInfo> {
-    let mut types = own_managed_form_types(db, resolver)?;
-    types.retain(|type_name| *type_name != FORM_TYPE_NAME);
-    if types.is_empty() || is_form_self_property_name(name.as_str()) {
+    if is_form_self_property_name(name.as_str()) {
         return None;
     }
-    let property = types
-        .into_iter()
-        .find_map(|type_name| lookup_platform_property_by_type(db, type_name, name))?;
+    let form = own_managed_form(db, resolver)?;
+    let extension = managed_form_extension_type_name(&form.main_attribute()?.attr_type)?;
+    let property = lookup_platform_property_by_type(db, extension, name)?;
     Some(FieldInfo {
         name: name.clone(),
         name_en: None,
@@ -209,12 +212,12 @@ pub(crate) fn form_extension_property(
     })
 }
 
-fn own_managed_form_types(db: &dyn HirDatabase, resolver: &Resolver) -> Option<Vec<&'static str>> {
+fn own_managed_form(db: &dyn HirDatabase, resolver: &Resolver) -> Option<std::sync::Arc<Form>> {
     let metadata = db.module_metadata(resolver.module_id()?);
     if metadata.module_type != ModuleType::FormModule {
         return None;
     }
-    metadata.form.as_deref().filter(|form| form.is_managed()).map(managed_form_self_types)
+    metadata.form.clone().filter(|form| form.is_managed())
 }
 
 pub fn is_form_self_property_name(name: &str) -> bool {

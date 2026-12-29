@@ -7784,25 +7784,29 @@ impl<'db> InferenceContext<'db> {
                     }
                     Expr::Field { base, field } => {
                         let base_ty = self.infer_expr(ExprId::from_idx(*base));
+                        let resolver = self.get_resolver();
                         let obj_resolver = crate::object_resolver::DbObjectResolver::new(
                             self.db,
                             self.context_file_id,
                         );
-                        if let Some(info) = self
-                            .form_member_field(ExprId::from_idx(*base), base_ty, field)
-                            .filter(|info| {
-                                !matches!(
-                                    info.origin,
-                                    crate::field_enum::FieldOrigin::PlatformProperty { .. }
-                                ) || !self.is_platform_member_removed(base_ty, field, true)
-                            })
+                        let form_attribute =
+                            self.form_self_receiver_name(ExprId::from_idx(*base)).and_then(|_| {
+                                crate::form_attr::resolve_form_attribute(self.db, &resolver, field)
+                            });
+                        if let Some(ty) = form_attribute {
+                            self.expr_types.insert(target_id, ty);
+                            infer_target = false;
+                        } else if let Some(info) =
+                            self.form_member_field(ExprId::from_idx(*base), base_ty, field)
                         {
-                            if matches!(
-                                info.origin,
-                                crate::field_enum::FieldOrigin::PlatformProperty { .. }
-                            ) {
-                                self.check_min_platform_type_member(
-                                    target_id, base_ty, field, true,
+                            if let crate::field_enum::FieldOrigin::PlatformProperty { env } =
+                                info.origin
+                            {
+                                self.check_member_env(
+                                    target_id,
+                                    field,
+                                    env,
+                                    EnvMemberKind::Property,
                                 );
                             }
                             if info.is_readonly {
@@ -8148,18 +8152,10 @@ impl<'db> InferenceContext<'db> {
                 if let Some(ty) = form_attribute {
                     ty
                 } else if let Some(info) =
-                    self.form_member_field(ExprId::from_idx(*base), base_ty, field).filter(|info| {
-                        !matches!(
-                            info.origin,
-                            crate::field_enum::FieldOrigin::PlatformProperty { .. }
-                        ) || !self.is_platform_member_removed(base_ty, field, true)
-                    })
+                    self.form_member_field(ExprId::from_idx(*base), base_ty, field)
                 {
-                    if matches!(
-                        info.origin,
-                        crate::field_enum::FieldOrigin::PlatformProperty { .. }
-                    ) {
-                        self.check_min_platform_type_member(expr_id, base_ty, field, true);
+                    if let crate::field_enum::FieldOrigin::PlatformProperty { env } = info.origin {
+                        self.check_member_env(expr_id, field, env, EnvMemberKind::Property);
                     }
                     info.ty
                 } else if let Some(info) =

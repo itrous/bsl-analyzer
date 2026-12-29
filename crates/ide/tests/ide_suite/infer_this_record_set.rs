@@ -429,3 +429,21 @@ fn exported_variables_of_a_record_set_module_are_its_fields() {
     assert_eq!(missing_record_set_fields(&files, 0), ["Скрытая", "НетТакого"]);
     assert_eq!(missing_record_set_fields(&files, 1), ["НетТакого"]);
 }
+
+#[test]
+fn exported_variable_in_dead_preprocessor_branch_is_not_a_record_set_field() {
+    let record_set = "#Если Сервер И Не Сервер Тогда\n\
+                      Перем Флаг Экспорт;\n\
+                      #КонецЕсли\n\n\
+                      Процедура Тест()\n    \
+                      А = ЭтотОбъект.Флаг;\n\
+                      КонецПроцедуры\n";
+    let caller = "Процедура Тест() Экспорт\n    \
+                  Набор = РегистрыСведений.РегистрСведений1.СоздатьНаборЗаписей();\n    \
+                  А = Набор.Флаг;\n\
+                  КонецПроцедуры\n";
+    let files = [(register_recordset_module_path(), record_set), (common_module_path(), caller)];
+
+    assert_eq!(missing_record_set_fields(&files, 0), ["Флаг"]);
+    assert_eq!(missing_record_set_fields(&files, 1), ["Флаг"]);
+}
