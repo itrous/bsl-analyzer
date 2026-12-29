@@ -159,11 +159,10 @@ fn the_built_in_corpus_holds_interface_facts_and_no_texts() {
                     problems.push(format!("{where_}.english_name is not a bare method name: {en}"));
                 }
             }
-            // `$String$Promise` is a name of the EDT model, not of the platform.
+            // `$String$Promise` and bare `Promise` are EDT model names, not platform names.
             for field in ["return_type", "property_types", "parameters", "variants"] {
-                let types = record.get(field).map(Value::to_string).unwrap_or_default();
-                if types.contains('$') {
-                    problems.push(format!("{where_}.{field} carries an EDT name: {types}"));
+                if let Some(value) = record.get(field) {
+                    check_no_edt_promise_names(&format!("{where_}.{field}"), value, &mut problems);
                 }
             }
             if let Some(documentation) = record.get("documentation") {
@@ -281,10 +280,54 @@ fn the_built_in_facts_keep_what_the_edt_model_loses() {
     assert_eq!(input.return_type.as_deref(), Some("Обещание"));
     let sign = data.get_method("ТокенДоступа", "ПодписатьАсинх").unwrap();
     assert_eq!(sign.return_type.as_deref(), Some("Обещание"));
+    let secure_get =
+        data.get_method("МенеджерБезопасногоХранилища", "ПолучитьДанныеАсинх").unwrap();
+    assert_eq!(secure_get.return_type.as_deref(), Some("Обещание, Неопределено"));
 
     let checksum = data.get_global_function("ПолучитьКонтрольнуюСуммуКонфигурации").unwrap();
     assert_eq!(checksum.min_version.as_deref(), Some("8.5.4"));
     assert!(data.get_type("МенеджерАктуализацииРазмещенияДвоичныхДанных").is_some());
+
+    let mut seen_props = std::collections::HashSet::new();
+    for prop in data.all_properties() {
+        assert!(
+            seen_props.insert((
+                prop.type_name.to_lowercase(),
+                prop.name.to_lowercase(),
+                prop.english_name.to_lowercase(),
+            )),
+            "duplicate property in built-in facts: {}.{} ({})",
+            prop.type_name,
+            prop.name,
+            prop.english_name
+        );
+    }
+}
+
+fn check_no_edt_promise_names(where_: &str, value: &Value, problems: &mut Vec<String>) {
+    match value {
+        Value::String(text) => {
+            if text.contains('$')
+                || text.split([',', ';']).any(|token| token.trim().eq_ignore_ascii_case("Promise"))
+            {
+                problems.push(format!("{where_} carries an EDT name: {text}"));
+            }
+        }
+        Value::Array(items) => {
+            for (idx, item) in items.iter().enumerate() {
+                check_no_edt_promise_names(&format!("{where_}[{idx}]"), item, problems);
+            }
+        }
+        Value::Object(map) => {
+            if let Some(param_type) = map.get("param_type") {
+                check_no_edt_promise_names(&format!("{where_}.param_type"), param_type, problems);
+            }
+            if let Some(params) = map.get("parameters") {
+                check_no_edt_promise_names(&format!("{where_}.parameters"), params, problems);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The allow-list is what rejects a text: a record with a description must fail it.

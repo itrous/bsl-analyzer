@@ -309,7 +309,7 @@ def load_jar_version(
         clean_ru = ru.replace("&lt;", "<").replace("&gt;", ">")
         stem_to_iter_ru[stem] = clean_ru
         stem_to_ru[stem] = clean_ru.split(".<", 1)[0]
-        if PROMISE_RE.fullmatch(edt_en):
+        if PROMISE_RE.fullmatch(edt_en) or PROMISE_RE.fullmatch(stem_to_ru[stem]):
             stem_to_ru[stem] = "Обещание"
 
     enum_values_by_base: dict[str, list[ET.Element]] = {}
@@ -781,21 +781,56 @@ def bare_method_name(rec: dict[str, Any]) -> dict[str, Any]:
     return rec
 
 
+def shared_russian_type_names(*corpora: dict[str, Any]) -> set[str]:
+    """Russian type names shared by more than one distinct English type name."""
+    shared_ru: set[str] = set()
+    for corpus in corpora:
+        holders: dict[str, str] = {}
+        for t in corpus["types"]:
+            ru_key = t["name"].lower()
+            en_key = t["english_name"].lower()
+            if holders.setdefault(ru_key, en_key) != en_key:
+                shared_ru.add(ru_key)
+    return shared_ru
+
+
+def owner_type_identity(
+    type_ru: dict[str, str], shared_ru: set[str], owner: str
+) -> str:
+    if not owner:
+        return ""
+    ru_key = type_ru.get(owner.lower(), owner).lower()
+    return owner.lower() if ru_key in shared_ru else ru_key
+
+
 def carry_newer_records(facts: dict[str, Any], prev: dict[str, Any], latest: str) -> int:
     """Append the records `prev` dates later than `latest`, the newest archive.
 
-    One the archives do have, under either of its names, is left to them. The records
-    go last, so the ids of the extracted ones do not depend on them.
+    One the archives do have, under either of its names, is left to them (types sharing
+    a Russian name stay distinguished by English name). The records go last, so the ids
+    of the extracted ones do not depend on them.
     """
+    shared_ru = shared_russian_type_names(prev, facts)
+    prev_type_ru = {t["english_name"].lower(): t["name"] for t in prev["types"]}
 
     def keys(section: str, rec: dict[str, Any]) -> set[tuple[str, ...]]:
         owner = (rec.get("type_name") or "").lower()
         if section == "constructors":
             return {(owner, *(p["name"].lower() for p in rec.get("parameters") or []))}
-        return {(owner, rec["name"].lower()), (owner, rec["english_name"].lower())}
+        ru_key = (rec.get("name") or "").lower()
+        en_key = (rec.get("english_name") or "").lower()
+        if section == "types" and ru_key in shared_ru:
+            return {("", en_key)} if en_key else set()
+        return {(owner, k) for k in (ru_key, en_key) if k}
 
     carried = 0
-    for section, records in facts.items():
+
+    def carry_section(
+        section: str,
+        resolve_owner: Any = None,
+    ) -> None:
+        nonlocal carried
+        records = facts[section]
         known = {key for rec in records for key in keys(section, rec)}
         for rec in prev[section]:
             version = rec.get("min_version")
@@ -806,12 +841,43 @@ def carry_newer_records(facts: dict[str, Any], prev: dict[str, Any], latest: str
             rec = dict(rec)
             if section == "methods":
                 rec = bare_method_name(rec)
-            if keys(section, rec) & known:
+            if resolve_owner is not None:
+                resolved = resolve_owner(rec.get("type_name") or "")
+                if resolved is None:
+                    continue
+                rec["type_name"] = resolved
+            rec_keys = keys(section, rec)
+            if rec_keys & known:
                 continue
             if section != "types":
                 rec["id"] = len(records)
             records.append(rec)
+            known |= rec_keys
             carried += 1
+
+    # Carry types first so newly carried member owners exist in `facts["types"]`.
+    carry_section("types")
+
+    facts_owners_exact = {t["english_name"].lower(): t["english_name"] for t in facts["types"]}
+    facts_type_ru = {t["english_name"].lower(): t["name"] for t in facts["types"]}
+    facts_owner_by_id = {
+        owner_type_identity(facts_type_ru, shared_ru, t["english_name"]): t["english_name"]
+        for t in facts["types"]
+    }
+
+    def resolve_member_owner(owner: str, allow_global_context: bool) -> str | None:
+        if allow_global_context and owner == "Global context":
+            return owner
+        exact = facts_owners_exact.get(owner.lower())
+        if exact is not None:
+            return exact
+        owner_id = owner_type_identity(prev_type_ru, shared_ru, owner)
+        return facts_owner_by_id.get(owner_id)
+
+    carry_section("global_functions")
+    carry_section("methods", lambda o: resolve_member_owner(o, False))
+    carry_section("properties", lambda o: resolve_member_owner(o, True))
+    carry_section("constructors", lambda o: resolve_member_owner(o, False))
     return carried
 
 
@@ -873,20 +939,10 @@ def verify_equivalence(
     # than it was: a later date makes the analyzer call an old element unavailable.
     # An element is looked for by both its names, so two members of one Russian
     # name do not hide each other, and types sharing a Russian name stay apart.
-    shared_ru: set[str] = set()
-    for corpus in (prev, facts):
-        holders: dict[str, str] = {}
-        for t in corpus["types"]:
-            ru_key = t["name"].lower()
-            en_key = t["english_name"].lower()
-            if holders.setdefault(ru_key, en_key) != en_key:
-                shared_ru.add(ru_key)
+    shared_ru = shared_russian_type_names(prev, facts)
 
     def owner_identity(type_ru: dict[str, str], owner: str) -> str:
-        if not owner:
-            return ""
-        ru_key = type_ru.get(owner.lower(), owner).lower()
-        return owner.lower() if ru_key in shared_ru else ru_key
+        return owner_type_identity(type_ru, shared_ru, owner)
 
     def dates(
         corpus: dict[str, Any],
@@ -905,8 +961,9 @@ def verify_equivalence(
                 owner_id = owner_identity(type_ru, owner)
                 en = rec.get("english_name") or ""
                 if section == "constructors":
-                    name_key: Any = tuple(p["name"].lower() for p in rec["parameters"])
-                    display = "(" + ", ".join(p["name"] for p in rec["parameters"]) + ")"
+                    params = rec.get("parameters") or []
+                    name_key: Any = tuple(p["name"].lower() for p in params)
+                    display = "(" + ", ".join(p["name"] for p in params) + ")"
                     title = f"{owner_ru}{display}" if owner_ru else display
                 else:
                     ru_key = rec["name"].lower()
@@ -917,7 +974,7 @@ def verify_equivalence(
                     out[key] = version
                     titles[key] = title
                 if section == "constructors":
-                    req = mandatory_count(rec["parameters"])
+                    req = mandatory_count(params)
                     ctor_mandatory[key] = min(ctor_mandatory.get(key, req), req)
         return out, titles, ctor_mandatory
 
@@ -949,22 +1006,31 @@ def verify_equivalence(
         if after and version_tuple(after) > version_tuple(allowed):
             failures.append(f"{key[0]}: {prev_titles[key]} moved from {before} to {after}")
 
-    # 4. Verify that a constructor of the same parameters has not come to demand more
-    # of them.
-    def fewest_arguments(corpus: dict[str, Any]) -> dict[tuple[str, ...], int]:
-        out: dict[tuple[str, ...], int] = {}
+    # 4. Verify that a constructor of the same canonical signature has not come to demand
+    # more arguments (case-insensitive parameter names and rename-aware owner identity).
+    def fewest_arguments(
+        corpus: dict[str, Any],
+    ) -> tuple[dict[tuple[Any, ...], int], dict[tuple[Any, ...], str]]:
+        type_ru = {t["english_name"].lower(): t["name"] for t in corpus["types"]}
+        out: dict[tuple[Any, ...], int] = {}
+        labels: dict[tuple[Any, ...], str] = {}
         for c in corpus["constructors"]:
-            key = (c["type_name"], *(p["name"] for p in c["parameters"]))
-            req = mandatory_count(c["parameters"])
-            out[key] = min(out.get(key, req), req)
-        return out
+            params = c.get("parameters") or []
+            owner = c.get("type_name") or ""
+            key = (owner_identity(type_ru, owner), tuple(p["name"].lower() for p in params))
+            req = mandatory_count(params)
+            if key not in out or req < out[key]:
+                out[key] = req
+                labels[key] = f"{owner}({', '.join(p['name'] for p in params)})"
+        return out, labels
 
-    fewest_before = fewest_arguments(prev)
-    for key, req in sorted(fewest_arguments(facts).items()):
+    fewest_before, _ = fewest_arguments(prev)
+    fewest_after, after_labels = fewest_arguments(facts)
+    for key, req in sorted(fewest_after.items()):
         before = fewest_before.get(key, req)
         if req > before:
             failures.append(
-                f"constructors: {key[0]}({', '.join(key[1:])}) takes at least {req} "
+                f"constructors: {after_labels[key]} takes at least {req} "
                 f"arguments instead of {before}"
             )
 

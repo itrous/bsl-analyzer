@@ -205,16 +205,21 @@ pub(crate) struct RemovedMemberOverlay {
     pub(crate) context: Option<Value>,
 }
 
+fn parse_overlay_root(overlay_source: &str) -> Result<Map<String, Value>, OverlayError> {
+    let root: Value = serde_json::from_str(overlay_source)
+        .map_err(|error| OverlayError(format!("malformed overlay JSON: {error}")))?;
+    let Value::Object(object) = root else {
+        return Err(OverlayError("overlay root must be an object".to_owned()));
+    };
+    require_only_fields(&object, OVERLAY_ROOT_FIELDS, "overlay root")?;
+    validate_schema_version(&object)?;
+    Ok(object)
+}
+
 pub(crate) fn parse_removed_members(
     overlay_source: &str,
 ) -> Result<Vec<RemovedMemberOverlay>, OverlayError> {
-    let root: Value = serde_json::from_str(overlay_source)
-        .map_err(|error| OverlayError(format!("malformed overlay JSON: {error}")))?;
-    let object = root
-        .as_object()
-        .ok_or_else(|| OverlayError("overlay root must be an object".to_owned()))?;
-    require_only_fields(object, OVERLAY_ROOT_FIELDS, "overlay root")?;
-    validate_schema_version(object)?;
+    let object = parse_overlay_root(overlay_source)?;
     let entries = match object.get("removed_members") {
         None | Some(Value::Null) => return Ok(Vec::new()),
         Some(value) => value
@@ -312,13 +317,7 @@ fn section_entries(overlay_source: &str, section: &str) -> Result<Vec<Value>, Ov
 pub(crate) fn parse_overrides(
     overlay_source: &str,
 ) -> Result<Vec<MethodParameterOverride>, OverlayError> {
-    let root: Value = serde_json::from_str(overlay_source)
-        .map_err(|error| OverlayError(format!("malformed overlay JSON: {error}")))?;
-    let object = root
-        .as_object()
-        .ok_or_else(|| OverlayError("overlay root must be an object".to_owned()))?;
-    require_only_fields(object, OVERLAY_ROOT_FIELDS, "overlay root")?;
-    validate_schema_version(object)?;
+    let object = parse_overlay_root(overlay_source)?;
     let entries =
         object.get("method_parameter_overrides").and_then(Value::as_array).ok_or_else(|| {
             OverlayError("overlay method_parameter_overrides must be an array".to_owned())
@@ -337,13 +336,7 @@ pub(crate) fn parse_overrides(
 pub(crate) fn parse_global_function_overrides(
     overlay_source: &str,
 ) -> Result<Vec<MethodParameterOverride>, OverlayError> {
-    let root: Value = serde_json::from_str(overlay_source)
-        .map_err(|error| OverlayError(format!("malformed overlay JSON: {error}")))?;
-    let object = root
-        .as_object()
-        .ok_or_else(|| OverlayError("overlay root must be an object".to_owned()))?;
-    require_only_fields(object, OVERLAY_ROOT_FIELDS, "overlay root")?;
-    validate_schema_version(object)?;
+    let object = parse_overlay_root(overlay_source)?;
     let entries = match object.get("global_function_parameter_overrides") {
         None | Some(Value::Null) => return Ok(Vec::new()),
         Some(value) => value.as_array().ok_or_else(|| {
@@ -370,13 +363,7 @@ enum OverrideTarget {
 pub(crate) fn parse_property_additions(
     overlay_source: &str,
 ) -> Result<Vec<TypePropertyAddition>, OverlayError> {
-    let root: Value = serde_json::from_str(overlay_source)
-        .map_err(|error| OverlayError(format!("malformed overlay JSON: {error}")))?;
-    let object = root
-        .as_object()
-        .ok_or_else(|| OverlayError("overlay root must be an object".to_owned()))?;
-    require_only_fields(object, OVERLAY_ROOT_FIELDS, "overlay root")?;
-    validate_schema_version(object)?;
+    let object = parse_overlay_root(overlay_source)?;
     let entries = match object.get("type_property_additions") {
         None | Some(Value::Null) => return Ok(Vec::new()),
         Some(value) => value.as_array().ok_or_else(|| {
@@ -393,13 +380,7 @@ pub(crate) fn parse_property_additions(
 pub(crate) fn parse_property_corrections(
     overlay_source: &str,
 ) -> Result<Vec<TypePropertyCorrection>, OverlayError> {
-    let root: Value = serde_json::from_str(overlay_source)
-        .map_err(|error| OverlayError(format!("malformed overlay JSON: {error}")))?;
-    let object = root
-        .as_object()
-        .ok_or_else(|| OverlayError("overlay root must be an object".to_owned()))?;
-    require_only_fields(object, OVERLAY_ROOT_FIELDS, "overlay root")?;
-    validate_schema_version(object)?;
+    let object = parse_overlay_root(overlay_source)?;
     let entries = match object.get("type_property_corrections") {
         None | Some(Value::Null) => return Ok(Vec::new()),
         Some(value) => value.as_array().ok_or_else(|| {
@@ -433,13 +414,7 @@ pub(crate) fn parse_property_corrections(
 pub(crate) fn parse_method_return_type_corrections(
     overlay_source: &str,
 ) -> Result<Vec<MethodReturnTypeCorrection>, OverlayError> {
-    let root: Value = serde_json::from_str(overlay_source)
-        .map_err(|error| OverlayError(format!("malformed overlay JSON: {error}")))?;
-    let object = root
-        .as_object()
-        .ok_or_else(|| OverlayError("overlay root must be an object".to_owned()))?;
-    require_only_fields(object, OVERLAY_ROOT_FIELDS, "overlay root")?;
-    validate_schema_version(object)?;
+    let object = parse_overlay_root(overlay_source)?;
     let entries = match object.get("method_return_type_corrections") {
         None | Some(Value::Null) => return Ok(Vec::new()),
         Some(value) => value.as_array().ok_or_else(|| {
@@ -471,13 +446,7 @@ pub(crate) fn parse_method_return_type_corrections(
 pub(crate) fn parse_type_version_corrections(
     overlay_source: &str,
 ) -> Result<Vec<TypeVersionCorrection>, OverlayError> {
-    let root: Value = serde_json::from_str(overlay_source)
-        .map_err(|error| OverlayError(format!("malformed overlay JSON: {error}")))?;
-    let object = root
-        .as_object()
-        .ok_or_else(|| OverlayError("overlay root must be an object".to_owned()))?;
-    require_only_fields(object, OVERLAY_ROOT_FIELDS, "overlay root")?;
-    validate_schema_version(object)?;
+    let object = parse_overlay_root(overlay_source)?;
     let entries = match object.get("type_version_corrections") {
         None | Some(Value::Null) => return Ok(Vec::new()),
         Some(value) => value.as_array().ok_or_else(|| {
@@ -508,13 +477,7 @@ pub(crate) fn parse_type_version_corrections(
 pub(crate) fn parse_member_version_corrections(
     overlay_source: &str,
 ) -> Result<Vec<MemberVersionCorrection>, OverlayError> {
-    let root: Value = serde_json::from_str(overlay_source)
-        .map_err(|error| OverlayError(format!("malformed overlay JSON: {error}")))?;
-    let object = root
-        .as_object()
-        .ok_or_else(|| OverlayError("overlay root must be an object".to_owned()))?;
-    require_only_fields(object, OVERLAY_ROOT_FIELDS, "overlay root")?;
-    validate_schema_version(object)?;
+    let object = parse_overlay_root(overlay_source)?;
     let entries = match object.get("member_version_corrections") {
         None | Some(Value::Null) => return Ok(Vec::new()),
         Some(value) => value.as_array().ok_or_else(|| {
@@ -546,13 +509,7 @@ pub(crate) fn parse_member_version_corrections(
 pub(crate) fn parse_member_surface_attestations(
     overlay_source: &str,
 ) -> Result<Vec<TypeMemberSurfaceAttestation>, OverlayError> {
-    let root: Value = serde_json::from_str(overlay_source)
-        .map_err(|error| OverlayError(format!("malformed overlay JSON: {error}")))?;
-    let object = root
-        .as_object()
-        .ok_or_else(|| OverlayError("overlay root must be an object".to_owned()))?;
-    require_only_fields(object, OVERLAY_ROOT_FIELDS, "overlay root")?;
-    validate_schema_version(object)?;
+    let object = parse_overlay_root(overlay_source)?;
     let entries = match object.get("type_member_surface_attestations") {
         None | Some(Value::Null) => return Ok(Vec::new()),
         Some(value) => value.as_array().ok_or_else(|| {
@@ -583,13 +540,7 @@ pub(crate) fn parse_member_surface_attestations(
 pub(crate) fn parse_parameter_passing_attestations(
     overlay_source: &str,
 ) -> Result<Vec<ParameterPassingAttestation>, OverlayError> {
-    let root: Value = serde_json::from_str(overlay_source)
-        .map_err(|error| OverlayError(format!("malformed overlay JSON: {error}")))?;
-    let object = root
-        .as_object()
-        .ok_or_else(|| OverlayError("overlay root must be an object".to_owned()))?;
-    require_only_fields(object, OVERLAY_ROOT_FIELDS, "overlay root")?;
-    validate_schema_version(object)?;
+    let object = parse_overlay_root(overlay_source)?;
     let entries = match object.get("parameter_passing_attestations") {
         None | Some(Value::Null) => return Ok(Vec::new()),
         Some(value) => value.as_array().ok_or_else(|| {

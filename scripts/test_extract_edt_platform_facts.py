@@ -403,6 +403,48 @@ class DatesOfRenamedElements(unittest.TestCase):
             [(0, "Получить", "Get"), (1, "Удалить", "Delete"), (2, "Очистить", "Clear")],
         )
 
+    def test_carry_newer_records_deduplicates_within_carried_and_keeps_shared_ru_owners(self):
+        controls = platform_type("Controls", "ЭлементыФормы")
+        form_items = platform_type(
+            "FormItems",
+            "ЭлементыФормы",
+            member("methods", "Find", "Найти") + member("properties", "Count", "Количество"),
+        )
+        now = self.facts(("8.5.1", [controls]))
+        prev = self.facts(("8.5.1", [controls]), ("8.5.4", [controls, form_items]))
+        prev["properties"].append(dict(prev["properties"][-1]))
+        carried = extractor.carry_newer_records(now, prev, "8.5.1")
+        self.assertEqual(carried, 3)
+        self.assertEqual([t["english_name"] for t in now["types"]], ["Controls", "FormItems"])
+        self.assertEqual([m["type_name"] for m in now["methods"]], ["FormItems"])
+        self.assertEqual(len(now["properties"]), 1)
+
+    def test_the_gate_handles_missing_parameters_and_case_or_owner_renames(self):
+        old = self.facts(
+            ("8.3.27", [platform_type("OldManager", "Менеджер", constructors=constructor("Режим"))])
+        )
+        new_strict = self.facts(
+            (
+                "8.3.27",
+                [
+                    platform_type(
+                        "NewManager", "Менеджер", constructors=constructor("режим", mandatory=1)
+                    )
+                ],
+            )
+        )
+        self.assertIn(
+            "takes at least 1 arguments instead of 0",
+            self.refusal(new_strict, old),
+        )
+
+        # HBK-shaped zero-argument constructors omit the `parameters` key entirely.
+        no_params = self.facts(("8.5.1", [platform_type("Doc", "Документ")]))
+        no_params["constructors"].append(
+            {"id": 0, "type_name": "Doc", "variant_name": "Default", "min_version": "8.5.4"}
+        )
+        self.assertIsNone(self.refusal(no_params, no_params))
+
     def test_the_gate_keeps_shared_russian_type_owners_apart(self):
         find = member("methods", "Find", "Найти")
 

@@ -1070,4 +1070,38 @@ mod tests {
         .collect();
         assert_eq!(messages, ["Несоответствие типов: ожидалось 'Число', получено 'Строка'"]);
     }
+
+    #[test]
+    fn awaiting_an_async_platform_call_unwraps_the_promise_type() {
+        let awaited = r#"&НаКлиенте
+Асинх Процедура Тест()
+    Текст = ПолучитьСтрокуИзДвоичныхДанных(Ждать СоздатьДвоичныеДанныеИзФайлаАсинх("a.txt"));
+    ОбещаниеДанных = СоздатьДвоичныеДанныеИзФайлаАсинх("b.txt");
+    Данные = Ждать ОбещаниеДанных;
+    ДругойТекст = ПолучитьСтрокуИзДвоичныхДанных(Данные);
+КонецПроцедуры
+"#;
+        let diags = crate::test_utils::check_diagnostics_for_with_config(
+            awaited,
+            crate::DiagnosticsConfig::all_enabled(),
+            DiagnosticCode::TypeMismatch,
+        );
+        assert!(diags.is_empty(), "awaited promise must not trigger TypeMismatch: {diags:?}");
+
+        let unawaited = r#"&НаКлиенте
+Асинх Процедура Тест()
+    Текст = ПолучитьСтрокуИзДвоичныхДанных(СоздатьДвоичныеДанныеИзФайлаАсинх("a.txt"));
+КонецПроцедуры
+"#;
+        let unawaited_diags = crate::test_utils::check_diagnostics_for_with_config(
+            unawaited,
+            crate::DiagnosticsConfig::all_enabled(),
+            DiagnosticCode::TypeMismatch,
+        );
+        assert_eq!(
+            unawaited_diags.len(),
+            1,
+            "passing an unawaited Обещание where ДвоичныеДанные is required must report TypeMismatch: {unawaited_diags:?}"
+        );
+    }
 }

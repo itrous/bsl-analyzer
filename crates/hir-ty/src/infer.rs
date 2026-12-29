@@ -8469,7 +8469,10 @@ impl<'db> InferenceContext<'db> {
                 self.db.array(None)
             }
 
-            Expr::Await { expr } => self.infer_expr(ExprId::from_idx(*expr)),
+            Expr::Await { expr } => {
+                let inner = self.infer_expr(ExprId::from_idx(*expr));
+                crate::platform_type_name::unwrap_awaited_promise(self.db, inner)
+            }
         };
 
         if let Some((receiver, output, key)) =
@@ -8494,6 +8497,11 @@ impl<'db> InferenceContext<'db> {
                 }
             }
         }
+        let ty = if self.body.is_await_expression(expr_id.to_idx()) {
+            crate::platform_type_name::unwrap_awaited_promise(self.db, ty)
+        } else {
+            ty
+        };
         self.expr_types.insert(expr_id, ty);
         ty
     }
