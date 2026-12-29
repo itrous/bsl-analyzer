@@ -3,7 +3,10 @@ mod diagnostics;
 mod expr;
 mod labels;
 
-pub use expr::parse_placeholder as parse_str_template_placeholder;
+pub use expr::{
+    is_auto_style_element_type, is_style_element_type,
+    parse_placeholder as parse_str_template_placeholder,
+};
 
 mod platform_helpers;
 pub(crate) mod preproc;

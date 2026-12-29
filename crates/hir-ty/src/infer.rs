@@ -276,6 +276,8 @@ struct PathWalk {
     require_known_on_every_path: bool,
     /// Refuse module-level `Перем` and application-module exports that another method can mutate.
     reject_shared_vars: bool,
+    reject_by_ref_params: bool,
+    reject_torn_exprs: bool,
     /// Call bindings by callee expression, also used while proving earlier calls harmless.
     call_bindings: FxHashMap<ExprId, usize>,
 }
@@ -6849,6 +6851,9 @@ impl<'db> InferenceContext<'db> {
     /// when [`PathWalk::weigh_possible_writes`] is set, and is passed over otherwise.
     fn types_on_every_path(&self, expr: ExprId, walk: &mut PathWalk) -> Option<Vec<TypeId>> {
         const MAX_DEPTH: usize = 16;
+        if walk.reject_torn_exprs && self.body.is_torn_expression(expr) {
+            return None;
+        }
         // A branch that checked the type fixed it on every path reaching the use inside it.
         if let Some(checked) = self.checked_receivers.get(&expr) {
             return Some(vec![*checked]);
@@ -6904,6 +6909,9 @@ impl<'db> InferenceContext<'db> {
                     {
                         return None;
                     }
+                }
+                if walk.reject_by_ref_params && is_non_val_param(&self.body, name.as_str()) {
+                    return None;
                 }
                 if !self.body_writes_name(name) {
                     // Not a local: only the configuration root and an attested system

@@ -1223,9 +1223,14 @@ fn is_file_system_type(name: &str) -> bool {
         .is_some_and(|e| matches!(e.category, bsl_platform::security::Category::FileSystem))
 }
 
-fn is_style_element_type(name: &str) -> bool {
+pub fn is_style_element_type(name: &str) -> bool {
     let lower = name.fold_lower();
     matches!(lower.as_str(), "цвет" | "color" | "шрифт" | "font" | "рамка" | "border")
+}
+
+pub fn is_auto_style_element_type(name: &str) -> bool {
+    let lower = name.fold_lower();
+    matches!(lower.as_str(), "цвет" | "color" | "шрифт" | "font")
 }
 
 /// `Новый Цвет` и `Новый Шрифт` без параметров дают значения вида «Авто»
@@ -1234,7 +1239,7 @@ fn is_style_element_type(name: &str) -> bool {
 /// не нужен. У `Рамка` конструктора без параметров нет вовсе — платформа
 /// отвечает «Конструктор не найден», поэтому рамка сюда не входит.
 fn is_auto_style_constructor(node: &SyntaxNode, type_name: &str, type_is_ident: bool) -> bool {
-    if !matches!(type_name.fold_lower().as_str(), "цвет" | "color" | "шрифт" | "font") {
+    if !is_auto_style_element_type(type_name) {
         return false;
     }
     let Some(arg_list) = active_children(node).find(|n| n.kind() == SyntaxKind::ARG_LIST) else {
