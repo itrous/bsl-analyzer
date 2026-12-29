@@ -6096,8 +6096,10 @@ impl<'db> InferenceContext<'db> {
             }
             guards.iter().any(|branch| {
                 // Only a definition made inside the guarded `Если` escapes the
-                // guard; a binding is never inside one.
-                let made_inside_the_guard = def.stmt.is_some_and(|def_stmt| {
+                // guard; a loop header inside the branch rebinds its variable too.
+                let def_stmt =
+                    def.stmt.or_else(|| def.binding.and_then(|b| self.loop_stmt_of_binding(b)));
+                let made_inside_the_guard = def_stmt.is_some_and(|def_stmt| {
                     crate::narrow::stmt_covers_stmt(&self.body, branch.if_stmt, def_stmt.to_idx())
                 });
                 !made_inside_the_guard
@@ -7052,6 +7054,34 @@ impl<'db> InferenceContext<'db> {
         }
     }
 
+    fn body_loop_vars_map(&self) -> &FxHashMap<NormName, Vec<StmtIdx>> {
+        self.body_loop_vars.get_or_init(|| {
+            let mut map: FxHashMap<NormName, Vec<StmtIdx>> = FxHashMap::default();
+            for (id, stmt) in self.body.stmts_iter() {
+                if let Stmt::For { var, .. } | Stmt::ForEach { var, .. } = stmt {
+                    let name = NormName::intern(self.body.binding_idx(*var).name.as_str());
+                    map.entry(name).or_default().push(id.to_idx());
+                }
+            }
+            map
+        })
+    }
+
+    pub(super) fn loop_stmt_of_binding(&self, binding: BindingId) -> Option<StmtId> {
+        let name = NormName::intern(self.body.binding(binding).name.as_str());
+        self.body_loop_vars_map().get(&name)?.iter().copied().find_map(|stmt_idx| {
+            let stmt_id = StmtId::from_idx(stmt_idx);
+            match self.body.stmt(stmt_id) {
+                Stmt::For { var, .. } | Stmt::ForEach { var, .. }
+                    if BindingId::from_idx(*var) == binding =>
+                {
+                    Some(stmt_id)
+                }
+                _ => None,
+            }
+        })
+    }
+
     /// Where the definitions of `var_key` reaching `use_stmt` take their values, with loop
     /// variables put back. `None` when no set can be vouched for.
     ///
@@ -7061,17 +7091,7 @@ impl<'db> InferenceContext<'db> {
     /// reach; outside every such loop, a loop of the name may have left its last element
     /// behind, and nothing is vouched for.
     fn enclosing_loop_rebind(&self, var_key: &str, use_stmt: StmtIdx) -> LoopRebind {
-        let loop_vars = self.body_loop_vars.get_or_init(|| {
-            let mut map: FxHashMap<NormName, Vec<StmtIdx>> = FxHashMap::default();
-            for (id, stmt) in self.body.stmts_iter() {
-                if let Stmt::For { var, .. } | Stmt::ForEach { var, .. } = stmt {
-                    let name = NormName::intern(self.body.binding_idx(*var).name.as_str());
-                    map.entry(name).or_default().push(id.to_idx());
-                }
-            }
-            map
-        });
-        let Some(loops) = loop_vars.get(&NormName::intern(var_key)) else {
+        let Some(loops) = self.body_loop_vars_map().get(&NormName::intern(var_key)) else {
             return LoopRebind::NoLoop;
         };
 

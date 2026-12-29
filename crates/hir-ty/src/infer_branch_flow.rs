@@ -194,10 +194,62 @@ impl<'db> InferenceContext<'db> {
             return false;
         };
 
+        // For a `Для Каждого` binding, `binding_types` records only the element type of the
+        // collection's textually-last type; follow the collection across every path so a
+        // branch-selected collection keeps all of its element types visible. An untyped
+        // container (e.g. `Новый Массив`) yields `Any` as its platform element type, which
+        // means the runtime element type is unknown on that path (`None`).
+        let element_ty = |coll_ty: TypeId| {
+            crate::iteration_lookup::resolve_iter_element_ty(self.db, coll_ty)
+                .filter(|ty| !is_wildcard(*ty))
+        };
+        let mut effective_types: Vec<Option<TypeId>> = Vec::with_capacity(reaching.len());
+        for def in &reaching {
+            let mut expanded = false;
+            if let Some(binding) = def.binding {
+                if let Some(loop_stmt) = self.loop_stmt_of_binding(binding) {
+                    if let hir_def::hir::Stmt::ForEach { collection, .. } =
+                        self.body.stmt(loop_stmt)
+                    {
+                        let collection_expr = ExprId::from_idx(*collection);
+                        let mut walk = PathWalk {
+                            inferred_leaves: true,
+                            own_defs: self.executable_reaching_defs(),
+                            ..PathWalk::default()
+                        };
+                        if let Some(coll_types) =
+                            self.types_on_every_path(collection_expr, &mut walk)
+                        {
+                            if !coll_types.is_empty() {
+                                effective_types.extend(coll_types.into_iter().map(element_ty));
+                                expanded = true;
+                            }
+                        } else if let Expr::Path(coll_name) = self.body.expr(collection_expr) {
+                            if let Some(coll_defs) =
+                                self.reaching_assignment_types(collection_expr, coll_name.as_str())
+                            {
+                                if !coll_defs.is_empty() {
+                                    effective_types.extend(
+                                        coll_defs
+                                            .into_iter()
+                                            .map(|coll_def| coll_def.ty.and_then(element_ty)),
+                                    );
+                                    expanded = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !expanded {
+                effective_types.push(def.ty);
+            }
+        }
+
         // One definition that resolves the method, or that inference could not
         // type at all, is enough: it also puts the types recorded for the other
         // paths in doubt, so nothing here is provable.
-        if reaching.iter().any(|def| match def.ty {
+        if effective_types.iter().any(|ty| match *ty {
             Some(ty) => vouches_alone(ty),
             // A reaching definition inference could not type (e.g. a loop
             // back-edge not seen yet) — "method not found" is unprovable.
@@ -215,7 +267,7 @@ impl<'db> InferenceContext<'db> {
         // carries a type of its own that lacks the method, the miss is provable on
         // that path and stays reported.
         let mut wildcard_reaches = false;
-        let every_path_unprovable = reaching.iter().all(|def| match def.ty {
+        let every_path_unprovable = effective_types.iter().all(|ty| match *ty {
             Some(ty) if is_wildcard(ty) => {
                 wildcard_reaches = true;
                 true

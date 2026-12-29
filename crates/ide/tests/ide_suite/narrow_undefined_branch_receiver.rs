@@ -715,3 +715,63 @@ fn a_loop_variable_does_not_carry_the_previous_pass_into_the_next() {
     assert_eq!(reported.len(), 1, "{reported:?}");
     assert!(reported[0].0.starts_with("ПолучитьОбъект у СправочникОбъект"), "{reported:?}");
 }
+
+#[test]
+fn outer_undefined_guard_does_not_suppress_loop_rebind_inside_branch() {
+    if !has_platform_data() {
+        return;
+    }
+    let code = r#"
+//- /test.bsl
+// Возвращаемое значение:
+//  Массив из СправочникСсылка.Справочник1 - ссылки.
+Функция Ссылки()
+    Результат = Новый Массив;
+    Результат.Добавить(Справочники.Справочник1.ПустаяСсылка());
+    Возврат Результат;
+КонецФункции
+
+Процедура Тест() Экспорт
+    Элемент = Неопределено;
+    Если Элемент = Неопределено Тогда
+        Для Каждого Элемент Из Ссылки() Цикл
+            Элемент.НетТакогоМетода();
+        КонецЦикла;
+    КонецЕсли;
+КонецПроцедуры
+"#;
+    let (db, file_id) = setup(code);
+    let reported = unresolved(&db, file_id);
+    assert_eq!(reported.len(), 1, "{reported:?}");
+    assert!(
+        reported[0].0.starts_with("НетТакогоМетода у СправочникСсылка.Справочник1"),
+        "{reported:?}"
+    );
+}
+
+#[test]
+fn branch_selected_collection_keeps_all_element_types_for_loop_variable() {
+    if !has_platform_data() {
+        return;
+    }
+    let code = r#"
+//- /test.bsl
+Процедура Тест(Флаг) Экспорт
+    Счет = Справочники.Справочник1.НайтиПоКоду("01");
+    Список = Новый Массив;
+    Список.Добавить(Счет);
+    Если Флаг Тогда
+        Список = Метаданные.Справочники;
+    КонецЕсли;
+    Для Каждого Счет Из Список Цикл
+        Если Флаг Тогда
+            Счет = Справочники.Справочник1.СоздатьЭлемент();
+        Иначе
+            Счет = Счет.ПолучитьОбъект();
+        КонецЕсли;
+    КонецЦикла;
+КонецПроцедуры
+"#;
+    let (db, file_id) = setup(code);
+    assert_eq!(unresolved(&db, file_id), vec![]);
+}

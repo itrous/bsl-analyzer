@@ -142,15 +142,15 @@ fn resolve_expr_to_string_impl(
 
         Expr::Path(var_name) => {
             let defs = reaching_defs.defs_for_var_at_stmt(var_name.as_str(), stmt_id)?;
+            if defs.is_empty() {
+                return None;
+            }
 
             let mut resolved_values = std::collections::HashSet::new();
 
             for def in defs {
-                if let Some(value) =
-                    resolve_definition(&def, body, reaching_defs, stmt_id, depth + 1)
-                {
-                    resolved_values.insert(value);
-                }
+                let value = resolve_definition(&def, body, reaching_defs, stmt_id, depth + 1)?;
+                resolved_values.insert(value);
             }
 
             if resolved_values.len() == 1 {
@@ -863,6 +863,61 @@ mod tests {
         Шаблон = "template %1";  // Same value as then branch
     КонецЕсли;
     А = СтрШаблон(Шаблон, Наименование); // OK - both branches give same value
+КонецПроцедуры
+"#;
+        let fixture_text = format!("//- /test.bsl\n{}", code);
+        let fixture = Fixture::parse(&fixture_text);
+        let file_id = fixture.first_file().expect("fixture should have a file");
+
+        let mut db = RootDatabaseImpl::new();
+
+        let mut file_set = vfs::FileSet::default();
+        file_set.insert(file_id, vfs::VfsPath::new("/test.bsl"));
+        let source_root = SourceRoot::new_local(file_set);
+        db.set_source_root(SourceRootId(0), source_root);
+        db.set_file_source_root(file_id, SourceRootId(0));
+
+        for (fid, file) in &fixture.files {
+            db.set_file_text(*fid, &file.content);
+        }
+
+        #[allow(clippy::arc_with_non_send_sync)]
+        let db = Arc::new(db) as Arc<dyn RootDatabase>;
+
+        let config = crate::DiagnosticsConfig::default();
+        let provider = ide_db::SalsaProvider::new(db.as_ref(), None);
+        let ctx = crate::DiagnosticsContext::new(&config, file_id, &provider);
+
+        let diagnostics = crate::diagnostics(&ctx);
+        let filtered: Vec<_> = diagnostics
+            .into_iter()
+            .filter(|d| d.code == DiagnosticCode::IncorrectUseOfStrTemplate)
+            .collect();
+        expect![[r#""#]].assert_eq(&format_diags(code, &filtered));
+    }
+
+    #[test]
+    fn test_loop_element_with_early_continue_does_not_masquerade_as_single_template() {
+        use ide_db::{
+            base_db::{SourceDatabase, SourceRoot, SourceRootId},
+            RootDatabase, RootDatabaseImpl,
+        };
+        use std::sync::Arc;
+        use test_fixture::Fixture;
+
+        let code = r#"
+Процедура Тест(Флаг)
+    Шаблон = "%1";
+    Шаблоны = Новый Массив;
+    Шаблоны.Добавить(Шаблон);
+    Для Каждого Шаблон Из Шаблоны Цикл
+        Если Флаг Тогда
+            Шаблон = "%1 %2";
+            А = СтрШаблон(Шаблон, 1, 2);
+            Продолжить;
+        КонецЕсли;
+        Б = СтрШаблон(Шаблон, 1);
+    КонецЦикла;
 КонецПроцедуры
 "#;
         let fixture_text = format!("//- /test.bsl\n{}", code);
