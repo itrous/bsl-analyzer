@@ -12,15 +12,21 @@ The current implementation is narrower than the full lifecycle guidance around t
 
 That structural comparison allows cases such as `Result.AddressResult` to match correctly.
 
-No deletion is required when the address stays in use after the method:
+For that reason the rule covers cases such as `Result.ResultAddress` well, but does not prove the whole life cycle of the temporary storage outside the method.
 
-- it is kept in an attribute of the form or the object, in a module variable or in a field of one, also when it is read through a local copy;
-- the address that was read is stored in such an attribute or returned to the caller;
-- it is a field of a value of the type `DataCompositionDetailsProcessDescription`.
+The address is followed along every execution path together with its copies. No deletion is required when on that path the address:
 
-When the method puts another address in the attribute, the previous one has to be deleted, because nothing keeps it any more. A deletion through a copy of the previous address and a deletion under `IsTempStorageURL(Address)` or `ValueIsFilled(Address)` count.
+- is deleted, also through a copy;
+- is returned with `Return`;
+- is held by an attribute of the form or the object, a module variable or a field of these when the method ends;
+- was read from a field of a `DataCompositionDetailsProcessDescription` object;
+- did not pass an `IsTempStorageURL(Address)` or `ValueIsFilled(Address)` check.
 
-The implementation does not attempt to prove broader storage-lifetime correctness and models no other reuse of an address than the cases above.
+Once an attribute gets another address, the previous one has to be deleted, because nobody holds it any more. A store or a deletion made in one branch only does not remove the finding.
+
+An address from the form parameters (`Parameters.SchemaAddress`) is treated as passed in, like a method parameter: after reading, delete it or store it in an attribute.
+
+A change of the address inside a called method is not taken into account.
 
 ## Examples
 

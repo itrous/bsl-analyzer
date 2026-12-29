@@ -7,6 +7,7 @@ pub mod compat_mode;
 pub mod db;
 mod definite_init;
 pub mod doc_see;
+mod documented_type;
 pub mod field_enum;
 pub mod field_lookup;
 pub mod form_attr;
@@ -64,6 +65,7 @@ pub use call_resolution::{
     CandidateOrigin, CandidateProvenance, CandidateRejection, CandidateScore, DuplicateCandidateId,
     PlatformSignatureSlot, TypeFallback, UserMethodId,
 };
+pub use documented_type::is_platform_object;
 pub use field_enum::{enumerate_fields, FieldInfo, FieldOrigin};
 pub use field_lookup::lookup_field;
 pub use form_items::{

@@ -1,13 +1,10 @@
-use hir::dataflow::temp_resource::{analyze_open_resources, ResourceEvent, ResourceProvider};
-use hir::LocalRange;
-use hir::{Body, BodySourceMap, Expr, ExprId, ExprIdx, IdConversion};
-use stdx::case::CaseExt;
+use hir::dataflow::temp_resource::address::{unreleased_reads, AddressCall, AddressProvider};
+use hir::{BareNameOrigin, Expr, ExprId, ExprIdx, IdConversion, InferOwnerResult, LocalRange};
+use stdx::case::eq_ignore_case;
 
 use crate::define_metadata;
 use crate::metadata::*;
 use crate::{BodyContext, Diagnostic, DiagnosticCode};
-
-mod address;
 
 pub const METADATA: DiagnosticMetadata = define_metadata! {
     diagnostic_type: DiagnosticType::CodeSmell,
@@ -30,160 +27,121 @@ pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
         return;
     }
 
-    let cfg = ctx.cfg();
-    acc.extend(check_body_resources(ctx.body(), ctx.source_map(), &cfg, code, ctx));
-}
-
-fn check_body_resources(
-    body: &Body,
-    source_map: &BodySourceMap,
-    cfg: &hir::cfg::ControlFlowGraph,
-    code: DiagnosticCode,
-    ctx: &BodyContext,
-) -> Vec<Diagnostic<LocalRange>> {
-    let (reads, deletions) = storage_calls(body);
-    let addresses = address::addresses(ctx, &reads, &deletions);
-    let provider = TempStorageProvider { addresses: &addresses };
-    let Some(result) = analyze_open_resources::<_, CanonExpr>(body, cfg, provider) else {
-        return Vec::new();
-    };
-
-    let mut ranges: Vec<LocalRange> = Vec::new();
-    for sites in result.open_at_exit().values() {
-        for &expr_idx in sites {
-            if let Some(range) = source_map.expr_range(ExprId::from_idx(expr_idx)) {
-                ranges.push(range);
-            }
-        }
-    }
-
-    ranges.sort_by_key(|r| r.start());
+    let names = Names { ctx, inference: ctx.infer() };
+    let Some(reads) = unreleased_reads(ctx.body(), &ctx.cfg(), &names) else { return };
+    let mut ranges: Vec<LocalRange> = reads
+        .into_iter()
+        .filter_map(|read| ctx.source_map().expr_range(ExprId::from_idx(read)))
+        .collect();
+    ranges.sort_by_key(|range| range.start());
     ranges.dedup();
 
-    ranges
-        .into_iter()
-        .map(|range| Diagnostic {
-            code,
-            message: "Нужно добавить удаление данных из временного хранилища после использования, вызвав \"УдалитьИзВременногоХранилища\"".to_string(),
-            severity: ctx.severity(code),
-            range,
-            tags: ctx.tags(code),
-            fixes: vec![],
+    acc.extend(ranges.into_iter().map(|range| Diagnostic {
+        code,
+        message: "Нужно добавить удаление данных из временного хранилища после использования, вызвав \"УдалитьИзВременногоХранилища\"".to_string(),
+        severity: ctx.severity(code),
+        range,
+        tags: ctx.tags(code),
+        fixes: vec![],
+    }));
+}
+
+const READ: [&str; 2] = ["ПолучитьИзВременногоХранилища", "GetFromTempStorage"];
+const DELETE: [&str; 2] = ["УдалитьИзВременногоХранилища", "DeleteFromTempStorage"];
+const PUT: [&str; 2] = ["ПоместитьВоВременноеХранилище", "PutToTempStorage"];
+const CHECKS: [&str; 4] =
+    ["ЭтоАдресВременногоХранилища", "IsTempStorageURL", "ЗначениеЗаполнено", "ValueIsFilled"];
+/// The data of a report's details stay in use by the details description, not by its reader.
+const DETAILS_DESCRIPTION: [&str; 2] =
+    ["ОписаниеОбработкиРасшифровкиКомпоновкиДанных", "DataCompositionDetailsProcessDescription"];
+
+/// What the opener passed to the form. Like an argument of a method, it is not the form's state.
+fn is_form_parameters(name: &str) -> bool {
+    ["Параметры", "Parameters"].iter().any(|parameters| eq_ignore_case(name, parameters))
+}
+
+/// The names of the body as inference and the platform catalogue know them.
+struct Names<'a, 'c> {
+    ctx: &'a BodyContext<'c>,
+    inference: InferOwnerResult,
+}
+
+impl Names<'_, '_> {
+    fn origin(&self, name: ExprIdx) -> Option<BareNameOrigin> {
+        let name = ExprId::from_idx(name);
+        // The target of an assignment is not a read, so inference keeps its origin apart.
+        self.inference.bare_name_read_origin(name).or_else(|| {
+            match self.inference.assignment_target_resolution(name) {
+                Some(hir::BareNameResolution::Resolved { origin, .. }) => Some(*origin),
+                _ => None,
+            }
         })
-        .collect()
-}
-
-type StorageCalls = Vec<(ExprIdx, ExprIdx)>;
-
-/// Reads and deletions, each with its address argument.
-fn storage_calls(body: &Body) -> (StorageCalls, StorageCalls) {
-    let mut reads = Vec::new();
-    let mut deletions = Vec::new();
-    for (call, expr) in body.exprs_iter() {
-        let Expr::Call { callee, args } = expr else { continue };
-        let (Expr::Path(name), Some(&address)) = (body.expr_idx(*callee), args.first()) else {
-            continue;
-        };
-        if is_get_from_temp_storage(name.as_str()) {
-            reads.push((call.to_idx(), address));
-        } else if is_delete_from_temp_storage(name.as_str()) {
-            deletions.push((call.to_idx(), address));
-        }
     }
-    (reads, deletions)
 }
 
-struct TempStorageProvider<'a> {
-    addresses: &'a address::Addresses,
-}
-
-impl ResourceProvider<CanonExpr> for TempStorageProvider<'_> {
-    fn classify(&self, body: &Body, expr_idx: ExprIdx) -> Option<ResourceEvent<CanonExpr>> {
-        let Expr::Call { callee, args } = body.expr_idx(expr_idx) else {
-            return None;
-        };
-        let Expr::Path(name) = body.expr_idx(*callee) else {
-            return None;
-        };
-        let name_str = name.as_str();
-        let is_open = is_get_from_temp_storage(name_str);
-        let is_close = is_delete_from_temp_storage(name_str);
-        if !is_open && !is_close {
+impl AddressProvider for Names<'_, '_> {
+    fn call(&self, call: ExprIdx) -> Option<AddressCall> {
+        let body = self.ctx.body();
+        let Expr::Call { callee, args } = body.expr_idx(call) else { return None };
+        let Expr::Path(function) = body.expr_idx(*callee) else { return None };
+        // A name inference found no declaration for stays the platform's, so the rule also
+        // works in a module opened without its configuration.
+        let callee = self.ctx.source_map().expr_range(ExprId::from_idx(*callee))?;
+        if self.ctx.user_call_modules().contains_key(&callee) {
             return None;
         }
-        let &first_arg = args.first()?;
-        let canon =
-            canonicalize_expr(body, first_arg).unwrap_or_else(|| format!("?:{:?}", first_arg));
-        if is_open {
-            Some(ResourceEvent::Open(canon))
+        let is = |names: &[&str]| names.iter().any(|name| eq_ignore_case(function.as_str(), name));
+        if is(&PUT) {
+            return args.get(1).copied().map(AddressCall::Put);
+        }
+        let address = *args.first()?;
+        if is(&READ) {
+            Some(AddressCall::Read(address))
+        } else if is(&DELETE) {
+            Some(AddressCall::Release(address))
+        } else if is(&CHECKS) {
+            Some(AddressCall::Check(address))
         } else {
-            Some(ResourceEvent::Close(canon))
+            None
         }
     }
 
-    fn classify_many(&self, body: &Body, expr_idx: ExprIdx) -> Vec<ResourceEvent<CanonExpr>> {
-        if self.addresses.kept.contains(&expr_idx) {
-            return Vec::new();
+    fn is_state(&self, name: ExprIdx) -> bool {
+        if matches!(self.ctx.body().expr_idx(name), Expr::Path(name) if is_form_parameters(name.as_str()))
+        {
+            return false;
         }
-        let released = self.addresses.released.get(&expr_idx).into_iter().flatten();
-        self.classify(body, expr_idx)
-            .into_iter()
-            .chain(released.cloned().map(ResourceEvent::Close))
-            .collect()
+        match self.origin(name) {
+            Some(
+                BareNameOrigin::FormMember
+                | BareNameOrigin::ObjectMember
+                | BareNameOrigin::GlobalExport,
+            ) => true,
+            // A module variable, unless a declaration of the body hides it.
+            Some(BareNameOrigin::UserBinding) => {
+                let body = self.ctx.body();
+                let Expr::Path(name) = body.expr_idx(name) else { return false };
+                self.ctx.interface_variable_named(name).is_some()
+                    && (self.ctx.is_module_code()
+                        || !body.bindings_iter().any(|(_, binding)| {
+                            eq_ignore_case(binding.name.as_str(), name.as_str())
+                        }))
+            }
+            _ => false,
+        }
+    }
+
+    fn is_state_member(&self, object: ExprIdx, member: &str) -> bool {
+        self.origin(object) == Some(BareNameOrigin::SelfName) && !is_form_parameters(member)
+    }
+
+    fn owns_addresses(&self, object: ExprIdx) -> bool {
+        self.ctx.is_platform_object(ExprId::from_idx(object), DETAILS_DESCRIPTION)
     }
 }
 
-type CanonExpr = String;
-
-fn canonicalize_expr(body: &Body, expr_idx: ExprIdx) -> Option<CanonExpr> {
-    match body.expr_idx(expr_idx) {
-        Expr::Path(name) => Some(format!("p:{}", name.as_str().fold_lower())),
-        Expr::Field { base, field } => {
-            let base_canon = canonicalize_expr(body, *base)?;
-            Some(format!("f:{}.{}", base_canon, field.as_str().fold_lower()))
-        }
-        Expr::Index { base, index } => {
-            let base_canon = canonicalize_expr(body, *base)?;
-            let index_canon = canonicalize_expr(body, *index)?;
-            Some(format!("i:{}[{}]", base_canon, index_canon))
-        }
-        Expr::Call { callee, args } => {
-            let callee_canon = canonicalize_expr(body, *callee)?;
-            let arg_canons =
-                args.iter().map(|&a| canonicalize_expr(body, a)).collect::<Option<Vec<_>>>()?;
-            Some(format!("c:{}({})", callee_canon, arg_canons.join(",")))
-        }
-        Expr::MethodCall { receiver, method, args } => {
-            let receiver_canon = canonicalize_expr(body, *receiver)?;
-            let arg_canons =
-                args.iter().map(|&a| canonicalize_expr(body, a)).collect::<Option<Vec<_>>>()?;
-            Some(format!(
-                "m:{}.{}({})",
-                receiver_canon,
-                method.as_str().fold_lower(),
-                arg_canons.join(",")
-            ))
-        }
-        Expr::Literal(lit) => Some(format!("l:{:?}", lit)),
-        Expr::Missing
-        | Expr::BinaryOp { .. }
-        | Expr::UnaryOp { .. }
-        | Expr::Ternary { .. }
-        | Expr::New { .. }
-        | Expr::Array(_)
-        | Expr::Await { .. } => None,
-    }
-}
-
-fn is_get_from_temp_storage(name: &str) -> bool {
-    let lower = name.fold_lower();
-    lower == "получитьизвременногохранилища" || lower == "getfromtempstorage"
-}
-
-fn is_delete_from_temp_storage(name: &str) -> bool {
-    let lower = name.fold_lower();
-    lower == "удалитьизвременногохранилища" || lower == "deletefromtempstorage"
-}
+#[cfg(test)]
+mod address_tests;
 
 #[cfg(test)]
 mod tests {

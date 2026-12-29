@@ -155,7 +155,8 @@ pub mod dataflow {
 
     pub mod temp_resource {
         pub use ::dataflow::temp_resource::{
-            analyze_open_resources, OpenResourcesResult, OpenSet, ResourceEvent, ResourceProvider,
+            address, analyze_open_resources, OpenResourcesResult, OpenSet, ResourceEvent,
+            ResourceProvider,
         };
     }
 
@@ -193,10 +194,9 @@ pub use hir_def::{compute_execution_context, default_execution_context};
 pub use hir_def::{
     interface_method_named, interface_variable_named, module_declares_method_query,
     module_method_names_query, module_misses_read_name_set_query, module_variable_names_query,
-    NAME_SET_METHOD_LIMIT,
+    MethodIdInput, ModuleNameInput, NAME_SET_METHOD_LIMIT,
 };
 pub use hir_def::{MethodDecl, MethodKey, ModuleInterface, VariableDecl};
-pub use hir_def::{MethodIdInput, ModuleNameInput};
 
 pub use hir_def::{
     conditional_tree_query, file_dependencies_query, file_external_refs_query,
@@ -288,11 +288,11 @@ pub use hir_ty::value_origin::{
 };
 pub use hir_ty::{
     form_control_platform_type_chain, form_control_platform_type_name, form_element_kind_label,
-    form_element_kind_sort_band, ArgCountVersionLimit, BareNameGap, BareNameOrigin,
-    BareNameResolution, BareNameUse, BodyInferenceResult, CallArgBinding, EnvCalleeKind,
-    EnvMemberKind, FormElementKind, ImplicitDatabaseReadKind, InferOwnerResult, InferenceContext,
-    InferenceDiagnostic, InferenceResult, MetadataKind, ModuleCodeInferenceResult,
-    RefPresentationCause, UninitializedPath, UnresolvedMethodKind,
+    form_element_kind_sort_band, is_platform_object, ArgCountVersionLimit, BareNameGap,
+    BareNameOrigin, BareNameResolution, BareNameUse, BodyInferenceResult, CallArgBinding,
+    EnvCalleeKind, EnvMemberKind, FormElementKind, ImplicitDatabaseReadKind, InferOwnerResult,
+    InferenceContext, InferenceDiagnostic, InferenceResult, MetadataKind,
+    ModuleCodeInferenceResult, RefPresentationCause, UninitializedPath, UnresolvedMethodKind,
 };
 
 pub use bsl_types::builders::Builders;

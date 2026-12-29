@@ -639,6 +639,16 @@ impl AnalysisProvider for SalsaProvider<'_> {
         hir::value_origin_of(self.db, file_id, owner, expr)
     }
 
+    fn is_platform_object(
+        &self,
+        file_id: FileId,
+        owner: DefWithBodyId,
+        expr: hir::ExprId,
+        names: [&str; 2],
+    ) -> bool {
+        hir::is_platform_object(self.db, file_id, owner, expr, names)
+    }
+
     fn text_comparison_facts(
         &self,
         file_id: FileId,

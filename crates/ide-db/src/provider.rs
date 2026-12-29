@@ -627,6 +627,18 @@ pub trait AnalysisProvider {
         hir::ValueOrigin::Unproven(hir::Unproven::OpaqueDefinition)
     }
 
+    /// Whether `expr` holds an object of the platform type with these Russian and English names,
+    /// by inference or by the documentation of the parameter it reads.
+    fn is_platform_object(
+        &self,
+        _file_id: FileId,
+        _owner: DefWithBodyId,
+        _expr: hir::ExprId,
+        _names: [&str; 2],
+    ) -> bool {
+        false
+    }
+
     /// Text facts of the requested comparison operands, proven in the given body. A provider
     /// that knows nothing proves nothing.
     fn text_comparison_facts(
