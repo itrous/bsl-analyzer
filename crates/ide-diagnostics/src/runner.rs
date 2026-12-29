@@ -44,6 +44,14 @@ const ITEM_TREE_DIAGNOSTICS: &[DiagnosticCode] = &[
     DiagnosticCode::OrdinaryAppSupport,
     DiagnosticCode::MissingReturnedValueDescription,
     DiagnosticCode::MissingParameterDescription,
+    DiagnosticCode::DocCommentCollectionItemType,
+    DiagnosticCode::DocCommentComplexTypeWithLink,
+    DiagnosticCode::DocCommentDescriptionEndsOnDot,
+    DiagnosticCode::DocCommentFieldInDescriptionSuggestion,
+    DiagnosticCode::DocCommentFieldName,
+    DiagnosticCode::DocCommentParameterInDescriptionSuggestion,
+    DiagnosticCode::DocCommentUseMinus,
+    DiagnosticCode::LinkPartCommentSpace,
     DiagnosticCode::PublicMethodsDescription,
     DiagnosticCode::MissingVariablesDescription,
     DiagnosticCode::ExecuteExternalCodeInCommonModule,
@@ -281,6 +289,46 @@ pub fn collect_item_tree_diagnostics(ctx: &DiagnosticsContext) -> Vec<Diagnostic
         "MissingParameterDescription",
         ctx,
         handlers::missing_parameter_description::check,
+    ));
+    diagnostics.extend(run_diagnostic(
+        "DocCommentCollectionItemType",
+        ctx,
+        handlers::doc_comment_collection_item_type::check,
+    ));
+    diagnostics.extend(run_diagnostic(
+        "DocCommentComplexTypeWithLink",
+        ctx,
+        handlers::doc_comment_complex_type_with_link::check,
+    ));
+    diagnostics.extend(run_diagnostic(
+        "DocCommentDescriptionEndsOnDot",
+        ctx,
+        handlers::doc_comment_description_ends_on_dot::check,
+    ));
+    diagnostics.extend(run_diagnostic(
+        "DocCommentFieldInDescriptionSuggestion",
+        ctx,
+        handlers::doc_comment_field_in_description_suggestion::check,
+    ));
+    diagnostics.extend(run_diagnostic(
+        "DocCommentFieldName",
+        ctx,
+        handlers::doc_comment_field_name::check,
+    ));
+    diagnostics.extend(run_diagnostic(
+        "DocCommentParameterInDescriptionSuggestion",
+        ctx,
+        handlers::doc_comment_parameter_in_description_suggestion::check,
+    ));
+    diagnostics.extend(run_diagnostic(
+        "DocCommentUseMinus",
+        ctx,
+        handlers::doc_comment_use_minus::check,
+    ));
+    diagnostics.extend(run_diagnostic(
+        "LinkPartCommentSpace",
+        ctx,
+        handlers::link_part_comment_space::check,
     ));
     diagnostics.extend(run_diagnostic(
         "PublicMethodsDescription",

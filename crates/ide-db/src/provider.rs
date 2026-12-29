@@ -476,6 +476,14 @@ pub trait AnalysisProvider {
         Arc::new(hir::MethodDeclarationConflicts::default())
     }
 
+    fn module_doc_structures(&self, file_id: FileId) -> Arc<hir::ModuleDocStructures> {
+        let parse = self.parse(file_id);
+        let tree = self.item_tree(file_id);
+        let module_data = self.module_data(ModuleId::new(file_id));
+        let file_text = self.file_text(file_id);
+        hir::docs::collect_module_doc_structures(&parse, &tree, &module_data, &file_text)
+    }
+
     fn parse(&self, file_id: FileId) -> Parse<SyntaxNode>;
 
     fn file_text(&self, file_id: FileId) -> String;
@@ -524,15 +532,33 @@ pub trait AnalysisProvider {
     /// Whether a `см.` reference standing in the file names the result of a function or a
     /// parameter of a method. A provider that knows no other module resolves only same-module
     /// functions.
-    fn reference_names_a_value(&self, file_id: FileId, target: &hir::QualifiedName) -> bool {
+    fn resolve_doc_see_target(
+        &self,
+        file_id: FileId,
+        target: &hir::QualifiedName,
+    ) -> hir::DocSeeTargetResolution {
         match target.segments() {
-            [method] => self
-                .module_interface(ModuleId::new(file_id))
-                .find_methods(method)
-                .into_iter()
-                .any(|m| m.is_function),
-            _ => false,
+            [method] => {
+                if self
+                    .module_interface(ModuleId::new(file_id))
+                    .find_methods(method)
+                    .into_iter()
+                    .any(|m| m.is_function)
+                {
+                    hir::DocSeeTargetResolution::Resolved
+                } else {
+                    hir::DocSeeTargetResolution::Unresolved
+                }
+            }
+            _ => hir::DocSeeTargetResolution::Unresolved,
         }
+    }
+
+    fn reference_names_a_value(&self, file_id: FileId, target: &hir::QualifiedName) -> bool {
+        !matches!(
+            self.resolve_doc_see_target(file_id, target),
+            hir::DocSeeTargetResolution::Unresolved
+        )
     }
 
     /// The first module variable named `name`.

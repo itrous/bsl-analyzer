@@ -2,10 +2,11 @@
 //!
 //! A deployment keeps the shared PostgreSQL endpoint in one file outside the
 //! repository. The file may only replace infrastructure leaves — backend,
-//! `postgres` and `embedding` — while source selection and baseline targets stay
-//! in the project configuration. Parsing is strict on purpose: an unknown key is
-//! a typo in a file the operator cannot debug from a repository, so it is an
-//! error naming the full key instead of a silently ignored value.
+//! `postgres`, `embedding` and `retention` — while source selection and branch
+//! publish policies stay in the project configuration. Parsing is strict on
+//! purpose: an unknown key is a typo in a file the operator cannot debug from a
+//! repository, so it is an error naming the full key instead of a silently
+//! ignored value.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -94,6 +95,25 @@ impl ExternalSearchBaseline {
         }
         assign(&mut baseline.embedding.tokenizer_sha256, &embedding.tokenizer_sha256);
 
+        if let Some(retention) = &self.patch.retention {
+            let mut has_leaf = false;
+            if let Some(days) = retention.develop_retention_days {
+                baseline.workspace_code.policy.retention.develop_retention_days = days;
+                has_leaf = true;
+            }
+            if let Some(heads) = retention.vendor_keep_heads {
+                baseline.workspace_code.policy.retention.vendor_keep_heads = heads;
+                has_leaf = true;
+            }
+            if let Some(min) = retention.min_snapshots_per_branch {
+                baseline.workspace_code.policy.retention.min_snapshots_per_branch = min;
+                has_leaf = true;
+            }
+            if has_leaf {
+                baseline.workspace_code.policy.retention_configured = true;
+            }
+        }
+
         if matches!(baseline.backend, SearchBaselineBackend::Postgres) {
             baseline.postgres.required_target_and_role().map_err(|error| ConfigLoadError {
                 path: self.path.clone(),
@@ -126,6 +146,14 @@ struct SearchBaselinePatch {
     backend: Option<SearchBaselineBackend>,
     postgres: PostgresPatch,
     embedding: EmbeddingPatch,
+    retention: Option<RetentionPatch>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct RetentionPatch {
+    develop_retention_days: Option<u32>,
+    vendor_keep_heads: Option<usize>,
+    min_snapshots_per_branch: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -161,6 +189,10 @@ const BASELINE_PATH: &str = "search.baseline";
 const POSTGRES_PATH: &str = "search.baseline.postgres";
 const HELPER_PATH: &str = "search.baseline.postgres.credential_helper";
 const EMBEDDING_PATH: &str = "search.baseline.embedding";
+const RETENTION_PATH: &str = "search.baseline.retention";
+const WORKSPACE_CODE_PATH: &str = "search.baseline.workspace_code";
+const WORKSPACE_CODE_POLICY_PATH: &str = "search.baseline.workspace_code.policy";
+const WORKSPACE_CODE_RETENTION_PATH: &str = "search.baseline.workspace_code.policy.retention";
 
 fn baseline_table(document: &toml::Table) -> Result<&toml::Table, String> {
     reject_unknown(document, "", &["search"])?;
@@ -193,7 +225,11 @@ fn reject_unknown(table: &toml::Table, prefix: &str, allowed: &[&str]) -> Result
 
 impl SearchBaselinePatch {
     fn from_table(table: &toml::Table) -> Result<Self, String> {
-        reject_unknown(table, BASELINE_PATH, &["backend", "postgres", "embedding"])?;
+        reject_unknown(
+            table,
+            BASELINE_PATH,
+            &["backend", "postgres", "embedding", "retention", "workspace_code", "workspaceCode"],
+        )?;
         let backend = match table.get("backend") {
             None => None,
             Some(toml::Value::String(value)) if value == "sqlite" => {
@@ -226,7 +262,153 @@ impl SearchBaselinePatch {
                 ));
             }
         };
-        Ok(Self { backend, postgres, embedding })
+        let top_retention = match table.get("retention") {
+            None => None,
+            Some(toml::Value::Table(retention)) => {
+                Some(RetentionPatch::from_table(retention, RETENTION_PATH)?)
+            }
+            Some(_) => {
+                return Err(format!(
+                    "external baseline config key {RETENTION_PATH} must be a table"
+                ));
+            }
+        };
+        let ws_table = match (table.get("workspace_code"), table.get("workspaceCode")) {
+            (Some(_), Some(_)) => {
+                return Err(format!(
+                    "external baseline config cannot specify both {BASELINE_PATH}.workspace_code and {BASELINE_PATH}.workspaceCode"
+                ));
+            }
+            (Some(toml::Value::Table(ws)), None) | (None, Some(toml::Value::Table(ws))) => Some(ws),
+            (Some(_), None) | (None, Some(_)) => {
+                return Err(format!(
+                    "external baseline config key {WORKSPACE_CODE_PATH} must be a table"
+                ));
+            }
+            (None, None) => None,
+        };
+        let nested_retention = match ws_table {
+            None => None,
+            Some(ws) => {
+                reject_unknown(ws, WORKSPACE_CODE_PATH, &["policy"])?;
+                match ws.get("policy") {
+                    None => None,
+                    Some(toml::Value::Table(policy)) => {
+                        reject_unknown(policy, WORKSPACE_CODE_POLICY_PATH, &["retention"])?;
+                        match policy.get("retention") {
+                            None => None,
+                            Some(toml::Value::Table(retention)) => {
+                                Some(RetentionPatch::from_table(
+                                    retention,
+                                    WORKSPACE_CODE_RETENTION_PATH,
+                                )?)
+                            }
+                            Some(_) => {
+                                return Err(format!(
+                                    "external baseline config key {WORKSPACE_CODE_RETENTION_PATH} must be a table"
+                                ));
+                            }
+                        }
+                    }
+                    Some(_) => {
+                        return Err(format!(
+                            "external baseline config key {WORKSPACE_CODE_POLICY_PATH} must be a table"
+                        ));
+                    }
+                }
+            }
+        };
+        let retention = match (top_retention, nested_retention) {
+            (Some(_), Some(_)) => {
+                return Err(format!(
+                    "external baseline config cannot specify both {RETENTION_PATH} and {WORKSPACE_CODE_RETENTION_PATH}"
+                ));
+            }
+            (Some(patch), None) | (None, Some(patch)) => Some(patch),
+            (None, None) => None,
+        };
+        Ok(Self { backend, postgres, embedding, retention })
+    }
+}
+
+impl RetentionPatch {
+    fn from_table(table: &toml::Table, prefix: &str) -> Result<Self, String> {
+        reject_unknown(
+            table,
+            prefix,
+            &[
+                "develop_retention_days",
+                "developRetentionDays",
+                "vendor_keep_heads",
+                "vendorKeepHeads",
+                "min_snapshots_per_branch",
+                "minSnapshotsPerBranch",
+            ],
+        )?;
+        Ok(Self {
+            develop_retention_days: non_neg_u32(
+                table,
+                "develop_retention_days",
+                "developRetentionDays",
+                prefix,
+            )?,
+            vendor_keep_heads: non_neg_usize(
+                table,
+                "vendor_keep_heads",
+                "vendorKeepHeads",
+                prefix,
+            )?,
+            min_snapshots_per_branch: non_neg_usize(
+                table,
+                "min_snapshots_per_branch",
+                "minSnapshotsPerBranch",
+                prefix,
+            )?,
+        })
+    }
+}
+
+fn non_neg_u32(
+    table: &toml::Table,
+    snake: &str,
+    camel: &str,
+    prefix: &str,
+) -> Result<Option<u32>, String> {
+    match (table.get(snake), table.get(camel)) {
+        (Some(_), Some(_)) => Err(format!(
+            "external baseline config cannot specify both {prefix}.{snake} and {prefix}.{camel}"
+        )),
+        (Some(toml::Value::Integer(value)), None) | (None, Some(toml::Value::Integer(value))) => {
+            u32::try_from(*value).map(Some).map_err(|_| {
+                format!("external baseline config key {prefix}.{snake} must be in 0..={}", u32::MAX)
+            })
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            Err(format!("external baseline config key {prefix}.{snake} must be an integer"))
+        }
+        (None, None) => Ok(None),
+    }
+}
+
+fn non_neg_usize(
+    table: &toml::Table,
+    snake: &str,
+    camel: &str,
+    prefix: &str,
+) -> Result<Option<usize>, String> {
+    match (table.get(snake), table.get(camel)) {
+        (Some(_), Some(_)) => Err(format!(
+            "external baseline config cannot specify both {prefix}.{snake} and {prefix}.{camel}"
+        )),
+        (Some(toml::Value::Integer(value)), None) | (None, Some(toml::Value::Integer(value))) => {
+            usize::try_from(*value).map(Some).map_err(|_| {
+                format!("external baseline config key {prefix}.{snake} must be non-negative")
+            })
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            Err(format!("external baseline config key {prefix}.{snake} must be an integer"))
+        }
+        (None, None) => Ok(None),
     }
 }
 
@@ -555,5 +737,58 @@ program = "helper"
             "[search.baseline.postgres]\nschema = \"external-schema\"\n",
         );
         assert_eq!(config.search.baseline.postgres.schema.as_deref(), Some("external-schema"));
+    }
+
+    #[test]
+    fn external_baseline_retention_patch_configures_prune_without_repo_policy() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let top = merged(
+            dir.path(),
+            "",
+            r#"
+[search.baseline.retention]
+develop_retention_days = 0
+vendor_keep_heads = 1
+min_snapshots_per_branch = 1
+"#,
+        );
+        let policy = &top.search.baseline.workspace_code.policy;
+        assert!(!policy.is_configured());
+        assert!(policy.is_retention_configured());
+        assert_eq!(policy.retention.develop_retention_days, 0);
+        assert_eq!(policy.retention.vendor_keep_heads, 1);
+        assert_eq!(policy.retention.min_snapshots_per_branch, 1);
+
+        let nested = merged(
+            dir.path(),
+            "",
+            r#"
+[search.baseline.workspace_code.policy.retention]
+developRetentionDays = 7
+vendorKeepHeads = 2
+"#,
+        );
+        let policy = &nested.search.baseline.workspace_code.policy;
+        assert!(policy.is_retention_configured());
+        assert_eq!(policy.retention.develop_retention_days, 7);
+        assert_eq!(policy.retention.vendor_keep_heads, 2);
+
+        let duplicate = load(
+            dir.path(),
+            r#"
+[search.baseline.retention]
+develop_retention_days = 0
+[search.baseline.workspace_code.policy.retention]
+develop_retention_days = 7
+"#,
+        )
+        .unwrap_err();
+        assert!(duplicate.message.contains("cannot specify both"), "{duplicate}");
+
+        let empty_top = merged(dir.path(), "", "[search.baseline.retention]\n");
+        assert!(!empty_top.search.baseline.workspace_code.policy.is_retention_configured());
+        let empty_nested =
+            merged(dir.path(), "", "[search.baseline.workspace_code.policy.retention]\n");
+        assert!(!empty_nested.search.baseline.workspace_code.policy.is_retention_configured());
     }
 }

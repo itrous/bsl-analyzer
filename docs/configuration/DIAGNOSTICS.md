@@ -218,6 +218,9 @@ LineLength = { maxLineLength = 120 }
 | `DataExchangeLoading` | `findFirst` | `false` |
 | `DataExchangeLoading` | `guardWrappers` | `["ЗарплатаКадры.ОтключитьБизнесЛогикуПриЗаписи"]` |
 | `DeprecatedPlatformApi` | `exclude` | `[]` |
+| `DocCommentCollectionItemType` | `collectionTypes` | `["Массив", "ФиксированныйМассив", "Соответствие", "ФиксированноеСоответствие", "СписокЗначений", "ФиксированнаяКоллекция", "Array", "FixedArray", "Map", "FixedMap", "ValueList", "FixedCollection"]` |
+| `DocCommentComplexTypeWithLink` | `complexTypes` | `["Структура", "ФиксированнаяСтруктура", "Соответствие", "ФиксированноеСоответствие", "ТаблицаЗначений", "ДеревоЗначений", "СписокЗначений", "Массив", "ФиксированныйМассив", "Structure", "FixedStructure", "Map", "FixedMap", "ValueTable", "ValueTree", "ValueList", "Array", "FixedArray"]` |
+| `DocCommentDescriptionEndsOnDot` | `requireTrailingEmptyLine` | `false` |
 | `DuplicateStringLiteral` | `allowedNumberCopies` | `2`, меньше `1` сбрасывается к `2` |
 | `DuplicateStringLiteral` | `analyzeFile` | `false` |
 | `DuplicateStringLiteral` | `caseSensitive` | `false` |
