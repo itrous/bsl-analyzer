@@ -5,8 +5,9 @@
 
 use cfg::CfgEdgeType;
 use dataflow::{DataflowSolver, Direction, Lattice, Transfer, DEFAULT_MAX_ITERATIONS};
+use hir_def::body::events::for_each_expr_child;
 use hir_def::body::Body;
-use hir_def::hir::{Expr, ExprIdx, Stmt};
+use hir_def::hir::{BinaryOp, Expr, ExprIdx, Stmt};
 use hir_def::{BindingId, DefWithBodyId, ExprId, IdConversion, MethodId, MethodIdInput, StmtId};
 use la_arena::RawIdx;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -47,8 +48,9 @@ pub fn deleted_by_wrapper_calls(
         steps: 0,
     };
 
-    for (call, expr) in body.exprs_iter() {
-        let args = call_args(expr);
+    for call_idx in unconditional_calls(body) {
+        let call = ExprId::from_idx(call_idx);
+        let args = call_args(body.expr_idx(call_idx));
         if args.is_empty() {
             continue;
         }
@@ -65,8 +67,13 @@ pub fn deleted_by_wrapper_calls(
             if !known_vars.contains(&lower) {
                 continue;
             }
+            if has_conflicting_sibling_args(
+                db, body, &bindings, binding, args, position, &lower, None,
+            ) {
+                continue;
+            }
             if search.targets_delete(&targets, position).0 {
-                deleted.entry(call.to_idx()).or_default().insert(lower);
+                deleted.entry(call_idx).or_default().insert(lower);
             }
         }
     }
@@ -135,6 +142,7 @@ impl Search<'_, '_> {
 
         let mut deleting_calls = FxHashSet::default();
         let mut try_entry_direct_deletions = FxHashSet::default();
+        let mut auxiliary_deletion_calls = FxHashSet::default();
         let mut rebinding_calls = FxHashSet::default();
         let mut dep_cycle = false;
 
@@ -148,9 +156,12 @@ impl Search<'_, '_> {
             if binding.is_some_and(|b| b.in_dead_branch) {
                 continue;
             }
+            let rejected = binding.is_some_and(|b| {
+                matches!(b.candidate.resolution.selection, CallSelection::Rejected(_))
+            });
 
             let path = called_path(body, call_idx);
-            if (self.is_deletion_call)(&path) {
+            if !rejected && (self.is_deletion_call)(&path) {
                 let source_only = platform_move_source_param_index(binding);
                 let deletes_param = match source_only {
                     Some(idx) => args.get(idx).is_some_and(|&arg| is_var(body, arg, &param)),
@@ -163,6 +174,14 @@ impl Search<'_, '_> {
                     }
                     continue;
                 }
+                let mentions_move_destination = source_only.is_some_and(|src_idx| {
+                    args.iter()
+                        .enumerate()
+                        .any(|(idx, &arg)| idx != src_idx && expr_mentions_var(body, arg, &param))
+                });
+                if !mentions_move_destination {
+                    auxiliary_deletion_calls.insert(call_idx);
+                }
             }
 
             let mut call_deletes_param = false;
@@ -171,6 +190,18 @@ impl Search<'_, '_> {
                 if !targets.is_empty() {
                     for (arg_pos, &arg) in args.iter().enumerate() {
                         if !is_var(body, arg, &param) {
+                            continue;
+                        }
+                        if has_conflicting_sibling_args(
+                            self.db,
+                            body,
+                            &bindings,
+                            binding,
+                            args,
+                            arg_pos,
+                            &param,
+                            Some((method, position)),
+                        ) {
                             continue;
                         }
                         let (deletes, cycle) = self.targets_delete(&targets, arg_pos);
@@ -192,7 +223,7 @@ impl Search<'_, '_> {
                 if !is_var(body, arg, &param) {
                     continue;
                 }
-                if self.call_may_rebind_param(binding, arg_pos, method, position) {
+                if call_may_rebind_param(self.db, binding, arg_pos, Some((method, position))) {
                     rebinding_calls.insert(call_idx);
                     break;
                 }
@@ -205,8 +236,13 @@ impl Search<'_, '_> {
 
         let cfg = BodyFlow::for_method(self.db, input, body).cfg(self.db);
         let exit_block = cfg.exit();
-        let transfer =
-            WrapperTransfer { param, deleting_calls, try_entry_direct_deletions, rebinding_calls };
+        let transfer = WrapperTransfer {
+            param,
+            deleting_calls,
+            try_entry_direct_deletions,
+            auxiliary_deletion_calls,
+            rebinding_calls,
+        };
         let mut solver = DataflowSolver::new(cfg, Arc::as_ref(body).clone(), transfer);
         solver.set_direction(Direction::Forward);
         solver.set_bottom_factory(WrapperParamState::bottom);
@@ -215,45 +251,90 @@ impl Search<'_, '_> {
         let Some(result) = solver.solve() else {
             return (false, dep_cycle);
         };
+        if !result.converged() {
+            return (false, dep_cycle);
+        }
         let Some(exit) = result.block_out(exit_block) else {
             return (false, dep_cycle);
         };
         (exit.proves_deletion(), dep_cycle)
     }
+}
 
-    fn call_may_rebind_param(
-        &self,
-        binding: Option<&CallArgBinding>,
-        arg_pos: usize,
-        current_method: MethodId,
-        current_position: usize,
-    ) -> bool {
-        let Some(binding) = binding else {
-            // Unresolved call: in BSL parameters default to by-reference, so it may rebind.
-            return true;
-        };
-        if let Some(candidate) = binding.candidate.resolution.selection.sole_candidate() {
-            match candidate {
-                CandidateId::User { method, .. } => {
-                    let target = MethodId::from(method);
-                    if target == current_method && arg_pos == current_position {
-                        // Direct self-recursion on the same parameter adds no rebind on its own.
-                        return false;
-                    }
-                    return argument_passing_in_binding_for_db(self.db, binding, arg_pos)
-                        != Some(bsl_platform::ParamPassing::ByVal);
+fn call_may_rebind_param(
+    db: &dyn HirDatabase,
+    binding: Option<&CallArgBinding>,
+    arg_pos: usize,
+    current_self: Option<(MethodId, usize)>,
+) -> bool {
+    let Some(binding) = binding else {
+        // Unresolved call: in BSL parameters default to by-reference, so it may rebind.
+        return true;
+    };
+    if let Some(candidate) = binding.candidate.resolution.selection.sole_candidate() {
+        match candidate {
+            CandidateId::User { method, .. } => {
+                let target = MethodId::from(method);
+                if current_self == Some((target, arg_pos)) {
+                    // Direct self-recursion on the same parameter adds no rebind on its own.
+                    return false;
                 }
-                CandidateId::Platform { .. } | CandidateId::Builtin { .. } => {
-                    return argument_passing_in_binding_for_db(self.db, binding, arg_pos)
-                        == Some(bsl_platform::ParamPassing::ByRef);
-                }
-                CandidateId::FunctionValue => return true,
+                return argument_passing_in_binding_for_db(db, binding, arg_pos)
+                    != Some(bsl_platform::ParamPassing::ByVal);
+            }
+            CandidateId::Platform { .. } | CandidateId::Builtin { .. } => {
+                return argument_passing_in_binding_for_db(db, binding, arg_pos)
+                    == Some(bsl_platform::ParamPassing::ByRef);
+            }
+            CandidateId::FunctionValue => return true,
+        }
+    }
+    argument_passing_in_binding_for_db(db, binding, arg_pos)
+        != Some(bsl_platform::ParamPassing::ByVal)
+}
+
+/// True when another argument of the same call either aliases `var_lower` through a non-`ByVal`
+/// parameter (e.g. `Убрать(Имя, Имя)`) or calls a helper that may rebind `var_lower` by reference.
+#[allow(clippy::too_many_arguments)] // All inputs describe one call site and its binding table.
+fn has_conflicting_sibling_args(
+    db: &dyn HirDatabase,
+    body: &Body,
+    bindings: &FxHashMap<ExprId, &CallArgBinding>,
+    call_binding: &CallArgBinding,
+    args: &[ExprIdx],
+    position: usize,
+    var_lower: &str,
+    current_self: Option<(MethodId, usize)>,
+) -> bool {
+    let target_by_val = argument_passing_in_binding_for_db(db, call_binding, position)
+        == Some(bsl_platform::ParamPassing::ByVal);
+    for (other_pos, &other_arg) in args.iter().enumerate() {
+        if other_pos == position {
+            continue;
+        }
+        if is_var(body, other_arg, var_lower) {
+            let other_by_val = argument_passing_in_binding_for_db(db, call_binding, other_pos)
+                == Some(bsl_platform::ParamPassing::ByVal);
+            if !target_by_val || !other_by_val {
+                return true;
             }
         }
-        // Ambiguous or rejected call: only safe if proven ByVal.
-        argument_passing_in_binding_for_db(self.db, binding, arg_pos)
-            != Some(bsl_platform::ParamPassing::ByVal)
+        let nested_rebind = any_expr_in(body, other_arg, &mut |sub| {
+            let sub_args = call_args(body.expr_idx(sub));
+            if sub_args.is_empty() {
+                return false;
+            }
+            let sub_binding = binding_for_call(bindings, body, ExprId::from_idx(sub));
+            sub_args.iter().enumerate().any(|(sub_pos, &sub_arg)| {
+                is_var(body, sub_arg, var_lower)
+                    && call_may_rebind_param(db, sub_binding, sub_pos, current_self)
+            })
+        });
+        if nested_rebind {
+            return true;
+        }
     }
+    false
 }
 
 /// Bitset of abstract path states for the tracked parameter inside a wrapper body.
@@ -315,6 +396,13 @@ impl WrapperParamState {
         self.0 = next;
     }
 
+    fn on_mention_after_delete(&mut self) {
+        if self.0 & (Self::DELETED_NORMAL | Self::DELETED_IN_HANDLER) != 0 {
+            self.0 &= !(Self::DELETED_NORMAL | Self::DELETED_IN_HANDLER);
+            self.0 |= Self::USED_AFTER_DELETE;
+        }
+    }
+
     fn on_rebind(&mut self) {
         if !self.is_empty() {
             self.0 = Self::REBOUND;
@@ -358,6 +446,7 @@ struct WrapperTransfer {
     param: String,
     deleting_calls: FxHashSet<ExprIdx>,
     try_entry_direct_deletions: FxHashSet<ExprIdx>,
+    auxiliary_deletion_calls: FxHashSet<ExprIdx>,
     rebinding_calls: FxHashSet<ExprIdx>,
 }
 
@@ -375,45 +464,24 @@ impl WrapperTransfer {
             state.on_rebind();
             return;
         }
+        if self.auxiliary_deletion_calls.contains(&inner) {
+            return;
+        }
         if expr_mentions_var(body, value, &self.param) {
             state.on_mention();
         }
     }
 
     fn expr_has_rebind(&self, body: &Body, expr: ExprIdx) -> bool {
-        if self.rebinding_calls.contains(&expr) {
-            return true;
-        }
-        match body.expr_idx(expr) {
-            Expr::Call { callee, args } => {
-                self.expr_has_rebind(body, *callee)
-                    || args.iter().any(|&a| self.expr_has_rebind(body, a))
-            }
-            Expr::MethodCall { receiver, args, .. } => {
-                self.expr_has_rebind(body, *receiver)
-                    || args.iter().any(|&a| self.expr_has_rebind(body, a))
-            }
-            Expr::Field { base, .. } => self.expr_has_rebind(body, *base),
-            Expr::Index { base, index } => {
-                self.expr_has_rebind(body, *base) || self.expr_has_rebind(body, *index)
-            }
-            Expr::BinaryOp { lhs, rhs, .. } => {
-                self.expr_has_rebind(body, *lhs) || self.expr_has_rebind(body, *rhs)
-            }
-            Expr::UnaryOp { expr, .. } | Expr::Await { expr } => self.expr_has_rebind(body, *expr),
-            Expr::Ternary { condition, then_expr, else_expr } => {
-                self.expr_has_rebind(body, *condition)
-                    || self.expr_has_rebind(body, *then_expr)
-                    || self.expr_has_rebind(body, *else_expr)
-            }
-            Expr::New { args, .. } => args.iter().any(|&a| self.expr_has_rebind(body, a)),
-            Expr::Array(items) => items.iter().any(|&a| self.expr_has_rebind(body, a)),
-            Expr::Path(_) | Expr::Literal(_) | Expr::Missing => false,
-        }
+        any_expr_in(body, expr, &mut |e| self.rebinding_calls.contains(&e))
     }
 }
 
 impl Transfer<WrapperParamState> for WrapperTransfer {
+    fn follows_possible_failures(&self) -> bool {
+        true
+    }
+
     fn transfer_stmt(
         &self,
         stmt_id: RawIdx,
@@ -428,9 +496,7 @@ impl Transfer<WrapperParamState> for WrapperTransfer {
             Stmt::Execute { .. } => next.on_rebind(),
             Stmt::Assign { target, value } => {
                 self.apply_value(body, *value, &mut next);
-                if is_var(body, *target, &self.param) {
-                    next.on_rebind();
-                } else if self.expr_has_rebind(body, *target) {
+                if is_var(body, *target, &self.param) || self.expr_has_rebind(body, *target) {
                     next.on_rebind();
                 } else if expr_mentions_var(body, *target, &self.param) {
                     next.on_mention();
@@ -478,6 +544,8 @@ impl Transfer<WrapperParamState> for WrapperTransfer {
             next.on_delete();
         } else if self.expr_has_rebind(body, value) {
             next.on_rebind();
+        } else if expr_mentions_var(body, value, &self.param) {
+            next.on_mention_after_delete();
         }
         next
     }
@@ -517,6 +585,74 @@ impl Transfer<WrapperParamState> for WrapperTransfer {
             CfgEdgeType::Unconditional | CfgEdgeType::TrueBranch | CfgEdgeType::FalseBranch => {
                 *state
             }
+        }
+    }
+}
+
+/// Calls that are evaluated unconditionally whenever their enclosing statement or condition runs
+/// (skipping branches of `?(...)` and the right-hand side of short-circuit `И`/`ИЛИ`).
+fn unconditional_calls(body: &Body) -> Vec<ExprIdx> {
+    let mut out = Vec::new();
+    for (_, stmt) in body.stmts_iter() {
+        match stmt {
+            Stmt::Expr(e)
+            | Stmt::Return { value: Some(e) }
+            | Stmt::Raise { value: Some(e) }
+            | Stmt::Execute { expr: e }
+            | Stmt::While { condition: e, .. }
+            | Stmt::ForEach { collection: e, .. } => {
+                collect_unconditional_calls_in_expr(body, *e, &mut out);
+            }
+            Stmt::Assign { target, value } => {
+                collect_unconditional_calls_in_expr(body, *target, &mut out);
+                collect_unconditional_calls_in_expr(body, *value, &mut out);
+            }
+            Stmt::For { from, to, .. } => {
+                collect_unconditional_calls_in_expr(body, *from, &mut out);
+                collect_unconditional_calls_in_expr(body, *to, &mut out);
+            }
+            Stmt::If(branches) => {
+                collect_unconditional_calls_in_expr(body, branches.condition, &mut out);
+                for &(cond, _) in branches.elsif_branches.iter() {
+                    collect_unconditional_calls_in_expr(body, cond, &mut out);
+                }
+            }
+            Stmt::AddHandler { event, handler } | Stmt::RemoveHandler { event, handler } => {
+                collect_unconditional_calls_in_expr(body, *event, &mut out);
+                collect_unconditional_calls_in_expr(body, *handler, &mut out);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn collect_unconditional_calls_in_expr(body: &Body, expr: ExprIdx, out: &mut Vec<ExprIdx>) {
+    match body.expr_idx(expr) {
+        Expr::Call { callee, args } => {
+            out.push(expr);
+            collect_unconditional_calls_in_expr(body, *callee, out);
+            for &arg in args.iter() {
+                collect_unconditional_calls_in_expr(body, arg, out);
+            }
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            out.push(expr);
+            collect_unconditional_calls_in_expr(body, *receiver, out);
+            for &arg in args.iter() {
+                collect_unconditional_calls_in_expr(body, arg, out);
+            }
+        }
+        Expr::Ternary { condition, .. } => {
+            collect_unconditional_calls_in_expr(body, *condition, out);
+        }
+        Expr::BinaryOp { lhs, op: BinaryOp::And | BinaryOp::Or, .. } => {
+            collect_unconditional_calls_in_expr(body, *lhs, out);
+        }
+        _ => {
+            for_each_expr_child(body, expr, &mut |child| {
+                collect_unconditional_calls_in_expr(body, child, out);
+            });
         }
     }
 }
@@ -641,33 +777,18 @@ fn is_simple_non_throwing_arg(body: &Body, expr: ExprIdx) -> bool {
 }
 
 fn expr_mentions_var(body: &Body, expr: ExprIdx, var_lower: &str) -> bool {
-    match body.expr_idx(expr) {
-        Expr::Path(name) => name.as_str().fold_lower() == var_lower,
-        Expr::Call { callee, args } => {
-            expr_mentions_var(body, *callee, var_lower)
-                || args.iter().any(|&a| expr_mentions_var(body, a, var_lower))
-        }
-        Expr::MethodCall { receiver, args, .. } => {
-            expr_mentions_var(body, *receiver, var_lower)
-                || args.iter().any(|&a| expr_mentions_var(body, a, var_lower))
-        }
-        Expr::Field { base, .. } => expr_mentions_var(body, *base, var_lower),
-        Expr::Index { base, index } => {
-            expr_mentions_var(body, *base, var_lower) || expr_mentions_var(body, *index, var_lower)
-        }
-        Expr::BinaryOp { lhs, rhs, .. } => {
-            expr_mentions_var(body, *lhs, var_lower) || expr_mentions_var(body, *rhs, var_lower)
-        }
-        Expr::UnaryOp { expr, .. } | Expr::Await { expr } => {
-            expr_mentions_var(body, *expr, var_lower)
-        }
-        Expr::Ternary { condition, then_expr, else_expr } => {
-            expr_mentions_var(body, *condition, var_lower)
-                || expr_mentions_var(body, *then_expr, var_lower)
-                || expr_mentions_var(body, *else_expr, var_lower)
-        }
-        Expr::New { args, .. } => args.iter().any(|&a| expr_mentions_var(body, a, var_lower)),
-        Expr::Array(items) => items.iter().any(|&a| expr_mentions_var(body, a, var_lower)),
-        Expr::Literal(_) | Expr::Missing => false,
+    any_expr_in(body, expr, &mut |e| is_var(body, e, var_lower))
+}
+
+fn any_expr_in(body: &Body, root: ExprIdx, pred: &mut impl FnMut(ExprIdx) -> bool) -> bool {
+    if pred(root) {
+        return true;
     }
+    let mut found = false;
+    for_each_expr_child(body, root, &mut |child| {
+        if !found && any_expr_in(body, child, pred) {
+            found = true;
+        }
+    });
+    found
 }

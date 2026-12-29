@@ -1040,4 +1040,90 @@ mod tests {
         assert!(reported_wrapper_in(&export("Сбой = Истина;"), &[]));
         assert!(!reported_wrapper_in(&export("Убрать(Имя);"), &[]));
     }
+
+    #[test]
+    fn conditional_expression_wrapper_call_does_not_close_file() {
+        let own = "\
+Функция Убрать(Путь)
+    Если Стереть(Путь) Тогда
+        Возврат Истина;
+    КонецЕсли;
+    Возврат Ложь;
+КонецФункции
+Функция Стереть(Путь)
+    УдалитьФайлы(Путь);
+    Возврат Истина;
+КонецФункции
+";
+        assert!(reported_wrapper("Готово = ?(Ложь, Убрать(Имя), Ложь)", own, &[]));
+        assert!(reported_wrapper("Готово = Ложь И Убрать(Имя)", own, &[]));
+    }
+
+    #[test]
+    fn wrapper_condition_reusing_path_after_delete_is_not_cleanup() {
+        let own = "\
+Процедура Убрать(Путь)
+    УдалитьФайлы(Путь);
+    Если Создать(Путь) Тогда
+        Возврат;
+    КонецЕсли;
+КонецПроцедуры
+Функция Создать(Знач Путь)
+    Запись = Новый ЗаписьТекста(Путь);
+    Запись.Закрыть();
+    Возврат Истина;
+КонецФункции
+";
+        assert!(reported_wrapper("Убрать(Имя)", own, &[]));
+    }
+
+    #[test]
+    fn wrapper_try_recreating_path_before_second_delete_is_not_cleanup() {
+        let own = "\
+Процедура Убрать(Путь)
+    Попытка
+        УдалитьФайлы(Путь);
+        Запись = Новый ЗаписьТекста(Путь);
+        Запись.Закрыть();
+        Ч = Число(\"не число\");
+        УдалитьФайлы(Путь);
+    Исключение
+        Возврат;
+    КонецПопытки;
+КонецПроцедуры
+";
+        assert!(reported_wrapper("Убрать(Имя)", own, &[]));
+    }
+
+    #[test]
+    fn wrapper_aliased_byref_arguments_are_not_cleanup() {
+        let own = "\
+Процедура Убрать(Путь, ВыходнойПуть)
+    ВыходнойПуть = \"другой\";
+    УдалитьФайлы(Путь);
+КонецПроцедуры
+";
+        assert!(reported_wrapper("Убрать(Имя, Имя)", own, &[]));
+    }
+
+    #[test]
+    fn rejected_move_call_inside_wrapper_is_not_cleanup() {
+        let own = "\
+Процедура Убрать(Путь)
+    ПереместитьФайл(\"источник\", Путь, 1);
+КонецПроцедуры
+";
+        assert!(reported_wrapper("Убрать(Имя)", own, &[]));
+    }
+
+    #[test]
+    fn companion_derived_deletion_after_deleting_param_keeps_cleanup() {
+        let own = "\
+Процедура Убрать(Путь)
+    УдалитьФайлы(Путь);
+    УдалитьФайлы(Путь + \".bak\");
+КонецПроцедуры
+";
+        assert!(!reported_wrapper("Убрать(Имя)", own, &[]));
+    }
 }
