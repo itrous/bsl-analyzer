@@ -290,6 +290,75 @@ pub(super) fn run(
         eprintln!("[5/5] Skipped (no embeddings)");
     }
 
+    let is_previous_head_pinned = |previous_head: &str| -> Result<bool, bsl_search::SearchError> {
+        use bsl_search::{
+            baseline_ref_from_config, baseline_selection_env_prefix, SnapshotCatalog,
+        };
+        let Some(prefix) = baseline_selection_env_prefix(&corpus) else {
+            return Ok(false);
+        };
+        let target = match corpus {
+            CorpusId::WorkspaceCode => &project.config.search.baseline.workspace_code,
+            CorpusId::Reference => &project.config.search.baseline.reference,
+            CorpusId::Custom(_) => return Ok(false),
+        };
+        let pinned_ref = baseline_ref_from_config(corpus.clone(), prefix, target);
+        if pinned_ref.snapshot_id.is_none() && pinned_ref.commit.is_none() {
+            return Ok(false);
+        }
+        Ok(adapter
+            .resolve_baseline(&pinned_ref)?
+            .is_some_and(|resolved| resolved.id.0 == previous_head))
+    };
+
+    let pruned_serving = if !args.keep_superseded_serving {
+        match (branch.as_deref(), publish_report.snapshot.superseded_head.as_deref()) {
+            (Some(_), Some(previous_head)) if is_previous_head_pinned(previous_head)? => {
+                eprintln!("Kept serving rows for {} (pinned by baseline selector)", previous_head,);
+                None
+            }
+            (Some(branch_name), Some(previous_head)) => adapter.prune_superseded_serving(
+                &corpus,
+                branch_name,
+                &snapshot.id.0,
+                previous_head,
+                publish_report.snapshot.superseded_head_xmin.as_deref(),
+            )?,
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if let Some(ref cleanup) = pruned_serving {
+        eprintln!(
+            "Pruned superseded serving rows for {} (lexical: {}, semantic: {})",
+            cleanup.snapshot_id, cleanup.lexical_rows_deleted, cleanup.semantic_rows_deleted,
+        );
+    }
+
+    const NON_HEAD_SERVING_WARN_THRESHOLD: usize = 2;
+    let non_head_serving_snapshots = adapter.count_non_head_serving_snapshots(&corpus)?;
+    if non_head_serving_snapshots > NON_HEAD_SERVING_WARN_THRESHOLD {
+        if matches!(corpus, CorpusId::WorkspaceCode) {
+            eprintln!(
+                "Warning: {} non-head branched {} snapshot(s) still hold serving_lexical/serving_semantic \
+                 rows in schema '{}'. Run `bsl-analyzer search baseline admin prune --keep-heads-only --execute` \
+                 and VACUUM to reclaim disk space.",
+                non_head_serving_snapshots,
+                corpus.as_str(),
+                schema_label,
+            );
+        } else {
+            eprintln!(
+                "Warning: {} non-head branched {} snapshot(s) still hold serving_lexical/serving_semantic \
+                 rows in schema '{}'.",
+                non_head_serving_snapshots,
+                corpus.as_str(),
+                schema_label,
+            );
+        }
+    }
+
     let published_files = distinct_files(&indexed_documents);
     let branch_label = branch.as_deref().unwrap_or("-");
     let commit_label = commit.as_deref().unwrap_or("-");
@@ -318,6 +387,15 @@ pub(super) fn run(
         println!("  Embedding model: {}", embedding_stats.model_id);
         println!("  Reused embeddings: {}", embedding_stats.reused);
         println!("  Stored embeddings: {}", embedding_stats.stored);
+    }
+    if let Some(ref cleanup) = pruned_serving {
+        println!(
+            "  Pruned serving:  {} (lexical {}, semantic {})",
+            cleanup.snapshot_id, cleanup.lexical_rows_deleted, cleanup.semantic_rows_deleted
+        );
+    }
+    if non_head_serving_snapshots > 0 {
+        println!("  Non-head serving snapshots: {}", non_head_serving_snapshots);
     }
 
     Ok(())
@@ -390,6 +468,7 @@ mod tests {
                     parent_snapshot_id: None,
                     allow_non_policy_branch: false,
                     source_set: Default::default(),
+                    keep_superseded_serving: false,
                 },
                 None,
             )
@@ -423,6 +502,7 @@ mod tests {
                     no_extensions: true,
                     ..Default::default()
                 },
+                keep_superseded_serving: false,
             },
             None,
         )
@@ -632,6 +712,7 @@ mod tests {
                 parent_snapshot_id: None,
                 allow_non_policy_branch: true,
                 source_set: Default::default(),
+                keep_superseded_serving: false,
             },
             None,
         )
@@ -691,6 +772,7 @@ mod tests {
                 parent_snapshot_id: Some("probe:parent".to_owned()),
                 allow_non_policy_branch: true,
                 source_set: Default::default(),
+                keep_superseded_serving: false,
             },
             None,
         )
@@ -864,6 +946,7 @@ mod tests {
                 parent_snapshot_id: None,
                 allow_non_policy_branch: true,
                 source_set: Default::default(),
+                keep_superseded_serving: false,
             },
             None,
         )

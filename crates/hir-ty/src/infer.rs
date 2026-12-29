@@ -37,10 +37,14 @@ use crate::method_resolution;
 
 #[path = "infer_branch_flow.rs"]
 mod branch_flow;
+#[path = "infer_form_self.rs"]
+mod form_self_members;
 #[path = "infer_query_facts.rs"]
 mod query_facts;
 #[path = "infer_replacement.rs"]
 mod replacement;
+#[path = "infer_search_by_literal.rs"]
+mod search_by_literal;
 pub use replacement::{replacement_applicability, ReplacementApplicability};
 
 static DEPRECATED_PLATFORM_MEMBER_OWNERS: Lazy<FxHashSet<String>> = Lazy::new(|| {
@@ -151,23 +155,18 @@ pub(crate) mod heap_estimate {
                 r.call_arg_bindings.len(),
             )
             + vec_bytes::<ExprId>(r.return_expr_ids.len())
-            + vec_bytes::<intern::NormName>(r.text_flow.torn_exports.len())
-            + map_table_bytes::<ExprId, ()>(r.text_flow.local_writes.len())
-            + map_table_bytes::<ExprId, NotifyConstructorEnvironment>(
+            + crate::static_string::result_extras_heap(
+                &r.text_flow,
                 r.notify_constructor_environments.len(),
-            )
-            + map_table_bytes::<ExprId, (BareNameOrigin, TypeId)>(
                 r.notify_receiver_resolutions.len(),
+                r.notify_receiver_indeterminate.len(),
+                query_facts_heap(&r.query_facts),
             )
-            + map_table_bytes::<ExprId, ()>(r.notify_receiver_indeterminate.len())
-            + query_facts_heap(&r.query_facts)
     }
 
     pub(crate) fn module_code_inference_result_heap(v: &Arc<ModuleCodeInferenceResult>) -> usize {
         let r = &**v;
         size_of::<ModuleCodeInferenceResult>()
-            + vec_bytes::<intern::NormName>(r.text_flow.torn_exports.len())
-            + map_table_bytes::<ExprId, ()>(r.text_flow.local_writes.len())
             + body_maps_heap(
                 &r.var_types,
                 &r.implicit_locals,
@@ -176,14 +175,13 @@ pub(crate) mod heap_estimate {
                 r.diagnostics.len(),
                 r.call_arg_bindings.len(),
             )
-            + map_table_bytes::<ExprId, NotifyConstructorEnvironment>(
+            + crate::static_string::result_extras_heap(
+                &r.text_flow,
                 r.notify_constructor_environments.len(),
-            )
-            + map_table_bytes::<ExprId, (BareNameOrigin, TypeId)>(
                 r.notify_receiver_resolutions.len(),
+                r.notify_receiver_indeterminate.len(),
+                query_facts_heap(&r.query_facts),
             )
-            + map_table_bytes::<ExprId, ()>(r.notify_receiver_indeterminate.len())
-            + query_facts_heap(&r.query_facts)
     }
 }
 
@@ -1216,6 +1214,13 @@ pub enum InferenceDiagnostic {
         expr: ExprId,
         category: bsl_platform::security::Category,
     },
+    /// A manager's search by a value written in the code. `callee` and `method` place the
+    /// finding: it starts at the method name, not at the receiver.
+    SearchByLiteral {
+        expr: ExprId,
+        callee: ExprId,
+        method: Name,
+    },
     /// A read of an implicit local that some executable path reaches with no
     /// assignment to it; `path` names what that path does.
     UninitializedRead {
@@ -1633,7 +1638,8 @@ type ModeMasks = [hir_def::execution_env::EnvFlags; 2];
 pub(crate) struct TextFlow {
     /// Bare assignment targets whose storage is private to this invocation.
     pub(crate) local_writes: FxHashSet<ExprId>,
-    torn_exports: Box<[NormName]>,
+    pub(crate) torn_exports: Box<[NormName]>,
+    pub(crate) shadow_facts: crate::static_string::CallShadowFacts,
     environments: Option<ModeMasks>,
     context_file: Option<FileId>,
     paired_base: Option<hir_def::ModuleId>,
@@ -3567,6 +3573,7 @@ impl<'db> InferenceContext<'db> {
             InferenceDiagnostic::PlatformMemberHiddenByCompatibilityMode { expr, .. } => *expr,
             InferenceDiagnostic::ModuleAccessibility { expr, .. } => *expr,
             InferenceDiagnostic::GuardedCall { expr, .. } => *expr,
+            InferenceDiagnostic::SearchByLiteral { expr, .. } => *expr,
             InferenceDiagnostic::UninitializedRead { expr, .. } => *expr,
         };
         if self.body.is_recovered(key) {
@@ -4694,6 +4701,10 @@ impl<'db> InferenceContext<'db> {
     pub fn finish(mut self) -> BodyInferenceResult {
         let notify_receiver_resolutions = self.finish_notify_receiver_resolutions();
         let notify_receiver_indeterminate = self.finish_notify_receiver_indeterminate();
+        let shadow_facts = crate::static_string::CallShadowFacts::collect(
+            &self.user_call_targets,
+            &self.bare_name_resolutions,
+        );
         let query_facts_incomplete = self.query_facts_deferred;
         let reaching_defs_incomplete = self.reaching_defs_skipped.get();
         let reaching_defs_work_spent = self.reaching_defs_work_spent.get();
@@ -4731,6 +4742,7 @@ impl<'db> InferenceContext<'db> {
                 paired_base: self.paired_base(),
                 proceed_base: self.proceed_base,
                 torn_exports: self.torn_exports.into_boxed_slice(),
+                shadow_facts,
             },
             // `var_types` is `NormName`-keyed internally (the hot lookup path during
             // inference); the public result stays `String`-keyed for its many
@@ -7782,26 +7794,29 @@ impl<'db> InferenceContext<'db> {
                     }
                     Expr::Field { base, field } => {
                         let base_ty = self.infer_expr(ExprId::from_idx(*base));
+                        let resolver = self.get_resolver();
                         let obj_resolver = crate::object_resolver::DbObjectResolver::new(
                             self.db,
                             self.context_file_id,
                         );
-                        let resolver = self.get_resolver();
-                        if let Some(info) = crate::form_items::lookup_form_item_field(
-                            self.db, &resolver, base_ty, field,
-                        )
-                        .filter(|info| {
-                            !matches!(
-                                info.origin,
-                                crate::field_enum::FieldOrigin::PlatformProperty { .. }
-                            ) || !self.is_platform_member_removed(base_ty, field, true)
-                        }) {
-                            if matches!(
-                                info.origin,
-                                crate::field_enum::FieldOrigin::PlatformProperty { .. }
-                            ) {
-                                self.check_min_platform_type_member(
-                                    target_id, base_ty, field, true,
+                        let form_attribute =
+                            self.form_self_receiver_name(ExprId::from_idx(*base)).and_then(|_| {
+                                crate::form_attr::resolve_form_attribute(self.db, &resolver, field)
+                            });
+                        if let Some(ty) = form_attribute {
+                            self.expr_types.insert(target_id, ty);
+                            infer_target = false;
+                        } else if let Some(info) =
+                            self.form_member_field(ExprId::from_idx(*base), base_ty, field)
+                        {
+                            if let crate::field_enum::FieldOrigin::PlatformProperty { env } =
+                                info.origin
+                            {
+                                self.check_member_env(
+                                    target_id,
+                                    field,
+                                    env,
+                                    EnvMemberKind::Property,
                                 );
                             }
                             if info.is_readonly {
@@ -8147,19 +8162,10 @@ impl<'db> InferenceContext<'db> {
                 if let Some(ty) = form_attribute {
                     ty
                 } else if let Some(info) =
-                    crate::form_items::lookup_form_item_field(self.db, &resolver, base_ty, field)
-                        .filter(|info| {
-                            !matches!(
-                                info.origin,
-                                crate::field_enum::FieldOrigin::PlatformProperty { .. }
-                            ) || !self.is_platform_member_removed(base_ty, field, true)
-                        })
+                    self.form_member_field(ExprId::from_idx(*base), base_ty, field)
                 {
-                    if matches!(
-                        info.origin,
-                        crate::field_enum::FieldOrigin::PlatformProperty { .. }
-                    ) {
-                        self.check_min_platform_type_member(expr_id, base_ty, field, true);
+                    if let crate::field_enum::FieldOrigin::PlatformProperty { env } = info.origin {
+                        self.check_member_env(expr_id, field, env, EnvMemberKind::Property);
                     }
                     info.ty
                 } else if let Some(info) =
@@ -9589,6 +9595,15 @@ impl<'db> InferenceContext<'db> {
                 crate::method_resolution::UserCallTarget::NotUserMethod => {}
             }
 
+            self.report_search_by_literal(
+                call_expr,
+                callee,
+                base_id,
+                receiver_ty,
+                &method_name,
+                args,
+            );
+
             let refine_ctx = crate::method_lookup::RefineCtx {
                 db: self.db,
                 file_id: self.context_file_id,
@@ -9650,28 +9665,7 @@ impl<'db> InferenceContext<'db> {
                         }
                     }
                     let ret = self.record_candidate_call_arg_binding(callee, args, candidates);
-                    if self.loop_depth > 0
-                        && !self.calls_with_unread_target.contains(&callee)
-                        && matches!(self.db.lookup_type(receiver_ty), TypeKind::ObjectManager(_))
-                        && [
-                            ("НайтиПоКоду", "FindByCode"),
-                            ("НайтиПоНаименованию", "FindByDescription"),
-                            ("НайтиПоНомеру", "FindByNumber"),
-                            ("НайтиПоРеквизиту", "FindByAttribute"),
-                        ]
-                        .iter()
-                        .any(|(ru, en)| {
-                            crate::method_lookup::is_platform_name_str(method_name.as_str(), ru, en)
-                        })
-                        && self.platform_read_call_is_resolved(callee, false)
-                    {
-                        self.push_inference_diagnostic(InferenceDiagnostic::ImplicitDatabaseRead {
-                            expr: call_expr,
-                            kind: ImplicitDatabaseReadKind::ManagerFind {
-                                method: method_name.clone(),
-                            },
-                        });
-                    }
+                    self.report_search_in_loop(call_expr, callee, receiver_ty, &method_name);
                     ret
                 }
                 None => {
@@ -10694,34 +10688,6 @@ impl<'db> InferenceContext<'db> {
                         | hir_def::resolver::Resolution::Variable(_)
                 )
             )
-    }
-
-    /// The receiver is the form module's own self reference, written literally.
-    ///
-    /// The test is on the spelling, not on the inferred type: a parameter or
-    /// variable that merely holds a `ФормаКлиентскогоПриложения` came from
-    /// somewhere else, and resolving it against THIS module's methods would
-    /// invent members it does not have.
-    fn form_self_receiver_name(&mut self, base_id: ExprId) -> Option<hir_def::Name> {
-        let Expr::Path(name) = self.body.expr(base_id) else { return None };
-        let name = name.clone();
-        if !is_self_name(&name.as_str().fold_lower()) {
-            return None;
-        }
-        let resolver = self.get_resolver();
-        let body_binding_shadows = self.body_binding_applies_at(&name, base_id);
-        let body_assignment_shadows =
-            !body_binding_shadows && self.body_local_assignment_applies_at(&name, base_id);
-        if self.self_name_is_shadowed(
-            &name,
-            &resolver,
-            body_binding_shadows || body_assignment_shadows,
-        ) {
-            return None;
-        }
-        let metadata = self.db.module_metadata(resolver.module_id()?);
-        (metadata.module_type == bsl_metadata::ModuleType::FormModule && metadata.form.is_some())
-            .then_some(name)
     }
 
     /// `static_receiver` — the call names the module directly

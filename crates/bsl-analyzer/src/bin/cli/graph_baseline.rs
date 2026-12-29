@@ -40,7 +40,8 @@ pub enum GraphBaselineAdminCommand {
     /// Apply PostgreSQL Graph Baseline DDL migrations (`migrator` role).
     Migrate(GraphBaselineAdminMigrateArgs),
 
-    /// Prune old non-head graph snapshots while retaining the newest N per branch (`writer` role).
+    /// Prune old non-head graph snapshots so total retained snapshots (counting active branch heads)
+    /// does not exceed `--keep-last`; active heads are never deleted (`writer` role).
     Prune(GraphBaselineAdminPruneArgs),
 }
 
@@ -64,6 +65,10 @@ pub struct GraphBaselinePublishArgs {
 
     #[arg(long = "parent-snapshot-id")]
     pub parent_snapshot_id: Option<String>,
+
+    /// Keep the branch's previous head snapshot instead of deleting it when switching the head.
+    #[arg(long = "keep-superseded")]
+    pub keep_superseded: bool,
 }
 
 #[derive(Args, Clone)]
@@ -218,7 +223,21 @@ fn run_publish(
         branch.as_deref(),
         commit.as_deref(),
         args.parent_snapshot_id.as_deref(),
+        !args.keep_superseded,
     )?;
+
+    if let Some(ref pruned) = report.pruned_superseded_snapshot_id {
+        eprintln!("Pruned superseded graph head snapshot: {pruned}");
+    }
+    const NON_HEAD_GRAPH_WARN_THRESHOLD: usize = 2;
+    if report.non_head_snapshots > NON_HEAD_GRAPH_WARN_THRESHOLD {
+        eprintln!(
+            "Warning: {} non-head graph snapshot(s) remain in schema '{}'. Run \
+             `bsl-analyzer graph baseline admin prune --keep-last 0 --execute` and VACUUM to reclaim disk space.",
+            report.non_head_snapshots,
+            adapter.schema(),
+        );
+    }
 
     let output = serde_json::json!({
         "snapshotId": report.snapshot_id,
@@ -230,6 +249,8 @@ fn run_publish(
         "inDegrees": report.in_degrees,
         "files": report.files,
         "unresolvedCalls": report.unresolved_calls,
+        "prunedSupersededSnapshotId": report.pruned_superseded_snapshot_id,
+        "nonHeadSnapshots": report.non_head_snapshots,
     });
     println!("{}", serde_json::to_string_pretty(&output)?);
     Ok(())
@@ -310,6 +331,8 @@ fn run_prune(
         "schema": adapter.schema(),
         "keepLast": args.keep_last,
         "keptSnapshots": report.kept_snapshots,
+        "keptHeads": report.kept_heads,
+        "keptNonHeads": report.kept_non_heads,
         "prunedSnapshotIds": report.pruned_snapshot_ids,
     });
     println!("{}", serde_json::to_string_pretty(&output)?);
@@ -370,5 +393,35 @@ args = []
         assert_eq!(pg.schema.as_deref(), Some("bsl_niagara_ut"));
         assert_eq!(pg.credential_helper.program.as_deref(), Some("/usr/local/bin/bsl-pg-helper"));
         assert!(pg.credential_helper.args.is_empty());
+    }
+
+    #[test]
+    fn graph_baseline_cli_accepts_keep_superseded_and_keep_last_zero() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(subcommand)]
+            cmd: GraphCommand,
+        }
+
+        let publish = Wrapper::try_parse_from(["bsl", "baseline", "publish", "--keep-superseded"])
+            .expect("publish --keep-superseded parses");
+        let GraphCommand::Baseline(args) = publish.cmd;
+        let GraphBaselineCommand::Publish(p) = args.command else {
+            panic!("expected publish");
+        };
+        assert!(p.keep_superseded);
+
+        let prune =
+            Wrapper::try_parse_from(["bsl", "baseline", "admin", "prune", "--keep-last", "0"])
+                .expect("prune --keep-last 0 parses");
+        let GraphCommand::Baseline(args) = prune.cmd;
+        let GraphBaselineCommand::Admin { command: GraphBaselineAdminCommand::Prune(pr) } =
+            args.command
+        else {
+            panic!("expected prune");
+        };
+        assert_eq!(pr.keep_last, 0);
     }
 }

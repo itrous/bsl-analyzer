@@ -5530,11 +5530,26 @@ pub struct SearchBaselinePolicyConfig {
 
     #[serde(default)]
     pub retention: SearchBaselineRetentionConfig,
+
+    /// Set when retention parameters were explicitly supplied via an external `--baseline-config`
+    /// patch or CLI overrides, allowing `admin prune` / `inspect retention` to run without a
+    /// repository `.bsl-analyzer.json` branch policy.
+    #[serde(skip)]
+    pub retention_configured: bool,
+
+    /// Set by CLI `--keep-heads-only` so retention/prune distinguish actual `snapshot_heads`
+    /// pointers from the latest-by-timestamp snapshot on each branch.
+    #[serde(skip)]
+    pub keep_heads_only: bool,
 }
 
 impl SearchBaselinePolicyConfig {
     pub fn is_configured(&self) -> bool {
         !self.publish_branches.is_empty() || !self.branches.is_empty()
+    }
+
+    pub fn is_retention_configured(&self) -> bool {
+        self.is_configured() || self.retention_configured
     }
 }
 

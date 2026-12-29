@@ -66,6 +66,20 @@ SMALL_KEYS = ("graph_ready_s", "graph_resolve_s", "diagnostics_workspace_s",
 SEED_CANDIDATE = "d8399442a8780dfbd22529cb5d509b34cf5a5a15"
 SEED_FINISHED_AT = "2026-12-17T00:06:48+00:00"
 SEED_SUMMARY = "remote/control-3c-20261216T224352Z/summary.json"
+RATCHET_KEYS = frozenset(("graph_resolve_s", "graph_ready_cpu_s"))
+RATCHET_CANDIDATE = "ed121715e09e97af5b18a2f8d9b9d510c41ae9b3"
+RATCHET_FINISHED_AT = "2026-12-28T23:32:11+00:00"
+RATCHET_SUMMARY = "remote/row-2026-12-29-agy/summary.json"
+RATCHET_VM = {"flavor": "STD3-16-32", "server_id": "d36991f3-1e32-4f0c-aeea-47f4f3d29620"}
+RATCHET_BASE_SHA = "4e595548285746e10c2fe4386ada5ac434d80a34"
+SEED_TRANSFER_NOTE = (
+    f"Значение перенесено как цель на протокол с fast_path_calls без пересъёма "
+    f"(первоисточник: initial, {SEED_SUMMARY})."
+)
+RATCHET_TRANSFER_NOTE = (
+    f"Значение перенесено как цель на протокол с fast_path_calls без пересъёма "
+    f"(первоисточник: ratchet, {RATCHET_SUMMARY})."
+)
 EXPECTED_PROFILES = {
     "doc3": {
         "config_sha256": "d2c662e11e01e0506de221fbf3796a4ffb08fe198edf370aafcd127dafdaf8ae",
@@ -117,12 +131,23 @@ class CloudSmallBaselines(unittest.TestCase):
                     self.assertIsNone(baseline.invalid(key), key)
                     self.assertNotIn("noise", entry)
                     self.assertEqual((entry["unit"], entry["aggregate"]), verdict.GATE_RECORD[key])
-                    self.assertEqual(entry["record_sha"], SEED_CANDIDATE)
-                    self.assertEqual(entry["measured_at"], SEED_FINISHED_AT)
-                    self.assertEqual(entry["evidence"], {
-                        "kind": "initial", "summary": SEED_SUMMARY, "role": "candidate",
-                        "series": "A", "runs": runs, "confirmation": None,
-                    })
+                    if key in RATCHET_KEYS:
+                        self.assertEqual(entry["record_sha"], RATCHET_CANDIDATE)
+                        self.assertEqual(entry["measured_at"], RATCHET_FINISHED_AT)
+                        self.assertEqual(entry["evidence"], {
+                            "kind": "owner_target", "summary": RATCHET_SUMMARY, "role": "candidate",
+                            "series": "A", "runs": runs, "confirmation": None,
+                            "vm": RATCHET_VM, "base_sha": RATCHET_BASE_SHA,
+                            "note": RATCHET_TRANSFER_NOTE,
+                        })
+                    else:
+                        self.assertEqual(entry["record_sha"], SEED_CANDIDATE)
+                        self.assertEqual(entry["measured_at"], SEED_FINISHED_AT)
+                        self.assertEqual(entry["evidence"], {
+                            "kind": "owner_target", "summary": SEED_SUMMARY, "role": "candidate",
+                            "series": "A", "runs": runs, "confirmation": None,
+                            "note": SEED_TRANSFER_NOTE,
+                        })
 
     def test_swapping_doc3_and_crm_records_is_rejected(self):
         for own, other in (("doc3", "crm"), ("crm", "doc3")):

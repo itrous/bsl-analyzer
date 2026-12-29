@@ -376,6 +376,11 @@ def tool_result(name, args, call_index):
         return text("boom", error=True)
     if name == "metadata" and "loading_m6" in MODE:
         return text(json.dumps({"state": "loading"}))
+    if name == "graph" and action == "neighbors" and "neighbors_not_found_text" in MODE:
+        return text(json.dumps({"result": {"error": "not_found", "message": "node not found"}}))
+    if name == "graph" and action == "neighbors" and "neighbors_not_found" in MODE:
+        body = {"error": "not_found", "message": "node not found"}
+        return text(json.dumps(body), structured={"result": body})
     if name == "graph" and "status_loading_m5" in MODE:
         return text(json.dumps({"status": "loading"}))
     return text(f"{name} ok")
