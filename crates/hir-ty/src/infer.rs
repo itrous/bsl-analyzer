@@ -8665,6 +8665,15 @@ impl<'db> InferenceContext<'db> {
                     );
                 }
             }
+            if let Some(module) =
+                crate::this_object::resolve_this_common_module(self.db, &resolver, name)
+            {
+                return found(
+                    self.db.common_module(module.as_str().to_string(), ConfigId::Root),
+                    BareNameOrigin::SelfName,
+                    all_env,
+                );
+            }
         }
         // `ЭтаФорма` denotes the form itself just as `ЭтотОбъект` does — the
         // deprecated spelling only earns the `UsingThisForm` hint, not a worse
@@ -9488,7 +9497,12 @@ impl<'db> InferenceContext<'db> {
                             .iter()
                             .map(|arg_id| !matches!(self.body.expr(*arg_id), Expr::Missing))
                             .collect();
-                        if !self.in_manager_module() {
+                        // The body lowering already judges a call through `ЭтотОбъект`.
+                        let through_self = matches!(
+                            self.bare_name_resolutions.get(&base_id),
+                            Some((BareNameOrigin::SelfName, _))
+                        );
+                        if !through_self && !self.in_manager_module() {
                             self.push_inference_diagnostic(
                                 InferenceDiagnostic::RedundantAccessToObjectTwoLevel {
                                     expr: callee,
@@ -9496,14 +9510,16 @@ impl<'db> InferenceContext<'db> {
                                 },
                             );
                         }
-                        self.push_inference_diagnostic(
-                            InferenceDiagnostic::MissedRequiredParameterCommonModule {
-                                expr: callee,
-                                callee: method_name.clone(),
-                                module: module.clone(),
-                                args: arg_presence,
-                            },
-                        );
+                        if !through_self {
+                            self.push_inference_diagnostic(
+                                InferenceDiagnostic::MissedRequiredParameterCommonModule {
+                                    expr: callee,
+                                    callee: method_name.clone(),
+                                    module: module.clone(),
+                                    args: arg_presence,
+                                },
+                            );
+                        }
                     }
                 }
                 let suppress_unresolved =

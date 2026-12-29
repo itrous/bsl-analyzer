@@ -1683,4 +1683,83 @@ mod tests {
             assert!(dead.is_empty(), "contradiction (support={ordinary_app_support}): {dead:?}");
         }
     }
+
+    /// Findings of every rule in a base common module with the given flags.
+    fn check_base_common_module(source: &str, global: bool, client: bool) -> Vec<Diagnostic> {
+        let mut builder = test_fixture::CfeFixtureBuilder::new("");
+        if global {
+            builder.add_base_module_global("Caller", source);
+        } else {
+            builder.add_base_module("Caller", source);
+        }
+        crate::test_utils::check_cfe_at_with_db(
+            "CommonModules/Caller/Ext/Module.bsl",
+            source,
+            builder.build(),
+            &[],
+            crate::DiagnosticsConfig::all_enabled(),
+            |fixture| {
+                if client {
+                    let path = fixture.root().join("CommonModules/Caller.xml");
+                    let xml = std::fs::read_to_string(&path).unwrap();
+                    let client_xml = xml.replace(
+                        "<ClientManagedApplication>false</ClientManagedApplication>",
+                        "<ClientManagedApplication>true</ClientManagedApplication>",
+                    );
+                    assert_ne!(xml, client_xml, "the fixture must declare the client flag");
+                    std::fs::write(path, client_xml).unwrap();
+                }
+            },
+            |_, ctx| crate::diagnostics(ctx),
+        )
+    }
+
+    fn unresolved_names(diagnostics: &[Diagnostic]) -> Vec<&str> {
+        diagnostics
+            .iter()
+            .filter(|diag| diag.code == DiagnosticCode::UnresolvedName)
+            .map(|diag| diag.message.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn this_object_names_a_client_common_module() {
+        let source = "Процедура Проверить() Экспорт\n    Контекст = ЭтотОбъект;\n    Контекст = НетТакогоИмени;\nКонецПроцедуры\n";
+        let client = check_base_common_module(source, false, true);
+        let names = unresolved_names(&client);
+        assert_eq!(names.len(), 1, "{client:?}");
+        assert!(names[0].contains("НетТакогоИмени"));
+
+        for (global, client) in [(false, false), (true, true)] {
+            let diagnostics = check_base_common_module(source, global, client);
+            assert_eq!(
+                unresolved_names(&diagnostics).len(),
+                2,
+                "global = {global}, client = {client}: {diagnostics:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_call_through_this_object_of_a_client_common_module_is_judged_once() {
+        let source = "Процедура Проверить() Экспорт\n    ЭтотОбъект.Общая();\n    ЭтотОбъект.Общая(1);\n    ЭтотОбъект.НетТакой();\nКонецПроцедуры\n\nПроцедура Общая(Параметр) Экспорт\n    Сообщить(Параметр);\nКонецПроцедуры\n";
+        let diagnostics = check_base_common_module(source, false, true);
+        let count = |code| diagnostics.iter().filter(|diag| diag.code == code).count();
+        assert_eq!(count(DiagnosticCode::UnresolvedName), 0, "{diagnostics:?}");
+        assert_eq!(count(DiagnosticCode::UnresolvedMethodCall), 1, "{diagnostics:?}");
+        assert_eq!(count(DiagnosticCode::MissedRequiredParameter), 1, "{diagnostics:?}");
+        assert_eq!(count(DiagnosticCode::RedundantAccessToObject), 0, "{diagnostics:?}");
+    }
+
+    #[test]
+    fn a_client_common_module_registers_its_own_callback() {
+        let source = "Процедура Проверить() Экспорт\n    О = Новый ОписаниеОповещения(\"Готово\", ЭтотОбъект);\n    О = Новый ОписаниеОповещения(\"НетОбработчика\", ЭтотОбъект);\n    ПоказатьВопрос(О, \"?\", РежимДиалогаВопрос.ДаНет);\nКонецПроцедуры\n\nПроцедура Готово(Ответ, Параметры) Экспорт\nКонецПроцедуры\n";
+        let diagnostics = check_base_common_module(source, false, true);
+        let missing: Vec<_> = diagnostics
+            .iter()
+            .filter(|diag| diag.code == DiagnosticCode::MissingNotifyHandler)
+            .collect();
+        assert_eq!(missing.len(), 1, "{diagnostics:?}");
+        assert!(missing[0].message.contains("НетОбработчика"));
+    }
 }
