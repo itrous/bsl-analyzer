@@ -321,6 +321,15 @@ fn docs_gap_method_overlay_requires_owner_type_preserves_variants_and_case_keys(
         "min_version": "8.3.20",
         "parameters": Value::Null
     }));
+    variant_corpus["methods"].as_array_mut().unwrap().push(json!({
+        "id": 1_000_001,
+        "type_name": "XmlStringProcessingManager",
+        "name": "НайтиНедопустимыеСимволыXML",
+        "english_name": "FindDisallowedXMLCharacters",
+        "return_type": "Число",
+        "min_version": "8.3.20",
+        "parameters": Value::Null
+    }));
     variant_corpus["global_functions"].as_array_mut().unwrap().push(json!({
         "id": 1_000_000,
         "name": "НайтиНедопустимыеСимволыXML",
@@ -333,7 +342,7 @@ fn docs_gap_method_overlay_requires_owner_type_preserves_variants_and_case_keys(
     let method = filled
         .get_method("XMLStringProcessingManager", "FindDisallowedXMLCharacters")
         .expect("case-folded owner resolves");
-    assert_eq!(method.id, 1_000_000, "the documented record is updated in place");
+    assert_eq!(method.id, 1_000_001, "the indexed documented record is updated in place");
     assert_eq!(method.variants.iter().map(|v| v.parameters.len()).collect::<Vec<_>>(), vec![1, 2]);
 
     assert_eq!(

@@ -1328,16 +1328,21 @@ fn apply_docs_gap_method_overlay(
                 .collect()
         };
         let source_en_key = source.english_name.fold_lower();
-        let documented = methods.iter_mut().find(|m| {
-            m.type_name.fold_lower() == type_key
-                && (m.name.fold_lower() == method_key
-                    || (!source_en_key.is_empty() && m.english_name.fold_lower() == source_en_key))
-        });
-        if let Some(method) = documented {
-            if method.parameters.is_empty() && method.variants.is_empty() {
-                method.parameters = source.parameters.clone();
-                method.variants = variants();
+        let mut matched = false;
+        for method in methods.iter_mut() {
+            if method.type_name.fold_lower() == type_key
+                && (method.name.fold_lower() == method_key
+                    || (!source_en_key.is_empty()
+                        && method.english_name.fold_lower() == source_en_key))
+            {
+                matched = true;
+                if method.parameters.is_empty() && method.variants.is_empty() {
+                    method.parameters = source.parameters.clone();
+                    method.variants = variants();
+                }
             }
+        }
+        if matched {
             continue;
         }
 
