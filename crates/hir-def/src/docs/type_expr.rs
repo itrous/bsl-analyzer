@@ -254,8 +254,8 @@ fn collection_element_from_name(name: &str) -> Option<&str> {
 }
 
 /// Whether the text starts with the `из` / `of` tail of a collection declaration.
-fn collection_tail_starts(text: &str) -> bool {
-    ["из ", "of "]
+pub(super) fn collection_tail_starts(text: &str) -> bool {
+    ["из ", "of ", "из\t", "of\t"]
         .iter()
         .any(|prefix| stdx::case::find_ignore_case(text, prefix).is_some_and(|at| at.start == 0))
 }
@@ -341,16 +341,132 @@ fn strip_prefix_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
     Some(&text[prefix_end..])
 }
 
-fn parse_qualified_name(name: &str) -> Option<QualifiedName> {
+pub(super) fn parse_qualified_name(name: &str) -> Option<QualifiedName> {
     let segments = name.split('.').map(str::trim).collect::<Vec<_>>();
     (!segments.is_empty() && segments.iter().all(|segment| is_identifier_like(segment)))
         .then(|| QualifiedName::from_segments(segments.into_iter().map(Name::new)))
 }
 
-fn is_identifier_like(name: &str) -> bool {
+pub(super) fn is_identifier_like(name: &str) -> bool {
     let mut chars = name.chars();
-    matches!(chars.next(), Some(first) if first.is_alphabetic() || first == '_')
-        && chars.all(|character| character.is_alphanumeric() || character == '_')
+    matches!(chars.next(), Some(first) if first == '_' || lexer::is_identifier_letter(first))
+        && chars.all(|c| c == '_' || c.is_ascii_digit() || lexer::is_identifier_letter(c))
+}
+
+pub(super) fn is_hyperlink_line(line: &str) -> bool {
+    let lower = line.fold_lower();
+    lower.starts_with("см.")
+        || lower.strip_prefix("see").is_some_and(|rest| rest.starts_with([' ', '\t']))
+}
+
+/// Whether the text contains a `См.` / `See` cross-reference (not only at the start of a
+/// line), e.g. `Продолжение процедуры (см. выше)`. Mirrors bsl-ls, which parses such
+/// references as documentation links. Delegates to the same scanner that collects link
+/// targets, so detection and collection cannot drift apart: a reference counts only when
+/// a plausible target follows the marker.
+pub(super) fn contains_see_reference(text: &str) -> bool {
+    let mut targets = Vec::new();
+    for line in text.lines() {
+        append_see_targets(line, &mut targets);
+        if !targets.is_empty() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Collect `см.` / `see` reference targets from a single line, applying the
+/// word-boundary guards that make the marker a real cross-reference: a
+/// Russian `см.` counts anywhere except after a letter (compound word) or a
+/// number (the unit abbreviation `5 см.`), and it must be followed by a
+/// plausible target; the English `see` only at line start, so the common
+/// verb mid-sentence is not matched.
+fn append_see_targets(line: &str, out: &mut Vec<String>) {
+    out.extend(see_reference_ranges(line).into_iter().map(|(_, target)| line[target].to_string()));
+}
+
+/// Byte ranges keep link detection and editor highlighting on the same boundaries.
+pub(super) fn see_reference_ranges(
+    line: &str,
+) -> Vec<(std::ops::Range<usize>, std::ops::Range<usize>)> {
+    let mut out = Vec::new();
+    let offsets: Vec<_> = line.char_indices().map(|(i, _)| i).chain([line.len()]).collect();
+    let chars: Vec<char> = line.chars().collect();
+
+    let mut i = 0;
+    while i < chars.len() {
+        let is_marker = i + 2 < chars.len()
+            && chars[i].to_lowercase().eq(['с'])
+            && chars[i + 1].to_lowercase().eq(['м'])
+            && chars[i + 2] == '.';
+        if !is_marker {
+            i += 1;
+            continue;
+        }
+
+        let preceded_by_letter = i > 0 && chars[i - 1].is_alphabetic();
+        let preceded_by_number =
+            chars[..i].iter().rev().find(|c| !c.is_whitespace()).is_some_and(|c| c.is_numeric());
+        if preceded_by_letter || preceded_by_number {
+            i += 1;
+            continue;
+        }
+
+        let mut j = i + 3;
+        while j < chars.len() && chars[j].is_whitespace() {
+            j += 1;
+        }
+        if !chars.get(j).is_some_and(|c| c.is_alphabetic() || *c == '_') {
+            i += 1;
+            continue;
+        }
+
+        let start = j;
+        while j < chars.len() && (chars[j].is_alphanumeric() || chars[j] == '_' || chars[j] == '.')
+        {
+            j += 1;
+        }
+        let raw_target: String = chars[start..j].iter().collect();
+        let after_target = &line[offsets[j]..];
+        let target = trim_single_sentence_dot(&raw_target, after_target);
+        if !target.is_empty() {
+            out.push((offsets[i]..offsets[i + 3], offsets[start]..offsets[start] + target.len()));
+        }
+        i = j;
+    }
+
+    let trimmed = line.trim_start();
+    if trimmed.is_char_boundary(3)
+        && trimmed[..3].eq_ignore_ascii_case("see")
+        && trimmed[3..].starts_with([' ', '\t'])
+    {
+        let after_see = trimmed[3..].trim_start();
+        let raw_target: String = after_see
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '.')
+            .collect();
+        let after_target = &after_see[raw_target.len()..];
+        let target = trim_single_sentence_dot(&raw_target, after_target);
+        if target.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_') {
+            let marker_start = line.len() - trimmed.len();
+            let target_start = line.len() - after_see.len();
+            out.push((marker_start..marker_start + 3, target_start..target_start + target.len()));
+        }
+    }
+    out
+}
+
+/// Strips at most one sentence-ending period from a scanned reference target.
+/// Multiple trailing dots (`_Создать..`) or a dot immediately before `(` (`_Создать.()`)
+/// are kept intact so downstream validation rejects malformed targets.
+fn trim_single_sentence_dot<'a>(target: &'a str, after_target: &str) -> &'a str {
+    if after_target.starts_with('(') {
+        return target;
+    }
+    match target.strip_suffix('.') {
+        Some(stripped) if !stripped.ends_with('.') => stripped,
+        _ => target,
+    }
 }
 
 #[cfg(test)]
