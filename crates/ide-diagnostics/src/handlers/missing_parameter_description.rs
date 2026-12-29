@@ -1,7 +1,7 @@
 use crate::define_metadata;
 use crate::metadata::*;
 use crate::{Diagnostic, DiagnosticCode, DiagnosticsContext};
-use hir::{is_dotted_type_reference, ModItem};
+use hir::ModItem;
 use ide_db::TextRange;
 use std::collections::HashMap;
 use stdx::case::CaseExt;
@@ -77,15 +77,46 @@ fn check_method(
         None => return Vec::new(),
     };
 
-    if docs.is_hyperlink() {
-        return Vec::new();
-    }
+    let has_local_params = docs.has_parameters_section || !docs.parameters.is_empty();
+    let is_inherited = !has_local_params && docs.is_hyperlink();
+    let inherited_docs;
+    let effective_docs = if !has_local_params {
+        if let Some(link) = docs.link.as_deref() {
+            match ctx.resolve_inherited_method_docs(method_id, link) {
+                hir::InheritedMethodDocs::Resolved(target_docs) => {
+                    if !target_docs.has_parameters_section
+                        && target_docs.parameters.is_empty()
+                        && target_docs.link.is_some()
+                    {
+                        return Vec::new();
+                    }
+                    inherited_docs = target_docs;
+                    &*inherited_docs
+                }
+                hir::InheritedMethodDocs::Incomplete | hir::InheritedMethodDocs::Unresolved => {
+                    return Vec::new();
+                }
+            }
+        } else {
+            &*docs
+        }
+    } else {
+        &*docs
+    };
 
     let mut diagnostics = Vec::new();
-    let param_docs = &docs.parameters;
+    let param_docs = &effective_docs.parameters;
 
     if params.is_empty() && param_docs.is_empty() {
-        return Vec::new();
+        if !is_inherited && effective_docs.has_parameters_section {
+            diagnostics.push(create_diagnostic(
+                name_range,
+                "Удалите пустую секцию описания параметров для метода без параметров",
+                code,
+                ctx,
+            ));
+        }
+        return diagnostics;
     }
 
     if params.is_empty() && !param_docs.is_empty() {
@@ -99,9 +130,10 @@ fn check_method(
     }
 
     if !params.is_empty() && param_docs.is_empty() {
-        // A `См.`/`See` cross-reference documents the method as a whole; bsl-ls does not
-        // require a parameter section in that case.
-        if is_export && !docs.has_see_reference() {
+        // A `См.`/`See` cross-reference in purpose documents the method as a whole; bsl-ls does
+        // not require a parameter section in that case. When docs were inherited via a method-level
+        // hyperlink and the target has no parameter descriptions, report missing parameters.
+        if (is_export || is_inherited) && !effective_docs.has_see_reference() {
             diagnostics.push(create_diagnostic(
                 name_range,
                 "Необходимо добавить описание всех параметров метода",
@@ -226,14 +258,15 @@ fn is_single_parameter_legacy_type_only_doc(
     params: &[hir::Param],
     param_docs: &[hir::ParameterDoc],
 ) -> bool {
-    if params.len() != 1 || param_docs.len() != 1 {
+    let (Some(param), Some(doc)) = (params.first(), param_docs.first()) else {
         return false;
-    }
-
-    let param_name = params[0].name.to_string();
-    let doc_name = param_docs[0].name.as_str();
-
-    !param_name.eq_ignore_ascii_case(doc_name) && is_dotted_type_reference(doc_name)
+    };
+    hir::docs::is_single_parameter_legacy_type_only(
+        params.len(),
+        param.name.as_str(),
+        param_docs.len(),
+        doc.name.as_str(),
+    )
 }
 
 fn create_diagnostic(
@@ -591,5 +624,146 @@ mod tests {
             DiagnosticCode::MissingParameterDescription,
             expect![[r#""#]],
         );
+    }
+
+    #[test]
+    fn reports_empty_parameters_section_on_method_without_params() {
+        let code = r#"// Описание.
+// Параметры:
+Процедура Тест()
+КонецПроцедуры
+
+// Описание.
+Процедура БезСекции()
+КонецПроцедуры"#;
+        check_diagnostics_snapshot_for(
+            code,
+            DiagnosticCode::MissingParameterDescription,
+            expect![[r#"
+                MissingParameterDescription @ 3:11..3:15
+                  message: Удалите пустую секцию описания параметров для метода без параметров
+                  severity: Warning"#]],
+        );
+    }
+
+    #[test]
+    fn inherits_see_links_and_checks_signature_against_target_docs() {
+        let code = r#"// Базовое описание.
+// Параметры:
+//  Имя - Строка - имя.
+Процедура Базовая(Имя)
+КонецПроцедуры
+
+// См. Базовая
+Процедура Совместимая(Имя)
+КонецПроцедуры
+
+// См. Совместимая
+Процедура Несовместимая(Имя, Код)
+КонецПроцедуры
+
+// См. ЦиклБ
+Процедура ЦиклА(Код)
+КонецПроцедуры
+
+// См. ЦиклА
+Процедура ЦиклБ(Код)
+КонецПроцедуры"#;
+        check_diagnostics_snapshot_for(
+            code,
+            DiagnosticCode::MissingParameterDescription,
+            expect![[r#"
+                MissingParameterDescription @ 12:30..12:33
+                  message: Необходимо добавить описание параметра "Код"
+                  severity: Warning"#]],
+        );
+    }
+
+    #[test]
+    fn respects_preprocessor_branches_when_inheriting_see_docs() {
+        let code = r#"#Если Сервер Тогда
+// Параметры:
+//  А - Строка - код.
+Процедура База(А)
+КонецПроцедуры
+#Иначе
+// Параметры:
+//  Б - Число - номер.
+Процедура База(Б)
+КонецПроцедуры
+
+// См. База
+Процедура КопияОк(Б)
+КонецПроцедуры
+
+// См. База
+Процедура КопияЛишний(Б, В)
+КонецПроцедуры
+#КонецЕсли"#;
+        let diags = check_ast_diagnostic_with_config(code, DiagnosticsConfig::default(), check);
+        assert_eq!(diags.len(), 1, "unexpected diagnostics: {diags:?}");
+        assert!(diags[0].message.contains("В"), "unexpected message: {}", diags[0].message);
+    }
+
+    #[test]
+    fn inherits_see_hyperlink_with_trailing_deprecation_note() {
+        let code = r#"// См. ДругойМетод. Устарела.
+Процедура Копия(А) Экспорт
+КонецПроцедуры
+
+// Параметры:
+//  А - Строка - код.
+Процедура ДругойМетод(А)
+КонецПроцедуры
+
+// Параметры:
+//  А - Строка - код.
+Процедура _База(А)
+КонецПроцедуры
+
+// См. _База. Устарела.
+Процедура КопияПодчеркивание(А) Экспорт
+КонецПроцедуры
+
+// Копирует данные.
+// См. ДругойМетод. Устарела.
+Процедура УстаревшаяКопия()
+КонецПроцедуры
+
+Процедура Вызов()
+    УстаревшаяКопия();
+    CheckStatus();
+КонецПроцедуры
+
+Function IsDeprecated()
+    Return False;
+EndFunction
+
+// See IsDeprecated: checks the item status.
+Procedure CheckStatus()
+EndProcedure"#;
+        let diags = check_ast_diagnostic_with_config(code, DiagnosticsConfig::default(), check);
+        assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
+
+        let all = crate::test_utils::check_hir_diagnostic(code);
+        let deprecated_calls =
+            all.iter().filter(|d| d.code == DiagnosticCode::DeprecatedMethodCall).count();
+        assert_eq!(deprecated_calls, 1, "expected DeprecatedMethodCall only on УстаревшаяКопия()");
+    }
+
+    #[test]
+    fn keeps_collected_partial_override_when_further_see_link_is_broken() {
+        let code = r#"// См. НетМетода
+// Параметры:
+//  А - Строка - код.
+Процедура Обертка(А)
+КонецПроцедуры
+
+// См. Обертка
+Процедура Копия(А, Б)
+КонецПроцедуры"#;
+        let diags = check_ast_diagnostic_with_config(code, DiagnosticsConfig::default(), check);
+        assert_eq!(diags.len(), 1, "unexpected diagnostics: {diags:?}");
+        assert!(diags[0].message.contains("Б"), "unexpected message: {}", diags[0].message);
     }
 }
