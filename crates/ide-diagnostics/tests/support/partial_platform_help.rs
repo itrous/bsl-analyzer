@@ -56,3 +56,36 @@ pub fn array_only_snapshot() -> PlatformHelp {
         },
     )
 }
+
+/// The snapshot of an installed 8.3.27 help in one respect: the page of
+/// `ОбработкаСтрокиXML.НайтиНедопустимыеСимволыXML` shows the call as `()`, so the method
+/// carries no parameters, while the global function of the same name does.
+#[allow(
+    dead_code,
+    reason = "The shared support module is included by suites that serve different snapshots."
+)]
+pub fn empty_xml_character_search_signature() -> PlatformHelp {
+    let mut snapshot = PlatformSnapshot::from_corpus_json(include_bytes!(
+        "../../../bsl-platform/data/platform_facts.json"
+    ))
+    .expect("bundled platform facts decode");
+    let method = snapshot
+        .methods
+        .iter_mut()
+        .find(|method| {
+            method.type_name == "XMLStringProcessingManager"
+                && method.name == "НайтиНедопустимыеСимволыXML"
+        })
+        .expect("bundled XML character search exists");
+    method.parameters.clear();
+    PlatformHelp::loaded(
+        PlatformHelpRequest::ExternalPath("empty-xml-character-search-signature".into()),
+        snapshot,
+        PlatformHelpOrigin {
+            source: PlatformHelpSourceKind::External,
+            location: None,
+            platform_version: None,
+            digest: None,
+        },
+    )
+}
