@@ -37,6 +37,8 @@ use crate::method_resolution;
 
 #[path = "infer_branch_flow.rs"]
 mod branch_flow;
+#[path = "infer_form_self.rs"]
+mod form_self_members;
 #[path = "infer_query_facts.rs"]
 mod query_facts;
 #[path = "infer_replacement.rs"]
@@ -7782,26 +7784,29 @@ impl<'db> InferenceContext<'db> {
                     }
                     Expr::Field { base, field } => {
                         let base_ty = self.infer_expr(ExprId::from_idx(*base));
+                        let resolver = self.get_resolver();
                         let obj_resolver = crate::object_resolver::DbObjectResolver::new(
                             self.db,
                             self.context_file_id,
                         );
-                        let resolver = self.get_resolver();
-                        if let Some(info) = crate::form_items::lookup_form_item_field(
-                            self.db, &resolver, base_ty, field,
-                        )
-                        .filter(|info| {
-                            !matches!(
-                                info.origin,
-                                crate::field_enum::FieldOrigin::PlatformProperty { .. }
-                            ) || !self.is_platform_member_removed(base_ty, field, true)
-                        }) {
-                            if matches!(
-                                info.origin,
-                                crate::field_enum::FieldOrigin::PlatformProperty { .. }
-                            ) {
-                                self.check_min_platform_type_member(
-                                    target_id, base_ty, field, true,
+                        let form_attribute =
+                            self.form_self_receiver_name(ExprId::from_idx(*base)).and_then(|_| {
+                                crate::form_attr::resolve_form_attribute(self.db, &resolver, field)
+                            });
+                        if let Some(ty) = form_attribute {
+                            self.expr_types.insert(target_id, ty);
+                            infer_target = false;
+                        } else if let Some(info) =
+                            self.form_member_field(ExprId::from_idx(*base), base_ty, field)
+                        {
+                            if let crate::field_enum::FieldOrigin::PlatformProperty { env } =
+                                info.origin
+                            {
+                                self.check_member_env(
+                                    target_id,
+                                    field,
+                                    env,
+                                    EnvMemberKind::Property,
                                 );
                             }
                             if info.is_readonly {
@@ -8147,19 +8152,10 @@ impl<'db> InferenceContext<'db> {
                 if let Some(ty) = form_attribute {
                     ty
                 } else if let Some(info) =
-                    crate::form_items::lookup_form_item_field(self.db, &resolver, base_ty, field)
-                        .filter(|info| {
-                            !matches!(
-                                info.origin,
-                                crate::field_enum::FieldOrigin::PlatformProperty { .. }
-                            ) || !self.is_platform_member_removed(base_ty, field, true)
-                        })
+                    self.form_member_field(ExprId::from_idx(*base), base_ty, field)
                 {
-                    if matches!(
-                        info.origin,
-                        crate::field_enum::FieldOrigin::PlatformProperty { .. }
-                    ) {
-                        self.check_min_platform_type_member(expr_id, base_ty, field, true);
+                    if let crate::field_enum::FieldOrigin::PlatformProperty { env } = info.origin {
+                        self.check_member_env(expr_id, field, env, EnvMemberKind::Property);
                     }
                     info.ty
                 } else if let Some(info) =
@@ -10694,34 +10690,6 @@ impl<'db> InferenceContext<'db> {
                         | hir_def::resolver::Resolution::Variable(_)
                 )
             )
-    }
-
-    /// The receiver is the form module's own self reference, written literally.
-    ///
-    /// The test is on the spelling, not on the inferred type: a parameter or
-    /// variable that merely holds a `ФормаКлиентскогоПриложения` came from
-    /// somewhere else, and resolving it against THIS module's methods would
-    /// invent members it does not have.
-    fn form_self_receiver_name(&mut self, base_id: ExprId) -> Option<hir_def::Name> {
-        let Expr::Path(name) = self.body.expr(base_id) else { return None };
-        let name = name.clone();
-        if !is_self_name(&name.as_str().fold_lower()) {
-            return None;
-        }
-        let resolver = self.get_resolver();
-        let body_binding_shadows = self.body_binding_applies_at(&name, base_id);
-        let body_assignment_shadows =
-            !body_binding_shadows && self.body_local_assignment_applies_at(&name, base_id);
-        if self.self_name_is_shadowed(
-            &name,
-            &resolver,
-            body_binding_shadows || body_assignment_shadows,
-        ) {
-            return None;
-        }
-        let metadata = self.db.module_metadata(resolver.module_id()?);
-        (metadata.module_type == bsl_metadata::ModuleType::FormModule && metadata.form.is_some())
-            .then_some(name)
     }
 
     /// `static_receiver` — the call names the module directly
