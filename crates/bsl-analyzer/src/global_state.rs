@@ -75,6 +75,10 @@ impl Deref for DeferredCallHierarchyIndexState {
 
 #[derive(Debug)]
 pub enum Task {
+    /// The platform help is in place, so the workspace the client named can be loaded.
+    PlatformHelpLoaded {
+        workspace_root: Option<PathBuf>,
+    },
     DiskReadCompleted {
         epoch: u64,
         task: Box<Task>,

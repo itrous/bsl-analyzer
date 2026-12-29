@@ -633,6 +633,114 @@ impl CorpusHost {
     }
 }
 
+/// Publishes a help package and holds the answer to every request until released.
+struct HeldPackageHost {
+    url: String,
+    /// Receives one message per request, before its answer.
+    asked: mpsc::Receiver<()>,
+    /// Dropped to let the answers go.
+    hold: mpsc::Sender<()>,
+}
+
+impl HeldPackageHost {
+    fn start(corpus: Vec<u8>) -> Self {
+        let manifest = json!({
+            "schema_version": 1,
+            "corpus_id": "held-fixture",
+            "platform_version": "8.3.27.1",
+            "extractor_version": "test",
+            "corpus_file": "platform_data.json",
+            "sha256": platform_help::package::sha256_hex(&corpus),
+        })
+        .to_string()
+        .into_bytes();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/manifest.json", listener.local_addr().unwrap());
+        let (asking, asked) = mpsc::channel();
+        let (hold, held) = mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request = String::new();
+                let _ = reader.read_line(&mut request);
+                let mut line = String::new();
+                while reader.read_line(&mut line).is_ok_and(|n| n > 0) && line != "\r\n" {
+                    line.clear();
+                }
+                let _ = asking.send(());
+                let _ = held.recv();
+                let body = if request.contains("manifest.json") { &manifest } else { &corpus };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(body);
+            }
+        });
+        Self { url, asked, hold }
+    }
+}
+
+/// The help cannot arrive before the test lets it, so everything answered until then was
+/// answered without it.
+fn serves_while_the_help_is_loading(capabilities: Value) {
+    let host = HeldPackageHost::start(corpus_with_add_text("Held corpus text.").into_bytes());
+    let dir = project(&format!("[platform_help]\nsource = \"external\"\nurl = \"{}\"\n", host.url));
+    let file = dir.path().join("Module.bsl");
+    let uri = lsp_types::Url::from_file_path(&file).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_bsl-analyzer-app"));
+    command
+        .args(["lsp", "--mode", "stdio"])
+        .env("BSL_PLATFORM_HELP_CACHE_DIR", dir.path().join("help-cache"))
+        .env_remove(bsl_platform::CORPUS_ENV);
+    let help_progress = |kind: &'static str| {
+        move |message: &Value| {
+            message["method"] == "$/progress"
+                && message["params"]["token"] == "bslAnalyzer/Platform help"
+                && message["params"]["value"]["kind"] == kind
+        }
+    };
+
+    // Returns with the answer to `initialize`.
+    let mut lsp = Lsp::start_command(command, dir.path(), capabilities, common::SILENCE);
+    host.asked.recv_timeout(HANG_GUARD).expect("the server asks for the help package");
+    lsp.wait_for(help_progress("begin"));
+    lsp.send(json!({
+        "jsonrpc": "2.0", "method": "textDocument/didOpen",
+        "params": {"textDocument": {"uri": uri, "languageId": "bsl", "version": 1, "text": MODULE}}
+    }));
+    let document = json!({"textDocument": {"uri": uri}});
+    for (id, method) in [(2, "textDocument/foldingRange"), (3, "textDocument/documentSymbol")] {
+        let answer = lsp.request(id, method, document.clone());
+        assert!(answer["result"].as_array().is_some_and(|items| !items.is_empty()), "{answer}");
+    }
+    let hover = json!({"textDocument": {"uri": uri}, "position": {"line": 2, "character": 12}});
+    let declined = lsp.request(4, "textDocument/hover", hover);
+    assert_eq!(declined["error"]["code"], -32801, "{declined}");
+
+    let HeldPackageHost { hold, .. } = host;
+    drop(hold);
+    lsp.wait_for(help_progress("end"));
+    lsp.wait_for(|message| {
+        message["method"] == "textDocument/publishDiagnostics"
+            && message["params"]["uri"] == uri.as_str()
+    });
+    let help = hover_add(&mut lsp, &file, 100);
+    assert!(help.contains("Held corpus text."), "the same process serves the help: {help}");
+    assert!(lsp.shutdown(10_000).success());
+}
+
+#[test]
+fn a_client_with_progress_is_served_while_the_help_is_loading() {
+    serves_while_the_help_is_loading(json!({"window": {"workDoneProgress": true}}));
+}
+
+#[test]
+fn a_client_without_progress_is_served_while_the_help_is_loading() {
+    serves_while_the_help_is_loading(json!({}));
+}
+
 #[test]
 fn unconfigured_batch_without_a_platform_serves_the_facts_and_stays_off_the_network() {
     let dir = project("");

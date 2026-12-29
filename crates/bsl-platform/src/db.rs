@@ -18,18 +18,22 @@ static PLATFORM_DATA_SINGLETON: OnceCell<PlatformDataInner> = OnceCell::new();
 
 pub const GLOBAL_CONTEXT_OWNER: &str = "Global context";
 
-/// Fixes the process snapshot to `help` unless one is already fixed.
-pub(crate) fn install(help: PlatformHelp) -> Result<InstallOutcome, RestartRequired> {
-    if let Some(active) = PLATFORM_DATA_SINGLETON.get() {
-        return compare_active(active, help.request);
-    }
-    let requested = help.request.clone();
-    match PLATFORM_DATA_SINGLETON.set(PlatformDataInner::from_help(help)) {
-        Ok(()) => Ok(InstallOutcome::Installed),
-        Err(_) => compare_active(
-            PLATFORM_DATA_SINGLETON.get().expect("a failed set means a value is present"),
-            requested,
-        ),
+/// Fixes the process snapshot to what `load` returns unless one is already fixed. The
+/// load runs inside the initialization of the snapshot, so a lookup made meanwhile
+/// waits for it.
+pub(crate) fn install_with(
+    requested: PlatformHelpRequest,
+    load: impl FnOnce() -> PlatformHelp,
+) -> Result<InstallOutcome, RestartRequired> {
+    let mut installed = false;
+    let active = PLATFORM_DATA_SINGLETON.get_or_init(|| {
+        installed = true;
+        PlatformDataInner::from_help(load())
+    });
+    if installed {
+        Ok(InstallOutcome::Installed)
+    } else {
+        compare_active(active, requested)
     }
 }
 

@@ -80,13 +80,10 @@ pub fn main_loop(connection: Connection) -> Result<()> {
             }
         }
     });
-    // Before any request can reach a platform lookup: the configured help source
-    // must serve the first answer, not a lazily fixed default.
-    let help_root =
-        workspace_root.clone().or_else(|| std::env::current_dir().ok()).unwrap_or_default();
-    platform_help::bootstrap(early_config.as_ref(), &help_root);
-    let workspace_diagnostics_scope =
-        early_config.map(|config| config.features.workspace_diagnostics).unwrap_or_default();
+    let workspace_diagnostics_scope = early_config
+        .as_ref()
+        .map(|config| config.features.workspace_diagnostics)
+        .unwrap_or_default();
 
     let server_capabilities = server_capabilities(position_encoding, workspace_diagnostics_scope);
 
@@ -143,23 +140,7 @@ pub fn main_loop(connection: Connection) -> Result<()> {
         tracing::info!(?locale, "client supplied LSP locale");
     }
 
-    if let Some(ref root) = workspace_root {
-        if let Err(e) = state.set_workspace_root(root.clone()) {
-            state.show_error_message(format!(
-                "bsl-analyzer: invalid project, analysis unavailable: {e}"
-            ));
-            // Keep the readiness gate closed: this workspace was rejected, so no
-            // loader completion can establish a valid analysis substrate.
-            state.update_diagnostics_config();
-        }
-    } else {
-        tracing::warn!("No workspace root provided by client");
-        state.update_diagnostics_config();
-        // Without a workspace root no VFS loader runs, so no `Finished` event
-        // will ever flip this flag — mark the (empty) workspace as loaded or
-        // diagnostics would stay deferred forever.
-        state.vfs_done = true;
-    }
+    crate::help_bootstrap::load_beside_the_event_loop(&state, early_config, workspace_root);
 
     let loop_result = run_event_loop(&mut state, &connection.receiver);
     cancel_latency_requests_on_shutdown(&mut state);
@@ -1286,6 +1267,19 @@ fn finish_metadata_rename_scan(state: &mut GlobalState) -> Result<()> {
     Ok(())
 }
 
+/// Documents opened during the load had their dependency preload and diagnostics
+/// deferred, and their semantic tokens declined; replay all three now that
+/// `vfs_done` is set.
+pub(crate) fn replay_documents_opened_during_the_load(state: &mut GlobalState) {
+    for uri in state.mem_docs.uris() {
+        if let Ok(file_id) = state.vfs_file_for_url(&uri) {
+            crate::handlers::notification::preload_dependencies(state, file_id);
+        }
+        crate::handlers::notification::schedule_diagnostics(state, &uri);
+    }
+    state.request_semantic_tokens_refresh();
+}
+
 fn finalize_vfs_load(state: &mut GlobalState) -> Result<()> {
     let finalize_start = std::time::Instant::now();
     tracing::info!("VFS loading complete");
@@ -1369,17 +1363,7 @@ fn finalize_vfs_load(state: &mut GlobalState) -> Result<()> {
     // opened right after the load does not build the fold on its own worker.
     state.prime_foreign_handler_bindings();
 
-    // Documents opened during the load had their dependency
-    // preload and diagnostics deferred; replay both now that
-    // the source root and metadata substrate are complete.
-    for uri in state.mem_docs.uris() {
-        if let Ok(file_id) = state.vfs_file_for_url(&uri) {
-            crate::handlers::notification::preload_dependencies(state, file_id);
-        }
-        crate::handlers::notification::schedule_diagnostics(state, &uri);
-    }
-
-    state.request_semantic_tokens_refresh();
+    replay_documents_opened_during_the_load(state);
     // Diagnostics for closed files only become available now; nudge a pull-capable
     // client to re-pull the open document (workspace pull stays unadvertised so a
     // long-poll client does not stall the open file behind a whole-workspace sweep).
@@ -1884,6 +1868,9 @@ pub(crate) fn handle_task(state: &mut GlobalState, task: crate::global_state::Ta
     use crate::global_state::Task;
 
     match task {
+        Task::PlatformHelpLoaded { workspace_root } => {
+            crate::help_bootstrap::open_workspace(state, workspace_root);
+        }
         Task::DiskReadCompleted { epoch, task, cancelled } => {
             let read = state.try_disk_read().ok();
             let current_view = matches!(&*task, Task::SharedWorkspaceSeedReady { .. })

@@ -50,9 +50,10 @@ pub use global_catalog::{
     PlatformVersionParseError,
 };
 pub use help::{
-    active_platform_help_request, install_platform_help, is_url_like, redact_url, InstallOutcome,
-    PlatformHelp, PlatformHelpOrigin, PlatformHelpRequest, PlatformHelpSourceKind,
-    PlatformHelpStatus, RestartRequired, BUNDLED_PLATFORM_VERSION, CORPUS_ENV,
+    active_platform_help_request, install_platform_help, install_platform_help_with, is_url_like,
+    redact_url, InstallOutcome, PlatformHelp, PlatformHelpOrigin, PlatformHelpRequest,
+    PlatformHelpSourceKind, PlatformHelpStatus, RestartRequired, BUNDLED_PLATFORM_VERSION,
+    CORPUS_ENV,
 };
 pub use parameter_series::ParameterSeries;
 pub use platform_variants::{is_abstract_platform_family, is_platform_type_variant_of};
