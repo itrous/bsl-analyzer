@@ -1,0 +1,240 @@
+use crate::test_utils::check_config_files;
+use crate::DiagnosticCode;
+
+const MODULE: &str = "Documents/Движение/Ext/ObjectModule.bsl";
+const ACTION_PERIOD: &str = "<ActionPeriod>true</ActionPeriod>";
+const CALCULATE: &str =
+    "Для Каждого Запись Из Движения.Начисления Цикл Запись.Результат = 1; КонецЦикла;\n";
+const FULL: &str = "Движения.Начисления.Записать();\n";
+
+/// The source lines the rule reports in the object module, for a register with `properties`
+/// that the document writes as a register of `kind`.
+fn reported(code: &str, kind: &str, properties: &str) -> Vec<String> {
+    let header = format!(
+        "<MetaDataObject><Configuration><Properties><Name>Тест</Name></Properties>\
+         <ChildObjects><Document>Движение</Document><{kind}>Начисления</{kind}></ChildObjects>\
+         </Configuration></MetaDataObject>"
+    );
+    let document = format!(
+        r#"<MetaDataObject xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><Document uuid="10000000-0000-0000-0000-000000000001"><Properties><Name>Движение</Name><RegisterRecords><xr:Item xsi:type="xr:MDObjectRef">{kind}.Начисления</xr:Item></RegisterRecords></Properties><ChildObjects/></Document></MetaDataObject>"#
+    );
+    let field = |tag: &str, name: &str, id: u8| {
+        format!(
+            r#"<{tag} uuid="10000000-0000-0000-0000-0000000000{id}"><Properties><Name>{name}</Name><Type/></Properties></{tag}>"#
+        )
+    };
+    let register = format!(
+        r#"<MetaDataObject><{kind} uuid="10000000-0000-0000-0000-000000000002"><Properties><Name>Начисления</Name>{properties}</Properties><ChildObjects>{}{}{}</ChildObjects></{kind}></MetaDataObject>"#,
+        field("Resource", "Результат", 11),
+        field("Attribute", "График", 12),
+        field("Dimension", "Сотрудник", 13),
+    );
+    let mut found: Vec<_> = check_config_files(
+        &[
+            ("Configuration.xml", &header),
+            ("Documents/Движение.xml", &document),
+            (&format!("{kind}s/Начисления.xml"), &register),
+            (MODULE, code),
+        ],
+        MODULE,
+    )
+    .into_iter()
+    .filter(|d| d.code == DiagnosticCode::CalculationRegisterRepeatedFullWrite)
+    .inspect(|d| assert!(d.message.contains("«Начисления»"), "{}", d.message))
+    .map(|d| d.range)
+    .collect();
+    found.sort_by_key(|range| range.start());
+    found
+        .into_iter()
+        .map(|range| {
+            let start = usize::from(range.start());
+            let line = code[..start].matches('\n').count() + 1;
+            format!("{line}: {}", &code[start..usize::from(range.end())])
+        })
+        .collect()
+}
+
+fn check(code: &str) -> Vec<String> {
+    reported(code, "CalculationRegister", ACTION_PERIOD)
+}
+
+fn posting(body: &str) -> String {
+    format!("Процедура ОбработкаПроведения(Отказ, Режим)\n{body}\nКонецПроцедуры\n")
+}
+
+#[track_caller]
+fn fires(code: &str) {
+    assert_eq!(check(code).len(), 1, "{code}");
+}
+
+#[track_caller]
+fn silent(code: &str) {
+    assert_eq!(check(code), Vec::<String>::new(), "{code}");
+}
+
+#[test]
+fn reports_the_write_after_the_calculation_in_another_method() {
+    let code = "Процедура ОбработкаПроведения(Отказ, РежимПроведения)
+	Запись = Движения.Начисления.Добавить();
+	Запись.ПериодРегистрации = НачалоМесяца(Дата);
+	Запись.ПериодДействияНачало = НачалоМесяца(Дата);
+	Запись.ПериодДействияКонец = КонецМесяца(Дата);
+	Движения.Начисления.Записать();
+	Рассчитать();
+	Движения.Начисления.Записать();
+КонецПроцедуры
+
+Процедура Рассчитать()
+	Запрос = Новый Запрос;
+	Запрос.УстановитьПараметр(\"Регистратор\", Ссылка);
+	Выборка = Запрос.Выполнить().Выбрать();
+	Для Каждого Запись Из Движения.Начисления Цикл
+		Если Выборка.НайтиСледующий(Новый Структура(\"НомерСтроки\", Запись.НомерСтроки)) Тогда
+			Запись.Результат = Выборка.Часы * 100;
+		КонецЕсли;
+		Выборка.Сбросить();
+	КонецЦикла;
+КонецПроцедуры
+";
+    assert_eq!(check(code), ["8: Движения.Начисления.Записать()"]);
+}
+
+#[test]
+fn follows_the_set_through_methods_names_and_both_languages() {
+    let in_callee = format!(
+        "{}Процедура Рассчитать(Набор)\nДля Каждого Строка Из Набор Цикл Строка.Результат = 1; \
+         КонецЦикла;\nНабор.Записать();\nКонецПроцедуры\n",
+        posting(&format!("{FULL}Рассчитать(Движения.Начисления);"))
+    );
+    let through_result = format!(
+        "{}Функция Набор()\nВозврат ЭтотОбъект.Движения.Начисления;\nКонецФункции\n",
+        posting(&format!("Н = Набор();\nН.Записать();\n{CALCULATE}Н.Записать();"))
+    );
+    let through_parameter = format!(
+        "{}Процедура Взять(Набор)\nНабор = Движения.Начисления;\nКонецПроцедуры\n",
+        posting(&format!("Взять(Н);\n{FULL}{CALCULATE}Н.Записать();"))
+    );
+    let english = "Procedure Posting(Cancel, Mode)
+RegisterRecords.Начисления.Write();
+For Each Item In ThisObject.RegisterRecords.Начисления Do Item.Результат = 1; EndDo;
+RegisterRecords.Начисления.Write();
+EndProcedure
+";
+    for code in [
+        posting(&format!("{FULL}{CALCULATE}{FULL}")),
+        posting(&format!("Н = Движения.Начисления;\nН.Записать();\n{CALCULATE}Н.Записать();")),
+        posting(&format!("{FULL}Движения[\"Начисления\"][0].Результат = 1;\n{FULL}")),
+        posting(&format!("{FULL}Движения.Начисления.ЗагрузитьКолонку(М, \"Результат\");\n{FULL}")),
+        posting(&format!("{FULL}Если Отказ Тогда Возврат; КонецЕсли;\n{CALCULATE}{FULL}")),
+        posting(&format!(
+            "{FULL}Попытка\n{CALCULATE}Исключение\nВызватьИсключение;\nКонецПопытки;\n{FULL}"
+        )),
+        in_callee,
+        through_result,
+        through_parameter,
+        english.to_string(),
+    ] {
+        fires(&code);
+    }
+}
+
+#[test]
+fn an_attribute_neither_starts_nor_hides_the_finding() {
+    let attribute = "Движения.Начисления[0].График = 1;\n";
+    silent(&posting(&format!("{FULL}{attribute}{FULL}")));
+    fires(&posting(&format!("{FULL}{CALCULATE}{attribute}{FULL}")));
+}
+
+#[test]
+fn the_kind_of_each_write_is_read_from_its_arguments() {
+    for (second, reported) in [
+        ("", true),
+        ("Истина", true),
+        (", Ложь", true),
+        (", , Истина", true),
+        (", Истина", false),
+        (", , Ложь", false),
+        ("Ложь", false),
+        (", Режим", false),
+        (", , Режим", false),
+    ] {
+        let code = posting(&format!("{FULL}{CALCULATE}Движения.Начисления.Записать({second});"));
+        assert_eq!(check(&code).len(), usize::from(reported), "{second}");
+    }
+    let main_table = "Движения.Начисления.Записать(, Истина);\n";
+    // The first write did not fill the table of the actual period.
+    silent(&posting(&format!("{main_table}{CALCULATE}{FULL}")));
+    // The calculated resources are written already.
+    silent(&posting(&format!("{FULL}{CALCULATE}{main_table}{FULL}")));
+}
+
+#[test]
+fn stays_silent_when_the_period_may_have_to_be_recalculated() {
+    for between in [
+        "Движения.Начисления.Добавить();",
+        "Движения.Начисления.Очистить();",
+        "Движения.Начисления.Прочитать();",
+        "Движения.Начисления[0].ПериодДействияКонец = Дата;",
+        "Движения.Начисления[0].ВидРасчета = Вид;",
+        "Движения.Начисления[0].Сотрудник = Сотрудник;",
+        "Движения.Начисления[0][ИмяПоля] = 1;",
+        "ЗаполнитьЗначенияСвойств(Движения.Начисления[0], Источник);",
+        "ОбщийМодуль.Дополнить(Движения.Начисления);",
+        "ОбщийМодуль.Дополнить(Движения);",
+        "ОбщийМодуль.Дополнить(ЭтотОбъект);",
+        "Движения.Начисления.Отбор.Регистратор.Установить(Ссылка);",
+        "Выполнить(Код);",
+        "Движения.Записать();",
+        "Для Каждого Набор Из Движения Цикл Набор.Очистить(); КонецЦикла;",
+    ] {
+        silent(&posting(&format!("{FULL}{CALCULATE}{between}\n{FULL}")));
+    }
+}
+
+#[test]
+fn stays_silent_when_the_first_write_or_the_set_is_not_certain() {
+    for body in [
+        FULL.to_string(),
+        format!("{FULL}{FULL}"),
+        format!("{CALCULATE}{FULL}"),
+        format!("Если Отказ Тогда\n{FULL}КонецЕсли;\n{CALCULATE}{FULL}"),
+        format!("Попытка\n{FULL}Исключение\nКонецПопытки;\n{CALCULATE}{FULL}"),
+        format!("Пока Отказ Цикл\n{FULL}КонецЦикла;\n{CALCULATE}{FULL}"),
+        format!("С = Новый Структура(\"Н\", Движения.Начисления);\n{FULL}{CALCULATE}{FULL}"),
+        format!("{FULL}{CALCULATE}Перейти ~М;\n~М:\n{FULL}"),
+        format!("{FULL}{CALCULATE}Движения.Прочее.Записать();"),
+    ] {
+        silent(&posting(&body));
+    }
+    let shadowed = format!("Процедура Провести(Движения)\n{FULL}{CALCULATE}{FULL}КонецПроцедуры\n");
+    silent(&shadowed);
+}
+
+#[test]
+fn a_shared_write_is_reported_only_when_every_caller_repeats_the_period() {
+    let write = format!("Процедура Записать1()\n{FULL}КонецПроцедуры\n");
+    let twice = posting(&format!("Записать1();\n{CALCULATE}Записать1();"));
+    silent(&format!("{twice}{write}"));
+    let once = posting(&format!("{FULL}{CALCULATE}Записать1();"));
+    fires(&format!("{once}{write}"));
+    // An exported method is also called from outside, where no write precedes it.
+    let exported = write.replace("()\n", "() Экспорт\n");
+    silent(&format!("{once}{exported}"));
+}
+
+#[test]
+fn recursion_ends_and_hides_nothing_certain() {
+    let recursive =
+        "Процедура Обойти()\nДвижения.Начисления.Количество();\nОбойти();\nКонецПроцедуры\n";
+    silent(&format!("{}{recursive}", posting(&format!("{FULL}{CALCULATE}Обойти();\n{FULL}"))));
+    fires(&format!("{}{recursive}", posting(&format!("Обойти();\n{FULL}{CALCULATE}{FULL}"))));
+}
+
+#[test]
+fn stays_silent_without_an_action_period_and_for_another_kind_of_register() {
+    let code = posting(&format!("{FULL}{CALCULATE}{FULL}"));
+    for properties in ["", "<ActionPeriod>false</ActionPeriod>"] {
+        assert!(reported(&code, "CalculationRegister", properties).is_empty(), "{properties}");
+    }
+    assert!(reported(&code, "AccumulationRegister", ACTION_PERIOD).is_empty());
+}

@@ -98,6 +98,7 @@ pub enum DiagnosticCode {
     MissingTemporaryFileDeletion,
     MisplacedLoopControl,
     ObjectModifiedInOnWrite,
+    CalculationRegisterRepeatedFullWrite,
     PostingWhileDataExchangeLoading,
     StructureKeyIsNotIdentifier,
     TypeNameComparedAsText,

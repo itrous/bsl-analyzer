@@ -132,6 +132,7 @@ pub fn standards(code: DiagnosticCode) -> &'static [u16] {
         DiagnosticCode::MissingTemporaryFileDeletion => &[542],
         DiagnosticCode::MisplacedLoopControl => &[],
         DiagnosticCode::ObjectModifiedInOnWrite => &[465, 464],
+        DiagnosticCode::CalculationRegisterRepeatedFullWrite => &[],
         DiagnosticCode::PostingWhileDataExchangeLoading => &[],
         DiagnosticCode::StructureKeyIsNotIdentifier => &[],
         DiagnosticCode::TypeNameComparedAsText => &[],

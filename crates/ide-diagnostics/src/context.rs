@@ -282,6 +282,14 @@ impl<'a> AnalysisContext<'a> {
         self.provider.kernel_type_is_metadata_reference(id)
     }
 
+    pub fn resolve_register(
+        &self,
+        mdo_type: bsl_metadata::MdoType,
+        name: &str,
+    ) -> Option<Arc<bsl_metadata::Register>> {
+        self.provider.resolve_register(self.file_id, mdo_type, name)
+    }
+
     /// The project's minimum platform release, parsed; `None` when unset or not a
     /// version.
     pub fn min_platform_version(&self) -> Option<hir::PlatformVersion> {

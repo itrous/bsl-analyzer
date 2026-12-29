@@ -118,6 +118,12 @@ pub(crate) fn parse_register_xml_with_options(
         } else {
             (None, None)
         };
+        let action_period = (mdo_type == MdoType::CalculationRegister)
+            .then(|| match edt_find_child(root, "actionPeriod") {
+                Some(_) => edt_optional_bool(root, "actionPeriod"),
+                None => prop_active("actionPeriod").then_some(false),
+            })
+            .flatten();
 
         let mut dimensions = Vec::new();
         let mut resources = Vec::new();
@@ -253,6 +259,7 @@ pub(crate) fn parse_register_xml_with_options(
             .period_adjustment_length(period_adjustment_length)
             .schedule(schedule)
             .schedule_value(schedule_value)
+            .action_period(action_period)
             .build();
         if include_read_properties {
             register.set_read_properties(super::read_properties::parse_edt_read_properties(root));
@@ -308,6 +315,9 @@ pub(crate) fn parse_register_xml_with_options(
     } else {
         (None, None)
     };
+    let action_period = (mdo_type == MdoType::CalculationRegister)
+        .then(|| optional_bool(props, "ActionPeriod"))
+        .flatten();
 
     let mut attributes = Vec::new();
     match mdo_type {
@@ -375,6 +385,7 @@ pub(crate) fn parse_register_xml_with_options(
         .period_adjustment_length(period_adjustment_length)
         .schedule(schedule)
         .schedule_value(schedule_value)
+        .action_period(action_period)
         .build();
     if include_read_properties {
         register.set_read_properties(super::read_properties::parse_read_properties(mdo));
@@ -812,6 +823,7 @@ mod tests {
 
         let calc_edt = r#"<mdclass:CalculationRegister xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000027">
             <name>Начисления</name>
+            <actionPeriod>true</actionPeriod>
             <schedule>InformationRegister.ГрафикиРаботы</schedule>
             <scheduleValue>InformationRegister.ГрафикиРаботы.Resource.Часы</scheduleValue>
             <dimensions uuid="00000000-0000-0000-0000-000000000028"><name>Сотрудник</name><type><types>CatalogRef.Сотрудники</types></type></dimensions>
@@ -823,12 +835,18 @@ mod tests {
         assert_eq!(calc.resources().len(), 1);
         assert_eq!(calc.schedule(), Some("ГрафикиРаботы"));
         assert_eq!(calc.schedule_value(), Some("Часы"));
+        assert_eq!(calc.action_period(), Some(true));
+        let without =
+            parse_calculation_register_xml(&calc_edt.replace("actionPeriod>", "comment>")).unwrap();
+        assert_eq!(without.action_period(), Some(false));
+        assert_eq!(accum.action_period(), None);
 
         let calc_designer = r#"<?xml version="1.0" encoding="UTF-8"?>
         <MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses">
             <CalculationRegister uuid="00000000-0000-0000-0000-00000000002a">
                 <Properties>
                     <Name>Начисления</Name>
+                    <ActionPeriod>true</ActionPeriod>
                     <Schedule>InformationRegister.ГрафикиРаботы</Schedule>
                     <ScheduleValue>InformationRegister.ГрафикиРаботы.Resource.Часы</ScheduleValue>
                 </Properties>
@@ -838,5 +856,6 @@ mod tests {
         let calc_d = parse_calculation_register_xml(calc_designer).unwrap();
         assert_eq!(calc_d.schedule(), Some("ГрафикиРаботы"));
         assert_eq!(calc_d.schedule_value(), Some("Часы"));
+        assert_eq!(calc_d.action_period(), Some(true));
     }
 }

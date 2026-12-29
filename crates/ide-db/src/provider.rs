@@ -133,6 +133,16 @@ pub trait AnalysisProvider {
         merged.map(Arc::new)
     }
 
+    /// The register counterpart of [`Self::resolve_metadata_object`].
+    fn resolve_register(
+        &self,
+        _file_id: FileId,
+        _mdo_type: bsl_metadata::MdoType,
+        _name: &str,
+    ) -> Option<Arc<bsl_metadata::Register>> {
+        None
+    }
+
     /// The declared metadata object/register name for `(mdo_type, name)` (matched
     /// case-insensitively in BSL, preserving the declaration's exact casing for path lookups).
     fn resolve_metadata_object_declared_name(
