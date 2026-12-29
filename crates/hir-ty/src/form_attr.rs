@@ -134,6 +134,14 @@ pub(crate) fn lower_form_attribute_for_form(
     }
 }
 
+/// Whether the form this module belongs to declares the attribute `name`.
+pub(crate) fn is_form_attribute(db: &dyn HirDatabase, resolver: &Resolver, name: &Name) -> bool {
+    let Some(module_id) = resolver.module_id() else { return false };
+    let metadata = db.module_metadata(module_id);
+    metadata.module_type == bsl_metadata::ModuleType::FormModule
+        && metadata.form.as_ref().is_some_and(|form| form.find_attribute(name.as_str()).is_some())
+}
+
 pub(crate) fn resolve_form_attribute(
     db: &dyn HirDatabase,
     resolver: &Resolver,
