@@ -8,7 +8,7 @@ use axum::{
     body::Body,
     extract::{Request, State},
     http::{
-        header::{CONNECTION, CONTENT_LENGTH, HOST},
+        header::{CONNECTION, CONTENT_LENGTH, HOST, ORIGIN},
         uri::Authority,
         HeaderValue, StatusCode,
     },
@@ -95,9 +95,33 @@ fn parse_allowed_authority(value: &str) -> Option<(String, Option<u16>)> {
 /// the MCP route, so `/health` needs its own to sit behind the same anti-DNS-rebinding
 /// gate rather than beside it.
 fn host_is_allowed(host_header: &str, allowed_hosts: &[String]) -> bool {
-    let Some((host, port)) = parse_request_authority(host_header) else {
+    parse_request_authority(host_header)
+        .is_some_and(|(host, port)| authority_is_allowed(&host, port, allowed_hosts))
+}
+
+/// Whether the page behind an `Origin` header is served from an allowed authority. The
+/// scheme takes no part beyond the port it implies, which a browser leaves out. `null`, the
+/// origin of a sandboxed page or a local file, names no authority and is refused, and so is a
+/// value no browser sends: with user information or a path.
+fn origin_is_allowed(origin: &str, allowed_hosts: &[String]) -> bool {
+    let Some((scheme, authority)) = origin.trim().split_once("://") else {
         return false;
     };
+    if authority.contains('@') {
+        return false;
+    }
+    let Some((host, port)) = parse_request_authority(authority) else {
+        return false;
+    };
+    let port = port.or(match scheme.to_ascii_lowercase().as_str() {
+        "http" => Some(80),
+        "https" => Some(443),
+        _ => None,
+    });
+    authority_is_allowed(&host, port, allowed_hosts)
+}
+
+fn authority_is_allowed(host: &str, port: Option<u16>, allowed_hosts: &[String]) -> bool {
     allowed_hosts.iter().filter_map(|allowed| parse_allowed_authority(allowed)).any(
         |(allowed_host, allowed_port)| {
             allowed_host == host && allowed_port.is_none_or(|expected| port == Some(expected))
@@ -136,12 +160,15 @@ fn refuse(status: StatusCode) -> Response {
     response
 }
 
-/// Refuse a disallowed `Host` before anything reads the request body.
+/// Refuse a disallowed `Host` or `Origin` before anything reads the request body.
 ///
 /// rmcp applies this check inside its own service, which reaches only `/mcp` and only
 /// once the body has been collected. Gating the whole router here puts the readiness
 /// endpoint behind the same anti-DNS-rebinding rule, and stops a refused client from
 /// holding a connection open by never finishing the body it announced.
+///
+/// Only browsers send `Origin`, so a request without one passes. A present one must name an
+/// allowed authority too: it still tells a foreign page apart when a proxy rewrites `Host`.
 async fn host_gate(
     State(allowed_hosts): State<Arc<[String]>>,
     request: Request,
@@ -164,6 +191,17 @@ async fn host_gate(
             host,
             allowed = %allowed_hosts.join(", "),
             "rejected request with disallowed Host header"
+        );
+        return refuse(StatusCode::FORBIDDEN);
+    }
+    let foreign_origin = request.headers().get_all(ORIGIN).iter().find(|value| {
+        !value.to_str().is_ok_and(|origin| origin_is_allowed(origin, &allowed_hosts))
+    });
+    if let Some(origin) = foreign_origin {
+        tracing::warn!(
+            ?origin,
+            allowed = %allowed_hosts.join(", "),
+            "rejected request with disallowed Origin header"
         );
         return refuse(StatusCode::FORBIDDEN);
     }
@@ -317,7 +355,8 @@ mod tests {
     use std::net::{IpAddr, SocketAddr};
 
     use super::{
-        effective_allowed_hosts, host_is_allowed, wildcard_allowed_hosts, CancellationToken,
+        effective_allowed_hosts, host_is_allowed, origin_is_allowed, wildcard_allowed_hosts,
+        CancellationToken,
     };
 
     #[tokio::test]
@@ -412,6 +451,44 @@ mod tests {
 
         assert!(host_is_allowed("mcp.example.test:8021", &allowed));
         assert!(!host_is_allowed("mcp.example.test:9021", &allowed));
+    }
+
+    #[test]
+    fn an_origin_passes_only_from_an_allowed_authority() {
+        let local = effective_allowed_hosts(address("127.0.0.1", 8021), Vec::new());
+        for origin in [
+            "http://localhost",
+            "http://localhost:6274",
+            "https://127.0.0.1:8021",
+            "http://[::1]:8021",
+            "HTTP://LOCALHOST",
+        ] {
+            assert!(origin_is_allowed(origin, &local), "{origin}");
+        }
+        for origin in [
+            "",
+            "null",
+            "localhost",
+            "http://",
+            "http://evil.example",
+            "http://localhost.evil.example",
+            "http://evil.example@localhost",
+            "http://localhost/path",
+            "http://[[localhost]]",
+        ] {
+            assert!(!origin_is_allowed(origin, &local), "{origin}");
+        }
+    }
+
+    #[test]
+    fn an_origin_without_a_port_stands_for_the_port_of_its_scheme() {
+        let allowed =
+            |entry: &str| effective_allowed_hosts(address("0.0.0.0", 8021), vec![entry.to_owned()]);
+
+        assert!(origin_is_allowed("https://mcp.example.test", &allowed("mcp.example.test:443")));
+        assert!(origin_is_allowed("http://mcp.example.test", &allowed("mcp.example.test:80")));
+        assert!(!origin_is_allowed("http://mcp.example.test", &allowed("mcp.example.test:443")));
+        assert!(!origin_is_allowed("https://mcp.example.test", &allowed("mcp.example.test:8021")));
     }
 
     #[test]
