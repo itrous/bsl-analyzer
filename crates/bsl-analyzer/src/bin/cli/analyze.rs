@@ -24,7 +24,8 @@ pub enum OutputFormat {
     #[default]
     Console,
     /// One JSON event per line. Finding coordinates are 0-based (lines and columns, columns
-    /// in characters, range end exclusive); see docs/CI_REPORTERS.md.
+    /// in characters, range end exclusive); see docs/CI_REPORTERS.md. Also accepted as `json`.
+    #[value(alias = "json")]
     Jsonl,
 }
 

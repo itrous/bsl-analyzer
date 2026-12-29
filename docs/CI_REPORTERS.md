@@ -51,6 +51,9 @@ bsl-analyzer analyze -s . --configuration-root src/cf --no-extensions \
 | инструменты MCP, `location.range` | 0-based | 0-based, в кодовых единицах UTF-16 | не включается |
 | инструменты MCP, устаревший `range` у `diagnostics` и находки `query` | 0-based | 0-based, в символах | не включается |
 
+`--format json` — синоним `--format jsonl`: тот же поток, по одному JSON-событию в строке, а не
+один документ. Это не репортер `json` из таблицы репортеров.
+
 Полный диапазон находки (строки и колонки начала и конца) отдают `--format jsonl` и
 `sarif`; `junit` и `codequality` дают только строку начала (`junit` — ещё колонку начала
 в имени теста); репортеры `json` и `console` позиций не содержат вовсе.

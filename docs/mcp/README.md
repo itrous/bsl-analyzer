@@ -686,7 +686,8 @@ JSON-экранирование, модель, dimensions и provider routing. �
 
 ## Совместимость indexing
 
-Текущий machine contract — `3.15`: `symbol_info`, `graph(action="resolve")` и `references`
+Текущий machine contract — `3.16`: `analyze --format` принимает `json` как синоним `jsonl`;
+в `3.15` `symbol_info`, `graph(action="resolve")` и `references`
 при занятых дескрипторах готового графа ждут свободный до двух секунд и при исчерпании
 возвращают `graph_busy` / `providers[].state = "busy"` / `usages_unavailable: "graph busy"`
 вместо `index_building`;

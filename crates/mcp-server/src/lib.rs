@@ -6090,7 +6090,7 @@ mod graph_supersession_contract {
         let server = McpServer::new(McpProfile::Workspace, state);
         let token = tokio_util::sync::CancellationToken::new;
 
-        assert_eq!(crate::contract::document()["contract_version"], "3.15");
+        assert_eq!(crate::contract::document()["contract_version"], "3.16");
         let held = crate::graph::test_support::hold_every_handle(&graph);
 
         // Requests that do not consult the graph must not wait for a handle.
