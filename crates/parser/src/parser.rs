@@ -636,21 +636,12 @@ impl<'a> Parser<'a> {
             .is_some_and(|n| n > 0 && self.nth(n).is_some_and(continues))
     }
 
-    /// Whether closing/deleted inline directives here lead directly to the end
-    /// of the statement (`;`, EOF, or an enclosing boundary). An unclosed
-    /// `#Удаление` returns `false` so the caller still reports its error.
-    pub(crate) fn at_end_of_statement_across_closing_directives(&mut self) -> bool {
-        let Some(n) = self.skip_closing_inline_directives(false) else {
-            return false;
-        };
-        if n == 0 {
-            return false;
-        }
-        let saved = self.pos;
-        self.pos += n;
-        let at_end = self.at(T![Semicolon]) || self.at_end() || self.at_enclosing_boundary();
-        self.pos = saved;
-        at_end
+    /// Whether a complete (closed) run of closing/deleted inline directives
+    /// stands here (`#КонецВставки` while an inline insert is open, torn `#Если`
+    /// branch ends, closed `#Удаление..#КонецУдаления`). Returns `false` when
+    /// none stand here or when an unclosed `#Удаление` reaches EOF.
+    pub(crate) fn at_closed_closing_inline_directives(&self) -> bool {
+        self.skip_closing_inline_directives(false).is_some_and(|n| n > 0)
     }
 
     /// Consumes, as text not compiled in the variant read, every token before

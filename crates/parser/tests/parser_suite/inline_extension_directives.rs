@@ -347,3 +347,15 @@ fn unclosed_delete_after_bare_raise_still_reports_error() {
     let source = "ВызватьИсключение\n#Удаление\n\"Ошибка\";\nСообщить(\"следующий\");";
     assert!(parser::parse(source).has_errors());
 }
+
+#[test]
+fn raise_call_args_after_closing_or_deleted_directives_parse_cleanly() {
+    for source in [
+        "Процедура П()\nВызватьИсключение #Удаление Старое #КонецУдаления (а, б);\nКонецПроцедуры",
+        "Процедура П(А, Б)\nЕсли А Тогда\nХ = 1;\n#Вставка\n#Если Сервер Тогда\nИначе\n\
+         ВызватьИсключение\n#Иначе\nИначеЕсли Б Тогда\nВызватьИсключение\n#КонецЕсли\n\
+         (\"Ошибка\", КатегорияОшибки.ОшибкаСети);\n#КонецВставки\nКонецЕсли;\nКонецПроцедуры",
+    ] {
+        assert_clean_lossless(source);
+    }
+}

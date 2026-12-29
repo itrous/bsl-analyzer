@@ -151,26 +151,29 @@ pub(super) fn expect_stmt_list_terminator(p: &mut Parser, terminator: Sig, close
 fn return_stmt(p: &mut Parser) {
     let m = p.start();
     p.bump();
+    p.set_unterminated_expr(false);
+    if p.at_closed_closing_inline_directives() {
+        while (p.at(T![PreEndInsert]) && p.inline_insert_open())
+            || p.at_torn_if_end()
+            || p.at(T![PreDelete])
+        {
+            p.check_iteration_limit();
+            if p.at(T![PreEndInsert]) && p.inline_insert_open() {
+                p.bump_inline_insert_marker();
+            } else if p.at_torn_if_end() {
+                super::torn_preprocessor_if_end(p);
+            } else {
+                super::preprocessor_delete(p);
+            }
+        }
+    }
 
     // `Возврат` may carry a value or not, and what says it does not is the
     // end of the statement or the end of something enclosing it. The blocks
     // that are open have already stated their closers, so asking them beats
     // keeping a list here — a list has no way to know that `КонецЦикла` with
     // no loop open closes nothing.
-    if at_end_of_statement(p) {
-    } else if p.at_end_of_statement_across_closing_directives() {
-        loop {
-            if p.at(T![PreEndInsert]) && p.inline_insert_open() {
-                p.bump_inline_insert_marker();
-            } else if p.at_torn_if_end() {
-                super::torn_preprocessor_if_end(p);
-            } else if p.at(T![PreDelete]) {
-                super::preprocessor_delete(p);
-            } else {
-                break;
-            }
-        }
-    } else {
+    if !at_end_of_statement(p) {
         expressions::expression(p);
     }
 
@@ -396,23 +399,26 @@ fn try_stmt(p: &mut Parser) {
 fn raise_stmt(p: &mut Parser) {
     let m = p.start();
     p.bump();
-
-    if at_end_of_statement(p) {
-    } else if p.at_end_of_statement_across_closing_directives() {
-        loop {
+    p.set_unterminated_expr(false);
+    if p.at_closed_closing_inline_directives() {
+        while (p.at(T![PreEndInsert]) && p.inline_insert_open())
+            || p.at_torn_if_end()
+            || p.at(T![PreDelete])
+        {
+            p.check_iteration_limit();
             if p.at(T![PreEndInsert]) && p.inline_insert_open() {
                 p.bump_inline_insert_marker();
             } else if p.at_torn_if_end() {
                 super::torn_preprocessor_if_end(p);
-            } else if p.at(T![PreDelete]) {
-                super::preprocessor_delete(p);
             } else {
-                break;
+                super::preprocessor_delete(p);
             }
         }
-    } else if p.at(T![LParen]) && !paren_continues_as_expression(p) {
+    }
+
+    if p.at(T![LParen]) && !paren_continues_as_expression(p) {
         parse_raise_call_args(p);
-    } else {
+    } else if !at_end_of_statement(p) {
         expressions::expression(p);
     }
 
