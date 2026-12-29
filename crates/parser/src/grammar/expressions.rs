@@ -346,8 +346,22 @@ fn string_literal(p: &mut Parser) -> CompletedMarker {
         if at_adjacent_string_literal(p) {
             continue;
         }
-        if at_inline_directives_before(p, |kind| matches!(kind, T![String] | T![StringStart])) {
-            inline_directives(p);
+        if p.at_closing_inline_directives_before(|kind| {
+            matches!(kind, T![String] | T![StringStart])
+        }) {
+            while (p.at(T![PreEndInsert]) && p.inline_insert_open())
+                || p.at_torn_if_end()
+                || p.at(T![PreDelete])
+            {
+                p.check_iteration_limit();
+                if p.at_torn_if_end() {
+                    super::torn_preprocessor_if_end(p);
+                } else if p.at(T![PreDelete]) {
+                    inline_delete(p);
+                } else {
+                    p.bump_inline_insert_marker();
+                }
+            }
             continue;
         }
         break;

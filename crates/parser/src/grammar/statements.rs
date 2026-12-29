@@ -151,8 +151,16 @@ pub(super) fn expect_stmt_list_terminator(p: &mut Parser, terminator: Sig, close
 fn return_stmt(p: &mut Parser) {
     let m = p.start();
     p.bump();
-    while p.at(T![PreEndInsert]) && p.inline_insert_open() {
-        p.bump_inline_insert_marker();
+    loop {
+        if p.at(T![PreEndInsert]) && p.inline_insert_open() {
+            p.bump_inline_insert_marker();
+        } else if p.at_torn_if_end() {
+            super::torn_preprocessor_if_end(p);
+        } else if p.at(T![PreDelete]) {
+            super::preprocessor_delete(p);
+        } else {
+            break;
+        }
     }
 
     // `Возврат` may carry a value or not, and what says it does not is the
@@ -386,8 +394,16 @@ fn try_stmt(p: &mut Parser) {
 fn raise_stmt(p: &mut Parser) {
     let m = p.start();
     p.bump();
-    while p.at(T![PreEndInsert]) && p.inline_insert_open() {
-        p.bump_inline_insert_marker();
+    loop {
+        if p.at(T![PreEndInsert]) && p.inline_insert_open() {
+            p.bump_inline_insert_marker();
+        } else if p.at_torn_if_end() {
+            super::torn_preprocessor_if_end(p);
+        } else if p.at(T![PreDelete]) {
+            super::preprocessor_delete(p);
+        } else {
+            break;
+        }
     }
 
     if p.at(T![LParen]) && !paren_continues_as_expression(p) {

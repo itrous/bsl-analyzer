@@ -290,8 +290,45 @@ fn coupled_insertions_and_inserted_closers_parse_cleanly() {
         // Module-level code outside any procedure/function.
         "#Удаление\nЕсли А Тогда\n#КонецУдаления\n#Вставка\nЕсли Б Тогда\n#КонецВставки\n\
          В = 1;\nКонецЕсли;",
+        // Balanced `#Если` inside an inserted header does not disable header detection.
+        "Процедура П()\n#Вставка\n#Если Сервер Тогда\nХ = 1;\n#КонецЕсли\nЕсли В Тогда\n\
+         #КонецВставки\nХ = 2;\nКонецЕсли;\nКонецПроцедуры",
+        "Процедура П()\n#Удаление\nЕсли А Тогда\n#КонецУдаления\n#Вставка\nЕсли Б Тогда\n\
+         #Если Сервер Тогда\nХ = 1;\n#КонецЕсли\n#КонецВставки\nХ = 2;\nКонецЕсли;\nКонецПроцедуры",
+        // Continuation keyword (`Исключение`) in its own insertion is coupled to the Try block.
+        "Процедура П()\nЕсли А Тогда\nХ = 0;\n#Вставка\nКонецЕсли;\nПопытка\n#КонецВставки\n\
+         Х = 1;\n#Вставка\nИсключение\n#КонецВставки\nХ = 2;\n#Вставка\nКонецПопытки;\n\
+         Если Б Тогда\n#КонецВставки\nХ = 3;\nКонецЕсли;\nКонецПроцедуры",
+        // Bare Return followed by `#КонецВставки` and `#КонецЕсли` before enclosing closer.
+        "Процедура П()\nЕсли А Тогда\nХ = 1;\n#Если Сервер Тогда\n#Вставка\nКонецЕсли;\n\
+         Если Б Тогда\nВозврат\n#КонецВставки\n#КонецЕсли\nКонецЕсли;\nКонецПроцедуры",
     ] {
         let parsed = assert_clean_lossless(source);
         assert!(!has_node(&parsed, SyntaxKind::PRE_INSERT_DIR), "{source}");
     }
+}
+
+#[test]
+fn string_literal_does_not_open_an_unanchored_opaque_insertion_pair() {
+    let source = "Процедура П()\nТекст = \"начало\"\n#Удаление\n\"старое\";\n#КонецУдаления\n\
+                  #Вставка\n\"новое\";\nЕсли Б Тогда\n#КонецВставки\nХ = 1;\n#Вставка\n\
+                  КонецЕсли;\n#КонецВставки\nКонецПроцедуры";
+    let parsed = assert_clean_lossless(source);
+    assert!(has_node(&parsed, SyntaxKind::PRE_INSERT_DIR));
+}
+
+#[test]
+fn extract_torn_literal_joins_adjacent_segments_across_insert_end() {
+    let source = "Процедура П()\nЕсли А Тогда\nХ = 1;\n#Вставка\nКонецЕсли;\nЕсли Б Тогда\n\
+                  Текст = \"новое\"\n#КонецВставки\n\"хвост\";\nКонецЕсли;\nКонецПроцедуры";
+    let parsed = assert_clean_lossless(source);
+    let literal = parsed
+        .syntax_node()
+        .descendants()
+        .find(|node| {
+            node.kind() == SyntaxKind::LITERAL && node.text().to_string().contains("новое")
+        })
+        .expect("split string literal");
+    let (text, _) = syntax::sdbl_query::extract_torn_literal(&literal).expect("torn literal text");
+    assert_eq!(text, "новоехвост");
 }

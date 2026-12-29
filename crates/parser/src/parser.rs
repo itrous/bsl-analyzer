@@ -583,6 +583,46 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Like [`Parser::skip_inline_directives_at`], but crosses only directives
+    /// that close or skip already-open spans (`#КонецВставки`, torn `#Если`
+    /// branch ends, `#Удаление..#КонецУдаления`) without opening a new `#Вставка`
+    /// or `#Если`.
+    pub(crate) fn at_closing_inline_directives_before(
+        &self,
+        continues: impl Fn(Sig) -> bool,
+    ) -> bool {
+        let mut open = self.open_inline_inserts;
+        let mut pending = Vec::new();
+        let mut n = 0;
+        loop {
+            if self.nth(n) != Some(T![PreIf]) {
+                if let Some(resume) = self.torn_if_skip(n, &mut pending) {
+                    n = resume;
+                    continue;
+                }
+            }
+            match self.nth(n) {
+                Some(T![PreEndInsert]) if open > 0 => {
+                    open -= 1;
+                    n += 1;
+                }
+                Some(T![PreDelete]) => loop {
+                    n += 1;
+                    match self.nth(n) {
+                        Some(T![PreEndDelete]) => {
+                            n += 1;
+                            break;
+                        }
+                        Some(_) => {}
+                        None => return false,
+                    }
+                },
+                _ => break,
+            }
+        }
+        n > 0 && self.nth(n).is_some_and(continues)
+    }
+
     /// Consumes, as text not compiled in the variant read, every token before
     /// the one at `next`.
     pub(crate) fn bump_removed_until(&mut self, next: usize) {
