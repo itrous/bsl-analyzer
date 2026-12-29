@@ -288,6 +288,20 @@ impl Default for EnvOptions {
 }
 
 impl EnvOptions {
+    /// Every runtime the 1C platform can compile a module for, independent of
+    /// which client/run-mode profile an editor currently selects for diagnostics.
+    /// Leaves `checked_environments` empty so object-family `&НаСервере` retains
+    /// file-mode `EXTERNAL_CONNECTION`.
+    pub const fn all_runtimes() -> Self {
+        Self {
+            client_environments: EnvFlags::MANAGED_CLIENTS,
+            ordinary_app_support: true,
+            checked_environments: EnvFlags::EMPTY,
+            ordinary_forms_in_managed_app: None,
+            managed_run_mode: true,
+        }
+    }
+
     /// `client_environments` restricted to what a client mask may legally
     /// contain — stray server/external bits from config are dropped, and the
     /// legacy thick client enters only through `ordinary_app_support`.
@@ -643,8 +657,10 @@ fn conditional_env_where(
     tree: &crate::conditional_tree::ConditionalTree,
     encloses: impl Fn(&text_size::TextRange) -> bool,
 ) -> (EnvFlags, EnvFlags, bool) {
-    conditional_env_for_node_full(tree, enclosing_node(tree, encloses), None, &mut || true)
-        .unwrap_or((EnvFlags::EMPTY, EnvFlags::ALL, false))
+    let (definite, undecided, contradiction, _, _) =
+        conditional_env_for_node_full(tree, enclosing_node(tree, encloses), None, &mut || true)
+            .unwrap_or((EnvFlags::EMPTY, EnvFlags::ALL, false, 0, MOBILE_ALL));
+    (definite, undecided, contradiction)
 }
 
 fn enclosing_node(
@@ -675,7 +691,7 @@ pub const MOBILE_STANDALONE_SERVER: u8 = 1 << 2;
 pub const MOBILE_SERVER: u8 = MOBILE_APP_SERVER | MOBILE_STANDALONE_SERVER;
 pub const MOBILE_ALL: u8 = MOBILE_APP_CLIENT | MOBILE_SERVER;
 
-const MOBILE_RUNTIMES: [(u8, PreprocSymbol); 3] = [
+pub(crate) const MOBILE_RUNTIMES: [(u8, PreprocSymbol); 3] = [
     (MOBILE_APP_CLIENT, PreprocSymbol::MobileAppClient),
     (MOBILE_APP_SERVER, PreprocSymbol::MobileAppServer),
     (MOBILE_STANDALONE_SERVER, PreprocSymbol::MobileStandaloneServer),
@@ -752,25 +768,25 @@ impl ModeEnvs {
         possible_mobile: MOBILE_ALL,
     };
 
-    /// Definite and possible compilation modes for a method, narrowed by its
-    /// module type and compilation directives.
+    /// Definite and possible compilation modes for a method across all platform
+    /// runtimes, narrowed by its module type and compilation directives.
     pub fn method_modes(
         self,
         metadata: &ModuleMetadata,
         directives: &[AnnotationKind],
     ) -> (CompilationModes, CompilationModes) {
-        let env = possible_body_env(metadata, directives, &EnvOptions::default());
+        let env = possible_body_env(metadata, directives, &EnvOptions::all_runtimes());
         self.narrow_by_env(env)
     }
 
-    /// Definite and possible compilation modes for a module variable, narrowed
-    /// by its module type and any compilation directive.
+    /// Definite and possible compilation modes for a module variable across all
+    /// platform runtimes, narrowed by its module type and any compilation directive.
     pub fn variable_modes(
         self,
         metadata: &ModuleMetadata,
         directives: &[AnnotationKind],
     ) -> (CompilationModes, CompilationModes) {
-        let opts = EnvOptions::default();
+        let opts = EnvOptions::all_runtimes();
         let env = if directives.iter().any(is_compilation_directive) {
             possible_body_env(metadata, directives, &opts)
         } else {
@@ -800,65 +816,6 @@ impl ModeEnvs {
     }
 }
 
-fn conditional_mobile_envs(
-    tree: &crate::conditional_tree::ConditionalTree,
-    node: Option<crate::conditional_tree::ConditionalIdx>,
-) -> (u8, u8) {
-    let mut definite = MOBILE_ALL;
-    let mut possible = MOBILE_ALL;
-    let mut cur = node;
-    while let Some(idx) = cur {
-        let chain_if = match tree.conditional(idx).kind {
-            ConditionalKind::If => idx,
-            ConditionalKind::ElsIf | ConditionalKind::Else => match tree.parent(idx) {
-                Some(parent) => parent,
-                None => return (0, MOBILE_ALL),
-            },
-        };
-        let mut remaining = MOBILE_ALL;
-        let mut possible_remaining = MOBILE_ALL;
-        for branch in
-            std::iter::once(chain_if).chain(tree.conditional(chain_if).siblings.iter().copied())
-        {
-            let data = tree.conditional(branch);
-            let (branch_def, branch_poss) = match data.kind {
-                ConditionalKind::If | ConditionalKind::ElsIf => {
-                    let condition = data
-                        .condition_text
-                        .as_deref()
-                        .map_or(PreprocCondition::Unknown, PreprocCondition::parse);
-                    let mut def = 0u8;
-                    let mut poss = 0u8;
-                    for (bit, runtime) in MOBILE_RUNTIMES {
-                        match condition.eval_mobile_app(runtime) {
-                            Some(true) => {
-                                def |= remaining & bit;
-                                remaining &= !bit;
-                                poss |= possible_remaining & bit;
-                                possible_remaining &= !bit;
-                            }
-                            Some(false) => {}
-                            None => {
-                                remaining &= !bit;
-                                poss |= possible_remaining & bit;
-                            }
-                        }
-                    }
-                    (def, poss)
-                }
-                ConditionalKind::Else => (remaining, possible_remaining),
-            };
-            if branch == idx {
-                definite &= branch_def;
-                possible &= branch_poss;
-                break;
-            }
-        }
-        cur = tree.parent(chain_if);
-    }
-    (definite, possible)
-}
-
 pub(crate) fn declaration_envs(
     tree: &crate::conditional_tree::ConditionalTree,
     range: text_size::TextRange,
@@ -869,10 +826,11 @@ pub(crate) fn declaration_envs(
             EnvFlags::EMPTY,
             EnvFlags::ALL,
             false,
+            0,
+            MOBILE_ALL,
         ))
     };
-    let (definite, undecided, contradiction) = masks(None);
-    let (definite_mobile, possible_mobile) = conditional_mobile_envs(tree, node);
+    let (definite, undecided, contradiction, definite_mobile, possible_mobile) = masks(None);
     let modes = if undecided.is_empty() {
         ModeEnvs {
             definite: [definite; 2],
@@ -910,7 +868,7 @@ pub fn conditional_env_for_node_with_work(
     node: Option<crate::conditional_tree::ConditionalIdx>,
     spend: &mut dyn FnMut() -> bool,
 ) -> Option<(EnvFlags, EnvFlags)> {
-    let (definite, undecided, _) = conditional_env_for_node_full(tree, node, None, spend)?;
+    let (definite, undecided, _, _, _) = conditional_env_for_node_full(tree, node, None, spend)?;
     Some((definite, undecided))
 }
 
@@ -919,10 +877,13 @@ fn conditional_env_for_node_full(
     node: Option<crate::conditional_tree::ConditionalIdx>,
     server: Option<bool>,
     spend: &mut dyn FnMut() -> bool,
-) -> Option<(EnvFlags, EnvFlags, bool)> {
+) -> Option<(EnvFlags, EnvFlags, bool, u8, u8)> {
     let mut env = EnvFlags::ALL;
     let mut possible = EnvFlags::ALL;
     let mut contradiction = false;
+    let mut definite_mobile = MOBILE_ALL;
+    let mut possible_mobile = MOBILE_ALL;
+    let track_mobile = server.is_none();
     let mut cur = node;
     while let Some(idx) = cur {
         if !spend() {
@@ -933,12 +894,14 @@ fn conditional_env_for_node_full(
             // ElsIf/Else clauses always point at their chain's `If`.
             ConditionalKind::ElsIf | ConditionalKind::Else => match tree.parent(idx) {
                 Some(parent) => parent,
-                None => return Some((EnvFlags::EMPTY, EnvFlags::ALL, false)),
+                None => return Some((EnvFlags::EMPTY, EnvFlags::ALL, false, 0, MOBILE_ALL)),
             },
         };
 
         let mut remaining = EnvFlags::ALL;
         let mut possible_remaining = EnvFlags::ALL;
+        let mut remaining_mobile = MOBILE_ALL;
+        let mut possible_remaining_mobile = MOBILE_ALL;
         for branch in
             std::iter::once(chain_if).chain(tree.conditional(chain_if).siblings.iter().copied())
         {
@@ -946,30 +909,82 @@ fn conditional_env_for_node_full(
                 return None;
             }
             let data = tree.conditional(branch);
-            let (branch_env, branch_possible, branch_contradiction) = match data.kind {
+            let (
+                branch_env,
+                branch_possible,
+                branch_contradiction,
+                branch_def_mob,
+                branch_poss_mob,
+            ) = match data.kind {
                 ConditionalKind::If | ConditionalKind::ElsIf => {
                     let condition = data
                         .condition_text
                         .as_deref()
                         .map_or(PreprocCondition::Unknown, PreprocCondition::parse);
+                    let (def_mob, poss_mob) = if track_mobile {
+                        eval_mobile_branch(
+                            &condition,
+                            &mut remaining_mobile,
+                            &mut possible_remaining_mobile,
+                        )
+                    } else {
+                        (0, 0)
+                    };
                     (
                         condition.narrow_in_mode(&mut remaining, server),
                         condition.possible_in_mode(&mut possible_remaining, server),
-                        server.is_none() && condition.is_contradiction(),
+                        track_mobile && condition.is_contradiction(),
+                        def_mob,
+                        poss_mob,
                     )
                 }
-                ConditionalKind::Else => (remaining, possible_remaining, false),
+                ConditionalKind::Else => (
+                    remaining,
+                    possible_remaining,
+                    false,
+                    remaining_mobile,
+                    possible_remaining_mobile,
+                ),
             };
             if branch == idx {
                 env = env & branch_env;
                 possible = possible & branch_possible;
                 contradiction = contradiction || branch_contradiction;
+                if track_mobile {
+                    definite_mobile &= branch_def_mob;
+                    possible_mobile &= branch_poss_mob;
+                }
                 break;
             }
         }
         cur = tree.parent(chain_if);
     }
-    Some((env, possible.without(env), contradiction))
+    Some((env, possible.without(env), contradiction, definite_mobile, possible_mobile))
+}
+
+fn eval_mobile_branch(
+    condition: &PreprocCondition,
+    remaining: &mut u8,
+    possible_remaining: &mut u8,
+) -> (u8, u8) {
+    let mut def = 0u8;
+    let mut poss = 0u8;
+    for (bit, runtime) in MOBILE_RUNTIMES {
+        match condition.eval_mobile_app(runtime) {
+            Some(true) => {
+                def |= *remaining & bit;
+                *remaining &= !bit;
+                poss |= *possible_remaining & bit;
+                *possible_remaining &= !bit;
+            }
+            Some(false) => {}
+            None => {
+                *remaining &= !bit;
+                poss |= *possible_remaining & bit;
+            }
+        }
+    }
+    (def, poss)
 }
 
 fn is_compilation_directive(kind: &AnnotationKind) -> bool {

@@ -1349,6 +1349,27 @@ fn managed_form_server_method_replaced_under_if_server_keeps_only_replacement() 
         .expect("replaced server method resolves");
     assert_eq!(card.members.len(), 1);
     assert_eq!(card.members[0].source_extension.as_deref(), Some("Расширение"));
+
+    let mut mobile_db = setup_forms_with_extension(Some(
+        "#Если МобильныйКлиент Тогда\n&Вместо(\"Замещаемый\")\nПроцедура Замена()\nКонецПроцедуры\n#КонецЕсли\n",
+    ));
+    mobile_db.set_file_text(
+        FileId(0),
+        "#Если МобильныйКлиент Тогда\n&НаКлиенте\nПроцедура Замещаемый() Экспорт\nКонецПроцедуры\n#КонецЕсли\n",
+    );
+    let mut opts = mobile_db.env_options();
+    let mobile = hir::execution_env::EnvFlags::MOBILE_CLIENT;
+    opts.client_environments = opts.client_environments | mobile;
+    opts.checked_environments = opts.checked_environments | mobile;
+    mobile_db.set_env_options(opts);
+    let mobile_card = by_name(&mobile_db, "Документ.Документ1.Форма.ФормаДокумента").unwrap();
+    let mobile_owners: Vec<_> = mobile_card
+        .members
+        .iter()
+        .filter(|m| m.name == "Замещаемый")
+        .map(|m| m.source_extension.as_deref())
+        .collect();
+    assert_eq!(mobile_owners, [Some("Расширение")]);
 }
 
 #[test]
@@ -1369,7 +1390,10 @@ fn extension_common_form_own_dialog_isolates_exports_from_base_and_interceptors(
     db.set_file_text(FileId(0), "Процедура Базовая() Экспорт\nКонецПроцедуры\n");
     db.set_file_text(
         FileId(1),
-        "&Вместо(\"Базовая\")\nПроцедура Замена()\nКонецПроцедуры\n\
+        "#Если Клиент Тогда\nПерем Флаг Экспорт;\n#Иначе\nПерем ФЛАГ Экспорт;\n#КонецЕсли\n\
+         &ИзменениеИКонтроль(\"Базовая\")\nПроцедура ИзмЗамена() Экспорт\n#Вставка\nА = 1;\n\
+         #КонецВставки\nКонецПроцедуры\n\
+         &Вместо(\"Базовая\")\nПроцедура Замена()\nКонецПроцедуры\n\
          Процедура Добавленная() Экспорт\nКонецПроцедуры\n",
     );
     db.set_all_config_paths(
@@ -1380,10 +1404,15 @@ fn extension_common_form_own_dialog_isolates_exports_from_base_and_interceptors(
         db.set_metadata_listing(&root.to_string_lossy(), empty_listing_data());
     }
 
-    // Inside extension's own common form dialog, base interceptors do not appear in full or exact.
+    // Inside extension's own common form dialog, neither base interceptors nor their internal
+    // handler names leak, while disjoint conditional variables stay distinct.
     let full = by_name_at(&db, "ОбщаяФорма.Общая", FileId(1)).expect("own common form resolves");
     assert!(full.members.iter().any(|m| m.name == "Добавленная"));
-    assert!(full.members.iter().all(|m| m.name != "Базовая"));
+    assert!(full.members.iter().all(|m| m.name != "Базовая" && m.name != "ИзмЗамена"));
+    assert_eq!(
+        full.members.iter().filter(|m| matches!(m.name.as_str(), "Флаг" | "ФЛАГ")).count(),
+        2
+    );
     assert!(by_name_at(&db, "ОбщаяФорма.Общая.Базовая", FileId(1)).is_none());
 
     // Without registered config roots, querying from FileId(1) still reads only FileId(1).

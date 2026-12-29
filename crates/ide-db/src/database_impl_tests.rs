@@ -7966,6 +7966,33 @@ fn exported_variables_in_disjoint_preproc_branches_do_not_shadow_each_other() {
     ]);
     let owners: Vec<_> = exports.variables.iter().map(|v| v.source_extension.as_deref()).collect();
     assert_eq!(owners, [None, Some("Раннее")]);
+
+    // Thick-client branches in an object module remain live regardless of editor default EnvOptions.
+    let thick = object_module_exports([
+        "#Если ТолстыйКлиентОбычноеПриложение Тогда\nПерем КлиентФлаг Экспорт;\n\
+         Процедура КлиентМетод() Экспорт\nКонецПроцедуры\n#КонецЕсли\n",
+        "#Если ТолстыйКлиентОбычноеПриложение Тогда\n&Вместо(\"КлиентМетод\")\n\
+         Процедура Замена()\nКонецПроцедуры\n#КонецЕсли\n",
+        "",
+        "",
+    ]);
+    assert_eq!(thick.variables.len(), 1);
+    assert_eq!(thick.variables[0].variable.name.as_str(), "КлиентФлаг");
+    assert_eq!(exported_methods(&thick), [("КлиентМетод", "Замена", Some("Раннее"))]);
+}
+
+#[test]
+fn replacing_only_a_subset_of_multi_target_interceptor_keeps_other_targets() {
+    let exports = object_module_exports([
+        "#Если МобильноеПриложениеСервер Тогда\nПроцедура Новая() Экспорт\nКонецПроцедуры\n#КонецЕсли\n",
+        "#Если Не МобильноеПриложениеСервер Тогда\nПроцедура Новая() Экспорт\nКонецПроцедуры\n#КонецЕсли\n",
+        "&Вместо(\"Новая\")\nПроцедура Обе()\nКонецПроцедуры\n",
+        "&Вместо(\"Новая\")\nПроцедура ТолькоБаза()\nКонецПроцедуры\n",
+    ]);
+    assert_eq!(
+        exported_methods(&exports),
+        [("Новая", "Обе", Some("Позднее")), ("Новая", "ТолькоБаза", Some("Чужое"))]
+    );
 }
 
 #[test]

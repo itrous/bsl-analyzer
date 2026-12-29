@@ -61,8 +61,8 @@ pub use effects::{
 };
 
 pub use effective_exports::{
-    effective_module_exports_query, EffectiveMethodExport, EffectiveModuleExports,
-    EffectiveModuleRole, EffectiveVariableExport, ExportComposition,
+    effective_module_exports_query, standalone_module_exports, EffectiveMethodExport,
+    EffectiveModuleExports, EffectiveModuleRole, EffectiveVariableExport, ExportComposition,
 };
 
 pub use metadata::build_module_metadata;
