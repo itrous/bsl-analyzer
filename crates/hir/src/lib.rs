@@ -30,8 +30,8 @@ pub use hir_ty::{
 };
 pub use hir_ty::{comment_declares_a_type, compat_mode, min_platform};
 pub use hir_ty::{
-    extract_language_entries, resolve_static_strings, unshadowed_platform_global_calls, BodyFlow,
-    StaticStringValue, TyLoweringContext,
+    deleted_by_wrapper_calls, extract_language_entries, resolve_static_strings,
+    unshadowed_platform_global_calls, BodyFlow, StaticStringValue, TyLoweringContext,
 };
 pub use hir_ty::{is_form_items_collection_ty, FORM_ITEMS_TYPE_EN, FORM_ITEMS_TYPE_RU};
 pub use hir_ty::{
@@ -283,7 +283,6 @@ pub use hir_ty::query_text_dataflow::{
     executed_query_texts, query_literal_flow_facts, ExecutedQueryText, QueryLiteralFlowFacts,
     SpanMatchKind, TrackedQuerySpan,
 };
-pub use hir_ty::temp_file_wrapper::deleted_by_wrapper_calls;
 pub use hir_ty::value_origin::{
     text_comparison_facts, value_origin_of, TextFact, Unproven, ValueOrigin,
 };
