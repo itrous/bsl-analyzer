@@ -40,17 +40,20 @@ bsl-analyzer (LSP server / CLI binary)
                   └── parser → lexer
 ```
 
-| Layer    | Crates                                            |
-|----------|---------------------------------------------------|
-| Analysis | `lexer`, `parser`, `syntax`                       |
-| Semantic | `hir-def`, `hir-ty`, `hir`                        |
-| IDE      | `ide-db`, `ide-diagnostics`, `ide-assists`, `ide` |
-| SDBL     | `sdbl-hir`                                        |
-| Dataflow | `cfg`, `dataflow`                                 |
-| Metadata | `bsl-metadata`, `bsl-platform`                    |
-| Infra    | `base-db`, `vfs`, `project-model`                 |
+| Layer      | Crates                                                                                                               |
+|------------|----------------------------------------------------------------------------------------------------------------------|
+| Utility    | `stdx`, `paths`, `line-index`, `intern`, `profile`, `build-info`, `check-contract`                                   |
+| Syntax     | `lexer`, `parser-error`, `syntax`, `parser`, `code-chunk`                                                            |
+| Domain     | `bsl-conventions`, `bsl-platform`, `bsl-metadata`, `bsl-config`, `bsl-types`, `epf-carrier`                          |
+| Substrate  | `vfs`, `base-db`                                                                                                     |
+| Semantic   | `cfg-types`, `sdbl-hir`, `hir-def`, `cfg`, `dataflow`, `hir-ty`, `hir`                                               |
+| IDE        | `ide-db`, `ide-diagnostics`, `ide-assists`, `symbol-info`, `ide`                                                     |
+| Runtime    | `vfs-notify`, `project-model`, `platform-help`, `html-parser`, `vcs`, `ide-host-core`, `bsl-search`, `bsl-debug`, `onec-client`, `naparnik` |
+| Entrypoint | `mcp-server`, `bsl-analyzer`, `bsl-check-executor`, `bsl-launcher`                                                   |
+| Tooling    | `xtask`, `test-utils`, `test-fixture`, `retired-material-gate`                                                       |
 
-- **Salsa 0.28.2** drives incremental computation (auto-invalidate on input change, LRU eviction); use the `itrous/salsa` revision pinned in `Cargo.lock` for its cancellation contract.
+- **Salsa 0.29** drives incremental computation (auto-invalidate on input change, LRU eviction); use the `itrous/salsa` revision pinned in `Cargo.lock` for its cancellation contract.
+- **Architectural CI gates**: `cargo test -p bsl-conventions --test gate --test arch_gate` enforces layer dependency directions, production file-size ratchets, lowering purity, facade boundaries, diagnostic handler hygiene, and single-source conventions. Do not add new allowlist entries without an explicit architectural rationale; tighten rows whenever debt shrinks.
 - **Rowan** for the syntax tree (immutable, full-fidelity, typed AST wrappers).
 - **`bsl-platform`** is a process-wide singleton serving one platform help snapshot, loaded at startup by `platform-help` from the configured source (`[platform_help]`: installed platform HBK read in-process, help package, `auto` (saved snapshot, installed platform, then the built-in facts), `none`). No help corpus is checked in; tests that need it are `corpus_contract` tests run with `--cfg corpus_contract` and `BSL_PLATFORM_HELP_CORPUS` (see `docs/contributing/DEVELOPMENT_RULES.md`).
 - **`DiagnosticMetadata`** — compile-time const metadata per diagnostic; never hardcode severity / tags inline, always `ctx.severity(code)` / `ctx.tags(code)`.

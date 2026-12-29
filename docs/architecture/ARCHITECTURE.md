@@ -131,16 +131,16 @@ bsl-analyzer
 
 | Крейты | Назначение |
 |--------|------------|
+| `stdx`, `intern`, `paths`, `line-index`, `bsl-conventions` | базовые утилиты, `Locale`, интернирование имён, словарь конвенционных путей 1С |
 | `base-db` | базовые Salsa-input'ы, source roots, file text |
 | `ide-host-core` | общий алгоритм регистрации исходников, source effects и metadata bootstrap/refresh |
 | `vfs`, `vfs-notify` | виртуальная файловая система и слежение за файлами |
-| `project-model` | загрузка конфигурации проекта, legacy JSON-конфигов и search-настроек |
-| `bsl-metadata` | чтение `Configuration.xml` и метаданных 1С |
-| `bsl-platform` | модели платформенных типов, API и курируемые оверлеи |
-| `cfg`, `cfg-types` | control-flow graph |
-| `dataflow` | reaching definitions и liveness analysis |
-| `bsl-search` | индексирование и поиск по коду/документации |
-| `mcp-server` | MCP runtime и интеграция с AI-клиентами |
+| `project-model`, `bsl-config` | загрузка конфигурации проекта, legacy JSON-конфигов, search-настроек и видимых корней |
+| `bsl-metadata`, `bsl-platform`, `bsl-types`, `platform-help` | чтение `Configuration.xml`, модели платформенных типов/оверлеев, ядро типов и загрузка справки платформы |
+| `cfg`, `cfg-types`, `dataflow` | control-flow graph, reaching definitions и liveness analysis |
+| `symbol-info`, `code-chunk` | рендеринг сигнатур вызовов и чанкинг методов для поиска |
+| `bsl-search`, `mcp-server`, `vcs` | индексирование/поиск по коду, MCP runtime и git-интеграция |
+| `bsl-debug`, `onec-client`, `epf-carrier`, `bsl-check-executor`, `bsl-launcher`, `naparnik` | отладчик RDBG/DAP, живая ИБ 1С, носители EPF, воркер нативных проверок и вспомогательные адаптеры |
 
 ### Обновление исходников через общий алгоритм
 
@@ -213,9 +213,16 @@ replay. CLI, direct stdio/HTTP и reference/library callers используют
 
 Это гарантирует, что семантический слой остается "чистым" вычислителем, а диагностический слой — тонким потребителем этих вычислений.
 
+### Механические архитектурные гейты
+
+Инварианты слоёв и SSOT проверяются в CI тестами крейта `bsl-conventions` (`cargo test -p bsl-conventions --test gate --test arch_gate`):
+
+- **`gate.rs`** — полнота словаря конвенционных имён (`gate_allowlist.tsv`), храповик размера production-файлов (`file_budget_allowlist.tsv`, бюджет 1000 prod-строк) и запрет повторного разбора SDBL / CST-обходов CFG / `DataflowSolver` в хендлерах `ide-diagnostics`.
+- **`arch_gate.rs`** — храповики Clean/PoEAA/SSOT (`arch_gate_allowlist.tsv`): монотонный граф слоёв всех 50 крейтов по `cargo metadata` (включая единого владельца `notify` в `vfs-notify`), структурный `syn`-разбор production-кода на `bsl_types::testing`, test-код в `stdx`, границы фасадов (`PlatformData::instance`, `RootDatabaseImpl` downcast, watcher и `platform_help`), чистоту `hir-def/body/lower`, Debug-ветвление по `locale` и `.to_lowercase()` в домене/семантике, гигиену хендлеров `ide-diagnostics` (per-method запросы в file-level `check`, `descendants()` в `single_pass`, прямые `LineIndex::new`), дубли таблиц коллекций 1С и process-ref комментарии.
+
 ## Salsa и модель вычислений
 
-Проект построен вокруг инкрементальных вычислений на базе Salsa `0.28.2`
+Проект построен вокруг инкрементальных вычислений на базе Salsa `0.29`
 (fork `itrous/salsa`, revision зафиксирована в `Cargo.lock`).
 
 Ключевая идея:
