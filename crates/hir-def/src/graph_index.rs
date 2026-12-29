@@ -27,6 +27,7 @@ use bsl_metadata::MdoType;
 mod catalog;
 mod dynamic_calls;
 mod handler_edges;
+mod idle_handlers;
 pub use catalog::project_workspace_catalog_edges;
 pub use handler_edges::{
     project_workspace_scheduled_job_edges, project_workspace_scheduled_job_edges_with_unresolved,
@@ -34,7 +35,7 @@ pub use handler_edges::{
     UnresolvedMetadataHandler,
 };
 
-use dynamic_calls::{extract_dynamic_calls, extract_missing_common_module_refs};
+use dynamic_calls::{extract_dynamic_calls, extract_missing_module_refs};
 use vfs::FileId;
 
 use crate::{
@@ -984,7 +985,7 @@ pub fn extract_unresolved_refs(
     use crate::call_graph::CallTarget;
 
     let resolver = Resolver::with_workspace_scope(module);
-    let mut out = Vec::new();
+    let mut out = idle_handlers::extract_idle_handler_refs(db, module, summary, index);
     for edge in &summary.call_edges {
         match &edge.target {
             CallTarget::QualifiedModule { module_name, method_name } => {
@@ -1025,9 +1026,8 @@ pub fn extract_unresolved_refs(
     }
     // A `Новый ОписаниеОповещения("Метод", ОбщийМодуль)` whose handler is currently
     // missing or non-exported: record it so that exporting/adding the method later
-    // triggers an incremental reproject of the callback edge. `ЭтотОбъект` and idle
-    // handlers target the current module and are already covered by the module's own
-    // `module_call_summary` invalidation.
+    // triggers a reproject of the callback edge. `ЭтотОбъект` targets the current module,
+    // already covered by the module's own `module_call_summary` invalidation.
     for reg in &summary.notify_regs {
         if let crate::call_graph::NotifyTarget::Module(module_name) = &reg.target {
             if let Ok(candidates) = resolver
@@ -1208,7 +1208,7 @@ pub fn project_batch_call_edges_with_query_refs<DB: ConfigsDatabase + Clone + Se
         let resolved = resolve_summary_via_index(db, module, &raw, index);
         let notify_projection_incomplete = raw.notify_projection_incomplete;
         let unresolved = extract_unresolved_refs(db, module, &raw, index);
-        let unresolved_declared_common = extract_missing_common_module_refs(db, module, &raw);
+        let unresolved_declared_common = extract_missing_module_refs(db, module, &raw, index);
         let dynamic_calls = extract_dynamic_calls(db, module, &raw, index);
         let query_refs = crate::queries::collect_module_query_refs_from_loaded_bodies(db, module);
         (
@@ -1303,7 +1303,7 @@ pub fn project_batch_call_edges<DB: ConfigsDatabase + Clone + Send>(
         let resolved = resolve_summary_via_index(db, module, &raw, index);
         let notify_projection_incomplete = raw.notify_projection_incomplete;
         let unresolved = extract_unresolved_refs(db, module, &raw, index);
-        let unresolved_declared_common = extract_missing_common_module_refs(db, module, &raw);
+        let unresolved_declared_common = extract_missing_module_refs(db, module, &raw, index);
         let dynamic_calls = extract_dynamic_calls(db, module, &raw, index);
         (
             resolved,

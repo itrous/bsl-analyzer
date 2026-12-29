@@ -7,10 +7,11 @@ use crate::{
     ModuleId,
 };
 
-pub(super) fn extract_missing_common_module_refs(
+pub(super) fn extract_missing_module_refs(
     db: &dyn ConfigsDatabase,
     module: ModuleId,
     summary: &crate::call_graph::ModuleCallSummary,
+    index: &GraphIndex,
 ) -> Vec<(ModuleId, String, String)> {
     use crate::call_graph::CallTarget;
 
@@ -35,6 +36,9 @@ pub(super) fn extract_missing_common_module_refs(
             method_name.as_str().fold_lower(),
         ));
     }
+    refs.extend(super::idle_handlers::extract_missing_idle_handler_refs(
+        db, module, summary, index,
+    ));
     refs.sort_by(|a, b| (&a.1, &a.2).cmp(&(&b.1, &b.2)));
     refs.dedup();
     refs
