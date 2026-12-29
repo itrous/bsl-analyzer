@@ -96,6 +96,35 @@ pub(crate) fn name_documents_opened_before_the_first_project(state: &mut GlobalS
     }
 }
 
+/// Documents opened while the initial platform help loaded: only those already covered by
+/// `initial_exclusions` (or colliding EDT layout) stay client-named. Exclusions added to
+/// `bsl-analyzer.toml` during that window must withdraw the open tab instead of keeping it
+/// analysed.
+pub(crate) fn name_documents_excluded_at_startup(
+    state: &mut GlobalState,
+    initial_exclusions: &project_model::ExcludedPaths,
+) {
+    let roots =
+        state.project.as_ref().map(project_model::Project::source_roots).unwrap_or_default();
+    let initial = initial_exclusions.respelled_under(&roots);
+    let covered: Vec<Url> = state
+        .opened_document_uris()
+        .into_iter()
+        .filter(|uri| {
+            is_handled_uri(uri)
+                && path_matches_source_exclusion(state, uri)
+                && uri.to_file_path().is_ok_and(|path| {
+                    initial.is_excluded_resolved(&path)
+                        || state.colliding_edt_filter.is_colliding_resolved(&path)
+                })
+        })
+        .collect();
+    for uri in covered {
+        tracing::info!(%uri, "document opened before the project was known is excluded; analysed as a client-named buffer");
+        state.client_named_excluded.insert(uri);
+    }
+}
+
 /// Cancel whatever diagnostics work is pending for `uri` and clear what was published
 /// for it, from either stream. The generation moves on too: a result already computed
 /// and queued must not be published after the withdrawal, while the buffer stays open.

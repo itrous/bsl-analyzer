@@ -403,9 +403,36 @@ fn bootstrap_announcing(
     }
     let load = || {
         entering();
-        load(&request)
+        run_loader_catching_panic(&request, || load(&request))
     };
     publish(request.clone(), load, config)
+}
+
+fn run_loader_catching_panic(
+    request: &PlatformHelpRequest,
+    loader: impl FnOnce() -> PlatformHelp,
+) -> PlatformHelp {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(loader)) {
+        Ok(help) => help,
+        Err(payload) => {
+            let detail = panic_detail(payload.as_ref());
+            tracing::error!(source = %request, detail = %detail, "platform help loader panicked");
+            PlatformHelp::missing(
+                request.clone(),
+                format!("platform help loader panicked: {detail}"),
+            )
+        }
+    }
+}
+
+fn panic_detail(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_owned()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "unknown panic payload".to_owned()
+    }
 }
 
 fn publish(
@@ -495,6 +522,16 @@ mod tests {
 
     const FIXTURE: &str =
         concat!(env!("CARGO_MANIFEST_DIR"), "/../bsl-platform/tests/fixtures/help/corpus.json");
+
+    #[test]
+    fn panicking_loader_returns_missing_help_for_the_requested_source() {
+        let request = PlatformHelpRequest::ExternalPath(PathBuf::from("/tmp/panicking.json"));
+        let help = run_loader_catching_panic(&request, || panic!("simulated loader crash"));
+        assert_eq!(help.request, request);
+        assert!(help.origin.is_none());
+        let reason = help.missing_reason.as_deref().expect("missing reason explains panic");
+        assert!(reason.contains("simulated loader crash"), "{reason}");
+    }
 
     #[test]
     fn external_path_loads_package_and_legacy_json() {

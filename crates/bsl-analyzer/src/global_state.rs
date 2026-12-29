@@ -78,6 +78,7 @@ pub enum Task {
     /// The platform help is in place, so the workspace the client named can be loaded.
     PlatformHelpLoaded {
         workspace_root: Option<PathBuf>,
+        initial_exclusions: Option<project_model::ExcludedPaths>,
     },
     DiskReadCompleted {
         epoch: u64,
@@ -577,6 +578,11 @@ pub struct GlobalState {
     /// Whether the client advertised `workspace.semanticTokens.refreshSupport`, so the server may
     /// ask it to re-pull semantic tokens; a client that did not would reject the request.
     pub supports_semantic_tokens_refresh: bool,
+    /// Whether the client advertised `window.workDoneProgress`, so the server may
+    /// create and drive `"Platform help"` work-done progress tokens.
+    pub supports_work_done_progress: bool,
+    /// Whether `"Platform help"` progress currently has an open Begin awaiting its End.
+    pub(crate) help_progress_active: bool,
     /// Per-URI publish generation. Each scheduled diagnostics computation gets the
     /// next generation for ITS uri; a completed task publishes only if it is still
     /// the latest for that uri. Keyed per-uri (not a single global counter) so
@@ -670,6 +676,9 @@ pub struct GlobalState {
     /// document not in this set is an unsaved overlay whose fallback must survive a
     /// missing/deleted disk file after close.
     pub(crate) open_disk_existing: std::collections::HashSet<vfs::FileId>,
+    /// Initial workspace open deferred because a source pause covered the root
+    /// when the background platform help load finished.
+    pub(crate) pending_paused_workspace_open: Option<crate::help_bootstrap::PendingWorkspaceOpen>,
     /// WatchOnly events deferred because a source pause covered one of their paths.
     pub(crate) pending_paused_watch_only: Vec<paths::AbsPathBuf>,
     /// A project-config reload (didSave, config-file change) deferred by a source pause.
@@ -873,6 +882,8 @@ impl GlobalState {
             pull_diagnostics_active: false,
             supports_workspace_diagnostic_refresh: false,
             supports_semantic_tokens_refresh: false,
+            supports_work_done_progress: false,
+            help_progress_active: false,
             diagnostics_generation: HashMap::new(),
             pending_diagnostics_uris: Vec::new(),
             parked_diagnostics: HashMap::new(),
@@ -900,6 +911,7 @@ impl GlobalState {
             open_file_uri_ids: HashMap::new(),
             pending_closed_rekeys: Vec::new(),
             open_disk_existing: std::collections::HashSet::new(),
+            pending_paused_workspace_open: None,
             pending_paused_watch_only: Vec::new(),
             pending_paused_config_reload: false,
             config_reload_attempts: 0,

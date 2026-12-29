@@ -1529,7 +1529,7 @@ impl GlobalState {
     /// arrive. A watch-only registration (metadata XML) is dropped without a change
     /// event: a tombstone would route it into the BSL source root, and the metadata
     /// rebuild the reload triggers no longer discovers it.
-    fn evict_excluded_sources(&mut self) {
+    pub(crate) fn evict_excluded_sources(&mut self) {
         let colliding_edt = self.colliding_edt_filter();
         if self.source_exclusions.is_empty() && colliding_edt.is_empty() {
             return;

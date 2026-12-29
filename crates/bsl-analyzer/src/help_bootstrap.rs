@@ -4,14 +4,23 @@
 //! client while the help loads and opens the workspace once it is in place.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use project_model::ProjectConfig;
+use project_model::{ExcludedPaths, ProjectConfig};
 
 use crate::global_state::{GlobalState, Task};
 use crate::lsp::Progress;
 
 /// Names the progress token; the workspace load reports under a token of its own.
 const PROGRESS_TITLE: &str = "Platform help";
+
+/// Workspace open waiting for an active source pause to clear before running
+/// `set_workspace_root` on the event loop.
+#[derive(Debug)]
+pub(crate) struct PendingWorkspaceOpen {
+    pub(crate) root: PathBuf,
+    pub(crate) initial_exclusions: ExcludedPaths,
+}
 
 /// Selects the platform help of the project at `root` (or of the explicit config
 /// file). An unreadable config leaves the build default in place; the command
@@ -37,34 +46,83 @@ pub fn bootstrap_for_config(config: &ProjectConfig, root: &Path) {
     platform_help::bootstrap(Some(config), root);
 }
 
+fn begin_help_progress(state: &mut GlobalState) {
+    if state.supports_work_done_progress {
+        state.report_progress(
+            PROGRESS_TITLE,
+            Progress::Begin,
+            Some("Loading platform help...".into()),
+            None,
+        );
+        state.help_progress_active = true;
+    }
+}
+
 /// Loads the platform help of the workspace on a thread of its own, so that unpacking
 /// it holds back neither the answer to `initialize` nor the requests that need no help.
 /// Until [`open_workspace`] runs, the session serves as one whose workspace is loading.
 pub(crate) fn load_beside_the_event_loop(
-    state: &GlobalState,
+    state: &mut GlobalState,
     config: Option<ProjectConfig>,
     workspace_root: Option<PathBuf>,
 ) {
-    state.report_progress(
-        PROGRESS_TITLE,
-        Progress::Begin,
-        Some("Loading platform help...".into()),
-        None,
-    );
+    let initial_exclusions = workspace_root.as_deref().map(|root| {
+        config.as_ref().and_then(|config| config.source_exclusions(root).ok()).unwrap_or_default()
+    });
+    if let Some(exclusions) = initial_exclusions.as_ref() {
+        state.source_exclusions = Arc::new(exclusions.clone());
+    }
+    begin_help_progress(state);
     let help_root =
         workspace_root.clone().or_else(|| std::env::current_dir().ok()).unwrap_or_default();
     // Only the task channel goes to the thread: a clone of the client's channel would
     // keep a session that ends meanwhile from closing its output.
     let tasks = state.task_pool.pool.sender.clone();
     platform_help::bootstrap_in_background(config, help_root, move || {
-        let _ = tasks.send(Task::PlatformHelpLoaded { workspace_root });
+        let _ = tasks.send(Task::PlatformHelpLoaded { workspace_root, initial_exclusions });
     });
+}
+
+fn workspace_open_paused(root: &Path) -> bool {
+    stdx::read_gate::is_paused_tree(root) || project_model::workspace_config_extends_paused(root)
+}
+
+fn finish_open_workspace(
+    state: &mut GlobalState,
+    root: PathBuf,
+    initial_exclusions: ExcludedPaths,
+) {
+    if let Err(e) = state.set_workspace_root(root) {
+        state.show_error_message(format!(
+            "bsl-analyzer: invalid project, analysis unavailable: {e}"
+        ));
+        // Keep the readiness gate closed: this workspace was rejected, so no
+        // loader completion can establish a valid analysis substrate.
+        state.update_diagnostics_config();
+        return;
+    }
+    crate::handlers::notification::forget_lifted_client_named(state);
+    crate::handlers::notification::name_documents_excluded_at_startup(state, &initial_exclusions);
+    // Evict both excluded files closed while the help was loading and open buffers
+    // newly covered by a config edit that landed before the workspace opened.
+    state.evict_excluded_sources();
+    state.sync_detached_sources();
 }
 
 /// Starts loading the workspace once the platform help is in place: reading a project
 /// and its metadata looks the platform up.
-pub(crate) fn open_workspace(state: &mut GlobalState, workspace_root: Option<PathBuf>) {
-    state.report_progress(PROGRESS_TITLE, Progress::End, None, None);
+pub(crate) fn open_workspace(
+    state: &mut GlobalState,
+    workspace_root: Option<PathBuf>,
+    initial_exclusions: Option<ExcludedPaths>,
+) {
+    if state.help_progress_active {
+        state.report_progress(PROGRESS_TITLE, Progress::End, None, None);
+        state.help_progress_active = false;
+    }
+    if state.shutdown_requested {
+        return;
+    }
     let Some(root) = workspace_root else {
         tracing::warn!("No workspace root provided by client");
         state.update_diagnostics_config();
@@ -75,24 +133,44 @@ pub(crate) fn open_workspace(state: &mut GlobalState, workspace_root: Option<Pat
         crate::server::replay_documents_opened_during_the_load(state);
         return;
     };
-    if let Err(e) = state.set_workspace_root(root) {
-        state.show_error_message(format!(
-            "bsl-analyzer: invalid project, analysis unavailable: {e}"
-        ));
-        // Keep the readiness gate closed: this workspace was rejected, so no
-        // loader completion can establish a valid analysis substrate.
-        state.update_diagnostics_config();
+    let initial_exclusions = initial_exclusions.unwrap_or_default();
+    stdx::read_gate::register(&root);
+    if workspace_open_paused(&root) {
+        tracing::info!(?root, "workspace open deferred while source pause is active");
+        state.pending_paused_workspace_open =
+            Some(PendingWorkspaceOpen { root, initial_exclusions });
         return;
     }
-    crate::handlers::notification::name_documents_opened_before_the_first_project(state);
-    state.sync_detached_sources();
+    finish_open_workspace(state, root, initial_exclusions);
+}
+
+/// Completes a workspace open deferred by a source pause once the pause clears.
+pub(crate) fn flush_paused_workspace_open(state: &mut GlobalState) {
+    if state.shutdown_requested {
+        state.pending_paused_workspace_open = None;
+        return;
+    }
+    let Some(pending) = state.pending_paused_workspace_open.as_ref() else {
+        return;
+    };
+    if workspace_open_paused(&pending.root) {
+        return;
+    }
+    let Some(pending) = state.pending_paused_workspace_open.take() else {
+        return;
+    };
+    finish_open_workspace(state, pending.root, pending.initial_exclusions);
 }
 
 #[cfg(test)]
 mod tests {
-    use lsp_types::{DidOpenTextDocumentParams, TextDocumentItem, Url};
+    use lsp_types::{
+        DidCloseTextDocumentParams, DidOpenTextDocumentParams, TextDocumentIdentifier,
+        TextDocumentItem, Url,
+    };
+    use project_model::ProjectConfig;
 
-    use super::open_workspace;
+    use super::{begin_help_progress, flush_paused_workspace_open, open_workspace};
     use crate::global_state::{GlobalState, Task};
 
     const MODULE: &str = "Процедура Тест()\nКонецПроцедуры\n";
@@ -119,7 +197,7 @@ mod tests {
         assert!(!state.vfs_done, "the session serves as a loading one until the help is in place");
         assert!(!state.diagnostics_tokens.contains_key(&uri), "diagnostics wait for the help");
 
-        open_workspace(&mut state, None);
+        open_workspace(&mut state, None, None);
 
         assert!(state.vfs_done);
         let bound = test_utils::wait::ceiling(std::time::Duration::from_secs(60));
@@ -148,13 +226,203 @@ mod tests {
         std::fs::write(&module, MODULE).unwrap();
         std::fs::write(dir.path().join("bsl-analyzer.toml"), "[source]\nexclude = [\"copy\"]\n")
             .unwrap();
+        let initial = ProjectConfig::load(dir.path())
+            .unwrap()
+            .and_then(|cfg| cfg.source_exclusions(dir.path()).ok());
         let uri = Url::from_file_path(&module).unwrap();
         let (mut state, _receiver) = waiting_session(&uri);
         assert!(state.client_named_excluded.is_empty(), "the project is not known yet");
 
-        open_workspace(&mut state, Some(dir.path().to_path_buf()));
+        open_workspace(&mut state, Some(dir.path().to_path_buf()), initial);
 
         assert!(state.project.is_some());
         assert!(state.client_named_excluded.contains(&uri));
+    }
+
+    /// An excluded file opened and closed before the project loads must not linger in
+    /// the VFS as a disk-backed source once `open_workspace` installs the exclusions.
+    #[test]
+    fn a_closed_excluded_document_is_evicted_when_the_workspace_opens() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("copy")).unwrap();
+        let module = dir.path().join("copy").join("Module.bsl");
+        std::fs::write(&module, MODULE).unwrap();
+        std::fs::write(dir.path().join("bsl-analyzer.toml"), "[source]\nexclude = [\"copy\"]\n")
+            .unwrap();
+        let initial = ProjectConfig::load(dir.path())
+            .unwrap()
+            .and_then(|cfg| cfg.source_exclusions(dir.path()).ok());
+        let uri = Url::from_file_path(&module).unwrap();
+        let (mut state, _receiver) = waiting_session(&uri);
+        crate::handlers::handle_did_close(
+            &mut state,
+            DidCloseTextDocumentParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+            },
+        )
+        .unwrap();
+        let vfs_path = vfs::VfsPath::new(module.clone());
+        assert!(
+            state.vfs.read().file_id(&vfs_path).is_some_and(|id| state.vfs.read().exists(id)),
+            "precondition: didClose left the file disk-backed before exclusions were applied"
+        );
+
+        open_workspace(&mut state, Some(dir.path().to_path_buf()), initial);
+
+        assert!(
+            state.vfs.read().file_id(&vfs_path).is_none_or(|id| !state.vfs.read().exists(id)),
+            "closed excluded file must be evicted from VFS"
+        );
+        assert!(!state.client_named_excluded.contains(&uri));
+    }
+
+    /// A document opened before `bsl-analyzer.toml` excluded its directory must be
+    /// withdrawn once `open_workspace` loads the updated config, not kept as client-named.
+    #[test]
+    fn an_exclusion_added_during_the_wait_withdraws_the_open_document() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("copy")).unwrap();
+        let module = dir.path().join("copy").join("Module.bsl");
+        std::fs::write(&module, MODULE).unwrap();
+        let uri = Url::from_file_path(&module).unwrap();
+        let (mut state, receiver) = waiting_session(&uri);
+
+        // Config edit lands while the platform help is still loading.
+        std::fs::write(dir.path().join("bsl-analyzer.toml"), "[source]\nexclude = [\"copy\"]\n")
+            .unwrap();
+
+        open_workspace(
+            &mut state,
+            Some(dir.path().to_path_buf()),
+            Some(project_model::ExcludedPaths::default()),
+        );
+
+        assert!(state.project.is_some());
+        assert!(
+            !state.client_named_excluded.contains(&uri),
+            "file opened before exclusion existed must not become client-named"
+        );
+        let vfs_path = vfs::VfsPath::new(module);
+        assert!(
+            state.vfs.read().file_id(&vfs_path).is_none_or(|id| !state.vfs.read().exists(id)),
+            "newly excluded open document must be evicted from VFS"
+        );
+        let cleared = receiver.try_iter().any(|msg| match msg {
+            lsp_server::Message::Notification(n)
+                if n.method == "textDocument/publishDiagnostics" =>
+            {
+                n.params["uri"] == uri.as_str()
+                    && n.params["diagnostics"].as_array().is_some_and(Vec::is_empty)
+            }
+            _ => false,
+        });
+        assert!(cleared, "withdrawing newly excluded open document clears published diagnostics");
+    }
+
+    /// A `.bsl-analyzer/watch-paused` signal placed during the help wait must defer
+    /// `set_workspace_root` off the event loop instead of blocking it, and open once lifted.
+    #[test]
+    fn a_paused_workspace_defers_open_until_unpaused_and_shutdown_drops_it() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        std::fs::write(dir.path().join("Module.bsl"), MODULE).unwrap();
+        let pause_file = stdx::read_gate::signal_path(dir.path());
+        std::fs::create_dir_all(pause_file.parent().unwrap()).unwrap();
+        std::fs::write(&pause_file, "").unwrap();
+
+        let (sender, _receiver) = crossbeam_channel::unbounded();
+        let mut state = GlobalState::new(sender);
+        state.init_empty_source_root();
+
+        open_workspace(
+            &mut state,
+            Some(dir.path().to_path_buf()),
+            Some(project_model::ExcludedPaths::default()),
+        );
+        assert!(state.project.is_none(), "paused workspace must not open synchronously");
+        assert!(state.pending_paused_workspace_open.is_some());
+
+        // Still paused: flush is a non-blocking no-op.
+        flush_paused_workspace_open(&mut state);
+        assert!(state.project.is_none());
+
+        // Removing the pause lets the next flush open the workspace.
+        std::fs::remove_file(&pause_file).unwrap();
+        stdx::read_gate::is_paused_fresh(dir.path());
+        flush_paused_workspace_open(&mut state);
+        assert!(state.project.is_some(), "workspace opens once pause clears");
+        assert!(state.pending_paused_workspace_open.is_none());
+
+        // Shutdown skips opening altogether.
+        let (sender, _receiver) = crossbeam_channel::unbounded();
+        let mut shutting_down = GlobalState::new(sender);
+        shutting_down.init_empty_source_root();
+        shutting_down.shutdown_requested = true;
+        open_workspace(
+            &mut shutting_down,
+            Some(dir.path().to_path_buf()),
+            Some(project_model::ExcludedPaths::default()),
+        );
+        assert!(shutting_down.project.is_none());
+        assert!(shutting_down.pending_paused_workspace_open.is_none());
+    }
+
+    /// A client that did not advertise `window.workDoneProgress` receives neither
+    /// `window/workDoneProgress/create` nor `$/progress` for platform help, while a
+    /// client that did receives begin and end.
+    #[test]
+    fn help_progress_follows_client_work_done_progress_capability() {
+        let (sender, receiver) = crossbeam_channel::unbounded();
+        let mut state = GlobalState::new(sender);
+        state.init_empty_source_root();
+        assert!(!state.supports_work_done_progress);
+
+        begin_help_progress(&mut state);
+        assert!(!state.help_progress_active);
+        open_workspace(&mut state, None, None);
+
+        let progress_messages: Vec<_> = receiver
+            .try_iter()
+            .filter(|msg| match msg {
+                lsp_server::Message::Request(r) => r.method == "window/workDoneProgress/create",
+                lsp_server::Message::Notification(n) => n.method == "$/progress",
+                lsp_server::Message::Response(_) => false,
+            })
+            .collect();
+        assert!(
+            progress_messages.is_empty(),
+            "unexpected progress messages: {progress_messages:?}"
+        );
+
+        let (sender, receiver) = crossbeam_channel::unbounded();
+        let mut state = GlobalState::new(sender);
+        state.init_empty_source_root();
+        state.supports_work_done_progress = true;
+
+        begin_help_progress(&mut state);
+        assert!(state.help_progress_active);
+        open_workspace(&mut state, None, None);
+        assert!(!state.help_progress_active);
+
+        let messages: Vec<_> = receiver.try_iter().collect();
+        assert!(messages.iter().any(|msg| matches!(
+            msg,
+            lsp_server::Message::Request(r)
+                if r.method == "window/workDoneProgress/create"
+                    && r.params["token"] == "bslAnalyzer/Platform help"
+        )));
+        assert!(messages.iter().any(|msg| matches!(
+            msg,
+            lsp_server::Message::Notification(n)
+                if n.method == "$/progress"
+                    && n.params["token"] == "bslAnalyzer/Platform help"
+                    && n.params["value"]["kind"] == "begin"
+        )));
+        assert!(messages.iter().any(|msg| matches!(
+            msg,
+            lsp_server::Message::Notification(n)
+                if n.method == "$/progress"
+                    && n.params["token"] == "bslAnalyzer/Platform help"
+                    && n.params["value"]["kind"] == "end"
+        )));
     }
 }

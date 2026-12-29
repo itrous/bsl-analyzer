@@ -639,11 +639,16 @@ struct HeldPackageHost {
     /// Receives one message per request, before its answer.
     asked: mpsc::Receiver<()>,
     /// Dropped to let the answers go.
-    hold: mpsc::Sender<()>,
+    hold: Option<mpsc::Sender<()>>,
+    addr: std::net::SocketAddr,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl HeldPackageHost {
     fn start(corpus: Vec<u8>) -> Self {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
         let manifest = json!({
             "schema_version": 1,
             "corpus_id": "held-fixture",
@@ -655,11 +660,17 @@ impl HeldPackageHost {
         .to_string()
         .into_bytes();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/manifest.json", listener.local_addr().unwrap());
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}/manifest.json");
         let (asking, asked) = mpsc::channel();
         let (hold, held) = mpsc::channel::<()>();
-        std::thread::spawn(move || {
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
             for mut stream in listener.incoming().flatten() {
+                if thread_stop.load(Ordering::Acquire) {
+                    break;
+                }
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut request = String::new();
                 let _ = reader.read_line(&mut request);
@@ -669,6 +680,9 @@ impl HeldPackageHost {
                 }
                 let _ = asking.send(());
                 let _ = held.recv();
+                if thread_stop.load(Ordering::Acquire) {
+                    break;
+                }
                 let body = if request.contains("manifest.json") { &manifest } else { &corpus };
                 let head = format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -678,14 +692,30 @@ impl HeldPackageHost {
                 let _ = stream.write_all(body);
             }
         });
-        Self { url, asked, hold }
+        Self { url, asked, hold: Some(hold), addr, stop, thread: Some(thread) }
+    }
+
+    fn release(&mut self) {
+        self.hold.take();
+    }
+}
+
+impl Drop for HeldPackageHost {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        self.hold.take();
+        let _ = std::net::TcpStream::connect(self.addr);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
 /// The help cannot arrive before the test lets it, so everything answered until then was
 /// answered without it.
 fn serves_while_the_help_is_loading(capabilities: Value) {
-    let host = HeldPackageHost::start(corpus_with_add_text("Held corpus text.").into_bytes());
+    let expects_progress = capabilities["window"]["workDoneProgress"].as_bool().unwrap_or(false);
+    let mut host = HeldPackageHost::start(corpus_with_add_text("Held corpus text.").into_bytes());
     let dir = project(&format!("[platform_help]\nsource = \"external\"\nurl = \"{}\"\n", host.url));
     let file = dir.path().join("Module.bsl");
     let uri = lsp_types::Url::from_file_path(&file).unwrap();
@@ -701,28 +731,51 @@ fn serves_while_the_help_is_loading(capabilities: Value) {
                 && message["params"]["value"]["kind"] == kind
         }
     };
+    let assert_no_help_progress = |message: &Value| {
+        assert!(
+            message["params"]["token"].as_str() != Some("bslAnalyzer/Platform help"),
+            "unexpected platform help progress for client without workDoneProgress: {message}"
+        );
+    };
+    let send_request = |lsp: &mut Lsp, id: u64, method: &str, params: Value| -> Value {
+        lsp.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        lsp.wait_for(|message| {
+            if !expects_progress {
+                assert_no_help_progress(message);
+            }
+            message["id"] == id
+                && message["method"].is_null()
+                && (message.get("result").is_some() || message.get("error").is_some())
+        })
+    };
 
     // Returns with the answer to `initialize`.
     let mut lsp = Lsp::start_command(command, dir.path(), capabilities, common::SILENCE);
     host.asked.recv_timeout(HANG_GUARD).expect("the server asks for the help package");
-    lsp.wait_for(help_progress("begin"));
+    if expects_progress {
+        lsp.wait_for(help_progress("begin"));
+    }
     lsp.send(json!({
         "jsonrpc": "2.0", "method": "textDocument/didOpen",
         "params": {"textDocument": {"uri": uri, "languageId": "bsl", "version": 1, "text": MODULE}}
     }));
     let document = json!({"textDocument": {"uri": uri}});
     for (id, method) in [(2, "textDocument/foldingRange"), (3, "textDocument/documentSymbol")] {
-        let answer = lsp.request(id, method, document.clone());
+        let answer = send_request(&mut lsp, id, method, document.clone());
         assert!(answer["result"].as_array().is_some_and(|items| !items.is_empty()), "{answer}");
     }
     let hover = json!({"textDocument": {"uri": uri}, "position": {"line": 2, "character": 12}});
-    let declined = lsp.request(4, "textDocument/hover", hover);
+    let declined = send_request(&mut lsp, 4, "textDocument/hover", hover);
     assert_eq!(declined["error"]["code"], -32801, "{declined}");
 
-    let HeldPackageHost { hold, .. } = host;
-    drop(hold);
-    lsp.wait_for(help_progress("end"));
+    host.release();
+    if expects_progress {
+        lsp.wait_for(help_progress("end"));
+    }
     lsp.wait_for(|message| {
+        if !expects_progress {
+            assert_no_help_progress(message);
+        }
         message["method"] == "textDocument/publishDiagnostics"
             && message["params"]["uri"] == uri.as_str()
     });

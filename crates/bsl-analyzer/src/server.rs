@@ -132,6 +132,8 @@ pub fn main_loop(connection: Connection) -> Result<()> {
         client_supports_workspace_diagnostic_refresh(&raw_capabilities);
     state.supports_semantic_tokens_refresh =
         client_supports_semantic_tokens_refresh(&initialize_params.capabilities);
+    state.supports_work_done_progress =
+        client_supports_work_done_progress(&initialize_params.capabilities);
 
     state.init_empty_source_root();
 
@@ -140,7 +142,7 @@ pub fn main_loop(connection: Connection) -> Result<()> {
         tracing::info!(?locale, "client supplied LSP locale");
     }
 
-    crate::help_bootstrap::load_beside_the_event_loop(&state, early_config, workspace_root);
+    crate::help_bootstrap::load_beside_the_event_loop(&mut state, early_config, workspace_root);
 
     let loop_result = run_event_loop(&mut state, &connection.receiver);
     cancel_latency_requests_on_shutdown(&mut state);
@@ -299,6 +301,8 @@ fn run_shared_initialized(
         client_supports_workspace_diagnostic_refresh(&raw_capabilities);
     state.supports_semantic_tokens_refresh =
         client_supports_semantic_tokens_refresh(&initialize_params.capabilities);
+    state.supports_work_done_progress =
+        client_supports_work_done_progress(&initialize_params.capabilities);
     state.init_empty_source_root();
     state.lsp_locale = initialize_params.locale.as_deref().map(parse_lsp_locale);
     state.workspace_root = workspace_root.clone();
@@ -411,6 +415,10 @@ fn client_supports_workspace_diagnostic_refresh(raw_capabilities: &serde_json::V
     ["diagnostics", "diagnostic"]
         .iter()
         .any(|key| workspace[key]["refreshSupport"].as_bool().unwrap_or(false))
+}
+
+fn client_supports_work_done_progress(caps: &lsp_types::ClientCapabilities) -> bool {
+    caps.window.as_ref().and_then(|window| window.work_done_progress).unwrap_or(false)
 }
 
 pub fn extract_workspace_root(params: &InitializeParams) -> Option<PathBuf> {
@@ -619,6 +627,7 @@ fn hold_shared_test_gate(variable: &str) {
 
 fn run_event_loop(state: &mut GlobalState, receiver: &Receiver<Message>) -> Result<()> {
     loop {
+        crate::help_bootstrap::flush_paused_workspace_open(state);
         flush_paused_load_finish(state)?;
         flush_paused_vfs_events(state)?;
         flush_paused_watch_only(state)?;
@@ -1730,7 +1739,8 @@ fn flush_paused_view_config(state: &mut GlobalState) {
 }
 
 fn paused_work_pending(state: &GlobalState) -> bool {
-    !state.pending_paused_watch_only.is_empty()
+    state.pending_paused_workspace_open.is_some()
+        || !state.pending_paused_watch_only.is_empty()
         || (state.pending_paused_config_reload && !state.has_unreadable_source_root())
         || (state.pending_paused_rescan && !state.metadata_rename.committing())
         || state.pending_paused_view_config
@@ -1868,8 +1878,8 @@ pub(crate) fn handle_task(state: &mut GlobalState, task: crate::global_state::Ta
     use crate::global_state::Task;
 
     match task {
-        Task::PlatformHelpLoaded { workspace_root } => {
-            crate::help_bootstrap::open_workspace(state, workspace_root);
+        Task::PlatformHelpLoaded { workspace_root, initial_exclusions } => {
+            crate::help_bootstrap::open_workspace(state, workspace_root, initial_exclusions);
         }
         Task::DiskReadCompleted { epoch, task, cancelled } => {
             let read = state.try_disk_read().ok();
