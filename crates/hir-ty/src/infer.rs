@@ -7055,12 +7055,11 @@ impl<'db> InferenceContext<'db> {
     /// Where the definitions of `var_key` reaching `use_stmt` take their values, with loop
     /// variables put back. `None` when no set can be vouched for.
     ///
-    /// Reaching definitions do not see a `Для`/`Для Каждого` header rebind its variable: the
-    /// header is not a statement of any block. Inside a loop over the name, writes made
-    /// before the loop still look as if they reached and the loop's own element does not.
-    /// Inside the innermost such loop the element and the writes made in that loop's body
-    /// are what can reach; outside every such loop, a loop of the name may have left its
-    /// last element behind, and nothing is vouched for.
+    /// Reaching definitions name the loop that bound the variable, not the collection its
+    /// element comes from, so the element is put back from the loop itself. Inside the
+    /// innermost such loop the element and the writes made in that loop's body are what can
+    /// reach; outside every such loop, a loop of the name may have left its last element
+    /// behind, and nothing is vouched for.
     fn enclosing_loop_rebind(&self, var_key: &str, use_stmt: StmtIdx) -> LoopRebind {
         let loop_vars = self.body_loop_vars.get_or_init(|| {
             let mut map: FxHashMap<NormName, Vec<StmtIdx>> = FxHashMap::default();
