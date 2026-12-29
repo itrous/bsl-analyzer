@@ -901,10 +901,6 @@ pub enum BodyDiagnostic<R = TextRange> {
         range: R,
     },
 
-    UsingFindElementByString {
-        range: R,
-    },
-
     UsingGoto {
         range: R,
     },
@@ -1173,9 +1169,6 @@ impl<R> BodyDiagnostic<R> {
             }
             BodyDiagnostic::UsingExternalCodeTools { range } => {
                 BodyDiagnostic::UsingExternalCodeTools { range: f(range) }
-            }
-            BodyDiagnostic::UsingFindElementByString { range } => {
-                BodyDiagnostic::UsingFindElementByString { range: f(range) }
             }
             BodyDiagnostic::UsingGoto { range } => BodyDiagnostic::UsingGoto { range: f(range) },
             BodyDiagnostic::LabelWithoutGoto { name, range } => {
@@ -1501,7 +1494,6 @@ impl<R: Copy> BodyDiagnostic<R> {
             BodyDiagnostic::UseSystemInformation { range } => *range,
             BodyDiagnostic::UsingCancelParameter { range } => *range,
             BodyDiagnostic::UsingExternalCodeTools { range } => *range,
-            BodyDiagnostic::UsingFindElementByString { range } => *range,
             BodyDiagnostic::UsingGoto { range } => *range,
             BodyDiagnostic::LabelWithoutGoto { range, .. } => *range,
             BodyDiagnostic::UsingModalWindows { range, .. } => *range,

@@ -664,19 +664,6 @@ pub(crate) fn is_external_code_tools_method(name: &str) -> bool {
     EXTERNAL_CODE_METHODS.contains(&lower.as_str())
 }
 
-const FIND_BY_DESCRIPTION: &[&str] = &["найтипонаименованию", "findbydescription"];
-
-const FIND_BY_CODE: &[&str] = &["найтипокоду", "findbycode"];
-
-const FIND_BY_NUMBER: &[&str] = &["найтипономеру", "findbynumber"];
-
-pub(crate) fn is_find_element_method(name: &str) -> bool {
-    let lower = name.fold_lower();
-    FIND_BY_DESCRIPTION.contains(&lower.as_str())
-        || FIND_BY_CODE.contains(&lower.as_str())
-        || FIND_BY_NUMBER.contains(&lower.as_str())
-}
-
 pub(crate) fn get_modal_method_replacement(name: &str) -> Option<&'static str> {
     get_capability_replacement(name, CapabilityCategory::ModalWindow)
 }
