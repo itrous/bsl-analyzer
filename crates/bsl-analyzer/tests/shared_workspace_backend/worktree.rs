@@ -40,14 +40,41 @@ fn position(source: &str, name: &str) -> (u64, usize) {
     (line as u64, text[..text.find(name).unwrap()].encode_utf16().count())
 }
 
+fn is_worktree_loading(error: &rmcp::ServiceError) -> bool {
+    matches!(
+        error,
+        rmcp::ServiceError::McpError(error)
+            if error.data.as_ref().is_some_and(|data| {
+                data["code"] == "worktree_loading" && data["retry"] == true
+            })
+    )
+}
+
+/// The answer of the tool itself. A session republishes its view in the background, and a call
+/// that meets it gets `worktree_loading` with `retry: true`: only that refusal is asked again.
+async fn settled(
+    client: &Client,
+    request: CallToolRequestParams,
+) -> Result<rmcp::model::CallToolResult, rmcp::ServiceError> {
+    tokio::time::timeout(test_utils::wait::hang_guard(Duration::from_secs(60)), async {
+        loop {
+            match client.call_tool(request.clone()).await {
+                Err(error) if is_worktree_loading(&error) => {}
+                reply => return reply,
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the worktree never finished loading for {}", request.name))
+}
+
 async fn answer(client: &Client, tool: &'static str, args: Value) -> Value {
     tokio::time::timeout(test_utils::wait::ceiling(Duration::from_secs(60)), async {
         let args = args.as_object().unwrap();
         loop {
-            let call = client
-                .call_tool(CallToolRequestParams::new(tool).with_arguments(args.clone()))
-                .await;
-            match call {
+            let request = CallToolRequestParams::new(tool).with_arguments(args.clone());
+            match settled(client, request).await {
                 Ok(reply) => {
                     let body = reply
                         .structured_content
@@ -61,8 +88,6 @@ async fn answer(client: &Client, tool: &'static str, args: Value) -> Value {
                         return body.clone();
                     }
                 }
-                Err(rmcp::ServiceError::McpError(error))
-                    if error.data.as_ref().is_some_and(|d| d["code"] == "worktree_loading") => {}
                 Err(error) => panic!("{tool}: {error}"),
             }
             tokio::time::sleep(Duration::from_millis(40)).await;
@@ -266,12 +291,7 @@ async fn worktree_junction_and_pid_fail_closed_without_another_owner() {
     assert_eq!(resolved["return_type"], "Число", "{resolved}");
     std::fs::rename(&alias, root.join("prior-link")).unwrap();
     link_directory(&root.join("extensions/provider-c"), &alias);
-    let result = b
-        .call_tool(
-            CallToolRequestParams::new("symbol_info")
-                .with_arguments(Map::from_iter([("symbol".into(), json!("Общий.ДатьЧисло"))])),
-        )
-        .await;
+    let result = settled(&b, dead_mcp()).await;
     let Err(rmcp::ServiceError::McpError(error)) = result else {
         panic!("lost binding: {result:?}")
     };
@@ -692,7 +712,7 @@ async fn scoped_modules(client: &Client) -> String {
         ("mode".into(), json!("source")),
         ("filter".into(), json!("ОбщиеМодули")),
     ]));
-    let response = client.call_tool(request).await.unwrap();
+    let response = settled(client, request).await.unwrap();
     assert_ne!(response.is_error, Some(true), "{response:?}");
     response.content[0].as_text().unwrap().text.clone()
 }
@@ -866,7 +886,7 @@ async fn worktree_alias_loss_requires_reconnect_even_when_the_link_is_restored()
             std::fs::rename(&before, &alias).unwrap();
         }
         for client in [&a, &b] {
-            let result = client.call_tool(dead_mcp()).await;
+            let result = settled(client, dead_mcp()).await;
             let Err(rmcp::ServiceError::McpError(error)) = result else {
                 panic!("lost binding, restored={restored}: {result:?}");
             };
