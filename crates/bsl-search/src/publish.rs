@@ -653,6 +653,8 @@ mod tests {
                 deleted_files: 1,
                 reused_documents: 10,
                 written_documents: 4,
+                superseded_head: None,
+                superseded_head_xmin: None,
             })
         }
     }

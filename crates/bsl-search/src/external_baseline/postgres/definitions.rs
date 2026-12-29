@@ -62,6 +62,9 @@ pub(super) fn find_code_definitions_baseline(
     let rows =
         tx.query(&sql, &[&snapshot_id, &symbol_nfc, &part1_nfc, &mid_like, &head_like, &limit])?;
     if rows.is_empty() && !adapter.lexical_serving_rows_exist(&mut tx, snapshot_id, Some("code"))? {
+        if super::serving_cleanup::is_superseded_serving_pruned_in(&mut tx, adapter, snapshot_id)? {
+            return Err(super::serving_cleanup::serving_pruned_error(snapshot_id));
+        }
         return Err(SearchError::ExternalBaseline(
             "serving_lexical_unavailable: snapshot has no serving rows for lexical search"
                 .to_owned(),
