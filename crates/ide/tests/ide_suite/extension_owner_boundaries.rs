@@ -423,10 +423,13 @@ fn unborrowed_bare_members_are_separate_from_the_effective_object_and_query() {
     }
 }
 
+/// The module of a borrowed object sees the variables of the base module by their bare names,
+/// and an exported one is a field of the object as well.
 #[test]
-fn a_base_module_variable_is_a_field_of_the_object_and_not_a_bare_name() {
+fn a_base_module_variable_is_a_field_of_the_object_and_a_name_of_its_module() {
     let source = "Процедура Проверить()\n    А = ПеременнаяБазы;\n    \
-                  Б = ЭтотОбъект.ПеременнаяБазы;\nКонецПроцедуры\n";
+                  Б = ЭтотОбъект.ПеременнаяБазы;\n    В = НетИмени;\n    \
+                  Г = ЭтотОбъект.НетПоля;\nКонецПроцедуры\n";
     let mut fixture = setup(false, ExtensionScope::InfoBase, "", source);
     let base_object = FileId(5);
     let path = fixture.directory.path().join("base/Documents/Заказ/Ext/ObjectModule.bsl");
@@ -439,9 +442,10 @@ fn a_base_module_variable_is_a_field_of_the_object_and_not_a_bare_name() {
 
     let bare = messages(&fixture, fixture.document, DiagnosticCode::UnresolvedName);
     assert_eq!(bare.len(), 1, "{bare:?}");
-    assert!(bare[0].contains("ПеременнаяБазы"), "{bare:?}");
+    assert!(bare[0].contains("НетИмени"), "{bare:?}");
     let qualified = messages(&fixture, fixture.document, DiagnosticCode::UnresolvedField);
-    assert!(qualified.is_empty(), "{qualified:?}");
+    assert_eq!(qualified.len(), 1, "{qualified:?}");
+    assert!(qualified[0].contains("НетПоля"), "{qualified:?}");
 }
 
 #[test]
