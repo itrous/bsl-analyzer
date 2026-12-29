@@ -17,6 +17,12 @@
     "corpus": "erp",
     "extra_resolve": ["ЗначениеРеквизитаОбъекта", "ЗначениеРеквизит", "ОбщегоНазначения"],
     "extra_top": 50,
+    "fast_path_calls": {
+      "metadata_tree_filter": "Справочник",
+      "neighbors_edge_kind": "subsystem_membership",
+      "neighbors_node_id": "mdo/CommonModule/ОбщегоНазначения",
+      "subsystem_name": "СтандартныеПодсистемы"
+    },
     "module": "src/cf/CommonModules/ОбщегоНазначения/Ext/Module.bsl",
     "pauses_s": [5.0, 10.0, 5.0],
     "runs": 3,
@@ -29,42 +35,42 @@
     "graph_ready_s": {
       "value": 203.7507416960002, "unit": "s", "aggregate": "median_A",
       "record_sha": "7d456ea8a349202dd74f488901d53ccbc3152a56", "measured_at": "2026-12-18T13:24:38+00:00",
-      "evidence": {"kind": "initial", "summary": "remote/row-2026-12-18/summary.json", "role": "candidate", "series": "A", "runs": ["A-c1", "A-c2", "A-c3"], "confirmation": null, "vm": {"flavor": "STD3-16-32", "server_id": "35603d9b-52ce-4ce0-bb7e-5b10984dc918"}, "base_sha": "e30d061e0f14480c19970e267e36fe38772d58fb"}
+      "evidence": {"kind": "owner_target", "summary": "remote/row-2026-12-18/summary.json", "role": "candidate", "series": "A", "runs": ["A-c1", "A-c2", "A-c3"], "confirmation": null, "vm": {"flavor": "STD3-16-32", "server_id": "35603d9b-52ce-4ce0-bb7e-5b10984dc918"}, "base_sha": "e30d061e0f14480c19970e267e36fe38772d58fb", "note": "Значение перенесено как цель на протокол с fast_path_calls без пересъёма (первоисточник: initial, remote/row-2026-12-18/summary.json)."}
     },
     "graph_ready_cpu_s": {
-      "value": 1413.73, "unit": "s", "aggregate": "median_A",
-      "record_sha": "7d456ea8a349202dd74f488901d53ccbc3152a56", "measured_at": "2026-12-18T13:24:38+00:00",
-      "evidence": {"kind": "initial", "summary": "remote/row-2026-12-18/summary.json", "role": "candidate", "series": "A", "runs": ["A-c1", "A-c2", "A-c3"], "confirmation": null, "vm": {"flavor": "STD3-16-32", "server_id": "35603d9b-52ce-4ce0-bb7e-5b10984dc918"}, "base_sha": "e30d061e0f14480c19970e267e36fe38772d58fb"}
+      "value": 990.74, "unit": "s", "aggregate": "median_A",
+      "record_sha": "ed121715e09e97af5b18a2f8d9b9d510c41ae9b3", "measured_at": "2026-12-28T23:32:11+00:00",
+      "evidence": {"kind": "owner_target", "summary": "remote/row-2026-12-29-agy/summary.json", "role": "candidate", "series": "A", "runs": ["A-c1", "A-c2", "A-c3"], "confirmation": null, "vm": {"flavor": "STD3-16-32", "server_id": "d36991f3-1e32-4f0c-aeea-47f4f3d29620"}, "base_sha": "4e595548285746e10c2fe4386ada5ac434d80a34", "note": "Значение перенесено как цель на протокол с fast_path_calls без пересъёма (первоисточник: ratchet, remote/row-2026-12-29-agy/summary.json)."}
     },
     "graph_resolve_s": {
-      "value": 21.604459021000366, "unit": "s", "aggregate": "median_A",
-      "record_sha": "7d456ea8a349202dd74f488901d53ccbc3152a56", "measured_at": "2026-12-18T13:24:38+00:00",
-      "evidence": {"kind": "initial", "summary": "remote/row-2026-12-18/summary.json", "role": "candidate", "series": "A", "runs": ["A-c1", "A-c2", "A-c3"], "confirmation": null, "vm": {"flavor": "STD3-16-32", "server_id": "35603d9b-52ce-4ce0-bb7e-5b10984dc918"}, "base_sha": "e30d061e0f14480c19970e267e36fe38772d58fb"}
+      "value": 7.377356631999646, "unit": "s", "aggregate": "median_A",
+      "record_sha": "ed121715e09e97af5b18a2f8d9b9d510c41ae9b3", "measured_at": "2026-12-28T23:32:11+00:00",
+      "evidence": {"kind": "owner_target", "summary": "remote/row-2026-12-29-agy/summary.json", "role": "candidate", "series": "A", "runs": ["A-c1", "A-c2", "A-c3"], "confirmation": null, "vm": {"flavor": "STD3-16-32", "server_id": "d36991f3-1e32-4f0c-aeea-47f4f3d29620"}, "base_sha": "4e595548285746e10c2fe4386ada5ac434d80a34", "note": "Значение перенесено как цель на протокол с fast_path_calls без пересъёма (первоисточник: ratchet, remote/row-2026-12-29-agy/summary.json)."}
     },
     "diagnostics_workspace_s": {
-      "value": 35.97170784300033, "unit": "s", "aggregate": "median_A",
-      "record_sha": "7d456ea8a349202dd74f488901d53ccbc3152a56", "measured_at": "2026-12-18T13:24:38+00:00",
-      "evidence": {"kind": "initial", "summary": "remote/row-2026-12-18/summary.json", "role": "candidate", "series": "A", "runs": ["A-c1", "A-c2", "A-c3"], "confirmation": null, "vm": {"flavor": "STD3-16-32", "server_id": "35603d9b-52ce-4ce0-bb7e-5b10984dc918"}, "base_sha": "e30d061e0f14480c19970e267e36fe38772d58fb"}
+      "value": 27.592439921999812, "unit": "s", "aggregate": "median_A",
+      "record_sha": "ed121715e09e97af5b18a2f8d9b9d510c41ae9b3", "measured_at": "2026-12-28T23:32:11+00:00",
+      "evidence": {"kind": "owner_target", "summary": "remote/row-2026-12-29-agy/summary.json", "role": "candidate", "series": "A", "runs": ["A-c1", "A-c2", "A-c3"], "confirmation": null, "vm": {"flavor": "STD3-16-32", "server_id": "d36991f3-1e32-4f0c-aeea-47f4f3d29620"}, "base_sha": "4e595548285746e10c2fe4386ada5ac434d80a34", "note": "Значение перенесено как цель на протокол с fast_path_calls без пересъёма (первоисточник: ratchet, remote/row-2026-12-29-agy/summary.json)."}
     },
     "hwm_kb": {
-      "value": 3918924, "unit": "KB", "aggregate": "max_A",
-      "record_sha": "7d456ea8a349202dd74f488901d53ccbc3152a56", "measured_at": "2026-12-18T13:24:38+00:00",
-      "evidence": {"kind": "initial", "summary": "remote/row-2026-12-18/summary.json", "role": "candidate", "series": "A", "runs": ["A-c1", "A-c2", "A-c3"], "confirmation": null, "vm": {"flavor": "STD3-16-32", "server_id": "35603d9b-52ce-4ce0-bb7e-5b10984dc918"}, "base_sha": "e30d061e0f14480c19970e267e36fe38772d58fb"}
+      "value": 3297760, "unit": "KB", "aggregate": "max_A",
+      "record_sha": "ed121715e09e97af5b18a2f8d9b9d510c41ae9b3", "measured_at": "2026-12-28T23:32:11+00:00",
+      "evidence": {"kind": "owner_target", "summary": "remote/row-2026-12-29-agy/summary.json", "role": "candidate", "series": "A", "runs": ["A-c1", "A-c2", "A-c3"], "confirmation": null, "vm": {"flavor": "STD3-16-32", "server_id": "d36991f3-1e32-4f0c-aeea-47f4f3d29620"}, "base_sha": "4e595548285746e10c2fe4386ada5ac434d80a34", "note": "Значение перенесено как цель на протокол с fast_path_calls без пересъёма (первоисточник: ratchet, remote/row-2026-12-29-agy/summary.json)."}
     },
     "references_1_s": {
-      "value": 39.61982480500046, "unit": "s", "aggregate": "median_B",
-      "record_sha": "7d456ea8a349202dd74f488901d53ccbc3152a56", "measured_at": "2026-12-18T13:24:38+00:00",
-      "evidence": {"kind": "initial", "summary": "remote/row-2026-12-18/summary.json", "role": "candidate", "series": "B", "runs": ["B-c1", "B-c2", "B-c3"], "confirmation": null, "vm": {"flavor": "STD3-16-32", "server_id": "35603d9b-52ce-4ce0-bb7e-5b10984dc918"}, "base_sha": "e30d061e0f14480c19970e267e36fe38772d58fb"}
+      "value": 26.03440459600006, "unit": "s", "aggregate": "median_B",
+      "record_sha": "ed121715e09e97af5b18a2f8d9b9d510c41ae9b3", "measured_at": "2026-12-28T23:32:11+00:00",
+      "evidence": {"kind": "owner_target", "summary": "remote/row-2026-12-29-agy/summary.json", "role": "candidate", "series": "B", "runs": ["B-c1", "B-c2", "B-c3"], "confirmation": null, "vm": {"flavor": "STD3-16-32", "server_id": "d36991f3-1e32-4f0c-aeea-47f4f3d29620"}, "base_sha": "4e595548285746e10c2fe4386ada5ac434d80a34", "note": "Значение перенесено как цель на протокол с fast_path_calls без пересъёма (первоисточник: ratchet, remote/row-2026-12-29-agy/summary.json)."}
     },
     "references_2_same_s": {
-      "value": 8.965446072000304, "unit": "s", "aggregate": "median_B",
-      "record_sha": "7d456ea8a349202dd74f488901d53ccbc3152a56", "measured_at": "2026-12-18T13:24:38+00:00",
-      "evidence": {"kind": "initial", "summary": "remote/row-2026-12-18/summary.json", "role": "candidate", "series": "B", "runs": ["B-c1", "B-c2", "B-c3"], "confirmation": null, "vm": {"flavor": "STD3-16-32", "server_id": "35603d9b-52ce-4ce0-bb7e-5b10984dc918"}, "base_sha": "e30d061e0f14480c19970e267e36fe38772d58fb"}
+      "value": 4.896276042999489, "unit": "s", "aggregate": "median_B",
+      "record_sha": "ed121715e09e97af5b18a2f8d9b9d510c41ae9b3", "measured_at": "2026-12-28T23:32:11+00:00",
+      "evidence": {"kind": "owner_target", "summary": "remote/row-2026-12-29-agy/summary.json", "role": "candidate", "series": "B", "runs": ["B-c1", "B-c2", "B-c3"], "confirmation": null, "vm": {"flavor": "STD3-16-32", "server_id": "d36991f3-1e32-4f0c-aeea-47f4f3d29620"}, "base_sha": "4e595548285746e10c2fe4386ada5ac434d80a34", "note": "Значение перенесено как цель на протокол с fast_path_calls без пересъёма (первоисточник: ratchet, remote/row-2026-12-29-agy/summary.json)."}
     },
     "references_3_other_s": {
-      "value": 20.844690236999668, "unit": "s", "aggregate": "median_B",
-      "record_sha": "7d456ea8a349202dd74f488901d53ccbc3152a56", "measured_at": "2026-12-18T13:24:38+00:00",
-      "evidence": {"kind": "initial", "summary": "remote/row-2026-12-18/summary.json", "role": "candidate", "series": "B", "runs": ["B-c1", "B-c2", "B-c3"], "confirmation": null, "vm": {"flavor": "STD3-16-32", "server_id": "35603d9b-52ce-4ce0-bb7e-5b10984dc918"}, "base_sha": "e30d061e0f14480c19970e267e36fe38772d58fb"}
+      "value": 6.950742711000203, "unit": "s", "aggregate": "median_B",
+      "record_sha": "ed121715e09e97af5b18a2f8d9b9d510c41ae9b3", "measured_at": "2026-12-28T23:32:11+00:00",
+      "evidence": {"kind": "owner_target", "summary": "remote/row-2026-12-29-agy/summary.json", "role": "candidate", "series": "B", "runs": ["B-c1", "B-c2", "B-c3"], "confirmation": null, "vm": {"flavor": "STD3-16-32", "server_id": "d36991f3-1e32-4f0c-aeea-47f4f3d29620"}, "base_sha": "4e595548285746e10c2fe4386ada5ac434d80a34", "note": "Значение перенесено как цель на протокол с fast_path_calls без пересъёма (первоисточник: ratchet, remote/row-2026-12-29-agy/summary.json)."}
     }
   }
 }

@@ -13,9 +13,10 @@ use parser_error::ParseError;
 
 pub use crate::{
     ast_utils::{
-        extract_leading_comment_lines_at_offset, extract_leading_comments,
+        extract_leading_comment_lines_at_offset,
+        extract_leading_comment_lines_with_ranges_at_offset, extract_leading_comments,
         extract_leading_comments_at_offset, extract_variable_comments_at_offset,
-        has_trailing_comment, has_variable_description, trailing_semicolon,
+        has_trailing_comment, has_variable_description, trailing_semicolon, LeadingCommentLine,
     },
     comment_run::{
         comment_runs, comment_runs_of, comment_token_is_string_text, CommentLine, CommentRun,
@@ -26,7 +27,7 @@ pub use crate::{
         clear_shared_node_cache, with_shared_node_cache, BslLanguage, SyntaxElement, SyntaxNode,
         SyntaxNodePtr, SyntaxToken, SyntaxTreeBuilder,
     },
-    token_walk::prev_token_past_empty,
+    token_walk::{next_token_past_empty, prev_token_past_empty},
 };
 pub use rowan::{
     Direction, GreenNode, GreenNodeData, NodeCache, NodeOrToken, TextRange, TextSize,

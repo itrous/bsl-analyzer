@@ -281,7 +281,7 @@ pub trait ConfigsDatabase: DefDatabase {
     /// per-MDO granularity and base + own-extension scoping as [`resolve_register`].
     fn resolve_register_by_name(&self, file_id: FileId, name: &str) -> Option<Arc<Register>>;
 
-    /// Whether the effective object/manager module surface visible to `file_id`
+    /// Whether the effective object/manager/record-set module surface visible to `file_id`
     /// exports `variable_name` for the metadata object.
     fn has_effective_module_variable(
         &self,

@@ -1172,8 +1172,8 @@ struct OutlineParams {
     /// extension repeats the configuration's layout, so the same relative path exists under
     /// several roots and the pair is what names one file.
     root_id: Option<String>,
-    /// `full` (default) — every region and declaration; `regions` — the region skeleton alone,
-    /// for a module too big to read method by method.
+    /// `full` (default) — every region and declaration; `regions` — the regions alone, for a
+    /// module too big to read method by method.
     mode: Option<String>,
     /// Output budget in tokens (~4 chars each); an over-budget map stops partway through the
     /// file and the response carries `truncated: true` with a `budget_hint` (default 6000).
@@ -3656,8 +3656,8 @@ impl McpServer {
     /// The map of ONE `.bsl` file: its `#Область` tree, the procedures, functions and module
     /// variables it declares, each with its export flag, compilation directives, parameters
     /// (with `Знач` and default values) and 0-based UTF-16 ranges. Method BODIES are never
-    /// returned — read the file for those, or ask `search`. Use it to orient yourself in an
-    /// unfamiliar module before reading it, or to find where a declaration sits. Params: `path`
+    /// returned — read the file for those, or ask `search`; the regions inside them are listed in
+    /// `body_regions`. Use it to get to know a module or to find a declaration. Params: `path`
     /// (required) with optional `root_id` naming the source root it is spelled against, `mode`
     /// (`full` | `regions` — the region skeleton alone, for a big module), `max_output_tokens`.
     /// Answers from one parse of that file: no index is built, nothing is ever `loading`, and
@@ -6924,16 +6924,16 @@ mod tool_descriptions {
             The map of ONE `.bsl` file: its `#Область` tree, the procedures, functions and module
             variables it declares, each with its export flag, compilation directives, parameters
             (with `Знач` and default values) and 0-based UTF-16 ranges. Method BODIES are never
-            returned — read the file for those, or ask `search`. Use it to orient yourself in an
-            unfamiliar module before reading it, or to find where a declaration sits. Params: `path`
+            returned — read the file for those, or ask `search`; the regions inside them are listed in
+            `body_regions`. Use it to get to know a module or to find a declaration. Params: `path`
             (required) with optional `root_id` naming the source root it is spelled against, `mode`
             (`full` | `regions` — the region skeleton alone, for a big module), `max_output_tokens`.
             Answers from one parse of that file: no index is built, nothing is ever `loading`, and
             the answer is the same whether or not the workspace has been analysed.
               - max_output_tokens: Output budget in tokens (~4 chars each); an over-budget map stops partway through the
             file and the response carries `truncated: true` with a `budget_hint` (default 6000).
-              - mode: `full` (default) — every region and declaration; `regions` — the region skeleton alone,
-            for a module too big to read method by method.
+              - mode: `full` (default) — every region and declaration; `regions` — the regions alone, for a
+            module too big to read method by method.
               - path: Absolute or workspace-relative `.bsl` path, or a path relative to `root_id`.
               - root_id: The source root `path` is spelled against, as carried by every `search` code hit. Omit
             for a path already spelled against the workspace; `""` names the configuration. An

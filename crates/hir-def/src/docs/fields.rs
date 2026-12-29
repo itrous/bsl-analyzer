@@ -117,7 +117,7 @@ fn parse_field(line: &str, level: usize) -> Option<ParameterDoc> {
 ///
 /// The key ends at the first single closing quote (`""` inside is an escaped quote), so dashes,
 /// spaces and ` - ` inside the quotes belong to the key and never to the separator.
-fn parse_map_entry(item: &str) -> Option<MapEntryDoc> {
+pub(super) fn parse_map_entry(item: &str) -> Option<MapEntryDoc> {
     let mut chars = item.char_indices().skip(1).peekable();
     let close = loop {
         let (index, character) = chars.next()?;

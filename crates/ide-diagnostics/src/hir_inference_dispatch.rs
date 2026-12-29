@@ -5,6 +5,7 @@ use hir::SecurityCategory;
 use hir::{
     BodySourceMap, DefWithBodyId, ExprId, InferenceDiagnostic, LocalRange, RedundantAccessKind,
 };
+use syntax::TextSize;
 
 pub(crate) const INFERENCE_DIAGNOSTICS: &[DiagnosticCode] = &[
     DiagnosticCode::UnresolvedName,
@@ -30,6 +31,7 @@ pub(crate) const INFERENCE_DIAGNOSTICS: &[DiagnosticCode] = &[
     DiagnosticCode::ExternalAppStarting,
     DiagnosticCode::FileSystemAccess,
     DiagnosticCode::UninitializedLocalVariable,
+    DiagnosticCode::UsingFindElementByString,
 ];
 
 /// The body's own inference diagnostics, in the body's coordinates.
@@ -99,7 +101,7 @@ fn dispatch_local(
     acc: &mut Vec<Diagnostic<LocalRange>>,
 ) {
     for diag in diags {
-        let Some(range) = source_map.expr_range(diagnostic_expr(diag)) else {
+        let Some(range) = diagnostic_range(source_map, diag) else {
             tracing::debug!(?diag, "dropping inference diagnostic: ExprId has no range");
             continue;
         };
@@ -132,9 +134,24 @@ fn diagnostic_expr(diag: &InferenceDiagnostic) -> ExprId {
         InferenceDiagnostic::PlatformMemberHiddenByCompatibilityMode { expr, .. } => *expr,
         InferenceDiagnostic::ModuleAccessibility { expr, .. } => *expr,
         InferenceDiagnostic::GuardedCall { expr, .. } => *expr,
+        InferenceDiagnostic::SearchByLiteral { expr, .. } => *expr,
         InferenceDiagnostic::ImplicitDatabaseRead { expr, .. } => *expr,
         InferenceDiagnostic::UninitializedRead { expr, .. } => *expr,
     }
+}
+
+/// The whole expression, except for a search by a literal: it is marked from the method name on,
+/// so that a long receiver chain does not hide the call itself.
+fn diagnostic_range(source_map: &BodySourceMap, diag: &InferenceDiagnostic) -> Option<LocalRange> {
+    let range = source_map.expr_range(diagnostic_expr(diag))?;
+    let InferenceDiagnostic::SearchByLiteral { callee, method, .. } = diag else {
+        return Some(range);
+    };
+    // Measure from the end of `callee` rather than subtracting lengths: a parenthesised
+    // callee starts inside `range`, while `callee` always ends right at the method name.
+    let callee_end = source_map.expr_range(*callee)?.in_root().end();
+    let arguments = range.in_root().end().checked_sub(callee_end)?;
+    Some(range.suffix(TextSize::of(method.as_str()) + arguments))
 }
 
 fn dispatch_inference_diagnostic(
@@ -295,6 +312,9 @@ fn dispatch_inference_diagnostic(
             SecurityCategory::FileSystem => handlers::file_system_access::from_hir(range, ctx),
             _ => None,
         },
+        InferenceDiagnostic::SearchByLiteral { .. } => {
+            handlers::using_find_element_by_string::from_hir(range, ctx)
+        }
         InferenceDiagnostic::ImplicitDatabaseRead { kind, .. } => {
             handlers::implicit_database_read_in_cycle::from_hir(kind, range, ctx)
         }

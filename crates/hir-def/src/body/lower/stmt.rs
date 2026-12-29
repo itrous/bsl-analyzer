@@ -458,7 +458,7 @@ pub(crate) fn lower_stmt(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Option<Stm
             Some(Stmt::Continue)
         }
         SyntaxKind::GOTO_STMT => lower_goto_stmt(ctx, node),
-        SyntaxKind::LABEL_STMT => lower_label_stmt(node),
+        SyntaxKind::LABEL_STMT => lower_label_stmt(ctx, node),
         SyntaxKind::EXECUTE_STMT => lower_execute_stmt(ctx, node),
         SyntaxKind::ADD_HANDLER_STMT => lower_add_handler_stmt(ctx, node),
         SyntaxKind::REMOVE_HANDLER_STMT => lower_remove_handler_stmt(ctx, node),
@@ -1018,15 +1018,16 @@ fn lower_goto_stmt(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Option<Stmt> {
     Some(Stmt::Goto(Name::new(label_token.text())))
 }
 
-fn lower_label_stmt(node: &SyntaxNode) -> Option<Stmt> {
+fn lower_label_stmt(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Option<Stmt> {
     let label_token = label_name_token(node)?;
+    ctx.labels.push((label_token.clone(), node.clone()));
 
     Some(Stmt::Label(Name::new(label_token.text())))
 }
 
 /// The label name: an identifier, or a keyword the parser took as the name
 /// right behind the tilde (`~КонецЦикла`).
-fn label_name_token(node: &SyntaxNode) -> Option<syntax::SyntaxToken> {
+pub(super) fn label_name_token(node: &SyntaxNode) -> Option<syntax::SyntaxToken> {
     let mut after_tilde = false;
     for token in node.children_with_tokens().filter_map(|el| el.into_token()) {
         let kind = token.kind();
