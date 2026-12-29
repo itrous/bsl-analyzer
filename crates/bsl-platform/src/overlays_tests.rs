@@ -1242,7 +1242,7 @@ fn the_documented_examples_load_as_they_stand() {
             + super::overlay_schema::parse_parameter_passing_attestations(block).unwrap().len()
             + super::overlay_schema::call_value_effect_entries(block).unwrap().len()
             + super::overlay_schema::system_enum_environment_entries(block).unwrap().len()
-            + crate::element_names::entries(block).unwrap();
+            + crate::element_names::ElementNames::parse(block).unwrap().entry_count();
         assert!(entries > 0, "an example documents no section entry:\n{block}");
     }
 }

@@ -6,380 +6,848 @@
 //! corrected in every corpus. The sections are applied after all the others: those address
 //! an element by the name the corpus gives it.
 
-use rustc_hash::FxHashMap;
-use serde_json::{Map, Value};
+use rustc_hash::{FxHashMap, FxHashSet};
+use serde_json::Value;
+use smol_str::SmolStr;
+use stdx::case::{eq_ignore_case, CaseExt};
 
-use crate::overlays::{require_only_fields, required_string, OverlayError};
+use crate::overlays::{
+    element_name_correction_entries, property_name_alias_entries, require_only_fields,
+    required_string, OverlayError,
+};
+use crate::snapshot::PlatformSnapshot;
+use crate::types::MethodParam;
 
 /// A misspelt pair of names: `(russian_name, english_name)` as the corpus has them.
 type NamePair = (String, String);
 
-/// Corrects the names of the corpus `data`. A pair it does not have is skipped: the help
-/// of another release may lack the element or spell it right.
-pub(crate) fn apply(data: &mut Value, overlays: &str) -> Result<(), OverlayError> {
-    let root: Value = serde_json::from_str(overlays)
-        .map_err(|error| OverlayError(format!("malformed overlay JSON: {error}")))?;
-    let corrections = parse_corrections(&root)?;
-    correct_types(data, &corrections);
-    for section in ["methods", "global_functions", "properties"] {
-        for record in records(data, section) {
-            let Some(corrected) = name_pair(record).and_then(|pair| corrections.get(&pair)) else {
-                continue;
-            };
-            let documented =
-                record.get_mut("documentation").and_then(|docs| docs.get_mut("syntax"));
-            if let Some(Value::String(syntax)) = documented {
-                *syntax = syntax.replace(&corrected.wrong_russian, &corrected.names.0);
-            }
-            corrected.write_to(record);
-        }
-    }
-    add_aliases(data, &root)
-}
-
+#[derive(Debug, Clone)]
 struct Correction {
-    wrong_russian: String,
-    names: NamePair,
+    russian: String,
+    english: String,
 }
 
-impl Correction {
-    fn write_to(&self, record: &mut Value) {
-        record["name"] = Value::String(self.names.0.clone());
-        record["english_name"] = Value::String(self.names.1.clone());
-    }
+#[derive(Debug, Clone)]
+struct PropertyAlias {
+    owner: String,
+    russian: String,
+    english_names: Vec<String>,
 }
 
-fn records<'a>(data: &'a mut Value, section: &str) -> impl Iterator<Item = &'a mut Value> {
-    data.get_mut(section).and_then(Value::as_array_mut).into_iter().flatten()
+/// Parsed `element_name_corrections` and `property_name_aliases` overlay sections.
+#[derive(Debug, Default)]
+pub(crate) struct ElementNames {
+    corrections: FxHashMap<NamePair, Correction>,
+    aliases: Vec<PropertyAlias>,
+    #[cfg(test)]
+    correction_entry_count: usize,
 }
 
-fn name_pair(record: &Value) -> Option<NamePair> {
-    let name = |field: &str| record.get(field).and_then(Value::as_str).map(str::to_owned);
-    Some((name("name")?, name("english_name")?))
-}
+impl ElementNames {
+    pub(crate) fn parse(overlays: &str) -> Result<Self, OverlayError> {
+        let correction_entries = element_name_correction_entries(overlays)?;
+        let alias_entries = property_name_alias_entries(overlays)?;
 
-/// Corrects the type records and everything that refers to them: the members by the English
-/// name of their owner, the type lists by the Russian one.
-fn correct_types(data: &mut Value, corrections: &FxHashMap<NamePair, Correction>) {
-    let taken: Vec<NamePair> = records(data, "types").filter_map(|ty| name_pair(ty)).collect();
-    let mut owners: FxHashMap<String, String> = FxHashMap::default();
-    let mut references: Vec<(String, String)> = Vec::new();
-    for ty in records(data, "types") {
-        let Some(pair) = name_pair(ty) else { continue };
-        let Some(corrected) = corrections.get(&pair) else { continue };
-        let (russian, english) = &corrected.names;
-        // Two types of one name could not be told apart.
-        if taken.iter().any(|other| {
-            *other != pair && (other.0 == *russian || other.1.eq_ignore_ascii_case(english))
-        }) {
-            continue;
-        }
-        corrected.write_to(ty);
-        if pair.1 != *english {
-            owners.insert(pair.1, english.clone());
-        }
-        if pair.0 != *russian {
-            references.push((pair.0, russian.clone()));
-        }
-    }
-    for section in ["methods", "properties", "constructors"] {
-        for record in records(data, section) {
-            let owner = record.get("type_name").and_then(Value::as_str);
-            if let Some(corrected) = owner.and_then(|owner| owners.get(owner)) {
-                record["type_name"] = Value::String(corrected.clone());
-            }
-        }
-    }
-    if references.is_empty() {
-        return;
-    }
-    for section in ["types", "methods", "global_functions", "properties", "constructors"] {
-        for record in records(data, section) {
-            for field in
-                ["iter_element_types", "return_type", "property_types", "parameters", "variants"]
-            {
-                if let Some(value) = record.get_mut(field) {
-                    correct_references(value, &references);
-                }
-            }
-        }
-    }
-}
-
-/// Corrects the type names inside `value`: a type list, a list of them, or parameters, of
-/// which only `param_type` names types.
-fn correct_references(value: &mut Value, references: &[(String, String)]) {
-    match value {
-        Value::String(types) => {
-            for (wrong, right) in references {
-                if types.contains(wrong.as_str()) {
-                    *types = types.replace(wrong.as_str(), right);
-                }
-            }
-        }
-        Value::Array(items) => {
-            items.iter_mut().for_each(|item| correct_references(item, references));
-        }
-        Value::Object(parameter) => {
-            for field in ["param_type", "parameters"] {
-                if let Some(value) = parameter.get_mut(field) {
-                    correct_references(value, references);
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-fn section<'a>(root: &'a Value, name: &str) -> Result<Vec<&'a Map<String, Value>>, OverlayError> {
-    match root.get(name) {
-        None => Ok(Vec::new()),
-        Some(Value::Array(entries)) => entries
-            .iter()
-            .map(|entry| {
-                entry
+        let mut corrections = FxHashMap::default();
+        for (index, entry) in correction_entries.iter().enumerate() {
+            let context = format!("element name correction {index}");
+            let invalid = |message: String| OverlayError(format!("{context} {message}"));
+            let entry = entry.as_object().ok_or_else(|| invalid("must be an object".to_owned()))?;
+            require_only_fields(entry, &["elements", "evidence_source", "rationale"], &context)?;
+            required_string(entry, "evidence_source", index)?;
+            required_string(entry, "rationale", index)?;
+            let elements = entry
+                .get("elements")
+                .and_then(Value::as_array)
+                .filter(|elements| !elements.is_empty())
+                .ok_or_else(|| invalid("elements must be a non-empty array".to_owned()))?;
+            for element in elements {
+                let element = element
                     .as_object()
-                    .ok_or_else(|| OverlayError(format!("overlay {name} must hold objects")))
-            })
-            .collect(),
-        Some(_) => Err(OverlayError(format!("overlay {name} must be an array"))),
-    }
-}
+                    .ok_or_else(|| invalid("elements must be objects".to_owned()))?;
+                require_only_fields(
+                    element,
+                    &[
+                        "russian_name",
+                        "english_name",
+                        "platform_russian_name",
+                        "platform_english_name",
+                    ],
+                    &context,
+                )?;
+                let russian = required_string(element, "russian_name", index)?;
+                let english = required_string(element, "english_name", index)?;
+                let corrected = |field: &str, wrong: &str| match element.get(field) {
+                    None => Ok(wrong.to_owned()),
+                    Some(_) => required_string(element, field, index),
+                };
+                let target_ru = corrected("platform_russian_name", &russian)?;
+                let target_en = corrected("platform_english_name", &english)?;
+                if target_ru == russian && target_en == english {
+                    return Err(invalid(format!("changes nothing in {english}")));
+                }
+                let pair = (russian, english);
+                let correction = Correction { russian: target_ru, english: target_en };
+                if corrections.insert(pair.clone(), correction).is_some() {
+                    return Err(invalid(format!("repeats {}", pair.0)));
+                }
+            }
+        }
 
-fn parse_corrections(root: &Value) -> Result<FxHashMap<NamePair, Correction>, OverlayError> {
-    let mut corrections = FxHashMap::default();
-    for (index, entry) in section(root, "element_name_corrections")?.into_iter().enumerate() {
-        let context = format!("element name correction {index}");
-        let invalid = |message: String| OverlayError(format!("{context} {message}"));
-        require_only_fields(entry, &["elements", "evidence_source", "rationale"], &context)?;
-        required_string(entry, "evidence_source", index)?;
-        required_string(entry, "rationale", index)?;
-        let elements = entry
-            .get("elements")
-            .and_then(Value::as_array)
-            .filter(|elements| !elements.is_empty())
-            .ok_or_else(|| invalid("elements must be a non-empty array".to_owned()))?;
-        for element in elements {
-            let element = element
+        let mut aliases = Vec::with_capacity(alias_entries.len());
+        for (index, entry) in alias_entries.iter().enumerate() {
+            let context = format!("property name alias {index}");
+            let entry = entry
                 .as_object()
-                .ok_or_else(|| invalid("elements must be objects".to_owned()))?;
+                .ok_or_else(|| OverlayError(format!("{context} must be an object")))?;
             require_only_fields(
-                element,
-                &["russian_name", "english_name", "platform_russian_name", "platform_english_name"],
+                entry,
+                &["type", "russian_name", "english_names", "evidence_source", "rationale"],
                 &context,
             )?;
-            let russian = required_string(element, "russian_name", index)?;
-            let english = required_string(element, "english_name", index)?;
-            let corrected = |field: &str, wrong: &str| match element.get(field) {
-                None => Ok(wrong.to_owned()),
-                Some(_) => required_string(element, field, index),
-            };
-            let names = (
-                corrected("platform_russian_name", &russian)?,
-                corrected("platform_english_name", &english)?,
-            );
-            let pair = (russian, english);
-            if names == pair {
-                return Err(invalid(format!("changes nothing in {}", pair.1)));
+            required_string(entry, "evidence_source", index)?;
+            required_string(entry, "rationale", index)?;
+            let owner = required_string(entry, "type", index)?;
+            let russian = required_string(entry, "russian_name", index)?;
+            let raw_names = entry
+                .get("english_names")
+                .and_then(Value::as_array)
+                .filter(|names| names.len() > 1)
+                .ok_or_else(|| {
+                    OverlayError(format!("{context} english_names must be two or more strings"))
+                })?;
+            let mut english_names = Vec::with_capacity(raw_names.len());
+            let mut seen = FxHashSet::default();
+            for raw in raw_names {
+                let name =
+                    raw.as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| {
+                        OverlayError(format!(
+                            "{context} english_names must be two or more non-empty strings"
+                        ))
+                    })?;
+                if !seen.insert(name.to_ascii_lowercase()) {
+                    return Err(OverlayError(format!("{context} english_names repeats {name}")));
+                }
+                english_names.push(name.to_owned());
             }
-            let correction = Correction { wrong_russian: pair.0.clone(), names };
-            if let Some(repeated) = corrections.insert(pair, correction) {
-                return Err(invalid(format!("repeats {}", repeated.wrong_russian)));
+            aliases.push(PropertyAlias { owner, russian, english_names });
+        }
+
+        Ok(Self {
+            corrections,
+            aliases,
+            #[cfg(test)]
+            correction_entry_count: correction_entries.len(),
+        })
+    }
+
+    /// Corrects the names of a decoded `PlatformSnapshot` in place.
+    ///
+    /// Runs after all other overlay sections, so every earlier section addresses elements by
+    /// their corpus names while attestations and ID-keyed effects follow the renamed elements.
+    pub(crate) fn apply_to_snapshot(&self, snapshot: &mut PlatformSnapshot) {
+        if !self.corrections.is_empty() {
+            self.correct_types(snapshot);
+            self.correct_methods(snapshot);
+            self.correct_global_functions(snapshot);
+            self.correct_properties(snapshot);
+        }
+        if !self.aliases.is_empty() {
+            self.add_property_aliases(snapshot);
+        }
+    }
+
+    /// Corrects a `(ru, en)` global catalog symbol pair if a correction matches it.
+    pub(crate) fn correct_global_symbol<'a>(
+        &'a self,
+        ru: &'a str,
+        en: &'a str,
+    ) -> (&'a str, &'a str) {
+        match self.corrections.get(&(ru.to_owned(), en.to_owned())) {
+            Some(c) => (c.russian.as_str(), c.english.as_str()),
+            None => (ru, en),
+        }
+    }
+
+    /// Number of overlay entries across both sections.
+    #[cfg(test)]
+    pub(crate) fn entry_count(&self) -> usize {
+        self.correction_entry_count + self.aliases.len()
+    }
+
+    fn correct_types(&self, snapshot: &mut PlatformSnapshot) {
+        let mut source_en_counts: FxHashMap<String, usize> = FxHashMap::default();
+        let mut taken_ru: FxHashMap<String, usize> = FxHashMap::default();
+        let mut taken_en: FxHashMap<String, usize> = FxHashMap::default();
+        for ty in &snapshot.types {
+            *source_en_counts.entry(ty.english_name.to_ascii_lowercase()).or_default() += 1;
+            *taken_ru.entry(ty.name.as_str().fold_lower()).or_default() += 1;
+            *taken_en.entry(ty.english_name.to_ascii_lowercase()).or_default() += 1;
+        }
+
+        let mut owner_en_renames: FxHashMap<String, SmolStr> = FxHashMap::default();
+        let mut type_refs: FxHashMap<String, SmolStr> = FxHashMap::default();
+        let mut ctor_syntax_renames: FxHashMap<SmolStr, (String, String)> = FxHashMap::default();
+
+        for ty in &mut snapshot.types {
+            let pair = (ty.name.to_string(), ty.english_name.to_string());
+            let Some(corrected) = self.corrections.get(&pair) else { continue };
+            let old_ru_key = ty.name.as_str().fold_lower();
+            let old_en_key = ty.english_name.to_ascii_lowercase();
+            let new_ru_key = corrected.russian.as_str().fold_lower();
+            let new_en_key = corrected.english.to_ascii_lowercase();
+
+            let ru_changed = old_ru_key != new_ru_key;
+            let en_changed = old_en_key != new_en_key;
+
+            // Cannot safely re-parent members if two corpus types share the old English name.
+            if en_changed && source_en_counts.get(&old_en_key).copied().unwrap_or(0) > 1 {
+                continue;
+            }
+            // Only guard names that actually change, against the live (updated) taken set.
+            if ru_changed && taken_ru.get(&new_ru_key).copied().unwrap_or(0) > 0 {
+                continue;
+            }
+            if en_changed && taken_en.get(&new_en_key).copied().unwrap_or(0) > 0 {
+                continue;
+            }
+
+            if ru_changed {
+                decrement_count(&mut taken_ru, &old_ru_key);
+                *taken_ru.entry(new_ru_key).or_default() += 1;
+                type_refs.insert(pair.0.clone(), SmolStr::new(&corrected.russian));
+            }
+            if en_changed {
+                decrement_count(&mut taken_en, &old_en_key);
+                *taken_en.entry(new_en_key).or_default() += 1;
+                owner_en_renames.insert(pair.1.clone(), SmolStr::new(&corrected.english));
+                type_refs.insert(pair.1.clone(), SmolStr::new(&corrected.english));
+            }
+            let new_en = SmolStr::new(&corrected.english);
+            if ru_changed {
+                ctor_syntax_renames.insert(new_en.clone(), (pair.0, corrected.russian.clone()));
+            }
+            ty.name = SmolStr::new(&corrected.russian);
+            ty.english_name = new_en;
+        }
+
+        if !owner_en_renames.is_empty() {
+            for method in &mut snapshot.methods {
+                if let Some(new_owner) = owner_en_renames.get(method.type_name.as_str()) {
+                    method.type_name = new_owner.clone();
+                }
+            }
+            for prop in &mut snapshot.properties {
+                if let Some(new_owner) = owner_en_renames.get(prop.type_name.as_str()) {
+                    prop.type_name = new_owner.clone();
+                }
+            }
+            for ctor in &mut snapshot.constructors {
+                if let Some(new_owner) = owner_en_renames.get(ctor.type_name.as_str()) {
+                    ctor.type_name = new_owner.clone();
+                }
+            }
+            for attestation in &mut snapshot.member_surface_attestations {
+                if let Some(new_owner) = owner_en_renames.get(attestation.type_name.as_str()) {
+                    attestation.type_name = new_owner.to_string();
+                }
+            }
+        }
+
+        if !type_refs.is_empty() {
+            for ty in &mut snapshot.types {
+                rewrite_smol_list(&mut ty.iter_element_types, &type_refs);
+            }
+            for method in &mut snapshot.methods {
+                rewrite_opt_type(&mut method.return_type, &type_refs);
+                rewrite_params(&mut method.parameters, &type_refs);
+                for variant in &mut method.variants {
+                    rewrite_params(&mut variant.parameters, &type_refs);
+                }
+            }
+            for func in &mut snapshot.global_functions {
+                rewrite_opt_type(&mut func.return_type, &type_refs);
+                rewrite_params(&mut func.parameters, &type_refs);
+                for variant in &mut func.variants {
+                    rewrite_params(&mut variant.parameters, &type_refs);
+                }
+            }
+            for prop in &mut snapshot.properties {
+                rewrite_smol_list(&mut prop.property_types, &type_refs);
+            }
+            for ctor in &mut snapshot.constructors {
+                rewrite_params(&mut ctor.parameters, &type_refs);
+            }
+        }
+
+        if !ctor_syntax_renames.is_empty() {
+            let ctor_owner: FxHashMap<u32, SmolStr> =
+                snapshot.constructors.iter().map(|c| (c.id, c.type_name.clone())).collect();
+            for docs in &mut snapshot.constructor_docs {
+                let Some(owner) = ctor_owner.get(&docs.constructor_id) else { continue };
+                if let Some((old_ru, new_ru)) = ctor_syntax_renames.get(owner) {
+                    docs.syntax = replace_identifier_token(&docs.syntax, old_ru, new_ru, true);
+                }
             }
         }
     }
-    Ok(corrections)
-}
 
-/// Gives a property every English name the platform knows it by. The corpus holds one record
-/// per name, as it already does for the pairs it documents itself.
-fn add_aliases(data: &mut Value, root: &Value) -> Result<(), OverlayError> {
-    for (index, entry) in section(root, "property_name_aliases")?.into_iter().enumerate() {
-        let context = format!("property name alias {index}");
-        require_only_fields(
-            entry,
-            &["type", "russian_name", "english_names", "evidence_source", "rationale"],
-            &context,
-        )?;
-        required_string(entry, "evidence_source", index)?;
-        required_string(entry, "rationale", index)?;
-        let owner = required_string(entry, "type", index)?;
-        let russian = required_string(entry, "russian_name", index)?;
-        let names: Option<Vec<&str>> = entry
-            .get("english_names")
-            .and_then(Value::as_array)
-            .filter(|names| names.len() > 1)
-            .and_then(|names| names.iter().map(Value::as_str).collect());
-        let names = names.ok_or_else(|| {
-            OverlayError(format!("{context} english_names must be two or more strings"))
-        })?;
+    fn correct_methods(&self, snapshot: &mut PlatformSnapshot) {
+        let mut taken_ru: FxHashMap<(String, String), usize> = FxHashMap::default();
+        let mut taken_en: FxHashMap<(String, String), usize> = FxHashMap::default();
+        for m in &snapshot.methods {
+            let owner = m.type_name.to_ascii_lowercase();
+            *taken_ru.entry((owner.clone(), m.name.as_str().fold_lower())).or_default() += 1;
+            *taken_en.entry((owner, m.english_name.to_ascii_lowercase())).or_default() += 1;
+        }
 
-        let Some(properties) = data.get_mut("properties").and_then(Value::as_array_mut) else {
-            continue;
-        };
-        let known: Vec<&Value> = properties
-            .iter()
-            .filter(|property| {
-                property["type_name"] == owner.as_str() && property["name"] == russian.as_str()
-            })
-            .collect();
-        let Some(first) = known.first() else { continue };
-        let last_id = properties.iter().filter_map(|property| property["id"].as_u64()).max();
-        let added: Vec<Value> = names
-            .into_iter()
-            .filter(|name| known.iter().all(|property| property["english_name"] != *name))
-            .zip(last_id.unwrap_or(0) + 1..)
-            .map(|(name, id)| {
-                let mut property = (*first).clone();
-                property["english_name"] = Value::String(name.to_owned());
-                property["id"] = Value::from(id);
-                property
-            })
-            .collect();
-        properties.extend(added);
+        let mut syntax_renames: FxHashMap<u32, (String, String)> = FxHashMap::default();
+        for m in &mut snapshot.methods {
+            let pair = (m.name.to_string(), m.english_name.to_string());
+            let Some(corrected) = self.corrections.get(&pair) else { continue };
+            let owner = m.type_name.to_ascii_lowercase();
+            let old_ru_key = (owner.clone(), m.name.as_str().fold_lower());
+            let old_en_key = (owner.clone(), m.english_name.to_ascii_lowercase());
+            let new_ru_key = (owner.clone(), corrected.russian.as_str().fold_lower());
+            let new_en_key = (owner, corrected.english.to_ascii_lowercase());
+
+            let ru_changed = old_ru_key.1 != new_ru_key.1;
+            let en_changed = old_en_key.1 != new_en_key.1;
+            if ru_changed && taken_ru.get(&new_ru_key).copied().unwrap_or(0) > 0 {
+                continue;
+            }
+            if en_changed && taken_en.get(&new_en_key).copied().unwrap_or(0) > 0 {
+                continue;
+            }
+            if ru_changed {
+                decrement_count(&mut taken_ru, &old_ru_key);
+                *taken_ru.entry(new_ru_key).or_default() += 1;
+                syntax_renames.insert(m.id, (pair.0, corrected.russian.clone()));
+            }
+            if en_changed {
+                decrement_count(&mut taken_en, &old_en_key);
+                *taken_en.entry(new_en_key).or_default() += 1;
+            }
+            m.name = SmolStr::new(&corrected.russian);
+            m.english_name = SmolStr::new(&corrected.english);
+        }
+
+        if !syntax_renames.is_empty() {
+            for docs in &mut snapshot.method_docs {
+                if let Some((old_ru, new_ru)) = syntax_renames.get(&docs.method_id) {
+                    docs.syntax = replace_identifier_token(&docs.syntax, old_ru, new_ru, true);
+                }
+            }
+        }
     }
-    Ok(())
+
+    fn correct_global_functions(&self, snapshot: &mut PlatformSnapshot) {
+        let mut taken_ru: FxHashMap<String, usize> = FxHashMap::default();
+        let mut taken_en: FxHashMap<String, usize> = FxHashMap::default();
+        for f in &snapshot.global_functions {
+            *taken_ru.entry(f.name.as_str().fold_lower()).or_default() += 1;
+            *taken_en.entry(f.english_name.to_ascii_lowercase()).or_default() += 1;
+        }
+
+        let mut syntax_renames: FxHashMap<u32, (String, String)> = FxHashMap::default();
+        let mut ru_renames: FxHashMap<String, String> = FxHashMap::default();
+        for f in &mut snapshot.global_functions {
+            let pair = (f.name.to_string(), f.english_name.to_string());
+            let Some(corrected) = self.corrections.get(&pair) else { continue };
+            let old_ru_key = f.name.as_str().fold_lower();
+            let old_en_key = f.english_name.to_ascii_lowercase();
+            let new_ru_key = corrected.russian.as_str().fold_lower();
+            let new_en_key = corrected.english.to_ascii_lowercase();
+
+            let ru_changed = old_ru_key != new_ru_key;
+            let en_changed = old_en_key != new_en_key;
+            if ru_changed && taken_ru.get(&new_ru_key).copied().unwrap_or(0) > 0 {
+                continue;
+            }
+            if en_changed && taken_en.get(&new_en_key).copied().unwrap_or(0) > 0 {
+                continue;
+            }
+            if ru_changed {
+                decrement_count(&mut taken_ru, &old_ru_key);
+                *taken_ru.entry(new_ru_key).or_default() += 1;
+                syntax_renames.insert(f.id, (pair.0, corrected.russian.clone()));
+                ru_renames.insert(old_ru_key, corrected.russian.clone());
+            }
+            if en_changed {
+                decrement_count(&mut taken_en, &old_en_key);
+                *taken_en.entry(new_en_key).or_default() += 1;
+            }
+            f.name = SmolStr::new(&corrected.russian);
+            f.english_name = SmolStr::new(&corrected.english);
+        }
+
+        if !syntax_renames.is_empty() {
+            for docs in &mut snapshot.global_function_docs {
+                if let Some((old_ru, new_ru)) = syntax_renames.get(&docs.method_id) {
+                    docs.syntax = replace_identifier_token(&docs.syntax, old_ru, new_ru, true);
+                }
+            }
+        }
+        if !ru_renames.is_empty() {
+            for attestation in &mut snapshot.parameter_passing_attestations {
+                for name in &mut attestation.unverified_functions {
+                    if let Some(new_ru) = ru_renames.get(&name.as_str().fold_lower()) {
+                        *name = new_ru.clone();
+                    }
+                }
+            }
+        }
+    }
+
+    fn correct_properties(&self, snapshot: &mut PlatformSnapshot) {
+        let mut taken_ru: FxHashMap<(String, String), usize> = FxHashMap::default();
+        let mut taken_en: FxHashMap<(String, String), usize> = FxHashMap::default();
+        for p in &snapshot.properties {
+            let owner = p.type_name.to_ascii_lowercase();
+            *taken_ru.entry((owner.clone(), p.name.as_str().fold_lower())).or_default() += 1;
+            *taken_en.entry((owner, p.english_name.to_ascii_lowercase())).or_default() += 1;
+        }
+
+        for p in &mut snapshot.properties {
+            let pair = (p.name.to_string(), p.english_name.to_string());
+            let Some(corrected) = self.corrections.get(&pair) else { continue };
+            let owner = p.type_name.to_ascii_lowercase();
+            let old_ru_key = (owner.clone(), p.name.as_str().fold_lower());
+            let old_en_key = (owner.clone(), p.english_name.to_ascii_lowercase());
+            let new_ru_key = (owner.clone(), corrected.russian.as_str().fold_lower());
+            let new_en_key = (owner, corrected.english.to_ascii_lowercase());
+
+            let ru_changed = old_ru_key.1 != new_ru_key.1;
+            let en_changed = old_en_key.1 != new_en_key.1;
+            if ru_changed && taken_ru.get(&new_ru_key).copied().unwrap_or(0) > 0 {
+                continue;
+            }
+            if en_changed && taken_en.get(&new_en_key).copied().unwrap_or(0) > 0 {
+                continue;
+            }
+            if ru_changed {
+                decrement_count(&mut taken_ru, &old_ru_key);
+                *taken_ru.entry(new_ru_key).or_default() += 1;
+            }
+            if en_changed {
+                decrement_count(&mut taken_en, &old_en_key);
+                *taken_en.entry(new_en_key).or_default() += 1;
+            }
+            p.name = SmolStr::new(&corrected.russian);
+            p.english_name = SmolStr::new(&corrected.english);
+        }
+    }
+
+    /// Attaches missing English lookup aliases to the canonical property record without creating
+    /// duplicate property rows or shadowing any other property of the same owner type.
+    fn add_property_aliases(&self, snapshot: &mut PlatformSnapshot) {
+        for alias in &self.aliases {
+            let mut owner_taken_en: FxHashSet<String> = snapshot
+                .properties
+                .iter()
+                .filter(|p| p.type_name.eq_ignore_ascii_case(&alias.owner))
+                .flat_map(|p| {
+                    std::iter::once(p.english_name.to_ascii_lowercase())
+                        .chain(p.english_aliases.iter().map(|a| a.to_ascii_lowercase()))
+                })
+                .collect();
+
+            let Some(target) = snapshot.properties.iter_mut().find(|p| {
+                p.type_name.eq_ignore_ascii_case(&alias.owner)
+                    && eq_ignore_case(p.name.as_str(), &alias.russian)
+            }) else {
+                continue;
+            };
+            for name in &alias.english_names {
+                if owner_taken_en.insert(name.to_ascii_lowercase()) {
+                    target.english_aliases.push(SmolStr::new(name));
+                }
+            }
+        }
+    }
 }
 
-/// How many entries of the two sections the document holds, all of them checked.
-#[cfg(test)]
-pub(crate) fn entries(overlays: &str) -> Result<usize, OverlayError> {
-    apply(&mut Value::Null, overlays)?;
-    let root: Value = serde_json::from_str(overlays).expect("parsed above");
-    Ok(section(&root, "element_name_corrections")?.len()
-        + section(&root, "property_name_aliases")?.len())
+fn decrement_count<K: Eq + std::hash::Hash>(map: &mut FxHashMap<K, usize>, key: &K) {
+    if let Some(count) = map.get_mut(key) {
+        *count = count.saturating_sub(1);
+    }
+}
+
+fn rewrite_type_list(raw: &str, renames: &FxHashMap<String, SmolStr>) -> Option<SmolStr> {
+    let mut changed = false;
+    let mut out = String::with_capacity(raw.len());
+    let mut start = 0;
+    for (idx, ch) in raw.char_indices() {
+        if ch == ',' || ch == ';' {
+            append_rewritten_alt(&raw[start..idx], renames, &mut out, &mut changed);
+            out.push(ch);
+            start = idx + ch.len_utf8();
+        }
+    }
+    append_rewritten_alt(&raw[start..], renames, &mut out, &mut changed);
+    changed.then(|| SmolStr::new(out))
+}
+
+fn append_rewritten_alt(
+    segment: &str,
+    renames: &FxHashMap<String, SmolStr>,
+    out: &mut String,
+    changed: &mut bool,
+) {
+    let trimmed = segment.trim();
+    if let Some(replacement) = renames.get(trimmed) {
+        let lead = segment.find(trimmed).unwrap_or(0);
+        let trail = lead + trimmed.len();
+        out.push_str(&segment[..lead]);
+        out.push_str(replacement);
+        out.push_str(&segment[trail..]);
+        *changed = true;
+    } else {
+        out.push_str(segment);
+    }
+}
+
+fn rewrite_opt_type(slot: &mut Option<SmolStr>, renames: &FxHashMap<String, SmolStr>) {
+    if let Some(current) = slot.as_deref() {
+        if let Some(rewritten) = rewrite_type_list(current, renames) {
+            *slot = Some(rewritten);
+        }
+    }
+}
+
+fn rewrite_smol_list(items: &mut [SmolStr], renames: &FxHashMap<String, SmolStr>) {
+    for item in items {
+        if let Some(rewritten) = rewrite_type_list(item.as_str(), renames) {
+            *item = rewritten;
+        }
+    }
+}
+
+fn rewrite_params(params: &mut [MethodParam], renames: &FxHashMap<String, SmolStr>) {
+    for param in params {
+        rewrite_opt_type(&mut param.param_type, renames);
+    }
+}
+
+fn is_ident_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+/// Replaces `old` with `new` only at identifier boundaries (and optionally skips `<...>`
+/// parameter placeholders in syntax templates).
+fn replace_identifier_token(text: &str, old: &str, new: &str, skip_angle_brackets: bool) -> String {
+    if old.is_empty() || !text.contains(old) {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut depth = 0usize;
+    let mut pos = 0usize;
+    let bytes = text.as_bytes();
+    while pos < bytes.len() {
+        let ch = text[pos..].chars().next().expect("valid utf-8 boundary");
+        if skip_angle_brackets {
+            if ch == '<' {
+                depth += 1;
+                out.push(ch);
+                pos += ch.len_utf8();
+                continue;
+            }
+            if ch == '>' {
+                depth = depth.saturating_sub(1);
+                out.push(ch);
+                pos += ch.len_utf8();
+                continue;
+            }
+        }
+        if depth == 0 && text[pos..].starts_with(old) {
+            let prev_is_ident = text[..pos].chars().next_back().is_some_and(is_ident_char);
+            let after = pos + old.len();
+            let next_is_ident = text[after..].chars().next().is_some_and(is_ident_char);
+            if !prev_is_ident && !next_is_ident {
+                out.push_str(new);
+                pos = after;
+                continue;
+            }
+        }
+        out.push(ch);
+        pos += ch.len_utf8();
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::PlatformData;
     use serde_json::json;
 
-    fn corpus() -> Value {
+    fn corpus_json() -> Vec<u8> {
         json!({
             "types": [
                 {"name": "МеткаNDEF", "english_name": "TagNDEF"},
                 {"name": "ВариантИспользовании", "english_name": "UseVariant"},
-                {"name": "Менеджер", "english_name": "Manager", "iter_element_types": ["ВариантИспользовании"]}
+                {"name": "ВариантИспользованииРасширенный", "english_name": "UseVariantExt"},
+                {"name": "Менеджер", "english_name": "Manager", "iter_element_types": ["ВариантИспользовании", "ВариантИспользованииРасширенный"]}
             ],
             "methods": [
                 {"id": 1, "type_name": "TagNDEF", "name": "Прочесть", "english_name": "Read"},
                 {
                     "id": 2, "type_name": "Manager", "name": "ПолучитьТела", "english_name": "GetTBodies",
-                    "return_type": "Строка, ВариантИспользовании",
-                    "parameters": [{"name": "ВариантИспользовании", "param_type": "ВариантИспользовании"}],
-                    "documentation": {"syntax": "ПолучитьТела(<ВариантИспользовании>)"}
+                    "return_type": "Строка, ВариантИспользовании, ВариантИспользованииРасширенный, TagNDEF",
+                    "parameters": [{"name": "ПолучитьТела", "param_type": "ВариантИспользовании"}],
+                    "documentation": {"syntax": "ПолучитьТела(<ПолучитьТела>)"}
                 }
             ],
-            "global_functions": [],
-            "constructors": [{"id": 1, "type_name": "TagNDEF"}],
+            "global_functions": [
+                {"id": 10, "name": "СократитьЖурналРегистрации", "english_name": "ReduceEventLog", "parameters": [{"name": "Граница"}]}
+            ],
+            "constructors": [
+                {
+                    "id": 1, "type_name": "TagNDEF",
+                    "documentation": {"syntax": "Новый МеткаNDEF()"}
+                },
+                {
+                    "id": 2, "type_name": "UseVariant",
+                    "documentation": {"syntax": "Новый ВариантИспользовании(<ВариантИспользовании>)"}
+                }
+            ],
             "properties": [
-                {"id": 7, "type_name": "Manager", "name": "Выбор", "english_name": "Multiselect"}
+                {"id": 7, "type_name": "Manager", "name": "Выбор", "english_name": "Multiselect"},
+                {"id": 8, "type_name": "Manager", "name": "Режим", "english_name": "ExistingMode"}
             ]
         })
+        .to_string()
+        .into_bytes()
     }
 
-    fn overlays(elements: Value, english_names: Value) -> String {
+    fn overlay_doc(elements: Value, aliases: Value) -> String {
         json!({
+            "schema_version": 1,
+            "method_parameter_overrides": [],
             "element_name_corrections": [
                 {"elements": elements, "evidence_source": "a run", "rationale": "a wrong name"}
             ],
-            "property_name_aliases": [{
-                "type": "Manager", "russian_name": "Выбор", "english_names": english_names,
-                "evidence_source": "a run", "rationale": "two names"
-            }]
+            "property_name_aliases": aliases
         })
         .to_string()
     }
 
-    fn corrected(elements: Value) -> Value {
-        let mut data = corpus();
-        apply(&mut data, &overlays(elements, json!(["Multiselect", "MultipleChoice"]))).unwrap();
-        data
-    }
-
     #[test]
-    fn a_type_takes_its_members_and_references_along() {
-        let data = corrected(json!([
-            {"russian_name": "МеткаNDEF", "english_name": "TagNDEF", "platform_english_name": "NDEFTag"},
-            {
-                "russian_name": "ВариантИспользовании", "english_name": "UseVariant",
-                "platform_russian_name": "ВариантИспользования"
-            }
-        ]));
-        assert_eq!(data["types"][0]["english_name"], "NDEFTag");
-        assert_eq!(data["methods"][0]["type_name"], "NDEFTag");
-        assert_eq!(data["constructors"][0]["type_name"], "NDEFTag");
-        assert_eq!(data["types"][1]["name"], "ВариантИспользования");
-        assert_eq!(data["types"][2]["iter_element_types"], json!(["ВариантИспользования"]));
-        assert_eq!(data["methods"][1]["return_type"], "Строка, ВариантИспользования");
-        // The name of a parameter is not the name of its type.
-        let parameter =
-            json!({"name": "ВариантИспользовании", "param_type": "ВариантИспользования"});
-        assert_eq!(data["methods"][1]["parameters"], json!([parameter]));
-    }
-
-    #[test]
-    fn a_member_is_found_by_both_names_and_its_syntax_follows() {
-        let data = corrected(json!([
-            {
-                "russian_name": "ПолучитьТела", "english_name": "GetTBodies",
-                "platform_russian_name": "ПолучитьТело"
-            },
-            {"russian_name": "Прочесть", "english_name": "Load", "platform_english_name": "Get"}
-        ]));
-        assert_eq!(data["methods"][1]["name"], "ПолучитьТело");
-        assert_eq!(
-            data["methods"][1]["documentation"]["syntax"],
-            "ПолучитьТело(<ВариантИспользовании>)"
+    fn a_type_takes_its_members_references_by_boundaries_and_constructor_syntax() {
+        let overlays = overlay_doc(
+            json!([
+                {"russian_name": "МеткаNDEF", "english_name": "TagNDEF", "platform_english_name": "NDEFTag"},
+                {
+                    "russian_name": "ВариантИспользовании", "english_name": "UseVariant",
+                    "platform_russian_name": "ВариантИспользования"
+                }
+            ]),
+            json!([]),
         );
-        assert_eq!(data["methods"][0]["english_name"], "Read", "another pair is another element");
+        let snapshot =
+            PlatformSnapshot::from_corpus_json_with_overlays(&corpus_json(), &overlays).unwrap();
+        assert_eq!(snapshot.types[0].english_name, "NDEFTag");
+        assert_eq!(snapshot.methods[0].type_name, "NDEFTag");
+        assert_eq!(snapshot.constructors[0].type_name, "NDEFTag");
+        assert_eq!(snapshot.types[1].name, "ВариантИспользования");
+        assert_eq!(
+            snapshot.types[3].iter_element_types,
+            vec!["ВариантИспользования", "ВариантИспользованииРасширенный"]
+        );
+        assert_eq!(
+            snapshot.methods[1].return_type.as_deref(),
+            Some("Строка, ВариантИспользования, ВариантИспользованииРасширенный, NDEFTag")
+        );
+        assert_eq!(
+            snapshot.methods[1].parameters[0].param_type.as_deref(),
+            Some("ВариантИспользования")
+        );
+        assert_eq!(snapshot.methods[1].parameters[0].name, "ПолучитьТела");
+        assert_eq!(
+            snapshot.constructor_docs[1].syntax,
+            "Новый ВариантИспользования(<ВариантИспользовании>)"
+        );
     }
 
     #[test]
-    fn a_type_does_not_take_the_name_of_another_one() {
-        let data = corrected(json!([
-            {"russian_name": "МеткаNDEF", "english_name": "TagNDEF", "platform_english_name": "Manager"}
-        ]));
-        assert_eq!(data["types"], corpus()["types"]);
-        assert_eq!(data["methods"][0]["type_name"], "TagNDEF");
+    fn member_syntax_updates_call_name_without_touching_parameter_placeholders() {
+        let overlays = overlay_doc(
+            json!([
+                {
+                    "russian_name": "ПолучитьТела", "english_name": "GetTBodies",
+                    "platform_russian_name": "ПолучитьТело"
+                },
+                {"russian_name": "Прочесть", "english_name": "Load", "platform_english_name": "Get"}
+            ]),
+            json!([]),
+        );
+        let snapshot =
+            PlatformSnapshot::from_corpus_json_with_overlays(&corpus_json(), &overlays).unwrap();
+        assert_eq!(snapshot.methods[1].name, "ПолучитьТело");
+        assert_eq!(snapshot.method_docs[0].syntax, "ПолучитьТело(<ПолучитьТела>)");
+        assert_eq!(snapshot.methods[0].english_name, "Read", "another pair is another element");
     }
 
     #[test]
-    fn a_property_gets_the_names_it_lacks() {
-        let data = corrected(json!([
-            {"russian_name": "Нет", "english_name": "None", "platform_english_name": "No"}
-        ]));
-        let expected = json!([
-            {"id": 7, "type_name": "Manager", "name": "Выбор", "english_name": "Multiselect"},
-            {"id": 8, "type_name": "Manager", "name": "Выбор", "english_name": "MultipleChoice"}
-        ]);
-        assert_eq!(data["properties"], expected);
+    fn type_collision_guards_handle_shared_russian_names_ambiguous_owners_and_two_targets() {
+        let corpus = json!({
+            "types": [
+                {"name": "Тёзка", "english_name": "OldEn"},
+                {"name": "Тёзка", "english_name": "OtherEn"},
+                {"name": "Амбиг1", "english_name": "SharedEn"},
+                {"name": "Амбиг2", "english_name": "SharedEn"},
+                {"name": "Первый", "english_name": "First"},
+                {"name": "Второй", "english_name": "Second"}
+            ],
+            "methods": [
+                {"id": 1, "type_name": "SharedEn", "name": "М", "english_name": "M"}
+            ],
+            "global_functions": [],
+            "constructors": [],
+            "properties": []
+        })
+        .to_string()
+        .into_bytes();
+
+        let overlays = overlay_doc(
+            json!([
+                // Only English changes while Russian is shared with OtherEn: must apply.
+                {"russian_name": "Тёзка", "english_name": "OldEn", "platform_english_name": "NewEn"},
+                // SharedEn is ambiguous across two types: must skip so members aren't stolen.
+                {"russian_name": "Амбиг1", "english_name": "SharedEn", "platform_english_name": "UniqEn"},
+                // Both map to the same new name: first wins, second is skipped.
+                {"russian_name": "Первый", "english_name": "First", "platform_russian_name": "Третий", "platform_english_name": "Third"},
+                {"russian_name": "Второй", "english_name": "Second", "platform_russian_name": "Третий", "platform_english_name": "Third"}
+            ]),
+            json!([]),
+        );
+        let snapshot =
+            PlatformSnapshot::from_corpus_json_with_overlays(&corpus, &overlays).unwrap();
+        assert_eq!(snapshot.types[0].english_name, "NewEn");
+        assert_eq!(snapshot.types[2].english_name, "SharedEn");
+        assert_eq!(snapshot.methods[0].type_name, "SharedEn");
+        assert_eq!(snapshot.types[4].name, "Третий");
+        assert_eq!(snapshot.types[4].english_name, "Third");
+        assert_eq!(snapshot.types[5].name, "Второй");
+        assert_eq!(snapshot.types[5].english_name, "Second");
     }
 
     #[test]
-    fn entries_that_state_nothing_are_refused() {
+    fn property_aliases_attach_to_single_record_and_do_not_shadow_other_properties() {
+        let overlays = overlay_doc(
+            json!([{"russian_name": "Нет", "english_name": "None", "platform_english_name": "No"}]),
+            json!([{
+                "type": "Manager",
+                "russian_name": "Выбор",
+                "english_names": ["Multiselect", "MultipleChoice", "ExistingMode"],
+                "evidence_source": "a run",
+                "rationale": "two names"
+            }]),
+        );
+        let snapshot =
+            PlatformSnapshot::from_corpus_json_with_overlays(&corpus_json(), &overlays).unwrap();
+        assert_eq!(snapshot.properties.len(), 2, "must not duplicate property rows");
+        assert_eq!(snapshot.properties[0].english_aliases, vec!["MultipleChoice"]);
+        let data = PlatformData::from_help(crate::help::PlatformHelp {
+            request: crate::help::PlatformHelpRequest::Bundled,
+            snapshot,
+            origin: None,
+            missing_reason: None,
+        });
+        assert_eq!(data.get_property("Manager", "Multiselect").unwrap().id, 7);
+        assert_eq!(data.get_property("Manager", "MultipleChoice").unwrap().id, 7);
+        assert_eq!(data.get_property("Manager", "ExistingMode").unwrap().id, 8);
+    }
+
+    #[test]
+    fn attestations_and_call_effects_follow_renamed_elements() {
+        let overlays = json!({
+            "schema_version": 1,
+            "method_parameter_overrides": [],
+            "type_member_surface_attestations": [{
+                "type": "TagNDEF",
+                "verified_against_version": "8.3.27",
+                "evidence_source": "test",
+                "rationale": "test"
+            }],
+            "parameter_passing_attestations": [{
+                "scope": "global_context",
+                "verified_against_version": "8.3.27",
+                "unverified_functions": ["СократитьЖурналРегистрации"],
+                "evidence_source": "test",
+                "rationale": "test"
+            }],
+            "element_name_corrections": [{
+                "elements": [
+                    {"russian_name": "МеткаNDEF", "english_name": "TagNDEF", "platform_english_name": "NDEFTag"},
+                    {
+                        "russian_name": "СократитьЖурналРегистрации",
+                        "english_name": "ReduceEventLog",
+                        "platform_russian_name": "УсечьЖурналРегистрации",
+                        "platform_english_name": "TruncateEventLog"
+                    }
+                ],
+                "evidence_source": "test",
+                "rationale": "test"
+            }]
+        })
+        .to_string();
+
+        let snapshot =
+            PlatformSnapshot::from_corpus_json_with_overlays(&corpus_json(), &overlays).unwrap();
+        assert_eq!(snapshot.member_surface_attestations[0].type_name, "NDEFTag");
+        assert_eq!(
+            snapshot.parameter_passing_attestations[0].unverified_functions,
+            vec!["УсечьЖурналРегистрации"]
+        );
+    }
+
+    #[test]
+    fn entries_that_state_nothing_or_repeat_aliases_are_refused() {
         let pair = json!({"russian_name": "А", "english_name": "A", "platform_english_name": "B"});
-        let names = json!(["A", "B"]);
-        for (elements, english_names, message) in [
+        let valid_alias = json!([{
+            "type": "Manager", "russian_name": "Выбор", "english_names": ["A", "B"],
+            "evidence_source": "a run", "rationale": "two names"
+        }]);
+        let alias_with = |names: Value| {
+            json!([{
+                "type": "Manager", "russian_name": "Выбор", "english_names": names,
+                "evidence_source": "a run", "rationale": "two names"
+            }])
+        };
+        for (elements, aliases, message) in [
             (
                 json!([]),
-                names.clone(),
+                valid_alias.clone(),
                 "element name correction 0 elements must be a non-empty array",
             ),
             (
                 json!([{"russian_name": "А", "english_name": "A"}]),
-                names.clone(),
+                valid_alias.clone(),
                 "element name correction 0 changes nothing in A",
             ),
-            (json!([pair, pair]), names, "element name correction 0 repeats А"),
             (
-                json!([pair]),
-                json!(["A"]),
+                json!([pair.clone(), pair.clone()]),
+                valid_alias,
+                "element name correction 0 repeats А",
+            ),
+            (
+                json!([pair.clone()]),
+                alias_with(json!(["A"])),
                 "property name alias 0 english_names must be two or more strings",
             ),
+            (
+                json!([pair.clone()]),
+                alias_with(json!(["A", "a"])),
+                "property name alias 0 english_names repeats a",
+            ),
+            (
+                json!([pair]),
+                alias_with(json!(["A", "  "])),
+                "property name alias 0 english_names must be two or more non-empty strings",
+            ),
         ] {
-            let error = apply(&mut corpus(), &overlays(elements, english_names)).unwrap_err();
+            let error = ElementNames::parse(&overlay_doc(elements, aliases)).unwrap_err();
             assert_eq!(error.to_string(), message);
         }
     }

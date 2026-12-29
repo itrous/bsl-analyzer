@@ -243,6 +243,17 @@ fn the_corrected_names_resolve_in_the_built_in_facts() {
     for name in ["Multiselect", "MultipleChoice", "CheckFileExist", "CheckFileExistence"] {
         assert!(data.get_property("FileDialog", name).is_some(), "{name}");
     }
+    assert_eq!(
+        data.get_property("FileDialog", "Multiselect").unwrap().id,
+        data.get_property("FileDialog", "MultipleChoice").unwrap().id,
+        "alias must resolve to the same canonical property record"
+    );
+    let catalog = bsl_platform::PlatformGlobalCatalog::instance();
+    assert!(
+        catalog.lookup("ReduceEventLog").is_none(),
+        "ReduceEventLog must not remain in PlatformGlobalCatalog after element_name_corrections"
+    );
+    assert!(catalog.lookup("TruncateEventLog").is_some());
 }
 
 /// The allow-list is what rejects a text: a record with a description must fail it.
@@ -743,7 +754,7 @@ fn the_curated_overlays_reach_the_built_in_facts() {
         ("Font", 1, 8),
         ("ChoiceParameter", 0, 2),
         ("BinaryData", 5, 0),
-        ("FileDialog", 3, 15),
+        ("FileDialog", 3, 13),
         ("XMLReader", 20, 24),
         ("FixedMap", 2, 0),
         ("DataCompositionTemplateComposer", 1, 0),

@@ -5,8 +5,8 @@ use crate::snapshot::ParameterPassingAttestationRecord;
 use crate::types::ParamPassing;
 pub(crate) use overlay_schema::OverlayError;
 pub(crate) use overlay_schema::{
-    call_value_effect_entries, require_only_fields, required_string,
-    system_enum_environment_entries,
+    call_value_effect_entries, element_name_correction_entries, property_name_alias_entries,
+    require_only_fields, required_string, system_enum_environment_entries,
 };
 use overlay_schema::{
     parse_global_function_overrides, parse_member_surface_attestations,

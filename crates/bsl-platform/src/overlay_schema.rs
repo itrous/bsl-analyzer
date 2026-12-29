@@ -282,6 +282,18 @@ pub(crate) fn system_enum_environment_entries(
     section_entries(overlay_source, "system_enum_environment_corrections")
 }
 
+pub(crate) fn element_name_correction_entries(
+    overlay_source: &str,
+) -> Result<Vec<Value>, OverlayError> {
+    section_entries(overlay_source, "element_name_corrections")
+}
+
+pub(crate) fn property_name_alias_entries(
+    overlay_source: &str,
+) -> Result<Vec<Value>, OverlayError> {
+    section_entries(overlay_source, "property_name_aliases")
+}
+
 fn section_entries(overlay_source: &str, section: &str) -> Result<Vec<Value>, OverlayError> {
     let mut root: Value = serde_json::from_str(overlay_source)
         .map_err(|error| OverlayError(format!("malformed overlay JSON: {error}")))?;

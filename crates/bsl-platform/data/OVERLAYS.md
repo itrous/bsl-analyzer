@@ -643,11 +643,13 @@ state the right name. A type takes its members and every type list that names it
 pair the corpus does not have is skipped, and so is a type whose right name another type
 already has.
 
-`property_name_aliases` is for a property the platform knows by several English names. The
-corpus gets a copy of the record for each name it lacks.
+`property_name_aliases` is for a property the platform knows by several English names. Missing
+English names are attached as lookup aliases on the canonical property record (without duplicating
+the property in completion or type member lists).
 
-Both sections are applied after all the others, so the other sections address an element by
-the name the corpus gives it. The test
+`element_name_corrections` is also applied to `PlatformGlobalCatalog` (deduplicating when the
+corrected global symbol already exists). Both sections are applied after all the others, so the
+other sections address an element by the name the corpus gives it. The test
 `every_corrected_name_is_a_misspelt_name_of_the_built_in_facts` tells when the source of the
 facts has been fixed and a correction is to be deleted.
 

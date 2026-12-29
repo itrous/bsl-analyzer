@@ -206,7 +206,6 @@ impl PlatformSnapshot {
             crate::overlays::parse_resolved_parameter_passing_attestations(&data, overlays)
                 .map_err(overlay_error)?;
 
-        crate::element_names::apply(&mut data, overlays).map_err(overlay_error)?;
         let mut snapshot = decode(&data)?;
         crate::system_enum_environments::SystemEnumEnvironments::parse(overlays)
             .map_err(overlay_error)?
@@ -222,9 +221,12 @@ impl PlatformSnapshot {
             })
             .collect();
         snapshot.parameter_passing_attestations = parameter_passing_attestations;
-        snapshot.validate()?;
         snapshot.call_value_effects =
             crate::call_effects::resolve(&snapshot, overlays).map_err(overlay_error)?;
+        crate::element_names::ElementNames::parse(overlays)
+            .map_err(overlay_error)?
+            .apply_to_snapshot(&mut snapshot);
+        snapshot.validate()?;
         Ok(snapshot)
     }
 
@@ -588,6 +590,7 @@ fn decode(data: &Value) -> Result<PlatformSnapshot, SnapshotDecodeError> {
             type_name: string(prop, "type_name"),
             name: string(prop, "name"),
             english_name: string(prop, "english_name"),
+            english_aliases: Vec::new(),
             property_types: string_list(prop, "property_types"),
             is_readonly: prop.get("is_readonly").and_then(Value::as_bool).unwrap_or(false),
             min_version: opt_string(prop, "min_version"),
