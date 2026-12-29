@@ -69,7 +69,8 @@ class Script:
 
     DEFAULTS = {"wall": 100.0, "cpu": 40.0, "foreign": 0.0, "hwm_kb": 4 << 20}
     ELAPSED = {"graph_resolve": 17.8, "diagnostics_workspace": 22.1, "references_1": 56.5,
-               "references_2_same": 24.9, "references_3_other": 50.3}
+               "references_2_same": 24.9, "references_3_other": 50.3,
+               "metadata_tree": 0.02, "metadata_subsystem": 0.03, "graph_neighbors": 0.01}
 
     def __init__(self, clock: FakeClock, **values):
         self.clock = clock
@@ -120,6 +121,12 @@ class Script:
             return "references_3_other"
         if tool == "diagnostics" and arguments.get("action") == "workspace":
             return "diagnostics_workspace"
+        if tool == "metadata" and arguments.get("action") == "tree":
+            return "metadata_tree"
+        if tool == "metadata" and arguments.get("action") == "object":
+            return "metadata_subsystem"
+        if tool == "graph" and arguments.get("action") == "neighbors":
+            return "graph_neighbors"
         return None
 
     def install(self, case: unittest.TestCase) -> None:

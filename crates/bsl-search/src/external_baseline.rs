@@ -1,6 +1,6 @@
 use crate::domain::{
-    BaselineRef, ExternalBaselineBackend, ExternalBaselineConfig, IndexedDocument, LexicalHit,
-    SemanticHit, Snapshot, SnapshotPublishMetadata, SnapshotPublishStats,
+    BaselineRef, CorpusId, ExternalBaselineBackend, ExternalBaselineConfig, IndexedDocument,
+    LexicalHit, SemanticHit, Snapshot, SnapshotId, SnapshotPublishMetadata, SnapshotPublishStats,
 };
 use crate::error::SearchError;
 use crate::ports::{
@@ -8,8 +8,40 @@ use crate::ports::{
     SnapshotContentStore, SnapshotPublisher, WorkspaceBaselineManifest,
     WorkspaceBaselineManifestStore,
 };
+use project_model::SearchBaselineTargetConfig;
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
+
+/// Canonical environment-variable prefix (`BSL_SEARCH_BASELINE` / `BSL_SEARCH_REFERENCE`)
+/// used to override snapshot/branch/commit selection for `corpus`.
+pub fn baseline_selection_env_prefix(corpus: &CorpusId) -> Option<&'static str> {
+    match corpus {
+        CorpusId::WorkspaceCode => Some("BSL_SEARCH_BASELINE"),
+        CorpusId::Reference => Some("BSL_SEARCH_REFERENCE"),
+        CorpusId::Custom(_) => None,
+    }
+}
+
+/// Builds the effective [`BaselineRef`] for `corpus` by applying environment overrides
+/// (`{selection_prefix}_{SNAPSHOT_ID,BRANCH,COMMIT}`) ahead of `target` configuration fields.
+pub fn baseline_ref_from_config(
+    corpus: CorpusId,
+    selection_prefix: &str,
+    target: &SearchBaselineTargetConfig,
+) -> BaselineRef {
+    let env_or_cfg = |suffix: &str, cfg: &Option<String>| {
+        std::env::var(format!("{selection_prefix}_{suffix}"))
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| cfg.clone())
+    };
+    BaselineRef {
+        corpus,
+        snapshot_id: env_or_cfg("SNAPSHOT_ID", &target.snapshot_id).map(SnapshotId::new),
+        branch: env_or_cfg("BRANCH", &target.branch),
+        commit: env_or_cfg("COMMIT", &target.commit),
+    }
+}
 
 mod postgres;
 pub use postgres::{ensure_root_ids_portable, ensure_the_roots_mean_the_same_elsewhere};
@@ -164,6 +196,14 @@ pub enum DeleteOutcome {
     /// A branch head points at it, so it stays.
     IsHead,
     Missing,
+}
+
+/// Summary of serving rows cleared for a superseded branch head after publish.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SupersededServingCleanupReport {
+    pub snapshot_id: String,
+    pub lexical_rows_deleted: u64,
+    pub semantic_rows_deleted: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -463,6 +503,40 @@ impl ExternalBaselineAdapter {
     pub fn delete_snapshot(&self, snapshot_id: &str) -> Result<DeleteOutcome, SearchError> {
         match self {
             Self::Postgres(adapter) => adapter.delete_snapshot(snapshot_id),
+        }
+    }
+
+    pub fn prune_superseded_serving(
+        &self,
+        corpus: &CorpusId,
+        branch: &str,
+        active_snapshot_id: &str,
+        previous_head_id: &str,
+        expected_previous_xmin: Option<&str>,
+    ) -> Result<Option<SupersededServingCleanupReport>, SearchError> {
+        match self {
+            Self::Postgres(adapter) => adapter.prune_superseded_serving(
+                corpus,
+                branch,
+                active_snapshot_id,
+                previous_head_id,
+                expected_previous_xmin,
+            ),
+        }
+    }
+
+    pub fn count_non_head_serving_snapshots(
+        &self,
+        corpus: &CorpusId,
+    ) -> Result<usize, SearchError> {
+        match self {
+            Self::Postgres(adapter) => adapter.count_non_head_serving_snapshots(corpus),
+        }
+    }
+
+    pub fn is_superseded_serving_pruned(&self, snapshot_id: &str) -> Result<bool, SearchError> {
+        match self {
+            Self::Postgres(adapter) => adapter.is_superseded_serving_pruned(snapshot_id),
         }
     }
 

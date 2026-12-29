@@ -98,6 +98,11 @@ pub struct SearchBaselinePublishArgs {
 
     #[arg(long = "allow-non-policy-branch")]
     pub(super) allow_non_policy_branch: bool,
+
+    /// Keep the branch's previous head serving rows (`serving_lexical`/`serving_semantic`)
+    /// instead of clearing them after the new head is populated.
+    #[arg(long = "keep-superseded-serving")]
+    pub(super) keep_superseded_serving: bool,
 }
 
 #[derive(Args, Clone)]
@@ -181,6 +186,33 @@ pub struct SearchBaselineAdminGcArgs {
     pub(super) execute: bool,
 }
 
+#[derive(Args, Clone, Default)]
+pub struct RetentionOverrideArgs {
+    /// Keep only active branch heads (disables age-based and minimum-count retention
+    /// overrides), overriding repository and external retention config.
+    #[arg(
+        long = "keep-heads-only",
+        conflicts_with_all = [
+            "develop_retention_days",
+            "vendor_keep_heads",
+            "min_snapshots_per_branch",
+        ]
+    )]
+    pub(super) keep_heads_only: bool,
+
+    /// Retention window in days for non-vendor branches (`0` disables age-based retention).
+    #[arg(long = "develop-retention-days")]
+    pub(super) develop_retention_days: Option<u32>,
+
+    /// Number of latest vendor branch heads to protect.
+    #[arg(long = "vendor-keep-heads")]
+    pub(super) vendor_keep_heads: Option<usize>,
+
+    /// Minimum snapshots preserved per branch.
+    #[arg(long = "min-snapshots-per-branch")]
+    pub(super) min_snapshots_per_branch: Option<usize>,
+}
+
 #[derive(Args, Clone)]
 pub struct SearchBaselineAdminPruneArgs {
     #[arg(short = 's', long = "source-dir", default_value = ".")]
@@ -188,6 +220,9 @@ pub struct SearchBaselineAdminPruneArgs {
 
     #[arg(long)]
     pub(super) execute: bool,
+
+    #[command(flatten)]
+    pub(super) retention: RetentionOverrideArgs,
 }
 
 #[derive(Args, Clone)]
@@ -200,6 +235,9 @@ pub struct SearchBaselineRetentionArgs {
 
     #[arg(long, default_value_t = 200)]
     pub(super) limit: usize,
+
+    #[command(flatten)]
+    pub(super) retention: RetentionOverrideArgs,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -291,4 +329,50 @@ pub(super) fn format_ratio(numerator: usize, denominator: usize) -> String {
 
     let percent = (numerator as f64 / denominator as f64) * 100.0;
     format!("{numerator}/{denominator} ({percent:.1}%)")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(subcommand)]
+        cmd: SearchCommand,
+    }
+
+    #[test]
+    fn search_baseline_cli_parses_retention_overrides_and_keep_superseded_serving() {
+        let publish =
+            Wrapper::try_parse_from(["bsl", "baseline", "publish", "--keep-superseded-serving"])
+                .expect("publish --keep-superseded-serving parses");
+        let SearchCommand::Baseline(args) = publish.cmd;
+        let SearchBaselineCommand::Publish(p) = args.command else {
+            panic!("expected publish");
+        };
+        assert!(p.keep_superseded_serving);
+
+        let prune =
+            Wrapper::try_parse_from(["bsl", "baseline", "admin", "prune", "--keep-heads-only"])
+                .expect("prune --keep-heads-only parses");
+        let SearchCommand::Baseline(args) = prune.cmd;
+        let SearchBaselineCommand::Admin { command: SearchBaselineAdminCommand::Prune(pr) } =
+            args.command
+        else {
+            panic!("expected prune");
+        };
+        assert!(pr.retention.keep_heads_only);
+
+        let conflict = Wrapper::try_parse_from([
+            "bsl",
+            "baseline",
+            "admin",
+            "prune",
+            "--keep-heads-only",
+            "--develop-retention-days",
+            "7",
+        ]);
+        assert!(conflict.is_err(), "--keep-heads-only must conflict with explicit days override");
+    }
 }
