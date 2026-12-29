@@ -128,15 +128,18 @@ pub fn recompute_module_profiles_aliased(
             continue;
         };
         let methods = index.module_methods(*module).unwrap_or_default();
-        let lowers: Vec<String> =
-            methods.iter().map(|(n, _)| stdx::case::fold_lower_per_char(n)).collect();
-        let declared_lower: BTreeSet<String> = lowers.iter().cloned().collect();
-        let has_collision = declared_lower.len() != lowers.len();
-        let exported_lower: BTreeSet<String> = methods
-            .iter()
-            .filter(|(_, exp)| *exp)
-            .map(|(n, _)| stdx::case::fold_lower_per_char(n))
-            .collect();
+        let mut declared_lower = BTreeSet::new();
+        let mut exported_lower = BTreeSet::new();
+        let mut has_collision = false;
+        for (name, exp) in &methods {
+            let lower = stdx::case::fold_lower_per_char(name);
+            if *exp {
+                exported_lower.insert(lower.clone());
+            }
+            if !declared_lower.insert(lower) {
+                has_collision = true;
+            }
+        }
         out.insert(
             path.to_string_lossy().into_owned(),
             ModuleProfile {

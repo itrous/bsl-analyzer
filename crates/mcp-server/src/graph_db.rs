@@ -2950,21 +2950,21 @@ fn plan_caller_delta(
         let rows = stmt.query_map(params![file_key.root_id, file_key.path], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(0) != 0))
         })?;
-        let mut old_lowers: Vec<String> = Vec::new();
         let mut old_declared: std::collections::BTreeSet<String> =
             std::collections::BTreeSet::new();
         let mut old_exported: std::collections::BTreeSet<String> =
             std::collections::BTreeSet::new();
+        let mut old_collision = false;
         for row in rows {
             let (name, exported) = row?;
             let lower = stdx::case::fold_lower_per_char(&name);
             if exported {
                 old_exported.insert(lower.clone());
             }
-            old_declared.insert(lower.clone());
-            old_lowers.push(lower);
+            if !old_declared.insert(lower) {
+                old_collision = true;
+            }
         }
-        let old_collision = old_declared.len() != old_lowers.len();
         if old_collision {
             return Ok(None);
         }

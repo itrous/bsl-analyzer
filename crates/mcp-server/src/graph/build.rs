@@ -12786,6 +12786,7 @@ extensions = [
                 "&НаКлиенте\nПроцедура Шаг() Экспорт\n\
                  ПодключитьОбработчикОжидания(\"ΟΣ\", 1);\n\
                  ПодключитьОбработчикОжидания(\"А\0Б\", 1);\n\
+                 Оп = Новый ОписаниеОповещения(\"А\0Б\", Первый);\n\
                  КонецПроцедуры",
             );
             write_common_module(
@@ -12802,11 +12803,19 @@ extensions = [
             let db_pre = root.join(".build/pre.db");
             fs::create_dir_all(db_pre.parent().unwrap()).unwrap();
             build_whole_graph(root, &db_pre, 1, &meta).expect("pre build");
-            let (_, _, _, pre_unres) = dump_data(&db_pre);
-            assert!(
-                pre_unres.iter().all(|row| !row.contains('\0')),
-                "NUL handler must never enter unresolved_calls: {pre_unres:?}"
-            );
+            {
+                let conn = rusqlite::Connection::open(&db_pre).unwrap();
+                let mut stmt = conn.prepare("SELECT method_lower FROM unresolved_calls").unwrap();
+                let methods: Vec<String> = stmt
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .unwrap()
+                    .map(|r| r.unwrap())
+                    .collect();
+                assert!(
+                    methods.iter().all(|m| !m.contains('\0')),
+                    "NUL handler must never enter raw unresolved_calls: {methods:?}"
+                );
+            }
 
             // Creating body of bodiless global С without ΟΣ matches full rebuild.
             write(
@@ -12880,6 +12889,40 @@ extensions = [
                     .any(|e| e.contains("idle_handler") && e.contains("method/common/ПЕРВЫЙ/οσ")),
                 "Greek sigma idle_handler resolved: {:?}",
                 inc2.1
+            );
+        }
+
+        // 3. Unresolved ScheduledJob handler with final Greek sigma ΟΣ uses the same per-char
+        // normalization as ModuleProfile, so exporting ΟΣ falls back to a full rebuild.
+        {
+            let dir = stdx::test_temp::tempdir().unwrap();
+            let root = dir.path();
+            std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
+            write_common_module(root, "М", true, "Процедура ΟΣ() КонецПроцедуры");
+            write(
+                root,
+                "ScheduledJobs/Регл.xml",
+                r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><ScheduledJob uuid="22222222-2222-4222-8222-222222222209"><Properties><Name>Регл</Name><MethodName>CommonModule.М.ΟΣ</MethodName><Predefined>true</Predefined><Use>true</Use></Properties></ScheduledJob></MetaDataObject>"#,
+            );
+            let db_pre = root.join(".build/pre.db");
+            fs::create_dir_all(db_pre.parent().unwrap()).unwrap();
+            build_whole_graph(root, &db_pre, 1, &meta).expect("pre build");
+
+            write(root, "CommonModules/М/Ext/Module.bsl", "Процедура ΟΣ() Экспорт КонецПроцедуры");
+            let m_path = root.join("CommonModules/М/Ext/Module.bsl").canonicalize().unwrap();
+            let m_key = m_path.to_string_lossy().into_owned();
+            let profiles =
+                recompute_profiles_for_test(root, std::slice::from_ref(&m_path)).unwrap();
+            let project = crate::graph::ProjectSnapshot::load(root);
+            let plan = crate::graph_db::caller_delta_plan(
+                &db_pre,
+                &[(m_key.as_str(), profiles.get(&m_key).unwrap())],
+                project.search_roots.as_ref(),
+            )
+            .unwrap();
+            assert!(
+                plan.is_none(),
+                "unresolved XML ScheduledJob handler with ΟΣ must force full rebuild on export"
             );
         }
     }

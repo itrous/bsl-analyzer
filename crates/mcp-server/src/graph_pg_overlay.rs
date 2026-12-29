@@ -62,6 +62,10 @@ pub struct PgGraphOverlay {
     pub(crate) dynamic_queries: Vec<GraphDynamicQueryRecord>,
 }
 
+fn is_body_node_kind(kind: &str) -> bool {
+    matches!(kind, "method" | "module")
+}
+
 impl PgGraphOverlay {
     pub fn empty() -> Self {
         Self::default()
@@ -161,7 +165,7 @@ impl PgGraphOverlay {
         if self.masked_node_ids.contains(&node.id) || self.nodes.contains_key(&node.id) {
             return true;
         }
-        if matches!(node.kind.as_str(), "method" | "module") {
+        if is_body_node_kind(&node.kind) {
             if let (Some(ref rid), Some(ref path)) = (&node.file_root_id, &node.file_path) {
                 return self.masked_files.contains(&(rid.clone(), path.clone()));
             }
@@ -673,7 +677,7 @@ impl PgGraphBackend {
             }
             for e in edges {
                 if let Some(from_node) = self.overlay.nodes.get(&e.from) {
-                    if matches!(from_node.kind.as_str(), "method" | "module") {
+                    if is_body_node_kind(&from_node.kind) {
                         if let Some(ref fk) = from_node.file {
                             files.insert((fk.root_id.clone(), fk.path.clone()));
                         }
@@ -1138,7 +1142,7 @@ pub(crate) fn build_pg_graph_overlay(
         .nodes_for_files(&snapshot.snapshot_id, &masked_files_vec)
         .map_err(|e| anyhow::anyhow!("loading masked PG baseline nodes: {e}"))?
         .into_iter()
-        .filter(|n| matches!(n.kind.as_str(), "method" | "module"))
+        .filter(|n| is_body_node_kind(&n.kind))
         .collect();
     let masked_node_ids: Vec<String> = masked_pg_nodes.iter().map(|n| n.id.clone()).collect();
     let masked_pg_edges = adapter
@@ -1219,7 +1223,7 @@ pub(crate) fn build_pg_graph_overlay(
         // (`mdo`, `attribute`, `platform`, etc.), which stay unmasked in PG baseline.
         let mut aux_ids: Vec<String> = Vec::new();
         for row in &rows.nodes {
-            if row.file.is_none() || !matches!(row.kind, "method" | "module") {
+            if row.file.is_none() || !is_body_node_kind(row.kind) {
                 aux_ids.push(row.id.clone());
             }
         }
@@ -1231,7 +1235,7 @@ pub(crate) fn build_pg_graph_overlay(
 
         let mut seen_new_ids: HashSet<String> = HashSet::with_capacity(rows.nodes.len());
         for row in rows.nodes {
-            if (row.file.is_none() || !matches!(row.kind, "method" | "module"))
+            if (row.file.is_none() || !is_body_node_kind(row.kind))
                 && existing_aux.contains(&row.id)
             {
                 // Aux/metadata node already exists unmasked in PG baseline; do not duplicate or alter count.

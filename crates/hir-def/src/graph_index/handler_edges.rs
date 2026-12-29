@@ -183,7 +183,7 @@ fn project_handler_edges<DB: ConfigsDatabase>(
                 mdo_type,
                 owner_name: owner_name.clone(),
                 target_scope: format!("common/{}", module_name.as_str().fold_lower()),
-                method_lower: method_name.as_str().fold_lower(),
+                method_lower: stdx::case::fold_lower_per_char(method_name.as_str()),
             });
             continue;
         };
