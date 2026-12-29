@@ -15,11 +15,13 @@ change safely.
 
 The implementation follows the public SonarSource specification.
 
-- Structural constructs such as `If`, loops, `Except`, and ternary expressions
-  add complexity.
-- Nested control flow adds an extra penalty on top of the base increment.
-- `ElseIf`, `Else`, `Goto`, and boolean `And` / `Or` also increase the score,
-  but without the same nesting penalty as full structural blocks.
+- `If`, `#If`, a loop, `Except`, and a ternary expression add one point plus one
+  for every level of nesting. `Try` itself does not count.
+- `ElseIf` and `Else` add one point without the nesting penalty. Their bodies are
+  nested one level, like the body of `If`.
+- A run of the same logical operator adds one point as a whole: `A And B And C`
+  is one, `A And B Or C` is two. `Not (...)` starts a new run.
+- Each `Goto` adds one point; a recursive method adds one more point.
 
 ## Recommendations
 
