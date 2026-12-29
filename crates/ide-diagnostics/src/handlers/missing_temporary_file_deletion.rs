@@ -1174,6 +1174,22 @@ mod tests {
             let diagnostics = check_body_diagnostic_with_config(&code, config, check_body);
             assert_eq!(diagnostics.len(), 1, "{branch_body}");
         }
+
+        let zero_arg_receiver = r#"
+Процедура Выгрузить(Задание) Экспорт
+    Имя = ПолучитьИмяВременногоФайла();
+    Задания = Новый Соответствие;
+    Задания.Вставить(Имя, Задание);
+    Убрать(Имя, Задания);
+КонецПроцедуры
+Процедура Убрать(Путь, Задания)
+    Если Не Задания[Путь].Завершено() Тогда
+        Возврат;
+    КонецЕсли;
+    УдалитьФайлы(Путь);
+КонецПроцедуры
+"#;
+        assert!(reported_wrapper_in(zero_arg_receiver, &[]));
     }
 
     #[test]

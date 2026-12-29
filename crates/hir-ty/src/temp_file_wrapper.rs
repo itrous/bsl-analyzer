@@ -150,12 +150,18 @@ impl Search<'_, '_> {
                 non_guard_calls.insert(call_idx);
                 continue;
             }
-            let args = call_args(expr);
-            if args.is_empty() {
+            if !matches!(expr, Expr::Call { .. } | Expr::MethodCall { .. }) {
                 continue;
             }
             let binding = binding_for_call(&bindings, body, call);
             if binding.is_some_and(|b| b.in_dead_branch) {
+                continue;
+            }
+            let args = call_args(expr);
+            if args.is_empty() {
+                if expr_mentions_var(body, call_idx, &param) && !is_platform_global_call(binding) {
+                    non_guard_calls.insert(call_idx);
+                }
                 continue;
             }
             let rejected = binding.is_some_and(|b| {
