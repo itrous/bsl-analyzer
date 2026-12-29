@@ -898,13 +898,6 @@ mod tests {
 
     #[test]
     fn test_loop_element_with_early_continue_does_not_masquerade_as_single_template() {
-        use ide_db::{
-            base_db::{SourceDatabase, SourceRoot, SourceRootId},
-            RootDatabase, RootDatabaseImpl,
-        };
-        use std::sync::Arc;
-        use test_fixture::Fixture;
-
         let code = r#"
 Процедура Тест(Флаг)
     Шаблон = "%1";
@@ -920,30 +913,11 @@ mod tests {
     КонецЦикла;
 КонецПроцедуры
 "#;
-        let fixture_text = format!("//- /test.bsl\n{}", code);
-        let fixture = Fixture::parse(&fixture_text);
-        let file_id = fixture.first_file().expect("fixture should have a file");
-
-        let mut db = RootDatabaseImpl::new();
-
-        let mut file_set = vfs::FileSet::default();
-        file_set.insert(file_id, vfs::VfsPath::new("/test.bsl"));
-        let source_root = SourceRoot::new_local(file_set);
-        db.set_source_root(SourceRootId(0), source_root);
-        db.set_file_source_root(file_id, SourceRootId(0));
-
-        for (fid, file) in &fixture.files {
-            db.set_file_text(*fid, &file.content);
-        }
-
-        #[allow(clippy::arc_with_non_send_sync)]
-        let db = Arc::new(db) as Arc<dyn RootDatabase>;
-
-        let config = crate::DiagnosticsConfig::default();
-        let provider = ide_db::SalsaProvider::new(db.as_ref(), None);
-        let ctx = crate::DiagnosticsContext::new(&config, file_id, &provider);
-
-        let diagnostics = crate::diagnostics(&ctx);
+        let diagnostics = crate::test_utils::check_ast_diagnostic_with_config(
+            code,
+            crate::DiagnosticsConfig::default(),
+            crate::diagnostics,
+        );
         let filtered: Vec<_> = diagnostics
             .into_iter()
             .filter(|d| d.code == DiagnosticCode::IncorrectUseOfStrTemplate)

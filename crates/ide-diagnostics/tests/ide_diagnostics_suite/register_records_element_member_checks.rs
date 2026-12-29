@@ -75,6 +75,25 @@ fn the_object_module_s_own_movements_are_checked_too() {
     assert!(found[1].ends_with("| Набор.НетТакогоМетода"), "{found:?}");
 }
 
+#[test]
+fn reassigned_loop_variable_over_movements_still_reports_missing_method() {
+    let found = method_misses(
+        "Documents/Документ2/Ext/ObjectModule.bsl",
+        "Процедура Тест()
+    Набор = Неопределено;
+    Набор = РегистрыНакопления.Регистр2.СоздатьНаборЗаписей();
+    Для Каждого Набор Из Движения Цикл
+        Набор.Читать();
+    КонецЦикла;
+КонецПроцедуры
+",
+    );
+    assert_eq!(
+        found,
+        ["Метод 'Читать' не найден у 'РегистрНакопленияНаборЗаписей.Регистр2' | Набор.Читать"]
+    );
+}
+
 /// The members every record set has, a method only one register's record set module
 /// exports (an arm owns it, so the call may well succeed), a document that writes to no
 /// register and a collection whose document is unknown all stay silent.

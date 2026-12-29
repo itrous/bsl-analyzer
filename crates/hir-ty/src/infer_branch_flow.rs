@@ -144,31 +144,36 @@ impl<'db> InferenceContext<'db> {
         }
     }
 
-    /// True when the receiver is a reassigned local variable and the definitions
-    /// that actually reach this use leave the miss unprovable. Sequential
+    /// True when the receiver is a reassigned local variable or loop-bound local and the
+    /// definitions that actually reach this use leave the miss unprovable. Sequential
     /// inference records the textually-last assignment type, so at a join the
     /// receiver type may come from another branch; reaching definitions restore
     /// the flow facts and keep the diagnostic alive when the stale type is the
     /// only one that reaches (e.g. straight-line reassignment).
     pub(super) fn method_resolves_on_alternate_assignment(
-        &self,
+        &mut self,
         receiver_expr: ExprId,
         receiver_ty: TypeId,
         method_name: &hir_def::Name,
     ) -> bool {
+        let db = self.db;
         let resolves =
-            |ty: TypeId| crate::method_lookup::lookup_method(self.db, ty, method_name).is_some();
-        let vouches_alone = |ty: TypeId| ty != receiver_ty && (self.is_unknown(ty) || resolves(ty));
-        let is_wildcard = |ty: TypeId| matches!(self.db.lookup_type(ty), TypeKind::Any);
+            |ty: TypeId| crate::method_lookup::lookup_method(db, ty, method_name).is_some();
+        let vouches_alone = |ty: TypeId| {
+            ty != receiver_ty && (matches!(db.lookup_type(ty), TypeKind::Unknown) || resolves(ty))
+        };
+        let is_wildcard = |ty: TypeId| matches!(db.lookup_type(ty), TypeKind::Any);
 
-        let multi_assigned = match self.body.expr(receiver_expr) {
-            Expr::Path(name) => self
-                .implicit_locals
-                .get(&name.as_str().fold_lower())
-                .is_some_and(|info| info.assignments.len() >= 2),
+        let tracked_by_reaching = match self.body.expr(receiver_expr) {
+            Expr::Path(name) => {
+                self.implicit_locals
+                    .get(&name.as_str().fold_lower())
+                    .is_some_and(|info| info.assignments.len() >= 2)
+                    || self.body_loop_vars_map().contains_key(&NormName::intern(name.as_str()))
+            }
             _ => false,
         };
-        if !multi_assigned {
+        if !tracked_by_reaching {
             if !self.read_through_local(receiver_expr) {
                 return false;
             }
@@ -199,49 +204,13 @@ impl<'db> InferenceContext<'db> {
         // branch-selected collection keeps all of its element types visible. An untyped
         // container (e.g. `Новый Массив`) yields `Any` as its platform element type, which
         // means the runtime element type is unknown on that path (`None`).
-        let element_ty = |coll_ty: TypeId| {
-            crate::iteration_lookup::resolve_iter_element_ty(self.db, coll_ty)
-                .filter(|ty| !is_wildcard(*ty))
-        };
         let mut effective_types: Vec<Option<TypeId>> = Vec::with_capacity(reaching.len());
         for def in &reaching {
-            let mut expanded = false;
-            if let Some(binding) = def.binding {
-                if let Some(loop_stmt) = self.loop_stmt_of_binding(binding) {
-                    if let hir_def::hir::Stmt::ForEach { collection, .. } =
-                        self.body.stmt(loop_stmt)
-                    {
-                        let collection_expr = ExprId::from_idx(*collection);
-                        let mut walk = PathWalk {
-                            inferred_leaves: true,
-                            own_defs: self.executable_reaching_defs(),
-                            ..PathWalk::default()
-                        };
-                        if let Some(coll_types) =
-                            self.types_on_every_path(collection_expr, &mut walk)
-                        {
-                            if !coll_types.is_empty() {
-                                effective_types.extend(coll_types.into_iter().map(element_ty));
-                                expanded = true;
-                            }
-                        } else if let Expr::Path(coll_name) = self.body.expr(collection_expr) {
-                            if let Some(coll_defs) =
-                                self.reaching_assignment_types(collection_expr, coll_name.as_str())
-                            {
-                                if !coll_defs.is_empty() {
-                                    effective_types.extend(
-                                        coll_defs
-                                            .into_iter()
-                                            .map(|coll_def| coll_def.ty.and_then(element_ty)),
-                                    );
-                                    expanded = true;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if !expanded {
+            if let Some(elem_types) =
+                def.binding.and_then(|binding| self.for_each_reaching_element_types(binding))
+            {
+                effective_types.extend(elem_types);
+            } else {
                 effective_types.push(def.ty);
             }
         }
@@ -276,6 +245,66 @@ impl<'db> InferenceContext<'db> {
             None => true,
         });
         every_path_unprovable && wildcard_reaches
+    }
+
+    fn for_each_reaching_element_types(
+        &mut self,
+        binding: BindingId,
+    ) -> Option<Vec<Option<TypeId>>> {
+        let loop_stmt = self.loop_stmt_of_binding(binding)?;
+        let hir_def::hir::Stmt::ForEach { collection, .. } = self.body.stmt(loop_stmt) else {
+            return None;
+        };
+        let collection_expr = ExprId::from_idx(*collection);
+        let mut walk = PathWalk {
+            inferred_leaves: true,
+            own_defs: self.executable_reaching_defs(),
+            ..PathWalk::default()
+        };
+        if let Some(coll_types) = self.types_on_every_path(collection_expr, &mut walk) {
+            if !coll_types.is_empty() {
+                return Some(
+                    coll_types
+                        .into_iter()
+                        .map(|coll_ty| self.for_each_element_ty(collection_expr, coll_ty))
+                        .collect(),
+                );
+            }
+        }
+        let Expr::Path(coll_name) = self.body.expr(collection_expr) else {
+            return None;
+        };
+        let coll_name = coll_name.clone();
+        let raw =
+            self.executable_reaching_defs().or_else(|| self.reaching_defs()).and_then(|defs| {
+                use hir_def::body::events::EvalPoint;
+                match defs.events().point_of(collection_expr)? {
+                    EvalPoint::Header(header) => {
+                        defs.defs_for_var_at_header(coll_name.as_str(), header)
+                    }
+                    EvalPoint::Stmt(stmt) => defs.defs_for_var_at_stmt(coll_name.as_str(), stmt),
+                }
+            })?;
+        let coll_defs = self.reaching_defs_of(raw);
+        if coll_defs.is_empty() {
+            return None;
+        }
+        Some(
+            coll_defs
+                .into_iter()
+                .map(|coll_def| {
+                    coll_def
+                        .ty
+                        .and_then(|coll_ty| self.for_each_element_ty(collection_expr, coll_ty))
+                })
+                .collect(),
+        )
+    }
+
+    fn for_each_element_ty(&mut self, collection_expr: ExprId, coll_ty: TypeId) -> Option<TypeId> {
+        self.register_records_element_ty(collection_expr, coll_ty)
+            .or_else(|| crate::iteration_lookup::resolve_iter_element_ty(self.db, coll_ty))
+            .filter(|ty| !matches!(self.db.lookup_type(*ty), TypeKind::Any))
     }
 }
 
