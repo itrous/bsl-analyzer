@@ -113,27 +113,36 @@ fn origin_is_allowed(origin: &str, allowed_hosts: &[String]) -> bool {
     let Some((scheme, authority)) = origin.trim().split_once("://") else {
         return false;
     };
-    if !is_valid_uri_scheme(scheme)
-        || authority.is_empty()
-        || authority.contains('@')
-        || authority.ends_with(':')
-    {
+    if !is_valid_uri_scheme(scheme) || authority.is_empty() || authority.contains('@') {
         return false;
     }
     let Ok(parsed) = Authority::try_from(authority) else {
         return false;
     };
-    let port = if parsed.port().is_some() {
-        let Some(explicit) = parsed.port_u16() else {
+    // `http::uri::Authority::port()` silently yields `None` for both an absent port and an
+    // invalid/overflowing one, so inspect the raw suffix after `host` to keep them distinct.
+    let Some(rest) = authority.strip_prefix(parsed.host()) else {
+        return false;
+    };
+    let port = if rest.is_empty() {
+        if scheme.eq_ignore_ascii_case("http") {
+            Some(80)
+        } else if scheme.eq_ignore_ascii_case("https") {
+            Some(443)
+        } else {
+            None
+        }
+    } else {
+        let Some(port_str) = rest.strip_prefix(':') else {
+            return false;
+        };
+        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        let Ok(explicit) = port_str.parse::<u16>() else {
             return false;
         };
         Some(explicit)
-    } else if scheme.eq_ignore_ascii_case("http") {
-        Some(80)
-    } else if scheme.eq_ignore_ascii_case("https") {
-        Some(443)
-    } else {
-        None
     };
     authority_is_allowed(&normalize_host(parsed.host()), port, allowed_hosts)
 }
@@ -497,6 +506,7 @@ mod tests {
             "http://[::1]:",
             "http://localhost:999999",
             "http://localhost:abc",
+            "http://localhost:+80",
             "http://evil.example",
             "http://localhost.evil.example",
             "http://evil.example@localhost",
