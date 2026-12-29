@@ -5792,8 +5792,8 @@ mod tests {
         let free = GraphState::for_workspace(free_dir.path().to_path_buf());
         free.ensure_loading();
         assert_eq!(builders(&free), 1, "an unclaimed graph starts its builder in this very call");
-        // Let the spawned build finish before the temp workspace goes away.
-        wait_ready(&free);
+        // Let the spawned build settle and release its SQLite handles before the temp workspace drops.
+        wait_settled(&free);
     }
 
     /// A topology refresh the hook cannot run (deferred, engine absent) must be
