@@ -98,6 +98,6 @@ crates/project-model/src/lib.rs	6450
 crates/sdbl-hir/src/hir.rs	1550
 crates/sdbl-hir/src/lower/diagnostics.rs	1500
 crates/sdbl-hir/src/lower/from_clause.rs	2050
-crates/stdx/src/read_gate.rs	2550
+crates/stdx/src/read_gate.rs	1121
 crates/syntax/src/ast.rs	1650
 crates/vfs-notify/src/lib.rs	3350

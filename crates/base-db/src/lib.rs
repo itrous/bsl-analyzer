@@ -9,7 +9,6 @@ use vfs::{FileId, VfsPath};
 
 mod change;
 mod input;
-mod locale;
 mod queries;
 pub mod scope;
 
@@ -19,7 +18,6 @@ pub use input::{
     FileSourceRootInput, FileTextInput, SourceRoot, SourceRootId, SourceRootInput, BSL_SOURCE_ROOT,
     METADATA_SOURCE_ROOT,
 };
-pub use locale::{Locale, UnknownLocale};
 pub use queries::{
     decode_disk_bytes, defer_reads_on_pause, defer_reads_on_pause_for, file_text_query,
     file_text_unmemoized, method_regions_query, parse_query, read_disk_bytes,
@@ -31,6 +29,7 @@ pub use queries::{
 };
 pub use scope::AnalysisScope;
 pub use stdx::read_gate::{with_thread_path_aliases, PathAliasGuard};
+pub use stdx::{Locale, UnknownLocale};
 
 /// A storage's immutable authority for opening a saved source or metadata file.
 pub trait DiskFileOpener: Send + Sync {
