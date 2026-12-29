@@ -882,15 +882,19 @@ mod tests {
     fn relative_source_dir_with_token_policy_matches_server_keys() {
         const CHILD: &str = "BSL_PUBLISH_RELATIVE_TOKEN_POLICY_CHILD";
         if std::env::var_os(CHILD).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "cli::search_baseline::documents::tests::relative_source_dir_with_token_policy_matches_server_keys",
-                    "--nocapture",
-                ])
-                .env(CHILD, "1")
-                .output()
-                .unwrap();
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args([
+                "--exact",
+                "cli::search_baseline::documents::tests::relative_source_dir_with_token_policy_matches_server_keys",
+                "--nocapture",
+            ])
+            .env(CHILD, "1");
+            for (key, _) in std::env::vars_os() {
+                if key.to_str().is_some_and(|name| name.starts_with("EMBEDDING_")) {
+                    cmd.env_remove(key);
+                }
+            }
+            let output = cmd.output().unwrap();
             assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
             assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"));
             return;
