@@ -45,6 +45,13 @@ pub mod deprecated_platform_api;
 mod deprecated_platform_facts;
 pub mod deprecated_type_managed_form;
 pub mod disable_safe_mode;
+pub mod doc_comment_collection_item_type;
+pub mod doc_comment_complex_type_with_link;
+pub mod doc_comment_description_ends_on_dot;
+pub mod doc_comment_field_in_description_suggestion;
+pub mod doc_comment_field_name;
+pub mod doc_comment_parameter_in_description_suggestion;
+pub mod doc_comment_use_minus;
 pub mod double_negatives;
 pub mod duplicate_alias_in_query;
 pub mod duplicate_interception;
@@ -96,6 +103,7 @@ pub mod join_with_sub_query;
 pub mod join_with_virtual_table;
 pub mod latin_and_cyrillic_symbol_in_word;
 pub mod line_length;
+pub mod link_part_comment_space;
 pub mod local_call_with_query_in_cycle;
 pub mod logical_or_in_join_query_section;
 pub mod logical_or_in_the_where_section_of_query;
@@ -366,6 +374,24 @@ pub fn get_metadata(code: DiagnosticCode) -> Option<&'static DiagnosticMetadata>
         DiagnosticCode::MissingReturnedValueDescription => {
             Some(&missing_returned_value_description::METADATA)
         }
+        DiagnosticCode::DocCommentCollectionItemType => {
+            Some(&doc_comment_collection_item_type::METADATA)
+        }
+        DiagnosticCode::DocCommentComplexTypeWithLink => {
+            Some(&doc_comment_complex_type_with_link::METADATA)
+        }
+        DiagnosticCode::DocCommentDescriptionEndsOnDot => {
+            Some(&doc_comment_description_ends_on_dot::METADATA)
+        }
+        DiagnosticCode::DocCommentFieldInDescriptionSuggestion => {
+            Some(&doc_comment_field_in_description_suggestion::METADATA)
+        }
+        DiagnosticCode::DocCommentFieldName => Some(&doc_comment_field_name::METADATA),
+        DiagnosticCode::DocCommentParameterInDescriptionSuggestion => {
+            Some(&doc_comment_parameter_in_description_suggestion::METADATA)
+        }
+        DiagnosticCode::DocCommentUseMinus => Some(&doc_comment_use_minus::METADATA),
+        DiagnosticCode::LinkPartCommentSpace => Some(&link_part_comment_space::METADATA),
         DiagnosticCode::ReservedParameterNames => Some(&reserved_parameter_names::METADATA),
         DiagnosticCode::ReservedWordAsMethodName => Some(&reserved_word_as_method_name::METADATA),
         DiagnosticCode::BuiltinFunctionNameAsDeclaration => {

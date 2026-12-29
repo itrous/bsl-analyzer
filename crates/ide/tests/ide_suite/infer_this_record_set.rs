@@ -1,4 +1,6 @@
-use hir::{Builders, HirDatabase, MetadataKind, TypeId, TypeKernelDb, TypeKind};
+use hir::{
+    Builders, HirDatabase, InferenceDiagnostic, MetadataKind, TypeId, TypeKernelDb, TypeKind,
+};
 use ide_db::base_db::{SourceDatabase, SourceRoot, SourceRootId};
 use ide_db::RootDatabaseImpl;
 use std::fs;
@@ -387,4 +389,61 @@ fn common_module_does_not_produce_record_set_metadata_ref() {
         )
     });
     assert!(!has_record_set);
+}
+
+/// Names the record set is reported not to have, read in `module` over `files`.
+fn missing_record_set_fields(files: &[(PathBuf, &str)], module: usize) -> Vec<String> {
+    let mut db = RootDatabaseImpl::new();
+    let mut file_set = vfs::FileSet::default();
+    let id = |index: usize| FileId::from_raw(index as u32 + 1);
+    for (index, (path, _)) in files.iter().enumerate() {
+        file_set.insert(id(index), VfsPath::new(path.to_string_lossy().to_string()));
+    }
+    db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
+    for (index, (_, text)) in files.iter().enumerate() {
+        db.set_file_source_root(id(index), SourceRootId(0));
+        db.set_file_text(id(index), text);
+    }
+    db.set_all_config_paths(vec![(None, designer_fixture_path())], None);
+    db.infer(id(module))
+        .diagnostics
+        .iter()
+        .filter_map(|(_, diagnostic)| match diagnostic {
+            InferenceDiagnostic::UnresolvedField { field_name, .. } => Some(field_name.to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn exported_variables_of_a_record_set_module_are_its_fields() {
+    let record_set = "Перем Флаг Экспорт;\nПерем Скрытая;\n\nПроцедура Тест()\n    \
+                      А = ЭтотОбъект.Флаг;\n    Б = ЭтотОбъект.Скрытая;\n    \
+                      В = ЭтотОбъект.НетТакого;\nКонецПроцедуры\n";
+    let caller = "Процедура Тест() Экспорт\n    \
+                  Набор = РегистрыСведений.РегистрСведений1.СоздатьНаборЗаписей();\n    \
+                  Набор.Флаг = Истина;\n    А = Набор.Флаг;\n    Б = Набор.НетТакого;\n\
+                  КонецПроцедуры\n";
+    let files = [(register_recordset_module_path(), record_set), (common_module_path(), caller)];
+
+    assert_eq!(missing_record_set_fields(&files, 0), ["Скрытая", "НетТакого"]);
+    assert_eq!(missing_record_set_fields(&files, 1), ["НетТакого"]);
+}
+
+#[test]
+fn exported_variable_in_dead_preprocessor_branch_is_not_a_record_set_field() {
+    let record_set = "#Если Сервер И Не Сервер Тогда\n\
+                      Перем Флаг Экспорт;\n\
+                      #КонецЕсли\n\n\
+                      Процедура Тест()\n    \
+                      А = ЭтотОбъект.Флаг;\n\
+                      КонецПроцедуры\n";
+    let caller = "Процедура Тест() Экспорт\n    \
+                  Набор = РегистрыСведений.РегистрСведений1.СоздатьНаборЗаписей();\n    \
+                  А = Набор.Флаг;\n\
+                  КонецПроцедуры\n";
+    let files = [(register_recordset_module_path(), record_set), (common_module_path(), caller)];
+
+    assert_eq!(missing_record_set_fields(&files, 0), ["Флаг"]);
+    assert_eq!(missing_record_set_fields(&files, 1), ["Флаг"]);
 }

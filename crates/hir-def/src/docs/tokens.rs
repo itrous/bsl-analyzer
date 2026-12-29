@@ -41,7 +41,7 @@ pub fn doc_comment_tokens(lines: &[&str]) -> Vec<DocCommentToken> {
         let normalized = raw.replace('\t', " ");
         let line = normalized.trim();
         let mut output = LineTokens { line: index, source: &normalized, tokens: &mut tokens };
-        if let Some((next, payload)) = section_header(line, section == Some(Section::Parameters)) {
+        if let Some((next, payload)) = section_header(line, section) {
             section = Some(next);
             has_entry = false;
             field_stack.clear();

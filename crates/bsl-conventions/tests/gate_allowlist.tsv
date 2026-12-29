@@ -143,7 +143,7 @@ crates/bsl-platform/src/types.rs	Form	1	вне-класса: английско�
 crates/bsl-check-executor/src/native_check/source.rs	.Form	1	вне-класса: суффикс имени формы в проверке executor
 crates/bsl-metadata/src/rename_xml.rs	BaseForm	1	вне-класса: имя XML-элемента исторической формы, не имя файла
 crates/bsl-metadata/src/xml_parser/content_inspection.rs	Rights	2	вне-класса: имя XML-элемента прав роли, не имя файла
-crates/bsl-metadata/src/xml_parser/form.rs	BaseForm	1	вне-класса: имя XML-элемента исторической формы, не имя файла
+crates/bsl-metadata/src/xml_parser/form.rs	BaseForm	2	вне-класса: имя XML-элемента исторической формы, не имя файла
 crates/bsl-metadata/src/xml_parser/form_inspection.rs	BaseForm	2	вне-класса: имя XML-элемента исторической формы, не имя файла
 crates/bsl-metadata/src/xml_parser/role.rs	Rights	1	вне-класса: имя XML-элемента прав роли, не имя файла
 crates/bsl-search/src/graph_baseline.rs	mdo	1	вне-класса: вид узла графа
