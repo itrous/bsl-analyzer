@@ -8,8 +8,8 @@ use vfs::FileId;
 use super::ResolvedForm;
 use crate::symbol_info::{
     card_from_method_sig, collect_applied_members, file_path, module_export_members, name_eq,
-    platform_receiver_members, root_label, type_label, SymbolContainer, SymbolInfoCard,
-    SymbolInfoRequest, SymbolMember, SymbolMemberOrigin,
+    platform_receiver_members, root_label, single_module_export_members, type_label,
+    SymbolContainer, SymbolInfoCard, SymbolInfoRequest, SymbolMember, SymbolMemberOrigin,
 };
 
 pub(super) fn form_card(
@@ -97,18 +97,22 @@ fn managed_form_members(
 ) -> Vec<SymbolMember> {
     let mut members = form_metadata_members(db, resolved, req);
     let position = req.position.map(|position| position.file_id);
-    let mut exports = module_export_members(
-        db,
-        EffectiveModuleRole::ManagedForm,
-        resolved.owner.as_ref().map(|(mdo_type, object_name)| (*mdo_type, object_name.as_str())),
-        Some(&resolved.form_name),
-        position,
-    );
-    // From inside an extension its common form is a form of its own, with no base exports.
-    if resolved.owner.is_none() && position == Some(resolved.file_id) {
-        let own_root = root_label(db, resolved.file_id);
-        exports.retain(|member| member.source_extension == own_root);
-    }
+    // From inside a common form with its own dialog, that file is the form's sole module:
+    // neither base exports nor base interceptors apply, even without registered config roots.
+    let exports = if resolved.owner.is_none() && position == Some(resolved.file_id) {
+        single_module_export_members(db, resolved.file_id)
+    } else {
+        module_export_members(
+            db,
+            EffectiveModuleRole::ManagedForm,
+            resolved
+                .owner
+                .as_ref()
+                .map(|(mdo_type, object_name)| (*mdo_type, object_name.as_str())),
+            Some(&resolved.form_name),
+            position,
+        )
+    };
     members.extend(exports);
     for type_name in hir::managed_form_platform_type_names(&resolved.form) {
         members.extend(platform_receiver_members(
@@ -164,6 +168,10 @@ pub(super) fn form_member_card(
                 && (source_extension.is_none()
                     || resolved.owner.is_none()
                         && *source_extension == root_label(db, resolved.file_id))
+                && db
+                    .symbol_tree(ModuleId::new(resolved.file_id))
+                    .find_method(&Name::new(member))
+                    .is_some_and(|m| m.is_export)
             {
                 return form_method_card_in(db, symbol, resolved, resolved.file_id, member, req);
             }

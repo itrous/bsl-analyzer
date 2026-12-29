@@ -84,6 +84,7 @@ pub struct VariableDecl {
     pub is_export: bool,
     pub directives: Box<[AnnotationKind]>,
     pub preproc_contradiction: bool,
+    pub preproc_modes: ModeEnvs,
     pub docs: Option<Arc<VariableDocs>>,
 }
 
@@ -236,7 +237,7 @@ impl ModuleInterface {
                             &comment_runs,
                         ),
                     };
-                    let (_, _, var_contradiction, _, _, _) =
+                    let (_, _, var_contradiction, _, _, var_modes) =
                         preproc_env_modes(conditionals, var.source_range);
                     let decl = VariableDecl {
                         id: variable_id,
@@ -244,6 +245,7 @@ impl ModuleInterface {
                         is_export: var.is_export,
                         directives: var.annotations.iter().map(|a| a.kind).collect(),
                         preproc_contradiction: var_contradiction,
+                        preproc_modes: var_modes,
                         docs,
                     };
                     interface.push_variable(local_id, decl);
@@ -415,6 +417,7 @@ impl ModuleInterface {
                         is_export: var.is_export,
                         directives: var.annotations.iter().map(|a| a.kind).collect(),
                         preproc_contradiction: false,
+                        preproc_modes: ModeEnvs::ALL,
                         docs: None,
                     };
                     interface.push_variable(local_id, decl);

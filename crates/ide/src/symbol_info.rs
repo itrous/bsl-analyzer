@@ -743,6 +743,33 @@ fn applied_manager_members(
     members
 }
 
+fn method_export_member(
+    name: &str,
+    method: &hir::MethodSymbol,
+    source_extension: Option<String>,
+) -> SymbolMember {
+    let params =
+        method.params.iter().map(|param| param.name.as_str()).collect::<Vec<_>>().join(", ");
+    let keyword = if method.is_function { "Функция" } else { "Процедура" };
+    let mut member = SymbolMember::callable(
+        name,
+        "Метод",
+        "method",
+        format!("{keyword} {name}({params}) Экспорт"),
+        SymbolMemberOrigin::Module,
+    );
+    member.source_extension = source_extension;
+    member
+}
+
+fn variable_export_member(name: &str, source_extension: Option<String>) -> SymbolMember {
+    let mut member =
+        SymbolMember::metadata(name, "Переменная", "property", Some("Неизвестно".to_string()));
+    member.origin = SymbolMemberOrigin::Module;
+    member.source_extension = source_extension;
+    member
+}
+
 fn module_export_members(
     db: &RootDatabaseImpl,
     role: EffectiveModuleRole,
@@ -759,36 +786,32 @@ fn module_export_members(
         form_name.map(str::to_owned),
     );
     let methods = exports.methods.iter().map(|candidate| {
-        let params = candidate
-            .method
-            .params
-            .iter()
-            .map(|param| param.name.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let keyword =
-            if candidate.method.is_function { "Функция" } else { "Процедура" };
-        let mut member = SymbolMember::callable(
+        method_export_member(
             candidate.name.as_str(),
-            "Метод",
-            "method",
-            format!("{keyword} {}({params}) Экспорт", candidate.name.as_str()),
-            SymbolMemberOrigin::Module,
-        );
-        member.source_extension = candidate.source_extension.clone();
-        member
+            &candidate.method,
+            candidate.source_extension.clone(),
+        )
     });
     let variables = exports.variables.iter().map(|candidate| {
-        let mut member = SymbolMember::metadata(
-            candidate.variable.name.as_str(),
-            "Переменная",
-            "property",
-            Some("Неизвестно".to_string()),
-        );
-        member.origin = SymbolMemberOrigin::Module;
-        member.source_extension = candidate.source_extension.clone();
-        member
+        variable_export_member(candidate.variable.name.as_str(), candidate.source_extension.clone())
     });
+    methods.chain(variables).collect()
+}
+
+fn single_module_export_members(db: &RootDatabaseImpl, file_id: FileId) -> Vec<SymbolMember> {
+    let tree = db.symbol_tree(ModuleId::new(file_id));
+    let source_extension = root_label(db, file_id);
+    let methods = tree
+        .exported_methods()
+        .map(|method| method_export_member(method.name.as_str(), method, source_extension.clone()));
+    let mut seen_vars = std::collections::HashSet::new();
+    let variables = tree
+        .exported_variables()
+        .filter(|variable| !variable.preproc_contradiction)
+        .filter(|variable| {
+            seen_vars.insert(stdx::case::fold_lower_per_char(variable.name.as_str()))
+        })
+        .map(|variable| variable_export_member(variable.name.as_str(), source_extension.clone()));
     methods.chain(variables).collect()
 }
 

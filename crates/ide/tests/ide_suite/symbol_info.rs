@@ -1330,6 +1330,69 @@ fn exact_export_lookup_matches_bsl_per_char_case_folding() {
     let card = by_name(&db, "СправочникОбъект.Товары.ΟΔΟΣ").expect("exact export resolves");
     assert_eq!(card.members.len(), 1);
     assert_eq!(card.members[0].source_extension.as_deref(), Some("РасширениеА"));
+
+    db.set_file_text(FileId(0), &CFE_CATALOG_XML.replace("Цвет", "ΟΔΟΣ"));
+    db.set_file_text(FileId(1), &CFE_CATALOG_XML.replace("Цвет", "οδοσ"));
+    let attr =
+        by_name_at(&db, "СправочникСсылка.Товары.οδοσ", FileId(4)).expect("metadata attr resolves");
+    assert_eq!(attr.members.len(), 1);
+    assert_eq!(attr.members[0].source_extension.as_deref(), Some("РасширениеА"));
+}
+
+#[test]
+fn managed_form_server_method_replaced_under_if_server_keeps_only_replacement() {
+    let mut db = setup_forms_with_extension(Some(
+        "#Если Сервер Тогда\n&Вместо(\"Замещаемый\")\nПроцедура Замена()\nКонецПроцедуры\n#КонецЕсли\n",
+    ));
+    db.set_file_text(FileId(0), "&НаСервере\nПроцедура Замещаемый() Экспорт\nКонецПроцедуры\n");
+    let card = by_name(&db, "Документ.Документ1.Форма.ФормаДокумента.Замещаемый")
+        .expect("replaced server method resolves");
+    assert_eq!(card.members.len(), 1);
+    assert_eq!(card.members[0].source_extension.as_deref(), Some("Расширение"));
+}
+
+#[test]
+fn extension_common_form_own_dialog_isolates_exports_from_base_and_interceptors() {
+    let temp_root = stdx::test_temp::unique_dir("bsl-analyzer-common-form-isolation");
+    let (base, extension) = (temp_root.join("base"), temp_root.join("extension"));
+    let mut db = RootDatabaseImpl::new();
+    let mut file_set = FileSet::new();
+    for (file, root) in [(FileId(0), &base), (FileId(1), &extension)] {
+        let ext = root.join("CommonForms/Общая/Ext");
+        std::fs::create_dir_all(ext.join("Form")).unwrap();
+        std::fs::write(ext.join("Form.xml"), DOCUMENT_FORM_XML).unwrap();
+        file_set.insert(file, VfsPath::from(ext.join("Form/Module.bsl")));
+    }
+    db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
+    db.set_file_source_root(FileId(0), SourceRootId(0));
+    db.set_file_source_root(FileId(1), SourceRootId(0));
+    db.set_file_text(FileId(0), "Процедура Базовая() Экспорт\nКонецПроцедуры\n");
+    db.set_file_text(
+        FileId(1),
+        "&Вместо(\"Базовая\")\nПроцедура Замена()\nКонецПроцедуры\n\
+         Процедура Добавленная() Экспорт\nКонецПроцедуры\n",
+    );
+    db.set_all_config_paths(
+        vec![(None, base.clone()), (Some("Расширение".to_string()), extension.clone())],
+        Some(bsl_metadata::ExtensionScope::InfoBase),
+    );
+    for root in [&base, &extension] {
+        db.set_metadata_listing(&root.to_string_lossy(), empty_listing_data());
+    }
+
+    // Inside extension's own common form dialog, base interceptors do not appear in full or exact.
+    let full = by_name_at(&db, "ОбщаяФорма.Общая", FileId(1)).expect("own common form resolves");
+    assert!(full.members.iter().any(|m| m.name == "Добавленная"));
+    assert!(full.members.iter().all(|m| m.name != "Базовая"));
+    assert!(by_name_at(&db, "ОбщаяФорма.Общая.Базовая", FileId(1)).is_none());
+
+    // Without registered config roots, querying from FileId(1) still reads only FileId(1).
+    db.set_all_config_paths(vec![], None);
+    let unregistered =
+        by_name_at(&db, "ОбщаяФорма.Общая", FileId(1)).expect("unregistered common form resolves");
+    assert!(unregistered.members.iter().any(|m| m.name == "Добавленная"));
+    assert!(unregistered.members.iter().all(|m| m.name != "Базовая"));
+    std::fs::remove_dir_all(temp_root).unwrap();
 }
 
 #[test]

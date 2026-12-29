@@ -22,7 +22,7 @@
 
 use crate::conditional_tree::ConditionalKind;
 use crate::item_tree::{Annotation, AnnotationKind};
-use crate::preproc_condition::PreprocCondition;
+use crate::preproc_condition::{PreprocCondition, PreprocSymbol};
 use crate::ModuleMetadata;
 use bsl_metadata::ModuleType;
 use syntax::preproc_symbols::PreprocSymbolId;
@@ -669,15 +669,194 @@ fn enclosing_node(
     node
 }
 
-/// Definite and possible masks for client/server and file infobase modes.
+pub const MOBILE_APP_CLIENT: u8 = 1 << 0;
+pub const MOBILE_APP_SERVER: u8 = 1 << 1;
+pub const MOBILE_STANDALONE_SERVER: u8 = 1 << 2;
+pub const MOBILE_SERVER: u8 = MOBILE_APP_SERVER | MOBILE_STANDALONE_SERVER;
+pub const MOBILE_ALL: u8 = MOBILE_APP_CLIENT | MOBILE_SERVER;
+
+const MOBILE_RUNTIMES: [(u8, PreprocSymbol); 3] = [
+    (MOBILE_APP_CLIENT, PreprocSymbol::MobileAppClient),
+    (MOBILE_APP_SERVER, PreprocSymbol::MobileAppServer),
+    (MOBILE_STANDALONE_SERVER, PreprocSymbol::MobileStandaloneServer),
+];
+
+/// Full compilation-mode mask: `[server=false, server=true]` desktop/server
+/// environments plus mobile runtimes (`MobileAppClient`, `MobileAppServer`,
+/// `MobileStandaloneServer`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompilationModes {
+    pub desktop: [EnvFlags; 2],
+    pub mobile: u8,
+}
+
+impl CompilationModes {
+    pub const ALL: Self = Self { desktop: [EnvFlags::ALL; 2], mobile: MOBILE_ALL };
+    pub const EMPTY: Self = Self { desktop: [EnvFlags::EMPTY; 2], mobile: 0 };
+
+    pub const fn is_empty(self) -> bool {
+        self.desktop[0].is_empty() && self.desktop[1].is_empty() && self.mobile == 0
+    }
+
+    pub const fn intersects(self, other: Self) -> bool {
+        self.desktop[0].intersects(other.desktop[0])
+            || self.desktop[1].intersects(other.desktop[1])
+            || (self.mobile & other.mobile) != 0
+    }
+
+    pub const fn intersection(self, other: Self) -> Self {
+        Self {
+            desktop: [
+                self.desktop[0].intersection(other.desktop[0]),
+                self.desktop[1].intersection(other.desktop[1]),
+            ],
+            mobile: self.mobile & other.mobile,
+        }
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self {
+            desktop: [
+                self.desktop[0].union(other.desktop[0]),
+                self.desktop[1].union(other.desktop[1]),
+            ],
+            mobile: self.mobile | other.mobile,
+        }
+    }
+
+    pub const fn without(self, other: Self) -> Self {
+        Self {
+            desktop: [
+                self.desktop[0].without(other.desktop[0]),
+                self.desktop[1].without(other.desktop[1]),
+            ],
+            mobile: self.mobile & !other.mobile,
+        }
+    }
+}
+
+/// Definite and possible masks for client/server, file infobase, and mobile modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModeEnvs {
     pub definite: [EnvFlags; 2],
     pub possible: [EnvFlags; 2],
+    pub definite_mobile: u8,
+    pub possible_mobile: u8,
 }
 
 impl ModeEnvs {
-    pub const ALL: Self = Self { definite: [EnvFlags::ALL; 2], possible: [EnvFlags::ALL; 2] };
+    pub const ALL: Self = Self {
+        definite: [EnvFlags::ALL; 2],
+        possible: [EnvFlags::ALL; 2],
+        definite_mobile: MOBILE_ALL,
+        possible_mobile: MOBILE_ALL,
+    };
+
+    /// Definite and possible compilation modes for a method, narrowed by its
+    /// module type and compilation directives.
+    pub fn method_modes(
+        self,
+        metadata: &ModuleMetadata,
+        directives: &[AnnotationKind],
+    ) -> (CompilationModes, CompilationModes) {
+        let env = possible_body_env(metadata, directives, &EnvOptions::default());
+        self.narrow_by_env(env)
+    }
+
+    /// Definite and possible compilation modes for a module variable, narrowed
+    /// by its module type and any compilation directive.
+    pub fn variable_modes(
+        self,
+        metadata: &ModuleMetadata,
+        directives: &[AnnotationKind],
+    ) -> (CompilationModes, CompilationModes) {
+        let opts = EnvOptions::default();
+        let env = if directives.iter().any(is_compilation_directive) {
+            possible_body_env(metadata, directives, &opts)
+        } else {
+            possible_module_code_env(metadata, &opts)
+        };
+        self.narrow_by_env(env)
+    }
+
+    fn narrow_by_env(self, env: EnvFlags) -> (CompilationModes, CompilationModes) {
+        let env = if env.is_empty() { EnvFlags::ALL } else { env };
+        let (server_true, server_false) = initial_server_mode_envs(env);
+        let mobile_base =
+            match (env.intersects(EnvFlags::ALL_CLIENTS), env.intersects(EnvFlags::SERVER_SIDE)) {
+                (false, true) => MOBILE_SERVER,
+                (true, false) => MOBILE_APP_CLIENT,
+                _ => MOBILE_ALL,
+            };
+        let definite = CompilationModes {
+            desktop: [self.definite[0] & server_false, self.definite[1] & server_true],
+            mobile: self.definite_mobile & mobile_base,
+        };
+        let possible = CompilationModes {
+            desktop: [self.possible[0] & server_false, self.possible[1] & server_true],
+            mobile: self.possible_mobile & mobile_base,
+        };
+        (definite, possible)
+    }
+}
+
+fn conditional_mobile_envs(
+    tree: &crate::conditional_tree::ConditionalTree,
+    node: Option<crate::conditional_tree::ConditionalIdx>,
+) -> (u8, u8) {
+    let mut definite = MOBILE_ALL;
+    let mut possible = MOBILE_ALL;
+    let mut cur = node;
+    while let Some(idx) = cur {
+        let chain_if = match tree.conditional(idx).kind {
+            ConditionalKind::If => idx,
+            ConditionalKind::ElsIf | ConditionalKind::Else => match tree.parent(idx) {
+                Some(parent) => parent,
+                None => return (0, MOBILE_ALL),
+            },
+        };
+        let mut remaining = MOBILE_ALL;
+        let mut possible_remaining = MOBILE_ALL;
+        for branch in
+            std::iter::once(chain_if).chain(tree.conditional(chain_if).siblings.iter().copied())
+        {
+            let data = tree.conditional(branch);
+            let (branch_def, branch_poss) = match data.kind {
+                ConditionalKind::If | ConditionalKind::ElsIf => {
+                    let condition = data
+                        .condition_text
+                        .as_deref()
+                        .map_or(PreprocCondition::Unknown, PreprocCondition::parse);
+                    let mut def = 0u8;
+                    let mut poss = 0u8;
+                    for (bit, runtime) in MOBILE_RUNTIMES {
+                        match condition.eval_mobile_app(runtime) {
+                            Some(true) => {
+                                def |= remaining & bit;
+                                remaining &= !bit;
+                                poss |= possible_remaining & bit;
+                                possible_remaining &= !bit;
+                            }
+                            Some(false) => {}
+                            None => {
+                                remaining &= !bit;
+                                poss |= possible_remaining & bit;
+                            }
+                        }
+                    }
+                    (def, poss)
+                }
+                ConditionalKind::Else => (remaining, possible_remaining),
+            };
+            if branch == idx {
+                definite &= branch_def;
+                possible &= branch_poss;
+                break;
+            }
+        }
+        cur = tree.parent(chain_if);
+    }
+    (definite, possible)
 }
 
 pub(crate) fn declaration_envs(
@@ -693,11 +872,22 @@ pub(crate) fn declaration_envs(
         ))
     };
     let (definite, undecided, contradiction) = masks(None);
+    let (definite_mobile, possible_mobile) = conditional_mobile_envs(tree, node);
     let modes = if undecided.is_empty() {
-        ModeEnvs { definite: [definite; 2], possible: [definite; 2] }
+        ModeEnvs {
+            definite: [definite; 2],
+            possible: [definite; 2],
+            definite_mobile,
+            possible_mobile,
+        }
     } else {
         let parts = [false, true].map(|server| masks(Some(server)));
-        ModeEnvs { definite: parts.map(|p| p.0), possible: parts.map(|p| p.0 | p.1) }
+        ModeEnvs {
+            definite: parts.map(|p| p.0),
+            possible: parts.map(|p| p.0 | p.1),
+            definite_mobile,
+            possible_mobile,
+        }
     };
     (definite, undecided, contradiction, modes)
 }

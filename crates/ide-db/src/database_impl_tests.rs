@@ -7935,6 +7935,40 @@ fn intercepting_conditional_same_shape_matches_compilation_mode() {
 }
 
 #[test]
+fn replacement_modes_are_bounded_by_the_intercepted_declaration_and_mobile_modes_match() {
+    // Base exists only under #Если Сервер; unconditional early replacement is fully
+    // superseded by a later #Если Сервер replacement.
+    let exports = object_module_exports([
+        "#Если Сервер Тогда\nПроцедура Новая() Экспорт\nКонецПроцедуры\n#КонецЕсли\n",
+        "&Вместо(\"Новая\")\nПроцедура Первая()\nКонецПроцедуры\n",
+        "#Если Сервер Тогда\n&Вместо(\"Новая\")\nПроцедура Вторая()\nКонецПроцедуры\n#КонецЕсли\n",
+        "",
+    ]);
+    assert_eq!(exported_methods(&exports), [("Новая", "Вторая", Some("Позднее"))]);
+
+    // Mobile runtime modes outside desktop EnvFlags still compose and replace.
+    let mobile = object_module_exports([
+        "#Если МобильноеПриложениеСервер Тогда\nПроцедура Новая() Экспорт\nКонецПроцедуры\n#КонецЕсли\n",
+        "#Если МобильноеПриложениеСервер Тогда\n&Вместо(\"Новая\")\nПроцедура Замена()\nКонецПроцедуры\n#КонецЕсли\n",
+        "",
+        "",
+    ]);
+    assert_eq!(exported_methods(&mobile), [("Новая", "Замена", Some("Раннее"))]);
+}
+
+#[test]
+fn exported_variables_in_disjoint_preproc_branches_do_not_shadow_each_other() {
+    let exports = object_module_exports([
+        "#Если Сервер Тогда\nПерем Флаг Экспорт;\n#КонецЕсли\n",
+        "#Если Не Сервер Тогда\nПерем Флаг Экспорт;\n#КонецЕсли\n",
+        "",
+        "",
+    ]);
+    let owners: Vec<_> = exports.variables.iter().map(|v| v.source_extension.as_deref()).collect();
+    assert_eq!(owners, [None, Some("Раннее")]);
+}
+
+#[test]
 fn duplicate_exported_variable_in_same_module_keeps_the_first_declaration() {
     let exports = object_module_exports(["Перем Флаг Экспорт;\nПерем ФЛАГ Экспорт;\n", "", "", ""]);
     assert_eq!(exports.variables.len(), 1);

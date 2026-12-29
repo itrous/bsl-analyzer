@@ -2517,7 +2517,7 @@ impl RootDatabaseImpl {
 
             for member in EffectiveMetadataMemberValue::declared_by(&object) {
                 members.retain(|existing| {
-                    existing.member.name().fold_lower() != member.name().fold_lower()
+                    !stdx::case::eq_ignore_case(existing.member.name(), member.name())
                 });
                 members.push(EffectiveMetadataMember {
                     member,
