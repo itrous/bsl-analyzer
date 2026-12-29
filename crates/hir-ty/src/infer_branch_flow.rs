@@ -181,20 +181,23 @@ impl<'db> InferenceContext<'db> {
 
         let db = self.db;
         let resolver = self.get_resolver();
-        let resolves_single = |ty: TypeId| {
-            crate::method_lookup::lookup_method(db, ty, method_name).is_some()
-                || !matches!(
-                    crate::method_resolution::resolve_user_call(db, ty, method_name, &resolver),
-                    crate::method_resolution::UserCallTarget::NotUserMethod
-                )
+        let user_method_callable = |ty: TypeId| match crate::method_resolution::resolve_user_call(
+            db,
+            ty,
+            method_name,
+            &resolver,
+        ) {
+            crate::method_resolution::UserCallTarget::Method(hit) => hit.resolution.is_export,
+            crate::method_resolution::UserCallTarget::BodyUnread => true,
+            crate::method_resolution::UserCallTarget::NotUserMethod => false,
         };
         let resolves = |ty: TypeId| {
             if crate::method_lookup::lookup_method(db, ty, method_name).is_some() {
                 return true;
             }
             match db.lookup_type(ty) {
-                TypeKind::Union(arms) => arms.iter().copied().any(resolves_single),
-                _ => resolves_single(ty),
+                TypeKind::Union(arms) => arms.iter().copied().any(user_method_callable),
+                _ => user_method_callable(ty),
             }
         };
         let vouches_alone = |ty: TypeId| {

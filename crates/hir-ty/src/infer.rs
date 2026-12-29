@@ -275,6 +275,9 @@ struct PathWalk {
     /// True when the top-level local read itself had no executable reaching-definition state
     /// (for example in unreachable code), as opposed to reaching an untyped or opaque path.
     no_flow_state: bool,
+    /// True when a `SameVarInPlace` back-edge was skipped because its base expression is
+    /// currently on `active`; callers must not memoise a partial result built under a skip.
+    in_place_skipped: bool,
     /// Call bindings by callee expression, also used while proving earlier calls harmless.
     call_bindings: FxHashMap<ExprId, usize>,
 }
@@ -284,6 +287,9 @@ struct PathWalk {
 enum DefinitionSource {
     /// The right-hand side of an assignment.
     Value(ExprId),
+    /// An in-place index mutation (`Об["Поле"] = ...`) recorded under the base variable's
+    /// name; the variable keeps whatever binding reached the base expression before this write.
+    SameVarInPlace(ExprId),
     /// The collection a `Для Каждого` iterates.
     LoopElement(ExprId),
     /// A parameter or `Для` counter whose type is already recorded on the binding.
@@ -6997,10 +7003,16 @@ impl<'db> InferenceContext<'db> {
                 } else {
                     self.loop_aware_definitions(name.as_str(), use_stmt, reaching)?
                 };
+                let prev_skipped = walk.in_place_skipped;
+                walk.in_place_skipped = false;
                 walk.active.push(expr);
                 let types = self.types_of_definitions(&sources, walk);
                 walk.active.pop();
-                walk.resolved.insert(expr, types.clone());
+                let skipped_here = walk.in_place_skipped;
+                walk.in_place_skipped = prev_skipped || skipped_here;
+                if !skipped_here {
+                    walk.resolved.insert(expr, types.clone());
+                }
                 types
             }
             Expr::New { type_name: Some(_), .. } => {
@@ -7023,6 +7035,13 @@ impl<'db> InferenceContext<'db> {
             match *source {
                 DefinitionSource::Value(value) => {
                     types.extend(self.types_on_every_path(value, walk)?);
+                }
+                DefinitionSource::SameVarInPlace(base_expr) => {
+                    if walk.active.contains(&base_expr) {
+                        walk.in_place_skipped = true;
+                        continue;
+                    }
+                    types.extend(self.types_on_every_path(base_expr, walk)?);
                 }
                 DefinitionSource::LoopElement(collection) => {
                     for collection_ty in self.types_on_every_path(collection, walk)? {
@@ -7245,10 +7264,23 @@ impl<'db> InferenceContext<'db> {
             };
         }
         match def.stmt.map(|stmt| self.body.stmt(stmt)) {
-            Some(Stmt::Assign { target, value })
-                if matches!(self.body.expr_idx(*target), Expr::Path(_)) =>
-            {
-                DefinitionSource::Value(ExprId::from_idx(*value))
+            Some(Stmt::Assign { target, value }) => {
+                let target = ExprId::from_idx(*target);
+                if matches!(self.body.expr(target), Expr::Path(_)) {
+                    DefinitionSource::Value(ExprId::from_idx(*value))
+                } else {
+                    let mut base_expr = target;
+                    let mut saw_index = false;
+                    while let Expr::Index { base, .. } = self.body.expr(base_expr) {
+                        base_expr = ExprId::from_idx(*base);
+                        saw_index = true;
+                    }
+                    if saw_index && matches!(self.body.expr(base_expr), Expr::Path(_)) {
+                        DefinitionSource::SameVarInPlace(base_expr)
+                    } else {
+                        DefinitionSource::Opaque
+                    }
+                }
             }
             _ => DefinitionSource::Opaque,
         }

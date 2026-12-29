@@ -911,3 +911,40 @@ fn loop_variable_uses_eval_point_and_executable_paths() {
         "copying a local into a loop variable must follow executable defs of the source",
     );
 }
+
+#[test]
+fn index_assignment_does_not_suppress_missing_method() {
+    if !has_platform_data() {
+        return;
+    }
+    assert_eq!(
+        unresolved_names(
+            r#"
+//- /test.bsl
+Процедура Тест()
+    Об = Справочники.Справочник1.СоздатьЭлемент();
+    Об["Наименование"] = "Тест";
+    Об.НетТакогоМетода();
+КонецПроцедуры
+"#,
+        ),
+        vec!["НетТакогоМетода у СправочникОбъект.Справочник1".to_string()],
+    );
+
+    assert_eq!(
+        unresolved_names(
+            r#"
+//- /test.bsl
+Процедура Тест(Флаг)
+    Об = Справочники.Справочник1.СоздатьЭлемент();
+    Пока Флаг Цикл
+        Об["Наименование"] = "Тест";
+        Копия = Об;
+        Копия.НетТакогоМетода();
+    КонецЦикла;
+КонецПроцедуры
+"#,
+        ),
+        vec!["НетТакогоМетода у СправочникОбъект.Справочник1".to_string()],
+    );
+}
