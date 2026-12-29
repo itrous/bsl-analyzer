@@ -21,6 +21,12 @@
       "ОбщегоНазначения"
     ],
     "extra_top": 50,
+    "fast_path_calls": {
+      "metadata_tree_filter": "Справочник",
+      "neighbors_edge_kind": "subsystem_membership",
+      "neighbors_node_id": "mdo/CommonModule/ОбщегоНазначения",
+      "subsystem_name": "СтандартныеПодсистемы"
+    },
     "mode": "full",
     "module": "src/cf/CommonModules/ОбщегоНазначения/Ext/Module.bsl",
     "pauses_s": [
@@ -48,7 +54,7 @@
       "record_sha": "d8399442a8780dfbd22529cb5d509b34cf5a5a15",
       "measured_at": "2026-12-17T00:06:48+00:00",
       "evidence": {
-        "kind": "initial",
+        "kind": "owner_target",
         "summary": "remote/control-3c-20261216T224352Z/summary.json",
         "role": "candidate",
         "series": "A",
@@ -57,7 +63,8 @@
           "doc3/A-c2",
           "doc3/A-c3"
         ],
-        "confirmation": null
+        "confirmation": null,
+        "note": "Значение перенесено как цель на протокол с fast_path_calls без пересъёма (первоисточник: initial, remote/control-3c-20261216T224352Z/summary.json)."
       }
     },
     "graph_resolve_s": {
@@ -67,7 +74,7 @@
       "record_sha": "ed121715e09e97af5b18a2f8d9b9d510c41ae9b3",
       "measured_at": "2026-12-28T23:32:11+00:00",
       "evidence": {
-        "kind": "ratchet",
+        "kind": "owner_target",
         "summary": "remote/row-2026-12-29-agy/summary.json",
         "role": "candidate",
         "series": "A",
@@ -81,7 +88,8 @@
           "flavor": "STD3-16-32",
           "server_id": "d36991f3-1e32-4f0c-aeea-47f4f3d29620"
         },
-        "base_sha": "4e595548285746e10c2fe4386ada5ac434d80a34"
+        "base_sha": "4e595548285746e10c2fe4386ada5ac434d80a34",
+        "note": "Значение перенесено как цель на протокол с fast_path_calls без пересъёма (первоисточник: ratchet, remote/row-2026-12-29-agy/summary.json)."
       }
     },
     "diagnostics_workspace_s": {
@@ -91,7 +99,7 @@
       "record_sha": "d8399442a8780dfbd22529cb5d509b34cf5a5a15",
       "measured_at": "2026-12-17T00:06:48+00:00",
       "evidence": {
-        "kind": "initial",
+        "kind": "owner_target",
         "summary": "remote/control-3c-20261216T224352Z/summary.json",
         "role": "candidate",
         "series": "A",
@@ -100,7 +108,8 @@
           "doc3/A-c2",
           "doc3/A-c3"
         ],
-        "confirmation": null
+        "confirmation": null,
+        "note": "Значение перенесено как цель на протокол с fast_path_calls без пересъёма (первоисточник: initial, remote/control-3c-20261216T224352Z/summary.json)."
       }
     },
     "graph_ready_cpu_s": {
@@ -110,7 +119,7 @@
       "record_sha": "ed121715e09e97af5b18a2f8d9b9d510c41ae9b3",
       "measured_at": "2026-12-28T23:32:11+00:00",
       "evidence": {
-        "kind": "ratchet",
+        "kind": "owner_target",
         "summary": "remote/row-2026-12-29-agy/summary.json",
         "role": "candidate",
         "series": "A",
@@ -124,7 +133,8 @@
           "flavor": "STD3-16-32",
           "server_id": "d36991f3-1e32-4f0c-aeea-47f4f3d29620"
         },
-        "base_sha": "4e595548285746e10c2fe4386ada5ac434d80a34"
+        "base_sha": "4e595548285746e10c2fe4386ada5ac434d80a34",
+        "note": "Значение перенесено как цель на протокол с fast_path_calls без пересъёма (первоисточник: ratchet, remote/row-2026-12-29-agy/summary.json)."
       }
     },
     "hwm_kb": {
@@ -134,7 +144,7 @@
       "record_sha": "d8399442a8780dfbd22529cb5d509b34cf5a5a15",
       "measured_at": "2026-12-17T00:06:48+00:00",
       "evidence": {
-        "kind": "initial",
+        "kind": "owner_target",
         "summary": "remote/control-3c-20261216T224352Z/summary.json",
         "role": "candidate",
         "series": "A",
@@ -143,7 +153,8 @@
           "doc3/A-c2",
           "doc3/A-c3"
         ],
-        "confirmation": null
+        "confirmation": null,
+        "note": "Значение перенесено как цель на протокол с fast_path_calls без пересъёма (первоисточник: initial, remote/control-3c-20261216T224352Z/summary.json)."
       }
     }
   }

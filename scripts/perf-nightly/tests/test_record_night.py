@@ -73,7 +73,8 @@ class RecordNight(RecordCase):
         self.assertEqual(saved["verdict"], "ok", "a night's top verdict never says `pass`")
         self.assertEqual([r["metric"] for r in saved["record"]["rows"]], list(verdict.GATE_RECORD))
         self.assertEqual([r["metric"] for r in saved["ceilings"]],
-                         ["hwm_kb", "references_1_s", "references_2_same_s", "references_3_other_s"])
+                         ["hwm_kb", "references_1_s", "references_2_same_s", "references_3_other_s",
+                          "metadata_tree_s", "metadata_subsystem_s", "graph_neighbors_s"])
         self.assertEqual(saved["candidate"], {"label": "cand", "sha": CAND_SHA})
         self.assertEqual(saved["artifacts"], {"summary": result["summary"], "report": result["report"]})
         self.assertEqual({k: saved["durations"][k] for k in ("A", "B")}, {"A": [A_RUN_S] * 3, "B": [B_RUN_S] * 3})
