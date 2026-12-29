@@ -10,7 +10,7 @@ use crate::external_baseline::{
     BaselineSemanticPublication, BaselineServingFootprint, BaselineSnapshotCatalog,
     BaselineSnapshotDetails, BaselineSnapshotRecord, BaselineTableFootprint, DeleteOutcome,
     FlattenOutcome, SemanticHnswMode, SemanticHnswOptions, SemanticHnswOutcome, SemanticHnswReport,
-    SemanticPublishPhase, SemanticPublishProgress,
+    SemanticPublishPhase, SemanticPublishProgress, SupersededServingCleanupReport,
 };
 use crate::ports::{
     BaselineLexicalSearch, BaselineSemanticSearch, SnapshotCatalog, SnapshotContentStore,
@@ -765,13 +765,13 @@ impl PostgresBaselineAdapter {
 
     fn latest_snapshot_query(&self, with_filter: &str) -> String {
         format!(
-            "SELECT id, corpus, fingerprint, parent_snapshot_id
-             FROM {}
+            "SELECT s.id, s.corpus, s.fingerprint, s.parent_snapshot_id
+             FROM {} s
              WHERE {}
-             ORDER BY created_at DESC
+             ORDER BY s.created_at DESC
              LIMIT 1",
             self.table("snapshots"),
-            with_filter
+            with_filter,
         )
     }
 
@@ -1922,13 +1922,19 @@ impl PostgresBaselineAdapter {
         let current_snapshot_files = load_snapshot_file_rows(&mut tx, self, snapshot_id)?;
         let deleted_paths = load_snapshot_deletion_keys(&mut tx, self, snapshot_id)?;
         let parent_complete = match parent_snapshot_id.as_deref() {
-            Some(parent_snapshot_id) => semantic_publication_complete(
-                &mut tx,
-                self,
-                parent_snapshot_id,
-                model_id,
-                dimension,
-            )?,
+            Some(parent_snapshot_id) => {
+                semantic_publication_complete(
+                    &mut tx,
+                    self,
+                    parent_snapshot_id,
+                    model_id,
+                    dimension,
+                )? && !serving_cleanup::is_superseded_serving_pruned_in(
+                    &mut tx,
+                    self,
+                    parent_snapshot_id,
+                )?
+            }
             None => false,
         };
         let plan = semantic_publish_plan(
@@ -2151,6 +2157,12 @@ impl PostgresBaselineAdapter {
                 ),
             ));
         }
+        // If another publish already superseded and pruned this snapshot while embeddings were
+        // being computed, do not repopulate `serving_semantic` or write a completion marker.
+        if serving_cleanup::is_superseded_serving_pruned_in(&mut tx, self, snapshot_id)? {
+            tx.commit()?;
+            return Ok(0);
+        }
         clear_semantic_publication_complete(&mut tx, self, snapshot_id, model_id, dimension)?;
         delete_serving_semantic_rows(&mut tx, self, snapshot_id, model_id, dimension)?;
 
@@ -2258,16 +2270,16 @@ impl SnapshotCatalog for PostgresBaselineAdapter {
 
         let row = if let Some(snapshot_id) = &baseline.snapshot_id {
             let query = format!(
-                "SELECT id, corpus, fingerprint, parent_snapshot_id
-                 FROM {}
-                 WHERE id = $1 AND corpus = $2
+                "SELECT s.id, s.corpus, s.fingerprint, s.parent_snapshot_id
+                 FROM {} s
+                 WHERE s.id = $1 AND s.corpus = $2
                  LIMIT 1",
                 self.table("snapshots")
             );
             client.query_opt(&query, &[&snapshot_id.0, &corpus])?
         } else if let (Some(branch), Some(commit)) = (&baseline.branch, &baseline.commit) {
             let query =
-                self.latest_snapshot_query("corpus = $1 AND branch = $2 AND commit_sha = $3");
+                self.latest_snapshot_query("s.corpus = $1 AND s.branch = $2 AND s.commit_sha = $3");
             client.query_opt(&query, &[&corpus, branch, commit])?
         } else if let Some(branch) = &baseline.branch {
             let head_query = format!(
@@ -2283,14 +2295,14 @@ impl SnapshotCatalog for PostgresBaselineAdapter {
             if row.is_some() {
                 row
             } else {
-                let fallback = self.latest_snapshot_query("corpus = $1 AND branch = $2");
+                let fallback = self.latest_snapshot_query("s.corpus = $1 AND s.branch = $2");
                 client.query_opt(&fallback, &[&corpus, branch])?
             }
         } else if let Some(commit) = &baseline.commit {
-            let query = self.latest_snapshot_query("corpus = $1 AND commit_sha = $2");
+            let query = self.latest_snapshot_query("s.corpus = $1 AND s.commit_sha = $2");
             client.query_opt(&query, &[&corpus, commit])?
         } else {
-            let query = self.latest_snapshot_query("corpus = $1");
+            let query = self.latest_snapshot_query("s.corpus = $1");
             client.query_opt(&query, &[&corpus])?
         };
 
@@ -2547,6 +2559,9 @@ impl BaselineLexicalSearch for PostgresBaselineAdapter {
                 collection.as_deref(),
             )?
         {
+            if serving_cleanup::is_superseded_serving_pruned_in(&mut *client, self, &snapshot_id)? {
+                return Err(serving_cleanup::serving_pruned_error(&snapshot_id));
+            }
             return Err(SearchError::ExternalBaseline(
                 "serving_lexical_unavailable: snapshot has no serving rows for lexical search"
                     .to_owned(),
@@ -2589,6 +2604,38 @@ impl BaselineLexicalSearch for PostgresBaselineAdapter {
 }
 
 mod definitions;
+mod serving_cleanup;
+
+impl PostgresBaselineAdapter {
+    pub fn prune_superseded_serving(
+        &self,
+        corpus: &CorpusId,
+        branch: &str,
+        active_snapshot_id: &str,
+        previous_head_id: &str,
+        expected_previous_xmin: Option<&str>,
+    ) -> Result<Option<SupersededServingCleanupReport>, SearchError> {
+        serving_cleanup::prune_superseded_serving(
+            self,
+            corpus,
+            branch,
+            active_snapshot_id,
+            previous_head_id,
+            expected_previous_xmin,
+        )
+    }
+
+    pub fn count_non_head_serving_snapshots(
+        &self,
+        corpus: &CorpusId,
+    ) -> Result<usize, SearchError> {
+        serving_cleanup::count_non_head_serving_snapshots(self, corpus)
+    }
+
+    pub fn is_superseded_serving_pruned(&self, snapshot_id: &str) -> Result<bool, SearchError> {
+        serving_cleanup::is_superseded_serving_pruned(self, snapshot_id)
+    }
+}
 
 impl PostgresBaselineAdapter {
     /// The ANN candidate query.
@@ -2707,6 +2754,9 @@ impl BaselineSemanticSearch for PostgresBaselineAdapter {
 
         let mut client = self.connect()?;
         if !self.storage_table_exists(&mut *client, "serving_semantic")? {
+            if serving_cleanup::is_superseded_serving_pruned_in(&mut *client, self, &snapshot_id)? {
+                return Err(serving_cleanup::serving_pruned_error(&snapshot_id));
+            }
             return Err(SearchError::ExternalBaseline(
                 "serving_semantic_unavailable: semantic serving table is not initialized"
                     .to_owned(),
@@ -2767,6 +2817,9 @@ impl BaselineSemanticSearch for PostgresBaselineAdapter {
                 collection.as_deref(),
             )?
         {
+            if serving_cleanup::is_superseded_serving_pruned_in(&mut *client, self, &snapshot_id)? {
+                return Err(serving_cleanup::serving_pruned_error(&snapshot_id));
+            }
             return Err(SearchError::ExternalBaseline(
                 "serving_semantic_unavailable: snapshot has no semantic serving rows".to_owned(),
             ));
@@ -3701,18 +3754,16 @@ impl SnapshotPublisher for PostgresBaselineAdapter {
 
         let final_activation_started = Instant::now();
         if let Some(branch) = metadata.branch.as_deref() {
-            let upsert_head = format!(
-                "INSERT INTO {heads} (corpus, branch, snapshot_id, updated_at)
-                 VALUES ($1, $2, $3, NOW())
-                 ON CONFLICT (corpus, branch) DO UPDATE SET
-                    snapshot_id = EXCLUDED.snapshot_id,
-                    updated_at = NOW()
-                 WHERE (SELECT created_at FROM {snaps} WHERE id = {heads}.snapshot_id)
-                       < (SELECT created_at FROM {snaps} WHERE id = EXCLUDED.snapshot_id)",
-                heads = self.table("snapshot_heads"),
-                snaps = self.table("snapshots"),
-            );
-            tx.execute(&upsert_head, &[&snapshot.corpus.as_str(), &branch, &snapshot.id.0])?;
+            if let Some((prev_id, prev_xmin)) = serving_cleanup::activate_branch_head(
+                &mut tx,
+                self,
+                &snapshot.corpus,
+                branch,
+                &snapshot.id.0,
+            )? {
+                stats.superseded_head = Some(prev_id);
+                stats.superseded_head_xmin = Some(prev_xmin);
+            }
         }
 
         tx.commit()?;

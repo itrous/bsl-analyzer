@@ -2,7 +2,7 @@ use std::{collections::BTreeMap, error::Error, io};
 
 use chrono::{DateTime, Utc};
 
-use super::{postgres, SearchBaselineRetentionArgs};
+use super::{postgres, RetentionOverrideArgs, SearchBaselineRetentionArgs};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SnapshotRetentionStatus {
@@ -39,8 +39,10 @@ pub(super) fn run(
     external: Option<&postgres::ExternalBaseline>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     let project = postgres::load_project(&args.source_dir, external)?;
-    let policy = &project.config.search.baseline.workspace_code.policy;
-    require_configured(policy)?;
+    let policy = resolve_effective_policy(
+        &project.config.search.baseline.workspace_code.policy,
+        &args.retention,
+    )?;
 
     let adapter = postgres::build_project_adapter_for_project(
         &project,
@@ -54,14 +56,45 @@ pub(super) fn run(
         return Ok(());
     }
 
-    print!("{}", render(policy, &snapshots, args.limit, Utc::now()));
+    let heads: std::collections::HashSet<&str> =
+        catalog.heads.iter().map(|head| head.snapshot_id.as_str()).collect();
+    print!("{}", render_with_heads(&policy, &snapshots, &heads, args.limit, Utc::now()));
     Ok(())
+}
+
+pub(super) fn resolve_effective_policy(
+    base: &project_model::SearchBaselinePolicyConfig,
+    overrides: &RetentionOverrideArgs,
+) -> Result<project_model::SearchBaselinePolicyConfig, Box<dyn Error + Send + Sync>> {
+    let mut effective = base.clone();
+    if overrides.keep_heads_only {
+        effective.retention.develop_retention_days = 0;
+        effective.retention.vendor_keep_heads = 0;
+        effective.retention.min_snapshots_per_branch = 0;
+        effective.retention_configured = true;
+        effective.keep_heads_only = true;
+    } else {
+        if let Some(days) = overrides.develop_retention_days {
+            effective.retention.develop_retention_days = days;
+            effective.retention_configured = true;
+        }
+        if let Some(heads) = overrides.vendor_keep_heads {
+            effective.retention.vendor_keep_heads = heads;
+            effective.retention_configured = true;
+        }
+        if let Some(min) = overrides.min_snapshots_per_branch {
+            effective.retention.min_snapshots_per_branch = min;
+            effective.retention_configured = true;
+        }
+    }
+    require_configured(&effective)?;
+    Ok(effective)
 }
 
 fn require_configured(
     policy: &project_model::SearchBaselinePolicyConfig,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    if policy.is_configured() {
+    if policy.is_retention_configured() {
         return Ok(());
     }
     Err(io::Error::new(
@@ -104,13 +137,24 @@ pub(super) fn records_from_catalog(
 }
 
 /// The retention report: the summary counts every snapshot, `limit` only bounds the listing.
+#[cfg(test)]
 pub(super) fn render(
     policy: &project_model::SearchBaselinePolicyConfig,
     snapshots: &[bsl_search::BaselineSnapshotRecord],
     limit: usize,
     now: DateTime<Utc>,
 ) -> String {
-    let assessments = analyze(policy, snapshots, now);
+    render_with_heads(policy, snapshots, &std::collections::HashSet::new(), limit, now)
+}
+
+pub(super) fn render_with_heads(
+    policy: &project_model::SearchBaselinePolicyConfig,
+    snapshots: &[bsl_search::BaselineSnapshotRecord],
+    heads: &std::collections::HashSet<&str>,
+    limit: usize,
+    now: DateTime<Utc>,
+) -> String {
+    let assessments = analyze_with_heads(policy, snapshots, heads, now);
     let count = |status: SnapshotRetentionStatus| {
         assessments.iter().filter(|assessment| assessment.status == status).count()
     };
@@ -170,9 +214,19 @@ pub(super) fn render(
     out
 }
 
+#[cfg(test)]
 pub(super) fn analyze(
     policy: &project_model::SearchBaselinePolicyConfig,
     snapshots: &[bsl_search::BaselineSnapshotRecord],
+    now: DateTime<Utc>,
+) -> Vec<SnapshotRetentionAssessment> {
+    analyze_with_heads(policy, snapshots, &std::collections::HashSet::new(), now)
+}
+
+pub(super) fn analyze_with_heads(
+    policy: &project_model::SearchBaselinePolicyConfig,
+    snapshots: &[bsl_search::BaselineSnapshotRecord],
+    heads: &std::collections::HashSet<&str>,
     now: DateTime<Utc>,
 ) -> Vec<SnapshotRetentionAssessment> {
     let mut by_branch = BTreeMap::<String, Vec<&bsl_search::BaselineSnapshotRecord>>::new();
@@ -194,6 +248,10 @@ pub(super) fn analyze(
 
     let mut assessments = Vec::new();
     for (branch, branch_snapshots) in by_branch {
+        let branch_has_explicit_head = policy.keep_heads_only
+            && branch_snapshots
+                .iter()
+                .any(|snapshot| heads.contains(snapshot.snapshot_id.as_str()));
         for (index, snapshot) in branch_snapshots.into_iter().enumerate() {
             let age_days = snapshot_created_at(snapshot).and_then(|created_at| {
                 now.signed_duration_since(created_at).num_days().try_into().ok()
@@ -206,7 +264,13 @@ pub(super) fn analyze(
                 protections.push("has-descendants".to_owned());
             }
 
-            let (status, reason) = if index == 0 {
+            let is_active_head = if branch_has_explicit_head {
+                heads.contains(snapshot.snapshot_id.as_str())
+            } else {
+                index == 0
+            };
+
+            let (status, reason) = if is_active_head {
                 (SnapshotRetentionStatus::ActiveHead, "latest snapshot for branch".to_owned())
             } else if branch == "vendor" && index < policy.retention.vendor_keep_heads {
                 (
@@ -214,6 +278,7 @@ pub(super) fn analyze(
                     format!("vendor keeps {} latest heads", policy.retention.vendor_keep_heads),
                 )
             } else if branch != "vendor"
+                && policy.retention.develop_retention_days > 0
                 && age_days.is_some_and(|days| days <= policy.retention.develop_retention_days)
             {
                 (
@@ -457,5 +522,60 @@ mod tests {
             files: 0,
             documents: 0,
         }
+    }
+
+    #[test]
+    fn cli_keep_heads_only_works_without_repo_policy_and_expires_same_day_non_heads() {
+        let base = project_model::SearchBaselinePolicyConfig::default();
+        let policy = super::resolve_effective_policy(
+            &base,
+            &super::RetentionOverrideArgs { keep_heads_only: true, ..Default::default() },
+        )
+        .expect("--keep-heads-only configures retention without .bsl-analyzer.json");
+        assert_eq!(policy.retention.develop_retention_days, 0);
+        assert_eq!(policy.retention.vendor_keep_heads, 0);
+        assert_eq!(policy.retention.min_snapshots_per_branch, 0);
+        assert!(policy.keep_heads_only);
+
+        let now = Utc.with_ymd_and_hms(2026, 12, 29, 12, 0, 0).unwrap();
+        let snapshots = vec![
+            snapshot_with_branch("dev-2", "develop", "2026-12-29T11:55:00Z", Some("dev-1")),
+            snapshot_with_branch("dev-1", "develop", "2026-12-29T11:50:00Z", None),
+            snapshot_with_branch("vendor-2", "vendor", "2026-12-29T10:00:00Z", Some("vendor-1")),
+            snapshot_with_branch("vendor-1", "vendor", "2026-12-29T09:00:00Z", None),
+        ];
+        let assessments = analyze(&policy, &snapshots, now);
+        let status_of =
+            |id: &str| assessments.iter().find(|a| a.snapshot_id == id).map(|a| a.status).unwrap();
+        assert_eq!(status_of("dev-2"), SnapshotRetentionStatus::ActiveHead);
+        assert_eq!(status_of("dev-1"), SnapshotRetentionStatus::ExpiredCandidate);
+        assert_eq!(status_of("vendor-2"), SnapshotRetentionStatus::ActiveHead);
+        assert_eq!(status_of("vendor-1"), SnapshotRetentionStatus::ExpiredCandidate);
+
+        // When snapshot_heads points to an older snapshot (dev-1), --keep-heads-only protects
+        // dev-1 and expires the newer non-head dev-2 instead of keeping both.
+        let heads = std::collections::HashSet::from(["dev-1"]);
+        let headed = super::analyze_with_heads(&policy, &snapshots, &heads, now);
+        let status_headed =
+            |id: &str| headed.iter().find(|a| a.snapshot_id == id).map(|a| a.status).unwrap();
+        assert_eq!(status_headed("dev-1"), SnapshotRetentionStatus::ActiveHead);
+        assert_eq!(status_headed("dev-2"), SnapshotRetentionStatus::ExpiredCandidate);
+    }
+
+    #[test]
+    fn cli_develop_retention_days_override_configures_policy_without_repo_file() {
+        let base = project_model::SearchBaselinePolicyConfig::default();
+        let policy = super::resolve_effective_policy(
+            &base,
+            &super::RetentionOverrideArgs {
+                develop_retention_days: Some(7),
+                min_snapshots_per_branch: Some(1),
+                ..Default::default()
+            },
+        )
+        .expect("explicit CLI retention overrides configure policy");
+        assert!(policy.is_retention_configured());
+        assert_eq!(policy.retention.develop_retention_days, 7);
+        assert_eq!(policy.retention.min_snapshots_per_branch, 1);
     }
 }

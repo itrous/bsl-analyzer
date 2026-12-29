@@ -61,7 +61,8 @@ pub use error::{EmbeddingFailure, EmbeddingFailureCode, SearchError};
 pub use external_baseline::ensure_the_roots_mean_the_same_elsewhere;
 pub use external_baseline::ExternalBaselineAdapter;
 pub use external_baseline::{
-    parse_postgres_pool_max, postgres_pool_max, PostgresPoolMaxError, POSTGRES_POOL_MAX_ENV,
+    baseline_ref_from_config, baseline_selection_env_prefix, parse_postgres_pool_max,
+    postgres_pool_max, PostgresPoolMaxError, POSTGRES_POOL_MAX_ENV,
 };
 pub use external_baseline::{
     BaselineCatalogSnapshot, BaselineCollectionRecord, BaselineEmbeddingCoverageRecord,
@@ -70,7 +71,7 @@ pub use external_baseline::{
     BaselineServingFootprint, BaselineSnapshotCatalog, BaselineSnapshotDetails,
     BaselineSnapshotRecord, BaselineTableFootprint, DeleteOutcome, FlattenOutcome,
     SemanticHnswMode, SemanticHnswOptions, SemanticHnswOutcome, SemanticHnswReport,
-    SemanticPublishPhase, SemanticPublishProgress,
+    SemanticPublishPhase, SemanticPublishProgress, SupersededServingCleanupReport,
 };
 pub use fingerprint::{fingerprint_documents, fingerprint_indexed_documents};
 pub use graph_baseline::{

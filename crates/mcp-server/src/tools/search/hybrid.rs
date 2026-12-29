@@ -1,9 +1,9 @@
-use super::lexical::{lexical_code_hits, DottedMethodQuery, BASELINE_UNAVAILABLE};
+use super::lexical::{lexical_code_hits_with_snapshot, DottedMethodQuery, BASELINE_UNAVAILABLE};
 use super::render::{
     code_hit_blocks, failure_hits_response, format_code_hits, hits_response, no_hits_response,
     not_ready_with_failure, Envelope, WorkspaceFacts,
 };
-use super::semantic::semantic_code_hits;
+use super::semantic::semantic_code_hits_with_snapshot;
 use super::status::search_not_ready;
 use super::types::{
     CodeHits, MissingIndex, SearchFailure, SemanticUnavailable, HYBRID_FETCH_MULTIPLIER,
@@ -101,7 +101,7 @@ pub fn hybrid_code_cancellable(
     // other can still surface after fusion.
     let fetch = limit.saturating_mul(HYBRID_FETCH_MULTIPLIER).max(limit);
 
-    let lexical = lexical_code_hits(
+    let (lexical, resolved_snapshot) = lexical_code_hits_with_snapshot(
         engine,
         cancel,
         workspace_search_mode.clone(),
@@ -152,7 +152,7 @@ pub fn hybrid_code_cancellable(
     let semantic = if let Some(failure) = failure {
         CodeHits::Unavailable(SemanticUnavailable::EmbeddingFailed(failure))
     } else {
-        semantic_code_hits(
+        semantic_code_hits_with_snapshot(
             engine,
             cancel,
             semantic_runtime,
@@ -161,6 +161,7 @@ pub fn hybrid_code_cancellable(
             external_baseline,
             query,
             fetch,
+            resolved_snapshot,
         )?
     };
 

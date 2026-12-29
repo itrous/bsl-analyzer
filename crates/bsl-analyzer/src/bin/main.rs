@@ -801,6 +801,7 @@ mod contract_surface {
                     branch
                     commit
                     corpus = workspace-code | reference
+                    keep-superseded-serving
                     parent-snapshot-id
                     snapshot-id
                     source-dir (-s)
@@ -839,8 +840,12 @@ mod contract_surface {
                     retention
                       baseline-config
                       branch
+                      develop-retention-days !keep-heads-only
+                      keep-heads-only !develop-retention-days !min-snapshots-per-branch !vendor-keep-heads
                       limit
+                      min-snapshots-per-branch !keep-heads-only
                       source-dir (-s)
+                      vendor-keep-heads !keep-heads-only
                   admin
                     baseline-config
                     migrate
@@ -853,8 +858,12 @@ mod contract_surface {
                       source-dir (-s)
                     prune
                       baseline-config
+                      develop-retention-days !keep-heads-only
                       execute
+                      keep-heads-only !develop-retention-days !min-snapshots-per-branch !vendor-keep-heads
+                      min-snapshots-per-branch !keep-heads-only
                       source-dir (-s)
+                      vendor-keep-heads !keep-heads-only
               graph
                 baseline
                   baseline-config
@@ -862,6 +871,7 @@ mod contract_surface {
                     baseline-config
                     branch
                     commit
+                    keep-superseded
                     parent-snapshot-id
                     snapshot-id
                     source-dir (-s)

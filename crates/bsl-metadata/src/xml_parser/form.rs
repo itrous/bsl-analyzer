@@ -180,6 +180,9 @@ fn collect_all_events(node: roxmltree::Node<'_, '_>) -> Vec<FormEventHandler> {
 
 fn collect_events_recursive(node: roxmltree::Node<'_, '_>, handlers: &mut Vec<FormEventHandler>) {
     for child in node.children().filter(|n| n.is_element()) {
+        if child.tag_name().name() == "BaseForm" {
+            continue;
+        }
         if child.tag_name().name() == "Event" {
             if let Some(text) = child.text() {
                 let trimmed = text.trim();
@@ -2386,6 +2389,14 @@ mod tests {
         assert_eq!(common_form.name(), "Вопрос");
         assert_eq!(common_form.uuid().to_string(), "44444444-4444-4444-4444-444444444444");
         assert!(common_form.is_handler("ПриСоздании"));
+    }
+
+    #[test]
+    fn designer_form_skips_base_form_events() {
+        let f = parse_form_xml(include_str!("../../fixtures/inspection/managed.xml")).unwrap();
+        assert!(f.has_base_form());
+        assert!(f.is_handler("PrepareAfter"));
+        assert!(!f.is_handler("Historical"));
     }
 
     #[test]
