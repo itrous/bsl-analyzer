@@ -1103,5 +1103,31 @@ mod tests {
             1,
             "passing an unawaited Обещание where ДвоичныеДанные is required must report TypeMismatch: {unawaited_diags:?}"
         );
+
+        let narrowed_awaited = r#"&НаКлиенте
+Асинх Процедура Тест(Читать)
+    Если Не Читать Тогда
+        П = Неопределено;
+    Иначе
+        П = СоздатьДвоичныеДанныеИзФайлаАсинх("a.txt");
+    КонецЕсли;
+    Если П <> Неопределено Тогда
+        Данные = Ждать П;
+        Текст1 = ПолучитьСтрокуИзДвоичныхДанных(Данные);
+        Текст2 = ПолучитьСтрокуИзДвоичныхДанных(Ждать П);
+    КонецЕсли;
+    Если ТипЗнч(П) = Тип("Обещание") И ПолучитьСтрокуИзДвоичныхДанных(Ждать П) <> "" Тогда
+    КонецЕсли;
+КонецПроцедуры
+"#;
+        let narrowed_diags = crate::test_utils::check_diagnostics_for_with_config(
+            narrowed_awaited,
+            crate::DiagnosticsConfig::all_enabled(),
+            DiagnosticCode::TypeMismatch,
+        );
+        assert!(
+            narrowed_diags.is_empty(),
+            "narrowing must not restore Обещание after Ждать: {narrowed_diags:?}"
+        );
     }
 }

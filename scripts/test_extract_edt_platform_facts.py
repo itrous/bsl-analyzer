@@ -445,6 +445,47 @@ class DatesOfRenamedElements(unittest.TestCase):
         )
         self.assertIsNone(self.refusal(no_params, no_params))
 
+        # Gaining or changing a Russian owner name must keep matching the English owner.
+        unnamed_old = self.facts(
+            ("8.3.27", [platform_type("Manager", "", constructors=constructor("Режим"))])
+        )
+        named_strict = self.facts(
+            (
+                "8.3.27",
+                [platform_type("Manager", "Менеджер", constructors=constructor("Режим", mandatory=1))],
+            )
+        )
+        self.assertIn("takes at least 1 arguments instead of 0", self.refusal(named_strict, unnamed_old) or "")
+
+    def test_carry_newer_records_keeps_same_ru_members_and_picks_lenient_constructor(self):
+        base = platform_type("Key", "Ключ")
+        both = member("methods", "Get", "Получить") + member("methods", "Fetch", "Получить")
+        now = self.facts(("8.5.1", [base]))
+        prev = self.facts(("8.5.1", [base]), ("8.5.4", [platform_type("Key", "Ключ", both)]))
+        count = extractor.carry_newer_records(now, prev, "8.5.1")
+        self.assertEqual(count, 2)
+        self.assertEqual(sorted(m["english_name"] for m in now["methods"]), ["Fetch", "Get"])
+        self.assertIsNone(self.refusal(now, prev))
+
+        ctor_now = self.facts(("8.5.1", [platform_type("Manager", "Менеджер")]))
+        ctor_prev = json.loads(json.dumps(ctor_now))
+        ctor_prev["constructors"] = [
+            {
+                "id": i,
+                "type_name": "Manager",
+                "variant_name": str(i),
+                "min_version": "8.5.4",
+                "parameters": [{"name": "Режим", "is_optional": bool(i)}],
+            }
+            for i in range(2)
+        ]
+        extractor.carry_newer_records(ctor_now, ctor_prev, "8.5.1")
+        self.assertEqual(
+            [extractor.mandatory_count(c["parameters"]) for c in ctor_now["constructors"]],
+            [0],
+        )
+        self.assertIsNone(self.refusal(ctor_now, ctor_prev))
+
     def test_the_gate_keeps_shared_russian_type_owners_apart(self):
         find = member("methods", "Find", "Найти")
 

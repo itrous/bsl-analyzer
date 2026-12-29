@@ -22,8 +22,8 @@ pub(crate) fn name_eq_ci(actual: &str, ru: &str, en: &str) -> bool {
 /// Platform facts carry the `Обещание` wrapper without its resolved value type,
 /// so awaiting a promise (or a union containing one) yields `Unknown`, while
 /// awaiting a non-promise value preserves its type.
-pub(crate) fn unwrap_awaited_promise(
-    db: &dyn bsl_types::intern::TypeKernelDb,
+pub(crate) fn unwrap_awaited_promise<DB: bsl_types::intern::TypeKernelDb + ?Sized>(
+    db: &DB,
     ty: bsl_types::kind::TypeId,
 ) -> bsl_types::kind::TypeId {
     use bsl_types::builders::Builders;

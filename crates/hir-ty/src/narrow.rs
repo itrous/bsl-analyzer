@@ -855,7 +855,7 @@ impl<'db> NarrowingTransfer<'db> {
                 };
                 NarrowValue::Narrowed(arm_set_from_type_id(self.db, id))
             }
-            Expr::Path(name) => {
+            Expr::Path(name) if !body.is_await_expression(value) => {
                 let folded = fold_name(name);
                 if let Some(val) = state.narrowed.get(&folded) {
                     match val {
@@ -2780,7 +2780,21 @@ pub fn narrowed_type_at<DB: TypeKernelDb + ?Sized>(
     if expr_rebound_before_read(body, stmt, root, expr_idx, name, result) {
         return None;
     }
-    Some(narrowed_arms_type(db, arms))
+    narrowed_expr_type(db, body, expr_idx, arms)
+}
+
+fn narrowed_expr_type<DB: TypeKernelDb + ?Sized>(
+    db: &DB,
+    body: &Body,
+    expr_idx: ExprIdx,
+    arms: &[TypeId],
+) -> Option<TypeId> {
+    let ty = narrowed_arms_type(db, arms);
+    if body.is_await_expression(expr_idx) {
+        let unwrapped = crate::platform_type_name::unwrap_awaited_promise(db, ty);
+        return (unwrapped != db.unknown()).then_some(unwrapped);
+    }
+    Some(ty)
 }
 
 /// The type an arm set stands for; the empty set is the unknown type (see [`unknown_arms`]).
@@ -2997,7 +3011,11 @@ pub(crate) fn refine_by_expr_guards(
     for (guard, holds) in surviving.into_iter().rev() {
         refined = refine_type_by_guard(db, guard, holds, name, refined);
     }
-    refined
+    if body.is_await_expression(expr_idx) {
+        crate::platform_type_name::unwrap_awaited_promise(db, refined)
+    } else {
+        refined
+    }
 }
 
 /// Finds the outermost expression tree in `body` that holds `expr_idx` (fallback when no
@@ -4149,7 +4167,7 @@ impl NarrowExprIndex {
         if expr_rebound_before_read(body, stmt, root, expr_idx, name, result) {
             return None;
         }
-        Some(narrowed_arms_type(db, arms))
+        narrowed_expr_type(db, body, expr_idx, arms)
     }
 
     /// Indexed equivalent of [`refine_by_expr_guards`].

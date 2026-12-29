@@ -813,7 +813,7 @@ def carry_newer_records(facts: dict[str, Any], prev: dict[str, Any], latest: str
     shared_ru = shared_russian_type_names(prev, facts)
     prev_type_ru = {t["english_name"].lower(): t["name"] for t in prev["types"]}
 
-    def keys(section: str, rec: dict[str, Any]) -> set[tuple[str, ...]]:
+    def cross_keys(section: str, rec: dict[str, Any]) -> set[tuple[str, ...]]:
         owner = (rec.get("type_name") or "").lower()
         if section == "constructors":
             return {(owner, *(p["name"].lower() for p in rec.get("parameters") or []))}
@@ -823,6 +823,12 @@ def carry_newer_records(facts: dict[str, Any], prev: dict[str, Any], latest: str
             return {("", en_key)} if en_key else set()
         return {(owner, k) for k in (ru_key, en_key) if k}
 
+    def exact_key(section: str, rec: dict[str, Any]) -> tuple[Any, ...]:
+        owner = (rec.get("type_name") or "").lower()
+        if section == "constructors":
+            return (owner, tuple(p["name"].lower() for p in rec.get("parameters") or []))
+        return (owner, (rec.get("name") or "").lower(), (rec.get("english_name") or "").lower())
+
     carried = 0
 
     def carry_section(
@@ -831,7 +837,9 @@ def carry_newer_records(facts: dict[str, Any], prev: dict[str, Any], latest: str
     ) -> None:
         nonlocal carried
         records = facts[section]
-        known = {key for rec in records for key in keys(section, rec)}
+        archive_known = {key for rec in records for key in cross_keys(section, rec)}
+        carried_exact: set[tuple[Any, ...]] = set()
+        carried_ctors: dict[tuple[Any, ...], int] = {}
         for rec in prev[section]:
             version = rec.get("min_version")
             if not re.fullmatch(r"\d+(\.\d+)*", version or ""):
@@ -846,13 +854,29 @@ def carry_newer_records(facts: dict[str, Any], prev: dict[str, Any], latest: str
                 if resolved is None:
                     continue
                 rec["type_name"] = resolved
-            rec_keys = keys(section, rec)
-            if rec_keys & known:
+            if cross_keys(section, rec) & archive_known:
+                continue
+            rec_exact = exact_key(section, rec)
+            if section == "constructors":
+                existing_idx = carried_ctors.get(rec_exact)
+                if existing_idx is not None:
+                    if mandatory_count(rec.get("parameters") or []) < mandatory_count(
+                        records[existing_idx].get("parameters") or []
+                    ):
+                        rec["id"] = records[existing_idx]["id"]
+                        records[existing_idx] = rec
+                    continue
+                rec["id"] = len(records)
+                carried_ctors[rec_exact] = len(records)
+                records.append(rec)
+                carried += 1
+                continue
+            if rec_exact in carried_exact:
                 continue
             if section != "types":
                 rec["id"] = len(records)
             records.append(rec)
-            known |= rec_keys
+            carried_exact.add(rec_exact)
             carried += 1
 
     # Carry types first so newly carried member owners exist in `facts["types"]`.
@@ -1007,30 +1031,43 @@ def verify_equivalence(
             failures.append(f"{key[0]}: {prev_titles[key]} moved from {before} to {after}")
 
     # 4. Verify that a constructor of the same canonical signature has not come to demand
-    # more arguments (case-insensitive parameter names and rename-aware owner identity).
+    # more arguments (case-insensitive parameter names, matching by exact English owner
+    # first and falling back to rename-aware owner identity).
     def fewest_arguments(
         corpus: dict[str, Any],
-    ) -> tuple[dict[tuple[Any, ...], int], dict[tuple[Any, ...], str]]:
+    ) -> tuple[
+        dict[tuple[Any, ...], int],
+        dict[tuple[Any, ...], int],
+        list[tuple[tuple[Any, ...], tuple[Any, ...], str]],
+    ]:
         type_ru = {t["english_name"].lower(): t["name"] for t in corpus["types"]}
-        out: dict[tuple[Any, ...], int] = {}
-        labels: dict[tuple[Any, ...], str] = {}
+        by_en: dict[tuple[Any, ...], int] = {}
+        by_id: dict[tuple[Any, ...], int] = {}
+        entries: dict[tuple[Any, ...], tuple[tuple[Any, ...], str]] = {}
         for c in corpus["constructors"]:
             params = c.get("parameters") or []
             owner = c.get("type_name") or ""
-            key = (owner_identity(type_ru, owner), tuple(p["name"].lower() for p in params))
+            params_lc = tuple(p["name"].lower() for p in params)
+            en_key = (owner.lower(), params_lc)
+            id_key = (owner_identity(type_ru, owner), params_lc)
             req = mandatory_count(params)
-            if key not in out or req < out[key]:
-                out[key] = req
-                labels[key] = f"{owner}({', '.join(p['name'] for p in params)})"
-        return out, labels
+            if en_key not in by_en or req < by_en[en_key]:
+                by_en[en_key] = req
+                entries[en_key] = (id_key, f"{owner}({', '.join(p['name'] for p in params)})")
+            by_id[id_key] = min(by_id.get(id_key, req), req)
+        ordered = [(en_key, id_key, label) for en_key, (id_key, label) in sorted(entries.items())]
+        return by_en, by_id, ordered
 
-    fewest_before, _ = fewest_arguments(prev)
-    fewest_after, after_labels = fewest_arguments(facts)
-    for key, req in sorted(fewest_after.items()):
-        before = fewest_before.get(key, req)
+    before_by_en, before_by_id, _ = fewest_arguments(prev)
+    after_by_en, _, after_entries = fewest_arguments(facts)
+    for en_key, id_key, label in after_entries:
+        req = after_by_en[en_key]
+        before = before_by_en.get(en_key)
+        if before is None:
+            before = before_by_id.get(id_key, req)
         if req > before:
             failures.append(
-                f"constructors: {after_labels[key]} takes at least {req} "
+                f"constructors: {label} takes at least {req} "
                 f"arguments instead of {before}"
             )
 
