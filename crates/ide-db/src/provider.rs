@@ -425,6 +425,9 @@ pub trait AnalysisProvider {
     /// a union is not.
     fn kernel_type_is_form_data_structure(&self, id: bsl_types::kind::TypeId) -> bool;
 
+    /// Whether every value of the type is a spreadsheet document or a part of one.
+    fn kernel_type_is_spreadsheet_part(&self, id: bsl_types::kind::TypeId) -> bool;
+
     /// Whether the type is exactly `Boolean`; a union is not.
     fn kernel_type_is_boolean(&self, id: bsl_types::kind::TypeId) -> bool;
 

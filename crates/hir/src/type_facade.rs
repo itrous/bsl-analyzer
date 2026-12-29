@@ -457,6 +457,28 @@ pub fn kernel_type_is_form_data_structure(db: &dyn TypeKernelDb, id: TypeId) -> 
     )
 }
 
+/// Whether every value of the type is a spreadsheet document or a part of one: a range of cells,
+/// a drawing, a header or footer. `Undefined` beside them does not count.
+pub fn kernel_type_is_spreadsheet_part(db: &dyn TypeKernelDb, id: TypeId) -> bool {
+    const PARTS: [(&str, &str); 4] = [
+        ("ТабличныйДокумент", "SpreadsheetDocument"),
+        ("ОбластьЯчеекТабличногоДокумента", "SpreadsheetDocumentRange"),
+        ("РисунокТабличногоДокумента", "SpreadsheetDocumentDrawing"),
+        ("КолонтитулТабличногоДокумента", "SpreadsheetDocumentHeaderFooter"),
+    ];
+    match db.lookup_type(id) {
+        TypeKind::PlatformObject(object) => PARTS.iter().any(|(ru, en)| {
+            stdx::case::eq_ignore_case(&object.name, ru)
+                || stdx::case::eq_ignore_case(&object.name, en)
+        }),
+        TypeKind::Union(members) => members.iter().all(|m| {
+            matches!(db.lookup_type(*m), TypeKind::Undefined)
+                || kernel_type_is_spreadsheet_part(db, *m)
+        }),
+        _ => false,
+    }
+}
+
 /// Whether the type is exactly `Boolean`; a union that merely contains it is not.
 pub fn kernel_type_is_boolean(db: &dyn TypeKernelDb, id: TypeId) -> bool {
     matches!(db.lookup_type(id), TypeKind::Boolean)

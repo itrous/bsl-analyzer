@@ -1,8 +1,8 @@
 use crate::define_metadata;
 use crate::metadata::*;
-use crate::AnalysisContext;
-use crate::{Diagnostic, DiagnosticCode};
-use hir::LocalRange;
+use crate::{BodyContext, Diagnostic, DiagnosticCode};
+use hir::{Body, Expr, ExprId, IdConversion, LocalRange, Name, Stmt};
+use stdx::case::eq_ignore_case;
 
 pub const METADATA: DiagnosticMetadata = define_metadata! {
     diagnostic_type: DiagnosticType::Error,
@@ -21,11 +21,20 @@ pub const METADATA: DiagnosticMetadata = define_metadata! {
 pub fn from_hir(
     type_name: &str,
     range: LocalRange,
-    ctx: &AnalysisContext,
+    ctx: &BodyContext,
 ) -> Option<Diagnostic<LocalRange>> {
     let code = DiagnosticCode::StyleElementConstructors;
 
     if ctx.is_disabled_with_metadata(code) {
+        return None;
+    }
+    let constructor = ctx.body().exprs_iter().find_map(|(id, expr)| {
+        let here = matches!(expr, Expr::New { .. }) && ctx.source_map().expr_range(id)? == range;
+        here.then_some(id)
+    });
+    if constructor.is_some_and(|new| {
+        is_computed_color(ctx.body(), new, type_name) || decorates_spreadsheet(ctx, new)
+    }) {
         return None;
     }
 
@@ -39,10 +48,95 @@ pub fn from_hir(
     })
 }
 
+/// A color whose components the program computes, `Новый Цвет(Красный, Зеленый, Синий)`, is a
+/// value from the data. A style item is fixed in the configuration and cannot stand for it.
+fn is_computed_color(body: &Body, new: ExprId, type_name: &str) -> bool {
+    let Expr::New { type_name: spelled, args } = body.expr(new) else { return false };
+    if !eq_ignore_case(type_name, "Цвет") && !eq_ignore_case(type_name, "Color") {
+        return false;
+    }
+    // In the string form, `Новый("Цвет", …)`, the first argument is the type name.
+    let components = args.get(usize::from(spelled.is_none())..).unwrap_or_default();
+    components.iter().any(|arg| !is_constant(body, ExprId::from_idx(*arg)))
+}
+
+fn is_constant(body: &Body, expr: ExprId) -> bool {
+    match body.expr(expr) {
+        Expr::Missing | Expr::Literal(_) => true,
+        Expr::UnaryOp { expr, .. } => is_constant(body, ExprId::from_idx(*expr)),
+        Expr::BinaryOp { lhs, rhs, .. } => {
+            is_constant(body, ExprId::from_idx(*lhs)) && is_constant(body, ExprId::from_idx(*rhs))
+        }
+        _ => false,
+    }
+}
+
+/// Whether the value goes to a property of a spreadsheet document and nowhere else: directly or
+/// through a local variable. A document is saved to a file and printed, so its look is a part of
+/// the data, while style items are for the interface.
+fn decorates_spreadsheet(ctx: &BodyContext, new: ExprId) -> bool {
+    let body = ctx.body();
+    let Some(target) = assigned_to(body, new) else { return false };
+    let Expr::Path(variable) = body.expr(target) else {
+        return is_spreadsheet_property(ctx, target);
+    };
+    if is_visible_outside(ctx, variable) {
+        return false;
+    }
+    let mut reads = body
+        .exprs_iter()
+        .filter(|(id, expr)| {
+            matches!(expr, Expr::Path(name) if name.eq_ignore_case(variable))
+                && !is_assignment_target(body, *id)
+        })
+        .peekable();
+    reads.peek().is_some()
+        && reads.all(|(read, _)| {
+            assigned_to(body, read).is_some_and(|target| is_spreadsheet_property(ctx, target))
+        })
+}
+
+fn is_spreadsheet_property(ctx: &BodyContext, target: ExprId) -> bool {
+    let Expr::Field { base, .. } = ctx.body().expr(target) else { return false };
+    ctx.infer()
+        .type_id_of_expr(ExprId::from_idx(*base))
+        .is_some_and(|ty| ctx.kernel_type_is_spreadsheet_part(ty))
+}
+
+/// The left side of the assignment that stores the value of `expr`.
+fn assigned_to(body: &Body, expr: ExprId) -> Option<ExprId> {
+    body.stmts_iter().find_map(|(_, stmt)| match stmt {
+        Stmt::Assign { target, value } if yields(body, ExprId::from_idx(*value), expr) => {
+            Some(ExprId::from_idx(*target))
+        }
+        _ => None,
+    })
+}
+
+/// Whether `expr` is `wanted` itself or a `?(…)` with it in a branch.
+fn yields(body: &Body, expr: ExprId, wanted: ExprId) -> bool {
+    expr == wanted
+        || matches!(body.expr(expr), Expr::Ternary { then_expr, else_expr, .. }
+            if yields(body, ExprId::from_idx(*then_expr), wanted)
+                || yields(body, ExprId::from_idx(*else_expr), wanted))
+}
+
+fn is_assignment_target(body: &Body, expr: ExprId) -> bool {
+    body.stmts_iter().any(|(_, stmt)| {
+        matches!(stmt, Stmt::Assign { target, .. } if ExprId::from_idx(*target) == expr)
+    })
+}
+
+/// A parameter hands its value back to the caller, a module variable to the other methods.
+fn is_visible_outside(ctx: &BodyContext, name: &Name) -> bool {
+    ctx.body().params().any(|param| ctx.body().binding(param).name.eq_ignore_case(name))
+        || ctx.interface_variable_named(name).is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_utils::check_diagnostics_snapshot_for;
+    use crate::test_utils::{check_diagnostics_for, check_diagnostics_snapshot_for};
     use expect_test::expect;
 
     #[test]
@@ -282,5 +376,80 @@ EndFunction
                   message: Замените конструктор Рамка на получение элемента стиля
                   severity: Warning"#]],
         );
+    }
+
+    /// The constructors the rule reports, in file order.
+    fn reported(code: &str) -> Vec<&str> {
+        check_diagnostics_for(code, DiagnosticCode::StyleElementConstructors)
+            .iter()
+            .map(|d| &code[d.range])
+            .collect()
+    }
+
+    #[test]
+    fn the_look_of_a_spreadsheet_document_is_silent() {
+        let code = r#"Процедура Вывести(Выделить)
+	ТабДок = Новый ТабличныйДокумент;
+	Ячейка = ТабДок.Область(1, 1, 1, 1);
+	Ячейка.ЦветТекста = Новый Цвет(10, 20, 30);
+	Ячейка.Шрифт = Новый("Шрифт", , 9);
+	Ячейка.ЦветФона = ?(Выделить, Новый Цвет(1, 2, 3), Новый Цвет(4, 5, 6));
+	ТабДок.ВерхнийКолонтитул.Шрифт = Новый Шрифт(, 8);
+	ТабДок.ЦветФонаЗаголовков = Новый Цвет(7, 7, 7);
+	ШрифтШапки = Новый Шрифт(, , Истина);
+	Ячейка.Шрифт = ШрифтШапки;
+	ТабДок.Область(2, 1).Шрифт = ШрифтШапки;
+КонецПроцедуры
+
+Procedure Print()
+	Sheet = New SpreadsheetDocument;
+	Sheet.Area(1, 1, 1, 1).TextColor = New Color(10, 20, 30);
+EndProcedure
+"#;
+        assert_eq!(reported(code), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn a_value_that_also_goes_elsewhere_is_reported() {
+        let code = r#"Перем ЦветМодуля;
+
+Процедура Вывести(Надпись, ЦветНаружу)
+	ТабДок = Новый ТабличныйДокумент;
+	Ячейка = ТабДок.Область(1, 1, 1, 1);
+	Надпись.ЦветТекста = Новый Цвет(1, 1, 1);
+	Общий = Новый Цвет(2, 2, 2);
+	Ячейка.ЦветТекста = Общий;
+	Надпись.ЦветТекста = Общий;
+	Забытый = Новый Цвет(3, 3, 3);
+	ЦветНаружу = Новый Цвет(4, 4, 4);
+	Ячейка.ЦветТекста = ЦветНаружу;
+	ЦветМодуля = Новый Цвет(5, 5, 5);
+	Ячейка.ЦветФона = ЦветМодуля;
+КонецПроцедуры
+"#;
+        assert_eq!(
+            reported(code),
+            [
+                "Новый Цвет(1, 1, 1)",
+                "Новый Цвет(2, 2, 2)",
+                "Новый Цвет(3, 3, 3)",
+                "Новый Цвет(4, 4, 4)",
+                "Новый Цвет(5, 5, 5)",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_color_computed_from_the_data_is_silent() {
+        let code = r#"Функция ЦветИзСтроки(Красный, Зеленый, Синий, Размер)
+	Запасной = Новый("Цвет", Красный, 0, 0);
+	Если Размер = 0 Тогда
+		Возврат Новый Цвет(255, 128 + 1, -0);
+	КонецЕсли;
+	Крупный = Новый Шрифт(, Размер);
+	Возврат Новый Цвет(Красный, Зеленый, Синий);
+КонецФункции
+"#;
+        assert_eq!(reported(code), ["Новый Цвет(255, 128 + 1, -0)", "Новый Шрифт(, Размер)"]);
     }
 }
