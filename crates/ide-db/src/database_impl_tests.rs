@@ -7918,6 +7918,23 @@ fn intercepting_one_conditional_declaration_preserves_the_sibling_branch() {
 }
 
 #[test]
+fn intercepting_conditional_same_shape_matches_compilation_mode() {
+    let early = "#Если Сервер Тогда\nПроцедура Новая(СерверныйАрг) Экспорт\nКонецПроцедуры\n\
+                 #Иначе\nПроцедура Новая(КлиентскийАрг) Экспорт\nКонецПроцедуры\n#КонецЕсли\n";
+    let late_client = "#Если Не Сервер Тогда\n&Вместо(\"Новая\")\n\
+                       Процедура Замена(АргЗамены)\nКонецПроцедуры\n#КонецЕсли\n";
+    let exports = object_module_exports(["", early, late_client, ""]);
+    assert_eq!(
+        exports.methods.iter().map(|m| m.method.params[0].name.as_str()).collect::<Vec<_>>(),
+        ["СерверныйАрг", "АргЗамены"]
+    );
+
+    let late_all = "&Вместо(\"Новая\")\nПроцедура Замена(ОбщийАрг)\nКонецПроцедуры\n";
+    let exports_all = object_module_exports(["", early, late_all, ""]);
+    assert_eq!(exported_methods(&exports_all), [("Новая", "Замена", Some("Позднее"))]);
+}
+
+#[test]
 fn duplicate_exported_variable_in_same_module_keeps_the_first_declaration() {
     let exports = object_module_exports(["Перем Флаг Экспорт;\nПерем ФЛАГ Экспорт;\n", "", "", ""]);
     assert_eq!(exports.variables.len(), 1);

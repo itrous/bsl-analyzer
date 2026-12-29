@@ -34,6 +34,12 @@ EXTRA = ("ЗначениеРеквизитаОбъекта", "ЗначениеР
 STATUS = [("diagnostics", {"action": "status"}), ("graph", {"action": "status"})]
 RESOLVE = [("symbol_info", {"symbol": S1}), ("graph", {"action": "resolve", "query": S1}),
            *[("graph", {"action": "resolve", "query": q, "top": 50}) for q in EXTRA]]
+FAST_PATH = [
+    ("metadata", {"action": "tree", "filter": "Справочник"}),
+    ("metadata", {"action": "object", "object_type": "Подсистема", "object_name": "СтандартныеПодсистемы"}),
+    ("graph", {"action": "neighbors", "id": "mdo/CommonModule/ОбщегоНазначения", "dir": "in",
+               "edge_kinds": ["subsystem_membership"]}),
+]
 ANSWERS_A = ["c-graph-resolve", "c-graph-resolve-extra-0", "c-graph-resolve-extra-1", "c-graph-resolve-extra-2",
              "d-graph-resolve-3", "f-diagnostics-workspace"]
 LIMIT_KB = 7168 * 1024
@@ -54,10 +60,10 @@ class Protocol(GateCase):
 
     def test_series_a_follows_the_release_protocol(self):
         mock_env(self, {"BSL_MCP_BROKER": "1", "BSL_LOG": "debug"})
-        record = self.one_run("A")
+        record = self.one_run("A", "candidate")
         self.assertTrue(record["held"], record["errors"])
         self.assertEqual([(t["name"], t["arguments"]) for t in self.tools()], [
-            *STATUS, *RESOLVE, ("diagnostics", {"action": "file", "path": MODULE}),
+            *STATUS, *RESOLVE, *FAST_PATH, ("diagnostics", {"action": "file", "path": MODULE}),
             ("symbol_info", {"symbol": S1}), ("symbol_info", {"symbol": S2}),
             ("graph", {"action": "resolve", "query": S1}), ("graph", {"action": "resolve", "query": S2}),
             ("diagnostics", {"action": "workspace", "max_files": 5000})])
@@ -79,9 +85,11 @@ class Protocol(GateCase):
         self.assertEqual(saved, record)
         metrics = record["metrics"]
         self.assertEqual({k: metrics[k] for k in ("graph_ready_s", "graph_ready_cpu_s", "foreign_cores",
-                                                   "graph_resolve_s", "diagnostics_workspace_s", "hwm_kb")},
+                                                   "graph_resolve_s", "metadata_tree_s", "metadata_subsystem_s",
+                                                   "graph_neighbors_s", "diagnostics_workspace_s", "hwm_kb")},
                          {"graph_ready_s": 100.0, "graph_ready_cpu_s": 40.0, "foreign_cores": 0.0,
-                          "graph_resolve_s": 17.8, "diagnostics_workspace_s": 22.1, "hwm_kb": 4 << 20})
+                          "graph_resolve_s": 17.8, "metadata_tree_s": 0.02, "metadata_subsystem_s": 0.03,
+                          "graph_neighbors_s": 0.01, "diagnostics_workspace_s": 22.1, "hwm_kb": 4 << 20})
         for key in ("schema", "run_id", "binary", "errors", "held", "reason", "env_fingerprint", "k", "runs",
                     "controls", "load_before", "load_after"):
             self.assertIn(key, record)
@@ -120,6 +128,33 @@ class Protocol(GateCase):
         self.assertEqual((record["held"], record["reason"]), (False, "call_failed"))
         self.assertTrue(any("diagnostics_workspace" in e and "aggregates" in e for e in record["errors"]),
                         record["errors"])
+
+    def test_in_band_error_fails_the_run(self):
+        for mode in ("neighbors_not_found", "neighbors_not_found_text"):
+            with self.subTest(mode=mode):
+                set_mode("graph_answers", "sweep_answers", "refs_tool", mode)
+                record = self.one_run("A", "candidate")
+                self.assertEqual((record["held"], record["reason"]), (False, "call_failed"))
+                self.assertTrue(any("graph_neighbors" in e and "not_found" in e for e in record["errors"]),
+                                record["errors"])
+
+    def test_base_and_calibration_skip_fast_path_calls(self):
+        set_mode("graph_answers", "sweep_answers", "refs_tool", "neighbors_not_found")
+        record = self.one_run("A", "base")
+        self.assertTrue(record["held"], record["errors"])
+        self.assertEqual([(t["name"], t["arguments"]) for t in self.tools()], [
+            *STATUS, *RESOLVE, ("diagnostics", {"action": "file", "path": MODULE}),
+            ("symbol_info", {"symbol": S1}), ("symbol_info", {"symbol": S2}),
+            ("graph", {"action": "resolve", "query": S1}), ("graph", {"action": "resolve", "query": S2}),
+            ("diagnostics", {"action": "workspace", "max_files": 5000})])
+        for key in verdict.GATE_FAST_PATH_LIMITS_S:
+            self.assertNotIn(key, record["metrics"])
+
+    def test_check_tool_result_parses_text_json_once(self):
+        payload = {"content": [{"type": "text", "text": json.dumps({"result": {"nodes": []}})}]}
+        with patch.object(json, "loads", wraps=json.loads) as loads:
+            self.assertIsNone(scenarios.check_tool_result(payload, check_error=True))
+            self.assertEqual(loads.call_count, 1)
 
     def test_a_server_that_never_reports_the_graph_ready_fails_the_run(self):
         set_mode("graph_failed")
@@ -196,7 +231,8 @@ class Order(GateCase):
         self.assertEqual(self.decided(summary), {"ok"})
         self.assertEqual([(r["metric"], r["outcome"]) for r in summary["ceilings"]],
                          [("hwm_kb", "ok"), ("references_1_s", "ok"), ("references_2_same_s", "ok"),
-                          ("references_3_other_s", "ok")])
+                          ("references_3_other_s", "ok"), ("metadata_tree_s", "ok"),
+                          ("metadata_subsystem_s", "ok"), ("graph_neighbors_s", "ok")])
         self.assertEqual((summary["answers"]["outcome"], summary["answers"]["control"]), ("ok", True))
         self.assertEqual(summary["noise"]["status"], "current")
         self.assertIsNone(summary["controls"])
@@ -803,8 +839,9 @@ def run_record(metrics, held=True, reason=None):
 
 
 class Ceilings(GateCase):
-    def series_a(self, *peaks):
-        return [run_record({"hwm_kb": p}) for p in peaks]
+    def series_a(self, *peaks, fast=(0.02, 0.03, 0.01)):
+        return [run_record({"hwm_kb": p, "metadata_tree_s": fast[0], "metadata_subsystem_s": fast[1],
+                            "graph_neighbors_s": fast[2]}) for p in peaks]
 
     def series_b(self, peaks=(1, 1, 1), refs=(60.0, 30.0, 50.0)):
         return [run_record({"hwm_kb": p, "references_1_s": refs[0], "references_2_same_s": refs[1],
@@ -831,7 +868,16 @@ class Ceilings(GateCase):
                 refs[index] = round(limit + 0.1, 1)
                 self.assertEqual(self.outcomes(ok, self.series_b(refs=refs))[key], "block")
                 self.assertEqual({k: v for k, v in self.outcomes(ok, self.series_b(refs=refs)).items()
-                                  if k != key}.values().__len__(), 3)
+                                  if k != key}.values().__len__(), 6)
+        # The medians of the three Series-A fast-path calls: 0.5, 0.5 and 0.5 s are still ok.
+        for index, (key, limit) in enumerate((("metadata_tree_s", 0.5), ("metadata_subsystem_s", 0.5),
+                                              ("graph_neighbors_s", 0.5))):
+            fast = [0.02, 0.03, 0.01]
+            with self.subTest(key=key):
+                fast[index] = limit
+                self.assertEqual(self.outcomes(self.series_a(1, 1, 1, fast=fast), self.series_b())[key], "ok")
+                fast[index] = round(limit + 0.01, 2)
+                self.assertEqual(self.outcomes(self.series_a(1, 1, 1, fast=fast), self.series_b())[key], "block")
         # A median, not a worst run: one slow run of three does not block.
         b = [run_record({"hwm_kb": 1, "references_1_s": v, "references_2_same_s": 1.0, "references_3_other_s": 1.0})
              for v in (67.7, 67.7, 99.0)]
@@ -839,12 +885,23 @@ class Ceilings(GateCase):
         b = [run_record({"hwm_kb": 1, "references_1_s": v, "references_2_same_s": 1.0, "references_3_other_s": 1.0})
              for v in (67.8, 67.8, 1.0)]
         self.assertEqual(self.outcomes(ok, b)["references_1_s"], "block")
+        a = [run_record({"hwm_kb": 1, "metadata_tree_s": v, "metadata_subsystem_s": 0.03, "graph_neighbors_s": 0.01})
+             for v in (0.02, 0.02, 11.6)]
+        self.assertEqual(self.outcomes(a, self.series_b())["metadata_tree_s"], "ok")
+        a = [run_record({"hwm_kb": 1, "metadata_tree_s": v, "metadata_subsystem_s": 0.03, "graph_neighbors_s": 0.01})
+             for v in (0.6, 0.6, 0.02)]
+        self.assertEqual(self.outcomes(a, self.series_b())["metadata_tree_s"], "block")
 
     def test_a_series_that_did_not_hold_leaves_no_ceiling_decision(self):
         failed = self.series_b()
         failed[1].update(held=False, reason="call_failed")
-        self.assertEqual(set(self.outcomes(self.series_a(1, 1, 1), failed).values()), {"block"})
-        self.assertEqual(set(self.outcomes(self.series_a(1, 1, 1), []).values()), {"incomplete"})
+        outcomes = self.outcomes(self.series_a(1, 1, 1), failed)
+        self.assertEqual({outcomes[k] for k in ("hwm_kb", "references_1_s", "references_2_same_s",
+                                                 "references_3_other_s")}, {"block"})
+        self.assertEqual({outcomes[k] for k in verdict.GATE_FAST_PATH_LIMITS_S}, {"ok"})
+        missing = self.outcomes(self.series_a(1, 1, 1), [])
+        self.assertEqual({missing[k] for k in ("hwm_kb", "references_1_s", "references_2_same_s",
+                                                "references_3_other_s")}, {"incomplete"})
         self.assertEqual(self.outcomes(self.series_a(1, 1, 1), self.series_b())["hwm_kb"], "ok")
 
     def test_the_ceilings_decide_the_gate(self):
@@ -860,6 +917,33 @@ class Ceilings(GateCase):
         self.assertEqual(self.row(summary, "hwm_kb")["outcome"], "ok")
         self.assertEqual(self.row(summary, "references_1_s")["outcome"], "block")
         self.assertEqual(self.row(summary, "references_2_same_s")["outcome"], "ok")
+        self.script.values["elapsed"] = lambda run, call: 0.6 if call == "metadata_tree" and run.role == "c" else None
+        code, summary, _ = self.gate(label="g3")
+        self.assertEqual((code, summary["verdict"]), (1, "block"))
+        self.assertEqual(self.row(summary, "metadata_tree_s")["outcome"], "block")
+        self.assertEqual(self.row(summary, "metadata_subsystem_s")["outcome"], "ok")
+        self.assertEqual(self.row(summary, "graph_neighbors_s")["outcome"], "ok")
+
+    def test_missing_fast_path_metric_is_incomplete_not_block(self):
+        legacy_a = [run_record({"hwm_kb": 1}) for _ in range(3)]
+        outcomes = self.outcomes(legacy_a, self.series_b())
+        self.assertEqual({outcomes[k] for k in verdict.GATE_FAST_PATH_LIMITS_S}, {"incomplete"})
+        self.assertEqual(outcomes["hwm_kb"], "ok")
+        bad_a = [run_record({"hwm_kb": 1, "metadata_tree_s": None, "metadata_subsystem_s": 0.03,
+                             "graph_neighbors_s": 0.01}) for _ in range(3)]
+        self.assertEqual(self.outcomes(bad_a, self.series_b())["metadata_tree_s"], "block")
+        mixed_a = self.series_a(1, 1, 1)
+        del mixed_a[0]["metrics"]["metadata_tree_s"]
+        mixed_a[1]["metrics"]["metadata_tree_s"] = None
+        self.assertEqual(self.outcomes(mixed_a, self.series_b())["metadata_tree_s"], "block")
+
+    def test_old_protocol_without_fast_path_calls_is_incomparable(self):
+        doc = read_json(self.baseline_path)
+        doc["protocol"].pop("fast_path_calls")
+        old_path = os.path.join(self.tmp, "old-baseline.json")
+        write_json(old_path, doc)
+        baseline = gate.Baseline(old_path)
+        self.assertEqual(baseline.incomparable(baseline.profile), ["record_protocol_mismatch:fast_path_calls"])
 
 
 class FailedSides(GateCase):
@@ -1577,13 +1661,15 @@ class LoadWindows(GateCase):
         return runner.launches[0], self.record_of(runner.launches[0])
 
     def test_a_clean_run_keeps_its_metrics_and_is_not_contaminated(self):
-        record = self.one_run("A")
+        record = self.one_run("A", "candidate")
         self.assertTrue(record["held"], record["errors"])
         metrics = record["metrics"]
         self.assertEqual({k: metrics[k] for k in ("graph_ready_s", "graph_ready_cpu_s", "foreign_cores",
-                                                   "graph_resolve_s", "diagnostics_workspace_s", "hwm_kb")},
+                                                   "graph_resolve_s", "metadata_tree_s", "metadata_subsystem_s",
+                                                   "graph_neighbors_s", "diagnostics_workspace_s", "hwm_kb")},
                          {"graph_ready_s": 100.0, "graph_ready_cpu_s": 40.0, "foreign_cores": 0.0,
-                          "graph_resolve_s": 17.8, "diagnostics_workspace_s": 22.1, "hwm_kb": 4 << 20})
+                          "graph_resolve_s": 17.8, "metadata_tree_s": 0.02, "metadata_subsystem_s": 0.03,
+                          "graph_neighbors_s": 0.01, "diagnostics_workspace_s": 22.1, "hwm_kb": 4 << 20})
         self.assertFalse(record["load_contaminated"])
         ready = record["load_windows"][0]
         self.assertEqual(ready["name"], "graph_ready")
@@ -1654,6 +1740,14 @@ class LoadWindows(GateCase):
         self.assertGreater(window["end_s"], window["start_s"])
         self.assertTrue(window["contaminated"])
         self.assertLess(window["end_s"] - window["start_s"], procs.SAMPLE_INTERVAL_S)
+
+    def test_foreign_load_on_fast_path_ceiling_is_retried(self):
+        self.script.values["elapsed"] = timed("graph_neighbors", lambda run: 0.6 if run.attempt == 1 else 0.01)
+        self.script.values["window_foreign"] = _at("graph_neighbors", cores=8.0, attempt=1)
+        code, summary, _ = self.gate(label="neighbors-retry")
+        self.assertEqual((code, summary["verdict"]), (0, "pass"))
+        self.assertEqual(self.row(summary, "graph_neighbors_s")["outcome"], "ok")
+        self.assertTrue(any(r["run"].endswith(".2") for r in summary["runs"]))
 
     def test_a_sub_tick_gap_or_fast_teardown_does_not_contaminate(self):
         # 3 ms between_calls gap and 0.2 s finish teardown stay below `/proc/stat`

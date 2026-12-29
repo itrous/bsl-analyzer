@@ -6,6 +6,8 @@
 `goto` is an unstructured control flow statement. It makes code less readable and maintainable.  
 Structured control flow statements such as `if`, `for`, `while`, `continue` or `break` should be used instead.
 
+The rule also reports a label that no `goto` in the same method or module body names, and offers to remove it. A label followed by a comment on the same line is left out of the batch fix. A label that has a jump is not reported separately: the finding is on the `goto` itself. Methods annotated with `&ChangeAndValidate` are not checked for leftover labels, because their text must match the original.
+
 ## Examples
 
 Bad:

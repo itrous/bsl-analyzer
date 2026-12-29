@@ -761,28 +761,6 @@ fn lower_call_expr(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
             .filter(|tok| tok.kind() == SyntaxKind::IDENT)
             .last()
         {
-            use super::diagnostics::is_find_element_method;
-            if is_find_element_method(method_token.text()) {
-                let has_literal_first_arg = check_find_element_first_arg(&args, ctx);
-                if has_literal_first_arg {
-                    let range = if let Some(ref arg_list) = arg_list_node {
-                        method_token.text_range().cover(arg_list.text_range())
-                    } else {
-                        method_token.text_range()
-                    };
-                    ctx.emit(BodyDiagnostic::UsingFindElementByString { range });
-                }
-            }
-        }
-    }
-
-    if actual_callee.kind() == SyntaxKind::FIELD_EXPR {
-        if let Some(method_token) = actual_callee
-            .children_with_tokens()
-            .filter_map(|el| el.into_token())
-            .filter(|tok| tok.kind() == SyntaxKind::IDENT)
-            .last()
-        {
             use super::diagnostics::is_find_by_code_method;
             if is_find_by_code_method(method_token.text()) {
                 if let Some(receiver) = active_children(&actual_callee).next() {
@@ -1863,16 +1841,6 @@ fn find_string_in_node(node: &SyntaxNode) -> Option<String> {
         }
     }
     None
-}
-
-fn check_find_element_first_arg(args: &[ExprIdx], ctx: &LoweringCtx) -> bool {
-    if args.is_empty() {
-        return true;
-    }
-
-    let first_arg = args[0];
-    let expr = ctx.body.expr_idx(first_arg);
-    matches!(expr, Expr::Literal(Literal::String(_)) | Expr::Literal(Literal::Number(_)))
 }
 
 fn determine_magic_number_context(token: &syntax::SyntaxToken) -> MagicNumberContext {

@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use base_db::SourceRootId;
 use bsl_metadata::MdoType;
+use hir::execution_env::{initial_server_mode_envs, EnvFlags};
 use hir::{
     extract_change_and_validate, interception_effective, interceptor_target, InterceptionKind,
     ManagerType, MethodId, MethodSymbol, ModuleId, Name, SymbolTree, VariableSymbol,
@@ -17,6 +18,7 @@ use crate::{effective_target, weaving_target, RootDatabase};
 pub enum EffectiveModuleRole {
     Object,
     Manager,
+    RecordSet,
     ManagedForm,
 }
 
@@ -39,7 +41,8 @@ pub struct EffectiveMethodExport {
     pub source_extension: Option<String>,
     pub composition: ExportComposition,
     replaces_effective: bool,
-    target_id: MethodId,
+    targets: Vec<MethodId>,
+    active_modes: [EnvFlags; 2],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,27 +57,50 @@ pub struct EffectiveModuleExports {
     pub variables: Vec<EffectiveVariableExport>,
 }
 
-fn replace_effective(methods: &mut Vec<EffectiveMethodExport>, candidate: EffectiveMethodExport) {
-    methods.retain(|existing| {
-        !(existing.replaces_effective && existing.target_id == candidate.target_id)
+fn reachable_modes(modes: [EnvFlags; 2]) -> [EnvFlags; 2] {
+    let (server_true, server_false) = initial_server_mode_envs(EnvFlags::ALL);
+    [modes[0] & server_false, modes[1] & server_true]
+}
+
+fn modes_overlap(left: [EnvFlags; 2], right: [EnvFlags; 2]) -> bool {
+    left.into_iter().zip(right).any(|(a, b)| a.intersects(b))
+}
+
+fn replace_effective(
+    methods: &mut Vec<EffectiveMethodExport>,
+    candidate: EffectiveMethodExport,
+    covered_modes: [EnvFlags; 2],
+) {
+    methods.retain_mut(|existing| {
+        if !(existing.replaces_effective
+            && existing.targets.iter().any(|id| candidate.targets.contains(id)))
+        {
+            return true;
+        }
+        for (slot, mask) in existing.active_modes.iter_mut().zip(covered_modes) {
+            *slot = slot.without(mask);
+        }
+        existing.active_modes.iter().any(|mask| !mask.is_empty())
     });
     methods.push(candidate);
 }
 
-fn find_exported_target(
+fn find_exported_targets(
     symbols: &SymbolTree,
     target: &Name,
     kind: InterceptionKind,
     interceptor: &MethodSymbol,
-) -> Option<MethodId> {
+) -> Vec<MethodId> {
+    let interceptor_modes = reachable_modes(interceptor.preproc_modes.possible);
     symbols
-        .methods()
-        .find(|symbol| {
-            symbol.is_export
-                && symbol.name.eq_ignore_case(target)
+        .find_methods(target)
+        .into_iter()
+        .filter(|symbol| {
+            modes_overlap(interceptor_modes, reachable_modes(symbol.preproc_modes.possible))
                 && interception_effective(kind, interceptor, symbol)
         })
         .map(|symbol| symbol.id)
+        .collect()
 }
 
 fn candidate_files(
@@ -92,6 +118,9 @@ fn candidate_files(
         EffectiveModuleRole::Manager => owner.and_then(|(mdo_type, object)| {
             Some(index.manager_candidates(ManagerType::from_mdo_type(mdo_type)?, object))
         }),
+        EffectiveModuleRole::RecordSet => {
+            owner.map(|(mdo_type, object)| index.record_set_candidates(mdo_type, object))
+        }
         EffectiveModuleRole::ManagedForm => {
             form_name.map(|form| index.form_module_candidates(owner, form))
         }
@@ -99,7 +128,7 @@ fn candidate_files(
     candidates.unwrap_or_default().to_vec()
 }
 
-/// Exported object/manager/managed-form surface composed from direct
+/// Exported object/manager/record-set/managed-form surface composed from direct
 /// `ModuleIndex` candidates in workspace topology order. All parsing and merge
 /// semantics route through the existing symbol-tree, effective and weaving
 /// queries; this query never scans the workspace or rereads XML.
@@ -130,7 +159,7 @@ pub fn effective_module_exports_query(
     });
 
     let mut result = EffectiveModuleExports::default();
-    let mut added: Vec<(usize, Vec<MethodSymbol>)> = Vec::new();
+    let mut added: FxHashMap<NormName, Vec<(usize, MethodSymbol)>> = FxHashMap::default();
     let mut variable_slots: Vec<Option<EffectiveVariableExport>> = Vec::new();
     let mut variable_index: FxHashMap<NormName, (usize, FileId)> = FxHashMap::default();
     let mut push_variable = |file: FileId, export: EffectiveVariableExport| {
@@ -165,14 +194,19 @@ pub fn effective_module_exports_query(
             result.methods.extend(tree.exported_methods().cloned().map(|method| {
                 EffectiveMethodExport {
                     name: method.name.clone(),
-                    target_id: method.id,
+                    targets: vec![method.id],
+                    active_modes: reachable_modes(method.preproc_modes.possible),
                     method,
                     source_extension: None,
                     composition: ExportComposition::Base,
                     replaces_effective: true,
                 }
             }));
-            for variable in tree.exported_variables().cloned() {
+            for variable in tree
+                .exported_variables()
+                .filter(|variable| !variable.preproc_contradiction)
+                .cloned()
+            {
                 push_variable(file, EffectiveVariableExport { variable, source_extension: None });
             }
             continue;
@@ -185,19 +219,22 @@ pub fn effective_module_exports_query(
         let parse = db.parse_ref(file);
         // A method the base does not declare may come from an extension this one builds on.
         let visible_ranks = db.visible_config_root_ranks(file);
-        let added_before = |target: &Name, kind: InterceptionKind, interceptor: &MethodSymbol| {
+        let added_targets = |target: &Name, kind: InterceptionKind, interceptor: &MethodSymbol| {
+            let interceptor_modes = reachable_modes(interceptor.preproc_modes.possible);
             added
-                .iter()
-                .rev()
-                .filter(|(earlier_rank, _)| {
+                .get(&NormName::intern(target.as_str()))
+                .into_iter()
+                .flatten()
+                .filter(|(earlier_rank, earlier)| {
                     visible_ranks.as_ref().is_none_or(|ranks| ranks.contains(earlier_rank))
-                })
-                .flat_map(|(_, methods)| methods.iter())
-                .find(|earlier| {
-                    earlier.name.eq_ignore_case(target)
+                        && modes_overlap(
+                            interceptor_modes,
+                            reachable_modes(earlier.preproc_modes.possible),
+                        )
                         && interception_effective(kind, interceptor, earlier)
                 })
-                .map(|earlier| earlier.id)
+                .map(|(_, earlier)| earlier.id)
+                .collect::<Vec<_>>()
         };
         let mut added_here = Vec::new();
 
@@ -205,23 +242,27 @@ pub fn effective_module_exports_query(
             let node = method.syntax_node(parse);
             if let Some(change) = node.as_ref().and_then(extract_change_and_validate) {
                 let target = Name::new(&change.target);
-                let target_id = effective_tree
+                let mut targets = effective_tree
                     .as_ref()
-                    .and_then(|symbols| {
-                        find_exported_target(symbols, &target, InterceptionKind::Around, method)
+                    .map(|symbols| {
+                        find_exported_targets(symbols, &target, InterceptionKind::Around, method)
                     })
-                    .or_else(|| added_before(&target, InterceptionKind::Around, method));
-                if let Some(target_id) = target_id {
+                    .unwrap_or_default();
+                targets.extend(added_targets(&target, InterceptionKind::Around, method));
+                if !targets.is_empty() {
+                    let covered = reachable_modes(method.preproc_modes.definite);
                     replace_effective(
                         &mut result.methods,
                         EffectiveMethodExport {
                             name: target,
+                            active_modes: reachable_modes(method.preproc_modes.possible),
                             method: method.clone(),
                             source_extension: source_extension.clone(),
                             composition: ExportComposition::ChangeAndValidate,
                             replaces_effective: true,
-                            target_id,
+                            targets,
                         },
+                        covered,
                     );
                 }
                 continue;
@@ -229,28 +270,31 @@ pub fn effective_module_exports_query(
 
             if let Some(interception) = node.as_ref().and_then(interceptor_target) {
                 let target = Name::new(&interception.target);
-                let target_id = base_tree
+                let mut targets = base_tree
                     .as_ref()
-                    .and_then(|symbols| {
-                        find_exported_target(symbols, &target, interception.kind, method)
+                    .map(|symbols| {
+                        find_exported_targets(symbols, &target, interception.kind, method)
                     })
-                    .or_else(|| added_before(&target, interception.kind, method));
-                if let Some(target_id) = target_id {
+                    .unwrap_or_default();
+                targets.extend(added_targets(&target, interception.kind, method));
+                if !targets.is_empty() {
                     let (composition, replaces_effective) = match interception.kind {
                         InterceptionKind::Around => (ExportComposition::Instead, true),
                         InterceptionKind::Before => (ExportComposition::Before, false),
                         InterceptionKind::After => (ExportComposition::After, false),
                     };
+                    let covered = reachable_modes(method.preproc_modes.definite);
                     let candidate = EffectiveMethodExport {
                         name: target,
+                        active_modes: reachable_modes(method.preproc_modes.possible),
                         method: method.clone(),
                         source_extension: source_extension.clone(),
                         composition,
                         replaces_effective,
-                        target_id,
+                        targets,
                     };
                     if replaces_effective {
-                        replace_effective(&mut result.methods, candidate);
+                        replace_effective(&mut result.methods, candidate, covered);
                     } else {
                         result.methods.push(candidate);
                     }
@@ -261,7 +305,8 @@ pub fn effective_module_exports_query(
             if method.is_export {
                 result.methods.push(EffectiveMethodExport {
                     name: method.name.clone(),
-                    target_id: method.id,
+                    targets: vec![method.id],
+                    active_modes: reachable_modes(method.preproc_modes.possible),
                     method: method.clone(),
                     source_extension: source_extension.clone(),
                     composition: ExportComposition::Added,
@@ -270,10 +315,12 @@ pub fn effective_module_exports_query(
                 added_here.push(method.clone());
             }
         }
-        if !added_here.is_empty() {
-            added.push((rank, added_here));
+        for method in added_here {
+            added.entry(NormName::intern(method.name.as_str())).or_default().push((rank, method));
         }
-        for variable in tree.exported_variables().cloned() {
+        for variable in
+            tree.exported_variables().filter(|variable| !variable.preproc_contradiction).cloned()
+        {
             push_variable(
                 file,
                 EffectiveVariableExport { variable, source_extension: source_extension.clone() },
