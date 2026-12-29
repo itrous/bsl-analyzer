@@ -113,17 +113,15 @@ fn replace_effective(
         if !existing.replaces_effective {
             return true;
         }
-        let mut matched_any = false;
         existing.targets.retain_mut(|(id, modes)| {
             if let Some((_, cand_modes)) = candidate.targets.iter().find(|(cid, _)| cid == id) {
-                matched_any = true;
                 *modes = modes.without(covered_modes.intersection(*cand_modes));
                 !modes.is_empty()
             } else {
                 true
             }
         });
-        !matched_any || !existing.targets.is_empty()
+        !existing.targets.is_empty()
     });
     methods.push(candidate);
 }
