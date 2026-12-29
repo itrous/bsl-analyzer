@@ -1,5 +1,5 @@
 //! Composite PostgreSQL Graph Baseline + Local Overlay backend and SQLite→PG
-//! bulk publisher for `mcp-server` (card #252).
+//! bulk publisher for `mcp-server`.
 //!
 //! Model:
 //!   `resolved graph view = PG graph baseline (selected snapshot) + local overlay (changed_files ∪ affected_callers)`

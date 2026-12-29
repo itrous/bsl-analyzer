@@ -1,7 +1,7 @@
 use bsl_metadata::{Form, FormElement, MdoType};
 use bsl_platform::{PlatformData, PlatformMethod};
 use bsl_types::builders::Builders;
-use bsl_types::display::{display_name as kernel_display, Locale as KernelLocale, PlainDisplayCtx};
+use bsl_types::display::{display_name as kernel_display, PlainDisplayCtx};
 use bsl_types::facet::FormDataFacet;
 use bsl_types::intern::TypeKernelDb;
 use bsl_types::kind::{Projection, TypeId, TypeKind};
@@ -420,10 +420,6 @@ pub fn kernel_union_member_labels(
 }
 
 fn plain_display(locale: base_db::Locale, precision: bool) -> PlainDisplayCtx {
-    let locale = match locale {
-        base_db::Locale::Ru => KernelLocale::Ru,
-        base_db::Locale::En => KernelLocale::En,
-    };
     PlainDisplayCtx { locale, precision_visible: precision }
 }
 

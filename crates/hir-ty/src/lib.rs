@@ -72,7 +72,7 @@ pub use form_items::{
 pub use form_self::managed_form_platform_type_names;
 pub use hir_def::ty::{
     form_control_platform_type_chain, form_control_platform_type_name, form_element_kind_label,
-    form_element_kind_sort_band, FormDataKind, FormElementKind, FunctionSignature, MetadataKind,
+    form_element_kind_sort_band, FormElementKind, FunctionSignature, MetadataKind,
 };
 pub use hir_def::type_ref::{BuiltinTypeRef, TypeRef};
 pub use hir_def::ConfigsDatabase;

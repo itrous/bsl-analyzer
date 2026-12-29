@@ -212,36 +212,14 @@ impl DiagnosticsConfig {
     }
 
     pub fn all_enabled() -> Self {
-        let mut enabled = Vec::new();
-        for code in [
-            DiagnosticCode::BadWords,
-            DiagnosticCode::CodeAfterAsyncCall,
-            DiagnosticCode::DenyIncompleteValues,
-            DiagnosticCode::EmptyMethod,
-            DiagnosticCode::FileSystemAccess,
-            DiagnosticCode::FunctionNameStartsWithGet,
-            DiagnosticCode::FunctionOutParameter,
-            DiagnosticCode::IncorrectUseOfBspStrTemplate,
-            DiagnosticCode::InternetAccess,
-            DiagnosticCode::MissingTempStorageDeletion,
-            DiagnosticCode::NumberOfKeysInStructureConstructor,
-            DiagnosticCode::QueryComplexSubqueryInVirtualTableParameters,
-            DiagnosticCode::QueryTempTableWithoutIndex,
-            DiagnosticCode::TernaryOperatorUsage,
-            DiagnosticCode::TooManyReturns,
-            DiagnosticCode::TypeMismatchByDocComment,
-            DiagnosticCode::TypeNameComparedAsText,
-            DiagnosticCode::UnresolvedName,
-            DiagnosticCode::UseSystemInformation,
-            DiagnosticCode::UsingIsInRole,
-            DiagnosticCode::UsingLikeInQuery,
-        ] {
-            if let Some(meta) = handlers::get_metadata(code) {
-                if !meta.activated_by_default {
-                    enabled.push(code);
-                }
-            }
-        }
+        use strum::IntoEnumIterator;
+        let mut enabled: Vec<_> = DiagnosticCode::iter()
+            .filter(|&code| {
+                code != DiagnosticCode::Typo
+                    && handlers::get_metadata(code).is_some_and(|meta| !meta.activated_by_default)
+            })
+            .collect();
+        enabled.sort_by_key(|code| code.as_str());
 
         Self {
             disabled: Vec::new(),

@@ -56,12 +56,7 @@ fn metadata_reference_collection_label(
     }
 }
 
-#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
-#[non_exhaustive]
-pub enum Locale {
-    Ru,
-    En,
-}
+pub use stdx::Locale;
 
 pub trait DisplayCtx {
     fn locale(&self) -> Locale;

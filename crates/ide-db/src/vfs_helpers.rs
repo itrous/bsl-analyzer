@@ -14,6 +14,43 @@ pub(crate) fn find_configuration_root(db: &dyn RootDatabase, file_path: &Path) -
     db_impl.find_configuration_root(file_path)
 }
 
+pub(crate) fn indexed_metadata_reference_file_id(
+    rdb: &RootDatabaseImpl,
+    config_root: &str,
+    kind: bsl_types::kind::MetadataReferenceKind,
+    name: &str,
+) -> Option<FileId> {
+    use bsl_types::kind::MetadataReferenceKind;
+    let listing = rdb.metadata_listing(config_root)?;
+    match kind {
+        MetadataReferenceKind::Role => {
+            crate::metadata::resolve_role(rdb, listing, name.to_string()).and_then(|_| {
+                crate::metadata::role_index(rdb, listing).lookup(name).map(|ids| ids.main)
+            })
+        }
+        MetadataReferenceKind::EventSubscription => {
+            crate::metadata::resolve_event_subscription(rdb, listing, name.to_string())
+                .and_then(|_| crate::metadata::event_subscription_index(rdb, listing).lookup(name))
+        }
+        MetadataReferenceKind::ScheduledJob => {
+            crate::metadata::resolve_scheduled_job(rdb, listing, name.to_string())
+                .and_then(|_| crate::metadata::scheduled_job_index(rdb, listing).lookup(name))
+        }
+        MetadataReferenceKind::HttpService => {
+            crate::metadata::resolve_http_service(rdb, listing, name.to_string())
+                .and_then(|_| crate::metadata::http_service_index(rdb, listing).lookup(name))
+        }
+        MetadataReferenceKind::WebService => {
+            crate::metadata::resolve_web_service(rdb, listing, name.to_string())
+                .and_then(|_| crate::metadata::web_service_index(rdb, listing).lookup(name))
+        }
+        MetadataReferenceKind::Subsystem => {
+            crate::metadata::resolve_subsystem(rdb, listing, name.to_string())
+                .and_then(|_| crate::metadata::subsystem_index(rdb, listing).lookup(name))
+        }
+    }
+}
+
 /// Whether `dir` holds a configuration's markers: a `CommonModules/` directory or a
 /// root descriptor (`Configuration.xml` or `Configuration/Configuration.mdo`).
 pub(crate) fn is_configuration_root(dir: &Path) -> bool {

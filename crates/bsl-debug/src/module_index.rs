@@ -748,24 +748,24 @@ mod gated_reader_tests {
         .unwrap();
 
         let path = object.clone();
-        let plain = stdx::read_gate::assert_reads_unpaused(dir.path(), move || {
+        let plain = test_utils::read_gate::assert_reads_unpaused(dir.path(), move || {
             read_object_uuid(&path).ok().flatten()
         });
         assert_eq!(plain.as_deref(), Some("11111111-1111-1111-1111-111111111111"));
-        let held = stdx::read_gate::assert_waits_for_pause(dir.path(), move || {
+        let held = test_utils::read_gate::assert_waits_for_pause(dir.path(), move || {
             read_object_uuid(&object).ok().flatten()
         });
         assert_eq!(held, plain);
 
         let path = commands.clone();
-        let plain = stdx::read_gate::assert_reads_unpaused(dir.path(), move || {
+        let plain = test_utils::read_gate::assert_reads_unpaused(dir.path(), move || {
             read_command_uuids(&path).unwrap_or_default()
         });
         assert_eq!(
             plain.get("Go").map(String::as_str),
             Some("22222222-2222-2222-2222-222222222222")
         );
-        let held = stdx::read_gate::assert_waits_for_pause(dir.path(), move || {
+        let held = test_utils::read_gate::assert_waits_for_pause(dir.path(), move || {
             read_command_uuids(&commands).unwrap_or_default()
         });
         assert_eq!(held, plain);

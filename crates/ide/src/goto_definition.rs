@@ -79,47 +79,11 @@ fn resolve_metadata_reference_xml_file<DB: RootDatabase>(
     // Prefer the bootstrapped metadata substrate index so navigation matches the exact
     // FileId resolved by `resolve_*_for_file`, verifying that the declaration actually
     // parses in that root before returning its FileId.
-    if let Some(rdb) = db.as_any().downcast_ref::<ide_db::RootDatabaseImpl>() {
-        for config_root in &visible_roots {
-            let Some(listing) = rdb.metadata_listing(&config_root.to_string_lossy()) else {
-                continue;
-            };
-            let indexed = match kind {
-                MetadataReferenceKind::Role => {
-                    ide_db::metadata::resolve_role(rdb, listing, name.to_string()).and_then(|_| {
-                        ide_db::metadata::role_index(rdb, listing).lookup(name).map(|ids| ids.main)
-                    })
-                }
-                MetadataReferenceKind::EventSubscription => {
-                    ide_db::metadata::resolve_event_subscription(rdb, listing, name.to_string())
-                        .and_then(|_| {
-                            ide_db::metadata::event_subscription_index(rdb, listing).lookup(name)
-                        })
-                }
-                MetadataReferenceKind::ScheduledJob => {
-                    ide_db::metadata::resolve_scheduled_job(rdb, listing, name.to_string())
-                        .and_then(|_| {
-                            ide_db::metadata::scheduled_job_index(rdb, listing).lookup(name)
-                        })
-                }
-                MetadataReferenceKind::HttpService => {
-                    ide_db::metadata::resolve_http_service(rdb, listing, name.to_string()).and_then(
-                        |_| ide_db::metadata::http_service_index(rdb, listing).lookup(name),
-                    )
-                }
-                MetadataReferenceKind::WebService => {
-                    ide_db::metadata::resolve_web_service(rdb, listing, name.to_string()).and_then(
-                        |_| ide_db::metadata::web_service_index(rdb, listing).lookup(name),
-                    )
-                }
-                MetadataReferenceKind::Subsystem => {
-                    ide_db::metadata::resolve_subsystem(rdb, listing, name.to_string())
-                        .and_then(|_| ide_db::metadata::subsystem_index(rdb, listing).lookup(name))
-                }
-            };
-            if let Some(file_id) = indexed {
-                return Some(file_id);
-            }
+    for config_root in &visible_roots {
+        if let Some(file_id) =
+            db.indexed_metadata_reference_file_id(&config_root.to_string_lossy(), kind, name)
+        {
+            return Some(file_id);
         }
     }
 

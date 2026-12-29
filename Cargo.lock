@@ -232,6 +232,7 @@ dependencies = [
  "stdx",
  "syntax",
  "tempfile",
+ "test-utils",
  "tracing",
  "vfs",
 ]
@@ -470,6 +471,7 @@ dependencies = [
  "serde_json",
  "stdx",
  "tempfile",
+ "test-utils",
  "thiserror 1.0.69",
  "tokio",
  "tracing",
@@ -513,6 +515,7 @@ dependencies = [
  "sha2 0.10.9",
  "stdx",
  "tempfile",
+ "test-utils",
  "thiserror 2.0.18",
  "tracing",
  "uuid",
@@ -2102,7 +2105,6 @@ dependencies = [
  "ordered-float",
  "parser",
  "parser-error",
- "project-model",
  "rayon",
  "rustc-hash 2.1.2",
  "salsa",
@@ -4075,6 +4077,7 @@ dependencies = [
  "serde_json",
  "stdx",
  "tempfile",
+ "test-utils",
  "toml",
  "tracing",
  "url",
@@ -4791,7 +4794,6 @@ checksum = "d68f2ec51b097e4c1a75b681a8bec621909b5e91f15bb7b840c4f2f7b01148b2"
 name = "sdbl-hir"
 version = "0.4.11"
 dependencies = [
- "base-db",
  "bsl-metadata",
  "expect-test",
  "lexer",
@@ -5373,6 +5375,8 @@ name = "test-utils"
 version = "0.4.11"
 dependencies = [
  "expect-test",
+ "libc",
+ "stdx",
  "tracing",
  "tracing-subscriber",
 ]
@@ -6043,6 +6047,7 @@ dependencies = [
  "serde_json",
  "stdx",
  "tempfile",
+ "test-utils",
  "tracing",
 ]
 
@@ -6075,6 +6080,7 @@ dependencies = [
  "rustc-hash 2.1.2",
  "stdx",
  "tempfile",
+ "test-utils",
  "tracing",
  "vfs",
  "walkdir",

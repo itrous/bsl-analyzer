@@ -555,6 +555,24 @@ pub fn split_module_path_with_edt_ext<'a>(
     designer_split
 }
 
+/// `Ext/Template.Queries.bsl` and `Ext/Form.Queries.bsl` are query extracts that indexing
+/// tools write next to the metadata; the real query lives in the XML, nothing compiles
+/// these files, and parsing them as BSL only yields `ParseError` noise.
+pub fn is_derived_queries_extract(path: &std::path::Path) -> bool {
+    let Some(stem) = path.file_stem().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    stem.rsplit_once('.').is_some_and(|(_, tail)| tail.eq_ignore_ascii_case("Queries"))
+}
+
+/// Whether `path` is a compilable BSL source module (excludes EDT `BaseForm` files and
+/// derived `*.Queries.bsl` extracts).
+pub fn is_bsl_source_path(path: &std::path::Path) -> bool {
+    !is_edt_base_form_path(path)
+        && bsl_conventions::has_extension(path, bsl_conventions::BSL_EXTENSION)
+        && !is_derived_queries_extract(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

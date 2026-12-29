@@ -2136,11 +2136,11 @@ mod gated_source_tests {
         let name = module.to_string_lossy().into_owned();
 
         let file = name.clone();
-        let plain = stdx::read_gate::assert_reads_unpaused(dir.path(), move || {
+        let plain = test_utils::read_gate::assert_reads_unpaused(dir.path(), move || {
             read_source_context(&file, 2, 1).unwrap().len()
         });
         assert_eq!(plain, 3);
-        let held = stdx::read_gate::assert_waits_for_pause(dir.path(), move || {
+        let held = test_utils::read_gate::assert_waits_for_pause(dir.path(), move || {
             read_source_context(&name, 2, 1).unwrap().len()
         });
         assert_eq!(held, plain);

@@ -4112,7 +4112,7 @@ mod tests {
         assert!(matches!(outcome, ApplyResidentOutcome::Applied { .. }), "{outcome:?}");
         let id = resident.by_path[&key];
         let analysis = resident.analysis();
-        let held = stdx::read_gate::assert_waits_for_pause(&root, move || {
+        let held = test_utils::read_gate::assert_waits_for_pause(&root, move || {
             analysis.file_text(id).to_string()
         });
         assert!(held.contains("Процедура Н"), "{held}");

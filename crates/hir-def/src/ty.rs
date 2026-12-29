@@ -2,23 +2,6 @@ pub mod doc_types;
 
 pub use bsl_metadata::FormElementKind;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum FormDataKind {
-    Structure,
-    Collection,
-    StructureWithCollection,
-}
-
-impl FormDataKind {
-    pub fn platform_type_name(self) -> &'static str {
-        match self {
-            Self::Structure => "ДанныеФормыСтруктура",
-            Self::Collection => "ДанныеФормыКоллекция",
-            Self::StructureWithCollection => "ДанныеФормыСтруктураСКоллекцией",
-        }
-    }
-}
-
 pub fn form_control_platform_type_chain(kind: FormElementKind) -> &'static [&'static str] {
     match kind {
         FormElementKind::Table => &["ТаблицаФормы"],
