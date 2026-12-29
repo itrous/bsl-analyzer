@@ -860,3 +860,64 @@ fn completion_correct_layout_hits_keep_their_filter_text() {
         Some("Если If")
     );
 }
+
+#[test]
+fn completion_in_module_body_offers_a_variable_assigned_above() {
+    let in_body = complete("//- /test.bsl\nИтогПоСтрокам = 0;\nИто$0\n");
+    let in_method = complete(
+        "//- /test.bsl\nПроцедура Тест()\n    ИтогПоСтрокам = 0;\n    Ито$0\nКонецПроцедуры\n",
+    );
+    let item = item_with_label(&in_body, "ИтогПоСтрокам");
+    assert_eq!(item.kind, CompletionItemKind::Variable);
+    assert_eq!(item.sort_text, item_with_label(&in_method, "ИтогПоСтрокам").sort_text);
+}
+
+#[test]
+fn completion_in_module_body_offers_a_declared_variable_once() {
+    let items = complete("//- /test.bsl\nПерем ИтогПоСтрокам;\nИтогПоСтрокам = 0;\nИто$0\n");
+    assert_eq!(items_matching(&items, "ИтогПоСтрокам").len(), 1);
+    assert_eq!(item_with_label(&items, "ИтогПоСтрокам").kind, CompletionItemKind::Variable);
+}
+
+#[test]
+fn completion_in_module_body_offers_a_twice_assigned_variable_once() {
+    let items = complete("//- /test.bsl\nИтогПоСтрокам = 0;\nитогпострокам = 1;\nИто$0\n");
+    assert_eq!(items_matching(&items, "ИтогПоСтрокам").len(), 1);
+    assert!(!has_label(&items, "итогпострокам"));
+}
+
+#[test]
+fn completion_in_module_body_skips_a_variable_assigned_only_below() {
+    let items = complete("//- /test.bsl\nА = 1;\nИто$0;\nИтогПоСтрокам = 0;\n");
+    assert!(!has_label(&items, "ИтогПоСтрокам"));
+}
+
+#[test]
+fn completion_in_module_body_keeps_method_locals_out() {
+    let items = complete(
+        r#"//- /test.bsl
+Процедура Тест()
+    ИтогВМетоде = 0;
+КонецПроцедуры
+
+ИтогПоСтрокам = 0;
+Ито$0
+"#,
+    );
+    assert!(has_label(&items, "ИтогПоСтрокам"));
+    assert!(!has_label(&items, "ИтогВМетоде"));
+}
+
+#[test]
+fn completion_in_method_keeps_module_body_variables_out() {
+    let items = complete(
+        r#"//- /test.bsl
+Процедура Тест()
+    Ито$0
+КонецПроцедуры
+
+ИтогПоСтрокам = 0;
+"#,
+    );
+    assert!(!has_label(&items, "ИтогПоСтрокам"));
+}
