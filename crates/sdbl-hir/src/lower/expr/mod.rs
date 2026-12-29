@@ -674,6 +674,16 @@ impl LoweringContext<'_> {
             if let Ok(mdo_type) = name_parts[0].1.parse::<bsl_metadata::MdoType>() {
                 let (object_range, object_name) = &name_parts[1];
                 self.record_expression_metadata_object_ref(mdo_type, object_name, *object_range);
+                if !self.graph_only {
+                    for ((range, text), category) in name_parts.iter().zip([
+                        crate::source_map::TokenCategory::MdoType,
+                        crate::source_map::TokenCategory::TableName,
+                    ]) {
+                        let kind = syntax::SyntaxKind::IDENT;
+                        let token = crate::source_map::TokenInfo::new(*range, kind, text);
+                        self.source_map.add_token(token, category);
+                    }
+                }
                 return SdblType::reference(mdo_type, object_name);
             }
         }
