@@ -2,6 +2,7 @@
 
 use crate::BodyContext;
 use hir::catch_class::statement_calls;
+use hir::platform_facts::is_platform_global;
 use hir::{
     Body, CandidateId, DefWithBodyId, Expr, ExprId, IdConversion, InferOwnerResult, MethodId, Name,
     Stmt, StmtId,
@@ -69,7 +70,7 @@ fn body_writes_log(
     method: MethodId,
     followed: &mut FxHashMap<MethodId, bool>,
 ) -> bool {
-    ctx.check_cancellation();
+    ctx.provider().check_cancellation();
     let bodies = ctx.provider().module_bodies(method.module);
     let Some(body) = bodies.body(method.local_id) else { return false };
     let calls = statement_calls(body, body.body_stmts_typed(), false);
@@ -149,10 +150,7 @@ fn callee_name(body: &Body, call: ExprId) -> Option<(Option<&Name>, &Name)> {
 /// is not one: the value is no module whose text could be read.
 fn unknown_name(ctx: &BodyContext, body: &Body, call: ExprId) -> Option<String> {
     match callee_name(body, call)? {
-        (None, method) => {
-            let platform = bsl_platform::PlatformGlobalCatalog::instance();
-            platform.lookup(method.as_str()).is_none().then(|| method.to_string())
-        }
+        (None, method) => (!is_platform_global(method.as_str())).then(|| method.to_string()),
         (Some(module), method) => ctx
             .resolve_common_module(module.as_str())
             .is_some()
