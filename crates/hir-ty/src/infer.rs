@@ -1480,6 +1480,9 @@ pub struct InferenceContext<'db> {
     body_written_names: std::cell::OnceCell<FxHashSet<NormName>>,
     /// Lazily built index of `Для` / `Для Каждого` loop statements per loop variable name.
     body_loop_vars: std::cell::OnceCell<FxHashMap<NormName, Vec<StmtIdx>>>,
+    /// Lazily built batch statement-read index for the body's executable reaching definitions,
+    /// avoiding repeated block prefix replays when expanding in-place index writes.
+    executable_stmt_reads: std::cell::OnceCell<dataflow::reaching_defs::StatementReadIndex>,
     /// Whether the body contains any `Попытка` statement (and therefore may have
     /// possible-failure exception edges not crossed by plain reaching definitions).
     body_has_try: bool,
@@ -3133,6 +3136,7 @@ impl<'db> InferenceContext<'db> {
             expr_enclosing_stmt: std::cell::OnceCell::new(),
             body_written_names: std::cell::OnceCell::new(),
             body_loop_vars: std::cell::OnceCell::new(),
+            executable_stmt_reads: std::cell::OnceCell::new(),
             body_has_try,
             live_cfg_vertices: None,
             reaching_cfg_vertices: FxHashMap::default(),
@@ -6835,30 +6839,44 @@ impl<'db> InferenceContext<'db> {
         if let Some(checked) = self.checked_receivers.get(&expr) {
             return Some(vec![*checked]);
         }
-        let through_receiver = |receiver: &hir_def::hir::ExprIdx, walk: &mut PathWalk| {
-            let receiver = ExprId::from_idx(*receiver);
-            let walked = self.expr_types.get(&receiver).copied()?;
-            let prev_follow = walk.follow_in_place_writes;
-            walk.follow_in_place_writes = false;
-            let receiver_types = self.types_on_every_path(receiver, walk);
-            walk.follow_in_place_writes = prev_follow;
-            let receiver_types = receiver_types?;
-            if receiver_types.is_empty() || receiver_types.iter().any(|ty| *ty != walked) {
-                return None;
-            }
-            Some(vec![self.expr_types.get(&expr).copied()?])
+        let has_fixed_schema = |ty: TypeId| {
+            matches!(
+                self.db.lookup_type(ty),
+                TypeKind::MetadataRef(_)
+                    | TypeKind::ThisObject(_)
+                    | TypeKind::ObjectManager(_)
+                    | TypeKind::ThisManager(_)
+                    | TypeKind::CommonModule(_)
+            )
         };
+        let through_receiver =
+            |receiver: &hir_def::hir::ExprIdx, walk: &mut PathWalk, allow_fixed_schema: bool| {
+                let receiver = ExprId::from_idx(*receiver);
+                let walked = self.expr_types.get(&receiver).copied()?;
+                let prev_follow = walk.follow_in_place_writes;
+                if !(allow_fixed_schema && has_fixed_schema(walked)) {
+                    walk.follow_in_place_writes = false;
+                }
+                let receiver_types = self.types_on_every_path(receiver, walk);
+                walk.follow_in_place_writes = prev_follow;
+                let receiver_types = receiver_types?;
+                if receiver_types.is_empty() || receiver_types.iter().any(|ty| *ty != walked) {
+                    return None;
+                }
+                Some(vec![self.expr_types.get(&expr).copied()?])
+            };
         match self.body.expr(expr) {
             Expr::Field { .. } if self.form_control_fixed_by_the_form(expr) => {
                 Some(vec![self.expr_types.get(&expr).copied()?])
             }
-            Expr::Field { base, .. } | Expr::Index { base, .. } => through_receiver(base, walk),
+            Expr::Field { base, .. } => through_receiver(base, walk, true),
+            Expr::Index { base, .. } => through_receiver(base, walk, false),
             Expr::MethodCall { receiver, .. } if walk.inferred_leaves => {
-                through_receiver(receiver, walk)
+                through_receiver(receiver, walk, true)
             }
             Expr::Call { callee, .. } if walk.inferred_leaves => {
                 match self.body.expr_idx(*callee) {
-                    Expr::Field { base, .. } => through_receiver(base, walk),
+                    Expr::Field { base, .. } => through_receiver(base, walk, true),
                     _ => Some(vec![self.expr_types.get(&expr).copied()?]),
                 }
             }
@@ -7029,10 +7047,11 @@ impl<'db> InferenceContext<'db> {
 
     /// Expands in-place index writes (`Об[k] = v`) on `var_name` back to the reaching
     /// definitions that actually bound `var_name`, visiting each index-write statement at most
-    /// once so mutually reaching writes in loops stay O(N) and consume no recursion depth.
+    /// once via [`dataflow::reaching_defs::StatementReadIndex::before`] so mutually reaching
+    /// writes in loops and long blocks stay linear without replaying block prefixes.
     fn expand_in_place_index_writes(
         &self,
-        defs: &dataflow::reaching_defs::ReachingDefsResult,
+        defs: &Arc<dataflow::reaching_defs::ReachingDefsResult>,
         var_name: &str,
         initial: Vec<ReachingDef>,
         walk: &PathWalk,
@@ -7049,7 +7068,10 @@ impl<'db> InferenceContext<'db> {
                         && assignment_target_base(&self.body, target_id).is_some()
                     {
                         if visited_index_stmts.insert(stmt) {
-                            let mut prev_raw = defs.defs_for_var_at_stmt(var_name, stmt)?;
+                            let read_index = self.executable_stmt_reads.get_or_init(|| {
+                                dataflow::reaching_defs::StatementReadIndex::new(Arc::clone(defs))
+                            });
+                            let mut prev_raw = read_index.before(var_name, stmt)?;
                             if !walk.require_known_on_every_path {
                                 prev_raw.retain(|d| {
                                     !matches!(d.def_site, dataflow::reaching_defs::DefSite::Unknown)

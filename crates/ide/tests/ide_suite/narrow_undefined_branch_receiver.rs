@@ -971,4 +971,18 @@ fn index_assignment_does_not_suppress_missing_method() {
         unresolved_names(&linear_chain),
         vec!["НетТакогоМетода у СправочникОбъект.Справочник1".to_string()],
     );
+
+    assert_eq!(
+        unresolved_names(
+            r#"
+//- /test.bsl
+Процедура Тест() Экспорт
+    Об = Документы.Документ1.СоздатьДокумент();
+    Об["Реквизит1"] = "Тест";
+    Об.Ссылка.Записать();
+КонецПроцедуры
+"#,
+        ),
+        vec!["Записать у ДокументСсылка.Документ1".to_string()],
+    );
 }
