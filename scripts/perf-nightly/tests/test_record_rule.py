@@ -25,7 +25,7 @@ EVIDENCE_FIELDS = ("kind", "summary", "role", "series", "runs", "confirmation")
 PROFILE_KEYS = {"cpu_model", "nproc", "mem_total", "kernel", "rustc", "source_commit", "config_sha256",
                 "harness_schema", "gate_schema"}
 PROTOCOL_KEYS = {"corpus", "scenario", "runs", "symbols", "module", "extra_resolve", "extra_top",
-                 "sweep_max_files", "pauses_s", "call_timeout_s", "temp", "build"}
+                 "fast_path_calls", "sweep_max_files", "pauses_s", "call_timeout_s", "temp", "build"}
 
 
 def candidate_slower(factor):
@@ -623,7 +623,8 @@ class Aggregates(RecordCase):
         self.assertEqual([r["metric"] for r in summary["rows"]],
                          ["graph_ready_s", "graph_ready_cpu_s", "graph_resolve_s", "diagnostics_workspace_s"])
         self.assertEqual([r["metric"] for r in summary["ceilings"]],
-                         ["hwm_kb", "references_1_s", "references_2_same_s", "references_3_other_s"])
+                         ["hwm_kb", "references_1_s", "references_2_same_s", "references_3_other_s",
+                          "metadata_tree_s", "metadata_subsystem_s", "graph_neighbors_s"])
         self.assertEqual(summary["ceilings"][0]["limit"], verdict.GATE_HWM_LIMIT_KB)
         self.assertEqual(summary["answers"]["outcome"], "ok")
 

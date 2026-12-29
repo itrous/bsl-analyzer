@@ -31,7 +31,9 @@ pub fn from_hir(range: LocalRange, ctx: &AnalysisContext) -> Option<Diagnostic<L
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_utils::check_diagnostics_snapshot_for;
+    use crate::test_utils::{
+        check_config_files, check_diagnostics_for, check_diagnostics_snapshot_for,
+    };
     use expect_test::expect;
     #[test]
     fn test_comprehensive() {
@@ -244,5 +246,260 @@ EndProcedure
               message: Использование НайтиПоНаименованию, НайтиПоКоду и НайтиПоНомеру
               severity: Warning"#]],
         );
+    }
+
+    /// The text of each finding, in file order.
+    fn found(code: &str) -> Vec<&str> {
+        texts(code, check_diagnostics_for(code, DiagnosticCode::UsingFindElementByString))
+    }
+
+    fn texts(code: &str, mut diagnostics: Vec<Diagnostic>) -> Vec<&str> {
+        diagnostics.retain(|d| d.code == DiagnosticCode::UsingFindElementByString);
+        diagnostics.sort_by_key(|d| d.range.start());
+        diagnostics.iter().map(|d| &code[d.range]).collect()
+    }
+
+    #[test]
+    fn a_receiver_that_is_not_a_manager_is_silent() {
+        for code in [
+            "Перем Справочники;\nПроцедура Тест()\n    Справочники.Справочник1.НайтиПоКоду(\"1\");\nКонецПроцедуры\n",
+            "Процедура Тест(Справочники)\n    Справочники.Справочник1.НайтиПоКоду(\"1\");\nКонецПроцедуры\n",
+            "Процедура Тест()\n    М = Новый Массив;\n    М.НайтиПоКоду(\"1\");\nКонецПроцедуры\n",
+            "Процедура Тест()\n    Стр = Новый Структура;\n    Стр.НайтиПоНомеру(\"1\");\nКонецПроцедуры\n",
+            "Процедура Тест()\n    ОбщегоНазначения.НайтиПоКоду(\"1\");\nКонецПроцедуры\n",
+            "Процедура Тест(Параметр)\n    Параметр.НайтиПоНаименованию(\"1\");\nКонецПроцедуры\n",
+        ] {
+            assert_eq!(found(code), Vec::<&str>::new(), "{code}");
+        }
+    }
+
+    #[test]
+    fn an_object_taken_from_a_collection_is_a_manager() {
+        let code = r#"Процедура Тест(Имя)
+    Справочники[Имя].НайтиПоКоду("1");
+    Коллекция = Справочники;
+    Коллекция.Валюты.НайтиПоКоду ( "2" );
+КонецПроцедуры
+"#;
+        assert_eq!(found(code), [r#"НайтиПоКоду("1")"#, r#"НайтиПоКоду ( "2" )"#]);
+    }
+
+    #[test]
+    fn the_configuration_decides_what_a_variable_holds() {
+        const MODULE: &str = "Catalogs/Валюты/Ext/ManagerModule.bsl";
+        let code = r#"Процедура Тест(Условие)
+    М = Справочники.Валюты;
+    М.НайтиПоКоду("1");
+    Если Условие Тогда
+        Н = Документы.Счет;
+    Иначе
+        Н = Справочники.Валюты;
+    КонецЕсли;
+    Н.НайтиПоКоду("2");
+    ЭтотОбъект.НайтиПоКоду("3");
+    Справочники.НетТакого.НайтиПоКоду("4");
+    Ссылка = Справочники.Валюты.ПустаяСсылка();
+    Ссылка.НайтиПоКоду("5");
+КонецПроцедуры
+"#;
+        let object = |kind: &str, name: &str, number: u32| {
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+    <{kind} uuid="00000000-0000-0000-0000-00000000000{number}">
+        <Properties><Name>{name}</Name></Properties>
+        <ChildObjects/>
+    </{kind}>
+</MetaDataObject>"#
+            )
+        };
+        let configuration = object("Configuration", "Тест", 1).replace(
+            "<ChildObjects/>",
+            "<ChildObjects><Catalog>Валюты</Catalog><Document>Счет</Document></ChildObjects>",
+        );
+        let (catalog, document) = (object("Catalog", "Валюты", 2), object("Document", "Счет", 3));
+        let files = [
+            ("Configuration.xml", configuration.as_str()),
+            ("Catalogs/Валюты.xml", catalog.as_str()),
+            ("Documents/Счет.xml", document.as_str()),
+            (MODULE, code),
+        ];
+        assert_eq!(
+            texts(code, check_config_files(&files, MODULE)),
+            ["1", "2", "3", "4"].map(|value| format!("НайтиПоКоду(\"{value}\")"))
+        );
+    }
+
+    #[test]
+    fn non_search_collections_and_palette_colors_are_silent() {
+        for code in [
+            "Процедура Тест()\n    ЦветаПалитры.Синий.НайтиПоКоду(\"1\");\nКонецПроцедуры\n",
+            "Процедура Тест(Имя)\n    ЦветаПалитры[Имя].НайтиПоКоду(\"1\");\nКонецПроцедуры\n",
+            "Процедура Тест()\n    Обработки.Помощник.НайтиПоКоду(\"1\");\nКонецПроцедуры\n",
+            "Процедура Тест()\n    Константы.Основная.НайтиПоКоду(\"1\");\nКонецПроцедуры\n",
+            "Процедура Тест()\n    Документы.Счет.НайтиПоКоду(\"1\");\nКонецПроцедуры\n",
+        ] {
+            assert_eq!(found(code), Vec::<&str>::new(), "{code}");
+        }
+    }
+
+    #[test]
+    fn generic_manager_return_from_docs_is_checked_by_platform_methods() {
+        let catalog_manager = r#"// Возвращаемое значение:
+//   СправочникМенеджер - менеджер справочника
+Функция ПолучитьМенеджер()
+    Возврат Неопределено;
+КонецФункции
+
+Процедура Тест()
+    Менеджер = ПолучитьМенеджер();
+    Менеджер.НайтиПоКоду("840");
+КонецПроцедуры
+"#;
+        assert_eq!(found(catalog_manager), [r#"НайтиПоКоду("840")"#]);
+
+        let processor_manager = r#"// Возвращаемое значение:
+//   ОбработкаМенеджер - менеджер обработки
+Функция ПолучитьМенеджер()
+    Возврат Неопределено;
+КонецФункции
+
+Процедура Тест()
+    Менеджер = ПолучитьМенеджер();
+    Менеджер.НайтиПоКоду("840");
+КонецПроцедуры
+"#;
+        assert_eq!(found(processor_manager), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn parenthesised_callee_keeps_valid_method_range() {
+        let code =
+            "Процедура Тест()\n    Х = ( Справочники.Валюты.НайтиПоКоду)(\"1\");\nКонецПроцедуры\n";
+        assert_eq!(found(code), [r#"НайтиПоКоду)("1")"#]);
+    }
+
+    #[test]
+    fn union_receivers_are_checked() {
+        let union_collection = r#"Функция ВыбратьКоллекцию(Условие)
+    Если Условие Тогда
+        Возврат Справочники;
+    Иначе
+        Возврат Документы;
+    КонецЕсли;
+КонецФункции
+
+Процедура Тест(Условие, Имя)
+    К = ВыбратьКоллекцию(Условие);
+    К[Имя].НайтиПоКоду("1");
+    К.Валюты.НайтиПоКоду("2");
+КонецПроцедуры
+"#;
+        assert_eq!(found(union_collection), [r#"НайтиПоКоду("1")"#, r#"НайтиПоКоду("2")"#]);
+
+        const MODULE: &str = "CommonModules/Тестовый/Ext/Module.bsl";
+        let code = r#"Функция ВыбратьМенеджер(Условие)
+    Если Условие Тогда
+        Возврат Справочники.Валюты;
+    Иначе
+        Возврат Документы.Счет;
+    КонецЕсли;
+КонецФункции
+
+Процедура Тест(Условие)
+    Н = ВыбратьМенеджер(Условие);
+    Н.НайтиПоКоду("1");
+КонецПроцедуры
+"#;
+        let configuration = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+    <Configuration uuid="00000000-0000-0000-0000-000000000001">
+        <Properties><Name>Тест</Name></Properties>
+        <ChildObjects>
+            <Catalog>Валюты</Catalog>
+            <Document>Счет</Document>
+            <CommonModule>Тестовый</CommonModule>
+        </ChildObjects>
+    </Configuration>
+</MetaDataObject>"#;
+        let catalog = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+    <Catalog uuid="00000000-0000-0000-0000-000000000002">
+        <Properties><Name>Валюты</Name></Properties>
+        <ChildObjects/>
+    </Catalog>
+</MetaDataObject>"#;
+        let document = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+    <Document uuid="00000000-0000-0000-0000-000000000003">
+        <Properties><Name>Счет</Name></Properties>
+        <ChildObjects/>
+    </Document>
+</MetaDataObject>"#;
+        let common_module = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+    <CommonModule uuid="00000000-0000-0000-0000-000000000004">
+        <Properties>
+            <Name>Тестовый</Name>
+            <Server>true</Server>
+            <ClientManagedApplication>true</ClientManagedApplication>
+        </Properties>
+    </CommonModule>
+</MetaDataObject>"#;
+        let files = [
+            ("Configuration.xml", configuration),
+            ("Catalogs/Валюты.xml", catalog),
+            ("Documents/Счет.xml", document),
+            ("CommonModules/Тестовый.xml", common_module),
+            (MODULE, code),
+        ];
+        assert_eq!(texts(code, check_config_files(&files, MODULE)), [r#"НайтиПоКоду("1")"#]);
+    }
+
+    #[test]
+    fn user_method_in_manager_module_is_not_a_platform_search() {
+        const MODULE: &str = "Catalogs/Валюты/Ext/ManagerModule.bsl";
+        let code = r#"Функция НайтиПоКоду(Код) Экспорт
+    Возврат Неопределено;
+КонецФункции
+
+Функция ВыбратьКоллекцию(Флаг)
+    Если Флаг Тогда
+        Возврат Справочники;
+    Иначе
+        Возврат Документы;
+    КонецЕсли;
+КонецФункции
+
+Процедура Тест(Флаг)
+    Справочники.Валюты.НайтиПоКоду("1");
+    Справочники["Валюты"].НайтиПоКоду("2");
+    ЭтотОбъект.НайтиПоКоду("3");
+    К = ВыбратьКоллекцию(Флаг);
+    К.Валюты.НайтиПоКоду("4");
+    К["Валюты"].НайтиПоКоду("5");
+    К["Валюты"].НайтиПоНомеру("6");
+КонецПроцедуры
+"#;
+        let configuration = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+    <Configuration uuid="00000000-0000-0000-0000-000000000001">
+        <Properties><Name>Тест</Name></Properties>
+        <ChildObjects><Catalog>Валюты</Catalog></ChildObjects>
+    </Configuration>
+</MetaDataObject>"#;
+        let catalog = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+    <Catalog uuid="00000000-0000-0000-0000-000000000002">
+        <Properties><Name>Валюты</Name></Properties>
+        <ChildObjects/>
+    </Catalog>
+</MetaDataObject>"#;
+        let files = [
+            ("Configuration.xml", configuration),
+            ("Catalogs/Валюты.xml", catalog),
+            (MODULE, code),
+        ];
+        assert_eq!(texts(code, check_config_files(&files, MODULE)), Vec::<&str>::new());
     }
 }

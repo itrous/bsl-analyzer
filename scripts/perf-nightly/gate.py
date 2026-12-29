@@ -54,13 +54,17 @@ CORPUS = "erp"
 EXTRA_CORPORA = ("doc3", "crm")
 SCENARIO = "mcp-graph"
 TEMP = "cold"
-# The calls and the pauses of the release protocol, one to one, so that its
-# absolute limits keep the setting they were taken in.
+# The calls and pauses of the release protocol, plus the Series-A fast-path calls
+# guarded by `GATE_FAST_PATH_LIMITS_S`.
 MODULE_REL = "src/cf/CommonModules/ОбщегоНазначения/Ext/Module.bsl"
 SYMBOL_1 = "ОбщегоНазначения.ОбщийМодуль"
 SYMBOL_2 = "ОбщегоНазначения.ЗначениеРеквизитаОбъекта"
 EXTRA_RESOLVE = ("ЗначениеРеквизитаОбъекта", "ЗначениеРеквизит", "ОбщегоНазначения")
 EXTRA_TOP = 50
+METADATA_TREE_FILTER = "Справочник"
+SUBSYSTEM_NAME = "СтандартныеПодсистемы"
+NEIGHBORS_NODE_ID = "mdo/CommonModule/ОбщегоНазначения"
+NEIGHBORS_EDGE_KIND = "subsystem_membership"
 CALL_TIMEOUT_S = 1800.0
 SWEEP_MAX_FILES = 5000
 PAUSE_READY_S = 5.0
@@ -628,7 +632,8 @@ def _kill(processes: list) -> list:
 
 
 def _measure(ctx, series: str, ready_only: bool, controls: dict, machine, sampler, live: _Live,
-             watch: LoadWatch, trace: procs.ResourceTrace | None = None) -> None:
+             watch: LoadWatch, trace: procs.ResourceTrace | None = None,
+             role: str = "candidate") -> None:
     m = ctx.out["metrics"]
     run_dir = ctx.run_dir
     extra = ("--enable-tool", "references") if series == "B" else ()
@@ -700,7 +705,7 @@ def _measure(ctx, series: str, ready_only: bool, controls: dict, machine, sample
             raise
         ended = ctx.clock.now()
         if error is None:
-            error = scenarios.check_tool_result(result)
+            error = scenarios.check_tool_result(result, check_error=True)
         body = value = None
         if answer is not None and error is None:
             body, value = _answer_body(result, answer[2])
@@ -739,6 +744,18 @@ def _measure(ctx, series: str, ready_only: bool, controls: dict, machine, sample
     for index, query in enumerate(EXTRA_RESOLVE):
         call(f"graph_resolve_extra_{index}", "graph", {"action": "resolve", "query": query, "top": EXTRA_TOP},
              (f"c-graph-resolve-extra-{index}", "resolve", "candidates"))
+    if role == "candidate":
+        # Candidate-only before `diagnostics_file` so `configuration_query` is still
+        # cold and calibration / older base binaries (such as v0.4.2) are unaffected.
+        call("metadata_tree", "metadata", {"action": "tree", "filter": METADATA_TREE_FILTER},
+             metric="metadata_tree_s")
+        call("metadata_subsystem", "metadata",
+             {"action": "object", "object_type": "Подсистема", "object_name": SUBSYSTEM_NAME},
+             metric="metadata_subsystem_s")
+        call("graph_neighbors", "graph",
+             {"action": "neighbors", "id": NEIGHBORS_NODE_ID, "dir": "in",
+              "edge_kinds": [NEIGHBORS_EDGE_KIND]},
+             metric="graph_neighbors_s")
     call("diagnostics_file", "diagnostics", {"action": "file", "path": MODULE_REL})
     ctx.clock.sleep(PAUSE_SETTLE_S)
     call("symbol_info_2_same", "symbol_info", {"symbol": SYMBOL_1})
@@ -804,7 +821,8 @@ def run_pass(ctx, series: str, ready_only: bool, *, record: dict, controls: dict
     watch = LoadWatch(sampler, machine)
     live = _Live()
     try:
-        _measure(ctx, series, ready_only, controls, machine, sampler, live, watch, sink)
+        _measure(ctx, series, ready_only, controls, machine, sampler, live, watch, sink,
+                 role=record.get("role", "candidate"))
         out["held"], out["reason"] = True, None
     except scenarios.NotHeld as exc:
         out["held"], out["reason"] = False, exc.reason
@@ -1045,9 +1063,12 @@ def confirm_row(row: dict, base: list, cand: list) -> None:
     row["outcome"] = outcome
 
 
-def _worst_state(groups: list[list], metric) -> str:
-    states = [side(records, metric)[0] for records in groups]
+def _pick_worst(states: list[str]) -> str:
     return next((s for s in ("failed", "invalid", "missing", "n/a") if s in states), "valid")
+
+
+def _worst_state(groups: list[list], metric) -> str:
+    return _pick_worst([side(records, metric)[0] for records in groups])
 
 
 def peak(groups: list[list]) -> tuple[str, float | None]:
@@ -1056,10 +1077,12 @@ def peak(groups: list[list]) -> tuple[str, float | None]:
     return state, max(r["metrics"]["hwm_kb"] for records in groups for r in records) if state == "valid" else None
 
 
-def _ceiling(key: str, groups: list[list], value: float | None, limit: float) -> dict:
+def _ceiling(key: str, groups: list[list], value: float | None, limit: float,
+             state: str | None = None) -> dict:
     """`value` is what the held runs measured. Above the limit it blocks whatever
     the other runs did: a round that did not finish cannot erase a measured excess."""
-    state = _worst_state(groups, verdict.Metric(key, key))
+    if state is None:
+        state = _worst_state(groups, verdict.Metric(key, key))
     if value is not None and value > limit:
         return {"metric": key, "kind": "ceiling", "limit": limit, "candidate": {"state": "valid", "value": value},
                 "outcome": "block"}
@@ -1069,8 +1092,9 @@ def _ceiling(key: str, groups: list[list], value: float | None, limit: float) ->
 
 
 def ceiling_rows(series_a: list, series_b: list, confirm: tuple[list, list] | None = None) -> list[dict]:
-    """Peak memory over every run of the candidate; a reference over its worst
-    round median, since the medians of two rounds do not mix."""
+    """Peak memory over every run of the candidate; Series-B references and
+    Series-A fast-path calls over their worst round median, since the medians of
+    two rounds do not mix."""
     groups_a = [series_a] + ([confirm[0]] if confirm else [])
     groups_b = [series_b] + ([confirm[1]] if confirm else [])
     groups = groups_a + groups_b
@@ -1079,6 +1103,22 @@ def ceiling_rows(series_a: list, series_b: list, confirm: tuple[list, list] | No
     for key, limit in verdict.GATE_REFS_LIMITS_S.items():
         medians = [side(b, verdict.Metric(key, key))[1] for b in groups_b]
         rows.append(_ceiling(key, groups_b, max((m for m in medians if m is not None), default=None), limit))
+    for key, limit in verdict.GATE_FAST_PATH_LIMITS_S.items():
+        metric = verdict.Metric(key, key)
+        states, medians = [], []
+        for a in groups_a:
+            state, value = side(a, metric)
+            # Missing fast-path keys in held runs (e.g. older harness records)
+            # stay `missing` (`incomplete`), while present non-numeric values still block.
+            if state == "invalid" and all(r["held"] for r in a) and not any(
+                key in (r.get("metrics") or {}) and not verdict._number((r.get("metrics") or {})[key])
+                for r in a
+            ):
+                state = "missing"
+            states.append(state)
+            if value is not None:
+                medians.append(value)
+        rows.append(_ceiling(key, groups_a, max(medians, default=None), limit, state=_pick_worst(states)))
     return rows
 
 
@@ -1194,6 +1234,12 @@ def measured_protocol() -> dict:
     """The part of the protocol that decides whether a run compares with a record."""
     return {"corpus": CORPUS, "scenario": SCENARIO, "runs": RUNS, "symbols": [SYMBOL_1, SYMBOL_2],
             "module": MODULE_REL, "extra_resolve": list(EXTRA_RESOLVE), "extra_top": EXTRA_TOP,
+            "fast_path_calls": {
+                "metadata_tree_filter": METADATA_TREE_FILTER,
+                "subsystem_name": SUBSYSTEM_NAME,
+                "neighbors_node_id": NEIGHBORS_NODE_ID,
+                "neighbors_edge_kind": NEIGHBORS_EDGE_KIND,
+            },
             "sweep_max_files": SWEEP_MAX_FILES, "pauses_s": [PAUSE_READY_S, PAUSE_SETTLE_S, PAUSE_SWEEP_S],
             "call_timeout_s": CALL_TIMEOUT_S, "temp": TEMP, "build": "release"}
 
@@ -1603,6 +1649,7 @@ def protocol(args) -> dict:
     return {"gate_schema": GATE_SCHEMA, **measured, "ready_only": bool(getattr(args, "ready_only", False)),
             "bar": verdict.GATE_BAR, "foreign_cores_limit": verdict.GATE_FOREIGN_CORES,
             "hwm_limit_kb": verdict.GATE_HWM_LIMIT_KB, "refs_limits_s": verdict.GATE_REFS_LIMITS_S,
+            "fast_path_limits_s": verdict.GATE_FAST_PATH_LIMITS_S,
             "busy_budget_min": _budget(args)}
 
 

@@ -1,4 +1,7 @@
-use crate::{comment_runs, CommentRun, SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken};
+use crate::{
+    comment_runs, CommentRun, SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken, TextRange,
+    TextSize,
+};
 
 /// Whether the element is an extension marker or a block of text the extension
 /// removed — part of the source, but not of the module the platform compiles.
@@ -81,7 +84,19 @@ pub fn extract_leading_comments_at_offset(
     if offset > source_text.len() {
         return None;
     }
-    leading_comments(source_text, offset, runs, LeadingScope::Method, Layout::Trimmed)
+    leading_comments_trimmed(source_text, offset, runs, LeadingScope::Method)
+}
+
+/// A single preserved leading comment line together with its byte spans in the source file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeadingCommentLine {
+    /// Line text after `//` and optional single leading space, with trailing whitespace trimmed
+    /// (exact same layout as [`extract_leading_comment_lines_at_offset`]).
+    pub text: String,
+    /// Byte offset in the source file where `text` starts.
+    pub content_start: TextSize,
+    /// Full byte range of the `//...` comment token in the source file.
+    pub comment_range: TextRange,
 }
 
 /// Same block as [`extract_leading_comments_at_offset`], but each line keeps
@@ -93,10 +108,21 @@ pub fn extract_leading_comment_lines_at_offset(
     source_text: &str,
     runs: &[CommentRun],
 ) -> Option<Vec<String>> {
+    extract_leading_comment_lines_with_ranges_at_offset(offset, source_text, runs)
+        .map(|lines| lines.into_iter().map(|line| line.text).collect())
+}
+
+/// Same block and layout as [`extract_leading_comment_lines_at_offset`], retaining
+/// each line's exact source offsets for diagnostics and highlighting.
+pub fn extract_leading_comment_lines_with_ranges_at_offset(
+    offset: usize,
+    source_text: &str,
+    runs: &[CommentRun],
+) -> Option<Vec<LeadingCommentLine>> {
     if offset > source_text.len() {
         return None;
     }
-    leading_comments(source_text, offset, runs, LeadingScope::Method, Layout::Preserved)
+    leading_comment_lines_with_ranges(source_text, offset, runs, LeadingScope::Method)
 }
 
 /// What stands between a declaration and its leading comments.
@@ -109,15 +135,6 @@ enum LeadingScope {
     Variable,
 }
 
-/// How much of a comment line's text is kept.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Layout {
-    /// Trimmed content; empty `//` lines are dropped.
-    Trimmed,
-    /// Indentation and empty `//` lines are kept.
-    Preserved,
-}
-
 /// Contents of the comments directly above `anchor`, in text order; `None`
 /// when there is nothing but empty `//` markers.
 ///
@@ -126,13 +143,12 @@ enum Layout {
 /// comments. A run may go on below the anchor or pass through a trailing
 /// comment of a code line, so the block is cut out of the runs line by line
 /// rather than taken as a whole run.
-fn leading_comments(
+fn leading_comment_lines_with_ranges(
     text: &str,
     anchor: usize,
     runs: &[CommentRun],
     scope: LeadingScope,
-    layout: Layout,
-) -> Option<Vec<String>> {
+) -> Option<Vec<LeadingCommentLine>> {
     let before_anchor = runs.partition_point(|run| usize::from(run.range().start()) < anchor);
     let mut candidates = runs[..before_anchor]
         .iter()
@@ -142,41 +158,34 @@ fn leading_comments(
         .peekable();
 
     let mut comments = Vec::new();
-    let mut push = |content: &str| match layout {
-        Layout::Trimmed => {
-            let content = content.trim();
-            if !content.is_empty() {
-                comments.push(content.to_string());
-            }
-        }
-        Layout::Preserved => {
-            let content = content.strip_prefix(' ').unwrap_or(content).trim_end();
-            comments.push(content.to_string());
-        }
+    let mut push = |raw_after_slashes: &str, slashes_end: usize, comment_range: TextRange| {
+        let (content, content_start) = match raw_after_slashes.strip_prefix(' ') {
+            Some(stripped) => (stripped.trim_end(), slashes_end + 1),
+            None => (raw_after_slashes.trim_end(), slashes_end),
+        };
+        comments.push(LeadingCommentLine {
+            text: content.to_string(),
+            content_start: TextSize::from(content_start as u32),
+            comment_range,
+        });
     };
 
-    // The anchor's own line up to the anchor is indentation, an annotation or
-    // the part of a comment the anchor stands in; it is not a separate line
-    // and does not end the block.
     let mut line_start = line_start_at(text, anchor);
     let fragment = &text[line_start..anchor];
-    // An anchor between the two slashes leaves a lone `/`, which is code.
     let fragment_comment = candidates
         .next_if(|line| usize::from(line.range.start()) >= line_start)
-        .map(|line| usize::from(line.range.start()))
-        .filter(|&start| text[line_start..start].trim().is_empty() && anchor >= start + 2);
+        .map(|line| (usize::from(line.range.start()), line.range))
+        .filter(|&(start, _)| text[line_start..start].trim().is_empty() && anchor >= start + 2);
     let fragment_trimmed = fragment.trim();
     let fragment_is_open = fragment_trimmed.is_empty()
         || (scope == LeadingScope::Variable && fragment_trimmed.starts_with('&'));
     if !fragment_is_open {
-        let start = fragment_comment?;
+        let (start, comment_range) = fragment_comment?;
         if scope == LeadingScope::Variable {
-            push(&text[start + 2..anchor]);
+            push(&text[start + 2..anchor], start + 2, comment_range);
         }
     }
 
-    // A byte order mark opens the file, not a line of code: it must not hide
-    // the first line of a method's documentation.
     let line_prefix = |start: usize, end: usize| {
         let prefix = &text[start..end];
         let prefix = if start == 0 && scope == LeadingScope::Method {
@@ -189,12 +198,12 @@ fn leading_comments(
     while line_start > 0 {
         let line_end = line_start - 1;
         let prev_start = line_start_at(text, line_end);
-        // A comment runs to the end of its line, so the one starting on this
-        // line is the last thing on it.
         let comment = candidates.next_if(|line| usize::from(line.range.start()) >= prev_start);
         match comment {
             Some(comment) if line_prefix(prev_start, comment.range.start().into()).is_empty() => {
-                push(text[comment.range].strip_prefix("//").unwrap_or_default());
+                let raw = text[comment.range].strip_prefix("//").unwrap_or_default();
+                let slashes_end = usize::from(comment.range.start()) + 2;
+                push(raw, slashes_end, comment.range);
             }
             _ if scope == LeadingScope::Variable
                 && text[prev_start..line_end].trim().starts_with('&') => {}
@@ -203,11 +212,28 @@ fn leading_comments(
         line_start = prev_start;
     }
 
-    if comments.iter().all(|line| line.trim().is_empty()) {
+    if comments.iter().all(|line| line.text.trim().is_empty()) {
         return None;
     }
     comments.reverse();
     Some(comments)
+}
+
+fn leading_comments_trimmed(
+    text: &str,
+    anchor: usize,
+    runs: &[CommentRun],
+    scope: LeadingScope,
+) -> Option<Vec<String>> {
+    let lines = leading_comment_lines_with_ranges(text, anchor, runs, scope)?;
+    let comments: Vec<String> = lines
+        .into_iter()
+        .filter_map(|line| {
+            let trimmed = line.text.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        })
+        .collect();
+    (!comments.is_empty()).then_some(comments)
 }
 
 /// Начало строки, в которой стоит `pos`, по модели переводов строки платформы:
@@ -391,7 +417,7 @@ fn collect_variable_leading_comments(
     if anchor == 0 || anchor > file_text.len() {
         return None;
     }
-    leading_comments(file_text, anchor, runs, LeadingScope::Variable, Layout::Trimmed)
+    leading_comments_trimmed(file_text, anchor, runs, LeadingScope::Variable)
 }
 
 /// The text of the comment that follows `end_offset` on the same line, with nothing but blanks

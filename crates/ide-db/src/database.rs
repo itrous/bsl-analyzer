@@ -86,6 +86,11 @@ pub enum EffectiveMetadataMemberValue {
 }
 
 impl EffectiveMetadataMemberValue {
+    fn declared_by(object: &bsl_metadata::MetadataObject) -> impl Iterator<Item = Self> + '_ {
+        let attributes = object.attributes.iter().cloned().map(Self::Attribute);
+        attributes.chain(object.tabular_sections.iter().cloned().map(Self::TabularSection))
+    }
+
     pub fn name(&self) -> &str {
         match self {
             Self::Attribute(attribute) => &attribute.name,
@@ -2510,21 +2515,9 @@ impl RootDatabaseImpl {
             };
             found_object = true;
 
-            let overlay = object
-                .attributes
-                .iter()
-                .cloned()
-                .map(EffectiveMetadataMemberValue::Attribute)
-                .chain(
-                    object
-                        .tabular_sections
-                        .iter()
-                        .cloned()
-                        .map(EffectiveMetadataMemberValue::TabularSection),
-                );
-            for member in overlay {
+            for member in EffectiveMetadataMemberValue::declared_by(&object) {
                 members.retain(|existing| {
-                    existing.member.name().fold_lower() != member.name().fold_lower()
+                    !stdx::case::eq_ignore_case(existing.member.name(), member.name())
                 });
                 members.push(EffectiveMetadataMember {
                     member,
@@ -2551,14 +2544,20 @@ impl RootDatabaseImpl {
     }
 
     /// Effective top-level object members visible from one file: base,
-    /// transitive dependencies, then the file's own extension.
+    /// transitive dependencies, then the file's own extension. With no registered roots the
+    /// file's own configuration answers, as it does for the object itself.
     pub fn effective_metadata_members_for_file(
         &self,
         file_id: FileId,
         mdo_type: bsl_metadata::MdoType,
         name: &str,
     ) -> Option<Arc<Vec<EffectiveMetadataMember>>> {
-        let roots = self.visible_roots_for_file(file_id)?;
+        let Some(roots) = self.visible_roots_for_file(file_id) else {
+            let object = self.resolve_metadata_object_for_file(file_id, mdo_type, name)?;
+            let members = EffectiveMetadataMemberValue::declared_by(&object)
+                .map(|member| EffectiveMetadataMember { member, source_extension: None });
+            return Some(Arc::new(members.collect()));
+        };
         let ordered = roots
             .main
             .into_iter()
@@ -4263,6 +4262,7 @@ impl hir::ConfigsDatabase for RootDatabaseImpl {
         let role = match module_type {
             bsl_metadata::ModuleType::ObjectModule => crate::EffectiveModuleRole::Object,
             bsl_metadata::ModuleType::ManagerModule => crate::EffectiveModuleRole::Manager,
+            bsl_metadata::ModuleType::RecordSetModule => crate::EffectiveModuleRole::RecordSet,
             _ => return false,
         };
         let source_root_id = self.file_source_root_input(file_id).source_root_id(self);
@@ -4271,8 +4271,7 @@ impl hir::ConfigsDatabase for RootDatabaseImpl {
             source_root_id,
             Some(file_id),
             role,
-            mdo_type,
-            object_name.to_string(),
+            Some((mdo_type, object_name.to_string())),
             None,
         )
         .variables

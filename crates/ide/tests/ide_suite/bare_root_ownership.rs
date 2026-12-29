@@ -13,7 +13,7 @@
 #[path = "bare_root_ownership/support.rs"]
 mod support;
 
-use ide::Locale;
+use ide::{DiagnosticCode, DiagnosticsConfig, Locale};
 use support::{scenario, Owner, ROOT};
 
 /// The chain whose resolution every surface is asked about.
@@ -88,6 +88,30 @@ fn inlay_hints_respect_every_owner() {
         assert!(
             !hints_label_the_argument(owner),
             "{owner:?} holds {ROOT} — the manager method's parameters must not label the call"
+        );
+    }
+}
+
+fn search_by_literal_is_reported(owner: Owner) -> bool {
+    let s = scenario(owner, CHAIN);
+    s.analysis
+        .diagnostics(s.file_id, &DiagnosticsConfig::all_enabled())
+        .iter()
+        .any(|d| d.code == DiagnosticCode::UsingFindElementByString)
+}
+
+#[test]
+fn search_by_literal_respects_every_owner() {
+    for owner in Owner::UNHELD {
+        assert!(
+            search_by_literal_is_reported(owner),
+            "control {owner:?}: an unheld chain must report the search by a literal"
+        );
+    }
+    for owner in Owner::HELD {
+        assert!(
+            !search_by_literal_is_reported(owner),
+            "{owner:?} holds {ROOT} — the call is not a manager's search"
         );
     }
 }
