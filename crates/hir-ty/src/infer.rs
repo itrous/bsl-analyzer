@@ -225,7 +225,7 @@ pub struct ImplicitLocalAssignment {
 /// parameter, a bare `Перем`, a loop binding, a possible write. `ty` is `None`
 /// when inference recorded no type for it, which is the ordinary answer for a
 /// BSL parameter: the language declares none.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct ReachingDef {
     stmt: Option<StmtId>,
     binding: Option<BindingId>,
@@ -257,7 +257,7 @@ enum LoopRebind {
 struct PathWalk {
     /// The local reads being resolved.
     active: Vec<ExprId>,
-    resolved: FxHashMap<ExprId, Option<Vec<TypeId>>>,
+    resolved: FxHashMap<(ExprId, bool), Option<Vec<TypeId>>>,
     /// Whether a value read through no local is vouched for by its own inferred type: a call, a
     /// literal, a constructor or a global. The type of a metadata object such a value yields does
     /// not depend on the path that reached it, unlike a platform object's facets.
@@ -275,9 +275,10 @@ struct PathWalk {
     /// True when the top-level local read itself had no executable reaching-definition state
     /// (for example in unreachable code), as opposed to reaching an untyped or opaque path.
     no_flow_state: bool,
-    /// True when a `SameVarInPlace` back-edge was skipped because its base expression is
-    /// currently on `active`; callers must not memoise a partial result built under a skip.
-    in_place_skipped: bool,
+    /// Follow in-place index writes (`Об[k] = v`) back to the definitions that bound `Об`.
+    /// Valid for the receiver's own identity/methods, cleared whenever stepping into a member
+    /// or element whose value an index write can replace.
+    follow_in_place_writes: bool,
     /// Call bindings by callee expression, also used while proving earlier calls harmless.
     call_bindings: FxHashMap<ExprId, usize>,
 }
@@ -287,9 +288,6 @@ struct PathWalk {
 enum DefinitionSource {
     /// The right-hand side of an assignment.
     Value(ExprId),
-    /// An in-place index mutation (`Об["Поле"] = ...`) recorded under the base variable's
-    /// name; the variable keeps whatever binding reached the base expression before this write.
-    SameVarInPlace(ExprId),
     /// The collection a `Для Каждого` iterates.
     LoopElement(ExprId),
     /// A parameter or `Для` counter whose type is already recorded on the binding.
@@ -6840,7 +6838,11 @@ impl<'db> InferenceContext<'db> {
         let through_receiver = |receiver: &hir_def::hir::ExprIdx, walk: &mut PathWalk| {
             let receiver = ExprId::from_idx(*receiver);
             let walked = self.expr_types.get(&receiver).copied()?;
-            let receiver_types = self.types_on_every_path(receiver, walk)?;
+            let prev_follow = walk.follow_in_place_writes;
+            walk.follow_in_place_writes = false;
+            let receiver_types = self.types_on_every_path(receiver, walk);
+            walk.follow_in_place_writes = prev_follow;
+            let receiver_types = receiver_types?;
             if receiver_types.is_empty() || receiver_types.iter().any(|ty| *ty != walked) {
                 return None;
             }
@@ -6871,7 +6873,8 @@ impl<'db> InferenceContext<'db> {
                 Some(vec![self.expr_types.get(&expr).copied()?])
             }
             Expr::Path(name) => {
-                if let Some(known) = walk.resolved.get(&expr) {
+                let cache_key = (expr, walk.follow_in_place_writes);
+                if let Some(known) = walk.resolved.get(&cache_key) {
                     return known.clone();
                 }
                 if walk.active.contains(&expr) || walk.active.len() >= MAX_DEPTH {
@@ -6975,7 +6978,12 @@ impl<'db> InferenceContext<'db> {
                                 )
                             });
                         }
-                        self.reaching_defs_of(found)
+                        let reaching = self.reaching_defs_of(found);
+                        if walk.follow_in_place_writes && !walk.weigh_possible_writes {
+                            self.expand_in_place_index_writes(&defs, name.as_str(), reaching, walk)?
+                        } else {
+                            reaching
+                        }
                     }
                     None => {
                         let point = self.read_point(use_stmt)?;
@@ -7003,16 +7011,10 @@ impl<'db> InferenceContext<'db> {
                 } else {
                     self.loop_aware_definitions(name.as_str(), use_stmt, reaching)?
                 };
-                let prev_skipped = walk.in_place_skipped;
-                walk.in_place_skipped = false;
                 walk.active.push(expr);
                 let types = self.types_of_definitions(&sources, walk);
                 walk.active.pop();
-                let skipped_here = walk.in_place_skipped;
-                walk.in_place_skipped = prev_skipped || skipped_here;
-                if !skipped_here {
-                    walk.resolved.insert(expr, types.clone());
-                }
+                walk.resolved.insert(cache_key, types.clone());
                 types
             }
             Expr::New { type_name: Some(_), .. } => {
@@ -7023,6 +7025,50 @@ impl<'db> InferenceContext<'db> {
             }
             _ => None,
         }
+    }
+
+    /// Expands in-place index writes (`Об[k] = v`) on `var_name` back to the reaching
+    /// definitions that actually bound `var_name`, visiting each index-write statement at most
+    /// once so mutually reaching writes in loops stay O(N) and consume no recursion depth.
+    fn expand_in_place_index_writes(
+        &self,
+        defs: &dataflow::reaching_defs::ReachingDefsResult,
+        var_name: &str,
+        initial: Vec<ReachingDef>,
+        walk: &PathWalk,
+    ) -> Option<Vec<ReachingDef>> {
+        let mut queue: std::collections::VecDeque<ReachingDef> = initial.into_iter().collect();
+        let mut visited_index_stmts: FxHashSet<StmtId> = FxHashSet::default();
+        let mut seen_real: FxHashSet<ReachingDef> = FxHashSet::default();
+        let mut real_defs: Vec<ReachingDef> = Vec::new();
+        while let Some(def) = queue.pop_front() {
+            if let Some(stmt) = def.stmt {
+                if let Stmt::Assign { target, .. } = self.body.stmt(stmt) {
+                    let target_id = ExprId::from_idx(*target);
+                    if !matches!(self.body.expr(target_id), Expr::Path(_))
+                        && assignment_target_base(&self.body, target_id).is_some()
+                    {
+                        if visited_index_stmts.insert(stmt) {
+                            let mut prev_raw = defs.defs_for_var_at_stmt(var_name, stmt)?;
+                            if !walk.require_known_on_every_path {
+                                prev_raw.retain(|d| {
+                                    !matches!(d.def_site, dataflow::reaching_defs::DefSite::Unknown)
+                                });
+                            }
+                            prev_raw.retain(|d| {
+                                !matches!(d.def_site, dataflow::reaching_defs::DefSite::MayWrite(_))
+                            });
+                            queue.extend(self.reaching_defs_of(prev_raw));
+                        }
+                        continue;
+                    }
+                }
+            }
+            if seen_real.insert(def) {
+                real_defs.push(def);
+            }
+        }
+        Some(real_defs)
     }
 
     fn types_of_definitions(
@@ -7036,15 +7082,14 @@ impl<'db> InferenceContext<'db> {
                 DefinitionSource::Value(value) => {
                     types.extend(self.types_on_every_path(value, walk)?);
                 }
-                DefinitionSource::SameVarInPlace(base_expr) => {
-                    if walk.active.contains(&base_expr) {
-                        walk.in_place_skipped = true;
-                        continue;
-                    }
-                    types.extend(self.types_on_every_path(base_expr, walk)?);
-                }
                 DefinitionSource::LoopElement(collection) => {
-                    for collection_ty in self.types_on_every_path(collection, walk)? {
+                    // An index write into the collection (`Список[0] = ...`) can replace its
+                    // element type, so do not look through index writes when typing elements.
+                    let prev_follow = walk.follow_in_place_writes;
+                    walk.follow_in_place_writes = false;
+                    let collection_types = self.types_on_every_path(collection, walk);
+                    walk.follow_in_place_writes = prev_follow;
+                    for collection_ty in collection_types? {
                         // An untyped container (e.g. `Новый Массив`) yields `Any` as its platform
                         // element type, which means the runtime element type is unknown on that
                         // path rather than an explicitly annotated wildcard.
@@ -7264,23 +7309,10 @@ impl<'db> InferenceContext<'db> {
             };
         }
         match def.stmt.map(|stmt| self.body.stmt(stmt)) {
-            Some(Stmt::Assign { target, value }) => {
-                let target = ExprId::from_idx(*target);
-                if matches!(self.body.expr(target), Expr::Path(_)) {
-                    DefinitionSource::Value(ExprId::from_idx(*value))
-                } else {
-                    let mut base_expr = target;
-                    let mut saw_index = false;
-                    while let Expr::Index { base, .. } = self.body.expr(base_expr) {
-                        base_expr = ExprId::from_idx(*base);
-                        saw_index = true;
-                    }
-                    if saw_index && matches!(self.body.expr(base_expr), Expr::Path(_)) {
-                        DefinitionSource::SameVarInPlace(base_expr)
-                    } else {
-                        DefinitionSource::Opaque
-                    }
-                }
+            Some(Stmt::Assign { target, value })
+                if matches!(self.body.expr_idx(*target), Expr::Path(_)) =>
+            {
+                DefinitionSource::Value(ExprId::from_idx(*value))
             }
             _ => DefinitionSource::Opaque,
         }

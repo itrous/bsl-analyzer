@@ -947,4 +947,28 @@ fn index_assignment_does_not_suppress_missing_method() {
         ),
         vec!["НетТакогоМетода у СправочникОбъект.Справочник1".to_string()],
     );
+
+    let branches = (1..=12)
+        .map(|i| {
+            format!("        Если Стр.Вид = {i} Тогда Об[Стр.Ключ] = Стр.Значение; КонецЕсли;\n")
+        })
+        .collect::<String>();
+    let loop_many_writes = format!(
+        "//- /test.bsl\nПроцедура Тест(Пакет)\n    Об = Справочники.Справочник1.СоздатьЭлемент();\n    Для Каждого Стр Из Пакет Цикл\n{branches}    КонецЦикла;\n    Об.НетТакогоМетода();\nКонецПроцедуры\n"
+    );
+    assert_eq!(
+        unresolved_names(&loop_many_writes),
+        vec!["НетТакогоМетода у СправочникОбъект.Справочник1".to_string()],
+    );
+
+    let linear_writes = (0..18)
+        .map(|i| format!("    Об[Пакет[{i}].Ключ] = Пакет[{i}].Значение;\n"))
+        .collect::<String>();
+    let linear_chain = format!(
+        "//- /test.bsl\nПроцедура Тест(Пакет)\n    Об = Справочники.Справочник1.СоздатьЭлемент();\n{linear_writes}    Об.НетТакогоМетода();\nКонецПроцедуры\n"
+    );
+    assert_eq!(
+        unresolved_names(&linear_chain),
+        vec!["НетТакогоМетода у СправочникОбъект.Справочник1".to_string()],
+    );
 }

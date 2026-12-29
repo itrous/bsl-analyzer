@@ -166,8 +166,12 @@ impl<'db> InferenceContext<'db> {
         let Some(own_defs) = self.executable_reaching_defs() else {
             return false;
         };
-        let mut walk =
-            PathWalk { inferred_leaves: true, own_defs: Some(own_defs), ..PathWalk::default() };
+        let mut walk = PathWalk {
+            inferred_leaves: true,
+            own_defs: Some(own_defs),
+            follow_in_place_writes: true,
+            ..PathWalk::default()
+        };
         let Some(types) = self.types_on_every_path(receiver_expr, &mut walk) else {
             // Unreachable code has no executable state and must not suppress; otherwise
             // at least one executable path carried an untyped definition (parameter,
