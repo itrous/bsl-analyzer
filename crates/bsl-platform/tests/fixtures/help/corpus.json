@@ -825,6 +825,15 @@
     {"name": "ОписаниеОповещенияОЗавершении", "param_type": "ОписаниеОповещения", "is_optional": false},
     {"name": "Значение", "param_type": "Произвольный", "is_optional": true}
    ]
+  },
+  {
+   "id": 27,
+   "name": "УстановитьКраткийЗаголовокПриложения",
+   "english_name": "SetShortApplicationCaption",
+   "min_version": "8.3.8",
+   "parameters": [
+    {"name": "КраткийЗаголовок", "param_type": "Строка", "is_optional": false}
+   ]
   }
  ],
  "constructors": [

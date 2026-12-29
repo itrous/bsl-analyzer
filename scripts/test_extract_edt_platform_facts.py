@@ -337,6 +337,72 @@ class DatesOfRenamedElements(unittest.TestCase):
         )
         self.assertEqual(self.date(facts, "constructors", type_name="CallbackDescription"), "8.3.8")
 
+    def test_of_two_constructors_of_one_signature_the_less_demanding_stays(self):
+        lenient, strict = constructor("Режим"), constructor("Режим", mandatory=1)
+        for ctors in (lenient + strict, strict + lenient):
+            facts = self.facts(("8.3.27", [platform_type("Manager", "Менеджер", constructors=ctors)]))
+            optional = [[p["is_optional"] for p in c["parameters"]] for c in facts["constructors"]]
+            self.assertEqual(optional, [[True]])
+
+    def test_the_gate_notices_a_parameter_that_became_mandatory(self):
+        def manager(mandatory):
+            ctors = constructor("Режим", mandatory=mandatory)
+            return self.facts(("8.3.27", [platform_type("Manager", "Менеджер", constructors=ctors)]))
+
+        self.assertIsNone(self.refusal(manager(0), manager(1)))
+        self.assertIn(
+            "constructors: Manager(Режим) takes at least 1 arguments instead of 0",
+            self.refusal(manager(1), manager(0)),
+        )
+
+    def test_the_result_of_an_asynchronous_call_is_a_promise(self):
+        def call(en, ru, result):
+            return (
+                f'<methods name="{en}" nameRu="{ru}" {ENVIRONMENTS} '
+                f'retValType="/resources/v8.3.27/types/{result}.type#/"/>'
+            )
+
+        calls = call("Read", "Прочитать", "$String$Promise") + call("Close", "Закрыть", "Promise")
+        facts = self.facts(
+            (
+                "8.3.27",
+                [
+                    platform_type("Reader", "Читатель", calls),
+                    ("$String$Promise", '<Type name="$String$Promise"/>'),
+                    ("Promise", '<Type name="Promise"/>'),
+                ],
+            )
+        )
+        self.assertEqual(
+            {m["name"]: m["return_type"] for m in facts["methods"]},
+            {"Прочитать": "Обещание", "Закрыть": "Обещание"},
+        )
+
+    def test_records_newer_than_the_archives_are_carried_over(self):
+        facts = self.facts(
+            ("8.5.1", [platform_type("Key", "Ключ", member("methods", "Get", "Получить"))])
+        )
+        previous = json.loads(json.dumps(facts))
+        get = previous["methods"][0]
+        previous["methods"] += [
+            {**get, "min_version": "8.5.4"},
+            {**get, "name": "Удалить", "english_name": "Delete", "min_version": "8.5.4"},
+            {
+                **get,
+                "name": "&lt;Имя",
+                "english_name": "&lt;Queue name&gt;.Clear",
+                "min_version": "8.5.4",
+                "documentation": {"syntax": "Очистить()"},
+            },
+            {**get, "name": "Старый", "english_name": "Old", "min_version": "8.5.1"},
+            {**get, "name": "Режим", "english_name": "Mode", "min_version": "8.3 (в режиме)"},
+        ]
+        self.assertEqual(extractor.carry_newer_records(facts, previous, "8.5.1"), 2)
+        self.assertEqual(
+            [(m["id"], m["name"], m["english_name"]) for m in facts["methods"]],
+            [(0, "Получить", "Get"), (1, "Удалить", "Delete"), (2, "Очистить", "Clear")],
+        )
+
     def test_the_gate_keeps_shared_russian_type_owners_apart(self):
         find = member("methods", "Find", "Найти")
 

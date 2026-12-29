@@ -64,6 +64,18 @@ mod tests {
         assert!(reported[0].contains("ДекодироватьСтроку"), "{reported:?}");
     }
 
+    /// The built-in facts are declared as 8.5.1 and carry the names of 8.5.4 as well.
+    #[test]
+    fn a_function_newer_than_the_built_in_facts_is_not_reported() {
+        let source = r#"
+Процедура Тест()
+    Сумма = ПолучитьКонтрольнуюСуммуКонфигурации();
+КонецПроцедуры
+"#;
+        let reported = bare_calls(source, test_fixture::CfeFixtureBuilder::new("").build());
+        assert!(reported.is_empty(), "the platform has it since 8.5.4: {reported:?}");
+    }
+
     #[test]
     fn absent_same_module_call_is_reported() {
         let source = r#"

@@ -34,6 +34,8 @@ pub(crate) struct MethodParameterOverride {
     /// `Some` states the platform release in which the parameter first appeared. Not the corpus
     /// scope of the record: that is `min_version` / `max_version`.
     pub(crate) parameter_min_version: Option<String>,
+    /// Whether a call may leave the parameter out; `None` leaves the extracted flag.
+    pub(crate) is_optional: Option<bool>,
 }
 
 impl MethodParameterOverride {
@@ -1106,6 +1108,7 @@ fn parse_override(
         "passing",
         "result_follows_argument_text",
         "parameter_min_version",
+        "is_optional",
         "evidence_source",
         "rationale",
     ];
@@ -1181,15 +1184,9 @@ fn parse_override(
             )))
         }
     };
-    let result_follows_argument_text = match object.get("result_follows_argument_text") {
-        None | Some(Value::Null) => None,
-        Some(Value::Bool(value)) => Some(*value),
-        Some(value) => {
-            return Err(OverlayError(format!(
-                "overlay entry {index} result_follows_argument_text must be a boolean, got {value}"
-            )))
-        }
-    };
+    let result_follows_argument_text =
+        optional_bool(object, "result_follows_argument_text", index)?;
+    let is_optional = optional_bool(object, "is_optional", index)?;
     let parameter_min_version = match object.get("parameter_min_version") {
         None | Some(Value::Null) => None,
         Some(Value::String(value)) => {
@@ -1213,9 +1210,10 @@ fn parse_override(
         && parameter_min_version.is_none()
         && passing.is_none()
         && result_follows_argument_text != Some(true)
+        && is_optional.is_none()
     {
         return Err(OverlayError(format!(
-            "overlay entry {index} changes nothing: it needs replacement_type_list, parameter_min_version, passing or result_follows_argument_text"
+            "overlay entry {index} changes nothing: it needs replacement_type_list, parameter_min_version, passing, result_follows_argument_text or is_optional"
         )));
     }
     required_string(object, "evidence_source", index)?;
@@ -1232,6 +1230,7 @@ fn parse_override(
         passing,
         result_follows_argument_text,
         parameter_min_version,
+        is_optional,
     })
 }
 
@@ -1259,6 +1258,20 @@ pub(crate) fn required_string(
         .ok_or_else(|| {
             OverlayError(format!("overlay entry {entry_index} {field} must be a non-empty string"))
         })
+}
+
+fn optional_bool(
+    object: &Map<String, Value>,
+    field: &str,
+    entry_index: usize,
+) -> Result<Option<bool>, OverlayError> {
+    match object.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(value) => Err(OverlayError(format!(
+            "overlay entry {entry_index} {field} must be a boolean, got {value}"
+        ))),
+    }
 }
 
 fn optional_version(
