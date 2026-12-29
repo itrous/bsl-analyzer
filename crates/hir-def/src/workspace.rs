@@ -12,7 +12,7 @@ pub fn is_bsl_source(file_set: &FileSet, file_id: FileId) -> bool {
     let Some(vfs_path) = file_set.path_for_file(&file_id) else {
         return false;
     };
-    project_model::is_bsl_source_path(vfs_path.as_path())
+    bsl_metadata::module_path::is_bsl_source_path(vfs_path.as_path())
 }
 
 /// One exported method or module variable in [`ModuleMembers`].

@@ -20,9 +20,8 @@
 //! of an attestation — the attestation documents are authoritative on
 //! scope.
 //!
-//! What remains unowned is the reattachment of this surface to semantic
-//! lowering, tracked as Slice 13; `crates/sdbl-hir` is read-only for
-//! every slice before it.
+//! Reattaching this surface to semantic lowering in `crates/sdbl-hir` is not
+//! yet wired; until then `crates/sdbl-hir` remains untouched here.
 
 mod case;
 pub mod expressions;

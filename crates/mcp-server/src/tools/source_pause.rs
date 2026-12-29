@@ -150,21 +150,21 @@ mod tests {
         std::fs::write(&file, "<Form><a/></Form>").unwrap();
 
         let (control, paused) = (file.clone(), file.clone());
-        let plain = stdx::read_gate::assert_reads_unpaused(dir.path(), move || {
+        let plain = test_utils::read_gate::assert_reads_unpaused(dir.path(), move || {
             crate::graph::scan::file_fingerprint(&control)
         });
         assert!(plain.is_some());
-        let held = stdx::read_gate::assert_waits_for_pause(dir.path(), move || {
+        let held = test_utils::read_gate::assert_waits_for_pause(dir.path(), move || {
             crate::graph::scan::file_fingerprint(&paused)
         });
         assert_eq!(held, plain);
 
         let (control, paused) = (file.clone(), file);
-        let plain = stdx::read_gate::assert_reads_unpaused(dir.path(), move || {
+        let plain = test_utils::read_gate::assert_reads_unpaused(dir.path(), move || {
             crate::graph::scan::xml_semantic_hash_file(&control)
         });
         assert!(plain.is_some());
-        let held = stdx::read_gate::assert_waits_for_pause(dir.path(), move || {
+        let held = test_utils::read_gate::assert_waits_for_pause(dir.path(), move || {
             crate::graph::scan::xml_semantic_hash_file(&paused)
         });
         assert_eq!(held, plain);

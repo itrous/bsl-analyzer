@@ -271,8 +271,11 @@ mod gated_input_tests {
             let file = file.clone();
             move || capture_input(&file, true).map(|input| input.canonical_path.is_some()).ok()
         };
-        assert_eq!(stdx::read_gate::assert_reads_unpaused(&root, captured.clone()), Some(true));
-        assert_eq!(stdx::read_gate::assert_waits_for_pause(&root, captured), Some(true));
+        assert_eq!(
+            test_utils::read_gate::assert_reads_unpaused(&root, captured.clone()),
+            Some(true)
+        );
+        assert_eq!(test_utils::read_gate::assert_waits_for_pause(&root, captured), Some(true));
     }
 }
 

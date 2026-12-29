@@ -1266,6 +1266,165 @@ fn symbol_info_whole_common_form_card_resolves_by_common_form_keyword() {
 }
 
 #[test]
+fn managed_common_form_card_shows_the_exports_of_its_extensions() {
+    let temp_root = stdx::test_temp::unique_dir("bsl-analyzer-common-form-exports");
+    let (base, extension) = (temp_root.join("base"), temp_root.join("extension"));
+    let mut db = RootDatabaseImpl::new();
+    let mut file_set = FileSet::new();
+    for (file, root) in [(FileId(0), &base), (FileId(1), &extension)] {
+        let ext = root.join("CommonForms/Общая/Ext");
+        std::fs::create_dir_all(ext.join("Form")).unwrap();
+        std::fs::write(ext.join("Form.xml"), DOCUMENT_FORM_XML).unwrap();
+        file_set.insert(file, VfsPath::from(ext.join("Form/Module.bsl")));
+    }
+    db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
+    for (file, text) in [
+        (FileId(0), "Перем Флаг Экспорт;\nПроцедура Базовая() Экспорт\nКонецПроцедуры\n"),
+        (FileId(1), "Процедура Добавленная() Экспорт\nКонецПроцедуры\n"),
+    ] {
+        db.set_file_source_root(file, SourceRootId(0));
+        db.set_file_text(file, text);
+    }
+    db.set_all_config_paths(
+        vec![(None, base.clone()), (Some("Расширение".to_string()), extension.clone())],
+        Some(bsl_metadata::ExtensionScope::InfoBase),
+    );
+    for root in [&base, &extension] {
+        db.set_metadata_listing(&root.to_string_lossy(), empty_listing_data());
+    }
+
+    let card = by_name(&db, "ОбщаяФорма.Общая").expect("common form resolves");
+    let exports: Vec<_> = card
+        .members
+        .iter()
+        .filter(|member| member.origin == ide::SymbolMemberOrigin::Module)
+        .map(|member| (member.name.as_str(), member.source_extension.as_deref()))
+        .collect();
+    assert_eq!(exports, [("Базовая", None), ("Добавленная", Some("Расширение")), ("Флаг", None)]);
+    let exact_var = by_name(&db, "ОбщаяФорма.Общая.Флаг").expect("base exported variable resolves");
+    assert_eq!(exact_var.members.len(), 1);
+    assert_eq!(exact_var.members[0].member_kind, "property");
+    assert_eq!(exact_var.members[0].source_extension, None);
+
+    let base = by_name(&db, "ОбщаяФорма.Общая.Базовая").expect("a base export is answered");
+    assert_eq!(base.kind, "procedure", "{base:?}");
+    let added = by_name(&db, "ОбщаяФорма.Общая.Добавленная").expect("an added export is answered");
+    assert_eq!(added.kind, "member candidates", "{added:?}");
+    assert_eq!(added.members[0].source_extension.as_deref(), Some("Расширение"));
+    std::fs::remove_dir_all(temp_root).unwrap();
+}
+
+#[test]
+fn positional_applied_object_card_resolves_without_registered_roots() {
+    let mut db = setup_catalog();
+    db.set_all_config_paths(vec![], None);
+    assert!(by_name_at(&db, "СправочникСсылка.Справочник1.Реквизит1", FileId(3)).is_some());
+    assert!(by_name_at(&db, "СправочникОбъект.Справочник1.Реквизит1", FileId(3)).is_some());
+}
+
+#[test]
+fn exact_export_lookup_matches_bsl_per_char_case_folding() {
+    let mut db = setup_applied_visibility();
+    db.set_file_text(FileId(3), "Перем ΟΔΟΣ Экспорт;\n");
+    db.set_file_text(FileId(4), "Перем οδοσ Экспорт;\n");
+    let card = by_name(&db, "СправочникОбъект.Товары.ΟΔΟΣ").expect("exact export resolves");
+    assert_eq!(card.members.len(), 1);
+    assert_eq!(card.members[0].source_extension.as_deref(), Some("РасширениеА"));
+
+    db.set_file_text(FileId(0), &CFE_CATALOG_XML.replace("Цвет", "ΟΔΟΣ"));
+    db.set_file_text(FileId(1), &CFE_CATALOG_XML.replace("Цвет", "οδοσ"));
+    let attr =
+        by_name_at(&db, "СправочникСсылка.Товары.οδοσ", FileId(4)).expect("metadata attr resolves");
+    assert_eq!(attr.members.len(), 1);
+    assert_eq!(attr.members[0].source_extension.as_deref(), Some("РасширениеА"));
+}
+
+#[test]
+fn managed_form_server_method_replaced_under_if_server_keeps_only_replacement() {
+    let mut db = setup_forms_with_extension(Some(
+        "#Если Сервер Тогда\n&Вместо(\"Замещаемый\")\nПроцедура Замена()\nКонецПроцедуры\n#КонецЕсли\n",
+    ));
+    db.set_file_text(FileId(0), "&НаСервере\nПроцедура Замещаемый() Экспорт\nКонецПроцедуры\n");
+    let card = by_name(&db, "Документ.Документ1.Форма.ФормаДокумента.Замещаемый")
+        .expect("replaced server method resolves");
+    assert_eq!(card.members.len(), 1);
+    assert_eq!(card.members[0].source_extension.as_deref(), Some("Расширение"));
+
+    let mut mobile_db = setup_forms_with_extension(Some(
+        "#Если МобильныйКлиент Тогда\n&Вместо(\"Замещаемый\")\nПроцедура Замена()\nКонецПроцедуры\n#КонецЕсли\n",
+    ));
+    mobile_db.set_file_text(
+        FileId(0),
+        "#Если МобильныйКлиент Тогда\n&НаКлиенте\nПроцедура Замещаемый() Экспорт\nКонецПроцедуры\n#КонецЕсли\n",
+    );
+    let mut opts = mobile_db.env_options();
+    let mobile = hir::execution_env::EnvFlags::MOBILE_CLIENT;
+    opts.client_environments = opts.client_environments | mobile;
+    opts.checked_environments = opts.checked_environments | mobile;
+    mobile_db.set_env_options(opts);
+    let mobile_card = by_name(&mobile_db, "Документ.Документ1.Форма.ФормаДокумента").unwrap();
+    let mobile_owners: Vec<_> = mobile_card
+        .members
+        .iter()
+        .filter(|m| m.name == "Замещаемый")
+        .map(|m| m.source_extension.as_deref())
+        .collect();
+    assert_eq!(mobile_owners, [Some("Расширение")]);
+}
+
+#[test]
+fn extension_common_form_own_dialog_isolates_exports_from_base_and_interceptors() {
+    let temp_root = stdx::test_temp::unique_dir("bsl-analyzer-common-form-isolation");
+    let (base, extension) = (temp_root.join("base"), temp_root.join("extension"));
+    let mut db = RootDatabaseImpl::new();
+    let mut file_set = FileSet::new();
+    for (file, root) in [(FileId(0), &base), (FileId(1), &extension)] {
+        let ext = root.join("CommonForms/Общая/Ext");
+        std::fs::create_dir_all(ext.join("Form")).unwrap();
+        std::fs::write(ext.join("Form.xml"), DOCUMENT_FORM_XML).unwrap();
+        file_set.insert(file, VfsPath::from(ext.join("Form/Module.bsl")));
+    }
+    db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
+    db.set_file_source_root(FileId(0), SourceRootId(0));
+    db.set_file_source_root(FileId(1), SourceRootId(0));
+    db.set_file_text(FileId(0), "Процедура Базовая() Экспорт\nКонецПроцедуры\n");
+    db.set_file_text(
+        FileId(1),
+        "#Если Клиент Тогда\nПерем Флаг Экспорт;\n#Иначе\nПерем ФЛАГ Экспорт;\n#КонецЕсли\n\
+         &ИзменениеИКонтроль(\"Базовая\")\nПроцедура ИзмЗамена() Экспорт\n#Вставка\nА = 1;\n\
+         #КонецВставки\nКонецПроцедуры\n\
+         &Вместо(\"Базовая\")\nПроцедура Замена()\nКонецПроцедуры\n\
+         Процедура Добавленная() Экспорт\nКонецПроцедуры\n",
+    );
+    db.set_all_config_paths(
+        vec![(None, base.clone()), (Some("Расширение".to_string()), extension.clone())],
+        Some(bsl_metadata::ExtensionScope::InfoBase),
+    );
+    for root in [&base, &extension] {
+        db.set_metadata_listing(&root.to_string_lossy(), empty_listing_data());
+    }
+
+    // Inside extension's own common form dialog, neither base interceptors nor their internal
+    // handler names leak, while disjoint conditional variables stay distinct.
+    let full = by_name_at(&db, "ОбщаяФорма.Общая", FileId(1)).expect("own common form resolves");
+    assert!(full.members.iter().any(|m| m.name == "Добавленная"));
+    assert!(full.members.iter().all(|m| m.name != "Базовая" && m.name != "ИзмЗамена"));
+    assert_eq!(
+        full.members.iter().filter(|m| matches!(m.name.as_str(), "Флаг" | "ФЛАГ")).count(),
+        2
+    );
+    assert!(by_name_at(&db, "ОбщаяФорма.Общая.Базовая", FileId(1)).is_none());
+
+    // Without registered config roots, querying from FileId(1) still reads only FileId(1).
+    db.set_all_config_paths(vec![], None);
+    let unregistered =
+        by_name_at(&db, "ОбщаяФорма.Общая", FileId(1)).expect("unregistered common form resolves");
+    assert!(unregistered.members.iter().any(|m| m.name == "Добавленная"));
+    assert!(unregistered.members.iter().all(|m| m.name != "Базовая"));
+    std::fs::remove_dir_all(temp_root).unwrap();
+}
+
+#[test]
 fn ordinary_form_keeps_legacy_full_card_and_exact_local_method() {
     let mut db = setup_forms();
     db.set_file_text(FileId(1), "Процедура ОбычныйHelper()\nКонецПроцедуры\n");

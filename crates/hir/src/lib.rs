@@ -30,8 +30,8 @@ pub use hir_ty::{
 };
 pub use hir_ty::{comment_declares_a_type, compat_mode, min_platform};
 pub use hir_ty::{
-    extract_language_entries, resolve_static_strings, unshadowed_platform_global_calls, BodyFlow,
-    StaticStringValue, TyLoweringContext,
+    deleted_by_wrapper_calls, extract_language_entries, resolve_static_strings,
+    unshadowed_platform_global_calls, BodyFlow, StaticStringValue, TyLoweringContext,
 };
 pub use hir_ty::{is_form_items_collection_ty, FORM_ITEMS_TYPE_EN, FORM_ITEMS_TYPE_RU};
 pub use hir_ty::{
@@ -105,7 +105,6 @@ pub use hir_def::resolver::{
 pub use hir_def::scope::{ExprScopes, ScopeDef};
 pub use hir_def::DefDatabase;
 
-pub use hir_def::call_graph;
 pub use hir_def::call_graph::{
     CallSite, EdgeProvenance, ForeignHandlerBindings, GraphNode, ModuleCallSummary, NotifyTarget,
     ResolvedCallEdge, ResolvedModuleSummary, ResolvedTarget, WorkspaceCallEdge, WorkspaceCallGraph,
@@ -113,17 +112,17 @@ pub use hir_def::call_graph::{
 };
 pub use hir_def::docs::{
     doc_comment_tokens, doc_lines_reshaped_by_replacement, is_dotted_type_reference,
-    DocCommentToken, DocCommentTokenKind, MethodDocs, ParameterDoc, TypeDoc, VariableDocs,
+    DocCommentToken, DocCommentTokenKind, MethodDocStructure, MethodDocs, ModuleDocStructures,
+    ParameterDoc, TypeDoc, VariableDocs,
 };
-pub use hir_def::graph_index;
 pub use hir_def::graph_index::{call_hierarchy_method_digest, MethodCallDigest};
+pub use hir_def::{call_graph, docs, graph_index};
 pub use hir_def::{
     method_outbound_facts, resolved_module_summary_query, workspace_call_graph_query, ManagerRef,
     MethodOutboundFacts,
 };
 
-pub use hir_def::catch_class;
-pub use hir_def::metrics;
+pub use hir_def::{catch_class, metrics};
 
 pub mod cfg {
     pub use ::cfg::{
@@ -243,7 +242,10 @@ pub use hir_ty::call_resolution::{
     UserMethodId,
 };
 pub use hir_ty::db::HirDatabase;
-pub use hir_ty::doc_see::{doc_see_signature_query, reference_names_a_value, DocSeeSignature};
+pub use hir_ty::doc_see::{
+    doc_see_signature_query, reference_names_a_value, resolve_reference_value, DocSeeSignature,
+    DocSeeTargetResolution,
+};
 pub use hir_ty::form_self::{
     is_form_self_property_name, managed_form_platform_type_names, FORM_TYPE_NAME,
 };

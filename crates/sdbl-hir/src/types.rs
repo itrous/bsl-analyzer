@@ -256,8 +256,8 @@ impl SdblType {
 }
 
 impl SdblType {
-    pub fn display_name(&self, locale: base_db::Locale) -> String {
-        use base_db::Locale;
+    pub fn display_name(&self, locale: stdx::Locale) -> String {
+        use stdx::Locale;
         match self {
             Self::Boolean => match locale {
                 Locale::Ru => "Булево".into(),
@@ -485,7 +485,7 @@ mod tests {
 
     #[test]
     fn display_name_localizes_primitive_and_parametric_forms() {
-        use base_db::Locale;
+        use stdx::Locale;
 
         assert_eq!(SdblType::Boolean.display_name(Locale::Ru), "Булево");
         assert_eq!(SdblType::Boolean.display_name(Locale::En), "Boolean");

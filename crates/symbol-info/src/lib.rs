@@ -5,7 +5,7 @@ pub mod use_cases;
 
 pub use adapters::{
     build_signature, build_signature_from_resolution, from_global_function, from_platform_method,
-    selected_signature_index,
+    selected_signature_index, selected_signature_index_for_resolution,
 };
 pub use domain::{
     CalleeKind, CodeExample, Lang, MethodKind, SignatureParam, SignatureSource, SymbolSignature,

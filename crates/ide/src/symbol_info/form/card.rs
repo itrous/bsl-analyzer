@@ -8,8 +8,8 @@ use vfs::FileId;
 use super::ResolvedForm;
 use crate::symbol_info::{
     card_from_method_sig, collect_applied_members, file_path, module_export_members, name_eq,
-    platform_receiver_members, root_label, type_label, SymbolContainer, SymbolInfoCard,
-    SymbolInfoRequest, SymbolMember, SymbolMemberOrigin,
+    platform_receiver_members, root_label, single_module_export_members, type_label,
+    SymbolContainer, SymbolInfoCard, SymbolInfoRequest, SymbolMember, SymbolMemberOrigin,
 };
 
 pub(super) fn form_card(
@@ -96,17 +96,24 @@ fn managed_form_members(
     exact_name: Option<&str>,
 ) -> Vec<SymbolMember> {
     let mut members = form_metadata_members(db, resolved, req);
-    match &resolved.owner {
-        Some((mdo_type, object_name)) => members.extend(module_export_members(
+    let position = req.position.map(|position| position.file_id);
+    // From inside a common form with its own dialog, that file is the form's sole module:
+    // neither base exports nor base interceptors apply, even without registered config roots.
+    let exports = if resolved.owner.is_none() && position == Some(resolved.file_id) {
+        single_module_export_members(db, resolved.file_id)
+    } else {
+        module_export_members(
             db,
             EffectiveModuleRole::ManagedForm,
-            *mdo_type,
-            object_name,
+            resolved
+                .owner
+                .as_ref()
+                .map(|(mdo_type, object_name)| (*mdo_type, object_name.as_str())),
             Some(&resolved.form_name),
-            req.position.map(|position| position.file_id),
-        )),
-        None => members.extend(base_form_export_members(db, resolved.file_id)),
-    }
+            position,
+        )
+    };
+    members.extend(exports);
     for type_name in hir::managed_form_platform_type_names(&resolved.form) {
         members.extend(platform_receiver_members(
             db,
@@ -116,31 +123,6 @@ fn managed_form_members(
         ));
     }
     collect_applied_members(members, exact_name)
-}
-
-fn base_form_export_members(db: &RootDatabaseImpl, file_id: FileId) -> Vec<SymbolMember> {
-    let source_extension = root_label(db, file_id);
-    db.symbol_tree(ModuleId::new(file_id))
-        .exported_methods()
-        .map(|method| {
-            let params = method
-                .params
-                .iter()
-                .map(|param| param.name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            let keyword = if method.is_function { "Функция" } else { "Процедура" };
-            let mut member = SymbolMember::callable(
-                method.name.as_str(),
-                "Метод",
-                "method",
-                format!("{keyword} {}({params}) Экспорт", method.name.as_str()),
-                SymbolMemberOrigin::Module,
-            );
-            member.source_extension = source_extension.clone();
-            member
-        })
-        .collect()
 }
 
 fn is_module_method(member: &SymbolMember) -> bool {
@@ -180,10 +162,16 @@ pub(super) fn form_member_card(
             // An exported variable has no method card and is answered as a candidate below.
             // A base exported method resolves in `resolved.file_id` directly so a same-named
             // private method in `position_module` cannot shadow the exported candidate.
-            // A common form reads its exports directly from `resolved.file_id`, so a single
-            // exported method resolves to its method card regardless of root label.
+            // An export of a common form belongs to `resolved.file_id` when the roots agree.
+            let source_extension = &members[0].source_extension;
             if is_module_method(&members[0])
-                && (resolved.owner.is_none() || members[0].source_extension.is_none())
+                && (source_extension.is_none()
+                    || resolved.owner.is_none()
+                        && *source_extension == root_label(db, resolved.file_id))
+                && db
+                    .symbol_tree(ModuleId::new(resolved.file_id))
+                    .find_method(&Name::new(member))
+                    .is_some_and(|m| m.is_export)
             {
                 return form_method_card_in(db, symbol, resolved, resolved.file_id, member, req);
             }

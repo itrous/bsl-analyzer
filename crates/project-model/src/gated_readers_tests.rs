@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use stdx::read_gate::{assert_reads_unpaused, assert_waits_for_pause};
+use test_utils::read_gate::{assert_reads_unpaused, assert_waits_for_pause};
 
 fn pair<T: Send + PartialEq + std::fmt::Debug + 'static>(
     root: &Path,

@@ -4,16 +4,15 @@ use bsl_platform::{
     TypeNameInput,
 };
 use hir::{
-    classify_token, kernel_type_label, platform_type_key_id, Builders, CallResolution,
-    CallSelection, CandidateId, Field, NameClass, PlatformSignatureSlot, Semantics,
-    Type as HirType, TypeId, TypeKind,
+    classify_token, kernel_type_label, platform_type_key_id, Builders, CallResolution, Field,
+    NameClass, Semantics, Type as HirType, TypeId, TypeKind,
 };
 use ide_db::base_db::Locale;
 use ide_db::RootDatabase;
 use stdx::case::CaseExt;
 use symbol_info::{
     build_signature_from_resolution, from_global_function, from_platform_method,
-    render_hover_markdown, Lang, SymbolSignature,
+    render_hover_markdown, selected_signature_index_for_resolution, Lang, SymbolSignature,
 };
 use syntax::{SyntaxNode, SyntaxToken, TextRange, TextSize};
 use vfs::FileId;
@@ -697,10 +696,7 @@ fn render_call_hover_markdown(
     let Some(resolution) = resolution else {
         return signatures.first().map(|signature| render_hover_markdown(signature, Lang::Russian));
     };
-    let selected = match resolution.selection {
-        CallSelection::Unique { candidate } => signature_index(signatures, candidate),
-        CallSelection::Ambiguous { .. } | CallSelection::Rejected(_) => None,
-    };
+    let selected = selected_signature_index_for_resolution(resolution, signatures);
     match selected {
         Some(index) => {
             signatures.get(index).map(|signature| render_hover_markdown(signature, Lang::Russian))
@@ -712,28 +708,6 @@ fn render_call_hover_markdown(
                 .collect::<Vec<_>>()
                 .join("\n\n---\n\n")
         }),
-    }
-}
-
-fn signature_index(signatures: &[SymbolSignature], candidate: CandidateId) -> Option<usize> {
-    match candidate {
-        CandidateId::Platform { method_id, signature: PlatformSignatureSlot::Base } => {
-            signatures.iter().position(|signature| {
-                signature.platform_id == Some(method_id) && signature.candidate_ordinal.is_none()
-            })
-        }
-        CandidateId::Platform {
-            method_id,
-            signature: PlatformSignatureSlot::Variant(candidate_ordinal),
-        } => signatures.iter().position(|signature| {
-            signature.platform_id == Some(method_id)
-                && signature.candidate_ordinal == Some(candidate_ordinal)
-        }),
-        CandidateId::User { signature_ordinal: candidate_ordinal, .. }
-        | CandidateId::Builtin { signature_ordinal: candidate_ordinal, .. } => signatures
-            .iter()
-            .position(|signature| signature.candidate_ordinal == Some(candidate_ordinal)),
-        CandidateId::FunctionValue => None,
     }
 }
 

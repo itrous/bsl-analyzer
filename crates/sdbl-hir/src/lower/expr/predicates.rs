@@ -494,6 +494,8 @@ impl LoweringContext<'_> {
                     object_token.text(),
                     object_token.text_range(),
                 );
+                self.record_token(&kind_token, crate::source_map::TokenCategory::MdoType);
+                self.record_token(&object_token, crate::source_map::TokenCategory::TableName);
                 target = Some(crate::types::MdoRef::new(mdo_type, object_token.text()));
             }
         }

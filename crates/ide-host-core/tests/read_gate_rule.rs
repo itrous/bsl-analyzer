@@ -5,7 +5,7 @@
 #[test]
 fn every_source_read_goes_through_the_gate() {
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let found = stdx::read_gate::unmarked_raw_reads(&src, &[]);
+    let found = test_utils::read_gate::unmarked_raw_reads(&src, &[]);
     assert!(
         found.is_empty(),
         "raw content reads that neither use stdx::read_gate nor say `gate-exempt: <why>`:\n{}",
@@ -19,6 +19,6 @@ fn every_source_read_goes_through_the_gate() {
 #[test]
 fn every_exemption_names_its_read_and_gives_a_reason() {
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let defects = stdx::read_gate::exemption_defects(&src, &[]);
+    let defects = test_utils::read_gate::exemption_defects(&src, &[]);
     assert!(defects.is_empty(), "exemptions that do not hold up:\n{}", defects.join("\n"));
 }

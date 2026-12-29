@@ -515,8 +515,12 @@ impl AnalysisProvider for SalsaProvider<'_> {
         }
     }
 
-    fn reference_names_a_value(&self, file_id: FileId, target: &hir::QualifiedName) -> bool {
-        hir::reference_names_a_value(
+    fn resolve_doc_see_target(
+        &self,
+        file_id: FileId,
+        target: &hir::QualifiedName,
+    ) -> hir::DocSeeTargetResolution {
+        hir::resolve_reference_value(
             self.db,
             ModuleId::new(file_id),
             target,
@@ -662,6 +666,18 @@ impl AnalysisProvider for SalsaProvider<'_> {
     ) -> rustc_hash::FxHashMap<hir::ExprId, hir::StaticStringValue> {
         let flow = self.body_flow_for(file_id, owner, body);
         hir::resolve_static_strings(self.db, &flow, &self.infer_owner(file_id, owner), exprs)
+    }
+
+    fn temp_file_wrapper_deletions(
+        &self,
+        file_id: FileId,
+        owner: DefWithBodyId,
+        body: &hir::Body,
+        known_vars: &rustc_hash::FxHashSet<String>,
+        is_deletion_call: &dyn Fn(&str) -> bool,
+    ) -> rustc_hash::FxHashMap<hir::ExprIdx, rustc_hash::FxHashSet<String>> {
+        let inference = self.infer_owner(file_id, owner);
+        hir::deleted_by_wrapper_calls(self.db, body, &inference, known_vars, is_deletion_call)
     }
 
     fn executed_query_texts(&self, method_id: MethodId) -> Arc<[hir::ExecutedQueryText]> {

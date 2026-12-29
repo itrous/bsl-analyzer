@@ -241,3 +241,28 @@ fn tables_of_nested_joins_and_a_tabular_part_are_types() {
         assert_every_occurrence(source, table, "Type");
     }
 }
+
+#[test]
+fn the_metadata_kind_of_a_table_and_of_a_type_is_a_class() {
+    let source = "Процедура Тест()
+    Запрос = Новый Запрос;
+    Запрос.Текст = \"ВЫБРАТЬ
+    |    ВЫРАЗИТЬ(Т.Предмет КАК Документ.Заказ) КАК Предмет
+    |ИЗ
+    |    Справочник.Номенклатура КАК Т
+    |        ЛЕВОЕ СОЕДИНЕНИЕ РегистрСведений.Цены КАК Ц
+    |        ПО Т.Ссылка = Ц.Товар
+    |ГДЕ
+    |    Т.Предмет ССЫЛКА Документ.Счет
+    |    И Т.Вид = ЗНАЧЕНИЕ(Справочник.Виды.ПустаяСсылка)\";
+КонецПроцедуры
+";
+    for (kind, count) in [("Справочник", 2), ("РегистрСведений", 1), ("Документ", 2)]
+    {
+        assert_eq!(occurrences(source, kind).len(), count);
+        assert_every_occurrence(source, kind, "Class");
+    }
+    for name in ["Номенклатура", "Цены", "Заказ", "Счет", "Виды"] {
+        assert_every_occurrence(source, name, "Type");
+    }
+}

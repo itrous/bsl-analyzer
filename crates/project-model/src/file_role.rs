@@ -58,19 +58,16 @@ pub enum FileRole {
 }
 
 pub fn file_role(path: &Path) -> FileRole {
+    if is_bsl_source_path(path) {
+        return FileRole::Source;
+    }
     if bsl_metadata::module_path::is_edt_base_form_path(path) {
         return FileRole::Ignored;
     }
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return FileRole::Ignored;
     };
-    if SOURCE_EXTENSIONS.iter().any(|e| ext.eq_ignore_ascii_case(e)) {
-        if is_derived_queries_extract(path) {
-            FileRole::Ignored
-        } else {
-            FileRole::Source
-        }
-    } else if ext.eq_ignore_ascii_case(FORM_SIDECAR_EXTENSION) {
+    if ext.eq_ignore_ascii_case(FORM_SIDECAR_EXTENSION) {
         if is_form_sidecar_path(path) {
             FileRole::MetadataWatched
         } else {
@@ -96,18 +93,8 @@ pub fn file_role(path: &Path) -> FileRole {
     }
 }
 
-/// `Ext/Template.Queries.bsl` and `Ext/Form.Queries.bsl` are query extracts that indexing
-/// tools write next to the metadata; the real query lives in the XML, nothing compiles
-/// these files, and parsing them as BSL only yields `ParseError` noise.
-fn is_derived_queries_extract(path: &Path) -> bool {
-    let Some(stem) = path.file_stem().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    stem.rsplit_once('.').is_some_and(|(_, tail)| tail.eq_ignore_ascii_case("Queries"))
-}
-
 pub fn is_bsl_source_path(path: &Path) -> bool {
-    matches!(file_role(path), FileRole::Source)
+    bsl_metadata::module_path::is_bsl_source_path(path)
 }
 
 pub fn is_metadata_path(path: &Path) -> bool {

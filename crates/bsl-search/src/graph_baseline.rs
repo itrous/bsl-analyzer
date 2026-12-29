@@ -1,11 +1,12 @@
 //! Centralized PostgreSQL Graph Baseline storage, migrations, bulk COPY publisher,
-//! and batched server-side SQL query adapter (card #252).
+//! and batched server-side SQL query adapter.
 //!
 //! Shares the same PostgreSQL 18 database (`bsl_search`), per-project `schema`,
 //! `_schema_metadata_` table, `credential_helper` (`bsl-analyzer.postgres-helper.v1`),
 //! and `root_id` portability rules as `central-postgres-search`.
 
 mod completeness;
+mod retention;
 
 use crate::error::SearchError;
 use crate::external_baseline::ensure_root_ids_portable;
@@ -148,6 +149,9 @@ pub struct GraphPublishInput<'a> {
     pub unresolved_calls: &'a [GraphUnresolvedCallRecord],
     pub dynamic_calls: &'a [GraphDynamicCallRecord],
     pub dynamic_queries: &'a [GraphDynamicQueryRecord],
+    /// When true, deleting the previous head of `branch` (if no other branch head points at it)
+    /// runs inside the same publish transaction after `graph_snapshot_heads` switches.
+    pub prune_superseded: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,12 +163,16 @@ pub struct GraphPublishReport {
     pub in_degrees: usize,
     pub files: usize,
     pub unresolved_calls: usize,
+    pub pruned_superseded_snapshot_id: Option<String>,
+    pub non_head_snapshots: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GraphGcReport {
     pub executed: bool,
     pub kept_snapshots: usize,
+    pub kept_heads: usize,
+    pub kept_non_heads: usize,
     pub pruned_snapshot_ids: Vec<String>,
 }
 
@@ -418,12 +426,15 @@ impl PostgresGraphBaselineAdapter {
             .map_err(|e| pg_err("starting graph snapshot publish transaction", e))?;
 
         let snapshots = self.table("graph_snapshots");
-        let heads = self.table("graph_snapshot_heads");
         let nodes = self.table("graph_nodes");
         let edges = self.table("graph_edges");
         let in_degree = self.table("graph_in_degree");
         let files = self.table("graph_files");
         let unresolved = self.table("graph_unresolved_calls");
+
+        // Serialize graph publish/prune mutations in this schema before `DELETE FROM graph_snapshots`
+        // (whose `ON DELETE CASCADE` locks `graph_snapshot_heads`) so concurrent publishes never deadlock.
+        retention::lock_graph_publish_schema(self, &mut tx)?;
 
         // Replace snapshot atomically if re-publishing the same snapshot_id.
         tx.execute(
@@ -634,16 +645,14 @@ impl PostgresGraphBaselineAdapter {
             input.dynamic_queries,
         )?;
 
-        if let Some(branch) = input.branch.map(str::trim).filter(|b| !b.is_empty()) {
-            tx.execute(
-                &format!(
-                    "INSERT INTO {heads} (branch, snapshot_id, updated_at) VALUES ($1, $2, now()) \
-                     ON CONFLICT (branch) DO UPDATE SET snapshot_id = EXCLUDED.snapshot_id, updated_at = now()"
-                ),
-                &[&branch, &input.snapshot_id],
-            )
-            .map_err(|e| pg_err("updating graph_snapshot_heads", e))?;
-        }
+        let (pruned_superseded_snapshot_id, non_head_snapshots) =
+            retention::switch_head_and_prune_superseded(
+                self,
+                &mut tx,
+                input.branch,
+                input.snapshot_id,
+                input.prune_superseded,
+            )?;
 
         tx.commit().map_err(|e| pg_err("committing graph snapshot publish", e))?;
 
@@ -655,6 +664,8 @@ impl PostgresGraphBaselineAdapter {
             in_degrees: input.in_degrees.len(),
             files: input.files.len(),
             unresolved_calls: input.unresolved_calls.len(),
+            pruned_superseded_snapshot_id,
+            non_head_snapshots,
         })
     }
 
@@ -784,48 +795,7 @@ impl PostgresGraphBaselineAdapter {
         keep_last: usize,
         execute: bool,
     ) -> Result<GraphGcReport, SearchError> {
-        let mut client = self.conn()?;
-        let snapshots = self.table("graph_snapshots");
-        let heads = self.table("graph_snapshot_heads");
-        let rows = client
-            .query(
-                &format!(
-                    "SELECT s.snapshot_id, EXISTS(SELECT 1 FROM {heads} h WHERE h.snapshot_id = s.snapshot_id) AS is_head \
-                     FROM {snapshots} s ORDER BY s.created_at DESC, s.snapshot_id DESC"
-                ),
-                &[],
-            )
-            .map_err(|e| pg_err("scanning snapshots for prune", e))?;
-
-        let mut unpinned_seen = 0usize;
-        let mut to_prune = Vec::new();
-        let mut kept = 0usize;
-        for row in rows {
-            let id: String = row.get(0);
-            let is_head: bool = row.get(1);
-            if is_head {
-                kept += 1;
-                continue;
-            }
-            if unpinned_seen < keep_last {
-                unpinned_seen += 1;
-                kept += 1;
-            } else {
-                to_prune.push(id);
-            }
-        }
-
-        if execute && !to_prune.is_empty() {
-            let mut tx =
-                client.transaction().map_err(|e| pg_err("starting graph prune transaction", e))?;
-            for id in &to_prune {
-                tx.execute(&format!("DELETE FROM {snapshots} WHERE snapshot_id = $1"), &[id])
-                    .map_err(|e| pg_err("deleting pruned graph snapshot", e))?;
-            }
-            tx.commit().map_err(|e| pg_err("committing graph prune", e))?;
-        }
-
-        Ok(GraphGcReport { executed: execute, kept_snapshots: kept, pruned_snapshot_ids: to_prune })
+        retention::prune_snapshots(self, keep_last, execute)
     }
 
     pub fn overview_counts(
@@ -833,92 +803,98 @@ impl PostgresGraphBaselineAdapter {
         snapshot_id: &str,
         top_n: usize,
     ) -> Result<GraphOverviewCounts, SearchError> {
-        let mut client = self.conn()?;
         let nodes = self.table("graph_nodes");
         let edges = self.table("graph_edges");
         let in_degree = self.table("graph_in_degree");
 
-        let mut out = GraphOverviewCounts::default();
+        retention::read_snapshot_consistent(
+            self,
+            snapshot_id,
+            |out: &GraphOverviewCounts| out.nodes == 0 && out.edges == 0,
+            |tx| {
+                let mut out = GraphOverviewCounts::default();
 
-        // 1. Node counts grouped by kind.
-        let kind_rows = client
-            .query(
-                &format!(
-                    "SELECT kind, COUNT(*)::BIGINT FROM {nodes} WHERE snapshot_id = $1 GROUP BY kind"
-                ),
-                &[&snapshot_id],
-            )
-            .map_err(|e| pg_err("counting graph_nodes by kind", e))?;
-        for row in kind_rows {
-            let kind: String = row.get(0);
-            let cnt = row.get::<_, i64>(1).max(0) as usize;
-            out.nodes += cnt;
-            match kind.as_str() {
-                "method" => out.methods = cnt,
-                "mdo" => out.mdos = cnt,
-                "attribute" => out.attributes = cnt,
-                "tabular_section" => out.tabular_sections = cnt,
-                "form" => out.forms = cnt,
-                "form_item" => out.form_items = cnt,
-                "form_attribute" => out.form_attributes = cnt,
-                _ => {}
-            }
-        }
+                // 1. Node counts grouped by kind.
+                let kind_rows = tx
+                    .query(
+                        &format!(
+                            "SELECT kind, COUNT(*)::BIGINT FROM {nodes} WHERE snapshot_id = $1 GROUP BY kind"
+                        ),
+                        &[&snapshot_id],
+                    )
+                    .map_err(|e| pg_err("counting graph_nodes by kind", e))?;
+                for row in kind_rows {
+                    let kind: String = row.get(0);
+                    let cnt = row.get::<_, i64>(1).max(0) as usize;
+                    out.nodes += cnt;
+                    match kind.as_str() {
+                        "method" => out.methods = cnt,
+                        "mdo" => out.mdos = cnt,
+                        "attribute" => out.attributes = cnt,
+                        "tabular_section" => out.tabular_sections = cnt,
+                        "form" => out.forms = cnt,
+                        "form_item" => out.form_items = cnt,
+                        "form_attribute" => out.form_attributes = cnt,
+                        _ => {}
+                    }
+                }
 
-        // Distinct modules: union of stored module ids and owning module prefix of `method/<scope>/<name>`.
-        let mod_count: i64 = client
-            .query_one(
-                &format!(
-                    "SELECT COUNT(DISTINCT mod_id)::BIGINT FROM (\
-                        SELECT id AS mod_id FROM {nodes} WHERE snapshot_id = $1 AND kind = 'module' \
-                        UNION \
-                        SELECT 'module/' || regexp_replace(substring(id FROM 8), '/[^/]+$', '') AS mod_id \
-                        FROM {nodes} WHERE snapshot_id = $1 AND kind = 'method' AND id LIKE 'method/%/%'\
-                     ) m"
-                ),
-                &[&snapshot_id],
-            )
-            .map_err(|e| pg_err("counting distinct modules", e))?
-            .get(0);
-        out.modules = mod_count.max(0) as usize;
+                // Distinct modules: union of stored module ids and owning module prefix of `method/<scope>/<name>`.
+                let mod_count: i64 = tx
+                    .query_one(
+                        &format!(
+                            "SELECT COUNT(DISTINCT mod_id)::BIGINT FROM (\
+                                SELECT id AS mod_id FROM {nodes} WHERE snapshot_id = $1 AND kind = 'module' \
+                                UNION \
+                                SELECT 'module/' || regexp_replace(substring(id FROM 8), '/[^/]+$', '') AS mod_id \
+                                FROM {nodes} WHERE snapshot_id = $1 AND kind = 'method' AND id LIKE 'method/%/%'\
+                             ) m"
+                        ),
+                        &[&snapshot_id],
+                    )
+                    .map_err(|e| pg_err("counting distinct modules", e))?
+                    .get(0);
+                out.modules = mod_count.max(0) as usize;
 
-        // 2. Edge counts + provenance breakdown.
-        let prov_rows = client
-            .query(
-                &format!(
-                    "SELECT provenance, COUNT(*)::BIGINT, COALESCE(SUM(CASE WHEN crosses <> 0 THEN 1 ELSE 0 END), 0)::BIGINT \
-                     FROM {edges} WHERE snapshot_id = $1 GROUP BY provenance"
-                ),
-                &[&snapshot_id],
-            )
-            .map_err(|e| pg_err("counting graph_edges by provenance", e))?;
-        for row in prov_rows {
-            let prov: String = row.get(0);
-            let cnt = row.get::<_, i64>(1).max(0) as usize;
-            let crosses = row.get::<_, i64>(2).max(0) as usize;
-            out.edges += cnt;
-            out.client_to_server_edges += crosses;
-            out.edge_provenance.insert(prov, cnt);
-        }
+                // 2. Edge counts + provenance breakdown.
+                let prov_rows = tx
+                    .query(
+                        &format!(
+                            "SELECT provenance, COUNT(*)::BIGINT, COALESCE(SUM(CASE WHEN crosses <> 0 THEN 1 ELSE 0 END), 0)::BIGINT \
+                             FROM {edges} WHERE snapshot_id = $1 GROUP BY provenance"
+                        ),
+                        &[&snapshot_id],
+                    )
+                    .map_err(|e| pg_err("counting graph_edges by provenance", e))?;
+                for row in prov_rows {
+                    let prov: String = row.get(0);
+                    let cnt = row.get::<_, i64>(1).max(0) as usize;
+                    let crosses = row.get::<_, i64>(2).max(0) as usize;
+                    out.edges += cnt;
+                    out.client_to_server_edges += crosses;
+                    out.edge_provenance.insert(prov, cnt);
+                }
 
-        // 3. Top-N by centrality.
-        if top_n > 0 {
-            let top_rows = client
-                .query(
-                    &format!(
-                        "SELECT id, degree FROM {in_degree} WHERE snapshot_id = $1 \
-                         ORDER BY degree DESC, id ASC LIMIT $2"
-                    ),
-                    &[&snapshot_id, &(top_n as i64)],
-                )
-                .map_err(|e| pg_err("fetching top centrality nodes", e))?;
-            out.top_in_degree_ids = top_rows
-                .into_iter()
-                .map(|r| (r.get::<_, String>(0), r.get::<_, i64>(1).max(0) as usize))
-                .collect();
-        }
+                // 3. Top-N by centrality.
+                if top_n > 0 {
+                    let top_rows = tx
+                        .query(
+                            &format!(
+                                "SELECT id, degree FROM {in_degree} WHERE snapshot_id = $1 \
+                                 ORDER BY degree DESC, id ASC LIMIT $2"
+                            ),
+                            &[&snapshot_id, &(top_n as i64)],
+                        )
+                        .map_err(|e| pg_err("fetching top centrality nodes", e))?;
+                    out.top_in_degree_ids = top_rows
+                        .into_iter()
+                        .map(|r| (r.get::<_, String>(0), r.get::<_, i64>(1).max(0) as usize))
+                        .collect();
+                }
 
-        Ok(out)
+                Ok(out)
+            },
+        )
     }
 
     pub fn fetch_node(
@@ -926,19 +902,7 @@ impl PostgresGraphBaselineAdapter {
         snapshot_id: &str,
         id: &str,
     ) -> Result<Option<GraphNodeRecord>, SearchError> {
-        let mut client = self.conn()?;
-        let nodes = self.table("graph_nodes");
-        let row = client
-            .query_opt(
-                &format!(
-                    "SELECT id, kind, name, qualified, module, file_root_id, file_path, \
-                            name_offset, sig_end, src_start, src_end, dispatch, is_export, addressable \
-                     FROM {nodes} WHERE snapshot_id = $1 AND id = $2"
-                ),
-                &[&snapshot_id, &id],
-            )
-            .map_err(|e| pg_err("fetching graph node", e))?;
-        Ok(row.as_ref().map(row_to_node))
+        retention::fetch_node_consistent(self, snapshot_id, id)
     }
 
     /// Streams matching method rows with the hash from the same immutable snapshot.
@@ -953,7 +917,6 @@ impl PostgresGraphBaselineAdapter {
     ) -> Result<(), SearchError> {
         use postgres::fallible_iterator::FallibleIterator;
 
-        let mut client = self.conn()?;
         let nodes = self.table("graph_nodes");
         let files = self.table("graph_files");
         let (predicate, value) = if exact_id {
@@ -971,16 +934,26 @@ impl PostgresGraphBaselineAdapter {
                  AND f.root_id=n.file_root_id AND f.path=n.file_path
              WHERE n.snapshot_id=$1 AND {predicate} AND n.kind='method' AND n.addressable<>0"
         );
-        let mut rows = client
-            .query_raw(&sql, [snapshot_id, value.as_str()])
-            .map_err(|error| pg_err("reading graph methods with file hashes", error))?;
-        while let Some(row) =
-            rows.next().map_err(|error| pg_err("reading a graph method", error))?
-        {
-            if let Ok(hash) = row.get::<_, Vec<u8>>(14).try_into() {
-                visit(row_to_node(&row), hash);
-            }
-        }
+        retention::read_snapshot_consistent(
+            self,
+            snapshot_id,
+            |visited| *visited == 0,
+            |tx| {
+                let mut rows = tx
+                    .query_raw(&sql, [snapshot_id, value.as_str()])
+                    .map_err(|error| pg_err("reading graph methods with file hashes", error))?;
+                let mut visited = 0usize;
+                while let Some(row) =
+                    rows.next().map_err(|error| pg_err("reading a graph method", error))?
+                {
+                    visited += 1;
+                    if let Ok(hash) = row.get::<_, Vec<u8>>(14).try_into() {
+                        visit(row_to_node(&row), hash);
+                    }
+                }
+                Ok(visited)
+            },
+        )?;
         Ok(())
     }
 
@@ -992,24 +965,25 @@ impl PostgresGraphBaselineAdapter {
         if ids.is_empty() {
             return Ok(HashMap::new());
         }
-        let mut client = self.conn()?;
         let nodes = self.table("graph_nodes");
-        let rows = client
-            .query(
-                &format!(
-                    "SELECT id, kind, name, qualified, module, file_root_id, file_path, \
-                            name_offset, sig_end, src_start, src_end, dispatch, is_export, addressable \
-                     FROM {nodes} WHERE snapshot_id = $1 AND id = ANY($2)"
-                ),
-                &[&snapshot_id, &ids],
-            )
-            .map_err(|e| pg_err("batch fetching graph nodes", e))?;
-        let mut map = HashMap::with_capacity(rows.len());
-        for row in &rows {
-            let rec = row_to_node(row);
-            map.insert(rec.id.clone(), rec);
-        }
-        Ok(map)
+        retention::read_snapshot_consistent(self, snapshot_id, HashMap::is_empty, |tx| {
+            let rows = tx
+                .query(
+                    &format!(
+                        "SELECT id, kind, name, qualified, module, file_root_id, file_path, \
+                                name_offset, sig_end, src_start, src_end, dispatch, is_export, addressable \
+                         FROM {nodes} WHERE snapshot_id = $1 AND id = ANY($2)"
+                    ),
+                    &[&snapshot_id, &ids],
+                )
+                .map_err(|e| pg_err("batch fetching graph nodes", e))?;
+            let mut map = HashMap::with_capacity(rows.len());
+            for row in &rows {
+                let rec = row_to_node(row);
+                map.insert(rec.id.clone(), rec);
+            }
+            Ok(map)
+        })
     }
 
     pub fn fetch_nodes_by_kind_prefix(
@@ -1018,20 +992,21 @@ impl PostgresGraphBaselineAdapter {
         kind: &str,
         prefix: &str,
     ) -> Result<Vec<GraphNodeRecord>, SearchError> {
-        let mut client = self.conn()?;
         let nodes = self.table("graph_nodes");
         let like_pattern = format!("{}%", escape_like(prefix));
-        let rows = client
-            .query(
-                &format!(
-                    "SELECT id, kind, name, qualified, module, file_root_id, file_path, \
-                            name_offset, sig_end, src_start, src_end, dispatch, is_export, addressable \
-                     FROM {nodes} WHERE snapshot_id = $1 AND kind = $2 AND id LIKE $3 ESCAPE '\\'"
-                ),
-                &[&snapshot_id, &kind, &like_pattern],
-            )
-            .map_err(|e| pg_err("fetching graph nodes by kind/prefix", e))?;
-        Ok(rows.iter().map(row_to_node).collect())
+        retention::read_snapshot_consistent(self, snapshot_id, Vec::is_empty, |tx| {
+            let rows = tx
+                .query(
+                    &format!(
+                        "SELECT id, kind, name, qualified, module, file_root_id, file_path, \
+                                name_offset, sig_end, src_start, src_end, dispatch, is_export, addressable \
+                         FROM {nodes} WHERE snapshot_id = $1 AND kind = $2 AND id LIKE $3 ESCAPE '\\'"
+                    ),
+                    &[&snapshot_id, &kind, &like_pattern],
+                )
+                .map_err(|e| pg_err("fetching graph nodes by kind/prefix", e))?;
+            Ok(rows.iter().map(row_to_node).collect())
+        })
     }
 
     pub fn synthesize_module_first_member(
@@ -1040,19 +1015,7 @@ impl PostgresGraphBaselineAdapter {
         lo: &str,
         hi: &str,
     ) -> Result<Option<ModuleFirstMember>, SearchError> {
-        let mut client = self.conn()?;
-        let nodes = self.table("graph_nodes");
-        let row = client
-            .query_opt(
-                &format!(
-                    "SELECT file_root_id, file_path, module FROM {nodes} \
-                     WHERE snapshot_id = $1 AND kind = 'method' AND id >= $2 AND id < $3 \
-                     ORDER BY id LIMIT 1"
-                ),
-                &[&snapshot_id, &lo, &hi],
-            )
-            .map_err(|e| pg_err("probing module first member", e))?;
-        Ok(row.map(|r| (r.get(0), r.get(1), r.get(2))))
+        retention::synthesize_module_first_member_consistent(self, snapshot_id, lo, hi)
     }
 
     pub fn module_members(
@@ -1061,28 +1024,29 @@ impl PostgresGraphBaselineAdapter {
         lo: &str,
         hi: &str,
     ) -> Result<Vec<(String, String, Option<bool>)>, SearchError> {
-        let mut client = self.conn()?;
         let nodes = self.table("graph_nodes");
-        let rows = client
-            .query(
-                &format!(
-                    "SELECT id, name, is_export FROM {nodes} \
-                     WHERE snapshot_id = $1 AND kind = 'method' AND id >= $2 AND id < $3 \
-                     ORDER BY name"
-                ),
-                &[&snapshot_id, &lo, &hi],
-            )
-            .map_err(|e| pg_err("listing module members", e))?;
-        Ok(rows
-            .into_iter()
-            .map(|r| {
-                (
-                    r.get::<_, String>(0),
-                    r.get::<_, String>(1),
-                    r.get::<_, Option<i16>>(2).map(|v| v != 0),
+        retention::read_snapshot_consistent(self, snapshot_id, Vec::is_empty, |tx| {
+            let rows = tx
+                .query(
+                    &format!(
+                        "SELECT id, name, is_export FROM {nodes} \
+                         WHERE snapshot_id = $1 AND kind = 'method' AND id >= $2 AND id < $3 \
+                         ORDER BY name"
+                    ),
+                    &[&snapshot_id, &lo, &hi],
                 )
-            })
-            .collect())
+                .map_err(|e| pg_err("listing module members", e))?;
+            Ok(rows
+                .into_iter()
+                .map(|r| {
+                    (
+                        r.get::<_, String>(0),
+                        r.get::<_, String>(1),
+                        r.get::<_, Option<i16>>(2).map(|v| v != 0),
+                    )
+                })
+                .collect())
+        })
     }
 
     /// Batched edge fetch for a BFS frontier (1–2 indexed SQL queries per hop, zero N+1).
@@ -1097,39 +1061,39 @@ impl PostgresGraphBaselineAdapter {
         if frontier.is_empty() || (!include_out && !include_in) {
             return Ok(Vec::new());
         }
-        let mut client = self.conn()?;
         let edges = self.table("graph_edges");
-        let mut out = Vec::new();
-        for (enabled, col, ctx) in [
-            (include_out, "from_id", "batch fetching outgoing graph edges"),
-            (include_in, "to_id", "batch fetching incoming graph edges"),
-        ] {
-            if !enabled {
-                continue;
-            }
-            let (sql, params): (String, Vec<&(dyn postgres::types::ToSql + Sync)>) = if kind_filter
-                .is_empty()
-            {
-                (
+        retention::read_snapshot_consistent(self, snapshot_id, Vec::is_empty, |tx| {
+            let mut out = Vec::new();
+            for (enabled, col, ctx) in [
+                (include_out, "from_id", "batch fetching outgoing graph edges"),
+                (include_in, "to_id", "batch fetching incoming graph edges"),
+            ] {
+                if !enabled {
+                    continue;
+                }
+                let (sql, params): (String, Vec<&(dyn postgres::types::ToSql + Sync)>) =
+                    if kind_filter.is_empty() {
+                        (
                         format!(
                             "SELECT from_id, to_id, kind, provenance, call_start, call_end, call_absent, crosses \
                              FROM {edges} WHERE snapshot_id = $1 AND {col} = ANY($2)"
                         ),
                         vec![&snapshot_id, &frontier],
                     )
-            } else {
-                (
+                    } else {
+                        (
                         format!(
                             "SELECT from_id, to_id, kind, provenance, call_start, call_end, call_absent, crosses \
                              FROM {edges} WHERE snapshot_id = $1 AND {col} = ANY($2) AND kind = ANY($3)"
                         ),
                         vec![&snapshot_id, &frontier, &kind_filter],
                     )
-            };
-            let rows = client.query(&sql, &params).map_err(|e| pg_err(ctx, e))?;
-            out.extend(rows.iter().map(row_to_edge));
-        }
-        Ok(out)
+                    };
+                let rows = tx.query(&sql, &params).map_err(|e| pg_err(ctx, e))?;
+                out.extend(rows.iter().map(row_to_edge));
+            }
+            Ok(out)
+        })
     }
 
     pub fn in_degree_batch(
@@ -1140,23 +1104,24 @@ impl PostgresGraphBaselineAdapter {
         if ids.is_empty() {
             return Ok(HashMap::new());
         }
-        let mut client = self.conn()?;
         let in_degree = self.table("graph_in_degree");
-        let rows = client
-            .query(
-                &format!(
-                    "SELECT id, degree FROM {in_degree} WHERE snapshot_id = $1 AND id = ANY($2)"
-                ),
-                &[&snapshot_id, &ids],
-            )
-            .map_err(|e| pg_err("batch fetching graph_in_degree", e))?;
-        let mut map = HashMap::with_capacity(rows.len());
-        for row in rows {
-            let id: String = row.get(0);
-            let deg = row.get::<_, i64>(1).max(0) as usize;
-            map.insert(id, deg);
-        }
-        Ok(map)
+        retention::read_snapshot_consistent(self, snapshot_id, HashMap::is_empty, |tx| {
+            let rows = tx
+                .query(
+                    &format!(
+                        "SELECT id, degree FROM {in_degree} WHERE snapshot_id = $1 AND id = ANY($2)"
+                    ),
+                    &[&snapshot_id, &ids],
+                )
+                .map_err(|e| pg_err("batch fetching graph_in_degree", e))?;
+            let mut map = HashMap::with_capacity(rows.len());
+            for row in rows {
+                let id: String = row.get(0);
+                let deg = row.get::<_, i64>(1).max(0) as usize;
+                map.insert(id, deg);
+            }
+            Ok(map)
+        })
     }
 
     /// Server-side `resolve()` candidate retrieval using `pg_trgm` GIN + `lower(name)`
@@ -1172,7 +1137,6 @@ impl PostgresGraphBaselineAdapter {
         if trimmed.is_empty() {
             return Ok(Vec::new());
         }
-        let mut client = self.conn()?;
         let nodes = self.table("graph_nodes");
         let cap = candidate_cap
             .map(|c| c.clamp(100, 20_000) as i64)
@@ -1186,24 +1150,26 @@ impl PostgresGraphBaselineAdapter {
         let like_full = format!("%{}%", escape_like(trimmed));
         let like_tail = format!("%{}%", escape_like(tail));
 
-        let rows = client
-            .query(
-                &format!(
-                    "SELECT id, kind FROM {nodes} \
-                     WHERE snapshot_id = $1 \
-                       AND (\
-                           lower(name) = $2 \
-                           OR lower(name) = $3 \
-                           OR id ILIKE $4 ESCAPE '\\' \
-                           OR name ILIKE $5 ESCAPE '\\' \
-                           OR qualified ILIKE $4 ESCAPE '\\'\
-                       ) \
-                     LIMIT $6"
-                ),
-                &[&snapshot_id, &lower_q, &lower_tail, &like_full, &like_tail, &cap],
-            )
-            .map_err(|e| pg_err("querying resolve candidates via pg_trgm", e))?;
-        Ok(rows.into_iter().map(|r| (r.get(0), r.get(1))).collect())
+        retention::read_snapshot_consistent(self, snapshot_id, Vec::is_empty, |tx| {
+            let rows = tx
+                .query(
+                    &format!(
+                        "SELECT id, kind FROM {nodes} \
+                         WHERE snapshot_id = $1 \
+                           AND (\
+                               lower(name) = $2 \
+                               OR lower(name) = $3 \
+                               OR id ILIKE $4 ESCAPE '\\' \
+                               OR name ILIKE $5 ESCAPE '\\' \
+                               OR qualified ILIKE $4 ESCAPE '\\'\
+                           ) \
+                         LIMIT $6"
+                    ),
+                    &[&snapshot_id, &lower_q, &lower_tail, &like_full, &like_tail, &cap],
+                )
+                .map_err(|e| pg_err("querying resolve candidates via pg_trgm", e))?;
+            Ok(rows.into_iter().map(|r| (r.get(0), r.get(1))).collect())
+        })
     }
 
     pub fn referencing_files(
@@ -1213,55 +1179,57 @@ impl PostgresGraphBaselineAdapter {
         attr_lo: &str,
         attr_hi: &str,
     ) -> Result<Vec<(String, String)>, SearchError> {
-        let mut client = self.conn()?;
         let nodes = self.table("graph_nodes");
         let edges = self.table("graph_edges");
-        let rows = client
-            .query(
-                &format!(
-                    "SELECT DISTINCT n.file_root_id, n.file_path \
-                     FROM {edges} e \
-                     JOIN {nodes} n ON n.snapshot_id = e.snapshot_id AND n.id = e.from_id \
-                     WHERE e.snapshot_id = $1 \
-                       AND (e.to_id = $2 OR (e.to_id >= $3 AND e.to_id < $4)) \
-                       AND n.kind IN ('method', 'module') \
-                       AND n.file_root_id IS NOT NULL AND n.file_path IS NOT NULL \
-                     ORDER BY n.file_root_id, n.file_path"
-                ),
-                &[&snapshot_id, &mdo_id, &attr_lo, &attr_hi],
-            )
-            .map_err(|e| pg_err("querying referencing_files", e))?;
-        Ok(rows.into_iter().map(|r| (r.get(0), r.get(1))).collect())
+        retention::read_snapshot_consistent(self, snapshot_id, Vec::is_empty, |tx| {
+            let rows = tx
+                .query(
+                    &format!(
+                        "SELECT DISTINCT n.file_root_id, n.file_path \
+                         FROM {edges} e \
+                         JOIN {nodes} n ON n.snapshot_id = e.snapshot_id AND n.id = e.from_id \
+                         WHERE e.snapshot_id = $1 \
+                           AND (e.to_id = $2 OR (e.to_id >= $3 AND e.to_id < $4)) \
+                           AND n.kind IN ('method', 'module') \
+                           AND n.file_root_id IS NOT NULL AND n.file_path IS NOT NULL \
+                         ORDER BY n.file_root_id, n.file_path"
+                    ),
+                    &[&snapshot_id, &mdo_id, &attr_lo, &attr_hi],
+                )
+                .map_err(|e| pg_err("querying referencing_files", e))?;
+            Ok(rows.into_iter().map(|r| (r.get(0), r.get(1))).collect())
+        })
     }
 
     pub fn list_files(&self, snapshot_id: &str) -> Result<Vec<GraphFileRecord>, SearchError> {
-        let mut client = self.conn()?;
         let files = self.table("graph_files");
-        let rows = client
-            .query(
-                &format!(
-                    "SELECT root_id, path, content_hash, fingerprint, sig_hash \
-                     FROM {files} WHERE snapshot_id = $1"
-                ),
-                &[&snapshot_id],
-            )
-            .map_err(|e| pg_err("listing graph_files manifest", e))?;
-        let mut out = Vec::with_capacity(rows.len());
-        for row in rows {
-            let hash_bytes: Vec<u8> = row.get(2);
-            let mut content_hash = [0u8; 32];
-            if hash_bytes.len() == 32 {
-                content_hash.copy_from_slice(&hash_bytes);
+        retention::read_snapshot_consistent(self, snapshot_id, Vec::is_empty, |tx| {
+            let rows = tx
+                .query(
+                    &format!(
+                        "SELECT root_id, path, content_hash, fingerprint, sig_hash \
+                         FROM {files} WHERE snapshot_id = $1"
+                    ),
+                    &[&snapshot_id],
+                )
+                .map_err(|e| pg_err("listing graph_files manifest", e))?;
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                let hash_bytes: Vec<u8> = row.get(2);
+                let mut content_hash = [0u8; 32];
+                if hash_bytes.len() == 32 {
+                    content_hash.copy_from_slice(&hash_bytes);
+                }
+                out.push(GraphFileRecord {
+                    root_id: row.get(0),
+                    path: row.get(1),
+                    content_hash,
+                    fingerprint: row.get::<_, i64>(3) as u64,
+                    sig_hash: row.get::<_, Option<i64>>(4).map(|v| v as u64),
+                });
             }
-            out.push(GraphFileRecord {
-                root_id: row.get(0),
-                path: row.get(1),
-                content_hash,
-                fingerprint: row.get::<_, i64>(3) as u64,
-                sig_hash: row.get::<_, Option<i64>>(4).map(|v| v as u64),
-            });
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
 
     /// Fetch all node ids belonging to a set of `(root_id, path)` file keys in PG baseline.
@@ -1273,22 +1241,23 @@ impl PostgresGraphBaselineAdapter {
         if files.is_empty() {
             return Ok(Vec::new());
         }
-        let mut client = self.conn()?;
         let nodes = self.table("graph_nodes");
         let root_ids: Vec<&str> = files.iter().map(|(r, _)| r.as_str()).collect();
         let paths: Vec<&str> = files.iter().map(|(_, p)| p.as_str()).collect();
-        let rows = client
-            .query(
-                &format!(
-                    "SELECT n.id FROM {nodes} n \
-                     JOIN unnest($2::text[], $3::text[]) AS f(root_id, path) \
-                       ON n.file_root_id = f.root_id AND n.file_path = f.path \
-                     WHERE n.snapshot_id = $1"
-                ),
-                &[&snapshot_id, &root_ids, &paths],
-            )
-            .map_err(|e| pg_err("fetching node ids for changed files", e))?;
-        Ok(rows.into_iter().map(|r| r.get(0)).collect())
+        retention::read_snapshot_consistent(self, snapshot_id, Vec::is_empty, |tx| {
+            let rows = tx
+                .query(
+                    &format!(
+                        "SELECT n.id FROM {nodes} n \
+                         JOIN unnest($2::text[], $3::text[]) AS f(root_id, path) \
+                           ON n.file_root_id = f.root_id AND n.file_path = f.path \
+                         WHERE n.snapshot_id = $1"
+                    ),
+                    &[&snapshot_id, &root_ids, &paths],
+                )
+                .map_err(|e| pg_err("fetching node ids for changed files", e))?;
+            Ok(rows.into_iter().map(|r| r.get(0)).collect())
+        })
     }
 
     /// Compute `affected_callers` (`caller_delta`) for signature-changed files via PG
@@ -1300,51 +1269,54 @@ impl PostgresGraphBaselineAdapter {
         target_scopes: &[String],
         method_lowers: &[String],
     ) -> Result<Vec<(String, String)>, SearchError> {
-        let mut client = self.conn()?;
         let nodes = self.table("graph_nodes");
         let edges = self.table("graph_edges");
         let unresolved = self.table("graph_unresolved_calls");
-        let mut callers: HashSet<(String, String)> = HashSet::new();
+        retention::read_snapshot_consistent(self, snapshot_id, Vec::is_empty, |tx| {
+            let mut callers: HashSet<(String, String)> = HashSet::new();
 
-        if !changed_node_ids.is_empty() {
-            let rows = client
-                .query(
-                    &format!(
-                        "SELECT DISTINCT n.file_root_id, n.file_path \
-                         FROM {edges} e \
-                         JOIN {nodes} n ON n.snapshot_id = e.snapshot_id AND n.id = e.from_id \
-                         WHERE e.snapshot_id = $1 AND e.to_id = ANY($2) \
-                           AND n.file_root_id IS NOT NULL AND n.file_path IS NOT NULL"
-                    ),
-                    &[&snapshot_id, &changed_node_ids],
-                )
-                .map_err(|e| pg_err("querying affected callers from graph_edges", e))?;
-            for r in rows {
-                callers.insert((r.get(0), r.get(1)));
+            if !changed_node_ids.is_empty() {
+                let rows = tx
+                    .query(
+                        &format!(
+                            "SELECT DISTINCT n.file_root_id, n.file_path \
+                             FROM {edges} e \
+                             JOIN {nodes} n ON n.snapshot_id = e.snapshot_id AND n.id = e.from_id \
+                             WHERE e.snapshot_id = $1 AND e.to_id = ANY($2) \
+                               AND n.file_root_id IS NOT NULL AND n.file_path IS NOT NULL"
+                        ),
+                        &[&snapshot_id, &changed_node_ids],
+                    )
+                    .map_err(|e| pg_err("querying affected callers from graph_edges", e))?;
+                for r in rows {
+                    callers.insert((r.get(0), r.get(1)));
+                }
             }
-        }
 
-        if !target_scopes.is_empty() && !method_lowers.is_empty() {
-            let rows = client
-                .query(
-                    &format!(
-                        "SELECT DISTINCT caller_root_id, caller_path \
-                         FROM {unresolved} \
-                         WHERE snapshot_id = $1 \
-                           AND target_scope = ANY($2) \
-                           AND method_lower = ANY($3)"
-                    ),
-                    &[&snapshot_id, &target_scopes, &method_lowers],
-                )
-                .map_err(|e| pg_err("querying affected callers from graph_unresolved_calls", e))?;
-            for r in rows {
-                callers.insert((r.get(0), r.get(1)));
+            if !target_scopes.is_empty() && !method_lowers.is_empty() {
+                let rows = tx
+                    .query(
+                        &format!(
+                            "SELECT DISTINCT caller_root_id, caller_path \
+                             FROM {unresolved} \
+                             WHERE snapshot_id = $1 \
+                               AND target_scope = ANY($2) \
+                               AND method_lower = ANY($3)"
+                        ),
+                        &[&snapshot_id, &target_scopes, &method_lowers],
+                    )
+                    .map_err(|e| {
+                        pg_err("querying affected callers from graph_unresolved_calls", e)
+                    })?;
+                for r in rows {
+                    callers.insert((r.get(0), r.get(1)));
+                }
             }
-        }
 
-        let mut list: Vec<(String, String)> = callers.into_iter().collect();
-        list.sort();
-        Ok(list)
+            let mut list: Vec<(String, String)> = callers.into_iter().collect();
+            list.sort();
+            Ok(list)
+        })
     }
 
     /// Fetch outgoing edges of a set of masked node IDs so local overlay can compute
@@ -1357,21 +1329,22 @@ impl PostgresGraphBaselineAdapter {
         if from_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let mut client = self.conn()?;
         let edges = self.table("graph_edges");
-        let rows = client
-            .query(
-                &format!(
-                    "SELECT to_id, COUNT(*)::BIGINT FROM {edges} \
-                     WHERE snapshot_id = $1 AND from_id = ANY($2) GROUP BY to_id"
-                ),
-                &[&snapshot_id, &from_ids],
-            )
-            .map_err(|e| pg_err("fetching outgoing target counts for masked nodes", e))?;
-        Ok(rows
-            .into_iter()
-            .map(|r| (r.get::<_, String>(0), r.get::<_, i64>(1).max(0) as usize))
-            .collect())
+        retention::read_snapshot_consistent(self, snapshot_id, Vec::is_empty, |tx| {
+            let rows = tx
+                .query(
+                    &format!(
+                        "SELECT to_id, COUNT(*)::BIGINT FROM {edges} \
+                         WHERE snapshot_id = $1 AND from_id = ANY($2) GROUP BY to_id"
+                    ),
+                    &[&snapshot_id, &from_ids],
+                )
+                .map_err(|e| pg_err("fetching outgoing target counts for masked nodes", e))?;
+            Ok(rows
+                .into_iter()
+                .map(|r| (r.get::<_, String>(0), r.get::<_, i64>(1).max(0) as usize))
+                .collect())
+        })
     }
 
     /// Fetch full node records belonging to a set of `(root_id, path)` file keys in PG baseline.
@@ -1383,25 +1356,26 @@ impl PostgresGraphBaselineAdapter {
         if files.is_empty() {
             return Ok(Vec::new());
         }
-        let mut client = self.conn()?;
         let nodes = self.table("graph_nodes");
         let root_ids: Vec<&str> = files.iter().map(|(r, _)| r.as_str()).collect();
         let paths: Vec<&str> = files.iter().map(|(_, p)| p.as_str()).collect();
-        let rows = client
-            .query(
-                &format!(
-                    "SELECT n.id, n.kind, n.name, n.qualified, n.module, n.file_root_id, \
-                            n.file_path, n.name_offset, n.sig_end, n.src_start, n.src_end, \
-                            n.dispatch, n.is_export, n.addressable \
-                     FROM {nodes} n \
-                     JOIN unnest($2::text[], $3::text[]) AS f(root_id, path) \
-                       ON n.file_root_id = f.root_id AND n.file_path = f.path \
-                     WHERE n.snapshot_id = $1"
-                ),
-                &[&snapshot_id, &root_ids, &paths],
-            )
-            .map_err(|e| pg_err("fetching node records for masked files", e))?;
-        Ok(rows.iter().map(row_to_node).collect())
+        retention::read_snapshot_consistent(self, snapshot_id, Vec::is_empty, |tx| {
+            let rows = tx
+                .query(
+                    &format!(
+                        "SELECT n.id, n.kind, n.name, n.qualified, n.module, n.file_root_id, \
+                                n.file_path, n.name_offset, n.sig_end, n.src_start, n.src_end, \
+                                n.dispatch, n.is_export, n.addressable \
+                         FROM {nodes} n \
+                         JOIN unnest($2::text[], $3::text[]) AS f(root_id, path) \
+                           ON n.file_root_id = f.root_id AND n.file_path = f.path \
+                         WHERE n.snapshot_id = $1"
+                    ),
+                    &[&snapshot_id, &root_ids, &paths],
+                )
+                .map_err(|e| pg_err("fetching node records for masked files", e))?;
+            Ok(rows.iter().map(row_to_node).collect())
+        })
     }
 
     /// Fetch full outgoing edge records for a set of masked node IDs.
@@ -1413,20 +1387,21 @@ impl PostgresGraphBaselineAdapter {
         if from_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let mut client = self.conn()?;
         let edges = self.table("graph_edges");
-        let rows = client
-            .query(
-                &format!(
-                    "SELECT from_id, to_id, kind, provenance, call_start, call_end, \
-                            call_absent, crosses \
-                     FROM {edges} \
-                     WHERE snapshot_id = $1 AND from_id = ANY($2)"
-                ),
-                &[&snapshot_id, &from_ids],
-            )
-            .map_err(|e| pg_err("fetching outgoing edges for masked nodes", e))?;
-        Ok(rows.iter().map(row_to_edge).collect())
+        retention::read_snapshot_consistent(self, snapshot_id, Vec::is_empty, |tx| {
+            let rows = tx
+                .query(
+                    &format!(
+                        "SELECT from_id, to_id, kind, provenance, call_start, call_end, \
+                                call_absent, crosses \
+                         FROM {edges} \
+                         WHERE snapshot_id = $1 AND from_id = ANY($2)"
+                    ),
+                    &[&snapshot_id, &from_ids],
+                )
+                .map_err(|e| pg_err("fetching outgoing edges for masked nodes", e))?;
+            Ok(rows.iter().map(row_to_edge).collect())
+        })
     }
 
     /// Fetch all callers in `graph_unresolved_calls` targeting any of the given scopes
@@ -1439,23 +1414,24 @@ impl PostgresGraphBaselineAdapter {
         if target_scopes.is_empty() {
             return Ok(Vec::new());
         }
-        let mut client = self.conn()?;
         let unresolved = self.table("graph_unresolved_calls");
-        let rows = client
-            .query(
-                &format!(
-                    "SELECT DISTINCT caller_root_id, caller_path \
-                     FROM {unresolved} \
-                     WHERE snapshot_id = $1 AND target_scope = ANY($2)"
-                ),
-                &[&snapshot_id, &target_scopes],
-            )
-            .map_err(|e| pg_err("querying unresolved callers by scope", e))?;
-        let mut list: Vec<(String, String)> =
-            rows.into_iter().map(|r| (r.get(0), r.get(1))).collect();
-        list.sort();
-        list.dedup();
-        Ok(list)
+        retention::read_snapshot_consistent(self, snapshot_id, Vec::is_empty, |tx| {
+            let rows = tx
+                .query(
+                    &format!(
+                        "SELECT DISTINCT caller_root_id, caller_path \
+                         FROM {unresolved} \
+                         WHERE snapshot_id = $1 AND target_scope = ANY($2)"
+                    ),
+                    &[&snapshot_id, &target_scopes],
+                )
+                .map_err(|e| pg_err("querying unresolved callers by scope", e))?;
+            let mut list: Vec<(String, String)> =
+                rows.into_iter().map(|r| (r.get(0), r.get(1))).collect();
+            list.sort();
+            list.dedup();
+            Ok(list)
+        })
     }
 
     /// Return the subset of `ids` that already exist in `graph_nodes` for `snapshot_id`.
@@ -1467,15 +1443,16 @@ impl PostgresGraphBaselineAdapter {
         if ids.is_empty() {
             return Ok(HashSet::new());
         }
-        let mut client = self.conn()?;
         let nodes = self.table("graph_nodes");
-        let rows = client
-            .query(
-                &format!("SELECT id FROM {nodes} WHERE snapshot_id = $1 AND id = ANY($2)"),
-                &[&snapshot_id, &ids],
-            )
-            .map_err(|e| pg_err("checking existing node ids", e))?;
-        Ok(rows.into_iter().map(|r| r.get(0)).collect())
+        retention::read_snapshot_consistent(self, snapshot_id, HashSet::is_empty, |tx| {
+            let rows = tx
+                .query(
+                    &format!("SELECT id FROM {nodes} WHERE snapshot_id = $1 AND id = ANY($2)"),
+                    &[&snapshot_id, &ids],
+                )
+                .map_err(|e| pg_err("checking existing node ids", e))?;
+            Ok(rows.into_iter().map(|r| r.get(0)).collect())
+        })
     }
 }
 
