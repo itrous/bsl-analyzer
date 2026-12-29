@@ -4,7 +4,7 @@ use crate::{AnalysisContext, BodyContext};
 use crate::{Diagnostic, DiagnosticCode, Fix, TextEdit};
 use hir::LocalRange;
 use intern::NormName;
-use syntax::{NodeOrToken, SyntaxElement, SyntaxKind, SyntaxToken};
+use syntax::{SyntaxKind, SyntaxToken};
 
 pub const METADATA: DiagnosticMetadata = define_metadata! {
     diagnostic_type: DiagnosticType::CodeSmell,
@@ -64,11 +64,11 @@ fn remove_label_fix(name: &str, range: LocalRange, ctx: &BodyContext) -> Option<
         if tok == colon {
             break;
         }
-        cursor = next_token_past_empty(&tok);
+        cursor = syntax::next_token_past_empty(&tok);
     }
 
     let needs_space = syntax::prev_token_past_empty(&tilde).is_some_and(|t| !t.kind().is_trivia())
-        && next_token_past_empty(&colon).is_some_and(|t| !t.kind().is_trivia());
+        && syntax::next_token_past_empty(&colon).is_some_and(|t| !t.kind().is_trivia());
 
     let new_text = if needs_space { " ".to_string() } else { String::new() };
     let label = format!("Удалить метку \"{name}\"");
@@ -86,7 +86,7 @@ fn remove_label_fix(name: &str, range: LocalRange, ctx: &BodyContext) -> Option<
 /// labels on one line stays linear in line length. Stopping conservatively on an adjacent
 /// `LABEL_STMT` keeps `~М1: ~М2: // BSLLS-off` out of `source.fixAll` without rescanning.
 fn after_label_forbids_fix_all(colon: &SyntaxToken) -> bool {
-    let mut cur = next_token_past_empty(colon);
+    let mut cur = syntax::next_token_past_empty(colon);
     while let Some(tok) = cur {
         match tok.kind() {
             SyntaxKind::WHITESPACE | SyntaxKind::SEMICOLON => {}
@@ -94,7 +94,7 @@ fn after_label_forbids_fix_all(colon: &SyntaxToken) -> bool {
             SyntaxKind::NEWLINE => return false,
             _ => return tok.parent().is_some_and(|p| p.kind() == SyntaxKind::LABEL_STMT),
         }
-        cur = next_token_past_empty(&tok);
+        cur = syntax::next_token_past_empty(&tok);
     }
     false
 }
@@ -110,38 +110,6 @@ fn controlled_by_extension(ctx: &BodyContext) -> bool {
             .filter_map(|method| hir::extract_change_and_validate(&method))
             .any(|change| NormName::intern(&change.target) == name)
     })
-}
-
-fn next_token_past_empty(token: &SyntaxToken) -> Option<SyntaxToken> {
-    let mut from: SyntaxElement = NodeOrToken::Token(token.clone());
-    loop {
-        if let Some(neighbour) = from.next_sibling_or_token() {
-            if let Some(found) = first_token_past_empty(neighbour) {
-                return Some(found);
-            }
-        }
-        let parent = match &from {
-            NodeOrToken::Token(t) => t.parent(),
-            NodeOrToken::Node(n) => n.parent(),
-        }?;
-        from = NodeOrToken::Node(parent);
-    }
-}
-
-fn first_token_past_empty(start: SyntaxElement) -> Option<SyntaxToken> {
-    let mut current = Some(start);
-    while let Some(element) = current {
-        match &element {
-            NodeOrToken::Token(t) => return Some(t.clone()),
-            NodeOrToken::Node(n) => {
-                if let Some(found) = n.first_child_or_token().and_then(first_token_past_empty) {
-                    return Some(found);
-                }
-            }
-        }
-        current = element.next_sibling_or_token();
-    }
-    None
 }
 
 #[cfg(test)]

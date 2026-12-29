@@ -655,6 +655,8 @@ pub fn parse_form_module_path(path: &str) -> Option<FormKey> {
     }
 }
 
+// shortcut: path-only parsing follows module_path invariant 4 (Designer `Ext` wins over an EDT
+// command named `Ext` under an object named `CommonCommands`), upgrade only if ModuleIndex carries source format
 fn parse_command_module_key(normalized: &str) -> Option<NormalizedCommandKey> {
     let parsed = bsl_metadata::module_path::parse_command_module_path(normalized)?;
     let (owner, cmd_name) = match parsed {
@@ -1118,9 +1120,8 @@ mod tests {
         let ext_obj = FileId::from_raw(4);
         let base_journal = FileId::from_raw(5);
         let ext_journal = FileId::from_raw(6);
-        let base_ext_cmd = FileId::from_raw(7);
-        let ext_ext_cmd = FileId::from_raw(8);
-        let base_common_commands = FileId::from_raw(9);
+        let base_designer_named_commands = FileId::from_raw(7);
+        let ext_designer_named_commands = FileId::from_raw(8);
         let index = ModuleIndex::build_from_paths(
             [
                 (base_common, "/base/CommonCommands/Печать/Ext/CommandModule.bsl"),
@@ -1132,9 +1133,14 @@ mod tests {
                     "/base/DocumentJournals/Продажи/Commands/Печать/Ext/CommandModule.bsl",
                 ),
                 (ext_journal, "/ext/ЖурналыДокументов/Продажи/Команды/Печать/CommandModule.bsl"),
-                (base_ext_cmd, "/base/Catalogs/CommonCommands/Commands/Ext/Ext/CommandModule.bsl"),
-                (ext_ext_cmd, "/ext/Catalogs/CommonCommands/Commands/Ext/CommandModule.bsl"),
-                (base_common_commands, "/base/CommonCommands/Commands/Ext/CommandModule.bsl"),
+                (
+                    base_designer_named_commands,
+                    "/base/Catalogs/Документы/Commands/Команды/Ext/CommandModule.bsl",
+                ),
+                (
+                    ext_designer_named_commands,
+                    "/ext/Catalogs/Документы/Commands/Команды/CommandModule.bsl",
+                ),
             ]
             .into_iter(),
         );
@@ -1144,9 +1150,14 @@ mod tests {
         assert_eq!(index.sibling_bodies(ext_obj), vec![base_obj]);
         assert_eq!(index.sibling_bodies(base_journal), vec![ext_journal]);
         assert_eq!(index.sibling_bodies(ext_journal), vec![base_journal]);
-        assert_eq!(index.sibling_bodies(base_ext_cmd), vec![ext_ext_cmd]);
-        assert_eq!(index.sibling_bodies(ext_ext_cmd), vec![base_ext_cmd]);
-        assert!(index.sibling_bodies(base_common_commands).is_empty());
+        assert_eq!(
+            index.sibling_bodies(base_designer_named_commands),
+            vec![ext_designer_named_commands]
+        );
+        assert_eq!(
+            index.sibling_bodies(ext_designer_named_commands),
+            vec![base_designer_named_commands]
+        );
     }
 
     #[test]

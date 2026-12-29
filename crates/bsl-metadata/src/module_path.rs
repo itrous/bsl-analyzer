@@ -78,14 +78,14 @@ pub fn collection_directory(segment: &str) -> Option<MdoType> {
 /// Canonical English directory name for any known 1C metadata collection directory
 /// (including collections without an `MdoType`, such as `DocumentJournals` and `FilterCriteria`).
 pub fn canonical_collection_dir(segment: &str) -> Option<&'static str> {
-    if let Some(en) = crate::source_layout::english_collection_for_alias(segment) {
+    let nfc = stdx::unicode::normalize_nfc(segment);
+    if let Some(en) = crate::source_layout::english_collection_for_alias(&nfc) {
         return Some(en);
     }
-    if let Some(mdo) = collection_directory(segment) {
-        return Some(mdo.english_name());
-    }
-    let composed = stdx::unicode::normalize_nfc(segment).fold_lower();
-    match composed.as_str() {
+    match nfc.fold_lower().as_str() {
+        "commonmodules" | "общиемодули" => Some("CommonModules"),
+        "queues" | "очереди" => Some("Queues"),
+        "palettecolors" | "цветапалитры" => Some("PaletteColors"),
         "sequences" | "последовательности" => Some("Sequences"),
         "recalculations" | "перерасчеты" | "перерасчёты" => {
             Some("Recalculations")
@@ -310,28 +310,21 @@ pub fn parse_command_module_path<'a>(normalized_path: &'a str) -> Option<Command
     }
 
     // Designer layout: …/<Container>/<Cmd>/Ext/CommandModule.bsl
-    // An object named `CommonCommands` or `Commands` with an EDT command named `Ext`
-    // (`…/<KnownCollection>/CommonCommands/Commands/Ext/CommandModule.bsl`) matches the
-    // 4-segment Designer tail too; `parts[n - 5]` being a known collection proves the EDT shape.
     if n >= 4 && conventional_of(parts[n - 2]) == Some(Conv::Ext) {
-        let is_edt_object_named_ext =
-            n >= 5 && is_commands_dir(parts[n - 3]) && is_known_collection_dir(parts[n - 5]);
-        if !is_edt_object_named_ext {
-            let command_name = parts[n - 3];
-            let container = parts[n - 4];
-            if is_common_commands_dir(container) {
-                return Some(CommandModulePath::Common { command_name, is_edt: false });
-            }
-            if conventional_of(container) == Some(Conv::Commands) && n >= 6 {
-                let object_name = parts[n - 5];
-                let collection = parts[n - 6];
-                return Some(CommandModulePath::Object {
-                    collection,
-                    object_name,
-                    command_name,
-                    is_edt: false,
-                });
-            }
+        let command_name = parts[n - 3];
+        let container = parts[n - 4];
+        if is_common_commands_dir(container) {
+            return Some(CommandModulePath::Common { command_name, is_edt: false });
+        }
+        if conventional_of(container) == Some(Conv::Commands) && n >= 6 {
+            let object_name = parts[n - 5];
+            let collection = parts[n - 6];
+            return Some(CommandModulePath::Object {
+                collection,
+                object_name,
+                command_name,
+                is_edt: false,
+            });
         }
     }
 
@@ -817,18 +810,22 @@ mod tests {
             })
         );
         assert_eq!(
-            parse_command_module_path("src/Catalogs/CommonCommands/Commands/Ext/CommandModule.bsl"),
+            parse_command_module_path("Catalogs/Документы/Commands/Команды/Ext/CommandModule.bsl"),
             Some(CommandModulePath::Object {
                 collection: "Catalogs",
-                object_name: "CommonCommands",
-                command_name: "Ext",
-                is_edt: true,
+                object_name: "Документы",
+                command_name: "Команды",
+                is_edt: false,
             })
         );
-        assert_eq!(
-            parse_command_module_path("src/CommonCommands/Commands/Ext/CommandModule.bsl"),
-            Some(CommandModulePath::Common { command_name: "Commands", is_edt: false })
-        );
+        assert_eq!(canonical_collection_dir("ОбщиеМодули"), Some("CommonModules"));
+        assert_eq!(canonical_collection_dir("Очереди"), Some("Queues"));
+        assert_eq!(canonical_collection_dir("ЦветаПалитры"), Some("PaletteColors"));
+        assert_eq!(canonical_collection_dir("ЖурналыДокументов"), Some("DocumentJournals"));
+        assert_eq!(canonical_collection_dir("Отче\u{0308}ты"), Some("Reports"));
+        for dir in ["CommonModules", "Queues", "PaletteColors", "DocumentJournals", "Reports"] {
+            assert_eq!(canonical_collection_dir(dir), Some(dir));
+        }
         assert_eq!(
             substrate_listed_family(std::path::Path::new("src/CommonModules/Ext/Module.bsl")),
             Some("CommonModules")
