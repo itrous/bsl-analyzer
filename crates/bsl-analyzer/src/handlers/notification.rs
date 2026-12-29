@@ -559,6 +559,12 @@ pub fn handle_did_open(state: &mut GlobalState, params: DidOpenTextDocumentParam
     // client opened. Only this one file is admitted: nothing walks its directory.
     // Recorded before the disk gate: a deferred open is replayed later, and the
     // replay must already know the client named this path.
+    if state.pending_paused_exclusions_refresh && state.workspace_root.is_none() {
+        crate::help_bootstrap::flush_pending_exclusions(state);
+        if state.pending_paused_exclusions_refresh {
+            state.pending_opened_after_paused_save.insert(uri.clone());
+        }
+    }
     if path_matches_source_exclusion(state, &uri) {
         tracing::info!(%uri, "didOpen: document is excluded by [source].exclude; analysed as a client-named buffer");
         state.client_named_excluded.insert(uri.clone());
@@ -877,6 +883,7 @@ fn close_client_named_excluded(state: &mut GlobalState, uri: &Url) {
 
 pub fn handle_did_close(state: &mut GlobalState, params: DidCloseTextDocumentParams) -> Result<()> {
     let _p = tracing::info_span!("handle_did_close", uri = %params.text_document.uri).entered();
+    state.pending_opened_after_paused_save.remove(&params.text_document.uri);
 
     let uri = params.text_document.uri;
 
@@ -1259,15 +1266,13 @@ pub fn handle_did_save(state: &mut GlobalState, params: DidSaveTextDocumentParam
                 .flatten();
             let config_input = project_model::is_project_input_file_name(name)
                 || state.is_config_extends_path(&path)
-                || pending_root.as_deref().is_some_and(|root| {
-                    let _refuse = stdx::read_gate::refuse_pause_on_this_thread();
-                    !stdx::read_gate::is_paused_fresh(root)
-                        && !project_model::workspace_config_extends_paused(root)
-                        && project_model::workspace_config_extends_paths(root).contains(&path)
-                });
+                || (pending_root.is_some()
+                    && !project_model::is_bsl_source_path(&path)
+                    && (state.pending_paused_exclusions_refresh
+                        || stdx::read_gate::is_paused_fresh(&path)));
             if config_input {
                 if let Some(root) = pending_root {
-                    crate::help_bootstrap::refresh_pending_exclusions(state, &root, &path);
+                    crate::help_bootstrap::refresh_pending_exclusions(state, &root, Some(&path));
                 } else {
                     let paused = stdx::read_gate::is_paused(&path) || state.config_reload_paused();
                     if paused {

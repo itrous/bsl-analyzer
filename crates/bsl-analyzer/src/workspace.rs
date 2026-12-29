@@ -1666,7 +1666,7 @@ impl GlobalState {
     /// Put open documents the exclusions no longer cover back into analysis, with
     /// the editor's buffer as their text: an unsaved buffer stays more authoritative
     /// than the disk it was kept out of while excluded.
-    fn readmit_open_documents(&mut self) {
+    pub(crate) fn readmit_open_documents(&mut self) {
         let colliding_edt = self.colliding_edt_filter();
         let mut readmitted = false;
         for uri in self.mem_docs.uris() {

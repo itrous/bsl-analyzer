@@ -429,16 +429,13 @@ pub fn pause_refused_on_this_thread() -> bool {
     PAUSE_REFUSED.with(std::cell::Cell::get)
 }
 
-fn refuse_pause_requested(path: &Path) -> bool {
-    if !REFUSE_PAUSE.with(std::cell::Cell::get) {
-        return false;
-    }
-    if is_paused(path) {
-        PAUSE_REFUSED.with(|flag| flag.set(true));
-        true
+fn cancelled_read_error() -> io::Error {
+    let message = if pause_refused_on_this_thread() {
+        "source pause deferred"
     } else {
-        false
-    }
+        "source read cancelled"
+    };
+    io::Error::new(io::ErrorKind::Interrupted, message)
 }
 
 pub fn note_pause_refusal() {
@@ -734,6 +731,10 @@ pub fn wait_until_open(path: &Path, cancelled: &dyn Fn() -> bool) -> Wait {
             return Wait::Cancelled;
         }
         let Some(deadline) = latest_deadline(&gates) else { return Wait::Open };
+        if pause_refusal_mode_active() {
+            note_pause_refusal();
+            return Wait::Cancelled;
+        }
         waiting.sync(&gates);
         let remaining = deadline.duration_since(SystemTime::now()).unwrap_or_default();
         std::thread::sleep(remaining.min(WAIT_SLICE));
@@ -779,6 +780,10 @@ pub fn wait_until_open_tree(root: &Path, cancelled: &dyn Fn() -> bool) -> Wait {
         let Some(deadline) = latest_deadline(&gates) else {
             return Wait::Open;
         };
+        if pause_refusal_mode_active() {
+            note_pause_refusal();
+            return Wait::Cancelled;
+        }
         waiting.sync(&gates);
         let remaining = deadline.duration_since(SystemTime::now()).unwrap_or_default();
         std::thread::sleep(remaining.min(WAIT_SLICE));
@@ -877,20 +882,17 @@ pub fn read_aliased(path: impl AsRef<Path>, walked: impl AsRef<Path>) -> io::Res
     let path = path.as_ref();
     let walked = walked.as_ref();
     loop {
-        if refuse_pause_requested(path) || refuse_pause_requested(walked) {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "source pause deferred"));
-        }
         if wait_until_open(path, &|| false) == Wait::Cancelled
             || wait_until_open(walked, &|| false) == Wait::Cancelled
             || cancel_requested()
         {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "source read cancelled"));
+            return Err(cancelled_read_error());
         }
         match open_watched(path, &[path, walked]) {
             Ok(Some(file)) => return read_file(file),
-            Ok(None) if REFUSE_PAUSE.with(std::cell::Cell::get) => {
+            Ok(None) if pause_refusal_mode_active() => {
                 note_pause_refusal();
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "source pause deferred"));
+                return Err(cancelled_read_error());
             }
             Ok(None) => {}
             Err(error) => return Err(error),
@@ -937,17 +939,14 @@ pub fn read_to_string_unless_paused_aliased(
 /// [`wait_until_open`].
 fn open_settled(path: &Path) -> io::Result<std::fs::File> {
     loop {
-        if refuse_pause_requested(path) {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "source pause deferred"));
-        }
         if wait_until_open(path, &|| false) == Wait::Cancelled || cancel_requested() {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "source read cancelled"));
+            return Err(cancelled_read_error());
         }
         match open_unless_paused(path) {
             Ok(Some(file)) => return Ok(file),
-            Ok(None) if REFUSE_PAUSE.with(std::cell::Cell::get) => {
+            Ok(None) if pause_refusal_mode_active() => {
                 note_pause_refusal();
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "source pause deferred"));
+                return Err(cancelled_read_error());
             }
             Ok(None) => continue,
             Err(error) => return Err(error),
@@ -1037,22 +1036,19 @@ pub fn open_with_settled(
     mut open: impl FnMut() -> io::Result<std::fs::File>,
 ) -> io::Result<std::fs::File> {
     loop {
-        if watched.iter().any(|path| refuse_pause_requested(path)) {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "source pause deferred"));
-        }
         for path in watched {
             if wait_until_open(path, &|| false) == Wait::Cancelled {
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "source read cancelled"));
+                return Err(cancelled_read_error());
             }
         }
         if cancel_requested() {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "source read cancelled"));
+            return Err(cancelled_read_error());
         }
         match open_with_unless_paused(watched, &mut open) {
             Ok(Some(file)) => return Ok(file),
-            Ok(None) if REFUSE_PAUSE.with(std::cell::Cell::get) => {
+            Ok(None) if pause_refusal_mode_active() => {
                 note_pause_refusal();
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "source pause deferred"));
+                return Err(cancelled_read_error());
             }
             Ok(None) => continue,
             Err(error) => return Err(error),
