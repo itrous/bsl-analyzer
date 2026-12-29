@@ -191,6 +191,71 @@ fn the_built_in_corpus_holds_interface_facts_and_no_texts() {
     );
 }
 
+#[test]
+fn every_corrected_name_is_a_misspelt_name_of_the_built_in_facts() {
+    let overlays: Value =
+        serde_json::from_str(include_str!("../data/platform_overlays.json")).expect("overlay JSON");
+    let facts: Value = serde_json::from_str(FACTS).expect("the built-in corpus is JSON");
+    let data =
+        PlatformData::from_help(PlatformHelp::without_io(&PlatformHelpRequest::Bundled).unwrap());
+    let mut served = std::collections::HashSet::new();
+    served.extend(data.all_types().iter().map(|ty| (&*ty.name, &*ty.english_name)));
+    served.extend(data.all_methods().iter().map(|m| (&*m.name, &*m.english_name)));
+    served.extend(data.all_properties().iter().map(|p| (&*p.name, &*p.english_name)));
+    served.extend(data.all_global_functions().iter().map(|f| (&*f.name, &*f.english_name)));
+    let mut checked = 0;
+    for element in overlays["element_name_corrections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|entry| entry["elements"].as_array().unwrap())
+    {
+        let (russian, english) =
+            (element["russian_name"].as_str().unwrap(), element["english_name"].as_str().unwrap());
+        let extracted = ["types", "methods", "global_functions", "properties"].iter().any(|name| {
+            facts[*name]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|record| record["name"] == russian && record["english_name"] == english)
+        });
+        assert!(extracted, "{russian} / {english} is not in the facts: delete the correction");
+        let right = (
+            element["platform_russian_name"].as_str().unwrap_or(russian),
+            element["platform_english_name"].as_str().unwrap_or(english),
+        );
+        assert!(!served.contains(&(russian, english)), "{russian} / {english} is still served");
+        assert!(served.contains(&right), "{right:?} is not served");
+        checked += 1;
+    }
+    assert!(checked > 40, "only {checked} corrections were checked");
+}
+
+#[test]
+fn the_corrected_names_resolve_in_the_built_in_facts() {
+    let data =
+        PlatformData::from_help(PlatformHelp::without_io(&PlatformHelpRequest::Bundled).unwrap());
+    assert!(data.get_method("SpreadsheetDocument", "ConvertToCompactDocument").is_some());
+    assert!(data.get_method("SpreadsheetDocument", "ConvertToCompactMode").is_none());
+    assert_eq!(data.get_type("NDEFMessage").unwrap().name, "СообщениеNDEF");
+    assert!(data.get_type("MessageNDEF").is_none());
+    assert!(!data.get_type_properties("AddInAttachmentType").is_empty());
+    for name in ["Multiselect", "MultipleChoice", "CheckFileExist", "CheckFileExistence"] {
+        assert!(data.get_property("FileDialog", name).is_some(), "{name}");
+    }
+    assert_eq!(
+        data.get_property("FileDialog", "Multiselect").unwrap().id,
+        data.get_property("FileDialog", "MultipleChoice").unwrap().id,
+        "alias must resolve to the same canonical property record"
+    );
+    let catalog = bsl_platform::PlatformGlobalCatalog::instance();
+    assert!(
+        catalog.lookup("ReduceEventLog").is_none(),
+        "ReduceEventLog must not remain in PlatformGlobalCatalog after element_name_corrections"
+    );
+    assert!(catalog.lookup("TruncateEventLog").is_some());
+}
+
 /// The allow-list is what rejects a text: a record with a description must fail it.
 #[test]
 fn the_structural_check_rejects_a_description() {
@@ -423,6 +488,70 @@ fn system_enum_values_carry_no_availability_of_their_own() {
         let member = data.get_property(collection, member).expect("member must exist");
         assert!(member.context.is_some(), "{collection}.{}", member.name);
     }
+}
+
+/// Every curated correction of where a system enumeration is available names an
+/// enumeration of the catalog, still disagrees with the EDT model in each of its releases,
+/// and is what both the catalog and the type record serve. A correction the regenerated
+/// catalog already agrees with has nothing left to correct.
+#[test]
+fn every_system_enum_environment_correction_is_needed_and_served() {
+    let overlays: Value =
+        serde_json::from_str(include_str!("../data/platform_overlays.json")).unwrap();
+    let model: Value = serde_json::from_str(include_str!("../data/global_catalog.json")).unwrap();
+    let data = PlatformData::from_help(
+        PlatformHelp::without_io(&PlatformHelpRequest::Bundled).expect("built-in facts"),
+    );
+    let catalog = PlatformGlobalCatalog::instance();
+
+    let mut checked = 0;
+    for entry in overlays["system_enum_environment_corrections"].as_array().unwrap() {
+        let environment = entry["environment"].as_str().unwrap();
+        let available = entry["available"].as_bool().unwrap();
+        let served = |context: Option<bsl_platform::ContextAvailability>| {
+            let context = context.expect("an enumeration carries its availability");
+            match environment {
+                "thin_client" => context.thin_client,
+                "server" => context.server,
+                other => panic!("no such environment: {other}"),
+            }
+        };
+        for name in entry["enumerations"].as_array().unwrap() {
+            let name = name.as_str().unwrap();
+            for release in model["releases"].as_array().unwrap() {
+                let source = &release["source"];
+                let version = source["platform_version"].as_str().unwrap();
+                let bit = source["environment_mask_bits"][environment].as_u64().unwrap();
+                let symbol = release["symbols"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|symbol| {
+                        symbol["kind"] == "system_enum"
+                            && ["en", "ru"].iter().any(|field| {
+                                symbol[*field].as_str().is_some_and(|candidate| {
+                                    stdx::case::eq_ignore_case(candidate, name)
+                                })
+                            })
+                    })
+                    .unwrap_or_else(|| panic!("{name} is no system enumeration of {version}"));
+                assert_ne!(
+                    symbol["environment_mask"].as_u64().unwrap() & bit != 0,
+                    available,
+                    "{name}, {environment}: the model of {version} needs no correction"
+                );
+                let symbol = catalog.lookup_for_target(Some(version), name).unwrap();
+                assert_eq!(served(symbol.context), available, "{name}, {environment}, {version}");
+            }
+            let symbol = catalog.lookup(name).unwrap();
+            assert_eq!(symbol.kind, PlatformGlobalKind::SystemEnum, "{name}");
+            assert_eq!(served(symbol.context), available, "{name}, {environment}");
+            let ty = data.get_type(name).unwrap_or_else(|| panic!("{name} is a built-in type"));
+            assert_eq!(served(ty.context), available, "{name}, {environment}: the type record");
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 105);
 }
 
 /// The curated corrections and attestations of `platform_overlays.json` are

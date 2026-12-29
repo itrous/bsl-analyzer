@@ -3,6 +3,7 @@ pub mod callback_description;
 pub mod capability;
 mod db;
 pub mod deprecation;
+mod element_names;
 mod global_catalog;
 pub mod help;
 mod parameter_series;
@@ -10,6 +11,7 @@ mod platform_variants;
 pub mod security;
 mod snapshot;
 pub mod standard_mdo_attributes;
+mod system_enum_environments;
 mod types;
 
 mod overlays;

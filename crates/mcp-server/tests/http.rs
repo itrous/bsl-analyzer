@@ -241,56 +241,69 @@ async fn disallowed_host_is_rejected_before_mcp_dispatch() {
     server.stop().await;
 }
 
-/// A browser `Origin` neither opens nor closes the door: the gate is the `Host`.
+/// An `Origin` must name an allowed authority, like the `Host`, and never replaces it. A
+/// client that is not a browser sends none, so its absence is not refused.
 ///
-/// The transport can validate `Origin` too, but only against an allowlist we deliberately
-/// never populate — leaving that list empty is what keeps a non-browser client, which sends
-/// no `Origin` at all, from being refused. The pair below pins both halves of that decision:
-/// presenting an `Origin` must not get a request past the `Host` gate, and must not get it
-/// refused either. Without the first half the gate would pass on a build that stopped
-/// checking `Host`; without the second, on a build that started refusing every `Origin`.
+/// The probe is an `initialize`, not a `ping`: a request that needs a session the test has not
+/// opened is turned away by the transport, and then "refused" would not tell by whom.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_origin_header_changes_nothing_on_either_side_of_the_host_gate() {
+async fn an_origin_is_held_to_the_allowlist_of_the_host() {
     let server = TestServer::start(loopback_allowed_hosts()).await;
     let client = reqwest::Client::new();
 
-    // An `initialize`, not a `ping`: a request that needs a session the test has not opened
-    // is turned away by the transport before anything looks at `Origin`, and then "not
-    // refused" would hold no matter what the Origin handling did. This one is served, so
-    // the assertion below is about the answer rather than about the absence of one status.
-    let allowed = client
-        .post(server.mcp_url())
-        .header(HOST, "127.0.0.1")
+    for (host, origin, served) in [
+        ("127.0.0.1", None, true),
+        ("127.0.0.1", Some("http://127.0.0.1:6274"), true),
+        ("127.0.0.1", Some("https://app.example.test"), false),
+        ("127.0.0.1", Some("null"), false),
+        ("attacker.example", Some("http://127.0.0.1"), false),
+    ] {
+        let mut request = client
+            .post(server.mcp_url())
+            .header(HOST, host)
+            .header(ACCEPT, MCP_ACCEPT)
+            .header(CONTENT_TYPE, "application/json");
+        if let Some(origin) = origin {
+            request = request.header(ORIGIN, origin);
+        }
+        let response = request
+            .body(
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"origin-probe","version":"0"}}}"#,
+            )
+            .send()
+            .await
+            .expect("request should receive an HTTP response");
+        let status = response.status();
+        let body = response.text().await.expect("the answer has a body");
+        if served {
+            assert!(
+                status.is_success() && body.contains("protocolVersion"),
+                "{host} {origin:?} was not served: {status} {body}"
+            );
+        } else {
+            assert_eq!(status, reqwest::StatusCode::FORBIDDEN, "{host} {origin:?}: {body}");
+        }
+    }
+
+    let health = client
+        .get(server.health_url())
         .header(ORIGIN, "https://app.example.test")
-        .header(ACCEPT, MCP_ACCEPT)
-        .header(CONTENT_TYPE, "application/json")
-        .body(
-            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"origin-probe","version":"0"}}}"#,
-        )
         .send()
         .await
         .expect("request should receive an HTTP response");
-    let status = allowed.status();
-    let body = allowed.text().await.expect("the answer has a body");
-    assert!(
-        status.is_success() && body.contains("protocolVersion"),
-        "a request carrying an Origin was not served: {status} {body}"
-    );
+    assert_eq!(health.status(), reqwest::StatusCode::FORBIDDEN, "/health sits behind the gate");
 
-    let refused = client
-        .post(server.mcp_url())
-        .header(HOST, "attacker.example")
+    let mixed_origins = client
+        .get(server.health_url())
+        .header(ORIGIN, "http://127.0.0.1")
         .header(ORIGIN, "https://app.example.test")
-        .header(ACCEPT, MCP_ACCEPT)
-        .header(CONTENT_TYPE, "application/json")
-        .body(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#)
         .send()
         .await
         .expect("request should receive an HTTP response");
     assert_eq!(
-        refused.status(),
+        mixed_origins.status(),
         reqwest::StatusCode::FORBIDDEN,
-        "a disallowed Host was served because the request carried an Origin"
+        "any disallowed Origin header must refuse the request"
     );
 
     server.stop().await;
@@ -628,6 +641,14 @@ async fn every_refusal_before_routing_announces_the_closed_connection() {
         (
             "a disallowed Host",
             response_head_for(address, &host_refusal_request("attacker.example")).await,
+        ),
+        (
+            "a disallowed Origin",
+            response_head_for(
+                address,
+                &host_refusal_request(&format!("{address}\r\nOrigin: http://attacker.example")),
+            )
+            .await,
         ),
     ];
     for (refusal, head) in refusals {

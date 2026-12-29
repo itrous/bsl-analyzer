@@ -801,8 +801,15 @@ mod contract_surface {
                     baseline-config
                     branch
                     commit
+                    configuration-root
                     corpus = workspace-code | reference
+                    extension !no-extensions
+                    extension-depends-on
+                    external !no-externals
+                    external-depends-on
                     keep-superseded-serving
+                    no-extensions !extension
+                    no-externals !external
                     parent-snapshot-id
                     snapshot-id
                     source-dir (-s)

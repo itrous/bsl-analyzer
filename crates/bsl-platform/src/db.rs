@@ -465,6 +465,11 @@ impl PlatformDataInner {
                 properties_by_name.insert((ru_type_key.clone(), en_prop_key), idx);
             }
         }
+        crate::element_names::index_property_aliases(
+            &properties,
+            &type_en_to_ru,
+            &mut properties_by_name,
+        );
 
         let mut property_docs_by_id = FxHashMap::default();
         for (idx, docs) in property_docs.iter().enumerate() {
@@ -481,6 +486,11 @@ impl PlatformDataInner {
             global_properties_by_name.insert(ru_key, idx);
             global_properties_by_name.insert(en_key, idx);
         }
+        crate::element_names::index_global_property_aliases(
+            &properties,
+            GLOBAL_CONTEXT_OWNER,
+            &mut global_properties_by_name,
+        );
 
         // `ВариантМодифицирован` and the rest of the per-MDO extension surface
         // live on `… form extension …` types, not on the base form contract.
