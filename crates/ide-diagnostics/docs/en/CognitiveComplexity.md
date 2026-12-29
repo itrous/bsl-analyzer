@@ -21,7 +21,7 @@ The implementation follows the public SonarSource specification.
   nested one level, like the body of `If`.
 - A run of the same logical operator adds one point as a whole: `A And B And C`
   is one, `A And B Or C` is two. `Not (...)` starts a new run.
-- `Goto` and a recursive call add one point.
+- Each `Goto` adds one point; a recursive method adds one more point.
 
 ## Recommendations
 

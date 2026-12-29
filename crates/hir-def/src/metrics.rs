@@ -1,4 +1,5 @@
 use crate::hir::{BinaryOp, Expr, ExprIdx, IfStmt, Stmt, StmtIdx};
+use crate::preproc_condition::PreprocCondition;
 use crate::{Body, ExprId, IdConversion, StmtId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,12 +171,16 @@ impl MetricsVisitor {
             }
 
             Stmt::PreprocIf(preproc) => {
-                self.cognitive += 1 + nesting;
+                self.cognitive += 1 + nesting + preproc_condition_sequences(&preproc.condition);
                 for &child in preproc.then_branch.iter() {
                     self.visit_stmt(body, child, nesting + 1);
                 }
-                for (_cond_range, _directive_range, elsif_body) in preproc.elsif_branches.iter() {
-                    self.cognitive += 1;
+                for (i, (_cond_range, _directive_range, elsif_body)) in
+                    preproc.elsif_branches.iter().enumerate()
+                {
+                    let cond_seq =
+                        preproc.elsif_conditions.get(i).map_or(0, preproc_condition_sequences);
+                    self.cognitive += 1 + cond_seq;
                     for &child in elsif_body.iter() {
                         self.visit_stmt(body, child, nesting + 1);
                     }
@@ -318,7 +323,48 @@ impl LogicalChain {
 
     /// Runs of the same operator: `А И Б И В` is one, `А И Б ИЛИ В` is two.
     fn sequences(&self) -> u32 {
-        1 + self.ops.windows(2).filter(|pair| pair[0] != pair[1]).count() as u32
+        logical_sequences(&self.ops)
+    }
+}
+
+fn logical_sequences(ops: &[BinaryOp]) -> u32 {
+    if ops.is_empty() {
+        return 0;
+    }
+    1 + ops.windows(2).filter(|pair| pair[0] != pair[1]).count() as u32
+}
+
+fn preproc_condition_sequences(cond: &PreprocCondition) -> u32 {
+    fn collect<'a>(
+        cond: &'a PreprocCondition,
+        ops: &mut Vec<BinaryOp>,
+        operands: &mut Vec<&'a PreprocCondition>,
+    ) {
+        match cond {
+            PreprocCondition::And(lhs, rhs) => {
+                collect(lhs, ops, operands);
+                ops.push(BinaryOp::And);
+                collect(rhs, ops, operands);
+            }
+            PreprocCondition::Or(lhs, rhs) => {
+                collect(lhs, ops, operands);
+                ops.push(BinaryOp::Or);
+                collect(rhs, ops, operands);
+            }
+            _ => operands.push(cond),
+        }
+    }
+
+    match cond {
+        PreprocCondition::And(_, _) | PreprocCondition::Or(_, _) => {
+            let mut ops = Vec::new();
+            let mut operands = Vec::new();
+            collect(cond, &mut ops, &mut operands);
+            logical_sequences(&ops)
+                + operands.into_iter().map(preproc_condition_sequences).sum::<u32>()
+        }
+        PreprocCondition::Not(inner) => preproc_condition_sequences(inner),
+        PreprocCondition::Symbol(_) | PreprocCondition::Unknown => 0,
     }
 }
 
@@ -699,6 +745,28 @@ mod tests {
         let preproc =
             "#Если Сервер Тогда\n#ИначеЕсли Клиент Тогда\nПока В Цикл\nКонецЦикла;\n#КонецЕсли";
         assert_eq!(cognitive(preproc), 1 + 1 + 2);
+    }
+
+    #[test]
+    fn preproc_conditions_count_logical_sequences() {
+        assert_eq!(
+            cognitive(
+                "#Если Сервер Тогда\n\
+                 #ИначеЕсли ТонкийКлиент ИЛИ ВебКлиент Тогда\n\
+                 Пока В Цикл\nКонецЦикла;\n\
+                 #КонецЕсли"
+            ),
+            1 + 1 + 1 + 2
+        );
+        assert_eq!(
+            cognitive("#Если Сервер ИЛИ ТонкийКлиент ИЛИ ВебКлиент Тогда\n#КонецЕсли"),
+            1 + 1
+        );
+        assert_eq!(
+            cognitive("#Если Сервер И НЕ (ТонкийКлиент ИЛИ ВебКлиент) Тогда\n#КонецЕсли"),
+            1 + 2
+        );
+        assert_eq!(cognitive("#If Server Or ThinClient And WebClient Then\n#EndIf"), 1 + 2);
     }
 
     #[test]
