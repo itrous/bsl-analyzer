@@ -3,6 +3,7 @@ pub mod callback_description;
 pub mod capability;
 mod db;
 pub mod deprecation;
+mod element_names;
 mod global_catalog;
 pub mod help;
 mod parameter_series;

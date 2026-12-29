@@ -184,6 +184,8 @@ const OVERLAY_ROOT_FIELDS: &[&str] = &[
     "call_value_effects",
     "removed_members",
     "system_enum_environment_corrections",
+    "element_name_corrections",
+    "property_name_aliases",
 ];
 
 #[derive(Debug)]

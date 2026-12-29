@@ -206,6 +206,7 @@ impl PlatformSnapshot {
             crate::overlays::parse_resolved_parameter_passing_attestations(&data, overlays)
                 .map_err(overlay_error)?;
 
+        crate::element_names::apply(&mut data, overlays).map_err(overlay_error)?;
         let mut snapshot = decode(&data)?;
         crate::system_enum_environments::SystemEnumEnvironments::parse(overlays)
             .map_err(overlay_error)?
