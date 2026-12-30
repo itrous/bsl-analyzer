@@ -196,6 +196,74 @@ fn build_module_env_and_shadows(
     (method_env, member_scopes)
 }
 
+/// Resolve each receiver expression that names a common module (directly, through a local
+/// bound via `ОбщийМодуль`/`CommonModule`, or chained inline on that accessor), respecting
+/// local, module-variable, form-member shadowing and preprocessor scope.
+pub fn resolve_library_call_modules<'a, F>(
+    body: &Body,
+    receivers: &[ExprIdx],
+    module_ctx: F,
+) -> FxHashMap<ExprIdx, Name>
+where
+    F: FnOnce() -> Option<CatchModuleContext<'a>>,
+{
+    let mut resolved = FxHashMap::default();
+    if receivers.is_empty() {
+        return resolved;
+    }
+
+    let (method_env, member_scopes) = build_module_env_and_shadows(module_ctx());
+    if method_env.is_dead() {
+        return resolved;
+    }
+
+    let has_path_receiver =
+        receivers.iter().any(|&receiver| matches!(body.expr_idx(receiver), Expr::Path(_)));
+    let common_bindings =
+        has_path_receiver.then(|| CommonModuleBindings::for_body(body, method_env, &member_scopes));
+
+    let mut direct_paths: Vec<(ExprIdx, ExprId, &Name)> = Vec::new();
+    let mut inline_accessors: Vec<(ExprIdx, ExprId, &Name, Name)> = Vec::new();
+
+    for &receiver in receivers {
+        let receiver_id = ExprId::from_idx(receiver);
+        if body.is_await_expression(receiver) || body.is_torn_expression(receiver_id) {
+            continue;
+        }
+        if let Expr::Path(module) = body.expr_idx(receiver) {
+            if let Some(bound) = common_bindings.as_ref().and_then(|b| b.resolve(receiver)) {
+                resolved.insert(receiver, bound.clone());
+            } else {
+                direct_paths.push((receiver, receiver_id, module));
+            }
+        } else if let Some((owner_expr, owner_name, target)) =
+            common_module_call_owner_and_target(body, receiver)
+        {
+            inline_accessors.push((receiver, owner_expr, owner_name, target));
+        }
+    }
+
+    if !direct_paths.is_empty() || !inline_accessors.is_empty() {
+        let reads = direct_paths
+            .iter()
+            .map(|&(_, id, name)| (id, name))
+            .chain(inline_accessors.iter().map(|&(_, id, name, _)| (id, name)));
+        let states = classify_global_reads(body, method_env, &member_scopes, reads);
+        for (receiver, receiver_id, module) in direct_paths {
+            if states.get(&receiver_id) == Some(&GlobalReadState::LiveUnshadowed) {
+                resolved.insert(receiver, module.clone());
+            }
+        }
+        for (receiver, owner_expr, _, target) in inline_accessors {
+            if states.get(&owner_expr) == Some(&GlobalReadState::LiveUnshadowed) {
+                resolved.insert(receiver, target);
+            }
+        }
+    }
+
+    resolved
+}
+
 fn resolve_pending_module_calls<'a, F>(
     body: &Body,
     flags: &mut [RecoveryFlags],
@@ -209,54 +277,8 @@ fn resolve_pending_module_calls<'a, F>(
     }
 
     let reg = registry();
-    let (method_env, member_scopes) = build_module_env_and_shadows(module_ctx());
-    let mut resolved = FxHashMap::default();
-    if !method_env.is_dead() {
-        let has_path_receiver = pending
-            .iter()
-            .any(|&(_, receiver, _)| matches!(body.expr_idx(receiver), Expr::Path(_)));
-        let common_bindings = has_path_receiver
-            .then(|| CommonModuleBindings::for_body(body, method_env, &member_scopes));
-
-        let mut direct_paths: Vec<(ExprIdx, ExprId, &Name)> = Vec::new();
-        let mut inline_accessors: Vec<(ExprIdx, ExprId, &Name, Name)> = Vec::new();
-
-        for &(_, receiver, _) in pending {
-            let receiver_id = ExprId::from_idx(receiver);
-            if body.is_await_expression(receiver) || body.is_torn_expression(receiver_id) {
-                continue;
-            }
-            if let Expr::Path(module) = body.expr_idx(receiver) {
-                if let Some(bound) = common_bindings.as_ref().and_then(|b| b.resolve(receiver)) {
-                    resolved.insert(receiver, bound.clone());
-                } else {
-                    direct_paths.push((receiver, receiver_id, module));
-                }
-            } else if let Some((owner_expr, owner_name, target)) =
-                common_module_call_owner_and_target(body, receiver)
-            {
-                inline_accessors.push((receiver, owner_expr, owner_name, target));
-            }
-        }
-
-        if !direct_paths.is_empty() || !inline_accessors.is_empty() {
-            let reads = direct_paths
-                .iter()
-                .map(|&(_, id, name)| (id, name))
-                .chain(inline_accessors.iter().map(|&(_, id, name, _)| (id, name)));
-            let states = classify_global_reads(body, method_env, &member_scopes, reads);
-            for (receiver, receiver_id, module) in direct_paths {
-                if states.get(&receiver_id) == Some(&GlobalReadState::LiveUnshadowed) {
-                    resolved.insert(receiver, module.clone());
-                }
-            }
-            for (receiver, owner_expr, _, target) in inline_accessors {
-                if states.get(&owner_expr) == Some(&GlobalReadState::LiveUnshadowed) {
-                    resolved.insert(receiver, target);
-                }
-            }
-        }
-    }
+    let receivers: Vec<ExprIdx> = pending.iter().map(|&(_, receiver, _)| receiver).collect();
+    let resolved = resolve_library_call_modules(body, &receivers, module_ctx);
 
     for &(catch_idx, receiver, method) in pending {
         let library = resolved
@@ -264,6 +286,65 @@ fn resolve_pending_module_calls<'a, F>(
             .and_then(|module| reg.lookup_module_method(module.as_str(), method));
         flags[catch_idx]
             .record(classify_entry_or_name(library.or_else(|| reg.lookup_global(method)), method));
+    }
+}
+
+/// Walk statements across control-flow branches in source order.
+/// `raise_escapes` flips to `false` inside a nested `Попытка` body (where a `Raise` is caught
+/// locally); `visit_nested_except` controls whether the `Исключение` part of a nested `Попытка`
+/// is traversed.
+fn walk_branch_stmts(
+    body: &Body,
+    stmts: &[StmtIdx],
+    raise_escapes: bool,
+    visit_nested_except: bool,
+    visit_leaf: &mut impl FnMut(StmtIdx, bool),
+) {
+    for &stmt_idx in stmts {
+        match body.stmt_idx(stmt_idx) {
+            Stmt::If(if_stmt) => {
+                walk_branch_stmts(
+                    body,
+                    &if_stmt.then_branch,
+                    raise_escapes,
+                    visit_nested_except,
+                    visit_leaf,
+                );
+                for (_, branch) in if_stmt.elsif_branches.iter() {
+                    walk_branch_stmts(body, branch, raise_escapes, visit_nested_except, visit_leaf);
+                }
+                if let Some(branch) = &if_stmt.else_branch {
+                    walk_branch_stmts(body, branch, raise_escapes, visit_nested_except, visit_leaf);
+                }
+            }
+            Stmt::PreprocIf(preproc) => {
+                walk_branch_stmts(
+                    body,
+                    &preproc.then_branch,
+                    raise_escapes,
+                    visit_nested_except,
+                    visit_leaf,
+                );
+                for (_, _, branch) in preproc.elsif_branches.iter() {
+                    walk_branch_stmts(body, branch, raise_escapes, visit_nested_except, visit_leaf);
+                }
+                if let Some(branch) = &preproc.else_branch {
+                    walk_branch_stmts(body, branch, raise_escapes, visit_nested_except, visit_leaf);
+                }
+            }
+            Stmt::While { body: loop_body, .. }
+            | Stmt::For { body: loop_body, .. }
+            | Stmt::ForEach { body: loop_body, .. } => {
+                walk_branch_stmts(body, loop_body, raise_escapes, visit_nested_except, visit_leaf);
+            }
+            Stmt::Try { body: try_body, except } => {
+                walk_branch_stmts(body, try_body, false, visit_nested_except, visit_leaf);
+                if visit_nested_except {
+                    walk_branch_stmts(body, except, raise_escapes, visit_nested_except, visit_leaf);
+                }
+            }
+            _ => visit_leaf(stmt_idx, raise_escapes),
+        }
     }
 }
 
@@ -281,49 +362,54 @@ fn scan_stmts<'a>(
     flags: &mut RecoveryFlags,
     pending: &mut Vec<(usize, ExprIdx, &'a str)>,
 ) {
-    for &stmt_idx in stmts.iter() {
-        match body.stmt_idx(stmt_idx) {
-            Stmt::Raise { .. } => {
-                if raise_escapes {
-                    flags.raise = true;
-                } else {
-                    flags.other = true;
-                }
+    walk_branch_stmts(body, stmts, raise_escapes, true, &mut |stmt_idx, escapes| match body
+        .stmt_idx(stmt_idx)
+    {
+        Stmt::Raise { .. } => {
+            if escapes {
+                flags.raise = true;
+            } else {
+                flags.other = true;
             }
-            Stmt::Expr(expr_id) => {
-                if let Some(kind) = recovery_kind_or_defer(body, *expr_id, catch_idx, pending) {
-                    flags.record(kind);
-                }
-            }
-            Stmt::If(if_stmt) => {
-                scan_stmts(body, &if_stmt.then_branch, raise_escapes, catch_idx, flags, pending);
-                for (_, branch) in if_stmt.elsif_branches.iter() {
-                    scan_stmts(body, branch, raise_escapes, catch_idx, flags, pending);
-                }
-                if let Some(branch) = &if_stmt.else_branch {
-                    scan_stmts(body, branch, raise_escapes, catch_idx, flags, pending);
-                }
-            }
-            Stmt::PreprocIf(preproc) => {
-                scan_stmts(body, &preproc.then_branch, raise_escapes, catch_idx, flags, pending);
-                for (_, _, branch) in preproc.elsif_branches.iter() {
-                    scan_stmts(body, branch, raise_escapes, catch_idx, flags, pending);
-                }
-                if let Some(branch) = &preproc.else_branch {
-                    scan_stmts(body, branch, raise_escapes, catch_idx, flags, pending);
-                }
-            }
-            Stmt::While { body: loop_body, .. }
-            | Stmt::For { body: loop_body, .. }
-            | Stmt::ForEach { body: loop_body, .. } => {
-                scan_stmts(body, loop_body, raise_escapes, catch_idx, flags, pending);
-            }
-            Stmt::Try { body: try_body, except } => {
-                scan_stmts(body, try_body, false, catch_idx, flags, pending);
-                scan_stmts(body, except, raise_escapes, catch_idx, flags, pending);
-            }
-            _ => flags.other = true,
         }
+        Stmt::Expr(expr_id) => {
+            if let Some(kind) = recovery_kind_or_defer(body, *expr_id, catch_idx, pending) {
+                flags.record(kind);
+            }
+        }
+        _ => flags.other = true,
+    });
+}
+
+/// The calls that are statements of their own among `stmts`, in source order across all branches.
+/// Returns `(stmt_idx, call_expr)`. With `nested_handlers` off, the `Исключение` part of a
+/// `Попытка` is left out.
+pub fn statement_calls(
+    body: &Body,
+    stmts: &[StmtIdx],
+    nested_handlers: bool,
+) -> Vec<(StmtIdx, ExprId)> {
+    let mut calls = Vec::new();
+    walk_branch_stmts(body, stmts, true, nested_handlers, &mut |stmt_idx, _| {
+        if let Stmt::Expr(call) = body.stmt_idx(stmt_idx) {
+            if matches!(body.expr_idx(*call), Expr::Call { .. } | Expr::MethodCall { .. }) {
+                calls.push((stmt_idx, ExprId::from_idx(*call)));
+            }
+        }
+    });
+    calls
+}
+
+/// Extract `(optional receiver expression, method name)` from a bare or qualified call expression.
+pub fn call_receiver_and_method(body: &Body, expr_id: ExprIdx) -> Option<(Option<ExprIdx>, &Name)> {
+    match body.expr_idx(expr_id) {
+        Expr::Call { callee, .. } => match body.expr_idx(*callee) {
+            Expr::Path(name) => Some((None, name)),
+            Expr::Field { base, field } => Some((Some(*base), field)),
+            _ => None,
+        },
+        Expr::MethodCall { receiver, method, .. } => Some((Some(*receiver), method)),
+        _ => None,
     }
 }
 
@@ -372,16 +458,12 @@ fn recovery_kind_or_defer<'a>(
             Some(classify_entry_or_name(reg.lookup_global(method), method))
         }
     };
-    match body.expr_idx(expr_id) {
-        Expr::Call { callee, .. } => match body.expr_idx(*callee) {
-            Expr::Path(name) => {
-                Some(classify_entry_or_name(reg.lookup_global(name.as_str()), name.as_str()))
-            }
-            Expr::Field { base, field } => qualified(*base, field.as_str()),
-            _ => Some(RecoveryKind::None),
-        },
-        Expr::MethodCall { receiver, method, .. } => qualified(*receiver, method.as_str()),
-        _ => Some(RecoveryKind::None),
+    match call_receiver_and_method(body, expr_id) {
+        Some((None, name)) => {
+            Some(classify_entry_or_name(reg.lookup_global(name.as_str()), name.as_str()))
+        }
+        Some((Some(receiver), method)) => qualified(receiver, method.as_str()),
+        None => Some(RecoveryKind::None),
     }
 }
 

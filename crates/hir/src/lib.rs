@@ -28,11 +28,12 @@ pub use hir_ty::{
     bare_global_name_claim, manager_collection_env, resolve_platform_global_property_type,
     BareGlobalClaim, BodyShadowScope,
 };
-pub use hir_ty::{comment_declares_a_type, compat_mode, min_platform};
 pub use hir_ty::{
-    deleted_by_wrapper_calls, extract_language_entries, resolve_static_strings,
-    unshadowed_platform_global_calls, BodyFlow, StaticStringValue, TyLoweringContext,
+    catch_handlers_project_log, deleted_by_wrapper_calls, extract_language_entries,
+    resolve_static_strings, unshadowed_platform_global_calls, BodyFlow, ProjectCatchLog,
+    StaticStringValue, TyLoweringContext,
 };
+pub use hir_ty::{comment_declares_a_type, compat_mode, min_platform};
 pub use hir_ty::{is_form_items_collection_ty, FORM_ITEMS_TYPE_EN, FORM_ITEMS_TYPE_RU};
 pub use hir_ty::{
     method_has_form_context, notify_foreign_module_methods,

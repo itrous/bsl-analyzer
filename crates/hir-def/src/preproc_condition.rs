@@ -283,6 +283,15 @@ impl PreprocCondition {
         })
     }
 
+    /// The condition is true under every valuation of its symbols, whatever
+    /// environment the code runs in: `Сервер Или Не Сервер`.
+    pub fn is_tautology(&self) -> bool {
+        (0..1u16 << PreprocSymbol::MODELLED_COUNT).all(|valuation| {
+            self.eval_with_symbol(&|sym| sym.valuation_bit().map(|bit| valuation & (1 << bit) != 0))
+                == Some(true)
+        })
+    }
+
     fn eval_in_mode(&self, env: EnvFlags, server: Option<bool>) -> Option<bool> {
         match server {
             None => self.eval(env),
