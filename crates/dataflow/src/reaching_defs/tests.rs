@@ -1806,3 +1806,30 @@ fn a_write_followed_only_by_non_raising_assignments_does_not_reach_the_handler()
     );
     assert_eq!(nested.read(&nested.solve(), "м1", "x"), strings(&["Unknown", "W:F"]));
 }
+
+#[test]
+fn indexed_assignment_preserves_prior_base_definition() {
+    let f = fixture(
+        "Процедура Т()\n    x = \"A\";\n    x[0] = \"B\";\n    y = x;\n    Если x = \"м1\" Тогда КонецЕсли;\nКонецПроцедуры\n",
+    );
+    let solved = f.solve();
+    assert_eq!(f.read(&solved, "м1", "x"), strings(&["A", "B"]));
+
+    let read_stmt = f
+        .body
+        .body_stmts()
+        .find(|&id| {
+            matches!(
+                f.body.stmt(id),
+                Stmt::Assign { target, .. }
+                    if matches!(f.body.expr_idx(*target), Expr::Path(name) if name.as_str() == "y")
+            )
+        })
+        .expect("y = x statement");
+    let direct = solved.defs_for_var_at_stmt("x", read_stmt).expect("defs at y = x");
+    let indexed = StatementReadIndex::new(Arc::new(solved))
+        .before("x", read_stmt)
+        .expect("indexed defs at y = x");
+    assert_eq!(indexed, direct);
+    assert_eq!(direct.len(), 2);
+}
