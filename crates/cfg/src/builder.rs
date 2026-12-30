@@ -318,9 +318,10 @@ impl CfgBuilder {
 
     fn walk_if_statement_hir(&mut self, stmt_id: StmtIdx, body: &Body) {
         if let Stmt::If(if_stmt) = body.stmt_idx(stmt_id) {
+            let origin = StmtId::from_idx(stmt_id);
             let cond_vertex = self.cfg.add_vertex_with_origin(
                 CfgVertex::Conditional(ConditionalVertex::new(ExprId::from_idx(if_stmt.condition))),
-                StmtId::from_idx(stmt_id),
+                origin,
             );
             self.protect(cond_vertex);
 
@@ -329,6 +330,8 @@ impl CfgBuilder {
             }
 
             let merge_block = self.new_block();
+            self.cfg.set_stmt_entry(origin, cond_vertex);
+            self.cfg.set_stmt_continuation(origin, merge_block);
 
             let then_block = self.new_block();
             self.cfg.add_edge(cond_vertex, then_block, CfgEdgeType::TrueBranch);
@@ -396,6 +399,7 @@ impl CfgBuilder {
         use hir_def::hir::HirPreBranchKind;
 
         if let Stmt::PreprocIf(preproc_if) = body.stmt_idx(stmt_id) {
+            let origin = StmtId::from_idx(stmt_id);
             let cond_vertex = self.cfg.add_vertex(CfgVertex::PreprocCondition(
                 PreprocConditionVertex::with_ranges(
                     preproc_if.condition_range,
@@ -409,6 +413,8 @@ impl CfgBuilder {
             }
 
             let merge_block = self.new_block();
+            self.cfg.set_stmt_entry(origin, cond_vertex);
+            self.cfg.set_stmt_continuation(origin, merge_block);
 
             let mut current_cond = cond_vertex;
             let mut saw_else = false;
@@ -493,6 +499,8 @@ impl CfgBuilder {
         self.cfg.add_edge(header, body_block, CfgEdgeType::TrueBranch);
 
         let after_loop = self.new_block();
+        self.cfg.set_stmt_entry(origin, entry.unwrap_or(header));
+        self.cfg.set_stmt_continuation(origin, after_loop);
         self.loop_stack.push(LoopFrame { header, exit: after_loop });
 
         self.current_block = Some(body_block);
@@ -518,8 +526,8 @@ impl CfgBuilder {
     /// may interrupt the protected statements before any of them completes.
     fn walk_try_statement_hir(&mut self, stmt_id: StmtIdx, body: &Body) {
         if let Stmt::Try { body: try_body, except } = body.stmt_idx(stmt_id) {
-            let try_vertex =
-                self.cfg.add_vertex_with_origin(CfgVertex::Try, StmtId::from_idx(stmt_id));
+            let origin = StmtId::from_idx(stmt_id);
+            let try_vertex = self.cfg.add_vertex_with_origin(CfgVertex::Try, origin);
 
             if let Some(current) = self.current_block {
                 self.cfg.add_edge(current, try_vertex, CfgEdgeType::Unconditional);
@@ -530,6 +538,8 @@ impl CfgBuilder {
 
             let except_block = self.new_block();
             self.cfg.add_edge(try_vertex, except_block, CfgEdgeType::Exception);
+            self.cfg.set_stmt_entry(origin, try_vertex);
+            self.cfg.set_try_except_block(origin, except_block);
 
             self.except_stack.push(except_block);
 
@@ -550,6 +560,7 @@ impl CfgBuilder {
             let except_exit = self.current_block;
 
             let merge_block = self.new_block();
+            self.cfg.set_stmt_continuation(origin, merge_block);
 
             if let Some(exit) = try_exit {
                 self.link_to(exit, merge_block);
