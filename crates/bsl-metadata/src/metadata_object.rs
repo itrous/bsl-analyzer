@@ -1100,36 +1100,7 @@ impl MetadataObject {
         name_en: Option<String>,
         attributes: Vec<Attribute>,
     ) -> Self {
-        Self {
-            mdo_type,
-            name: name.into(),
-            name_en,
-            read_properties: Default::default(),
-            attributes,
-            tabular_sections: Vec::new(),
-            children: Vec::new(),
-            enum_values: Vec::new(),
-            predefined_items: Vec::new(),
-            predefined_unread: false,
-            predefined_read: false,
-            check_unique: false,
-            code_series: crate::enums::CodeSeries::default(),
-            constant_type: None,
-            register_records: Vec::new(),
-            posting: None,
-            register_records_writing: None,
-            max_ext_dimension_count: None,
-            uuid: None,
-            object_belonging: crate::ObjectBelonging::Own,
-            extended_configuration_object: None,
-            common_attributes: Vec::new(),
-            independent_separators: Vec::new(),
-            common_attributes_open: false,
-            known_absent_standard_attributes: Vec::new(),
-            unknown_conditional_standard_attributes: Vec::new(),
-            standard_props: StandardAttrProps::default(),
-            inherited_type_attributes: Vec::new(),
-        }
+        Self { name_en, attributes, ..Self::new(mdo_type, name) }
     }
 
     pub fn register_records(&self) -> &[(MdoType, Name)] {
@@ -1138,16 +1109,6 @@ impl MetadataObject {
 
     pub fn set_register_records(&mut self, records: Vec<(MdoType, Name)>) {
         self.register_records = records;
-    }
-
-    /// Effective register-record writing mode on posting: `None` when the object is not a
-    /// document, denies posting, or does not state the mode.
-    pub fn effective_register_records_writing(&self) -> Option<crate::RegisterRecordsWriting> {
-        if self.mdo_type != MdoType::Document || self.posting == Some(crate::DocumentPosting::Deny)
-        {
-            return None;
-        }
-        self.register_records_writing
     }
 
     pub fn set_max_ext_dimension_count(&mut self, count: Option<u32>) {

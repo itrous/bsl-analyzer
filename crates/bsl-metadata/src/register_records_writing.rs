@@ -47,6 +47,18 @@ impl RegisterRecordsWriting {
     }
 }
 
+impl crate::MetadataObject {
+    /// Effective register-record writing mode on posting: `None` when the object is not a
+    /// document, denies posting, or does not state the mode.
+    pub fn effective_register_records_writing(&self) -> Option<RegisterRecordsWriting> {
+        if self.mdo_type != crate::MdoType::Document || self.posting == Some(DocumentPosting::Deny)
+        {
+            return None;
+        }
+        self.register_records_writing
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{DocumentPosting, RegisterRecordsWriting};
