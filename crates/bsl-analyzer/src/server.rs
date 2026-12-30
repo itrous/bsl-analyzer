@@ -1738,7 +1738,7 @@ fn flush_paused_view_config(state: &mut GlobalState) {
 
 fn paused_work_pending(state: &GlobalState) -> bool {
     state.pending_paused_workspace_open.is_some()
-        || state.pending_paused_exclusions_refresh.is_some()
+        || state.pending_paused_exclusions_refresh
         || !state.pending_paused_watch_only.is_empty()
         || (state.pending_paused_config_reload && !state.has_unreadable_source_root())
         || (state.pending_paused_rescan && !state.metadata_rename.committing())

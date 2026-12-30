@@ -679,9 +679,9 @@ pub struct GlobalState {
     /// Workspace root whose initial open is waiting on the background platform help
     /// load (or on an active source pause after it finishes).
     pub(crate) pending_help_workspace_root: Option<PathBuf>,
-    /// A pre-open exclusion/extends refresh is waiting for a source pause to clear.
-    pub(crate) pending_paused_exclusions_refresh:
-        Option<crate::help_bootstrap::PendingPausedRefresh>,
+    /// A config `didSave` during the help/pause wait could not be read because of a
+    /// source pause; re-apply exclusions once the pause lifts.
+    pub(crate) pending_paused_exclusions_refresh: bool,
     /// Documents opened after a config save whose refresh was deferred by a source pause;
     /// once the saved config can be read, any of these covered by the new exclusions are
     /// client-named rather than withdrawn.
@@ -922,7 +922,7 @@ impl GlobalState {
             pending_closed_rekeys: Vec::new(),
             open_disk_existing: std::collections::HashSet::new(),
             pending_help_workspace_root: None,
-            pending_paused_exclusions_refresh: None,
+            pending_paused_exclusions_refresh: false,
             pending_opened_after_paused_save: FxHashSet::default(),
             pending_paused_workspace_open: None,
             pending_paused_watch_only: Vec::new(),

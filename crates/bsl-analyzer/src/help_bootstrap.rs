@@ -22,17 +22,6 @@ pub(crate) struct PendingWorkspaceOpen {
     pub(crate) initial_exclusions: ExcludedPaths,
 }
 
-/// Why a pre-open exclusion/extends refresh is waiting for a source pause to clear.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PendingPausedRefresh {
-    /// Only startup `extends` discovery was paused; no config `didSave` has arrived yet,
-    /// so tabs opened meanwhile were opened before any exclusion change.
-    StartupExtendsOnly,
-    /// At least one config `didSave` arrived while paused; tabs opened after it stay
-    /// client-named if covered once the saved exclusions can be read.
-    AfterConfigSave,
-}
-
 /// Selects the platform help of the project at `root` (or of the explicit config
 /// file). An unreadable config leaves the build default in place; the command
 /// reports the config error itself when it loads the project.
@@ -80,12 +69,16 @@ pub(crate) fn init_pending_workspace(
         config.and_then(|config| config.source_exclusions(root).ok()).unwrap_or_default();
     state.source_exclusions = Arc::new(initial_exclusions.clone());
     state.pending_help_workspace_root = Some(root.to_path_buf());
-    match project_model::workspace_config_extends_paths_unless_paused(root) {
-        Some(paths) => state.config_extends_paths = paths,
+    state.config_extends_paths = match config {
+        Some(cfg) => cfg
+            .extends_chain()
+            .iter()
+            .map(|parent| project_model::config_extends_spelling(parent))
+            .collect(),
         None => {
-            state.pending_paused_exclusions_refresh = Some(PendingPausedRefresh::StartupExtendsOnly)
+            project_model::workspace_config_extends_paths_unless_paused(root).unwrap_or_default()
         }
-    }
+    };
     initial_exclusions
 }
 
@@ -126,14 +119,6 @@ fn promote_opened_after_paused_save(state: &mut GlobalState) {
     }
 }
 
-fn mark_paused_exclusions_refresh(state: &mut GlobalState, from_save: bool) {
-    if from_save {
-        state.pending_paused_exclusions_refresh = Some(PendingPausedRefresh::AfterConfigSave);
-    } else if state.pending_paused_exclusions_refresh.is_none() {
-        state.pending_paused_exclusions_refresh = Some(PendingPausedRefresh::StartupExtendsOnly);
-    }
-}
-
 /// Applies a project config saved before the workspace opens so documents opened
 /// before vs. after the save follow the same exclusion asymmetry as a live reload.
 pub(crate) fn refresh_pending_exclusions(
@@ -141,27 +126,26 @@ pub(crate) fn refresh_pending_exclusions(
     root: &Path,
     saved_path: Option<&Path>,
 ) {
-    let from_save = saved_path.is_some();
     let _refuse = stdx::read_gate::refuse_pause_on_this_thread();
     if saved_path.is_some_and(stdx::read_gate::is_paused_fresh)
         || stdx::read_gate::is_paused_fresh(root)
         || stdx::read_gate::is_paused_tree(root)
     {
-        mark_paused_exclusions_refresh(state, from_save);
+        state.pending_paused_exclusions_refresh = true;
         return;
     }
     let Some(extends_paths) = project_model::workspace_config_extends_paths_unless_paused(root)
     else {
-        mark_paused_exclusions_refresh(state, from_save);
+        state.pending_paused_exclusions_refresh = true;
         return;
     };
     let loaded = ProjectConfig::load(root);
     if stdx::read_gate::take_pause_refusal() {
-        mark_paused_exclusions_refresh(state, from_save);
+        state.pending_paused_exclusions_refresh = true;
         return;
     }
     state.config_extends_paths = extends_paths;
-    state.pending_paused_exclusions_refresh = None;
+    state.pending_paused_exclusions_refresh = false;
     let Ok(config) = loaded else { return };
     let new_exclusions = match config {
         Some(cfg) => match cfg.source_exclusions(root) {
@@ -180,11 +164,11 @@ pub(crate) fn refresh_pending_exclusions(
 
 /// Retries a pre-open exclusion refresh that was deferred by a source pause.
 pub(crate) fn flush_pending_exclusions(state: &mut GlobalState) {
-    if state.pending_paused_exclusions_refresh.is_none() || state.workspace_root.is_some() {
+    if !state.pending_paused_exclusions_refresh || state.workspace_root.is_some() {
         return;
     }
     let Some(root) = state.pending_help_workspace_root.clone() else {
-        state.pending_paused_exclusions_refresh = None;
+        state.pending_paused_exclusions_refresh = false;
         state.pending_opened_after_paused_save.clear();
         return;
     };
@@ -206,7 +190,7 @@ fn finish_open_workspace(
         Ok(true) => {}
         Err(e) => {
             state.pending_help_workspace_root = None;
-            state.pending_paused_exclusions_refresh = None;
+            state.pending_paused_exclusions_refresh = false;
             state.pending_opened_after_paused_save.clear();
             state.show_error_message(format!(
                 "bsl-analyzer: invalid project, analysis unavailable: {e}"
@@ -218,7 +202,7 @@ fn finish_open_workspace(
         }
     }
     state.pending_help_workspace_root = None;
-    state.pending_paused_exclusions_refresh = None;
+    state.pending_paused_exclusions_refresh = false;
     promote_opened_after_paused_save(state);
     crate::handlers::notification::forget_lifted_client_named(state);
     crate::handlers::notification::name_documents_excluded_at_startup(state, &initial_exclusions);
@@ -243,13 +227,13 @@ pub(crate) fn open_workspace(
     }
     if state.shutdown_requested {
         state.pending_help_workspace_root = None;
-        state.pending_paused_exclusions_refresh = None;
+        state.pending_paused_exclusions_refresh = false;
         state.pending_opened_after_paused_save.clear();
         return;
     }
     let Some(root) = workspace_root else {
         state.pending_help_workspace_root = None;
-        state.pending_paused_exclusions_refresh = None;
+        state.pending_paused_exclusions_refresh = false;
         state.pending_opened_after_paused_save.clear();
         tracing::warn!("No workspace root provided by client");
         state.update_diagnostics_config();
@@ -270,7 +254,7 @@ pub(crate) fn flush_paused_workspace_open(state: &mut GlobalState) {
     if state.shutdown_requested {
         state.pending_paused_workspace_open = None;
         state.pending_help_workspace_root = None;
-        state.pending_paused_exclusions_refresh = None;
+        state.pending_paused_exclusions_refresh = false;
         state.pending_opened_after_paused_save.clear();
         return;
     }
@@ -969,5 +953,81 @@ mod tests {
 
         assert!(!state.client_named_excluded.contains(&uri));
         assert!(!state.vfs.read().exists(file_id));
+    }
+
+    /// Saving an unrelated `.toml` file under a pause must not mark pending config
+    /// refresh, whereas saving a non-`.toml` `extends` parent (e.g. `team.cfg`) tracked
+    /// from `ProjectConfig::extends_chain` must be recognized even under a pause.
+    #[test]
+    fn paused_extends_uses_loaded_chain_not_file_extension() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("copy")).unwrap();
+        let module = dir.path().join("copy").join("Module.bsl");
+        std::fs::write(&module, MODULE).unwrap();
+        let parent_cfg = dir.path().join("team.cfg");
+        std::fs::write(&parent_cfg, "[source]\nexclude = []\n").unwrap();
+        let config_path = dir.path().join("bsl-analyzer.toml");
+        std::fs::write(&config_path, "extends = \"team.cfg\"\n").unwrap();
+        let unrelated_toml = dir.path().join("notes.toml");
+        std::fs::write(&unrelated_toml, "key = 1\n").unwrap();
+        let startup_cfg = ProjectConfig::load(dir.path()).unwrap();
+
+        let uri = Url::from_file_path(&module).unwrap();
+        let (mut state, _receiver) = waiting_session(&uri);
+        stdx::read_gate::register(dir.path());
+        stdx::read_gate::pause(dir.path(), std::time::Duration::from_secs(30)).unwrap();
+        init_pending_workspace(&mut state, dir.path(), startup_cfg.as_ref());
+
+        // Saving an unrelated .toml under pause must not arm pending_paused_exclusions_refresh.
+        crate::handlers::handle_did_save(
+            &mut state,
+            lsp_types::DidSaveTextDocumentParams {
+                text_document: TextDocumentIdentifier {
+                    uri: Url::from_file_path(&unrelated_toml).unwrap(),
+                },
+                text: None,
+            },
+        )
+        .unwrap();
+        assert!(!state.pending_paused_exclusions_refresh);
+
+        // Saving the actual `extends = "team.cfg"` parent under pause DOES arm refresh,
+        // so opening `copy/Module.bsl` afterwards keeps it client-named.
+        std::fs::write(&parent_cfg, "[source]\nexclude = [\"copy\"]\n").unwrap();
+        crate::handlers::handle_did_save(
+            &mut state,
+            lsp_types::DidSaveTextDocumentParams {
+                text_document: TextDocumentIdentifier {
+                    uri: Url::from_file_path(&parent_cfg).unwrap(),
+                },
+                text: None,
+            },
+        )
+        .unwrap();
+        assert!(state.pending_paused_exclusions_refresh);
+
+        crate::handlers::handle_did_close(
+            &mut state,
+            DidCloseTextDocumentParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+            },
+        )
+        .unwrap();
+        crate::handlers::handle_did_open(
+            &mut state,
+            DidOpenTextDocumentParams {
+                text_document: TextDocumentItem::new(uri.clone(), "bsl".into(), 2, MODULE.into()),
+            },
+        )
+        .unwrap();
+        stdx::read_gate::resume(dir.path()).unwrap();
+        open_workspace(
+            &mut state,
+            Some(dir.path().to_path_buf()),
+            Some(project_model::ExcludedPaths::default()),
+        );
+        assert!(state.client_named_excluded.contains(&uri));
+        let file_id = state.vfs_file_for_url(&uri).unwrap();
+        assert!(state.vfs.read().exists(file_id));
     }
 }
