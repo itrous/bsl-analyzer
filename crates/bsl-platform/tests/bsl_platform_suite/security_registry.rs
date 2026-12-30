@@ -199,6 +199,10 @@ fn legacy_recognizer_parity() {
         ("commonuse", "messagetouser"),
         ("commonuseclient", "messagetouser"),
         ("commonuseclientserver", "messagetouser"),
+        ("журналрегистрации", "добавитьсообщениедляжурналарегистрации"),
+        ("журналрегистрацииклиент", "добавитьсообщениедляжурналарегистрации"),
+        ("eventlog", "addmessageforeventlog"),
+        ("eventlogclient", "addmessageforeventlog"),
     ] {
         assert!(
             reg.lookup_module_method_lc(owner, name).is_some(),
@@ -220,6 +224,10 @@ fn legacy_recognizer_parity() {
         ("common", "сообщитьпользователю"),
         ("commonuse", "сообщитьпользователю"),
         ("commonuseclient", "сообщитьпользователю"),
+        ("журналрегистрации", "addmessageforeventlog"),
+        ("журналрегистрацииклиент", "addmessageforeventlog"),
+        ("eventlog", "добавитьсообщениедляжурналарегистрации"),
+        ("eventlogclient", "добавитьсообщениедляжурналарегистрации"),
     ] {
         assert!(
             reg.lookup_module_method_lc(owner, name).is_none(),

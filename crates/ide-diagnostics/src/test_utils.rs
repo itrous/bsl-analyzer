@@ -847,6 +847,18 @@ impl ide_db::provider::AnalysisProvider for MetadataTestProvider {
         )
     }
 
+    fn catch_handlers_project_log(
+        &self,
+        file_id: vfs::FileId,
+        owner: hir::DefWithBodyId,
+        body: &hir::Body,
+        cfg: &hir::cfg::ControlFlowGraph,
+        try_stmts: &[hir::StmtId],
+    ) -> rustc_hash::FxHashMap<hir::StmtId, hir::ProjectCatchLog> {
+        ide_db::SalsaProvider::new(&self.db, None)
+            .catch_handlers_project_log(file_id, owner, body, cfg, try_stmts)
+    }
+
     fn executed_query_texts(
         &self,
         method_id: hir::MethodId,

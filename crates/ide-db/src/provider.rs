@@ -468,6 +468,11 @@ pub trait AnalysisProvider {
         None
     }
 
+    /// The project's `target_platform_version`; `None` means the bundled catalog version.
+    fn target_platform_version(&self) -> Option<Arc<str>> {
+        None
+    }
+
     /// The configuration's compatibility mode as written; `None` (the default for
     /// providers without project settings) when unknown.
     fn compatibility_mode(&self) -> Option<Arc<str>> {
@@ -719,6 +724,19 @@ pub trait AnalysisProvider {
         _known_vars: &rustc_hash::FxHashSet<String>,
         _is_deletion_call: &dyn Fn(&str) -> bool,
     ) -> rustc_hash::FxHashMap<hir::ExprIdx, rustc_hash::FxHashSet<String>> {
+        Default::default()
+    }
+
+    /// Whether each `Исключение` handler in `try_stmts` writes to the event log through a called
+    /// project procedure (directly or transitively) or calls an unresolved procedure.
+    fn catch_handlers_project_log(
+        &self,
+        _file_id: FileId,
+        _owner: DefWithBodyId,
+        _body: &Body,
+        _cfg: &hir::cfg::ControlFlowGraph,
+        _try_stmts: &[hir::StmtId],
+    ) -> rustc_hash::FxHashMap<hir::StmtId, hir::ProjectCatchLog> {
         Default::default()
     }
 
