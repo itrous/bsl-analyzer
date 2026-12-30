@@ -1,8 +1,7 @@
 use crate::define_metadata;
 use crate::metadata::*;
-use crate::{Diagnostic, DiagnosticCode, DiagnosticsContext};
-use hir::ModItem;
-use ide_db::TextRange;
+use crate::{BodyContext, Diagnostic, DiagnosticCode};
+use hir::LocalRange;
 
 pub const METADATA: DiagnosticMetadata = define_metadata! {
     diagnostic_type: DiagnosticType::CodeSmell,
@@ -21,54 +20,41 @@ pub const METADATA: DiagnosticMetadata = define_metadata! {
     ],
 };
 
-pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
+pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
     let code = DiagnosticCode::MissingReturnedValueDescription;
 
     if ctx.is_disabled_with_metadata(code) {
-        return Vec::new();
+        return;
     }
 
-    let mut diagnostics = Vec::new();
+    let Some(decl) = ctx.decl() else {
+        return;
+    };
+    let Some(name_range) = ctx.method_name_range() else {
+        return;
+    };
 
-    let module_data = ctx.module_data();
-
-    for method_id in &module_data.procedures {
-        if let Some(diag) = check_procedure_hir(ctx, *method_id, code) {
-            diagnostics.push(diag);
-        }
+    let diag = if decl.is_function {
+        check_function_body(ctx, decl, name_range, code)
+    } else {
+        check_procedure_body(ctx, decl, name_range, code)
+    };
+    if let Some(diag) = diag {
+        acc.push(diag);
     }
-
-    for method_id in &module_data.functions {
-        if let Some(diag) = check_function_hir(ctx, *method_id, code) {
-            diagnostics.push(diag);
-        }
-    }
-
-    diagnostics
 }
 
-fn check_function_hir(
-    ctx: &DiagnosticsContext,
-    method_id: hir::MethodId,
+fn check_function_body(
+    ctx: &BodyContext,
+    decl: &hir::MethodDecl,
+    name_range: LocalRange,
     code: DiagnosticCode,
-) -> Option<Diagnostic> {
-    let tree = ctx.item_tree();
-
-    let func_info = tree.item_of(method_id.local_id).and_then(|item| match item {
-        ModItem::Function(func_idx) => {
-            let func = tree.function(*func_idx);
-            Some((func.is_export, func.name_range))
-        }
-        _ => None,
-    });
-
-    let (is_export, name_range) = func_info?;
-
-    if !is_export {
+) -> Option<Diagnostic<LocalRange>> {
+    if !decl.is_export {
         return None;
     }
 
-    let docs = match ctx.method_docs(method_id) {
+    let docs = match decl.docs.as_deref() {
         Some(docs) => docs,
         None => {
             if !ctx.is_disabled_with_metadata(DiagnosticCode::PublicMethodsDescription) {
@@ -87,7 +73,7 @@ fn check_function_hir(
     let inherited_docs;
     let effective_docs = if !has_local_returns {
         if let Some(link) = docs.link.as_deref() {
-            match ctx.resolve_inherited_method_docs(method_id, link) {
+            match ctx.resolve_inherited_method_docs(decl.id, link) {
                 hir::InheritedMethodDocs::Resolved(target_docs) => {
                     if !target_docs.has_returns_section
                         && target_docs.returned_value.is_empty()
@@ -103,10 +89,10 @@ fn check_function_hir(
                 }
             }
         } else {
-            &*docs
+            docs
         }
     } else {
-        &*docs
+        docs
     };
 
     if effective_docs.returned_value.is_empty() {
@@ -156,19 +142,13 @@ fn check_function_hir(
     None
 }
 
-fn check_procedure_hir(
-    ctx: &DiagnosticsContext,
-    method_id: hir::MethodId,
+fn check_procedure_body(
+    ctx: &BodyContext,
+    decl: &hir::MethodDecl,
+    name_range: LocalRange,
     code: DiagnosticCode,
-) -> Option<Diagnostic> {
-    let tree = ctx.item_tree();
-
-    let name_range = tree.item_of(method_id.local_id).and_then(|item| match item {
-        ModItem::Procedure(proc_idx) => Some(tree.procedure(*proc_idx).name_range),
-        _ => None,
-    })?;
-
-    let docs = ctx.method_docs(method_id)?;
+) -> Option<Diagnostic<LocalRange>> {
+    let docs = decl.docs.as_deref()?;
 
     if !docs.returned_value.is_empty() || docs.has_returns_section {
         return Some(create_diagnostic(
@@ -183,11 +163,11 @@ fn check_procedure_hir(
 }
 
 fn create_diagnostic(
-    range: TextRange,
+    range: LocalRange,
     message: &str,
     code: DiagnosticCode,
-    ctx: &DiagnosticsContext,
-) -> Diagnostic {
+    ctx: &BodyContext,
+) -> Diagnostic<LocalRange> {
     Diagnostic {
         code,
         message: message.to_string(),
@@ -200,13 +180,16 @@ fn create_diagnostic(
 
 #[cfg(test)]
 mod tests {
-    use super::check;
     use crate::test_utils::{
         check_ast_diagnostic, check_ast_diagnostic_with_config, check_diagnostics_snapshot_for,
         format_diags,
     };
-    use crate::{DiagnosticCode, DiagnosticsConfig};
+    use crate::{Diagnostic, DiagnosticCode, DiagnosticsConfig, DiagnosticsContext};
     use expect_test::expect;
+
+    fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
+        crate::body::for_each_body_context(ctx, super::check_body)
+    }
     #[test]
     fn test_function_without_comments() {
         let code = "Функция Example()\nКонецФункции";

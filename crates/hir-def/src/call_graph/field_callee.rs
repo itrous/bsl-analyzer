@@ -203,7 +203,7 @@ pub(super) fn push_field_call_edge<'a>(
 /// owning metadata object (attributes, tabular sections, common attributes, form
 /// attributes, register fields). In 1C BSL these members shadow global common modules
 /// of the same name (`Цены.Очистить()` on a document tabular section `Цены`).
-pub(super) fn merge_implicit_member_shadows<'a>(
+pub(crate) fn merge_implicit_member_shadows<'a>(
     module_var_scopes: &'a VarScopeMap,
     module_metadata: Option<&crate::ModuleMetadata>,
 ) -> (std::borrow::Cow<'a, VarScopeMap>, Option<VarScopeMap>) {
@@ -445,4 +445,133 @@ fn is_metadata_root(expr: &Expr) -> bool {
         let lower = name.as_str().fold_lower();
         lower == "метаданные" || lower == "metadata"
     })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QualifiedModuleCall {
+    pub module_name: Name,
+    pub method_name: Name,
+    pub range: cfg_types::LocalRange,
+}
+
+/// Pre-merged shadowing scopes for a module's `Перем` declarations and implicit
+/// metadata members, built once per file and shared across every body check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleMemberShadowScopes {
+    module_scopes: VarScopeMap,
+    form_scopes: Option<VarScopeMap>,
+}
+
+impl ModuleMemberShadowScopes {
+    pub fn build(
+        module_var_scopes: &VarScopeMap,
+        module_metadata: Option<&crate::ModuleMetadata>,
+    ) -> Self {
+        let (module_scopes, form_scopes) =
+            merge_implicit_member_shadows(module_var_scopes, module_metadata);
+        Self { module_scopes: module_scopes.into_owned(), form_scopes }
+    }
+
+    fn for_body(&self, no_context: bool) -> &VarScopeMap {
+        match &self.form_scopes {
+            Some(form_scopes) if !no_context => form_scopes,
+            _ => &self.module_scopes,
+        }
+    }
+}
+
+/// Whether `body` contains any `Expr::Call` whose callee is an `Expr::Field`.
+pub fn body_has_field_call(body: &Body) -> bool {
+    body.exprs_iter().any(|(_, expr)| {
+        matches!(expr, Expr::Call { callee, .. } if matches!(body.expr_idx(*callee), Expr::Field { .. }))
+    })
+}
+
+/// Extract direct qualified common-module calls from a single lowered body using
+/// pre-built module shadowing scopes, reusing the same binding and shadowing
+/// rules as [`extract_call_summary`] without depending on the full `ModuleInterface`.
+pub fn extract_body_qualified_module_calls(
+    body: &Body,
+    source_map: &crate::body::BodySourceMap,
+    owner_decl: Option<&crate::MethodDecl>,
+    shadow_scopes: &ModuleMemberShadowScopes,
+) -> Vec<QualifiedModuleCall> {
+    use crate::common_module_ref::EnvScope;
+
+    let caller = match owner_decl {
+        Some(decl) => CallerId::Method(decl.id.local_id),
+        None => CallerId::ModuleCode,
+    };
+    let method_env =
+        owner_decl.map_or_else(EnvScope::all, |d| EnvScope::from_mode_envs(d.preproc_modes));
+    let dead_exprs = DeadExprFilter::new(body, method_env);
+
+    let no_context = owner_decl.is_some_and(|decl| {
+        decl.directives.iter().any(|kind| {
+            matches!(
+                kind,
+                crate::item_tree::AnnotationKind::AtServerNoContext
+                    | crate::item_tree::AnnotationKind::AtClientAtServerNoContext
+            )
+        })
+    });
+    let member_scopes = shadow_scopes.for_body(no_context);
+
+    let common_bindings =
+        crate::common_module_ref::CommonModuleBindings::for_body(body, method_env, member_scopes);
+    let empty_locals: FxHashMap<NormName, MethodKey> = FxHashMap::default();
+    let field_ctx = FieldCallCtx {
+        body,
+        caller,
+        local_method_ids: &empty_locals,
+        common_bindings: &common_bindings,
+    };
+
+    let mut call_edges = Vec::new();
+    let mut inline_cm_calls = Vec::new();
+
+    for (expr_id, expr) in body.exprs_iter() {
+        if dead_exprs.is_dead(expr_id) {
+            continue;
+        }
+        let Expr::Call { callee, .. } = expr else { continue };
+        let Expr::Field { base: field_base, field } = body.expr_idx(*callee) else { continue };
+        let Some(range) = source_map.expr_range(expr_id) else { continue };
+        push_field_call_edge(
+            &field_ctx,
+            *field_base,
+            field,
+            range.in_root(),
+            &mut call_edges,
+            &mut inline_cm_calls,
+        );
+    }
+
+    resolve_inline_common_module_calls(
+        body,
+        caller,
+        method_env,
+        member_scopes,
+        inline_cm_calls,
+        &mut call_edges,
+    );
+
+    call_edges
+        .into_iter()
+        .filter_map(|edge| {
+            if edge.kind != EdgeKind::DirectQualifiedModule {
+                return None;
+            }
+            match edge.target {
+                CallTarget::QualifiedModule { module_name, method_name } => {
+                    Some(QualifiedModuleCall {
+                        module_name,
+                        method_name,
+                        range: cfg_types::LocalRange::of_detached_node(edge.range),
+                    })
+                }
+                _ => None,
+            }
+        })
+        .collect()
 }

@@ -1,9 +1,8 @@
 use bsl_metadata::MdoType;
 use bsl_platform::{MethodParam, PlatformMethod};
-use bsl_types::builders::Builders;
+use bsl_types::builders::{Builders, FixedConfigCtx};
 use bsl_types::intern::TypeKernelDb;
 use bsl_types::kind::{ConfigId, TypeId};
-use bsl_types::testing::RootConfigCtx;
 use hir_def::ty::FunctionSignature;
 use hir_def::Name;
 
@@ -36,7 +35,7 @@ pub(super) fn build_method_record_resolution(
         .as_ref()
         .map(|raw| {
             lower_metadata_return_type(db, raw, mdo_type, |kind| {
-                db.metadata_ref(kind, mdo_name.as_str().to_string(), &RootConfigCtx)
+                db.metadata_ref(kind, mdo_name.as_str().to_string(), &FixedConfigCtx::ROOT)
             })
         })
         .unwrap_or(db.undefined());
@@ -266,8 +265,11 @@ mod tests {
             )
             .return_ty
         };
-        let object =
-            db.metadata_ref(MetadataKind::CatalogObject, "Валюты".to_string(), &RootConfigCtx);
+        let object = db.metadata_ref(
+            MetadataKind::CatalogObject,
+            "Валюты".to_string(),
+            &FixedConfigCtx::ROOT,
+        );
         assert_eq!(returned("СправочникОбъект"), object);
         assert_eq!(
             returned("СправочникОбъект, Неопределено"),

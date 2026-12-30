@@ -58,6 +58,7 @@ pub use cfg_types::{
     BindingId, ExprId, IdConversion, LocalOffset, LocalRange, MethodOffset, StmtId,
 };
 
+pub use common_module_ref::EnvScope;
 pub use conditional_tree::{ConditionalData, ConditionalIdx, ConditionalKind, ConditionalTree};
 pub use configs::{
     ApplicationModuleKind, BodySearch, CommonModuleBodies, CommonModuleBody, ConfigsDatabase,
@@ -73,7 +74,7 @@ pub use module_interface::{
     interface_method_named, interface_method_query, interface_variable_named,
     interface_variable_named_query, module_declares_method_query, module_interface_query,
     module_method_names_query, module_misses_read_name_set_query, module_variable_names_query,
-    MethodDecl, ModuleInterface, VariableDecl, NAME_SET_METHOD_LIMIT,
+    module_variable_scopes_query, MethodDecl, ModuleInterface, VariableDecl, NAME_SET_METHOD_LIMIT,
 };
 pub use name::Name;
 pub use name_usage_index::{

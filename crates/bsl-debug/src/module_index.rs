@@ -10,53 +10,6 @@ use crate::constants::property_id_for_module;
 use crate::error::DebugError;
 use crate::types::base::ModuleId;
 
-const METADATA_TYPES: &[(&str, &str)] = &[
-    ("Languages", "Язык"),
-    ("Subsystems", "Подсистема"),
-    ("StyleItems", "ЭлементСтиля"),
-    ("Styles", "Стиль"),
-    ("CommonPictures", "ОбщаяКартинка"),
-    ("SessionParameters", "ПараметрСеанса"),
-    ("Roles", "Роль"),
-    ("CommonTemplates", "ОбщийМакет"),
-    ("FilterCriteria", "КритерийОтбора"),
-    ("CommonModules", "ОбщийМодуль"),
-    ("CommonAttributes", "ОбщийРеквизит"),
-    ("ExchangePlans", "ПланОбмена"),
-    ("XDTOPackages", "ПакетXDTO"),
-    ("WebServices", "WebСервис"),
-    ("HTTPServices", "HTTPСервис"),
-    ("EventSubscriptions", "ПодпискаНаСобытие"),
-    ("ScheduledJobs", "РегламентноеЗадание"),
-    ("SettingsStorages", "ХранилищеНастроек"),
-    ("FunctionalOptions", "ФункциональнаяОпция"),
-    ("FunctionalOptionsParameters", "ПараметрФункциональныхОпций"),
-    ("DefinedTypes", "ОпределяемыйТип"),
-    ("Bots", "Бот"),
-    ("CommonCommands", "ОбщаяКоманда"),
-    ("CommandGroups", "ГруппаКоманд"),
-    ("Constants", "Константа"),
-    ("CommonForms", "ОбщаяФорма"),
-    ("Catalogs", "Справочник"),
-    ("Documents", "Документ"),
-    ("DocumentNumerators", "НумераторДокументов"),
-    ("Sequences", "Последовательность"),
-    ("DocumentJournals", "ЖурналДокументов"),
-    ("Enums", "Перечисление"),
-    ("Reports", "Отчет"),
-    ("DataProcessors", "Обработка"),
-    ("InformationRegisters", "РегистрСведений"),
-    ("AccumulationRegisters", "РегистрНакопления"),
-    ("ChartsOfCharacteristicTypes", "ПланВидовХарактеристик"),
-    ("ChartsOfAccounts", "ПланСчетов"),
-    ("ChartsOfCalculationTypes", "ПланВидовРасчета"),
-    ("AccountingRegisters", "РегистрБухгалтерии"),
-    ("CalculationRegisters", "РегистрРасчета"),
-    ("BusinessProcesses", "БизнесПроцесс"),
-    ("Tasks", "Задача"),
-    ("ExternalDataSources", "ВнешнийИсточникДанных"),
-];
-
 pub struct ModuleIndex {
     by_path: HashMap<PathBuf, ModuleId>,
     by_id: HashMap<ModuleId, PathBuf>,
@@ -576,7 +529,9 @@ fn local_name(name: &[u8]) -> &[u8] {
 }
 
 fn ru_type_name(dir_name: &str) -> &'static str {
-    METADATA_TYPES.iter().find(|(d, _)| *d == dir_name).map(|(_, ru)| *ru).unwrap_or("")
+    bsl_metadata::mdo_collections::by_xml_dir_exact(dir_name)
+        .map(|info| info.ru_singular)
+        .unwrap_or("")
 }
 
 #[cfg(test)]

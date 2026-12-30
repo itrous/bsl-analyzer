@@ -111,4 +111,14 @@ pub trait HirDatabase: ConfigsDatabase + bsl_types::intern::TypeKernelDb {
     /// The syntactic evaluation events of the module-level code; `None` when
     /// the module has none.
     fn module_code_body_events(&self, file_id: FileId) -> Option<Arc<BodyEvents>>;
+
+    /// Active 1C platform catalog (types, methods, properties, global functions).
+    fn platform_data(&self) -> &'static bsl_platform::PlatformDataInner {
+        bsl_platform::PlatformDataInner::instance()
+    }
+
+    /// Global 1C platform symbol catalog (versioned capabilities and lookup).
+    fn platform_global_catalog(&self) -> &'static bsl_platform::PlatformGlobalCatalog {
+        bsl_platform::PlatformGlobalCatalog::instance()
+    }
 }

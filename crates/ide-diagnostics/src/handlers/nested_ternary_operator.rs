@@ -19,53 +19,37 @@ pub const METADATA: DiagnosticMetadata = define_metadata! {
 };
 
 pub fn check_node(node: &SyntaxNode, acc: &mut Vec<Diagnostic<LocalRange>>, ctx: &BodyContext) {
+    if node.kind() != SyntaxKind::TERNARY_EXPR {
+        return;
+    }
+
     let code = DiagnosticCode::NestedTernaryOperator;
 
     if ctx.is_disabled_with_metadata(code) {
         return;
     }
 
-    match node.kind() {
-        SyntaxKind::IF_STMT => {
-            if let Some(condition) = find_if_condition(node) {
-                find_and_report_ternaries(&condition, code, ctx, acc);
-            }
-        }
-        SyntaxKind::ELSIF_CLAUSE => {
-            if let Some(condition) = find_elsif_condition(node) {
-                find_and_report_ternaries(&condition, code, ctx, acc);
-            }
-        }
-        SyntaxKind::TERNARY_EXPR => {
-            for nested in node.descendants().skip(1) {
-                if nested.kind() == SyntaxKind::TERNARY_EXPR {
-                    acc.push(make_diagnostic(&nested, code, ctx));
-                }
-            }
-        }
-        _ => {}
+    if is_nested_ternary(node) {
+        acc.push(make_diagnostic(node, code, ctx));
     }
 }
 
-fn find_if_condition(if_stmt: &SyntaxNode) -> Option<SyntaxNode> {
-    if_stmt.children().find(|n| n.kind() == SyntaxKind::EXPR)
-}
-
-fn find_elsif_condition(elsif_clause: &SyntaxNode) -> Option<SyntaxNode> {
-    elsif_clause.children().find(|n| n.kind() == SyntaxKind::EXPR)
-}
-
-fn find_and_report_ternaries(
-    condition: &SyntaxNode,
-    code: DiagnosticCode,
-    ctx: &BodyContext,
-    diagnostics: &mut Vec<Diagnostic<LocalRange>>,
-) {
-    for node in condition.descendants() {
-        if node.kind() == SyntaxKind::TERNARY_EXPR {
-            diagnostics.push(make_diagnostic(&node, code, ctx));
+fn is_nested_ternary(node: &SyntaxNode) -> bool {
+    let mut prev = node.clone();
+    for ancestor in node.ancestors().skip(1) {
+        match ancestor.kind() {
+            SyntaxKind::TERNARY_EXPR => return true,
+            SyntaxKind::IF_STMT | SyntaxKind::ELSIF_CLAUSE
+                if ancestor.children().find(|n| n.kind() == SyntaxKind::EXPR).as_ref()
+                    == Some(&prev) =>
+            {
+                return true;
+            }
+            _ => {}
         }
+        prev = ancestor;
     }
+    false
 }
 
 fn make_diagnostic(

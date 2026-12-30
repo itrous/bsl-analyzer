@@ -136,6 +136,9 @@ pub struct FormAttribute {
     pub name: String,
     pub attr_type: AttributeType,
     pub is_main: bool,
+    /// The declared type is an applied object (`cfg:CatalogObject.X`) and not a
+    /// reference: [`AttributeType::Ref`] spells both the same way.
+    pub is_object: bool,
     pub columns: Vec<FormAttributeColumn>,
     pub additional_columns: Vec<FormAdditionalColumns>,
 }
@@ -146,6 +149,7 @@ impl FormAttribute {
             name: name.into(),
             attr_type,
             is_main: false,
+            is_object: false,
             columns: Vec::new(),
             additional_columns: Vec::new(),
         }
@@ -153,7 +157,7 @@ impl FormAttribute {
 
     /// Heap bytes owned by this attribute: its name, its type's own payload,
     /// the tabular-section column vec and the additional-column groups.
-    /// `is_main` is `Copy` and owns no heap.
+    /// The flags are `Copy` and own no heap.
     pub fn estimated_heap_size(&self) -> usize {
         self.name.capacity()
             + self.attr_type.estimated_heap_size()

@@ -279,22 +279,22 @@ fn a_loop_rebinds_its_variable_inside_and_vouches_for_nothing_after() {
 }
 
 #[test]
-fn a_loop_variable_written_in_its_body_stays_soft() {
-    // Reaching definitions do not see the header rebind the variable, so a write anywhere
-    // in the body counts as reaching every read in it - wider than the platform, never
-    // louder.
+fn a_loop_variable_written_in_its_body_is_soft_only_after_the_write() {
+    // Every pass starts with the header binding the element again, so the write of the previous
+    // pass never reaches the first read; the second read may meet the written value.
     let found = unresolved_fields(
         r#"Процедура Тест(Вид, Имя, Условие)
     Для Каждого Описание Из Метаданные.Справочники Цикл
-        Есть = Описание.ПредопределенныеЗначения;
+        Нет = Описание.ПредопределенныеЗначения;
         Если Условие Тогда
             Описание = Метаданные[Вид][Имя];
         КонецЕсли;
+        Есть = Описание.НетТакогоПоляПослеЗаписи;
     КонецЦикла;
 КонецПроцедуры
 "#,
     );
-    assert!(found.is_empty(), "{found:?}");
+    assert_eq!(found, vec!["ПредопределенныеЗначения".to_string()]);
 }
 
 #[test]

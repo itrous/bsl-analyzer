@@ -997,6 +997,33 @@ fn dataflow_writes_i08_header_identity() {
     assert_eq!(f.read(&f.solve(), "м1", "x"), strings(&["Loop"]));
 }
 
+/// The solution over every edge binds a loop variable where the executable one does: at the
+/// entry of each pass, so neither the value from before the loop nor the one the previous pass
+/// left reaches the body. The exit of a `Для Каждого` keeps both, for the collection may be empty.
+#[test]
+fn a_loop_binds_its_variable_in_the_solution_over_every_edge() {
+    let every_edge = |f: &Fixture| {
+        solve_reaching_definitions(f.cfg.clone(), &f.body, f.events.clone(), true).expect("solves")
+    };
+
+    let f = fixture(
+        "Процедура Т(Список)\n    x = \"A\";\n    Для Каждого x Из Список Цикл\n        Если x = \"м1\" Тогда\n            x = \"B\";\n        КонецЕсли;\n        Если x = \"м2\" Тогда КонецЕсли;\n    КонецЦикла;\n    Если x = \"м3\" Тогда КонецЕсли;\nКонецПроцедуры\n",
+    );
+    for (solution, result) in [("every edge", &*every_edge(&f)), ("executable", &f.solve())] {
+        assert_eq!(f.read(result, "м1", "x"), strings(&["Loop"]), "{solution}");
+        assert_eq!(f.read(result, "м2", "x"), strings(&["B", "Loop"]), "{solution}");
+        assert_eq!(f.read(result, "м3", "x"), strings(&["A", "B", "Loop"]), "{solution}");
+    }
+
+    let f = fixture(
+        "Процедура Т()\n    x = \"A\";\n    Для x = 1 По 3 Цикл\n        Если x = \"м1\" Тогда КонецЕсли;\n        x = \"B\";\n    КонецЦикла;\n    Если x = \"м2\" Тогда КонецЕсли;\nКонецПроцедуры\n",
+    );
+    for (solution, result) in [("every edge", &*every_edge(&f)), ("executable", &f.solve())] {
+        assert_eq!(f.read(result, "м1", "x"), strings(&["Loop"]), "{solution}");
+        assert_eq!(f.read(result, "м2", "x"), strings(&["Loop"]), "{solution}");
+    }
+}
+
 #[test]
 fn dataflow_writes_i09_same_point_order() {
     // What a read at a point sees is the state entering it: neither its own call's
@@ -1805,4 +1832,31 @@ fn a_write_followed_only_by_non_raising_assignments_does_not_reach_the_handler()
         "Процедура Т(Усл)\n    Попытка\n        Если Усл Тогда\n            x = F(x);\n        КонецЕсли;\n        y = \"C\";\n    Исключение\n        Если x = \"м1\" Тогда КонецЕсли;\n    КонецПопытки;\nКонецПроцедуры\n",
     );
     assert_eq!(nested.read(&nested.solve(), "м1", "x"), strings(&["Unknown", "W:F"]));
+}
+
+#[test]
+fn indexed_assignment_preserves_prior_base_definition() {
+    let f = fixture(
+        "Процедура Т()\n    x = \"A\";\n    x[0] = \"B\";\n    y = x;\n    Если x = \"м1\" Тогда КонецЕсли;\nКонецПроцедуры\n",
+    );
+    let solved = f.solve();
+    assert_eq!(f.read(&solved, "м1", "x"), strings(&["A", "B"]));
+
+    let read_stmt = f
+        .body
+        .body_stmts()
+        .find(|&id| {
+            matches!(
+                f.body.stmt(id),
+                Stmt::Assign { target, .. }
+                    if matches!(f.body.expr_idx(*target), Expr::Path(name) if name.as_str() == "y")
+            )
+        })
+        .expect("y = x statement");
+    let direct = solved.defs_for_var_at_stmt("x", read_stmt).expect("defs at y = x");
+    let indexed = StatementReadIndex::new(Arc::new(solved))
+        .before("x", read_stmt)
+        .expect("indexed defs at y = x");
+    assert_eq!(indexed, direct);
+    assert_eq!(direct.len(), 2);
 }

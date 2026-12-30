@@ -58,10 +58,20 @@ pub fn is_common_module_accessor_call(module: &Name, method: &Name) -> bool {
 
 /// Set of modelled 1C compilation environments (`(EnvFlags, server_mode)` plus mobile runtimes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct EnvScope {
+pub struct EnvScope {
     pub(crate) server_true: EnvFlags,
     pub(crate) server_false: EnvFlags,
     pub(crate) mobile: u8,
+}
+
+impl EnvScope {
+    pub(crate) fn from_mode_envs(modes: crate::execution_env::ModeEnvs) -> Self {
+        Self {
+            server_true: modes.possible[1],
+            server_false: modes.possible[0],
+            mobile: modes.possible_mobile,
+        }
+    }
 }
 
 impl Default for EnvScope {

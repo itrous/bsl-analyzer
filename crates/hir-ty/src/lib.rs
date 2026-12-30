@@ -26,8 +26,10 @@ pub mod method_graph;
 pub mod method_lookup;
 pub mod method_resolution;
 pub mod min_platform;
+pub mod module_code_locals;
 pub mod module_implicit;
 pub mod narrow;
+mod narrow_queries;
 pub(crate) mod notify_array;
 pub mod notify_export_protection;
 pub mod notify_targets;
@@ -81,10 +83,10 @@ pub use hir_def::ConfigsDatabase;
 pub use infer::{
     owner_possible_env_modes, unshadowed_platform_global_calls, ArgCountVersionLimit, BareNameGap,
     BareNameOrigin, BareNameResolution, BareNameUse, BodyInferenceResult, CallArgBinding,
-    CandidateCallBinding, EnvCalleeKind, EnvMemberKind, ImplicitDatabaseReadKind,
-    ImplicitLocalAssignment, ImplicitLocalInfo, InferOwnerResult, InferenceContext,
-    InferenceDiagnostic, InferenceResult, ModuleCodeInferenceResult, RefPresentationCause,
-    UninitializedPath, UnresolvedMethodKind,
+    CandidateCallBinding, EnvCalleeKind, EnvMemberKind, FormDataMetadataCall,
+    ImplicitDatabaseReadKind, ImplicitLocalAssignment, ImplicitLocalInfo, InferOwnerResult,
+    InferenceContext, InferenceDiagnostic, InferenceResult, ModuleCodeInferenceResult,
+    RefPresentationCause, UninitializedPath, UnresolvedMethodKind,
 };
 pub use lower::type_string::comment_declares_a_type;
 pub use lower::TyLoweringContext;
@@ -98,6 +100,9 @@ pub use method_environment::{
 };
 pub use method_lookup::{lookup_method, MethodInfo};
 pub use method_resolution::{resolve_qualified_call, MethodResolution};
+pub use module_code_locals::{
+    is_implicit_local_write, module_code_locals_at, ModuleCodeClause, ModuleCodeCursor,
+};
 pub use module_implicit::module_implicit_fields;
 pub use notify_export_protection::{
     command_module_export_protection, command_module_export_verdict, CommandModuleExportProtection,

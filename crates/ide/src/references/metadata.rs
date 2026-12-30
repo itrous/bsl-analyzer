@@ -413,7 +413,10 @@ fn search(
                         return (piece, issues);
                     }
                     let text = batch.file_text(file);
-                    let index = line_index::LineIndex::new(&text);
+                    let index = ide_db::RootDatabase::line_index(
+                        batch,
+                        ide_db::base_db::FileIdInput::new(batch, file),
+                    );
                     let path = crate::resolve_file_range(batch, file, None, None).path;
                     for hit in hits {
                         if request.area.files.as_ref().is_some_and(|files| !files.contains(&file))

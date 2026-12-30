@@ -7,33 +7,32 @@ use crate::{
     ModuleId,
 };
 
-pub(super) fn extract_missing_common_module_refs(
+pub(super) fn extract_scoped_unresolved_refs(
     db: &dyn ConfigsDatabase,
     module: ModuleId,
     summary: &crate::call_graph::ModuleCallSummary,
+    index: &GraphIndex,
 ) -> Vec<(ModuleId, String, String)> {
     use crate::call_graph::CallTarget;
 
-    let Some(module_name_owner) = db.has_config_root(module.file_id).then_some(module.file_id)
-    else {
-        return Vec::new();
-    };
-    let resolver = Resolver::with_workspace_scope(module);
-    let mut refs = Vec::new();
-    for edge in &summary.call_edges {
-        let CallTarget::QualifiedModule { module_name, method_name } = &edge.target else {
-            continue;
-        };
-        if resolver.locate_common_module_candidates(db, module_name).is_ok()
-            || db.resolve_common_module(module_name_owner, module_name.as_str()).is_none()
-        {
-            continue;
+    let mut refs = super::idle_handlers::extract_idle_handler_refs(db, module, summary, index);
+    if let Some(module_name_owner) = db.has_config_root(module.file_id).then_some(module.file_id) {
+        let resolver = Resolver::with_workspace_scope(module);
+        for edge in &summary.call_edges {
+            let CallTarget::QualifiedModule { module_name, method_name } = &edge.target else {
+                continue;
+            };
+            if resolver.locate_common_module_candidates(db, module_name).is_ok()
+                || db.resolve_common_module(module_name_owner, module_name.as_str()).is_none()
+            {
+                continue;
+            }
+            refs.push((
+                module,
+                format!("common/{}", module_name.as_str().fold_lower()),
+                stdx::case::fold_lower_per_char(method_name.as_str()),
+            ));
         }
-        refs.push((
-            module,
-            format!("common/{}", module_name.as_str().fold_lower()),
-            method_name.as_str().fold_lower(),
-        ));
     }
     refs.sort_by(|a, b| (&a.1, &a.2).cmp(&(&b.1, &b.2)));
     refs.dedup();

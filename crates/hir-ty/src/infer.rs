@@ -37,14 +37,19 @@ use crate::method_resolution;
 
 #[path = "infer_branch_flow.rs"]
 mod branch_flow;
+pub use branch_flow::FormDataMetadataCall;
 #[path = "infer_form_self.rs"]
 mod form_self_members;
 #[path = "infer_query_facts.rs"]
 mod query_facts;
+#[path = "infer_register_records.rs"]
+mod register_records;
 #[path = "infer_replacement.rs"]
 mod replacement;
 #[path = "infer_search_by_literal.rs"]
 mod search_by_literal;
+#[path = "infer_style_constructors.rs"]
+mod style_constructors;
 pub use replacement::{replacement_applicability, ReplacementApplicability};
 
 static DEPRECATED_PLATFORM_MEMBER_OWNERS: Lazy<FxHashSet<String>> = Lazy::new(|| {
@@ -155,6 +160,8 @@ pub(crate) mod heap_estimate {
                 r.call_arg_bindings.len(),
             )
             + vec_bytes::<ExprId>(r.return_expr_ids.len())
+            + vec_bytes::<FormDataMetadataCall>(r.form_data_metadata_calls.len())
+            + vec_bytes::<ExprId>(r.spreadsheet_style_constructors.len())
             + crate::static_string::result_extras_heap(
                 &r.text_flow,
                 r.notify_constructor_environments.len(),
@@ -175,6 +182,8 @@ pub(crate) mod heap_estimate {
                 r.diagnostics.len(),
                 r.call_arg_bindings.len(),
             )
+            + vec_bytes::<FormDataMetadataCall>(r.form_data_metadata_calls.len())
+            + vec_bytes::<ExprId>(r.spreadsheet_style_constructors.len())
             + crate::static_string::result_extras_heap(
                 &r.text_flow,
                 r.notify_constructor_environments.len(),
@@ -225,7 +234,7 @@ pub struct ImplicitLocalAssignment {
 /// parameter, a bare `Перем`, a loop binding, a possible write. `ty` is `None`
 /// when inference recorded no type for it, which is the ordinary answer for a
 /// BSL parameter: the language declares none.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct ReachingDef {
     stmt: Option<StmtId>,
     binding: Option<BindingId>,
@@ -257,7 +266,7 @@ enum LoopRebind {
 struct PathWalk {
     /// The local reads being resolved.
     active: Vec<ExprId>,
-    resolved: FxHashMap<ExprId, Option<Vec<TypeId>>>,
+    resolved: FxHashMap<(ExprId, bool), Option<Vec<TypeId>>>,
     /// Whether a value read through no local is vouched for by its own inferred type: a call, a
     /// literal, a constructor or a global. The type of a metadata object such a value yields does
     /// not depend on the path that reached it, unlike a platform object's facets.
@@ -272,6 +281,20 @@ struct PathWalk {
     require_known_on_every_path: bool,
     /// Refuse module-level `Перем` and application-module exports that another method can mutate.
     reject_shared_vars: bool,
+    /// True when the top-level local read itself had no executable reaching-definition state
+    /// (for example in unreachable code), as opposed to reaching an untyped or opaque path.
+    no_flow_state: bool,
+    /// Follow in-place index writes (`Об[k] = v`) back to the definitions that bound `Об`.
+    /// Valid for the receiver's own identity/methods, cleared whenever stepping into a member
+    /// or element whose value an index write can replace.
+    follow_in_place_writes: bool,
+    reject_by_ref_params: bool,
+    reject_open_calls: bool,
+    /// Refuse user method/function calls whose sequential return type is not flow-proved.
+    reject_user_calls: bool,
+    /// Resolve `Движения.<Регистр>` on a proven document collection to its record-set type.
+    resolve_register_records_members: bool,
+    stmt_reads: Option<Arc<dataflow::reaching_defs::StatementReadIndex>>,
     /// Call bindings by callee expression, also used while proving earlier calls harmless.
     call_bindings: FxHashMap<ExprId, usize>,
 }
@@ -283,6 +306,8 @@ enum DefinitionSource {
     Value(ExprId),
     /// The collection a `Для Каждого` iterates.
     LoopElement(ExprId),
+    /// A parameter or `Для` counter whose type is already recorded on the binding.
+    Binding(TypeId),
     /// A parameter, a declaration, a `Для` counter or anything else whose value is not an
     /// expression of this body.
     Opaque,
@@ -1108,6 +1133,13 @@ pub enum InferenceDiagnostic {
         name: Name,
     },
 
+    /// Assignment `БлокироватьДляИзменения = Истина` (`LockForUpdate = True`) on a record set
+    /// whose register(s) disable totals splitting (`EnableTotalsSplitting = false`).
+    LockForUpdateWithoutTotalsSplitting {
+        lhs: ExprId,
+        registers: Vec<(bsl_metadata::MdoType, Name)>,
+    },
+
     DeprecatedPlatformMember {
         expr: ExprId,
         type_name: Name,
@@ -1471,6 +1503,9 @@ pub struct InferenceContext<'db> {
     body_written_names: std::cell::OnceCell<FxHashSet<NormName>>,
     /// Lazily built index of `Для` / `Для Каждого` loop statements per loop variable name.
     body_loop_vars: std::cell::OnceCell<FxHashMap<NormName, Vec<StmtIdx>>>,
+    /// Lazily built batch statement-read index for the body's executable reaching definitions,
+    /// avoiding repeated block prefix replays when expanding in-place index writes.
+    executable_stmt_reads: std::cell::OnceCell<dataflow::reaching_defs::StatementReadIndex>,
     /// Whether the body contains any `Попытка` statement (and therefore may have
     /// possible-failure exception edges not crossed by plain reaching definitions).
     body_has_try: bool,
@@ -1638,6 +1673,8 @@ type ModeMasks = [hir_def::execution_env::EnvFlags; 2];
 pub(crate) struct TextFlow {
     /// Bare assignment targets whose storage is private to this invocation.
     pub(crate) local_writes: FxHashSet<ExprId>,
+    /// Bare assignment targets that hit a visible global export in scope.
+    pub(crate) visible_export_writes: FxHashSet<ExprId>,
     pub(crate) torn_exports: Box<[NormName]>,
     pub(crate) shadow_facts: crate::static_string::CallShadowFacts,
     environments: Option<ModeMasks>,
@@ -2042,6 +2079,9 @@ pub struct BodyInferenceResult {
     pub reaching_defs_work_spent: usize,
 
     pub(crate) return_expr_ids: Vec<ExprId>,
+    pub(crate) form_data_metadata_calls: Vec<FormDataMetadataCall>,
+    /// Sorted `ExprId`s of style constructors proven to decorate only spreadsheet documents.
+    pub(crate) spreadsheet_style_constructors: Box<[ExprId]>,
     /// Some value the method returns may have no known type. The return type cannot say so: an
     /// unknown arm is absorbed by the concrete arms of the union, so the result typed as one
     /// reference may still hold whatever that arm produced.
@@ -2072,6 +2112,8 @@ impl BodyInferenceResult {
             reaching_defs_incomplete: false,
             reaching_defs_work_spent: 0,
             return_expr_ids: Vec::new(),
+            form_data_metadata_calls: Vec::new(),
+            spreadsheet_style_constructors: Box::default(),
             open_result: false,
         }
     }
@@ -2105,6 +2147,8 @@ pub struct ModuleCodeInferenceResult {
     pub reaching_defs_incomplete: bool,
     /// See [`BodyInferenceResult::reaching_defs_work_spent`].
     pub reaching_defs_work_spent: usize,
+    pub form_data_metadata_calls: Vec<FormDataMetadataCall>,
+    pub(crate) spreadsheet_style_constructors: Box<[ExprId]>,
 }
 
 impl Default for ModuleCodeInferenceResult {
@@ -2129,6 +2173,8 @@ impl Default for ModuleCodeInferenceResult {
             query_facts_incomplete: false,
             reaching_defs_incomplete: false,
             reaching_defs_work_spent: 0,
+            form_data_metadata_calls: Vec::new(),
+            spreadsheet_style_constructors: Box::default(),
         }
     }
 }
@@ -2159,6 +2205,8 @@ impl ModuleCodeInferenceResult {
             query_facts_incomplete: body.query_facts_incomplete,
             reaching_defs_incomplete: body.reaching_defs_incomplete,
             reaching_defs_work_spent: body.reaching_defs_work_spent,
+            form_data_metadata_calls: body.form_data_metadata_calls,
+            spreadsheet_style_constructors: body.spreadsheet_style_constructors,
         }
     }
 }
@@ -2189,6 +2237,14 @@ impl InferOwnerResult {
             InferOwnerResult::Method(r) => r.expr_types.get(&expr).copied(),
             InferOwnerResult::ModuleCode(r) => r.expr_types.get(&expr).copied(),
         }
+    }
+
+    pub fn is_spreadsheet_style_constructor(&self, expr: ExprId) -> bool {
+        let list = match self {
+            InferOwnerResult::Method(r) => &r.spreadsheet_style_constructors,
+            InferOwnerResult::ModuleCode(r) => &r.spreadsheet_style_constructors,
+        };
+        list.binary_search_by_key(&expr.into_raw(), |id| id.into_raw()).is_ok()
     }
 
     pub fn assignment_target_resolution(&self, expr: ExprId) -> Option<&BareNameResolution> {
@@ -2303,6 +2359,15 @@ impl InferOwnerResult {
         match self {
             InferOwnerResult::Method(r) => &r.binding_types,
             InferOwnerResult::ModuleCode(r) => &r.binding_types,
+        }
+    }
+
+    /// Zero-argument `Метаданные()` / `Metadata()` calls whose receiver holds a form-data
+    /// structure on every executable path reaching the call.
+    pub fn form_data_metadata_calls(&self) -> &[FormDataMetadataCall] {
+        match self {
+            InferOwnerResult::Method(r) => &r.form_data_metadata_calls,
+            InferOwnerResult::ModuleCode(r) => &r.form_data_metadata_calls,
         }
     }
 
@@ -3124,6 +3189,7 @@ impl<'db> InferenceContext<'db> {
             expr_enclosing_stmt: std::cell::OnceCell::new(),
             body_written_names: std::cell::OnceCell::new(),
             body_loop_vars: std::cell::OnceCell::new(),
+            executable_stmt_reads: std::cell::OnceCell::new(),
             body_has_try,
             live_cfg_vertices: None,
             reaching_cfg_vertices: FxHashMap::default(),
@@ -3562,6 +3628,7 @@ impl<'db> InferenceContext<'db> {
             InferenceDiagnostic::UnresolvedMetadataPath { expr, .. } => *expr,
             InferenceDiagnostic::ReadOnlyPropertyAssignment { lhs, .. } => *lhs,
             InferenceDiagnostic::GlobalPropertyNotWritable { lhs, .. } => *lhs,
+            InferenceDiagnostic::LockForUpdateWithoutTotalsSplitting { lhs, .. } => *lhs,
             InferenceDiagnostic::DeprecatedPlatformMember { expr, .. } => *expr,
             InferenceDiagnostic::RedundantAccessToObjectTwoLevel { expr, .. } => *expr,
             InferenceDiagnostic::MissedRequiredParameterCommonModule { expr, .. } => *expr,
@@ -4701,6 +4768,7 @@ impl<'db> InferenceContext<'db> {
     pub fn finish(mut self) -> BodyInferenceResult {
         let notify_receiver_resolutions = self.finish_notify_receiver_resolutions();
         let notify_receiver_indeterminate = self.finish_notify_receiver_indeterminate();
+        let form_data_metadata_calls = self.finish_form_data_metadata_calls();
         let shadow_facts = crate::static_string::CallShadowFacts::collect(
             &self.user_call_targets,
             &self.bare_name_resolutions,
@@ -4710,7 +4778,12 @@ impl<'db> InferenceContext<'db> {
         let reaching_defs_work_spent = self.reaching_defs_work_spent.get();
         let query_facts =
             if query_facts_incomplete { Default::default() } else { self.query_facts() };
-        let local_writes = self.local_writes();
+        let (local_writes, visible_export_writes) = self.local_writes();
+        let spreadsheet_style_constructors = if query_facts_incomplete {
+            Box::default()
+        } else {
+            self.spreadsheet_style_constructors(&local_writes)
+        };
         let open_result = self.returns_open_value();
         if self.global_exports.is_none()
             && self
@@ -4737,6 +4810,7 @@ impl<'db> InferenceContext<'db> {
             owner: self.owner,
             text_flow: TextFlow {
                 local_writes,
+                visible_export_writes,
                 environments: self.text_environments(),
                 context_file: Some(self.context_file_id),
                 paired_base: self.paired_base(),
@@ -4767,6 +4841,8 @@ impl<'db> InferenceContext<'db> {
             reaching_defs_incomplete,
             reaching_defs_work_spent,
             return_expr_ids: self.return_expr_ids,
+            form_data_metadata_calls,
+            spreadsheet_style_constructors,
             open_result,
         }
     }
@@ -5234,10 +5310,11 @@ impl<'db> InferenceContext<'db> {
     /// Flow typing an assignment does not establish ownership: another body
     /// can change an export, and two reference parameters may alias. Use the
     /// declaration visible at each write, not all bindings retained by lowering.
-    fn local_writes(&mut self) -> FxHashSet<ExprId> {
+    fn local_writes(&mut self) -> (FxHashSet<ExprId>, FxHashSet<ExprId>) {
         let mut writes = FxHashSet::default();
+        let mut visible_export_writes = FxHashSet::default();
         if self.body_assignment_stmts.is_empty() {
-            return writes;
+            return (writes, visible_export_writes);
         }
         let resolver = self.get_resolver();
         let method = matches!(self.owner, DefWithBodyId::Method(_));
@@ -5325,6 +5402,13 @@ impl<'db> InferenceContext<'db> {
                 });
                 let Stmt::Assign { target, .. } = self.body.stmt(stmt) else { continue };
                 let target = ExprId::from_idx(*target);
+                if visible_export
+                    && !declared
+                    && param.is_none()
+                    && resolver.resolve_module_variable(self.db, &name).is_none()
+                {
+                    visible_export_writes.insert(target);
+                }
                 let local = match self.assignment_target_resolutions.get(&target) {
                     Some(BareNameResolution::Resolved {
                         origin: BareNameOrigin::FlowLocal,
@@ -5371,7 +5455,7 @@ impl<'db> InferenceContext<'db> {
                 }
             }
         }
-        writes
+        (writes, visible_export_writes)
     }
 
     /// A name with an owner outside the body: a write to it does not create a
@@ -5752,10 +5836,19 @@ impl<'db> InferenceContext<'db> {
                     if is_direct_rebind {
                         return true;
                     }
+                    if matches!(
+                        self.body.stmt(stmt_id),
+                        Stmt::Assign { target, .. }
+                            if matches!(self.body.expr_idx(*target), Expr::Index { .. })
+                    ) {
+                        // Indexed assignments are weak updates in reaching definitions, so
+                        // prior definitions and call writes of the base name already reach here.
+                        continue;
+                    }
                     if visited_non_rebinds.insert(stmt_id) {
-                        // Indexed assignments (`Х[0] = 1`) and rejected targets still kill prior
-                        // definitions of the base name in reaching definitions; walk through them
-                        // to inspect the definitions and call writes that reached this statement.
+                        // Rejected targets still kill prior definitions of the base name in
+                        // reaching definitions; walk through them to inspect the definitions
+                        // and call writes that reached this statement.
                         let Some(prior) = defs.defs_for_var_at_stmt(name.as_str(), stmt_id) else {
                             return true;
                         };
@@ -6096,8 +6189,10 @@ impl<'db> InferenceContext<'db> {
             }
             guards.iter().any(|branch| {
                 // Only a definition made inside the guarded `Если` escapes the
-                // guard; a binding is never inside one.
-                let made_inside_the_guard = def.stmt.is_some_and(|def_stmt| {
+                // guard; a loop header inside the branch rebinds its variable too.
+                let def_stmt =
+                    def.stmt.or_else(|| def.binding.and_then(|b| self.loop_stmt_of_binding(b)));
+                let made_inside_the_guard = def_stmt.is_some_and(|def_stmt| {
                     crate::narrow::stmt_covers_stmt(&self.body, branch.if_stmt, def_stmt.to_idx())
                 });
                 !made_inside_the_guard
@@ -6549,83 +6644,6 @@ impl<'db> InferenceContext<'db> {
         })
     }
 
-    /// The element of `Для Каждого Набор Из <Документ>.Движения`: the record set of each
-    /// register the document writes to, as its `RegisterRecords` lists them.
-    ///
-    /// The platform types the collection as `КоллекцияДвижений`, whose element its help
-    /// names only generically, so the element is known once the document is: the
-    /// collection read off a document object (`Объект.Движения`, `ЭтотОбъект.Движения`) or
-    /// the bare `Движения` of the document's own object module. A document this file
-    /// cannot see, one an extension adopts (the extension may add registers), one that
-    /// writes to no register, or a listed register the configuration does not have leaves
-    /// the element unknown.
-    fn register_records_element_ty(
-        &mut self,
-        collection: ExprId,
-        coll_ty: TypeId,
-    ) -> Option<TypeId> {
-        let TypeKind::PlatformObject(facet) = self.db.lookup_type(coll_ty) else {
-            return None;
-        };
-        let collection_name = facet.name.fold_lower();
-        if collection_name != "коллекциядвижений" && collection_name != "registerrecordscollection"
-        {
-            return None;
-        }
-        let document = match self.body.expr(collection) {
-            Expr::Field { base, field } if is_register_records_name(field.as_str()) => {
-                let base_ty = self.expr_types.get(&ExprId::from_idx(*base)).copied()?;
-                let base_ty = crate::this_object::coerce_to_metadata_ref_id(self.db, base_ty)
-                    .unwrap_or(base_ty);
-                match self.db.lookup_type(base_ty) {
-                    TypeKind::MetadataRef(facet)
-                        if facet.kind == hir_def::ty::MetadataKind::DocumentObject
-                            && facet.config_id == ConfigId::Root =>
-                    {
-                        facet.name.as_str().to_string()
-                    }
-                    _ => return None,
-                }
-            }
-            Expr::Path(name) if is_register_records_name(name.as_str()) => {
-                let name = name.clone();
-                if !matches!(
-                    self.resolve_bare_name(&name, collection, BareNameUse::ReadValue),
-                    BareNameResolution::Resolved { origin: BareNameOrigin::ObjectMember, .. }
-                ) {
-                    return None;
-                }
-                let resolver = self.get_resolver();
-                let (mdo_type, owner) =
-                    crate::this_object::resolve_this_object_owner(self.db, &resolver)?;
-                if mdo_type != bsl_metadata::MdoType::Document {
-                    return None;
-                }
-                owner.as_str().to_string()
-            }
-            _ => return None,
-        };
-        let object = self.db.resolve_metadata_object(
-            self.context_file_id,
-            bsl_metadata::MdoType::Document,
-            &document,
-        )?;
-        if object.object_belonging() == bsl_metadata::ObjectBelonging::Adopted {
-            return None;
-        }
-        let records = object.register_records();
-        if records.is_empty() {
-            return None;
-        }
-        let mut sets = Vec::with_capacity(records.len());
-        for (mdo_type, register) in records {
-            let kind = hir_def::ty::MetadataKind::record_set_kind_for(*mdo_type)?;
-            self.db.resolve_register(self.context_file_id, *mdo_type, register.as_str())?;
-            sets.push(self.db.metadata_ref(kind, register.as_str().to_string(), &RootConfigCtx));
-        }
-        Some(if sets.len() == 1 { sets[0] } else { self.db.union(sets) })
-    }
-
     /// The name a method miss on a union of register record sets is reported against, when
     /// no arm owns the method: neither a platform member of the set nor a method of the
     /// register's record set module. An arm that might own it — a module body nobody read
@@ -6716,69 +6734,6 @@ impl<'db> InferenceContext<'db> {
         }
     }
 
-    /// False when a write reaching the local `receiver_expr` is read through may hold a value
-    /// with `field`.
-    ///
-    /// The writes are followed through [`Self::types_on_every_path`] with
-    /// [`PathWalk::inferred_leaves`], so a write is judged by the type inferred for its own
-    /// right-hand side unless that value is itself read through a local, whose writes are then
-    /// judged in turn; a member, an index or a method call of a local holds one type only when
-    /// the local does. A receiver read through no local written in this body answers true. A
-    /// parameter or a declaration reaching the read, a loop element of an unknown collection and
-    /// an untyped write may hold anything. A value a call writes through a by-reference argument
-    /// or `Выполнить` assigns is not among the writes, as for any other read of the object.
-    fn metadata_miss_holds_on_every_write(
-        &self,
-        receiver_expr: ExprId,
-        field: &hir_def::Name,
-    ) -> bool {
-        if !self.read_through_local(receiver_expr) {
-            return true;
-        }
-        let mut walk = PathWalk { inferred_leaves: true, ..PathWalk::default() };
-        let Some(types) = self.types_on_every_path(receiver_expr, &mut walk) else {
-            return false;
-        };
-        !types.is_empty() && types.iter().all(|ty| self.value_certainly_lacks_field(*ty, field))
-    }
-
-    /// Whether `expr` is a local written in this body, or a member, an index or a method call
-    /// whose receiver chain starts at one.
-    fn read_through_local(&self, expr: ExprId) -> bool {
-        match self.body.expr(expr) {
-            Expr::Path(name) => self.body_writes_name(name),
-            Expr::Field { base, .. } | Expr::Index { base, .. } => {
-                self.read_through_local(ExprId::from_idx(*base))
-            }
-            Expr::MethodCall { receiver, .. } => {
-                self.read_through_local(ExprId::from_idx(*receiver))
-            }
-            Expr::Call { callee, .. } => match self.body.expr_idx(*callee) {
-                Expr::Field { base, .. } => self.read_through_local(ExprId::from_idx(*base)),
-                _ => false,
-            },
-            _ => false,
-        }
-    }
-
-    /// Whether a value of `ty` cannot answer `field`: an empty value, or a metadata object whose
-    /// field set is closed and lacks it. Every alternative of a union must be such a value.
-    fn value_certainly_lacks_field(&self, ty: TypeId, field: &hir_def::Name) -> bool {
-        match self.db.lookup_type(ty) {
-            TypeKind::Undefined | TypeKind::Null => true,
-            TypeKind::Union(arms) => {
-                arms.iter().all(|arm| self.value_certainly_lacks_field(*arm, field))
-            }
-            TypeKind::MetadataRef(_) | TypeKind::ThisObject { .. } => {
-                let obj_resolver =
-                    crate::object_resolver::DbObjectResolver::new(self.db, self.context_file_id);
-                !crate::field_enum::metadata_fields_open(self.db, &obj_resolver, ty)
-                    && self.lacks_field(ty, field)
-            }
-            _ => false,
-        }
-    }
-
     /// True when every type `receiver_expr` can hold on the paths reaching it is a closed
     /// receiver lacking the member; false when that set cannot be vouched for.
     fn miss_holds_on_every_path(
@@ -6825,38 +6780,89 @@ impl<'db> InferenceContext<'db> {
     /// when [`PathWalk::weigh_possible_writes`] is set, and is passed over otherwise.
     fn types_on_every_path(&self, expr: ExprId, walk: &mut PathWalk) -> Option<Vec<TypeId>> {
         const MAX_DEPTH: usize = 16;
+        if walk.reject_open_calls && self.is_open_call_expr(expr) {
+            return None;
+        }
+        if walk.reject_user_calls && self.is_user_call_expr(expr) {
+            return None;
+        }
         // A branch that checked the type fixed it on every path reaching the use inside it.
         if let Some(checked) = self.checked_receivers.get(&expr) {
             return Some(vec![*checked]);
         }
-        let through_receiver = |receiver: &hir_def::hir::ExprIdx, walk: &mut PathWalk| {
-            let receiver = ExprId::from_idx(*receiver);
-            let walked = self.expr_types.get(&receiver).copied()?;
-            let receiver_types = self.types_on_every_path(receiver, walk)?;
-            if receiver_types.is_empty() || receiver_types.iter().any(|ty| *ty != walked) {
-                return None;
-            }
-            Some(vec![self.expr_types.get(&expr).copied()?])
+        let has_fixed_schema = |ty: TypeId| {
+            matches!(
+                self.db.lookup_type(ty),
+                TypeKind::MetadataRef(_)
+                    | TypeKind::ThisObject { .. }
+                    | TypeKind::ObjectManager(_)
+                    | TypeKind::ThisManager { .. }
+                    | TypeKind::CommonModule(_)
+            )
         };
+        let through_receiver =
+            |receiver: &hir_def::hir::ExprIdx, walk: &mut PathWalk, allow_fixed_schema: bool| {
+                let receiver = ExprId::from_idx(*receiver);
+                let walked = self.expr_types.get(&receiver).copied()?;
+                let prev_follow = walk.follow_in_place_writes;
+                if !(allow_fixed_schema && has_fixed_schema(walked)) {
+                    walk.follow_in_place_writes = false;
+                }
+                let receiver_types = self.types_on_every_path(receiver, walk);
+                walk.follow_in_place_writes = prev_follow;
+                let receiver_types = receiver_types?;
+                if receiver_types.is_empty() || receiver_types.iter().any(|ty| *ty != walked) {
+                    return None;
+                }
+                Some(vec![self.expr_types.get(&expr).copied()?])
+            };
         match self.body.expr(expr) {
             Expr::Field { .. } if self.form_control_fixed_by_the_form(expr) => {
                 Some(vec![self.expr_types.get(&expr).copied()?])
             }
-            Expr::Field { base, .. } | Expr::Index { base, .. } => through_receiver(base, walk),
+            Expr::Field { base, field } if walk.resolve_register_records_members => {
+                let base_id = ExprId::from_idx(*base);
+                let walked = self.expr_types.get(&base_id).copied()?;
+                let receiver_types = self.types_on_every_path(base_id, walk)?;
+                if receiver_types.is_empty() || receiver_types.iter().any(|ty| *ty != walked) {
+                    return None;
+                }
+                if let Some(ty) = self.register_records_member_ty(base_id, walked, field) {
+                    return Some(vec![ty]);
+                }
+                Some(vec![self.expr_types.get(&expr).copied()?])
+            }
+            Expr::Field { base, .. } => through_receiver(base, walk, true),
+            Expr::Index { base, .. } => through_receiver(base, walk, false),
             Expr::MethodCall { receiver, .. } if walk.inferred_leaves => {
-                through_receiver(receiver, walk)
+                through_receiver(receiver, walk, true)
             }
             Expr::Call { callee, .. } if walk.inferred_leaves => {
+                let callee_id = ExprId::from_idx(*callee);
+                if walk.weigh_possible_writes && self.call_result_open(callee_id) {
+                    return None;
+                }
                 match self.body.expr_idx(*callee) {
-                    Expr::Field { base, .. } => through_receiver(base, walk),
+                    Expr::Field { base, .. } => through_receiver(base, walk, true),
                     _ => Some(vec![self.expr_types.get(&expr).copied()?]),
                 }
+            }
+            Expr::Ternary { then_expr, else_expr, .. }
+                if walk.inferred_leaves
+                    && (walk.weigh_possible_writes || walk.own_defs.is_some()) =>
+            {
+                let mut types = self.types_on_every_path(ExprId::from_idx(*then_expr), walk)?;
+                types.extend(self.types_on_every_path(ExprId::from_idx(*else_expr), walk)?);
+                let mut seen = FxHashSet::default();
+                types.retain(|ty| seen.insert(*ty));
+                Some(types)
             }
             Expr::Literal(_) | Expr::New { .. } | Expr::Array(_) if walk.inferred_leaves => {
                 Some(vec![self.expr_types.get(&expr).copied()?])
             }
             Expr::Path(name) => {
-                if let Some(known) = walk.resolved.get(&expr) {
+                let cache_key = (expr, walk.follow_in_place_writes);
+                if let Some(known) = walk.resolved.get(&cache_key) {
                     return known.clone();
                 }
                 if walk.active.contains(&expr) || walk.active.len() >= MAX_DEPTH {
@@ -6881,6 +6887,9 @@ impl<'db> InferenceContext<'db> {
                         return None;
                     }
                 }
+                if walk.reject_by_ref_params && is_non_val_param(&self.body, name.as_str()) {
+                    return None;
+                }
                 if !self.body_writes_name(name) {
                     // Not a local: only the configuration root and an attested system
                     // enumeration, which the platform names globally, are the same on every
@@ -6894,26 +6903,33 @@ impl<'db> InferenceContext<'db> {
                 let use_stmt = self.enclosing_stmt_of(expr)?;
                 let reaching = match walk.own_defs.clone() {
                     Some(defs) => {
-                        let mut found = if walk.weigh_possible_writes {
-                            crate::possible_writes::defs_reaching_read(
+                        let found_opt = if walk.weigh_possible_writes {
+                            crate::possible_writes::defs_reaching_read_with_index(
                                 &self.body,
                                 &defs,
                                 name.as_str(),
                                 expr,
                                 use_stmt,
-                            )?
+                                walk.stmt_reads.as_deref(),
+                            )
                         } else {
                             use hir_def::body::events::EvalPoint;
                             let point =
                                 defs.events().point_of(expr).unwrap_or(EvalPoint::Stmt(use_stmt));
                             match point {
                                 EvalPoint::Header(header) => {
-                                    defs.defs_for_var_at_header(name.as_str(), header)?
+                                    defs.defs_for_var_at_header(name.as_str(), header)
                                 }
                                 EvalPoint::Stmt(_) => {
-                                    defs.defs_for_var_at_stmt(name.as_str(), use_stmt)?
+                                    defs.defs_for_var_at_stmt(name.as_str(), use_stmt)
                                 }
                             }
+                        };
+                        let Some(mut found) = found_opt else {
+                            if walk.active.is_empty() {
+                                walk.no_flow_state = true;
+                            }
+                            return None;
                         };
                         // A path that never assigns the local gives no value of its own: what
                         // the walk vouches for is the values the body gives it.
@@ -6954,7 +6970,12 @@ impl<'db> InferenceContext<'db> {
                                 )
                             });
                         }
-                        self.reaching_defs_of(found)
+                        let reaching = self.reaching_defs_of(found);
+                        if walk.follow_in_place_writes && !walk.weigh_possible_writes {
+                            self.expand_in_place_index_writes(&defs, name.as_str(), reaching, walk)?
+                        } else {
+                            reaching
+                        }
                     }
                     None => {
                         let point = self.read_point(use_stmt)?;
@@ -6974,11 +6995,18 @@ impl<'db> InferenceContext<'db> {
                     return None;
                 }
                 let use_stmt = use_stmt.to_idx();
-                let sources = self.loop_aware_definitions(name.as_str(), use_stmt, reaching)?;
+                // Executable reaching definitions already track `ForLoop` / `ForEachLoop`
+                // bindings along executable edges and kill them on reassignment or `Continue`/
+                // `Break`, so translate them directly rather than synthesizing a loop header def.
+                let sources = if walk.own_defs.is_some() {
+                    reaching.iter().map(|def| self.definition_source(def)).collect()
+                } else {
+                    self.loop_aware_definitions(name.as_str(), use_stmt, reaching)?
+                };
                 walk.active.push(expr);
                 let types = self.types_of_definitions(&sources, walk);
                 walk.active.pop();
-                walk.resolved.insert(expr, types.clone());
+                walk.resolved.insert(cache_key, types.clone());
                 types
             }
             Expr::New { type_name: Some(_), .. } => {
@@ -6986,35 +7014,6 @@ impl<'db> InferenceContext<'db> {
             }
             _ => None,
         }
-    }
-
-    fn types_of_definitions(
-        &self,
-        sources: &[DefinitionSource],
-        walk: &mut PathWalk,
-    ) -> Option<Vec<TypeId>> {
-        let mut types = Vec::new();
-        for source in sources {
-            match *source {
-                DefinitionSource::Value(value) => {
-                    types.extend(self.types_on_every_path(value, walk)?);
-                }
-                DefinitionSource::LoopElement(collection) => {
-                    for collection_ty in self.types_on_every_path(collection, walk)? {
-                        let element = crate::iteration_lookup::resolve_iter_element_ty(
-                            self.db,
-                            collection_ty,
-                        )
-                        .filter(|ty| !self.is_unknown(*ty))?;
-                        types.push(element);
-                    }
-                }
-                DefinitionSource::Opaque => return None,
-            }
-        }
-        let mut seen = FxHashSet::default();
-        types.retain(|ty| seen.insert(*ty));
-        Some(types)
     }
 
     /// Whether the body declares `name` or writes it, i.e. whether it names a local rather
@@ -7050,92 +7049,6 @@ impl<'db> InferenceContext<'db> {
             }
             _ => Some(stmt),
         }
-    }
-
-    /// Where the definitions of `var_key` reaching `use_stmt` take their values, with loop
-    /// variables put back. `None` when no set can be vouched for.
-    ///
-    /// Reaching definitions do not see a `Для`/`Для Каждого` header rebind its variable: the
-    /// header is not a statement of any block. Inside a loop over the name, writes made
-    /// before the loop still look as if they reached and the loop's own element does not.
-    /// Inside the innermost such loop the element and the writes made in that loop's body
-    /// are what can reach; outside every such loop, a loop of the name may have left its
-    /// last element behind, and nothing is vouched for.
-    fn enclosing_loop_rebind(&self, var_key: &str, use_stmt: StmtIdx) -> LoopRebind {
-        let loop_vars = self.body_loop_vars.get_or_init(|| {
-            let mut map: FxHashMap<NormName, Vec<StmtIdx>> = FxHashMap::default();
-            for (id, stmt) in self.body.stmts_iter() {
-                if let Stmt::For { var, .. } | Stmt::ForEach { var, .. } = stmt {
-                    let name = NormName::intern(self.body.binding_idx(*var).name.as_str());
-                    map.entry(name).or_default().push(id.to_idx());
-                }
-            }
-            map
-        });
-        let Some(loops) = loop_vars.get(&NormName::intern(var_key)) else {
-            return LoopRebind::NoLoop;
-        };
-
-        let covers = |outer: StmtIdx, inner: StmtIdx| {
-            crate::narrow::stmt_covers_stmt(&self.body, outer, inner)
-        };
-        // The loop's own statement owns its collection expression, which is read before
-        // the variable is rebound, so a read there is not inside the loop.
-        let enclosing: Vec<StmtIdx> = loops
-            .iter()
-            .copied()
-            .filter(|loop_stmt| *loop_stmt != use_stmt && covers(*loop_stmt, use_stmt))
-            .collect();
-        let Some(innermost) = enclosing
-            .iter()
-            .copied()
-            .find(|candidate| enclosing.iter().all(|other| covers(*other, *candidate)))
-        else {
-            return LoopRebind::Ambiguous;
-        };
-        if loops.iter().any(|other| *other != innermost && covers(innermost, *other)) {
-            return LoopRebind::Ambiguous;
-        }
-        LoopRebind::Inside(innermost)
-    }
-
-    fn loop_aware_definitions(
-        &self,
-        var_key: &str,
-        use_stmt: StmtIdx,
-        reaching: Vec<ReachingDef>,
-    ) -> Option<Vec<DefinitionSource>> {
-        let innermost = match self.enclosing_loop_rebind(var_key, use_stmt) {
-            LoopRebind::NoLoop => {
-                return Some(reaching.iter().map(|def| self.definition_source(def)).collect());
-            }
-            LoopRebind::Ambiguous => return None,
-            LoopRebind::Inside(innermost) => innermost,
-        };
-        let covers = |outer: StmtIdx, inner: StmtIdx| {
-            crate::narrow::stmt_covers_stmt(&self.body, outer, inner)
-        };
-
-        let element = match self.body.stmt_idx(innermost) {
-            Stmt::ForEach { collection, .. } => {
-                DefinitionSource::LoopElement(ExprId::from_idx(*collection))
-            }
-            _ => DefinitionSource::Opaque,
-        };
-        let mut definitions = vec![element];
-        definitions.extend(
-            reaching
-                .iter()
-                // A possible write comes only from the executable solution, where the loop
-                // header rebinds the name outright: one reaching a read inside the loop was
-                // made in it.
-                .filter(|def| {
-                    def.possible_write
-                        || def.stmt.is_some_and(|stmt| covers(innermost, stmt.to_idx()))
-                })
-                .map(|def| self.definition_source(def)),
-        );
-        Some(definitions)
     }
 
     /// Whether a `Rebinding::Cannot` verdict taken from the forward walk's call binding holds on
@@ -7179,6 +7092,17 @@ impl<'db> InferenceContext<'db> {
     fn definition_source(&self, def: &ReachingDef) -> DefinitionSource {
         if def.possible_write {
             return DefinitionSource::Opaque;
+        }
+        if let Some(binding) = def.binding {
+            if let Some(loop_stmt) = self.loop_stmt_of_binding(binding) {
+                if let Stmt::ForEach { collection, .. } = self.body.stmt(loop_stmt) {
+                    return DefinitionSource::LoopElement(ExprId::from_idx(*collection));
+                }
+            }
+            return match def.ty {
+                Some(ty) if !self.is_unknown(ty) => DefinitionSource::Binding(ty),
+                _ => DefinitionSource::Opaque,
+            };
         }
         match def.stmt.map(|stmt| self.body.stmt(stmt)) {
             Some(Stmt::Assign { target, value })
@@ -7457,6 +7381,7 @@ impl<'db> InferenceContext<'db> {
         self.body_env = walk_env;
         if check_definite_init {
             self.check_definite_init();
+            self.check_lock_for_update_without_totals_splitting();
         }
 
         debug!(
@@ -8271,15 +8196,12 @@ impl<'db> InferenceContext<'db> {
                             &obj_resolver,
                             base_ty,
                         )
-                        || (crate::field_lookup::is_record_manager_form_data(self.db, base_ty)
-                            && !crate::field_enum::metadata_fields_open(
-                                self.db,
-                                &obj_resolver,
-                                crate::field_lookup::project_form_data_for_fields_id(
-                                    self.db, base_ty,
-                                )
-                                .unwrap_or(base_ty),
-                            ))
+                        || self.closed_form_data_field_receiver(
+                            base_id,
+                            base_ty,
+                            &obj_resolver,
+                            field,
+                        )
                         || closed_platform_object;
                     // `Метаданные.Справочники` is closed on the same grounds as the manager
                     // collection, but only where the configuration is visible: an external
@@ -9723,12 +9645,16 @@ impl<'db> InferenceContext<'db> {
                     } else if let Some(receiver_name) = receiver_display_name(self.db, receiver_ty)
                         .or_else(|| self.record_sets_miss_receiver_name(receiver_ty, &method_name))
                     {
-                        self.push_inference_diagnostic(InferenceDiagnostic::UnresolvedMethodCall {
-                            expr: callee,
-                            receiver_name,
-                            method_name: method_name.clone(),
-                            kind: UnresolvedMethodKind::MethodNotFound,
-                        });
+                        if self.form_data_method_miss_allowed(base_id, receiver_ty, &method_name) {
+                            self.push_inference_diagnostic(
+                                InferenceDiagnostic::UnresolvedMethodCall {
+                                    expr: callee,
+                                    receiver_name,
+                                    method_name: method_name.clone(),
+                                    kind: UnresolvedMethodKind::MethodNotFound,
+                                },
+                            );
+                        }
                     } else if let Some(platform_type) =
                         self.closed_platform_type_candidate(receiver_ty)
                     {
@@ -11389,12 +11315,6 @@ enum BareReceiverDispatch {
     Receiver(TypeId),
 }
 
-/// `Движения` / `RegisterRecords`, the document object's collection of record sets.
-fn is_register_records_name(name: &str) -> bool {
-    let name = name.fold_lower();
-    name == "движения" || name == "registerrecords"
-}
-
 fn is_record_set_kind(kind: hir_def::ty::MetadataKind) -> bool {
     use hir_def::ty::MetadataKind;
     matches!(
@@ -11449,6 +11369,15 @@ fn receiver_display_name(db: &dyn TypeKernelDb, receiver_ty: TypeId) -> Option<h
         // run time as on any other known receiver.
         TypeKind::FormData { kind: FormDataFacet::Collection, underlying: None } => {
             Some(hir_def::Name::new("ДанныеФормыКоллекция"))
+        }
+        // Form data of an object attribute is always ДанныеФормыСтруктура (only `Свойство`)
+        // or ДанныеФормыСтруктураСКоллекцией (its fixed collection methods + `Свойство`) on
+        // both client and server — never the backing object itself.
+        TypeKind::FormData { kind: FormDataFacet::Structure, .. } => {
+            Some(hir_def::Name::new("ДанныеФормыСтруктура"))
+        }
+        TypeKind::FormData { kind: FormDataFacet::StructureWithCollection, .. } => {
+            Some(hir_def::Name::new("ДанныеФормыСтруктураСКоллекцией"))
         }
         _ => None,
     }

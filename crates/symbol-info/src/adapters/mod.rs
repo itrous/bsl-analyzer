@@ -34,7 +34,7 @@ pub fn build_signature(
             manager_module::build(db, file_id, *mdo_type, object, method)
         }
         CalleeKind::PlatformManagerMethod { mdo_type, method } => {
-            platform_manager::build(*mdo_type, method)
+            platform_manager::build(db, *mdo_type, method)
         }
         CalleeKind::LocalMethod { module_id, method } => {
             local_method::build(db, *module_id, method)
@@ -106,7 +106,7 @@ fn build_signature_from_candidate(
 ) -> Option<SymbolSignature> {
     match candidate.provenance {
         hir::CandidateProvenance::PlatformMethod { method_id, signature } => {
-            let data = bsl_platform::PlatformDataInner::instance();
+            let data = db.platform_data();
             if let Some(projected) = constructor_signature(db, candidate) {
                 return Some(projected);
             }
@@ -114,16 +114,18 @@ fn build_signature_from_candidate(
             match method {
                 Some(method) => {
                     let docs = data.get_method_docs(method_id);
-                    from_platform_method(method, docs.as_ref()).into_iter().find(|projected| {
-                        projected.platform_id == Some(method_id)
-                            && projected.candidate_ordinal == platform_ordinal(signature)
-                    })
+                    from_platform_method(data, method, docs.as_ref()).into_iter().find(
+                        |projected| {
+                            projected.platform_id == Some(method_id)
+                                && projected.candidate_ordinal == platform_ordinal(signature)
+                        },
+                    )
                 }
                 None => None,
             }
         }
         hir::CandidateProvenance::Builtin(hir::BuiltinCallableId::PlatformGlobal(id)) => {
-            let data = bsl_platform::PlatformDataInner::instance();
+            let data = db.platform_data();
             let function = data.all_global_functions().iter().find(|function| function.id == id)?;
             let docs = data.get_global_function_docs(id);
             let ordinal = match candidate.id {
@@ -167,7 +169,7 @@ fn constructor_signature(
     let hir::CandidateId::Platform { method_id: id, .. } = candidate.id else {
         return None;
     };
-    let data = bsl_platform::PlatformDataInner::instance();
+    let data = db.platform_data();
     let constructor = data.all_constructors().iter().find(|constructor| {
         constructor.id == id
             && constructor.parameters.len() == candidate.params.len()
