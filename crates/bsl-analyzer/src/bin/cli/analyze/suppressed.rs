@@ -89,7 +89,7 @@ impl FileHidden {
         line_index: &line_index::LineIndex,
         in_scope: impl Fn(&Diagnostic) -> bool,
     ) -> Self {
-        if diagnostics.is_empty() || !retention.is_active() {
+        if diagnostics.is_empty() {
             return Self::Empty;
         }
         match retention {

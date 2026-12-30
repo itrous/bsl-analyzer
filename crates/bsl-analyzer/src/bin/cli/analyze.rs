@@ -252,6 +252,16 @@ pub fn diagnostics_baseline(
     )
 }
 
+/// Reads `path` only if its UTF-8 text still matches the revision analyzed by Salsa.
+fn read_analyzed_text(path: &Path, expected_revision: u64) -> Result<String, String> {
+    let text = fs::read_to_string(path)
+        .map_err(|error| format!("author filter: cannot read {}: {error}", path.display()))?;
+    if base_db::content_revision(&text) != expected_revision {
+        return Err(format!("author filter: {} changed on disk during analysis", path.display()));
+    }
+    Ok(text)
+}
+
 /// The 1-based blame lines a diagnostic covers. Blame numbers lines as git does, by `\n`
 /// alone, so `index` (of the blamed text) renumbers the diagnostic's LSP lines.
 fn diagnostic_author_lines(
@@ -1403,48 +1413,47 @@ fn analyze_salsa(
 
     // Baseline classification deliberately precedes the author presentation filter.
     // Blame is expensive already, so the extra file read keeps the hot diagnostics path
-    // simple while preserving the same parallelism for projects that enable the filter.
+    // simple while preserving the same parallelism for projects that enable the filter;
+    // the revision check ensures blame uses the exact snapshot Salsa analyzed.
     if let Some(filter) = author_filter.as_deref() {
+        let revisions: Vec<u64> = file_ids
+            .iter()
+            .map(|(file_id, _)| db.file_revision_input(*file_id).revision(&db))
+            .collect();
         file_analyses
             .par_iter_mut()
             .zip(file_ids.par_iter())
+            .zip(revisions.par_iter().copied())
             .zip(errors_list.par_iter_mut())
             .zip(suppressed_list.par_iter_mut())
-            .for_each(|(((analysis, (_, path)), error_slot), suppressed)| {
+            .for_each(|((((analysis, (_, path)), expected_revision), error_slot), suppressed)| {
                 if analysis.is_none() && suppressed.is_empty() {
                     return;
                 }
-                let bytes = match fs::read(path) {
-                    Ok(bytes) => bytes,
-                    Err(error) => {
-                        let message =
-                            format!("author filter: cannot read {}: {error}", path.display());
-                        *analysis = None;
-                        *error_slot = Some(FileError::read(message.clone()));
-                        let mut fatal = author_fatal.lock().unwrap();
-                        if fatal.is_none() {
-                            *fatal = Some(message);
-                        }
-                        return;
+                let mut fail = |error: FileError| {
+                    let message = error.message.clone();
+                    *analysis = None;
+                    *suppressed = suppressed::FileHidden::Empty;
+                    *error_slot = Some(error);
+                    let mut fatal = author_fatal.lock().unwrap();
+                    if fatal.is_none() {
+                        *fatal = Some(message);
                     }
                 };
+                let text = match read_analyzed_text(path, expected_revision) {
+                    Ok(text) => text,
+                    Err(message) => return fail(FileError::read(message)),
+                };
                 let blame_start = std::time::Instant::now();
-                let keep = match filter.lines_kept_cached(path, &bytes) {
+                let keep = match filter.lines_kept_cached(path, text.as_bytes()) {
                     Ok(keep) => keep,
                     Err(error) => {
-                        let message = format!("author filter: {error}");
-                        *analysis = None;
-                        *error_slot = Some(FileError::analysis(message.clone()));
-                        let mut fatal = author_fatal.lock().unwrap();
-                        if fatal.is_none() {
-                            *fatal = Some(message);
-                        }
-                        return;
+                        return fail(FileError::analysis(format!("author filter: {error}")));
                     }
                 };
                 author_blame_us
                     .fetch_add(blame_start.elapsed().as_micros() as u64, Ordering::Relaxed);
-                let line_index = line_index::LineIndex::new(&String::from_utf8_lossy(&bytes));
+                let line_index = line_index::LineIndex::new(&text);
                 let survives_span = |start_line: usize, end_line: usize, end_column: usize| {
                     let (start, end) =
                         diagnostic_author_lines(&line_index, start_line, end_line, end_column);
@@ -1654,7 +1663,21 @@ fn analyze_salsa(
 
 #[cfg(test)]
 mod analyze_walk_tests {
-    use super::{analysis_is_full, diagnostic_author_lines, CoverageProof};
+    use super::{analysis_is_full, diagnostic_author_lines, read_analyzed_text, CoverageProof};
+
+    #[test]
+    fn author_filter_rejects_file_that_changed_after_analysis() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let path = dir.path().join("M.bsl");
+        let original = "Процедура Тест()\n    А = А;\nКонецПроцедуры\n";
+        std::fs::write(&path, original).unwrap();
+        let expected = base_db::content_revision(original);
+        assert_eq!(read_analyzed_text(&path, expected).unwrap(), original);
+
+        std::fs::write(&path, format!("// shifted\n{original}")).unwrap();
+        let err = read_analyzed_text(&path, expected).unwrap_err();
+        assert!(err.contains("changed on disk during analysis"), "unexpected error: {err}");
+    }
 
     #[test]
     fn author_filter_uses_half_open_diagnostic_end() {
