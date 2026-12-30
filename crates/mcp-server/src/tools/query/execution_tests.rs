@@ -236,7 +236,7 @@ fn controls() -> Vec<(String, ReplyKind)> {
     ];
     for (query, _) in &controls {
         assert!(!parser::parse_sdbl(query).has_errors());
-        assert!(super::first_member_is_select(query));
+        assert!(ide::snippet::first_sdbl_member_is_select(query));
     }
     controls
 }
