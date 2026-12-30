@@ -12,7 +12,9 @@ use text_size::TextRange;
 
 use crate::body::BodyDiagnostic;
 
+use super::control_flow::is_statement_node;
 use super::platform_helpers::is_global_function;
+use super::utils::comparable_tokens;
 use super::LoweringCtx;
 
 pub(crate) fn check_duplicated_code_blocks(ctx: &mut LoweringCtx, branch_nodes: &[SyntaxNode]) {
@@ -28,29 +30,15 @@ pub(crate) fn check_duplicated_code_blocks(ctx: &mut LoweringCtx, branch_nodes: 
         }
 
         let current_block = &branch_nodes[i];
-        let current_text = normalize_code_block(current_block);
-        let current_count = count_statements(current_block);
-
-        if current_count == 0 {
+        if !has_statements(current_block) {
             continue;
         }
+        let current_tokens = comparable_tokens(current_block);
 
         let mut has_duplicate = false;
         #[allow(clippy::needless_range_loop, reason = "reported stores the matched branch index")]
         for j in (i + 1)..branch_nodes.len() {
-            let other_block = &branch_nodes[j];
-            let other_count = count_statements(other_block);
-
-            if other_count == 0 {
-                continue;
-            }
-
-            if current_count != other_count {
-                continue;
-            }
-
-            let other_text = normalize_code_block(other_block);
-            if current_text == other_text {
+            if current_tokens == comparable_tokens(&branch_nodes[j]) {
                 has_duplicate = true;
                 reported.insert(j);
             }
@@ -64,29 +52,8 @@ pub(crate) fn check_duplicated_code_blocks(ctx: &mut LoweringCtx, branch_nodes: 
     }
 }
 
-fn normalize_code_block(block: &SyntaxNode) -> String {
-    block.text().to_string().chars().filter(|c| !c.is_whitespace()).collect::<String>().fold_lower()
-}
-
-fn count_statements(block: &SyntaxNode) -> usize {
-    block
-        .descendants()
-        .filter(|node| {
-            matches!(
-                node.kind(),
-                SyntaxKind::CALL_STMT
-                    | SyntaxKind::ASSIGN_STMT
-                    | SyntaxKind::RETURN_STMT
-                    | SyntaxKind::IF_STMT
-                    | SyntaxKind::WHILE_STMT
-                    | SyntaxKind::FOR_STMT
-                    | SyntaxKind::BREAK_STMT
-                    | SyntaxKind::CONTINUE_STMT
-                    | SyntaxKind::RAISE_STMT
-                    | SyntaxKind::TRY_STMT
-            )
-        })
-        .count()
+fn has_statements(block: &SyntaxNode) -> bool {
+    block.descendants().any(|node| is_statement_node(&node))
 }
 
 pub(crate) fn is_deprecated_method(name: &str) -> bool {
