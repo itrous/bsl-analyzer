@@ -248,6 +248,28 @@ mod tests {
             1
         );
 
+        let torn_client_call_with_shared_semicolon = r#"
+#Если Клиент Тогда
+&НаКлиенте
+Процедура П(Текст)
+	Выполнить(Текст)
+#Иначе
+&НаСервере
+Процедура П(Текст)
+	Сообщить(Текст)
+#КонецЕсли
+	;
+КонецПроцедуры
+"#;
+        assert_eq!(
+            crate::test_utils::check_diagnostics_for(
+                torn_client_call_with_shared_semicolon,
+                DiagnosticCode::ExecuteExternalCode
+            )
+            .len(),
+            0
+        );
+
         let torn_in_body = r#"
 &НаКлиенте
 &После("Открыть")

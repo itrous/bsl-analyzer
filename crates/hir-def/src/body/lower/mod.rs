@@ -252,7 +252,7 @@ impl LoweringCtx {
     }
 
     pub(crate) fn is_client_only_at(&self, range: TextRange) -> bool {
-        self.client_only_until.is_some_and(|end| range.end() <= end)
+        self.client_only_until.is_some_and(|end| range.start() < end)
     }
 
     pub(crate) fn emit(&mut self, diagnostic: BodyDiagnostic) {
@@ -317,6 +317,10 @@ fn client_only_until(method_node: &SyntaxNode, has_torn_conditionals: bool) -> O
             .find(|tok| matches!(tok.kind(), SyntaxKind::KW_PROCEDURE | SyntaxKind::KW_FUNCTION))
             .map_or_else(|| method_node.text_range().end(), |tok| tok.text_range().end());
         let header_range = TextRange::new(method_node.text_range().start(), header_end);
+        // shortcut: `TornGroups::overlap_end` merges enclosing torn groups clipped
+        // at the detached method start; two nested torn `#Если` groups both
+        // splitting the same method header extend the client-only prefix to the
+        // outer `#КонецЕсли` rather than the inner one.
         if let Some(torn_end) =
             crate::conditional_tree::TornGroups::new(method_node).overlap_end(header_range)
         {
