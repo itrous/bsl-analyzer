@@ -519,7 +519,9 @@ fn lower_call_expr(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
         }
 
         let name_lower = name.fold_lower();
-        if (name_lower == "eval" || name_lower == "вычислить") && !ctx.is_client_only {
+        if (name_lower == "eval" || name_lower == "вычислить")
+            && !ctx.is_client_only_at(node.text_range())
+        {
             ctx.emit(BodyDiagnostic::ExecuteExternalCode { range: node.text_range() });
         }
 

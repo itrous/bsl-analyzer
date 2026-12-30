@@ -1016,7 +1016,7 @@ pub(super) fn label_name_token(node: &SyntaxNode) -> Option<syntax::SyntaxToken>
 }
 
 fn lower_execute_stmt(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Option<Stmt> {
-    if !ctx.is_client_only {
+    if !ctx.is_client_only_at(node.text_range()) {
         let range = node.text_range();
         ctx.emit(BodyDiagnostic::ExecuteExternalCode { range });
     }

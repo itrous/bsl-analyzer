@@ -162,4 +162,134 @@ mod tests {
 "#;
         check(code, expect![[r#""#]]);
     }
+
+    #[test]
+    fn an_extension_annotation_does_not_move_a_client_method_to_the_server() {
+        let method = |annotations: &str| {
+            format!(
+                "{annotations}\nПроцедура Расш_Открыть(Формула)\n\tВыполнить(Формула);\n\tА = Вычислить(Формула);\nКонецПроцедуры\n"
+            )
+        };
+        let reported = |annotations: &str| {
+            crate::test_utils::check_diagnostics_for(
+                &method(annotations),
+                DiagnosticCode::ExecuteExternalCode,
+            )
+            .len()
+        };
+        for silent in
+            ["&НаКлиенте", "&НаКлиенте\n&После(\"Открыть\")", "&Вместо(\"Открыть\")\n&НаКлиенте"]
+        {
+            assert_eq!(reported(silent), 0, "{silent}");
+        }
+        for checked in [
+            "&После(\"Открыть\")",
+            "&НаСервере\n&После(\"Открыть\")",
+            "&НаКлиентеНаСервере",
+            "#Если Клиент Тогда\n&НаКлиенте\n&После(\"ОткрытьНаКлиенте\")\n#Иначе\n&НаСервере\n&После(\"ОткрытьНаСервере\")\n#КонецЕсли",
+        ] {
+            assert_eq!(reported(checked), 2, "{checked}");
+        }
+
+        let wrapped_whole = format!(
+            "#Если Клиент Тогда\n{}\n#КонецЕсли\n",
+            method("&НаКлиенте\n&После(\"Открыть\")")
+        );
+        assert_eq!(
+            crate::test_utils::check_diagnostics_for(
+                &wrapped_whole,
+                DiagnosticCode::ExecuteExternalCode
+            )
+            .len(),
+            0
+        );
+
+        let torn_full_header = r#"
+#Если Клиент Тогда
+&НаКлиенте
+&После("ОткрытьНаКлиенте")
+Процедура Расш_Открыть(Формула)
+#Иначе
+&НаСервере
+&После("ОткрытьНаСервере")
+Процедура Расш_Открыть(Формула)
+#КонецЕсли
+	Выполнить(Формула);
+	А = Вычислить(Формула);
+КонецПроцедуры
+"#;
+        assert_eq!(
+            crate::test_utils::check_diagnostics_for(
+                torn_full_header,
+                DiagnosticCode::ExecuteExternalCode
+            )
+            .len(),
+            2
+        );
+
+        let torn_client_prefix_and_shared_tail = r#"
+#Если Клиент Тогда
+&НаКлиенте
+Процедура П(Текст)
+	Выполнить(Текст);
+#Иначе
+&НаСервере
+Процедура П(Текст)
+#КонецЕсли
+	А = Вычислить(Текст);
+КонецПроцедуры
+"#;
+        assert_eq!(
+            crate::test_utils::check_diagnostics_for(
+                torn_client_prefix_and_shared_tail,
+                DiagnosticCode::ExecuteExternalCode
+            )
+            .len(),
+            1
+        );
+
+        let torn_client_call_with_shared_semicolon = r#"
+#Если Клиент Тогда
+&НаКлиенте
+Процедура П(Текст)
+	Выполнить(Текст)
+#Иначе
+&НаСервере
+Процедура П(Текст)
+	Сообщить(Текст)
+#КонецЕсли
+	;
+КонецПроцедуры
+"#;
+        assert_eq!(
+            crate::test_utils::check_diagnostics_for(
+                torn_client_call_with_shared_semicolon,
+                DiagnosticCode::ExecuteExternalCode
+            )
+            .len(),
+            0
+        );
+
+        let torn_in_body = r#"
+&НаКлиенте
+&После("Открыть")
+Процедура Расш_Открыть(Формула)
+	Если Ложь
+		#Если ВебКлиент Тогда
+		Или Истина
+		#КонецЕсли
+	Тогда
+		Выполнить(Формула);
+	КонецЕсли;
+КонецПроцедуры
+"#;
+        assert_eq!(
+            crate::test_utils::check_diagnostics_for(
+                torn_in_body,
+                DiagnosticCode::ExecuteExternalCode
+            )
+            .len(),
+            0
+        );
+    }
 }
