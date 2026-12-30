@@ -56,7 +56,7 @@ pub async fn check_syntax(
                 .await;
             }
         }
-        if crate::tools::check_executor::has_module_syntax(code) {
+        if ide::snippet::has_module_syntax(code) {
             return Ok(crate::tools::check_executor::context_required(
                 &selected_name,
                 selected.check_executor().is_some()
