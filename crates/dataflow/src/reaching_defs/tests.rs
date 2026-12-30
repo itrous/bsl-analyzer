@@ -997,6 +997,33 @@ fn dataflow_writes_i08_header_identity() {
     assert_eq!(f.read(&f.solve(), "м1", "x"), strings(&["Loop"]));
 }
 
+/// The solution over every edge binds a loop variable where the executable one does: at the
+/// entry of each pass, so neither the value from before the loop nor the one the previous pass
+/// left reaches the body. The exit of a `Для Каждого` keeps both, for the collection may be empty.
+#[test]
+fn a_loop_binds_its_variable_in_the_solution_over_every_edge() {
+    let every_edge = |f: &Fixture| {
+        solve_reaching_definitions(f.cfg.clone(), &f.body, f.events.clone(), true).expect("solves")
+    };
+
+    let f = fixture(
+        "Процедура Т(Список)\n    x = \"A\";\n    Для Каждого x Из Список Цикл\n        Если x = \"м1\" Тогда\n            x = \"B\";\n        КонецЕсли;\n        Если x = \"м2\" Тогда КонецЕсли;\n    КонецЦикла;\n    Если x = \"м3\" Тогда КонецЕсли;\nКонецПроцедуры\n",
+    );
+    for (solution, result) in [("every edge", &*every_edge(&f)), ("executable", &f.solve())] {
+        assert_eq!(f.read(result, "м1", "x"), strings(&["Loop"]), "{solution}");
+        assert_eq!(f.read(result, "м2", "x"), strings(&["B", "Loop"]), "{solution}");
+        assert_eq!(f.read(result, "м3", "x"), strings(&["A", "B", "Loop"]), "{solution}");
+    }
+
+    let f = fixture(
+        "Процедура Т()\n    x = \"A\";\n    Для x = 1 По 3 Цикл\n        Если x = \"м1\" Тогда КонецЕсли;\n        x = \"B\";\n    КонецЦикла;\n    Если x = \"м2\" Тогда КонецЕсли;\nКонецПроцедуры\n",
+    );
+    for (solution, result) in [("every edge", &*every_edge(&f)), ("executable", &f.solve())] {
+        assert_eq!(f.read(result, "м1", "x"), strings(&["Loop"]), "{solution}");
+        assert_eq!(f.read(result, "м2", "x"), strings(&["Loop"]), "{solution}");
+    }
+}
+
 #[test]
 fn dataflow_writes_i09_same_point_order() {
     // What a read at a point sees is the state entering it: neither its own call's
