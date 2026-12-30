@@ -3056,7 +3056,10 @@ impl<'db> InferenceContext<'db> {
                 Some(NormName::intern(name.as_str()))
             })
             .collect();
-        let (possible_env, initial_st, initial_sf) = if !with_body_env {
+        let keep_possible_env = with_body_env
+            || db.module_metadata(hir_def::ModuleId::new(file_id)).module_type
+                == bsl_metadata::ModuleType::CommonModule;
+        let (possible_env, initial_st, initial_sf) = if !keep_possible_env {
             let (st, sf) = hir_def::execution_env::initial_server_mode_envs(
                 hir_def::execution_env::EnvFlags::ALL,
             );
@@ -8598,13 +8601,8 @@ impl<'db> InferenceContext<'db> {
                 name,
                 self.compat_mode,
             ) {
-                let effective_env = if !self.body_env.is_empty() {
-                    self.body_env
-                } else if !self.possible_env.is_empty() {
-                    self.possible_env
-                } else {
-                    self.possible_server_true | self.possible_server_false
-                };
+                let effective_env =
+                    if self.body_env.is_empty() { self.possible_env } else { self.body_env };
                 if effective_env.is_empty() || effective_env.intersects(availability) {
                     self.check_member_env(
                         expr_id,
