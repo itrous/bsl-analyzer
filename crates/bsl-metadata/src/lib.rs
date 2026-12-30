@@ -22,6 +22,7 @@ pub mod module_path;
 pub mod read_object;
 pub mod read_properties;
 pub mod register;
+pub mod register_records_writing;
 pub mod rename_xml;
 pub mod role;
 pub mod scheduled_job;
@@ -99,6 +100,7 @@ pub use register::{
     AccumulationRegisterType, Register, RegisterAttribute, RegisterBuilder, RegisterPeriodicity,
     RegisterResource,
 };
+pub use register_records_writing::{DocumentPosting, RegisterRecordsWriting};
 pub use role::{Role, RoleData, RoleObjectRef};
 pub use roxmltree;
 pub use scheduled_job::{ScheduledJob, ScheduledJobHandler};
