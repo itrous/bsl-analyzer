@@ -170,7 +170,7 @@ pub(super) fn classify_sign(
                 let starts_after_stmt_boundary = crossed_stmt_boundary
                     && matches!(
                         prev_kind,
-                        None | Some(
+                        Some(
                             SyntaxKind::SEMICOLON
                                 | SyntaxKind::KW_THEN
                                 | SyntaxKind::KW_ELSE
