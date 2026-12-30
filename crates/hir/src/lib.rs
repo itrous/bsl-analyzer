@@ -180,7 +180,7 @@ pub mod dataflow {
 
 pub use hir_def::method_slab::{
     method_slab_query, module_slab_layout_query, prev_active_kind, slab_of, LeadingContext,
-    MethodSlab, RemainderBlock, Rules, SlabLayout, SlabSpan,
+    MethodSlab, PrevActive, RemainderBlock, Rules, SlabLayout, SlabSpan,
 };
 pub use hir_def::method_syntax::{detach, method_syntax_query, MethodSyntax};
 pub use hir_def::name_usage_index::{

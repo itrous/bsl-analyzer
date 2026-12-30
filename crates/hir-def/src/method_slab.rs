@@ -57,26 +57,45 @@ impl Rules {
     }
 }
 
-/// Сосед слева, от которого зависит исход строчной проверки: вид ближайшего
-/// значимого токена перед блоком (`None` — блок начинает файл). Записывается
-/// для блоков, начинающихся со знака `+`/`-` (унарный или бинарный решает
-/// сосед; ключевое слово после `.` нормализуется к `IDENT`), с `;` (после
-/// хвоста строкового литерала длину строки не считает), либо с ключевого слова
-/// в роли имени свойства сразу после `.` (в том числе через встроенные директивы
-/// расширения) — тогда хранится `Some(DOT)`. Для любого другого первого токена
-/// исход от соседа не зависит, и блок его не знает.
+/// Контекст слева от блока, от которого зависит исход строчной проверки:
+/// - `prev`: физический ближайший значимый токен перед ведущими `+`/`-`/`;`
+///   (`None` — блок начинает файл; для `+`/`-` ключевое слово после `.`
+///   нормализуется к `IDENT`).
+/// - `prev_active_dot`: перед началом блока стоит активная `.` (если блок
+///   начинается с ключевого слова / директивы расширения / внутри `#Удаление`).
+/// - `prev_before_delete_dot`: перед открытым на входе в блок `#Удаление`
+///   стоит активная `.` (нужно, когда блок начинается внутри `#Удаление …
+///   #КонецУдаления`, в том числе со знака `+`/`-` или `;`, а ключевое слово
+///   стоит после `#КонецУдаления`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LeadingContext {
     pub prev: Option<SyntaxKind>,
+    pub prev_active_dot: bool,
+    pub prev_before_delete_dot: bool,
+}
+
+/// Исход обратного поиска активного токена в срезе токенов.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrevActive {
+    /// Найден активный токен.
+    Found(SyntaxKind),
+    /// Срез закончился на глубине 0 (до блока).
+    AtBlockStart,
+    /// Срез закончился внутри незакрытого при обратном обходе `#Удаление … #КонецУдаления`.
+    InUnclosedDelete,
 }
 
 /// Первый активный токен в потоке `kinds` (в обратном порядке, от ближайшего к
 /// дальнему): пропускает тривию, маркеры `#Вставка`/`#КонецВставки` и целиком
 /// блоки `#Удаление … #КонецУдаления`.
-/// Возвращает `None`, если поток закончился до активного токена (в том числе
-/// внутри незакрытого при обратном обходе блока `#Удаление`).
-pub fn prev_active_kind(kinds: impl IntoIterator<Item = SyntaxKind>) -> Option<SyntaxKind> {
-    let mut delete_depth: usize = 0;
+pub fn prev_active_kind(kinds: impl IntoIterator<Item = SyntaxKind>) -> PrevActive {
+    prev_active_kind_with_depth(0, kinds)
+}
+
+fn prev_active_kind_with_depth(
+    mut delete_depth: usize,
+    kinds: impl IntoIterator<Item = SyntaxKind>,
+) -> PrevActive {
     for kind in kinds {
         if kind.is_trivia() {
             continue;
@@ -95,9 +114,13 @@ pub fn prev_active_kind(kinds: impl IntoIterator<Item = SyntaxKind>) -> Option<S
         if matches!(kind, SyntaxKind::PRE_INSERT | SyntaxKind::PRE_END_INSERT) {
             continue;
         }
-        return Some(kind);
+        return PrevActive::Found(kind);
     }
-    None
+    if delete_depth > 0 {
+        PrevActive::InUnclosedDelete
+    } else {
+        PrevActive::AtBlockStart
+    }
 }
 
 fn is_inline_extension_directive(kind: SyntaxKind) -> bool {
@@ -454,49 +477,42 @@ impl<'a> LineFacts<'a> {
         let first_significant =
             std::iter::successors(self.first_token_of_line(first_line), |token| token.next_token())
                 .find(|t| !t.kind().is_trivia())?;
-        match first_significant.kind() {
+        let kind = first_significant.kind();
+        let needs_prev =
+            matches!(kind, SyntaxKind::SEMICOLON | SyntaxKind::PLUS | SyntaxKind::MINUS);
+        let prev = match kind {
             SyntaxKind::SEMICOLON => {
-                let prev =
-                    std::iter::successors(first_significant.prev_token(), |t| t.prev_token())
-                        .find(|t| !t.kind().is_trivia())
-                        .map(|t| t.kind());
-                Some(LeadingContext { prev })
+                std::iter::successors(first_significant.prev_token(), |t| t.prev_token())
+                    .find(|t| !t.kind().is_trivia())
+                    .map(|t| t.kind())
             }
             SyntaxKind::PLUS | SyntaxKind::MINUS => {
-                let prev =
-                    std::iter::successors(first_significant.prev_token(), |t| t.prev_token())
-                        .find(|t| !t.kind().is_trivia())
-                        .map(|tok| {
-                            if tok.kind().is_keyword() && is_member_name_after_dot(&tok) {
-                                SyntaxKind::IDENT
-                            } else {
-                                tok.kind()
-                            }
-                        });
-                Some(LeadingContext { prev })
-            }
-            kind if kind.is_keyword()
-                || is_inline_extension_directive(kind)
-                || enclosing_pre_delete(&first_significant).is_some() =>
-            {
-                let anchor = enclosing_pre_delete(&first_significant)
-                    .and_then(|node| node.first_token())
-                    .and_then(|tok| tok.prev_token())
-                    .or_else(|| {
-                        if kind == SyntaxKind::PRE_END_DELETE {
-                            Some(first_significant.clone())
+                std::iter::successors(first_significant.prev_token(), |t| t.prev_token())
+                    .find(|t| !t.kind().is_trivia())
+                    .map(|tok| {
+                        if tok.kind().is_keyword() && is_member_name_after_dot(&tok) {
+                            SyntaxKind::IDENT
                         } else {
-                            first_significant.prev_token()
+                            tok.kind()
                         }
-                    });
-                let prev = prev_active_kind(
-                    std::iter::successors(anchor, |t| t.prev_token()).map(|t| t.kind()),
-                );
-                (prev == Some(SyntaxKind::DOT))
-                    .then_some(LeadingContext { prev: Some(SyntaxKind::DOT) })
+                    })
             }
             _ => None,
-        }
+        };
+        let in_delete = enclosing_pre_delete(&first_significant).is_some();
+        let prev_active_dot = (kind.is_keyword() || is_inline_extension_directive(kind))
+            && is_member_name_after_dot(&first_significant);
+        let prev_before_delete_dot = (in_delete || kind == SyntaxKind::PRE_END_DELETE)
+            && prev_active_kind_with_depth(
+                1,
+                std::iter::successors(first_significant.prev_token(), |t| t.prev_token())
+                    .map(|t| t.kind()),
+            ) == PrevActive::Found(SyntaxKind::DOT);
+        (needs_prev || prev_active_dot || prev_before_delete_dot).then_some(LeadingContext {
+            prev,
+            prev_active_dot,
+            prev_before_delete_dot,
+        })
     }
 }
 
@@ -507,7 +523,7 @@ fn enclosing_pre_delete(token: &SyntaxToken) -> Option<SyntaxNode> {
 fn is_member_name_after_dot(token: &SyntaxToken) -> bool {
     prev_active_kind(
         std::iter::successors(token.prev_token(), |t| t.prev_token()).map(|t| t.kind()),
-    ) == Some(SyntaxKind::DOT)
+    ) == PrevActive::Found(SyntaxKind::DOT)
 }
 
 fn is_method_node(node: &SyntaxNode) -> bool {
@@ -655,7 +671,14 @@ mod tests {
         let code = "Процедура А()\nКонецПроцедуры // x\n// между\nПроцедура Б() // y\n\t-1;\nКонецПроцедуры\n";
         let layout = layout(code);
         let leading = layout.span(MethodKey::first("Б")).unwrap().leading;
-        assert_eq!(leading, Some(LeadingContext { prev: Some(SyntaxKind::R_PAREN) }));
+        assert_eq!(
+            leading,
+            Some(LeadingContext {
+                prev: Some(SyntaxKind::R_PAREN),
+                prev_active_dot: false,
+                prev_before_delete_dot: false,
+            })
+        );
     }
 
     #[test]

@@ -160,9 +160,16 @@ fn prev_significant_index(tokens: &[LineToken], before: usize) -> Option<usize> 
     (0..before).rev().find(|&index| !is_trivia(&tokens[index]))
 }
 
-fn prev_before_member_name(block: &Block, before: usize) -> Option<SyntaxKind> {
-    hir::prev_active_kind(block.tokens[..before].iter().rev().map(|token| token.kind))
-        .or_else(|| block.prev_significant())
+fn member_name_follows_dot(block: &Block, before: usize) -> bool {
+    match hir::prev_active_kind(block.tokens[..before].iter().rev().map(|token| token.kind)) {
+        hir::PrevActive::Found(kind) => kind == SyntaxKind::DOT,
+        hir::PrevActive::AtBlockStart => {
+            block.leading.is_some_and(|leading| leading.prev_active_dot)
+        }
+        hir::PrevActive::InUnclosedDelete => {
+            block.leading.is_some_and(|leading| leading.prev_before_delete_dot)
+        }
+    }
 }
 
 /// Знак унарный, если ближайший значимый токен слева открывает выражение.
@@ -179,8 +186,7 @@ fn is_unary_operator(block: &Block, current_index: usize) -> bool {
     if !UNARY_CONTEXT_TOKENS.contains(&prev_kind) {
         return false;
     }
-    if prev_kind.is_keyword() && prev_before_member_name(block, prev_index) == Some(SyntaxKind::DOT)
-    {
+    if prev_kind.is_keyword() && member_name_follows_dot(block, prev_index) {
         return false;
     }
     true
