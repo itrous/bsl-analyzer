@@ -60,6 +60,7 @@ impl CompletionItem {
 pub enum CompletionItemKind {
     MdoType,
     MdoObject,
+    Variable,
     Field,
     Property,
     Function,

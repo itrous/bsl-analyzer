@@ -1214,5 +1214,7 @@ fn public_walk_does_not_take_an_index_element_for_the_container() {
         &infer.implicit_locals,
     );
     assert_eq!(walk.value_origin_on_every_path(read), origin(src));
-    assert_eq!(origin(src), ValueOrigin::Unproven(Unproven::OpaqueDefinition));
+    // Indexed element writes are weak updates, so the container's `Новый Массив(1)`
+    // definition still reaches the read (`Other`) instead of taking the element's `TypeName`.
+    assert_eq!(origin(src), ValueOrigin::Other);
 }
