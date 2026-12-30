@@ -1,7 +1,7 @@
 use crate::define_metadata;
 use crate::metadata::*;
 use crate::{BodyContext, Diagnostic, DiagnosticCode};
-use hir::catch_class::{classify_catch_body, CatchBodyClass};
+use hir::catch_class::{classify_catches_in_body, CatchBodyClass, CatchModuleContext};
 use hir::BodySourceMap;
 use hir::LocalRange;
 use hir::{Stmt, StmtId};
@@ -39,13 +39,23 @@ pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
 
     let body = ctx.body();
     let source_map = ctx.source_map();
-    let mut catches: Vec<_> = body
+    let try_stmts: Vec<(StmtId, &[hir::StmtIdx])> = body
         .stmts_iter()
         .filter_map(|(id, stmt)| match stmt {
-            Stmt::Try { except, .. } => Some((id, classify_catch_body(body, except))),
+            Stmt::Try { except, .. } => Some((id, except.as_ref())),
             _ => None,
         })
         .collect();
+    if try_stmts.is_empty() {
+        return;
+    }
+    let mut catches = classify_catches_in_body(body, &try_stmts, || {
+        Some(CatchModuleContext {
+            interface: ctx.module_interface(),
+            method: ctx.decl(),
+            metadata: Some(ctx.module_metadata()),
+        })
+    });
     catches.sort_by_key(|(id, _)| source_map.stmt_range(*id).map(|range| range.in_root().start()));
     let observable = if catches
         .iter()
@@ -824,5 +834,113 @@ EndFunction"#
 КонецПроцедуры
 "#;
         check(code, expect![[r#""#]]);
+    }
+
+    #[test]
+    fn message_to_user_requires_exporting_library_module() {
+        let code = r#"Процедура Тест()
+	М = ОбщегоНазначения.ОбщийМодуль("ОбщегоНазначения");
+	Попытка
+		Действие();
+	Исключение
+		ОбщегоНазначения.СообщитьПользователю("сбой");
+	КонецПопытки;
+	Попытка
+		Действие();
+	Исключение
+		М.СообщитьПользователю("сбой");
+	КонецПопытки;
+	Попытка
+		Действие();
+	Исключение
+		CommonUseClient.MessageToUser("fail");
+	КонецПопытки;
+	Попытка
+		Действие();
+	Исключение
+		СообщитьПользователю("сбой");
+	КонецПопытки;
+	Попытка
+		Действие();
+	Исключение
+		Корзина.СообщитьПользователю("сбой");
+	КонецПопытки;
+	Попытка
+		Действие();
+	Исключение
+		ОбщегоНазначения.MessageToUser("fail");
+	КонецПопытки;
+КонецПроцедуры
+"#;
+        check(
+            code,
+            expect![[r#"
+            MissingCodeTryCatchEx @ 20:2..20:12
+              message: Блок исключения молча подавляет ошибку: добавьте `ВызватьИсключение` или вызов журналирования
+              severity: Warning
+            MissingCodeTryCatchEx @ 25:2..25:12
+              message: Блок исключения молча подавляет ошибку: добавьте `ВызватьИсключение` или вызов журналирования
+              severity: Warning
+            MissingCodeTryCatchEx @ 30:2..30:12
+              message: Блок исключения молча подавляет ошибку: добавьте `ВызватьИсключение` или вызов журналирования
+              severity: Warning"#]],
+        );
+    }
+
+    #[test]
+    fn message_to_user_respects_module_vars_and_method_preproc_scope() {
+        let code = r#"Var Common;
+Procedure FirstTest()
+    Try
+        Work();
+    Except
+        Common.CommonModule("Common").MessageToUser("failure");
+    EndTry;
+EndProcedure
+#If Server Then
+Procedure SecondTest()
+#If ThinClient Then
+    CommonUse = ClientHelper;
+#EndIf
+    Try
+        Work();
+    Except
+        CommonUse.MessageToUser("failure");
+    EndTry;
+EndProcedure
+#EndIf
+"#;
+        check(
+            code,
+            expect![[r#"
+            MissingCodeTryCatchEx @ 5:5..5:11
+              message: Блок исключения молча подавляет ошибку: добавьте `ВызватьИсключение` или вызов журналирования
+              severity: Warning"#]],
+        );
+    }
+
+    #[test]
+    fn module_var_bound_to_library_module_is_killed_by_call_in_try() {
+        let code = r#"Перем М;
+Процедура Помощник()
+    М = Новый Структура;
+КонецПроцедуры
+Процедура Тест()
+    М = ОбщегоНазначения.ОбщийМодуль("ОбщегоНазначения");
+    Попытка
+        Помощник();
+        Действие();
+    Исключение
+        М.СообщитьПользователю(ОписаниеОшибки());
+    КонецПопытки;
+КонецПроцедуры
+"#;
+        check(
+            code,
+            expect![[r#"
+            MissingCodeTryCatchEx @ 10:5..10:15
+              message: Блок исключения молча подавляет ошибку: добавьте `ВызватьИсключение` или вызов журналирования
+              severity: Warning"#]],
+        );
     }
 }

@@ -1,6 +1,19 @@
+use std::sync::Arc;
+
 use crate::body::Body;
+use crate::common_module_ref::{
+    classify_global_reads, common_module_call_owner_and_target, CommonModuleBindings, EnvScope,
+    GlobalReadState,
+};
+use crate::execution_env::{CompilationModes, ModeEnvs};
 use crate::hir::{Expr, ExprIdx, Stmt, StmtIdx};
+use crate::item_tree::AnnotationKind;
+use crate::name::Name;
+use crate::{MethodDecl, ModuleInterface, ModuleMetadata, StmtId};
 use bsl_platform::security::{registry, Category};
+use cfg_types::{ExprId, IdConversion};
+use intern::NormName;
+use rustc_hash::FxHashMap;
 use stdx::case::CaseExt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -13,41 +26,245 @@ pub enum CatchBodyClass {
     Silent,
 }
 
+/// Position-free module scope fed to [`classify_catches_in_body`] when any
+/// `Исключение` block in the body calls a registered library module method.
+pub struct CatchModuleContext<'a> {
+    pub interface: Arc<ModuleInterface>,
+    pub method: Option<&'a MethodDecl>,
+    pub metadata: Option<Arc<ModuleMetadata>>,
+}
+
 pub fn classify_catch_body(body: &Body, except: &[StmtIdx]) -> CatchBodyClass {
     if except.is_empty() {
         return CatchBodyClass::Empty;
     }
 
     let mut flags = RecoveryFlags::default();
-    scan_stmts(body, except, true, &mut flags);
-    let RecoveryFlags { raise: has_raise, log: has_log, rollback: has_rollback, other: has_other } =
-        flags;
-
-    if let Some(pure) = match (has_raise, has_log, has_rollback, has_other) {
-        (true, false, false, false) => Some(CatchBodyClass::RaisesOnly),
-        (false, true, false, false) => Some(CatchBodyClass::LogsOnly),
-        (false, false, true, false) => Some(CatchBodyClass::RollbackOnly),
-        (false, false, false, true) => Some(CatchBodyClass::Silent),
-        _ => None,
-    } {
-        return pure;
-    }
-
-    if has_raise || has_log {
-        CatchBodyClass::Mixed
-    } else if has_rollback {
-        CatchBodyClass::RollbackOnly
-    } else {
-        CatchBodyClass::Silent
-    }
+    let mut pending = Vec::new();
+    scan_stmts(body, except, true, 0, &mut flags, &mut pending);
+    resolve_pending_module_calls(body, std::slice::from_mut(&mut flags), &pending, || None);
+    flags.into_class()
 }
 
-#[derive(Default)]
+/// Classify all `Исключение` handlers of a single [`Body`] in one pass, building
+/// common-module bindings and global-read shadow states at most once per body.
+pub fn classify_catches_in_body<'a, F>(
+    body: &Body,
+    catches: &[(StmtId, &[StmtIdx])],
+    module_ctx: F,
+) -> Vec<(StmtId, CatchBodyClass)>
+where
+    F: FnOnce() -> Option<CatchModuleContext<'a>>,
+{
+    if catches.is_empty() {
+        return Vec::new();
+    }
+
+    let mut flags: Vec<RecoveryFlags> = vec![RecoveryFlags::default(); catches.len()];
+    let mut pending = Vec::new();
+    for (idx, &(_, except)) in catches.iter().enumerate() {
+        if !except.is_empty() {
+            scan_stmts(body, except, true, idx, &mut flags[idx], &mut pending);
+        }
+    }
+    resolve_pending_module_calls(body, &mut flags, &pending, module_ctx);
+
+    catches
+        .iter()
+        .zip(flags)
+        .map(|(&(id, except), catch_flags)| {
+            let class =
+                if except.is_empty() { CatchBodyClass::Empty } else { catch_flags.into_class() };
+            (id, class)
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, Default)]
 struct RecoveryFlags {
     raise: bool,
     log: bool,
     rollback: bool,
     other: bool,
+}
+
+impl RecoveryFlags {
+    fn record(&mut self, kind: RecoveryKind) {
+        match kind {
+            RecoveryKind::Log => self.log = true,
+            RecoveryKind::Rollback => self.rollback = true,
+            RecoveryKind::None => self.other = true,
+        }
+    }
+
+    fn into_class(self) -> CatchBodyClass {
+        let RecoveryFlags {
+            raise: has_raise,
+            log: has_log,
+            rollback: has_rollback,
+            other: has_other,
+        } = self;
+        if let Some(pure) = match (has_raise, has_log, has_rollback, has_other) {
+            (true, false, false, false) => Some(CatchBodyClass::RaisesOnly),
+            (false, true, false, false) => Some(CatchBodyClass::LogsOnly),
+            (false, false, true, false) => Some(CatchBodyClass::RollbackOnly),
+            (false, false, false, true) => Some(CatchBodyClass::Silent),
+            _ => None,
+        } {
+            return pure;
+        }
+
+        if has_raise || has_log {
+            CatchBodyClass::Mixed
+        } else if has_rollback {
+            CatchBodyClass::RollbackOnly
+        } else {
+            CatchBodyClass::Silent
+        }
+    }
+}
+
+fn env_scope_from_modes(modes: CompilationModes) -> EnvScope {
+    EnvScope { server_true: modes.desktop[1], server_false: modes.desktop[0], mobile: modes.mobile }
+}
+
+fn env_scope_from_preproc(modes: ModeEnvs) -> EnvScope {
+    EnvScope {
+        server_true: modes.possible[1],
+        server_false: modes.possible[0],
+        mobile: modes.possible_mobile,
+    }
+}
+
+fn build_module_env_and_shadows(
+    ctx: Option<CatchModuleContext<'_>>,
+) -> (EnvScope, FxHashMap<NormName, EnvScope>) {
+    let Some(ctx) = ctx else {
+        return (EnvScope::all(), FxHashMap::default());
+    };
+    let metadata = ctx.metadata.as_deref();
+    let method_env = match ctx.method {
+        Some(decl) if decl.preproc_contradiction => EnvScope::empty(),
+        Some(decl) => match metadata {
+            Some(meta) => {
+                env_scope_from_modes(decl.preproc_modes.method_modes(meta, &decl.directives).1)
+            }
+            None => env_scope_from_preproc(decl.preproc_modes),
+        },
+        None => match metadata {
+            Some(meta) => env_scope_from_modes(ModeEnvs::ALL.variable_modes(meta, &[]).1),
+            None => EnvScope::all(),
+        },
+    };
+
+    let mut var_scopes: FxHashMap<NormName, EnvScope> = FxHashMap::default();
+    for var in ctx.interface.variables() {
+        if var.preproc_contradiction {
+            continue;
+        }
+        let scope = match metadata {
+            Some(meta) => {
+                env_scope_from_modes(var.preproc_modes.variable_modes(meta, &var.directives).1)
+            }
+            None => env_scope_from_preproc(var.preproc_modes),
+        };
+        if scope.is_dead() {
+            continue;
+        }
+        var_scopes
+            .entry(NormName::intern(var.name.as_str()))
+            .and_modify(|existing| *existing = existing.union(scope))
+            .or_insert(scope);
+    }
+
+    let no_context = metadata
+        .is_some_and(|m| m.module_type == bsl_metadata::ModuleType::FormModule)
+        && ctx.method.is_some_and(|decl| {
+            decl.directives.iter().any(|a| {
+                matches!(
+                    a,
+                    AnnotationKind::AtServerNoContext | AnnotationKind::AtClientAtServerNoContext
+                )
+            })
+        });
+    let (module_member_scopes, form_member_scopes) =
+        crate::call_graph::merge_implicit_member_shadows(&var_scopes, metadata);
+    let member_scopes = match form_member_scopes {
+        Some(form_scopes) if !no_context => form_scopes,
+        _ => module_member_scopes.into_owned(),
+    };
+    (method_env, member_scopes)
+}
+
+fn resolve_pending_module_calls<'a, F>(
+    body: &Body,
+    flags: &mut [RecoveryFlags],
+    pending: &[(usize, ExprIdx, &str)],
+    module_ctx: F,
+) where
+    F: FnOnce() -> Option<CatchModuleContext<'a>>,
+{
+    if pending.is_empty() {
+        return;
+    }
+
+    let reg = registry();
+    let (method_env, member_scopes) = build_module_env_and_shadows(module_ctx());
+    let mut resolved = FxHashMap::default();
+    if !method_env.is_dead() {
+        let has_path_receiver = pending
+            .iter()
+            .any(|&(_, receiver, _)| matches!(body.expr_idx(receiver), Expr::Path(_)));
+        let common_bindings = has_path_receiver
+            .then(|| CommonModuleBindings::for_body(body, method_env, &member_scopes));
+
+        let mut direct_paths: Vec<(ExprIdx, ExprId, &Name)> = Vec::new();
+        let mut inline_accessors: Vec<(ExprIdx, ExprId, &Name, Name)> = Vec::new();
+
+        for &(_, receiver, _) in pending {
+            let receiver_id = ExprId::from_idx(receiver);
+            if body.is_await_expression(receiver) || body.is_torn_expression(receiver_id) {
+                continue;
+            }
+            if let Expr::Path(module) = body.expr_idx(receiver) {
+                if let Some(bound) = common_bindings.as_ref().and_then(|b| b.resolve(receiver)) {
+                    resolved.insert(receiver, bound.clone());
+                } else {
+                    direct_paths.push((receiver, receiver_id, module));
+                }
+            } else if let Some((owner_expr, owner_name, target)) =
+                common_module_call_owner_and_target(body, receiver)
+            {
+                inline_accessors.push((receiver, owner_expr, owner_name, target));
+            }
+        }
+
+        if !direct_paths.is_empty() || !inline_accessors.is_empty() {
+            let reads = direct_paths
+                .iter()
+                .map(|&(_, id, name)| (id, name))
+                .chain(inline_accessors.iter().map(|&(_, id, name, _)| (id, name)));
+            let states = classify_global_reads(body, method_env, &member_scopes, reads);
+            for (receiver, receiver_id, module) in direct_paths {
+                if states.get(&receiver_id) == Some(&GlobalReadState::LiveUnshadowed) {
+                    resolved.insert(receiver, module.clone());
+                }
+            }
+            for (receiver, owner_expr, _, target) in inline_accessors {
+                if states.get(&owner_expr) == Some(&GlobalReadState::LiveUnshadowed) {
+                    resolved.insert(receiver, target);
+                }
+            }
+        }
+    }
+
+    for &(catch_idx, receiver, method) in pending {
+        let library = resolved
+            .get(&receiver)
+            .and_then(|module| reg.lookup_module_method(module.as_str(), method));
+        flags[catch_idx]
+            .record(classify_entry_or_name(library.or_else(|| reg.lookup_global(method)), method));
+    }
 }
 
 /// Collects recovery actions on every control-flow path of the handler:
@@ -56,7 +273,14 @@ struct RecoveryFlags {
 /// transparent. `raise_escapes` is false inside a nested `Попытка` body —
 /// a `Raise` there is caught by the nested handler and never leaves the
 /// outer one; only the nested handler's own statements rethrow outward.
-fn scan_stmts(body: &Body, stmts: &[StmtIdx], raise_escapes: bool, flags: &mut RecoveryFlags) {
+fn scan_stmts<'a>(
+    body: &'a Body,
+    stmts: &[StmtIdx],
+    raise_escapes: bool,
+    catch_idx: usize,
+    flags: &mut RecoveryFlags,
+    pending: &mut Vec<(usize, ExprIdx, &'a str)>,
+) {
     for &stmt_idx in stmts.iter() {
         match body.stmt_idx(stmt_idx) {
             Stmt::Raise { .. } => {
@@ -66,37 +290,37 @@ fn scan_stmts(body: &Body, stmts: &[StmtIdx], raise_escapes: bool, flags: &mut R
                     flags.other = true;
                 }
             }
-            Stmt::Expr(expr_id) => match recovery_kind(body, *expr_id) {
-                RecoveryKind::Log => flags.log = true,
-                RecoveryKind::Rollback => flags.rollback = true,
-                RecoveryKind::None => flags.other = true,
-            },
+            Stmt::Expr(expr_id) => {
+                if let Some(kind) = recovery_kind_or_defer(body, *expr_id, catch_idx, pending) {
+                    flags.record(kind);
+                }
+            }
             Stmt::If(if_stmt) => {
-                scan_stmts(body, &if_stmt.then_branch, raise_escapes, flags);
+                scan_stmts(body, &if_stmt.then_branch, raise_escapes, catch_idx, flags, pending);
                 for (_, branch) in if_stmt.elsif_branches.iter() {
-                    scan_stmts(body, branch, raise_escapes, flags);
+                    scan_stmts(body, branch, raise_escapes, catch_idx, flags, pending);
                 }
                 if let Some(branch) = &if_stmt.else_branch {
-                    scan_stmts(body, branch, raise_escapes, flags);
+                    scan_stmts(body, branch, raise_escapes, catch_idx, flags, pending);
                 }
             }
             Stmt::PreprocIf(preproc) => {
-                scan_stmts(body, &preproc.then_branch, raise_escapes, flags);
+                scan_stmts(body, &preproc.then_branch, raise_escapes, catch_idx, flags, pending);
                 for (_, _, branch) in preproc.elsif_branches.iter() {
-                    scan_stmts(body, branch, raise_escapes, flags);
+                    scan_stmts(body, branch, raise_escapes, catch_idx, flags, pending);
                 }
                 if let Some(branch) = &preproc.else_branch {
-                    scan_stmts(body, branch, raise_escapes, flags);
+                    scan_stmts(body, branch, raise_escapes, catch_idx, flags, pending);
                 }
             }
             Stmt::While { body: loop_body, .. }
             | Stmt::For { body: loop_body, .. }
             | Stmt::ForEach { body: loop_body, .. } => {
-                scan_stmts(body, loop_body, raise_escapes, flags);
+                scan_stmts(body, loop_body, raise_escapes, catch_idx, flags, pending);
             }
             Stmt::Try { body: try_body, except } => {
-                scan_stmts(body, try_body, false, flags);
-                scan_stmts(body, except, raise_escapes, flags);
+                scan_stmts(body, try_body, false, catch_idx, flags, pending);
+                scan_stmts(body, except, raise_escapes, catch_idx, flags, pending);
             }
             _ => flags.other = true,
         }
@@ -110,33 +334,54 @@ enum RecoveryKind {
     None,
 }
 
-fn recovery_kind(body: &Body, expr_id: ExprIdx) -> RecoveryKind {
-    let reg = registry();
-    let classify = |entry: &bsl_platform::security::SecurityEntry| match entry.category {
-        Category::Logging => RecoveryKind::Log,
-        Category::Transaction => RecoveryKind::Rollback,
-        _ => RecoveryKind::None,
-    };
-    let lookup = |name: &str| {
-        if let Some(kind) = reg.lookup_global(name).map(classify) {
-            if kind != RecoveryKind::None {
-                return kind;
-            }
+fn classify_entry_or_name(
+    entry: Option<&bsl_platform::security::SecurityEntry>,
+    name: &str,
+) -> RecoveryKind {
+    if let Some(entry) = entry {
+        match entry.category {
+            Category::Logging => return RecoveryKind::Log,
+            Category::Transaction => return RecoveryKind::Rollback,
+            _ => {}
         }
-        if name_is_error_report_sink(name) {
-            RecoveryKind::Log
+    }
+    if name_is_error_report_sink(name) {
+        RecoveryKind::Log
+    } else {
+        RecoveryKind::None
+    }
+}
+
+fn recovery_kind_or_defer<'a>(
+    body: &'a Body,
+    expr_id: ExprIdx,
+    catch_idx: usize,
+    pending: &mut Vec<(usize, ExprIdx, &'a str)>,
+) -> Option<RecoveryKind> {
+    let reg = registry();
+    // A library method counts only under a module that exports it (directly, via a local
+    // bound through `ОбщийМодуль`/`CommonModule`, or chained directly on that accessor).
+    // A platform name is accepted after a dot as well: `Сообщить` is also what sends a
+    // `СообщениеПользователю`, and an external connection offers the global context of the
+    // other infobase.
+    let mut qualified = |receiver: ExprIdx, method: &'a str| {
+        if reg.has_module_method(method) {
+            pending.push((catch_idx, receiver, method));
+            None
         } else {
-            RecoveryKind::None
+            Some(classify_entry_or_name(reg.lookup_global(method), method))
         }
     };
     match body.expr_idx(expr_id) {
         Expr::Call { callee, .. } => match body.expr_idx(*callee) {
-            Expr::Path(name) => lookup(name.as_str()),
-            Expr::Field { field, .. } => lookup(field.as_str()),
-            _ => RecoveryKind::None,
+            Expr::Path(name) => {
+                Some(classify_entry_or_name(reg.lookup_global(name.as_str()), name.as_str()))
+            }
+            Expr::Field { base, field } => qualified(*base, field.as_str()),
+            _ => Some(RecoveryKind::None),
         },
-        Expr::MethodCall { method, .. } => lookup(method.as_str()),
-        _ => RecoveryKind::None,
+        Expr::MethodCall { receiver, method, .. } => qualified(*receiver, method.as_str()),
+        _ => Some(RecoveryKind::None),
     }
 }
 
@@ -399,6 +644,139 @@ mod tests {
         );
         let except = first_try_except(&body);
         assert_eq!(classify_catch_body(&body, except), CatchBodyClass::LogsOnly);
+    }
+
+    /// The method belongs to the library modules that export it. The same name on another object,
+    /// or a procedure of the module itself called bare, promises no message to anybody.
+    #[test]
+    fn a_library_message_counts_only_under_its_module() {
+        for (call, class) in [
+            ("ОбщегоНазначения.СообщитьПользователю(\"сбой\")", CatchBodyClass::LogsOnly),
+            ("ОбщегоНазначенияКлиент.СообщитьПользователю(\"сбой\")", CatchBodyClass::LogsOnly),
+            (
+                "общегоназначенияклиентсервер.сообщитьпользователю(\"сбой\")",
+                CatchBodyClass::LogsOnly,
+            ),
+            ("Common.MessageToUser(\"сбой\")", CatchBodyClass::LogsOnly),
+            ("CommonUseClient.MessageToUser(\"сбой\")", CatchBodyClass::LogsOnly),
+            ("ОбщегоНазначения.MessageToUser(\"сбой\")", CatchBodyClass::Silent),
+            ("Common.СообщитьПользователю(\"сбой\")", CatchBodyClass::Silent),
+            ("Корзина.СообщитьПользователю(\"сбой\")", CatchBodyClass::Silent),
+            ("Контекст.ОбщегоНазначения.СообщитьПользователю(\"сбой\")", CatchBodyClass::Silent),
+            ("СообщитьПользователю(\"сбой\")", CatchBodyClass::Silent),
+            // Platform names keep counting after a dot.
+            ("Сообщение.Сообщить()", CatchBodyClass::LogsOnly),
+            ("Соединение.ОтменитьТранзакцию()", CatchBodyClass::RollbackOnly),
+        ] {
+            let body = parse_lower(&format!(
+                "Процедура Тест()\nПопытка\nДействие();\nИсключение\n{call};\nКонецПопытки;\nКонецПроцедуры\n"
+            ));
+            assert_eq!(classify_catch_body(&body, first_try_except(&body)), class, "{call}");
+        }
+    }
+
+    #[test]
+    fn library_message_resolves_bound_and_inline_common_module_receivers() {
+        let bound_ru = parse_lower(
+            r#"
+Процедура Тест()
+    М = ОбщегоНазначения.ОбщийМодуль("ОбщегоНазначения");
+    Попытка
+        А = 1 / 0;
+    Исключение
+        М.СообщитьПользователю(ОписаниеОшибки());
+    КонецПопытки;
+КонецПроцедуры
+"#,
+        );
+        assert_eq!(
+            classify_catch_body(&bound_ru, first_try_except(&bound_ru)),
+            CatchBodyClass::LogsOnly
+        );
+
+        let bound_en = parse_lower(
+            r#"
+Procedure Test()
+    Mod = CommonUseClient.CommonModule("CommonUseClient");
+    Try
+        A = 1 / 0;
+    Except
+        Mod.MessageToUser(ErrorDescription());
+    EndTry;
+EndProcedure
+"#,
+        );
+        assert_eq!(
+            classify_catch_body(&bound_en, first_try_except(&bound_en)),
+            CatchBodyClass::LogsOnly
+        );
+
+        let inline_accessor = parse_lower(
+            r#"
+Процедура Тест()
+    Попытка
+        А = 1 / 0;
+    Исключение
+        ОбщегоНазначения.ОбщийМодуль("ОбщегоНазначенияКлиент").СообщитьПользователю(ОписаниеОшибки());
+    КонецПопытки;
+КонецПроцедуры
+"#,
+        );
+        assert_eq!(
+            classify_catch_body(&inline_accessor, first_try_except(&inline_accessor)),
+            CatchBodyClass::LogsOnly
+        );
+
+        let bound_other = parse_lower(
+            r#"
+Процедура Тест()
+    М = ОбщегоНазначения.ОбщийМодуль("Корзина");
+    Попытка
+        А = 1 / 0;
+    Исключение
+        М.СообщитьПользователю(ОписаниеОшибки());
+    КонецПопытки;
+КонецПроцедуры
+"#,
+        );
+        assert_eq!(
+            classify_catch_body(&bound_other, first_try_except(&bound_other)),
+            CatchBodyClass::Silent
+        );
+
+        let shadowed_owner = parse_lower(
+            r#"
+Процедура Тест(ОбщегоНазначения)
+    Попытка
+        А = 1 / 0;
+    Исключение
+        ОбщегоНазначения.СообщитьПользователю(ОписаниеОшибки());
+    КонецПопытки;
+КонецПроцедуры
+"#,
+        );
+        assert_eq!(
+            classify_catch_body(&shadowed_owner, first_try_except(&shadowed_owner)),
+            CatchBodyClass::Silent
+        );
+
+        let clobbered_in_try = parse_lower(
+            r#"
+Процедура Тест()
+    М = ОбщегоНазначения.ОбщийМодуль("ОбщегоНазначения");
+    Попытка
+        М = Новый Структура;
+        Действие();
+    Исключение
+        М.СообщитьПользователю(ОписаниеОшибки());
+    КонецПопытки;
+КонецПроцедуры
+"#,
+        );
+        assert_eq!(
+            classify_catch_body(&clobbered_in_try, first_try_except(&clobbered_in_try)),
+            CatchBodyClass::Silent
+        );
     }
 
     #[test]
