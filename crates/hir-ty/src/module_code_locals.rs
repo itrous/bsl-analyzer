@@ -385,6 +385,7 @@ impl<'a> AnchorCtx<'a> {
                 }
             }
             Stmt::PreprocIf(preproc) => match clause {
+                Some(ModuleCodeClause::Header) => Anchor::Empty,
                 Some(ModuleCodeClause::Then) => self.in_stmts(&preproc.then_branch, stmt_entry),
                 Some(ModuleCodeClause::ElsIf(idx)) => preproc
                     .elsif_branches

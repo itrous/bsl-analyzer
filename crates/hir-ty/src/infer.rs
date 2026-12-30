@@ -5329,7 +5329,11 @@ impl<'db> InferenceContext<'db> {
                 });
                 let Stmt::Assign { target, .. } = self.body.stmt(stmt) else { continue };
                 let target = ExprId::from_idx(*target);
-                if visible_export && implicit && !declared && param.is_none() {
+                if visible_export
+                    && !declared
+                    && param.is_none()
+                    && resolver.resolve_module_variable(self.db, &name).is_none()
+                {
                     visible_export_writes.insert(target);
                 }
                 let local = match self.assignment_target_resolutions.get(&target) {

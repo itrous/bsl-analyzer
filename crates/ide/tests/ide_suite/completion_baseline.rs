@@ -1263,6 +1263,18 @@ fn completion_in_module_body_handles_preproc_else_loop_backedge_and_index_write(
     assert!(has_label(&preproc_else_tail, "ИтогКлиента"));
     assert!(!has_label(&preproc_else_tail, "ИтогСервера"));
 
+    let in_preproc_header = complete(
+        r#"//- /Catalogs/Товары/Forms/ФормаЭлемента/Ext/Form/Module.bsl
+#Если Сервер Тогда
+    ТолькоСервер = 1;
+#КонецЕсли
+#Если ТонкийКлиент $0 Тогда
+    Сообщить(1);
+#КонецЕсли
+"#,
+    );
+    assert!(!has_label(&in_preproc_header, "ТолькоСервер"));
+
     let loop_first_rhs = complete(
         r#"//- /test.bsl
 Для Индекс = 1 По 1 Цикл

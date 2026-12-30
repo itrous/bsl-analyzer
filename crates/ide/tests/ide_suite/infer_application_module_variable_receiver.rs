@@ -231,3 +231,14 @@ fn assigned_application_module_export_in_managed_form_stays_global_variable() {
     assert_eq!(item.kind, ide::CompletionItemKind::Variable);
     assert_eq!(item.detail.as_deref(), Some("Глобальная переменная приложения"));
 }
+
+#[test]
+fn application_module_export_stays_non_local_despite_loop_var_in_other_preproc_branch() {
+    let (db, id) = setup_at(
+        "DataProcessors/ТестоваяОбработка/Forms/БезМетаданных/Ext/Form/Module.bsl",
+        "#Если ТонкийКлиент Тогда\nглНастройки = 1;\nСообщить(глНастройки);\n#Иначе\nДля глНастройки = 1 По 2 Цикл\nКонецЦикла;\n#КонецЕсли\n",
+    );
+    let routed = hir::infer_owner(&db, id, hir::DefWithBodyId::ModuleCode);
+    let target = routed.implicit_locals()["глнастройки"].first_assignment;
+    assert!(!hir::is_implicit_local_write(&routed, target));
+}
