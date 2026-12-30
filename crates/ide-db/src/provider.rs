@@ -133,16 +133,6 @@ pub trait AnalysisProvider {
         merged.map(Arc::new)
     }
 
-    /// The register counterpart of [`Self::resolve_metadata_object`].
-    fn resolve_register(
-        &self,
-        _file_id: FileId,
-        _mdo_type: bsl_metadata::MdoType,
-        _name: &str,
-    ) -> Option<Arc<bsl_metadata::Register>> {
-        None
-    }
-
     /// The declared metadata object/register name for `(mdo_type, name)` (matched
     /// case-insensitively in BSL, preserving the declaration's exact casing for path lookups).
     fn resolve_metadata_object_declared_name(
@@ -440,14 +430,6 @@ pub trait AnalysisProvider {
 
     /// Whether the type is a reference to a metadata object; a union is not.
     fn kernel_type_is_metadata_reference(&self, id: bsl_types::kind::TypeId) -> bool;
-
-    /// The register whose record set the type is; `None` for a union and any other type.
-    fn kernel_type_record_set_register(
-        &self,
-        _id: bsl_types::kind::TypeId,
-    ) -> Option<(bsl_metadata::MdoType, String)> {
-        None
-    }
 
     /// The project's `min_platform_version`; `None` (the default for providers
     /// without project settings) keeps the min-platform check silent.

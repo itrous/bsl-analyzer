@@ -8,6 +8,7 @@ use crate::register::{
 use super::helpers::{
     child_bool, child_text, child_u32, find_child, find_mdo_element, is_edt_mdclass_root,
     parse_edt_extension_ownership, parse_extension_ownership, parse_uuid, parse_xml,
+    same_ns_child_text,
 };
 use super::standard_attributes::{
     add_accumulation_register_standard_attrs, add_information_register_standard_attrs,
@@ -53,16 +54,7 @@ pub(crate) fn parse_register_xml_with_options(
             edt_child_text(node, tag).is_some_and(|s| s.eq_ignore_ascii_case("true"))
         };
         let edt_optional_bool = |node: roxmltree::Node<'_, '_>, tag: &str| {
-            edt_child_text(node, tag).and_then(|text| {
-                let trimmed = text.trim();
-                if trimmed.eq_ignore_ascii_case("true") {
-                    Some(true)
-                } else if trimmed.eq_ignore_ascii_case("false") {
-                    Some(false)
-                } else {
-                    None
-                }
-            })
+            edt_child_text(node, tag).and_then(parse_strict_bool)
         };
 
         let uuid = parse_uuid(root.attribute("uuid").unwrap_or(""), "register")?;
@@ -391,7 +383,9 @@ pub(crate) fn parse_register_xml_with_options(
         .schedule_value(schedule_value)
         .build();
     if keeps_totals(mdo_type) {
-        register.set_enable_totals_splitting(optional_bool(props, "EnableTotalsSplitting"));
+        register.set_enable_totals_splitting(
+            same_ns_child_text(props, "EnableTotalsSplitting").and_then(parse_strict_bool),
+        );
     }
     if include_read_properties {
         register.set_read_properties(super::read_properties::parse_read_properties(mdo));
@@ -515,6 +509,19 @@ fn parse_schedule_value_ref(raw: &str) -> Option<String> {
         && !parts[3].trim().is_empty()
     {
         Some(parts[3].trim().to_string())
+    } else {
+        None
+    }
+}
+
+/// Strict tri-state boolean parser: recognises `true`/`1` and `false`/`0` (case-insensitive)
+/// and yields `None` for empty or malformed text so invalid XML never masquerades as `false`.
+fn parse_strict_bool(raw: &str) -> Option<bool> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("true") || trimmed == "1" {
+        Some(true)
+    } else if trimmed.eq_ignore_ascii_case("false") || trimmed == "0" {
+        Some(false)
     } else {
         None
     }
@@ -855,5 +862,130 @@ mod tests {
         let calc_d = parse_calculation_register_xml(calc_designer).unwrap();
         assert_eq!(calc_d.schedule(), Some("ГрафикиРаботы"));
         assert_eq!(calc_d.schedule_value(), Some("Часы"));
+    }
+
+    #[test]
+    fn designer_enable_totals_splitting_parses_strictly_and_respects_namespace() {
+        let accum = |extra: &str| {
+            let xml = format!(
+                r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:v="http://example.com/foreign">
+                    <AccumulationRegister uuid="00000000-0000-0000-0000-000000000031">
+                        <Properties>
+                            <Name>Партии</Name>
+                            <RegisterType>Balance</RegisterType>
+                            {extra}
+                        </Properties>
+                        <ChildObjects/>
+                    </AccumulationRegister>
+                </MetaDataObject>"#
+            );
+            parse_accumulation_register_xml(&xml).unwrap().enable_totals_splitting()
+        };
+
+        assert_eq!(accum("<EnableTotalsSplitting>true</EnableTotalsSplitting>"), Some(true));
+        assert_eq!(accum("<EnableTotalsSplitting>1</EnableTotalsSplitting>"), Some(true));
+        assert_eq!(accum("<EnableTotalsSplitting>false</EnableTotalsSplitting>"), Some(false));
+        assert_eq!(accum("<EnableTotalsSplitting>0</EnableTotalsSplitting>"), Some(false));
+        assert_eq!(accum(""), None);
+        assert_eq!(accum("<EnableTotalsSplitting/>"), None);
+        assert_eq!(accum("<EnableTotalsSplitting>invalid</EnableTotalsSplitting>"), None);
+        assert_eq!(accum("<v:EnableTotalsSplitting>false</v:EnableTotalsSplitting>"), None);
+
+        let accounting = r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses">
+            <AccountingRegister uuid="00000000-0000-0000-0000-000000000032">
+                <Properties>
+                    <Name>Хозрасчетный</Name>
+                    <EnableTotalsSplitting>false</EnableTotalsSplitting>
+                </Properties>
+                <ChildObjects/>
+            </AccountingRegister>
+        </MetaDataObject>"#;
+        assert_eq!(
+            parse_accounting_register_xml(accounting).unwrap().enable_totals_splitting(),
+            Some(false)
+        );
+
+        let info = r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses">
+            <InformationRegister uuid="00000000-0000-0000-0000-000000000033">
+                <Properties>
+                    <Name>Цены</Name>
+                    <EnableTotalsSplitting>false</EnableTotalsSplitting>
+                </Properties>
+                <ChildObjects/>
+            </InformationRegister>
+        </MetaDataObject>"#;
+        assert_eq!(parse_information_register_xml(info).unwrap().enable_totals_splitting(), None);
+
+        let calc = r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses">
+            <CalculationRegister uuid="00000000-0000-0000-0000-000000000034">
+                <Properties>
+                    <Name>Начисления</Name>
+                    <EnableTotalsSplitting>false</EnableTotalsSplitting>
+                </Properties>
+                <ChildObjects/>
+            </CalculationRegister>
+        </MetaDataObject>"#;
+        assert_eq!(parse_calculation_register_xml(calc).unwrap().enable_totals_splitting(), None);
+    }
+
+    #[test]
+    fn edt_enable_totals_splitting_defaults_when_omitted_and_respects_adopted_overlay() {
+        let parse_accum = |extra: &str| {
+            let xml = format!(
+                r#"<mdclass:AccumulationRegister xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000041">
+                    <name>Партии</name>
+                    {extra}
+                </mdclass:AccumulationRegister>"#
+            );
+            parse_accumulation_register_xml(&xml).unwrap()
+        };
+
+        assert_eq!(
+            parse_accum("<enableTotalsSplitting>true</enableTotalsSplitting>")
+                .enable_totals_splitting(),
+            Some(true)
+        );
+        assert_eq!(
+            parse_accum("<enableTotalsSplitting>false</enableTotalsSplitting>")
+                .enable_totals_splitting(),
+            Some(false)
+        );
+        assert_eq!(parse_accum("").enable_totals_splitting(), Some(false));
+        assert_eq!(parse_accum("<enableTotalsSplitting/>").enable_totals_splitting(), None);
+        assert_eq!(
+            parse_accum("<enableTotalsSplitting>bogus</enableTotalsSplitting>")
+                .enable_totals_splitting(),
+            None
+        );
+        assert_eq!(
+            parse_accum("<objectBelonging>Adopted</objectBelonging>").enable_totals_splitting(),
+            None
+        );
+        assert_eq!(
+            parse_accum(
+                "<objectBelonging>Adopted</objectBelonging><extension><enableTotalsSplitting>Checked</enableTotalsSplitting></extension>"
+            )
+            .enable_totals_splitting(),
+            Some(false)
+        );
+
+        let mut base = parse_accum("<enableTotalsSplitting>true</enableTotalsSplitting>");
+        let adopted_unchanged = parse_accum("<objectBelonging>Adopted</objectBelonging>");
+        base.apply_extension_overlay(&adopted_unchanged);
+        assert_eq!(base.enable_totals_splitting(), Some(true));
+
+        let adopted_disables = parse_accum(
+            "<objectBelonging>Adopted</objectBelonging><extension><enableTotalsSplitting>Checked</enableTotalsSplitting></extension>",
+        );
+        base.apply_extension_overlay(&adopted_disables);
+        assert_eq!(base.enable_totals_splitting(), Some(false));
+
+        let accounting_edt = r#"<mdclass:AccountingRegister xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000042">
+            <name>Хозрасчетный</name>
+        </mdclass:AccountingRegister>"#;
+        assert_eq!(
+            parse_accounting_register_xml(accounting_edt).unwrap().enable_totals_splitting(),
+            Some(false)
+        );
     }
 }

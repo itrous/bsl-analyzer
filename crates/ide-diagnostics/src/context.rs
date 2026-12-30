@@ -302,20 +302,6 @@ impl<'a> AnalysisContext<'a> {
         self.provider.kernel_type_is_metadata_reference(id)
     }
 
-    /// The register whose record set the type is, as this file sees it.
-    pub fn record_set_register(&self, id: hir::TypeId) -> Option<Arc<bsl_metadata::Register>> {
-        let (kind, name) = self.provider.kernel_type_record_set_register(id)?;
-        self.resolve_register(kind, &name)
-    }
-
-    pub fn resolve_register(
-        &self,
-        mdo_type: bsl_metadata::MdoType,
-        name: &str,
-    ) -> Option<Arc<bsl_metadata::Register>> {
-        self.provider.resolve_register(self.file_id, mdo_type, name)
-    }
-
     /// The project's minimum platform release, parsed; `None` when unset or not a
     /// version.
     pub fn min_platform_version(&self) -> Option<hir::PlatformVersion> {

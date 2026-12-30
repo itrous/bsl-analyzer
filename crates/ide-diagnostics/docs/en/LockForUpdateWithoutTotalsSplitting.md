@@ -9,9 +9,8 @@ property of the register is off, the mechanism does not work as expected.
 This diagnostic finds `LockForUpdate = True` when the register is known and does not split its
 totals. The register comes from:
 
-- `RegisterRecords.<Register>` and `ThisObject.RegisterRecords.<Register>` in the object module of
-  a document;
-- the type of the record set, such as `AccumulationRegisters.<Register>.CreateRecordSet()`;
+- `RegisterRecords.<Register>`, `ThisObject.RegisterRecords.<Register>`, and `<DocumentObject>.RegisterRecords.<Register>`;
+- the type of the record set (including locals and `For Each … In RegisterRecords` loops), such as `AccumulationRegisters.<Register>.CreateRecordSet()`;
 - the record set module itself.
 
 ## Examples
@@ -45,3 +44,5 @@ EndProcedure
 
 - [#std664: Totals splitting mode of accumulation registers](https://its.1c.ru/db/v8std#content:664:hdoc)
 - [v8std.ru: #std664](https://v8std.ru/std/664/)
+- [#std663: Totals splitting mode of accounting registers](https://its.1c.ru/db/v8std#content:663:hdoc)
+- [v8std.ru: #std663](https://v8std.ru/std/663/)

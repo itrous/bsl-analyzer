@@ -21,7 +21,7 @@ g2_testing_in_prod	crates/hir-ty/src/field_lookup.rs	1
 g2_testing_in_prod	crates/hir-ty/src/form_attr.rs	1
 g2_testing_in_prod	crates/hir-ty/src/form_items.rs	1
 g2_testing_in_prod	crates/hir-ty/src/form_self.rs	2
-g2_testing_in_prod	crates/hir-ty/src/infer.rs	7
+g2_testing_in_prod	crates/hir-ty/src/infer.rs	6
 g2_testing_in_prod	crates/hir-ty/src/iteration_lookup.rs	1
 g2_testing_in_prod	crates/hir-ty/src/lower/mod.rs	1
 g2_testing_in_prod	crates/hir-ty/src/manager_lookup.rs	1

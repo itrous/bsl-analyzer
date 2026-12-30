@@ -214,15 +214,6 @@ impl AnalysisProvider for SalsaProvider<'_> {
         self.db.resolve_metadata_object(file_id, mdo_type, name)
     }
 
-    fn resolve_register(
-        &self,
-        file_id: FileId,
-        mdo_type: bsl_metadata::MdoType,
-        name: &str,
-    ) -> Option<Arc<bsl_metadata::Register>> {
-        self.db.resolve_register(file_id, mdo_type, name)
-    }
-
     fn resolve_metadata_object_declared_name(
         &self,
         file_id: FileId,
@@ -395,13 +386,6 @@ impl AnalysisProvider for SalsaProvider<'_> {
 
     fn kernel_type_is_metadata_reference(&self, id: bsl_types::kind::TypeId) -> bool {
         hir::kernel_type_is_metadata_reference(self.db, id)
-    }
-
-    fn kernel_type_record_set_register(
-        &self,
-        id: bsl_types::kind::TypeId,
-    ) -> Option<(bsl_metadata::MdoType, String)> {
-        hir::kernel_type_record_set_register(self.db, id)
     }
 
     fn min_platform_version(&self) -> Option<Arc<str>> {

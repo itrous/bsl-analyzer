@@ -34,7 +34,6 @@ pub(crate) const BODY_DIAGNOSTICS: &[DiagnosticCode] = &[
     DiagnosticCode::PairingBrokenTransaction,
     DiagnosticCode::UnreachableCode,
     DiagnosticCode::MissingTemporaryFileDeletion,
-    DiagnosticCode::LockForUpdateWithoutTotalsSplitting,
     DiagnosticCode::ObjectModifiedInOnWrite,
     DiagnosticCode::PostingWhileDataExchangeLoading,
     DiagnosticCode::StructureKeyIsNotIdentifier,
@@ -94,7 +93,6 @@ pub fn body_diagnostics(ctx: &BodyContext) -> Vec<Diagnostic<LocalRange>> {
         handlers::pairing_broken_transaction::check_body(ctx, &mut acc);
         handlers::unreachable_code::check_body(ctx, &mut acc);
         handlers::missing_temporary_file_deletion::check_body(ctx, &mut acc);
-        handlers::lock_for_update_without_totals_splitting::check_body(ctx, &mut acc);
         handlers::object_modified_in_on_write::check_body(ctx, &mut acc);
         handlers::posting_while_data_exchange_loading::check_body(ctx, &mut acc);
         handlers::structure_key_is_not_identifier::check_body(ctx, &mut acc);
