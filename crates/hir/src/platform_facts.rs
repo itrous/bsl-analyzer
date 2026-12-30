@@ -13,6 +13,7 @@ pub use bsl_platform::deprecation::{
 };
 pub use bsl_platform::security::Category as SecurityCategory;
 pub use bsl_platform::PlatformVersion;
+pub use hir_ty::this_object::conflicts_with_own_type_method;
 
 use bsl_platform::{PlatformDataInner, PlatformType};
 use hir_ty::form_self::{FORM_TYPE_NAME, ORDINARY_FORM_TYPE_NAME};
