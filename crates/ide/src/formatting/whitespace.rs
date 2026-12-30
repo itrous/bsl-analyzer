@@ -115,6 +115,11 @@ pub(super) fn is_likely_unary(kind: SyntaxKind, prev_kind: Option<SyntaxKind>) -
                     | SyntaxKind::KW_AND
                     | SyntaxKind::KW_OR
                     | SyntaxKind::KW_NOT
+                    | SyntaxKind::PERCENT
+                    | SyntaxKind::KW_IF
+                    | SyntaxKind::KW_ELSIF
+                    | SyntaxKind::KW_WHILE
+                    | SyntaxKind::KW_TO
             )
         }
     }

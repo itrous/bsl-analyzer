@@ -769,6 +769,22 @@ mod tests {
     }
 
     #[test]
+    fn policy_sign_after_a_keyword_or_a_remainder_is_unary() {
+        for source in [
+            "Для Н = -5 По -1 Цикл",
+            "Если -А > 0 Тогда",
+            "ИначеЕсли +А > 0 Тогда",
+            "Пока -А > 0 Цикл",
+            "А = Б % -2;",
+            "А = Б И -В > 0;",
+        ] {
+            assert_eq!(format_via_policy(source), source);
+            assert_eq!(format_via_policy(&source.replace(" -", " - ")), source);
+        }
+        assert_eq!(format_via_policy("А = Б -В;"), "А = Б - В;");
+    }
+
+    #[test]
     fn policy_keyword_space() {
         assert_eq!(format_via_policy("Возврат  А;"), "Возврат А;");
     }
