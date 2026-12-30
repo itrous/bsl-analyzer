@@ -98,8 +98,7 @@ pub(crate) fn apply(
     }
     let Some(path) = resolve_path(db, file_set, file_id) else { return false };
 
-    let text = db.file_text(file_id);
-    let line_index = line_index::LineIndex::new(&text);
+    let line_index = db.line_index(ide_db::base_db::FileIdInput::new(db, file_id));
 
     let before = diags.len();
     diags.retain(|d| diagnostic_in_scope(Some(scope), Some(&path), &line_index, d));

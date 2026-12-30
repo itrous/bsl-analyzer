@@ -24,7 +24,7 @@ crates/bsl-metadata/src/rename_xml.rs	1500
 crates/bsl-metadata/src/source_layout.rs	2150
 crates/bsl-metadata/src/xml_parser/form.rs	1050
 crates/bsl-metadata/src/xml_parser/form_inspection.rs	1200
-crates/bsl-platform/src/db.rs	1900
+crates/bsl-platform/src/db.rs	1715
 crates/bsl-platform/src/overlay_schema.rs	1300
 crates/bsl-platform/src/overlays.rs	1300
 crates/bsl-search/src/embedder.rs	1250

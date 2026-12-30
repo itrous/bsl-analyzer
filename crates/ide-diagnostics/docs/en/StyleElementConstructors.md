@@ -16,6 +16,8 @@ Not reported:
 
 - `New Color` and `New Font` without parameters (also `New Color()`, `New("Font")`): the platform creates the automatic value (`ColorType.AutoColor`, `FontType.AutoFont`), so assigning it restores the default appearance instead of setting a custom one. `New Border` has no parameterless constructor at all, so it stays reported.
 - A constructor that is an operand of `=` or `<>` (`If Cell.BackColor = New Color(255, 0, 0) Then`): the value is compared, not applied to the appearance.
+- A value assigned to a property of a spreadsheet document, its area, drawing, header or footer (`Area.TextColor = New Color(255, 0, 0)`), also through a local variable used for nothing else. The document is saved to a file and printed, so its look belongs to the data, not to the interface. The analyzer must know the type of the receiver.
+- A color with computed components (`New Color(Red, Green, Blue)`): the value comes from the data, and no style item can replace it.
 
 ## Examples
 
