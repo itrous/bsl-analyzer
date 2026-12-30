@@ -89,13 +89,7 @@ pub enum PrevActive {
 /// дальнему): пропускает тривию, маркеры `#Вставка`/`#КонецВставки` и целиком
 /// блоки `#Удаление … #КонецУдаления`.
 pub fn prev_active_kind(kinds: impl IntoIterator<Item = SyntaxKind>) -> PrevActive {
-    prev_active_kind_with_depth(0, kinds)
-}
-
-fn prev_active_kind_with_depth(
-    mut delete_depth: usize,
-    kinds: impl IntoIterator<Item = SyntaxKind>,
-) -> PrevActive {
+    let mut delete_depth: usize = 0;
     for kind in kinds {
         if kind.is_trivia() {
             continue;
@@ -499,15 +493,25 @@ impl<'a> LineFacts<'a> {
             }
             _ => None,
         };
-        let in_delete = enclosing_pre_delete(&first_significant).is_some();
+        let outer_delete = enclosing_pre_delete(&first_significant);
+        let in_delete = outer_delete
+            .as_ref()
+            .is_some_and(|dir| dir.first_token().as_ref() != Some(&first_significant));
         let prev_active_dot = (kind.is_keyword() || is_inline_extension_directive(kind))
             && is_member_name_after_dot(&first_significant);
-        let prev_before_delete_dot = (in_delete || kind == SyntaxKind::PRE_END_DELETE)
-            && prev_active_kind_with_depth(
-                1,
-                std::iter::successors(first_significant.prev_token(), |t| t.prev_token())
-                    .map(|t| t.kind()),
-            ) == PrevActive::Found(SyntaxKind::DOT);
+        let prev_before_delete_dot = if in_delete {
+            let before_outer =
+                outer_delete.and_then(|dir| dir.first_token()).and_then(|first| first.prev_token());
+            prev_active_token_kind(before_outer, first_significant.text_range().start())
+                == Some(SyntaxKind::DOT)
+        } else if kind == SyntaxKind::PRE_END_DELETE {
+            prev_active_token_kind(
+                first_significant.prev_token(),
+                first_significant.text_range().start(),
+            ) == Some(SyntaxKind::DOT)
+        } else {
+            false
+        };
         (needs_prev || prev_active_dot || prev_before_delete_dot).then_some(LeadingContext {
             prev,
             prev_active_dot,
@@ -520,10 +524,36 @@ fn enclosing_pre_delete(token: &SyntaxToken) -> Option<SyntaxNode> {
     token.parent_ancestors().filter(|node| node.kind() == SyntaxKind::PRE_DELETE_DIR).last()
 }
 
+/// Обратный поиск ближайшего активного токена в CST: полностью закрытые узлы
+/// `PRE_DELETE_DIR` слева от `start_offset` перепрыгиваются за O(1) без обхода
+/// их содержимого.
+fn prev_active_token_kind(
+    mut token: Option<SyntaxToken>,
+    start_offset: TextSize,
+) -> Option<SyntaxKind> {
+    while let Some(tok) = token {
+        let kind = tok.kind();
+        if kind.is_trivia() || matches!(kind, SyntaxKind::PRE_INSERT | SyntaxKind::PRE_END_INSERT) {
+            token = tok.prev_token();
+            continue;
+        }
+        if let Some(delete_dir) = enclosing_pre_delete(&tok) {
+            if delete_dir.text_range().end() <= start_offset {
+                token = delete_dir.first_token().and_then(|first| first.prev_token());
+                continue;
+            }
+        }
+        if matches!(kind, SyntaxKind::PRE_DELETE | SyntaxKind::PRE_END_DELETE) {
+            token = tok.prev_token();
+            continue;
+        }
+        return Some(kind);
+    }
+    None
+}
+
 fn is_member_name_after_dot(token: &SyntaxToken) -> bool {
-    prev_active_kind(
-        std::iter::successors(token.prev_token(), |t| t.prev_token()).map(|t| t.kind()),
-    ) == PrevActive::Found(SyntaxKind::DOT)
+    prev_active_token_kind(token.prev_token(), token.text_range().start()) == Some(SyntaxKind::DOT)
 }
 
 fn is_method_node(node: &SyntaxNode) -> bool {
@@ -721,5 +751,21 @@ mod tests {
         let slab =
             slab_of(code, &LineIndex::new(code), layout.span(MethodKey::first("А")).unwrap());
         assert_eq!(&*slab.text, code);
+    }
+
+    #[test]
+    fn opening_delete_block_has_no_leading_context_after_previous_method() {
+        let code = concat!(
+            "Процедура А()\nКонецПроцедуры\n",
+            "#Удаление\nПроцедура Б()\nКонецПроцедуры\n#КонецУдаления\n",
+            "Процедура В()\nКонецПроцедуры\n",
+            "#Удаление\nПроцедура Г()\nКонецПроцедуры\n#КонецУдаления\n",
+        );
+        let layout = layout(code);
+        assert!(
+            layout.remainder().iter().all(|block| block.leading.is_none()),
+            "opening #Удаление after a method must not record leading context: {:?}",
+            layout.remainder(),
+        );
     }
 }
