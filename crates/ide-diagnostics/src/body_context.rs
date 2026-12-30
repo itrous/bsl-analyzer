@@ -277,16 +277,19 @@ impl<'a> BodyContext<'a> {
         )
     }
 
-    /// Whether the `Исключение` handler of `try_stmt` writes to the event log through a called
+    /// Whether each `Исключение` handler in `try_stmts` writes to the event log through a called
     /// project procedure (directly or transitively) or calls an unresolved procedure.
-    pub fn catch_handler_project_log(&self, try_stmt: hir::StmtId) -> hir::ProjectCatchLog {
+    pub fn catch_handlers_project_log(
+        &self,
+        try_stmts: &[hir::StmtId],
+    ) -> rustc_hash::FxHashMap<hir::StmtId, hir::ProjectCatchLog> {
         let cfg = self.cfg();
-        self.analysis.provider().catch_handler_project_log(
+        self.analysis.provider().catch_handlers_project_log(
             self.file_id,
             self.owner(),
             self.body(),
             &cfg,
-            try_stmt,
+            try_stmts,
         )
     }
 

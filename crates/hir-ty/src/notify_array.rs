@@ -7,6 +7,7 @@
 //! state. Type and constructor facts come from the platform snapshot, not syntax lowering.
 
 use bsl_platform::PlatformDataInner;
+#[cfg(test)]
 use cfg::{CfgEdgeType, CfgVertex, ControlFlowGraph};
 use cfg_types::{ExprId, IdConversion};
 use hir_def::body::events::{for_each_stmt_expr_root, EvalPoint};
@@ -66,6 +67,7 @@ pub(crate) struct CallbackArguments {
 /// Production charges its own traversal to the shared budget and passes the resulting set in;
 /// this mirror is uncharged, so the array pass is exercised with the same input shape. The
 /// `reachable_statements_match_the_production_traversal` test pins the two traversals together.
+#[cfg(test)]
 pub(crate) fn reachable_statements(cfg: &ControlFlowGraph) -> FxHashSet<cfg_types::StmtId> {
     let Some(start) = cfg.start() else { return FxHashSet::default() };
     cfg.reachable_vertices(start, CfgEdgeType::is_executable)

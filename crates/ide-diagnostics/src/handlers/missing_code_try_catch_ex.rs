@@ -69,6 +69,7 @@ pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
     } else {
         Default::default()
     };
+    let mut candidate_catches = Vec::new();
     for (stmt_id, class) in catches {
         let should_emit = match class {
             CatchBodyClass::Empty => {
@@ -77,13 +78,30 @@ pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
             CatchBodyClass::Silent | CatchBodyClass::RollbackOnly => !observable.contains(&stmt_id),
             CatchBodyClass::RaisesOnly | CatchBodyClass::LogsOnly | CatchBodyClass::Mixed => false,
         };
-        if !should_emit {
-            continue;
+        if should_emit {
+            candidate_catches.push((stmt_id, class));
         }
-        let unknown = match ctx.catch_handler_project_log(stmt_id) {
-            ProjectCatchLog::Written => continue,
-            ProjectCatchLog::Unknown(name) => Some(name),
-            ProjectCatchLog::Absent => None,
+    }
+    if candidate_catches.is_empty() {
+        return;
+    }
+    let project_log_stmts: Vec<StmtId> = candidate_catches
+        .iter()
+        .filter_map(|&(stmt_id, class)| {
+            matches!(class, CatchBodyClass::Silent | CatchBodyClass::RollbackOnly)
+                .then_some(stmt_id)
+        })
+        .collect();
+    let project_logs = if project_log_stmts.is_empty() {
+        Default::default()
+    } else {
+        ctx.catch_handlers_project_log(&project_log_stmts)
+    };
+    for (stmt_id, class) in candidate_catches {
+        let unknown = match project_logs.get(&stmt_id) {
+            Some(ProjectCatchLog::Written) => continue,
+            Some(ProjectCatchLog::Unknown(name)) => Some(name.clone()),
+            Some(ProjectCatchLog::Absent) | None => None,
         };
         emit_at_except_keyword(stmt_id, source_map, code, ctx, acc, class, unknown);
     }
@@ -661,6 +679,59 @@ EndFunction"#
         );
         assert_eq!(message_for("Альфа(\"сбой\");\nБета(\"сбой\")", &own, &[]), None);
         assert_eq!(message_for("Бета(\"сбой\")", &own, &[]), None);
+    }
+
+    #[test]
+    fn write_reachable_only_through_dead_preproc_branch_is_not_logging() {
+        let own = format!(
+            "Процедура Учесть(Текст)\n\
+             #Если Сервер И Не Сервер Тогда\n\
+             Х = 1;\n\
+             #Иначе\n\
+             Возврат;\n\
+             #КонецЕсли\n\
+             {WRITES};\n\
+             КонецПроцедуры\n"
+        );
+        let msg = message_for("Учесть(\"сбой\")", &own, &[])
+            .expect("write after return in the only live preproc branch must not prove logging");
+        assert!(msg.contains("молча подавляет"), "{msg}");
+    }
+
+    #[test]
+    fn non_export_qualified_method_is_not_counted_as_logging() {
+        let module = format!("Процедура Учесть(Текст)\n{WRITES};\nКонецПроцедуры\n");
+        let foreign = message_for("Учет.Учесть(\"сбой\")", "", &[("Учет", module.as_str())])
+            .expect("non-export common-module call cannot execute");
+        assert!(foreign.contains("молча подавляет"), "{foreign}");
+
+        let own = format!("Процедура Учесть(Текст)\n{WRITES};\nКонецПроцедуры\n");
+        let self_qualified = message_for("ЭтотОбъект.Учесть(\"сбой\")", &own, &[])
+            .expect("non-export ThisObject call cannot execute");
+        assert!(self_qualified.contains("молча подавляет"), "{self_qualified}");
+    }
+
+    #[test]
+    fn multiple_handlers_in_one_body_share_project_log_proof() {
+        let code = format!(
+            "Процедура Выполнить() Экспорт\n{}КонецПроцедуры\nПроцедура Учесть(Текст)\n{WRITES};\nКонецПроцедуры\n",
+            "Попытка\nДействие();\nИсключение\nУчесть(\"сбой\");\nКонецПопытки;\n".repeat(8)
+        );
+        assert!(configured_diagnostics(&code).is_empty());
+    }
+
+    #[test]
+    fn closed_recursive_subgraph_is_memoized_and_preserves_budget() {
+        let mut own = String::new();
+        for i in 0..6 {
+            let j = i + 1;
+            own.push_str(&format!("Процедура Шаг{i}()\nШаг{j}();\nШаг{j}();\nКонецПроцедуры\n"));
+        }
+        own.push_str(&format!(
+            "Процедура Шаг6(Флаг = Истина)\nЕсли Флаг Тогда\nШаг6(Ложь);\nКонецЕсли;\nКонецПроцедуры\n\
+             Процедура Учесть(Текст)\n{WRITES};\nКонецПроцедуры\n"
+        ));
+        assert_eq!(message_for("Шаг0();\nУчесть(\"сбой\")", &own, &[]), None);
     }
 
     #[test]

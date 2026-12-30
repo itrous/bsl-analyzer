@@ -29,7 +29,7 @@ pub use hir_ty::{
     BareGlobalClaim, BodyShadowScope,
 };
 pub use hir_ty::{
-    catch_handler_project_log, deleted_by_wrapper_calls, extract_language_entries,
+    catch_handlers_project_log, deleted_by_wrapper_calls, extract_language_entries,
     resolve_static_strings, unshadowed_platform_global_calls, BodyFlow, ProjectCatchLog,
     StaticStringValue, TyLoweringContext,
 };

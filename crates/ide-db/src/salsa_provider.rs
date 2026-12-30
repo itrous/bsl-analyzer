@@ -655,16 +655,16 @@ impl AnalysisProvider for SalsaProvider<'_> {
         hir::deleted_by_wrapper_calls(self.db, body, &inference, known_vars, is_deletion_call)
     }
 
-    fn catch_handler_project_log(
+    fn catch_handlers_project_log(
         &self,
         file_id: FileId,
         owner: DefWithBodyId,
         body: &hir::Body,
         cfg: &hir::cfg::ControlFlowGraph,
-        try_stmt: hir::StmtId,
-    ) -> hir::ProjectCatchLog {
+        try_stmts: &[hir::StmtId],
+    ) -> rustc_hash::FxHashMap<hir::StmtId, hir::ProjectCatchLog> {
         let inference = self.infer_owner(file_id, owner);
-        hir::catch_handler_project_log(self.db, file_id, owner, body, cfg, &inference, try_stmt)
+        hir::catch_handlers_project_log(self.db, file_id, owner, body, cfg, &inference, try_stmts)
     }
 
     fn executed_query_texts(&self, method_id: MethodId) -> Arc<[hir::ExecutedQueryText]> {

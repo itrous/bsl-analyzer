@@ -67,7 +67,7 @@ pub use call_resolution::{
     CandidateOrigin, CandidateProvenance, CandidateRejection, CandidateScore, DuplicateCandidateId,
     PlatformSignatureSlot, TypeFallback, UserMethodId,
 };
-pub use catch_log_wrapper::{catch_handler_project_log, ProjectCatchLog};
+pub use catch_log_wrapper::{catch_handlers_project_log, ProjectCatchLog};
 pub use field_enum::{enumerate_fields, FieldInfo, FieldOrigin};
 pub use field_lookup::lookup_field;
 pub use form_items::{
