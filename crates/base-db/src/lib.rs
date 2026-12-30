@@ -377,6 +377,20 @@ pub struct ParseStats {
     pub refused: [u64; parser::reparse::Refusal::ALL.len()],
 }
 
+impl ParseStats {
+    /// Returns `(reason_label, delta)` pairs for every reparse refusal reason
+    /// whose counter increased between `self` and `after`.
+    pub fn refused_deltas(&self, after: &Self) -> Vec<(String, u64)> {
+        parser::reparse::Refusal::ALL
+            .iter()
+            .filter_map(|refusal| {
+                let delta = after.refused[refusal.index()] - self.refused[refusal.index()];
+                (delta > 0).then(|| (format!("{refusal:?}"), delta))
+            })
+            .collect()
+    }
+}
+
 #[salsa::db]
 pub trait RootQueryDb: SourceDatabase {
     fn parse(&self, file_id: FileId) -> syntax::Parse<syntax::SyntaxNode>;
