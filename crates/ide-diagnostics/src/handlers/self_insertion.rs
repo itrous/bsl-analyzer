@@ -152,4 +152,20 @@ mod tests {
               severity: Major"#]],
         );
     }
+
+    #[test]
+    fn torn_preprocessor_around_arguments_does_not_report_self_insertion() {
+        let code = r#"&НаСервере
+Процедура Тест(Списки, Другой)
+    Списки['2024-01-01 12:30'].Добавить(
+#Если Клиент Тогда
+        Списки['20240101123000'], "Клиент"
+#Иначе
+        Другой, "Сервер"
+#КонецЕсли
+    );
+КонецПроцедуры
+"#;
+        check_diagnostics_snapshot_for(code, DiagnosticCode::SelfInsertion, expect![[r#""#]]);
+    }
 }

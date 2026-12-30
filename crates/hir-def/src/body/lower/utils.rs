@@ -1,3 +1,4 @@
+use cfg_types::{ExprId, IdConversion};
 use syntax::{SyntaxKind, SyntaxNode};
 
 use crate::hir::{Expr, ExprIdx, Literal};
@@ -106,83 +107,12 @@ fn split_first_significant_word(s: &str) -> (&str, &str) {
     remaining.split_at(word_end)
 }
 
-fn push_unescaped_bsl_string(out: &mut String, content: &str) {
-    let mut chars = content.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '"' && chars.peek() == Some(&'"') {
-            chars.next();
-        }
-        out.push(ch);
-    }
-}
-
 pub(crate) fn is_adjacent_string_literal(node: &SyntaxNode) -> bool {
     node.children_with_tokens()
         .filter_map(|it| it.into_token())
         .filter(|tok| matches!(tok.kind(), SyntaxKind::STRING | SyntaxKind::STRING_START))
         .nth(1)
         .is_some()
-}
-
-pub(crate) fn extract_string_content(node: &SyntaxNode) -> Option<String> {
-    let mut result = String::new();
-    let mut has_segment = false;
-    let mut open_multiline = false;
-
-    for child in node.children_with_tokens() {
-        let Some(token) = child.into_token() else {
-            continue;
-        };
-        match token.kind() {
-            SyntaxKind::STRING if !open_multiline => {
-                let text = token.text();
-                if text.len() < 2 {
-                    return None;
-                }
-                push_unescaped_bsl_string(&mut result, &text[1..text.len() - 1]);
-                has_segment = true;
-            }
-            SyntaxKind::STRING if open_multiline => {
-                // `string_continuation_tail` accepts `STRING` as closing a multiline literal
-                // without `|`; keep the opening quote so `"а\n"б"` stays distinct from `"а"`
-                // and `"а\n|б"`.
-                let text = token.text();
-                let content = text.strip_suffix('"').unwrap_or(text);
-                push_unescaped_bsl_string(&mut result, content);
-                open_multiline = false;
-            }
-            SyntaxKind::STRING_START if !open_multiline => {
-                let text = token.text();
-                if text.is_empty() {
-                    return None;
-                }
-                push_unescaped_bsl_string(&mut result, &text[1..]);
-                open_multiline = true;
-                has_segment = true;
-            }
-            SyntaxKind::NEWLINE if open_multiline => {
-                result.push('\n');
-            }
-            SyntaxKind::STRING_PART | SyntaxKind::STRING_TAIL if open_multiline => {
-                let text = token.text();
-                let content = text.strip_prefix('|').unwrap_or(text);
-                let content = if token.kind() == SyntaxKind::STRING_TAIL {
-                    content.strip_suffix('"').unwrap_or(content)
-                } else {
-                    content
-                };
-                push_unescaped_bsl_string(&mut result, content);
-                if token.kind() == SyntaxKind::STRING_TAIL {
-                    open_multiline = false;
-                }
-            }
-            kind if kind.is_trivia()
-                || matches!(kind, SyntaxKind::PRE_INSERT | SyntaxKind::PRE_END_INSERT) => {}
-            _ => break,
-        }
-    }
-
-    has_segment.then_some(result)
 }
 
 /// Canonical decimal string for numeric literals that `f64` may round or
@@ -251,15 +181,18 @@ fn date_literals_equal(a: &str, b: &str) -> bool {
 /// разными аргументами возвращают разное: `Элементы.Найти("А")` — не
 /// `Элементы.Найти("Б")`.
 pub(crate) fn exprs_are_equal(ctx: &LoweringCtx, lhs: ExprIdx, rhs: ExprIdx) -> bool {
-    if ctx.torn_exprs.contains(&lhs) || ctx.torn_exprs.contains(&rhs) {
-        return false;
-    }
-    if !ctx.await_exprs.is_empty() {
-        let lhs_awaits = ctx.await_exprs.iter().filter(|&&id| id == lhs).count();
-        let rhs_awaits = ctx.await_exprs.iter().filter(|&&id| id == rhs).count();
-        if lhs_awaits != rhs_awaits {
+    if let Some(ref groups) = ctx.torn_groups {
+        let overlaps = |id: ExprIdx| {
+            ctx.source_map
+                .expr_range(ExprId::from_idx(id))
+                .is_some_and(|r| groups.overlaps(r.in_root()))
+        };
+        if overlaps(lhs) || overlaps(rhs) {
             return false;
         }
+    }
+    if !ctx.await_counts.is_empty() && ctx.await_counts.get(&lhs) != ctx.await_counts.get(&rhs) {
+        return false;
     }
 
     let args_are_equal = |lhs: &[ExprIdx], rhs: &[ExprIdx]| {

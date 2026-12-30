@@ -77,6 +77,7 @@ pub(crate) struct LoweringCtx {
     pub(crate) except_has_raise: bool,
 
     pub(crate) await_exprs: Vec<ExprIdx>,
+    pub(crate) await_counts: FxHashMap<ExprIdx, u32>,
 
     pub(crate) opaque_raises: Vec<StmtIdx>,
 
@@ -87,9 +88,9 @@ pub(crate) struct LoweringCtx {
     pub(crate) exact_number_literals: FxHashMap<ExprIdx, String>,
     pub(crate) pending_exact_number: Option<String>,
 
-    /// Expressions containing a torn `#Если` (`PRE_TORN_IF_PART`), where only one
-    /// preprocessor branch is lowered into `body`.
-    pub(crate) torn_exprs: FxHashSet<ExprIdx>,
+    /// Preprocessor `#Если` groups that tear constructs in this body; built lazily
+    /// only when `has_torn_conditionals` is set.
+    pub(crate) torn_groups: Option<crate::conditional_tree::TornGroups>,
 }
 
 impl LoweringCtx {
@@ -121,11 +122,12 @@ impl LoweringCtx {
             in_except_block: false,
             except_has_raise: false,
             await_exprs: Vec::new(),
+            await_counts: FxHashMap::default(),
             opaque_raises: Vec::new(),
             labels: Vec::new(),
             exact_number_literals: FxHashMap::default(),
             pending_exact_number: None,
-            torn_exprs: FxHashSet::default(),
+            torn_groups: None,
         }
     }
 
@@ -461,6 +463,9 @@ pub fn lower_method_with_externals(
     }
 
     record_omissions(&mut ctx, method_node);
+    if ctx.has_torn_conditionals {
+        ctx.torn_groups = Some(crate::conditional_tree::TornGroups::new(method_node));
+    }
 
     ctx.is_client_only = is_client_only_method(method_node);
     ctx.has_no_context_annotation = has_no_context_annotation_method(method_node);
@@ -575,7 +580,7 @@ pub fn lower_method_with_externals(
 
     let referenced_externals = collect_referenced_externals(&ctx.body);
 
-    mark_torn_expressions(&mut ctx, method_node);
+    mark_torn_expressions(&mut ctx);
     finalize_await_exprs(&mut ctx);
     let size_lines = compute_method_size_lines(method_node, ctx.line_index.as_deref());
 
@@ -623,12 +628,11 @@ fn record_omissions(ctx: &mut LoweringCtx, node: &SyntaxNode) {
 
 // A header is evaluated separately from the statements in its branches.
 // A split anywhere in its condition affects the whole expression tree.
-fn mark_torn_expressions(ctx: &mut LoweringCtx, root: &SyntaxNode) {
+fn mark_torn_expressions(ctx: &mut LoweringCtx) {
     use crate::body::events::{BodyEvents, EvalPoint};
-    if !ctx.has_torn_conditionals {
+    let Some(groups) = ctx.torn_groups.as_ref() else {
         return;
-    }
-    let groups = crate::conditional_tree::TornGroups::new(root);
+    };
     let mut torn = vec![false; ctx.body.expr_count()];
     for stmt in BodyEvents::collect(&ctx.body).stmts() {
         for tree in &stmt.roots {
@@ -682,9 +686,15 @@ pub fn lower_module_code(root: &SyntaxNode, line_index: Option<Arc<LineIndex>>) 
     for node in root.children() {
         if matches!(node.kind(), SyntaxKind::ERROR | SyntaxKind::PRE_TORN_IF_PART) {
             record_omissions(&mut ctx, &node);
+            if ctx.has_torn_conditionals && ctx.torn_groups.is_none() {
+                ctx.torn_groups = Some(crate::conditional_tree::TornGroups::new(root));
+            }
         }
         if node.kind() == SyntaxKind::PRE_IF_DIR {
             record_omissions(&mut ctx, &node);
+            if ctx.has_torn_conditionals && ctx.torn_groups.is_none() {
+                ctx.torn_groups = Some(crate::conditional_tree::TornGroups::new(root));
+            }
             if let Some(stmt) = preproc::lower_preproc_if(&mut ctx, &node) {
                 let stmt_id = ctx.alloc_stmt(stmt, node.text_range());
                 stmts.push(stmt_id);
@@ -704,6 +714,9 @@ pub fn lower_module_code(root: &SyntaxNode, line_index: Option<Arc<LineIndex>>) 
         }
 
         record_omissions(&mut ctx, &node);
+        if ctx.has_torn_conditionals && ctx.torn_groups.is_none() {
+            ctx.torn_groups = Some(crate::conditional_tree::TornGroups::new(root));
+        }
         if let Some(stmt_id) = stmt::lower_stmt(&mut ctx, &node) {
             stmts.push(stmt_id);
 
@@ -722,7 +735,7 @@ pub fn lower_module_code(root: &SyntaxNode, line_index: Option<Arc<LineIndex>>) 
     }
 
     ctx.body.body_stmts = stmts.into_boxed_slice();
-    mark_torn_expressions(&mut ctx, root);
+    mark_torn_expressions(&mut ctx);
     finalize_await_exprs(&mut ctx);
     labels::emit_labels_without_goto(&mut ctx, root);
 

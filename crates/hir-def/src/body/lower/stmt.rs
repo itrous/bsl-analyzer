@@ -549,10 +549,7 @@ fn lower_assign_stmt(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Option<Stmt> {
     let value_node = children.next()?;
     let value = lower_expr_node(ctx, &value_node);
 
-    if !(ctx.has_torn_conditionals
-        && node.children().any(|n| n.kind() == SyntaxKind::PRE_TORN_IF_PART))
-        && exprs_are_equal(ctx, target, value)
-    {
+    if exprs_are_equal(ctx, target, value) {
         ctx.emit(BodyDiagnostic::SelfAssign { range: node.text_range() });
     }
 

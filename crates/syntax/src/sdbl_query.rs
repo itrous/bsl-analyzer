@@ -443,22 +443,27 @@ pub fn extract_concatenated_text(pieces: &[ConcatPiece]) -> Option<(String, Lite
     Some(builder.finish())
 }
 
-/// Appends the active text of one string literal to `builder`, its positions
+/// Decodes the active text of a BSL string `LITERAL` node (single-line,
+/// multiline, adjacent segments, and extension-torn literals) using the same
+/// token rules as [`extract_torn_literal`] and [`extract_concatenated_text`].
+pub fn extract_string_literal(literal: &SyntaxNode) -> Option<String> {
+    let mut sink = TextOnlySink(String::new());
+    push_literal_text(&mut sink, literal, literal.text_range().start()).then_some(sink.0)
+}
+
+/// Appends the active text of one string literal to `sink`, its positions
 /// relative to `base`. `false` when the node holds no string.
-fn push_literal_text(
-    builder: &mut TornLiteralBuilder,
-    literal: &SyntaxNode,
-    base: TextSize,
-) -> bool {
+fn push_literal_text(sink: &mut impl LiteralSink, literal: &SyntaxNode, base: TextSize) -> bool {
     let relative = |offset: TextSize| u32::from(offset - base);
     let mut has_segment = false;
     let mut open_multiline = false;
-    let mut line_break_start = None;
+    let mut skip_directive_newline = false;
 
-    for child in literal.children_with_tokens() {
+    let mut children = literal.children_with_tokens().peekable();
+    while let Some(child) = children.next() {
         let token = match child {
             NodeOrToken::Node(_) => {
-                line_break_start = None;
+                skip_directive_newline = true;
                 continue;
             }
             NodeOrToken::Token(token) => token,
@@ -467,33 +472,85 @@ fn push_literal_text(
         match token.kind() {
             SyntaxKind::STRING if !open_multiline => {
                 let text = token.text();
-                let content = text[1..].strip_suffix('"').unwrap_or(&text[1..]);
-                builder.push_content(content, start + 1);
+                if text.len() < 2 {
+                    return false;
+                }
+                let content = &text[1..text.len() - 1];
+                sink.push_content(content, start + 1);
+                sink.set_content_end(start + 1 + content.len() as u32);
                 has_segment = true;
-                line_break_start = None;
+                skip_directive_newline = false;
+            }
+            SyntaxKind::STRING if open_multiline => {
+                // `string_continuation_tail` accepts `STRING` as closing a multiline literal
+                // without `|`; keep the opening quote so `"а\n"б"` stays distinct from `"а"`
+                // and `"а\n|б"`.
+                let text = token.text();
+                let content = text.strip_suffix('"').unwrap_or(text);
+                sink.push_content(content, start);
+                sink.set_content_end(start + content.len() as u32);
+                open_multiline = false;
+                skip_directive_newline = false;
             }
             SyntaxKind::STRING_START if !open_multiline => {
+                let text = token.text();
+                if text.is_empty() {
+                    return false;
+                }
+                let content = &text[1..];
                 open_multiline = true;
                 has_segment = true;
-                builder.push_content(&token.text()[1..], start + 1);
+                skip_directive_newline = false;
+                sink.push_content(content, start + 1);
+                sink.set_content_end(start + 1 + content.len() as u32);
             }
             SyntaxKind::STRING_PART | SyntaxKind::STRING_TAIL if open_multiline => {
                 let text = token.text();
-                let break_start = line_break_start.take().unwrap_or(start);
-                builder.push_unit('\n', break_start, start + 1 - break_start);
-                let content = &text[1..];
+                let content = text.strip_prefix('|').unwrap_or(text);
+                let prefix_len = (text.len() - content.len()) as u32;
                 let content = if token.kind() == SyntaxKind::STRING_TAIL {
                     content.strip_suffix('"').unwrap_or(content)
                 } else {
                     content
                 };
-                builder.push_content(content, start + 1);
+                sink.push_content(content, start + prefix_len);
+                sink.set_content_end(start + prefix_len + content.len() as u32);
                 if token.kind() == SyntaxKind::STRING_TAIL {
                     open_multiline = false;
                 }
+                skip_directive_newline = false;
             }
-            SyntaxKind::NEWLINE => line_break_start = Some(start),
-            SyntaxKind::PRE_INSERT | SyntaxKind::PRE_END_INSERT => line_break_start = None,
+            SyntaxKind::NEWLINE if open_multiline => {
+                if skip_directive_newline {
+                    skip_directive_newline = false;
+                } else {
+                    sink.push_unit('\n', start, u32::from(token.text_range().len()));
+                }
+            }
+            SyntaxKind::WHITESPACE if open_multiline => {
+                let next_is_newline = matches!(
+                    children.peek(),
+                    Some(NodeOrToken::Token(next)) if next.kind() == SyntaxKind::NEWLINE
+                );
+                let bytes = token.text().as_bytes();
+                let limit = if next_is_newline && bytes.last() == Some(&b'\r') {
+                    bytes.len() - 1
+                } else {
+                    bytes.len()
+                };
+                for (i, &b) in bytes[..limit].iter().enumerate() {
+                    if b == b'\r' {
+                        if skip_directive_newline {
+                            skip_directive_newline = false;
+                        } else {
+                            sink.push_unit('\n', start + i as u32, 1);
+                        }
+                    }
+                }
+            }
+            SyntaxKind::PRE_INSERT | SyntaxKind::PRE_END_INSERT => {
+                skip_directive_newline = true;
+            }
             kind if kind.is_trivia() => {}
             _ => break,
         }
@@ -502,14 +559,9 @@ fn push_literal_text(
     has_segment
 }
 
-#[derive(Default)]
-struct TornLiteralBuilder {
-    text: String,
-    units: Vec<MapUnit>,
-    content_end: u32,
-}
+trait LiteralSink {
+    fn push_unit(&mut self, ch: char, literal_start: u32, literal_len: u32);
 
-impl TornLiteralBuilder {
     fn push_content(&mut self, content: &str, literal_start: u32) {
         let mut chars = content.char_indices().peekable();
         while let Some((index, ch)) = chars.next() {
@@ -521,9 +573,27 @@ impl TornLiteralBuilder {
                 self.push_unit(ch, at, ch.len_utf8() as u32);
             }
         }
-        self.content_end = literal_start + content.len() as u32;
     }
 
+    fn set_content_end(&mut self, _end: u32) {}
+}
+
+struct TextOnlySink(String);
+
+impl LiteralSink for TextOnlySink {
+    fn push_unit(&mut self, ch: char, _literal_start: u32, _literal_len: u32) {
+        self.0.push(ch);
+    }
+}
+
+#[derive(Default)]
+struct TornLiteralBuilder {
+    text: String,
+    units: Vec<MapUnit>,
+    content_end: u32,
+}
+
+impl LiteralSink for TornLiteralBuilder {
     fn push_unit(&mut self, ch: char, literal_start: u32, literal_len: u32) {
         let text_start = self.text.len() as u32;
         self.text.push(ch);
@@ -536,6 +606,12 @@ impl TornLiteralBuilder {
         self.content_end = literal_start + literal_len;
     }
 
+    fn set_content_end(&mut self, end: u32) {
+        self.content_end = end;
+    }
+}
+
+impl TornLiteralBuilder {
     fn finish(self) -> (String, LiteralTextMap) {
         let text_len = self.text.len() as u32;
         (self.text, LiteralTextMap { units: self.units, text_len, content_end: self.content_end })

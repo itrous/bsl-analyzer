@@ -623,6 +623,8 @@ mod tests {
         let code = r#"
 Процедура Тест()
     Текст = "ВЫБРАТЬ 1 +" " 2 КАК Итог";
+    Текст2 = "ВЫБРАТЬ ""А"" +
+"Б""" " КАК Итог";
 КонецПроцедуры
 "#;
         check_diagnostics_snapshot_for(code, DiagnosticCode::QueryParseError, expect![[r#""#]]);

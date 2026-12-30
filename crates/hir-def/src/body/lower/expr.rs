@@ -15,8 +15,7 @@ use crate::Name;
 use super::diagnostics::{is_deprecated_method, is_followed_by_loop_exit};
 use super::query_fragment::{self, ConcatRole};
 use super::utils::{
-    canonical_exact_decimal, exprs_are_equal, extract_string_content, is_adjacent_string_literal,
-    looks_like_sdbl,
+    canonical_exact_decimal, exprs_are_equal, is_adjacent_string_literal, looks_like_sdbl,
 };
 use super::LoweringCtx;
 
@@ -30,13 +29,8 @@ pub(crate) fn lower_expr_node(ctx: &mut LoweringCtx, node: &SyntaxNode) -> ExprI
     }
     let Some(actual_node) = active_children(node).next() else { return ctx.missing_expr() };
     let mut expr = lower_expr(ctx, &actual_node);
-    let has_torn = ctx.has_torn_conditionals
-        && node.descendants().any(|n| n.kind() == SyntaxKind::PRE_TORN_IF_PART);
     // Numeric literals already fold the signs of their enclosing wrappers.
     if matches!(ctx.body.expr_idx(expr), Expr::Literal(Literal::Number(_))) {
-        if has_torn {
-            ctx.torn_exprs.insert(expr);
-        }
         return expr;
     }
     let signs: Vec<_> = node
@@ -48,10 +42,6 @@ pub(crate) fn lower_expr_node(ctx: &mut LoweringCtx, node: &SyntaxNode) -> ExprI
         let op = if sign.kind() == SyntaxKind::MINUS { UnaryOp::Neg } else { UnaryOp::Plus };
         let range = TextRange::new(sign.text_range().start(), node.text_range().end());
         expr = ctx.alloc_expr(Expr::UnaryOp { expr, op }, range);
-    }
-
-    if has_torn {
-        ctx.torn_exprs.insert(expr);
     }
 
     expr
@@ -81,6 +71,7 @@ fn lower_expr(ctx: &mut LoweringCtx, node: &SyntaxNode) -> ExprIdx {
                 .map(|n| lower_expr_node(ctx, &n))
                 .unwrap_or_else(|| ctx.missing_expr());
             ctx.await_exprs.push(inner);
+            *ctx.await_counts.entry(inner).or_default() += 1;
             return inner;
         }
         SyntaxKind::IDENT => {
@@ -119,11 +110,6 @@ fn lower_expr(ctx: &mut LoweringCtx, node: &SyntaxNode) -> ExprIdx {
 
     if let Some(exact) = ctx.pending_exact_number.take() {
         ctx.exact_number_literals.insert(expr_id, exact);
-    }
-    if ctx.has_torn_conditionals
-        && node.descendants().any(|n| n.kind() == SyntaxKind::PRE_TORN_IF_PART)
-    {
-        ctx.torn_exprs.insert(expr_id);
     }
 
     if let Some(idx) =
@@ -206,7 +192,7 @@ fn lower_literal(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
             let torn = syntax::sdbl_query::extract_torn_literal(node);
             let value = match &torn {
                 Some((text, _)) => text.clone(),
-                None => extract_string_content(node).unwrap_or_default(),
+                None => syntax::sdbl_query::extract_string_literal(node).unwrap_or_default(),
             };
 
             let role = query_fragment::concat_role(node);
