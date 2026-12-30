@@ -2,8 +2,8 @@
 //! writes to the event log (directly or transitively, outside its own `Исключение`).
 //!
 //! Runs in `hir-ty` over per-method Salsa queries (`method_body_ref`, `method_cfg`,
-//! `infer_owner`, `module_interface`, `module_metadata`) so caller diagnostics never depend
-//! on whole-module `ModuleBodies`.
+//! `infer_owner`, `interface_method`, `module_metadata`) so caller diagnostics never depend
+//! on whole-module `ModuleBodies` or unrelated methods in target modules.
 
 use std::sync::Arc;
 
@@ -14,8 +14,13 @@ use hir_def::body::Body;
 use hir_def::catch_class::{
     call_receiver_and_method, resolve_library_call_modules, statement_calls, CatchModuleContext,
 };
+use hir_def::execution_env::EnvFlags;
 use hir_def::hir::{ExprIdx, Stmt, StmtIdx};
-use hir_def::{DefWithBodyId, ExprId, IdConversion, MethodId, MethodIdInput, ModuleId, StmtId};
+use hir_def::item_tree::AnnotationKind;
+use hir_def::preproc_condition::PreprocCondition;
+use hir_def::{
+    DefWithBodyId, ExprId, IdConversion, LocalRange, MethodId, MethodIdInput, ModuleId, StmtId,
+};
 use rustc_hash::{FxHashMap, FxHashSet};
 use vfs::FileId;
 
@@ -76,8 +81,9 @@ pub fn catch_handlers_project_log(
         return results;
     }
 
-    let index = BodyIndex::build(db, body, cfg, owner, inference);
-    let mut live_per_handler: Vec<(StmtId, Vec<ExprId>)> = Vec::with_capacity(handler_calls.len());
+    let index = BodyIndex::build(db, body, cfg, owner, inference, ActiveModes::Any);
+    let mut live_per_handler: Vec<(StmtId, Vec<(ExprId, ActiveModes)>)> =
+        Vec::with_capacity(handler_calls.len());
     let mut unresolved_receivers: Vec<ExprIdx> = Vec::new();
     for (try_stmt, calls) in handler_calls {
         let live = index.filter_live_calls(body, calls);
@@ -93,10 +99,16 @@ pub fn catch_handlers_project_log(
 
     let resolved_modules =
         resolve_body_library_modules(db, file_id, owner, body, &unresolved_receivers);
-    let mut search =
-        Search { db, memo: FxHashMap::default(), in_progress: FxHashMap::default(), steps: 0 };
+    let mut search = Search {
+        db,
+        memo: FxHashMap::default(),
+        in_progress: FxHashMap::default(),
+        provisional: FxHashMap::default(),
+        steps: 0,
+    };
     for (try_stmt, live_calls) in live_per_handler {
         search.steps = 0;
+        search.provisional.clear();
         let (outcome, _) =
             search.eval_live_calls(file_id, body, &index, &live_calls, &resolved_modules, false);
         results.insert(try_stmt, outcome);
@@ -104,29 +116,67 @@ pub fn catch_handlers_project_log(
     results
 }
 
+type ModeMasks = [EnvFlags; 2];
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum ActiveModes {
+    /// Execution environment is unknown/unscoped (standalone file or routed fallback).
+    Any,
+    /// Non-empty `[server_false, server_true]` environment mask.
+    Known(ModeMasks),
+}
+
+impl ActiveModes {
+    fn from_compilation(modes: ModeMasks) -> Self {
+        if modes[0].is_empty() && modes[1].is_empty() {
+            Self::Any
+        } else {
+            Self::Known(modes)
+        }
+    }
+
+    fn union(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Any, _) | (_, Self::Any) => Self::Any,
+            (Self::Known(a), Self::Known(b)) => Self::Known([a[0] | b[0], a[1] | b[1]]),
+        }
+    }
+
+    fn intersect(self, other: Self) -> Option<Self> {
+        match (self, other) {
+            (Self::Any, x) | (x, Self::Any) => Some(x),
+            (Self::Known(a), Self::Known(b)) => {
+                let m = [a[0].intersection(b[0]), a[1].intersection(b[1])];
+                (!m[0].is_empty() || !m[1].is_empty()).then_some(Self::Known(m))
+            }
+        }
+    }
+}
+
+type EvalKey = (MethodId, ActiveModes);
+
 #[derive(Clone, Copy, Default)]
 struct EvalDep {
-    /// Smallest active-stack depth reached via a back-edge within the current DFS frame.
-    min_cycle_depth: Option<usize>,
+    /// Bitset of active DFS stack depths reached via back-edges (`MAX_FOLLOWED == 64`).
+    cycle_depths: u64,
     /// Whether any branch needed to prove the outcome hit `MAX_FOLLOWED`.
     hit_budget: bool,
 }
 
 impl EvalDep {
-    const CLEAN: Self = Self { min_cycle_depth: None, hit_budget: false };
+    const CLEAN: Self = Self { cycle_depths: 0, hit_budget: false };
 
     fn merge(self, other: Self) -> Self {
-        let min_cycle_depth = match (self.min_cycle_depth, other.min_cycle_depth) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
-        Self { min_cycle_depth, hit_budget: self.hit_budget || other.hit_budget }
+        Self {
+            cycle_depths: self.cycle_depths | other.cycle_depths,
+            hit_budget: self.hit_budget || other.hit_budget,
+        }
     }
 }
 
 struct BodyIndex<'a> {
     dead_stmts: FxHashSet<StmtIdx>,
-    reachable: FxHashSet<StmtId>,
+    reachable: FxHashMap<StmtId, ActiveModes>,
     bindings: FxHashMap<ExprId, &'a CallArgBinding>,
     not_export_calls: FxHashSet<ExprId>,
 }
@@ -138,9 +188,10 @@ impl<'a> BodyIndex<'a> {
         cfg: &ControlFlowGraph,
         owner: DefWithBodyId,
         inference: &'a InferOwnerResult,
+        allowed_modes: ActiveModes,
     ) -> Self {
         let dead_stmts = inference.dead_stmts().iter().map(|stmt| stmt.to_idx()).collect();
-        let reachable = reachable_statements(db, body, cfg, owner, inference);
+        let reachable = reachable_statements(db, body, cfg, owner, inference, allowed_modes);
         let bindings = index_call_bindings(inference);
         let not_export_calls = inference
             .diagnostics()
@@ -159,15 +210,22 @@ impl<'a> BodyIndex<'a> {
         Self { dead_stmts, reachable, bindings, not_export_calls }
     }
 
-    fn filter_live_calls(&self, body: &Body, calls: Vec<(StmtIdx, ExprId)>) -> Vec<ExprId> {
+    fn filter_live_calls(
+        &self,
+        body: &Body,
+        calls: Vec<(StmtIdx, ExprId)>,
+    ) -> Vec<(ExprId, ActiveModes)> {
         calls
             .into_iter()
             .filter_map(|(stmt_idx, call)| {
-                let live = !self.dead_stmts.contains(&stmt_idx)
-                    && self.reachable.contains(&StmtId::from_idx(stmt_idx))
-                    && !binding_for_call(&self.bindings, body, call)
-                        .is_some_and(|b| b.in_dead_branch);
-                live.then_some(call)
+                if self.dead_stmts.contains(&stmt_idx) {
+                    return None;
+                }
+                let &modes = self.reachable.get(&StmtId::from_idx(stmt_idx))?;
+                if binding_for_call(&self.bindings, body, call).is_some_and(|b| b.in_dead_branch) {
+                    return None;
+                }
+                Some((call, modes))
             })
             .collect()
     }
@@ -175,8 +233,10 @@ impl<'a> BodyIndex<'a> {
 
 struct Search<'db> {
     db: &'db dyn HirDatabase,
-    memo: FxHashMap<MethodId, ProjectCatchLog>,
-    in_progress: FxHashMap<MethodId, usize>,
+    memo: FxHashMap<EvalKey, ProjectCatchLog>,
+    in_progress: FxHashMap<EvalKey, usize>,
+    /// Results valid while every ancestor in the bitset remains active on `in_progress`.
+    provisional: FxHashMap<EvalKey, (u64, ProjectCatchLog, EvalDep)>,
     steps: usize,
 }
 
@@ -186,14 +246,15 @@ impl Search<'_> {
         file_id: FileId,
         body: &Body,
         index: &BodyIndex<'_>,
-        live_calls: &[ExprId],
+        live_calls: &[(ExprId, ActiveModes)],
         resolved_modules: &FxHashMap<ExprIdx, hir_def::Name>,
         allow_direct_event_log: bool,
     ) -> (ProjectCatchLog, EvalDep) {
+        let caller_module = ModuleId::new(file_id);
         let mut first_unknown: Option<String> = None;
         let mut dep = EvalDep::CLEAN;
 
-        for &call in live_calls {
+        for &(call, call_modes) in live_calls {
             let binding = binding_for_call(&index.bindings, body, call);
             let user_targets = binding.map(selected_user_targets).unwrap_or_default();
             if !user_targets.is_empty() {
@@ -205,7 +266,8 @@ impl Search<'_> {
                 }
                 let require_export = call_receiver_and_method(body, call.to_idx())
                     .is_some_and(|(receiver, _)| receiver.is_some());
-                let (outcome, call_dep) = self.eval_targets(&user_targets, require_export);
+                let (outcome, call_dep) =
+                    self.eval_targets(caller_module, call_modes, &user_targets, require_export);
                 dep = dep.merge(call_dep);
                 match outcome {
                     ProjectCatchLog::Written => return (ProjectCatchLog::Written, EvalDep::CLEAN),
@@ -240,6 +302,8 @@ impl Search<'_> {
 
     fn eval_targets(
         &mut self,
+        caller_module: ModuleId,
+        call_modes: ActiveModes,
         targets: &[MethodId],
         require_export: bool,
     ) -> (ProjectCatchLog, EvalDep) {
@@ -247,11 +311,14 @@ impl Search<'_> {
         let mut dep = EvalDep::CLEAN;
         let mut all_written = true;
         for &method in targets {
-            if require_export && !self.method_is_export(method) {
+            let decl = self.db.interface_method(method);
+            if require_export && !decl.as_deref().is_some_and(|d| d.is_export) {
                 all_written = false;
                 continue;
             }
-            let (outcome, target_dep) = self.eval_method(method);
+            let callee_modes =
+                self.callee_allowed_modes(caller_module, call_modes, method, decl.as_deref());
+            let (outcome, target_dep) = self.eval_method(method, callee_modes);
             dep = dep.merge(target_dep);
             match outcome {
                 ProjectCatchLog::Written => {}
@@ -275,23 +342,65 @@ impl Search<'_> {
         }
     }
 
-    fn eval_method(&mut self, method: MethodId) -> (ProjectCatchLog, EvalDep) {
-        if let Some(known) = self.memo.get(&method) {
+    fn callee_allowed_modes(
+        &self,
+        caller_module: ModuleId,
+        caller_modes: ActiveModes,
+        callee: MethodId,
+        callee_decl: Option<&hir_def::MethodDecl>,
+    ) -> ActiveModes {
+        let ActiveModes::Known(mut allowed) = caller_modes else {
+            return ActiveModes::Any;
+        };
+        let caller_envs = allowed[0] | allowed[1];
+        let crosses_to_server = if callee.module == caller_module {
+            caller_envs.intersects(EnvFlags::ALL_CLIENTS)
+                && callee_decl.is_some_and(|decl| {
+                    decl.directives.iter().any(|dir| {
+                        matches!(dir, AnnotationKind::AtServer | AnnotationKind::AtServerNoContext)
+                    })
+                })
+        } else {
+            caller_envs.intersects(EnvFlags::SERVER_CALL_CALLERS)
+                && self
+                    .db
+                    .module_metadata(callee.module)
+                    .common_module
+                    .as_deref()
+                    .is_some_and(|cm| cm.is_server_call())
+        };
+        if crosses_to_server {
+            allowed[1] = allowed[1] | EnvFlags::SERVER;
+        }
+        ActiveModes::Known(allowed)
+    }
+
+    fn eval_method(
+        &mut self,
+        method: MethodId,
+        allowed_modes: ActiveModes,
+    ) -> (ProjectCatchLog, EvalDep) {
+        let key = (method, allowed_modes);
+        if let Some(known) = self.memo.get(&key) {
             return (known.clone(), EvalDep::CLEAN);
         }
-        if let Some(&ancestor_depth) = self.in_progress.get(&method) {
+        if let Some(&ancestor_depth) = self.in_progress.get(&key) {
             return (
                 ProjectCatchLog::Absent,
-                EvalDep { min_cycle_depth: Some(ancestor_depth), hit_budget: false },
+                EvalDep { cycle_depths: 1u64 << ancestor_depth, hit_budget: false },
             );
         }
+        if let Some((_, outcome, dep)) = self.provisional.get(&key) {
+            return (outcome.clone(), *dep);
+        }
         if self.steps >= MAX_FOLLOWED {
-            return (ProjectCatchLog::Absent, EvalDep { min_cycle_depth: None, hit_budget: true });
+            return (ProjectCatchLog::Absent, EvalDep { cycle_depths: 0, hit_budget: true });
         }
         self.db.unwind_if_revision_cancelled();
         self.steps += 1;
         let depth = self.in_progress.len();
-        self.in_progress.insert(method, depth);
+        debug_assert!(depth < u64::BITS as usize);
+        self.in_progress.insert(key, depth);
 
         let input = MethodIdInput::new(self.db, method);
         let body = self.db.method_body_ref(input);
@@ -302,7 +411,7 @@ impl Search<'_> {
             let cfg = self.db.method_cfg(input);
             let owner = DefWithBodyId::Method(method.local_id);
             let inference = infer_owner(self.db, method.module.file_id, owner);
-            let index = BodyIndex::build(self.db, body, &cfg, owner, &inference);
+            let index = BodyIndex::build(self.db, body, &cfg, owner, &inference, allowed_modes);
             let live_calls = index.filter_live_calls(body, calls);
             if live_calls.is_empty() {
                 (ProjectCatchLog::Absent, EvalDep::CLEAN)
@@ -332,24 +441,22 @@ impl Search<'_> {
             }
         };
 
-        self.in_progress.remove(&method);
-        let outer_cycle = dep.min_cycle_depth.filter(|&c| c < depth);
-        let out_dep = EvalDep { min_cycle_depth: outer_cycle, hit_budget: dep.hit_budget };
+        self.in_progress.remove(&key);
+        let self_bit = 1u64 << depth;
+        self.provisional.retain(|_, (cycles, _, _)| (*cycles & self_bit) == 0);
+        let outer_cycles = dep.cycle_depths & (self_bit - 1);
+        let out_dep = EvalDep { cycle_depths: outer_cycles, hit_budget: dep.hit_budget };
         if matches!(outcome, ProjectCatchLog::Written)
-            || (!out_dep.hit_budget && out_dep.min_cycle_depth.is_none())
+            || (!out_dep.hit_budget && out_dep.cycle_depths == 0)
         {
-            self.memo.insert(method, outcome.clone());
+            self.memo.insert(key, outcome.clone());
             (outcome, EvalDep::CLEAN)
         } else {
+            if !out_dep.hit_budget {
+                self.provisional.insert(key, (out_dep.cycle_depths, outcome.clone(), out_dep));
+            }
             (outcome, out_dep)
         }
-    }
-
-    fn method_is_export(&self, method: MethodId) -> bool {
-        self.db
-            .module_interface(method.module)
-            .find_method_by_id(method)
-            .is_some_and(|decl| decl.is_export)
     }
 
     fn is_direct_event_log_call(
@@ -408,10 +515,10 @@ impl Search<'_> {
 fn collect_unresolved_receivers(
     body: &Body,
     bindings: &FxHashMap<ExprId, &CallArgBinding>,
-    live_calls: &[ExprId],
+    live_calls: &[(ExprId, ActiveModes)],
     out: &mut Vec<ExprIdx>,
 ) {
-    for &call in live_calls {
+    for &(call, _) in live_calls {
         let binding = binding_for_call(bindings, body, call);
         if binding.is_some_and(|b| !selected_user_targets(b).is_empty()) {
             continue;
@@ -450,8 +557,22 @@ fn resolve_body_library_modules(
     })
 }
 
-/// Reachable statements of `body` across all valid compilation environments, skipping
-/// `#Если`/`#ИначеЕсли`/`#Иначе` edges excluded by the preprocessor choices of each
+fn collect_preproc_conditions(body: &Body) -> FxHashMap<LocalRange, &PreprocCondition> {
+    let mut conds = FxHashMap::default();
+    for (_, stmt) in body.stmts_iter() {
+        if let Stmt::PreprocIf(preproc) = stmt {
+            conds.insert(preproc.condition_range, &preproc.condition);
+            for (range, cond) in preproc.elsif_branches.iter().zip(preproc.elsif_conditions.iter())
+            {
+                conds.insert(range.1, cond);
+            }
+        }
+    }
+    conds
+}
+
+/// Reachable statements of `body` paired with the compilation modes under which they execute,
+/// skipping `#Если`/`#ИначеЕсли`/`#Иначе` edges excluded by the preprocessor choices of each
 /// compilation and labels defined only inside excluded branches.
 fn reachable_statements(
     db: &dyn HirDatabase,
@@ -459,18 +580,85 @@ fn reachable_statements(
     cfg: &ControlFlowGraph,
     owner: DefWithBodyId,
     inference: &InferOwnerResult,
-) -> FxHashSet<StmtId> {
-    let compilations = inference.text_flow().compilations(body, owner, inference.implicit_locals());
-    let mut reachable = FxHashSet::default();
+    allowed_modes: ActiveModes,
+) -> FxHashMap<StmtId, ActiveModes> {
+    let preproc_conds = collect_preproc_conditions(body);
+    let mut reachable: FxHashMap<StmtId, ActiveModes> = FxHashMap::default();
+
+    // Standalone files without metadata (`environments == None`) still resolve all-modelled
+    // `#Если` chains per concrete `(mode, env)` so contradictory paths across directives or
+    // false exits of tautologies (`#Если Сервер Или Не Сервер`) never prove reachability.
+    if inference.text_flow().environments().is_none()
+        && !preproc_conds.is_empty()
+        && preproc_conds.values().all(|cond| cond.is_env_modelled())
+    {
+        let mut grouped: Vec<(FxHashMap<LocalRange, bool>, ModeMasks)> = Vec::new();
+        for mode in 0..=1usize {
+            let server = Some(mode == 1);
+            for env in EnvFlags::ALL.iter() {
+                let mut mask = [EnvFlags::EMPTY; 2];
+                mask[mode] = env;
+                if ActiveModes::Known(mask).intersect(allowed_modes).is_none() {
+                    continue;
+                }
+                let mut choices = FxHashMap::default();
+                for (&range, &cond) in &preproc_conds {
+                    if let Some(val) = cond.eval_with(env, server) {
+                        choices.insert(range, val);
+                    }
+                }
+                if let Some((_, existing)) = grouped.iter_mut().find(|(c, _)| *c == choices) {
+                    existing[mode] = existing[mode] | env;
+                } else {
+                    grouped.push((choices, mask));
+                }
+            }
+        }
+        for (choices, modes) in &grouped {
+            let Some(effective) = ActiveModes::Known(*modes).intersect(allowed_modes) else {
+                continue;
+            };
+            collect_reachable_in_compilation(
+                cfg,
+                choices,
+                &preproc_conds,
+                effective,
+                &mut reachable,
+            );
+        }
+        return reachable;
+    }
+
+    let mut compilations =
+        inference.text_flow().compilations(body, owner, inference.implicit_locals());
+    if compilations.is_empty() {
+        compilations.push(crate::infer::TextCompilation::default());
+    }
     for compilation in &compilations {
+        let comp_modes = ActiveModes::from_compilation(compilation.environments());
+        let Some(effective) = comp_modes.intersect(allowed_modes) else {
+            continue;
+        };
         let label_flow = crate::value_origin::compiled_labels(body, owner, &compilation.excluded);
         match &label_flow {
             Some(lf) => {
                 let active_cfg = lf.cfg(db);
-                collect_reachable_in_compilation(&active_cfg, &compilation.choices, &mut reachable);
+                collect_reachable_in_compilation(
+                    &active_cfg,
+                    &compilation.choices,
+                    &preproc_conds,
+                    effective,
+                    &mut reachable,
+                );
             }
             None => {
-                collect_reachable_in_compilation(cfg, &compilation.choices, &mut reachable);
+                collect_reachable_in_compilation(
+                    cfg,
+                    &compilation.choices,
+                    &preproc_conds,
+                    effective,
+                    &mut reachable,
+                );
             }
         }
     }
@@ -479,24 +667,45 @@ fn reachable_statements(
 
 fn collect_reachable_in_compilation(
     cfg: &ControlFlowGraph,
-    choices: &FxHashMap<hir_def::LocalRange, bool>,
-    out: &mut FxHashSet<StmtId>,
+    choices: &FxHashMap<LocalRange, bool>,
+    preproc_conds: &FxHashMap<LocalRange, &PreprocCondition>,
+    modes: ActiveModes,
+    out: &mut FxHashMap<StmtId, ActiveModes>,
 ) {
     let Some(start) = cfg.start() else { return };
     let mut visited = FxHashSet::default();
     let mut stack = vec![start];
+    let mut record = |stmt_id: StmtId| {
+        out.entry(stmt_id)
+            .and_modify(|existing| *existing = existing.union(modes))
+            .or_insert(modes);
+    };
     while let Some(vertex) = stack.pop() {
         if !visited.insert(vertex) {
             continue;
         }
         if let Some(stmt_id) = cfg.source_stmt_id(vertex) {
-            out.insert(stmt_id);
+            record(stmt_id);
         }
         if let Some(CfgVertex::BasicBlock(block)) = cfg.vertex(vertex) {
-            out.extend(block.statements().iter().copied());
+            for &stmt_id in block.statements() {
+                record(stmt_id);
+            }
         }
         let preproc_choice = match cfg.vertex(vertex) {
-            Some(CfgVertex::PreprocCondition(cond)) => choices.get(&cond.condition_range).copied(),
+            Some(CfgVertex::PreprocCondition(cond)) => {
+                choices.get(&cond.condition_range).copied().or_else(|| {
+                    preproc_conds.get(&cond.condition_range).and_then(|parsed| {
+                        if parsed.is_contradiction() {
+                            Some(false)
+                        } else if parsed.is_tautology() {
+                            Some(true)
+                        } else {
+                            None
+                        }
+                    })
+                })
+            }
             _ => None,
         };
         for (target, kind) in cfg.outgoing_edges(vertex) {

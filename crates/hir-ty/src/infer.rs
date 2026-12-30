@@ -1676,6 +1676,12 @@ pub(crate) struct TextCompilation {
     declared_local_names: FxHashSet<NormName>,
 }
 
+impl TextCompilation {
+    pub(crate) fn environments(&self) -> [hir_def::execution_env::EnvFlags; 2] {
+        self.environments
+    }
+}
+
 fn torn_method_names(db: &dyn HirDatabase, file: FileId) -> &FxHashSet<NormName> {
     hir_def::module_interface::torn_method_names_query(db, base_db::FileIdInput::new(db, file))
 }
@@ -1739,6 +1745,10 @@ pub(crate) fn unscoped_local_names(
 }
 
 impl TextFlow {
+    pub(crate) fn environments(&self) -> Option<[hir_def::execution_env::EnvFlags; 2]> {
+        self.environments
+    }
+
     pub(crate) fn torn_methods(&self, db: &dyn HirDatabase) -> FxHashSet<NormName> {
         self.context_file
             .into_iter()

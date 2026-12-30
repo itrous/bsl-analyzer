@@ -705,10 +705,29 @@ EndFunction"#
             .expect("non-export common-module call cannot execute");
         assert!(foreign.contains("молча подавляет"), "{foreign}");
 
-        let own = format!("Процедура Учесть(Текст)\n{WRITES};\nКонецПроцедуры\n");
-        let self_qualified = message_for("ЭтотОбъект.Учесть(\"сбой\")", &own, &[])
-            .expect("non-export ThisObject call cannot execute");
-        assert!(self_qualified.contains("молча подавляет"), "{self_qualified}");
+        let form_src = format!(
+            "&НаКлиенте\nПроцедура Выполнить()\nПопытка\nДействие();\nИсключение\n\
+             ЭтотОбъект.Учесть(\"сбой\");\nКонецПопытки;\nКонецПроцедуры\n\
+             &НаКлиенте\nПроцедура Учесть(Текст)\n{WRITES};\nКонецПроцедуры\n"
+        );
+        let form_diags = crate::test_utils::check_cfe_at_with_unreadable(
+            "Documents/Док/Forms/ФормаДокумента/Ext/Form/Module.bsl",
+            &form_src,
+            test_fixture::CfeFixtureBuilder::new("").build(),
+            &[],
+            crate::diagnostics,
+        );
+        let form_msgs: Vec<_> = form_diags
+            .iter()
+            .filter(|d| d.code == DiagnosticCode::MissingCodeTryCatchEx)
+            .map(|d| d.message.as_str())
+            .collect();
+        assert_eq!(
+            form_msgs.len(),
+            1,
+            "non-export FormModule ThisObject call must emit: {form_msgs:?}"
+        );
+        assert!(form_msgs[0].contains("молча подавляет"), "{form_msgs:?}");
     }
 
     #[test]
@@ -722,16 +741,60 @@ EndFunction"#
 
     #[test]
     fn closed_recursive_subgraph_is_memoized_and_preserves_budget() {
-        let mut own = String::new();
+        let mut prefix = String::new();
         for i in 0..6 {
             let j = i + 1;
-            own.push_str(&format!("Процедура Шаг{i}()\nШаг{j}();\nШаг{j}();\nКонецПроцедуры\n"));
+            prefix.push_str(&format!("Процедура Шаг{i}()\nШаг{j}();\nШаг{j}();\nКонецПроцедуры\n"));
         }
-        own.push_str(&format!(
-            "Процедура Шаг6(Флаг = Истина)\nЕсли Флаг Тогда\nШаг6(Ложь);\nКонецЕсли;\nКонецПроцедуры\n\
+
+        let self_recursive = format!(
+            "{prefix}Процедура Шаг6(Флаг = Истина)\nЕсли Флаг Тогда\nШаг6(Ложь);\nКонецЕсли;\nКонецПроцедуры\n\
              Процедура Учесть(Текст)\n{WRITES};\nКонецПроцедуры\n"
-        ));
-        assert_eq!(message_for("Шаг0();\nУчесть(\"сбой\")", &own, &[]), None);
+        );
+        assert_eq!(message_for("Шаг0();\nУчесть(\"сбой\")", &self_recursive, &[]), None);
+
+        let mutual_recursive = format!(
+            "{prefix}Процедура Шаг6()\nЕсли Год(ТекущаяДата()) < 2000 Тогда\nШаг0();\nКонецЕсли;\nКонецПроцедуры\n\
+             Процедура Учесть(Текст)\n{WRITES};\nКонецПроцедуры\n"
+        );
+        assert_eq!(message_for("Шаг0();\nУчесть(\"сбой\")", &mutual_recursive, &[]), None);
+    }
+
+    #[test]
+    fn incompatible_caller_and_callee_compilations_do_not_merge() {
+        let src = format!(
+            "Процедура Проверить()\nПопытка\nХ = 1 / 0;\nИсключение\n\
+             #Если ВнешнееСоединение Тогда\nУчесть(\"сбой\");\n#КонецЕсли\n\
+             КонецПопытки;\nКонецПроцедуры\n\
+             Процедура Учесть(Текст)\n#Если ВнешнееСоединение Тогда\nВозврат;\n#КонецЕсли\n\
+             {WRITES};\nКонецПроцедуры\n"
+        );
+        let ds = crate::test_utils::check_cfe_at_with_unreadable(
+            "Ext/SessionModule.bsl",
+            &src,
+            test_fixture::CfeFixtureBuilder::new("").build(),
+            &[],
+            crate::diagnostics,
+        );
+        let count = ds.iter().filter(|d| d.code == DiagnosticCode::MissingCodeTryCatchEx).count();
+        assert_eq!(count, 1, "caller under ExternalConnection must not inherit Server write");
+    }
+
+    #[test]
+    fn write_after_tautology_preproc_return_in_standalone_file_is_not_logging() {
+        let src = format!(
+            "Процедура Проверить()\nПопытка\nХ = 1 / 0;\nИсключение\n\
+             Учесть(\"сбой\");\nКонецПопытки;\nКонецПроцедуры\n\
+             Процедура Учесть(Текст)\n#Если Сервер Или Не Сервер Тогда\nВозврат;\n#КонецЕсли\n\
+             {WRITES};\nКонецПроцедуры\n"
+        );
+        let ds =
+            crate::test_utils::check_diagnostics_for(&src, DiagnosticCode::MissingCodeTryCatchEx);
+        assert_eq!(
+            ds.len(),
+            1,
+            "tautology preproc return must block following write in standalone file"
+        );
     }
 
     #[test]
