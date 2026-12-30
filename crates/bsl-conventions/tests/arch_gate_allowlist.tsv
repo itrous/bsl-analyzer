@@ -10,7 +10,6 @@ g1_crate_layer_dag	hir-def->rayon	1
 g1_crate_layer_dag	ide->project-model	1
 g1_crate_layer_dag	ide-db->project-model	1
 g1_crate_layer_dag	mcp-server->lexer	1
-g1_crate_layer_dag	mcp-server->notify	1
 g1_crate_layer_dag	mcp-server->parser	1
 g1_crate_layer_dag	mcp-server->sdbl-hir	1
 g2_testing_in_prod	crates/bsl-types/src/builders.rs	1
@@ -42,8 +41,6 @@ g3_single_help_bootstrap	crates/bsl-analyzer/src/bin/cli/platform_help.rs	3
 g3_single_help_bootstrap	crates/bsl-analyzer/src/bin/cli/worktree.rs	2
 g3_single_help_bootstrap	crates/bsl-analyzer/src/features_state.rs	1
 g3_single_help_bootstrap	crates/bsl-analyzer/src/server.rs	1
-g3_single_watcher	crates/mcp-server/src/change_hub.rs	1
-g3_single_watcher	crates/mcp-server/src/worktree/worker.rs	1
 g4_lower_platform_ratchet	crates/hir-def/src/body/lower/diagnostics.rs	48
 g4_lower_platform_ratchet	crates/hir-def/src/body/lower/expr.rs	17
 g4_lower_platform_ratchet	crates/hir-def/src/body/lower/platform_helpers.rs	1
