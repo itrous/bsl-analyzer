@@ -530,3 +530,79 @@ fn temp_file_wrapper_call_keeps_method_diagnostics_local() {
         "editing unrelated Третья must re-execute method_diagnostics_query only for Третья, got {execute}"
     );
 }
+
+#[test]
+fn catch_log_wrapper_call_keeps_method_diagnostics_local() {
+    let text = "\
+Процедура Первая() Экспорт
+    Попытка
+        Х = 1 / 0;
+    Исключение
+        Учесть(\"сбой\");
+    КонецПопытки;
+КонецПроцедуры
+Процедура Учесть(Текст)
+    ЗаписьЖурналаРегистрации(\"Проект\", , , , Текст);
+КонецПроцедуры
+Процедура Третья()
+    А = 1;
+КонецПроцедуры
+";
+    let mut stand = Stand::with_module(SyntheticModule { text: text.into(), ..synthetic_module() });
+    stand.warm();
+    stand.edit_and_diagnose(&text.replace("А = 1;", "А = 1 + 1;"));
+    let (execute, _) = stand.churn("method_diagnostics_query");
+    assert_eq!(
+        execute, 1,
+        "editing unrelated Третья must re-execute method_diagnostics_query only for Третья, got {execute}"
+    );
+}
+
+#[test]
+fn catch_log_qualified_wrapper_ignores_unrelated_callee_module_signature_edit() {
+    let mut db = RootDatabaseImpl::new_with_salsa_events();
+    let mut file_set = FileSet::default();
+    let caller_id = FileId(0);
+    let callee_id = FileId(1);
+    file_set.insert(caller_id, VfsPath::new("/CommonModules/Caller/Ext/Module.bsl"));
+    file_set.insert(callee_id, VfsPath::new("/CommonModules/Учет/Ext/Module.bsl"));
+    db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
+    db.set_file_source_root(caller_id, SourceRootId(0));
+    db.set_file_source_root(callee_id, SourceRootId(0));
+
+    let caller_text = "\
+Процедура Проверить()
+    Попытка
+        Х = 1 / 0;
+    Исключение
+        Учет.Учесть(\"сбой\");
+    КонецПопытки;
+КонецПроцедуры
+";
+    let callee_text = "\
+Процедура Учесть(Текст) Экспорт
+    ЗаписьЖурналаРегистрации(\"Проект\", , , , Текст);
+КонецПроцедуры
+Процедура Посторонняя()
+КонецПроцедуры
+";
+    db.set_file_text(caller_id, caller_text);
+    db.set_file_text(callee_id, callee_text);
+
+    let config = DiagnosticsConfig {
+        only_enabled: Some(vec![ide_diagnostics::DiagnosticCode::MissingCodeTryCatchEx]),
+        ..DiagnosticsConfig::default()
+    };
+    let initial = ide_diagnostics::file_diagnostics(&db, caller_id, &config);
+    assert!(initial.is_empty(), "Учет.Учесть must prove logging on initial pass: {initial:?}");
+    db.salsa_events_reset();
+
+    db.set_file_text(callee_id, &callee_text.replace("Посторонняя()", "Посторонняя(Х)"));
+    let after = ide_diagnostics::file_diagnostics(&db, caller_id, &config);
+    assert!(after.is_empty(), "Учет.Учесть must still prove logging after edit: {after:?}");
+    let (execute, _) = db.salsa_family_churn("method_diagnostics_query").unwrap_or((0, 0));
+    assert_eq!(
+        execute, 0,
+        "editing unrelated Посторонняя signature in Учет must not re-execute Caller method_diagnostics_query, got {execute}"
+    );
+}
