@@ -178,7 +178,10 @@ pub const ENTRIES: &[SecurityEntry] = &[
     SecurityEntry {
         ru: "СообщитьПользователю",
         en: "MessageToUser",
-        kind: EntryKind::GlobalMethod,
+        kind: EntryKind::ModuleMethod {
+            ru_owners: MESSAGE_TO_USER_RU_MODULES,
+            en_owners: MESSAGE_TO_USER_EN_MODULES,
+        },
         category: Category::Logging,
         severity: Severity::Minor,
         params: NO_PARAMS,
@@ -255,11 +258,26 @@ const RUN_PROGRAM_MODULES: &[&str] = &["ФайловаяСистема", "Фай
 const OPEN_EXPLORER_MODULES: &[&str] = &["ФайловаяСистемаКлиент"];
 const OPEN_FILE_MODULES: &[&str] = &["ФайловаяСистемаКлиент", "РаботаСФайламиКлиент"];
 
+/// The library exports the method from three modules, the client-server one being kept for
+/// compatibility, and has English editions: `Common*` in the current one, `CommonUse*` before.
+/// Russian and English editions pair their own module names with their own method spelling,
+/// since configuration code does not synthesize cross-language synonyms.
+const MESSAGE_TO_USER_RU_MODULES: &[&str] =
+    &["ОбщегоНазначения", "ОбщегоНазначенияКлиент", "ОбщегоНазначенияКлиентСервер"];
+const MESSAGE_TO_USER_EN_MODULES: &[&str] = &[
+    "Common",
+    "CommonClient",
+    "CommonClientServer",
+    "CommonUse",
+    "CommonUseClient",
+    "CommonUseClientServer",
+];
+
 const fn ext_app_module_method(ru: &'static str, owners: &'static [&'static str]) -> SecurityEntry {
     SecurityEntry {
         ru,
         en: "",
-        kind: EntryKind::ModuleMethod { owners },
+        kind: EntryKind::ModuleMethod { ru_owners: owners, en_owners: &[] },
         category: Category::ExternalApp,
         severity: Severity::Major,
         params: CMD_ARG0,
