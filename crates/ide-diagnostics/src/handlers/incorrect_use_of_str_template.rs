@@ -1030,5 +1030,27 @@ mod tests {
             tpl_diags.is_empty(),
             "dynamic NStr concatenated with literal is not exhaustive: {tpl_diags:?}"
         );
+
+        let literal_plus_nstr_role = r#"
+Procedure Test()
+    X = IsInRole("Full" + NStr("ru='Access'"));
+    Y = IsInRole("Full" + NStr("ru='Access'; en=''"));
+EndProcedure
+"#;
+        let mut config = crate::DiagnosticsConfig::default();
+        config.enabled.push(DiagnosticCode::UsingIsInRole);
+        config.parameters.insert(
+            DiagnosticCode::UsingIsInRole,
+            serde_json::json!({ "exceptionRoles": ["FullAccess"] }),
+        );
+        let diags =
+            crate::test_utils::check_file_diagnostics_with_config(literal_plus_nstr_role, config);
+        let role_diags: Vec<_> =
+            diags.iter().filter(|d| d.code == DiagnosticCode::UsingIsInRole).collect();
+        assert_eq!(
+            role_diags.len(),
+            2,
+            "non-empty literal + NStr is not exhaustive for unlisted locales: {role_diags:?}"
+        );
     }
 }

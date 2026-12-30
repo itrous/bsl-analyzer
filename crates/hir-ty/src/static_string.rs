@@ -270,6 +270,7 @@ pub fn resolve_static_strings(
         stmt_cache: FxHashMap::default(),
         visiting: FxHashSet::default(),
         steps: 0,
+        assignment_depth: 0,
     };
 
     let mut out = FxHashMap::default();
@@ -341,6 +342,7 @@ struct Resolver<'a> {
     stmt_cache: FxHashMap<StmtId, Option<ResolvedValue>>,
     visiting: FxHashSet<StmtId>,
     steps: usize,
+    assignment_depth: u32,
 }
 
 impl<'a> Resolver<'a> {
@@ -358,7 +360,9 @@ impl<'a> Resolver<'a> {
 
         match self.body.expr(expr_id) {
             Expr::Literal(Literal::String(s)) => {
-                Some(ResolvedValue { value: StaticStringValue::Literal(s.clone()), var_bytes: 0 })
+                (self.assignment_depth == 0 || s.len() <= MAX_RESOLVED_BYTES).then(|| {
+                    ResolvedValue { value: StaticStringValue::Literal(s.clone()), var_bytes: 0 }
+                })
             }
 
             Expr::Field { base, field } => {
@@ -572,6 +576,7 @@ impl<'a> Resolver<'a> {
         }
 
         let mut local_budget_hit = false;
+        self.assignment_depth += 1;
         let resolved = match self.body.stmt(assign_stmt_id) {
             Stmt::Assign { target, value } => {
                 let target_id = ExprId::from_idx(*target);
@@ -579,12 +584,14 @@ impl<'a> Resolver<'a> {
                     && self.infer.is_local_write(target_id)
                 {
                     self.resolve_expr(ExprId::from_idx(*value), depth, &mut local_budget_hit)
+                        .filter(|r| r.value.total_bytes() <= MAX_RESOLVED_BYTES)
                 } else {
                     None
                 }
             }
             _ => None,
         };
+        self.assignment_depth -= 1;
 
         self.visiting.remove(&assign_stmt_id);
         if local_budget_hit {
@@ -608,16 +615,31 @@ impl<'a> Resolver<'a> {
         );
         let value = match (left.value, right.value) {
             (StaticStringValue::Literal(mut a), StaticStringValue::Literal(b)) => {
+                if self.assignment_depth > 0 && a.len().saturating_add(b.len()) > MAX_RESOLVED_BYTES
+                {
+                    return None;
+                }
                 a.push_str(&b);
                 StaticStringValue::Literal(a)
             }
+            // Appending or prepending a non-empty literal turns an omitted translation
+            // (which produces `""` in `НСтр`) into a non-empty runtime string outside the
+            // listed keys, so the result is no longer exhaustive.
             (StaticStringValue::Multilingual(mut entries), StaticStringValue::Literal(b)) => {
                 append_literal(&mut entries, &b, var_bytes > 0, multilingual_cap)?;
-                StaticStringValue::Multilingual(entries)
+                if b.is_empty() {
+                    StaticStringValue::Multilingual(entries)
+                } else {
+                    StaticStringValue::PartialMultilingual(entries)
+                }
             }
             (StaticStringValue::Literal(a), StaticStringValue::Multilingual(mut entries)) => {
                 prepend_literal(&a, &mut entries, var_bytes > 0, multilingual_cap)?;
-                StaticStringValue::Multilingual(entries)
+                if a.is_empty() {
+                    StaticStringValue::Multilingual(entries)
+                } else {
+                    StaticStringValue::PartialMultilingual(entries)
+                }
             }
             (
                 StaticStringValue::PartialMultilingual(mut entries),
