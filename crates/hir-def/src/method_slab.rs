@@ -59,13 +59,26 @@ impl Rules {
 
 /// Сосед слева, от которого зависит исход строчной проверки: вид ближайшего
 /// значимого токена перед блоком (`None` — блок начинает файл). Записывается
-/// только когда первый значимый токен блока — знак `+`/`-` (унарный или
-/// бинарный решает сосед) либо `;` (после хвоста строкового литерала он
-/// длину строки не считает). Для любого другого первого токена исход от
-/// соседа не зависит, и блок его не знает.
+/// для блоков, начинающихся со знака `+`/`-` (унарный или бинарный решает
+/// сосед; ключевое слово после `.` нормализуется к `IDENT`), с `;` (после
+/// хвоста строкового литерала длину строки не считает), либо с ключевого слова
+/// в роли имени свойства сразу после `.` (в том числе через встроенные директивы
+/// расширения) — тогда хранится `Some(DOT)`. Для любого другого первого токена
+/// исход от соседа не зависит, и блок его не знает.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LeadingContext {
     pub prev: Option<SyntaxKind>,
+}
+
+/// Маркеры расширения, допустимые между `.` и именем свойства в выражении.
+pub fn is_inline_extension_directive(kind: SyntaxKind) -> bool {
+    matches!(
+        kind,
+        SyntaxKind::PRE_INSERT
+            | SyntaxKind::PRE_END_INSERT
+            | SyntaxKind::PRE_DELETE
+            | SyntaxKind::PRE_END_DELETE
+    )
 }
 
 /// Строки плиты в файле и контекст, который войдёт в её значение.
@@ -412,18 +425,40 @@ impl<'a> LineFacts<'a> {
         let first_significant =
             std::iter::successors(self.first_token_of_line(first_line), |token| token.next_token())
                 .find(|t| !t.kind().is_trivia())?;
-        if !matches!(
-            first_significant.kind(),
-            SyntaxKind::PLUS | SyntaxKind::MINUS | SyntaxKind::SEMICOLON
-        ) {
-            return None;
+        match first_significant.kind() {
+            SyntaxKind::SEMICOLON => {
+                let prev =
+                    std::iter::successors(first_significant.prev_token(), |t| t.prev_token())
+                        .find(|t| !t.kind().is_trivia())
+                        .map(|t| t.kind());
+                Some(LeadingContext { prev })
+            }
+            SyntaxKind::PLUS | SyntaxKind::MINUS => {
+                let prev =
+                    std::iter::successors(first_significant.prev_token(), |t| t.prev_token())
+                        .find(|t| !t.kind().is_trivia())
+                        .map(|tok| {
+                            if tok.kind().is_keyword() && is_member_name_after_dot(&tok) {
+                                SyntaxKind::IDENT
+                            } else {
+                                tok.kind()
+                            }
+                        });
+                Some(LeadingContext { prev })
+            }
+            kind if kind.is_keyword() || is_inline_extension_directive(kind) => {
+                is_member_name_after_dot(&first_significant)
+                    .then_some(LeadingContext { prev: Some(SyntaxKind::DOT) })
+            }
+            _ => None,
         }
-        let prev =
-            std::iter::successors(first_significant.prev_token(), |token| token.prev_token())
-                .find(|t| !t.kind().is_trivia())
-                .map(|t| t.kind());
-        Some(LeadingContext { prev })
     }
+}
+
+fn is_member_name_after_dot(token: &SyntaxToken) -> bool {
+    std::iter::successors(token.prev_token(), |t| t.prev_token())
+        .find(|t| !t.kind().is_trivia() && !is_inline_extension_directive(t.kind()))
+        .is_some_and(|t| t.kind() == SyntaxKind::DOT)
 }
 
 fn is_method_node(node: &SyntaxNode) -> bool {

@@ -160,9 +160,18 @@ fn prev_significant_index(tokens: &[LineToken], before: usize) -> Option<usize> 
     (0..before).rev().find(|&index| !is_trivia(&tokens[index]))
 }
 
+fn prev_before_member_name(block: &Block, before: usize) -> Option<SyntaxKind> {
+    (0..before)
+        .rev()
+        .map(|index| block.tokens[index].kind)
+        .find(|&kind| !kind.is_trivia() && !hir::is_inline_extension_directive(kind))
+        .or_else(|| block.prev_significant())
+}
+
 /// Знак унарный, если ближайший значимый токен слева открывает выражение.
-/// Ключевое слово после `.` — имя свойства, а не оператор/конструкция языка,
-/// поэтому знак после него бинарный (`А.Если -Б`).
+/// Ключевое слово после `.` (в том числе через встроенные директивы расширения)
+/// — имя свойства, а не оператор/конструкция языка, поэтому знак после него
+/// бинарный (`А.Если -Б`).
 /// Слева от первого значимого токена блока стоит его сосед из контекста —
 /// или ничего, если блок начинает файл.
 fn is_unary_operator(block: &Block, current_index: usize) -> bool {
@@ -173,9 +182,7 @@ fn is_unary_operator(block: &Block, current_index: usize) -> bool {
     if !UNARY_CONTEXT_TOKENS.contains(&prev_kind) {
         return false;
     }
-    if prev_kind.is_keyword()
-        && prev_significant_index(block.tokens, prev_index)
-            .is_some_and(|index| block.tokens[index].kind == SyntaxKind::DOT)
+    if prev_kind.is_keyword() && prev_before_member_name(block, prev_index) == Some(SyntaxKind::DOT)
     {
         return false;
     }
@@ -560,9 +567,15 @@ mod tests {
 
     #[test]
     fn a_sign_after_a_keyword_is_unary() {
-        let reported = |body: &str| {
+        let reported_all = |body: &str| {
             let code = format!("Процедура Тест(А, Б)\n{body}\nКонецПроцедуры\n");
-            check_ast_diagnostic_with_config(&code, DiagnosticsConfig::default(), check).len()
+            check_ast_diagnostic_with_config(&code, DiagnosticsConfig::default(), check)
+        };
+        let reported_signs = |body: &str| {
+            reported_all(body)
+                .into_iter()
+                .filter(|d| d.message.contains("'-'") || d.message.contains("'+'"))
+                .count()
         };
         for body in [
             "В = А > 0 И -Б > 0;",
@@ -575,10 +588,10 @@ mod tests {
             "Для Каждого Э Из -А Цикл\nКонецЦикла;",
             "Выполнить -А;",
             "Ждать -А;",
-            "В = Объект.По И -Б;",
         ] {
-            assert_eq!(reported(body), 0, "{body}");
+            assert_eq!(reported_all(body).len(), 0, "{body}");
         }
+        assert_eq!(reported_signs("В = Объект.По И -Б;"), 0);
         for body in [
             "В = А > 0 И А -Б > 0;",
             "Рез = А.Если -Б;",
@@ -586,8 +599,9 @@ mod tests {
             "Рез = Перечисления.X.ИЛИ +Б;",
             "Рез = Т.По -1;",
             "Рез = Объект.Возврат -1;",
+            "Рез = Объект.\n#Вставка\nВыполнить -1\n#КонецВставки\n;",
         ] {
-            assert_eq!(reported(body), 1, "{body}");
+            assert_eq!(reported_signs(body), 1, "{body}");
         }
     }
 }

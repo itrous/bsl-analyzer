@@ -498,4 +498,20 @@ mod tests {
         assert_eq!(project_lines(&[1, 4, 5, 9], 0, 0), Vec::<u32>::new());
         let _ = MethodKey::first("А");
     }
+
+    #[test]
+    fn dot_member_keyword_across_peeled_seam_keeps_binary_sign() {
+        let cases = [
+            "Процедура Тест(Объект)\n    Рез = Объект.Выполнить\n        -1; // поправка\nКонецПроцедуры // Тест\n// Конец модуля\n",
+            "Процедура Тест(Объект)\n    Рез = Объект.\n        Выполнить -1; // поправка\nКонецПроцедуры // Тест\n// Конец модуля\n",
+            "Процедура Тест(Объект)\n    Рез = Объект.\n#Вставка // вставка\n        Выполнить -1; // поправка\n#КонецВставки // конец\nКонецПроцедуры // Тест\n// Конец модуля\n",
+        ];
+        for text in cases {
+            with_ctx(text, &DiagnosticsConfig::default(), |ctx| {
+                let check = handlers::missing_space::check_block;
+                assert_eq!(check_file_as_one_block(ctx, check).len(), 1, "{text}");
+                assert_eq!(check_file_by_blocks(ctx, check).len(), 1, "{text}");
+            });
+        }
+    }
 }
