@@ -39,18 +39,14 @@ pub struct PackageArgs {
 pub fn run(command: PlatformHelpCommand) -> Result<(), Box<dyn Error + Send + Sync>> {
     match command {
         PlatformHelpCommand::Package(args) => {
-            let input = match (&args.hbk_dir, &args.corpus) {
-                (Some(dir), None) => platform_help::PackageInput::Archives(dir),
-                (None, Some(corpus)) => platform_help::PackageInput::CorpusJson(corpus),
-                _ => unreachable!("clap requires exactly one input"),
-            };
-            let manifest = platform_help::prepare_package(
-                input,
+            let manifest_json = bsl_analyzer::help_bootstrap::prepare_package_manifest_json(
+                args.hbk_dir.as_deref(),
+                args.corpus.as_deref(),
                 &args.output,
                 &args.corpus_id,
                 args.platform_version.as_deref(),
             )?;
-            println!("{}", serde_json::to_string_pretty(&manifest)?);
+            println!("{manifest_json}");
             Ok(())
         }
     }
