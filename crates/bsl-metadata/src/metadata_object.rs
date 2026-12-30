@@ -620,6 +620,10 @@ pub struct MetadataObject {
     /// the layer does not state it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub posting: Option<crate::DocumentPosting>,
+    /// Declared `ОперативноеПроведение` of a document (`Allow` / `Deny`); `None` for other kinds
+    /// or when the layer does not state it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub real_time_posting: Option<crate::DocumentPosting>,
     /// Declared `ЗаписьДвиженийПриПроведении` of a document; `None` for other kinds or when the
     /// layer does not state it. Use [`Self::effective_register_records_writing`] to account for
     /// `posting`.
@@ -1079,6 +1083,7 @@ impl MetadataObject {
             constant_type: None,
             register_records: Vec::new(),
             posting: None,
+            real_time_posting: None,
             register_records_writing: None,
             max_ext_dimension_count: None,
             uuid: None,
@@ -1201,6 +1206,9 @@ impl MetadataObject {
         }
         if overlay.posting.is_some() {
             self.posting = overlay.posting;
+        }
+        if overlay.real_time_posting.is_some() {
+            self.real_time_posting = overlay.real_time_posting;
         }
         if overlay.register_records_writing.is_some() {
             self.register_records_writing = overlay.register_records_writing;

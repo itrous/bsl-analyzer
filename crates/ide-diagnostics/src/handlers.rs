@@ -55,6 +55,7 @@ pub mod doc_comment_parameter_in_description_suggestion;
 pub mod doc_comment_ref_link;
 pub mod doc_comment_type;
 pub mod doc_comment_use_minus;
+pub mod document_real_time_posting_of_calculations;
 pub mod document_writes_modified_register_records;
 pub mod double_negatives;
 pub mod duplicate_alias_in_query;
@@ -270,6 +271,9 @@ pub fn get_metadata(code: DiagnosticCode) -> Option<&'static DiagnosticMetadata>
         DiagnosticCode::BadWords => Some(&bad_words::METADATA),
         DiagnosticCode::CodeAfterAsyncCall => Some(&code_after_async_call::METADATA),
         DiagnosticCode::DenyIncompleteValues => Some(&deny_incomplete_values::METADATA),
+        DiagnosticCode::DocumentRealTimePostingOfCalculations => {
+            Some(&document_real_time_posting_of_calculations::METADATA)
+        }
         DiagnosticCode::ForbiddenMetadataName => Some(&forbidden_metadata_name::METADATA),
         DiagnosticCode::DocumentWritesModifiedRegisterRecords => {
             Some(&document_writes_modified_register_records::METADATA)
