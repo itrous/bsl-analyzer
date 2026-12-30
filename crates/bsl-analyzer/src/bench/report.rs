@@ -160,13 +160,7 @@ pub struct ParseOutcomeDelta {
 
 impl ParseOutcomeDelta {
     pub fn between(before: base_db::ParseStats, after: base_db::ParseStats) -> Self {
-        let refused = parser::reparse::Refusal::ALL
-            .iter()
-            .filter_map(|refusal| {
-                let delta = after.refused[refusal.index()] - before.refused[refusal.index()];
-                (delta > 0).then(|| (format!("{refusal:?}"), delta))
-            })
-            .collect();
+        let refused = before.refused_deltas(&after);
         Self {
             full: after.full - before.full,
             spliced: after.spliced - before.spliced,

@@ -57,15 +57,18 @@ impl Rules {
     }
 }
 
-/// Сосед слева, от которого зависит исход строчной проверки: вид ближайшего
-/// значимого токена перед блоком (`None` — блок начинает файл). Записывается
-/// только когда первый значимый токен блока — знак `+`/`-` (унарный или
-/// бинарный решает сосед) либо `;` (после хвоста строкового литерала он
-/// длину строки не считает). Для любого другого первого токена исход от
-/// соседа не зависит, и блок его не знает.
+/// Контекст слева от блока, от которого зависит исход строчной проверки:
+/// - `prev`: ближайший значимый токен перед ведущими `+`/`-`/`;` (`None` — блок
+///   начинает файл; для `+`/`-` ключевое слово сразу после `.` нормализуется
+///   к `IDENT`);
+/// - `prev_is_dot`: перед ведущим ключевым словом блока стоит `.`, чтобы разрез
+///   между точкой и именем свойства сохранял бинарный знак.
+///
+/// Для любого другого первого токена исход от соседа не зависит, и блок его не знает.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LeadingContext {
     pub prev: Option<SyntaxKind>,
+    pub prev_is_dot: bool,
 }
 
 /// Строки плиты в файле и контекст, который войдёт в её значение.
@@ -412,18 +415,33 @@ impl<'a> LineFacts<'a> {
         let first_significant =
             std::iter::successors(self.first_token_of_line(first_line), |token| token.next_token())
                 .find(|t| !t.kind().is_trivia())?;
-        if !matches!(
-            first_significant.kind(),
-            SyntaxKind::PLUS | SyntaxKind::MINUS | SyntaxKind::SEMICOLON
-        ) {
-            return None;
+        match first_significant.kind() {
+            SyntaxKind::SEMICOLON => {
+                let prev = prev_non_trivia(&first_significant).map(|t| t.kind());
+                Some(LeadingContext { prev, prev_is_dot: false })
+            }
+            SyntaxKind::PLUS | SyntaxKind::MINUS => {
+                let prev = prev_non_trivia(&first_significant).map(|tok| {
+                    if tok.kind().is_keyword()
+                        && prev_non_trivia(&tok).is_some_and(|t| t.kind() == SyntaxKind::DOT)
+                    {
+                        SyntaxKind::IDENT
+                    } else {
+                        tok.kind()
+                    }
+                });
+                Some(LeadingContext { prev, prev_is_dot: false })
+            }
+            kind if kind.is_keyword() => prev_non_trivia(&first_significant)
+                .is_some_and(|t| t.kind() == SyntaxKind::DOT)
+                .then_some(LeadingContext { prev: None, prev_is_dot: true }),
+            _ => None,
         }
-        let prev =
-            std::iter::successors(first_significant.prev_token(), |token| token.prev_token())
-                .find(|t| !t.kind().is_trivia())
-                .map(|t| t.kind());
-        Some(LeadingContext { prev })
     }
+}
+
+fn prev_non_trivia(token: &SyntaxToken) -> Option<SyntaxToken> {
+    std::iter::successors(token.prev_token(), |t| t.prev_token()).find(|t| !t.kind().is_trivia())
 }
 
 fn is_method_node(node: &SyntaxNode) -> bool {
@@ -571,7 +589,10 @@ mod tests {
         let code = "Процедура А()\nКонецПроцедуры // x\n// между\nПроцедура Б() // y\n\t-1;\nКонецПроцедуры\n";
         let layout = layout(code);
         let leading = layout.span(MethodKey::first("Б")).unwrap().leading;
-        assert_eq!(leading, Some(LeadingContext { prev: Some(SyntaxKind::R_PAREN) }));
+        assert_eq!(
+            leading,
+            Some(LeadingContext { prev: Some(SyntaxKind::R_PAREN), prev_is_dot: false })
+        );
     }
 
     #[test]
