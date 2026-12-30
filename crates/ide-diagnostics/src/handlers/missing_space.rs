@@ -46,10 +46,17 @@ const UNARY_CONTEXT_TOKENS: &[SyntaxKind] = &[
     SyntaxKind::L_PAREN,
     SyntaxKind::L_BRACKET,
     SyntaxKind::COMMA,
-    SyntaxKind::KW_RETURN,
     SyntaxKind::NEQ,
     SyntaxKind::LE,
     SyntaxKind::GE,
+    SyntaxKind::KW_RETURN,
+    SyntaxKind::KW_AND,
+    SyntaxKind::KW_OR,
+    SyntaxKind::KW_NOT,
+    SyntaxKind::KW_IF,
+    SyntaxKind::KW_ELSIF,
+    SyntaxKind::KW_WHILE,
+    SyntaxKind::KW_TO,
 ];
 
 #[derive(Debug, Clone)]
@@ -539,5 +546,24 @@ mod tests {
         let diagnostics = check_ast_diagnostic_with_config(code, config, check);
 
         assert!(!diagnostics.is_empty(), "Should detect custom symbol spacing");
+    }
+
+    #[test]
+    fn a_sign_after_a_keyword_is_unary() {
+        let reported = |body: &str| {
+            let code = format!("Процедура Тест(А, Б)\n{body}\nКонецПроцедуры\n");
+            check_ast_diagnostic_with_config(&code, DiagnosticsConfig::default(), check).len()
+        };
+        for body in [
+            "В = А > 0 И -Б > 0;",
+            "В = А > 0 Или -Б > 0;",
+            "В = Не -А = Б;",
+            "Если -А > Б Тогда\nИначеЕсли +А > Б Тогда\nКонецЕсли;",
+            "Пока -А > Б Цикл\nКонецЦикла;",
+            "Для Н = -А По -Б Цикл\nКонецЦикла;",
+        ] {
+            assert_eq!(reported(body), 0, "{body}");
+        }
+        assert_eq!(reported("В = А > 0 И А -Б > 0;"), 1);
     }
 }
