@@ -250,6 +250,7 @@ mod tests {
             source_dir: PathBuf::from("."),
             workspace_dir: PathBuf::from("."),
             failed_files: Vec::new(),
+            suppressed: None,
             baseline: ide::diagnostics_baseline::DiagnosticsBaselineSummary::disabled(),
         };
         let xml = render(&results);
@@ -278,6 +279,7 @@ mod tests {
             source_dir: PathBuf::from("."),
             workspace_dir: PathBuf::from("."),
             failed_files: Vec::new(),
+            suppressed: None,
             baseline: ide::diagnostics_baseline::DiagnosticsBaselineSummary::disabled(),
         };
         let xml = render(&results);
@@ -312,6 +314,7 @@ mod tests {
             source_dir: PathBuf::from("."),
             workspace_dir: PathBuf::from("."),
             failed_files: Vec::new(),
+            suppressed: None,
             baseline: ide::diagnostics_baseline::DiagnosticsBaselineSummary::disabled(),
         };
         let xml = render(&results);
@@ -337,6 +340,7 @@ mod tests {
             source_dir: PathBuf::from("."),
             workspace_dir: PathBuf::from("."),
             failed_files: Vec::new(),
+            suppressed: None,
             baseline: ide::diagnostics_baseline::DiagnosticsBaselineSummary::disabled(),
         };
         let xml = render(&results);
@@ -368,6 +372,7 @@ mod tests {
             ],
             source_dir: PathBuf::from("."),
             workspace_dir: PathBuf::from("."),
+            suppressed: None,
             baseline: ide::diagnostics_baseline::DiagnosticsBaselineSummary::disabled(),
         };
         let xml = render(&results);
@@ -399,6 +404,7 @@ mod tests {
             source_dir: PathBuf::from("."),
             workspace_dir: PathBuf::from("."),
             failed_files: Vec::new(),
+            suppressed: None,
             baseline: ide::diagnostics_baseline::DiagnosticsBaselineSummary::disabled(),
         };
         let xml = render(&results);
@@ -424,6 +430,7 @@ mod tests {
             source_dir: PathBuf::from("."),
             workspace_dir: PathBuf::from("."),
             failed_files: Vec::new(),
+            suppressed: None,
             baseline: ide::diagnostics_baseline::DiagnosticsBaselineSummary::disabled(),
         };
         for state in [
