@@ -180,21 +180,45 @@ pub fn apply_policy(ir: &Ir, cfg: &FormattingConfig, _initial_indent: u32) -> Ve
     for i in 0..ir.gaps.len() {
         let prev_kind = if i == 0 { None } else { Some(ir.atoms[i - 1].kind) };
         let next_kind = if i == ir.atoms.len() { None } else { Some(ir.atoms[i].kind) };
-        let next_sign = if i < ir.atoms.len() {
-            super::whitespace::classify_sign(
-                ir.atoms[i].kind,
-                &ir.atom_nodes[i],
-                ir.gaps[i].range.end(),
-            )
-        } else {
-            None
-        };
         let gap_text = ir.gaps[i].text.as_str();
 
-        let decision = if gap_text.contains('\n') {
-            decide_newline_gap(ir, i, gap_text)
+        let (decision, next_sign) = if gap_text.contains('\n') {
+            let decision = decide_newline_gap(ir, i, gap_text);
+            let crossed_stmt_boundary = matches!(decision, GapDecision::NewlineWithIndent { .. });
+            let next_sign = (i < ir.atoms.len())
+                .then(|| {
+                    super::whitespace::classify_sign(
+                        ir.atoms[i].kind,
+                        &ir.atom_nodes[i],
+                        ir.gaps[i].range.end(),
+                        crossed_stmt_boundary,
+                        prev_kind,
+                    )
+                })
+                .flatten();
+            (decision, next_sign)
         } else {
-            decide_inline_gap(prev_kind, next_kind, prev_sign, next_sign, cfg)
+            let in_opaque_directive = i > 0
+                && i < ir.atoms.len()
+                && super::whitespace::is_opaque_directive(ir.atom_nodes[i - 1].kind())
+                && super::whitespace::is_opaque_directive(ir.atom_nodes[i].kind());
+            let next_sign = (i < ir.atoms.len())
+                .then(|| {
+                    super::whitespace::classify_sign(
+                        ir.atoms[i].kind,
+                        &ir.atom_nodes[i],
+                        ir.gaps[i].range.end(),
+                        false,
+                        prev_kind,
+                    )
+                })
+                .flatten();
+            let decision = if in_opaque_directive {
+                GapDecision::Preserve
+            } else {
+                decide_inline_gap(prev_kind, next_kind, prev_sign, next_sign, cfg)
+            };
+            (decision, next_sign)
         };
         decisions.push(decision);
         prev_sign = next_sign;
@@ -825,6 +849,12 @@ mod tests {
 
         let with_torn_if = "А = 1\n#Если Не Клиент Тогда\n+ 2\n#КонецЕсли\n+ 3;";
         assert_eq!(format_via_policy(with_torn_if), with_torn_if);
+
+        let compact_in_insert = "Функция Ф()\n\t#Вставка\n\tА=-1;\n\t#КонецВставки\nКонецФункции";
+        assert_eq!(format_via_policy(compact_in_insert), compact_in_insert);
+
+        let torn_error_tail = "Процедура П()\n\t#Удаление\n\tИтог =\n\t#КонецУдаления\n\t#Вставка\n\tИтог = Надбавка +\n\t#КонецВставки\n\tКоличество * Цена() + 1;\nКонецПроцедуры";
+        assert!(format_via_policy(torn_error_tail).contains("Количество * Цена() + 1;"));
 
         assert_eq!(format_via_policy("Ждать-А;"), "Ждать -А;");
         assert_eq!(format_via_policy("Ждать  -А;"), "Ждать -А;");

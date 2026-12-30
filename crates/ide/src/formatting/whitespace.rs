@@ -108,22 +108,32 @@ pub(super) fn is_configurable_space_after(kind: SyntaxKind) -> bool {
     )
 }
 
+/// Opaque extension/preprocessor containers whose interior tokens are not parsed into
+/// expression nodes (`#Вставка`, `#Удаление`, and unread `#Если` branches).
+pub(super) fn is_opaque_directive(kind: SyntaxKind) -> bool {
+    matches!(
+        kind,
+        SyntaxKind::PRE_INSERT_DIR | SyntaxKind::PRE_DELETE_DIR | SyntaxKind::PRE_TORN_IF_PART
+    )
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SignRole {
     Binary,
     Unary,
     /// shortcut: opaque extension/preprocessor blocks (`#Вставка`/`#Удаление`/`PRE_TORN_IF_PART`),
-    /// syntax-error recovery (`ERROR`), and torn expression tails parsed as `CALL_STMT` starting
-    /// at `+`/`-` lack a complete expression tree; preserve existing spacing around the sign
-    /// instead of guessing from flat tokens.
+    /// torn expression tails starting a `CALL_STMT`, and inline `ERROR` recovery nodes lack a
+    /// complete expression tree; preserve existing spacing around the sign instead of guessing.
     Ambiguous,
 }
 
-/// Classifies `+`/`-` purely from the CST parent built by the parser.
+/// Classifies `+`/`-` purely from the CST parent built by the parser in O(1) per sign.
 pub(super) fn classify_sign(
     kind: SyntaxKind,
     parent: &SyntaxNode,
     sign_start: TextSize,
+    crossed_stmt_boundary: bool,
+    prev_kind: Option<SyntaxKind>,
 ) -> Option<SignRole> {
     if !matches!(kind, SyntaxKind::PLUS | SyntaxKind::MINUS) {
         return None;
@@ -134,15 +144,46 @@ pub(super) fn classify_sign(
         // Signed literals in annotations (`&Аннотация(-1)`) sit directly under `ANNOTATION_PARAM`.
         SyntaxKind::ANNOTATION_PARAM => SignRole::Unary,
         // Unary `+`/`-` in parsed expressions sit directly under `EXPR` (the parser builds
-        // `UNARY_EXPR` only for `Не`/`Not`). A valid `CALL_STMT` never starts with `+`/`-`, so
-        // a sign at the start of an enclosing `CALL_STMT` is a torn expression continuation tail
-        // whose binary/unary role is ambiguous.
+        // `UNARY_EXPR` only for `Не`/`Not`). Stop climbing as soon as an ancestor starts before
+        // `sign_start` so chained binary expressions stay O(1) per sign.
         SyntaxKind::EXPR => {
-            let at_torn_call_stmt_start = parent.ancestors().skip(1).any(|anc| {
-                anc.kind() == SyntaxKind::CALL_STMT && anc.text_range().start() == sign_start
-            });
-            if at_torn_call_stmt_start {
+            let mut at_call_start = false;
+            let mut at_error_start = false;
+            for anc in
+                parent.ancestors().skip(1).take_while(|anc| anc.text_range().start() == sign_start)
+            {
+                match anc.kind() {
+                    SyntaxKind::CALL_STMT => {
+                        at_call_start = true;
+                        break;
+                    }
+                    SyntaxKind::ERROR => {
+                        at_error_start = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if at_call_start {
                 SignRole::Ambiguous
+            } else if at_error_start {
+                let starts_after_stmt_boundary = crossed_stmt_boundary
+                    && matches!(
+                        prev_kind,
+                        None | Some(
+                            SyntaxKind::SEMICOLON
+                                | SyntaxKind::KW_THEN
+                                | SyntaxKind::KW_ELSE
+                                | SyntaxKind::KW_DO
+                                | SyntaxKind::KW_EXCEPT
+                                | SyntaxKind::KW_TRY
+                        )
+                    );
+                if starts_after_stmt_boundary {
+                    SignRole::Unary
+                } else {
+                    SignRole::Ambiguous
+                }
             } else {
                 SignRole::Unary
             }
