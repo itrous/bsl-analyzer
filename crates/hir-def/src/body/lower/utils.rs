@@ -1,4 +1,3 @@
-use cfg_types::{ExprId, IdConversion};
 use syntax::{SyntaxKind, SyntaxNode};
 
 use crate::hir::{Expr, ExprIdx, Literal};
@@ -107,12 +106,37 @@ fn split_first_significant_word(s: &str) -> (&str, &str) {
     remaining.split_at(word_end)
 }
 
-pub(crate) fn is_adjacent_string_literal(node: &SyntaxNode) -> bool {
-    node.children_with_tokens()
-        .filter_map(|it| it.into_token())
-        .filter(|tok| matches!(tok.kind(), SyntaxKind::STRING | SyntaxKind::STRING_START))
-        .nth(1)
-        .is_some()
+/// Whether a non-torn string `LITERAL` needs `extract_concatenated_text` (and its
+/// `LiteralTextMap`) rather than the single-segment LF/CRLF `extract_sdbl_with_corrections`
+/// path: adjacent string segments, multiline recovery closing with `STRING`, or standalone CR.
+pub(crate) fn uses_concatenated_sdbl_map(node: &SyntaxNode) -> bool {
+    let mut string_tokens = 0usize;
+    let mut tokens = node.children_with_tokens().filter_map(|it| it.into_token()).peekable();
+    while let Some(tok) = tokens.next() {
+        match tok.kind() {
+            SyntaxKind::STRING | SyntaxKind::STRING_START => {
+                string_tokens += 1;
+                if string_tokens > 1 {
+                    return true;
+                }
+            }
+            SyntaxKind::WHITESPACE => {
+                let next_is_nl =
+                    tokens.peek().is_some_and(|next| next.kind() == SyntaxKind::NEWLINE);
+                let bytes = tok.text().as_bytes();
+                let limit = if next_is_nl && bytes.last() == Some(&b'\r') {
+                    bytes.len() - 1
+                } else {
+                    bytes.len()
+                };
+                if bytes[..limit].contains(&b'\r') {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Canonical decimal string for numeric literals that `f64` may round or
@@ -181,15 +205,8 @@ fn date_literals_equal(a: &str, b: &str) -> bool {
 /// разными аргументами возвращают разное: `Элементы.Найти("А")` — не
 /// `Элементы.Найти("Б")`.
 pub(crate) fn exprs_are_equal(ctx: &LoweringCtx, lhs: ExprIdx, rhs: ExprIdx) -> bool {
-    if let Some(ref groups) = ctx.torn_groups {
-        let overlaps = |id: ExprIdx| {
-            ctx.source_map
-                .expr_range(ExprId::from_idx(id))
-                .is_some_and(|r| groups.overlaps(r.in_root()))
-        };
-        if overlaps(lhs) || overlaps(rhs) {
-            return false;
-        }
+    if ctx.is_torn_expr(lhs) || ctx.is_torn_expr(rhs) {
+        return false;
     }
     if !ctx.await_counts.is_empty() && ctx.await_counts.get(&lhs) != ctx.await_counts.get(&rhs) {
         return false;

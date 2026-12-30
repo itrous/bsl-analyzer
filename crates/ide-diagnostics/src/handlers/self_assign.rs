@@ -693,6 +693,11 @@ mod tests {
         1
 #КонецЕсли
         , 2)];
+    Цены[0] =
+#Если Не Клиент Тогда
+        1 +
+#КонецЕсли
+        Цены[0];
 КонецПроцедуры
 "#;
         assert!(check_diagnostics_for(torn_code, DiagnosticCode::SelfAssign).is_empty());

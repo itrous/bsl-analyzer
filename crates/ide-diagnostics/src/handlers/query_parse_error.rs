@@ -620,13 +620,13 @@ mod tests {
 
     #[test]
     fn adjacent_string_segments_form_one_query_literal() {
-        let code = r#"
-Процедура Тест()
-    Текст = "ВЫБРАТЬ 1 +" " 2 КАК Итог";
-    Текст2 = "ВЫБРАТЬ ""А"" +
-"Б""" " КАК Итог";
-КонецПроцедуры
-"#;
+        let code = concat!(
+            "\nПроцедура Тест()\n",
+            "    Текст = \"ВЫБРАТЬ 1 +\" \" 2 КАК Итог\";\n",
+            "    Текст2 = \"ВЫБРАТЬ \"\"А\"\" +\n\"Б\"\"\" \" КАК Итог\";\n",
+            "    Текст3 = \"SELECT\r|1 AS X\";\n",
+            "КонецПроцедуры\n",
+        );
         check_diagnostics_snapshot_for(code, DiagnosticCode::QueryParseError, expect![[r#""#]]);
     }
 }

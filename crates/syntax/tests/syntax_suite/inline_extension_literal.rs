@@ -186,3 +186,22 @@ fn malformed_query_errors_map_to_active_source_not_directives() {
         assert!(!mapped_text.contains("Старое"), "error mapped into deleted text: {mapped_text:?}");
     }
 }
+
+#[test]
+fn concatenated_literal_newline_map_includes_indent_and_pipe() {
+    use syntax::sdbl_query::{extract_concatenated_text, ConcatPiece};
+
+    let root = parser::parse("Q = \"SELECT\n  |1 AS X\" + \" FROM T\";").syntax_node();
+    let pieces: Vec<_> = root
+        .descendants()
+        .filter(|n| n.kind() == SyntaxKind::LITERAL)
+        .map(ConcatPiece::Literal)
+        .collect();
+    let (text, map) = extract_concatenated_text(&pieces).expect("concatenated text");
+    assert_eq!(text, "SELECT\n1 AS X FROM T");
+    assert_eq!(
+        map.map_range_to_literal(TextRange::new(6.into(), 7.into())),
+        TextRange::new(7.into(), 11.into())
+    );
+    assert_eq!(map.map_offset_to_text(10.into()), Some(6.into()));
+}

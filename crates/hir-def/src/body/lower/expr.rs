@@ -15,7 +15,7 @@ use crate::Name;
 use super::diagnostics::{is_deprecated_method, is_followed_by_loop_exit};
 use super::query_fragment::{self, ConcatRole};
 use super::utils::{
-    canonical_exact_decimal, exprs_are_equal, is_adjacent_string_literal, looks_like_sdbl,
+    canonical_exact_decimal, exprs_are_equal, looks_like_sdbl, uses_concatenated_sdbl_map,
 };
 use super::LoweringCtx;
 
@@ -206,7 +206,7 @@ fn lower_literal(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
                     let dynamic = matches!(role, ConcatRole::Dynamic);
                     match torn {
                         Some((text, map)) => (text, Vec::new(), Some(map), dynamic),
-                        None if is_adjacent_string_literal(node) => {
+                        None if uses_concatenated_sdbl_map(node) => {
                             match syntax::sdbl_query::extract_concatenated_text(&[
                                 syntax::sdbl_query::ConcatPiece::Literal(node.clone()),
                             ]) {
@@ -733,12 +733,14 @@ fn lower_call_expr(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
                 };
 
                 if let Some(receiver_id) = receiver {
-                    if let Some(collection_text) = ctx.matches_foreach_collection(receiver_id) {
-                        if !is_followed_by_loop_exit(node) {
-                            ctx.emit(BodyDiagnostic::DeletingCollectionItem {
-                                collection_text: collection_text.to_string(),
-                                range: node.text_range(),
-                            });
+                    if !ctx.is_torn_range(node.text_range()) {
+                        if let Some(collection_text) = ctx.matches_foreach_collection(receiver_id) {
+                            if !is_followed_by_loop_exit(node) {
+                                ctx.emit(BodyDiagnostic::DeletingCollectionItem {
+                                    collection_text: collection_text.to_string(),
+                                    range: node.text_range(),
+                                });
+                            }
                         }
                     }
                 }
@@ -763,10 +765,14 @@ fn lower_call_expr(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
                 };
 
                 if let Some(receiver_id) = receiver {
-                    for &arg_id in args.iter() {
-                        if exprs_are_equal(ctx, receiver_id, arg_id) {
-                            ctx.emit(BodyDiagnostic::SelfInsertion { range: node.text_range() });
-                            break;
+                    if !ctx.is_torn_range(node.text_range()) {
+                        for &arg_id in args.iter() {
+                            if exprs_are_equal(ctx, receiver_id, arg_id) {
+                                ctx.emit(BodyDiagnostic::SelfInsertion {
+                                    range: node.text_range(),
+                                });
+                                break;
+                            }
                         }
                     }
                 }

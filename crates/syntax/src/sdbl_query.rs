@@ -249,11 +249,28 @@ pub fn extract_sdbl_with_corrections(node: &SyntaxNode) -> Option<(String, Vec<(
                 }
             }
 
-            for token in tokens {
+            let mut tokens = tokens.peekable();
+            while let Some(token) = tokens.next() {
                 match token.kind() {
                     SyntaxKind::NEWLINE => {
                         result.push('\n');
                         pos += 1;
+                    }
+                    SyntaxKind::WHITESPACE => {
+                        let next_is_newline =
+                            tokens.peek().is_some_and(|next| next.kind() == SyntaxKind::NEWLINE);
+                        let bytes = token.text().as_bytes();
+                        let limit = if next_is_newline && bytes.last() == Some(&b'\r') {
+                            bytes.len() - 1
+                        } else {
+                            bytes.len()
+                        };
+                        for &b in &bytes[..limit] {
+                            if b == b'\r' {
+                                result.push('\n');
+                                pos += 1;
+                            }
+                        }
                     }
                     SyntaxKind::STRING_PART | SyntaxKind::STRING_TAIL => {
                         let text = token.text();
@@ -458,11 +475,17 @@ fn push_literal_text(sink: &mut impl LiteralSink, literal: &SyntaxNode, base: Te
     let mut has_segment = false;
     let mut open_multiline = false;
     let mut skip_directive_newline = false;
+    let mut pending_break: Option<(u32, u32)> = None;
+    let mut cr_before_nl: Option<u32> = None;
 
     let mut children = literal.children_with_tokens().peekable();
     while let Some(child) = children.next() {
         let token = match child {
             NodeOrToken::Node(_) => {
+                if let Some((b_start, b_len)) = pending_break.take() {
+                    sink.push_unit('\n', b_start, b_len);
+                }
+                cr_before_nl = None;
                 skip_directive_newline = true;
                 continue;
             }
@@ -485,6 +508,10 @@ fn push_literal_text(sink: &mut impl LiteralSink, literal: &SyntaxNode, base: Te
                 // `string_continuation_tail` accepts `STRING` as closing a multiline literal
                 // without `|`; keep the opening quote so `"а\n"б"` stays distinct from `"а"`
                 // and `"а\n|б"`.
+                if let Some((b_start, _)) = pending_break.take() {
+                    sink.push_unit('\n', b_start, start - b_start);
+                }
+                cr_before_nl = None;
                 let text = token.text();
                 let content = text.strip_suffix('"').unwrap_or(text);
                 sink.push_content(content, start);
@@ -508,6 +535,10 @@ fn push_literal_text(sink: &mut impl LiteralSink, literal: &SyntaxNode, base: Te
                 let text = token.text();
                 let content = text.strip_prefix('|').unwrap_or(text);
                 let prefix_len = (text.len() - content.len()) as u32;
+                if let Some((b_start, _)) = pending_break.take() {
+                    sink.push_unit('\n', b_start, start + prefix_len - b_start);
+                }
+                cr_before_nl = None;
                 let content = if token.kind() == SyntaxKind::STRING_TAIL {
                     content.strip_suffix('"').unwrap_or(content)
                 } else {
@@ -521,19 +552,24 @@ fn push_literal_text(sink: &mut impl LiteralSink, literal: &SyntaxNode, base: Te
                 skip_directive_newline = false;
             }
             SyntaxKind::NEWLINE if open_multiline => {
+                let b_start = cr_before_nl.take().unwrap_or(start);
+                let b_len = start + u32::from(token.text_range().len()) - b_start;
                 if skip_directive_newline {
                     skip_directive_newline = false;
-                } else {
-                    sink.push_unit('\n', start, u32::from(token.text_range().len()));
+                } else if let Some((prev_start, prev_len)) = pending_break.replace((b_start, b_len))
+                {
+                    sink.push_unit('\n', prev_start, prev_len);
                 }
             }
             SyntaxKind::WHITESPACE if open_multiline => {
+                cr_before_nl = None;
                 let next_is_newline = matches!(
                     children.peek(),
                     Some(NodeOrToken::Token(next)) if next.kind() == SyntaxKind::NEWLINE
                 );
                 let bytes = token.text().as_bytes();
                 let limit = if next_is_newline && bytes.last() == Some(&b'\r') {
+                    cr_before_nl = Some(start + (bytes.len() - 1) as u32);
                     bytes.len() - 1
                 } else {
                     bytes.len()
@@ -542,18 +578,30 @@ fn push_literal_text(sink: &mut impl LiteralSink, literal: &SyntaxNode, base: Te
                     if b == b'\r' {
                         if skip_directive_newline {
                             skip_directive_newline = false;
-                        } else {
-                            sink.push_unit('\n', start + i as u32, 1);
+                        } else if let Some((prev_start, prev_len)) =
+                            pending_break.replace((start + i as u32, 1))
+                        {
+                            sink.push_unit('\n', prev_start, prev_len);
                         }
                     }
                 }
             }
             SyntaxKind::PRE_INSERT | SyntaxKind::PRE_END_INSERT => {
+                if let Some((b_start, b_len)) = pending_break.take() {
+                    sink.push_unit('\n', b_start, b_len);
+                }
+                cr_before_nl = None;
                 skip_directive_newline = true;
             }
-            kind if kind.is_trivia() => {}
+            kind if kind.is_trivia() => {
+                cr_before_nl = None;
+            }
             _ => break,
         }
+    }
+
+    if let Some((b_start, b_len)) = pending_break.take() {
+        sink.push_unit('\n', b_start, b_len);
     }
 
     has_segment

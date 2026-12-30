@@ -252,6 +252,20 @@ impl LoweringCtx {
         self.foreach_collections.pop();
     }
 
+    pub(crate) fn is_torn_range(&self, range: TextRange) -> bool {
+        self.torn_groups.as_ref().is_some_and(|groups| groups.overlaps(range))
+    }
+
+    pub(crate) fn is_torn_expr(&self, id: ExprIdx) -> bool {
+        let Some(ref groups) = self.torn_groups else {
+            return false;
+        };
+        self.source_map
+            .expr_range(cfg_types::ExprId::from_idx(id))
+            .is_some_and(|r| groups.overlaps(r.in_root()))
+            || self.header_ranges.get(&id).is_some_and(|r| groups.overlaps(*r))
+    }
+
     pub(crate) fn matches_foreach_collection(&self, expr: ExprIdx) -> Option<&str> {
         use crate::body::lower::utils::exprs_are_equal;
 
