@@ -263,11 +263,25 @@ impl Serialize for ResultElem<'_> {
             }],
         )?;
         if let Some(suppressed) = self.suppressed {
-            let in_source = [serde_json::json!({ "kind": "inSource" })];
-            let suppressions = if suppressed { &in_source[..] } else { &[] };
+            const IN_SOURCE: [Suppression; 1] = [Suppression { kind: "inSource" }];
+            let suppressions: &[Suppression] = if suppressed { &IN_SOURCE } else { &[] };
             result.serialize_field("suppressions", suppressions)?;
         }
         result.end()
+    }
+}
+
+struct Suppression {
+    kind: &'static str,
+}
+
+impl Serialize for Suppression {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+
+        let mut suppression = serializer.serialize_struct("suppression", 1)?;
+        suppression.serialize_field("kind", self.kind)?;
+        suppression.end()
     }
 }
 

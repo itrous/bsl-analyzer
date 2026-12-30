@@ -365,6 +365,25 @@ fn a_file_with_only_suppressed_findings_is_blamed_on_demand() {
     let args = ["--only-diagnostic", "SelfAssign", "--ignored-author", VENDOR_NAME];
     let (ok, _, stderr) = run_analyze(root, &args);
     assert!(ok, "stderr: {stderr}");
+    // With `-q` and a non-SARIF reporter, `--sarif-suppressed` has no consumer either,
+    // so hidden findings stay dropped and `VendorHidden.bsl` must not be blamed.
+    let output_dir = root.join("reports-json");
+    fs::create_dir_all(&output_dir).expect("output dir");
+    let json_output = Command::new(common::qualified_app())
+        .args(["analyze", "-s"])
+        .arg(root)
+        .args(["-r", "json", "-o"])
+        .arg(&output_dir)
+        .arg("-q")
+        .args(args)
+        .arg("--sarif-suppressed")
+        .output()
+        .expect("run bsl-analyzer");
+    assert!(
+        json_output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&json_output.stderr)
+    );
     let (ok, _, stderr) = run_analyze(root, &[&args[..], &["--sarif-suppressed"]].concat());
     assert!(!ok && stderr.contains("author filter"), "stderr: {stderr}");
 }
