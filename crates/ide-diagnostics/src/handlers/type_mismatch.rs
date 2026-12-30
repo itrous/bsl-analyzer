@@ -1152,5 +1152,100 @@ mod tests {
             branch_diags.is_empty(),
             "awaited promise in narrowed branch must not fall back to excluded-branch type: {branch_diags:?}"
         );
+
+        let negative_promise_guard = r#"&НаКлиенте
+Асинх Процедура Тест(ИзФайла)
+    П = ПолучитьДвоичныеДанныеИзСтроки("кэш");
+    Если ИзФайла Тогда
+        П = СоздатьДвоичныеДанныеИзФайлаАсинх("a.txt");
+    КонецЕсли;
+    Если ТипЗнч(П) <> Тип("Обещание") Тогда
+        Текст = ПолучитьСтрокуИзДвоичныхДанных(П);
+    КонецЕсли;
+КонецПроцедуры
+"#;
+        let neg_diags = crate::test_utils::check_diagnostics_for_with_config(
+            negative_promise_guard,
+            crate::DiagnosticsConfig::all_enabled(),
+            DiagnosticCode::TypeMismatch,
+        );
+        assert!(
+            neg_diags.is_empty(),
+            "excluding Тип(\"Обещание\") must narrow union back to ДвоичныеДанные: {neg_diags:?}"
+        );
+
+        let awaited_receiver = r#"&НаКлиенте
+Асинх Процедура Тест()
+    П = СоздатьДвоичныеДанныеИзФайлаАсинх("k");
+    Если ТипЗнч(П) = Тип("Обещание") Тогда
+        Значение = (Ждать П).Размер();
+    КонецЕсли;
+КонецПроцедуры
+"#;
+        let recv_diags = crate::test_utils::check_diagnostics_for_with_config(
+            awaited_receiver,
+            crate::DiagnosticsConfig::all_enabled(),
+            DiagnosticCode::TypeMismatch,
+        );
+        assert!(
+            recv_diags.is_empty(),
+            "awaited promise receiver under ТипЗнч(П) = Тип(\"Обещание\") must stay unwrapped: {recv_diags:?}"
+        );
+
+        let awaited_guard = r#"&НаКлиенте
+Асинх Процедура Тест()
+    П = СоздатьДвоичныеДанныеИзФайлаАсинх("k");
+    Если ТипЗнч(Ждать П) = Тип("ДвоичныеДанные") Тогда
+        Текст = ПолучитьСтрокуИзДвоичныхДанных(П);
+    КонецЕсли;
+КонецПроцедуры
+"#;
+        let awaited_guard_diags = crate::test_utils::check_diagnostics_for_with_config(
+            awaited_guard,
+            crate::DiagnosticsConfig::all_enabled(),
+            DiagnosticCode::TypeMismatch,
+        );
+        assert_eq!(
+            awaited_guard_diags.len(),
+            1,
+            "ТипЗнч(Ждать П) = Тип(\"ДвоичныеДанные\") must not narrow П to ДвоичныеДанные: {awaited_guard_diags:?}"
+        );
+
+        let awaited_first_then_raw = r#"&НаКлиенте
+Асинх Процедура Тест()
+    П = СоздатьДвоичныеДанныеИзФайлаАсинх("a.txt");
+    Данные = Ждать П;
+    Текст = ПолучитьСтрокуИзДвоичныхДанных(П);
+КонецПроцедуры
+"#;
+        let first_await_diags = crate::test_utils::check_diagnostics_for_with_config(
+            awaited_first_then_raw,
+            crate::DiagnosticsConfig::all_enabled(),
+            DiagnosticCode::TypeMismatch,
+        );
+        assert_eq!(
+            first_await_diags.len(),
+            1,
+            "reading Ждать П first must not erase Обещание for a later unawaited use of П: {first_await_diags:?}"
+        );
+
+        let union_promise_return = r#"&НаКлиенте
+Асинх Процедура Тест()
+    #Если МобильныйКлиент Тогда
+    Неожиданное = ПолучитьСтрокуИзДвоичныхДанных(БезопасноеХранилище.ПолучитьДанныеАсинх("k"));
+    Ожидаемое = ПолучитьСтрокуИзДвоичныхДанных(Ждать БезопасноеХранилище.ПолучитьДанныеАсинх("k"));
+    #КонецЕсли
+КонецПроцедуры
+"#;
+        let union_diags = crate::test_utils::check_diagnostics_for_with_config(
+            union_promise_return,
+            crate::DiagnosticsConfig::all_enabled(),
+            DiagnosticCode::TypeMismatch,
+        );
+        assert_eq!(
+            union_diags.len(),
+            1,
+            "unawaited union `Обещание, Неопределено` must report TypeMismatch while awaited call stays silent: {union_diags:?}"
+        );
     }
 }

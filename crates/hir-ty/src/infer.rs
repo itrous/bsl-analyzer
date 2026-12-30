@@ -5608,7 +5608,11 @@ impl<'db> InferenceContext<'db> {
     fn type_checked_receiver(&mut self, receiver_expr: ExprId) -> Option<TypeId> {
         use crate::narrow::{checked_type_by_name, guard_var};
 
-        if !self.db.type_narrowing_enabled() || self.in_dead_branch || self.in_dead_mode {
+        if !self.db.type_narrowing_enabled()
+            || self.in_dead_branch
+            || self.in_dead_mode
+            || self.body.is_await_expression(receiver_expr.to_idx())
+        {
             return None;
         }
         let Expr::Path(name) = self.body.expr(receiver_expr) else {

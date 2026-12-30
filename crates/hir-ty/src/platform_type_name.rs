@@ -204,6 +204,8 @@ const NON_CORPUS_SINGLETONS: &[(&str, &str)] = &[
     ("КонстантаМенеджерЗначения", "ConstantValueManager"),
     // Form attribute collection.
     ("РеквизитФормыКоллекция", "FormAttributeCollection"),
+    // Asynchronous call result (absent from the help corpus `types` table).
+    ("Обещание", "Promise"),
 ];
 
 const MODULE_BACKED_SINGLETONS: &[(&str, &str)] = &[

@@ -344,6 +344,29 @@ class DatesOfRenamedElements(unittest.TestCase):
             optional = [[p["is_optional"] for p in c["parameters"]] for c in facts["constructors"]]
             self.assertEqual(optional, [[True]])
 
+        typed = lambda t, n: (
+            f'<ctors code="{n}" minParams="{n}">'
+            f'<params name="Value" nameRu="Значение" type="/resources/v8.3.27/types/{t}.type#/"/>'
+            f"</ctors>"
+        )
+        for ctors in (
+            typed("String", 0) + typed("Number", 1),
+            typed("Number", 1) + typed("String", 0),
+        ):
+            facts = self.facts(
+                (
+                    "8.3.27",
+                    [
+                        platform_type("String", "Строка"),
+                        platform_type("Number", "Число"),
+                        platform_type("Manager", "Менеджер", constructors=ctors),
+                    ],
+                )
+            )
+            param = facts["constructors"][0]["parameters"][0]
+            self.assertTrue(param["is_optional"])
+            self.assertEqual({t.strip() for t in param["param_type"].split(",")}, {"Строка", "Число"})
+
     def test_the_gate_notices_a_parameter_that_became_mandatory(self):
         def manager(mandatory):
             ctors = constructor("Режим", mandatory=mandatory)
@@ -467,28 +490,88 @@ class DatesOfRenamedElements(unittest.TestCase):
         self.assertEqual(sorted(m["english_name"] for m in now["methods"]), ["Fetch", "Get"])
         self.assertIsNone(self.refusal(now, prev))
 
-        for versions in (("8.5.2", "8.5.4"), ("8.5.4", "8.5.2")):
-            ctor_now = self.facts(("8.5.1", [platform_type("Manager", "Менеджер")]))
-            ctor_prev = json.loads(json.dumps(ctor_now))
-            ctor_prev["constructors"] = [
-                {
-                    "id": i,
-                    "type_name": "Manager",
-                    "variant_name": str(i),
-                    "min_version": versions[i],
-                    "parameters": [{"name": "Режим", "is_optional": bool(i)}],
-                }
-                for i in range(2)
-            ]
-            extractor.carry_newer_records(ctor_now, ctor_prev, "8.5.1")
-            self.assertEqual(
-                [
-                    (extractor.mandatory_count(c["parameters"]), c["min_version"])
-                    for c in ctor_now["constructors"]
-                ],
-                [(0, "8.5.2")],
-            )
-            self.assertIsNone(self.refusal(ctor_now, ctor_prev))
+        # A carried sibling sharing the Russian name of an existing archive method is not a rename.
+        now_with_get = self.facts(
+            ("8.5.1", [platform_type("Key", "Ключ", member("methods", "Get", "Получить"))])
+        )
+        prev_with_sibling = json.loads(json.dumps(now_with_get))
+        prev_with_sibling["methods"].append(
+            {**prev_with_sibling["methods"][0], "id": 1, "english_name": "Fetch", "min_version": "8.5.4"}
+        )
+        self.assertEqual(extractor.carry_newer_records(now_with_get, prev_with_sibling, "8.5.1"), 1)
+        self.assertEqual(sorted(m["english_name"] for m in now_with_get["methods"]), ["Fetch", "Get"])
+        self.assertIsNone(self.refusal(now_with_get, prev_with_sibling))
+
+        # Template methods without a `documentation.syntax` entry must not crash carry-over.
+        no_doc_now = self.facts(("8.5.1", [platform_type("Key", "Ключ")]))
+        no_doc_prev = json.loads(json.dumps(no_doc_now))
+        no_doc_prev["methods"] = [
+            {
+                "id": 0,
+                "type_name": "Key",
+                "name": "&lt;Имя",
+                "english_name": "&lt;Key name&gt;.Clear",
+                "min_version": "8.5.4",
+            }
+        ]
+        self.assertEqual(extractor.carry_newer_records(no_doc_now, no_doc_prev, "8.5.1"), 1)
+        self.assertEqual(no_doc_now["methods"][0]["english_name"], "Clear")
+
+        # Same-release duplicates keep the lenient overload and merge parameter types.
+        same_rel_now = self.facts(("8.5.1", [platform_type("Manager", "Менеджер")]))
+        same_rel_prev = json.loads(json.dumps(same_rel_now))
+        same_rel_prev["constructors"] = [
+            {
+                "id": 0,
+                "type_name": "Manager",
+                "variant_name": "strict",
+                "min_version": "8.5.4",
+                "parameters": [{"name": "Режим", "param_type": "Число", "is_optional": False}],
+            },
+            {
+                "id": 1,
+                "type_name": "Manager",
+                "variant_name": "lenient",
+                "min_version": "8.5.4",
+                "parameters": [{"name": "Режим", "param_type": "Строка", "is_optional": True}],
+            },
+        ]
+        extractor.carry_newer_records(same_rel_now, same_rel_prev, "8.5.1")
+        self.assertEqual(len(same_rel_now["constructors"]), 1)
+        self.assertEqual(extractor.mandatory_count(same_rel_now["constructors"][0]["parameters"]), 0)
+        self.assertEqual(
+            {t.strip() for t in same_rel_now["constructors"][0]["parameters"][0]["param_type"].split(",")},
+            {"Строка", "Число"},
+        )
+
+        # Distinct-release overloads keep their true min_version instead of backdating the lenient one.
+        ctor_now = self.facts(("8.5.1", [platform_type("Manager", "Менеджер")]))
+        ctor_prev = json.loads(json.dumps(ctor_now))
+        ctor_prev["constructors"] = [
+            {
+                "id": 0,
+                "type_name": "Manager",
+                "variant_name": "strict",
+                "min_version": "8.5.2",
+                "parameters": [{"name": "Режим", "is_optional": False}],
+            },
+            {
+                "id": 1,
+                "type_name": "Manager",
+                "variant_name": "lenient",
+                "min_version": "8.5.4",
+                "parameters": [{"name": "Режим", "is_optional": True}],
+            },
+        ]
+        extractor.carry_newer_records(ctor_now, ctor_prev, "8.5.1")
+        self.assertEqual(
+            [
+                (extractor.mandatory_count(c["parameters"]), c["min_version"])
+                for c in ctor_now["constructors"]
+            ],
+            [(1, "8.5.2"), (0, "8.5.4")],
+        )
+        self.assertIsNone(self.refusal(ctor_now, ctor_prev))
 
     def test_the_gate_keeps_shared_russian_type_owners_apart(self):
         find = member("methods", "Find", "Найти")

@@ -201,6 +201,9 @@ fn call_parts(expr: ExprIdx, body: &Body) -> Option<(Name, &[ExprIdx])> {
 }
 
 fn path_name(expr: ExprIdx, body: &Body) -> Option<Name> {
+    if body.is_await_expression(expr) {
+        return None;
+    }
     match body.expr_idx(expr) {
         Expr::Path(name) => Some(name.clone()),
         _ => None,
@@ -894,7 +897,7 @@ impl<'db> NarrowingTransfer<'db> {
                 .any(|&arm| crate::platform_type_name::unwrap_awaited_promise(self.db, arm) != arm)
         };
         match val {
-            NarrowValue::Narrowed(arms) | NarrowValue::Base(arms) if has_promise(&arms) => {
+            NarrowValue::Narrowed(arms) if has_promise(&arms) => {
                 NarrowValue::Narrowed(unknown_arms())
             }
             NarrowValue::Opaque(arms) if has_promise(&arms) => NarrowValue::Opaque(unknown_arms()),
@@ -2767,7 +2770,7 @@ fn build_base_types_for_body(
         })
         .collect();
     for (expr_id, expr) in body.exprs_iter() {
-        if assign_targets.contains(&expr_id) {
+        if assign_targets.contains(&expr_id) || body.is_await_expression(expr_id.to_idx()) {
             continue;
         }
         if let Expr::Path(name) = expr {

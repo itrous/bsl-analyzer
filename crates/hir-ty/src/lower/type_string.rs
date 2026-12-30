@@ -15,7 +15,9 @@ pub fn segment_is_valid_type(s: &str) -> bool {
     if s.is_empty() {
         return false;
     }
-    TypeRef::from_bare_name(s).is_some() || PlatformData::instance().get_type(s).is_some()
+    TypeRef::from_bare_name(s).is_some()
+        || PlatformData::instance().get_type(s).is_some()
+        || crate::platform_type_name::is_exact_non_corpus_type_name(s)
 }
 
 pub fn is_arbitrary_type_name(name: &str) -> bool {
@@ -242,7 +244,7 @@ pub fn lower_constructed_type_name_typeid(db: &dyn TypeKernelDb, raw: &str) -> T
 /// прошёл бы как настоящий тип — ровно тот фантом, ради отсечения которого гейт
 /// и стоит.
 fn names_a_real_type(name: &str) -> bool {
-    segment_is_valid_type(name) || crate::platform_type_name::is_exact_non_corpus_type_name(name)
+    segment_is_valid_type(name)
 }
 
 /// Форма идентификатора BSL — `[_\p{L}][_\p{L}0-9]*`. Цифры именно ASCII:

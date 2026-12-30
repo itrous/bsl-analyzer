@@ -170,6 +170,25 @@ def mandatory_count(params: list[dict[str, Any]]) -> int:
     return max((i + 1 for i, p in enumerate(params) if not p.get("is_optional")), default=0)
 
 
+def merge_ctor_param_types(
+    kept: list[dict[str, Any]], dropped: list[dict[str, Any]]
+) -> None:
+    """Retain parameter types accepted by a dropped constructor overload of the same signature."""
+    for kp, dp in zip(kept, dropped):
+        kt = kp.get("param_type")
+        dt = dp.get("param_type")
+        if kt is None or dt is None:
+            kp["param_type"] = None
+            continue
+        parts = [p.strip() for p in kt.split(",") if p.strip()]
+        seen = {p.lower() for p in parts}
+        for part in (p.strip() for p in dt.split(",") if p.strip()):
+            if part.lower() not in seen:
+                parts.append(part)
+                seen.add(part.lower())
+        kp["param_type"] = ", ".join(parts)
+
+
 def parse_param_list(
     container: ET.Element,
     stem_to_ru: dict[str, str],
@@ -488,11 +507,14 @@ def load_jar_version(
                     p["is_optional"] = True
             sig_key = tuple(p["name"].lower() for p in c_params)
             ru_clean = ru.replace("&lt;", "<").replace("&gt;", ">")
-            # Two constructors may differ in what is mandatory only (`CryptoManager`):
-            # the one that asks for less admits every call of the other.
+            # Two constructors of the same parameter names keep the less demanding
+            # optionality (`CryptoManager`) while preserving parameter types from both.
             known = ctors_out.get((en, sig_key))
-            if known and mandatory_count(known["parameters"]) < mandatory_count(c_params):
-                continue
+            if known is not None:
+                if mandatory_count(known["parameters"]) < mandatory_count(c_params):
+                    merge_ctor_param_types(known["parameters"], c_params)
+                    continue
+                merge_ctor_param_types(c_params, known["parameters"])
             syntax = f"Новый {ru_clean}({', '.join('<' + p['name'] + '>' for p in c_params)})"
             ctors_out[(en, sig_key)] = {
                 "type_name": en,
@@ -776,7 +798,9 @@ def merge_versions(
 def bare_method_name(rec: dict[str, Any]) -> dict[str, Any]:
     """The method of a template type the help files under `<Имя очереди>.Метод`."""
     if rec["name"].startswith(("&lt;", "<")):
-        rec["name"] = rec["documentation"]["syntax"].split("(", 1)[0]
+        syntax = (rec.get("documentation") or {}).get("syntax") or ""
+        if syntax:
+            rec["name"] = syntax.split("(", 1)[0].strip()
         rec["english_name"] = rec["english_name"].rsplit(".", 1)[-1]
     return rec
 
@@ -837,9 +861,29 @@ def carry_newer_records(facts: dict[str, Any], prev: dict[str, Any], latest: str
     ) -> None:
         nonlocal carried
         records = facts[section]
-        archive_known = {key for rec in records for key in cross_keys(section, rec)}
+        archive_exact = {exact_key(section, rec) for rec in records}
+        prev_exact: set[tuple[Any, ...]] = set()
+        for prev_rec in prev[section]:
+            r = dict(prev_rec)
+            if section == "methods":
+                r = bare_method_name(r)
+            if resolve_owner is not None:
+                resolved = resolve_owner(r.get("type_name") or "")
+                if resolved is None:
+                    continue
+                r["type_name"] = resolved
+            prev_exact.add(exact_key(section, r))
+        # Only archive records absent under their exact key in `prev` can be renames of
+        # a `prev` record; a record already present verbatim in `prev` is a distinct sibling.
+        archive_renamed_cross = {
+            key
+            for rec in records
+            if exact_key(section, rec) not in prev_exact
+            for key in cross_keys(section, rec)
+        }
         carried_exact: set[tuple[Any, ...]] = set()
         carried_ctors: dict[tuple[Any, ...], int] = {}
+        carried_ctor_sigs: dict[tuple[Any, ...], int] = {}
         for rec in prev[section]:
             version = rec.get("min_version")
             if not re.fullmatch(r"\d+(\.\d+)*", version or ""):
@@ -854,29 +898,48 @@ def carry_newer_records(facts: dict[str, Any], prev: dict[str, Any], latest: str
                 if resolved is None:
                     continue
                 rec["type_name"] = resolved
-            if cross_keys(section, rec) & archive_known:
-                continue
             rec_exact = exact_key(section, rec)
+            if rec_exact in archive_exact or (cross_keys(section, rec) & archive_renamed_cross):
+                continue
             if section == "constructors":
-                existing_idx = carried_ctors.get(rec_exact)
-                if existing_idx is not None:
-                    existing = records[existing_idx]
-                    earliest = min(
+                params = [dict(p) for p in (rec.get("parameters") or [])]
+                if "parameters" in rec:
+                    rec["parameters"] = params
+                full_sig = (
+                    rec_exact,
+                    tuple(
+                        ((p.get("param_type") or "").lower(), bool(p.get("is_optional")))
+                        for p in params
+                    ),
+                )
+                same_sig_idx = carried_ctor_sigs.get(full_sig)
+                if same_sig_idx is not None:
+                    existing = records[same_sig_idx]
+                    existing["min_version"] = min(
                         existing["min_version"],
-                        rec["min_version"],
+                        version,
                         key=version_tuple,
                     )
-                    if mandatory_count(rec.get("parameters") or []) < mandatory_count(
-                        existing.get("parameters") or []
-                    ):
+                    continue
+                # Deduplicate same-release overloads sharing parameter names by keeping the
+                # less demanding optionality and merging parameter types; keep distinct
+                # releases separate so a lenient later overload never backdates onto an
+                # earlier stricter release.
+                ver_key = (rec_exact, version)
+                existing_idx = carried_ctors.get(ver_key)
+                if existing_idx is not None:
+                    existing = records[existing_idx]
+                    existing_params = existing.get("parameters") or []
+                    if mandatory_count(params) < mandatory_count(existing_params):
+                        merge_ctor_param_types(params, existing_params)
                         rec["id"] = existing["id"]
-                        rec["min_version"] = earliest
                         records[existing_idx] = rec
                     else:
-                        existing["min_version"] = earliest
+                        merge_ctor_param_types(existing_params, params)
                     continue
                 rec["id"] = len(records)
-                carried_ctors[rec_exact] = len(records)
+                carried_ctors[ver_key] = len(records)
+                carried_ctor_sigs[full_sig] = len(records)
                 records.append(rec)
                 carried += 1
                 continue
@@ -918,8 +981,9 @@ def verify_equivalence(
     facts: dict[str, Any],
     prev_facts_path: Path,
     overlays_path: Path,
+    prev_facts: dict[str, Any] | None = None,
 ) -> None:
-    prev = json.loads(prev_facts_path.read_text())
+    prev = prev_facts if prev_facts is not None else json.loads(prev_facts_path.read_text())
     overlays = json.loads(overlays_path.read_text())
 
     # 1. Verify all 105 attested member surfaces have 0 missing methods/properties
@@ -1114,7 +1178,7 @@ def main() -> None:
         previous = json.loads(args.verify_against.read_text())
         carried = carry_newer_records(facts, previous, version_str(jars[-1][0]))
         print(f"Carried over {carried} records newer than {version_str(jars[-1][0])}")
-        verify_equivalence(facts, args.verify_against, args.overlays)
+        verify_equivalence(facts, args.verify_against, args.overlays, prev_facts=previous)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(facts, ensure_ascii=False, indent=1) + "\n")
 
