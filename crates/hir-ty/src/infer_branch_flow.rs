@@ -226,53 +226,165 @@ impl<'db> InferenceContext<'db> {
         every_path_unprovable && wildcard_reaches
     }
 
-    /// False when `base_id` reads through an assigned local and some reaching path carries a
-    /// value on which `field` is not read-only (e.g. a branch with `Возврат` left a stale type
-    /// in `var_types`).
+    /// False when `base_id` reads through an assigned local and the definitions that actually
+    /// reach this statement contradict the read-only verdict (e.g. a branch ending in `Возврат`
+    /// left a stale type in `var_types`).
+    ///
+    /// Empty values (`Undefined`/`Null`) are skipped like in `lookup_field_in_union_intersection`
+    /// so a `Если X <> Неопределено` guard keeps reporting writes to the non-empty arm, and
+    /// `DefSite::MayWrite` preserves out-arg writes already typed in `var_types` (such as
+    /// `Структура.Свойство("Ключ", Выход)`).
     pub(super) fn readonly_property_holds_on_reaching_paths(
         &mut self,
         base_id: ExprId,
         field: &hir_def::Name,
     ) -> bool {
-        if !self.read_through_assigned_local(base_id) {
+        use dataflow::reaching_defs::DefSite;
+
+        let Some((root_expr, root_name, is_direct_local)) = self.assigned_local_root(base_id)
+        else {
             return true;
-        }
+        };
+        let Some(use_stmt) = self.enclosing_stmt_of(base_id) else {
+            return true;
+        };
         let Some(own_defs) = self.executable_reaching_defs() else {
             return true;
         };
-        let mut walk =
-            PathWalk { inferred_leaves: true, own_defs: Some(own_defs), ..PathWalk::default() };
-        let Some(reaching) = self.types_on_every_path(base_id, &mut walk) else {
+        let Some(raw_defs) = crate::possible_writes::defs_reaching_read_with_index(
+            &self.body,
+            &own_defs,
+            root_name.as_str(),
+            root_expr,
+            use_stmt,
+            None,
+        ) else {
             return true;
         };
-        !reaching.is_empty()
-            && reaching.into_iter().all(|ty| self.field_is_readonly_on(base_id, ty, field))
+        let root_ty = self.expr_types.get(&root_expr).copied();
+
+        let mut saw_non_empty = false;
+        let mut saw_possible_write = false;
+        for def in raw_defs {
+            match def.def_site {
+                DefSite::MayWrite(_) => {
+                    saw_possible_write = true;
+                }
+                DefSite::Unknown | DefSite::VarDecl(_) => {}
+                DefSite::Parameter(binding)
+                | DefSite::ForLoop(binding)
+                | DefSite::ForEachLoop(binding) => {
+                    let ty = self
+                        .binding_types
+                        .get(&binding)
+                        .copied()
+                        .unwrap_or_else(|| self.db.unknown());
+                    if self.is_empty_receiver_ty(ty) {
+                        continue;
+                    }
+                    saw_non_empty = true;
+                    if !self.reaching_root_keeps_readonly(
+                        base_id,
+                        field,
+                        is_direct_local,
+                        root_ty,
+                        ty,
+                    ) {
+                        return false;
+                    }
+                }
+                DefSite::Assignment(stmt_raw) => {
+                    let stmt = StmtId::from_raw(stmt_raw);
+                    let Stmt::Assign { value, .. } = self.body.stmt(stmt) else {
+                        return true;
+                    };
+                    let Some(ty) = self.expr_types.get(&ExprId::from_idx(*value)).copied() else {
+                        // A loop back-edge write later in the body has not been inferred yet.
+                        return true;
+                    };
+                    if self.is_empty_receiver_ty(ty) {
+                        continue;
+                    }
+                    saw_non_empty = true;
+                    if !self.reaching_root_keeps_readonly(
+                        base_id,
+                        field,
+                        is_direct_local,
+                        root_ty,
+                        ty,
+                    ) {
+                        return false;
+                    }
+                }
+            }
+        }
+        saw_non_empty || saw_possible_write
     }
 
-    fn read_through_assigned_local(&self, mut expr: ExprId) -> bool {
+    fn assigned_local_root(&self, expr: ExprId) -> Option<(ExprId, hir_def::Name, bool)> {
+        let mut cur = expr;
+        let mut direct = true;
         loop {
-            match self.body.expr(expr) {
+            match self.body.expr(cur) {
                 Expr::Path(name) => {
-                    return self.assigned_var_names.contains(&NormName::intern(name.as_str()));
+                    return self
+                        .assigned_var_names
+                        .contains(&NormName::intern(name.as_str()))
+                        .then(|| (cur, name.clone(), direct));
                 }
                 Expr::Field { base, .. } | Expr::Index { base, .. } => {
-                    expr = ExprId::from_idx(*base);
+                    cur = ExprId::from_idx(*base);
+                    direct = false;
                 }
-                Expr::MethodCall { receiver, .. } => expr = ExprId::from_idx(*receiver),
+                Expr::MethodCall { receiver, .. } => {
+                    cur = ExprId::from_idx(*receiver);
+                    direct = false;
+                }
                 Expr::Call { callee, .. } => match self.body.expr_idx(*callee) {
-                    Expr::Field { base, .. } => expr = ExprId::from_idx(*base),
-                    _ => return false,
+                    Expr::Field { base, .. } => {
+                        cur = ExprId::from_idx(*base);
+                        direct = false;
+                    }
+                    _ => return None,
                 },
-                _ => return false,
+                _ => return None,
             }
+        }
+    }
+
+    fn is_empty_receiver_ty(&self, ty: TypeId) -> bool {
+        matches!(self.db.lookup_type(ty), TypeKind::Undefined | TypeKind::Null)
+    }
+
+    fn reaching_root_keeps_readonly(
+        &mut self,
+        base_id: ExprId,
+        field: &hir_def::Name,
+        is_direct_local: bool,
+        root_ty: Option<TypeId>,
+        reaching_ty: TypeId,
+    ) -> bool {
+        if is_direct_local {
+            self.field_is_readonly_on(base_id, reaching_ty, field)
+        } else {
+            root_ty.is_some_and(|walked| reaching_ty == walked)
         }
     }
 
     fn field_is_readonly_on(&mut self, base_id: ExprId, ty: TypeId, field: &hir_def::Name) -> bool {
         match self.db.lookup_type(ty) {
             TypeKind::Union(arms) => {
-                !arms.is_empty()
-                    && arms.iter().all(|arm| self.field_is_readonly_on(base_id, *arm, field))
+                let mut saw_non_empty = false;
+                for arm in arms.iter().copied() {
+                    if self.is_empty_receiver_ty(arm) {
+                        continue;
+                    }
+                    saw_non_empty = true;
+                    if !self.field_is_readonly_on(base_id, arm, field) {
+                        return false;
+                    }
+                }
+                saw_non_empty
             }
             _ => {
                 if let Some(info) = self.form_member_field(base_id, ty, field) {

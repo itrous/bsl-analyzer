@@ -328,31 +328,91 @@ mod tests {
              <AccumulationRegister>Партии</AccumulationRegister></ChildObjects></Configuration></MetaDataObject>";
         let document = r#"<MetaDataObject xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><Document uuid="10000000-0000-0000-0000-000000000001"><Properties><Name>Поступление</Name><RegisterRecords><xr:Item xsi:type="xr:MDObjectRef">AccumulationRegister.Партии</xr:Item></RegisterRecords></Properties><ChildObjects/></Document></MetaDataObject>"#;
         let register = r#"<MetaDataObject><AccumulationRegister uuid="10000000-0000-0000-0000-000000000002"><Properties><Name>Партии</Name><RegisterType>Balance</RegisterType><EnableTotalsSplitting>false</EnableTotalsSplitting></Properties><ChildObjects/></AccumulationRegister></MetaDataObject>"#;
-        let code = "\
+
+        let readonly_in = |code: &str| {
+            check_config_files(
+                &[
+                    ("Configuration.xml", header),
+                    ("Documents/Поступление.xml", document),
+                    ("AccumulationRegisters/Партии.xml", register),
+                    (DOCUMENT_MODULE, code),
+                ],
+                DOCUMENT_MODULE,
+            )
+            .into_iter()
+            .filter(|d| d.code == DiagnosticCode::ReadOnlyPropertyAssignment)
+            .collect::<Vec<_>>()
+        };
+
+        for (label, code) in [
+            (
+                "direct structure before dead return branch",
+                "Процедура П(Флаг) Экспорт\n\
+                     Цель = Новый Структура(\"Отбор\");\n\
+                     Если Флаг Тогда\n\
+                         Цель = Движения.Партии;\n\
+                         Возврат;\n\
+                     КонецЕсли;\n\
+                     Цель.Отбор = Истина;\n\
+                 КонецПроцедуры\n",
+            ),
+            (
+                "ternary structure before dead return branch",
+                "Процедура П(Флаг, ВыборПервого) Экспорт\n\
+                     Цель = ?(ВыборПервого, Новый Структура(\"Отбор\", 1), Новый Структура(\"Отбор\", 2));\n\
+                     Если Флаг Тогда\n\
+                         Цель = Движения.Партии;\n\
+                         Возврат;\n\
+                     КонецЕсли;\n\
+                     Цель.Отбор = Истина;\n\
+                 КонецПроцедуры\n",
+            ),
+            (
+                "undocumented parameter before dead return branch",
+                "Процедура П(Цель, Флаг) Экспорт\n\
+                     Если Флаг Тогда\n\
+                         Цель = Движения.Партии;\n\
+                         Возврат;\n\
+                     КонецЕсли;\n\
+                     Цель.Отбор = Истина;\n\
+                 КонецПроцедуры\n",
+            ),
+        ] {
+            let found = readonly_in(code);
+            assert!(found.is_empty(), "{label} must not trigger ReadOnlyPropertyAssignment:\n{found:#?}");
+        }
+
+        // Guarded conditional assignment keeps reporting read-only property writes.
+        let guarded_undefined = "\
 Процедура П(Флаг) Экспорт
-    Цель = Новый Структура(\"Отбор\");
+    Набор = Неопределено;
     Если Флаг Тогда
-        Цель = Движения.Партии;
-        Возврат;
+        Набор = РегистрыНакопления.Партии.СоздатьНаборЗаписей();
     КонецЕсли;
-    Цель.Отбор = Истина;
+    Если Набор <> Неопределено Тогда
+        Набор.Отбор = Истина;
+    КонецЕсли;
 КонецПроцедуры
 ";
-        let readonly_diags: Vec<_> = check_config_files(
-            &[
-                ("Configuration.xml", header),
-                ("Documents/Поступление.xml", document),
-                ("AccumulationRegisters/Партии.xml", register),
-                (DOCUMENT_MODULE, code),
-            ],
-            DOCUMENT_MODULE,
-        )
-        .into_iter()
-        .filter(|d| d.code == DiagnosticCode::ReadOnlyPropertyAssignment)
-        .collect();
-        assert!(
-            readonly_diags.is_empty(),
-            "dead branch assigning Движения.Партии must not cause ReadOnlyPropertyAssignment:\n{readonly_diags:#?}"
+        assert_eq!(
+            readonly_in(guarded_undefined).len(),
+            1,
+            "guarded non-Undefined write to read-only property must still report"
+        );
+
+        // Out-argument assignment via `Структура.Свойство` keeps reporting read-only writes.
+        let property_out_arg = "\
+Процедура П() Экспорт
+    Пакет = Новый Структура(\"ОбъектЗапроса\", Новый Запрос);
+    Зап = Неопределено;
+    Пакет.Свойство(\"ОбъектЗапроса\", Зап);
+    Зап.Параметры = Новый Структура;
+КонецПроцедуры
+";
+        assert_eq!(
+            readonly_in(property_out_arg).len(),
+            1,
+            "Structure.Property out-argument write to read-only property must still report"
         );
     }
 

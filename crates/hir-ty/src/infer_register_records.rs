@@ -201,7 +201,6 @@ impl<'db> InferenceContext<'db> {
                             require_known_on_every_path: true,
                             reject_shared_vars: true,
                             reject_by_ref_params: true,
-                            reject_open_calls: true,
                             reject_user_calls: true,
                             stmt_reads: Some(read_index),
                             ..PathWalk::default()
@@ -269,7 +268,7 @@ impl<'db> InferenceContext<'db> {
         for &ty in types {
             match self.db.lookup_type(ty) {
                 TypeKind::Union(arms) => {
-                    if !self.collect_non_splitting_registers(&arms, out) {
+                    if !self.collect_non_splitting_registers(arms, out) {
                         return false;
                     }
                 }
