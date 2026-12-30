@@ -6827,7 +6827,10 @@ impl<'db> InferenceContext<'db> {
                     _ => Some(vec![self.expr_types.get(&expr).copied()?]),
                 }
             }
-            Expr::Ternary { then_expr, else_expr, .. } if walk.inferred_leaves => {
+            Expr::Ternary { then_expr, else_expr, .. }
+                if walk.inferred_leaves
+                    && (walk.weigh_possible_writes || walk.own_defs.is_some()) =>
+            {
                 let mut types = self.types_on_every_path(ExprId::from_idx(*then_expr), walk)?;
                 types.extend(self.types_on_every_path(ExprId::from_idx(*else_expr), walk)?);
                 let mut seen = FxHashSet::default();
@@ -6836,13 +6839,6 @@ impl<'db> InferenceContext<'db> {
             }
             Expr::Literal(_) | Expr::New { .. } | Expr::Array(_) if walk.inferred_leaves => {
                 Some(vec![self.expr_types.get(&expr).copied()?])
-            }
-            Expr::Ternary { then_expr, else_expr, .. }
-                if walk.inferred_leaves && walk.weigh_possible_writes =>
-            {
-                let mut out = self.types_on_every_path(ExprId::from_idx(*then_expr), walk)?;
-                out.extend(self.types_on_every_path(ExprId::from_idx(*else_expr), walk)?);
-                Some(out)
             }
             Expr::Path(name) => {
                 let cache_key = (expr, walk.follow_in_place_writes);
