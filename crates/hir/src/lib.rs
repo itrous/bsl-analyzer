@@ -30,8 +30,8 @@ pub use hir_ty::{
 };
 pub use hir_ty::{comment_declares_a_type, compat_mode, min_platform};
 pub use hir_ty::{
-    extract_language_entries, resolve_static_strings, unshadowed_platform_global_calls, BodyFlow,
-    StaticStringValue, TyLoweringContext,
+    deleted_by_wrapper_calls, extract_language_entries, resolve_static_strings,
+    unshadowed_platform_global_calls, BodyFlow, StaticStringValue, TyLoweringContext,
 };
 pub use hir_ty::{is_form_items_collection_ty, FORM_ITEMS_TYPE_EN, FORM_ITEMS_TYPE_RU};
 pub use hir_ty::{
@@ -242,10 +242,8 @@ pub use hir_ty::call_resolution::{
     UserMethodId,
 };
 pub use hir_ty::db::HirDatabase;
-pub use hir_ty::doc_see::{
-    doc_see_signature_query, reference_names_a_value, resolve_reference_value, DocSeeSignature,
-    DocSeeTargetResolution,
-};
+pub use hir_ty::doc_see::*;
+pub use hir_ty::doc_type_validation::*;
 pub use hir_ty::form_self::{
     is_form_self_property_name, managed_form_platform_type_names, FORM_TYPE_NAME,
 };

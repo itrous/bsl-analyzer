@@ -22,7 +22,7 @@ use crate::GLOBAL_CONTEXT_OWNER;
 use crate::{CallValueEffect, CallValueEffectTarget};
 
 /// The curated overlay the analyzer applies to every corpus it loads.
-const CURATED_OVERLAYS: &str = include_str!("../data/platform_overlays.json");
+pub(crate) const CURATED_OVERLAYS: &str = include_str!("../data/platform_overlays.json");
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PlatformSnapshot {
@@ -207,6 +207,10 @@ impl PlatformSnapshot {
                 .map_err(overlay_error)?;
 
         let mut snapshot = decode(&data)?;
+        crate::system_enum_environments::SystemEnumEnvironments::parse(overlays)
+            .map_err(overlay_error)?
+            .apply_to_types(&mut snapshot.types)
+            .map_err(overlay_error)?;
         snapshot.member_surface_attestations = member_surface_attestations
             .into_iter()
             .map(|attestation| MemberSurfaceAttestation {
@@ -217,9 +221,12 @@ impl PlatformSnapshot {
             })
             .collect();
         snapshot.parameter_passing_attestations = parameter_passing_attestations;
-        snapshot.validate()?;
         snapshot.call_value_effects =
             crate::call_effects::resolve(&snapshot, overlays).map_err(overlay_error)?;
+        crate::element_names::ElementNames::parse(overlays)
+            .map_err(overlay_error)?
+            .apply_to_snapshot(&mut snapshot);
+        snapshot.validate()?;
         Ok(snapshot)
     }
 
@@ -583,6 +590,7 @@ fn decode(data: &Value) -> Result<PlatformSnapshot, SnapshotDecodeError> {
             type_name: string(prop, "type_name"),
             name: string(prop, "name"),
             english_name: string(prop, "english_name"),
+            english_aliases: Vec::new(),
             property_types: string_list(prop, "property_types"),
             is_readonly: prop.get("is_readonly").and_then(Value::as_bool).unwrap_or(false),
             min_version: opt_string(prop, "min_version"),

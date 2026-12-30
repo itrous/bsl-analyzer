@@ -1,7 +1,7 @@
-use super::types::search_schema_version;
+use super::types::{search_schema_version, HitRoots};
 use crate::tools::location as loc;
 use crate::tools::response::structured_with_text;
-use bsl_search::{EmbeddingFailure, FusedHit, LexicalHit, SearchHit, SemanticHit};
+use bsl_search::{EmbeddingFailure, FusedHit, LexicalHit, Modality, SearchHit, SemanticHit};
 use rmcp::model::CallToolResult;
 use serde_json::{json, Value};
 use std::fmt::Write;
@@ -608,33 +608,45 @@ pub(super) fn format_code_hits(
     roots: Option<&bsl_search::WorkspaceRoots>,
     max_output_tokens: usize,
 ) -> RenderedHits {
+    format_rooted_code_hits(hits, HitRoots { lexical: roots, semantic: roots }, max_output_tokens)
+}
+
+pub(super) fn format_rooted_code_hits(
+    hits: &[FusedHit],
+    roots: HitRoots<'_>,
+    max_output_tokens: usize,
+) -> RenderedHits {
     budgeted_hits(code_hit_blocks(hits, roots), max_output_tokens, Envelope::Yes)
 }
 
-pub(super) fn code_hit_blocks(
-    hits: &[FusedHit],
-    roots: Option<&bsl_search::WorkspaceRoots>,
-) -> Vec<HitBlock> {
+pub(super) fn code_hit_blocks(hits: &[FusedHit], roots: HitRoots<'_>) -> Vec<HitBlock> {
     // The strip base is the root table's, not the daemon's live workspace path: the table came
     // with the index answer being rendered and read the disk once, when that index was
     // registered. Re-reading the workspace spelling here would strip an indexed generation's
     // paths against the tree as it stands now — and a workspace reached through a retargeted
     // link then mints nothing at all.
     //
-    // Base and anchor therefore come from ONE table, which is what can be guaranteed from here:
-    // which generation that table belongs to is settled by whoever assembled the hits.
+    // Base and anchor therefore come from ONE table, and that is the table of the modality the
+    // hit came from: a hit both modalities found is the lexical one, whose record it carries.
     //
     // It follows that hits arriving with no table get no base either, which is what the
     // rootless branch of `graph_id_for_hit` already assumes: those come from a foreign
     // baseline, and this workspace's root is not theirs to be stripped against.
-    let graph_root = roots.map(|roots| ide::StripRoot::pinned(roots.workspace_canonical()));
-    let graph_root = graph_root.as_ref();
+    let strip_base = |roots: Option<&bsl_search::WorkspaceRoots>| {
+        roots.map(|roots| ide::StripRoot::pinned(roots.workspace_canonical()))
+    };
+    let lexical_base = strip_base(roots.lexical);
+    let semantic_base = strip_base(roots.semantic);
     let blocks = hits
         .iter()
         .enumerate()
         .map(|(i, fused)| {
             let rank = i + 1;
             let hit = &fused.hit;
+            let (roots, graph_root) = match fused.modality {
+                Modality::Semantic => (roots.semantic, semantic_base.as_ref()),
+                Modality::Lexical | Modality::Both => (roots.lexical, lexical_base.as_ref()),
+            };
             let symbol = original_symbol(hit);
             let mut text = String::new();
             // An extension repeats the configuration's directory layout wholesale, so the same
@@ -836,8 +848,8 @@ pub(super) fn format_baseline_ref(baseline: &bsl_search::BaselineRef) -> String 
 mod tests {
     use super::super::test_support::code_hit;
     use super::{
-        format_code_hits, format_doc_hits, graph_id_for_hit, no_hits_response, Envelope,
-        WorkspaceFacts,
+        format_code_hits, format_doc_hits, format_rooted_code_hits, graph_id_for_hit,
+        no_hits_response, Envelope, HitRoots, WorkspaceFacts,
     };
     use bsl_search::{FusedHit, Modality, SearchHit};
     use rmcp::model::CallToolResult;
@@ -920,7 +932,7 @@ mod tests {
                 let docs: Vec<_> = hits.iter().map(|hit| hit.hit.clone()).collect();
                 let blocks = || {
                     if envelope == Envelope::Yes {
-                        code_hit_blocks(&hits, None)
+                        code_hit_blocks(&hits, HitRoots::default())
                     } else {
                         doc_hit_blocks(&docs)
                     }
@@ -997,7 +1009,7 @@ mod tests {
         use bsl_search::{EmbeddingFailure, EmbeddingFailureCode};
         let hits: Vec<_> = (0..3).map(|i| fused(&format!("Метод{i}"), Modality::Lexical)).collect();
         let result = failure_hits_response(
-            code_hit_blocks(&hits, None),
+            code_hit_blocks(&hits, HitRoots::default()),
             "Modality: [L] lexical\n",
             Some("semantic skipped: embedding failed"),
             Envelope::Yes,
@@ -1517,6 +1529,43 @@ mod tests {
         );
         assert!(rejected.is_empty(), "the extension is beside the configuration, not inside it");
         roots
+    }
+
+    /// A root transition between the two modalities leaves each with a table of its own, and a
+    /// hit is anchored with the one it was found under. Under the lexical table alone the second
+    /// row has no id at all, for that generation does not declare its root.
+    #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "the fixture spells POSIX absolute paths, which are not absolute on Windows"
+    )]
+    fn a_hit_is_anchored_with_the_table_of_its_own_modality() {
+        let module = "CommonForms/Форма/Ext/Form/Module.bsl";
+        let after = roots_with_an_extension();
+        let (before, _) =
+            bsl_search::WorkspaceRoots::build(Path::new("/repo"), Path::new("/repo/src/cf"), &[]);
+        let row = |root_id: &str, modality| {
+            let mut hit = code_hit(module, "Сделать", "procedure");
+            hit.root_id = root_id.to_owned();
+            FusedHit { hit, modality }
+        };
+        let hits = vec![
+            row(bsl_search::CONFIGURATION_ROOT_ID, Modality::Both),
+            row("ext-a", Modality::Semantic),
+        ];
+
+        let rendered = |semantic| {
+            let roots = HitRoots { lexical: Some(&before), semantic: Some(semantic) };
+            format_rooted_code_hits(&hits, roots, usize::MAX)
+                .hits
+                .iter()
+                .map(|hit| hit["graph_id"].as_str().map(str::to_owned))
+                .collect::<Vec<_>>()
+        };
+        let configuration = Some(format!("method/file/src/cf/{module}::Сделать"));
+        let extension = Some(format!("method/file/ext-a/{module}::Сделать"));
+        assert_eq!(rendered(&after), [configuration.clone(), extension]);
+        assert_eq!(rendered(&before), [configuration, None], "control: one table for both");
     }
 
     /// A file-keyed id carries the path, so it is the only place where anchoring is visible at

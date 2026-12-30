@@ -6,46 +6,50 @@ pub(crate) fn looks_like_sdbl(s: &str) -> bool {
     }
 
     let (first_word, rest) = split_first_significant_word(s);
-    let upper_first = first_word.to_uppercase();
-
-    match upper_first.as_str() {
+    if stdx::case::eq_ignore_case(first_word, "drop")
+        || stdx::case::eq_ignore_case(first_word, "уничтожить")
+    {
         // Code that edits query texts searches for the bare keyword; alone it is a search
         // string or a piece of a query, not a query.
-        "DROP" | "УНИЧТОЖИТЬ" => has_content_after_drop(rest),
-        "SELECT" | "ВЫБРАТЬ" => has_sdbl_keyword(s),
-        _ => false,
+        has_content_after_drop(rest)
+    } else if stdx::case::eq_ignore_case(first_word, "select")
+        || stdx::case::eq_ignore_case(first_word, "выбрать")
+    {
+        has_sdbl_keyword(s)
+    } else {
+        false
     }
 }
 
 fn has_sdbl_keyword(s: &str) -> bool {
-    let upper = s.to_uppercase();
+    let lower = stdx::case::fold_lower_per_char(s);
 
     const KEYWORDS: &[&str] = &[
-        "AS",
-        "КАК",
-        "FROM",
-        "ИЗ",
-        "WHERE",
-        "ГДЕ",
-        "JOIN",
-        "СОЕДИНЕНИЕ",
-        "UNION",
-        "ОБЪЕДИНИТЬ",
-        "GROUP",
-        "СГРУППИРОВАТЬ",
-        "ORDER",
-        "УПОРЯДОЧИТЬ",
-        "HAVING",
-        "ИМЕЮЩИЕ",
-        "INTO",
-        "ПОМЕСТИТЬ",
+        "as",
+        "как",
+        "from",
+        "из",
+        "where",
+        "где",
+        "join",
+        "соединение",
+        "union",
+        "объединить",
+        "group",
+        "сгруппировать",
+        "order",
+        "упорядочить",
+        "having",
+        "имеющие",
+        "into",
+        "поместить",
     ];
 
     // A name may hold a keyword (`ИЗ` in `Организация`), so one match inside a word
     // does not settle the question for the matches after it.
     KEYWORDS.iter().any(|kw| {
-        upper.match_indices(kw).any(|(pos, _)| {
-            let bytes = upper.as_bytes();
+        lower.match_indices(kw).any(|(pos, _)| {
+            let bytes = lower.as_bytes();
             let after_pos = pos + kw.len();
             (pos == 0 || is_word_boundary(bytes[pos - 1]))
                 && (after_pos == bytes.len() || is_word_boundary(bytes[after_pos]))

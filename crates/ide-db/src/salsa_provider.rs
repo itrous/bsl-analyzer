@@ -515,18 +515,40 @@ impl AnalysisProvider for SalsaProvider<'_> {
         }
     }
 
-    fn resolve_doc_see_target(
+    fn resolve_doc_see_reference(
         &self,
         file_id: FileId,
         target: &hir::QualifiedName,
+        kind: hir::DocSeeTargetKind,
     ) -> hir::DocSeeTargetResolution {
-        hir::resolve_reference_value(
+        hir::resolve_reference(
             self.db,
             ModuleId::new(file_id),
             target,
+            kind,
             self.effective_for(file_id),
             self.weaving_for(file_id),
         )
+    }
+
+    fn resolve_inherited_method_docs(
+        &self,
+        file_id: FileId,
+        method_id: MethodId,
+        initial_link: &str,
+    ) -> hir::InheritedMethodDocs {
+        hir::resolve_inherited_method_docs(
+            self.db,
+            ModuleId::new(file_id),
+            method_id,
+            initial_link,
+            self.effective_for(file_id),
+            self.weaving_for(file_id),
+        )
+    }
+
+    fn resolve_doc_type_name(&self, file_id: FileId, raw_name: &str) -> hir::DocTypeNameResolution {
+        hir::resolve_doc_type_name(self.db, file_id, raw_name)
     }
 
     fn interface_variable_named(
@@ -666,6 +688,18 @@ impl AnalysisProvider for SalsaProvider<'_> {
     ) -> rustc_hash::FxHashMap<hir::ExprId, hir::StaticStringValue> {
         let flow = self.body_flow_for(file_id, owner, body);
         hir::resolve_static_strings(self.db, &flow, &self.infer_owner(file_id, owner), exprs)
+    }
+
+    fn temp_file_wrapper_deletions(
+        &self,
+        file_id: FileId,
+        owner: DefWithBodyId,
+        body: &hir::Body,
+        known_vars: &rustc_hash::FxHashSet<String>,
+        is_deletion_call: &dyn Fn(&str) -> bool,
+    ) -> rustc_hash::FxHashMap<hir::ExprIdx, rustc_hash::FxHashSet<String>> {
+        let inference = self.infer_owner(file_id, owner);
+        hir::deleted_by_wrapper_calls(self.db, body, &inference, known_vars, is_deletion_call)
     }
 
     fn executed_query_texts(&self, method_id: MethodId) -> Arc<[hir::ExecutedQueryText]> {

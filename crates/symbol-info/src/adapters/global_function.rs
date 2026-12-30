@@ -1,15 +1,13 @@
-use bsl_platform::{
-    global_function_query, GlobalFunction, MethodDocs, PlatformDataInner, TypeNameInput,
-};
+use bsl_platform::{GlobalFunction, MethodDocs, PlatformDataInner};
 use ide_db::RootDatabase;
 
 use crate::adapters::params::build_platform_params;
 use crate::domain::{CodeExample, MethodKind, SignatureSource, SymbolSignature, TypeRef};
 
-pub(super) fn build(db: &dyn RootDatabase, name: &str) -> Option<Vec<SymbolSignature>> {
-    let input = TypeNameInput::new(db, name.to_string());
-    let function = global_function_query(db, input)?;
-    let docs = PlatformDataInner::instance().get_global_function_docs(function.id);
+pub(super) fn build(_db: &dyn RootDatabase, name: &str) -> Option<Vec<SymbolSignature>> {
+    let platform = PlatformDataInner::instance();
+    let function = platform.get_global_function(name)?;
+    let docs = platform.get_global_function_docs(function.id);
     Some(from_global_function(function, docs.as_ref()))
 }
 

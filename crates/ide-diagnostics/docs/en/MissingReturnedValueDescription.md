@@ -15,7 +15,7 @@ Missing whole-method documentation is handled by a separate diagnostic: `PublicM
 Diagnostics detects typical errors:
 
 - Missing return value description in an existing export-function comment
-- Return value description for procedure
+- Return value section (including an empty `Returns:` header) for a procedure
 - Poor description of the return value: when the type name is present in the description, but its description is not specified
   - To activate this more stringent check, you must turn off the short form permission by the diagnostic parameter
 
@@ -24,7 +24,7 @@ The current implementation has a few important scope details:
 - missing returned-value sections are checked only for export functions that already have documentation comments;
 - procedures are checked only to ensure they do not contain a returned-value section;
 - a completely missing export-function comment is reported by this diagnostic only when `PublicMethodsDescription` is disabled (otherwise the case is owned by that rule);
-- hyperlink-style comments such as `See OtherMethod()` are skipped;
+- for hyperlink-style comments such as `See OtherMethod()` (chains up to 10 hops), return-value documentation is inherited from the target method; unresolved, cyclic, or incomplete cross-module links are skipped;
 - the `allowShortDescriptionReturnValues` parameter controls whether a type name alone is accepted.
 
 ## Examples

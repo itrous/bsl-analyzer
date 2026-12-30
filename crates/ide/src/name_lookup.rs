@@ -268,7 +268,8 @@ pub fn resolve_file_range(
         };
     }
     let text = db.file_text(file_id);
-    let index = line_index::LineIndex::new(&text);
+    let index =
+        ide_db::RootDatabase::line_index(db, ide_db::base_db::FileIdInput::new(db, file_id));
     let to_line_col =
         |range: Option<TextRange>| range.and_then(|r| index.utf16_line_col_range(&text, r));
     ResolvedPlace {
@@ -1144,7 +1145,12 @@ fn from_platform(db: &RootDatabaseImpl, merge: &mut Merge<'_>) -> Vec<NameCandid
 
     for entry in hir::platform_name_entries() {
         db.unwind_if_revision_cancelled();
-        let Some(tier) = merge.best_tier(&[entry.name, entry.english_name]) else {
+        let Some(tier) = merge
+            .best_tier(&[entry.name, entry.english_name])
+            .into_iter()
+            .chain(entry.english_aliases().filter_map(|alias| merge.tier(alias)))
+            .min()
+        else {
             continue;
         };
         let canonical = entry.name;
@@ -2453,5 +2459,27 @@ mod tests {
         assert!(unbuilt.candidates.is_empty());
         assert!(unbuilt.is_partial());
         assert_eq!(unbuilt.state_of(ProviderId::ModuleMembers), Some(ProviderState::NotReady));
+    }
+
+    #[test]
+    fn platform_property_english_aliases_are_found_as_exact_matches() {
+        let db = build(&[]);
+        for (alias, expected_ru) in [
+            ("MultipleChoice", "МножественныйВыбор"),
+            ("CheckFileExist", "ПроверятьСуществованиеФайла"),
+        ] {
+            let query = NameQuery::new(alias, 50).with_categories(&[NameCategory::PlatformMember]);
+            let found = look(&db, &query);
+            assert!(
+                found.candidates.iter().any(|c| {
+                    c.display == expected_ru
+                        && c.platform_ref.as_ref().and_then(|r| r.type_name.as_deref())
+                            == Some("ДиалогВыбораФайла")
+                        && c.match_tier == NameMatchTier::Exact
+                }),
+                "expected exact match for `{alias}` -> `ДиалогВыбораФайла.{expected_ru}`, got: {:?}",
+                found.candidates
+            );
+        }
     }
 }

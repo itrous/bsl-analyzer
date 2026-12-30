@@ -24,7 +24,7 @@ use ide_db::{
     effective_module_exports_query, standalone_module_exports, EffectiveMetadataMemberValue,
     EffectiveModuleExports, EffectiveModuleRole, RootDatabaseImpl,
 };
-use line_index::{LineColRange, LineIndex};
+use line_index::LineColRange;
 use metadata_cards::{attribute_card, join_type_refs, object_card, static_metadata_member};
 use symbol_info::{build_signature, render_declaration, CalleeKind, MethodKind, SymbolSignature};
 use syntax::TextRange;
@@ -1496,7 +1496,8 @@ fn def_from_file_line(
         return None;
     }
     let text = db.file_text(file_id);
-    let line_index = LineIndex::new(&text);
+    let line_index =
+        ide_db::RootDatabase::line_index(db, ide_db::base_db::FileIdInput::new(db, file_id));
     let line_col = line_index.line_col(offset);
     let snippet = crate::name_lookup::line_text(db, file_id, line_col.line).map(|line| {
         let trimmed = line.trim_end();

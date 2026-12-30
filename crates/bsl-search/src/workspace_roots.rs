@@ -643,6 +643,29 @@ impl WorkspaceRoots {
             .collect()
     }
 
+    /// Root ids present in both tables whose canonical directory changed.
+    ///
+    /// Unlike [`Self::rebound_root_ids`] (which also reacts to `declared` spelling or
+    /// `extension_name` changes for index invalidation), this checks only whether the same
+    /// `root_id` points to a different canonical directory in `next`. Returns empty immediately
+    /// when both tables are equal.
+    pub fn moved_directory_root_ids(&self, next: &Self) -> std::collections::HashSet<String> {
+        if self == next {
+            return std::collections::HashSet::new();
+        }
+        let next_canonical: std::collections::HashMap<&str, &Path> =
+            next.roots.iter().map(|root| (root.id.as_str(), root.canonical.as_path())).collect();
+        self.roots
+            .iter()
+            .filter(|root| {
+                next_canonical
+                    .get(root.id.as_str())
+                    .is_some_and(|canonical| *canonical != root.canonical.as_path())
+            })
+            .map(|root| FileKey::new(&root.id, "").root_id)
+            .collect()
+    }
+
     /// Re-state a freshly built table as the NEXT generation of this one: the same root ids, the
     /// fresh directories, and the fresh workspace and exclusions.
     ///
@@ -2366,5 +2389,32 @@ mod tests {
         assert_eq!(nested_roots.extension_name_for_path(&nested_path), Some("NestedFix"));
         assert_eq!(nested_roots.extension_name_for_key(&physical_key), Some("NestedFix"));
         assert_eq!(nested_roots.extension_name_for_path(&physical), Some("NestedFix"));
+    }
+
+    #[test]
+    fn moved_directory_root_ids_checks_only_canonical_directory() {
+        let w = Path::new("/repo");
+        let a = WorkspaceRoots::with_stated_spellings(
+            w,
+            vec![
+                ("".into(), w.join("cf-link-a"), w.join("real/cf")),
+                ("ext".into(), w.join("ext-a"), w.join("real/ext-v1")),
+            ],
+        );
+        let b = WorkspaceRoots::with_stated_spellings(
+            w,
+            vec![
+                ("".into(), w.join("cf-link-b"), w.join("real/cf")),
+                ("ext".into(), w.join("ext-a"), w.join("real/ext-v2")),
+            ],
+        );
+        assert_eq!(
+            a.moved_directory_root_ids(&b),
+            std::collections::HashSet::from(["ext".to_owned()])
+        );
+        assert!(a.moved_directory_root_ids(&a).is_empty());
+
+        let renamed = a.clone().with_extension_names(&[("Patch".to_owned(), w.join("ext-a"))]);
+        assert!(a.moved_directory_root_ids(&renamed).is_empty());
     }
 }

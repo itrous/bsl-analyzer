@@ -3,7 +3,7 @@
 //! Kept in `test-utils` (dev-dependency only) so production crates and binaries do not
 //! compile the Rust source scanner or Linux `inotify` test observer.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -66,29 +66,6 @@ fn module_name_of(src_dir: &Path, path: &Path) -> Vec<String> {
         }
     }
     keys
-}
-
-fn collect_production_files(
-    root: &Path,
-    dir: &Path,
-    skip_dirs: &[&str],
-    test_only: &HashSet<PathBuf>,
-    out: &mut Vec<PathBuf>,
-) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let relative =
-            path.strip_prefix(root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
-        if path.is_dir() {
-            if skip_dirs.contains(&relative.as_str()) {
-                continue;
-            }
-            collect_production_files(root, &path, skip_dirs, test_only, out);
-        } else if path.extension().is_some_and(|ext| ext == "rs") && !test_only.contains(&path) {
-            out.push(path);
-        }
-    }
 }
 
 fn file_tokens(text: &str) -> (String, Vec<usize>) {
@@ -297,15 +274,14 @@ fn collect_global_imports(src_dir: &Path, files: &[PathBuf]) -> GlobalImports {
 }
 
 fn scan_tree(src_dir: &Path, skip_dirs: &[&str]) -> (Vec<String>, Vec<String>) {
+    let norm_src = crate::rust_sources::normalize_rel_path(src_dir.to_path_buf());
     let mut found = Vec::new();
     let mut defects = Vec::new();
-    let test_only = declared_test_files(src_dir);
-    let mut files = Vec::new();
-    collect_production_files(src_dir, src_dir, skip_dirs, &test_only, &mut files);
-    let global = collect_global_imports(src_dir, &files);
+    let files = crate::rust_sources::production_files_in_dir(&norm_src, skip_dirs);
+    let global = collect_global_imports(&norm_src, &files);
     for path in files {
         let relative =
-            path.strip_prefix(src_dir).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+            path.strip_prefix(&norm_src).unwrap_or(&path).to_string_lossy().replace('\\', "/");
         let Ok(text) = std::fs::read_to_string(&path) else { continue };
         scan_text_full_with_globals(&relative, &text, &global, &mut found, &mut defects);
     }
@@ -317,181 +293,6 @@ fn scan_tree(src_dir: &Path, skip_dirs: &[&str]) -> (Vec<String>, Vec<String>) {
 /// `#[cfg(test)]`, or `#[cfg(all(test, ...))]` (test code that is also platform-specific).
 fn is_test_cfg(line: &str) -> bool {
     line == "#[cfg(test)]" || line.starts_with("#[cfg(all(test,")
-}
-
-fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect_rs_files(&path, out);
-        } else if path.extension().is_some_and(|ext| ext == "rs") {
-            out.push(path);
-        }
-    }
-}
-
-fn child_module_paths(base: &Path, name: &str) -> Vec<PathBuf> {
-    vec![base.join(format!("{name}.rs")), base.join(name).join("mod.rs")]
-}
-
-fn module_base(file: &Path) -> Option<PathBuf> {
-    let parent = file.parent()?;
-    let file_name = file.file_name().and_then(|name| name.to_str())?;
-    if matches!(file_name, "lib.rs" | "main.rs" | "mod.rs") {
-        Some(parent.to_path_buf())
-    } else {
-        Some(parent.join(file.file_stem()?))
-    }
-}
-
-/// Whether the attribute tokens `[ ... ]` (starting at the `#`'s `[`) are a test gate like
-/// `#[cfg(test)]` or `#[cfg(all(test, ...))]`.
-fn attribute_is_test_cfg(tokens: &[Token<'_>]) -> bool {
-    let texts: Vec<&str> = tokens.iter().map(|token| token.text).collect();
-    if texts.first() != Some(&"cfg") || texts.get(1) != Some(&"(") {
-        return false;
-    }
-    if texts.get(2) == Some(&"test") {
-        return true;
-    }
-    texts.get(2) == Some(&"all") && texts.get(3) == Some(&"(") && texts.get(4) == Some(&"test")
-}
-
-struct ModuleFrame {
-    base: PathBuf,
-    test: bool,
-}
-
-/// Walk one file's `mod` items with the inline-module nesting intact, marking the files behind
-/// external test-only declarations. `force_test` applies to files already known to be pulled
-/// in only by tests: every module they declare is test code too.
-fn mark_test_module_files(
-    path: &Path,
-    force_test: bool,
-    all_set: &HashSet<PathBuf>,
-    test_only: &mut HashSet<PathBuf>,
-    queue: &mut VecDeque<PathBuf>,
-) {
-    let Ok(text) = std::fs::read_to_string(path) else { return };
-    let text = text.replace("\r\n", "\n");
-    let lines: Vec<&str> = text.lines().collect();
-    let mut line_offsets = Vec::with_capacity(lines.len());
-    let mut offset = 0usize;
-    for line in &lines {
-        line_offsets.push(offset);
-        offset += line.len() + 1;
-    }
-    let masked = mask_source(&text, &line_offsets, lines.len()).masked;
-    let tokens = tokenize(&masked, &line_offsets);
-    let Some(root_base) = module_base(path) else { return };
-    let root = ModuleFrame { base: root_base, test: force_test };
-    let mut stack: Vec<Option<ModuleFrame>> = Vec::new();
-    let mut pending_test = false;
-    let mut index = 0usize;
-    while index < tokens.len() {
-        let text = tokens[index].text;
-        if text == "#" && tokens.get(index + 1).is_some_and(|token| token.text == "[") {
-            let mut depth = 0i32;
-            let mut close = index + 1;
-            while close < tokens.len() {
-                match tokens[close].text {
-                    "[" => depth += 1,
-                    "]" => {
-                        depth -= 1;
-                        if depth == 0 {
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-                close += 1;
-            }
-            if attribute_is_test_cfg(&tokens[(index + 2).min(close)..close.min(tokens.len())]) {
-                pending_test = true;
-            }
-            index = close.saturating_add(1);
-            continue;
-        }
-        if text == "{" {
-            stack.push(None);
-            pending_test = false;
-            index += 1;
-            continue;
-        }
-        if text == "}" {
-            stack.pop();
-            index += 1;
-            continue;
-        }
-        if text == "mod" {
-            let Some(name) = tokens
-                .get(index + 1)
-                .map(|token| token.text)
-                .filter(|name| name.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_'))
-            else {
-                pending_test = false;
-                index += 1;
-                continue;
-            };
-            let current = stack.iter().rev().find_map(|frame| frame.as_ref());
-            let base = current.map_or(&root.base, |frame| &frame.base);
-            let is_test = pending_test || current.is_some_and(|frame| frame.test) || root.test;
-            match tokens.get(index + 2).map(|token| token.text) {
-                Some(";") => {
-                    if is_test {
-                        for candidate in child_module_paths(base, name) {
-                            if all_set.contains(&candidate) && test_only.insert(candidate.clone()) {
-                                queue.push_back(candidate);
-                            }
-                        }
-                    }
-                    index += 3;
-                }
-                Some("{") => {
-                    stack.push(Some(ModuleFrame { base: base.join(name), test: is_test }));
-                    index += 3;
-                }
-                _ => index += 2,
-            }
-            pending_test = false;
-            continue;
-        }
-        if matches!(
-            text,
-            "fn" | "struct"
-                | "enum"
-                | "impl"
-                | "trait"
-                | "const"
-                | "static"
-                | "type"
-                | "use"
-                | "extern"
-                | "macro_rules"
-        ) {
-            pending_test = false;
-        }
-        index += 1;
-    }
-}
-
-/// Files the crate declares under `#[cfg(test)] mod name;` (at any module path), plus the
-/// files their own non-test `mod` declarations pull in. A name alone is not enough: another
-/// module of the same name elsewhere in the crate stays production code.
-fn declared_test_files(root: &Path) -> HashSet<PathBuf> {
-    let mut all = Vec::new();
-    collect_rs_files(root, &mut all);
-    let all_set: HashSet<PathBuf> = all.iter().cloned().collect();
-    let mut test_only = HashSet::new();
-    let mut queue = VecDeque::new();
-    for path in &all {
-        mark_test_module_files(path, false, &all_set, &mut test_only, &mut queue);
-    }
-    while let Some(path) = queue.pop_front() {
-        mark_test_module_files(&path, true, &all_set, &mut test_only, &mut queue);
-    }
-    test_only
 }
 
 #[cfg(test)]
@@ -1925,5 +1726,41 @@ mod tests {
                     fn b() { std::fs::read(p); // gate-exempt: the lease file this tool writes\n}\n";
         scan_text_full("x.rs", text, &mut found, &mut defects);
         assert!(found.is_empty() && defects.is_empty(), "{found:?} {defects:?}");
+    }
+
+    #[test]
+    fn stringify_macro_does_not_turn_test_module_into_production() {
+        let d = Dir::new("quoted-module");
+        std::fs::write(
+            d.0.join("lib.rs"),
+            "#[cfg(test)] mod fixtures;\npub const EXAMPLE: &str = stringify!(mod fixtures;);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            d.0.join("fixtures.rs"),
+            "fn fixture() { let _ = std::fs::read(\"data\"); }\n",
+        )
+        .unwrap();
+        assert!(unmarked_raw_reads(&d.0, &[]).is_empty());
+    }
+
+    #[test]
+    fn skipped_dirs_are_pruned_before_mandatory_source_parsing() {
+        let d = Dir::new("skip-fragment");
+        std::fs::create_dir(d.0.join("bin")).unwrap();
+        std::fs::write(d.0.join("lib.rs"), "pub fn ok() {}\n").unwrap();
+        std::fs::write(d.0.join("bin/fragment.rs"), "let x = 1; let y = x;\n").unwrap();
+        assert!(unmarked_raw_reads(&d.0, &["bin"]).is_empty());
+    }
+
+    #[test]
+    fn non_normalized_src_dir_still_resolves_reexported_reads() {
+        let d = Dir::new("normalized");
+        let src = d.0.join("src");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(src.join("io.rs"), "pub use std::fs::read as load;\n").unwrap();
+        std::fs::write(src.join("lib.rs"), "mod io; pub fn f(p: &str) { let _ = io::load(p); }\n")
+            .unwrap();
+        assert_eq!(unmarked_raw_reads(&src.join("../src"), &[]).len(), 1);
     }
 }

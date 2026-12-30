@@ -9,12 +9,13 @@ For non-export methods, this diagnostic does not require adding a `Parameters` s
 Diagnostic detects typical errors:
 
 - Missing `Parameters` section for an export method with parameters
+- Empty `Parameters:` section on a method without parameters
 - Absence of a description of some of the parameters, indicating for which parameter the description was not found
 - The presence in the description of parameters that are absent in the method signature (which could remain from refactoring)
 - Duplicate parameter descriptions
 - Incorrect order of parameter descriptions
 
-The current implementation also skips hyperlink-style documentation comments such as `See OtherMethod()`.
+For hyperlink-style documentation comments such as `See OtherMethod()` (including chains up to 10 hops), parameter descriptions are inherited from the target method and checked against the current method's signature. Unresolved, cyclic, or incomplete cross-module links are skipped.
 
 ### Strict mode
 

@@ -454,8 +454,11 @@ name = "bsl-conventions"
 version = "0.4.11"
 dependencies = [
  "expect-test",
+ "serde_json",
  "stdx",
+ "syn 2.0.117",
  "tempfile",
+ "test-utils",
  "walkdir",
 ]
 
@@ -529,7 +532,6 @@ dependencies = [
  "html-parser",
  "once_cell",
  "rustc-hash 2.1.2",
- "salsa",
  "serde_json",
  "sha2 0.11.0",
  "smol_str",
@@ -5376,9 +5378,12 @@ version = "0.4.11"
 dependencies = [
  "expect-test",
  "libc",
+ "proc-macro2",
  "stdx",
+ "syn 2.0.117",
  "tracing",
  "tracing-subscriber",
+ "walkdir",
 ]
 
 [[package]]

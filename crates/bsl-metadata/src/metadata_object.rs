@@ -494,24 +494,43 @@ impl PredefinedItem {
     }
 }
 
+impl MdoType {
+    /// Standard-attribute template for any metadata kind that carries platform standard
+    /// attributes (including accumulation, accounting and calculation registers).
+    pub fn standard_template_kind(self) -> Option<MdoTemplateKind> {
+        match self {
+            MdoType::Catalog => Some(MdoTemplateKind::Catalog),
+            MdoType::Document => Some(MdoTemplateKind::Document),
+            MdoType::BusinessProcess => Some(MdoTemplateKind::BusinessProcess),
+            MdoType::Task => Some(MdoTemplateKind::Task),
+            MdoType::ExchangePlan => Some(MdoTemplateKind::ExchangePlan),
+            MdoType::ChartOfCharacteristicTypes => {
+                Some(MdoTemplateKind::ChartOfCharacteristicTypes)
+            }
+            MdoType::ChartOfAccounts => Some(MdoTemplateKind::ChartOfAccounts),
+            MdoType::ChartOfCalculationTypes => Some(MdoTemplateKind::ChartOfCalculationTypes),
+            MdoType::InformationRegister => Some(MdoTemplateKind::InformationRegister),
+            MdoType::AccumulationRegister => Some(MdoTemplateKind::AccumulationRegister),
+            MdoType::AccountingRegister => Some(MdoTemplateKind::AccountingRegister),
+            MdoType::CalculationRegister => Some(MdoTemplateKind::CalculationRegister),
+            _ => None,
+        }
+    }
+}
+
 /// The standard-attribute template an object-family kind's own (object) surface is
 /// specified by, or `None` for kinds without such a surface (module kinds, constants,
 /// registers without an object, external roots). One mapping serves both parsing the
 /// attributes and judging which conditional names the kind declares at all, so the
 /// two cannot drift.
 pub(crate) fn object_standard_template(mdo_type: MdoType) -> Option<MdoTemplateKind> {
-    match mdo_type {
-        MdoType::Catalog => Some(MdoTemplateKind::Catalog),
-        MdoType::Document => Some(MdoTemplateKind::Document),
-        MdoType::BusinessProcess => Some(MdoTemplateKind::BusinessProcess),
-        MdoType::Task => Some(MdoTemplateKind::Task),
-        MdoType::ExchangePlan => Some(MdoTemplateKind::ExchangePlan),
-        MdoType::ChartOfCharacteristicTypes => Some(MdoTemplateKind::ChartOfCharacteristicTypes),
-        MdoType::ChartOfAccounts => Some(MdoTemplateKind::ChartOfAccounts),
-        MdoType::ChartOfCalculationTypes => Some(MdoTemplateKind::ChartOfCalculationTypes),
-        MdoType::InformationRegister => Some(MdoTemplateKind::InformationRegister),
-        _ => None,
+    if matches!(
+        mdo_type,
+        MdoType::AccumulationRegister | MdoType::AccountingRegister | MdoType::CalculationRegister
+    ) {
+        return None;
     }
+    mdo_type.standard_template_kind()
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

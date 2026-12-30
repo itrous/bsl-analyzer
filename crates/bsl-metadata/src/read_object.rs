@@ -17,7 +17,7 @@ impl ReadObjectKind {
     pub const ALL: [Self; 3] = [Self::FunctionalOption, Self::CommonCommand, Self::CommonPicture];
 
     pub fn parse(raw: &str) -> Option<Self> {
-        match raw.to_lowercase().as_str() {
+        match stdx::case::fold_lower_per_char(raw).as_str() {
             "functionaloption"
             | "functionaloptions"
             | "функциональнаяопция"

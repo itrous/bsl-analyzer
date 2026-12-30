@@ -81,9 +81,10 @@ pub fn statement(p: &mut Parser) -> bool {
         }
         Some(T![PreDelete]) => super::preprocessor_delete(p),
         Some(T![PreInsert]) => super::preprocessor_insert(p),
-        // The closer of an insertion that tore apart the statement before this
-        // one, when the statement ended inside it — a literal whose closing
-        // line was inserted takes its `;` along.
+        // The closer of an insertion that opened the construct around this list,
+        // or tore apart the statement before this one, when the statement ended
+        // inside it — a literal whose closing line was inserted takes its `;`
+        // along.
         Some(T![PreEndInsert]) if p.inline_insert_open() => {
             p.bump_inline_insert_marker();
             if p.unterminated_expr() {
@@ -150,6 +151,22 @@ pub(super) fn expect_stmt_list_terminator(p: &mut Parser, terminator: Sig, close
 fn return_stmt(p: &mut Parser) {
     let m = p.start();
     p.bump();
+    p.set_unterminated_expr(false);
+    if p.at_closed_closing_inline_directives() {
+        while (p.at(T![PreEndInsert]) && p.inline_insert_open())
+            || p.at_torn_if_end()
+            || p.at(T![PreDelete])
+        {
+            p.check_iteration_limit();
+            if p.at(T![PreEndInsert]) && p.inline_insert_open() {
+                p.bump_inline_insert_marker();
+            } else if p.at_torn_if_end() {
+                super::torn_preprocessor_if_end(p);
+            } else {
+                super::preprocessor_delete(p);
+            }
+        }
+    }
 
     // `Возврат` may carry a value or not, and what says it does not is the
     // end of the statement or the end of something enclosing it. The blocks
@@ -382,9 +399,36 @@ fn try_stmt(p: &mut Parser) {
 fn raise_stmt(p: &mut Parser) {
     let m = p.start();
     p.bump();
+    p.set_unterminated_expr(false);
+    if p.at_closed_closing_inline_directives() {
+        while (p.at(T![PreEndInsert]) && p.inline_insert_open())
+            || p.at_torn_if_end()
+            || p.at(T![PreDelete])
+        {
+            p.check_iteration_limit();
+            if p.at(T![PreEndInsert]) && p.inline_insert_open() {
+                p.bump_inline_insert_marker();
+            } else if p.at_torn_if_end() {
+                super::torn_preprocessor_if_end(p);
+            } else {
+                super::preprocessor_delete(p);
+            }
+        }
+    }
 
     if p.at(T![LParen]) && !paren_continues_as_expression(p) {
         parse_raise_call_args(p);
+        while (p.at(T![PreEndInsert]) && p.inline_insert_open())
+            || ((p.at_torn_if_end() || p.at_torn_if_inline())
+                && expressions::at_inline_directives_before(p, |kind| kind == T![Semicolon]))
+        {
+            p.check_iteration_limit();
+            if p.at(T![PreEndInsert]) && p.inline_insert_open() {
+                p.bump_inline_insert_marker();
+            } else {
+                expressions::inline_directives(p);
+            }
+        }
     } else if !at_end_of_statement(p) {
         expressions::expression(p);
     }

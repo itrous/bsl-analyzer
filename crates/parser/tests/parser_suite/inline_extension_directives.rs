@@ -201,3 +201,164 @@ fn real_syntax_errors_and_malformed_markers_remain_visible() {
         parsed.errors()
     );
 }
+
+fn has_node(parsed: &syntax::Parse<syntax::SyntaxNode>, kind: SyntaxKind) -> bool {
+    parsed.syntax_node().descendants().any(|node| node.kind() == kind)
+}
+
+#[test]
+fn a_replaced_header_shares_the_body_and_the_closer_of_the_base() {
+    for (header, closer, kind) in [
+        ("Если А Тогда", "КонецЕсли", SyntaxKind::IF_STMT),
+        ("Пока А Цикл", "КонецЦикла", SyntaxKind::WHILE_STMT),
+        ("Для Каждого Х Из А Цикл", "КонецЦикла", SyntaxKind::FOR_EACH_STMT),
+    ] {
+        let source = format!(
+            "Процедура Тест()\n#Удаление\n{header}\n#КонецУдаления\n#Вставка\n{header}\n\
+             #КонецВставки\n    Б = Истина;\n{closer};\n    В = 1;\nКонецПроцедуры"
+        );
+        let parsed = assert_clean_lossless(&source);
+        assert!(!has_node(&parsed, SyntaxKind::PRE_INSERT_DIR), "{source}");
+        let construct = parsed
+            .syntax_node()
+            .descendants()
+            .find(|node| node.kind() == kind)
+            .unwrap_or_else(|| panic!("no {kind:?} in {source}"));
+        let text = construct.text().to_string();
+        assert!(text.contains("Б = Истина;") && !text.contains("В = 1;"), "{text}");
+    }
+}
+
+#[test]
+fn a_replaced_header_is_read_inside_another_construct_and_a_conditional() {
+    for source in [
+        "Процедура Тест()\nЕсли Г Тогда\n#Удаление\nЕсли А Тогда\n#КонецУдаления\n#Вставка\n\
+         Если Б Тогда\n#КонецВставки\nВ = 1;\nИначе\nВ = 2;\nКонецЕсли;\nКонецЕсли;\nКонецПроцедуры",
+        "Процедура Тест()\n#Если Сервер Тогда\n#Вставка\nД = 1;\nЕсли Б Тогда\n#КонецВставки\n\
+         В = 1;\nКонецЕсли;\n#КонецЕсли\nКонецПроцедуры",
+    ] {
+        let parsed = assert_clean_lossless(source);
+        assert!(!has_node(&parsed, SyntaxKind::PRE_INSERT_DIR), "{source}");
+    }
+}
+
+/// The first insertion opens the construct and the second closes it: neither needs the other
+/// text to be read, and both stay opaque.
+#[test]
+fn a_construct_two_insertions_put_around_the_base_text_stays_opaque() {
+    let source = "Процедура Тест()\n#Вставка\nЕсли Б Тогда\n#КонецВставки\nВ = 1;\n#Вставка\n\
+                  КонецЕсли;\n#КонецВставки\nКонецПроцедуры";
+    let parsed = assert_clean_lossless(source);
+    assert!(has_node(&parsed, SyntaxKind::PRE_INSERT_DIR));
+    assert!(!has_node(&parsed, SyntaxKind::IF_STMT));
+}
+
+#[test]
+fn a_replaced_header_without_a_closer_is_reported() {
+    let source = "Процедура Тест()\n#Удаление\nЕсли А Тогда\n#КонецУдаления\n#Вставка\n\
+                  Если Б Тогда\n#КонецВставки\nВ = 1;\n#Удаление\nКонецЕсли;\n#КонецУдаления\n\
+                  КонецПроцедуры";
+    assert!(parser::parse(source).has_errors());
+}
+
+#[test]
+fn coupled_insertions_and_inserted_closers_parse_cleanly() {
+    for source in [
+        // Insertion 1 opens a loop closed by insertion 2, which also closes the base If and opens
+        // a new If closed by the base: both insertions must be parsed as code together.
+        "Процедура П()\nЕсли А Тогда\n#Вставка\nПока Б Цикл\n#КонецВставки\nХ = 1;\n#Вставка\n\
+         КонецЦикла;\nКонецЕсли;\nЕсли В Тогда\n#КонецВставки\nХ = 2;\nКонецЕсли;\nКонецПроцедуры",
+        // Insertion 1 opens an inner If closed by the base; insertion 2 closes the outer base If.
+        "Процедура Тест()\nЕсли Х Тогда\n#Вставка\nЕсли Б Тогда\n#КонецВставки\nВ = 1;\n\
+         КонецЕсли;\n#Вставка\nКонецЕсли;\n#КонецВставки\nКонецПроцедуры",
+        // Bare Return/Raise right before `#КонецВставки` followed by an enclosing closer.
+        "Процедура П()\nЕсли А Тогда\nХ = 1;\n#Вставка\nКонецЕсли;\nЕсли Б Тогда\nВозврат\n\
+         #КонецВставки\nКонецЕсли;\nКонецПроцедуры",
+        "Процедура П()\nЕсли А Тогда\nХ = 1;\n#Вставка\nКонецЕсли;\nЕсли Б Тогда\n\
+         ВызватьИсключение\n#КонецВставки\nКонецЕсли;\nКонецПроцедуры",
+        // Adjacent string literal segments split across `#КонецВставки`.
+        "Процедура П()\nЕсли А Тогда\nХ = 1;\n#Удаление\nТекст = \"старое\"\n#КонецУдаления\n\
+         #Вставка\nКонецЕсли;\nЕсли Б Тогда\nТекст = \"новое\"\n#КонецВставки\n\"хвост\";\n\
+         КонецЕсли;\nКонецПроцедуры",
+        // Unrelated torn `#Если` in the same method must not disable an inserted loop header.
+        "Процедура П()\n#Если Сервер Тогда\nЕсли А Тогда\n#Иначе\nЕсли Б Тогда\n#КонецЕсли\n\
+         Х = 1;\nКонецЕсли;\n#Удаление\nПока А Цикл\n#КонецУдаления\n#Вставка\nПока Б Цикл\n\
+         #КонецВставки\nХ = 2;\nКонецЦикла;\nКонецПроцедуры",
+        // Torn `#Если` whose branches each insert a header for a shared base closer.
+        "Процедура Тест()\n#Если Сервер Тогда\n#Вставка\nЕсли Б Тогда\n#КонецВставки\n#Иначе\n\
+         #Вставка\nЕсли В Тогда\n#КонецВставки\n#КонецЕсли\nВ = 1;\nКонецЕсли;\nКонецПроцедуры",
+        // Module-level code outside any procedure/function.
+        "#Удаление\nЕсли А Тогда\n#КонецУдаления\n#Вставка\nЕсли Б Тогда\n#КонецВставки\n\
+         В = 1;\nКонецЕсли;",
+        // Balanced `#Если` inside an inserted header does not disable header detection.
+        "Процедура П()\n#Вставка\n#Если Сервер Тогда\nХ = 1;\n#КонецЕсли\nЕсли В Тогда\n\
+         #КонецВставки\nХ = 2;\nКонецЕсли;\nКонецПроцедуры",
+        "Процедура П()\n#Удаление\nЕсли А Тогда\n#КонецУдаления\n#Вставка\nЕсли Б Тогда\n\
+         #Если Сервер Тогда\nХ = 1;\n#КонецЕсли\n#КонецВставки\nХ = 2;\nКонецЕсли;\nКонецПроцедуры",
+        // Continuation keyword (`Исключение`) in its own insertion is coupled to the Try block.
+        "Процедура П()\nЕсли А Тогда\nХ = 0;\n#Вставка\nКонецЕсли;\nПопытка\n#КонецВставки\n\
+         Х = 1;\n#Вставка\nИсключение\n#КонецВставки\nХ = 2;\n#Вставка\nКонецПопытки;\n\
+         Если Б Тогда\n#КонецВставки\nХ = 3;\nКонецЕсли;\nКонецПроцедуры",
+        // Bare Return followed by `#КонецВставки` and `#КонецЕсли` before enclosing closer.
+        "Процедура П()\nЕсли А Тогда\nХ = 1;\n#Если Сервер Тогда\n#Вставка\nКонецЕсли;\n\
+         Если Б Тогда\nВозврат\n#КонецВставки\n#КонецЕсли\nКонецЕсли;\nКонецПроцедуры",
+    ] {
+        let parsed = assert_clean_lossless(source);
+        assert!(!has_node(&parsed, SyntaxKind::PRE_INSERT_DIR), "{source}");
+    }
+}
+
+#[test]
+fn string_literal_does_not_open_an_unanchored_opaque_insertion_pair() {
+    let source = "Процедура П()\nТекст = \"начало\"\n#Удаление\n\"старое\";\n#КонецУдаления\n\
+                  #Вставка\n\"новое\";\nЕсли Б Тогда\n#КонецВставки\nХ = 1;\n#Вставка\n\
+                  КонецЕсли;\n#КонецВставки\nКонецПроцедуры";
+    let parsed = assert_clean_lossless(source);
+    assert!(has_node(&parsed, SyntaxKind::PRE_INSERT_DIR));
+}
+
+#[test]
+fn extract_torn_literal_joins_adjacent_segments_across_insert_end() {
+    let source = "Процедура П()\nЕсли А Тогда\nХ = 1;\n#Вставка\nКонецЕсли;\nЕсли Б Тогда\n\
+                  Текст = \"новое\"\n#КонецВставки\n\"хвост\";\nКонецЕсли;\nКонецПроцедуры";
+    let parsed = assert_clean_lossless(source);
+    let literal = parsed
+        .syntax_node()
+        .descendants()
+        .find(|node| {
+            node.kind() == SyntaxKind::LITERAL && node.text().to_string().contains("новое")
+        })
+        .expect("split string literal");
+    let (text, _) = syntax::sdbl_query::extract_torn_literal(&literal).expect("torn literal text");
+    assert_eq!(text, "новоехвост");
+}
+
+#[test]
+fn string_tail_inside_base_anchored_insertion_joins_cleanly() {
+    let source = "Процедура П()\nЕсли А Тогда\nТекст = \"начало\"\n#Удаление\n\"старое\";\n\
+                  #КонецУдаления\n#Вставка\n\"новое\";\nИначе\nТекст = \"резерв\";\n\
+                  #КонецВставки\nКонецЕсли;\nКонецПроцедуры";
+    let parsed = assert_clean_lossless(source);
+    assert!(!has_node(&parsed, SyntaxKind::PRE_INSERT_DIR));
+}
+
+#[test]
+fn unclosed_delete_after_bare_raise_still_reports_error() {
+    let source = "ВызватьИсключение\n#Удаление\n\"Ошибка\";\nСообщить(\"следующий\");";
+    assert!(parser::parse(source).has_errors());
+}
+
+#[test]
+fn raise_call_args_after_closing_or_deleted_directives_parse_cleanly() {
+    for source in [
+        "Процедура П()\nВызватьИсключение #Удаление Старое #КонецУдаления (а, б);\nКонецПроцедуры",
+        "Процедура П(А, Б)\nЕсли А Тогда\nХ = 1;\n#Вставка\n#Если Сервер Тогда\nИначе\n\
+         ВызватьИсключение\n#Иначе\nИначеЕсли Б Тогда\nВызватьИсключение\n#КонецЕсли\n\
+         (\"Ошибка\", КатегорияОшибки.ОшибкаСети);\n#КонецВставки\nКонецЕсли;\nКонецПроцедуры",
+        "Процедура П(Данные)\nВызватьИсключение\n#Удаление\nСтрока\n#КонецУдаления\n(Данные)\n\
+         #Если Не Сервер Тогда\n.Описание\n#КонецЕсли\n;\nКонецПроцедуры",
+    ] {
+        let parsed = assert_clean_lossless(source);
+        assert!(!has_node(&parsed, SyntaxKind::EMPTY_STMT), "{source}");
+    }
+}

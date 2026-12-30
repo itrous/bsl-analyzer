@@ -186,6 +186,21 @@ pub fn admit(request: &CheckRequest) -> Result<AdmittedModule<'_>, AdmissionErro
             return Err(at(source, AdmissionReason::UnsupportedDirective, &node));
         }
     }
+    for token in root.descendants_with_tokens().filter_map(|element| element.into_token()) {
+        if matches!(
+            token.kind(),
+            SyntaxKind::PRE_INSERT
+                | SyntaxKind::PRE_END_INSERT
+                | SyntaxKind::PRE_DELETE
+                | SyntaxKind::PRE_END_DELETE
+        ) {
+            return Err(refusal(
+                source,
+                AdmissionReason::UnsupportedDirective,
+                Some(token.text_range().start().into()),
+            ));
+        }
+    }
     for child in root.children() {
         if !matches!(
             child.kind(),
