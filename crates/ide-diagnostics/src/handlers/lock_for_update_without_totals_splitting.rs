@@ -377,9 +377,53 @@ mod tests {
                      Цель.Отбор = Истина;\n\
                  КонецПроцедуры\n",
             ),
+            (
+                "copied local after dead return branch",
+                "Процедура П(Флаг) Экспорт\n\
+                     Цель = Новый Структура(\"Отбор\");\n\
+                     Если Флаг Тогда\n\
+                         Цель = Движения.Партии;\n\
+                         Возврат;\n\
+                     КонецЕсли;\n\
+                     Копия = Цель;\n\
+                     Копия.Отбор = Истина;\n\
+                 КонецПроцедуры\n",
+            ),
+            (
+                "Structure.Property structure before dead return branch",
+                "Процедура П(Флаг) Экспорт\n\
+                     Пакет = Новый Структура(\"Ключ\", Новый Структура(\"Отбор\"));\n\
+                     Цель = Неопределено;\n\
+                     Пакет.Свойство(\"Ключ\", Цель);\n\
+                     Если Флаг Тогда\n\
+                         Цель = Движения.Партии;\n\
+                         Возврат;\n\
+                     КонецЕсли;\n\
+                     Цель.Отбор = Истина;\n\
+                 КонецПроцедуры\n",
+            ),
+            (
+                "loop back-edge structure write with dead return branch",
+                "Процедура П(Флаг) Экспорт\n\
+                     Цель = Неопределено;\n\
+                     Для Инд = 1 По 2 Цикл\n\
+                         Если Флаг Тогда\n\
+                             Цель = Движения.Партии;\n\
+                             Возврат;\n\
+                         КонецЕсли;\n\
+                         Если Цель <> Неопределено Тогда\n\
+                             Цель.Отбор = Истина;\n\
+                         КонецЕсли;\n\
+                         Цель = Новый Структура(\"Отбор\");\n\
+                     КонецЦикла;\n\
+                 КонецПроцедуры\n",
+            ),
         ] {
             let found = readonly_in(code);
-            assert!(found.is_empty(), "{label} must not trigger ReadOnlyPropertyAssignment:\n{found:#?}");
+            assert!(
+                found.is_empty(),
+                "{label} must not trigger ReadOnlyPropertyAssignment:\n{found:#?}"
+            );
         }
 
         // Guarded conditional assignment keeps reporting read-only property writes.
@@ -400,7 +444,8 @@ mod tests {
             "guarded non-Undefined write to read-only property must still report"
         );
 
-        // Out-argument assignment via `Структура.Свойство` keeps reporting read-only writes.
+        // Out-argument assignment via `Структура.Свойство` keeps reporting read-only writes
+        // regardless of the previous value of the variable.
         let property_out_arg = "\
 Процедура П() Экспорт
     Пакет = Новый Структура(\"ОбъектЗапроса\", Новый Запрос);
@@ -413,6 +458,25 @@ mod tests {
             readonly_in(property_out_arg).len(),
             1,
             "Structure.Property out-argument write to read-only property must still report"
+        );
+        assert_eq!(
+            readonly_in(&property_out_arg.replace("Зап = Неопределено;", "Зап = 0;")).len(),
+            1,
+            "Structure.Property out-argument write after non-empty init must still report"
+        );
+
+        // Chained read-only write through a refined root keeps reporting.
+        let refined_query = "\
+Процедура П() Экспорт
+    Зап = Новый Запрос;
+    Зап.Текст = \"ВЫБРАТЬ 1 КАК Число\";
+    Зап.Выполнить().Колонки = Неопределено;
+КонецПроцедуры
+";
+        assert_eq!(
+            readonly_in(refined_query).len(),
+            1,
+            "refined Query root chain must keep reporting ReadOnlyPropertyAssignment"
         );
     }
 

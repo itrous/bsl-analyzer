@@ -202,6 +202,7 @@ impl<'db> InferenceContext<'db> {
                             reject_shared_vars: true,
                             reject_by_ref_params: true,
                             reject_user_calls: true,
+                            resolve_register_records_members: true,
                             stmt_reads: Some(read_index),
                             ..PathWalk::default()
                         })

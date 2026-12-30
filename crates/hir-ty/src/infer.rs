@@ -282,6 +282,8 @@ struct PathWalk {
     reject_open_calls: bool,
     /// Refuse user method/function calls whose sequential return type is not flow-proved.
     reject_user_calls: bool,
+    /// Resolve `Движения.<Регистр>` on a proven document collection to its record-set type.
+    resolve_register_records_members: bool,
     stmt_reads: Option<Arc<dataflow::reaching_defs::StatementReadIndex>>,
     /// Call bindings by callee expression, also used while proving earlier calls harmless.
     call_bindings: FxHashMap<ExprId, usize>,
@@ -6810,6 +6812,18 @@ impl<'db> InferenceContext<'db> {
             Expr::Field { .. } if self.form_control_fixed_by_the_form(expr) => {
                 Some(vec![self.expr_types.get(&expr).copied()?])
             }
+            Expr::Field { base, field } if walk.resolve_register_records_members => {
+                let base_id = ExprId::from_idx(*base);
+                let walked = self.expr_types.get(&base_id).copied()?;
+                let receiver_types = self.types_on_every_path(base_id, walk)?;
+                if receiver_types.is_empty() || receiver_types.iter().any(|ty| *ty != walked) {
+                    return None;
+                }
+                if let Some(ty) = self.register_records_member_ty(base_id, walked, field) {
+                    return Some(vec![ty]);
+                }
+                Some(vec![self.expr_types.get(&expr).copied()?])
+            }
             Expr::Field { base, .. } | Expr::Index { base, .. } => through_receiver(base, walk),
             Expr::MethodCall { receiver, .. } if walk.inferred_leaves => {
                 through_receiver(receiver, walk)
@@ -7813,12 +7827,7 @@ impl<'db> InferenceContext<'db> {
                                     EnvMemberKind::Property,
                                 );
                             }
-                            if info.is_readonly
-                                && self.readonly_property_holds_on_reaching_paths(
-                                    ExprId::from_idx(*base),
-                                    field,
-                                )
-                            {
+                            if info.is_readonly {
                                 self.push_inference_diagnostic(
                                     InferenceDiagnostic::ReadOnlyPropertyAssignment {
                                         lhs: target_id,
@@ -7870,12 +7879,7 @@ impl<'db> InferenceContext<'db> {
                                 );
                                 self.check_compat_mode_type_member(target_id, base_ty, field);
                             }
-                            if info.is_readonly
-                                && self.readonly_property_holds_on_reaching_paths(
-                                    ExprId::from_idx(*base),
-                                    field,
-                                )
-                            {
+                            if info.is_readonly {
                                 self.push_inference_diagnostic(
                                     InferenceDiagnostic::ReadOnlyPropertyAssignment {
                                         lhs: target_id,
@@ -8219,10 +8223,6 @@ impl<'db> InferenceContext<'db> {
                     self.db, &resolver, base_ty, field,
                 ) {
                     info.ty
-                } else if let Some(ty) =
-                    self.register_records_member_ty(ExprId::from_idx(*base), base_ty, field)
-                {
-                    ty
                 } else {
                     let base_kind = self.db.lookup_type(base_ty);
                     // A metadata collection is as closed a receiver as an object: its
