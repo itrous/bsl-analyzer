@@ -61,6 +61,7 @@ impl TextFlow {
     pub(crate) fn estimated_heap(&self) -> usize {
         stdx::heap::vec_bytes::<intern::NormName>(self.torn_exports.len())
             + stdx::heap::map_table_bytes::<ExprId, ()>(self.local_writes.len())
+            + stdx::heap::map_table_bytes::<ExprId, ()>(self.visible_export_writes.len())
             + self.shadow_facts.estimated_heap()
     }
 }
@@ -92,6 +93,10 @@ impl InferOwnerResult {
 
     pub fn is_local_write(&self, target: ExprId) -> bool {
         self.text_flow().local_writes.contains(&target)
+    }
+
+    pub fn is_visible_export_write(&self, target: ExprId) -> bool {
+        self.text_flow().visible_export_writes.contains(&target)
     }
 }
 
