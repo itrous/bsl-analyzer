@@ -80,7 +80,7 @@ pub use graph_baseline::{
     GraphPublishReport, GraphSnapshotRecord, GraphUnresolvedCallRecord,
     PostgresGraphBaselineAdapter, GRAPH_PG_SCHEMA_VERSION,
 };
-pub use hybrid::{fuse_smart, FusedHit, Modality};
+pub use hybrid::{fuse_smart, fusion_key, FusedHit, FusionKey, Modality};
 pub use index::{SearchResult, VectorIndex};
 pub use lexical::is_exact_symbol_definition;
 pub use local_baseline::LocalStoreBaselineAdapter;

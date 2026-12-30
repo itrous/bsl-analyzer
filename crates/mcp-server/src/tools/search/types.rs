@@ -288,6 +288,17 @@ fn output_schema<T: JsonSchema + std::any::Any>() -> Arc<serde_json::Map<String,
     Arc::new(schema)
 }
 
+/// The root tables a fused list is rendered with, one per modality.
+///
+/// The two modalities take the engine lock separately, with the query embed between them, so a
+/// live root transition can land in that window and leave their answers to different generations.
+/// Every hit is therefore anchored with the table its own answer was read under.
+#[derive(Clone, Copy, Default)]
+pub(super) struct HitRoots<'a> {
+    pub(super) lexical: Option<&'a bsl_search::WorkspaceRoots>,
+    pub(super) semantic: Option<&'a bsl_search::WorkspaceRoots>,
+}
+
 /// The outcome of producing one modality's code hits, separated from presentation so the
 /// hybrid path can fuse two modalities. Hard policy/terminal failures stay `Err(McpError)`;
 /// these soft states let `hybrid_code` reproduce today's lexical messages and degrade

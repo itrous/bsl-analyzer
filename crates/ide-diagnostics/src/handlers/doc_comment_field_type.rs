@@ -176,13 +176,16 @@ pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
 
     if check_module_vars {
         let module_id = hir::ModuleId::new(ctx.file_id);
+        let interface = ctx.module_interface();
         for (idx, item) in item_tree.top_level_items().iter().enumerate() {
             let ModItem::Variable(var_idx) = item else {
                 continue;
             };
             let var = item_tree.variable(*var_idx);
             let variable_id = VariableId { module: module_id, local_id: idx as u32 };
-            let Some(vdocs) = ctx.variable_docs(variable_id) else {
+            let Some(vdocs) =
+                interface.find_variable_by_id(variable_id).and_then(|v| v.docs.as_deref())
+            else {
                 continue;
             };
             if vdocs.purpose.is_none() && vdocs.link.is_none() {
