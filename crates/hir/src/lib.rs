@@ -256,8 +256,8 @@ pub use hir_ty::method_graph::{
 };
 pub use hir_ty::method_resolution::{resolve_qualified_call, MethodResolution};
 pub use hir_ty::narrow::{
-    narrow_or_base, narrow_or_base_indexed, narrow_query, narrowed_type_at, NarrowExprIndex,
-    NarrowSolution, NarrowState,
+    method_narrow_query, module_code_narrow_query, narrow_or_base, narrow_query, narrowed_type_at,
+    set_narrow_lru_capacity, NarrowExprIndex, NarrowSolution, NarrowState,
 };
 pub use hir_ty::notify_export_protection::{
     command_module_export_protection, command_module_export_verdict, CommandModuleExportProtection,
