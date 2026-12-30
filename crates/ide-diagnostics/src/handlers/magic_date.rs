@@ -3,9 +3,10 @@ use crate::metadata::*;
 use crate::utils::literal_context;
 use crate::{BodyContext, Diagnostic, DiagnosticCode};
 use hir::LocalRange;
+use rustc_hash::FxHashSet;
 use std::collections::HashSet;
 use stdx::case::CaseExt;
-use syntax::{SyntaxKind, SyntaxNode, SyntaxToken};
+use syntax::{SyntaxKind, SyntaxNode, SyntaxToken, TextRange};
 
 pub const METADATA: DiagnosticMetadata = define_metadata! {
     diagnostic_type: DiagnosticType::CodeSmell,
@@ -51,6 +52,11 @@ impl Config {
 
         Self { authorized_dates }
     }
+}
+
+#[inline]
+pub(crate) fn is_candidate_token(token: &SyntaxToken) -> bool {
+    is_date_literal(token)
 }
 
 fn is_date_literal(token: &SyntaxToken) -> bool {
@@ -129,7 +135,7 @@ fn is_authorized(date_str: &str, config: &Config) -> bool {
     config.authorized_dates.contains(&digits_only)
 }
 
-fn is_excluded_context(token: &SyntaxToken) -> bool {
+fn is_excluded_context(token: &SyntaxToken, complex_assigns: &FxHashSet<TextRange>) -> bool {
     use tracing::debug;
 
     if is_in_return_statement(token) {
@@ -152,7 +158,7 @@ fn is_excluded_context(token: &SyntaxToken) -> bool {
         debug!("Excluded: in property assignment");
         return true;
     }
-    if is_in_date_function_simple_assignment(token) {
+    if is_in_date_function_simple_assignment(token, complex_assigns) {
         debug!("Excluded: in date function simple assignment");
         return true;
     }
@@ -192,13 +198,16 @@ fn is_in_structure_or_correspondence_insert(token: &SyntaxToken) -> bool {
     false
 }
 
-fn is_in_date_function_simple_assignment(token: &SyntaxToken) -> bool {
+fn is_in_date_function_simple_assignment(
+    token: &SyntaxToken,
+    complex_assigns: &FxHashSet<TextRange>,
+) -> bool {
     let mut node = token.parent();
     let mut arg_list: Option<SyntaxNode> = None;
 
-    while let Some(current) = node.clone() {
+    while let Some(current) = node {
         if current.kind() == SyntaxKind::ARG_LIST {
-            arg_list = Some(current.clone());
+            arg_list = Some(current);
             break;
         }
         if matches!(current.kind(), SyntaxKind::PROCEDURE_DEF | SyntaxKind::FUNCTION_DEF) {
@@ -219,33 +228,31 @@ fn is_in_date_function_simple_assignment(token: &SyntaxToken) -> bool {
         return false;
     }
 
-    let has_date_ident = parent_expr
-        .descendants_with_tokens()
-        .filter_map(|e| e.into_token())
-        .filter(|t| t.kind() == SyntaxKind::IDENT)
-        .any(|t| {
-            let name = t.text().fold_lower();
-            name == "дата" || name == "date"
+    let is_date_call = parent_expr
+        .children_with_tokens()
+        .take_while(|e| e.kind() != SyntaxKind::ARG_LIST)
+        .any(|e| match e {
+            syntax::NodeOrToken::Token(t) if t.kind() == SyntaxKind::IDENT => {
+                let name = t.text().fold_lower();
+                name == "дата" || name == "date"
+            }
+            syntax::NodeOrToken::Node(n) if n.kind() == SyntaxKind::IDENT => {
+                n.first_token().is_some_and(|t| {
+                    let name = t.text().fold_lower();
+                    name == "дата" || name == "date"
+                })
+            }
+            _ => false,
         });
 
-    if !has_date_ident {
+    if !is_date_call {
         return false;
     }
 
     let mut expr_node = Some(parent_expr);
     while let Some(current) = expr_node {
         if current.kind() == SyntaxKind::ASSIGN_STMT {
-            let has_dot = current
-                .descendants_with_tokens()
-                .any(|e| e.as_token().is_some_and(|t| t.kind() == SyntaxKind::DOT));
-
-            if has_dot {
-                return false;
-            }
-
-            let has_binary = current.descendants().any(|d| d.kind() == SyntaxKind::BINARY_EXPR);
-
-            return !has_binary;
+            return !complex_assigns.contains(&current.text_range());
         }
         expr_node = current.parent();
     }
@@ -254,7 +261,12 @@ fn is_in_date_function_simple_assignment(token: &SyntaxToken) -> bool {
 }
 
 #[inline]
-pub fn check_token(token: &SyntaxToken, acc: &mut Vec<Diagnostic<LocalRange>>, ctx: &BodyContext) {
+pub fn check_token(
+    token: &SyntaxToken,
+    complex_assigns: &FxHashSet<TextRange>,
+    acc: &mut Vec<Diagnostic<LocalRange>>,
+    ctx: &BodyContext,
+) {
     let code = DiagnosticCode::MagicDate;
 
     if ctx.is_disabled_with_metadata(code) {
@@ -279,7 +291,7 @@ pub fn check_token(token: &SyntaxToken, acc: &mut Vec<Diagnostic<LocalRange>>, c
         return;
     }
 
-    if is_excluded_context(token) {
+    if is_excluded_context(token, complex_assigns) {
         return;
     }
 
@@ -459,6 +471,32 @@ mod tests {
         let code = r#"День = Дата("00020101") + Шаг;"#;
         let diagnostics = check_diagnostics_for(code, DiagnosticCode::MagicDate);
         assert_eq!(diagnostics.len(), 1, "Дата() in expression should be detected");
+    }
+
+    #[test]
+    fn test_date_function_binary_arg_detected() {
+        let code = r#"День = Дата('20200101' + Шаг);"#;
+        let diagnostics = check_diagnostics_for(code, DiagnosticCode::MagicDate);
+        assert_eq!(diagnostics.len(), 1, "Expression inside Дата() argument should be detected");
+    }
+
+    #[test]
+    fn test_date_function_indexed_field_target_detected() {
+        for code in [
+            r#"Документ.Даты[Номер + 1] = Дата("20240101");"#,
+            r#"Объект.Таблица[0] = Дата('20200101');"#,
+            r#"Даты[Номер + 1] = Дата("20240101");"#,
+        ] {
+            let diagnostics = check_diagnostics_for(code, DiagnosticCode::MagicDate);
+            assert_eq!(diagnostics.len(), 1, "{code}");
+        }
+    }
+
+    #[test]
+    fn test_date_function_wrapped_in_call_assignment_excluded() {
+        let code = r#"День = Формат(Дата('20200101'), "ДФ=yyyyMMdd");"#;
+        let diagnostics = check_diagnostics_for(code, DiagnosticCode::MagicDate);
+        assert_eq!(diagnostics.len(), 0, "{code}");
     }
 
     #[test]

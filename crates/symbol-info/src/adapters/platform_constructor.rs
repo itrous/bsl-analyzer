@@ -1,20 +1,20 @@
-use bsl_platform::{platform_constructors_query, PlatformDataInner, TypeNameInput};
+use bsl_platform::PlatformDataInner;
 use ide_db::RootDatabase;
 use smol_str::SmolStr;
 
 use crate::adapters::params::build_constructor_params;
 use crate::domain::{MethodKind, SignatureSource, SymbolSignature, TypeRef};
 
-pub(super) fn build(db: &dyn RootDatabase, type_name: &str) -> Option<Vec<SymbolSignature>> {
-    let input = TypeNameInput::new(db, type_name.to_string());
-    let ctors = platform_constructors_query(db, input);
+pub(super) fn build(_db: &dyn RootDatabase, type_name: &str) -> Option<Vec<SymbolSignature>> {
+    let platform = PlatformDataInner::instance();
+    let ctors = platform.get_constructors(type_name);
     if ctors.is_empty() {
         return None;
     }
 
     let mut signatures = Vec::with_capacity(ctors.len());
-    for ctor in ctors.iter() {
-        let docs = PlatformDataInner::instance().get_constructor_docs(ctor.id);
+    for ctor in ctors {
+        let docs = platform.get_constructor_docs(ctor.id);
         let name_russian = if let Some(variant) = &ctor.variant_name {
             SmolStr::from(format!("{}.{}", type_name, variant))
         } else {

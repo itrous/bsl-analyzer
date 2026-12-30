@@ -1090,11 +1090,19 @@ mod tests {
             batch.finish(Outcome::Completed);
         });
         assert_summary_invariant(&records, 1, mutations);
-        // An early timer flush and the remaining full size interval both emit progress.
-        let progress = records.iter().filter(|r| r["outcome"] == "progress").count();
-        assert!(progress >= 2, "{records:?}");
-        let old_size_only_count = 1 + 1 + 2 * (mutations / SUMMARY_FILES) + 1;
-        assert_ne!(records.len() as u64, old_size_only_count);
+        // A summary flushed by its size alone carries exactly `SUMMARY_FILES` files, so a
+        // smaller first one proves the timer flush. The full size interval left after it emits
+        // progress as well.
+        let progress: Vec<u64> = records
+            .iter()
+            .filter(|r| r["outcome"] == "progress")
+            .map(|r| r["files"].as_u64().unwrap())
+            .collect();
+        assert!(
+            progress.first().is_some_and(|files| *files < SUMMARY_FILES),
+            "the timer flushed nothing: {records:?}"
+        );
+        assert!(progress.len() as u64 > mutations / SUMMARY_FILES, "{records:?}");
         let terminal = records.last().unwrap();
         assert_eq!(terminal["outcome"], "completed");
         assert_eq!(terminal["committed_totals"]["sqlite_vectors_removed"], 2 * mutations);

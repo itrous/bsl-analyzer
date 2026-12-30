@@ -4,8 +4,10 @@
 not generated. The analyzer loads it at runtime and applies it to every help
 corpus it serves — the built-in interface facts (`platform_facts.json`), an
 installed platform, or a corpus package — so a correction reaches whichever
-source is configured. `build.rs` does not take part in it: the crate's build
-step generates the EDT global catalog only. The base `platform_facts.json`
+source is configured. One section corrects the EDT global catalog as well, also
+at runtime (see "System enumeration environment correction schema"). `build.rs`
+does not take part in it: the crate's build step generates the catalog from its
+file as it stands. The base `platform_facts.json`
 remains an unchanged extract of the 1C platform help archives.
 
 ## Method parameter override schema
@@ -411,6 +413,38 @@ member a corpus does not have does not apply to it, two entries resolving to
 one record are refused, and the curated entries are guarded by
 `crates/bsl-platform/tests/bundled_facts.rs`.
 
+## System enumeration environment correction schema
+
+<!-- overlay-document -->
+```json
+{
+  "schema_version": 1,
+  "method_parameter_overrides": [],
+  "system_enum_environment_corrections": [
+    {
+      "environment": "thin_client",
+      "available": true,
+      "enumerations": ["ArchiveFileCompressionMethod", "DataLockMode"],
+      "evidence_source": "a runtime probe evaluates the names in the thin client of both releases",
+      "rationale": "the EDT model leaves the environment out"
+    }
+  ]
+}
+```
+
+States whether system enumerations are available in one environment, against the
+EDT model that says the opposite. Two records carry the availability of an
+enumeration, and both take the correction: the symbol of `global_catalog.json`,
+in every release of it, which the `UnavailableInEnvironment` check reads, and
+the type record of the served corpus, which `syntax_help` and hover show.
+`environment` is `thin_client` or `server`, the two a probe has covered; the
+other environments of the record keep what the model says. A name may be spelled
+in either language. A name a corpus does not have does not apply to it, and a
+name repeated for one environment is refused. The curated entries are guarded by
+`crates/bsl-platform/tests/bundled_facts.rs`: every name must be a system
+enumeration of the catalog, and an entry the regenerated catalog already agrees
+with fails there and is to be removed.
+
 ## Type member surface attestation schema
 
 <!-- overlay-document -->
@@ -569,6 +603,55 @@ run of the analyzer over real configurations, with the fact in place and without
 callee and parameter index the new findings land on is judged, and that run is what found
 the one wrong record three readings of the prose had left behind. A record added on prose
 alone is not attested, it is guessed.
+
+## Element name correction schema
+
+<!-- overlay-document -->
+```json
+{
+  "schema_version": 1,
+  "method_parameter_overrides": [],
+  "element_name_corrections": [
+    {
+      "elements": [
+        {
+          "russian_name": "РусскоеИмя",
+          "english_name": "MisspeltName",
+          "platform_english_name": "PlatformName"
+        }
+      ],
+      "evidence_source": "a run that shows the platform has one name and lacks the other",
+      "rationale": "the help misspells the name, so code that works is reported"
+    }
+  ],
+  "property_name_aliases": [
+    {
+      "type": "EnglishCanonicalType",
+      "russian_name": "РусскоеИмяСвойства",
+      "english_names": ["FormerName", "CurrentName"],
+      "evidence_source": "a run that shows the platform knows both names",
+      "rationale": "a corpus carries one of the names, and code with the other is reported"
+    }
+  ]
+}
+```
+
+`element_name_corrections` replaces a name the platform does not have. An element, that is a
+type, a method, a property or a global function, is found by the pair of names the corpus
+gives it, wherever the pair occurs. `platform_english_name`, `platform_russian_name` or both
+state the right name. A type takes its members and every type list that names it along. A
+pair the corpus does not have is skipped, and so is a type whose right name another type
+already has.
+
+`property_name_aliases` is for a property the platform knows by several English names. Missing
+English names are attached as lookup aliases on the canonical property record (without duplicating
+the property in completion or type member lists).
+
+`element_name_corrections` is also applied to `PlatformGlobalCatalog` (deduplicating when the
+corrected global symbol already exists). Both sections are applied after all the others, so the
+other sections address an element by the name the corpus gives it. The test
+`every_corrected_name_is_a_misspelt_name_of_the_built_in_facts` tells when the source of the
+facts has been fixed and a correction is to be deleted.
 
 ## Method-local scope
 

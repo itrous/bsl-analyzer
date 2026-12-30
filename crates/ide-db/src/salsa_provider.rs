@@ -515,18 +515,40 @@ impl AnalysisProvider for SalsaProvider<'_> {
         }
     }
 
-    fn resolve_doc_see_target(
+    fn resolve_doc_see_reference(
         &self,
         file_id: FileId,
         target: &hir::QualifiedName,
+        kind: hir::DocSeeTargetKind,
     ) -> hir::DocSeeTargetResolution {
-        hir::resolve_reference_value(
+        hir::resolve_reference(
             self.db,
             ModuleId::new(file_id),
             target,
+            kind,
             self.effective_for(file_id),
             self.weaving_for(file_id),
         )
+    }
+
+    fn resolve_inherited_method_docs(
+        &self,
+        file_id: FileId,
+        method_id: MethodId,
+        initial_link: &str,
+    ) -> hir::InheritedMethodDocs {
+        hir::resolve_inherited_method_docs(
+            self.db,
+            ModuleId::new(file_id),
+            method_id,
+            initial_link,
+            self.effective_for(file_id),
+            self.weaving_for(file_id),
+        )
+    }
+
+    fn resolve_doc_type_name(&self, file_id: FileId, raw_name: &str) -> hir::DocTypeNameResolution {
+        hir::resolve_doc_type_name(self.db, file_id, raw_name)
     }
 
     fn interface_variable_named(

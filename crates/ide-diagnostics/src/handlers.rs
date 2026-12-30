@@ -50,7 +50,10 @@ pub mod doc_comment_complex_type_with_link;
 pub mod doc_comment_description_ends_on_dot;
 pub mod doc_comment_field_in_description_suggestion;
 pub mod doc_comment_field_name;
+pub mod doc_comment_field_type;
 pub mod doc_comment_parameter_in_description_suggestion;
+pub mod doc_comment_ref_link;
+pub mod doc_comment_type;
 pub mod doc_comment_use_minus;
 pub mod double_negatives;
 pub mod duplicate_alias_in_query;
@@ -386,9 +389,12 @@ pub fn get_metadata(code: DiagnosticCode) -> Option<&'static DiagnosticMetadata>
             Some(&doc_comment_field_in_description_suggestion::METADATA)
         }
         DiagnosticCode::DocCommentFieldName => Some(&doc_comment_field_name::METADATA),
+        DiagnosticCode::DocCommentFieldType => Some(&doc_comment_field_type::METADATA),
         DiagnosticCode::DocCommentParameterInDescriptionSuggestion => {
             Some(&doc_comment_parameter_in_description_suggestion::METADATA)
         }
+        DiagnosticCode::DocCommentRefLink => Some(&doc_comment_ref_link::METADATA),
+        DiagnosticCode::DocCommentType => Some(&doc_comment_type::METADATA),
         DiagnosticCode::DocCommentUseMinus => Some(&doc_comment_use_minus::METADATA),
         DiagnosticCode::LinkPartCommentSpace => Some(&link_part_comment_space::METADATA),
         DiagnosticCode::ReservedParameterNames => Some(&reserved_parameter_names::METADATA),

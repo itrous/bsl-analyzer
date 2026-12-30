@@ -1,4 +1,4 @@
-use bsl_platform::{platform_type_query, PlatformDataInner, TypeNameInput};
+use bsl_platform::PlatformDataInner;
 use ide_db::RootDatabase;
 use rustc_hash::FxHashSet;
 use stdx::case::CaseExt;
@@ -38,8 +38,7 @@ pub(super) fn new_expr_completions<DB: RootDatabase>(
         if !seen.insert(ctor.type_name.as_str().to_string()) {
             continue;
         }
-        let Some(ty) = platform_type_query(db, TypeNameInput::new(db, ctor.type_name.to_string()))
-        else {
+        let Some(ty) = data.get_type(&ctor.type_name) else {
             continue;
         };
         // Same gates as the `Новый X` diagnostic: homonym names carry an

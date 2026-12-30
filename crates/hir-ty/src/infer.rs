@@ -45,6 +45,8 @@ mod query_facts;
 mod replacement;
 #[path = "infer_search_by_literal.rs"]
 mod search_by_literal;
+#[path = "infer_style_constructors.rs"]
+mod style_constructors;
 pub use replacement::{replacement_applicability, ReplacementApplicability};
 
 static DEPRECATED_PLATFORM_MEMBER_OWNERS: Lazy<FxHashSet<String>> = Lazy::new(|| {
@@ -155,6 +157,7 @@ pub(crate) mod heap_estimate {
                 r.call_arg_bindings.len(),
             )
             + vec_bytes::<ExprId>(r.return_expr_ids.len())
+            + vec_bytes::<ExprId>(r.spreadsheet_style_constructors.len())
             + crate::static_string::result_extras_heap(
                 &r.text_flow,
                 r.notify_constructor_environments.len(),
@@ -175,6 +178,7 @@ pub(crate) mod heap_estimate {
                 r.diagnostics.len(),
                 r.call_arg_bindings.len(),
             )
+            + vec_bytes::<ExprId>(r.spreadsheet_style_constructors.len())
             + crate::static_string::result_extras_heap(
                 &r.text_flow,
                 r.notify_constructor_environments.len(),
@@ -272,6 +276,9 @@ struct PathWalk {
     require_known_on_every_path: bool,
     /// Refuse module-level `Перем` and application-module exports that another method can mutate.
     reject_shared_vars: bool,
+    reject_by_ref_params: bool,
+    reject_open_calls: bool,
+    stmt_reads: Option<Arc<dataflow::reaching_defs::StatementReadIndex>>,
     /// Call bindings by callee expression, also used while proving earlier calls harmless.
     call_bindings: FxHashMap<ExprId, usize>,
 }
@@ -2042,6 +2049,8 @@ pub struct BodyInferenceResult {
     pub reaching_defs_work_spent: usize,
 
     pub(crate) return_expr_ids: Vec<ExprId>,
+    /// Sorted `ExprId`s of style constructors proven to decorate only spreadsheet documents.
+    pub(crate) spreadsheet_style_constructors: Box<[ExprId]>,
     /// Some value the method returns may have no known type. The return type cannot say so: an
     /// unknown arm is absorbed by the concrete arms of the union, so the result typed as one
     /// reference may still hold whatever that arm produced.
@@ -2072,6 +2081,7 @@ impl BodyInferenceResult {
             reaching_defs_incomplete: false,
             reaching_defs_work_spent: 0,
             return_expr_ids: Vec::new(),
+            spreadsheet_style_constructors: Box::default(),
             open_result: false,
         }
     }
@@ -2105,6 +2115,7 @@ pub struct ModuleCodeInferenceResult {
     pub reaching_defs_incomplete: bool,
     /// See [`BodyInferenceResult::reaching_defs_work_spent`].
     pub reaching_defs_work_spent: usize,
+    pub(crate) spreadsheet_style_constructors: Box<[ExprId]>,
 }
 
 impl Default for ModuleCodeInferenceResult {
@@ -2129,6 +2140,7 @@ impl Default for ModuleCodeInferenceResult {
             query_facts_incomplete: false,
             reaching_defs_incomplete: false,
             reaching_defs_work_spent: 0,
+            spreadsheet_style_constructors: Box::default(),
         }
     }
 }
@@ -2159,6 +2171,7 @@ impl ModuleCodeInferenceResult {
             query_facts_incomplete: body.query_facts_incomplete,
             reaching_defs_incomplete: body.reaching_defs_incomplete,
             reaching_defs_work_spent: body.reaching_defs_work_spent,
+            spreadsheet_style_constructors: body.spreadsheet_style_constructors,
         }
     }
 }
@@ -2189,6 +2202,14 @@ impl InferOwnerResult {
             InferOwnerResult::Method(r) => r.expr_types.get(&expr).copied(),
             InferOwnerResult::ModuleCode(r) => r.expr_types.get(&expr).copied(),
         }
+    }
+
+    pub fn is_spreadsheet_style_constructor(&self, expr: ExprId) -> bool {
+        let list = match self {
+            InferOwnerResult::Method(r) => &r.spreadsheet_style_constructors,
+            InferOwnerResult::ModuleCode(r) => &r.spreadsheet_style_constructors,
+        };
+        list.binary_search_by_key(&expr.into_raw(), |id| id.into_raw()).is_ok()
     }
 
     pub fn assignment_target_resolution(&self, expr: ExprId) -> Option<&BareNameResolution> {
@@ -4711,6 +4732,11 @@ impl<'db> InferenceContext<'db> {
         let query_facts =
             if query_facts_incomplete { Default::default() } else { self.query_facts() };
         let local_writes = self.local_writes();
+        let spreadsheet_style_constructors = if query_facts_incomplete {
+            Box::default()
+        } else {
+            self.spreadsheet_style_constructors(&local_writes)
+        };
         let open_result = self.returns_open_value();
         if self.global_exports.is_none()
             && self
@@ -4767,6 +4793,7 @@ impl<'db> InferenceContext<'db> {
             reaching_defs_incomplete,
             reaching_defs_work_spent,
             return_expr_ids: self.return_expr_ids,
+            spreadsheet_style_constructors,
             open_result,
         }
     }
@@ -6825,6 +6852,9 @@ impl<'db> InferenceContext<'db> {
     /// when [`PathWalk::weigh_possible_writes`] is set, and is passed over otherwise.
     fn types_on_every_path(&self, expr: ExprId, walk: &mut PathWalk) -> Option<Vec<TypeId>> {
         const MAX_DEPTH: usize = 16;
+        if walk.reject_open_calls && self.is_open_call_expr(expr) {
+            return None;
+        }
         // A branch that checked the type fixed it on every path reaching the use inside it.
         if let Some(checked) = self.checked_receivers.get(&expr) {
             return Some(vec![*checked]);
@@ -6881,6 +6911,9 @@ impl<'db> InferenceContext<'db> {
                         return None;
                     }
                 }
+                if walk.reject_by_ref_params && is_non_val_param(&self.body, name.as_str()) {
+                    return None;
+                }
                 if !self.body_writes_name(name) {
                     // Not a local: only the configuration root and an attested system
                     // enumeration, which the platform names globally, are the same on every
@@ -6895,12 +6928,13 @@ impl<'db> InferenceContext<'db> {
                 let reaching = match walk.own_defs.clone() {
                     Some(defs) => {
                         let mut found = if walk.weigh_possible_writes {
-                            crate::possible_writes::defs_reaching_read(
+                            crate::possible_writes::defs_reaching_read_with_index(
                                 &self.body,
                                 &defs,
                                 name.as_str(),
                                 expr,
                                 use_stmt,
+                                walk.stmt_reads.as_deref(),
                             )?
                         } else {
                             use hir_def::body::events::EvalPoint;

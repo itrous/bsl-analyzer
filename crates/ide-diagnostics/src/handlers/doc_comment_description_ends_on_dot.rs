@@ -196,4 +196,15 @@ Procedure Test(Items)
 EndProcedure"#;
         assert!(check_ast_diagnostic_with_config(fixed_coll, enabled_config(), check).is_empty());
     }
+
+    #[test]
+    fn single_word_continuation_does_not_break_description() {
+        let code = r#"// Параметры:
+//  Код - Строка - код
+//  покупателя
+Процедура Тест(Код)
+КонецПроцедуры"#;
+        let diags = check_ast_diagnostic_with_config(code, enabled_config(), check);
+        assert_eq!(diags.len(), 1);
+    }
 }

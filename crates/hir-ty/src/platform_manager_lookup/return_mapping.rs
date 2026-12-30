@@ -57,54 +57,7 @@ pub(crate) fn metadata_kind_to_prefix_and_mdo(
     kind: MetadataKind,
 ) -> Option<(&'static str, MdoType)> {
     let prefix = kind.platform_prefix()?;
-    let parent_mdo = match kind {
-        MetadataKind::CatalogObject | MetadataKind::CatalogRef => MdoType::Catalog,
-        MetadataKind::DocumentObject | MetadataKind::DocumentRef => MdoType::Document,
-        MetadataKind::EnumRef => MdoType::Enum,
-        MetadataKind::TaskRef | MetadataKind::TaskObject => MdoType::Task,
-        MetadataKind::BusinessProcessRef | MetadataKind::BusinessProcessObject => {
-            MdoType::BusinessProcess
-        }
-        MetadataKind::DataProcessorObject => MdoType::DataProcessor,
-        MetadataKind::ReportObject => MdoType::Report,
-        MetadataKind::ExchangePlanRef | MetadataKind::ExchangePlanObject => MdoType::ExchangePlan,
-        MetadataKind::ChartOfAccountsRef | MetadataKind::ChartOfAccountsObject => {
-            MdoType::ChartOfAccounts
-        }
-        MetadataKind::ChartOfCharacteristicTypesRef
-        | MetadataKind::ChartOfCharacteristicTypesObject => MdoType::ChartOfCharacteristicTypes,
-        MetadataKind::ChartOfCalculationTypesRef | MetadataKind::ChartOfCalculationTypesObject => {
-            MdoType::ChartOfCalculationTypes
-        }
-        MetadataKind::InformationRegisterRecordManager
-        | MetadataKind::InformationRegisterRecordSet
-        | MetadataKind::InformationRegisterRecord => MdoType::InformationRegister,
-        MetadataKind::AccumulationRegisterRecordSet | MetadataKind::AccumulationRegisterRecord => {
-            MdoType::AccumulationRegister
-        }
-        MetadataKind::AccountingRegisterRecordSet | MetadataKind::AccountingRegisterRecord => {
-            MdoType::AccountingRegister
-        }
-        MetadataKind::CalculationRegisterRecordSet | MetadataKind::CalculationRegisterRecord => {
-            MdoType::CalculationRegister
-        }
-        MetadataKind::ConstantValueManager => MdoType::Constant,
-        MetadataKind::QueueMessage => MdoType::Queue,
-        // The external kinds have no prefix; `?` above already answered for them.
-        MetadataKind::ExternalDataProcessorObject
-        | MetadataKind::ExternalReportObject
-        | MetadataKind::InformationRegisterRef
-        | MetadataKind::AccumulationRegisterRef
-        | MetadataKind::AccountingRegisterRef
-        | MetadataKind::CalculationRegisterRef
-        | MetadataKind::RegisterDimension { .. }
-        | MetadataKind::RegisterResource { .. }
-        | MetadataKind::RegisterAttribute { .. }
-        | MetadataKind::RegisterFilter { .. }
-        | MetadataKind::TabularSection { .. }
-        | MetadataKind::TabularSectionRow { .. } => return None,
-    };
-    Some((prefix, parent_mdo))
+    Some((prefix, kind.owner_mdo_type()))
 }
 
 pub(crate) fn map_generic_metadata_return_type(
