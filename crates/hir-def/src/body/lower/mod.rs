@@ -82,6 +82,10 @@ pub(crate) struct LoweringCtx {
 
     /// The labels of the body: the name and the statement.
     pub(crate) labels: Vec<(syntax::SyntaxToken, SyntaxNode)>,
+
+    /// Canonical decimal text for numeric literals that `f64` may round or overflow.
+    pub(crate) exact_number_literals: FxHashMap<ExprIdx, String>,
+    pub(crate) pending_exact_number: Option<String>,
 }
 
 impl LoweringCtx {
@@ -115,6 +119,8 @@ impl LoweringCtx {
             await_exprs: Vec::new(),
             opaque_raises: Vec::new(),
             labels: Vec::new(),
+            exact_number_literals: FxHashMap::default(),
+            pending_exact_number: None,
         }
     }
 
@@ -243,7 +249,7 @@ impl LoweringCtx {
         use crate::body::lower::expr::exprs_are_equal;
 
         for (collection_expr, collection_text) in self.foreach_collections.iter().rev() {
-            if exprs_are_equal(&self.body, *collection_expr, expr) {
+            if exprs_are_equal(self, *collection_expr, expr) {
                 return Some(collection_text.as_str());
             }
         }

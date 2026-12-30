@@ -7,14 +7,16 @@ use syntax::ast_utils::{
 use syntax::{SyntaxKind, SyntaxNode, SyntaxToken, TextRange, TextSize};
 
 use crate::body::{
-    Body, BodyDiagnostic, ExternalRef, MagicNumberContext, ManagerType, RedundantAccessKind,
+    BodyDiagnostic, ExternalRef, MagicNumberContext, ManagerType, RedundantAccessKind,
 };
 use crate::hir::{BinaryOp, Expr, ExprIdx, Literal, UnaryOp};
 use crate::Name;
 
 use super::diagnostics::{is_deprecated_method, is_followed_by_loop_exit};
 use super::query_fragment::{self, ConcatRole};
-use super::utils::{extract_string_content, looks_like_sdbl};
+use super::utils::{
+    canonical_exact_decimal, date_literals_equal, extract_string_content, looks_like_sdbl,
+};
 use super::LoweringCtx;
 
 fn field_name_token(node: &SyntaxNode) -> Option<SyntaxToken> {
@@ -105,6 +107,10 @@ fn lower_expr(ctx: &mut LoweringCtx, node: &SyntaxNode) -> ExprIdx {
 
     let expr_id = ctx.alloc_expr(expr, range);
 
+    if let Some(exact) = ctx.pending_exact_number.take() {
+        ctx.exact_number_literals.insert(expr_id, exact);
+    }
+
     if let Some(idx) =
         ctx.pending_sdbl.iter().position(|(literal_range, _)| *literal_range == range)
     {
@@ -162,10 +168,15 @@ fn lower_literal(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
     let literal = match token.kind() {
         SyntaxKind::DECIMAL | SyntaxKind::FLOAT => {
             let text = token.text().replace(' ', "");
-            let value = text.parse::<f64>().unwrap_or(0.0) * unary_sign(node);
+            let sign = unary_sign(node);
+            let value = text.parse::<f64>().unwrap_or(0.0) * sign;
 
             let value = ordered_float::NotNan::new(value)
                 .unwrap_or_else(|_| ordered_float::NotNan::new(0.0).unwrap());
+
+            if let Some(exact) = canonical_exact_decimal(&text, sign < 0.0) {
+                ctx.pending_exact_number = Some(exact);
+            }
 
             let context = determine_magic_number_context(&token);
             ctx.emit(BodyDiagnostic::MagicNumber {
@@ -744,7 +755,7 @@ fn lower_call_expr(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
 
                 if let Some(receiver_id) = receiver {
                     for &arg_id in args.iter() {
-                        if exprs_are_equal(&ctx.body, receiver_id, arg_id) {
+                        if exprs_are_equal(ctx, receiver_id, arg_id) {
                             ctx.emit(BodyDiagnostic::SelfInsertion { range: node.text_range() });
                             break;
                         }
@@ -1193,35 +1204,53 @@ fn lower_new_expr(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
 /// Одно ли и то же место или значение записано двумя выражениями. Вызовы с
 /// разными аргументами возвращают разное: `Элементы.Найти("А")` — не
 /// `Элементы.Найти("Б")`.
-pub(crate) fn exprs_are_equal(body: &Body, lhs: ExprIdx, rhs: ExprIdx) -> bool {
+pub(crate) fn exprs_are_equal(ctx: &LoweringCtx, lhs: ExprIdx, rhs: ExprIdx) -> bool {
     let args_are_equal = |lhs: &[ExprIdx], rhs: &[ExprIdx]| {
-        lhs.len() == rhs.len() && lhs.iter().zip(rhs).all(|(l, r)| exprs_are_equal(body, *l, *r))
+        lhs.len() == rhs.len() && lhs.iter().zip(rhs).all(|(l, r)| exprs_are_equal(ctx, *l, *r))
     };
 
-    match (body.expr_idx(lhs), body.expr_idx(rhs)) {
+    match (ctx.body.expr_idx(lhs), ctx.body.expr_idx(rhs)) {
         (Expr::Missing, Expr::Missing) => true,
         (Expr::Path(name1), Expr::Path(name2)) => name1.eq_ignore_case(name2),
         (Expr::Field { base: b1, field: f1 }, Expr::Field { base: b2, field: f2 }) => {
-            f1.eq_ignore_case(f2) && exprs_are_equal(body, *b1, *b2)
+            f1.eq_ignore_case(f2) && exprs_are_equal(ctx, *b1, *b2)
         }
         (Expr::Index { base: b1, index: i1 }, Expr::Index { base: b2, index: i2 }) => {
-            exprs_are_equal(body, *b1, *b2) && exprs_are_equal(body, *i1, *i2)
+            exprs_are_equal(ctx, *b1, *b2) && exprs_are_equal(ctx, *i1, *i2)
         }
         (
             Expr::MethodCall { receiver: r1, method: m1, args: a1 },
             Expr::MethodCall { receiver: r2, method: m2, args: a2 },
-        ) => m1.eq_ignore_case(m2) && exprs_are_equal(body, *r1, *r2) && args_are_equal(a1, a2),
+        ) => m1.eq_ignore_case(m2) && exprs_are_equal(ctx, *r1, *r2) && args_are_equal(a1, a2),
         (Expr::Call { callee: c1, args: a1 }, Expr::Call { callee: c2, args: a2 }) => {
-            exprs_are_equal(body, *c1, *c2) && args_are_equal(a1, a2)
+            exprs_are_equal(ctx, *c1, *c2) && args_are_equal(a1, a2)
+        }
+        (Expr::Literal(Literal::Number(n1)), Expr::Literal(Literal::Number(n2))) => {
+            match (ctx.exact_number_literals.get(&lhs), ctx.exact_number_literals.get(&rhs)) {
+                (Some(s1), Some(s2)) => s1 == s2,
+                (None, None) => n1 == n2,
+                _ => false,
+            }
+        }
+        (Expr::Literal(Literal::Date(d1)), Expr::Literal(Literal::Date(d2))) => {
+            date_literals_equal(d1, d2)
         }
         // Строки сравниваются как записаны: ключ `"а"` и ключ `"А"` — разные.
         (Expr::Literal(l1), Expr::Literal(l2)) => l1 == l2,
         (
             Expr::BinaryOp { lhs: l1, rhs: r1, op: op1 },
             Expr::BinaryOp { lhs: l2, rhs: r2, op: op2 },
-        ) => op1 == op2 && exprs_are_equal(body, *l1, *l2) && exprs_are_equal(body, *r1, *r2),
+        ) => op1 == op2 && exprs_are_equal(ctx, *l1, *l2) && exprs_are_equal(ctx, *r1, *r2),
         (Expr::UnaryOp { expr: e1, op: op1 }, Expr::UnaryOp { expr: e2, op: op2 }) => {
-            op1 == op2 && exprs_are_equal(body, *e1, *e2)
+            op1 == op2 && exprs_are_equal(ctx, *e1, *e2)
+        }
+        (
+            Expr::Ternary { condition: c1, then_expr: t1, else_expr: e1 },
+            Expr::Ternary { condition: c2, then_expr: t2, else_expr: e2 },
+        ) => {
+            exprs_are_equal(ctx, *c1, *c2)
+                && exprs_are_equal(ctx, *t1, *t2)
+                && exprs_are_equal(ctx, *e1, *e2)
         }
         _ => false,
     }

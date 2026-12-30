@@ -134,9 +134,10 @@ mod tests {
 
     #[test]
     fn collections_from_calls_with_different_arguments_are_different() {
-        let code = r#"Процедура Связать(Узлы)
+        let code = r#"Процедура Связать(Узлы, Флаг)
 	Узлы.Получить(1).Вставить("Следующий", Узлы.Получить(2));
 	Узлы.Получить(1).Вставить("Следующий", Узлы.Получить(1));
+	Узлы.Получить(?(Флаг, 0, 1)).Добавить(Узлы.Получить(?(Флаг, 0, 1)));
 КонецПроцедуры
 "#;
         check_diagnostics_snapshot_for(
@@ -144,6 +145,9 @@ mod tests {
             DiagnosticCode::SelfInsertion,
             expect![[r#"
             SelfInsertion @ 3:2..3:58
+              message: Удалите вставку коллекции в саму себя
+              severity: Major
+            SelfInsertion @ 4:2..4:69
               message: Удалите вставку коллекции в саму себя
               severity: Major"#]],
         );

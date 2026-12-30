@@ -102,56 +102,124 @@ fn split_first_significant_word(s: &str) -> (&str, &str) {
     remaining.split_at(word_end)
 }
 
+fn push_unescaped_bsl_string(out: &mut String, content: &str) {
+    let mut chars = content.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '"' && chars.peek() == Some(&'"') {
+            chars.next();
+        }
+        out.push(ch);
+    }
+}
+
 pub(crate) fn extract_string_content(node: &SyntaxNode) -> Option<String> {
     let mut result = String::new();
-    let mut tokens = node.children_with_tokens().filter_map(|it| it.into_token());
+    let mut has_segment = false;
+    let mut open_multiline = false;
 
-    let first_token = tokens.next()?;
-
-    match first_token.kind() {
-        SyntaxKind::STRING => {
-            let text = first_token.text();
-            if text.len() < 2 {
-                return None;
+    for child in node.children_with_tokens() {
+        let Some(token) = child.into_token() else {
+            continue;
+        };
+        match token.kind() {
+            SyntaxKind::STRING if !open_multiline => {
+                let text = token.text();
+                if text.len() < 2 {
+                    return None;
+                }
+                push_unescaped_bsl_string(&mut result, &text[1..text.len() - 1]);
+                has_segment = true;
             }
-            let inner = &text[1..text.len() - 1];
-            result = inner.replace("\"\"", "\"");
-        }
-        SyntaxKind::STRING_START => {
-            let text = first_token.text();
-            if text.is_empty() {
-                return None;
+            SyntaxKind::STRING_START if !open_multiline => {
+                let text = token.text();
+                if text.is_empty() {
+                    return None;
+                }
+                push_unescaped_bsl_string(&mut result, &text[1..]);
+                open_multiline = true;
+                has_segment = true;
             }
-            result.push_str(&text[1..]);
-
-            for token in tokens {
-                match token.kind() {
-                    SyntaxKind::NEWLINE => {
-                        result.push('\n');
-                    }
-                    SyntaxKind::STRING_PART => {
-                        let text = token.text();
-                        if let Some(content) = text.strip_prefix('|') {
-                            result.push_str(content);
-                        }
-                    }
-                    SyntaxKind::STRING_TAIL => {
-                        let text = token.text();
-                        if let Some(content) = text.strip_prefix('|') {
-                            if let Some(content) = content.strip_suffix('"') {
-                                result.push_str(content);
-                            }
-                        }
-                        break;
-                    }
-                    _ => {}
+            SyntaxKind::STRING_PART | SyntaxKind::STRING_TAIL if open_multiline => {
+                result.push('\n');
+                let text = token.text();
+                let content = text.strip_prefix('|').unwrap_or(text);
+                let content = if token.kind() == SyntaxKind::STRING_TAIL {
+                    content.strip_suffix('"').unwrap_or(content)
+                } else {
+                    content
+                };
+                push_unescaped_bsl_string(&mut result, content);
+                if token.kind() == SyntaxKind::STRING_TAIL {
+                    open_multiline = false;
                 }
             }
-
-            result = result.replace("\"\"", "\"");
+            kind if kind.is_trivia()
+                || matches!(kind, SyntaxKind::PRE_INSERT | SyntaxKind::PRE_END_INSERT) => {}
+            _ => break,
         }
-        _ => return None,
     }
 
-    Some(result)
+    has_segment.then_some(result)
+}
+
+/// Canonical decimal string for numeric literals that `f64` may round or
+/// overflow (non-integers and integers with more than 15 significant digits).
+/// Returns `None` for exact small integers (<= 15 digits after trimming zeros),
+/// which fit losslessly in `f64` and are disjoint from every `Some` value.
+pub(crate) fn canonical_exact_decimal(text: &str, negative: bool) -> Option<String> {
+    let (raw_int, raw_frac) = match text.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (text, ""),
+    };
+    let int_part = raw_int.trim_start_matches('0');
+    let frac_part = raw_frac.trim_end_matches('0');
+
+    if int_part.is_empty() && frac_part.is_empty() {
+        return None;
+    }
+    if frac_part.is_empty() && int_part.len() <= 15 {
+        return None;
+    }
+
+    let mut out = String::with_capacity(
+        usize::from(negative)
+            + int_part.len().max(1)
+            + usize::from(!frac_part.is_empty())
+            + frac_part.len(),
+    );
+    if negative {
+        out.push('-');
+    }
+    if int_part.is_empty() {
+        out.push('0');
+    } else {
+        out.push_str(int_part);
+    }
+    if !frac_part.is_empty() {
+        out.push('.');
+        out.push_str(frac_part);
+    }
+    Some(out)
+}
+
+fn canonical_date_digits(raw: &str) -> Option<[u8; 14]> {
+    let mut digits = [b'0'; 14];
+    let mut len = 0usize;
+    for b in raw.bytes().filter(u8::is_ascii_digit) {
+        if len == 14 {
+            return None;
+        }
+        digits[len] = b;
+        len += 1;
+    }
+    matches!(len, 8 | 14).then_some(digits)
+}
+
+/// BSL date literals ignore non-digit separators and default omitted time to 00:00:00.
+pub(crate) fn date_literals_equal(a: &str, b: &str) -> bool {
+    match (canonical_date_digits(a), canonical_date_digits(b)) {
+        (Some(da), Some(db)) => da == db,
+        (None, None) => a == b,
+        _ => false,
+    }
 }
