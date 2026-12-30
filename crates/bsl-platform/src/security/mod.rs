@@ -95,6 +95,15 @@ impl SecurityRegistry {
         !name.is_empty() && self.module_methods.contains_key(&name.fold_lower())
     }
 
+    pub fn is_event_log_global(&self, name: &str) -> bool {
+        self.lookup_global(name).is_some_and(|entry| entry.en == "WriteLogEvent")
+    }
+
+    pub fn is_event_log_module_method(&self, receiver: &str, name: &str) -> bool {
+        self.lookup_module_method(receiver, name)
+            .is_some_and(|entry| entry.en == "AddMessageForEventLog")
+    }
+
     pub fn lookup_module_method_lc(
         &self,
         lc_receiver: &str,

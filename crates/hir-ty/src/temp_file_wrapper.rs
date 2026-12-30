@@ -618,11 +618,13 @@ fn collect_unconditional_calls_in_expr(body: &Body, expr: ExprIdx, out: &mut Vec
     }
 }
 
-fn index_call_bindings(inference: &InferOwnerResult) -> FxHashMap<ExprId, &CallArgBinding> {
+pub(crate) fn index_call_bindings(
+    inference: &InferOwnerResult,
+) -> FxHashMap<ExprId, &CallArgBinding> {
     inference.call_arg_bindings().iter().map(|binding| (binding.call_expr, binding)).collect()
 }
 
-fn binding_for_call<'a>(
+pub(crate) fn binding_for_call<'a>(
     bindings: &FxHashMap<ExprId, &'a CallArgBinding>,
     body: &Body,
     call: ExprId,
@@ -638,7 +640,7 @@ fn binding_for_call<'a>(
 
 /// Project methods that `binding` settles on. Returns empty when the call is in a dead `#Если`
 /// branch, rejected, or may reach a non-user target (platform/builtin/function value).
-fn selected_user_targets(binding: &CallArgBinding) -> Vec<MethodId> {
+pub(crate) fn selected_user_targets(binding: &CallArgBinding) -> Vec<MethodId> {
     if binding.in_dead_branch {
         return Vec::new();
     }
