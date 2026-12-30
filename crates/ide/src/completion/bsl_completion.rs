@@ -214,7 +214,12 @@ fn type_match_digit<DB: RootDatabase>(
     expected: &[hir::TypeId],
 ) -> char {
     match type_id {
-        Some(tid) if expected.iter().any(|&want| hir::type_assignable(db, tid, want)) => '0',
+        Some(tid)
+            if !matches!(db.lookup_type(tid), hir::TypeKind::Unknown)
+                && expected.iter().any(|&want| hir::type_assignable(db, tid, want)) =>
+        {
+            '0'
+        }
         _ => '1',
     }
 }
@@ -397,10 +402,7 @@ fn complete_local_symbols<DB: RootDatabase>(
                 if seen.contains(lower) {
                     continue;
                 }
-                if !info
-                    .assignments
-                    .iter()
-                    .any(|a| hir::assignment_declares_implicit_local(&routed, a.target))
+                if !info.assignments.iter().any(|a| hir::is_implicit_local_write(&routed, a.target))
                 {
                     continue;
                 }
@@ -409,9 +411,7 @@ fn complete_local_symbols<DB: RootDatabase>(
                     continue;
                 }
                 seen.insert(lower.clone());
-                let known_ty =
-                    (!matches!(db.lookup_type(info.ty), hir::TypeKind::Unknown)).then_some(info.ty);
-                completions.push((assigned_variable_item(&info.name), known_ty));
+                completions.push((assigned_variable_item(&info.name), Some(info.ty)));
             }
         }
     }

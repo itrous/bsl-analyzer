@@ -195,3 +195,21 @@ fn an_argumentless_call_cancels_narrowing_of_an_application_module_variable() {
         "CFG narrowing must drop Структура on an application-module variable after a call"
     );
 }
+
+#[test]
+fn assigned_application_module_export_stays_global_variable_in_completion() {
+    let prefix = "Процедура Тест()\nглМояПеременная = 1;\nСообщить(глМоя";
+    let (db, id) = setup_at(CLIENT_COMMON_MODULE, &format!("{prefix});\nКонецПроцедуры\n"));
+    let items = ide::Analysis::from_database(db).completions(
+        id,
+        prefix.len() as u32,
+        None,
+        ide::Locale::Ru,
+    );
+    let item = items
+        .iter()
+        .find(|i| i.label == "глМояПеременная")
+        .expect("exported application variable must be offered");
+    assert_eq!(item.kind, ide::CompletionItemKind::Variable);
+    assert_eq!(item.detail.as_deref(), Some("Глобальная переменная приложения"));
+}

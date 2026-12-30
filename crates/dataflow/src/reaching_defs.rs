@@ -1078,6 +1078,19 @@ impl ReachingDefsResult {
     }
 
     pub fn defs_up_to_stmt(&self, stmt_id: hir_def::StmtId) -> Option<ReachingDefs> {
+        self.replay_stmt_block(stmt_id, false)
+    }
+
+    /// Reaching definitions immediately after `stmt_id` finishes inside its basic block.
+    pub fn defs_after_single_stmt(&self, stmt_id: hir_def::StmtId) -> Option<ReachingDefs> {
+        self.replay_stmt_block(stmt_id, true)
+    }
+
+    fn replay_stmt_block(
+        &self,
+        stmt_id: hir_def::StmtId,
+        include_target: bool,
+    ) -> Option<ReachingDefs> {
         let block_idx = self.stmt_to_block.get(&stmt_id)?;
         let stmt_list = self.block_stmts.get(block_idx)?;
 
@@ -1086,7 +1099,7 @@ impl ReachingDefsResult {
         for &hir_stmt_raw in stmt_list {
             let hir_stmt_id = hir_def::StmtId::from_raw(hir_stmt_raw);
 
-            if hir_stmt_id == stmt_id {
+            if !include_target && hir_stmt_id == stmt_id {
                 break;
             }
 
@@ -1105,6 +1118,10 @@ impl ReachingDefsResult {
             } else {
                 ReachingDefsTransfer.transfer_stmt(hir_stmt_raw, &state, &self.body)
             };
+
+            if include_target && hir_stmt_id == stmt_id {
+                break;
+            }
         }
 
         Some(state)
@@ -1119,14 +1136,9 @@ impl ReachingDefsResult {
         Some(reaching.defs_for_var(var_name).cloned().collect())
     }
 
-    /// The definitions of `var_name` a header root reads: an `Если`, `ИначеЕсли` or `Пока`
-    /// condition, a `Для` bound, a `Для Каждого` collection. A root evaluated after others of
-    /// its vertex reads what they left.
-    pub fn defs_for_var_at_header(
-        &self,
-        var_name: &str,
-        header_expr: hir_def::ExprId,
-    ) -> Option<Vec<Definition>> {
+    /// The definitions reaching a header root: an `Если`, `ИначеЕсли` or `Пока`
+    /// condition, a `Для` bound, a `Для Каждого` collection.
+    pub fn defs_at_header(&self, header_expr: hir_def::ExprId) -> Option<ReachingDefs> {
         let mut state = self.block_in.get(self.root_blocks.get(&header_expr)?)?.clone();
         if self.executable {
             for &root in self.earlier_roots.get(&header_expr).into_iter().flatten() {
@@ -1143,6 +1155,18 @@ impl ReachingDefsResult {
                 };
             }
         }
+        Some(state)
+    }
+
+    /// The definitions of `var_name` a header root reads: an `Если`, `ИначеЕсли` or `Пока`
+    /// condition, a `Для` bound, a `Для Каждого` collection. A root evaluated after others of
+    /// its vertex reads what they left.
+    pub fn defs_for_var_at_header(
+        &self,
+        var_name: &str,
+        header_expr: hir_def::ExprId,
+    ) -> Option<Vec<Definition>> {
+        let state = self.defs_at_header(header_expr)?;
         Some(state.defs_for_var(var_name).cloned().collect())
     }
 

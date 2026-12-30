@@ -348,18 +348,18 @@ enum BareNameVerdict {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CompileEnvScope {
+struct CompileEnvScope {
     // This compact projection records which environments compile a statement, plus the
     // consistent `(env, server_mode)` valuations that admit it.
-    pub(crate) definite: hir_def::execution_env::EnvFlags,
-    pub(crate) possible: Option<hir_def::execution_env::EnvFlags>,
-    pub(crate) server_true: hir_def::execution_env::EnvFlags,
-    pub(crate) server_false: hir_def::execution_env::EnvFlags,
-    pub(crate) dead_mode: bool,
+    definite: hir_def::execution_env::EnvFlags,
+    possible: Option<hir_def::execution_env::EnvFlags>,
+    server_true: hir_def::execution_env::EnvFlags,
+    server_false: hir_def::execution_env::EnvFlags,
+    dead_mode: bool,
 }
 
 impl CompileEnvScope {
-    pub(crate) fn may_overlap(self, other: Self) -> bool {
+    fn may_overlap(self, other: Self) -> bool {
         if self.dead_mode || other.dead_mode {
             return false;
         }
@@ -411,18 +411,18 @@ struct BodyCompileScopes {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct PreprocBranchState {
-    pub(crate) definite: hir_def::execution_env::EnvFlags,
-    pub(crate) possible: hir_def::execution_env::EnvFlags,
-    pub(crate) server_true: hir_def::execution_env::EnvFlags,
-    pub(crate) server_false: hir_def::execution_env::EnvFlags,
-    pub(crate) in_dead_branch: bool,
-    pub(crate) in_dead_mode: bool,
+struct PreprocBranchState {
+    definite: hir_def::execution_env::EnvFlags,
+    possible: hir_def::execution_env::EnvFlags,
+    server_true: hir_def::execution_env::EnvFlags,
+    server_false: hir_def::execution_env::EnvFlags,
+    in_dead_branch: bool,
+    in_dead_mode: bool,
 }
 
 /// Steps one `#Если`/`#ИначеЕсли`/`#Иначе` chain with a single dead-branch rule
 /// shared by pre-pass scope collection and inference traversal.
-pub(crate) struct PreprocBranchCursor {
+struct PreprocBranchCursor {
     parent_possible: hir_def::execution_env::EnvFlags,
     parent_has_modes: bool,
     all_prior_modelled: bool,
@@ -435,7 +435,7 @@ pub(crate) struct PreprocBranchCursor {
 }
 
 impl PreprocBranchCursor {
-    pub(crate) fn new(
+    fn new(
         parent_definite: hir_def::execution_env::EnvFlags,
         parent_possible: hir_def::execution_env::EnvFlags,
         parent_server_true: hir_def::execution_env::EnvFlags,
@@ -456,7 +456,7 @@ impl PreprocBranchCursor {
         }
     }
 
-    pub(crate) fn enter_in_mode(
+    fn enter_in_mode(
         &mut self,
         condition: Option<&hir_def::preproc_condition::PreprocCondition>,
         server: Option<bool>,
@@ -529,7 +529,7 @@ impl PreprocBranchCursor {
         }
     }
 
-    pub(crate) fn enter_else(&self) -> PreprocBranchState {
+    fn enter_else(&self) -> PreprocBranchState {
         // `#Иначе` of a dropped branch is live: nothing it follows was
         // compiled, so it takes whatever is left.
         let in_dead_branch = self.parent_dead

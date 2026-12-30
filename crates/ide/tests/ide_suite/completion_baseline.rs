@@ -928,6 +928,7 @@ fn completion_in_module_body_skips_variable_in_its_first_rhs() {
         "//- /test.bsl\nИтогПоСтрокам = 0 + Ито$0;\n",
         "//- /test.bsl\nИтогПоСтрокам = Ито$0\n",
         "//- /test.bsl\nИтогПоСтрокам = 1 + $0",
+        "//- /test.bsl\nИтогПоСтрокам = Рассчитать(1, $0",
     ] {
         let items = complete(fixture);
         assert!(
@@ -941,6 +942,62 @@ fn completion_in_module_body_skips_variable_in_its_first_rhs() {
         has_label(&reassigned, "ИтогПоСтрокам"),
         "variable assigned earlier must remain visible in a later RHS"
     );
+
+    let after_broken =
+        complete("//- /test.bsl\nЧерновик = 1 + ;\nИтогПоСтрокам = 42;\nСообщить(Ито$0);\n");
+    assert!(
+        has_label(&after_broken, "ИтогПоСтрокам"),
+        "a terminated incomplete assignment earlier must not hide later locals"
+    );
+}
+
+#[test]
+fn completion_in_module_body_follows_cfg_break_and_exception_edges() {
+    let after_break = complete(
+        r#"//- /test.bsl
+Для Индекс = 1 По 2 Цикл
+    Прервать;
+    МертвыйИтог = 1;
+КонецЦикла;
+Сообщить(Мерт$0);
+"#,
+    );
+    assert!(!has_label(&after_break, "МертвыйИтог"));
+
+    let in_except = complete(
+        r#"//- /test.bsl
+Попытка
+    Если Истина Тогда
+        ДоОшибки = 1;
+        ВызватьИсключение "сбой";
+    КонецЕсли;
+Исключение
+    Сообщить(ДоОш$0);
+КонецПопытки;
+"#,
+    );
+    assert!(has_label(&in_except, "ДоОшибки"));
+}
+
+#[test]
+fn completion_in_module_body_correlates_preprocessor_directives_and_unicode_folding() {
+    let correlated = complete(
+        r#"//- /Catalogs/Товары/Forms/ФормаЭлемента/Ext/Form/Module.bsl
+Сумма = 0;
+КандА = "x";
+#Если Сервер Тогда
+    КандА = 1;
+#КонецЕсли
+#Если Не Сервер Тогда
+    КандА = 2;
+#КонецЕсли
+Сумма = Канд$0;
+"#,
+    );
+    assert_eq!(typematch_digit(&correlated, "КандА"), Some('0'));
+
+    let final_sigma = complete("//- /test.bsl\nСумма = 0;\nΟΣ = \"x\";\nος = 1;\nСумма = Ο$0;\n");
+    assert_eq!(typematch_digit(&final_sigma, "ΟΣ"), Some('1'));
 }
 
 #[test]
@@ -956,6 +1013,16 @@ fn completion_in_module_body_isolates_preprocessor_and_if_branches() {
     );
     assert!(!has_label(&preproc_sibling, "ИтогСервера"));
     assert!(!has_label(&preproc_sibling, "ИтогКлиента"));
+
+    let preproc_same = complete(
+        r#"//- /Catalogs/Товары/Forms/ФормаЭлемента/Ext/Form/Module.bsl
+#Если Сервер Тогда
+    ИтогСервера = 1;
+    Ито$0
+#КонецЕсли
+"#,
+    );
+    assert!(has_label(&preproc_same, "ИтогСервера"));
 
     let preproc_disjoint = complete(
         r#"//- /Catalogs/Товары/Forms/ФормаЭлемента/Ext/Form/Module.bsl
@@ -978,6 +1045,16 @@ fn completion_in_module_body_isolates_preprocessor_and_if_branches() {
 "#,
     );
     assert!(!has_label(&preproc_dead, "МертваяПеременная"));
+
+    let if_then = complete(
+        r#"//- /test.bsl
+Если Флаг Тогда
+    ВеткаА = 1;
+    Вет$0
+КонецЕсли;
+"#,
+    );
+    assert!(has_label(&if_then, "ВеткаА"));
 
     let if_else = complete(
         r#"//- /test.bsl
