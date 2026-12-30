@@ -1,5 +1,8 @@
-use super::{is_self_name, InferenceContext};
+use std::sync::Arc;
+
+use super::{is_self_name, InferenceContext, InferenceDiagnostic, UnresolvedMethodKind};
 use crate::field_enum::FieldInfo;
+use bsl_types::builders::Builders;
 use bsl_types::kind::TypeId;
 use hir_def::hir::Expr;
 use hir_def::{ExprId, Name};
@@ -53,5 +56,89 @@ impl InferenceContext<'_> {
         }
         self.form_self_receiver_name(base)?;
         crate::form_self::form_extension_property(self.db, &resolver, field)
+    }
+
+    /// `ЭтотОбъект.Метод()` inside a client common module: select among sibling declarations
+    /// reachable in the caller's preprocessor environment, requiring `Экспорт` on the callee.
+    pub(super) fn infer_self_common_module_call(
+        &mut self,
+        module_name: &Name,
+        method_name: &Name,
+        args: &[ExprId],
+        callee: ExprId,
+    ) -> TypeId {
+        for arg in args {
+            self.infer_expr(*arg);
+        }
+        let reachable = self.find_reachable_local_methods(method_name);
+        if reachable.is_empty() {
+            self.push_inference_diagnostic(InferenceDiagnostic::UnresolvedMethodCall {
+                expr: callee,
+                receiver_name: module_name.clone(),
+                method_name: method_name.clone(),
+                kind: UnresolvedMethodKind::MethodNotFound,
+            });
+            return self.db.unknown();
+        }
+        let exports: Vec<_> = reachable.iter().filter(|m| m.is_export).cloned().collect();
+        let has_export = !exports.is_empty();
+        let chosen_group = if has_export {
+            exports
+        } else {
+            self.push_inference_diagnostic(InferenceDiagnostic::UnresolvedMethodCall {
+                expr: callee,
+                receiver_name: module_name.clone(),
+                method_name: method_name.clone(),
+                kind: UnresolvedMethodKind::MethodNotExport,
+            });
+            reachable
+        };
+        let chosen = chosen_group[0].clone();
+        self.finish_local_method_call(chosen, &chosen_group, args, callee, has_export)
+    }
+
+    pub(super) fn finish_local_method_call(
+        &mut self,
+        method: Arc<hir_def::module_interface::MethodDecl>,
+        methods: &[Arc<hir_def::module_interface::MethodDecl>],
+        args: &[ExprId],
+        callee: ExprId,
+        check_env: bool,
+    ) -> TypeId {
+        // Weaving-base fallbacks resolve into another file whose item tree does
+        // not match `context_file_id` — the local directive check only makes
+        // sense for true siblings.
+        if check_env && method.id.module.file_id == self.context_file_id {
+            let method_name = method.name.clone();
+            let local_ids: Vec<hir_def::MethodKey> = if methods.is_empty() {
+                vec![method.id.local_id]
+            } else {
+                methods
+                    .iter()
+                    .filter(|m| m.id.module.file_id == self.context_file_id)
+                    .map(|m| m.id.local_id)
+                    .collect()
+            };
+            self.check_local_callee_envs(callee, &method_name, &local_ids);
+        }
+        // In effective (`&ИзменениеИКонтроль`) inference, prefer the CHANGED
+        // body's return over the base-keyed query, so inserted code that consumes
+        // a changed sibling's result types correctly.
+        let effective_ret = self.effective_local_return(method.id);
+        let target_ids = if methods.is_empty() {
+            vec![method.id]
+        } else {
+            methods.iter().map(|m| m.id).collect()
+        };
+        self.user_call_targets.insert(callee, target_ids);
+        let sig =
+            crate::method_resolution::materialise_signature_enriched(self.db, method.id, &method);
+        let return_ty = effective_ret.unwrap_or_else(|| self.documented_return(method.id, sig.ret));
+        let Ok(candidates) =
+            crate::user_call_candidates::for_resolved_method(self.db, method.id, return_ty)
+        else {
+            return self.db.unknown();
+        };
+        self.record_candidate_call_arg_binding(callee, args, candidates)
     }
 }

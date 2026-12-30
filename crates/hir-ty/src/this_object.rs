@@ -112,24 +112,44 @@ pub fn resolve_this_record_set_owner(
     Some((mdo_type, name))
 }
 
+const COMMON_MODULE_THIS_OBJECT_MIN_MODE: PlatformVersion =
+    PlatformVersion { major: 8, minor: 3, patch: 3, build: None };
+
+/// Execution environments where `CommonModule.ЭтотОбъект` exists in the platform
+/// (`thick_client`, `thin_client`, `web_client`; absent on `server`, `mobile_client`,
+/// `external_connection`).
+pub const COMMON_MODULE_THIS_OBJECT_ENV: EnvFlags = EnvFlags::THIN_CLIENT
+    .union(EnvFlags::WEB_CLIENT)
+    .union(EnvFlags::THICK_CLIENT_MANAGED)
+    .union(EnvFlags::THICK_CLIENT_ORDINARY);
+
 /// The common module that `ЭтотОбъект` denotes inside it: the platform gives the property to
-/// a non-global module of the managed client. A common module declared under the very name
-/// of the property keeps it.
+/// a non-global managed-client module from compatibility mode 8.3.3 on. A common module
+/// declared under the very name of the property keeps it.
+///
+/// shortcut: ordinary-application-only common modules (`ClientOrdinaryApplication` without
+/// `ClientManagedApplication`) stay out of scope until explicitly requested.
 pub fn resolve_this_common_module(
     db: &dyn ConfigsDatabase,
     resolver: &Resolver,
     written: &Name,
-) -> Option<Name> {
+    compatibility_mode: Option<PlatformVersion>,
+) -> Option<(Name, EnvFlags)> {
+    if compatibility_mode
+        .is_some_and(|mode| COMMON_MODULE_THIS_OBJECT_MIN_MODE.release_newer_than(mode))
+    {
+        return None;
+    }
     let metadata = db.module_metadata(resolver.module_id()?);
     let module = metadata.common_module.as_ref()?;
-    if module.is_global() || !module.is_client_managed_application() {
+    if module.is_global() || module.is_server_call() || !module.is_client_managed_application() {
         return None;
     }
     if resolver.user_common_module_exists(db, written) {
         return None;
     }
 
-    Some(Name::new(module.name()))
+    Some((Name::new(module.name()), COMMON_MODULE_THIS_OBJECT_ENV))
 }
 
 pub fn form_module_metadata_missing(db: &dyn DefDatabase, resolver: &Resolver) -> bool {
@@ -588,6 +608,20 @@ mod tests {
         assert_eq!(own_type_method_env(&mgr, "ВыбратьПоСсылкам", None, Some("8.3.20")), None);
         assert!(own_type_method_env(&mgr, "ВыбратьПоСсылкам", None, Some("8.3.26")).is_some());
         assert!(own_type_method_env(&mgr, "ВыбратьПоСсылкам", None, None).is_some());
+    }
+
+    #[test]
+    fn common_module_this_object_env_matches_platform_facts() {
+        if !built_in_facts_are_served() {
+            return;
+        }
+        let prop = PlatformDataInner::instance()
+            .get_property("CommonModule", "ЭтотОбъект")
+            .expect("CommonModule.ЭтотОбъект must exist in bundled platform facts");
+        assert_eq!(
+            COMMON_MODULE_THIS_OBJECT_ENV,
+            EnvFlags::from_platform_context(prop.context.as_ref()),
+        );
     }
 
     #[test]
