@@ -32,7 +32,7 @@ use crate::Name;
 
 pub(crate) struct LoweringCtx {
     pub(crate) body: Body,
-    has_torn_conditionals: bool,
+    pub(crate) has_torn_conditionals: bool,
     header_ranges: FxHashMap<ExprIdx, TextRange>,
     pub(crate) source_map: BodySourceMap,
     pub(crate) diagnostics: Vec<BodyDiagnostic<LocalRange>>,
@@ -77,11 +77,16 @@ pub(crate) struct LoweringCtx {
     pub(crate) except_has_raise: bool,
 
     pub(crate) await_exprs: Vec<ExprIdx>,
+    pub(crate) await_counts: FxHashMap<ExprIdx, u32>,
 
     pub(crate) opaque_raises: Vec<StmtIdx>,
 
     /// The labels of the body: the name and the statement.
     pub(crate) labels: Vec<(syntax::SyntaxToken, SyntaxNode)>,
+
+    /// Canonical decimal text for numeric literals that `f64` may round or overflow.
+    pub(crate) exact_number_literals: FxHashMap<ExprIdx, String>,
+    pub(crate) pending_exact_number: Option<String>,
 }
 
 impl LoweringCtx {
@@ -113,8 +118,11 @@ impl LoweringCtx {
             in_except_block: false,
             except_has_raise: false,
             await_exprs: Vec::new(),
+            await_counts: FxHashMap::default(),
             opaque_raises: Vec::new(),
             labels: Vec::new(),
+            exact_number_literals: FxHashMap::default(),
+            pending_exact_number: None,
         }
     }
 
@@ -240,10 +248,10 @@ impl LoweringCtx {
     }
 
     pub(crate) fn matches_foreach_collection(&self, expr: ExprIdx) -> Option<&str> {
-        use crate::body::lower::expr::exprs_are_equal;
+        use crate::body::lower::utils::exprs_are_equal;
 
         for (collection_expr, collection_text) in self.foreach_collections.iter().rev() {
-            if exprs_are_equal(&self.body, *collection_expr, expr) {
+            if exprs_are_equal(self, *collection_expr, expr) {
                 return Some(collection_text.as_str());
             }
         }
