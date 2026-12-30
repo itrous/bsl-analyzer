@@ -411,6 +411,7 @@ fn push_literal_text(
     let mut skip_directive_newline = false;
     let mut pending_break: Option<(u32, u32)> = None;
     let mut deferred_break: Option<(u32, u32)> = None;
+    let mut directive_break_start: Option<u32> = None;
     let mut cr_before_nl: Option<u32> = None;
 
     let mut children = literal.children_with_tokens().peekable();
@@ -419,8 +420,9 @@ fn push_literal_text(
             NodeOrToken::Node(_) => {
                 needs_map = true;
                 if let Some(prev) = pending_break.take() {
-                    deferred_break = Some(prev);
+                    deferred_break.get_or_insert(prev);
                 }
+                directive_break_start = None;
                 cr_before_nl = None;
                 skip_directive_newline = true;
                 continue;
@@ -451,9 +453,10 @@ fn push_literal_text(
                 if let Some((b_start, _)) = pending_break.take() {
                     sink.push_unit('\n', b_start, start - b_start);
                 } else if deferred_break.take().is_some() {
-                    sink.push_unit('\n', start, 0);
+                    let b_start = directive_break_start.take().unwrap_or(start);
+                    sink.push_unit('\n', b_start, start - b_start);
                 }
-                deferred_break = None;
+                directive_break_start = None;
                 cr_before_nl = None;
                 let text = token.text();
                 let content = text.strip_suffix('"').unwrap_or(text);
@@ -484,9 +487,10 @@ fn push_literal_text(
                 if let Some((b_start, _)) = pending_break.take() {
                     sink.push_unit('\n', b_start, start + prefix_len - b_start);
                 } else if deferred_break.take().is_some() {
-                    sink.push_unit('\n', start, prefix_len.max(1));
+                    let b_start = directive_break_start.take().unwrap_or(start);
+                    sink.push_unit('\n', b_start, (start + prefix_len - b_start).max(1));
                 }
-                deferred_break = None;
+                directive_break_start = None;
                 cr_before_nl = None;
                 let content = if token.kind() == SyntaxKind::STRING_TAIL {
                     content.strip_suffix('"').unwrap_or(content)
@@ -505,8 +509,8 @@ fn push_literal_text(
                 let b_len = start + u32::from(token.text_range().len()) - b_start;
                 if skip_directive_newline {
                     skip_directive_newline = false;
-                    if deferred_break.take().is_some() {
-                        pending_break = Some((b_start, b_len));
+                    if deferred_break.is_some() {
+                        directive_break_start = Some(b_start);
                     }
                 } else if let Some((prev_start, prev_len)) = pending_break.replace((b_start, b_len))
                 {
@@ -532,8 +536,8 @@ fn push_literal_text(
                         let cr_start = start + i as u32;
                         if skip_directive_newline {
                             skip_directive_newline = false;
-                            if deferred_break.take().is_some() {
-                                pending_break = Some((cr_start, 1));
+                            if deferred_break.is_some() {
+                                directive_break_start = Some(cr_start);
                             }
                         } else if let Some((prev_start, prev_len)) =
                             pending_break.replace((cr_start, 1))
@@ -546,8 +550,9 @@ fn push_literal_text(
             SyntaxKind::PRE_INSERT | SyntaxKind::PRE_END_INSERT => {
                 needs_map = true;
                 if let Some(prev) = pending_break.take() {
-                    deferred_break = Some(prev);
+                    deferred_break.get_or_insert(prev);
                 }
+                directive_break_start = None;
                 cr_before_nl = None;
                 skip_directive_newline = true;
             }

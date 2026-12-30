@@ -220,6 +220,8 @@ fn unterminated_torn_literal_keeps_trailing_newline_before_directives() {
         .descendants()
         .find(|n| n.kind() == SyntaxKind::LITERAL)
         .expect("torn literal");
-    let (text, _) = extract_torn_literal(&literal).expect("torn text");
+    let (text, map) = extract_torn_literal(&literal).expect("torn text");
     assert_eq!(text, "ВЫБРАТЬ\n");
+    let marker = literal.text().to_string().find("#КонецВставки").expect("marker") as u32;
+    assert_eq!(map.map_offset_to_text(marker.into()), None);
 }
