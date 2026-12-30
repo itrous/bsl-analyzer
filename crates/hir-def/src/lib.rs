@@ -26,7 +26,6 @@ mod module_item_scopes;
 pub mod module_structure;
 pub mod name;
 pub mod name_usage_index;
-pub mod nstr;
 pub mod path;
 pub mod preproc_condition;
 pub mod queries;
@@ -82,7 +81,6 @@ pub use name_usage_index::{
     file_name_offsets_query, file_name_usage_query, normalize_match_name, normalize_name,
     source_root_name_usage_query, FileNameOffsets, FileNameUsage, SourceRootNameUsage,
 };
-pub use nstr::extract_language_entries;
 pub use path::{PathResolution, QualifiedName};
 pub use region_tree::{RegionData, RegionIdx, RegionTree};
 pub use sdbl_cache::{

@@ -652,7 +652,7 @@ fn lower_call_expr(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
     if is_str_template_call {
         if let Some(&first_arg) = args.first() {
             let param_count = args.len().saturating_sub(1);
-            if super::str_template::has_wrong_str_template(ctx, first_arg, param_count) {
+            if has_wrong_literal_str_template(&ctx.body, first_arg, param_count) {
                 ctx.emit(BodyDiagnostic::IncorrectUseOfStrTemplate { range: node.text_range() });
             }
         }
@@ -1700,7 +1700,7 @@ fn is_str_template_method(name: &str) -> bool {
     matches!(lower.as_str(), "стршаблон" | "strtemplate")
 }
 
-pub(super) fn is_wrong_str_template(template_string: &str, used_params_count: usize) -> bool {
+fn is_wrong_str_template(template_string: &str, used_params_count: usize) -> bool {
     let is_wrong_call = compare_template_and_params(template_string, used_params_count);
     if !is_wrong_call {
         return false;
@@ -1815,6 +1815,36 @@ fn compare_template_and_params(template_string: &str, used_params_count: usize) 
     }
 
     false
+}
+
+/// Checks a `СтрШаблон`/`StrTemplate` template only when the first argument is
+/// purely syntactic string literals (a single literal or a `+` chain of literals).
+/// Expressions referencing names (`НСтр`/`NStr`, `Символы`/`Chars`, variables)
+/// require name resolution and are handled in `ide-diagnostics`.
+fn has_wrong_literal_str_template(
+    body: &crate::body::Body,
+    expr: ExprIdx,
+    param_count: usize,
+) -> bool {
+    match body.expr_idx(expr) {
+        Expr::Literal(Literal::String(s)) => !s.is_empty() && is_wrong_str_template(s, param_count),
+        Expr::BinaryOp { op: BinaryOp::Add, .. } => {
+            let mut stack = vec![expr];
+            let mut assembled = String::new();
+            while let Some(current) = stack.pop() {
+                match body.expr_idx(current) {
+                    Expr::BinaryOp { lhs, rhs, op: BinaryOp::Add } => {
+                        stack.push(*rhs);
+                        stack.push(*lhs);
+                    }
+                    Expr::Literal(Literal::String(s)) => assembled.push_str(s),
+                    _ => return false,
+                }
+            }
+            !assembled.is_empty() && is_wrong_str_template(&assembled, param_count)
+        }
+        _ => false,
+    }
 }
 
 fn determine_magic_number_context(token: &syntax::SyntaxToken) -> MagicNumberContext {

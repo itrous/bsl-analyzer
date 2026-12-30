@@ -2,9 +2,12 @@ use crate::define_metadata;
 use crate::metadata::*;
 use crate::AnalysisContext;
 use crate::{BodyContext, Diagnostic, DiagnosticCode};
-use hir::LocalRange;
-use hir::{Expr, ExprId, IdConversion, Literal, Stmt, StmtId};
-use stdx::case::{contains_ignore_case, eq_ignore_case};
+use hir::{
+    BinaryOp, Body, BodyEvents, Expr, ExprId, ExprIdx, IdConversion, InferOwnerResult, Literal,
+    LocalRange, Name, Stmt, StmtId,
+};
+use rustc_hash::{FxHashMap, FxHashSet};
+use stdx::case::{contains_ignore_case, eq_ignore_case, CaseExt};
 
 pub const METADATA: DiagnosticMetadata = define_metadata! {
     diagnostic_type: DiagnosticType::Error,
@@ -31,11 +34,17 @@ fn is_str_template_call_name(name: &str) -> bool {
 pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
     let code = DiagnosticCode::IncorrectUseOfStrTemplate;
 
-    if ctx.is_disabled_with_metadata(code) || ctx.is_module_code() {
+    if ctx.is_disabled_with_metadata(code) {
         return;
     }
 
     if !has_str_template_calls(&ctx.root().text().to_string()) {
+        return;
+    }
+
+    check_semantic_inline_templates(ctx, code, acc);
+
+    if ctx.is_module_code() {
         return;
     }
 
@@ -110,6 +119,402 @@ pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
                         fixes: vec![],
                     });
                 }
+            }
+        }
+    }
+}
+
+const MAX_TEMPLATE_DEPTH: u32 = 32;
+const MAX_MULTILINGUAL_BYTES: usize = 128 * 1024;
+
+enum TemplateText {
+    Single(String),
+    Multilingual {
+        entries: Vec<(String, String)>,
+        /// True when `НСтр`/`NStr` has a non-constant 2nd argument (language selector),
+        /// e.g. `КодЯзыка` or a misplaced `)` like `СтрШаблон(НСтр("ru='...%1'", Версия()))`.
+        dynamic_selector: bool,
+    },
+}
+
+fn check_semantic_inline_templates(
+    ctx: &BodyContext,
+    code: DiagnosticCode,
+    acc: &mut Vec<Diagnostic<LocalRange>>,
+) {
+    let body = ctx.body();
+    let events = BodyEvents::collect(body);
+    let mut candidates: Vec<(ExprId, ExprId, ExprIdx, usize)> = Vec::new();
+
+    for stmt_events in events.stmts() {
+        for root in stmt_events.roots.iter() {
+            for call_site in root.calls.iter() {
+                if body.is_recovered(call_site.call) {
+                    continue;
+                }
+                let Expr::Call { callee, args } = body.expr(call_site.call) else {
+                    continue;
+                };
+                let callee_id = ExprId::from_idx(*callee);
+                let Expr::Path(name) = body.expr(callee_id) else {
+                    continue;
+                };
+                if !is_str_template_call_name(name.as_str()) {
+                    continue;
+                }
+                let Some(&first_arg) = args.first() else {
+                    continue;
+                };
+                if !needs_semantic_inline_resolution(body, first_arg) {
+                    continue;
+                }
+                candidates.push((call_site.call, callee_id, first_arg, args.len() - 1));
+            }
+        }
+    }
+
+    if candidates.is_empty() {
+        return;
+    }
+
+    let infer = ctx.infer();
+    let mut local_names: Option<FxHashSet<String>> = None;
+    let source_map = ctx.source_map();
+
+    for (call_expr_id, callee_id, first_arg, param_count) in candidates {
+        if infer.is_user_call(callee_id) {
+            continue;
+        }
+        let Some(template) =
+            resolve_semantic_template(ctx, body, &infer, &mut local_names, first_arg, 0)
+        else {
+            continue;
+        };
+        if !template_is_wrong(&template, param_count) {
+            continue;
+        }
+        if let Some(range) = source_map.expr_range(call_expr_id) {
+            acc.push(Diagnostic {
+                code,
+                message: "Некорректное использование СтрШаблон".to_string(),
+                severity: ctx.severity(code),
+                range,
+                tags: ctx.tags(code),
+                fixes: vec![],
+            });
+        }
+    }
+}
+
+fn is_nstr_name(name: &str) -> bool {
+    eq_ignore_case(name, "нстр") || eq_ignore_case(name, "nstr")
+}
+
+fn is_symbols_name(name: &str) -> bool {
+    eq_ignore_case(name, "символы") || eq_ignore_case(name, "chars")
+}
+
+fn constant_char_field(field: &str) -> Option<&'static str> {
+    match field.fold_lower().as_str() {
+        "пс" | "lf" => Some("\n"),
+        "вк" | "cr" => Some("\r"),
+        "таб" | "tab" => Some("\t"),
+        "нпп" | "nbsp" => Some("\u{00A0}"),
+        "втаб" | "vtab" => Some("\u{000B}"),
+        "пф" | "ff" => Some("\u{000C}"),
+        _ => None,
+    }
+}
+
+/// True when `expr` is a closed tree of literals, `+`, `Символы.*`/`Chars.*`, and
+/// `НСтр`/`NStr` containing at least one name-resolved construct (`НСтр`/`Символы`).
+/// Pure literals and pure literal `+` chains are already checked during lowering.
+fn needs_semantic_inline_resolution(body: &Body, expr: ExprIdx) -> bool {
+    let mut has_semantic_node = false;
+    is_semantic_inline_shape(body, expr, 0, &mut has_semantic_node) && has_semantic_node
+}
+
+fn is_semantic_inline_shape(
+    body: &Body,
+    expr: ExprIdx,
+    depth: u32,
+    has_semantic_node: &mut bool,
+) -> bool {
+    if depth > MAX_TEMPLATE_DEPTH {
+        return false;
+    }
+    let mut stack = vec![expr];
+    while let Some(current) = stack.pop() {
+        match body.expr_idx(current) {
+            Expr::Literal(Literal::String(_)) => {}
+            Expr::BinaryOp { lhs, rhs, op: BinaryOp::Add } => {
+                stack.push(*rhs);
+                stack.push(*lhs);
+            }
+            Expr::Field { base, field } => {
+                let Expr::Path(base_name) = body.expr_idx(*base) else {
+                    return false;
+                };
+                if !is_symbols_name(base_name.as_str())
+                    || constant_char_field(field.as_str()).is_none()
+                {
+                    return false;
+                }
+                *has_semantic_node = true;
+            }
+            Expr::Call { callee, args } => {
+                let Expr::Path(name) = body.expr_idx(*callee) else {
+                    return false;
+                };
+                if !is_nstr_name(name.as_str()) {
+                    return false;
+                }
+                let Some(&first_arg) = args.first() else {
+                    return false;
+                };
+                *has_semantic_node = true;
+                if !is_semantic_inline_shape(body, first_arg, depth + 1, has_semantic_node) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn is_shadowed_global_name(
+    ctx: &BodyContext,
+    body: &Body,
+    infer: &InferOwnerResult,
+    local_names: &mut Option<FxHashSet<String>>,
+    expr_id: ExprId,
+    name: &Name,
+) -> bool {
+    if ctx.interface_variable_named(name).is_some() {
+        return true;
+    }
+    let locals = local_names.get_or_insert_with(|| collect_local_names(body));
+    if locals.contains(&name.as_str().fold_lower()) {
+        return true;
+    }
+    infer.is_nonlocal_value_read(expr_id)
+}
+
+fn collect_local_names(body: &Body) -> FxHashSet<String> {
+    let mut names = FxHashSet::default();
+    for (_, binding) in body.bindings_iter() {
+        names.insert(binding.name.as_str().fold_lower());
+    }
+    for (_, stmt) in body.stmts_iter() {
+        if let Stmt::Assign { target, .. } = stmt {
+            if let Expr::Path(name) = body.expr(ExprId::from_idx(*target)) {
+                names.insert(name.as_str().fold_lower());
+            }
+        }
+    }
+    names
+}
+
+fn resolve_semantic_template(
+    ctx: &BodyContext,
+    body: &Body,
+    infer: &InferOwnerResult,
+    local_names: &mut Option<FxHashSet<String>>,
+    expr: ExprIdx,
+    depth: u32,
+) -> Option<TemplateText> {
+    if depth > MAX_TEMPLATE_DEPTH {
+        return None;
+    }
+    match body.expr_idx(expr) {
+        Expr::Literal(Literal::String(s)) => Some(TemplateText::Single(s.clone())),
+        Expr::Field { base, field } => {
+            let base_id = ExprId::from_idx(*base);
+            let Expr::Path(base_name) = body.expr(base_id) else {
+                return None;
+            };
+            if !is_symbols_name(base_name.as_str())
+                || is_shadowed_global_name(ctx, body, infer, local_names, base_id, base_name)
+            {
+                return None;
+            }
+            constant_char_field(field.as_str()).map(|s| TemplateText::Single(s.to_string()))
+        }
+        Expr::BinaryOp { op: BinaryOp::Add, .. } => {
+            let mut stack = vec![expr];
+            let mut acc: Option<TemplateText> = None;
+            while let Some(current) = stack.pop() {
+                if let Expr::BinaryOp { lhs, rhs, op: BinaryOp::Add } = body.expr_idx(current) {
+                    stack.push(*rhs);
+                    stack.push(*lhs);
+                    continue;
+                }
+                let piece =
+                    resolve_semantic_template(ctx, body, infer, local_names, current, depth + 1)?;
+                acc = match acc {
+                    None => Some(piece),
+                    Some(prev) => Some(concat_template_text(prev, piece)?),
+                };
+            }
+            acc
+        }
+        Expr::Call { callee, args } => {
+            let callee_id = ExprId::from_idx(*callee);
+            let Expr::Path(name) = body.expr(callee_id) else {
+                return None;
+            };
+            if !is_nstr_name(name.as_str()) || infer.is_user_call(callee_id) {
+                return None;
+            }
+            let &first_arg = args.first()?;
+            let TemplateText::Single(raw) =
+                resolve_semantic_template(ctx, body, infer, local_names, first_arg, depth + 1)?
+            else {
+                return None;
+            };
+            let raw_entries = hir::extract_language_entries(&raw);
+            if raw_entries.is_empty() {
+                return None;
+            }
+            let mut entries = Vec::with_capacity(raw_entries.len());
+            for (lang, value) in raw_entries {
+                entries.push((lang, value?));
+            }
+            match args.get(1) {
+                Some(&lang_arg) if !matches!(body.expr_idx(lang_arg), Expr::Missing) => {
+                    if let Some(TemplateText::Single(selected)) = resolve_semantic_template(
+                        ctx,
+                        body,
+                        infer,
+                        local_names,
+                        lang_arg,
+                        depth + 1,
+                    ) {
+                        let selected_lower = selected.trim().fold_lower();
+                        if selected_lower.is_empty() {
+                            return Some(TemplateText::Multilingual {
+                                entries,
+                                dynamic_selector: false,
+                            });
+                        }
+                        let mut matched: Option<String> = None;
+                        for (lang, value) in entries {
+                            if lang != selected_lower {
+                                continue;
+                            }
+                            match &matched {
+                                None => matched = Some(value),
+                                Some(prev) if prev == &value => {}
+                                Some(_) => return None,
+                            }
+                        }
+                        matched.map(TemplateText::Single)
+                    } else {
+                        Some(TemplateText::Multilingual { entries, dynamic_selector: true })
+                    }
+                }
+                _ => Some(TemplateText::Multilingual { entries, dynamic_selector: false }),
+            }
+        }
+        _ => None,
+    }
+}
+
+fn unique_lang_map(entries: &[(String, String)]) -> FxHashMap<&str, Option<&str>> {
+    let mut map = FxHashMap::default();
+    for (lang, val) in entries {
+        map.entry(lang.as_str())
+            .and_modify(|slot: &mut Option<&str>| {
+                if *slot != Some(val.as_str()) {
+                    *slot = None;
+                }
+            })
+            .or_insert(Some(val.as_str()));
+    }
+    map
+}
+
+fn concat_template_text(left: TemplateText, right: TemplateText) -> Option<TemplateText> {
+    match (left, right) {
+        (TemplateText::Single(mut a), TemplateText::Single(b)) => {
+            a.push_str(&b);
+            Some(TemplateText::Single(a))
+        }
+        (TemplateText::Multilingual { mut entries, dynamic_selector }, TemplateText::Single(b)) => {
+            let cap_fanout = entries.len() > 1;
+            let mut total_bytes: usize = 0;
+            for (_, val) in &mut entries {
+                total_bytes = total_bytes.saturating_add(val.len().saturating_add(b.len()));
+                if cap_fanout && total_bytes > MAX_MULTILINGUAL_BYTES {
+                    return None;
+                }
+                val.push_str(&b);
+            }
+            Some(TemplateText::Multilingual { entries, dynamic_selector })
+        }
+        (TemplateText::Single(a), TemplateText::Multilingual { mut entries, dynamic_selector }) => {
+            let cap_fanout = entries.len() > 1;
+            let mut total_bytes: usize = 0;
+            for (_, val) in &mut entries {
+                total_bytes = total_bytes.saturating_add(a.len().saturating_add(val.len()));
+                if cap_fanout && total_bytes > MAX_MULTILINGUAL_BYTES {
+                    return None;
+                }
+                val.insert_str(0, &a);
+            }
+            Some(TemplateText::Multilingual { entries, dynamic_selector })
+        }
+        (
+            TemplateText::Multilingual { entries: a, dynamic_selector: false },
+            TemplateText::Multilingual { entries: b, dynamic_selector: false },
+        ) => {
+            let a_map = unique_lang_map(&a);
+            let b_map = unique_lang_map(&b);
+            let mut seen = FxHashSet::default();
+            let mut combined = Vec::new();
+            let mut total_bytes: usize = 0;
+            for (lang, a_val) in &a {
+                if !seen.insert(lang.as_str()) {
+                    continue;
+                }
+                if !matches!(a_map.get(lang.as_str()), Some(Some(_))) {
+                    continue;
+                }
+                let Some(Some(b_val)) = b_map.get(lang.as_str()) else {
+                    continue;
+                };
+                total_bytes = total_bytes.saturating_add(a_val.len().saturating_add(b_val.len()));
+                if !combined.is_empty() && total_bytes > MAX_MULTILINGUAL_BYTES {
+                    return None;
+                }
+                let mut merged = String::with_capacity(a_val.len() + b_val.len());
+                merged.push_str(a_val);
+                merged.push_str(b_val);
+                combined.push((lang.clone(), merged));
+            }
+            (!combined.is_empty()).then_some(TemplateText::Multilingual {
+                entries: combined,
+                dynamic_selector: false,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn template_is_wrong(template: &TemplateText, param_count: usize) -> bool {
+    match template {
+        TemplateText::Single(text) => !text.is_empty() && is_wrong_str_template(text, param_count),
+        TemplateText::Multilingual { entries, dynamic_selector } => {
+            if *dynamic_selector {
+                !entries.is_empty()
+                    && entries.iter().all(|(_, text)| {
+                        !text.is_empty() && is_wrong_str_template(text, param_count)
+                    })
+            } else {
+                entries
+                    .iter()
+                    .any(|(_, text)| !text.is_empty() && is_wrong_str_template(text, param_count))
             }
         }
     }
@@ -976,5 +1381,46 @@ mod tests {
         assert_eq!(reported(r#"НСтр("ru='Заказ %1'; en='Order %2'", КодЯзыка), Х"#), 0);
         assert_eq!(reported(r#"НСтр("ru='Заказ %1'; en='Order %1'", КодЯзыка)"#), 1);
         assert_eq!(reported(r#"НСтр("ru='Заказ %1'; uk=''"), Х"#), 0);
+        assert_eq!(reported(r#"НСтр("ru='Код %2'; en='Code %2'") + НСтр("ru='!'"), Х"#), 1);
+        assert_eq!(reported(r#"НСтр("ru='Код %1'; en='Code %2'") + НСтр("ru='!'"), Х"#), 0);
+        assert_eq!(reported(&format!("\"{}%2\", Х", "я".repeat(8192))), 1);
+    }
+
+    #[test]
+    fn shadowed_nstr_and_symbols_are_not_treated_as_platform_builtins() {
+        let user_nstr = r#"
+Функция НСтр(Текст)
+    Возврат "%1";
+КонецФункции
+
+Процедура Тест(Х)
+    А = СтрШаблон(НСтр("ru='Заказ %1'; en='Order'"), Х);
+КонецПроцедуры
+"#;
+        let diags: Vec<_> = check_hir_diagnostic(user_nstr)
+            .into_iter()
+            .filter(|d| d.code == DiagnosticCode::IncorrectUseOfStrTemplate)
+            .collect();
+        assert!(diags.is_empty(), "user-defined НСтр must not trigger: {diags:?}");
+
+        let module_var_symbols = r#"
+Перем Символы;
+
+Процедура Тест(Х)
+    А = СтрШаблон("Ошибка %2" + Символы.ПС + "Детали: %1", Х);
+КонецПроцедуры
+"#;
+        let diags: Vec<_> = check_hir_diagnostic(module_var_symbols)
+            .into_iter()
+            .filter(|d| d.code == DiagnosticCode::IncorrectUseOfStrTemplate)
+            .collect();
+        assert!(diags.is_empty(), "module variable Символы must not trigger: {diags:?}");
+
+        let module_code = r#"А = СтрШаблон(НСтр("ru='Заказ'"), Х);"#;
+        let diags: Vec<_> = check_hir_diagnostic(module_code)
+            .into_iter()
+            .filter(|d| d.code == DiagnosticCode::IncorrectUseOfStrTemplate)
+            .collect();
+        assert_eq!(diags.len(), 1, "module-level NStr call must be checked: {diags:?}");
     }
 }
