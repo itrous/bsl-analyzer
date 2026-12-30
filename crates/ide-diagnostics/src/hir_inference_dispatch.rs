@@ -19,6 +19,7 @@ pub(crate) const INFERENCE_DIAGNOSTICS: &[DiagnosticCode] = &[
     DiagnosticCode::UnresolvedMetadataPath,
     DiagnosticCode::ReadOnlyPropertyAssignment,
     DiagnosticCode::GlobalPropertyNotWritable,
+    DiagnosticCode::LockForUpdateWithoutTotalsSplitting,
     DiagnosticCode::DeprecatedPlatformApi,
     DiagnosticCode::RedundantAccessToObject,
     DiagnosticCode::MissedRequiredParameter,
@@ -123,6 +124,7 @@ fn diagnostic_expr(diag: &InferenceDiagnostic) -> ExprId {
         InferenceDiagnostic::UnresolvedMetadataPath { expr, .. } => *expr,
         InferenceDiagnostic::ReadOnlyPropertyAssignment { lhs, .. } => *lhs,
         InferenceDiagnostic::GlobalPropertyNotWritable { lhs, .. } => *lhs,
+        InferenceDiagnostic::LockForUpdateWithoutTotalsSplitting { lhs, .. } => *lhs,
         InferenceDiagnostic::DeprecatedPlatformMember { expr, .. } => *expr,
         InferenceDiagnostic::RedundantAccessToObjectTwoLevel { expr, .. } => *expr,
         InferenceDiagnostic::MissedRequiredParameterCommonModule { expr, .. } => *expr,
@@ -224,6 +226,9 @@ fn dispatch_inference_diagnostic(
         }
         InferenceDiagnostic::GlobalPropertyNotWritable { name, .. } => {
             handlers::global_property_not_writable::from_hir(name, range, ctx)
+        }
+        InferenceDiagnostic::LockForUpdateWithoutTotalsSplitting { registers, .. } => {
+            handlers::lock_for_update_without_totals_splitting::from_hir(registers, range, ctx)
         }
         InferenceDiagnostic::DeprecatedPlatformMember {
             type_name,

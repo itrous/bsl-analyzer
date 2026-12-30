@@ -331,7 +331,7 @@ fn fold_yo(c: char) -> char {
 
 fn standard_attribute_names_for(mdo_type: MdoType) -> std::collections::HashSet<String> {
     let mut names = std::collections::HashSet::new();
-    let Some(template) = mdo_template_kind_for(mdo_type) else {
+    let Some(template) = mdo_type.standard_template_kind() else {
         return names;
     };
     for view in [ObjectView::Object, ObjectView::Ref, ObjectView::RecordSet] {
@@ -370,7 +370,7 @@ fn enumerate_mdo_fields(
     let mut seen: std::collections::HashSet<Name> =
         std::collections::HashSet::with_capacity(out.capacity() * 2);
 
-    let template = mdo_template_kind_for(mdo_type);
+    let template = mdo_type.standard_template_kind();
 
     for attr in &mdo.attributes {
         let spec = classify_attr(template, &attr.name);
@@ -999,24 +999,6 @@ pub(crate) fn register_part_typeid(
     }
 }
 
-pub(crate) fn mdo_template_kind_for(mdo_type: MdoType) -> Option<MdoTemplateKind> {
-    match mdo_type {
-        MdoType::Catalog => Some(MdoTemplateKind::Catalog),
-        MdoType::Document => Some(MdoTemplateKind::Document),
-        MdoType::BusinessProcess => Some(MdoTemplateKind::BusinessProcess),
-        MdoType::Task => Some(MdoTemplateKind::Task),
-        MdoType::ChartOfAccounts => Some(MdoTemplateKind::ChartOfAccounts),
-        MdoType::ChartOfCharacteristicTypes => Some(MdoTemplateKind::ChartOfCharacteristicTypes),
-        MdoType::ChartOfCalculationTypes => Some(MdoTemplateKind::ChartOfCalculationTypes),
-        MdoType::ExchangePlan => Some(MdoTemplateKind::ExchangePlan),
-        MdoType::InformationRegister => Some(MdoTemplateKind::InformationRegister),
-        MdoType::AccumulationRegister => Some(MdoTemplateKind::AccumulationRegister),
-        MdoType::AccountingRegister => Some(MdoTemplateKind::AccountingRegister),
-        MdoType::CalculationRegister => Some(MdoTemplateKind::CalculationRegister),
-        _ => None,
-    }
-}
-
 /// Folded (lowercased) bilingual attribute name -> spec, per template, for the
 /// `Object` view. Built once; replaces a per-call linear scan that re-lowercased
 /// every spec's Cyrillic `russian_name` on each attribute classification.
@@ -1381,11 +1363,11 @@ mod tests {
 
     #[test]
     fn field_origin_classifies_standard_vs_user_attribute() {
-        let template = mdo_template_kind_for(MdoType::Catalog);
+        let template = MdoType::Catalog.standard_template_kind();
         assert!(classify_attr(template, "Код").is_some());
         assert!(classify_attr(template, "Code").is_some());
         assert!(classify_attr(template, "МойРеквизит").is_none());
-        let no_template = mdo_template_kind_for(MdoType::Enum);
+        let no_template = MdoType::Enum.standard_template_kind();
         assert!(classify_attr(no_template, "Код").is_none());
     }
 

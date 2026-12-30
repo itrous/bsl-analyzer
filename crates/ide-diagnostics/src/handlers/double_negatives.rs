@@ -19,10 +19,15 @@ pub const METADATA: DiagnosticMetadata = define_metadata! {
     lsp_severity_override: "",
 };
 
-pub fn check_node(node: &SyntaxNode, acc: &mut Vec<Diagnostic<LocalRange>>, ctx: &BodyContext) {
+pub fn check_node(
+    node: &SyntaxNode,
+    has_logical_op: bool,
+    acc: &mut Vec<Diagnostic<LocalRange>>,
+    ctx: &BodyContext,
+) {
     let code = DiagnosticCode::DoubleNegatives;
 
-    if ctx.is_disabled_with_metadata(code) {
+    if ctx.is_disabled_with_metadata(code) || has_logical_op {
         return;
     }
 
@@ -66,10 +71,6 @@ fn check_double_not_simple(node: &SyntaxNode) -> Option<TextRange> {
 
     for descendant in own_expressions(node).skip(1) {
         if descendant.kind() == SyntaxKind::UNARY_EXPR && has_not_token(&descendant) {
-            if contains_logical_operators(node) {
-                return None;
-            }
-
             let text = node.text().to_string();
             if text.trim_end().ends_with('=') {
                 return None;
@@ -89,10 +90,6 @@ fn check_not_wrapping_neq_simple(node: &SyntaxNode) -> Option<TextRange> {
 
     for descendant in own_expressions(node).skip(1) {
         if descendant.kind() == SyntaxKind::BINARY_EXPR && has_neq_token(&descendant) {
-            if contains_logical_operators(node) {
-                return None;
-            }
-
             return Some(node.text_range());
         }
     }
@@ -107,10 +104,6 @@ fn check_not_on_left_neq_simple(node: &SyntaxNode) -> Option<TextRange> {
 
     for child in node.children() {
         if child.kind() == SyntaxKind::UNARY_EXPR && has_not_token(&child) {
-            if contains_logical_operators(node) {
-                return None;
-            }
-
             return Some(node.text_range());
         }
     }
@@ -153,19 +146,6 @@ fn has_neq_token(node: &SyntaxNode) -> bool {
     node.children_with_tokens()
         .filter_map(|el| el.into_token())
         .any(|tok| tok.kind() == SyntaxKind::NEQ)
-}
-
-fn contains_logical_operators(node: &SyntaxNode) -> bool {
-    for descendant in node.descendants() {
-        if descendant
-            .children_with_tokens()
-            .filter_map(|el| el.into_token())
-            .any(|tok| matches!(tok.kind(), SyntaxKind::KW_AND | SyntaxKind::KW_OR))
-        {
-            return true;
-        }
-    }
-    false
 }
 
 #[cfg(test)]
@@ -220,6 +200,17 @@ mod tests {
         let code = "Б = Не (Не Значение И ДругоеЗначение);";
         let diagnostics = check_diagnostics_for(code, DiagnosticCode::DoubleNegatives);
         assert_eq!(diagnostics.len(), 0);
+    }
+
+    #[test]
+    fn logical_operator_inside_nested_call_excludes_double_negative() {
+        for code in [
+            "Р = Не (Не Проверить(А И Б) <> Неопределено);",
+            "Р = Не (Проверить(А И Б) <> Неопределено);",
+        ] {
+            let diagnostics = check_diagnostics_for(code, DiagnosticCode::DoubleNegatives);
+            assert_eq!(diagnostics.len(), 0, "{code}");
+        }
     }
 
     #[test]

@@ -37,11 +37,7 @@ pub use callback_description::{
 };
 pub use db::{
     docs_gap_synthesized_member_types, find_prefixed_method, find_prefixed_methods,
-    global_function_query, global_member_method_query, global_property_query,
-    manager_methods_query, method_display_names, platform_constructors_query,
-    platform_method_query, platform_property_query, platform_type_query, prefixed_method_query,
-    type_methods_query, type_properties_query, MethodLookupInput, PlatformData, PlatformDataInner,
-    PrefixedMethodLookupInput, TypeNameInput, GLOBAL_CONTEXT_OWNER,
+    method_display_names, PlatformData, PlatformDataInner, GLOBAL_CONTEXT_OWNER,
     LEGACY_GLOBAL_FUNCTION_EN_ALIASES,
 };
 pub use global_catalog::{

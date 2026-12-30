@@ -268,7 +268,8 @@ pub fn resolve_file_range(
         };
     }
     let text = db.file_text(file_id);
-    let index = line_index::LineIndex::new(&text);
+    let index =
+        ide_db::RootDatabase::line_index(db, ide_db::base_db::FileIdInput::new(db, file_id));
     let to_line_col =
         |range: Option<TextRange>| range.and_then(|r| index.utf16_line_col_range(&text, r));
     ResolvedPlace {

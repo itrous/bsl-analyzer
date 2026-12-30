@@ -142,7 +142,9 @@ use crate::graph::input::{db_for_files_in_snapshot, GraphBatchSnapshot};
 // of a hot node.
 // 43: `resolve_chunks` stores prefix-grouped node ids (including synthesized `module/<scope>`
 // ids) for parallel bounded-memory `graph(action="resolve")`.
-pub(crate) const SCHEMA_VERSION: u32 = 43;
+// 44: `unresolved_calls` holds the global common modules an idle handler may come from. Without
+// those rows a patch of an older graph never finds the module that attaches the handler.
+pub(crate) const SCHEMA_VERSION: u32 = 44;
 
 /// One file's persisted identity in the `files` table: its complete content hash,
 /// a compact projection retained for the existing drift API, and (for `.bsl`) its
@@ -2948,37 +2950,46 @@ fn plan_caller_delta(
         let rows = stmt.query_map(params![file_key.root_id, file_key.path], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(0) != 0))
         })?;
-        let mut old_lowers: Vec<String> = Vec::new();
+        let mut old_declared: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
         let mut old_exported: std::collections::BTreeSet<String> =
             std::collections::BTreeSet::new();
+        let mut old_collision = false;
         for row in rows {
             let (name, exported) = row?;
-            let lower = name.to_lowercase();
+            let lower = stdx::case::fold_lower_per_char(&name);
             if exported {
                 old_exported.insert(lower.clone());
             }
-            old_lowers.push(lower);
+            if !old_declared.insert(lower) {
+                old_collision = true;
+            }
         }
-        let old_collision =
-            old_lowers.iter().collect::<std::collections::HashSet<_>>().len() != old_lowers.len();
         if old_collision {
             return Ok(None);
         }
-        // Newly-resolvable names: callers that called them were previously unresolved
-        // (dropped from `edges`), so find them through the reverse index by scope+name.
-        let added: Vec<&String> =
-            profile.exported_lower.iter().filter(|n| !old_exported.contains(*n)).collect();
-        if !added.is_empty() {
-            let Some(scope) = ide::scope_for_path(file) else {
-                return Ok(None); // not name-keyed → its callers aren't indexable
-            };
+        // Names whose export or declaration came or went: an unanswered call was dropped from
+        // `edges`, so find it through the reverse index by scope+name. Both lost exports (unique
+        // global idle handler) and gained/lost non-exported declarations (priority shadowing
+        // across extension overlay bodies) can flip resolution.
+        let gained = profile.exported_lower.iter().any(|name| !old_exported.contains(name));
+        let moved: std::collections::BTreeSet<&String> = profile
+            .exported_lower
+            .symmetric_difference(&old_exported)
+            .chain(profile.declared_lower.symmetric_difference(&old_declared))
+            .collect();
+        let scope = ide::scope_for_path(file);
+        if gained && scope.is_none() {
+            return Ok(None); // not name-keyed → its callers aren't indexable
+        }
+        if let Some(scope) = scope.filter(|_| !moved.is_empty()) {
             let folded_scope =
                 ide::folded_common_scope_for_path(file).unwrap_or_else(|| scope.clone());
             let mut stmt = conn.prepare(
                 "SELECT caller_root_id, caller_path FROM unresolved_calls \
                      WHERE (target_scope = ?1 OR target_scope = ?2) AND method_lower = ?3",
             )?;
-            for name in added {
+            for name in moved {
                 let rows = stmt.query_map(params![scope, folded_scope, name], |r| {
                     Ok(bsl_search::FileKey::new(r.get::<_, String>(0)?, r.get::<_, String>(1)?))
                 })?;
@@ -3582,6 +3593,7 @@ mod tests {
         let profile = ModuleProfile {
             sig_hash: 999,
             exported_lower: std::collections::BTreeSet::new(),
+            declared_lower: std::collections::BTreeSet::new(),
             has_collision: false,
             unread: false,
         };

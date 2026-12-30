@@ -27,6 +27,7 @@ use bsl_metadata::MdoType;
 mod catalog;
 mod dynamic_calls;
 mod handler_edges;
+mod idle_handlers;
 pub use catalog::project_workspace_catalog_edges;
 pub use handler_edges::{
     project_workspace_scheduled_job_edges, project_workspace_scheduled_job_edges_with_unresolved,
@@ -34,7 +35,7 @@ pub use handler_edges::{
     UnresolvedMetadataHandler,
 };
 
-use dynamic_calls::{extract_dynamic_calls, extract_missing_common_module_refs};
+use dynamic_calls::{extract_dynamic_calls, extract_scoped_unresolved_refs};
 use vfs::FileId;
 
 use crate::{
@@ -981,22 +982,26 @@ pub fn extract_unresolved_refs(
     summary: &crate::call_graph::ModuleCallSummary,
     index: &GraphIndex,
 ) -> Vec<(ModuleId, String)> {
-    use crate::call_graph::CallTarget;
+    use crate::call_graph::{CallTarget, NotifyTarget};
 
     let resolver = Resolver::with_workspace_scope(module);
     let mut out = Vec::new();
+    let mut push = |candidates: crate::resolver::CommonModuleCandidates, name: &Name| {
+        let candidates = candidates.reflagged(|m| index.is_unread(m));
+        let targets = reference_targets(&candidates, |m| index.find_method(m, name));
+        if targets.is_empty() {
+            return;
+        }
+        let lower = stdx::case::fold_lower_per_char(name.as_str());
+        for target in targets {
+            out.push((target, lower.clone()));
+        }
+    };
     for edge in &summary.call_edges {
         match &edge.target {
             CallTarget::QualifiedModule { module_name, method_name } => {
-                if let Ok(candidates) = resolver
-                    .locate_common_module_candidates(db, module_name)
-                    .map(|c| c.reflagged(|m| index.is_unread(m)))
-                {
-                    for target in
-                        reference_targets(&candidates, |m| index.find_method(m, method_name))
-                    {
-                        out.push((target, method_name.as_str().fold_lower()));
-                    }
+                if let Ok(c) = resolver.locate_common_module_candidates(db, module_name) {
+                    push(c, method_name);
                 }
             }
             CallTarget::ManagerAccess {
@@ -1005,40 +1010,23 @@ pub fn extract_unresolved_refs(
                 method_name: Some(method_name),
                 ..
             } => {
-                if let Ok(candidates) = resolver
-                    .locate_manager_module(db, *manager_type, object_name)
-                    .map(|c| c.reflagged(|m| index.is_unread(m)))
-                {
-                    // An unread manager module is tracked unconditionally, for the same
-                    // reason as an unread common-module body: its surface is unknown, so
-                    // becoming readable can add the method, and without the reference the
-                    // caller is never reprojected.
-                    for target in
-                        reference_targets(&candidates, |m| index.find_method(m, method_name))
-                    {
-                        out.push((target, method_name.as_str().fold_lower()));
-                    }
+                // An unread manager module is tracked unconditionally, like an unread common module.
+                if let Ok(c) = resolver.locate_manager_module(db, *manager_type, object_name) {
+                    push(c, method_name);
                 }
             }
             _ => {}
         }
     }
-    // A `Новый ОписаниеОповещения("Метод", ОбщийМодуль)` whose handler is currently
-    // missing or non-exported: record it so that exporting/adding the method later
-    // triggers an incremental reproject of the callback edge. `ЭтотОбъект` and idle
-    // handlers target the current module and are already covered by the module's own
-    // `module_call_summary` invalidation.
+    // `Новый ОписаниеОповещения("Метод", ОбщийМодуль)` missing/non-exported handlers; `ЭтотОбъект`
+    // is covered by the module's own summary, and global idle handlers use folded scopes.
     for reg in &summary.notify_regs {
-        if let crate::call_graph::NotifyTarget::Module(module_name) = &reg.target {
-            if let Ok(candidates) = resolver
-                .locate_common_module_candidates(db, module_name)
-                .map(|c| c.reflagged(|m| index.is_unread(m)))
-            {
-                for target in
-                    reference_targets(&candidates, |m| index.find_method(m, &reg.callback_name))
-                {
-                    out.push((target, reg.callback_name.as_str().fold_lower()));
-                }
+        if reg.callback_name.as_str().is_empty() || reg.callback_name.as_str().contains('\0') {
+            continue;
+        }
+        if let NotifyTarget::Module(module_name) = &reg.target {
+            if let Ok(c) = resolver.locate_common_module_candidates(db, module_name) {
+                push(c, &reg.callback_name);
             }
         }
     }
@@ -1208,7 +1196,7 @@ pub fn project_batch_call_edges_with_query_refs<DB: ConfigsDatabase + Clone + Se
         let resolved = resolve_summary_via_index(db, module, &raw, index);
         let notify_projection_incomplete = raw.notify_projection_incomplete;
         let unresolved = extract_unresolved_refs(db, module, &raw, index);
-        let unresolved_declared_common = extract_missing_common_module_refs(db, module, &raw);
+        let unresolved_declared_common = extract_scoped_unresolved_refs(db, module, &raw, index);
         let dynamic_calls = extract_dynamic_calls(db, module, &raw, index);
         let query_refs = crate::queries::collect_module_query_refs_from_loaded_bodies(db, module);
         (
@@ -1303,7 +1291,7 @@ pub fn project_batch_call_edges<DB: ConfigsDatabase + Clone + Send>(
         let resolved = resolve_summary_via_index(db, module, &raw, index);
         let notify_projection_incomplete = raw.notify_projection_incomplete;
         let unresolved = extract_unresolved_refs(db, module, &raw, index);
-        let unresolved_declared_common = extract_missing_common_module_refs(db, module, &raw);
+        let unresolved_declared_common = extract_scoped_unresolved_refs(db, module, &raw, index);
         let dynamic_calls = extract_dynamic_calls(db, module, &raw, index);
         (
             resolved,
@@ -2304,8 +2292,7 @@ fn strip_root<'a>(abs: &'a str, root: &str) -> Option<&'a str> {
     let (abs, root) = (without_windows_prefix(abs), without_windows_prefix(root));
     let mut rest = abs.chars();
     for expected in root.chars() {
-        let found = rest.next()?;
-        if !found.to_lowercase().eq(expected.to_lowercase()) {
+        if stdx::case::fold_case(rest.next()?) != stdx::case::fold_case(expected) {
             return None;
         }
     }

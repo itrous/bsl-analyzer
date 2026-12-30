@@ -1,5 +1,7 @@
 use std::{env, error::Error, io, path::Path};
 
+use crate::cli::source_set::SourceSetArgs;
+
 pub(super) use project_model::ExternalSearchBaseline as ExternalBaseline;
 
 pub(super) fn resolve_project_url(
@@ -13,11 +15,31 @@ pub(super) fn load_project(
     source_dir: &Path,
     external: Option<&ExternalBaseline>,
 ) -> Result<project_model::Project, Box<dyn Error + Send + Sync>> {
-    let mut config = project_model::ProjectConfig::load(source_dir)?.unwrap_or_default();
+    load_project_with_source_set(source_dir, external, &SourceSetArgs::default())
+}
+
+/// The project a server started with the same flags serves: `cli::mcp` canonicalizes
+/// `--source-dir` first and `mcp_server::project::at` applies the source set to the same config
+/// in the same order. Canonicalizing here keeps `project.root` and walked paths absolute, so the
+/// token-bounded publish path attributes relative `--source-dir` invocations under the same keys
+/// as the server.
+pub(super) fn load_project_with_source_set(
+    source_dir: &Path,
+    external: Option<&ExternalBaseline>,
+    source_set: &SourceSetArgs,
+) -> Result<project_model::Project, Box<dyn Error + Send + Sync>> {
+    let source_dir = source_dir.canonicalize().map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("failed to canonicalize --source-dir {}: {error}", source_dir.display()),
+        )
+    })?;
+    let mut config = project_model::ProjectConfig::load(&source_dir)?.unwrap_or_default();
     if let Some(external) = external {
         external.apply_to(&mut config)?;
     }
-    let project = project_model::Project::with_config(source_dir, config)?;
+    source_set.resolve(&source_dir)?.apply_to(&mut config);
+    let project = project_model::Project::with_config(&source_dir, config)?;
     project.warn_about_external_discovery_rejections();
     Ok(project)
 }

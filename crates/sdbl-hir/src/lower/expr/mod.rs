@@ -459,74 +459,76 @@ impl LoweringContext<'_> {
 
         let func_name = func_name_token.as_ref().map(|t| t.text().to_string()).unwrap_or_default();
 
-        let function = match func_name.to_uppercase().as_str() {
-            "СУММА" | "SUM" => {
+        let func_name_lower: String = func_name.chars().map(stdx::case::fold_case).collect();
+
+        let function = match func_name_lower.as_str() {
+            "сумма" | "sum" => {
                 if let Some(token) = func_name_token.as_ref() {
                     self.record_token(token, crate::source_map::TokenCategory::AggregateFunction);
                 }
                 FunctionKind::Sum
             }
-            "СРЕДНЕЕ" | "AVG" => {
+            "среднее" | "avg" => {
                 if let Some(token) = func_name_token.as_ref() {
                     self.record_token(token, crate::source_map::TokenCategory::AggregateFunction);
                 }
                 FunctionKind::Avg
             }
-            "МИНИМУМ" | "MIN" => {
+            "минимум" | "min" => {
                 if let Some(token) = func_name_token.as_ref() {
                     self.record_token(token, crate::source_map::TokenCategory::AggregateFunction);
                 }
                 FunctionKind::Min
             }
-            "МАКСИМУМ" | "MAX" => {
+            "максимум" | "max" => {
                 if let Some(token) = func_name_token.as_ref() {
                     self.record_token(token, crate::source_map::TokenCategory::AggregateFunction);
                 }
                 FunctionKind::Max
             }
-            "КОЛИЧЕСТВО" | "COUNT" => {
+            "количество" | "count" => {
                 if let Some(token) = func_name_token.as_ref() {
                     self.record_token(token, crate::source_map::TokenCategory::AggregateFunction);
                 }
                 FunctionKind::Count
             }
-            "ПОДСТРОКА"
-            | "SUBSTRING"
-            | "ВРЕГ"
-            | "UPPER"
-            | "НРЕГ"
-            | "LOWER"
-            | "ГОД"
-            | "YEAR"
-            | "МЕСЯЦ"
-            | "MONTH"
-            | "ДЕНЬ"
-            | "DAY"
-            | "ЕСТЬNULL"
-            | "ISNULL"
-            | "ВЫРАЗИТЬ"
-            | "CAST"
-            | "ПРЕДСТАВЛЕНИЕ"
-            | "PRESENTATION"
-            | "ТИП"
-            | "TYPE"
-            | "ЗНАЧЕНИЕ"
-            | "VALUE" => {
+            "подстрока"
+            | "substring"
+            | "врег"
+            | "upper"
+            | "нрег"
+            | "lower"
+            | "год"
+            | "year"
+            | "месяц"
+            | "month"
+            | "день"
+            | "day"
+            | "естьnull"
+            | "isnull"
+            | "выразить"
+            | "cast"
+            | "представление"
+            | "presentation"
+            | "тип"
+            | "type"
+            | "значение"
+            | "value" => {
                 if let Some(token) = func_name_token.as_ref() {
                     self.record_token(token, crate::source_map::TokenCategory::BuiltinFunction);
                 }
-                match func_name.to_uppercase().as_str() {
-                    "ПОДСТРОКА" | "SUBSTRING" => FunctionKind::Substring,
-                    "ВРЕГ" | "UPPER" => FunctionKind::Upper,
-                    "НРЕГ" | "LOWER" => FunctionKind::Lower,
-                    "ГОД" | "YEAR" => FunctionKind::Year,
-                    "МЕСЯЦ" | "MONTH" => FunctionKind::Month,
-                    "ДЕНЬ" | "DAY" => FunctionKind::Day,
-                    "ЕСТЬNULL" | "ISNULL" => FunctionKind::Isnull,
-                    "ВЫРАЗИТЬ" | "CAST" => FunctionKind::Cast,
-                    "ПРЕДСТАВЛЕНИЕ" | "PRESENTATION" => FunctionKind::Presentation,
-                    "ТИП" | "TYPE" => FunctionKind::Type,
-                    "ЗНАЧЕНИЕ" | "VALUE" => FunctionKind::Value,
+                match func_name_lower.as_str() {
+                    "подстрока" | "substring" => FunctionKind::Substring,
+                    "врег" | "upper" => FunctionKind::Upper,
+                    "нрег" | "lower" => FunctionKind::Lower,
+                    "год" | "year" => FunctionKind::Year,
+                    "месяц" | "month" => FunctionKind::Month,
+                    "день" | "day" => FunctionKind::Day,
+                    "естьnull" | "isnull" => FunctionKind::Isnull,
+                    "выразить" | "cast" => FunctionKind::Cast,
+                    "представление" | "presentation" => FunctionKind::Presentation,
+                    "тип" | "type" => FunctionKind::Type,
+                    "значение" | "value" => FunctionKind::Value,
                     _ => unreachable!(),
                 }
             }
@@ -901,7 +903,7 @@ impl LoweringContext<'_> {
 fn is_index_by_sets(call: &syntax::SyntaxNode, name: &str) -> bool {
     use syntax::SyntaxKind;
 
-    matches!(name.to_uppercase().as_str(), "НАБОРАМ" | "SETS")
+    (stdx::case::eq_case_folded(name, "наборам") || stdx::case::eq_case_folded(name, "sets"))
         && call
             .ancestors()
             .skip(1)
@@ -915,14 +917,15 @@ fn is_index_by_sets(call: &syntax::SyntaxNode, name: &str) -> bool {
 }
 
 fn classify_primitive_cast_target(name: &str, decimals: &[u32]) -> SdblType {
-    match name.to_uppercase().as_str() {
-        "ЧИСЛО" | "NUMBER" => SdblType::Number {
+    let folded: String = name.chars().map(stdx::case::fold_case).collect();
+    match folded.as_str() {
+        "число" | "number" => SdblType::Number {
             precision: decimals.first().and_then(|n| u8::try_from(*n).ok()),
             scale: decimals.get(1).and_then(|n| u8::try_from(*n).ok()),
         },
-        "СТРОКА" | "STRING" => SdblType::String { length: decimals.first().copied() },
-        "ДАТА" | "DATE" => SdblType::Date,
-        "БУЛЕВО" | "BOOLEAN" => SdblType::Boolean,
+        "строка" | "string" => SdblType::String { length: decimals.first().copied() },
+        "дата" | "date" => SdblType::Date,
+        "булево" | "boolean" => SdblType::Boolean,
         _ => SdblType::Unknown,
     }
 }

@@ -90,7 +90,7 @@ fn normalize_condition(condition: &str) -> String {
         if in_string {
             result.push(ch);
         } else {
-            result.push(ch.to_lowercase().next().unwrap_or(ch));
+            result.push(stdx::case::fold_case(ch));
         }
     }
 
@@ -1208,4 +1208,15 @@ fn is_direct_callee(ident_node: &SyntaxNode, call_expr: &SyntaxNode) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_condition;
+
+    #[test]
+    fn normalize_condition_folds_identifiers_and_keeps_string_case() {
+        assert_eq!(normalize_condition(r#"А = "Привет" И Б = 1"#), r#"а="Привет"иб=1"#);
+        assert_eq!(normalize_condition("   Foo   =   BAR  "), "foo=bar");
+    }
 }

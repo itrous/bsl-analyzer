@@ -54,6 +54,40 @@ pub trait AnalysisProvider {
         privileged_common_module_names(&self.visible_configurations(file_id))
     }
 
+    fn privileged_common_module_names_set(
+        &self,
+        file_id: FileId,
+    ) -> Arc<rustc_hash::FxHashSet<String>> {
+        use stdx::case::CaseExt;
+        Arc::new(
+            self.privileged_common_module_names(file_id)
+                .into_iter()
+                .map(|n| n.fold_lower())
+                .collect(),
+        )
+    }
+
+    fn unused_local_skip_names(&self, file_id: FileId) -> Arc<rustc_hash::FxHashSet<String>> {
+        let metadata = self.module_metadata(ModuleId::new(file_id));
+        let mut names = crate::body_shared_sets::module_attribute_skip_names(&metadata);
+        names.extend(self.module_implicit_field_names(file_id));
+        Arc::new(names)
+    }
+
+    fn resolve_qualified_exported_method(
+        &self,
+        file_id: FileId,
+        module_name: &hir::Name,
+        method_name: &hir::Name,
+    ) -> bool {
+        crate::body_shared_sets::resolve_qualified_exported_via_provider(
+            self,
+            file_id,
+            module_name,
+            method_name,
+        )
+    }
+
     /// Visible defining roots of a particular object, in source priority order.
     fn metadata_object_roots(
         &self,
@@ -529,29 +563,23 @@ pub trait AnalysisProvider {
             .cloned()
     }
 
-    /// Whether a `см.` reference standing in the file names the result of a function or a
-    /// parameter of a method. A provider that knows no other module resolves only same-module
-    /// functions.
+    /// Resolves a `см.`/`See` documentation reference standing in `file_id` according to `kind`.
+    /// Providers without workspace context delegate to the domain local resolver.
+    fn resolve_doc_see_reference(
+        &self,
+        file_id: FileId,
+        target: &hir::QualifiedName,
+        kind: hir::DocSeeTargetKind,
+    ) -> hir::DocSeeTargetResolution {
+        hir::resolve_reference_local(&self.module_interface(ModuleId::new(file_id)), target, kind)
+    }
+
     fn resolve_doc_see_target(
         &self,
         file_id: FileId,
         target: &hir::QualifiedName,
     ) -> hir::DocSeeTargetResolution {
-        match target.segments() {
-            [method] => {
-                if self
-                    .module_interface(ModuleId::new(file_id))
-                    .find_methods(method)
-                    .into_iter()
-                    .any(|m| m.is_function)
-                {
-                    hir::DocSeeTargetResolution::Resolved
-                } else {
-                    hir::DocSeeTargetResolution::Unresolved
-                }
-            }
-            _ => hir::DocSeeTargetResolution::Unresolved,
-        }
+        self.resolve_doc_see_reference(file_id, target, hir::DocSeeTargetKind::Value)
     }
 
     fn reference_names_a_value(&self, file_id: FileId, target: &hir::QualifiedName) -> bool {
@@ -559,6 +587,39 @@ pub trait AnalysisProvider {
             self.resolve_doc_see_target(file_id, target),
             hir::DocSeeTargetResolution::Unresolved
         )
+    }
+
+    /// Follows a method's `// См. ...` doc-comment inheritance chain up to 10 hops.
+    fn resolve_inherited_method_docs(
+        &self,
+        file_id: FileId,
+        method_id: MethodId,
+        initial_link: &str,
+    ) -> hir::InheritedMethodDocs {
+        hir::resolve_inherited_method_docs_local(
+            &self.module_interface(ModuleId::new(file_id)),
+            method_id,
+            initial_link,
+        )
+    }
+
+    /// Validates a BSLDoc type name against built-in, platform, and configuration metadata.
+    fn resolve_doc_type_name(
+        &self,
+        _file_id: FileId,
+        raw_name: &str,
+    ) -> hir::DocTypeNameResolution {
+        hir::resolve_doc_type_name_without_config(raw_name)
+    }
+
+    /// Pre-merged `#Если` scopes for module `Перем`s and implicit metadata members.
+    fn module_member_shadow_scopes(
+        &self,
+        module_id: ModuleId,
+    ) -> Arc<hir::call_graph::ModuleMemberShadowScopes> {
+        let var_scopes = self.module_interface(module_id).variable_env_scopes();
+        let metadata = self.module_metadata(module_id);
+        Arc::new(hir::call_graph::ModuleMemberShadowScopes::build(&var_scopes, Some(&metadata)))
     }
 
     /// The first module variable named `name`.
@@ -726,6 +787,11 @@ pub trait AnalysisProvider {
     fn region_tree(&self, file_id: FileId) -> Arc<hir::RegionTree>;
 
     fn sdbl_hir_in_file(&self, file_id: FileId) -> SdblHirEntries;
+
+    fn method_sdbl_hir(&self, method_id: MethodId) -> hir::MethodSdblHir {
+        let entries = self.sdbl_hir_in_file(method_id.module.file_id);
+        crate::body_shared_sets::filter_sdbl_hir_for_method(&entries, method_id.local_id)
+    }
 
     fn all_sdbl_in_file(
         &self,

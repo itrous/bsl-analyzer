@@ -1,8 +1,6 @@
 use crate::define_metadata;
 use crate::metadata::*;
 use crate::{Diagnostic, DiagnosticCode, DiagnosticsContext};
-use stdx::case::CaseExt;
-use syntax::ast::{AstNode, FunctionDef, PreRegionDir, ProcedureDef};
 
 pub const METADATA: DiagnosticMetadata = define_metadata! {
     diagnostic_type: DiagnosticType::CodeSmell,
@@ -39,26 +37,23 @@ fn check_for_module_type(
         return Vec::new();
     }
 
-    let parse = ctx.parse();
-    let root = parse.syntax_node();
-
-    let has_methods = has_any_methods(&root);
-    if !has_methods {
-        return Vec::new();
-    }
-
     let item_tree = ctx.item_tree();
-    let methods = item_tree.methods().collect::<Vec<_>>();
-    if !methods.is_empty()
-        && methods.iter().all(|method| {
-            method.annotations().iter().any(|annotation| annotation.kind.is_interception())
-        })
-    {
+    let methods: Vec<_> = item_tree.methods().collect();
+    if methods.is_empty() {
         return Vec::new();
     }
 
-    let has_export = has_export_methods(&root);
-    let has_api_region = has_api_regions(&root);
+    if methods.iter().all(|method| {
+        method.annotations().iter().any(|annotation| annotation.kind.is_interception())
+    }) {
+        return Vec::new();
+    }
+
+    let has_export = methods.iter().any(|method| method.is_export());
+    let has_api_region = ctx
+        .region_tree()
+        .regions()
+        .any(|(_, region)| hir::RegionTree::is_api_region_name(region.name.as_str()));
 
     if !has_export || !has_api_region {
         vec![Diagnostic {
@@ -72,33 +67,6 @@ fn check_for_module_type(
     } else {
         Vec::new()
     }
-}
-
-fn has_any_methods(root: &syntax::SyntaxNode) -> bool {
-    root.descendants()
-        .any(|node| ProcedureDef::cast(node.clone()).is_some() || FunctionDef::cast(node).is_some())
-}
-
-fn has_export_methods(root: &syntax::SyntaxNode) -> bool {
-    root.descendants().any(|node| {
-        if let Some(proc) = ProcedureDef::cast(node.clone()) {
-            proc.export_keyword().is_some()
-        } else if let Some(func) = FunctionDef::cast(node) {
-            func.export_keyword().is_some()
-        } else {
-            false
-        }
-    })
-}
-
-fn has_api_regions(root: &syntax::SyntaxNode) -> bool {
-    const API_REGIONS: &[&str] =
-        &["программныйинтерфейс", "public", "служебныйпрограммныйинтерфейс", "internal"];
-
-    root.descendants()
-        .filter_map(PreRegionDir::cast)
-        .filter_map(|r| r.name())
-        .any(|name| API_REGIONS.contains(&name.fold_lower().as_str()))
 }
 
 #[cfg(test)]

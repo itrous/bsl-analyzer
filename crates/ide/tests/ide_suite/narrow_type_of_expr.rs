@@ -586,3 +586,54 @@ fn narrowed_type_at_after_terminating_raise_guard_keeps_complement() {
         "ВызватьИсключение terminates the then-branch the same way Возврат does"
     );
 }
+
+#[test]
+fn narrow_query_is_memoized_and_isolated_per_method() {
+    let fixture = r#"
+//- /test.bsl
+Процедура Первая()
+    Х = 42;
+    Если ТипЗнч(Х) = Тип("Строка") Тогда
+        А = Х;
+    КонецЕсли;
+КонецПроцедуры
+
+Процедура Вторая()
+    У = 1;
+КонецПроцедуры
+"#;
+    let (mut db, file_id) = setup(fixture);
+    let methods: Vec<_> = db
+        .module_interface(ModuleId::new(file_id))
+        .methods()
+        .map(|m| DefWithBodyId::Method(m.id.local_id))
+        .collect();
+    assert_eq!(methods.len(), 2);
+    let first = methods[0];
+
+    let r1 = narrow_query(&db, file_id, first).expect("first call must converge");
+    let r2 = narrow_query(&db, file_id, first).expect("second call must converge");
+    assert!(
+        std::sync::Arc::ptr_eq(&r1, &r2),
+        "repeated narrow_query calls on an unchanged snapshot must hit the Salsa memo"
+    );
+
+    let updated = r#"
+Процедура Первая()
+    Х = 42;
+    Если ТипЗнч(Х) = Тип("Строка") Тогда
+        А = Х;
+    КонецЕсли;
+КонецПроцедуры
+
+Процедура Вторая()
+    У = 2;
+КонецПроцедуры
+"#;
+    db.set_file_text(file_id, updated);
+    let r3 = narrow_query(&db, file_id, first).expect("post-edit call must converge");
+    assert!(
+        std::sync::Arc::ptr_eq(&r1, &r3),
+        "editing an unrelated method body must preserve the untouched method's narrow memo"
+    );
+}
