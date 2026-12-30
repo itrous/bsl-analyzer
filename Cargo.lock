@@ -372,7 +372,6 @@ dependencies = [
  "ide-host-core",
  "indicatif",
  "intern",
- "lexer",
  "libc",
  "line-index",
  "lsp-server",

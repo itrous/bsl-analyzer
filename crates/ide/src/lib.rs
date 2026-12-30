@@ -111,10 +111,24 @@ pub use symbol_info::{
 pub use syntax_highlighting::{highlight, HighlightResult, HlMod, HlRange, HlTag};
 
 use ide_db::base_db::DiagnosticsConfigInput;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
+use stdx::case::CaseExt;
 use syntax::TextSize;
 use vfs::FileId;
+
+/// Collect lowercased BSL identifier token texts from source text.
+pub fn collect_identifier_names(content: &str) -> HashSet<String> {
+    let tokens = lexer::tokenize(content);
+    let mut names = HashSet::new();
+    for token in &tokens {
+        if token.kind == lexer::TokenKind::Ident {
+            names.insert(token.text.as_str().fold_lower());
+        }
+    }
+    names
+}
 
 /// One deep eviction pass on the small sweep caps of every per-method
 /// chain — lowering, dataflow and diagnostics — then back to the interactive
