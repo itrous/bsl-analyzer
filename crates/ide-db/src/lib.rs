@@ -4,6 +4,7 @@ pub use parking_lot::FairMutex;
 pub use syntax::TextRange;
 pub use vfs;
 
+pub(crate) mod body_shared_sets;
 pub mod database;
 pub mod effective_exports;
 pub mod effects;

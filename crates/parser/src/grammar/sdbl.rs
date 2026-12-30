@@ -7,7 +7,7 @@
 //! carry a `CLEAN-ROOM` banner naming the attestation that records their
 //! sources.
 //!
-//! - Slice 12 — recovery behaviour and editor allowances:
+//! - Recovery behaviour and editor allowances:
 //!   `docs/legal/sdbl-clean-room-slice12.md`.
 //!
 //! The query package and `SELECT` skeleton, the field list, the source
@@ -41,7 +41,7 @@ use crate::parser::Parser;
 pub(super) const LIST_RECOVERY: TokenSet = TokenSet::new(&[T![RParen], T![Semicolon]]);
 
 // =====================================================================
-// CLEAN-ROOM Slice 12 — the entry point's treatment of leftover input
+// CLEAN-ROOM — the entry point's treatment of leftover input
 //
 // A query package is a `;`-separated sequence of queries. What the
 // official grammar does not describe, and what this function therefore
@@ -271,7 +271,7 @@ pub(super) fn at_a_list_separator(p: &Parser) -> bool {
 ///
 /// What it does NOT refuse is a word carrying a kind of its own — `В`, `И`,
 /// `НЕ`, `ИСТИНА`. A configuration may name an object `В`, and
-/// `ВЫБРАТЬ * ИЗ Справочник.В` is a query slice 10a attested as clean. Only
+/// `ВЫБРАТЬ * ИЗ Справочник.В` is a valid query. Only
 /// the words that open a clause or separate its parts are closed here, and
 /// only after a dot: the first component of a name is read as an identifier,
 /// where `В` could not be told from the operator.

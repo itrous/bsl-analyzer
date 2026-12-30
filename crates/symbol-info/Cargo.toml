@@ -7,7 +7,6 @@ rust-version.workspace = true
 
 [dependencies]
 hir.workspace = true
-hir-def.workspace = true
 bsl-platform.workspace = true
 bsl-metadata.workspace = true
 ide-db.workspace = true

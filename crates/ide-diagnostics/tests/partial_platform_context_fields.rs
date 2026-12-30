@@ -59,11 +59,14 @@ fn partial_callback_facts_conservatively_suppress_implicit_context_assignments()
     let root_string = root.to_string_lossy();
     let config_path = intern_configuration_path(&db, &root_string, 0);
     let provider = SalsaProvider::new(&db, Some(config_path));
-    let config = DiagnosticsConfig::default();
+    let config = DiagnosticsConfig {
+        only_enabled: Some(vec![DiagnosticCode::UnusedLocalVariable]),
+        ..Default::default()
+    };
     let ctx = DiagnosticsContext::new(&config, file_id, &provider);
     assert_eq!(ctx.module_metadata().module_type, bsl_metadata::ModuleType::ObjectModule);
 
-    let diagnostics = ide_diagnostics::handlers::unused_local_variable::check(&ctx);
+    let diagnostics = ide_diagnostics::diagnostics(&ctx);
     let unused_locals: Vec<_> = diagnostics
         .iter()
         .filter(|diagnostic| diagnostic.code == DiagnosticCode::UnusedLocalVariable)
