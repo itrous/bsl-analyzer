@@ -405,8 +405,11 @@ pub fn check_node(node: &SyntaxNode, acc: &mut Vec<Diagnostic<LocalRange>>, ctx:
             }
         }
         SyntaxKind::VAR_DEF => {
-            if let Some(token) = find_first_ident_token(node) {
-                check_ident_token(&token, acc, ctx, &config, &dictionaries);
+            // Одно объявление перечисляет несколько имён: `Перем Первая, Вторая;`.
+            for token in node.children_with_tokens().filter_map(|e| e.into_token()) {
+                if token.kind() == SyntaxKind::IDENT {
+                    check_ident_token(&token, acc, ctx, &config, &dictionaries);
+                }
             }
         }
         SyntaxKind::PARAM => {
@@ -839,5 +842,15 @@ mod tests {
             );
         }
         assert!(!is_valid_word("Цеены", &dictionaries), "мерка обязана отвергать опечатку");
+    }
+
+    #[test]
+    fn every_name_of_a_declaration_is_checked() {
+        let code = "Процедура Тест()\n\tПерем Цеена, Количество, Скиидка;\nКонецПроцедуры\n";
+        let reported: Vec<_> = raw_typo_diagnostics(code, config_with_typo_enabled())
+            .iter()
+            .map(|d| code[d.range].to_string())
+            .collect();
+        assert_eq!(reported, ["Цеена", "Скиидка"]);
     }
 }
