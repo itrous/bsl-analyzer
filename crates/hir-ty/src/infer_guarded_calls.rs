@@ -2,7 +2,7 @@
 
 use bsl_platform::security::Category as SecurityCategory;
 use bsl_types::kind::TypeKind;
-use hir_def::{Expr, ExprId, Name};
+use hir_def::{ExprId, Name};
 
 use super::{HirDatabase, InferenceContext, InferenceDiagnostic, PathWalk, TypeId};
 
@@ -17,83 +17,65 @@ impl InferenceContext<'_> {
         if !bsl_platform::security::registry().has_type_method(method.as_str()) {
             return;
         }
-        let mut categories = Vec::new();
-        // shortcut: uses `types_on_every_path` over executable reaching definitions for local
-        // and ternary receivers, falling back to `infer_expr`'s sequential `receiver_ty` only
-        // when a live path carries an opaque definition or exceeds `PathWalk`'s depth bound;
-        // upgrade when `infer` adopts CFG fixed-point typing.
-        let use_path_walk = self.read_through_local_or_ternary(receiver_expr)
-            || matches!(self.body.expr(receiver_expr), Expr::Ternary { .. });
-        if use_path_walk {
+        // shortcut: starts from `infer_expr`'s sequential receiver type (inheriting
+        // `infer_if_stmt`'s text-order branch replay and `Expr::Ternary` typing) and uses
+        // `types_on_every_path` only to suppress a local receiver whose reaching assignments
+        // prove the guarded type cannot reach this read; upgrade when `infer` adopts CFG
+        // fixed-point typing.
+        let Some(category) = guarded_type_category_for_ty(self.db, receiver_ty, method.as_str())
+        else {
+            return;
+        };
+        if self.read_through_local(receiver_expr) {
             if let Some(own_defs) = self.executable_reaching_defs() {
                 let mut walk = PathWalk {
                     inferred_leaves: true,
                     own_defs: Some(own_defs),
-                    compile_scope: Some(self.compile_scope_at_expr(receiver_expr)),
                     ..PathWalk::default()
                 };
-                if let Some(path_types) = self.types_on_every_path(receiver_expr, &mut walk) {
-                    for ty in path_types {
-                        collect_guarded_categories_in_type(
-                            self.db,
-                            ty,
-                            method.as_str(),
-                            &mut categories,
-                        );
+                match self.types_on_every_path(receiver_expr, &mut walk) {
+                    Some(path_types)
+                        if !path_types.iter().any(|&ty| {
+                            guarded_type_category_for_ty(self.db, ty, method.as_str())
+                                == Some(category)
+                        }) =>
+                    {
+                        return;
                     }
-                } else if !walk.no_flow_state {
-                    collect_guarded_categories_in_type(
-                        self.db,
-                        receiver_ty,
-                        method.as_str(),
-                        &mut categories,
-                    );
+                    None if walk.no_flow_state => return,
+                    _ => {}
                 }
-            } else {
-                collect_guarded_categories_in_type(
-                    self.db,
-                    receiver_ty,
-                    method.as_str(),
-                    &mut categories,
-                );
             }
-        } else {
-            collect_guarded_categories_in_type(
-                self.db,
-                receiver_ty,
-                method.as_str(),
-                &mut categories,
-            );
         }
-        for category in categories {
-            self.push_inference_diagnostic(InferenceDiagnostic::GuardedCall {
-                expr: callee,
-                category,
-            });
-        }
+        self.push_inference_diagnostic(InferenceDiagnostic::GuardedCall { expr: callee, category });
     }
 }
 
-fn collect_guarded_categories_in_type(
+fn guarded_type_category_for_ty(
     db: &dyn HirDatabase,
     ty: TypeId,
     method: &str,
-    out: &mut Vec<SecurityCategory>,
-) {
+) -> Option<SecurityCategory> {
     match db.lookup_type(ty) {
-        TypeKind::PlatformObject(facet) => {
-            if let Some(category) = guarded_type_call(&facet.name, method) {
-                if !out.contains(&category) {
-                    out.push(category);
+        TypeKind::PlatformObject(facet) => guarded_type_call(&facet.name, method),
+        TypeKind::Union(arms) => {
+            // Mirrors `method_lookup::union`: ignore `Undefined`/`Null` arms and report
+            // when every remaining live arm resolves to the same guarded category.
+            let mut category = None;
+            for &arm in arms.iter() {
+                if matches!(db.lookup_type(arm), TypeKind::Undefined | TypeKind::Null) {
+                    continue;
+                }
+                let arm_cat = guarded_type_category_for_ty(db, arm, method)?;
+                match category {
+                    None => category = Some(arm_cat),
+                    Some(prev) if prev == arm_cat => {}
+                    Some(_) => return None,
                 }
             }
+            category
         }
-        TypeKind::Union(arms) => {
-            for &arm in arms.iter() {
-                collect_guarded_categories_in_type(db, arm, method, out);
-            }
-        }
-        _ => {}
+        _ => None,
     }
 }
 

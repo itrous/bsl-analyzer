@@ -268,7 +268,7 @@ enum LoopRebind {
 struct PathWalk {
     /// The local reads being resolved.
     active: Vec<ExprId>,
-    resolved: FxHashMap<(ExprId, bool, Option<CompileEnvScope>), Option<Vec<TypeId>>>,
+    resolved: FxHashMap<(ExprId, bool), Option<Vec<TypeId>>>,
     /// Whether a value read through no local is vouched for by its own inferred type: a call, a
     /// literal, a constructor or a global. The type of a metadata object such a value yields does
     /// not depend on the path that reached it, unlike a platform object's facets.
@@ -299,9 +299,6 @@ struct PathWalk {
     stmt_reads: Option<Arc<dataflow::reaching_defs::StatementReadIndex>>,
     /// Call bindings by callee expression, also used while proving earlier calls harmless.
     call_bindings: FxHashMap<ExprId, usize>,
-    /// When set, restrict `own_defs` in `types_on_every_path` to definitions whose compile
-    /// scope overlaps the use site's scope.
-    compile_scope: Option<CompileEnvScope>,
 }
 
 /// What a definition reaching a read takes its value from.
@@ -377,7 +374,7 @@ enum BareNameVerdict {
     Indeterminate,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct CompileEnvScope {
     // This compact projection records which environments compile a statement, plus the
     // consistent `(env, server_mode)` valuations that admit it.
@@ -1480,7 +1477,6 @@ pub struct InferenceContext<'db> {
     diagnostics: Vec<InferenceDiagnostic>,
 
     loop_depth: u32,
-    try_depth: u32,
     implicit_database_reads: rustc_hash::FxHashSet<ExprId>,
 
     /// Bare path expressions used as assignment targets. They keep normal type
@@ -3181,7 +3177,6 @@ impl<'db> InferenceContext<'db> {
             routed_env: None,
             diagnostics: Vec::new(),
             loop_depth: 0,
-            try_depth: 0,
             implicit_database_reads: rustc_hash::FxHashSet::default(),
             assignment_targets: rustc_hash::FxHashSet::default(),
             bare_name_verdicts: FxHashMap::default(),
@@ -6854,24 +6849,12 @@ impl<'db> InferenceContext<'db> {
                     _ => Some(vec![self.expr_types.get(&expr).copied()?]),
                 }
             }
-            Expr::Ternary { condition, then_expr, else_expr }
+            Expr::Ternary { then_expr, else_expr, .. }
                 if walk.inferred_leaves
                     && (walk.weigh_possible_writes || walk.own_defs.is_some()) =>
             {
-                let mut types = match self.body.expr_idx(*condition) {
-                    Expr::Literal(Literal::Bool(true)) => {
-                        self.types_on_every_path(ExprId::from_idx(*then_expr), walk)?
-                    }
-                    Expr::Literal(Literal::Bool(false)) => {
-                        self.types_on_every_path(ExprId::from_idx(*else_expr), walk)?
-                    }
-                    _ => {
-                        let mut types =
-                            self.types_on_every_path(ExprId::from_idx(*then_expr), walk)?;
-                        types.extend(self.types_on_every_path(ExprId::from_idx(*else_expr), walk)?);
-                        types
-                    }
-                };
+                let mut types = self.types_on_every_path(ExprId::from_idx(*then_expr), walk)?;
+                types.extend(self.types_on_every_path(ExprId::from_idx(*else_expr), walk)?);
                 let mut seen = FxHashSet::default();
                 types.retain(|ty| seen.insert(*ty));
                 Some(types)
@@ -6880,7 +6863,7 @@ impl<'db> InferenceContext<'db> {
                 Some(vec![self.expr_types.get(&expr).copied()?])
             }
             Expr::Path(name) => {
-                let cache_key = (expr, walk.follow_in_place_writes, walk.compile_scope);
+                let cache_key = (expr, walk.follow_in_place_writes);
                 if let Some(known) = walk.resolved.get(&cache_key) {
                     return known.clone();
                 }
@@ -6950,15 +6933,6 @@ impl<'db> InferenceContext<'db> {
                             }
                             return None;
                         };
-                        let narrowed_scope = walk
-                            .compile_scope
-                            .map(|scope| scope.intersect(self.compile_scope_at_expr(expr)));
-                        if let Some(scope) = narrowed_scope {
-                            if scope.dead_mode {
-                                return Some(Vec::new());
-                            }
-                            found.retain(|def| self.def_overlaps_compile_scope(def, scope));
-                        }
                         // A path that never assigns the local gives no value of its own: what
                         // the walk vouches for is the values the body gives it.
                         if !walk.require_known_on_every_path {
@@ -7031,14 +7005,9 @@ impl<'db> InferenceContext<'db> {
                 } else {
                     self.loop_aware_definitions(name.as_str(), use_stmt, reaching)?
                 };
-                let prev_scope = walk.compile_scope;
-                if let Some(scope) = prev_scope {
-                    walk.compile_scope = Some(scope.intersect(self.compile_scope_at_expr(expr)));
-                }
                 walk.active.push(expr);
                 let types = self.types_of_definitions(&sources, walk);
                 walk.active.pop();
-                walk.compile_scope = prev_scope;
                 walk.resolved.insert(cache_key, types.clone());
                 types
             }
@@ -7636,7 +7605,7 @@ impl<'db> InferenceContext<'db> {
         let stmt = self.body.stmt_idx(stmt_idx).clone();
         match &stmt {
             Stmt::Assign { target, value } => {
-                let value_ty = self.infer_value_with_type_check(ExprId::from_idx(*value));
+                let value_ty = self.infer_expr(ExprId::from_idx(*value));
                 let target_id = ExprId::from_idx(*target);
                 let mut infer_target = true;
                 let mut reset_after_target = None;
@@ -7971,9 +7940,7 @@ impl<'db> InferenceContext<'db> {
             }
 
             Stmt::Try { body, except } => {
-                self.try_depth += 1;
                 self.infer_stmts(body);
-                self.try_depth -= 1;
                 self.infer_stmts(except);
             }
 
@@ -9371,7 +9338,16 @@ impl<'db> InferenceContext<'db> {
             let base_id = ExprId::from_idx(*base);
             let method_name = field.clone();
 
-            let mut receiver_ty = self.infer_value_with_type_check(base_id);
+            let mut receiver_ty = self.infer_expr(base_id);
+            if let Some(checked) = self.type_checked_receiver(base_id) {
+                self.checked_receivers.insert(base_id, checked);
+                // A check proves only what it names, so it overrides inference only where it
+                // says something new. The part of the inferred type already assignable to the
+                // proven one is confirmed and kept: replacing it with the bare checked type
+                // would drop detail the check never spoke of (a query result's columns).
+                receiver_ty = self.confirmed_by_type_check(receiver_ty, checked).unwrap_or(checked);
+                self.expr_types.insert(base_id, receiver_ty);
+            }
 
             if let Some(value) =
                 crate::method_resolution::data_object_or_empty(self.db, receiver_ty)
