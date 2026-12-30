@@ -1,3 +1,4 @@
+use stdx::case::CaseExt;
 use syntax::{SyntaxKind, SyntaxNode};
 
 pub(crate) fn looks_like_sdbl(s: &str) -> bool {
@@ -100,6 +101,24 @@ fn split_first_significant_word(s: &str) -> (&str, &str) {
         .unwrap_or(remaining.len());
 
     remaining.split_at(word_end)
+}
+
+/// Значимые лексемы узла для сравнения двух кусков кода. Пробелы, переводы
+/// строк и комментарии на смысл не влияют, регистр имён и ключевых слов тоже;
+/// строковые литералы берутся дословно, потому что `"dd.MM"` и `"DD.mm"` —
+/// разные значения.
+pub(crate) fn comparable_tokens(node: &SyntaxNode) -> Vec<String> {
+    node.descendants_with_tokens()
+        .filter_map(|el| el.into_token())
+        .filter(|token| !token.kind().is_trivia())
+        .map(|token| match token.kind() {
+            SyntaxKind::STRING
+            | SyntaxKind::STRING_START
+            | SyntaxKind::STRING_PART
+            | SyntaxKind::STRING_TAIL => token.text().to_string(),
+            _ => token.text().fold_lower(),
+        })
+        .collect()
 }
 
 pub(crate) fn extract_string_content(node: &SyntaxNode) -> Option<String> {

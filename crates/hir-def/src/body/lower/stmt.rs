@@ -21,6 +21,7 @@ use super::diagnostics::{
 };
 use super::expr::{exprs_are_equal, lower_expr_node};
 use super::preproc::lower_preproc_if;
+use super::utils::comparable_tokens;
 use super::LoweringCtx;
 
 fn find_if_then_range(if_stmt: &SyntaxNode) -> TextRange {
@@ -72,31 +73,6 @@ fn find_else_range(else_clause: &SyntaxNode) -> TextRange {
     else_clause.text_range()
 }
 
-fn normalize_condition(condition: &str) -> String {
-    let mut result = String::new();
-    let mut in_string = false;
-
-    for ch in condition.chars() {
-        if ch == '"' {
-            in_string = !in_string;
-            result.push(ch);
-            continue;
-        }
-
-        if ch.is_whitespace() && !in_string {
-            continue;
-        }
-
-        if in_string {
-            result.push(ch);
-        } else {
-            result.push(stdx::case::fold_case(ch));
-        }
-    }
-
-    result
-}
-
 fn check_duplicated_conditions(ctx: &mut LoweringCtx, condition_nodes: &[SyntaxNode]) {
     if condition_nodes.len() < 2 {
         return;
@@ -104,15 +80,13 @@ fn check_duplicated_conditions(ctx: &mut LoweringCtx, condition_nodes: &[SyntaxN
 
     use std::collections::HashMap;
 
-    let mut condition_map: HashMap<String, Vec<(usize, &SyntaxNode)>> = HashMap::new();
+    let mut condition_map: HashMap<Vec<String>, Vec<(usize, &SyntaxNode)>> = HashMap::new();
 
     for (i, node) in condition_nodes.iter().enumerate() {
-        let text = node.text().to_string();
-        let normalized = normalize_condition(&text);
-        condition_map.entry(normalized).or_default().push((i, node));
+        condition_map.entry(comparable_tokens(node)).or_default().push((i, node));
     }
 
-    for (_normalized_text, occurrences) in condition_map {
+    for (_tokens, occurrences) in condition_map {
         if occurrences.len() > 1 {
             for (_idx, node) in occurrences.iter().skip(1) {
                 let range = node.text_range();
@@ -1208,15 +1182,4 @@ fn is_direct_callee(ident_node: &SyntaxNode, call_expr: &SyntaxNode) -> bool {
         }
     }
     false
-}
-
-#[cfg(test)]
-mod tests {
-    use super::normalize_condition;
-
-    #[test]
-    fn normalize_condition_folds_identifiers_and_keeps_string_case() {
-        assert_eq!(normalize_condition(r#"А = "Привет" И Б = 1"#), r#"а="Привет"иб=1"#);
-        assert_eq!(normalize_condition("   Foo   =   BAR  "), "foo=bar");
-    }
 }

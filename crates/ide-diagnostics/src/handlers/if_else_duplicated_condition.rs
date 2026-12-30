@@ -280,4 +280,27 @@ mod tests {
               severity: Warning"#]],
         );
     }
+
+    #[test]
+    fn a_comment_inside_a_condition_does_not_change_it() {
+        let code = r#"
+Процедура Тест(А, Б)
+	Если А = "Да" // первое
+		И Б Тогда
+		В = 1;
+	ИначеЕсли А = "Да" И Б Тогда
+		В = 2;
+	ИначеЕсли А = "ДА" И Б Тогда
+		В = 3;
+	КонецЕсли;
+КонецПроцедуры
+"#;
+        check(
+            code,
+            expect![[r#"
+            IfElseDuplicatedCondition @ 6:12..6:24
+              message: Дублированное условие в конструкции 'Если...Тогда...ИначеЕсли' (уже использовано в позиции 1)
+              severity: Warning"#]],
+        );
+    }
 }

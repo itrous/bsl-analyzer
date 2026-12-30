@@ -244,4 +244,48 @@ mod tests {
               severity: Information"#]]
         .assert_eq(&format_diags(code, &diags));
     }
+
+    fn reported_lines(code: &str) -> Vec<u32> {
+        check_hir_diagnostic(code)
+            .into_iter()
+            .filter(|d| d.code == DiagnosticCode::IfElseDuplicatedCodeBlock)
+            .map(|d| code[..usize::from(d.range.start())].lines().count() as u32)
+            .collect()
+    }
+
+    fn branches(first: &str, second: &str) -> String {
+        format!(
+            "Процедура Тест(Х)\nЕсли Х Тогда\n    {first}\nИначе\n    {second}\nКонецЕсли;\nКонецПроцедуры\n"
+        )
+    }
+
+    #[test]
+    fn strings_are_compared_as_written() {
+        for (first, second) in [
+            (r#"Дата = Формат(Дата, "ДФ=dd.MM");"#, r#"Дата = Формат(Дата, "ДФ=DD.mm");"#),
+            (r#"Сообщить("Готово к отгрузке");"#, r#"Сообщить("Готовок отгрузке");"#),
+        ] {
+            assert_eq!(reported_lines(&branches(first, second)), Vec::<u32>::new(), "{first}");
+        }
+        assert_eq!(
+            reported_lines(&branches(r#"Сообщить("Готово");"#, r#"СООБЩИТЬ( "Готово" );"#)),
+            [3]
+        );
+    }
+
+    #[test]
+    fn a_comment_does_not_make_blocks_different() {
+        let commented = branches("А = 1; // первый\n    Б = 2;", "А = 1;\n    Б = 2;");
+        assert_eq!(reported_lines(&commented), [3]);
+    }
+
+    #[test]
+    fn a_block_of_any_statement_is_compared() {
+        for statement in
+            ["Выполнить(Х);", "ДобавитьОбработчик Х.Событие, ЭтотОбъект.Метод;", "Перейти ~Конец;"]
+        {
+            assert_eq!(reported_lines(&branches(statement, statement)), [3], "{statement}");
+        }
+        assert_eq!(reported_lines(&branches("// пусто", "// пусто")), Vec::<u32>::new());
+    }
 }
