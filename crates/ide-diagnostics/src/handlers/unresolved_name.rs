@@ -1683,4 +1683,717 @@ mod tests {
             assert!(dead.is_empty(), "contradiction (support={ordinary_app_support}): {dead:?}");
         }
     }
+
+    /// Findings of every rule in a base common module with the given flags.
+    fn check_base_common_module(source: &str, global: bool, client: bool) -> Vec<Diagnostic> {
+        let mut builder = test_fixture::CfeFixtureBuilder::new("");
+        if global {
+            builder.add_base_module_global("Caller", source);
+        } else {
+            builder.add_base_module("Caller", source);
+        }
+        crate::test_utils::check_cfe_at_with_db(
+            "CommonModules/Caller/Ext/Module.bsl",
+            source,
+            builder.build(),
+            &[],
+            crate::DiagnosticsConfig::all_enabled(),
+            |fixture| {
+                if client {
+                    let path = fixture.root().join("CommonModules/Caller.xml");
+                    let xml = std::fs::read_to_string(&path).unwrap();
+                    let client_xml = xml.replace(
+                        "<ClientManagedApplication>false</ClientManagedApplication>",
+                        "<ClientManagedApplication>true</ClientManagedApplication>",
+                    );
+                    assert_ne!(xml, client_xml, "the fixture must declare the client flag");
+                    std::fs::write(path, client_xml).unwrap();
+                }
+            },
+            |_, ctx| crate::diagnostics(ctx),
+        )
+    }
+
+    fn unresolved_names(diagnostics: &[Diagnostic]) -> Vec<&str> {
+        diagnostics
+            .iter()
+            .filter(|diag| diag.code == DiagnosticCode::UnresolvedName)
+            .map(|diag| diag.message.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn this_object_names_a_client_common_module() {
+        let source = "Процедура Проверить() Экспорт\n    Контекст = ЭтотОбъект;\n    Контекст = НетТакогоИмени;\nКонецПроцедуры\n";
+        let client = check_base_common_module(source, false, true);
+        let names = unresolved_names(&client);
+        assert_eq!(names.len(), 1, "{client:?}");
+        assert!(names[0].contains("НетТакогоИмени"));
+
+        for (global, client) in [(false, false), (true, true)] {
+            let diagnostics = check_base_common_module(source, global, client);
+            assert_eq!(
+                unresolved_names(&diagnostics).len(),
+                2,
+                "global = {global}, client = {client}: {diagnostics:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_call_through_this_object_of_a_client_common_module_is_judged_once() {
+        let source = "Процедура Проверить() Экспорт\n    ЭтотОбъект.Общая();\n    ЭтотОбъект.Общая(1);\n    ЭтотОбъект.НетТакой();\nКонецПроцедуры\n\nПроцедура Общая(Параметр) Экспорт\n    Сообщить(Параметр);\nКонецПроцедуры\n";
+        let diagnostics = check_base_common_module(source, false, true);
+        let count = |code| diagnostics.iter().filter(|diag| diag.code == code).count();
+        assert_eq!(count(DiagnosticCode::UnresolvedName), 0, "{diagnostics:?}");
+        assert_eq!(count(DiagnosticCode::UnresolvedMethodCall), 1, "{diagnostics:?}");
+        assert_eq!(count(DiagnosticCode::MissedRequiredParameter), 1, "{diagnostics:?}");
+        assert_eq!(count(DiagnosticCode::RedundantAccessToObject), 0, "{diagnostics:?}");
+    }
+
+    #[test]
+    fn a_client_common_module_registers_its_own_callback() {
+        let source = "Процедура Проверить() Экспорт\n    О = Новый ОписаниеОповещения(\"Готово\", ЭтотОбъект);\n    О = Новый ОписаниеОповещения(\"НетОбработчика\", ЭтотОбъект);\n    ПоказатьВопрос(О, \"?\", РежимДиалогаВопрос.ДаНет);\nКонецПроцедуры\n\nПроцедура Готово(Ответ, Параметры) Экспорт\nКонецПроцедуры\n";
+        let diagnostics = check_base_common_module(source, false, true);
+        let missing: Vec<_> = diagnostics
+            .iter()
+            .filter(|diag| diag.code == DiagnosticCode::MissingNotifyHandler)
+            .collect();
+        assert_eq!(missing.len(), 1, "{diagnostics:?}");
+        assert!(missing[0].message.contains("НетОбработчика"));
+    }
+
+    fn check_base_common_module_flags(
+        source: &str,
+        server: bool,
+        client: bool,
+        server_call: bool,
+        compat_mode: Option<&str>,
+    ) -> Vec<Diagnostic> {
+        let mut builder = test_fixture::CfeFixtureBuilder::new("");
+        builder.add_base_module("Caller", source);
+        let mode_owned = compat_mode.map(str::to_string);
+        crate::test_utils::check_cfe_at_with_db_setup(
+            "CommonModules/Caller/Ext/Module.bsl",
+            source,
+            builder.build(),
+            &[],
+            crate::DiagnosticsConfig::all_enabled(),
+            |fixture| {
+                let path = fixture.root().join("CommonModules/Caller.xml");
+                let mut xml = std::fs::read_to_string(&path).unwrap();
+                if !server {
+                    xml = xml.replace("<Server>true</Server>", "<Server>false</Server>");
+                }
+                if client {
+                    xml = xml.replace(
+                        "<ClientManagedApplication>false</ClientManagedApplication>",
+                        "<ClientManagedApplication>true</ClientManagedApplication>",
+                    );
+                }
+                if server_call {
+                    xml = xml
+                        .replace("<ServerCall>false</ServerCall>", "<ServerCall>true</ServerCall>");
+                }
+                std::fs::write(path, xml).unwrap();
+                if let Some(ref mode) = mode_owned {
+                    let cfg_path = fixture.root().join("Configuration.xml");
+                    let cfg_xml = std::fs::read_to_string(&cfg_path).unwrap();
+                    let updated = cfg_xml.replace(
+                        "</Properties>",
+                        &format!(
+                            "\t<CompatibilityMode>{mode}</CompatibilityMode>\n\t</Properties>"
+                        ),
+                    );
+                    std::fs::write(cfg_path, updated).unwrap();
+                }
+            },
+            |db| {
+                if let Some(ref mode) = mode_owned {
+                    db.set_compatibility_mode(Some(mode.clone().into()));
+                }
+            },
+            |_, ctx| crate::diagnostics(ctx),
+        )
+    }
+
+    #[test]
+    fn this_object_respects_hybrid_environments_and_server_call_and_compat_mode() {
+        let pure_client = check_base_common_module_flags(
+            "Процедура Тест() Экспорт\n    Контекст = ЭтотОбъект;\nКонецПроцедуры\n",
+            false,
+            true,
+            false,
+            None,
+        );
+        assert!(unresolved_names(&pure_client).is_empty(), "{pure_client:?}");
+        assert!(
+            !pure_client.iter().any(|d| d.code == DiagnosticCode::UnavailableInEnvironment),
+            "pure client module must not report UnavailableInEnvironment: {pure_client:?}"
+        );
+
+        let hybrid_guarded = check_base_common_module_flags(
+            "Процедура Тест() Экспорт\n#Если Клиент Тогда\n    Контекст = ЭтотОбъект;\n#КонецЕсли\nКонецПроцедуры\n",
+            true,
+            true,
+            false,
+            None,
+        );
+        assert!(unresolved_names(&hybrid_guarded).is_empty(), "{hybrid_guarded:?}");
+        assert!(
+            !hybrid_guarded.iter().any(|d| d.code == DiagnosticCode::UnavailableInEnvironment),
+            "#Если Клиент branch must stay clean: {hybrid_guarded:?}"
+        );
+
+        let hybrid_unguarded = check_base_common_module_flags(
+            "Процедура Тест() Экспорт\n    Контекст = ЭтотОбъект;\nКонецПроцедуры\n",
+            true,
+            true,
+            false,
+            None,
+        );
+        assert!(unresolved_names(&hybrid_unguarded).is_empty(), "{hybrid_unguarded:?}");
+        assert!(
+            hybrid_unguarded.iter().any(|d| d.code == DiagnosticCode::UnavailableInEnvironment),
+            "unguarded read in client+server module must report UnavailableInEnvironment: {hybrid_unguarded:?}"
+        );
+
+        for server_only_src in [
+            "Процедура Тест() Экспорт\n#Если Сервер Тогда\n    Контекст = ЭтотОбъект;\n#КонецЕсли\nКонецПроцедуры\n",
+            "&НаСервере\nПроцедура Тест() Экспорт\n    Контекст = ЭтотОбъект;\nКонецПроцедуры\n",
+        ] {
+            let d = check_base_common_module_flags(server_only_src, true, true, false, None);
+            assert_eq!(
+                unresolved_names(&d).len(),
+                1,
+                "server-only read in hybrid module must report UnresolvedName: {d:?}"
+            );
+        }
+
+        let server_call = check_base_common_module_flags(
+            "Процедура Тест() Экспорт\n    Контекст = ЭтотОбъект;\nКонецПроцедуры\n",
+            true,
+            true,
+            true,
+            None,
+        );
+        assert_eq!(
+            unresolved_names(&server_call).len(),
+            1,
+            "ServerCall module must not resolve ЭтотОбъект: {server_call:?}"
+        );
+
+        let pre_833 = check_base_common_module_flags(
+            "Процедура Тест() Экспорт\n    Контекст = ЭтотОбъект;\nКонецПроцедуры\n",
+            false,
+            true,
+            false,
+            Some("Version8_2_13"),
+        );
+        assert_eq!(
+            unresolved_names(&pre_833).len(),
+            1,
+            "compatibility mode below 8.3.3 must keep UnresolvedName: {pre_833:?}"
+        );
+        let at_833 = check_base_common_module_flags(
+            "Процедура Тест() Экспорт\n    Контекст = ЭтотОбъект;\nКонецПроцедуры\n",
+            false,
+            true,
+            false,
+            Some("Version8_3_3"),
+        );
+        assert!(
+            unresolved_names(&at_833).is_empty(),
+            "compatibility mode 8.3.3 must resolve ЭтотОбъект: {at_833:?}"
+        );
+    }
+
+    #[test]
+    fn this_object_calls_pick_reachable_export_handle_parens_and_alternate_branches() {
+        let preproc_overload = "#Если Сервер Тогда\nПроцедура Подготовить()\nКонецПроцедуры\n#Иначе\nПроцедура Подготовить() Экспорт\nКонецПроцедуры\nПроцедура Запуск() Экспорт\n    ЭтотОбъект.Подготовить();\nКонецПроцедуры\n#КонецЕсли\n";
+        let d = check_base_common_module(preproc_overload, false, true);
+        assert!(
+            !d.iter().any(|x| x.code == DiagnosticCode::UnresolvedMethodCall),
+            "reachable client export must win over unreachable server non-export: {d:?}"
+        );
+
+        let non_export = "Процедура Закрытая()\nКонецПроцедуры\nПроцедура Запуск() Экспорт\n    ЭтотОбъект.Закрытая();\nКонецПроцедуры\n";
+        let d = check_base_common_module_flags(non_export, false, true, false, None);
+        assert_eq!(
+            d.iter().filter(|x| x.code == DiagnosticCode::UnresolvedMethodCall).count(),
+            1,
+            "non-export sibling via ЭтотОбъект must report MethodNotExport: {d:?}"
+        );
+
+        let missing_param = "Процедура Тест() Экспорт\n    Р = ЭтотОбъект.Сумма(1);\nКонецПроцедуры\nФункция Сумма(Левый, Правый) Экспорт\n    Возврат Левый + Правый;\nКонецФункции\n";
+        let d = check_base_common_module_flags(missing_param, false, true, false, None);
+        assert_eq!(
+            d.iter().filter(|x| x.code == DiagnosticCode::MissedRequiredParameter).count(),
+            1,
+            "ЭтотОбъект.Сумма(1) must report MissedRequiredParameter once: {d:?}"
+        );
+
+        let paren_call = "Процедура Тест() Экспорт\n    Р = (ЭтотОбъект).Сумма(1);\nКонецПроцедуры\nФункция Сумма(Левый, Правый) Экспорт\n    Возврат Левый + Правый;\nКонецФункции\n";
+        let d = check_base_common_module_flags(paren_call, false, true, false, None);
+        assert!(
+            d.iter().any(|x| x.code == DiagnosticCode::PostfixAccessOnExpression),
+            "parenthesized (ЭтотОбъект).Сумма(1) is rejected as PostfixAccessOnExpression: {d:?}"
+        );
+
+        for branch_src in [
+            "Функция Подготовить(ВесьМодуль) Экспорт\n    Цель = Новый Массив;\n    Если ВесьМодуль Тогда\n        Цель = ЭтотОбъект;\n        Возврат Цель;\n    КонецЕсли;\n    Цель.Добавить(1);\n    Возврат Цель;\nКонецФункции\n",
+            "Процедура Подготовить(ВесьМодуль) Экспорт\n    Цель = Новый Массив;\n    Если ВесьМодуль Тогда\n        Цель = ЭтотОбъект;\n    КонецЕсли;\n    Цель.Добавить(1);\nКонецПроцедуры\n",
+            "Процедура Добавить() Экспорт\nКонецПроцедуры\nПроцедура Тест(Флаг) Экспорт\n    Цель = Новый Массив;\n    Если Флаг Тогда\n        Цель = ЭтотОбъект;\n        Возврат;\n    КонецЕсли;\n    Цель.Добавить(1);\nКонецПроцедуры\n",
+            "Процедура Добавить() Экспорт\nКонецПроцедуры\nПроцедура Тест(Флаг) Экспорт\n    Цель = Новый Массив;\n    Если Флаг Тогда\n        Цель = ЭтотОбъект;\n    КонецЕсли;\n    Цель.Добавить(1);\nКонецПроцедуры\n",
+        ] {
+            let d = check_base_common_module_flags(branch_src, false, true, false, None);
+            assert!(
+                !d.iter().any(|x| {
+                    matches!(
+                        x.code,
+                        DiagnosticCode::UnresolvedMethodCall | DiagnosticCode::MismatchedArgCount
+                    )
+                }),
+                "alternate Массив assignment must suppress CommonModule miss and stale arity: {d:?}"
+            );
+        }
+
+        let partial_export = "#Если ТонкийКлиент Тогда\nПроцедура Подготовить()\nКонецПроцедуры\n#Иначе\nПроцедура Подготовить() Экспорт\nКонецПроцедуры\n#КонецЕсли\nПроцедура Запуск() Экспорт\n    ЭтотОбъект.Подготовить();\nКонецПроцедуры\n";
+        let d = check_base_common_module_flags(partial_export, false, true, false, None);
+        assert!(
+            d.iter().any(|x| x.code == DiagnosticCode::UnresolvedMethodCall),
+            "non-export declaration on ThinClient must still be reported: {d:?}"
+        );
+
+        let split_server_or_thin = "#Если Сервер Или ТонкийКлиент Тогда\nПроцедура Подготовить() Экспорт\nКонецПроцедуры\n#Иначе\nПроцедура Подготовить() Экспорт\nКонецПроцедуры\n#КонецЕсли\nПроцедура Запуск() Экспорт\n    ЭтотОбъект.Подготовить();\nКонецПроцедуры\n";
+        let d = check_base_common_module_flags(split_server_or_thin, false, true, false, None);
+        assert_eq!(
+            d.iter().filter(|x| x.code == DiagnosticCode::UnavailableInEnvironment).count(),
+            0,
+            "exhaustive #Если Сервер Или ТонкийКлиент / #Иначе exports cover thick client in both modes: {d:?}"
+        );
+    }
+
+    #[test]
+    fn this_object_in_adopted_cfe_module_checks_base_arity_and_server_branches() {
+        let arity_src = "Процедура Расш_Тест() Экспорт\n    ЭтотОбъект.Общая(1);\nКонецПроцедуры\n";
+        let mut arity_builder = test_fixture::CfeFixtureBuilder::new("");
+        arity_builder
+            .add_base_module("Caller", "Процедура Общая() Экспорт\nКонецПроцедуры\n")
+            .add_extension("Расш", "")
+            .add_extension_module("Расш", "Caller", arity_src);
+        let d = crate::test_utils::check_cfe_at_with_db(
+            "CommonModules/Caller/Ext/Module.bsl",
+            arity_src,
+            arity_builder.build(),
+            &[],
+            crate::DiagnosticsConfig::all_enabled(),
+            |fixture| {
+                for (_, root) in fixture.config_paths() {
+                    let path = root.join("CommonModules/Caller.xml");
+                    let xml = std::fs::read_to_string(&path)
+                        .unwrap()
+                        .replace("<Server>true</Server>", "<Server>false</Server>")
+                        .replace(
+                            "<ClientManagedApplication>false</ClientManagedApplication>",
+                            "<ClientManagedApplication>true</ClientManagedApplication>",
+                        );
+                    std::fs::write(path, xml).unwrap();
+                }
+            },
+            |db, ctx| crate::file_diagnostics(db, ctx.file_id, ctx.config),
+        );
+        assert_eq!(
+            d.iter().filter(|x| x.code == DiagnosticCode::MismatchedArgCount).count(),
+            1,
+            "adopted extension call to base export must keep MismatchedArgCount: {d:?}"
+        );
+
+        let server_branch_src = "Процедура Расш_Тест() Экспорт\n#Если Сервер И Не Клиент Тогда\n    Контекст = ЭтотОбъект;\n#КонецЕсли\nКонецПроцедуры\n";
+        let mut server_builder = test_fixture::CfeFixtureBuilder::new("");
+        server_builder
+            .add_base_module("Caller", "Процедура База() Экспорт\nКонецПроцедуры\n")
+            .add_extension("Расш", "")
+            .add_extension_module("Расш", "Caller", server_branch_src);
+        let d = crate::test_utils::check_cfe_at_with_db(
+            "CommonModules/Caller/Ext/Module.bsl",
+            server_branch_src,
+            server_builder.build(),
+            &[],
+            crate::DiagnosticsConfig::all_enabled(),
+            |fixture| {
+                for (_, root) in fixture.config_paths() {
+                    let path = root.join("CommonModules/Caller.xml");
+                    let xml = std::fs::read_to_string(&path).unwrap().replace(
+                        "<ClientManagedApplication>false</ClientManagedApplication>",
+                        "<ClientManagedApplication>true</ClientManagedApplication>",
+                    );
+                    std::fs::write(path, xml).unwrap();
+                }
+            },
+            |db, ctx| {
+                assert!(ide_db::weaving_target(db, ctx.file_id).is_some());
+                crate::file_diagnostics(db, ctx.file_id, ctx.config)
+            },
+        );
+        assert_eq!(
+            d.iter().filter(|x| x.code == DiagnosticCode::UnresolvedName).count(),
+            1,
+            "server-only branch in adopted hybrid module must keep UnresolvedName after merge: {d:?}"
+        );
+
+        let outer_server_src = "#Если Сервер И Не Клиент Тогда\nПроцедура Расш_Тест() Экспорт\n    Контекст = ЭтотОбъект;\nКонецПроцедуры\n#КонецЕсли\n";
+        let mut outer_builder = test_fixture::CfeFixtureBuilder::new("");
+        outer_builder
+            .add_base_module("Caller", "Процедура База() Экспорт\nКонецПроцедуры\n")
+            .add_extension("Расш", "")
+            .add_extension_module("Расш", "Caller", outer_server_src);
+        let d = crate::test_utils::check_cfe_at_with_db(
+            "CommonModules/Caller/Ext/Module.bsl",
+            outer_server_src,
+            outer_builder.build(),
+            &[],
+            crate::DiagnosticsConfig::all_enabled(),
+            |fixture| {
+                for (_, root) in fixture.config_paths() {
+                    let path = root.join("CommonModules/Caller.xml");
+                    let xml = std::fs::read_to_string(&path).unwrap().replace(
+                        "<ClientManagedApplication>false</ClientManagedApplication>",
+                        "<ClientManagedApplication>true</ClientManagedApplication>",
+                    );
+                    std::fs::write(path, xml).unwrap();
+                }
+            },
+            |db, ctx| crate::file_diagnostics(db, ctx.file_id, ctx.config),
+        );
+        assert_eq!(
+            d.iter().filter(|x| x.code == DiagnosticCode::UnresolvedName).count(),
+            1,
+            "outer #Если Сервер И Не Клиент around procedure in adopted hybrid module must keep UnresolvedName: {d:?}"
+        );
+
+        let pure_client_adopted_src = "#Если ТонкийКлиент Тогда\nПроцедура Расш_Пуск()\nКонецПроцедуры\n#Иначе\nПроцедура Расш_Пуск() Экспорт\nКонецПроцедуры\n#КонецЕсли\nПроцедура Расш_Тест() Экспорт\n#Если Сервер И Не Клиент Тогда\n    Контекст = ЭтотОбъект;\n#КонецЕсли\n    ЭтотОбъект.Расш_Пуск();\nКонецПроцедуры\n";
+        let mut pure_adopted_builder = test_fixture::CfeFixtureBuilder::new("");
+        pure_adopted_builder
+            .add_base_module("Caller", "Процедура Общая() Экспорт\nКонецПроцедуры\n")
+            .add_extension("Расш", "")
+            .add_extension_module("Расш", "Caller", pure_client_adopted_src);
+        let d = crate::test_utils::check_cfe_at_with_db(
+            "CommonModules/Caller/Ext/Module.bsl",
+            pure_client_adopted_src,
+            pure_adopted_builder.build(),
+            &[],
+            crate::DiagnosticsConfig::all_enabled(),
+            |fixture| {
+                for (_, root) in fixture.config_paths() {
+                    let path = root.join("CommonModules/Caller.xml");
+                    let xml = std::fs::read_to_string(&path)
+                        .unwrap()
+                        .replace("<Server>true</Server>", "<Server>false</Server>")
+                        .replace(
+                            "<ClientManagedApplication>false</ClientManagedApplication>",
+                            "<ClientManagedApplication>true</ClientManagedApplication>",
+                        );
+                    std::fs::write(path, xml).unwrap();
+                }
+            },
+            |db, ctx| crate::file_diagnostics(db, ctx.file_id, ctx.config),
+        );
+        assert_eq!(
+            (
+                d.iter().filter(|x| x.code == DiagnosticCode::UnresolvedName).count(),
+                d.iter().filter(|x| x.code == DiagnosticCode::UnresolvedMethodCall).count(),
+            ),
+            (0, 1),
+            "pure client adopted module must skip dead server branch and report non-export ThinClient call: {d:?}"
+        );
+
+        let base_cond_src = "Процедура Расш_Тест() Экспорт\n#Если ВебКлиент Тогда\n    ЭтотОбъект.Общая(1);\n#КонецЕсли\nКонецПроцедуры\n";
+        let mut base_cond_builder = test_fixture::CfeFixtureBuilder::new("");
+        base_cond_builder
+            .add_base_module(
+                "Caller",
+                "#Если ТонкийКлиент Тогда\nПроцедура Общая() Экспорт\nКонецПроцедуры\n#Иначе\nПроцедура Общая(Знач Параметр) Экспорт\nКонецПроцедуры\n#КонецЕсли\n",
+            )
+            .add_extension("Расш", "")
+            .add_extension_module("Расш", "Caller", base_cond_src);
+        let d = crate::test_utils::check_cfe_at_with_db(
+            "CommonModules/Caller/Ext/Module.bsl",
+            base_cond_src,
+            base_cond_builder.build(),
+            &[],
+            crate::DiagnosticsConfig::all_enabled(),
+            |fixture| {
+                for (_, root) in fixture.config_paths() {
+                    let path = root.join("CommonModules/Caller.xml");
+                    let xml = std::fs::read_to_string(&path)
+                        .unwrap()
+                        .replace("<Server>true</Server>", "<Server>false</Server>")
+                        .replace(
+                            "<ClientManagedApplication>false</ClientManagedApplication>",
+                            "<ClientManagedApplication>true</ClientManagedApplication>",
+                        );
+                    std::fs::write(path, xml).unwrap();
+                }
+            },
+            |db, ctx| crate::file_diagnostics(db, ctx.file_id, ctx.config),
+        );
+        assert_eq!(
+            d.iter().filter(|x| x.code == DiagnosticCode::MismatchedArgCount).count(),
+            0,
+            "adopted extension call under #Если ВебКлиент must bind to reachable base declaration: {d:?}"
+        );
+
+        let splice_server_src = "&ИзменениеИКонтроль(\"База\")\nПроцедура Расш_База()\n#Вставка\n#Если Сервер И Не Клиент Тогда\n    Контекст = ЭтотОбъект;\n#КонецЕсли\n#КонецВставки\nКонецПроцедуры\n";
+        let mut splice_builder = test_fixture::CfeFixtureBuilder::new("");
+        splice_builder
+            .add_base_module("Caller", "Процедура База() Экспорт\nКонецПроцедуры\n")
+            .add_extension("Расш", "")
+            .add_extension_module("Расш", "Caller", splice_server_src);
+        let d = crate::test_utils::check_cfe_at_with_db(
+            "CommonModules/Caller/Ext/Module.bsl",
+            splice_server_src,
+            splice_builder.build(),
+            &[],
+            crate::DiagnosticsConfig::all_enabled(),
+            |fixture| {
+                for (_, root) in fixture.config_paths() {
+                    let path = root.join("CommonModules/Caller.xml");
+                    let xml = std::fs::read_to_string(&path).unwrap().replace(
+                        "<ClientManagedApplication>false</ClientManagedApplication>",
+                        "<ClientManagedApplication>true</ClientManagedApplication>",
+                    );
+                    std::fs::write(path, xml).unwrap();
+                }
+            },
+            |db, ctx| crate::file_diagnostics(db, ctx.file_id, ctx.config),
+        );
+        assert_eq!(
+            d.iter().filter(|x| x.code == DiagnosticCode::UnresolvedName).count(),
+            1,
+            "server-only #Вставка in &ИзменениеИКонтроль must keep UnresolvedName on ЭтотОбъект: {d:?}"
+        );
+
+        let interceptor_src = "&Перед(\"База\")\nПроцедура Расш_База()\n    Р = XMLСтрока('20260102');\nКонецПроцедуры\n";
+        let mut interceptor_builder = test_fixture::CfeFixtureBuilder::new("");
+        interceptor_builder
+            .add_base_module(
+                "Caller",
+                "#Если Сервер И Не Клиент Тогда\nПроцедура База() Экспорт\nКонецПроцедуры\n#КонецЕсли\n",
+            )
+            .add_extension("Расш", "")
+            .add_extension_module("Расш", "Caller", interceptor_src);
+        let d = crate::test_utils::check_cfe_at_with_db(
+            "CommonModules/Caller/Ext/Module.bsl",
+            interceptor_src,
+            interceptor_builder.build(),
+            &[],
+            crate::DiagnosticsConfig::all_enabled(),
+            |fixture| {
+                for (_, root) in fixture.config_paths() {
+                    let path = root.join("CommonModules/Caller.xml");
+                    let xml = std::fs::read_to_string(&path).unwrap().replace(
+                        "<ClientManagedApplication>false</ClientManagedApplication>",
+                        "<ClientManagedApplication>true</ClientManagedApplication>",
+                    );
+                    std::fs::write(path, xml).unwrap();
+                }
+            },
+            |db, ctx| crate::file_diagnostics(db, ctx.file_id, ctx.config),
+        );
+        assert_eq!(
+            d.iter()
+                .filter(|x| {
+                    x.code == DiagnosticCode::UnavailableInEnvironment
+                        && x.message.contains("XMLСтрока")
+                })
+                .count(),
+            0,
+            "&Перед interceptor in hybrid common module must not get false UnavailableInEnvironment: {d:?}"
+        );
+
+        let outer_interceptor_src = "#Если Сервер И Не Клиент Тогда\n&Перед(\"База\")\nПроцедура Расш_База()\n    Контекст = ЭтотОбъект;\nКонецПроцедуры\n#КонецЕсли\n";
+        let mut outer_interceptor_builder = test_fixture::CfeFixtureBuilder::new("");
+        outer_interceptor_builder
+            .add_base_module(
+                "Caller",
+                "#Если Сервер И Не Клиент Тогда\nПроцедура База() Экспорт\nКонецПроцедуры\n#КонецЕсли\n",
+            )
+            .add_extension("Расш", "")
+            .add_extension_module("Расш", "Caller", outer_interceptor_src);
+        let d = crate::test_utils::check_cfe_at_with_db(
+            "CommonModules/Caller/Ext/Module.bsl",
+            outer_interceptor_src,
+            outer_interceptor_builder.build(),
+            &[],
+            crate::DiagnosticsConfig::all_enabled(),
+            |fixture| {
+                for (_, root) in fixture.config_paths() {
+                    let path = root.join("CommonModules/Caller.xml");
+                    let xml = std::fs::read_to_string(&path).unwrap().replace(
+                        "<ClientManagedApplication>false</ClientManagedApplication>",
+                        "<ClientManagedApplication>true</ClientManagedApplication>",
+                    );
+                    std::fs::write(path, xml).unwrap();
+                }
+            },
+            |db, ctx| crate::file_diagnostics(db, ctx.file_id, ctx.config),
+        );
+        assert_eq!(
+            d.iter()
+                .filter(|x| {
+                    x.code == DiagnosticCode::UnresolvedName && x.message.contains("ЭтотОбъект")
+                })
+                .count(),
+            1,
+            "outer #Если Сервер И Не Клиент around &Перед interceptor must keep UnresolvedName on ЭтотОбъект: {d:?}"
+        );
+
+        let mut pure_splice_builder = test_fixture::CfeFixtureBuilder::new("");
+        pure_splice_builder
+            .add_base_module("Caller", "Процедура База() Экспорт\nКонецПроцедуры\n")
+            .add_extension("Расш", "")
+            .add_extension_module("Расш", "Caller", splice_server_src);
+        let d = crate::test_utils::check_cfe_at_with_db(
+            "CommonModules/Caller/Ext/Module.bsl",
+            splice_server_src,
+            pure_splice_builder.build(),
+            &[],
+            crate::DiagnosticsConfig::all_enabled(),
+            |fixture| {
+                for (_, root) in fixture.config_paths() {
+                    let path = root.join("CommonModules/Caller.xml");
+                    let xml = std::fs::read_to_string(&path)
+                        .unwrap()
+                        .replace("<Server>true</Server>", "<Server>false</Server>")
+                        .replace(
+                            "<ClientManagedApplication>false</ClientManagedApplication>",
+                            "<ClientManagedApplication>true</ClientManagedApplication>",
+                        );
+                    std::fs::write(path, xml).unwrap();
+                }
+            },
+            |db, ctx| crate::file_diagnostics(db, ctx.file_id, ctx.config),
+        );
+        assert_eq!(
+            d.iter()
+                .filter(|x| {
+                    x.code == DiagnosticCode::UnresolvedName && x.message.contains("ЭтотОбъект")
+                })
+                .count(),
+            0,
+            "dead server #Вставка in pure-client &ИзменениеИКонтроль must stay silent: {d:?}"
+        );
+
+        let ext_client_splice_src = "&ИзменениеИКонтроль(\"База\")\nПроцедура Расш_База()\n#Вставка\n#Если Клиент Тогда\n    Контекст = СовершенноНеизвестноеИмя;\n#КонецЕсли\n#КонецВставки\nКонецПроцедуры\n";
+        let mut ext_client_builder = test_fixture::CfeFixtureBuilder::new("");
+        ext_client_builder
+            .add_base_module("Caller", "Процедура База() Экспорт\nКонецПроцедуры\n")
+            .add_extension("Расш", "")
+            .add_extension_module("Расш", "Caller", ext_client_splice_src);
+        let d = crate::test_utils::check_cfe_at_with_db(
+            "CommonModules/Caller/Ext/Module.bsl",
+            ext_client_splice_src,
+            ext_client_builder.build(),
+            &[],
+            crate::DiagnosticsConfig::all_enabled(),
+            |fixture| {
+                let path = fixture.extensions()[0].root().join("CommonModules/Caller.xml");
+                let xml = std::fs::read_to_string(&path).unwrap().replace(
+                    "<ClientManagedApplication>false</ClientManagedApplication>",
+                    "<ClientManagedApplication>true</ClientManagedApplication>",
+                );
+                std::fs::write(path, xml).unwrap();
+            },
+            |db, ctx| crate::file_diagnostics(db, ctx.file_id, ctx.config),
+        );
+        assert_eq!(
+            d.iter()
+                .filter(|x| {
+                    x.code == DiagnosticCode::UnresolvedName
+                        && x.message.contains("СовершенноНеизвестноеИмя")
+                })
+                .count(),
+            1,
+            "extension overlay adding ClientManagedApplication must keep #Если Клиент live in #Вставка: {d:?}"
+        );
+    }
+
+    #[test]
+    fn this_object_in_client_common_module_yields_to_shadowing_and_works_in_cfe() {
+        let shadowed_by_param_and_var = "Процедура ПоПараметру(ЭтотОбъект) Экспорт\n    Контекст = ЭтотОбъект;\n    ЭтотОбъект.ЛюбойМетод();\nКонецПроцедуры\n\nПроцедура ПоПерем() Экспорт\n    Перем ЭтотОбъект;\n    Контекст = ЭтотОбъект;\nКонецПроцедуры\n";
+        let d = check_base_common_module_flags(shadowed_by_param_and_var, false, true, false, None);
+        assert!(unresolved_names(&d).is_empty(), "{d:?}");
+        assert!(
+            !d.iter().any(|x| x.code == DiagnosticCode::UnresolvedMethodCall),
+            "parameter shadowing ЭтотОбъект must not type as CommonModule: {d:?}"
+        );
+
+        let mut same_name_builder = test_fixture::CfeFixtureBuilder::new("");
+        same_name_builder.add_base_module(
+            "Caller",
+            "Процедура Тест() Экспорт\n    ЭтотОбъект.Чужой();\nКонецПроцедуры\n",
+        );
+        same_name_builder
+            .add_base_module("ЭтотОбъект", "Процедура Чужой() Экспорт\nКонецПроцедуры\n");
+        let d = crate::test_utils::check_cfe_at_with_db(
+            "CommonModules/Caller/Ext/Module.bsl",
+            "Процедура Тест() Экспорт\n    ЭтотОбъект.Чужой();\nКонецПроцедуры\n",
+            same_name_builder.build(),
+            &[],
+            crate::DiagnosticsConfig::all_enabled(),
+            |fixture| {
+                let path = fixture.root().join("CommonModules/Caller.xml");
+                let xml = std::fs::read_to_string(&path).unwrap();
+                std::fs::write(
+                    path,
+                    xml.replace("<Server>true</Server>", "<Server>false</Server>").replace(
+                        "<ClientManagedApplication>false</ClientManagedApplication>",
+                        "<ClientManagedApplication>true</ClientManagedApplication>",
+                    ),
+                )
+                .unwrap();
+            },
+            |_, ctx| crate::diagnostics(ctx),
+        );
+        assert!(
+            !d.iter().any(|x| x.code == DiagnosticCode::UnresolvedMethodCall),
+            "same-named common module ЭтотОбъект must win over self property: {d:?}"
+        );
+
+        let ext_src = "Процедура Тест() Экспорт\n    Контекст = ЭтотОбъект;\n    ЭтотОбъект.СвойМетод();\nКонецПроцедуры\n\nПроцедура СвойМетод() Экспорт\nКонецПроцедуры\n";
+        let mut ext_builder = test_fixture::CfeFixtureBuilder::new("");
+        ext_builder.add_extension("Расш1", "");
+        ext_builder.add_extension_module("Расш1", "Расш1_Клиент", ext_src);
+        let d = crate::test_utils::check_cfe_at_with_db(
+            "CommonModules/Расш1_Клиент/Ext/Module.bsl",
+            ext_src,
+            ext_builder.build(),
+            &[],
+            crate::DiagnosticsConfig::all_enabled(),
+            |fixture| {
+                let path = fixture.extensions()[0].root().join("CommonModules/Расш1_Клиент.xml");
+                let xml = std::fs::read_to_string(&path).unwrap();
+                std::fs::write(
+                    path,
+                    xml.replace("<Server>true</Server>", "<Server>false</Server>").replace(
+                        "<ClientManagedApplication>false</ClientManagedApplication>",
+                        "<ClientManagedApplication>true</ClientManagedApplication>",
+                    ),
+                )
+                .unwrap();
+            },
+            |_, ctx| crate::diagnostics(ctx),
+        );
+        assert!(unresolved_names(&d).is_empty(), "CFE client module: {d:?}");
+        assert!(
+            !d.iter().any(|x| {
+                matches!(
+                    x.code,
+                    DiagnosticCode::UnresolvedMethodCall | DiagnosticCode::UnavailableInEnvironment
+                )
+            }),
+            "CFE client module must resolve own export method cleanly: {d:?}"
+        );
+    }
 }

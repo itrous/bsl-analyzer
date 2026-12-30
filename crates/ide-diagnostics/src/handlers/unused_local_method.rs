@@ -981,7 +981,7 @@ mod tests {
         let mut builder = test_fixture::CfeFixtureBuilder::new("");
         builder.add_base_module("Caller", "");
         // A real configuration root makes both unresolved receivers absent rather than
-        // merely indeterminate: a common module has no `ЭтотОбъект` to resolve to.
+        // merely indeterminate: a server common module has no `ЭтотОбъект` to resolve to.
         let unused = crate::test_utils::check_cfe_at_with_db(
             "CommonModules/Caller/Ext/Module.bsl",
             code,
