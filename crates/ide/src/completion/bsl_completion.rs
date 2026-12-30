@@ -91,7 +91,7 @@ pub(super) fn bsl_completions<DB: RootDatabase>(
         let mut completions = Vec::new();
 
         if token.kind().is_keyword() {
-            let (detail, documentation) = get_keyword_info(token_text);
+            let (detail, documentation) = get_keyword_info(db.platform_data(), token_text);
             // The cursor sits on a fully-typed keyword: an exact self-match, so
             // rank it in the best tier within the template/keyword band to keep
             // the composite-sort-key contract uniform across all items.
@@ -168,7 +168,7 @@ fn complete_top_level<DB: RootDatabase>(
     push_band(&mut out, &mut seen, &mut matcher, db, &freq, &expected, "10_", user);
     let self_attrs = untyped(complete_module_self_attributes(db, file_id, &matcher, locale));
     push_band(&mut out, &mut seen, &mut matcher, db, &freq, &expected, "15_", self_attrs);
-    let plurals = untyped(complete_mdo_plurals(&matcher, &env_filter));
+    let plurals = untyped(complete_mdo_plurals(db.platform_data(), &matcher, &env_filter));
     push_band(&mut out, &mut seen, &mut matcher, db, &freq, &expected, "20_", plurals);
     let (export_items, blocked_exports) =
         complete_global_module_exports(db, file_id, &matcher, &env_filter);
@@ -514,12 +514,16 @@ fn is_expression_start_position(token: &syntax::SyntaxToken) -> bool {
     }
 }
 
-fn complete_mdo_plurals(matcher: &PrefixMatcher, env: &EnvFilter) -> Vec<CompletionItem> {
+fn complete_mdo_plurals(
+    platform: &PlatformDataInner,
+    matcher: &PrefixMatcher,
+    env: &EnvFilter,
+) -> Vec<CompletionItem> {
     let _span = tracing::debug_span!("complete_mdo_plurals").entered();
 
     let mut completions = Vec::new();
 
-    for prop in PlatformDataInner::instance().all_global_properties() {
+    for prop in platform.all_global_properties() {
         let Some(mdo_type) = MdoType::from_plural(prop.name.as_str())
             .or_else(|| MdoType::from_plural(prop.english_name.as_str()))
         else {
@@ -531,13 +535,14 @@ fn complete_mdo_plurals(matcher: &PrefixMatcher, env: &EnvFilter) -> Vec<Complet
         if !env.admits_context(prop.context.as_ref()) {
             continue;
         }
-        completions.push(render_mdo_plural_with_hbk(mdo_type, prop));
+        completions.push(render_mdo_plural_with_hbk(platform, mdo_type, prop));
     }
 
     completions
 }
 
 fn render_mdo_plural_with_hbk(
+    platform: &PlatformDataInner,
     mdo_type: bsl_metadata::MdoType,
     prop: &bsl_platform::PlatformProperty,
 ) -> CompletionItem {
@@ -546,7 +551,7 @@ fn render_mdo_plural_with_hbk(
     if prop.is_readonly {
         detail.push_str(" [Только чтение]");
     }
-    let documentation = compose_mdo_plural_documentation(mdo_type, prop);
+    let documentation = compose_mdo_plural_documentation(platform, mdo_type, prop);
     let filter_text = format!("{} {}", prop.name, prop.english_name);
 
     CompletionItem {
@@ -562,11 +567,12 @@ fn render_mdo_plural_with_hbk(
 }
 
 fn compose_mdo_plural_documentation(
+    platform: &PlatformDataInner,
     mdo_type: bsl_metadata::MdoType,
     prop: &bsl_platform::PlatformProperty,
 ) -> String {
     let mut out = format!("{} / {}\n\n", prop.name, prop.english_name);
-    let docs = PlatformDataInner::instance().get_property_docs(prop.id);
+    let docs = platform.get_property_docs(prop.id);
     match docs {
         Some(d) if !d.description.trim().is_empty() => {
             out.push_str(d.description.trim());
@@ -710,7 +716,7 @@ fn complete_hbk_globals<DB: RootDatabase>(
 ) -> Vec<CompletionItem> {
     let _span = tracing::debug_span!("complete_hbk_globals").entered();
 
-    let data = PlatformDataInner::instance();
+    let data = db.platform_data();
     let module_id = hir::ModuleId::new(file_id);
     let resolver = hir::Resolver::with_workspace_scope(module_id);
 
@@ -738,10 +744,10 @@ fn complete_hbk_globals<DB: RootDatabase>(
             continue;
         }
 
-        items.push(render_platform_property(prop, locale));
+        items.push(render_platform_property(data, prop, locale));
     }
 
-    items.extend(complete_global_functions(matcher, env));
+    items.extend(complete_global_functions(data, db.platform_global_catalog(), matcher, env));
     items
 }
 
@@ -876,8 +882,12 @@ fn complete_user_defined_symbols<DB: RootDatabase>(
     completions
 }
 
-fn complete_global_functions(matcher: &PrefixMatcher, env: &EnvFilter) -> Vec<CompletionItem> {
-    let data = PlatformDataInner::instance();
+fn complete_global_functions(
+    data: &PlatformDataInner,
+    catalog: &PlatformGlobalCatalog,
+    matcher: &PrefixMatcher,
+    env: &EnvFilter,
+) -> Vec<CompletionItem> {
     let all_functions = data.all_global_functions();
     let mut seen = HashSet::new();
     let mut items = Vec::new();
@@ -889,15 +899,13 @@ fn complete_global_functions(matcher: &PrefixMatcher, env: &EnvFilter) -> Vec<Co
     {
         seen.insert(function.name.fold_lower());
         seen.insert(function.english_name.fold_lower());
-        items.push(render_global_function(function));
+        items.push(render_global_function(data, function));
     }
 
     // The exact EDT catalog can contain callable globals absent from the HBK help
     // corpus. They have no rich signature to render, but they are still valid names.
-    for symbol in PlatformGlobalCatalog::instance()
-        .symbols()
-        .iter()
-        .filter(|symbol| symbol.kind == PlatformGlobalKind::Function)
+    for symbol in
+        catalog.symbols().iter().filter(|symbol| symbol.kind == PlatformGlobalKind::Function)
     {
         if !matcher.admits_contiguous_bilingual(&symbol.canonical_ru, &symbol.canonical_en)
             || !env.admits_context(symbol.context.as_ref())
@@ -933,16 +941,18 @@ fn complete_global_functions(matcher: &PrefixMatcher, env: &EnvFilter) -> Vec<Co
     items
 }
 
-fn render_global_function(function: &GlobalFunction) -> CompletionItem {
-    let docs = PlatformDataInner::instance().get_global_function_docs(function.id);
+fn render_global_function(
+    platform: &PlatformDataInner,
+    function: &GlobalFunction,
+) -> CompletionItem {
+    let docs = platform.get_global_function_docs(function.id);
     let sigs = symbol_info::from_global_function(function, docs.as_ref());
     let sig = sigs.first().expect("from_global_function returns at least one signature");
     super::platform_completion::item_from_signature(sig)
 }
 
-fn get_keyword_info(keyword: &str) -> (String, String) {
-    // allow: keyword docs (M3 exception)
-    if let Some(keyword_docs) = bsl_platform::PlatformData::instance().get_keyword_docs(keyword) {
+fn get_keyword_info(platform: &PlatformDataInner, keyword: &str) -> (String, String) {
+    if let Some(keyword_docs) = platform.get_keyword_docs(keyword) {
         let mut doc = format!("{} / {}\n\n", keyword_docs.keyword_ru, keyword_docs.keyword_en);
 
         if !keyword_docs.syntax.is_empty() {
@@ -977,6 +987,7 @@ fn get_keyword_info(keyword: &str) -> (String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hir::HirDatabase;
 
     #[test]
     fn best_match_scores_whole_multiword_alias_not_only_tokens() {
@@ -1018,8 +1029,12 @@ mod tests {
             return;
         }
 
-        let items =
-            complete_global_functions(&PrefixMatcher::new("Начать"), &EnvFilter::permissive());
+        let items = complete_global_functions(
+            data,
+            PlatformGlobalCatalog::instance(),
+            &PrefixMatcher::new("Начать"),
+            &EnvFilter::permissive(),
+        );
 
         println!("Found {} completions for 'Начать'", items.len());
         assert!(!items.is_empty(), "Should find functions starting with 'Начать'");
@@ -1052,8 +1067,12 @@ mod tests {
             })
             .expect("the exact EDT catalog must contain at least one callable");
         let prefix = target.canonical_ru.as_str();
-        let items =
-            complete_global_functions(&PrefixMatcher::new(prefix), &EnvFilter::permissive());
+        let items = complete_global_functions(
+            data,
+            catalog,
+            &PrefixMatcher::new(prefix),
+            &EnvFilter::permissive(),
+        );
         assert!(
             items.iter().any(|item| {
                 item.label == target.canonical_ru.as_str()
@@ -1114,12 +1133,25 @@ mod tests {
             return;
         }
 
-        let items_lower =
-            complete_global_functions(&PrefixMatcher::new("начать"), &EnvFilter::permissive());
-        let items_upper =
-            complete_global_functions(&PrefixMatcher::new("НАЧАТЬ"), &EnvFilter::permissive());
-        let items_mixed =
-            complete_global_functions(&PrefixMatcher::new("Начать"), &EnvFilter::permissive());
+        let catalog = PlatformGlobalCatalog::instance();
+        let items_lower = complete_global_functions(
+            data,
+            catalog,
+            &PrefixMatcher::new("начать"),
+            &EnvFilter::permissive(),
+        );
+        let items_upper = complete_global_functions(
+            data,
+            catalog,
+            &PrefixMatcher::new("НАЧАТЬ"),
+            &EnvFilter::permissive(),
+        );
+        let items_mixed = complete_global_functions(
+            data,
+            catalog,
+            &PrefixMatcher::new("Начать"),
+            &EnvFilter::permissive(),
+        );
 
         assert_eq!(items_lower.len(), items_upper.len());
         assert_eq!(items_lower.len(), items_mixed.len());
@@ -1136,7 +1168,7 @@ mod tests {
         }
 
         let function = data.get_global_function("НачатьТранзакцию").unwrap();
-        let item = render_global_function(function);
+        let item = render_global_function(data, function);
 
         assert_eq!(item.label, "НачатьТранзакцию");
         assert_eq!(item.kind, CompletionItemKind::Function);
@@ -1308,7 +1340,11 @@ mod tests {
 
         db.set_file_text(file_id, source);
 
-        let items = complete_mdo_plurals(&PrefixMatcher::new("Справ"), &EnvFilter::permissive());
+        let items = complete_mdo_plurals(
+            db.platform_data(),
+            &PrefixMatcher::new("Справ"),
+            &EnvFilter::permissive(),
+        );
         let _ = (&db, file_id);
 
         println!("Found {} MDO items for prefix 'Справ'", items.len());
@@ -1347,7 +1383,11 @@ mod tests {
 
         db.set_file_text(file_id, source);
 
-        let items = complete_mdo_plurals(&PrefixMatcher::new("Docu"), &EnvFilter::permissive());
+        let items = complete_mdo_plurals(
+            db.platform_data(),
+            &PrefixMatcher::new("Docu"),
+            &EnvFilter::permissive(),
+        );
         let _ = (&db, file_id);
 
         println!("Found {} MDO items for prefix 'Docu'", items.len());

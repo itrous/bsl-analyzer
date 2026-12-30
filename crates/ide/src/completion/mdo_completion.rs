@@ -28,7 +28,7 @@ pub(super) fn mdo_completions<DB: RootDatabase>(
     // and lists the manager's members — none of them restricted on their own,
     // all of them behind the flagged root.
     let env_filter = EnvFilter::at(db, position.file_id, position.offset);
-    let platform = PlatformDataInner::instance();
+    let platform = db.platform_data();
 
     match context {
         MdoContext::MetadataRoot { metadata_expr } => {
@@ -508,7 +508,7 @@ fn complete_metadata_root_collections(
         .get_type_methods(type_name)
         .into_iter()
         .filter(|m| env.admits_context(m.context.as_ref()))
-        .map(super::platform_completion::render_platform_method)
+        .map(|m| super::platform_completion::render_platform_method(platform, m))
         .collect();
     let props = platform.get_type_properties(type_name);
     items.extend(props.into_iter().filter(|p| env.admits_context(p.context.as_ref())).map(
@@ -523,7 +523,7 @@ fn complete_metadata_root_collections(
             {
                 render_manager_collection(mdo_type, Some(prop))
             } else {
-                super::platform_completion::render_platform_property(prop, locale)
+                super::platform_completion::render_platform_property(platform, prop, locale)
             }
         },
     ));
@@ -610,7 +610,7 @@ fn complete_manager_methods(
     methods
         .into_iter()
         .filter(|m| env.admits_context(m.context.as_ref()))
-        .map(super::platform_completion::render_manager_method)
+        .map(|m| super::platform_completion::render_manager_method(platform, m))
         .collect()
 }
 

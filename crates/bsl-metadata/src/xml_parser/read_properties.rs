@@ -6,7 +6,9 @@ use crate::read_properties::{
     LocalizedString, MemberReadProperties, MetadataValue, ObjectReadProperties,
 };
 
-use super::helpers::{child_text, child_u32, find_child};
+use super::helpers::{
+    child_text, child_u32, find_child, parse_designer_document_posting, parse_edt_document_posting,
+};
 use super::type_parser::parse_type_xml;
 
 pub(crate) fn parse_edt_localized_with_completeness(
@@ -101,11 +103,9 @@ pub(crate) fn parse_edt_read_properties(root: roxmltree::Node<'_, '_>) -> Object
     // An adopted document without the tag inherits the base value, unless its `<extension>`
     // marks the property as controlled: then the omitted tag means the default.
     let posting = (kind == "Document")
-        .then(|| {
-            edt_child_text_or_default(root, "posting", prop_active("posting"), "Allow")
-                .filter(|value| matches!(value.as_str(), "Allow" | "Deny"))
-        })
-        .flatten();
+        .then(|| parse_edt_document_posting(root, prop_active("posting")))
+        .flatten()
+        .map(|value| value.as_str().to_owned());
     let mut result = ObjectReadProperties {
         synonym,
         synonym_complete,
@@ -243,20 +243,9 @@ pub(crate) fn parse_read_properties(mdo: roxmltree::Node<'_, '_>) -> ObjectReadP
         periodicity: child_text(props, "InformationRegisterPeriodicity").map(str::to_owned),
         write_mode: child_text(props, "WriteMode").map(str::to_owned),
         posting: (mdo.tag_name().name() == "Document")
-            .then(|| {
-                props
-                    .children()
-                    .find(|n| {
-                        n.is_element()
-                            && n.tag_name().namespace() == props.tag_name().namespace()
-                            && n.tag_name().name() == "Posting"
-                    })
-                    .and_then(|n| n.text())
-                    .map(str::trim)
-                    .filter(|value| matches!(*value, "Allow" | "Deny"))
-                    .map(str::to_owned)
-            })
-            .flatten(),
+            .then(|| parse_designer_document_posting(props))
+            .flatten()
+            .map(|value| value.as_str().to_owned()),
         characteristic_value_type: (mdo.tag_name().name() == "ChartOfCharacteristicTypes")
             .then(|| find_child(props, "Type").and_then(|node| parse_type_xml(node).ok()))
             .flatten(),

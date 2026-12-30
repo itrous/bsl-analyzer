@@ -3,11 +3,10 @@ use stdx::case::CaseExt;
 
 use bsl_metadata::MdoType;
 use bsl_platform::PlatformData;
-use bsl_types::builders::Builders;
+use bsl_types::builders::{Builders, FixedConfigCtx};
 use bsl_types::facet::TableSource;
 use bsl_types::intern::TypeKernelDb;
 use bsl_types::kind::{MetadataKind, Projection, TypeId, TypeKind};
-use bsl_types::testing::RootConfigCtx;
 use hir_def::Name;
 use smol_str::SmolStr;
 
@@ -45,7 +44,7 @@ fn resolve_iter_element_ty_inner(db: &dyn TypeKernelDb, collection: TypeId) -> O
             MetadataKind::TabularSection { parent } => IterShape::Element(db.metadata_ref(
                 MetadataKind::TabularSectionRow { parent },
                 f.name.as_str().to_string(),
-                &RootConfigCtx,
+                &FixedConfigCtx::ROOT,
             )),
             kind => match lookup_by_metadata_kind(kind) {
                 Some(templates) => {

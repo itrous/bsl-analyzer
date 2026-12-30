@@ -272,6 +272,10 @@ const EXCLUSIONS_DOCUMENTED: &[(DiagnosticCode, &str)] = &[
         "metadata handler-name resolution; requires service metadata fixture",
     ),
     (
+        DiagnosticCode::LockForUpdateWithoutTotalsSplitting,
+        "needs register metadata; RU/EN coverage lives in the handler tests",
+    ),
+    (
         DiagnosticCode::ObjectModifiedInOnWrite,
         "identifier-aware (handler name, ЭтотОбъект/ThisObject, attribute name_en) but needs object metadata, which the plain-source fixture cannot supply; the English path is covered by the handler unit tests",
     ),
@@ -322,7 +326,9 @@ const EXCLUSIONS_DOCUMENTED: &[(DiagnosticCode, &str)] = &[
     (DiagnosticCode::CommonModuleNameServerCall, "metadata CommonModule naming policy"),
     (DiagnosticCode::CommonModuleNameWords, "metadata CommonModule naming policy"),
     (DiagnosticCode::DenyIncompleteValues, "metadata register dimension policy"),
+    (DiagnosticCode::DocumentRealTimePostingOfCalculations, "metadata document posting policy"),
     (DiagnosticCode::ForbiddenMetadataName, "metadata object naming policy"),
+    (DiagnosticCode::DocumentWritesModifiedRegisterRecords, "metadata document posting policy"),
     (DiagnosticCode::MetadataObjectNameLength, "metadata object length policy"),
     (DiagnosticCode::MissingCommonModuleMethod, "retired code, never emitted"),
     (
@@ -1028,7 +1034,7 @@ EndProcedure"#,
 #[test]
 fn bilingual_inventory_has_expected_size() {
     let all = all_codes();
-    assert_eq!(all.len(), 253, "update the bilingual inventory when DiagnosticCode changes");
+    assert_eq!(all.len(), 256, "update the bilingual inventory when DiagnosticCode changes");
 }
 
 #[test]

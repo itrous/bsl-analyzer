@@ -29,6 +29,7 @@ pub mod min_platform;
 pub mod module_code_locals;
 pub mod module_implicit;
 pub mod narrow;
+mod narrow_queries;
 pub(crate) mod notify_array;
 pub mod notify_export_protection;
 pub mod notify_targets;
@@ -82,10 +83,10 @@ pub use hir_def::ConfigsDatabase;
 pub use infer::{
     owner_possible_env_modes, unshadowed_platform_global_calls, ArgCountVersionLimit, BareNameGap,
     BareNameOrigin, BareNameResolution, BareNameUse, BodyInferenceResult, CallArgBinding,
-    CandidateCallBinding, EnvCalleeKind, EnvMemberKind, ImplicitDatabaseReadKind,
-    ImplicitLocalAssignment, ImplicitLocalInfo, InferOwnerResult, InferenceContext,
-    InferenceDiagnostic, InferenceResult, ModuleCodeInferenceResult, RefPresentationCause,
-    UninitializedPath, UnresolvedMethodKind,
+    CandidateCallBinding, EnvCalleeKind, EnvMemberKind, FormDataMetadataCall,
+    ImplicitDatabaseReadKind, ImplicitLocalAssignment, ImplicitLocalInfo, InferOwnerResult,
+    InferenceContext, InferenceDiagnostic, InferenceResult, ModuleCodeInferenceResult,
+    RefPresentationCause, UninitializedPath, UnresolvedMethodKind,
 };
 pub use lower::type_string::comment_declares_a_type;
 pub use lower::TyLoweringContext;

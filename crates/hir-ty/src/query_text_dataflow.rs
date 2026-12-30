@@ -25,7 +25,9 @@ use crate::query_text_dataflow_state::{
 use crate::query_text_executed::{as_method_call, is_any_of};
 
 pub(crate) use crate::query_text_executed::refine_query_at_use_site;
-pub use crate::query_text_executed::{executed_query_texts, ExecutedQueryText};
+pub use crate::query_text_executed::{
+    executed_query_texts, executed_query_texts_effective, ExecutedQueryText,
+};
 
 /// How a tracked byte span inside a query string literal matches a `СтрЗаменить` search needle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

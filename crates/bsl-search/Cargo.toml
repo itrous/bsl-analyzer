@@ -15,6 +15,7 @@ test-seams = []
 
 [dependencies]
 bsl-conventions.workspace = true
+bsl-metadata.workspace = true
 code-chunk.workspace = true
 project-model.workspace = true
 rayon.workspace = true

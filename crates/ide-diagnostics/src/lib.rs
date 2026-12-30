@@ -364,16 +364,17 @@ pub fn apply_extension_merge<'db>(
     let mut std_base_sensitive =
         safe_collect("merge:standalone_base_sensitive", || collect_base_sensitive(&std_ctx));
     if effective.is_some() {
-        std_base_sensitive.extend(
-            safe_collect("merge:standalone_sdbl", || collect_sdbl_hir_diagnostics(&std_ctx))
-                .into_iter()
-                .filter(|diagnostic| {
-                    // Already collected by `collect_base_sensitive`; skip here to avoid
-                    // double-stripping it from `standalone`.
-                    diagnostic.code != DiagnosticCode::IncorrectUseLikeInQuery
-                        && effective::range_inside_any(diagnostic.range, &cav_bodies)
-                }),
-        );
+        let mut standalone_sdbl =
+            safe_collect("merge:standalone_sdbl", || collect_sdbl_hir_diagnostics(&std_ctx));
+        standalone_sdbl.extend(safe_collect("merge:standalone_body_sdbl", || {
+            collect_body_sdbl_diagnostics(&std_ctx)
+        }));
+        std_base_sensitive.extend(standalone_sdbl.into_iter().filter(|diagnostic| {
+            // Already collected by `collect_base_sensitive`; skip here to avoid
+            // double-stripping it from `standalone`.
+            diagnostic.code != DiagnosticCode::IncorrectUseLikeInQuery
+                && effective::range_inside_any(diagnostic.range, &cav_bodies)
+        }));
     }
     standalone.retain(|d| match std_base_sensitive.iter().position(|s| s == d) {
         Some(pos) => {
@@ -447,6 +448,9 @@ pub fn apply_extension_merge<'db>(
                 // Already collected by `collect_base_sensitive`; skip here to avoid duplicates.
                 .filter(|diagnostic| diagnostic.code != DiagnosticCode::IncorrectUseLikeInQuery),
         );
+        eff_base_sensitive.extend(safe_collect("merge:effective_body_sdbl", || {
+            collect_body_sdbl_diagnostics(&eff_ctx)
+        }));
         standalone.extend(effective::remap_inserted(eff_base_sensitive, &effmod.segments));
         // Already on the extension method's name, so not remapped.
         standalone.extend(safe_collect("merge:data_exchange_change_and_validate", || {
@@ -513,6 +517,35 @@ fn finalize_diagnostics(
     }
 }
 
+/// Body-level SDBL diagnostics that must be stripped from standalone `&ИзменениеИКонтроль`
+/// bodies and recomputed against the spliced effective module.
+fn collect_body_sdbl_diagnostics(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
+    let check_param_source =
+        !ctx.is_disabled_with_metadata(DiagnosticCode::QueryParameterSourceWithoutInto);
+    let check_totals = !ctx.is_disabled_with_metadata(DiagnosticCode::QueryTotalsInValueTableInto);
+    if !check_param_source && !check_totals {
+        return Vec::new();
+    }
+    let sdbl = ctx.sdbl_hir_in_file();
+    if sdbl.is_empty() {
+        return Vec::new();
+    }
+    let owners: rustc_hash::FxHashSet<hir::DefWithBodyId> =
+        sdbl.iter().map(|(id, _)| id.owner).collect();
+    body::for_each_body_context_matching(
+        ctx,
+        |owner| owners.contains(&owner),
+        |body_ctx, acc| {
+            if check_param_source {
+                handlers::query_parameter_source_without_into::check_body(body_ctx, acc);
+            }
+            if check_totals {
+                handlers::query_totals_in_value_table_into::check_body(body_ctx, acc);
+            }
+        },
+    )
+}
+
 /// The layer a paired base module can overturn, and therefore the layer every
 /// base-aware pass recomputes in full.
 ///
@@ -526,6 +559,10 @@ fn collect_base_sensitive(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
     let mut result = collect_inference_diagnostics(ctx);
     result.extend(handlers::missing_notify_handler::check(ctx));
     result.extend(handlers::unused_local_variable::check(ctx));
+    if !ctx.is_disabled_with_metadata(DiagnosticCode::UnusedLocalVariable) {
+        result
+            .extend(body::for_each_body_context(ctx, handlers::unused_local_variable::check_body));
+    }
     result.extend(handlers::create_query_in_cycle::check(ctx));
     // The base can shadow a platform call even when the extension alone cannot.
     if !ctx.is_disabled_with_metadata(DiagnosticCode::TypeNameComparedAsText) {
@@ -591,7 +628,7 @@ fn safe_collect(name: &str, f: impl FnOnce() -> Vec<Diagnostic>) -> Vec<Diagnost
 const SUPERSEDED_ON_THE_SAME_STATEMENT: &[(DiagnosticCode, DiagnosticCode)] =
     &[(DiagnosticCode::SelfAssign, DiagnosticCode::GlobalPropertyNotWritable)];
 
-/// Drop findings that a more precise finding on the same statement supersedes.
+/// Drop findings that a more precise finding on the same statement or call supersedes.
 ///
 /// Runs at the pipeline exit and nowhere else: the winner may be a base-sensitive
 /// diagnostic that a paired base module later withdraws, and a loser dropped before
@@ -605,6 +642,23 @@ fn supersede_dominated(diagnostics: &mut Vec<Diagnostic>) {
         }
         diagnostics.retain(|d| {
             d.code != *superseded || !winners.iter().any(|w| d.range.contains_range(*w))
+        });
+    }
+    // `FormDataHasNoMetadataMethod` spans the whole call (`Объект.Метаданные()`) and gives
+    // the exact explanation for why `Метаданные()` is missing; drop the general
+    // `UnresolvedMethodCall` on the same call's callee (`Объект.Метаданные`, same start
+    // offset inside the call) so only the specialized finding is shown when both are enabled.
+    let metadata_calls: Vec<_> = diagnostics
+        .iter()
+        .filter(|d| d.code == DiagnosticCode::FormDataHasNoMetadataMethod)
+        .map(|d| d.range)
+        .collect();
+    if !metadata_calls.is_empty() {
+        diagnostics.retain(|d| {
+            d.code != DiagnosticCode::UnresolvedMethodCall
+                || !metadata_calls
+                    .iter()
+                    .any(|w| d.range.start() == w.start() && w.contains_range(d.range))
         });
     }
 }

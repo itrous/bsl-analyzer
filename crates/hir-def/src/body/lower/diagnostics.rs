@@ -643,20 +643,21 @@ pub(crate) fn extend_range_with_semicolon(
         .map_or(original_range, |token| original_range.cover(token.text_range()))
 }
 
-const EXTERNAL_CODE_TOOLS: &[&str] = &[
-    "внешниеобработки",
-    "externaldataprocessors",
-    "внешниеотчеты",
-    "externalreports",
-    "расширенияконфигурации",
-    "configurationextensions",
-];
-
 const EXTERNAL_CODE_METHODS: &[&str] = &["создать", "create", "подключить", "connect"];
 
 pub(crate) fn is_external_code_tools_name(name: &str) -> bool {
-    let lower = name.fold_lower();
-    EXTERNAL_CODE_TOOLS.contains(&lower.as_str())
+    if stdx::case::eq_ignore_case(name, "РасширенияКонфигурации")
+        || name.eq_ignore_ascii_case("ConfigurationExtensions")
+    {
+        return true;
+    }
+    [bsl_metadata::MdoType::ExternalDataProcessor, bsl_metadata::MdoType::ExternalReport]
+        .into_iter()
+        .map(bsl_metadata::mdo_collections::for_mdo_type)
+        .any(|info| {
+            name.eq_ignore_ascii_case(info.xml_dir)
+                || stdx::case::eq_ignore_case(name, info.ru_plural)
+        })
 }
 
 pub(crate) fn is_external_code_tools_method(name: &str) -> bool {

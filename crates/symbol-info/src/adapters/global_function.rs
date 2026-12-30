@@ -1,11 +1,11 @@
-use bsl_platform::{GlobalFunction, MethodDocs, PlatformDataInner};
+use bsl_platform::{GlobalFunction, MethodDocs};
 use ide_db::RootDatabase;
 
 use crate::adapters::params::build_platform_params;
 use crate::domain::{CodeExample, MethodKind, SignatureSource, SymbolSignature, TypeRef};
 
-pub(super) fn build(_db: &dyn RootDatabase, name: &str) -> Option<Vec<SymbolSignature>> {
-    let platform = PlatformDataInner::instance();
+pub(super) fn build(db: &dyn RootDatabase, name: &str) -> Option<Vec<SymbolSignature>> {
+    let platform = db.platform_data();
     let function = platform.get_global_function(name)?;
     let docs = platform.get_global_function_docs(function.id);
     Some(from_global_function(function, docs.as_ref()))

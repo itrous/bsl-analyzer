@@ -1060,6 +1060,7 @@ pub fn set_dataflow_lru_sweep_mode(db: &mut dyn RootDatabase, sweep: bool) {
     );
     crate::effects::set_security_state_lru_capacity(db, cap, sweep);
     hir::set_arg_diagnostics_lru_capacity(db, cap);
+    hir::set_narrow_lru_capacity(db, cap, module_cap);
 }
 
 /// Confirmed exported foreign-module callback targets of one registrator file, grouped

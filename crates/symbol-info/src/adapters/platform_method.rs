@@ -6,24 +6,26 @@ use crate::adapters::params::build_platform_params;
 use crate::domain::{MethodKind, SignatureSource, SymbolSignature, TypeRef};
 
 pub(super) fn build(
-    _db: &dyn RootDatabase,
+    db: &dyn RootDatabase,
     type_name: &str,
     method_name: &str,
 ) -> Option<Vec<SymbolSignature>> {
-    let platform = PlatformDataInner::instance();
+    let platform = db.platform_data();
     let method = platform.get_method(type_name, method_name)?;
     let docs = platform.get_method_docs(method.id);
-    Some(from_platform_method(method, docs.as_ref()))
+    Some(from_platform_method(platform, method, docs.as_ref()))
 }
 
 pub fn from_platform_method(
+    platform: &PlatformDataInner,
     method: &PlatformMethod,
     docs: Option<&bsl_platform::MethodDocs>,
 ) -> Vec<SymbolSignature> {
     let mut signatures = Vec::new();
-    signatures.push(build_signature_from_params(method, &method.parameters, docs, None));
+    signatures.push(build_signature_from_params(platform, method, &method.parameters, docs, None));
     for (candidate_ordinal, variant) in method.variants.iter().enumerate() {
         signatures.push(build_signature_from_params(
+            platform,
             method,
             &variant.parameters,
             docs,
@@ -34,6 +36,7 @@ pub fn from_platform_method(
 }
 
 fn build_signature_from_params(
+    platform: &PlatformDataInner,
     method: &PlatformMethod,
     parameters: &[bsl_platform::MethodParam],
     docs: Option<&bsl_platform::MethodDocs>,
@@ -67,7 +70,7 @@ fn build_signature_from_params(
         })
         .unwrap_or_default();
 
-    let russian_type_name = PlatformDataInner::instance()
+    let russian_type_name = platform
         .get_type(&method.type_name)
         .map(|ty| ty.name.clone())
         .unwrap_or_else(|| method.type_name.clone());

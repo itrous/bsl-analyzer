@@ -54,39 +54,39 @@ pub fn file_path_to_module_path(rel_path: &str) -> String {
 }
 
 fn metadata_type_ru(dir_name: &str) -> Option<&'static str> {
-    // Английские имена коллекций выгрузки; регистр не значим. Двуязычная
-    // эквивалентность (русские коллекции) — политика спеки модульных путей,
-    // сюда не тянется: таблица покрывает только английскую раскладку.
-    const TABLE: &[(&str, &str)] = &[
-        ("Documents", "Документ"),
-        ("Catalogs", "Справочник"),
-        ("CommonModules", "ОбщийМодуль"),
-        ("DataProcessors", "Обработка"),
-        ("Reports", "Отчет"),
-        ("InformationRegisters", "РегистрСведений"),
-        ("AccumulationRegisters", "РегистрНакопления"),
-        ("AccountingRegisters", "РегистрБухгалтерии"),
-        ("CalculationRegisters", "РегистрРасчета"),
-        ("Enums", "Перечисление"),
-        ("Constants", "Константа"),
-        ("ChartsOfCharacteristicTypes", "ПланВидовХарактеристик"),
-        ("ChartsOfAccounts", "ПланСчетов"),
-        ("ChartsOfCalculationTypes", "ПланВидовРасчета"),
-        ("BusinessProcesses", "БизнесПроцесс"),
-        ("Tasks", "Задача"),
-        ("ExchangePlans", "ПланОбмена"),
-        ("WebServices", "WebСервис"),
-        ("HTTPServices", "HTTPСервис"),
-        ("FilterCriteria", "КритерийОтбора"),
-        ("SettingsStorages", "ХранилищеНастроек"),
-        ("FunctionalOptions", "ФункциональнаяОпция"),
-        ("CommonForms", "ОбщаяФорма"),
-        ("CommonCommands", "ОбщаяКоманда"),
-        ("SessionParameters", "ПараметрСеанса"),
-        ("Sequences", "Последовательность"),
-        ("DocumentJournals", "ЖурналДокументов"),
-    ];
-    TABLE.iter().find(|(k, _)| k.eq_ignore_ascii_case(dir_name)).map(|(_, v)| *v)
+    // Английские имена коллекций выгрузки; регистр не значим. Ограничиваемся
+    // стабильным набором коллекций формата EMBED_TEXT_VERSION=1, чтобы не
+    // менять ключ эмбеддингов существующих индексов и не перехватывать
+    // родительские каталоги вложенных расширений вроде `Bots/` или `Roles/`.
+    let info = bsl_metadata::mdo_collections::by_xml_dir(dir_name)?;
+    let supported = match info.mdo_type {
+        Some(mdo) => !matches!(
+            mdo,
+            bsl_metadata::MdoType::ExternalDataSource
+                | bsl_metadata::MdoType::Queue
+                | bsl_metadata::MdoType::PaletteColor
+                | bsl_metadata::MdoType::ExternalDataProcessor
+                | bsl_metadata::MdoType::ExternalReport
+                | bsl_metadata::MdoType::EventSubscription
+                | bsl_metadata::MdoType::Subsystem
+                | bsl_metadata::MdoType::Role
+                | bsl_metadata::MdoType::ScheduledJob
+        ),
+        None => matches!(
+            info.xml_dir,
+            "WebServices"
+                | "HTTPServices"
+                | "FilterCriteria"
+                | "SettingsStorages"
+                | "FunctionalOptions"
+                | "CommonForms"
+                | "CommonCommands"
+                | "SessionParameters"
+                | "Sequences"
+                | "DocumentJournals"
+        ),
+    };
+    supported.then_some(info.ru_singular)
 }
 
 fn module_type_ru(file_name: &str) -> Option<&'static str> {
