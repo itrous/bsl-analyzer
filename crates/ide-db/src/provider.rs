@@ -722,6 +722,19 @@ pub trait AnalysisProvider {
         Default::default()
     }
 
+    /// Whether each `Исключение` handler in `try_stmts` writes to the event log through a called
+    /// project procedure (directly or transitively) or calls an unresolved procedure.
+    fn catch_handlers_project_log(
+        &self,
+        _file_id: FileId,
+        _owner: DefWithBodyId,
+        _body: &Body,
+        _cfg: &hir::cfg::ControlFlowGraph,
+        _try_stmts: &[hir::StmtId],
+    ) -> rustc_hash::FxHashMap<hir::StmtId, hir::ProjectCatchLog> {
+        Default::default()
+    }
+
     /// The query literals executed as a whole `Запрос` text in the method.
     fn executed_query_texts(&self, _method_id: MethodId) -> Arc<[hir::ExecutedQueryText]> {
         Arc::from(Vec::new())

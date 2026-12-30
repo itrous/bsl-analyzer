@@ -1677,7 +1677,7 @@ pub(crate) struct TextFlow {
     pub(crate) visible_export_writes: FxHashSet<ExprId>,
     pub(crate) torn_exports: Box<[NormName]>,
     pub(crate) shadow_facts: crate::static_string::CallShadowFacts,
-    environments: Option<ModeMasks>,
+    pub(crate) environments: Option<ModeMasks>,
     context_file: Option<FileId>,
     paired_base: Option<hir_def::ModuleId>,
     proceed_base: Option<hir_def::MethodId>,
@@ -1685,7 +1685,7 @@ pub(crate) struct TextFlow {
 
 #[derive(Default)]
 pub(crate) struct TextCompilation {
-    environments: ModeMasks,
+    pub(crate) environments: ModeMasks,
     pub(crate) choices: FxHashMap<hir_def::LocalRange, bool>,
     pub(crate) excluded: FxHashSet<StmtId>,
     pub(crate) declared_writes: FxHashSet<ExprId>,

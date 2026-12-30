@@ -187,6 +187,18 @@ pub const ENTRIES: &[SecurityEntry] = &[
         params: NO_PARAMS,
         lifetime: None,
     },
+    SecurityEntry {
+        ru: "ДобавитьСообщениеДляЖурналаРегистрации",
+        en: "AddMessageForEventLog",
+        kind: EntryKind::ModuleMethod {
+            ru_owners: EVENT_LOG_RU_MODULES,
+            en_owners: EVENT_LOG_EN_MODULES,
+        },
+        category: Category::Logging,
+        severity: Severity::Minor,
+        params: NO_PARAMS,
+        lifetime: None,
+    },
 ];
 
 const fn fs_ctor(ru: &'static str, en: &'static str) -> SecurityEntry {
@@ -272,6 +284,8 @@ const MESSAGE_TO_USER_EN_MODULES: &[&str] = &[
     "CommonUseClient",
     "CommonUseClientServer",
 ];
+const EVENT_LOG_RU_MODULES: &[&str] = &["ЖурналРегистрации", "ЖурналРегистрацииКлиент"];
+const EVENT_LOG_EN_MODULES: &[&str] = &["EventLog", "EventLogClient"];
 
 const fn ext_app_module_method(ru: &'static str, owners: &'static [&'static str]) -> SecurityEntry {
     SecurityEntry {
