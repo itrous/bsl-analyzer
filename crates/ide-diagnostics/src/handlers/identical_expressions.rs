@@ -3,7 +3,9 @@ use crate::metadata::*;
 use crate::{BodyContext, Diagnostic, DiagnosticCode};
 use hir::LocalRange;
 use hir::{BinaryOp, Body, BodySourceMap, Expr, ExprId, IdConversion, Literal, UnaryOp};
+use rustc_hash::{FxHashMap, FxHasher};
 use std::collections::HashSet;
+use std::hash::{Hash, Hasher};
 use stdx::case::CaseExt;
 use syntax::{SyntaxKind, SyntaxNode};
 
@@ -35,7 +37,16 @@ pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
     check_preprocessor_split_expressions(ctx, acc, code);
 }
 
-fn are_exprs_semantically_equal(lhs_id: ExprId, rhs_id: ExprId, body: &Body) -> bool {
+fn are_exprs_semantically_equal(
+    lhs_id: ExprId,
+    rhs_id: ExprId,
+    body: &Body,
+    source_map: &BodySourceMap,
+) -> bool {
+    if body.is_await_expression(lhs_id.to_idx()) != body.is_await_expression(rhs_id.to_idx()) {
+        return false;
+    }
+
     let lhs = body.expr(lhs_id);
     let rhs = body.expr(rhs_id);
 
@@ -49,11 +60,13 @@ fn are_exprs_semantically_equal(lhs_id: ExprId, rhs_id: ExprId, body: &Body) -> 
                     ExprId::from_idx(*l_lhs),
                     ExprId::from_idx(*r_lhs),
                     body,
+                    source_map,
                 )
                 && are_exprs_semantically_equal(
                     ExprId::from_idx(*l_rhs),
                     ExprId::from_idx(*r_rhs),
                     body,
+                    source_map,
                 )
         }
 
@@ -63,6 +76,7 @@ fn are_exprs_semantically_equal(lhs_id: ExprId, rhs_id: ExprId, body: &Body) -> 
                     ExprId::from_idx(*l_expr),
                     ExprId::from_idx(*r_expr),
                     body,
+                    source_map,
                 )
         }
 
@@ -83,6 +97,7 @@ fn are_exprs_semantically_equal(lhs_id: ExprId, rhs_id: ExprId, body: &Body) -> 
                     ExprId::from_idx(*l_base),
                     ExprId::from_idx(*r_base),
                     body,
+                    source_map,
                 )
         }
 
@@ -90,77 +105,276 @@ fn are_exprs_semantically_equal(lhs_id: ExprId, rhs_id: ExprId, body: &Body) -> 
             Expr::Index { base: l_base, index: l_index },
             Expr::Index { base: r_base, index: r_index },
         ) => {
-            are_exprs_semantically_equal(ExprId::from_idx(*l_base), ExprId::from_idx(*r_base), body)
-                && are_exprs_semantically_equal(
-                    ExprId::from_idx(*l_index),
-                    ExprId::from_idx(*r_index),
-                    body,
-                )
+            are_exprs_semantically_equal(
+                ExprId::from_idx(*l_base),
+                ExprId::from_idx(*r_base),
+                body,
+                source_map,
+            ) && are_exprs_semantically_equal(
+                ExprId::from_idx(*l_index),
+                ExprId::from_idx(*r_index),
+                body,
+                source_map,
+            )
         }
 
         (
             Expr::Call { callee: l_callee, args: l_args },
             Expr::Call { callee: r_callee, args: r_args },
         ) => {
-            if l_args.len() != r_args.len() {
-                return false;
-            }
-            if !are_exprs_semantically_equal(
+            are_exprs_semantically_equal(
                 ExprId::from_idx(*l_callee),
                 ExprId::from_idx(*r_callee),
                 body,
-            ) {
-                return false;
-            }
-            l_args.iter().zip(r_args.iter()).all(|(l_arg, r_arg)| {
-                are_exprs_semantically_equal(
-                    ExprId::from_idx(*l_arg),
-                    ExprId::from_idx(*r_arg),
-                    body,
-                )
-            })
+                source_map,
+            ) && are_args_semantically_equal(l_args, r_args, body, source_map)
         }
 
         (
             Expr::Ternary { condition: l_cond, then_expr: l_then, else_expr: l_else },
             Expr::Ternary { condition: r_cond, then_expr: r_then, else_expr: r_else },
         ) => {
-            are_exprs_semantically_equal(ExprId::from_idx(*l_cond), ExprId::from_idx(*r_cond), body)
-                && are_exprs_semantically_equal(
-                    ExprId::from_idx(*l_then),
-                    ExprId::from_idx(*r_then),
-                    body,
-                )
-                && are_exprs_semantically_equal(
-                    ExprId::from_idx(*l_else),
-                    ExprId::from_idx(*r_else),
-                    body,
-                )
+            are_exprs_semantically_equal(
+                ExprId::from_idx(*l_cond),
+                ExprId::from_idx(*r_cond),
+                body,
+                source_map,
+            ) && are_exprs_semantically_equal(
+                ExprId::from_idx(*l_then),
+                ExprId::from_idx(*r_then),
+                body,
+                source_map,
+            ) && are_exprs_semantically_equal(
+                ExprId::from_idx(*l_else),
+                ExprId::from_idx(*r_else),
+                body,
+                source_map,
+            )
         }
 
         (
             Expr::New { type_name: l_type, args: l_args },
             Expr::New { type_name: r_type, args: r_args },
         ) => {
-            if l_type != r_type || l_args.len() != r_args.len() {
-                return false;
-            }
-            l_args.iter().zip(r_args.iter()).all(|(l_arg, r_arg)| {
-                are_exprs_semantically_equal(
-                    ExprId::from_idx(*l_arg),
-                    ExprId::from_idx(*r_arg),
-                    body,
-                )
-            })
+            let same_type = match (l_type, r_type) {
+                (Some(l_type), Some(r_type)) => l_type.eq_ignore_case(r_type),
+                (None, None) => true,
+                _ => false,
+            };
+            same_type && are_args_semantically_equal(l_args, r_args, body, source_map)
         }
 
         _ => false,
     }
 }
 
-/// A DISPLAY rendering of an expression, keeping the case the author wrote — it goes
-/// into diagnostic messages. Callers that need an identity key fold it themselves
-/// (`operand_str.fold_lower()`); folding here would lowercase the message instead.
+// shortcut: omitted positional arguments (`Найти(А, , Б)`) and empty parens `()` both lower
+// via rangeless `missing_expr()`, so distinguishing `()` inside an argument slot belongs in
+// `hir-def` lowering; ranged recovery nodes and `Ждать` without an operand are excluded here.
+fn is_omitted_arg(expr_id: ExprId, body: &Body, source_map: &BodySourceMap) -> bool {
+    matches!(body.expr(expr_id), Expr::Missing)
+        && !body.is_await_expression(expr_id.to_idx())
+        && source_map.expr_range(expr_id).is_none()
+}
+
+fn are_args_semantically_equal(
+    lhs: &[hir::ExprIdx],
+    rhs: &[hir::ExprIdx],
+    body: &Body,
+    source_map: &BodySourceMap,
+) -> bool {
+    lhs.len() == rhs.len()
+        && lhs.iter().zip(rhs).all(|(l, r)| {
+            let l_id = ExprId::from_idx(*l);
+            let r_id = ExprId::from_idx(*r);
+            (is_omitted_arg(l_id, body, source_map) && is_omitted_arg(r_id, body, source_map))
+                || are_exprs_semantically_equal(l_id, r_id, body, source_map)
+        })
+}
+
+fn is_call_free(expr_id: ExprId, body: &Body) -> bool {
+    if body.is_await_expression(expr_id.to_idx()) {
+        return false;
+    }
+    match body.expr(expr_id) {
+        Expr::Missing | Expr::Literal(_) | Expr::Path(_) => true,
+        Expr::Field { base, .. } | Expr::UnaryOp { expr: base, .. } => {
+            is_call_free(ExprId::from_idx(*base), body)
+        }
+        Expr::Index { base, index } => {
+            is_call_free(ExprId::from_idx(*base), body)
+                && is_call_free(ExprId::from_idx(*index), body)
+        }
+        Expr::BinaryOp { lhs, rhs, .. } => {
+            is_call_free(ExprId::from_idx(*lhs), body) && is_call_free(ExprId::from_idx(*rhs), body)
+        }
+        Expr::Ternary { condition, then_expr, else_expr } => {
+            is_call_free(ExprId::from_idx(*condition), body)
+                && is_call_free(ExprId::from_idx(*then_expr), body)
+                && is_call_free(ExprId::from_idx(*else_expr), body)
+        }
+        Expr::Call { .. }
+        | Expr::MethodCall { .. }
+        | Expr::New { .. }
+        | Expr::Array(_)
+        | Expr::Await { .. } => false,
+    }
+}
+
+/// Swapping `=` / `<>` operands preserves semantics only when reordering cannot
+/// observe side effects (either one side is a plain literal, or neither side
+/// invokes calls/constructors/await).
+fn can_swap_comparison_sides(lhs: ExprId, rhs: ExprId, body: &Body) -> bool {
+    let is_plain_literal = |id: ExprId| {
+        !body.is_await_expression(id.to_idx()) && matches!(body.expr(id), Expr::Literal(_))
+    };
+    is_plain_literal(lhs)
+        || is_plain_literal(rhs)
+        || (is_call_free(lhs, body) && is_call_free(rhs, body))
+}
+
+fn chain_operands_equal(
+    lhs_id: ExprId,
+    rhs_id: ExprId,
+    body: &Body,
+    source_map: &BodySourceMap,
+    allow_swap: bool,
+) -> bool {
+    if are_exprs_semantically_equal(lhs_id, rhs_id, body, source_map) {
+        return true;
+    }
+    if !allow_swap
+        || body.is_await_expression(lhs_id.to_idx()) != body.is_await_expression(rhs_id.to_idx())
+    {
+        return false;
+    }
+    match (body.expr(lhs_id), body.expr(rhs_id)) {
+        (
+            Expr::BinaryOp { lhs: l_lhs, rhs: l_rhs, op: l_op },
+            Expr::BinaryOp { lhs: r_lhs, rhs: r_rhs, op: r_op },
+        ) if l_op == r_op && matches!(l_op, BinaryOp::Eq | BinaryOp::Neq) => {
+            let (l_lhs, l_rhs) = (ExprId::from_idx(*l_lhs), ExprId::from_idx(*l_rhs));
+            let (r_lhs, r_rhs) = (ExprId::from_idx(*r_lhs), ExprId::from_idx(*r_rhs));
+            can_swap_comparison_sides(l_lhs, l_rhs, body)
+                && are_exprs_semantically_equal(l_lhs, r_rhs, body, source_map)
+                && are_exprs_semantically_equal(l_rhs, r_lhs, body, source_map)
+        }
+        _ => false,
+    }
+}
+
+fn hash_expr(expr_id: ExprId, body: &Body, source_map: &BodySourceMap) -> Option<u64> {
+    let mut hasher = FxHasher::default();
+    hash_expr_into(expr_id, body, source_map, &mut hasher).then(|| hasher.finish())
+}
+
+fn hash_args_into(
+    args: &[hir::ExprIdx],
+    body: &Body,
+    source_map: &BodySourceMap,
+    hasher: &mut FxHasher,
+) -> bool {
+    args.len().hash(hasher);
+    for arg in args.iter() {
+        let arg_id = ExprId::from_idx(*arg);
+        if is_omitted_arg(arg_id, body, source_map) {
+            9u8.hash(hasher);
+        } else if !hash_expr_into(arg_id, body, source_map, hasher) {
+            return false;
+        }
+    }
+    true
+}
+
+fn hash_expr_into(
+    expr_id: ExprId,
+    body: &Body,
+    source_map: &BodySourceMap,
+    hasher: &mut FxHasher,
+) -> bool {
+    body.is_await_expression(expr_id.to_idx()).hash(hasher);
+    match body.expr(expr_id) {
+        Expr::Literal(lit) => {
+            0u8.hash(hasher);
+            lit.hash(hasher);
+            true
+        }
+        Expr::Path(name) => {
+            1u8.hash(hasher);
+            stdx::case::fold_lower_per_char(name.as_str()).hash(hasher);
+            true
+        }
+        Expr::Field { base, field } => {
+            2u8.hash(hasher);
+            stdx::case::fold_lower_per_char(field.as_str()).hash(hasher);
+            hash_expr_into(ExprId::from_idx(*base), body, source_map, hasher)
+        }
+        Expr::Index { base, index } => {
+            3u8.hash(hasher);
+            hash_expr_into(ExprId::from_idx(*base), body, source_map, hasher)
+                && hash_expr_into(ExprId::from_idx(*index), body, source_map, hasher)
+        }
+        Expr::BinaryOp { lhs, rhs, op } => {
+            4u8.hash(hasher);
+            op.hash(hasher);
+            hash_expr_into(ExprId::from_idx(*lhs), body, source_map, hasher)
+                && hash_expr_into(ExprId::from_idx(*rhs), body, source_map, hasher)
+        }
+        Expr::UnaryOp { expr, op } => {
+            5u8.hash(hasher);
+            op.hash(hasher);
+            hash_expr_into(ExprId::from_idx(*expr), body, source_map, hasher)
+        }
+        Expr::Call { callee, args } => {
+            6u8.hash(hasher);
+            hash_expr_into(ExprId::from_idx(*callee), body, source_map, hasher)
+                && hash_args_into(args, body, source_map, hasher)
+        }
+        Expr::Ternary { condition, then_expr, else_expr } => {
+            7u8.hash(hasher);
+            hash_expr_into(ExprId::from_idx(*condition), body, source_map, hasher)
+                && hash_expr_into(ExprId::from_idx(*then_expr), body, source_map, hasher)
+                && hash_expr_into(ExprId::from_idx(*else_expr), body, source_map, hasher)
+        }
+        Expr::New { type_name, args } => {
+            8u8.hash(hasher);
+            type_name.as_ref().map(|n| stdx::case::fold_lower_per_char(n.as_str())).hash(hasher);
+            hash_args_into(args, body, source_map, hasher)
+        }
+        _ => false,
+    }
+}
+
+fn hash_chain_operand(
+    expr_id: ExprId,
+    body: &Body,
+    source_map: &BodySourceMap,
+    allow_swap: bool,
+) -> Option<u64> {
+    let mut hasher = FxHasher::default();
+    if allow_swap {
+        if let Expr::BinaryOp { lhs, rhs, op } = body.expr(expr_id) {
+            if matches!(op, BinaryOp::Eq | BinaryOp::Neq) {
+                let (lhs, rhs) = (ExprId::from_idx(*lhs), ExprId::from_idx(*rhs));
+                if can_swap_comparison_sides(lhs, rhs, body) {
+                    let h_lhs = hash_expr(lhs, body, source_map)?;
+                    let h_rhs = hash_expr(rhs, body, source_map)?;
+                    10u8.hash(&mut hasher);
+                    body.is_await_expression(expr_id.to_idx()).hash(&mut hasher);
+                    op.hash(&mut hasher);
+                    h_lhs.min(h_rhs).hash(&mut hasher);
+                    h_lhs.max(h_rhs).hash(&mut hasher);
+                    return Some(hasher.finish());
+                }
+            }
+        }
+    }
+    11u8.hash(&mut hasher);
+    hash_expr_into(expr_id, body, source_map, &mut hasher).then(|| hasher.finish())
+}
+
+/// A DISPLAY rendering of an expression for diagnostic messages, keeping the case
+/// the author wrote. Structural identity is decided by `are_exprs_semantically_equal`.
 fn expr_to_string(expr_id: ExprId, body: &Body) -> String {
     let expr = body.expr(expr_id);
     match expr {
@@ -329,7 +543,7 @@ fn check_binary_expr_hir(
         return;
     }
 
-    if are_exprs_semantically_equal(lhs, rhs, body) {
+    if are_exprs_semantically_equal(lhs, rhs, body, source_map) {
         if op == BinaryOp::Div && is_popular_division_hir(lhs, body, ctx) {
             return;
         }
@@ -392,6 +606,10 @@ fn is_popular_division_hir(expr_id: ExprId, body: &Body, ctx: &BodyContext) -> b
 }
 
 fn is_nested_in_logical_chain(expr_id: ExprId, op: BinaryOp, body: &Body) -> bool {
+    // An awaited `И`/`ИЛИ` starts its own boundary and is not flattened into an outer chain.
+    if body.is_await_expression(expr_id.to_idx()) {
+        return false;
+    }
     for (_parent_id, parent_expr) in body.exprs_iter() {
         if let Expr::BinaryOp { lhs, rhs, op: parent_op } = parent_expr {
             if parent_op == &op
@@ -414,23 +632,29 @@ fn check_logical_chain_hir(
     ctx: &BodyContext,
 ) {
     let mut operands = Vec::new();
-    collect_logical_chain_hir(root_expr_id, chain_op, body, &mut operands);
+    collect_logical_chain_hir(root_expr_id, chain_op, body, true, &mut operands);
 
-    let mut seen = HashSet::new();
+    let allow_swap = !body.is_torn_expression(root_expr_id);
+    let mut seen: FxHashMap<u64, Vec<ExprId>> = FxHashMap::default();
     let mut duplicate = None;
 
-    for &operand_id in &operands {
-        let operand_str = expr_to_string(operand_id, body);
-        let lowered = operand_str.fold_lower().replace(' ', "");
-        let normalized = normalize_operand_hir(&lowered);
-
-        if !seen.insert(normalized) {
-            duplicate = Some(operand_str);
+    for &operand in &operands {
+        let Some(hash) = hash_chain_operand(operand, body, source_map, allow_swap) else {
+            continue;
+        };
+        let bucket = seen.entry(hash).or_default();
+        if bucket
+            .iter()
+            .any(|&earlier| chain_operands_equal(earlier, operand, body, source_map, allow_swap))
+        {
+            duplicate = Some(operand);
             break;
         }
+        bucket.push(operand);
     }
 
-    if let Some(dup_text) = duplicate {
+    if let Some(duplicate) = duplicate {
+        let dup_text = expr_to_string(duplicate, body);
         if let Some(range) = source_map.expr_range(root_expr_id) {
             let op_text = match chain_op {
                 BinaryOp::And => "И",
@@ -457,35 +681,25 @@ fn collect_logical_chain_hir(
     expr_id: ExprId,
     chain_op: BinaryOp,
     body: &Body,
+    is_root: bool,
     operands: &mut Vec<ExprId>,
 ) {
+    if !is_root && body.is_await_expression(expr_id.to_idx()) {
+        operands.push(expr_id);
+        return;
+    }
+
     let expr = body.expr(expr_id);
 
     if let Expr::BinaryOp { lhs, rhs, op } = expr {
         if op == &chain_op {
-            collect_logical_chain_hir(ExprId::from_idx(*lhs), chain_op, body, operands);
-            collect_logical_chain_hir(ExprId::from_idx(*rhs), chain_op, body, operands);
+            collect_logical_chain_hir(ExprId::from_idx(*lhs), chain_op, body, false, operands);
+            collect_logical_chain_hir(ExprId::from_idx(*rhs), chain_op, body, false, operands);
             return;
         }
     }
 
     operands.push(expr_id);
-}
-
-fn normalize_operand_hir(text: &str) -> String {
-    for op in &["<>", "="] {
-        if let Some(pos) = text.find(op) {
-            let left = &text[..pos];
-            let right = &text[pos + op.len()..];
-
-            let mut parts = [left, right];
-            parts.sort();
-
-            return format!("{}{}{}", parts[0], op, parts[1]);
-        }
-    }
-
-    text.to_string()
 }
 
 fn normalize_text(text: &str) -> String {
@@ -697,9 +911,6 @@ mod tests {
     /// (`Field` над `Path`), и свёртка регистра нужна на каждом звене.
     #[test]
     fn a_chain_written_in_another_case_is_the_same_expression() {
-        // Сравнение сторон оператора идёт через `are_exprs_semantically_equal` —
-        // маршрут, отличный от свёртки строкового ключа у цепочки `И`, поэтому
-        // проверять регистр надо именно на нём.
         let code = "Функция Тест()\n    \
                     Возврат Справочники.Товары.Найти() = сПРАВОЧНИКИ.тОВАРЫ.нАЙТИ();\n\
                     КонецФункции\n";
@@ -1054,5 +1265,100 @@ mod tests {
         // проверка выше зелена сама по себе.
         let same = "Функция Тест(Х)\n    Возврат Х = -1 ИЛИ Х = -1;\nКонецФункции\n";
         assert_eq!(check_body_diagnostic(same, check_body).len(), 1);
+    }
+
+    fn reported(expression: &str) -> usize {
+        let code = format!("Функция Тест(А, Б)\n    Возврат {expression};\nКонецФункции\n");
+        check_body_diagnostic(&code, check_body).len()
+    }
+
+    #[test]
+    fn a_chain_of_conditions_that_only_look_alike_is_silent() {
+        for expression in [
+            r#"А = "" ИЛИ А = " ""#,
+            r#"А = "y" ИЛИ А = "Y""#,
+            "(А + Б) * 2 > 5 ИЛИ А + Б * 2 > 5",
+            "НЕ (А = 1 И Б = 1) ИЛИ (НЕ А = 1) И Б = 1",
+        ] {
+            assert_eq!(reported(expression), 0, "{expression}");
+        }
+    }
+
+    #[test]
+    fn a_repeated_condition_is_found_in_any_spelling() {
+        for expression in [
+            r#"А = "" ИЛИ а  =  """#,
+            r#"А = "y" ИЛИ "y" = А"#,
+            "А <> Б И Б <> А",
+            "А.Готов(1, , Б) ИЛИ А.ГОТОВ(1,,Б)",
+            "ТипЗнч(А) = Тип(\"Число\") ИЛИ Б ИЛИ ТипЗнч(А) = Тип(\"Число\")",
+            "(А + Б) * 2 > 5 ИЛИ (А + Б) * 2 > 5",
+            "Шаг(А) = 1 ИЛИ 1 = Шаг(А)",
+        ] {
+            assert_eq!(reported(expression), 1, "{expression}");
+        }
+    }
+
+    #[test]
+    fn await_flag_is_distinguished_from_plain_expression() {
+        for expression in [
+            "((Ждать Р) = 1) <> (1 = Р)",
+            "Р ИЛИ Ждать Р",
+            "Р = Неопределено ИЛИ (Ждать Р) = Неопределено",
+            "Р = Неопределено ИЛИ Ждать Р = Неопределено ИЛИ Б",
+            "Ф(Р, Ждать) ИЛИ Ф(Р, )",
+        ] {
+            let code =
+                format!("Асинх Функция Тест(Р, Б)\n    Возврат {expression};\nКонецФункции\n");
+            assert_eq!(check_body_diagnostic(&code, check_body).len(), 0, "{expression}");
+        }
+        for same in ["(Ждать Р) ИЛИ (Ждать Р)", "Ждать (Р ИЛИ Р)"] {
+            let code = format!("Асинх Функция Тест(Р)\n    Возврат {same};\nКонецФункции\n");
+            assert_eq!(check_body_diagnostic(&code, check_body).len(), 1, "{same}");
+        }
+    }
+
+    #[test]
+    fn swapped_comparison_respects_call_order_and_nesting() {
+        let code = r#"
+Функция Тест(Н, Флаг)
+    Возврат (Сейчас(Н) = Шаг(Н) И Флаг) ИЛИ (Шаг(Н) = Сейчас(Н) И Флаг);
+КонецФункции
+"#;
+        assert_eq!(check_body_diagnostic(code, check_body).len(), 0);
+        for expression in [
+            "Сейчас(А) = Шаг(А) ИЛИ Шаг(А) = Сейчас(А)",
+            "А = Шаг(А) ИЛИ Шаг(А) = А",
+            "(А = \"Код\"\n \"1\" И Б) ИЛИ (\"Код\"\n \"2\" = А И Б)",
+            "(А = 9007199254740992 И Б) ИЛИ (9007199254740993 = А И Б)",
+        ] {
+            assert_eq!(reported(expression), 0, "{expression}");
+        }
+    }
+
+    #[test]
+    fn missing_recovery_nodes_outside_arg_lists_are_not_identical() {
+        for expression in ["А[] <> А[]", "() = ()", "А = 1 ИЛИ () ИЛИ ()"] {
+            assert_eq!(reported(expression), 0, "{expression}");
+        }
+    }
+
+    #[test]
+    fn torn_preprocessor_comparisons_are_not_reported_as_duplicates() {
+        for op in ["<>", "ИЛИ"] {
+            let code = format!(
+                "Функция Тест(А, Б, В, Г)\n    Возврат (\n#Если ВебКлиент Тогда\n        А\n#Иначе\n        Б\n#КонецЕсли\n        = Г) {op} (Г =\n#Если ТонкийКлиент Тогда\n        А\n#Иначе\n        В\n#КонецЕсли\n        );\nКонецФункции\n"
+            );
+            assert_eq!(check_body_diagnostic(&code, check_body).len(), 0, "{op}");
+        }
+    }
+
+    #[test]
+    fn long_distinct_logical_chain_stays_silent() {
+        let chain =
+            (0..500).map(|i| format!("А.Данные.Код = {i}")).collect::<Vec<_>>().join(" ИЛИ ");
+        assert_eq!(reported(&chain), 0);
+        let broken = vec!["А[]"; 200].join(" ИЛИ ");
+        assert_eq!(reported(&broken), 0);
     }
 }

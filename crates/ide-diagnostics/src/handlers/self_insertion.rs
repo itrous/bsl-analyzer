@@ -131,4 +131,74 @@ mod tests {
               severity: Major"#]],
         );
     }
+
+    #[test]
+    fn collections_from_calls_with_different_arguments_are_different() {
+        let code = r#"Процедура Связать(Узлы, Флаг)
+	Узлы.Получить(1).Вставить("Следующий", Узлы.Получить(2));
+	Узлы.Получить(1).Вставить("Следующий", Узлы.Получить(1));
+	Узлы.Получить(?(Флаг, 0, 1)).Добавить(Узлы.Получить(?(Флаг, 0, 1)));
+КонецПроцедуры
+"#;
+        check_diagnostics_snapshot_for(
+            code,
+            DiagnosticCode::SelfInsertion,
+            expect![[r#"
+            SelfInsertion @ 3:2..3:58
+              message: Удалите вставку коллекции в саму себя
+              severity: Major
+            SelfInsertion @ 4:2..4:69
+              message: Удалите вставку коллекции в саму себя
+              severity: Major"#]],
+        );
+    }
+
+    #[test]
+    fn torn_preprocessor_around_arguments_does_not_report_self_insertion() {
+        let code = r#"&НаСервере
+Процедура Тест(Списки, Другой)
+    Списки['2024-01-01 12:30'].Добавить(
+#Если Клиент Тогда
+        Списки['20240101123000'], "Клиент"
+#Иначе
+        Другой, "Сервер"
+#КонецЕсли
+    );
+КонецПроцедуры
+"#;
+        check_diagnostics_snapshot_for(code, DiagnosticCode::SelfInsertion, expect![[r#""#]]);
+
+        let prefix_code = r#"&НаСервере
+Процедура Тест(Владелец, Списки)
+    Элемент =
+#Если Не Клиент Тогда
+        Владелец.
+#КонецЕсли
+        Списки[0].Добавить(Списки[0]);
+КонецПроцедуры
+"#;
+        check_diagnostics_snapshot_for(
+            prefix_code,
+            DiagnosticCode::SelfInsertion,
+            expect![[r#""#]],
+        );
+
+        let standalone_prefix_code = r#"&НаСервере
+Процедура Тест(Владелец, Списки, Флаг)
+#Если Не Клиент Тогда
+Если Флаг Тогда
+Владелец.
+#КонецЕсли
+Списки[0].Добавить(Списки[0]);
+#Если Не Клиент Тогда
+КонецЕсли;
+#КонецЕсли
+КонецПроцедуры
+"#;
+        check_diagnostics_snapshot_for(
+            standalone_prefix_code,
+            DiagnosticCode::SelfInsertion,
+            expect![[r#""#]],
+        );
+    }
 }
