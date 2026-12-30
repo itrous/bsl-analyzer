@@ -61,6 +61,12 @@ fn empty_and_unknown_lookups_return_none() {
     let reg = registry();
     assert!(reg.lookup_global("").is_none());
     assert!(reg.lookup_constructor("").is_none());
+    assert!(reg.lookup_type_method("", "ОткрытьДляЧтения").is_none());
+    assert!(reg.lookup_type_method("FileStreamsManager", "").is_none());
+    assert!(reg.lookup_type_method("", "").is_none());
+    assert!(!reg.has_type_method(""));
+    assert!(reg.has_type_method("ОткрытьДляЧтения"));
+    assert!(!reg.has_type_method("__definitely_not_a_method__"));
     assert!(reg.lookup_global("__definitely_not_a_method__").is_none());
     assert!(reg.lookup_constructor("__definitely_not_a_type__").is_none());
 }

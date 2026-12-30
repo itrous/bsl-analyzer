@@ -9387,7 +9387,7 @@ impl<'db> InferenceContext<'db> {
                 crate::this_object::coerce_to_metadata_ref_id(self.db, receiver_ty)
                     .unwrap_or(receiver_ty);
             let workspace_receiver_kind = self.db.lookup_type(workspace_receiver_ty);
-            self.report_guarded_type_call(callee, workspace_receiver_kind, &method_name);
+            self.report_guarded_type_call(callee, base_id, workspace_receiver_ty, &method_name);
             if let TypeKind::CommonModule(facet) = &workspace_receiver_kind {
                 let module = hir_def::Name::new(&facet.name);
                 if let Some(category) = guarded_module_call(&facet.name, method_name.as_str()) {
