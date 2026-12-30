@@ -524,40 +524,6 @@ fn render_text(
 const DEFAULT_QUERY_LIMIT: u32 = 100;
 const MAX_QUERY_LIMIT: u32 = 1000;
 
-/// Whether `execute` may run this query: the first member of the parsed package must be
-/// a `SELECT` — `SDBL_SELECT_QUERY` whose first token really spells the keyword.
-///
-/// The check reads the parse rather than a prefix of the text: a leading comment or a
-/// run of blank lines must not hide the member's kind, and a non-SELECT behind the same
-/// prefix must not slip through. Only the first member is checked — the same scope the
-/// removed prefix gate had.
-///
-/// The node kind alone is not enough: a member opened by a clause keyword (`ГДЕ 1`)
-/// still produces a `SDBL_SELECT_QUERY` — empty and marked with an error — so the token
-/// inside has to spell `ВЫБРАТЬ`/`SELECT`.
-fn first_member_is_select(query: &str) -> bool {
-    use syntax::{SyntaxElement, SyntaxKind};
-
-    let parsed = parser::parse_sdbl(query);
-    let root = parsed.syntax_node();
-    let Some(SyntaxElement::Node(member)) =
-        root.children_with_tokens().find(|element| !element.kind().is_trivia())
-    else {
-        return false;
-    };
-    if member.kind() != SyntaxKind::SDBL_SELECT_QUERY {
-        return false;
-    }
-    member
-        .descendants_with_tokens()
-        .filter_map(|element| element.into_token())
-        .find(|token| !token.kind().is_trivia())
-        .is_some_and(|token| {
-            stdx::case::eq_ignore_case(token.text(), "ВЫБРАТЬ")
-                || stdx::case::eq_ignore_case(token.text(), "SELECT")
-        })
-}
-
 pub async fn execute_query(
     state: &SharedState,
     query: &str,
@@ -589,7 +555,7 @@ pub async fn execute_query(
         return Err(McpError::invalid_params("Пустой запрос", Some(json!({"phase": "admission"}))));
     }
 
-    if !first_member_is_select(query) {
+    if !ide::snippet::first_sdbl_member_is_select(query) {
         return Err(McpError::invalid_params(
             "Только SELECT/ВЫБРАТЬ запросы разрешены",
             Some(json!({"phase": "admission"})),
@@ -623,15 +589,6 @@ pub async fn execute_query(
     })?;
 
     Ok(render_query_result(&result, max_output_tokens))
-}
-
-fn is_valid_query_param_name(name: &str) -> bool {
-    let mut chars = name.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    (first == '_' || lexer::is_identifier_letter(first))
-        && chars.all(|c| c == '_' || c.is_ascii_digit() || lexer::is_identifier_letter(c))
 }
 
 fn parse_query_iso_date(raw: &str, param_name: &str) -> Result<String, McpError> {
@@ -705,7 +662,7 @@ fn prepare_query_parameters(
     for (raw_name, value) in raw {
         let trimmed = raw_name.trim();
         let name = trimmed.strip_prefix('&').unwrap_or(trimmed);
-        if !is_valid_query_param_name(name) {
+        if !ide::snippet::is_valid_sdbl_param_name(name) {
             return Err(McpError::invalid_params(
                 format!(
                     "Недопустимое имя параметра запроса {raw_name:?}; ожидается идентификатор \
@@ -909,7 +866,10 @@ mod tests {
             "// один\n// два\n\n  \nВЫБРАТЬ 1",
             "ВЫБРАТЬ 1; УНИЧТОЖИТЬ ВремТабл;",
         ] {
-            assert!(first_member_is_select(allowed), "must be allowed: {allowed:?}");
+            assert!(
+                ide::snippet::first_sdbl_member_is_select(allowed),
+                "must be allowed: {allowed:?}"
+            );
         }
 
         for rejected in [
@@ -920,7 +880,10 @@ mod tests {
             "ГДЕ 1",
             "ОБЪЕДИНИТЬ ВЫБРАТЬ 1",
         ] {
-            assert!(!first_member_is_select(rejected), "must be rejected: {rejected:?}");
+            assert!(
+                !ide::snippet::first_sdbl_member_is_select(rejected),
+                "must be rejected: {rejected:?}"
+            );
         }
     }
 

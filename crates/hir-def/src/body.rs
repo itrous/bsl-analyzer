@@ -1484,6 +1484,18 @@ pub fn lower_method(method_node: &SyntaxNode, is_function: bool) -> LowerResult 
     lower::lower_method(method_node, is_function)
 }
 
+/// Parse and lower an isolated expression snippet by wrapping it in a synthetic
+/// procedure assigning `target_var = <expr_text>;`. Returns `None` if the
+/// wrapped source fails to produce a procedure node.
+pub fn lower_expr_text(expr_text: &str, target_var: &str) -> Option<Arc<Body>> {
+    let src =
+        format!("Процедура __подсказкатипа__()\n{target_var} = {expr_text};\nКонецПроцедуры\n");
+    let parse = parser::parse(&src);
+    let root = parse.syntax_node();
+    let method = root.descendants().find(|n| n.kind() == syntax::SyntaxKind::PROCEDURE_DEF)?;
+    Some(lower::lower_method(&method, false).body)
+}
+
 pub fn lower_method_with_externals(
     method_node: &SyntaxNode,
     is_function: bool,

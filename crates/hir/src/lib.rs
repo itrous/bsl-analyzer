@@ -601,15 +601,7 @@ impl<'db, DB: HirDatabase + base_db::RootQueryDb> Semantics<'db, DB> {
         // Lowercase target name: the engine keys local variable types in
         // `var_types` by `fold_lower`, and this name folds to itself.
         const TARGET: &str = "__результатподсказки__";
-        let src =
-            format!("Процедура __подсказкатипа__()\n{TARGET} = {expr_text};\nКонецПроцедуры\n");
-
-        let parse = parser::parse(&src);
-        let root = parse.syntax_node();
-        let method = root.descendants().find(|n| n.kind() == syntax::SyntaxKind::PROCEDURE_DEF)?;
-
-        let lowered = hir_def::body::lower_method(&method, false);
-        let body = std::sync::Arc::new(lowered.body);
+        let body = hir_def::body::lower_expr_text(expr_text, TARGET)?;
 
         let mut ctx =
             hir_ty::InferenceContext::new(self.db, file_id, DefWithBodyId::ModuleCode, &body);

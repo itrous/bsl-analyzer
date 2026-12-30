@@ -7,9 +7,7 @@ pub fn run_format(
     indent_size: u32,
     check: bool,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    use std::time::Instant;
-
-    use ide::formatting::{format_file, FormattingConfig};
+    use ide::formatting::{format_text_timed, FormattingConfig};
 
     let content = fs::read_to_string(&file)?;
     let file_size = content.len();
@@ -20,25 +18,15 @@ pub fn run_format(
         eprintln!("File size: {} bytes, {} lines", file_size, line_count);
     }
 
-    let start = Instant::now();
-    let parsed = parser::parse(&content);
-    let parse_time = start.elapsed();
-    if !check {
-        eprintln!("Parse time: {:?}", parse_time);
-    }
-
-    let root = parsed.syntax_node();
-
     let config = if spaces {
         FormattingConfig::with_spaces(indent_size)
     } else {
         FormattingConfig::default()
     };
 
-    let start = Instant::now();
-    let result = format_file(&root, &config);
-    let format_time = start.elapsed();
+    let (result, parse_time, format_time) = format_text_timed(&content, &config);
     if !check {
+        eprintln!("Parse time: {:?}", parse_time);
         eprintln!("Format time: {:?}", format_time);
         eprintln!("Total time: {:?}", parse_time + format_time);
     }

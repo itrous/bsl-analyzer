@@ -7,14 +7,14 @@ use syntax::ast_utils::{
 use syntax::{SyntaxKind, SyntaxNode, SyntaxToken, TextRange, TextSize};
 
 use crate::body::{
-    Body, BodyDiagnostic, ExternalRef, MagicNumberContext, ManagerType, RedundantAccessKind,
+    BodyDiagnostic, ExternalRef, MagicNumberContext, ManagerType, RedundantAccessKind,
 };
 use crate::hir::{BinaryOp, Expr, ExprIdx, Literal, UnaryOp};
 use crate::Name;
 
 use super::diagnostics::{is_deprecated_method, is_followed_by_loop_exit};
 use super::query_fragment::{self, ConcatRole};
-use super::utils::{extract_string_content, looks_like_sdbl};
+use super::utils::{canonical_exact_decimal, exprs_are_equal, looks_like_sdbl};
 use super::LoweringCtx;
 
 fn field_name_token(node: &SyntaxNode) -> Option<SyntaxToken> {
@@ -69,6 +69,7 @@ fn lower_expr(ctx: &mut LoweringCtx, node: &SyntaxNode) -> ExprIdx {
                 .map(|n| lower_expr_node(ctx, &n))
                 .unwrap_or_else(|| ctx.missing_expr());
             ctx.await_exprs.push(inner);
+            *ctx.await_counts.entry(inner).or_default() += 1;
             return inner;
         }
         SyntaxKind::IDENT => {
@@ -104,6 +105,10 @@ fn lower_expr(ctx: &mut LoweringCtx, node: &SyntaxNode) -> ExprIdx {
     };
 
     let expr_id = ctx.alloc_expr(expr, range);
+
+    if let Some(exact) = ctx.pending_exact_number.take() {
+        ctx.exact_number_literals.insert(expr_id, exact);
+    }
 
     if let Some(idx) =
         ctx.pending_sdbl.iter().position(|(literal_range, _)| *literal_range == range)
@@ -162,10 +167,15 @@ fn lower_literal(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
     let literal = match token.kind() {
         SyntaxKind::DECIMAL | SyntaxKind::FLOAT => {
             let text = token.text().replace(' ', "");
-            let value = text.parse::<f64>().unwrap_or(0.0) * unary_sign(node);
+            let sign = unary_sign(node);
+            let value = text.parse::<f64>().unwrap_or(0.0) * sign;
 
             let value = ordered_float::NotNan::new(value)
                 .unwrap_or_else(|_| ordered_float::NotNan::new(0.0).unwrap());
+
+            if let Some(exact) = canonical_exact_decimal(&text, sign < 0.0) {
+                ctx.pending_exact_number = Some(exact);
+            }
 
             let context = determine_magic_number_context(&token);
             ctx.emit(BodyDiagnostic::MagicNumber {
@@ -180,7 +190,7 @@ fn lower_literal(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
             let torn = syntax::sdbl_query::extract_torn_literal(node);
             let value = match &torn {
                 Some((text, _)) => text.clone(),
-                None => extract_string_content(node).unwrap_or_default(),
+                None => syntax::sdbl_query::extract_string_literal(node).unwrap_or_default(),
             };
 
             let role = query_fragment::concat_role(node);
@@ -194,11 +204,15 @@ fn lower_literal(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
                     let dynamic = matches!(role, ConcatRole::Dynamic);
                     match torn {
                         Some((text, map)) => (text, Vec::new(), Some(map), dynamic),
-                        None => {
-                            let (text, corrections) = syntax::extract_sdbl_with_corrections(node)
-                                .unwrap_or_else(|| (value.clone(), vec![]));
-                            (text, corrections, None, dynamic)
-                        }
+                        None => match syntax::sdbl_query::extract_sdbl_literal(node) {
+                            Some(extracted) => (
+                                extracted.text,
+                                extracted.quote_corrections,
+                                extracted.literal_map,
+                                dynamic,
+                            ),
+                            None => (value.clone(), vec![], None, dynamic),
+                        },
                     }
                 }),
             };
@@ -744,7 +758,7 @@ fn lower_call_expr(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
 
                 if let Some(receiver_id) = receiver {
                     for &arg_id in args.iter() {
-                        if exprs_are_equal(&ctx.body, receiver_id, arg_id) {
+                        if exprs_are_equal(ctx, receiver_id, arg_id) {
                             ctx.emit(BodyDiagnostic::SelfInsertion { range: node.text_range() });
                             break;
                         }
@@ -1188,27 +1202,6 @@ fn lower_new_expr(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
         .unwrap_or_default();
 
     Expr::New { type_name, args: args.into_boxed_slice() }
-}
-
-pub(crate) fn exprs_are_equal(body: &Body, lhs: ExprIdx, rhs: ExprIdx) -> bool {
-    match (body.expr_idx(lhs), body.expr_idx(rhs)) {
-        (Expr::Missing, Expr::Missing) => true,
-        (Expr::Path(name1), Expr::Path(name2)) => name1.eq_ignore_case(name2),
-        (Expr::Field { base: b1, field: f1 }, Expr::Field { base: b2, field: f2 }) => {
-            f1.eq_ignore_case(f2) && exprs_are_equal(body, *b1, *b2)
-        }
-        (Expr::Index { base: b1, index: i1 }, Expr::Index { base: b2, index: i2 }) => {
-            exprs_are_equal(body, *b1, *b2) && exprs_are_equal(body, *i1, *i2)
-        }
-        (
-            Expr::MethodCall { receiver: r1, method: m1, .. },
-            Expr::MethodCall { receiver: r2, method: m2, .. },
-        ) => m1.eq_ignore_case(m2) && exprs_are_equal(body, *r1, *r2),
-        (Expr::Call { callee: c1, .. }, Expr::Call { callee: c2, .. }) => {
-            exprs_are_equal(body, *c1, *c2)
-        }
-        _ => false,
-    }
 }
 
 fn is_os_users_method(name: &str) -> bool {

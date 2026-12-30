@@ -15,8 +15,8 @@ use std::{
 
 use bsl_search::worktree::{WorktreeSearchIndex, WorktreeSearchSession, WorktreeVectorError};
 use ide_host_core::{DiskFileState, WorkspaceBackend, WorkspaceSnapshot, WorktreeBackend};
-use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use project_model::WorktreeRootReader;
+use vfs_notify::raw::{Event, EventKind, RawWatcher, RecursiveMode, Result as WatchResult};
 
 use super::{
     graph::SessionGraph, lock_recover, pool, Control, DiagnosticsState, Publication, SessionFiles,
@@ -71,12 +71,12 @@ fn path_excluded_in_worktree(control: &Control, path: &Path) -> bool {
 /// The reservation is held inside the event callback so pool accounting stays live until
 /// the watcher's background thread and in-flight buffers have actually stopped (including
 /// Windows' asynchronous `ReadDirectoryChangesWatcher::drop`).
-fn watch(control: &Arc<Control>, charge: pool::Reservation) -> io::Result<RecommendedWatcher> {
+fn watch(control: &Arc<Control>, charge: pool::Reservation) -> io::Result<RawWatcher> {
     let reservation = Arc::new(Mutex::new(charge));
     let hold_reservation = Arc::clone(&reservation);
     let sink = control.clone();
-    let mut watcher = RecommendedWatcher::new(
-        move |event: notify::Result<notify::Event>| {
+    let mut watcher = RawWatcher::new(
+        move |event: WatchResult<Event>| {
             let _hold = &hold_reservation;
             match event {
                 Ok(event) if event.need_rescan() || event.paths.is_empty() => sink.rescan(),
@@ -91,7 +91,7 @@ fn watch(control: &Arc<Control>, charge: pool::Reservation) -> io::Result<Recomm
                 Err(_) => sink.rescan(),
             }
         },
-        crate::change_hub::watcher_config(),
+        vfs_notify::raw::default_config(),
     )
     .map_err(io::Error::other)?;
     let mut bytes = 0usize;
@@ -168,7 +168,7 @@ struct Builder<'a> {
     owner: SharedState,
     ticket: &'a mut Ticket,
     search: Option<WorktreeSearchSession>,
-    watcher: Option<RecommendedWatcher>,
+    watcher: Option<RawWatcher>,
 }
 
 pub(super) fn run(
