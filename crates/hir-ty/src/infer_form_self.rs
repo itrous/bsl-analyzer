@@ -1,9 +1,12 @@
 use std::sync::Arc;
 
-use super::{is_self_name, InferenceContext, InferenceDiagnostic, UnresolvedMethodKind};
+use super::{
+    is_self_name, EnvMemberKind, InferenceContext, InferenceDiagnostic, UnresolvedMethodKind,
+};
 use crate::field_enum::FieldInfo;
 use bsl_types::builders::Builders;
 use bsl_types::kind::TypeId;
+use hir_def::execution_env::EnvFlags;
 use hir_def::hir::Expr;
 use hir_def::{ExprId, Name};
 use stdx::case::CaseExt;
@@ -59,7 +62,8 @@ impl InferenceContext<'_> {
     }
 
     /// `ЭтотОбъект.Метод()` inside a client common module: select among sibling declarations
-    /// reachable in the caller's preprocessor environment, requiring `Экспорт` on the callee.
+    /// reachable in the caller's preprocessor environment, requiring `Экспорт` in every checked
+    /// caller environment. Arguments have already been inferred by `infer_call`.
     pub(super) fn infer_self_common_module_call(
         &mut self,
         module_name: &Name,
@@ -67,11 +71,21 @@ impl InferenceContext<'_> {
         args: &[ExprId],
         callee: ExprId,
     ) -> TypeId {
-        for arg in args {
-            self.infer_expr(*arg);
-        }
         let reachable = self.find_reachable_local_methods(method_name);
         if reachable.is_empty() {
+            // An adopted extension common module may call an export declared only in the base
+            // body, which ordinary (non-weaving) inference resolves via the qualified path so
+            // argument-binding diagnostics still see the base signature.
+            if self.find_local_method(method_name).is_none() {
+                return self.infer_qualified_call(
+                    module_name,
+                    method_name,
+                    args,
+                    callee,
+                    true,
+                    false,
+                );
+            }
             self.push_inference_diagnostic(InferenceDiagnostic::UnresolvedMethodCall {
                 expr: callee,
                 receiver_name: module_name.clone(),
@@ -81,10 +95,7 @@ impl InferenceContext<'_> {
             return self.db.unknown();
         }
         let exports: Vec<_> = reachable.iter().filter(|m| m.is_export).cloned().collect();
-        let has_export = !exports.is_empty();
-        let chosen_group = if has_export {
-            exports
-        } else {
+        let chosen_group = if exports.is_empty() {
             self.push_inference_diagnostic(InferenceDiagnostic::UnresolvedMethodCall {
                 expr: callee,
                 receiver_name: module_name.clone(),
@@ -92,9 +103,57 @@ impl InferenceContext<'_> {
                 kind: UnresolvedMethodKind::MethodNotExport,
             });
             reachable
+        } else {
+            if !self.body_env.is_empty() {
+                let opts = self.db.env_options_for_file(self.context_file_id);
+                let decl_env = |m: &hir_def::module_interface::MethodDecl| {
+                    if m.id.module.file_id == self.context_file_id {
+                        crate::method_environment::effective_method_env(self.db, m.id, &opts)
+                    } else {
+                        EnvFlags::ALL
+                    }
+                };
+                let mut exports_env = EnvFlags::EMPTY;
+                let mut unknown_export_env = false;
+                for m in &exports {
+                    let env = decl_env(m);
+                    if env.is_empty() {
+                        unknown_export_env = true;
+                        break;
+                    }
+                    exports_env = exports_env | env;
+                }
+                if !unknown_export_env && !exports_env.is_empty() {
+                    let uncovered = self.body_env.without(exports_env) & self.checked_env;
+                    if !uncovered.is_empty() {
+                        let non_exports_env = reachable
+                            .iter()
+                            .filter(|m| !m.is_export)
+                            .fold(EnvFlags::EMPTY, |acc, m| acc | decl_env(m));
+                        if uncovered.intersects(non_exports_env) {
+                            self.push_inference_diagnostic(
+                                InferenceDiagnostic::UnresolvedMethodCall {
+                                    expr: callee,
+                                    receiver_name: module_name.clone(),
+                                    method_name: method_name.clone(),
+                                    kind: UnresolvedMethodKind::MethodNotExport,
+                                },
+                            );
+                        } else {
+                            self.check_member_env(
+                                callee,
+                                method_name,
+                                exports_env,
+                                EnvMemberKind::Method,
+                            );
+                        }
+                    }
+                }
+            }
+            exports
         };
         let chosen = chosen_group[0].clone();
-        self.finish_local_method_call(chosen, &chosen_group, args, callee, has_export)
+        self.finish_local_method_call(chosen, &chosen_group, args, callee, false)
     }
 
     pub(super) fn finish_local_method_call(

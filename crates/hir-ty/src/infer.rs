@@ -8595,7 +8595,14 @@ impl<'db> InferenceContext<'db> {
                 name,
                 self.compat_mode,
             ) {
-                if self.body_env.is_empty() || self.body_env.intersects(availability) {
+                let effective_env = if !self.body_env.is_empty() {
+                    self.body_env
+                } else if !self.possible_env.is_empty() {
+                    self.possible_env
+                } else {
+                    self.possible_server_true | self.possible_server_false
+                };
+                if effective_env.is_empty() || effective_env.intersects(availability) {
                     self.check_member_env(
                         expr_id,
                         name,
@@ -9462,14 +9469,19 @@ impl<'db> InferenceContext<'db> {
                 let return_ty = if through_self {
                     self.infer_self_common_module_call(&module, &method_name, args, callee)
                 } else {
-                    let suppress_unresolved = !static_receiver
-                        && (self.receiver_may_hold_open_result(base_id)
-                            || (!self.checked_receivers.contains_key(&base_id)
-                                && (self.method_resolves_on_alternate_assignment(
-                                    base_id,
-                                    receiver_ty,
-                                    &method_name,
-                                ) || self.branch_guard_rules_out_every_reaching_def(base_id))));
+                    if !static_receiver
+                        && !self.checked_receivers.contains_key(&base_id)
+                        && (self.method_resolves_on_alternate_assignment(
+                            base_id,
+                            receiver_ty,
+                            &method_name,
+                        ) || self.branch_guard_rules_out_every_reaching_def(base_id))
+                    {
+                        self.expr_types.insert(callee, self.db.unknown());
+                        return self.db.unknown();
+                    }
+                    let suppress_unresolved =
+                        !static_receiver && self.receiver_may_hold_open_result(base_id);
                     self.infer_qualified_call(
                         &module,
                         &method_name,
