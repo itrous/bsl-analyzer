@@ -110,7 +110,7 @@ impl MetadataReferenceKind {
     ];
 
     pub fn from_plural(s: &str) -> Option<Self> {
-        let lower = s.to_lowercase().replace('ё', "е");
+        let lower = stdx::case::fold_lower_per_char(s).replace('ё', "е");
         match lower.as_str() {
             "роли" | "roles" => Some(Self::Role),
             "подпискинасобытия" | "eventsubscriptions" => {
@@ -237,6 +237,81 @@ impl MetadataKind {
             Self::AccountingRegisterRef => Some(MdoType::AccountingRegister),
             Self::CalculationRegisterRef => Some(MdoType::CalculationRegister),
             _ => None,
+        }
+    }
+
+    pub fn object_mdo_type(self) -> Option<MdoType> {
+        match self {
+            Self::CatalogObject => Some(MdoType::Catalog),
+            Self::DocumentObject => Some(MdoType::Document),
+            Self::TaskObject => Some(MdoType::Task),
+            Self::BusinessProcessObject => Some(MdoType::BusinessProcess),
+            Self::DataProcessorObject => Some(MdoType::DataProcessor),
+            Self::ReportObject => Some(MdoType::Report),
+            Self::ExternalDataProcessorObject => Some(MdoType::ExternalDataProcessor),
+            Self::ExternalReportObject => Some(MdoType::ExternalReport),
+            Self::ExchangePlanObject => Some(MdoType::ExchangePlan),
+            Self::ChartOfAccountsObject => Some(MdoType::ChartOfAccounts),
+            Self::ChartOfCharacteristicTypesObject => Some(MdoType::ChartOfCharacteristicTypes),
+            Self::ChartOfCalculationTypesObject => Some(MdoType::ChartOfCalculationTypes),
+            _ => None,
+        }
+    }
+
+    /// Owning metadata family for any `MetadataKind` (refs, objects, register record
+    /// sets/records/managers, constants, queues, and child tabular-section/register parts).
+    pub fn owner_mdo_type(self) -> MdoType {
+        if let Some(mdo) = self.ref_mdo_type().or_else(|| self.object_mdo_type()) {
+            return mdo;
+        }
+        match self {
+            Self::InformationRegisterRecordManager
+            | Self::InformationRegisterRecordSet
+            | Self::InformationRegisterRecord => MdoType::InformationRegister,
+            Self::AccumulationRegisterRecordSet | Self::AccumulationRegisterRecord => {
+                MdoType::AccumulationRegister
+            }
+            Self::AccountingRegisterRecordSet | Self::AccountingRegisterRecord => {
+                MdoType::AccountingRegister
+            }
+            Self::CalculationRegisterRecordSet | Self::CalculationRegisterRecord => {
+                MdoType::CalculationRegister
+            }
+            Self::ConstantValueManager => MdoType::Constant,
+            Self::QueueMessage => MdoType::Queue,
+            Self::TabularSection { parent }
+            | Self::TabularSectionRow { parent }
+            | Self::RegisterDimension { parent }
+            | Self::RegisterResource { parent }
+            | Self::RegisterAttribute { parent }
+            | Self::RegisterFilter { parent } => parent,
+            Self::CatalogRef
+            | Self::CatalogObject
+            | Self::DocumentRef
+            | Self::DocumentObject
+            | Self::EnumRef
+            | Self::TaskRef
+            | Self::TaskObject
+            | Self::BusinessProcessRef
+            | Self::BusinessProcessObject
+            | Self::DataProcessorObject
+            | Self::ReportObject
+            | Self::ExternalDataProcessorObject
+            | Self::ExternalReportObject
+            | Self::ExchangePlanRef
+            | Self::ExchangePlanObject
+            | Self::ChartOfAccountsRef
+            | Self::ChartOfAccountsObject
+            | Self::ChartOfCharacteristicTypesRef
+            | Self::ChartOfCharacteristicTypesObject
+            | Self::ChartOfCalculationTypesRef
+            | Self::ChartOfCalculationTypesObject
+            | Self::InformationRegisterRef
+            | Self::AccumulationRegisterRef
+            | Self::AccountingRegisterRef
+            | Self::CalculationRegisterRef => {
+                unreachable!("handled by ref_mdo_type / object_mdo_type")
+            }
         }
     }
 

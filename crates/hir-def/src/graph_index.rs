@@ -2304,8 +2304,7 @@ fn strip_root<'a>(abs: &'a str, root: &str) -> Option<&'a str> {
     let (abs, root) = (without_windows_prefix(abs), without_windows_prefix(root));
     let mut rest = abs.chars();
     for expected in root.chars() {
-        let found = rest.next()?;
-        if !found.to_lowercase().eq(expected.to_lowercase()) {
+        if stdx::case::fold_case(rest.next()?) != stdx::case::fold_case(expected) {
             return None;
         }
     }

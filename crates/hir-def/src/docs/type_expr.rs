@@ -622,8 +622,8 @@ pub(super) fn see_reference_ranges(
     let mut i = 0;
     while i < chars.len() {
         let is_marker = i + 2 < chars.len()
-            && chars[i].to_lowercase().eq(['с'])
-            && chars[i + 1].to_lowercase().eq(['м'])
+            && matches!(chars[i], 'с' | 'С')
+            && matches!(chars[i + 1], 'м' | 'М')
             && chars[i + 2] == '.';
         if !is_marker {
             i += 1;
