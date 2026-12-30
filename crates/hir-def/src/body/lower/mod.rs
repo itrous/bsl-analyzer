@@ -286,22 +286,30 @@ fn collect_child_exprs(expr: &Expr) -> Vec<ExprIdx> {
     }
 }
 
+/// Аннотация расширения (`&После("…")`, `&Вместо("…")`) место выполнения не
+/// меняет: его задаёт директива, поэтому считается только она.
 fn is_client_only_method(method_node: &SyntaxNode) -> bool {
-    let annotations: Vec<_> = method_node
+    let is_directive = |kind: SyntaxKind| {
+        matches!(
+            kind,
+            SyntaxKind::ANN_AT_CLIENT
+                | SyntaxKind::ANN_AT_SERVER
+                | SyntaxKind::ANN_AT_SERVER_NO_CONTEXT
+                | SyntaxKind::ANN_AT_CLIENT_AT_SERVER
+                | SyntaxKind::ANN_AT_CLIENT_AT_SERVER_NO_CONTEXT
+        )
+    };
+    let mut directives = method_node
         .children()
         .filter(|child| {
             matches!(child.kind(), SyntaxKind::ANNOTATION | SyntaxKind::COMPILER_DIRECTIVE)
         })
-        .collect();
-
-    if annotations.len() != 1 {
-        return false;
-    }
-
-    annotations[0]
-        .descendants_with_tokens()
+        .flat_map(|annotation| annotation.descendants_with_tokens())
         .filter_map(|el| el.into_token())
-        .any(|token| token.kind() == SyntaxKind::ANN_AT_CLIENT)
+        .map(|token| token.kind())
+        .filter(|kind| is_directive(*kind));
+
+    directives.next() == Some(SyntaxKind::ANN_AT_CLIENT) && directives.next().is_none()
 }
 
 fn is_global_context_collision_8312(name: &str) -> bool {
