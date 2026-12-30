@@ -12,6 +12,33 @@ use hir_def::{ExprId, Name};
 use stdx::case::CaseExt;
 
 impl InferenceContext<'_> {
+    pub(super) fn weaving_keeps_body_env(
+        db: &dyn crate::db::HirDatabase,
+        ext_file_id: vfs::FileId,
+        owner: hir_def::DefWithBodyId,
+    ) -> bool {
+        let ext_module = hir_def::ModuleId::new(ext_file_id);
+        if db.module_metadata(ext_module).module_type != bsl_metadata::ModuleType::CommonModule {
+            return false;
+        }
+        !matches!(
+            owner,
+            hir_def::DefWithBodyId::Method(local_id)
+                if db
+                    .interface_method(hir_def::MethodId { module: ext_module, local_id })
+                    .is_some_and(|d| {
+                        d.directives.iter().any(|k| {
+                            matches!(
+                                k,
+                                hir_def::item_tree::AnnotationKind::Before
+                                    | hir_def::item_tree::AnnotationKind::After
+                                    | hir_def::item_tree::AnnotationKind::Instead
+                            )
+                        })
+                    })
+        )
+    }
+
     /// The receiver is the form module's own self reference, written literally.
     ///
     /// The test is on the spelling, not on the inferred type: a parameter or

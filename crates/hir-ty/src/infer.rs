@@ -3295,11 +3295,10 @@ impl<'db> InferenceContext<'db> {
         owner: DefWithBodyId,
         body: &Arc<Body>,
     ) -> Self {
-        // A form/object weaving interceptor's effective directive comes from the base
-        // method it intercepts, unknown at this layer; a common module's compilation
-        // environment comes from its own flags and `#Если` regions and stays known.
-        let with_body_env = db.module_metadata(hir_def::ModuleId::new(ext_file_id)).module_type
-            == bsl_metadata::ModuleType::CommonModule;
+        // Form/object weaving and common-module interceptors (`&Перед`/`&После`/`&Вместо`)
+        // inherit their effective environment from the intercepted base method; non-interceptor
+        // procedures in an adopted common module keep the module's own flags and `#Если` regions.
+        let with_body_env = Self::weaving_keeps_body_env(db, ext_file_id, owner);
         let mut ctx =
             Self::new_impl(db, ext_file_id, owner, Self::own_flow(owner, body), with_body_env);
         ctx.weaving_base = Some(base_module);
@@ -8599,7 +8598,14 @@ impl<'db> InferenceContext<'db> {
                 name,
                 self.compat_mode,
             ) {
-                if self.body_env.is_empty() || self.body_env.intersects(availability) {
+                let effective_env = if !self.body_env.is_empty() {
+                    self.body_env
+                } else if !self.possible_env.is_empty() {
+                    self.possible_env
+                } else {
+                    self.possible_server_true | self.possible_server_false
+                };
+                if effective_env.is_empty() || effective_env.intersects(availability) {
                     self.check_member_env(
                         expr_id,
                         name,

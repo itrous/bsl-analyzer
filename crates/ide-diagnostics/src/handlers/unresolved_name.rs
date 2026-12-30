@@ -2143,6 +2143,74 @@ mod tests {
             0,
             "adopted extension call under #Если ВебКлиент must bind to reachable base declaration: {d:?}"
         );
+
+        let splice_server_src = "&ИзменениеИКонтроль(\"База\")\nПроцедура Расш_База()\n#Вставка\n#Если Сервер И Не Клиент Тогда\n    Контекст = ЭтотОбъект;\n#КонецЕсли\n#КонецВставки\nКонецПроцедуры\n";
+        let mut splice_builder = test_fixture::CfeFixtureBuilder::new("");
+        splice_builder
+            .add_base_module("Caller", "Процедура База() Экспорт\nКонецПроцедуры\n")
+            .add_extension("Расш", "")
+            .add_extension_module("Расш", "Caller", splice_server_src);
+        let d = crate::test_utils::check_cfe_at_with_db(
+            "CommonModules/Caller/Ext/Module.bsl",
+            splice_server_src,
+            splice_builder.build(),
+            &[],
+            crate::DiagnosticsConfig::all_enabled(),
+            |fixture| {
+                for (_, root) in fixture.config_paths() {
+                    let path = root.join("CommonModules/Caller.xml");
+                    let xml = std::fs::read_to_string(&path).unwrap().replace(
+                        "<ClientManagedApplication>false</ClientManagedApplication>",
+                        "<ClientManagedApplication>true</ClientManagedApplication>",
+                    );
+                    std::fs::write(path, xml).unwrap();
+                }
+            },
+            |db, ctx| crate::file_diagnostics(db, ctx.file_id, ctx.config),
+        );
+        assert_eq!(
+            d.iter().filter(|x| x.code == DiagnosticCode::UnresolvedName).count(),
+            1,
+            "server-only #Вставка in &ИзменениеИКонтроль must keep UnresolvedName on ЭтотОбъект: {d:?}"
+        );
+
+        let interceptor_src = "&Перед(\"База\")\nПроцедура Расш_База()\n    Р = XMLСтрока('20260102');\nКонецПроцедуры\n";
+        let mut interceptor_builder = test_fixture::CfeFixtureBuilder::new("");
+        interceptor_builder
+            .add_base_module(
+                "Caller",
+                "#Если Сервер И Не Клиент Тогда\nПроцедура База() Экспорт\nКонецПроцедуры\n#КонецЕсли\n",
+            )
+            .add_extension("Расш", "")
+            .add_extension_module("Расш", "Caller", interceptor_src);
+        let d = crate::test_utils::check_cfe_at_with_db(
+            "CommonModules/Caller/Ext/Module.bsl",
+            interceptor_src,
+            interceptor_builder.build(),
+            &[],
+            crate::DiagnosticsConfig::all_enabled(),
+            |fixture| {
+                for (_, root) in fixture.config_paths() {
+                    let path = root.join("CommonModules/Caller.xml");
+                    let xml = std::fs::read_to_string(&path).unwrap().replace(
+                        "<ClientManagedApplication>false</ClientManagedApplication>",
+                        "<ClientManagedApplication>true</ClientManagedApplication>",
+                    );
+                    std::fs::write(path, xml).unwrap();
+                }
+            },
+            |db, ctx| crate::file_diagnostics(db, ctx.file_id, ctx.config),
+        );
+        assert_eq!(
+            d.iter()
+                .filter(|x| {
+                    x.code == DiagnosticCode::UnavailableInEnvironment
+                        && x.message.contains("XMLСтрока")
+                })
+                .count(),
+            0,
+            "&Перед interceptor in hybrid common module must not get false UnavailableInEnvironment: {d:?}"
+        );
     }
 
     #[test]
