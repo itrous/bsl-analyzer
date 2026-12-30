@@ -22,6 +22,25 @@ pub trait ConfigCtx {
     }
 }
 
+/// Production [`ConfigCtx`] that resolves every metadata reference and manager
+/// to a fixed [`ConfigId`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FixedConfigCtx(pub ConfigId);
+
+impl FixedConfigCtx {
+    pub const ROOT: Self = Self(ConfigId::Root);
+}
+
+impl ConfigCtx for FixedConfigCtx {
+    fn resolve_config_id(&self, _kind: MetadataKind, _name: &Name) -> ConfigId {
+        self.0.clone()
+    }
+
+    fn resolve_manager_config_id(&self, _mdo: bsl_metadata::MdoType, _name: &Name) -> ConfigId {
+        self.0.clone()
+    }
+}
+
 impl ConfigCtx for crate::testing::RootConfigCtx {
     fn resolve_config_id(&self, _kind: MetadataKind, _name: &Name) -> ConfigId {
         ConfigId::Root
@@ -588,6 +607,22 @@ mod tests {
         let resolved = db.mk_this_object(ConfigId::Resolved(1), owner);
 
         assert_ne!(root, resolved);
+    }
+
+    #[test]
+    fn fixed_config_ctx_preserves_config_id_for_refs_and_managers() {
+        let name = "Товары".to_string();
+        assert_eq!(
+            FixedConfigCtx::ROOT.resolve_config_id(MetadataKind::CatalogRef, &name),
+            ConfigId::Root
+        );
+        assert_eq!(
+            FixedConfigCtx::ROOT.resolve_manager_config_id(MdoType::Catalog, &name),
+            ConfigId::Root
+        );
+        let ext = FixedConfigCtx(ConfigId::Resolved(7));
+        assert_eq!(ext.resolve_config_id(MetadataKind::CatalogRef, &name), ConfigId::Resolved(7));
+        assert_eq!(ext.resolve_manager_config_id(MdoType::Catalog, &name), ConfigId::Resolved(7));
     }
 
     #[test]

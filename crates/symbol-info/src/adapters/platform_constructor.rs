@@ -1,12 +1,11 @@
-use bsl_platform::PlatformDataInner;
 use ide_db::RootDatabase;
 use smol_str::SmolStr;
 
 use crate::adapters::params::build_constructor_params;
 use crate::domain::{MethodKind, SignatureSource, SymbolSignature, TypeRef};
 
-pub(super) fn build(_db: &dyn RootDatabase, type_name: &str) -> Option<Vec<SymbolSignature>> {
-    let platform = PlatformDataInner::instance();
+pub(super) fn build(db: &dyn RootDatabase, type_name: &str) -> Option<Vec<SymbolSignature>> {
+    let platform = db.platform_data();
     let ctors = platform.get_constructors(type_name);
     if ctors.is_empty() {
         return None;

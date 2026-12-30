@@ -615,6 +615,7 @@ mod tests {
                 name: "Контрагенты".to_string(),
             },
             is_main: true,
+            is_object: true,
             columns: vec![],
             additional_columns: vec![],
         });
@@ -659,6 +660,7 @@ mod tests {
                 mdo_type: MdoType::Document, name: "ПКО".to_string()
             },
             is_main: true,
+            is_object: true,
             columns: vec![],
             additional_columns: vec![],
         });
@@ -928,6 +930,7 @@ mod tests {
                 mdo_type: MdoType::Document, name: "ПКО".to_string()
             },
             is_main: true,
+            is_object: true,
             columns: vec![],
             additional_columns: vec![],
         });

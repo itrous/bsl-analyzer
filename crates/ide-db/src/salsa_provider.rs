@@ -317,9 +317,6 @@ impl AnalysisProvider for SalsaProvider<'_> {
     fn kernel_type_is_fixed_structure(&self, id: bsl_types::kind::TypeId) -> bool {
         hir::kernel_type_is_fixed_structure(self.db, id)
     }
-    fn kernel_type_is_form_data_structure(&self, id: bsl_types::kind::TypeId) -> bool {
-        hir::kernel_type_is_form_data_structure(self.db, id)
-    }
     fn kernel_type_is_boolean(&self, id: bsl_types::kind::TypeId) -> bool {
         hir::kernel_type_is_boolean(self.db, id)
     }

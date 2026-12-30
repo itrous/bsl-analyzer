@@ -757,7 +757,7 @@ fn edt_external_data_processor_resolves_object_module_and_form_context() {
 </form:Form>"#,
     )
     .unwrap();
-    let form_code = "&НаСервере\nПроцедура Тест()\n\tТ = Объект.Товар;\n\tР = Объект.ПолучитьТовар();\n\tСообщить(Т);\n\tСообщить(Р);\nКонецПроцедуры\n";
+    let form_code = "&НаСервере\nПроцедура Тест()\n\tТ = Объект.Товар;\n\tР = РеквизитФормыВЗначение(\"Объект\").ПолучитьТовар();\n\tСообщить(Т);\n\tСообщить(Р);\nКонецПроцедуры\n";
     let form_bsl = form_dir.join("Module.bsl");
     std::fs::write(&form_bsl, form_code).unwrap();
 

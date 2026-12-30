@@ -27,7 +27,9 @@ pub fn lower_form_attribute_to_typeid(
         );
     }
 
-    if attr.is_main {
+    // The main attribute or any other one of an object type: the form holds the object's
+    // data, never the object, and a reference stays a reference.
+    if attr.is_main || attr.is_object {
         let kind = if has_columns {
             FormDataFacet::StructureWithCollection
         } else {
@@ -72,11 +74,10 @@ pub fn lower_form_attribute_to_typeid(
 /// The application value `РеквизитФормыВЗначение` turns a form attribute into, where
 /// the attribute's declared type names it unambiguously.
 ///
-/// The parser keeps one `Ref` shape for both `cfg:CatalogObject.X` and
-/// `cfg:CatalogRef.X`, so a plain attribute of a kind that has references is not
-/// trusted: a reference converts to itself, an object to an object, and the two
-/// spellings are indistinguishable here. The main attribute is always the object,
-/// and a data processor or report has no reference to be confused with.
+/// A plain attribute spells `cfg:CatalogObject.X` and `cfg:CatalogRef.X` as one `Ref`,
+/// so a kind that has references is trusted only where [`FormAttribute::is_object`] says
+/// it is the object. The main attribute always is, and a data processor or report has no
+/// reference to be confused with.
 pub(crate) fn form_attribute_value_typeid(
     db: &dyn TypeKernelDb,
     attr: &FormAttribute,
@@ -85,7 +86,7 @@ pub(crate) fn form_attribute_value_typeid(
     match &attr.attr_type {
         attr_type
             if attr_type.as_reference_target().is_some_and(|(mdo_type, _)| {
-                attr.is_main || MetadataKind::ref_kind_for(mdo_type).is_none()
+                attr.is_main || attr.is_object || MetadataKind::ref_kind_for(mdo_type).is_none()
             }) =>
         {
             let (mdo_type, name) = attr_type.as_reference_target()?;
@@ -225,6 +226,7 @@ mod tests {
             name: name.to_string(),
             attr_type,
             is_main: true,
+            is_object: false,
             columns: vec![],
             additional_columns: vec![],
         }
@@ -411,6 +413,28 @@ mod tests {
     }
 
     #[test]
+    fn an_object_attribute_projects_like_the_main_one_and_converts_back_to_the_object() {
+        let db = InMemoryDb::new();
+        for (mdo_type, reference, object) in [
+            (MdoType::Catalog, MetadataKind::CatalogRef, MetadataKind::CatalogObject),
+            (MdoType::Document, MetadataKind::DocumentRef, MetadataKind::DocumentObject),
+            (MdoType::Task, MetadataKind::TaskRef, MetadataKind::TaskObject),
+        ] {
+            let attr_type = AttributeType::Ref { mdo_type, name: "Задание".to_string() };
+            let mut attr = plain("Задание", attr_type);
+            let id = lower_form_attribute_to_typeid(&db, &attr, &ConfigsObjectResolver(&[]));
+            assert_metadata_ref(&db, id, reference, "Задание");
+            assert_eq!(value_of(&db, &attr), None);
+
+            attr.is_object = true;
+            let id = lower_form_attribute_to_typeid(&db, &attr, &ConfigsObjectResolver(&[]));
+            assert_form_data(&db, id, FormDataFacet::Structure, Some((mdo_type, "Задание")));
+            let value = value_of(&db, &attr).expect("an object attribute converts");
+            assert_metadata_ref(&db, value, object, "Задание");
+        }
+    }
+
+    #[test]
     fn main_attribute_data_processor_projects_to_form_data_structure() {
         let attr = main_attr(
             "Объект",
@@ -502,6 +526,7 @@ mod tests {
             name: "Таблица".to_string(),
             attr_type: AttributeType::Unknown,
             is_main: false,
+            is_object: false,
             columns: vec![FormAttributeColumn {
                 name: "Колонка1".to_string(),
                 attr_type: AttributeType::Boolean,
@@ -519,6 +544,7 @@ mod tests {
             name: "Главная".to_string(),
             attr_type: AttributeType::Unknown,
             is_main: true,
+            is_object: false,
             columns: vec![FormAttributeColumn {
                 name: "К".to_string(),
                 attr_type: AttributeType::Boolean,
@@ -549,6 +575,7 @@ mod tests {
                 name: "Заказ".to_string(),
             },
             is_main: true,
+            is_object: false,
             columns: vec![FormAttributeColumn {
                 name: "Товары".to_string(),
                 attr_type: AttributeType::Unknown,
