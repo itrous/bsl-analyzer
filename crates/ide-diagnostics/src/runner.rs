@@ -9,7 +9,6 @@ pub(crate) const SINGLE_PASS_DIAGNOSTICS: &[DiagnosticCode] = &[
     DiagnosticCode::UselessTernaryOperator,
     DiagnosticCode::DoubleNegatives,
     DiagnosticCode::UnknownPreprocessorSymbol,
-    DiagnosticCode::BadWords,
     DiagnosticCode::Typo,
     DiagnosticCode::NestedTernaryOperator,
     DiagnosticCode::PostfixAccessOnExpression,
@@ -19,6 +18,7 @@ pub(crate) const SINGLE_PASS_DIAGNOSTICS: &[DiagnosticCode] = &[
 ];
 
 const SYNTAX_DIAGNOSTICS: &[DiagnosticCode] = &[
+    DiagnosticCode::BadWords,
     DiagnosticCode::CodeBlockBeforeSub,
     DiagnosticCode::CodeOutOfRegion,
     DiagnosticCode::DuplicateRegion,
@@ -42,8 +42,6 @@ const ITEM_TREE_DIAGNOSTICS: &[DiagnosticCode] = &[
     DiagnosticCode::CommandModuleExportMethods,
     DiagnosticCode::ServerSideExportFormMethod,
     DiagnosticCode::OrdinaryAppSupport,
-    DiagnosticCode::MissingReturnedValueDescription,
-    DiagnosticCode::MissingParameterDescription,
     DiagnosticCode::DocCommentCollectionItemType,
     DiagnosticCode::DocCommentComplexTypeWithLink,
     DiagnosticCode::DocCommentDescriptionEndsOnDot,
@@ -59,7 +57,6 @@ const ITEM_TREE_DIAGNOSTICS: &[DiagnosticCode] = &[
     DiagnosticCode::MissingVariablesDescription,
     DiagnosticCode::ExecuteExternalCodeInCommonModule,
     DiagnosticCode::CommonModuleMissingAPI,
-    DiagnosticCode::PrivilegedModuleMethodCall,
     DiagnosticCode::SetPermissionsForNewObjects,
 ];
 
@@ -70,6 +67,7 @@ const MODULE_BODIES_DIAGNOSTICS: &[DiagnosticCode] = &[
     DiagnosticCode::UnusedLocalMethod,
     DiagnosticCode::UnboundFormEventHandler,
     DiagnosticCode::MissingNotifyHandler,
+    DiagnosticCode::PrivilegedModuleMethodCall,
 ];
 
 const CONFIGURATION_DIAGNOSTICS: &[DiagnosticCode] = &[
@@ -185,6 +183,7 @@ pub fn collect_syntax_diagnostics(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
 
     let mut diagnostics = Vec::new();
 
+    diagnostics.extend(run_diagnostic("BadWords", ctx, handlers::bad_words::check));
     diagnostics.extend(run_diagnostic(
         "CodeBlockBeforeSub",
         ctx,
@@ -284,16 +283,6 @@ pub fn collect_item_tree_diagnostics(ctx: &DiagnosticsContext) -> Vec<Diagnostic
     ));
 
     diagnostics.extend(run_diagnostic(
-        "MissingReturnedValueDescription",
-        ctx,
-        handlers::missing_returned_value_description::check,
-    ));
-    diagnostics.extend(run_diagnostic(
-        "MissingParameterDescription",
-        ctx,
-        handlers::missing_parameter_description::check,
-    ));
-    diagnostics.extend(run_diagnostic(
         "DocCommentCollectionItemType",
         ctx,
         handlers::doc_comment_collection_item_type::check,
@@ -366,11 +355,6 @@ pub fn collect_item_tree_diagnostics(ctx: &DiagnosticsContext) -> Vec<Diagnostic
         handlers::common_module_missing_api::check,
     ));
     diagnostics.extend(run_diagnostic(
-        "PrivilegedModuleMethodCall",
-        ctx,
-        handlers::privileged_module_method_call::check,
-    ));
-    diagnostics.extend(run_diagnostic(
         "SetPermissionsForNewObjects",
         ctx,
         handlers::set_permissions_for_new_objects::check,
@@ -415,6 +399,11 @@ pub fn collect_module_bodies_diagnostics(ctx: &DiagnosticsContext) -> Vec<Diagno
         "ServerCallsInFormEvents",
         ctx,
         handlers::server_calls_in_form_events::check,
+    ));
+    diagnostics.extend(run_diagnostic(
+        "PrivilegedModuleMethodCall",
+        ctx,
+        handlers::privileged_module_method_call::check,
     ));
 
     diagnostics
