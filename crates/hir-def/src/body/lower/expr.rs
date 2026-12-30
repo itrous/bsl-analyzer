@@ -15,7 +15,8 @@ use crate::Name;
 use super::diagnostics::{is_deprecated_method, is_followed_by_loop_exit};
 use super::query_fragment::{self, ConcatRole};
 use super::utils::{
-    canonical_exact_decimal, date_literals_equal, extract_string_content, looks_like_sdbl,
+    canonical_exact_decimal, exprs_are_equal, extract_string_content, is_adjacent_string_literal,
+    looks_like_sdbl,
 };
 use super::LoweringCtx;
 
@@ -29,8 +30,13 @@ pub(crate) fn lower_expr_node(ctx: &mut LoweringCtx, node: &SyntaxNode) -> ExprI
     }
     let Some(actual_node) = active_children(node).next() else { return ctx.missing_expr() };
     let mut expr = lower_expr(ctx, &actual_node);
+    let has_torn = ctx.has_torn_conditionals
+        && node.descendants().any(|n| n.kind() == SyntaxKind::PRE_TORN_IF_PART);
     // Numeric literals already fold the signs of their enclosing wrappers.
     if matches!(ctx.body.expr_idx(expr), Expr::Literal(Literal::Number(_))) {
+        if has_torn {
+            ctx.torn_exprs.insert(expr);
+        }
         return expr;
     }
     let signs: Vec<_> = node
@@ -42,6 +48,10 @@ pub(crate) fn lower_expr_node(ctx: &mut LoweringCtx, node: &SyntaxNode) -> ExprI
         let op = if sign.kind() == SyntaxKind::MINUS { UnaryOp::Neg } else { UnaryOp::Plus };
         let range = TextRange::new(sign.text_range().start(), node.text_range().end());
         expr = ctx.alloc_expr(Expr::UnaryOp { expr, op }, range);
+    }
+
+    if has_torn {
+        ctx.torn_exprs.insert(expr);
     }
 
     expr
@@ -109,6 +119,11 @@ fn lower_expr(ctx: &mut LoweringCtx, node: &SyntaxNode) -> ExprIdx {
 
     if let Some(exact) = ctx.pending_exact_number.take() {
         ctx.exact_number_literals.insert(expr_id, exact);
+    }
+    if ctx.has_torn_conditionals
+        && node.descendants().any(|n| n.kind() == SyntaxKind::PRE_TORN_IF_PART)
+    {
+        ctx.torn_exprs.insert(expr_id);
     }
 
     if let Some(idx) =
@@ -205,6 +220,14 @@ fn lower_literal(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
                     let dynamic = matches!(role, ConcatRole::Dynamic);
                     match torn {
                         Some((text, map)) => (text, Vec::new(), Some(map), dynamic),
+                        None if is_adjacent_string_literal(node) => {
+                            match syntax::sdbl_query::extract_concatenated_text(&[
+                                syntax::sdbl_query::ConcatPiece::Literal(node.clone()),
+                            ]) {
+                                Some((text, map)) => (text, Vec::new(), Some(map), dynamic),
+                                None => (value.clone(), vec![], None, dynamic),
+                            }
+                        }
                         None => {
                             let (text, corrections) = syntax::extract_sdbl_with_corrections(node)
                                 .unwrap_or_else(|| (value.clone(), vec![]));
@@ -1199,61 +1222,6 @@ fn lower_new_expr(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
         .unwrap_or_default();
 
     Expr::New { type_name, args: args.into_boxed_slice() }
-}
-
-/// Одно ли и то же место или значение записано двумя выражениями. Вызовы с
-/// разными аргументами возвращают разное: `Элементы.Найти("А")` — не
-/// `Элементы.Найти("Б")`.
-pub(crate) fn exprs_are_equal(ctx: &LoweringCtx, lhs: ExprIdx, rhs: ExprIdx) -> bool {
-    let args_are_equal = |lhs: &[ExprIdx], rhs: &[ExprIdx]| {
-        lhs.len() == rhs.len() && lhs.iter().zip(rhs).all(|(l, r)| exprs_are_equal(ctx, *l, *r))
-    };
-
-    match (ctx.body.expr_idx(lhs), ctx.body.expr_idx(rhs)) {
-        (Expr::Missing, Expr::Missing) => true,
-        (Expr::Path(name1), Expr::Path(name2)) => name1.eq_ignore_case(name2),
-        (Expr::Field { base: b1, field: f1 }, Expr::Field { base: b2, field: f2 }) => {
-            f1.eq_ignore_case(f2) && exprs_are_equal(ctx, *b1, *b2)
-        }
-        (Expr::Index { base: b1, index: i1 }, Expr::Index { base: b2, index: i2 }) => {
-            exprs_are_equal(ctx, *b1, *b2) && exprs_are_equal(ctx, *i1, *i2)
-        }
-        (
-            Expr::MethodCall { receiver: r1, method: m1, args: a1 },
-            Expr::MethodCall { receiver: r2, method: m2, args: a2 },
-        ) => m1.eq_ignore_case(m2) && exprs_are_equal(ctx, *r1, *r2) && args_are_equal(a1, a2),
-        (Expr::Call { callee: c1, args: a1 }, Expr::Call { callee: c2, args: a2 }) => {
-            exprs_are_equal(ctx, *c1, *c2) && args_are_equal(a1, a2)
-        }
-        (Expr::Literal(Literal::Number(n1)), Expr::Literal(Literal::Number(n2))) => {
-            match (ctx.exact_number_literals.get(&lhs), ctx.exact_number_literals.get(&rhs)) {
-                (Some(s1), Some(s2)) => s1 == s2,
-                (None, None) => n1 == n2,
-                _ => false,
-            }
-        }
-        (Expr::Literal(Literal::Date(d1)), Expr::Literal(Literal::Date(d2))) => {
-            date_literals_equal(d1, d2)
-        }
-        // Строки сравниваются как записаны: ключ `"а"` и ключ `"А"` — разные.
-        (Expr::Literal(l1), Expr::Literal(l2)) => l1 == l2,
-        (
-            Expr::BinaryOp { lhs: l1, rhs: r1, op: op1 },
-            Expr::BinaryOp { lhs: l2, rhs: r2, op: op2 },
-        ) => op1 == op2 && exprs_are_equal(ctx, *l1, *l2) && exprs_are_equal(ctx, *r1, *r2),
-        (Expr::UnaryOp { expr: e1, op: op1 }, Expr::UnaryOp { expr: e2, op: op2 }) => {
-            op1 == op2 && exprs_are_equal(ctx, *e1, *e2)
-        }
-        (
-            Expr::Ternary { condition: c1, then_expr: t1, else_expr: e1 },
-            Expr::Ternary { condition: c2, then_expr: t2, else_expr: e2 },
-        ) => {
-            exprs_are_equal(ctx, *c1, *c2)
-                && exprs_are_equal(ctx, *t1, *t2)
-                && exprs_are_equal(ctx, *e1, *e2)
-        }
-        _ => false,
-    }
 }
 
 fn is_os_users_method(name: &str) -> bool {

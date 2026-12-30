@@ -617,4 +617,14 @@ mod tests {
                   severity: Warning"#]],
         );
     }
+
+    #[test]
+    fn adjacent_string_segments_form_one_query_literal() {
+        let code = r#"
+Процедура Тест()
+    Текст = "ВЫБРАТЬ 1 +" " 2 КАК Итог";
+КонецПроцедуры
+"#;
+        check_diagnostics_snapshot_for(code, DiagnosticCode::QueryParseError, expect![[r#""#]]);
+    }
 }

@@ -86,6 +86,10 @@ pub(crate) struct LoweringCtx {
     /// Canonical decimal text for numeric literals that `f64` may round or overflow.
     pub(crate) exact_number_literals: FxHashMap<ExprIdx, String>,
     pub(crate) pending_exact_number: Option<String>,
+
+    /// Expressions containing a torn `#Если` (`PRE_TORN_IF_PART`), where only one
+    /// preprocessor branch is lowered into `body`.
+    pub(crate) torn_exprs: FxHashSet<ExprIdx>,
 }
 
 impl LoweringCtx {
@@ -121,6 +125,7 @@ impl LoweringCtx {
             labels: Vec::new(),
             exact_number_literals: FxHashMap::default(),
             pending_exact_number: None,
+            torn_exprs: FxHashSet::default(),
         }
     }
 
@@ -246,7 +251,7 @@ impl LoweringCtx {
     }
 
     pub(crate) fn matches_foreach_collection(&self, expr: ExprIdx) -> Option<&str> {
-        use crate::body::lower::expr::exprs_are_equal;
+        use crate::body::lower::utils::exprs_are_equal;
 
         for (collection_expr, collection_text) in self.foreach_collections.iter().rev() {
             if exprs_are_equal(self, *collection_expr, expr) {
