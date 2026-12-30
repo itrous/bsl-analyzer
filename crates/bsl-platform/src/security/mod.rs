@@ -31,7 +31,17 @@ impl SecurityRegistry {
             let map = match entry.kind {
                 EntryKind::GlobalMethod => &mut globals,
                 EntryKind::Constructor => &mut constructors,
-                EntryKind::ModuleMethod { .. } => &mut module_methods,
+                EntryKind::ModuleMethod { ru_owners, en_owners } => {
+                    debug_assert!(
+                        !ru_owners.is_empty(),
+                        "ModuleMethod entry without ru_owners: {entry:?}",
+                    );
+                    debug_assert!(
+                        entry.en.is_empty() == en_owners.is_empty(),
+                        "ModuleMethod entry en/en_owners mismatch: {entry:?}",
+                    );
+                    &mut module_methods
+                }
             };
             let ru_key = entry.ru.fold_lower();
             insert_key(map, ru_key.clone(), idx);
@@ -81,6 +91,10 @@ impl SecurityRegistry {
         self.lookup_module_method_lc(&receiver.fold_lower(), &name.fold_lower())
     }
 
+    pub fn has_module_method(&self, name: &str) -> bool {
+        !name.is_empty() && self.module_methods.contains_key(&name.fold_lower())
+    }
+
     pub fn lookup_module_method_lc(
         &self,
         lc_receiver: &str,
@@ -94,10 +108,14 @@ impl SecurityRegistry {
             return None;
         }
         let entry = self.module_methods.get(lc_name).map(|&idx| &self.entries[idx])?;
-        let EntryKind::ModuleMethod { owners } = entry.kind else {
+        let EntryKind::ModuleMethod { ru_owners, en_owners } = entry.kind else {
             return None;
         };
-        owners.iter().any(|owner| owner.fold_lower() == lc_receiver).then_some(entry)
+        let matches_owner = |owners: &[&str]| owners.iter().any(|o| o.fold_lower() == lc_receiver);
+        let ru_match = entry.ru.fold_lower() == lc_name && matches_owner(ru_owners);
+        let en_match =
+            !entry.en.is_empty() && entry.en.fold_lower() == lc_name && matches_owner(en_owners);
+        (ru_match || en_match).then_some(entry)
     }
 
     pub fn lookup_constructor(&self, type_name: &str) -> Option<&'static SecurityEntry> {

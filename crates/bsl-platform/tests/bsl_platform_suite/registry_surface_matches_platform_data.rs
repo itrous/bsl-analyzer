@@ -53,16 +53,6 @@ fn type_pair_agrees(ru: &str, en: &str) -> bool {
     }
 }
 
-/// Entries the platform data contradicts and that are knowingly left alone.
-/// Each costs a wrong attribution, so the list must not grow silently.
-///
-/// `СообщитьПользователю` is a BSP library method — the deprecation registry
-/// itself recommends it as `ОбщегоНазначения.СообщитьПользователю` — yet it is
-/// registered as a platform global. Narrowing it to its owners changes how
-/// `catch_class` classifies recovery in `Попытка`, which is a separate decision
-/// with its own measure.
-const KNOWN_DEVIATIONS: &[&str] = &["СообщитьПользователю"];
-
 /// Both spellings of an entry are callable, so both are checked apart. A pair
 /// where only one half exists is the drift this gate is for: an English synonym
 /// that no longer resolves silently drops every English call from the registry
@@ -79,9 +69,6 @@ fn security_entries_match_platform_surface() {
     let mut wrong = Vec::new();
 
     for entry in security::registry().entries() {
-        if KNOWN_DEVIATIONS.contains(&entry.ru) {
-            continue;
-        }
         match entry.kind {
             security::EntryKind::GlobalMethod => {
                 for name in spellings(entry.ru, entry.en) {
@@ -113,8 +100,8 @@ fn security_entries_match_platform_surface() {
             // platform does not. A method name colliding with a platform one is
             // expected and is the very reason this kind carries owners:
             // `ОткрытьФайл` is also spelled by nine serializers.
-            security::EntryKind::ModuleMethod { owners } => {
-                for owner in owners {
+            security::EntryKind::ModuleMethod { ru_owners, en_owners } => {
+                for owner in ru_owners.iter().chain(en_owners.iter()) {
                     if is_known_type(owner) {
                         wrong.push(format!(
                             "{}: owner {owner} is a platform type, not a library module",
@@ -131,21 +118,6 @@ fn security_entries_match_platform_surface() {
         "security registry disagrees with platform data:\n{}",
         wrong.join("\n")
     );
-}
-
-/// A deviation that stopped deviating is a stale excuse: it would hide the next
-/// drift of the same name.
-#[test]
-fn known_deviations_are_still_deviating() {
-    for name in KNOWN_DEVIATIONS {
-        let entry = security::registry()
-            .lookup_global(name)
-            .unwrap_or_else(|| panic!("{name}: no longer a registry global, drop the deviation"));
-        assert!(
-            spellings(entry.ru, entry.en).all(|spelling| !is_global_function(spelling)),
-            "{name}: platform data now has it, drop the deviation"
-        );
-    }
 }
 
 #[test]
