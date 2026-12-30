@@ -467,6 +467,7 @@ name = "bsl-debug"
 version = "0.4.11"
 dependencies = [
  "bsl-conventions",
+ "bsl-metadata",
  "dap",
  "quick-xml",
  "reqwest",
@@ -545,6 +546,7 @@ version = "0.4.11"
 dependencies = [
  "blake3",
  "bsl-conventions",
+ "bsl-metadata",
  "build-info",
  "code-chunk",
  "crossbeam-channel",

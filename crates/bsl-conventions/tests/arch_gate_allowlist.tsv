@@ -85,17 +85,6 @@ g5_per_method_query_in_file_check	crates/ide-diagnostics/src/handlers/public_met
 g5_per_method_query_in_file_check	crates/ide-diagnostics/src/handlers/query_parameter_source_without_into.rs	1
 g5_per_method_query_in_file_check	crates/ide-diagnostics/src/handlers/query_totals_in_value_table_into.rs	1
 g5_per_method_query_in_file_check	crates/ide-diagnostics/src/handlers/unused_local_variable.rs	2
-g6_duplicate_mdo_collection_table	crates/bsl-check-executor/src/native_check/source.rs	1
-g6_duplicate_mdo_collection_table	crates/bsl-debug/src/module_index.rs	1
-g6_duplicate_mdo_collection_table	crates/bsl-search/src/context.rs	1
-g6_duplicate_mdo_collection_table	crates/hir-def/src/body.rs	1
-g6_duplicate_mdo_collection_table	crates/hir-def/src/body/lower/diagnostics.rs	1
-g6_duplicate_mdo_collection_table	crates/ide-diagnostics/src/handlers/forbidden_metadata_name.rs	1
-g6_duplicate_mdo_collection_table	crates/ide-diagnostics/src/handlers/redundant_access_to_object.rs	1
-g6_duplicate_mdo_collection_table	crates/mcp-server/src/tools/metadata.rs	1
-g6_duplicate_mdo_collection_table	crates/mcp-server/src/tools/metadata/disk_probe.rs	1
-g6_duplicate_mdo_collection_table	crates/mcp-server/src/tools/metadata/tree.rs	2
-g6_duplicate_mdo_collection_table	crates/symbol-info/src/adapters/mdo_naming.rs	1
 g6_process_ref_comments	crates/lexer/src/sdbl/mod.rs	10
 g6_process_ref_comments	crates/parser/src/grammar/sdbl.rs	2
 g6_process_ref_comments	crates/parser/src/grammar/sdbl/expressions.rs	1
