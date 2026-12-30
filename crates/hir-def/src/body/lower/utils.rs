@@ -1,5 +1,3 @@
-use syntax::{SyntaxKind, SyntaxNode};
-
 use crate::hir::{Expr, ExprIdx, Literal};
 
 use super::LoweringCtx;
@@ -104,39 +102,6 @@ fn split_first_significant_word(s: &str) -> (&str, &str) {
         .unwrap_or(remaining.len());
 
     remaining.split_at(word_end)
-}
-
-/// Whether a non-torn string `LITERAL` needs `extract_concatenated_text` (and its
-/// `LiteralTextMap`) rather than the single-segment LF/CRLF `extract_sdbl_with_corrections`
-/// path: adjacent string segments, multiline recovery closing with `STRING`, or standalone CR.
-pub(crate) fn uses_concatenated_sdbl_map(node: &SyntaxNode) -> bool {
-    let mut string_tokens = 0usize;
-    let mut tokens = node.children_with_tokens().filter_map(|it| it.into_token()).peekable();
-    while let Some(tok) = tokens.next() {
-        match tok.kind() {
-            SyntaxKind::STRING | SyntaxKind::STRING_START => {
-                string_tokens += 1;
-                if string_tokens > 1 {
-                    return true;
-                }
-            }
-            SyntaxKind::WHITESPACE => {
-                let next_is_nl =
-                    tokens.peek().is_some_and(|next| next.kind() == SyntaxKind::NEWLINE);
-                let bytes = tok.text().as_bytes();
-                let limit = if next_is_nl && bytes.last() == Some(&b'\r') {
-                    bytes.len() - 1
-                } else {
-                    bytes.len()
-                };
-                if bytes[..limit].contains(&b'\r') {
-                    return true;
-                }
-            }
-            _ => {}
-        }
-    }
-    false
 }
 
 /// Canonical decimal string for numeric literals that `f64` may round or

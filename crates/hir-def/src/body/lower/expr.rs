@@ -14,9 +14,7 @@ use crate::Name;
 
 use super::diagnostics::{is_deprecated_method, is_followed_by_loop_exit};
 use super::query_fragment::{self, ConcatRole};
-use super::utils::{
-    canonical_exact_decimal, exprs_are_equal, looks_like_sdbl, uses_concatenated_sdbl_map,
-};
+use super::utils::{canonical_exact_decimal, exprs_are_equal, looks_like_sdbl};
 use super::LoweringCtx;
 
 fn field_name_token(node: &SyntaxNode) -> Option<SyntaxToken> {
@@ -206,19 +204,10 @@ fn lower_literal(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
                     let dynamic = matches!(role, ConcatRole::Dynamic);
                     match torn {
                         Some((text, map)) => (text, Vec::new(), Some(map), dynamic),
-                        None if uses_concatenated_sdbl_map(node) => {
-                            match syntax::sdbl_query::extract_concatenated_text(&[
-                                syntax::sdbl_query::ConcatPiece::Literal(node.clone()),
-                            ]) {
-                                Some((text, map)) => (text, Vec::new(), Some(map), dynamic),
-                                None => (value.clone(), vec![], None, dynamic),
-                            }
-                        }
-                        None => {
-                            let (text, corrections) = syntax::extract_sdbl_with_corrections(node)
-                                .unwrap_or_else(|| (value.clone(), vec![]));
-                            (text, corrections, None, dynamic)
-                        }
+                        None => match syntax::sdbl_query::extract_sdbl_literal(node) {
+                            Some((text, corrections, map)) => (text, corrections, map, dynamic),
+                            None => (value.clone(), vec![], None, dynamic),
+                        },
                     }
                 }),
             };
@@ -733,7 +722,7 @@ fn lower_call_expr(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
                 };
 
                 if let Some(receiver_id) = receiver {
-                    if !ctx.is_torn_range(node.text_range()) {
+                    if !ctx.is_torn_node(node) {
                         if let Some(collection_text) = ctx.matches_foreach_collection(receiver_id) {
                             if !is_followed_by_loop_exit(node) {
                                 ctx.emit(BodyDiagnostic::DeletingCollectionItem {
@@ -765,7 +754,7 @@ fn lower_call_expr(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
                 };
 
                 if let Some(receiver_id) = receiver {
-                    if !ctx.is_torn_range(node.text_range()) {
+                    if !ctx.is_torn_node(node) {
                         for &arg_id in args.iter() {
                             if exprs_are_equal(ctx, receiver_id, arg_id) {
                                 ctx.emit(BodyDiagnostic::SelfInsertion {

@@ -167,5 +167,20 @@ mod tests {
 КонецПроцедуры
 "#;
         check_diagnostics_snapshot_for(code, DiagnosticCode::SelfInsertion, expect![[r#""#]]);
+
+        let prefix_code = r#"&НаСервере
+Процедура Тест(Владелец, Списки)
+    Элемент =
+#Если Не Клиент Тогда
+        Владелец.
+#КонецЕсли
+        Списки[0].Добавить(Списки[0]);
+КонецПроцедуры
+"#;
+        check_diagnostics_snapshot_for(
+            prefix_code,
+            DiagnosticCode::SelfInsertion,
+            expect![[r#""#]],
+        );
     }
 }

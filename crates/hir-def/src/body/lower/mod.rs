@@ -252,8 +252,8 @@ impl LoweringCtx {
         self.foreach_collections.pop();
     }
 
-    pub(crate) fn is_torn_range(&self, range: TextRange) -> bool {
-        self.torn_groups.as_ref().is_some_and(|groups| groups.overlaps(range))
+    pub(crate) fn is_torn_node(&self, node: &SyntaxNode) -> bool {
+        self.torn_groups.as_ref().is_some_and(|groups| groups.overlaps(enclosing_eval_range(node)))
     }
 
     pub(crate) fn is_torn_expr(&self, id: ExprIdx) -> bool {
@@ -638,6 +638,38 @@ fn record_omissions(ctx: &mut LoweringCtx, node: &SyntaxNode) {
             _ => {}
         }
     }
+}
+
+/// Range of the enclosing evaluation unit (statement or compound header) containing `node`,
+/// matching the granularity used by `mark_torn_expressions`.
+fn enclosing_eval_range(node: &SyntaxNode) -> TextRange {
+    let mut current = node.clone();
+    while let Some(parent) = current.parent() {
+        match parent.kind() {
+            SyntaxKind::STMT_LIST
+            | SyntaxKind::PRE_IF_DIR
+            | SyntaxKind::PRE_ELSIF_CLAUSE
+            | SyntaxKind::PRE_ELSE_CLAUSE
+            | SyntaxKind::PROCEDURE_DEF
+            | SyntaxKind::FUNCTION_DEF
+            | SyntaxKind::SOURCE_FILE => break,
+            SyntaxKind::IF_STMT
+            | SyntaxKind::ELSIF_CLAUSE
+            | SyntaxKind::ELSE_CLAUSE
+            | SyntaxKind::WHILE_STMT
+            | SyntaxKind::FOR_STMT
+            | SyntaxKind::FOR_EACH_STMT
+            | SyntaxKind::TRY_STMT => {
+                let header_end = parent
+                    .children()
+                    .find(|c| c.kind() == SyntaxKind::STMT_LIST)
+                    .map_or(parent.text_range().end(), |c| c.text_range().start());
+                return TextRange::new(parent.text_range().start(), header_end);
+            }
+            _ => current = parent,
+        }
+    }
+    current.text_range()
 }
 
 // A header is evaluated separately from the statements in its branches.

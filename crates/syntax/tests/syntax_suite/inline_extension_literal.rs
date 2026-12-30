@@ -76,6 +76,11 @@ fn projection_drops_deleted_field_and_deleted_string_tail() {
     let active = literal_text.find("Активное").expect("active field") as u32;
     let query_active = query.find("Активное").expect("projected active field") as u32;
     assert_eq!(map.map_offset_to_text(active.into()), Some(query_active.into()));
+
+    let pipe = literal_text.find("|Активное").expect("active pipe") as u32;
+    let first_nl = range_of(&query, "\n");
+    assert_eq!(map.map_offset_to_text(pipe.into()), Some(first_nl.start()));
+    assert_eq!(&literal_text[map.map_range_to_literal(first_nl)], "\n    |");
 }
 
 #[test]
