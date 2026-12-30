@@ -31,16 +31,7 @@ pub(crate) fn install_with(
     });
     if installed {
         Ok(InstallOutcome::Installed)
-    } else {
-        compare_active(active, requested)
-    }
-}
-
-fn compare_active(
-    active: &PlatformDataInner,
-    requested: PlatformHelpRequest,
-) -> Result<InstallOutcome, RestartRequired> {
-    if active.request == requested {
+    } else if active.request == requested {
         Ok(InstallOutcome::AlreadyActive)
     } else {
         Err(RestartRequired { active: active.request.clone(), requested })
