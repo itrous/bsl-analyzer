@@ -81,11 +81,10 @@ pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
         let Some(resolved) = resolved_map.get(&template_expr_id) else {
             continue;
         };
-        if !template_is_wrong(resolved, param_count) {
+        let is_var_ref = matches!(body.expr(template_expr_id), Expr::Path(_));
+        if !template_is_wrong(resolved, param_count, is_var_ref) {
             continue;
         }
-
-        let is_var_ref = matches!(body.expr(template_expr_id), Expr::Path(_));
         let (range_expr, message) = match resolved {
             StaticStringValue::Literal(template_string) if is_var_ref => (
                 template_expr_id,
@@ -112,12 +111,13 @@ pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
     }
 }
 
-fn template_is_wrong(template: &StaticStringValue, param_count: usize) -> bool {
+fn template_is_wrong(template: &StaticStringValue, param_count: usize, is_var_ref: bool) -> bool {
     match template {
         StaticStringValue::Literal(text) => {
-            !text.is_empty() && is_wrong_str_template(text, param_count)
+            (is_var_ref || !text.is_empty()) && is_wrong_str_template(text, param_count)
         }
-        StaticStringValue::Multilingual(branches) => branches
+        StaticStringValue::Multilingual(branches)
+        | StaticStringValue::PartialMultilingual(branches) => branches
             .iter()
             .any(|(_, text)| !text.is_empty() && is_wrong_str_template(text, param_count)),
         StaticStringValue::MultilingualDynamicLang(branches) => {
@@ -972,6 +972,63 @@ mod tests {
             diags.len(),
             2,
             "statically resolved language selector variable must match literal: {diags:?}"
+        );
+
+        let empty_var = r#"
+Процедура Тест()
+    Шаблон = "";
+    А = СтрШаблон(Шаблон, 1);
+КонецПроцедуры
+"#;
+        let diags: Vec<_> = check_hir_diagnostic(empty_var)
+            .into_iter()
+            .filter(|d| d.code == DiagnosticCode::IncorrectUseOfStrTemplate)
+            .collect();
+        assert_eq!(diags.len(), 1, "empty template in local variable must be checked: {diags:?}");
+
+        let large_literal_after_var_selector = format!(
+            r#"
+Процедура Тест()
+    КодЯзыка = "ru";
+    А = СтрШаблон(НСтр("ru='Код: '", КодЯзыка) + "{}%2", 1);
+КонецПроцедуры
+"#,
+            "я".repeat(8192)
+        );
+        let diags: Vec<_> = check_hir_diagnostic(&large_literal_after_var_selector)
+            .into_iter()
+            .filter(|d| d.code == DiagnosticCode::IncorrectUseOfStrTemplate)
+            .collect();
+        assert_eq!(
+            diags.len(),
+            1,
+            "variable language selector must not cap adjacent large inline literal: {diags:?}"
+        );
+
+        let non_exhaustive_concat = r#"
+Процедура Тест(Флаг)
+    Доступ = IsInRole(NStr("ru='Full'; en='Manager'") + NStr("ru='Access'"));
+    Шаблон = "%1" + НСтр("ru=' %2'", ?(Флаг, "en", "de"));
+    А = СтрШаблон(Шаблон, 42);
+КонецПроцедуры
+"#;
+        let mut config = crate::DiagnosticsConfig::default();
+        config.enabled.push(DiagnosticCode::UsingIsInRole);
+        config.enabled.push(DiagnosticCode::IncorrectUseOfStrTemplate);
+        config.parameters.insert(
+            DiagnosticCode::UsingIsInRole,
+            serde_json::json!({ "exceptionRoles": ["FullAccess"] }),
+        );
+        let diags =
+            crate::test_utils::check_file_diagnostics_with_config(non_exhaustive_concat, config);
+        let role_diags: Vec<_> =
+            diags.iter().filter(|d| d.code == DiagnosticCode::UsingIsInRole).collect();
+        let tpl_diags: Vec<_> =
+            diags.iter().filter(|d| d.code == DiagnosticCode::IncorrectUseOfStrTemplate).collect();
+        assert_eq!(role_diags.len(), 1, "partial NStr concat must not exempt role: {role_diags:?}");
+        assert!(
+            tpl_diags.is_empty(),
+            "dynamic NStr concatenated with literal is not exhaustive: {tpl_diags:?}"
         );
     }
 }

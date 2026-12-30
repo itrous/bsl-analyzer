@@ -118,10 +118,37 @@ const REACHING_DEFS_WORK_BUDGET: usize = 200_000;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StaticStringValue {
     Literal(String),
+    /// Exhaustive multilingual branches: every non-empty runtime branch is listed.
     Multilingual(Vec<(String, String)>),
-    /// `НСтр`/`NStr` with a non-constant 2nd argument (language selector):
-    /// at runtime the call picks one of these entries (or `""` if unmatched).
+    /// Partial subset of known multilingual branches (e.g. common-language intersection
+    /// of two `НСтр`/`NStr` calls with different language sets): valid for existential
+    /// checks (`any` known branch is invalid), not exhaustive for universal checks (`all`).
+    PartialMultilingual(Vec<(String, String)>),
+    /// Standalone `НСтр`/`NStr` with a non-constant 2nd argument (language selector):
+    /// at runtime the call yields one of these entries or `""` if unmatched.
     MultilingualDynamicLang(Vec<(String, String)>),
+}
+
+impl StaticStringValue {
+    fn total_bytes(&self) -> usize {
+        match self {
+            StaticStringValue::Literal(s) => s.len(),
+            StaticStringValue::Multilingual(entries)
+            | StaticStringValue::PartialMultilingual(entries)
+            | StaticStringValue::MultilingualDynamicLang(entries) => {
+                entries.iter().map(|(_, v)| v.len()).sum()
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedValue {
+    value: StaticStringValue,
+    /// Bytes in `value` contributed by variable expansion (`Expr::Path`). Kept separate
+    /// from inline literal bytes so a short variable selector never caps an adjacent
+    /// large inline literal while exponential variable doubling stays bounded.
+    var_bytes: usize,
 }
 
 /// Language entries of an `НСтр` literal as `(lowercased key, value)`. The value is `None`
@@ -243,16 +270,14 @@ pub fn resolve_static_strings(
         stmt_cache: FxHashMap::default(),
         visiting: FxHashSet::default(),
         steps: 0,
-        used_var: false,
     };
 
     let mut out = FxHashMap::default();
     for &expr in exprs {
         resolver.steps = 0;
-        resolver.used_var = false;
         let mut budget_hit = false;
-        if let Some(value) = resolver.resolve_expr(expr, 0, &mut budget_hit) {
-            out.insert(expr, value);
+        if let Some(resolved) = resolver.resolve_expr(expr, 0, &mut budget_hit) {
+            out.insert(expr, resolved.value);
         }
     }
     out
@@ -313,10 +338,9 @@ struct Resolver<'a> {
     read_index: Option<StatementReadIndex>,
     arg_to_binding: FxHashMap<ExprId, (&'a CallArgBinding, usize)>,
     may_write_cache: FxHashMap<WriteId, Rebinding>,
-    stmt_cache: FxHashMap<StmtId, Option<StaticStringValue>>,
+    stmt_cache: FxHashMap<StmtId, Option<ResolvedValue>>,
     visiting: FxHashSet<StmtId>,
     steps: usize,
-    used_var: bool,
 }
 
 impl<'a> Resolver<'a> {
@@ -325,7 +349,7 @@ impl<'a> Resolver<'a> {
         expr_id: ExprId,
         depth: u32,
         budget_hit: &mut bool,
-    ) -> Option<StaticStringValue> {
+    ) -> Option<ResolvedValue> {
         if depth > MAX_RESOLVE_DEPTH || self.steps >= MAX_RESOLVE_STEPS {
             *budget_hit = true;
             return None;
@@ -333,8 +357,9 @@ impl<'a> Resolver<'a> {
         self.steps += 1;
 
         match self.body.expr(expr_id) {
-            Expr::Literal(Literal::String(s)) => (!self.used_var || s.len() <= MAX_RESOLVED_BYTES)
-                .then(|| StaticStringValue::Literal(s.clone())),
+            Expr::Literal(Literal::String(s)) => {
+                Some(ResolvedValue { value: StaticStringValue::Literal(s.clone()), var_bytes: 0 })
+            }
 
             Expr::Field { base, field } => {
                 let base_id = ExprId::from_idx(*base);
@@ -346,13 +371,15 @@ impl<'a> Resolver<'a> {
                 {
                     return None;
                 }
-                constant_char_field(field.as_str())
-                    .map(|s| StaticStringValue::Literal(s.to_string()))
+                constant_char_field(field.as_str()).map(|s| ResolvedValue {
+                    value: StaticStringValue::Literal(s.to_string()),
+                    var_bytes: 0,
+                })
             }
 
             Expr::BinaryOp { op: BinaryOp::Add, .. } => {
                 let mut stack = vec![expr_id];
-                let mut acc: Option<StaticStringValue> = None;
+                let mut acc: Option<ResolvedValue> = None;
                 while let Some(current) = stack.pop() {
                     if let Expr::BinaryOp { lhs, rhs, op: BinaryOp::Add } = self.body.expr(current)
                     {
@@ -378,7 +405,7 @@ impl<'a> Resolver<'a> {
                     return None;
                 }
                 let &first_arg = args.first()?;
-                let StaticStringValue::Literal(raw) =
+                let ResolvedValue { value: StaticStringValue::Literal(raw), var_bytes } =
                     self.resolve_expr(ExprId::from_idx(first_arg), depth + 1, budget_hit)?
                 else {
                     return None;
@@ -401,12 +428,17 @@ impl<'a> Resolver<'a> {
                     Some(&lang_arg)
                         if !matches!(self.body.expr(ExprId::from_idx(lang_arg)), Expr::Missing) =>
                     {
-                        if let Some(StaticStringValue::Literal(selected)) =
-                            self.resolve_expr(ExprId::from_idx(lang_arg), depth + 1, budget_hit)
+                        if let Some(ResolvedValue {
+                            value: StaticStringValue::Literal(selected),
+                            ..
+                        }) = self.resolve_expr(ExprId::from_idx(lang_arg), depth + 1, budget_hit)
                         {
                             let selected_lower = selected.trim().fold_lower();
                             if selected_lower.is_empty() {
-                                return Some(StaticStringValue::Multilingual(branches));
+                                return Some(ResolvedValue {
+                                    value: StaticStringValue::Multilingual(branches),
+                                    var_bytes,
+                                });
                             }
                             let mut matched: Option<String> = None;
                             for (lang, value) in branches {
@@ -419,17 +451,25 @@ impl<'a> Resolver<'a> {
                                     Some(_) => return None,
                                 }
                             }
-                            matched.map(StaticStringValue::Literal)
+                            matched.map(|text| ResolvedValue {
+                                var_bytes: var_bytes.min(text.len()),
+                                value: StaticStringValue::Literal(text),
+                            })
                         } else {
-                            Some(StaticStringValue::MultilingualDynamicLang(branches))
+                            Some(ResolvedValue {
+                                value: StaticStringValue::MultilingualDynamicLang(branches),
+                                var_bytes,
+                            })
                         }
                     }
-                    _ => Some(StaticStringValue::Multilingual(branches)),
+                    _ => Some(ResolvedValue {
+                        value: StaticStringValue::Multilingual(branches),
+                        var_bytes,
+                    }),
                 }
             }
 
             Expr::Path(var_name) => {
-                self.used_var = true;
                 let reaching_defs = Arc::clone(self.reaching_defs.as_ref()?);
                 let stmt_id =
                     (*self.enclosing.as_deref()?.get(u32::from(expr_id.into_raw()) as usize)?)?;
@@ -460,15 +500,17 @@ impl<'a> Resolver<'a> {
                             let resolved =
                                 self.resolve_assignment(assign_stmt_id, depth + 1, budget_hit)?;
                             match &unique {
-                                None => unique = Some(resolved),
-                                Some(prev) if prev == &resolved => {}
+                                None => unique = Some(resolved.value),
+                                Some(prev) if prev == &resolved.value => {}
                                 Some(_) => return None,
                             }
                         }
                         _ => return None,
                     }
                 }
-                unique
+                let value = unique?;
+                let var_bytes = value.total_bytes();
+                (var_bytes <= MAX_RESOLVED_BYTES).then_some(ResolvedValue { value, var_bytes })
             }
 
             _ => None,
@@ -517,7 +559,7 @@ impl<'a> Resolver<'a> {
         assign_stmt_id: StmtId,
         depth: u32,
         budget_hit: &mut bool,
-    ) -> Option<StaticStringValue> {
+    ) -> Option<ResolvedValue> {
         if depth > MAX_RESOLVE_DEPTH || self.steps >= MAX_RESOLVE_STEPS {
             *budget_hit = true;
             return None;
@@ -553,76 +595,59 @@ impl<'a> Resolver<'a> {
         resolved
     }
 
-    fn concat_values(
-        &self,
-        left: StaticStringValue,
-        right: StaticStringValue,
-    ) -> Option<StaticStringValue> {
+    fn concat_values(&self, left: ResolvedValue, right: ResolvedValue) -> Option<ResolvedValue> {
+        let var_bytes = left.var_bytes.saturating_add(right.var_bytes);
+        if var_bytes > MAX_RESOLVED_BYTES {
+            return None;
+        }
         let multilingual_cap =
-            if self.used_var { MAX_RESOLVED_BYTES } else { MAX_MULTILINGUAL_BYTES };
-        match (left, right) {
+            if var_bytes > 0 { MAX_RESOLVED_BYTES } else { MAX_MULTILINGUAL_BYTES };
+        let both_exhaustive = matches!(
+            (&left.value, &right.value),
+            (StaticStringValue::Multilingual(_), StaticStringValue::Multilingual(_))
+        );
+        let value = match (left.value, right.value) {
             (StaticStringValue::Literal(mut a), StaticStringValue::Literal(b)) => {
-                if self.used_var && a.len().saturating_add(b.len()) > MAX_RESOLVED_BYTES {
-                    return None;
-                }
                 a.push_str(&b);
-                Some(StaticStringValue::Literal(a))
+                StaticStringValue::Literal(a)
             }
             (StaticStringValue::Multilingual(mut entries), StaticStringValue::Literal(b)) => {
-                let cap_fanout = self.used_var || entries.len() > 1;
-                let mut total_bytes: usize = 0;
-                for (_, val) in &mut entries {
-                    total_bytes = total_bytes.saturating_add(val.len().saturating_add(b.len()));
-                    if cap_fanout && total_bytes > multilingual_cap {
-                        return None;
-                    }
-                    val.push_str(&b);
-                }
-                Some(StaticStringValue::Multilingual(entries))
+                append_literal(&mut entries, &b, var_bytes > 0, multilingual_cap)?;
+                StaticStringValue::Multilingual(entries)
             }
             (StaticStringValue::Literal(a), StaticStringValue::Multilingual(mut entries)) => {
-                let cap_fanout = self.used_var || entries.len() > 1;
-                let mut total_bytes: usize = 0;
-                for (_, val) in &mut entries {
-                    total_bytes = total_bytes.saturating_add(a.len().saturating_add(val.len()));
-                    if cap_fanout && total_bytes > multilingual_cap {
-                        return None;
-                    }
-                    val.insert_str(0, &a);
-                }
-                Some(StaticStringValue::Multilingual(entries))
+                prepend_literal(&a, &mut entries, var_bytes > 0, multilingual_cap)?;
+                StaticStringValue::Multilingual(entries)
             }
             (
-                StaticStringValue::MultilingualDynamicLang(mut entries),
+                StaticStringValue::PartialMultilingual(mut entries),
                 StaticStringValue::Literal(b),
             ) => {
-                let cap_fanout = self.used_var || entries.len() > 1;
-                let mut total_bytes: usize = 0;
-                for (_, val) in &mut entries {
-                    total_bytes = total_bytes.saturating_add(val.len().saturating_add(b.len()));
-                    if cap_fanout && total_bytes > multilingual_cap {
-                        return None;
-                    }
-                    val.push_str(&b);
-                }
-                Some(StaticStringValue::MultilingualDynamicLang(entries))
+                append_literal(&mut entries, &b, var_bytes > 0, multilingual_cap)?;
+                StaticStringValue::PartialMultilingual(entries)
             }
             (
                 StaticStringValue::Literal(a),
-                StaticStringValue::MultilingualDynamicLang(mut entries),
+                StaticStringValue::PartialMultilingual(mut entries),
             ) => {
-                let cap_fanout = self.used_var || entries.len() > 1;
-                let mut total_bytes: usize = 0;
-                for (_, val) in &mut entries {
-                    total_bytes = total_bytes.saturating_add(a.len().saturating_add(val.len()));
-                    if cap_fanout && total_bytes > multilingual_cap {
-                        return None;
-                    }
-                    val.insert_str(0, &a);
-                }
-                Some(StaticStringValue::MultilingualDynamicLang(entries))
+                prepend_literal(&a, &mut entries, var_bytes > 0, multilingual_cap)?;
+                StaticStringValue::PartialMultilingual(entries)
             }
-            (StaticStringValue::Multilingual(a), StaticStringValue::Multilingual(b)) => {
+            // Concatenating a non-empty literal with a dynamic-selector `НСтр` adds an
+            // extra runtime outcome (the literal alone when the selector matches no key),
+            // so the branch set is no longer exhaustive.
+            (
+                StaticStringValue::MultilingualDynamicLang(entries),
+                StaticStringValue::Literal(b),
+            ) if b.is_empty() => StaticStringValue::MultilingualDynamicLang(entries),
+            (
+                StaticStringValue::Literal(a),
+                StaticStringValue::MultilingualDynamicLang(entries),
+            ) if a.is_empty() => StaticStringValue::MultilingualDynamicLang(entries),
+            (
+                StaticStringValue::Multilingual(a) | StaticStringValue::PartialMultilingual(a),
+                StaticStringValue::Multilingual(b) | StaticStringValue::PartialMultilingual(b),
+            ) => {
                 let a_map = unique_lang_map(&a);
                 let b_map = unique_lang_map(&b);
                 let mut seen = FxHashSet::default();
@@ -640,7 +665,7 @@ impl<'a> Resolver<'a> {
                     };
                     total_bytes =
                         total_bytes.saturating_add(a_val.len().saturating_add(b_val.len()));
-                    if (self.used_var || !combined.is_empty()) && total_bytes > multilingual_cap {
+                    if (var_bytes > 0 || !combined.is_empty()) && total_bytes > multilingual_cap {
                         return None;
                     }
                     let mut merged = String::with_capacity(a_val.len() + b_val.len());
@@ -648,11 +673,58 @@ impl<'a> Resolver<'a> {
                     merged.push_str(b_val);
                     combined.push((lang.clone(), merged));
                 }
-                (!combined.is_empty()).then_some(StaticStringValue::Multilingual(combined))
+                if combined.is_empty() {
+                    return None;
+                }
+                let exact_match = both_exhaustive
+                    && combined.len() == a_map.len()
+                    && combined.len() == b_map.len();
+                if exact_match {
+                    StaticStringValue::Multilingual(combined)
+                } else {
+                    StaticStringValue::PartialMultilingual(combined)
+                }
             }
-            _ => None,
-        }
+            _ => return None,
+        };
+        Some(ResolvedValue { value, var_bytes })
     }
+}
+
+fn append_literal(
+    entries: &mut [(String, String)],
+    suffix: &str,
+    from_var: bool,
+    cap: usize,
+) -> Option<()> {
+    let cap_fanout = from_var || entries.len() > 1;
+    let mut total_bytes: usize = 0;
+    for (_, val) in entries {
+        total_bytes = total_bytes.saturating_add(val.len().saturating_add(suffix.len()));
+        if cap_fanout && total_bytes > cap {
+            return None;
+        }
+        val.push_str(suffix);
+    }
+    Some(())
+}
+
+fn prepend_literal(
+    prefix: &str,
+    entries: &mut [(String, String)],
+    from_var: bool,
+    cap: usize,
+) -> Option<()> {
+    let cap_fanout = from_var || entries.len() > 1;
+    let mut total_bytes: usize = 0;
+    for (_, val) in entries {
+        total_bytes = total_bytes.saturating_add(prefix.len().saturating_add(val.len()));
+        if cap_fanout && total_bytes > cap {
+            return None;
+        }
+        val.insert_str(0, prefix);
+    }
+    Some(())
 }
 
 fn unique_lang_map(entries: &[(String, String)]) -> FxHashMap<&str, Option<&str>> {

@@ -240,7 +240,8 @@ fn validate_resolved_template(
 ) -> Option<String> {
     match resolved {
         StaticStringValue::Literal(template) => validate_bsp_template(template, body, value_args),
-        StaticStringValue::Multilingual(branches) => {
+        StaticStringValue::Multilingual(branches)
+        | StaticStringValue::PartialMultilingual(branches) => {
             for (lang, template) in branches {
                 if let Some(reason) = validate_bsp_template(template, body, value_args) {
                     return Some(format!("язык '{lang}': {reason}"));
