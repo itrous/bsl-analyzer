@@ -213,12 +213,16 @@ pub fn conflicts_with_own_type_method(
     else {
         return false;
     };
-    // When a file's external owner is unknown, `body_environment` returns EMPTY; fall back to
-    // the module/directive environment under `env_options` so unconditional conflicts stay live.
-    let base_env = compilation_context
-        .map(|context| context.body_environment(metadata, &decl.directives))
-        .filter(|env| !env.is_empty())
-        .unwrap_or_else(|| execution_env::body_env(metadata, &decl.directives, env_options));
+    // When a file's external owner is unknown, `module_environment` is EMPTY; fall back to
+    // `body_env` under `env_options` so unconditional conflicts stay live. When the owner is
+    // known, keep `body_environment` even when the directive narrows it to EMPTY (e.g.
+    // `&НаСервере` in an `OrdinaryApplication` external object).
+    let base_env = match compilation_context {
+        Some(context) if !context.module_environment(metadata).is_empty() => {
+            context.body_environment(metadata, &decl.directives)
+        }
+        _ => execution_env::body_env(metadata, &decl.directives, env_options),
+    };
     let decl_env = base_env & decl.preproc_env;
     decl_env.intersects(method_env)
 }
@@ -649,6 +653,29 @@ mod tests {
             &make_decl("Открыть", &[AnnotationKind::AtClient]),
             Some(&unknown_ctx),
             &EnvOptions::default(),
+            None,
+            None,
+        ));
+
+        // Known `OrdinaryApplication` owner (`THICK_CLIENT_ORDINARY`) narrowed to EMPTY by
+        // `&НаСервере` must NOT fall back to server environments.
+        let ordinary_opts = EnvOptions { ordinary_app_support: true, ..EnvOptions::default() };
+        let ordinary_ctx = FileCompilationContext {
+            origin: CompilationContextOrigin::ExplicitExternalOwner,
+            configuration_root: Some("legacy".into()),
+            compatibility_mode: None,
+            default_run_mode: Some("OrdinaryApplication".into()),
+            environment: ordinary_opts,
+        };
+        let server_decl = make_decl("ПолучитьМакет", &[AnnotationKind::AtServer]);
+        assert_eq!(ordinary_ctx.module_environment(&ext_dp), EnvFlags::THICK_CLIENT_ORDINARY);
+        assert!(ordinary_ctx.body_environment(&ext_dp, &server_decl.directives).is_empty());
+        assert!(!conflicts_with_own_type_method(
+            &ext_dp,
+            "ПолучитьМакет",
+            &server_decl,
+            Some(&ordinary_ctx),
+            &ordinary_opts,
             None,
             None,
         ));
