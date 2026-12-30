@@ -186,3 +186,29 @@ fn documented_array_the_body_does_not_contradict_still_closes_the_elements() {
     );
     assert_eq!(found, vec!["НетТакогоРеквизита".to_string()]);
 }
+
+#[test]
+fn index_write_into_documented_array_opens_its_elements() {
+    let found = unresolved_fields(
+        r#"// Возвращаемое значение:
+//  Массив из СправочникСсылка.Справочник1 - ссылки.
+Функция Ссылки()
+	Результат = Новый Массив;
+	Результат.Добавить(Справочники.Справочник1.ПустаяСсылка());
+	Возврат Результат;
+КонецФункции
+
+Процедура Тест() Экспорт
+	Список = Ссылки();
+	Список[0] = Новый Структура("Показатель", 1);
+	Для Каждого Элемент Из Список Цикл
+		А = Элемент.Показатель;
+	КонецЦикла;
+КонецПроцедуры
+"#,
+    );
+    assert!(
+        found.is_empty(),
+        "replacing an array element by index must not preserve the old element type: {found:?}"
+    );
+}

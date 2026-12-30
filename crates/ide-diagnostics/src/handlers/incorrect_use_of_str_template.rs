@@ -142,15 +142,15 @@ fn resolve_expr_to_string_impl(
 
         Expr::Path(var_name) => {
             let defs = reaching_defs.defs_for_var_at_stmt(var_name.as_str(), stmt_id)?;
+            if defs.is_empty() {
+                return None;
+            }
 
             let mut resolved_values = std::collections::HashSet::new();
 
             for def in defs {
-                if let Some(value) =
-                    resolve_definition(&def, body, reaching_defs, stmt_id, depth + 1)
-                {
-                    resolved_values.insert(value);
-                }
+                let value = resolve_definition(&def, body, reaching_defs, stmt_id, depth + 1)?;
+                resolved_values.insert(value);
             }
 
             if resolved_values.len() == 1 {
@@ -889,6 +889,35 @@ mod tests {
         let ctx = crate::DiagnosticsContext::new(&config, file_id, &provider);
 
         let diagnostics = crate::diagnostics(&ctx);
+        let filtered: Vec<_> = diagnostics
+            .into_iter()
+            .filter(|d| d.code == DiagnosticCode::IncorrectUseOfStrTemplate)
+            .collect();
+        expect![[r#""#]].assert_eq(&format_diags(code, &filtered));
+    }
+
+    #[test]
+    fn test_loop_element_with_early_continue_does_not_masquerade_as_single_template() {
+        let code = r#"
+Процедура Тест(Флаг)
+    Шаблон = "%1";
+    Шаблоны = Новый Массив;
+    Шаблоны.Добавить(Шаблон);
+    Для Каждого Шаблон Из Шаблоны Цикл
+        Если Флаг Тогда
+            Шаблон = "%1 %2";
+            А = СтрШаблон(Шаблон, 1, 2);
+            Продолжить;
+        КонецЕсли;
+        Б = СтрШаблон(Шаблон, 1);
+    КонецЦикла;
+КонецПроцедуры
+"#;
+        let diagnostics = crate::test_utils::check_ast_diagnostic_with_config(
+            code,
+            crate::DiagnosticsConfig::default(),
+            crate::diagnostics,
+        );
         let filtered: Vec<_> = diagnostics
             .into_iter()
             .filter(|d| d.code == DiagnosticCode::IncorrectUseOfStrTemplate)

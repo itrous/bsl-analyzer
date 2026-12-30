@@ -1239,3 +1239,32 @@ fn missing_method_name_does_not_emit_method_miss_in_inference() {
         assert!(written_method_misses.is_empty());
     }
 }
+
+#[test]
+fn non_export_method_on_alternate_branch_receiver_does_not_suppress_miss() {
+    if !built_in_facts_are_served() {
+        return;
+    }
+    let (db, id) = setup(
+        r#"
+//- /Catalogs/Справочник1/Ext/ObjectModule.bsl
+Процедура НеЭкспортный()
+КонецПроцедуры
+
+Процедура Экспортный() Экспорт
+КонецПроцедуры
+
+//- /test.bsl
+Процедура Тест(Флаг)
+    Об = Справочники.Справочник1.СоздатьЭлемент();
+    Если Флаг Тогда
+        Об = Справочники.Справочник1.ПустаяСсылка();
+    КонецЕсли;
+    Об.НеЭкспортный();
+    Об.Экспортный();
+КонецПроцедуры
+"#,
+    );
+    assert_eq!(unresolved_kinds(&db, id), vec![UnresolvedMethodKind::MethodNotFound]);
+    assert_eq!(unresolved_method_names(&db, id), vec!["НеЭкспортный".to_string()]);
+}

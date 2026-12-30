@@ -157,65 +157,75 @@ impl<'db> InferenceContext<'db> {
         }
     }
 
-    /// True when the receiver is a reassigned local variable and the definitions
-    /// that actually reach this use leave the miss unprovable. Sequential
-    /// inference records the textually-last assignment type, so at a join the
-    /// receiver type may come from another branch; reaching definitions restore
-    /// the flow facts and keep the diagnostic alive when the stale type is the
-    /// only one that reaches (e.g. straight-line reassignment).
+    /// True when the receiver reads through a local or loop variable and the executable
+    /// definitions reaching this expression leave the miss unprovable. Sequential
+    /// inference records the textually-last assignment type, so at a join or inside a
+    /// loop the receiver type may come from another branch; executable reaching
+    /// definitions restore the flow facts at the exact evaluation point (statement or
+    /// condition/loop header) and keep the diagnostic alive when the stale type is the
+    /// only one that reaches (e.g. straight-line reassignment or after `Continue`).
     pub(super) fn method_resolves_on_alternate_assignment(
         &self,
         receiver_expr: ExprId,
         receiver_ty: TypeId,
         method_name: &hir_def::Name,
     ) -> bool {
-        let resolves =
-            |ty: TypeId| crate::method_lookup::lookup_method(self.db, ty, method_name).is_some();
-        let vouches_alone = |ty: TypeId| ty != receiver_ty && (self.is_unknown(ty) || resolves(ty));
-        let is_wildcard = |ty: TypeId| matches!(self.db.lookup_type(ty), TypeKind::Any);
-
-        let multi_assigned = match self.body.expr(receiver_expr) {
-            Expr::Path(name) => self
-                .implicit_locals
-                .get(&name.as_str().fold_lower())
-                .is_some_and(|info| info.assignments.len() >= 2),
-            _ => false,
-        };
-        if !multi_assigned {
-            if !self.read_through_local(receiver_expr) {
-                return false;
-            }
-            let Some(own_defs) = self.executable_reaching_defs() else {
-                return false;
-            };
-            let mut walk =
-                PathWalk { inferred_leaves: true, own_defs: Some(own_defs), ..PathWalk::default() };
-            return self
-                .types_on_every_path(receiver_expr, &mut walk)
-                .is_some_and(|types| types.into_iter().any(vouches_alone));
-        }
-
-        let Expr::Path(name) = self.body.expr(receiver_expr) else {
+        if !self.read_through_local(receiver_expr) {
             return false;
-        };
-
+        }
         // Without flow facts a non-reaching assignment must not vouch for the
         // call (it would hide a real error after a straight-line
         // reassignment), so no reaching definitions — no suppression.
-        let name = name.clone();
-        let Some(reaching) = self.reaching_assignment_types(receiver_expr, name.as_str()) else {
+        let Some(own_defs) = self.executable_reaching_defs() else {
             return false;
         };
+        let mut walk = PathWalk {
+            inferred_leaves: true,
+            own_defs: Some(own_defs),
+            follow_in_place_writes: true,
+            ..PathWalk::default()
+        };
+        let Some(types) = self.types_on_every_path(receiver_expr, &mut walk) else {
+            // Unreachable code has no executable state and must not suppress; otherwise
+            // at least one executable path carried an untyped definition (parameter,
+            // untyped collection element, opaque write or loop cycle), so "method not
+            // found" is unprovable.
+            return !walk.no_flow_state;
+        };
+        if types.is_empty() {
+            return false;
+        }
+
+        let db = self.db;
+        let resolver = self.get_resolver();
+        let user_method_callable = |ty: TypeId| match crate::method_resolution::resolve_user_call(
+            db,
+            ty,
+            method_name,
+            &resolver,
+        ) {
+            crate::method_resolution::UserCallTarget::Method(hit) => hit.resolution.is_export,
+            crate::method_resolution::UserCallTarget::BodyUnread => true,
+            crate::method_resolution::UserCallTarget::NotUserMethod => false,
+        };
+        let resolves = |ty: TypeId| {
+            if crate::method_lookup::lookup_method(db, ty, method_name).is_some() {
+                return true;
+            }
+            match db.lookup_type(ty) {
+                TypeKind::Union(arms) => arms.iter().copied().any(user_method_callable),
+                _ => user_method_callable(ty),
+            }
+        };
+        let vouches_alone = |ty: TypeId| {
+            ty != receiver_ty && (matches!(db.lookup_type(ty), TypeKind::Unknown) || resolves(ty))
+        };
+        let is_wildcard = |ty: TypeId| matches!(db.lookup_type(ty), TypeKind::Any);
 
         // One definition that resolves the method, or that inference could not
         // type at all, is enough: it also puts the types recorded for the other
         // paths in doubt, so nothing here is provable.
-        if reaching.iter().any(|def| match def.ty {
-            Some(ty) => vouches_alone(ty),
-            // A reaching definition inference could not type (e.g. a loop
-            // back-edge not seen yet) — "method not found" is unprovable.
-            None => true,
-        }) {
+        if types.iter().copied().any(vouches_alone) {
             return true;
         }
 
@@ -228,15 +238,212 @@ impl<'db> InferenceContext<'db> {
         // carries a type of its own that lacks the method, the miss is provable on
         // that path and stays reported.
         let mut wildcard_reaches = false;
-        let every_path_unprovable = reaching.iter().all(|def| match def.ty {
-            Some(ty) if is_wildcard(ty) => {
+        let every_path_unprovable = types.iter().copied().all(|ty| {
+            if is_wildcard(ty) {
                 wildcard_reaches = true;
                 true
+            } else {
+                resolves(ty)
             }
-            Some(ty) => resolves(ty),
-            None => true,
         });
         every_path_unprovable && wildcard_reaches
+    }
+
+    /// Expands in-place index writes (`Об[k] = v`) on `var_name` back to the reaching
+    /// definitions that actually bound `var_name`, visiting each index-write statement at most
+    /// once via [`dataflow::reaching_defs::StatementReadIndex::before`] so mutually reaching
+    /// writes in loops and long blocks stay linear without replaying block prefixes.
+    pub(super) fn expand_in_place_index_writes(
+        &self,
+        defs: &Arc<dataflow::reaching_defs::ReachingDefsResult>,
+        var_name: &str,
+        initial: Vec<ReachingDef>,
+        walk: &PathWalk,
+    ) -> Option<Vec<ReachingDef>> {
+        let mut queue: std::collections::VecDeque<ReachingDef> = initial.into_iter().collect();
+        let mut visited_index_stmts: FxHashSet<StmtId> = FxHashSet::default();
+        let mut seen_real: FxHashSet<ReachingDef> = FxHashSet::default();
+        let mut real_defs: Vec<ReachingDef> = Vec::new();
+        while let Some(def) = queue.pop_front() {
+            if let Some(stmt) = def.stmt {
+                if let Stmt::Assign { target, .. } = self.body.stmt(stmt) {
+                    let target_id = ExprId::from_idx(*target);
+                    if !matches!(self.body.expr(target_id), Expr::Path(_))
+                        && assignment_target_base(&self.body, target_id).is_some()
+                    {
+                        if visited_index_stmts.insert(stmt) {
+                            let read_index = self.executable_stmt_reads.get_or_init(|| {
+                                dataflow::reaching_defs::StatementReadIndex::new(Arc::clone(defs))
+                            });
+                            let mut prev_raw = read_index.before(var_name, stmt)?;
+                            if !walk.require_known_on_every_path {
+                                prev_raw.retain(|d| {
+                                    !matches!(d.def_site, dataflow::reaching_defs::DefSite::Unknown)
+                                });
+                            }
+                            prev_raw.retain(|d| {
+                                !matches!(d.def_site, dataflow::reaching_defs::DefSite::MayWrite(_))
+                            });
+                            queue.extend(self.reaching_defs_of(prev_raw));
+                        }
+                        continue;
+                    }
+                }
+            }
+            if seen_real.insert(def) {
+                real_defs.push(def);
+            }
+        }
+        Some(real_defs)
+    }
+
+    pub(super) fn types_of_definitions(
+        &self,
+        sources: &[DefinitionSource],
+        walk: &mut PathWalk,
+    ) -> Option<Vec<TypeId>> {
+        let mut types = Vec::new();
+        for source in sources {
+            match *source {
+                DefinitionSource::Value(value) => {
+                    types.extend(self.types_on_every_path(value, walk)?);
+                }
+                DefinitionSource::LoopElement(collection) => {
+                    // An index write into the collection (`Список[0] = ...`) can replace its
+                    // element type, so do not look through index writes when typing elements.
+                    let prev_follow = walk.follow_in_place_writes;
+                    walk.follow_in_place_writes = false;
+                    let collection_types = self.types_on_every_path(collection, walk);
+                    walk.follow_in_place_writes = prev_follow;
+                    for collection_ty in collection_types? {
+                        // An untyped container (e.g. `Новый Массив`) yields `Any` as its platform
+                        // element type, which means the runtime element type is unknown on that
+                        // path rather than an explicitly annotated wildcard.
+                        let element = self
+                            .register_records_element_ty(collection, collection_ty)
+                            .or_else(|| {
+                                crate::iteration_lookup::resolve_iter_element_ty(
+                                    self.db,
+                                    collection_ty,
+                                )
+                            })
+                            .filter(|ty| {
+                                !self.is_unknown(*ty)
+                                    && !matches!(self.db.lookup_type(*ty), TypeKind::Any)
+                            })?;
+                        types.push(element);
+                    }
+                }
+                DefinitionSource::Binding(ty) => types.push(ty),
+                DefinitionSource::Opaque => return None,
+            }
+        }
+        let mut seen = FxHashSet::default();
+        types.retain(|ty| seen.insert(*ty));
+        Some(types)
+    }
+
+    pub(super) fn body_loop_vars_map(&self) -> &FxHashMap<NormName, Vec<StmtIdx>> {
+        self.body_loop_vars.get_or_init(|| {
+            let mut map: FxHashMap<NormName, Vec<StmtIdx>> = FxHashMap::default();
+            for (id, stmt) in self.body.stmts_iter() {
+                if let Stmt::For { var, .. } | Stmt::ForEach { var, .. } = stmt {
+                    let name = NormName::intern(self.body.binding_idx(*var).name.as_str());
+                    map.entry(name).or_default().push(id.to_idx());
+                }
+            }
+            map
+        })
+    }
+
+    pub(super) fn loop_stmt_of_binding(&self, binding: BindingId) -> Option<StmtId> {
+        let name = NormName::intern(self.body.binding(binding).name.as_str());
+        self.body_loop_vars_map().get(&name)?.iter().copied().find_map(|stmt_idx| {
+            let stmt_id = StmtId::from_idx(stmt_idx);
+            match self.body.stmt(stmt_id) {
+                Stmt::For { var, .. } | Stmt::ForEach { var, .. }
+                    if BindingId::from_idx(*var) == binding =>
+                {
+                    Some(stmt_id)
+                }
+                _ => None,
+            }
+        })
+    }
+
+    /// Where the definitions of `var_key` reaching `use_stmt` take their values, with loop
+    /// variables put back. `None` when no set can be vouched for.
+    ///
+    /// Reaching definitions name the loop that bound the variable, not the collection its
+    /// element comes from, so the element is put back from the loop itself. Inside the
+    /// innermost such loop the element and the writes made in that loop's body are what can
+    /// reach; outside every such loop, a loop of the name may have left its last element
+    /// behind, and nothing is vouched for.
+    pub(super) fn enclosing_loop_rebind(&self, var_key: &str, use_stmt: StmtIdx) -> LoopRebind {
+        let Some(loops) = self.body_loop_vars_map().get(&NormName::intern(var_key)) else {
+            return LoopRebind::NoLoop;
+        };
+
+        let covers = |outer: StmtIdx, inner: StmtIdx| {
+            crate::narrow::stmt_covers_stmt(&self.body, outer, inner)
+        };
+        // The loop's own statement owns its collection expression, which is read before
+        // the variable is rebound, so a read there is not inside the loop.
+        let enclosing: Vec<StmtIdx> = loops
+            .iter()
+            .copied()
+            .filter(|loop_stmt| *loop_stmt != use_stmt && covers(*loop_stmt, use_stmt))
+            .collect();
+        let Some(innermost) = enclosing
+            .iter()
+            .copied()
+            .find(|candidate| enclosing.iter().all(|other| covers(*other, *candidate)))
+        else {
+            return LoopRebind::Ambiguous;
+        };
+        if loops.iter().any(|other| *other != innermost && covers(innermost, *other)) {
+            return LoopRebind::Ambiguous;
+        }
+        LoopRebind::Inside(innermost)
+    }
+
+    pub(super) fn loop_aware_definitions(
+        &self,
+        var_key: &str,
+        use_stmt: StmtIdx,
+        reaching: Vec<ReachingDef>,
+    ) -> Option<Vec<DefinitionSource>> {
+        let innermost = match self.enclosing_loop_rebind(var_key, use_stmt) {
+            LoopRebind::NoLoop => {
+                return Some(reaching.iter().map(|def| self.definition_source(def)).collect());
+            }
+            LoopRebind::Ambiguous => return None,
+            LoopRebind::Inside(innermost) => innermost,
+        };
+        let covers = |outer: StmtIdx, inner: StmtIdx| {
+            crate::narrow::stmt_covers_stmt(&self.body, outer, inner)
+        };
+
+        let element = match self.body.stmt_idx(innermost) {
+            Stmt::ForEach { collection, .. } => {
+                DefinitionSource::LoopElement(ExprId::from_idx(*collection))
+            }
+            _ => DefinitionSource::Opaque,
+        };
+        let mut definitions = vec![element];
+        definitions.extend(
+            reaching
+                .iter()
+                // A possible write comes only from the executable solution, where the loop
+                // header rebinds the name outright: one reaching a read inside the loop was
+                // made in it.
+                .filter(|def| {
+                    def.possible_write
+                        || def.stmt.is_some_and(|stmt| covers(innermost, stmt.to_idx()))
+                })
+                .map(|def| self.definition_source(def)),
+        );
+        Some(definitions)
     }
 
     /// Collects zero-argument `Метаданные()` / `Metadata()` calls in this body whose receiver
