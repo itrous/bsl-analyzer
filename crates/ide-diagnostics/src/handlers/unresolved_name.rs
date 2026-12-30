@@ -1964,6 +1964,14 @@ mod tests {
             d.iter().any(|x| x.code == DiagnosticCode::UnresolvedMethodCall),
             "non-export declaration on ThinClient must still be reported: {d:?}"
         );
+
+        let split_server_or_thin = "#Если Сервер Или ТонкийКлиент Тогда\nПроцедура Подготовить() Экспорт\nКонецПроцедуры\n#Иначе\nПроцедура Подготовить() Экспорт\nКонецПроцедуры\n#КонецЕсли\nПроцедура Запуск() Экспорт\n    ЭтотОбъект.Подготовить();\nКонецПроцедуры\n";
+        let d = check_base_common_module_flags(split_server_or_thin, false, true, false, None);
+        assert_eq!(
+            d.iter().filter(|x| x.code == DiagnosticCode::UnavailableInEnvironment).count(),
+            0,
+            "exhaustive #Если Сервер Или ТонкийКлиент / #Иначе exports cover thick client in both modes: {d:?}"
+        );
     }
 
     #[test]
@@ -2032,6 +2040,108 @@ mod tests {
             d.iter().filter(|x| x.code == DiagnosticCode::UnresolvedName).count(),
             1,
             "server-only branch in adopted hybrid module must keep UnresolvedName after merge: {d:?}"
+        );
+
+        let outer_server_src = "#Если Сервер И Не Клиент Тогда\nПроцедура Расш_Тест() Экспорт\n    Контекст = ЭтотОбъект;\nКонецПроцедуры\n#КонецЕсли\n";
+        let mut outer_builder = test_fixture::CfeFixtureBuilder::new("");
+        outer_builder
+            .add_base_module("Caller", "Процедура База() Экспорт\nКонецПроцедуры\n")
+            .add_extension("Расш", "")
+            .add_extension_module("Расш", "Caller", outer_server_src);
+        let d = crate::test_utils::check_cfe_at_with_db(
+            "CommonModules/Caller/Ext/Module.bsl",
+            outer_server_src,
+            outer_builder.build(),
+            &[],
+            crate::DiagnosticsConfig::all_enabled(),
+            |fixture| {
+                for (_, root) in fixture.config_paths() {
+                    let path = root.join("CommonModules/Caller.xml");
+                    let xml = std::fs::read_to_string(&path).unwrap().replace(
+                        "<ClientManagedApplication>false</ClientManagedApplication>",
+                        "<ClientManagedApplication>true</ClientManagedApplication>",
+                    );
+                    std::fs::write(path, xml).unwrap();
+                }
+            },
+            |db, ctx| crate::file_diagnostics(db, ctx.file_id, ctx.config),
+        );
+        assert_eq!(
+            d.iter().filter(|x| x.code == DiagnosticCode::UnresolvedName).count(),
+            1,
+            "outer #Если Сервер И Не Клиент around procedure in adopted hybrid module must keep UnresolvedName: {d:?}"
+        );
+
+        let pure_client_adopted_src = "#Если ТонкийКлиент Тогда\nПроцедура Расш_Пуск()\nКонецПроцедуры\n#Иначе\nПроцедура Расш_Пуск() Экспорт\nКонецПроцедуры\n#КонецЕсли\nПроцедура Расш_Тест() Экспорт\n#Если Сервер И Не Клиент Тогда\n    Контекст = ЭтотОбъект;\n#КонецЕсли\n    ЭтотОбъект.Расш_Пуск();\nКонецПроцедуры\n";
+        let mut pure_adopted_builder = test_fixture::CfeFixtureBuilder::new("");
+        pure_adopted_builder
+            .add_base_module("Caller", "Процедура Общая() Экспорт\nКонецПроцедуры\n")
+            .add_extension("Расш", "")
+            .add_extension_module("Расш", "Caller", pure_client_adopted_src);
+        let d = crate::test_utils::check_cfe_at_with_db(
+            "CommonModules/Caller/Ext/Module.bsl",
+            pure_client_adopted_src,
+            pure_adopted_builder.build(),
+            &[],
+            crate::DiagnosticsConfig::all_enabled(),
+            |fixture| {
+                for (_, root) in fixture.config_paths() {
+                    let path = root.join("CommonModules/Caller.xml");
+                    let xml = std::fs::read_to_string(&path)
+                        .unwrap()
+                        .replace("<Server>true</Server>", "<Server>false</Server>")
+                        .replace(
+                            "<ClientManagedApplication>false</ClientManagedApplication>",
+                            "<ClientManagedApplication>true</ClientManagedApplication>",
+                        );
+                    std::fs::write(path, xml).unwrap();
+                }
+            },
+            |db, ctx| crate::file_diagnostics(db, ctx.file_id, ctx.config),
+        );
+        assert_eq!(
+            (
+                d.iter().filter(|x| x.code == DiagnosticCode::UnresolvedName).count(),
+                d.iter().filter(|x| x.code == DiagnosticCode::UnresolvedMethodCall).count(),
+            ),
+            (0, 1),
+            "pure client adopted module must skip dead server branch and report non-export ThinClient call: {d:?}"
+        );
+
+        let base_cond_src = "Процедура Расш_Тест() Экспорт\n#Если ВебКлиент Тогда\n    ЭтотОбъект.Общая(1);\n#КонецЕсли\nКонецПроцедуры\n";
+        let mut base_cond_builder = test_fixture::CfeFixtureBuilder::new("");
+        base_cond_builder
+            .add_base_module(
+                "Caller",
+                "#Если ТонкийКлиент Тогда\nПроцедура Общая() Экспорт\nКонецПроцедуры\n#Иначе\nПроцедура Общая(Знач Параметр) Экспорт\nКонецПроцедуры\n#КонецЕсли\n",
+            )
+            .add_extension("Расш", "")
+            .add_extension_module("Расш", "Caller", base_cond_src);
+        let d = crate::test_utils::check_cfe_at_with_db(
+            "CommonModules/Caller/Ext/Module.bsl",
+            base_cond_src,
+            base_cond_builder.build(),
+            &[],
+            crate::DiagnosticsConfig::all_enabled(),
+            |fixture| {
+                for (_, root) in fixture.config_paths() {
+                    let path = root.join("CommonModules/Caller.xml");
+                    let xml = std::fs::read_to_string(&path)
+                        .unwrap()
+                        .replace("<Server>true</Server>", "<Server>false</Server>")
+                        .replace(
+                            "<ClientManagedApplication>false</ClientManagedApplication>",
+                            "<ClientManagedApplication>true</ClientManagedApplication>",
+                        );
+                    std::fs::write(path, xml).unwrap();
+                }
+            },
+            |db, ctx| crate::file_diagnostics(db, ctx.file_id, ctx.config),
+        );
+        assert_eq!(
+            d.iter().filter(|x| x.code == DiagnosticCode::MismatchedArgCount).count(),
+            0,
+            "adopted extension call under #Если ВебКлиент must bind to reachable base declaration: {d:?}"
         );
     }
 

@@ -62,8 +62,9 @@ impl InferenceContext<'_> {
     }
 
     /// `ЭтотОбъект.Метод()` inside a client common module: select among sibling declarations
-    /// reachable in the caller's preprocessor environment, requiring `Экспорт` in every checked
-    /// caller environment. Arguments have already been inferred by `infer_call`.
+    /// reachable in the caller's preprocessor environment (falling back to the base module's
+    /// reachable declarations in an adopted CFE module), requiring `Экспорт` in every checked
+    /// caller `(env, Сервер)` mode. Arguments have already been inferred by `infer_call`.
     pub(super) fn infer_self_common_module_call(
         &mut self,
         module_name: &Name,
@@ -71,21 +72,40 @@ impl InferenceContext<'_> {
         args: &[ExprId],
         callee: ExprId,
     ) -> TypeId {
-        let reachable = self.find_reachable_local_methods(method_name);
-        if reachable.is_empty() {
-            // An adopted extension common module may call an export declared only in the base
-            // body, which ordinary (non-weaving) inference resolves via the qualified path so
-            // argument-binding diagnostics still see the base signature.
-            if self.find_local_method(method_name).is_none() {
-                return self.infer_qualified_call(
-                    module_name,
-                    method_name,
-                    args,
-                    callee,
-                    true,
-                    false,
-                );
+        let mut reachable = self.find_reachable_local_methods(method_name);
+        if reachable.is_empty() && self.find_local_method(method_name).is_none() {
+            let resolver = self.get_resolver();
+            match resolver.resolve_qualified_method_declarations(self.db, module_name, method_name)
+            {
+                Ok(found) => {
+                    let mut has_any_decl = false;
+                    for body_decls in found.bodies {
+                        for method_id in body_decls {
+                            if let Some(decl) = self.db.interface_method(method_id) {
+                                has_any_decl = true;
+                                if self.is_method_reachable_here(&decl) {
+                                    reachable.push(decl);
+                                }
+                            }
+                        }
+                        if has_any_decl {
+                            break;
+                        }
+                    }
+                    if reachable.is_empty() && !has_any_decl && found.incomplete_tail {
+                        return self.db.unknown();
+                    }
+                }
+                Err(hir_def::resolver::QualifiedMethodError::BodyUnread) => {
+                    return self.db.unknown();
+                }
+                Err(
+                    hir_def::resolver::QualifiedMethodError::NotFound
+                    | hir_def::resolver::QualifiedMethodError::NotVisibleInConfigs,
+                ) => {}
             }
+        }
+        if reachable.is_empty() {
             self.push_inference_diagnostic(InferenceDiagnostic::UnresolvedMethodCall {
                 expr: callee,
                 receiver_name: module_name.clone(),
@@ -106,47 +126,54 @@ impl InferenceContext<'_> {
         } else {
             if !self.body_env.is_empty() {
                 let opts = self.db.env_options_for_file(self.context_file_id);
-                let decl_env = |m: &hir_def::module_interface::MethodDecl| {
-                    if m.id.module.file_id == self.context_file_id {
-                        crate::method_environment::effective_method_env(self.db, m.id, &opts)
-                    } else {
-                        EnvFlags::ALL
-                    }
+                let decl_modes = |m: &hir_def::module_interface::MethodDecl| {
+                    let dir = m
+                        .directives
+                        .iter()
+                        .find(|d| hir_def::execution_env::is_compilation_directive(d))
+                        .copied();
+                    let mask = hir_def::execution_env::directive_env(
+                        dir,
+                        bsl_metadata::ModuleType::CommonModule,
+                        &opts,
+                    );
+                    (m.preproc_server_true & mask, m.preproc_server_false & mask)
                 };
-                let mut exports_env = EnvFlags::EMPTY;
-                let mut unknown_export_env = false;
-                for m in &exports {
-                    let env = decl_env(m);
-                    if env.is_empty() {
-                        unknown_export_env = true;
-                        break;
-                    }
-                    exports_env = exports_env | env;
-                }
-                if !unknown_export_env && !exports_env.is_empty() {
-                    let uncovered = self.body_env.without(exports_env) & self.checked_env;
-                    if !uncovered.is_empty() {
-                        let non_exports_env = reachable
-                            .iter()
-                            .filter(|m| !m.is_export)
-                            .fold(EnvFlags::EMPTY, |acc, m| acc | decl_env(m));
-                        if uncovered.intersects(non_exports_env) {
-                            self.push_inference_diagnostic(
-                                InferenceDiagnostic::UnresolvedMethodCall {
-                                    expr: callee,
-                                    receiver_name: module_name.clone(),
-                                    method_name: method_name.clone(),
-                                    kind: UnresolvedMethodKind::MethodNotExport,
-                                },
-                            );
-                        } else {
-                            self.check_member_env(
-                                callee,
-                                method_name,
-                                exports_env,
-                                EnvMemberKind::Method,
-                            );
-                        }
+                let checked = self.body_env & self.checked_env;
+                let need_st = checked & self.possible_server_true;
+                let need_sf = checked & self.possible_server_false;
+                let (exports_st, exports_sf) =
+                    exports.iter().fold((EnvFlags::EMPTY, EnvFlags::EMPTY), |(st, sf), m| {
+                        let (mst, msf) = decl_modes(m);
+                        (st | mst, sf | msf)
+                    });
+                let missing_st = need_st.without(exports_st);
+                let missing_sf = need_sf.without(exports_sf);
+                let missing = missing_st | missing_sf;
+                if !missing.is_empty() {
+                    let (non_st, non_sf) = reachable.iter().filter(|m| !m.is_export).fold(
+                        (EnvFlags::EMPTY, EnvFlags::EMPTY),
+                        |(st, sf), m| {
+                            let (mst, msf) = decl_modes(m);
+                            (st | mst, sf | msf)
+                        },
+                    );
+                    if missing_st.intersects(non_st) || missing_sf.intersects(non_sf) {
+                        self.push_inference_diagnostic(InferenceDiagnostic::UnresolvedMethodCall {
+                            expr: callee,
+                            receiver_name: module_name.clone(),
+                            method_name: method_name.clone(),
+                            kind: UnresolvedMethodKind::MethodNotExport,
+                        });
+                    } else {
+                        self.push_inference_diagnostic(
+                            InferenceDiagnostic::UnavailableInEnvironment {
+                                expr: callee,
+                                name: method_name.clone(),
+                                member_kind: EnvMemberKind::Method,
+                                missing,
+                            },
+                        );
                     }
                 }
             }
