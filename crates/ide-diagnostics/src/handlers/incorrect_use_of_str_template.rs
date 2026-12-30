@@ -937,6 +937,12 @@ mod tests {
             r#"ПолучитьШаблон("Приветствие"), Х"#,
             r#"Х + " из %1", Х, 2"#,
             r#"?(Х, "без параметров", "с %1"), Х"#,
+            r#", "текст""#,
+            r#"НСтр(, "ru"), Х"#,
+            r#""текст" + , Х"#,
+            r#"-"123", Х"#,
+            r#"+"123", Х"#,
+            r#""Код %1" + (-"2"), Х"#,
         ] {
             assert_eq!(reported(argument), 0, "{argument}");
         }
@@ -949,5 +955,26 @@ mod tests {
         assert_eq!(reported(r#"НСтр("ru = 'Строка %1'" + "; en = 'Row %1'"), Х"#), 0);
         assert_eq!(reported(r#"НСтр("ru = 'Строка'"), Х"#), 1);
         assert_eq!(reported("\"Строка %1\n|из %2\", Х"), 1);
+        assert_eq!(reported(r#""Ошибка %2" + Символы.ПС + "Детали: %1", Х"#), 1);
+        assert_eq!(reported(r#""Ошибка %1" + Chars.LF + "Детали: %2", Х, 2"#), 0);
+        assert_eq!(
+            reported(r#"НСтр("ru = 'Ошибка %1'") + Символы.ПС + НСтр("ru = 'Детали: %2'"), Х"#),
+            1
+        );
+        assert_eq!(
+            reported(r#"НСтр("ru = 'Ошибка %1'") + Символы.ПС + НСтр("ru = 'Детали: %2'"), Х, 2"#),
+            0
+        );
+    }
+
+    #[test]
+    fn nstr_language_selection_and_translations_are_checked_accurately() {
+        assert_eq!(reported(r#"НСтр("ru='Заказ %1'" + "; en='Order %2'", "ru"), Х"#), 0);
+        assert_eq!(reported(r#"НСтр("ru='Заказ %1'" + "; en='Order %2'", "RU"), Х"#), 0);
+        assert_eq!(reported(r#"НСтр("ru='Заказ %1'" + "; en='Order %2'", "en"), Х"#), 1);
+        assert_eq!(reported(r#"НСтр("ru='Заказ %1'; en='Order %2'"), Х"#), 1);
+        assert_eq!(reported(r#"НСтр("ru='Заказ %1'; en='Order %2'", КодЯзыка), Х"#), 0);
+        assert_eq!(reported(r#"НСтр("ru='Заказ %1'; en='Order %1'", КодЯзыка)"#), 1);
+        assert_eq!(reported(r#"НСтр("ru='Заказ %1'; uk=''"), Х"#), 0);
     }
 }
