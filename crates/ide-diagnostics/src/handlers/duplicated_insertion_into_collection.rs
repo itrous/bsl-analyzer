@@ -246,6 +246,10 @@ impl<'a> InsertionTracker<'a> {
     }
 
     fn hash_expr_into(&self, expr_id: ExprId, hasher: &mut FxHasher) {
+        if self.body.is_await_expression(expr_id.to_idx()) {
+            hasher.write_u8(expr_tag::AWAIT);
+        }
+
         match self.body.expr(expr_id) {
             Expr::Missing => {
                 hasher.write_u8(expr_tag::MISSING);
@@ -1310,11 +1314,14 @@ mod tests {
             ("-А", "+А"),
             ("?(А, 1, 2)", "?(Б, 1, 2)"),
             ("?(А, 1, 2)", "?(А, 2, 1)"),
+            ("А", "Ждать А"),
+            ("Прочитать(1)", "Ждать Прочитать(1)"),
+            ("?(А, Б, 1)", "?(А, Ждать Б, 1)"),
             ("Ждать Прочитать(1)", "Ждать Прочитать(2)"),
         ] {
             assert_eq!(reported(first, second), 0, "{first} | {second}");
         }
-        for same in ["-А", "Не А", "?(А, 1, 2)"] {
+        for same in ["-А", "Не А", "?(А, 1, 2)", "Ждать А"] {
             assert_eq!(reported(same, same), 1, "{same}");
         }
     }
