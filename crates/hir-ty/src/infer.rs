@@ -37,6 +37,7 @@ use crate::method_resolution;
 
 #[path = "infer_branch_flow.rs"]
 mod branch_flow;
+pub use branch_flow::FormDataMetadataCall;
 #[path = "infer_form_self.rs"]
 mod form_self_members;
 #[path = "infer_query_facts.rs"]
@@ -159,6 +160,7 @@ pub(crate) mod heap_estimate {
                 r.call_arg_bindings.len(),
             )
             + vec_bytes::<ExprId>(r.return_expr_ids.len())
+            + vec_bytes::<FormDataMetadataCall>(r.form_data_metadata_calls.len())
             + vec_bytes::<ExprId>(r.spreadsheet_style_constructors.len())
             + crate::static_string::result_extras_heap(
                 &r.text_flow,
@@ -180,6 +182,7 @@ pub(crate) mod heap_estimate {
                 r.diagnostics.len(),
                 r.call_arg_bindings.len(),
             )
+            + vec_bytes::<FormDataMetadataCall>(r.form_data_metadata_calls.len())
             + vec_bytes::<ExprId>(r.spreadsheet_style_constructors.len())
             + crate::static_string::result_extras_heap(
                 &r.text_flow,
@@ -2074,6 +2077,7 @@ pub struct BodyInferenceResult {
     pub reaching_defs_work_spent: usize,
 
     pub(crate) return_expr_ids: Vec<ExprId>,
+    pub(crate) form_data_metadata_calls: Vec<FormDataMetadataCall>,
     /// Sorted `ExprId`s of style constructors proven to decorate only spreadsheet documents.
     pub(crate) spreadsheet_style_constructors: Box<[ExprId]>,
     /// Some value the method returns may have no known type. The return type cannot say so: an
@@ -2106,6 +2110,7 @@ impl BodyInferenceResult {
             reaching_defs_incomplete: false,
             reaching_defs_work_spent: 0,
             return_expr_ids: Vec::new(),
+            form_data_metadata_calls: Vec::new(),
             spreadsheet_style_constructors: Box::default(),
             open_result: false,
         }
@@ -2140,6 +2145,7 @@ pub struct ModuleCodeInferenceResult {
     pub reaching_defs_incomplete: bool,
     /// See [`BodyInferenceResult::reaching_defs_work_spent`].
     pub reaching_defs_work_spent: usize,
+    pub form_data_metadata_calls: Vec<FormDataMetadataCall>,
     pub(crate) spreadsheet_style_constructors: Box<[ExprId]>,
 }
 
@@ -2165,6 +2171,7 @@ impl Default for ModuleCodeInferenceResult {
             query_facts_incomplete: false,
             reaching_defs_incomplete: false,
             reaching_defs_work_spent: 0,
+            form_data_metadata_calls: Vec::new(),
             spreadsheet_style_constructors: Box::default(),
         }
     }
@@ -2196,6 +2203,7 @@ impl ModuleCodeInferenceResult {
             query_facts_incomplete: body.query_facts_incomplete,
             reaching_defs_incomplete: body.reaching_defs_incomplete,
             reaching_defs_work_spent: body.reaching_defs_work_spent,
+            form_data_metadata_calls: body.form_data_metadata_calls,
             spreadsheet_style_constructors: body.spreadsheet_style_constructors,
         }
     }
@@ -2349,6 +2357,15 @@ impl InferOwnerResult {
         match self {
             InferOwnerResult::Method(r) => &r.binding_types,
             InferOwnerResult::ModuleCode(r) => &r.binding_types,
+        }
+    }
+
+    /// Zero-argument `Метаданные()` / `Metadata()` calls whose receiver holds a form-data
+    /// structure on every executable path reaching the call.
+    pub fn form_data_metadata_calls(&self) -> &[FormDataMetadataCall] {
+        match self {
+            InferOwnerResult::Method(r) => &r.form_data_metadata_calls,
+            InferOwnerResult::ModuleCode(r) => &r.form_data_metadata_calls,
         }
     }
 
@@ -4749,6 +4766,7 @@ impl<'db> InferenceContext<'db> {
     pub fn finish(mut self) -> BodyInferenceResult {
         let notify_receiver_resolutions = self.finish_notify_receiver_resolutions();
         let notify_receiver_indeterminate = self.finish_notify_receiver_indeterminate();
+        let form_data_metadata_calls = self.finish_form_data_metadata_calls();
         let shadow_facts = crate::static_string::CallShadowFacts::collect(
             &self.user_call_targets,
             &self.bare_name_resolutions,
@@ -4820,6 +4838,7 @@ impl<'db> InferenceContext<'db> {
             reaching_defs_incomplete,
             reaching_defs_work_spent,
             return_expr_ids: self.return_expr_ids,
+            form_data_metadata_calls,
             spreadsheet_style_constructors,
             open_result,
         }
@@ -6695,69 +6714,6 @@ impl<'db> InferenceContext<'db> {
         }
     }
 
-    /// False when a write reaching the local `receiver_expr` is read through may hold a value
-    /// with `field`.
-    ///
-    /// The writes are followed through [`Self::types_on_every_path`] with
-    /// [`PathWalk::inferred_leaves`], so a write is judged by the type inferred for its own
-    /// right-hand side unless that value is itself read through a local, whose writes are then
-    /// judged in turn; a member, an index or a method call of a local holds one type only when
-    /// the local does. A receiver read through no local written in this body answers true. A
-    /// parameter or a declaration reaching the read, a loop element of an unknown collection and
-    /// an untyped write may hold anything. A value a call writes through a by-reference argument
-    /// or `Выполнить` assigns is not among the writes, as for any other read of the object.
-    fn metadata_miss_holds_on_every_write(
-        &self,
-        receiver_expr: ExprId,
-        field: &hir_def::Name,
-    ) -> bool {
-        if !self.read_through_local(receiver_expr) {
-            return true;
-        }
-        let mut walk = PathWalk { inferred_leaves: true, ..PathWalk::default() };
-        let Some(types) = self.types_on_every_path(receiver_expr, &mut walk) else {
-            return false;
-        };
-        !types.is_empty() && types.iter().all(|ty| self.value_certainly_lacks_field(*ty, field))
-    }
-
-    /// Whether `expr` is a local written in this body, or a member, an index or a method call
-    /// whose receiver chain starts at one.
-    fn read_through_local(&self, expr: ExprId) -> bool {
-        match self.body.expr(expr) {
-            Expr::Path(name) => self.body_writes_name(name),
-            Expr::Field { base, .. } | Expr::Index { base, .. } => {
-                self.read_through_local(ExprId::from_idx(*base))
-            }
-            Expr::MethodCall { receiver, .. } => {
-                self.read_through_local(ExprId::from_idx(*receiver))
-            }
-            Expr::Call { callee, .. } => match self.body.expr_idx(*callee) {
-                Expr::Field { base, .. } => self.read_through_local(ExprId::from_idx(*base)),
-                _ => false,
-            },
-            _ => false,
-        }
-    }
-
-    /// Whether a value of `ty` cannot answer `field`: an empty value, or a metadata object whose
-    /// field set is closed and lacks it. Every alternative of a union must be such a value.
-    fn value_certainly_lacks_field(&self, ty: TypeId, field: &hir_def::Name) -> bool {
-        match self.db.lookup_type(ty) {
-            TypeKind::Undefined | TypeKind::Null => true,
-            TypeKind::Union(arms) => {
-                arms.iter().all(|arm| self.value_certainly_lacks_field(*arm, field))
-            }
-            TypeKind::MetadataRef(_) | TypeKind::ThisObject { .. } => {
-                let obj_resolver =
-                    crate::object_resolver::DbObjectResolver::new(self.db, self.context_file_id);
-                !crate::field_enum::metadata_fields_open(self.db, &obj_resolver, ty)
-                    && self.lacks_field(ty, field)
-            }
-            _ => false,
-        }
-    }
-
     /// True when every type `receiver_expr` can hold on the paths reaching it is a closed
     /// receiver lacking the member; false when that set cannot be vouched for.
     fn miss_holds_on_every_path(
@@ -6862,6 +6818,10 @@ impl<'db> InferenceContext<'db> {
                 through_receiver(receiver, walk, true)
             }
             Expr::Call { callee, .. } if walk.inferred_leaves => {
+                let callee_id = ExprId::from_idx(*callee);
+                if walk.weigh_possible_writes && self.call_result_open(callee_id) {
+                    return None;
+                }
                 match self.body.expr_idx(*callee) {
                     Expr::Field { base, .. } => through_receiver(base, walk, true),
                     _ => Some(vec![self.expr_types.get(&expr).copied()?]),
@@ -6876,6 +6836,13 @@ impl<'db> InferenceContext<'db> {
             }
             Expr::Literal(_) | Expr::New { .. } | Expr::Array(_) if walk.inferred_leaves => {
                 Some(vec![self.expr_types.get(&expr).copied()?])
+            }
+            Expr::Ternary { then_expr, else_expr, .. }
+                if walk.inferred_leaves && walk.weigh_possible_writes =>
+            {
+                let mut out = self.types_on_every_path(ExprId::from_idx(*then_expr), walk)?;
+                out.extend(self.types_on_every_path(ExprId::from_idx(*else_expr), walk)?);
+                Some(out)
             }
             Expr::Path(name) => {
                 let cache_key = (expr, walk.follow_in_place_writes);
@@ -7027,9 +6994,6 @@ impl<'db> InferenceContext<'db> {
                 types
             }
             Expr::New { type_name: Some(_), .. } => {
-                Some(vec![self.expr_types.get(&expr).copied()?])
-            }
-            _ if walk.inferred_leaves && !self.read_through_local(expr) => {
                 Some(vec![self.expr_types.get(&expr).copied()?])
             }
             _ => None,
@@ -8216,15 +8180,12 @@ impl<'db> InferenceContext<'db> {
                             &obj_resolver,
                             base_ty,
                         )
-                        || (crate::field_lookup::is_record_manager_form_data(self.db, base_ty)
-                            && !crate::field_enum::metadata_fields_open(
-                                self.db,
-                                &obj_resolver,
-                                crate::field_lookup::project_form_data_for_fields_id(
-                                    self.db, base_ty,
-                                )
-                                .unwrap_or(base_ty),
-                            ))
+                        || self.closed_form_data_field_receiver(
+                            base_id,
+                            base_ty,
+                            &obj_resolver,
+                            field,
+                        )
                         || closed_platform_object;
                     // `Метаданные.Справочники` is closed on the same grounds as the manager
                     // collection, but only where the configuration is visible: an external
@@ -9668,12 +9629,16 @@ impl<'db> InferenceContext<'db> {
                     } else if let Some(receiver_name) = receiver_display_name(self.db, receiver_ty)
                         .or_else(|| self.record_sets_miss_receiver_name(receiver_ty, &method_name))
                     {
-                        self.push_inference_diagnostic(InferenceDiagnostic::UnresolvedMethodCall {
-                            expr: callee,
-                            receiver_name,
-                            method_name: method_name.clone(),
-                            kind: UnresolvedMethodKind::MethodNotFound,
-                        });
+                        if self.form_data_method_miss_allowed(base_id, receiver_ty, &method_name) {
+                            self.push_inference_diagnostic(
+                                InferenceDiagnostic::UnresolvedMethodCall {
+                                    expr: callee,
+                                    receiver_name,
+                                    method_name: method_name.clone(),
+                                    kind: UnresolvedMethodKind::MethodNotFound,
+                                },
+                            );
+                        }
                     } else if let Some(platform_type) =
                         self.closed_platform_type_candidate(receiver_ty)
                     {
@@ -11388,6 +11353,15 @@ fn receiver_display_name(db: &dyn TypeKernelDb, receiver_ty: TypeId) -> Option<h
         // run time as on any other known receiver.
         TypeKind::FormData { kind: FormDataFacet::Collection, underlying: None } => {
             Some(hir_def::Name::new("ДанныеФормыКоллекция"))
+        }
+        // Form data of an object attribute is always ДанныеФормыСтруктура (only `Свойство`)
+        // or ДанныеФормыСтруктураСКоллекцией (its fixed collection methods + `Свойство`) on
+        // both client and server — never the backing object itself.
+        TypeKind::FormData { kind: FormDataFacet::Structure, .. } => {
+            Some(hir_def::Name::new("ДанныеФормыСтруктура"))
+        }
+        TypeKind::FormData { kind: FormDataFacet::StructureWithCollection, .. } => {
+            Some(hir_def::Name::new("ДанныеФормыСтруктураСКоллекцией"))
         }
         _ => None,
     }

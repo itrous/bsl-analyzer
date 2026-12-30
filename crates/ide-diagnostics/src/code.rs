@@ -181,6 +181,7 @@ pub enum DiagnosticCode {
     CommonModuleNameWords,
     CommonModuleVariables,
     DenyIncompleteValues,
+    DocumentRealTimePostingOfCalculations,
     ForbiddenMetadataName,
     DocumentWritesModifiedRegisterRecords,
     MetadataObjectNameLength,

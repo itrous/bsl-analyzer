@@ -1,6 +1,5 @@
 use std::collections::HashSet;
 
-use bsl_platform::PlatformDataInner;
 use ide_db::base_db::Locale;
 use ide_db::RootDatabase;
 use stdx::case::CaseExt;
@@ -88,7 +87,7 @@ pub(super) fn type_string_completions<DB: RootDatabase>(
     // Platform value types. Generic templated names such as
     // `ДокументСсылка.<Имя документа>` are skipped in `consider`: the concrete
     // forms come from the configuration below.
-    for ty in PlatformDataInner::instance().all_types() {
+    for ty in db.platform_data().all_types() {
         for &locale in locales {
             let name = match locale {
                 Locale::Ru => ty.name.as_str(),
