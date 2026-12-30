@@ -681,3 +681,308 @@ fn foreach_loop_rebinds_variable_across_consecutive_register_sets() {
         "second ForEach loop must bind to the second register's record type, not the first"
     );
 }
+
+/// Each pass of a loop binds its variable anew, so what a branch of the previous pass assigned
+/// to it says nothing about the element this pass reads. The control calls the same missing
+/// method where that assignment does reach the call.
+#[test]
+fn a_loop_variable_does_not_carry_the_previous_pass_into_the_next() {
+    if !has_platform_data() {
+        return;
+    }
+    let looped = |created: &str| {
+        format!(
+            r#"
+//- /test.bsl
+Процедура Тест(Массив) Экспорт
+    Для Каждого Счет Из Массив Цикл
+        Если Счет = Неопределено Тогда
+            Счет = Справочники.Справочник1.СоздатьЭлемент();
+{created}
+        Иначе
+            Счет = Счет.ПолучитьОбъект();
+        КонецЕсли;
+    КонецЦикла;
+КонецПроцедуры
+"#
+        )
+    };
+    let (db, file_id) = setup(&looped(""));
+    assert_eq!(unresolved(&db, file_id), vec![]);
+
+    let (db, file_id) = setup(&looped("            Счет.ПолучитьОбъект();"));
+    let reported = unresolved(&db, file_id);
+    assert_eq!(reported.len(), 1, "{reported:?}");
+    assert!(reported[0].0.starts_with("ПолучитьОбъект у СправочникОбъект"), "{reported:?}");
+}
+
+#[test]
+fn outer_undefined_guard_does_not_suppress_loop_rebind_inside_branch() {
+    if !has_platform_data() {
+        return;
+    }
+    let code = r#"
+//- /test.bsl
+// Возвращаемое значение:
+//  Массив из СправочникСсылка.Справочник1 - ссылки.
+Функция Ссылки()
+    Результат = Новый Массив;
+    Результат.Добавить(Справочники.Справочник1.ПустаяСсылка());
+    Возврат Результат;
+КонецФункции
+
+Процедура Тест() Экспорт
+    Элемент = Неопределено;
+    Если Элемент = Неопределено Тогда
+        Для Каждого Элемент Из Ссылки() Цикл
+            Элемент.НетТакогоМетода();
+        КонецЦикла;
+    КонецЕсли;
+КонецПроцедуры
+"#;
+    let (db, file_id) = setup(code);
+    let reported = unresolved(&db, file_id);
+    assert_eq!(reported.len(), 1, "{reported:?}");
+    assert!(
+        reported[0].0.starts_with("НетТакогоМетода у СправочникСсылка.Справочник1"),
+        "{reported:?}"
+    );
+}
+
+#[test]
+fn branch_selected_collection_keeps_all_element_types_for_loop_variable() {
+    if !has_platform_data() {
+        return;
+    }
+    let code = r#"
+//- /test.bsl
+Процедура Тест(Флаг) Экспорт
+    Счет = Справочники.Справочник1.НайтиПоКоду("01");
+    Список = Новый Массив;
+    Список.Добавить(Счет);
+    Если Флаг Тогда
+        Список = Метаданные.Справочники;
+    КонецЕсли;
+    Для Каждого Счет Из Список Цикл
+        Если Флаг Тогда
+            Счет = Справочники.Справочник1.СоздатьЭлемент();
+        Иначе
+            Счет = Счет.ПолучитьОбъект();
+        КонецЕсли;
+    КонецЦикла;
+КонецПроцедуры
+"#;
+    let (db, file_id) = setup(code);
+    assert_eq!(unresolved(&db, file_id), vec![]);
+}
+
+#[test]
+fn branch_selected_parameter_collection_keeps_element_unknown_at_loop_header() {
+    if !has_platform_data() {
+        return;
+    }
+    let code = r#"
+//- /test.bsl
+Процедура Тест(Флаг, Список) Экспорт
+    Счет = Справочники.Справочник1.НайтиПоКоду("01");
+    Если Флаг Тогда
+        Список = Метаданные.Справочники;
+    КонецЕсли;
+    Для Каждого Счет Из Список Цикл
+        Если Флаг Тогда
+            Счет = Справочники.Справочник1.СоздатьЭлемент();
+        Иначе
+            Счет = Счет.ПолучитьОбъект();
+        КонецЕсли;
+    КонецЦикла;
+КонецПроцедуры
+"#;
+    let (db, file_id) = setup(code);
+    assert_eq!(unresolved(&db, file_id), vec![]);
+}
+
+#[test]
+fn loop_over_untyped_or_typed_array_without_reassignments_stays_silent() {
+    if !has_platform_data() {
+        return;
+    }
+    let code = r#"
+//- /test.bsl
+// Возвращаемое значение:
+//  Массив из СправочникСсылка.Справочник1 - ссылки.
+Функция Ссылки()
+    Результат = Новый Массив;
+    Результат.Добавить(Справочники.Справочник1.ПустаяСсылка());
+    Возврат Результат;
+КонецФункции
+
+Процедура Тест(Флаг) Экспорт
+    Перем Элемент;
+    Список = Новый Массив;
+    Список.Добавить(Справочники.Справочник1.СоздатьЭлемент());
+    Если Флаг Тогда
+        Список = Ссылки();
+    КонецЕсли;
+    Если Элемент = Неопределено Тогда
+        Для Каждого Элемент Из Список Цикл
+            Если Не Флаг Тогда
+                Элемент.Записать();
+            КонецЕсли;
+        КонецЦикла;
+    КонецЕсли;
+КонецПроцедуры
+"#;
+    let (db, file_id) = setup(code);
+    assert_eq!(unresolved(&db, file_id), vec![]);
+}
+
+#[test]
+fn loop_variable_uses_eval_point_and_executable_paths() {
+    if !has_platform_data() {
+        return;
+    }
+    // `ИначеЕсли` condition reads only the loop binding, not the sibling `Тогда` write.
+    assert!(
+        unresolved_names(
+            r#"
+//- /test.bsl
+// Возвращаемое значение:
+//  Массив из СправочникСсылка.Справочник1 - ссылки.
+Функция Ссылки()
+    Результат = Новый Массив;
+    Результат.Добавить(Справочники.Справочник1.ПустаяСсылка());
+    Возврат Результат;
+КонецФункции
+
+Процедура Тест(Флаг) Экспорт
+    Для Каждого Счет Из Ссылки() Цикл
+        Если Флаг Тогда
+            Счет = Справочники.Справочник1.СоздатьЭлемент();
+        ИначеЕсли Счет.ПолучитьОбъект() <> Неопределено Тогда
+            Продолжить;
+        КонецЕсли;
+    КонецЦикла;
+КонецПроцедуры
+"#,
+        )
+        .is_empty(),
+        "loop binding reaching elsif condition must resolve ПолучитьОбъект",
+    );
+
+    // After `Продолжить` on the sibling branch, only the created object reaches the call.
+    assert_eq!(
+        unresolved_names(
+            r#"
+//- /test.bsl
+Процедура Тест(Список, Флаг) Экспорт
+    Для Каждого Счет Из Список Цикл
+        Если Флаг Тогда
+            Продолжить;
+        Иначе
+            Счет = Справочники.Справочник1.СоздатьЭлемент();
+        КонецЕсли;
+        Счет.ПолучитьОбъект();
+    КонецЦикла;
+КонецПроцедуры
+"#,
+        ),
+        vec!["ПолучитьОбъект у СправочникОбъект.Справочник1".to_string()],
+    );
+
+    // Copying a local into the loop variable inside `Иначе` preserves the source's executable type.
+    assert!(
+        unresolved_names(
+            r#"
+//- /test.bsl
+Процедура Тест(Флаг) Экспорт
+    Для Каждого Элемент Из Метаданные.Справочники Цикл
+        Источник = Документы.Документ1.СоздатьДокумент();
+        Если Флаг Тогда
+            Источник = Документы.Документ1.ПустаяСсылка();
+        Иначе
+            Элемент = Источник;
+            Элемент.Записать();
+        КонецЕсли;
+    КонецЦикла;
+КонецПроцедуры
+"#,
+        )
+        .is_empty(),
+        "copying a local into a loop variable must follow executable defs of the source",
+    );
+}
+
+#[test]
+fn index_assignment_does_not_suppress_missing_method() {
+    if !has_platform_data() {
+        return;
+    }
+    assert_eq!(
+        unresolved_names(
+            r#"
+//- /test.bsl
+Процедура Тест()
+    Об = Справочники.Справочник1.СоздатьЭлемент();
+    Об["Наименование"] = "Тест";
+    Об.НетТакогоМетода();
+КонецПроцедуры
+"#,
+        ),
+        vec!["НетТакогоМетода у СправочникОбъект.Справочник1".to_string()],
+    );
+
+    assert_eq!(
+        unresolved_names(
+            r#"
+//- /test.bsl
+Процедура Тест(Флаг)
+    Об = Справочники.Справочник1.СоздатьЭлемент();
+    Пока Флаг Цикл
+        Об["Наименование"] = "Тест";
+        Копия = Об;
+        Копия.НетТакогоМетода();
+    КонецЦикла;
+КонецПроцедуры
+"#,
+        ),
+        vec!["НетТакогоМетода у СправочникОбъект.Справочник1".to_string()],
+    );
+
+    let branches = (1..=12)
+        .map(|i| {
+            format!("        Если Стр.Вид = {i} Тогда Об[Стр.Ключ] = Стр.Значение; КонецЕсли;\n")
+        })
+        .collect::<String>();
+    let loop_many_writes = format!(
+        "//- /test.bsl\nПроцедура Тест(Пакет)\n    Об = Справочники.Справочник1.СоздатьЭлемент();\n    Для Каждого Стр Из Пакет Цикл\n{branches}    КонецЦикла;\n    Об.НетТакогоМетода();\nКонецПроцедуры\n"
+    );
+    assert_eq!(
+        unresolved_names(&loop_many_writes),
+        vec!["НетТакогоМетода у СправочникОбъект.Справочник1".to_string()],
+    );
+
+    let linear_writes = (0..18)
+        .map(|i| format!("    Об[Пакет[{i}].Ключ] = Пакет[{i}].Значение;\n"))
+        .collect::<String>();
+    let linear_chain = format!(
+        "//- /test.bsl\nПроцедура Тест(Пакет)\n    Об = Справочники.Справочник1.СоздатьЭлемент();\n{linear_writes}    Об.НетТакогоМетода();\nКонецПроцедуры\n"
+    );
+    assert_eq!(
+        unresolved_names(&linear_chain),
+        vec!["НетТакогоМетода у СправочникОбъект.Справочник1".to_string()],
+    );
+
+    assert_eq!(
+        unresolved_names(
+            r#"
+//- /test.bsl
+Процедура Тест() Экспорт
+    Об = Документы.Документ1.СоздатьДокумент();
+    Об["Реквизит1"] = "Тест";
+    Об.Ссылка.Записать();
+КонецПроцедуры
+"#,
+        ),
+        vec!["Записать у ДокументСсылка.Документ1".to_string()],
+    );
+}
