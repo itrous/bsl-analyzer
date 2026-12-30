@@ -86,44 +86,11 @@ fn owner_object_name(name: &str) -> String {
 /// Map a type-kernel `MetadataKind` (ref, object, or record-set form) to the
 /// `MdoType` that identifies the object family on disk.
 fn mdo_type_of_kind(kind: MetadataKind) -> Option<MdoType> {
-    if let Some(mdo) = kind.ref_mdo_type() {
-        return Some(mdo);
-    }
-    Some(match kind {
-        MetadataKind::CatalogObject => MdoType::Catalog,
-        MetadataKind::DocumentObject => MdoType::Document,
-        MetadataKind::TaskObject => MdoType::Task,
-        MetadataKind::BusinessProcessObject => MdoType::BusinessProcess,
-        MetadataKind::ExchangePlanObject => MdoType::ExchangePlan,
-        MetadataKind::ChartOfAccountsObject => MdoType::ChartOfAccounts,
-        MetadataKind::ChartOfCharacteristicTypesObject => MdoType::ChartOfCharacteristicTypes,
-        MetadataKind::ChartOfCalculationTypesObject => MdoType::ChartOfCalculationTypes,
-        MetadataKind::DataProcessorObject => MdoType::DataProcessor,
-        MetadataKind::ReportObject => MdoType::Report,
-        MetadataKind::ConstantValueManager => MdoType::Constant,
-        MetadataKind::QueueMessage => MdoType::Queue,
-        MetadataKind::InformationRegisterRecordSet
-        | MetadataKind::InformationRegisterRecordManager
-        | MetadataKind::InformationRegisterRecord => MdoType::InformationRegister,
-        MetadataKind::AccumulationRegisterRecordSet | MetadataKind::AccumulationRegisterRecord => {
-            MdoType::AccumulationRegister
-        }
-        MetadataKind::AccountingRegisterRecordSet | MetadataKind::AccountingRegisterRecord => {
-            MdoType::AccountingRegister
-        }
-        MetadataKind::CalculationRegisterRecordSet | MetadataKind::CalculationRegisterRecord => {
-            MdoType::CalculationRegister
-        }
-        // Tabular sections and register parts are typed as a qualified `MetadataRef`
-        // whose kind carries the owning object's `MdoType`; navigate to the owner.
-        MetadataKind::TabularSection { parent }
-        | MetadataKind::TabularSectionRow { parent }
-        | MetadataKind::RegisterDimension { parent }
-        | MetadataKind::RegisterResource { parent }
-        | MetadataKind::RegisterAttribute { parent }
-        | MetadataKind::RegisterFilter { parent } => parent,
-        _ => return None,
-    })
+    (!matches!(
+        kind,
+        MetadataKind::ExternalDataProcessorObject | MetadataKind::ExternalReportObject
+    ))
+    .then(|| kind.owner_mdo_type())
 }
 
 fn navigate_to_mdo(
