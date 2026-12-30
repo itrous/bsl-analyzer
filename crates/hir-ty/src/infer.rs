@@ -1661,6 +1661,8 @@ type ModeMasks = [hir_def::execution_env::EnvFlags; 2];
 pub(crate) struct TextFlow {
     /// Bare assignment targets whose storage is private to this invocation.
     pub(crate) local_writes: FxHashSet<ExprId>,
+    /// Bare assignment targets that hit a visible global export in scope.
+    pub(crate) visible_export_writes: FxHashSet<ExprId>,
     pub(crate) torn_exports: Box<[NormName]>,
     pub(crate) shadow_facts: crate::static_string::CallShadowFacts,
     environments: Option<ModeMasks>,
@@ -4773,7 +4775,7 @@ impl<'db> InferenceContext<'db> {
         let reaching_defs_work_spent = self.reaching_defs_work_spent.get();
         let query_facts =
             if query_facts_incomplete { Default::default() } else { self.query_facts() };
-        let local_writes = self.local_writes();
+        let (local_writes, visible_export_writes) = self.local_writes();
         let spreadsheet_style_constructors = if query_facts_incomplete {
             Box::default()
         } else {
@@ -4805,6 +4807,7 @@ impl<'db> InferenceContext<'db> {
             owner: self.owner,
             text_flow: TextFlow {
                 local_writes,
+                visible_export_writes,
                 environments: self.text_environments(),
                 context_file: Some(self.context_file_id),
                 paired_base: self.paired_base(),
@@ -5304,10 +5307,11 @@ impl<'db> InferenceContext<'db> {
     /// Flow typing an assignment does not establish ownership: another body
     /// can change an export, and two reference parameters may alias. Use the
     /// declaration visible at each write, not all bindings retained by lowering.
-    fn local_writes(&mut self) -> FxHashSet<ExprId> {
+    fn local_writes(&mut self) -> (FxHashSet<ExprId>, FxHashSet<ExprId>) {
         let mut writes = FxHashSet::default();
+        let mut visible_export_writes = FxHashSet::default();
         if self.body_assignment_stmts.is_empty() {
-            return writes;
+            return (writes, visible_export_writes);
         }
         let resolver = self.get_resolver();
         let method = matches!(self.owner, DefWithBodyId::Method(_));
@@ -5395,6 +5399,13 @@ impl<'db> InferenceContext<'db> {
                 });
                 let Stmt::Assign { target, .. } = self.body.stmt(stmt) else { continue };
                 let target = ExprId::from_idx(*target);
+                if visible_export
+                    && !declared
+                    && param.is_none()
+                    && resolver.resolve_module_variable(self.db, &name).is_none()
+                {
+                    visible_export_writes.insert(target);
+                }
                 let local = match self.assignment_target_resolutions.get(&target) {
                     Some(BareNameResolution::Resolved {
                         origin: BareNameOrigin::FlowLocal,
@@ -5441,7 +5452,7 @@ impl<'db> InferenceContext<'db> {
                 }
             }
         }
-        writes
+        (writes, visible_export_writes)
     }
 
     /// A name with an owner outside the body: a write to it does not create a
@@ -5822,10 +5833,19 @@ impl<'db> InferenceContext<'db> {
                     if is_direct_rebind {
                         return true;
                     }
+                    if matches!(
+                        self.body.stmt(stmt_id),
+                        Stmt::Assign { target, .. }
+                            if matches!(self.body.expr_idx(*target), Expr::Index { .. })
+                    ) {
+                        // Indexed assignments are weak updates in reaching definitions, so
+                        // prior definitions and call writes of the base name already reach here.
+                        continue;
+                    }
                     if visited_non_rebinds.insert(stmt_id) {
-                        // Indexed assignments (`Х[0] = 1`) and rejected targets still kill prior
-                        // definitions of the base name in reaching definitions; walk through them
-                        // to inspect the definitions and call writes that reached this statement.
+                        // Rejected targets still kill prior definitions of the base name in
+                        // reaching definitions; walk through them to inspect the definitions
+                        // and call writes that reached this statement.
                         let Some(prior) = defs.defs_for_var_at_stmt(name.as_str(), stmt_id) else {
                             return true;
                         };

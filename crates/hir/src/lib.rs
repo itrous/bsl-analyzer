@@ -256,6 +256,7 @@ pub use hir_ty::method_graph::{
     infer_method_query, method_return_type_query, set_infer_method_lru_sweep_mode,
 };
 pub use hir_ty::method_resolution::{resolve_qualified_call, MethodResolution};
+pub use hir_ty::module_code_locals::*;
 pub use hir_ty::narrow::{
     method_narrow_query, module_code_narrow_query, narrow_or_base, narrow_query, narrowed_type_at,
     set_narrow_lru_capacity, NarrowExprIndex, NarrowSolution, NarrowState,

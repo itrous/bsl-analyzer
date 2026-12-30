@@ -33,7 +33,7 @@ crates/bsl-search/src/external_baseline/postgres.rs	5600
 crates/bsl-search/src/graph_baseline.rs	1650
 crates/bsl-search/src/store.rs	5700
 crates/bsl-search/src/workspace_overlay.rs	3350
-crates/dataflow/src/reaching_defs.rs	1750
+crates/dataflow/src/reaching_defs.rs	1330
 crates/hir-def/src/body.rs	1600
 crates/hir-def/src/body/lower/expr.rs	2150
 crates/hir-def/src/body/lower/stmt.rs	1250
