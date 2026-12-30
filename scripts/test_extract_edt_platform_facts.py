@@ -370,6 +370,21 @@ class DatesOfRenamedElements(unittest.TestCase):
                 ),
                 [("Строка", True), ("Число", False)],
             )
+            dated = self.facts(
+                ("8.3.8", [platform_type("Manager", "Менеджер", constructors=constructor())]),
+                (
+                    "8.3.27",
+                    [
+                        platform_type("String", "Строка"),
+                        platform_type("Number", "Число"),
+                        platform_type("Manager", "Менеджер", constructors=ctors),
+                    ],
+                ),
+            )
+            self.assertEqual(
+                {c["parameters"][0]["param_type"]: c["min_version"] for c in dated["constructors"]},
+                {"Строка": "8.3.8", "Число": "8.3.27"},
+            )
 
     def test_the_gate_notices_a_parameter_that_became_mandatory(self):
         def manager(mandatory):
@@ -582,23 +597,34 @@ class DatesOfRenamedElements(unittest.TestCase):
             )
         )
 
-        # Archive boundary: a newer lenient overload is carried alongside an archive strict one.
-        arch_now = self.facts(
-            ("8.5.1", [platform_type("Manager", "Менеджер", constructors=constructor("Режим", mandatory=1))])
-        )
-        arch_prev = json.loads(json.dumps(arch_now))
-        c0 = arch_prev["constructors"][0]
-        arch_prev["constructors"].append(
-            {
-                **c0,
-                "id": 1,
-                "variant_name": "later",
-                "min_version": "8.5.4",
-                "parameters": [{**c0["parameters"][0], "is_optional": True}],
-            }
-        )
-        self.assertEqual(extractor.carry_newer_records(arch_now, arch_prev, "8.5.1"), 1)
-        self.assertIsNone(self.refusal(arch_now, arch_prev))
+        # Archive boundary: a newer lenient overload is carried alongside an archive strict one,
+        # whether or not `prev` also carries the older strict copy.
+        for drop_old_copy in (False, True):
+            arch_now = self.facts(
+                (
+                    "8.5.1",
+                    [
+                        platform_type(
+                            "Manager", "Менеджер", constructors=constructor("Режим", mandatory=1)
+                        )
+                    ],
+                )
+            )
+            arch_prev = json.loads(json.dumps(arch_now))
+            c0 = arch_prev["constructors"][0]
+            arch_prev["constructors"].append(
+                {
+                    **c0,
+                    "id": 1,
+                    "variant_name": "later",
+                    "min_version": "8.5.4",
+                    "parameters": [{**c0["parameters"][0], "is_optional": True}],
+                }
+            )
+            if drop_old_copy:
+                del arch_prev["constructors"][0]
+            self.assertEqual(extractor.carry_newer_records(arch_now, arch_prev, "8.5.1"), 1)
+            self.assertIsNone(self.refusal(arch_now, arch_prev))
 
         # Distinct-release overloads keep their true min_version instead of backdating the lenient one.
         ctor_now = self.facts(("8.5.1", [platform_type("Manager", "Менеджер")]))

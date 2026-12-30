@@ -48,7 +48,7 @@ has renamed in English since is compared by its Russian name.
 
 An asynchronous call returns `Обещание`: EDT names the result `Promise` or
 `$<value type>$Promise` and gives neither a Russian name. Two constructors of the
-same parameter names are one record, the one with fewer mandatory parameters.
+same parameter names and types are one record, the one with fewer mandatory parameters.
 
 EDT follows the platform with a delay, so the file also carries 809 records of
 platform 8.5.4 the newest archive lacks (73 types, 117 methods, 5 global

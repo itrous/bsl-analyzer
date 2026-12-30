@@ -632,24 +632,27 @@ def introduced_versions(
             owner_en = rec.get("type_name", "")
             owner = identity.get(owner_en, owner_en)
             if section == "constructors":
-                param_names = tuple(p["name"].lower() for p in rec["parameters"])
-                current.setdefault(owner, set()).add(param_names)
+                current.setdefault(owner, set()).add(key[1])
                 if owner_en not in FORMER_TYPE_NAMES:
-                    kept.setdefault(owner, set()).add(param_names)
-                names[key] = (owner, param_names)
+                    kept.setdefault(owner, set()).add(key[1])
+                names[key] = (owner, key[1])
                 req = mandatory_count(rec["parameters"])
-                if owner_en not in FORMER_TYPE_NAMES or (param_names, owner) not in mandatory:
-                    mandatory[param_names, owner] = req
+                if owner_en not in FORMER_TYPE_NAMES or (key[1], owner) not in mandatory:
+                    mandatory[key[1], owner] = req
             else:
                 names[key] = (owner, rec["name"].lower())
         for key, name in names.items():
             if name not in by_name:
-                extended = [
-                    by_name[name[0], old]
-                    for old in previous.get(name[0], set()) - kept.get(name[0], set())
-                    if name[1][: len(old)] == old
-                    and mandatory[name[1], name[0]] <= len(old)
-                ]
+                if section == "constructors":
+                    new_names = tuple(p_name for p_name, _ in name[1])
+                    extended = [
+                        by_name[name[0], old]
+                        for old in previous.get(name[0], set()) - kept.get(name[0], set())
+                        if new_names[: len(old)] == tuple(p_name for p_name, _ in old)
+                        and mandatory[name[1], name[0]] <= len(old)
+                    ]
+                else:
+                    extended = []
                 by_name[name] = min(extended, key=version_tuple, default=vs)
             by_key.setdefault(key, by_name[name])
         previous = current
@@ -823,15 +826,7 @@ def carry_newer_records(facts: dict[str, Any], prev: dict[str, Any], latest: str
     def cross_keys(section: str, rec: dict[str, Any]) -> set[tuple[Any, ...]]:
         owner = (rec.get("type_name") or "").lower()
         if section == "constructors":
-            return {
-                (
-                    owner,
-                    tuple(
-                        (p["name"].lower(), (p.get("param_type") or "").lower())
-                        for p in (rec.get("parameters") or [])
-                    ),
-                )
-            }
+            return set()
         ru_key = (rec.get("name") or "").lower()
         en_key = (rec.get("english_name") or "").lower()
         if section == "types" and ru_key in shared_ru:
