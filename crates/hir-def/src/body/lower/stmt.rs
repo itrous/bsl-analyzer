@@ -988,13 +988,17 @@ fn lower_try_stmt(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Option<Stmt> {
         .find(|n| n.kind() == SyntaxKind::EXCEPT_CLAUSE)
         .and_then(|except_clause| {
             except_clause.children().find(|n| n.kind() == SyntaxKind::STMT_LIST).map(|n| {
-                ctx.in_except_block = true;
-                ctx.except_has_raise = n.descendants().any(|d| d.kind() == SyntaxKind::RAISE_STMT);
+                let except_has_raise = n.descendants().any(|d| d.kind() == SyntaxKind::RAISE_STMT);
+                // Вложенная `Попытка` стоит внутри внешнего `Исключение`: после неё
+                // продолжается внешний обработчик.
+                let outer_in_except = std::mem::replace(&mut ctx.in_except_block, true);
+                let outer_has_raise =
+                    std::mem::replace(&mut ctx.except_has_raise, except_has_raise);
 
                 let stmts = lower_stmt_list(ctx, &n).into_boxed_slice();
 
-                ctx.in_except_block = false;
-                ctx.except_has_raise = false;
+                ctx.in_except_block = outer_in_except;
+                ctx.except_has_raise = outer_has_raise;
 
                 stmts
             })
