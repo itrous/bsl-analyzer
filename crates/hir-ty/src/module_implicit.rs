@@ -1,7 +1,6 @@
 use bsl_metadata::{MdoType, ModuleType};
-use bsl_types::builders::Builders;
+use bsl_types::builders::{Builders, FixedConfigCtx};
 use bsl_types::kind::MetadataKind;
-use bsl_types::testing::RootConfigCtx;
 use hir_def::{ModuleId, Name};
 use vfs::FileId;
 
@@ -20,7 +19,7 @@ pub fn module_implicit_fields(db: &dyn HirDatabase, file_id: FileId) -> Vec<Fiel
             let Some(kind) = MetadataKind::object_kind_for(mdo.mdo_type) else {
                 return Vec::new();
             };
-            let receiver = db.metadata_ref(kind, mdo.name.clone(), &RootConfigCtx);
+            let receiver = db.metadata_ref(kind, mdo.name.clone(), &FixedConfigCtx::ROOT);
             enumerate_fields_inner(db, &obj_resolver, receiver)
                 .into_iter()
                 .filter(|field| crate::this_object_attr::lexical_object_field(mdo, field))
@@ -33,7 +32,7 @@ pub fn module_implicit_fields(db: &dyn HirDatabase, file_id: FileId) -> Vec<Fiel
             let Some(kind) = MetadataKind::record_set_kind_for(mdo_type) else {
                 return Vec::new();
             };
-            let receiver = db.metadata_ref(kind, name.as_str().to_string(), &RootConfigCtx);
+            let receiver = db.metadata_ref(kind, name.as_str().to_string(), &FixedConfigCtx::ROOT);
             enumerate_fields_inner(db, &obj_resolver, receiver)
         }
         ModuleType::ValueManagerModule => {
@@ -44,7 +43,7 @@ pub fn module_implicit_fields(db: &dyn HirDatabase, file_id: FileId) -> Vec<Fiel
             let receiver = db.metadata_ref(
                 MetadataKind::ConstantValueManager,
                 mdo.name.clone(),
-                &RootConfigCtx,
+                &FixedConfigCtx::ROOT,
             );
             enumerate_fields_inner(db, &obj_resolver, receiver)
         }

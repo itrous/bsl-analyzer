@@ -12,7 +12,7 @@ pub(super) fn eat_sdbl_keyword(p: &mut Parser, en: &str, ru: &str) -> bool {
 }
 
 // =====================================================================
-// CLEAN-ROOM Slice 12 — field-list recovery
+// CLEAN-ROOM — field-list recovery
 //
 // Skips a malformed selected field to the next boundary a reader would
 // recognise — an alias, a comma, a clause keyword — while refusing to
@@ -219,8 +219,8 @@ fn query_content(p: &mut Parser, seen_order_by: bool) -> bool {
         //
         // The rule still stops here. Carrying on would parse a body for a
         // query that has no keyword, and this rule is also reached
-        // speculatively — from a parenthesised source, where Slice 8
-        // requires `ИЗ (&Tmp)` to yield no field of its own.
+        // speculatively — from a parenthesised source, where `ИЗ (&Tmp)`
+        // must yield no field of its own.
         p.error_custom_no_bump("ожидалось 'ВЫБРАТЬ' / 'SELECT'");
         m.complete(p, NodeKind::SdblQuery);
         return false;
@@ -1003,7 +1003,7 @@ fn order_by_clause(p: &mut Parser) {
 }
 
 // =====================================================================
-// CLEAN-ROOM Slice 12 — ordering-field modifiers
+// CLEAN-ROOM — ordering-field modifiers
 //
 // The Developer's Reference gives an ordering field exactly four
 // alternatives for its order: `ВОЗР`, `УБЫВ`, `ИЕРАРХИЯ` and
@@ -1216,14 +1216,14 @@ fn totals_by_clause(p: &mut Parser) {
 }
 
 // =====================================================================
-// CLEAN-ROOM Slice 12 — totals control-point modifiers
+// CLEAN-ROOM — totals control-point modifiers
 //
 // A control point is an expression, then an optional `[ТОЛЬКО]
 // ИЕРАРХИЯ` or `ПЕРИОДАМИ(<вид периода> [, <дата>] [, <дата>])`, then an
 // optional alias. Modifiers are consumed as tokens of the enclosing
 // `SdblTotalsBy` rather than promoted into nodes of their own, so the
-// shape `crates/sdbl-hir` reads is unchanged; interpreting them is
-// Slice 13's.
+// shape `crates/sdbl-hir` reads is unchanged; interpreting them belongs
+// to downstream HIR lowering.
 //
 // Provenance: `docs/legal/sdbl-clean-room-slice12.md`, entries D2–D3.
 // =====================================================================

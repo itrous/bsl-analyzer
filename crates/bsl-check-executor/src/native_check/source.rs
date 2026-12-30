@@ -508,35 +508,11 @@ pub(crate) fn resolve_form_kind(
 }
 
 fn metadata_collection_directory(kind: bsl_metadata::MdoType) -> Option<&'static str> {
-    use bsl_metadata::MdoType as Kind;
-    Some(match kind {
-        Kind::Catalog => "Catalogs",
-        Kind::Document => "Documents",
-        Kind::InformationRegister => "InformationRegisters",
-        Kind::AccumulationRegister => "AccumulationRegisters",
-        Kind::AccountingRegister => "AccountingRegisters",
-        Kind::CalculationRegister => "CalculationRegisters",
-        Kind::ChartOfCharacteristicTypes => "ChartsOfCharacteristicTypes",
-        Kind::ChartOfAccounts => "ChartsOfAccounts",
-        Kind::ChartOfCalculationTypes => "ChartsOfCalculationTypes",
-        Kind::BusinessProcess => "BusinessProcesses",
-        Kind::Task => "Tasks",
-        Kind::Enum => "Enums",
-        Kind::ExchangePlan => "ExchangePlans",
-        Kind::ExternalDataSource => "ExternalDataSources",
-        Kind::Constant => "Constants",
-        Kind::DataProcessor => "DataProcessors",
-        Kind::Report => "Reports",
-        Kind::Queue => "Queues",
-        Kind::PaletteColor => "PaletteColors",
-        Kind::ExternalDataProcessor
-        | Kind::ExternalReport
-        | Kind::CommonModule
-        | Kind::EventSubscription
-        | Kind::Subsystem
-        | Kind::Role
-        | Kind::ScheduledJob => return None,
-    })
+    if kind.russian_plural().is_some() || kind == bsl_metadata::MdoType::PaletteColor {
+        Some(bsl_metadata::mdo_collections::for_mdo_type(kind).xml_dir)
+    } else {
+        None
+    }
 }
 
 fn parse_metadata_form_type(xml: &str) -> Result<bsl_metadata::FormType, FlatModuleResolveError> {

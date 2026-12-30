@@ -11,7 +11,10 @@ use super::helpers::{
     child_bool, child_text, find_child, is_edt_form_root, is_edt_mdclass_root, mdo_uuid,
     parse_uuid, parse_xml,
 };
-use super::type_parser::{parse_edt_type_description, parse_type_xml};
+use super::type_parser::{
+    parse_edt_type_description, parse_edt_type_description_with_object_flag, parse_type_xml,
+    parse_type_xml_with_object_flag,
+};
 
 pub fn parse_form_xml(xml: &str) -> Result<Form> {
     let _span = tracing::debug_span!("parse_form_xml").entered();
@@ -115,11 +118,11 @@ pub fn parse_form_xml(xml: &str) -> Result<Form> {
 fn parse_form_attribute(node: roxmltree::Node<'_, '_>) -> Option<FormAttribute> {
     let name = node.attribute("name").filter(|s| !s.is_empty())?.to_string();
 
-    let attr_type = node
+    let (attr_type, is_object) = node
         .children()
         .find(|n| n.is_element() && n.tag_name().name() == "Type")
-        .and_then(|t| parse_type_xml(t).ok())
-        .unwrap_or(AttributeType::Unknown);
+        .and_then(|t| parse_type_xml_with_object_flag(t).ok())
+        .unwrap_or((AttributeType::Unknown, false));
 
     let is_main = node
         .children()
@@ -149,7 +152,7 @@ fn parse_form_attribute(node: roxmltree::Node<'_, '_>) -> Option<FormAttribute> 
         })
         .unwrap_or_default();
 
-    Some(FormAttribute { name, attr_type, is_main, columns, additional_columns })
+    Some(FormAttribute { name, attr_type, is_main, is_object, columns, additional_columns })
 }
 
 fn parse_form_additional_columns(node: roxmltree::Node<'_, '_>) -> Option<FormAdditionalColumns> {
@@ -741,9 +744,9 @@ fn parse_edt_form_attribute_column(node: roxmltree::Node<'_, '_>) -> Option<Form
 
 fn parse_edt_form_attribute(node: roxmltree::Node<'_, '_>) -> Option<FormAttribute> {
     let name = child_text(node, "name").map(str::trim).filter(|s| !s.is_empty())?.to_string();
-    let attr_type = find_child(node, "valueType")
-        .and_then(|t| parse_edt_type_description(t).ok())
-        .unwrap_or(AttributeType::Unknown);
+    let (attr_type, is_object) = find_child(node, "valueType")
+        .and_then(|t| parse_edt_type_description_with_object_flag(t).ok())
+        .unwrap_or((AttributeType::Unknown, false));
     let is_main = child_bool(node, "main");
     let columns = node
         .children()
@@ -763,7 +766,7 @@ fn parse_edt_form_attribute(node: roxmltree::Node<'_, '_>) -> Option<FormAttribu
             Some(FormAdditionalColumns { table, columns: cols })
         })
         .collect();
-    Some(FormAttribute { name, attr_type, is_main, columns, additional_columns })
+    Some(FormAttribute { name, attr_type, is_main, is_object, columns, additional_columns })
 }
 
 fn parse_edt_form_root(root: roxmltree::Node<'_, '_>) -> Form {
@@ -1429,6 +1432,128 @@ mod tests {
 
         let bez_tipa = form.find_attribute("БезТипа").unwrap();
         assert_eq!(bez_tipa.attr_type, crate::metadata_object::AttributeType::Unknown);
+    }
+
+    #[test]
+    fn an_object_attribute_is_told_from_a_reference_in_both_formats() {
+        let designer = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:d="http://v8.1c.ru/8.1/data/enterprise/current-config" xmlns:v8="http://v8.1c.ru/8.1/data/core" version="2.10">
+    <Attributes>
+        <Attribute name="Объект" id="1"><Type><v8:Type>d:DocumentObject.Заказ</v8:Type></Type></Attribute>
+        <Attribute name="Ссылка" id="2"><Type><v8:Type>d:DocumentRef.Заказ</v8:Type></Type></Attribute>
+        <Attribute name="Составной" id="3"><Type><v8:Type>d:DocumentRef.Заказ</v8:Type><v8:Type>d:CatalogRef.Товары</v8:Type></Type></Attribute>
+        <Attribute name="Набор" id="4"><Type><v8:Type>d:InformationRegisterRecordSet.Курсы</v8:Type></Type></Attribute>
+        <Attribute name="БезТипа" id="5"/>
+    </Attributes>
+</Form>"#;
+        let edt = r#"<?xml version="1.0" encoding="UTF-8"?>
+<form:Form xmlns:form="http://g5.1c.ru/v8/dt/form">
+  <attributes><name>Объект</name><valueType><types>DocumentObject.Заказ</types></valueType></attributes>
+  <attributes><name>Ссылка</name><valueType><types>DocumentRef.Заказ</types></valueType></attributes>
+  <attributes><name>Составной</name><valueType><types>DocumentRef.Заказ</types><types>CatalogRef.Товары</types></valueType></attributes>
+  <attributes><name>Набор</name><valueType><types>InformationRegisterRecordSet.Курсы</types></valueType></attributes>
+  <attributes><name>БезТипа</name></attributes>
+</form:Form>"#;
+        for xml in [designer, edt] {
+            let form = parse_form_xml(xml).unwrap();
+            let flags: Vec<(&str, bool, bool)> = form
+                .attributes()
+                .iter()
+                .map(|a| (a.name.as_str(), a.is_object, a.is_main))
+                .collect();
+            assert_eq!(
+                flags,
+                [
+                    ("Объект", true, false),
+                    ("Ссылка", false, false),
+                    ("Составной", false, false),
+                    ("Набор", false, false),
+                    ("БезТипа", false, false),
+                ]
+            );
+            assert_eq!(form.attributes()[0].attr_type, form.attributes()[1].attr_type);
+        }
+    }
+
+    #[test]
+    fn object_flag_matches_type_parsing_on_edge_inputs() {
+        let designer = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core" version="2.10">
+    <Attributes>
+        <Attribute name="БезПрефикса" id="1"><Type><v8:Type>DocumentObject.Заказ</v8:Type></Type></Attribute>
+        <Attribute name="ИзНабора" id="2"><Type><v8:TypeSet>cfg:CatalogObject</v8:TypeSet></Type></Attribute>
+        <Attribute name="Битый" id="3"><Type><v8:Type>cfg:CatalogObject.А.Б</v8:Type></Type></Attribute>
+        <Attribute name="ЧужойNs" id="4"><Type xmlns:cfg="urn:other"><v8:Type>cfg:DocumentObject.Заказ</v8:Type></Type></Attribute>
+        <Attribute name="ОбъектСписка" id="5"><Type><v8:Type>cfg:CatalogObject</v8:Type></Type></Attribute>
+        <Attribute name="ПланСчетовБезИмени" id="6"><Type><v8:Type>cfg:ChartOfAccountsObject</v8:Type></Type></Attribute>
+        <Attribute name="ПустоеИмя" id="7"><Type><v8:Type>cfg:DocumentObject.</v8:Type></Type></Attribute>
+        <Attribute name="ПробельноеИмя" id="8"><Type><v8:Type>cfg:DocumentObject.   </v8:Type></Type></Attribute>
+    </Attributes>
+</Form>"#;
+        let form = parse_form_xml(designer).unwrap();
+        let flags: Vec<(&str, bool)> =
+            form.attributes().iter().map(|a| (a.name.as_str(), a.is_object)).collect();
+        assert_eq!(
+            flags,
+            [
+                ("БезПрефикса", false),
+                ("ИзНабора", false),
+                ("Битый", false),
+                ("ЧужойNs", false),
+                ("ОбъектСписка", true),
+                ("ПланСчетовБезИмени", false),
+                ("ПустоеИмя", false),
+                ("ПробельноеИмя", false),
+            ]
+        );
+        assert!(matches!(
+            form.find_attribute("ПустоеИмя").unwrap().attr_type,
+            crate::metadata_object::AttributeType::UnknownNamed(_)
+        ));
+        assert!(matches!(
+            form.find_attribute("ПробельноеИмя").unwrap().attr_type,
+            crate::metadata_object::AttributeType::UnknownNamed(_)
+        ));
+
+        let edt = r#"<?xml version="1.0" encoding="UTF-8"?>
+<form:Form xmlns:form="http://g5.1c.ru/v8/dt/form" xmlns:other="urn:other">
+  <attributes>
+    <name>СПробеломИЧужимТегом</name>
+    <valueType>
+      <types>   </types>
+      <other:types>String</other:types>
+      <types>DocumentObject.Заказ</types>
+    </valueType>
+  </attributes>
+  <attributes>
+    <name>ЧужойТегКонфигуратора</name>
+    <valueType><Type>DocumentObject.Заказ</Type></valueType>
+  </attributes>
+  <attributes>
+    <name>Битый</name>
+    <valueType><types>CatalogObject.А.Б</types></valueType>
+  </attributes>
+  <attributes>
+    <name>ПустоеИмя</name>
+    <valueType><types>DocumentObject.   </types></valueType>
+  </attributes>
+</form:Form>"#;
+        let form_edt = parse_form_xml(edt).unwrap();
+        let edt_flags: Vec<(&str, bool)> =
+            form_edt.attributes().iter().map(|a| (a.name.as_str(), a.is_object)).collect();
+        assert_eq!(
+            edt_flags,
+            [
+                ("СПробеломИЧужимТегом", true),
+                ("ЧужойТегКонфигуратора", false),
+                ("Битый", false),
+                ("ПустоеИмя", false),
+            ]
+        );
+        assert!(matches!(
+            form_edt.find_attribute("ПустоеИмя").unwrap().attr_type,
+            crate::metadata_object::AttributeType::UnknownNamed(_)
+        ));
     }
 
     #[test]

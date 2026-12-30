@@ -369,17 +369,34 @@ fn parse_sidecar(json: &str, form_name: &str) -> std::result::Result<Form, Sidec
         .filter(|attr| !attr.name.is_empty())
         .map(|attr| {
             let is_main = attr.is_main || attr.main;
-            // `AttributeType::Ref` cannot distinguish `<Kind>Object` or `<Register>RecordSet`
-            // from `<Kind>Ref` on a non-main attribute (which lowers `Ref` to a reference type),
-            // so the string `type` fallback is only applied to the main attribute.
-            let attr_type = attr
-                .attr_type
-                .or_else(|| {
-                    is_main.then(|| attr.type_name.as_deref().and_then(sidecar_type_of)).flatten()
-                })
-                .unwrap_or(AttributeType::Unknown);
+            let object_type = attr.type_name.as_deref().and_then(object_type_of);
+            // `object_type_of` accepts only applied-object prefixes (`<Вид>Объект.<Имя>`),
+            // so `is_object` distinguishes an object from a reference even on non-main
+            // attributes. Other sidecar `type` fallbacks (e.g. `<Регистр>НаборЗаписей`)
+            // remain main-only because their `Ref` encoding has no separate non-main flag.
+            let (attr_type, is_object) = match attr.attr_type {
+                Some(explicit) => {
+                    let is_object = matches!(
+                        (&explicit, &object_type),
+                        (
+                            AttributeType::Ref { mdo_type: em, name: en },
+                            Some(AttributeType::Ref { mdo_type: om, name: on }),
+                        ) if em == om && stdx::case::eq_ignore_case(en, on)
+                    );
+                    (explicit, is_object)
+                }
+                None => {
+                    let parsed = if is_main {
+                        attr.type_name.as_deref().and_then(sidecar_type_of)
+                    } else {
+                        object_type.clone()
+                    };
+                    (parsed.unwrap_or(AttributeType::Unknown), object_type.is_some())
+                }
+            };
             let mut attribute = FormAttribute::new(attr.name, attr_type);
             attribute.is_main = is_main;
+            attribute.is_object = is_object;
             attribute
         })
         .collect();
@@ -541,6 +558,7 @@ fn list_type_of(type_name: &str) -> Option<AttributeType> {
 
 fn split_type_name(type_name: &str) -> Option<(&str, &str)> {
     let (prefix, name) = type_name.trim().split_once('.')?;
+    let name = name.trim();
     (!name.is_empty() && !name.contains('.')).then_some((prefix, name))
 }
 
@@ -799,17 +817,79 @@ pub(crate) mod tests {
         let form = parse_ordinary_form_sidecar(json, "Ф").unwrap();
         let main = form.main_attribute().unwrap();
         assert_eq!(main.name, "ОбщийОтчет");
+        assert!(main.is_object);
         assert_eq!(
             main.attr_type,
             AttributeType::Ref {
                 mdo_type: MdoType::Report, name: "ОтчетДиаграмма".to_string()
             }
         );
-        for name in ["А", "Б", "В", "Г", "Д", "Копия"] {
+        let copy = form.find_attribute("Копия").unwrap();
+        assert!(!copy.is_main);
+        assert!(copy.is_object);
+        assert_eq!(
+            copy.attr_type,
+            AttributeType::Ref { mdo_type: MdoType::Catalog, name: "Валюты".to_string() }
+        );
+        for name in ["А", "Б", "В", "Г", "Д"] {
             let attr = form.find_attribute(name).unwrap();
             assert_eq!(attr.attr_type, AttributeType::Unknown, "{name}");
             assert!(!attr.is_main, "{name}");
+            assert!(!attr.is_object, "{name}");
         }
+    }
+
+    #[test]
+    fn non_main_object_attributes_in_sidecar_set_is_object_with_and_without_attr_type() {
+        let json = r#"{"schema":14,"attributes":[
+            {"name":"СОбъектомИТипом","type":"ДокументОбъект.Заказ","attr_type":{"Ref":{"mdo_type":"Document","name":"Заказ"}}},
+            {"name":"ТолькоТип","type":"ДокументОбъект.Заказ"},
+            {"name":"Ссылка","type":"СправочникСсылка.Валюты","attr_type":{"Ref":{"mdo_type":"Catalog","name":"Валюты"}}},
+            {"name":"Конфликт","type":"ОтчетОбъект.А","attr_type":{"Ref":{"mdo_type":"Catalog","name":"Валюты"}}},
+            {"name":"НаборНеОсновной","type":"РегистрСведенийНаборЗаписей.Курсы"}
+        ],"controls":[]}"#;
+        let form = parse_ordinary_form_sidecar(json, "Форма").unwrap();
+
+        let with_both = form.find_attribute("СОбъектомИТипом").unwrap();
+        assert!(with_both.is_object);
+        assert_eq!(
+            with_both.attr_type,
+            AttributeType::Ref { mdo_type: MdoType::Document, name: "Заказ".into() }
+        );
+
+        let type_only = form.find_attribute("ТолькоТип").unwrap();
+        assert!(type_only.is_object);
+        assert_eq!(
+            type_only.attr_type,
+            AttributeType::Ref { mdo_type: MdoType::Document, name: "Заказ".into() }
+        );
+
+        let reference = form.find_attribute("Ссылка").unwrap();
+        assert!(!reference.is_object);
+        assert_eq!(
+            reference.attr_type,
+            AttributeType::Ref { mdo_type: MdoType::Catalog, name: "Валюты".into() }
+        );
+
+        let conflict = form.find_attribute("Конфликт").unwrap();
+        assert!(!conflict.is_object);
+        assert_eq!(
+            conflict.attr_type,
+            AttributeType::Ref { mdo_type: MdoType::Catalog, name: "Валюты".into() }
+        );
+
+        let record_set = form.find_attribute("НаборНеОсновной").unwrap();
+        assert!(!record_set.is_object);
+        assert_eq!(record_set.attr_type, AttributeType::Unknown);
+
+        let blank_name = parse_ordinary_form_sidecar(
+            r#"{"schema":14,"attributes":[{"name":"Пустой","type":"ДокументОбъект.   "}],"controls":[]}"#,
+            "Ф",
+        )
+        .unwrap();
+        let blank = blank_name.find_attribute("Пустой").unwrap();
+        assert_eq!(blank.attr_type, AttributeType::Unknown);
+        assert!(!blank.is_object);
     }
 
     #[test]
