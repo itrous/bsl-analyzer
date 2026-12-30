@@ -160,6 +160,14 @@ fn extract_edt_type_qualifiers(type_node: roxmltree::Node<'_, '_>) -> TypeQualif
 pub(crate) fn parse_edt_type_description(
     type_node: roxmltree::Node<'_, '_>,
 ) -> Result<AttributeType> {
+    parse_edt_type_description_with_object_flag(type_node).map(|(ty, _)| ty)
+}
+
+/// Like [`parse_edt_type_description`], also reporting whether the type description names
+/// a single applied object (`CatalogObject.X`, `DocumentObject.X`, …) rather than a reference.
+pub(crate) fn parse_edt_type_description_with_object_flag(
+    type_node: roxmltree::Node<'_, '_>,
+) -> Result<(AttributeType, bool)> {
     let qualifiers = extract_edt_type_qualifiers(type_node);
 
     let mut all_types = Vec::new();
@@ -171,13 +179,16 @@ pub(crate) fn parse_edt_type_description(
         .filter_map(|n| n.text().map(str::trim))
         .filter(|s| !s.is_empty())
     {
-        all_types.push(parse_edt_type_token(token, &qualifiers)?);
+        all_types.push(parse_edt_type_token_with_object_flag(token, &qualifiers)?);
     }
 
     match all_types.len() {
-        0 => Ok(AttributeType::Unknown),
+        0 => Ok((AttributeType::Unknown, false)),
         1 => Ok(all_types.into_iter().next().unwrap()),
-        _ => Ok(AttributeType::Composite { types: all_types }),
+        _ => Ok((
+            AttributeType::Composite { types: all_types.into_iter().map(|(ty, _)| ty).collect() },
+            false,
+        )),
     }
 }
 
@@ -283,74 +294,92 @@ pub(crate) fn parse_edt_type_name(token: &str) -> Result<AttributeType> {
 }
 
 fn parse_edt_type_token(token: &str, qualifiers: &TypeQualifiers) -> Result<AttributeType> {
-    match token {
-        "Boolean" => Ok(AttributeType::Boolean),
-        "String" => Ok(AttributeType::String { length: qualifiers.string_length }),
+    parse_edt_type_token_with_object_flag(token, qualifiers).map(|(ty, _)| ty)
+}
+
+fn parse_edt_type_token_with_object_flag(
+    token: &str,
+    qualifiers: &TypeQualifiers,
+) -> Result<(AttributeType, bool)> {
+    let ty = match token {
+        "Boolean" => AttributeType::Boolean,
+        "String" => AttributeType::String { length: qualifiers.string_length },
         "Number" => {
             let precision = qualifiers.number_digits.unwrap_or(10);
             let scale = qualifiers.number_fraction_digits.unwrap_or(0);
-            Ok(AttributeType::Number { precision, scale })
+            AttributeType::Number { precision, scale }
         }
         "Date" => {
             let is_datetime = qualifiers
                 .date_fractions
                 .as_deref()
                 .is_some_and(|df| df.eq_ignore_ascii_case("DateTime"));
-            Ok(if is_datetime { AttributeType::DateTime } else { AttributeType::Date })
+            if is_datetime {
+                AttributeType::DateTime
+            } else {
+                AttributeType::Date
+            }
         }
-        "UUID" => Ok(AttributeType::Uuid),
-        "ValueStorage" => Ok(AttributeType::ValueStorage),
-        "AnyRef" | "AnyIBRef" => Ok(AttributeType::AnyRef),
-        "ValueList" | "ValueListType" => Ok(AttributeType::Platform(PlatformValueType::ValueList)),
-        "ValueTable" => Ok(AttributeType::Platform(PlatformValueType::ValueTable)),
-        "ValueTree" => Ok(AttributeType::Platform(PlatformValueType::ValueTree)),
-        "StandardPeriod" => Ok(AttributeType::Platform(PlatformValueType::StandardPeriod)),
+        "UUID" => AttributeType::Uuid,
+        "ValueStorage" => AttributeType::ValueStorage,
+        "AnyRef" | "AnyIBRef" => AttributeType::AnyRef,
+        "ValueList" | "ValueListType" => AttributeType::Platform(PlatformValueType::ValueList),
+        "ValueTable" => AttributeType::Platform(PlatformValueType::ValueTable),
+        "ValueTree" => AttributeType::Platform(PlatformValueType::ValueTree),
+        "StandardPeriod" => AttributeType::Platform(PlatformValueType::StandardPeriod),
         "StandardBeginningDate" => {
-            Ok(AttributeType::Platform(PlatformValueType::StandardBeginningDate))
+            AttributeType::Platform(PlatformValueType::StandardBeginningDate)
         }
-        "TypeDescription" => Ok(AttributeType::Platform(PlatformValueType::TypeDescription)),
-        "FixedStructure" => Ok(AttributeType::Platform(PlatformValueType::FixedStructure)),
-        "FixedArray" => Ok(AttributeType::Platform(PlatformValueType::FixedArray)),
-        "FixedMap" => Ok(AttributeType::Platform(PlatformValueType::FixedMap)),
-        "Type" => Ok(AttributeType::Platform(PlatformValueType::Type)),
-        "Null" => Ok(AttributeType::Platform(PlatformValueType::Null)),
-        "FormattedString" => Ok(AttributeType::Platform(PlatformValueType::FormattedString)),
-        "Picture" => Ok(AttributeType::Platform(PlatformValueType::Picture)),
-        "Color" => Ok(AttributeType::Platform(PlatformValueType::Color)),
-        "Font" => Ok(AttributeType::Platform(PlatformValueType::Font)),
-        "SpreadsheetDocument" => {
-            Ok(AttributeType::Platform(PlatformValueType::SpreadsheetDocument))
-        }
-        "FormattedDocument" => Ok(AttributeType::Platform(PlatformValueType::FormattedDocument)),
-        "Chart" => Ok(AttributeType::Platform(PlatformValueType::Chart)),
-        "GanttChart" => Ok(AttributeType::Platform(PlatformValueType::GanttChart)),
+        "TypeDescription" => AttributeType::Platform(PlatformValueType::TypeDescription),
+        "FixedStructure" => AttributeType::Platform(PlatformValueType::FixedStructure),
+        "FixedArray" => AttributeType::Platform(PlatformValueType::FixedArray),
+        "FixedMap" => AttributeType::Platform(PlatformValueType::FixedMap),
+        "Type" => AttributeType::Platform(PlatformValueType::Type),
+        "Null" => AttributeType::Platform(PlatformValueType::Null),
+        "FormattedString" => AttributeType::Platform(PlatformValueType::FormattedString),
+        "Picture" => AttributeType::Platform(PlatformValueType::Picture),
+        "Color" => AttributeType::Platform(PlatformValueType::Color),
+        "Font" => AttributeType::Platform(PlatformValueType::Font),
+        "SpreadsheetDocument" => AttributeType::Platform(PlatformValueType::SpreadsheetDocument),
+        "FormattedDocument" => AttributeType::Platform(PlatformValueType::FormattedDocument),
+        "Chart" => AttributeType::Platform(PlatformValueType::Chart),
+        "GanttChart" => AttributeType::Platform(PlatformValueType::GanttChart),
         "DataCompositionSettingsComposer" | "SettingsComposer" => {
-            Ok(AttributeType::Platform(PlatformValueType::SettingsComposer))
+            AttributeType::Platform(PlatformValueType::SettingsComposer)
         }
         "DataCompositionFilter" => {
-            Ok(AttributeType::Platform(PlatformValueType::DataCompositionFilter))
+            AttributeType::Platform(PlatformValueType::DataCompositionFilter)
         }
-        "DynamicList" => Ok(AttributeType::Platform(PlatformValueType::DynamicList)),
-        "ConstantsSet" => Ok(AttributeType::Platform(PlatformValueType::ConstantsSet)),
-        "ReportBuilder" => Ok(AttributeType::Platform(PlatformValueType::ReportBuilder)),
+        "DynamicList" => AttributeType::Platform(PlatformValueType::DynamicList),
+        "ConstantsSet" => AttributeType::Platform(PlatformValueType::ConstantsSet),
+        "ReportBuilder" => AttributeType::Platform(PlatformValueType::ReportBuilder),
         _ => {
             let cfg_token = format!("cfg:{token}");
             if let Some(ts) = parse_type_set(&cfg_token) {
-                return Ok(ts);
+                return Ok((ts, false));
             }
             if token.contains('.') || OBJECT_TYPE_MAP.iter().any(|(k, _)| *k == cfg_token.as_str())
             {
-                return parse_reference_type(&cfg_token);
+                return parse_reference_type_with_object_flag(&cfg_token);
             }
             if let Some(ty) = bsl_platform::PlatformDataInner::instance().get_type(token) {
-                return Ok(AttributeType::PlatformNamed(ty.name.to_string()));
+                return Ok((AttributeType::PlatformNamed(ty.name.to_string()), false));
             }
-            Ok(AttributeType::UnknownNamed(token.to_string()))
+            AttributeType::UnknownNamed(token.to_string())
         }
-    }
+    };
+    Ok((ty, false))
 }
 
 pub(crate) fn parse_type_xml(type_node: roxmltree::Node<'_, '_>) -> Result<AttributeType> {
+    parse_type_xml_with_object_flag(type_node).map(|(ty, _)| ty)
+}
+
+/// Like [`parse_type_xml`], also reporting whether the `<Type>` element names a single
+/// applied object (`cfg:CatalogObject.X`, `cfg:DocumentObject.X`, …) rather than a reference.
+pub(crate) fn parse_type_xml_with_object_flag(
+    type_node: roxmltree::Node<'_, '_>,
+) -> Result<(AttributeType, bool)> {
     let qualifiers = TypeQualifiers::from_node(type_node);
 
     let type_strs: Vec<String> = type_node
@@ -368,8 +397,8 @@ pub(crate) fn parse_type_xml(type_node: roxmltree::Node<'_, '_>) -> Result<Attri
     let mut all_types = Vec::new();
 
     for type_str in &type_strs {
-        let parsed_type = parse_single_type(type_str, &qualifiers)?;
-        all_types.push(parsed_type);
+        let parsed = parse_single_type_with_object_flag(type_str, &qualifiers)?;
+        all_types.push(parsed);
     }
 
     for type_set in &type_set_strs {
@@ -382,7 +411,7 @@ pub(crate) fn parse_type_xml(type_node: roxmltree::Node<'_, '_>) -> Result<Attri
         let parsed = parse_type_set(type_set)
             .unwrap_or_else(|| AttributeType::UnknownNamed(type_set.to_string()));
         tracing::debug!(type_set = %type_set, "adding TypeSet to types list");
-        all_types.push(parsed);
+        all_types.push((parsed, false));
     }
 
     match all_types.len() {
@@ -394,7 +423,7 @@ pub(crate) fn parse_type_xml(type_node: roxmltree::Node<'_, '_>) -> Result<Attri
                 type_sets = ?type_set_strs,
                 "parse_type_xml: no types collected, returning Unknown"
             );
-            Ok(AttributeType::Unknown)
+            Ok((AttributeType::Unknown, false))
         }
         1 => {
             tracing::debug!("parse_type_xml: single type");
@@ -402,7 +431,12 @@ pub(crate) fn parse_type_xml(type_node: roxmltree::Node<'_, '_>) -> Result<Attri
         }
         _ => {
             tracing::debug!(types_count = all_types.len(), "parse_type_xml: composite type");
-            Ok(AttributeType::Composite { types: all_types })
+            Ok((
+                AttributeType::Composite {
+                    types: all_types.into_iter().map(|(ty, _)| ty).collect(),
+                },
+                false,
+            ))
         }
     }
 }
@@ -446,17 +480,24 @@ fn parse_type_set(type_set: &str) -> Option<AttributeType> {
 }
 
 fn parse_single_type(type_str: &str, qualifiers: &TypeQualifiers) -> Result<AttributeType> {
+    parse_single_type_with_object_flag(type_str, qualifiers).map(|(ty, _)| ty)
+}
+
+fn parse_single_type_with_object_flag(
+    type_str: &str,
+    qualifiers: &TypeQualifiers,
+) -> Result<(AttributeType, bool)> {
     tracing::debug!(type_str = %type_str, "parse_single_type");
 
-    match type_str {
-        "xs:boolean" => Ok(AttributeType::Boolean),
+    let ty = match type_str {
+        "xs:boolean" => AttributeType::Boolean,
 
-        "xs:string" => Ok(AttributeType::String { length: qualifiers.string_length }),
+        "xs:string" => AttributeType::String { length: qualifiers.string_length },
 
         "xs:decimal" => {
             let precision = qualifiers.number_digits.unwrap_or(10);
             let scale = qualifiers.number_fraction_digits.unwrap_or(0);
-            Ok(AttributeType::Number { precision, scale })
+            AttributeType::Number { precision, scale }
         }
 
         "xs:dateTime" => {
@@ -466,28 +507,29 @@ fn parse_single_type(type_str: &str, qualifiers: &TypeQualifiers) -> Result<Attr
                 .is_some_and(|df| df.eq_ignore_ascii_case("DateTime"));
 
             if is_datetime {
-                Ok(AttributeType::DateTime)
+                AttributeType::DateTime
             } else {
-                Ok(AttributeType::Date)
+                AttributeType::Date
             }
         }
 
-        s if s.starts_with("cfg:") => parse_reference_type(s),
+        s if s.starts_with("cfg:") => return parse_reference_type_with_object_flag(s),
 
-        "v8:UUID" => Ok(AttributeType::Uuid),
-        "v8:ValueStorage" => Ok(AttributeType::ValueStorage),
+        "v8:UUID" => AttributeType::Uuid,
+        "v8:ValueStorage" => AttributeType::ValueStorage,
 
         _ => match parse_platform_value_type(type_str) {
-            Some(pvt) => Ok(AttributeType::Platform(pvt)),
+            Some(pvt) => AttributeType::Platform(pvt),
             None => match resolve_platform_named(type_str) {
-                Some(resolved) => Ok(resolved),
+                Some(resolved) => resolved,
                 None => {
                     tracing::warn!(type_str = %type_str, "unknown type");
-                    Ok(AttributeType::UnknownNamed(type_str.to_string()))
+                    AttributeType::UnknownNamed(type_str.to_string())
                 }
             },
         },
-    }
+    };
+    Ok((ty, false))
 }
 
 /// Resolve a namespaced platform token (`<prefix>:<LocalName>`) against the
@@ -540,36 +582,42 @@ fn parse_cfg_platform_type(type_str: &str) -> Option<PlatformValueType> {
     Some(pvt)
 }
 
-fn parse_reference_type(type_str: &str) -> Result<AttributeType> {
+fn parse_reference_type_with_object_flag(type_str: &str) -> Result<(AttributeType, bool)> {
     if let Some(pvt) = parse_cfg_platform_type(type_str) {
-        return Ok(AttributeType::Platform(pvt));
+        return Ok((AttributeType::Platform(pvt), false));
     }
 
     if let Some((_, mdo_type)) = OBJECT_TYPE_MAP.iter().find(|(k, _)| *k == type_str) {
         tracing::info!(type_str = %type_str, "Matched object type special case");
-        return Ok(AttributeType::AnyObjectRef { mdo_type: *mdo_type });
+        return Ok((
+            AttributeType::AnyObjectRef { mdo_type: *mdo_type },
+            type_str.ends_with("Object"),
+        ));
     }
 
     let parts: Vec<&str> = type_str.split('.').collect();
-    if parts.len() != 2 {
+    if parts.len() != 2 || parts[1].trim().is_empty() {
         tracing::warn!(type_str = %type_str, "invalid reference type format");
-        return Ok(AttributeType::UnknownNamed(type_str.to_string()));
+        return Ok((AttributeType::UnknownNamed(type_str.to_string()), false));
     }
 
     let ref_type = parts[0];
-    let name = parts[1].to_string();
+    let name = parts[1].trim().to_string();
 
     if let Some((_, mdo_type)) = REF_TYPE_MAP.iter().find(|(k, _)| *k == ref_type) {
-        return Ok(AttributeType::Ref { mdo_type: *mdo_type, name });
+        return Ok((
+            AttributeType::Ref { mdo_type: *mdo_type, name },
+            ref_type.ends_with("Object"),
+        ));
     }
 
     if ref_type == "cfg:InformationRegisterRecordManager" {
-        return Ok(AttributeType::InformationRegisterRecordManager { name });
+        return Ok((AttributeType::InformationRegisterRecordManager { name }, false));
     }
 
     if ref_type.ends_with("RecordManager") {
         tracing::debug!(type_str = %type_str, "record-manager type not modelled yet; treated as Unknown");
-        return Ok(AttributeType::UnknownNamed(type_str.to_string()));
+        return Ok((AttributeType::UnknownNamed(type_str.to_string()), false));
     }
 
     tracing::warn!(
@@ -577,7 +625,7 @@ fn parse_reference_type(type_str: &str) -> Result<AttributeType> {
         full_type_str = %type_str,
         "unsupported reference type"
     );
-    Ok(AttributeType::UnknownNamed(type_str.to_string()))
+    Ok((AttributeType::UnknownNamed(type_str.to_string()), false))
 }
 
 #[cfg(test)]
