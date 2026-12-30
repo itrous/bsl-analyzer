@@ -23,6 +23,7 @@ use line_index::LineIndex;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::Arc;
 use stdx::case::CaseExt;
+use syntax::ast::{self, AstNode};
 use syntax::{SyntaxKind, SyntaxNode};
 use text_size::TextRange;
 
@@ -290,29 +291,52 @@ fn collect_child_exprs(expr: &Expr) -> Vec<ExprIdx> {
 }
 
 /// Аннотация расширения (`&После("…")`, `&Вместо("…")`) место выполнения не
-/// меняет: его задаёт директива, поэтому считается только она.
+/// меняет: его задаёт директива, поэтому считается только она. Разорванный
+/// `#Если` в заголовке может подставить в другой ветке сборки иную директиву,
+/// поэтому такое общее тело не считается строго клиентским.
 fn is_client_only_method(method_node: &SyntaxNode) -> bool {
-    let is_directive = |kind: SyntaxKind| {
-        matches!(
-            kind,
-            SyntaxKind::ANN_AT_CLIENT
-                | SyntaxKind::ANN_AT_SERVER
-                | SyntaxKind::ANN_AT_SERVER_NO_CONTEXT
-                | SyntaxKind::ANN_AT_CLIENT_AT_SERVER
-                | SyntaxKind::ANN_AT_CLIENT_AT_SERVER_NO_CONTEXT
-        )
-    };
+    if has_torn_header_directive(method_node) {
+        return false;
+    }
+
     let mut directives = method_node
         .children()
-        .filter(|child| {
-            matches!(child.kind(), SyntaxKind::ANNOTATION | SyntaxKind::COMPILER_DIRECTIVE)
-        })
-        .flat_map(|annotation| annotation.descendants_with_tokens())
-        .filter_map(|el| el.into_token())
+        .filter_map(ast::Annotation::cast)
+        .filter_map(|ann| ann.kind_token())
         .map(|token| token.kind())
-        .filter(|kind| is_directive(*kind));
+        .filter(|kind| kind.is_compilation_directive());
 
     directives.next() == Some(SyntaxKind::ANN_AT_CLIENT) && directives.next().is_none()
+}
+
+fn has_torn_header_directive(method_node: &SyntaxNode) -> bool {
+    if method_node.children().any(|child| child.kind() == SyntaxKind::PRE_TORN_IF_PART) {
+        return true;
+    }
+
+    let mut open_depth = 0usize;
+    for part in method_node.descendants().filter(|node| node.kind() == SyntaxKind::PRE_TORN_IF_PART)
+    {
+        let mut tokens = part
+            .descendants_with_tokens()
+            .filter_map(|el| el.into_token())
+            .filter(|tok| !tok.kind().is_trivia());
+        let Some(first) = tokens.next() else {
+            continue;
+        };
+        if first.kind() == SyntaxKind::PRE_IF {
+            let last = tokens.last().unwrap_or(first);
+            if last.kind() != SyntaxKind::PRE_END_IF {
+                open_depth += 1;
+            }
+        } else if open_depth == 0 {
+            return true;
+        } else {
+            open_depth -= 1;
+        }
+    }
+
+    false
 }
 
 fn is_global_context_collision_8312(name: &str) -> bool {
