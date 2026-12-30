@@ -1,4 +1,4 @@
-use syntax::SyntaxKind;
+use syntax::{SyntaxKind, SyntaxNode, TextSize};
 
 use super::FormattingConfig;
 
@@ -108,77 +108,47 @@ pub(super) fn is_configurable_space_after(kind: SyntaxKind) -> bool {
     )
 }
 
-/// Determines whether `+`/`-` is unary using the CST parent when the parser built an expression
-/// node, and falling back to the preceding non-trivia token only inside opaque extension/error
-/// directives (`#Вставка`/`#Удаление`/`PRE_TORN_IF_PART`/`ERROR`).
-pub(super) fn is_unary_sign(
-    kind: SyntaxKind,
-    parent_kind: SyntaxKind,
-    prev_sig: Option<SyntaxKind>,
-    prev_prev_sig: Option<SyntaxKind>,
-) -> bool {
-    if !matches!(kind, SyntaxKind::PLUS | SyntaxKind::MINUS) {
-        return false;
-    }
-    match parent_kind {
-        // Binary `+`/`-` in parsed expressions always sit directly under `BINARY_EXPR`.
-        SyntaxKind::BINARY_EXPR => false,
-        // Signed literals in annotations (`&Аннотация(-1)`) sit directly under `ANNOTATION_PARAM`.
-        SyntaxKind::ANNOTATION_PARAM => true,
-        // Unary `+`/`-` in parsed expressions sit directly under `EXPR` (the parser builds
-        // `UNARY_EXPR` only for `Не`/`Not`). A torn expression tail after `#КонецВставки`
-        // (`Части[0] + Суффикс;`, `Вызов() + Суффикс;`) can also start a recovery `EXPR`
-        // directly after `]` or `)`, where the sign is binary.
-        SyntaxKind::EXPR => !matches!(prev_sig, Some(SyntaxKind::R_PAREN | SyntaxKind::R_BRACKET)),
-        // Opaque directives (`PRE_INSERT_DIR`, `PRE_DELETE_DIR`, `PRE_TORN_IF_PART`) and
-        // syntax-error recovery do not wrap expressions in `EXPR`/`BINARY_EXPR`.
-        _ => is_likely_unary_token(prev_sig, prev_prev_sig),
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SignRole {
+    Binary,
+    Unary,
+    /// shortcut: opaque extension/preprocessor blocks (`#Вставка`/`#Удаление`/`PRE_TORN_IF_PART`),
+    /// syntax-error recovery (`ERROR`), and torn expression tails parsed as `CALL_STMT` starting
+    /// at `+`/`-` lack a complete expression tree; preserve existing spacing around the sign
+    /// instead of guessing from flat tokens.
+    Ambiguous,
 }
 
-fn is_likely_unary_token(prev_sig: Option<SyntaxKind>, prev_prev_sig: Option<SyntaxKind>) -> bool {
-    match prev_sig {
-        None => true,
-        Some(prev) => {
-            if prev.is_keyword() && prev_prev_sig == Some(SyntaxKind::DOT) {
-                return false;
-            }
-            matches!(
-                prev,
-                SyntaxKind::L_PAREN
-                    | SyntaxKind::L_BRACKET
-                    | SyntaxKind::COMMA
-                    | SyntaxKind::SEMICOLON
-                    | SyntaxKind::COLON
-                    | SyntaxKind::EQ
-                    | SyntaxKind::PLUS
-                    | SyntaxKind::MINUS
-                    | SyntaxKind::STAR
-                    | SyntaxKind::SLASH
-                    | SyntaxKind::PERCENT
-                    | SyntaxKind::LT
-                    | SyntaxKind::LE
-                    | SyntaxKind::GT
-                    | SyntaxKind::GE
-                    | SyntaxKind::NEQ
-                    | SyntaxKind::KW_RETURN
-                    | SyntaxKind::KW_AND
-                    | SyntaxKind::KW_OR
-                    | SyntaxKind::KW_NOT
-                    | SyntaxKind::KW_IF
-                    | SyntaxKind::KW_ELSIF
-                    | SyntaxKind::KW_WHILE
-                    | SyntaxKind::KW_TO
-                    | SyntaxKind::KW_IN
-                    | SyntaxKind::KW_RAISE
-                    | SyntaxKind::KW_AWAIT
-                    | SyntaxKind::KW_EXECUTE
-                    | SyntaxKind::KW_THEN
-                    | SyntaxKind::KW_ELSE
-                    | SyntaxKind::KW_DO
-            )
-        }
+/// Classifies `+`/`-` purely from the CST parent built by the parser.
+pub(super) fn classify_sign(
+    kind: SyntaxKind,
+    parent: &SyntaxNode,
+    sign_start: TextSize,
+) -> Option<SignRole> {
+    if !matches!(kind, SyntaxKind::PLUS | SyntaxKind::MINUS) {
+        return None;
     }
+    Some(match parent.kind() {
+        // Binary `+`/`-` in parsed expressions always sit directly under `BINARY_EXPR`.
+        SyntaxKind::BINARY_EXPR => SignRole::Binary,
+        // Signed literals in annotations (`&Аннотация(-1)`) sit directly under `ANNOTATION_PARAM`.
+        SyntaxKind::ANNOTATION_PARAM => SignRole::Unary,
+        // Unary `+`/`-` in parsed expressions sit directly under `EXPR` (the parser builds
+        // `UNARY_EXPR` only for `Не`/`Not`). A valid `CALL_STMT` never starts with `+`/`-`, so
+        // a sign at the start of an enclosing `CALL_STMT` is a torn expression continuation tail
+        // whose binary/unary role is ambiguous.
+        SyntaxKind::EXPR => {
+            let at_torn_call_stmt_start = parent.ancestors().skip(1).any(|anc| {
+                anc.kind() == SyntaxKind::CALL_STMT && anc.text_range().start() == sign_start
+            });
+            if at_torn_call_stmt_start {
+                SignRole::Ambiguous
+            } else {
+                SignRole::Unary
+            }
+        }
+        _ => SignRole::Ambiguous,
+    })
 }
 
 #[cfg(test)]

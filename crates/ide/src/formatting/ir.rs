@@ -175,35 +175,29 @@ fn apply_policy_preserve_all(
 
 pub fn apply_policy(ir: &Ir, cfg: &FormattingConfig, _initial_indent: u32) -> Vec<GapDecision> {
     let mut decisions = Vec::with_capacity(ir.gaps.len());
-    let mut prev_was_unary = false;
-    let mut prev_sig: Option<SyntaxKind> = None;
-    let mut prev_prev_sig: Option<SyntaxKind> = None;
+    let mut prev_sign = None;
 
     for i in 0..ir.gaps.len() {
         let prev_kind = if i == 0 { None } else { Some(ir.atoms[i - 1].kind) };
         let next_kind = if i == ir.atoms.len() { None } else { Some(ir.atoms[i].kind) };
-        let next_is_unary = i < ir.atoms.len()
-            && super::whitespace::is_unary_sign(
+        let next_sign = if i < ir.atoms.len() {
+            super::whitespace::classify_sign(
                 ir.atoms[i].kind,
-                ir.atom_nodes[i].kind(),
-                prev_sig,
-                prev_prev_sig,
-            );
+                &ir.atom_nodes[i],
+                ir.gaps[i].range.end(),
+            )
+        } else {
+            None
+        };
         let gap_text = ir.gaps[i].text.as_str();
 
         let decision = if gap_text.contains('\n') {
             decide_newline_gap(ir, i, gap_text)
         } else {
-            decide_inline_gap(prev_kind, next_kind, prev_was_unary, next_is_unary, cfg)
+            decide_inline_gap(prev_kind, next_kind, prev_sign, next_sign, cfg)
         };
         decisions.push(decision);
-        prev_was_unary = next_is_unary;
-        if let Some(kind) = next_kind {
-            if !matches!(kind, SyntaxKind::COMMENT | SyntaxKind::BOM) {
-                prev_prev_sig = prev_sig;
-                prev_sig = Some(kind);
-            }
-        }
+        prev_sign = next_sign;
     }
     decisions
 }
@@ -255,13 +249,13 @@ fn decide_newline_gap(ir: &Ir, gap_index: usize, gap_text: &str) -> GapDecision 
 fn decide_inline_gap(
     prev: Option<SyntaxKind>,
     next: Option<SyntaxKind>,
-    prev_was_unary: bool,
-    next_is_unary: bool,
+    prev_sign: Option<super::whitespace::SignRole>,
+    next_sign: Option<super::whitespace::SignRole>,
     cfg: &FormattingConfig,
 ) -> GapDecision {
     use super::whitespace::{
         forbids_space_after, forbids_space_before, forbids_space_before_paren,
-        is_configurable_space_after, needs_space_after, needs_space_before,
+        is_configurable_space_after, needs_space_after, needs_space_before, SignRole,
     };
 
     let (Some(prev), Some(next)) = (prev, next) else {
@@ -282,7 +276,11 @@ fn decide_inline_gap(
         return GapDecision::OneSpace;
     }
 
-    if prev_was_unary {
+    if prev_sign == Some(SignRole::Ambiguous) || next_sign == Some(SignRole::Ambiguous) {
+        return GapDecision::Preserve;
+    }
+
+    if prev_sign == Some(SignRole::Unary) {
         return GapDecision::None;
     }
 
@@ -297,7 +295,7 @@ fn decide_inline_gap(
         return GapDecision::None;
     }
 
-    if next_is_unary {
+    if next_sign == Some(SignRole::Unary) {
         return if needs_space_after(prev, cfg) {
             GapDecision::OneSpace
         } else if is_configurable_space_after(prev) {
@@ -796,7 +794,6 @@ mod tests {
             ("ВызватьИсключение -1;", "ВызватьИсключение - 1;"),
             ("Ждать -А;", "Ждать - А;"),
             ("Для Каждого Э Из -А Цикл", "Для Каждого Э Из - А Цикл"),
-            ("А = 1; -Б;", "А = 1; - Б;"),
             (
                 "&Аннотация(-1)\nПроцедура Т()\nКонецПроцедуры",
                 "&Аннотация(- 1)\nПроцедура Т()\nКонецПроцедуры",
@@ -818,9 +815,19 @@ mod tests {
             "Функция Ф()\n\t#Вставка\n\tА = -1;\n\tТекст = Префикс +\n\t#КонецВставки\n\tЧасти[0] + Суффикс;\nКонецФункции";
         assert_eq!(format_via_policy(with_insert), with_insert);
 
+        let with_ident_tail =
+            "Функция Ф()\n\t#Вставка\n\tТекст = Префикс +\n\t#КонецВставки\n\tОбъект + Суффикс;\nКонецФункции";
+        assert_eq!(format_via_policy(with_ident_tail), with_ident_tail);
+
+        let with_field_tail =
+            "Функция Ф()\n\t#Вставка\n\tТекст = Префикс +\n\t#КонецВставки\n\tХ.Поле - 1;\nКонецФункции";
+        assert_eq!(format_via_policy(with_field_tail), with_field_tail);
+
+        let with_torn_if = "А = 1\n#Если Не Клиент Тогда\n+ 2\n#КонецЕсли\n+ 3;";
+        assert_eq!(format_via_policy(with_torn_if), with_torn_if);
+
         assert_eq!(format_via_policy("Ждать-А;"), "Ждать -А;");
         assert_eq!(format_via_policy("Ждать  -А;"), "Ждать -А;");
-        assert_eq!(format_via_policy("А = 1;-Б;"), "А = 1; -Б;");
         assert_eq!(format_via_policy("ВызватьИсключение-1;"), "ВызватьИсключение -1;");
 
         let ir = build("Ф(1, -2);");
