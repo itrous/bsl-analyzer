@@ -1546,6 +1546,19 @@ mod tests {
         assert!(umc.is_empty(), "a method the platform has is no miss: {umc:?}");
     }
 
+    /// The help misspells these two English names, the platform has them.
+    #[test]
+    fn the_compact_document_methods_have_the_names_of_the_platform() {
+        let umc = platform_umc(
+            r#"Procedure Check()
+    Doc = New SpreadsheetDocument;
+    Doc.ConvertToCompactDocument();
+    Doc.RevertToDefaultDocument();
+EndProcedure"#,
+        );
+        assert!(umc.is_empty(), "both methods exist: {umc:?}");
+    }
+
     /// A xml reader is attested for its methods, so a call it does not have is reported.
     #[test]
     #[cfg_attr(

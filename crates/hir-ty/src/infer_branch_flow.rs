@@ -455,6 +455,51 @@ impl<'db> InferenceContext<'db> {
         }
     }
 
+    /// False when a write reaching the local `receiver_expr` is read through may hold a value
+    /// with `field`.
+    ///
+    /// The writes are followed through [`Self::types_on_every_path`] with
+    /// [`PathWalk::inferred_leaves`], so a write is judged by the type inferred for its own
+    /// right-hand side unless that value is itself read through a local, whose writes are then
+    /// judged in turn; a member, an index or a method call of a local holds one type only when
+    /// the local does. A receiver read through no local written in this body answers true. A
+    /// parameter or a declaration reaching the read, a loop element of an unknown collection and
+    /// an untyped write may hold anything. A value a call writes through a by-reference argument
+    /// or `Выполнить` assigns is not among the writes, as for any other read of the object.
+    pub(super) fn metadata_miss_holds_on_every_write(
+        &self,
+        receiver_expr: ExprId,
+        field: &hir_def::Name,
+    ) -> bool {
+        if !self.read_through_local(receiver_expr) {
+            return true;
+        }
+        let mut walk = PathWalk { inferred_leaves: true, ..PathWalk::default() };
+        let Some(types) = self.types_on_every_path(receiver_expr, &mut walk) else {
+            return false;
+        };
+        !types.is_empty() && types.iter().all(|ty| self.value_certainly_lacks_field(*ty, field))
+    }
+
+    /// Whether a value of `ty` cannot answer `field`: an empty value, or a metadata object whose
+    /// field set is closed and lacks it. Every alternative of a union must be such a value.
+    pub(super) fn value_certainly_lacks_field(&self, ty: TypeId, field: &hir_def::Name) -> bool {
+        match self.db.lookup_type(ty) {
+            TypeKind::Undefined | TypeKind::Null => true,
+            TypeKind::Union(arms) => {
+                arms.iter().all(|arm| self.value_certainly_lacks_field(*arm, field))
+            }
+            TypeKind::MetadataRef(_) | TypeKind::ThisObject { .. } => {
+                let obj_resolver =
+                    crate::object_resolver::DbObjectResolver::new(self.db, self.context_file_id);
+                !crate::field_enum::metadata_fields_open(self.db, &obj_resolver, ty)
+                    && self.lacks_field(ty, field)
+            }
+            TypeKind::FormData { .. } => self.form_data_certainly_lacks_field(ty, field),
+            _ => false,
+        }
+    }
+
     pub(super) fn form_data_certainly_lacks_field(
         &self,
         ty: TypeId,

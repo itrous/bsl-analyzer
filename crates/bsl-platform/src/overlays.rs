@@ -5,8 +5,8 @@ use crate::snapshot::ParameterPassingAttestationRecord;
 use crate::types::ParamPassing;
 pub(crate) use overlay_schema::OverlayError;
 pub(crate) use overlay_schema::{
-    call_value_effect_entries, require_only_fields, required_string,
-    system_enum_environment_entries,
+    call_value_effect_entries, element_name_correction_entries, property_name_alias_entries,
+    require_only_fields, required_string, system_enum_environment_entries,
 };
 use overlay_schema::{
     parse_global_function_overrides, parse_member_surface_attestations,
@@ -947,30 +947,25 @@ pub(crate) fn parse_resolved_member_surface_attestations(
     Ok(resolved)
 }
 
-struct ExtractedPrefixIndex {
+pub(crate) struct ExtractedPrefixIndex {
     exact_names: HashSet<String>,
     english_counts: std::collections::HashMap<String, usize>,
     prefix_counts: std::collections::HashMap<String, usize>,
 }
 
 impl ExtractedPrefixIndex {
-    fn from_corpus(data: &Value) -> Self {
+    pub(crate) fn from_type_names<'a>(types: impl Iterator<Item = (&'a str, &'a str)>) -> Self {
         let mut exact_names = HashSet::new();
         let mut english_counts: std::collections::HashMap<String, usize> =
             std::collections::HashMap::new();
         let mut prefix_counts: std::collections::HashMap<String, usize> =
             std::collections::HashMap::new();
 
-        for ty in data.get("types").and_then(Value::as_array).into_iter().flatten() {
-            let Some(object) = ty.as_object() else { continue };
-            let Some(english_name) = object.get("english_name").and_then(Value::as_str) else {
-                continue;
-            };
+        for (ru_name, english_name) in types {
             *english_counts.entry(english_name.fold_lower()).or_insert(0) += 1;
 
             let mut record_heads: Vec<String> = Vec::with_capacity(2);
-            for field in ["name", "english_name"] {
-                let Some(raw) = object.get(field).and_then(Value::as_str) else { continue };
+            for raw in [ru_name, english_name] {
                 if !raw.is_empty() {
                     exact_names.insert(raw.fold_lower());
                 }
@@ -989,6 +984,40 @@ impl ExtractedPrefixIndex {
         }
 
         Self { exact_names, english_counts, prefix_counts }
+    }
+
+    fn from_corpus(data: &Value) -> Self {
+        Self::from_type_names(
+            data.get("types").and_then(Value::as_array).into_iter().flatten().filter_map(|ty| {
+                let object = ty.as_object()?;
+                let english_name = object.get("english_name").and_then(Value::as_str)?;
+                let ru_name = object.get("name").and_then(Value::as_str).unwrap_or("");
+                Some((ru_name, english_name))
+            }),
+        )
+    }
+
+    /// Unique, non-colliding folded dot-prefixes for one type whose English name is unique.
+    pub(crate) fn bare_aliases_for(&self, name: &str, english_name: &str) -> Vec<String> {
+        if self.english_counts.get(english_name.fold_lower().as_str()) != Some(&1) {
+            return Vec::new();
+        }
+        let mut heads: Vec<String> = Vec::with_capacity(2);
+        for raw in [name, english_name] {
+            let Some((head, _)) = raw.split_once('.') else { continue };
+            if head.is_empty() {
+                continue;
+            }
+            let folded = head.fold_lower();
+            if self.exact_names.contains(&folded)
+                || self.prefix_counts.get(&folded) != Some(&1)
+                || heads.contains(&folded)
+            {
+                continue;
+            }
+            heads.push(folded);
+        }
+        heads
     }
 }
 
@@ -1034,26 +1063,8 @@ fn bare_prefix_type(
         if index.english_counts.get(english_name.fold_lower().as_str()) != Some(&1) {
             return None;
         }
-        let mut heads: Vec<String> = Vec::with_capacity(2);
-        for field in ["name", "english_name"] {
-            let Some((head, _)) =
-                object.get(field).and_then(Value::as_str).and_then(|name| name.split_once('.'))
-            else {
-                continue;
-            };
-            if head.is_empty() {
-                continue;
-            }
-            let folded = head.fold_lower();
-            if index.exact_names.contains(&folded)
-                || index.prefix_counts.get(&folded) != Some(&1)
-                || heads.contains(&folded)
-            {
-                continue;
-            }
-            heads.push(folded);
-        }
-        return Some((english_name.to_owned(), heads));
+        let ru_name = object.get("name").and_then(Value::as_str).unwrap_or("");
+        return Some((english_name.to_owned(), index.bare_aliases_for(ru_name, english_name)));
     }
     None
 }

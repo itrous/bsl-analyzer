@@ -7,6 +7,7 @@ pub mod compat_mode;
 pub mod db;
 mod definite_init;
 pub mod doc_see;
+pub mod doc_type_validation;
 pub mod field_enum;
 pub mod field_lookup;
 pub mod form_attr;

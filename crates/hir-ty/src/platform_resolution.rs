@@ -1,7 +1,7 @@
 use std::hash::{Hash, Hasher};
 
 use bsl_metadata::MdoType;
-use bsl_platform::{prefixed_method_query, PlatformMethod, PrefixedMethodLookupInput};
+use bsl_platform::PlatformMethod;
 use bsl_types::builders::Builders;
 use bsl_types::intern::TypeKernelDb;
 use bsl_types::kind::{MetadataKind, TypeId, TypeKind};
@@ -93,11 +93,10 @@ pub fn resolve_method(
     receiver: TypeId,
     method_name: &Name,
 ) -> Option<ResolvedPlatformMethod> {
-    resolve_method_inner(db, db, receiver, method_name)
+    resolve_method_inner(db, receiver, method_name)
 }
 
 fn resolve_method_inner(
-    salsa_db: &dyn salsa::Database,
     kernel_db: &dyn TypeKernelDb,
     receiver: TypeId,
     method_name: &Name,
@@ -116,7 +115,7 @@ fn resolve_method_inner(
         let mut chosen: Option<ResolvedPlatformMethod> = None;
         let mut env = EnvFlags::EMPTY;
         for member in live {
-            if let Some(res) = resolve_method_inner(salsa_db, kernel_db, member, method_name) {
+            if let Some(res) = resolve_method_inner(kernel_db, member, method_name) {
                 returns.push(res.return_ty);
                 env = env | res.env;
                 signatures.extend(res.candidates.as_slice().iter().cloned());
@@ -137,7 +136,7 @@ fn resolve_method_inner(
     match kernel_db.lookup_type(receiver) {
         TypeKind::ObjectManager(facet) => {
             let prefix = facet.mdo.manager_type_prefix()?;
-            let method = lookup_prefixed(salsa_db, prefix, method_name.as_str())?;
+            let method = lookup_prefixed(prefix, method_name.as_str())?;
             let mdo_name = Name::new(facet.name.as_str());
             let resolution = build_resolution(kernel_db, method, facet.mdo, &mdo_name);
             Some(ResolvedPlatformMethod {
@@ -155,7 +154,6 @@ fn resolve_method_inner(
             })
         }
         TypeKind::MetadataRef(facet) => resolve_metadata_ref(
-            salsa_db,
             kernel_db,
             facet.kind,
             &Name::new(facet.name.as_str()),
@@ -164,7 +162,7 @@ fn resolve_method_inner(
         TypeKind::AnyMetadataRef { mdo_type } => {
             let ref_kind = MetadataKind::ref_kind_for(*mdo_type)?;
             let (prefix, parent_mdo) = metadata_kind_to_prefix_and_mdo(ref_kind)?;
-            let method = lookup_prefixed(salsa_db, prefix, method_name.as_str())?;
+            let method = lookup_prefixed(prefix, method_name.as_str())?;
             let resolution = build_any_metadata_ref_resolution(kernel_db, method, parent_mdo);
             Some(ResolvedPlatformMethod {
                 handle: PlatformMethodHandle {
@@ -182,7 +180,7 @@ fn resolve_method_inner(
         }
         _ => {
             let key = platform_type_key_id(kernel_db, receiver)?;
-            let method = lookup_scalar(salsa_db, &key, method_name.as_str())?;
+            let method = lookup_scalar(&key, method_name.as_str())?;
             let mut info = to_method_info(kernel_db, method);
             // Same homonym caveat as `lookup_scalar_receiver`: availability
             // resolved through an ambiguous name is unreliable.
@@ -203,14 +201,13 @@ fn resolve_method_inner(
 }
 
 fn resolve_metadata_ref(
-    salsa_db: &dyn salsa::Database,
     kernel_db: &dyn TypeKernelDb,
     kind: MetadataKind,
     mdo_name: &Name,
     method_name: &Name,
 ) -> Option<ResolvedPlatformMethod> {
     if let MetadataKind::TabularSection { parent } = kind {
-        let method = lookup_scalar(salsa_db, "Tabular section", method_name.as_str())?;
+        let method = lookup_scalar("Tabular section", method_name.as_str())?;
         let info = build_tabular_section_method_info(kernel_db, method, parent, mdo_name);
         return Some(ResolvedPlatformMethod {
             handle: PlatformMethodHandle {
@@ -230,7 +227,7 @@ fn resolve_metadata_ref(
     // detour, and navigation must land on the same method.
     if let Some(type_name) = kind.bare_platform_type() {
         let parent_mdo = object_kind_to_parent_mdo(kind)?;
-        let method = lookup_scalar(salsa_db, type_name, method_name.as_str())?;
+        let method = lookup_scalar(type_name, method_name.as_str())?;
         let resolution = build_resolution(kernel_db, method, parent_mdo, mdo_name);
         return Some(ResolvedPlatformMethod {
             handle: PlatformMethodHandle {
@@ -244,7 +241,7 @@ fn resolve_metadata_ref(
     }
 
     if let Some((prefix, parent_mdo)) = metadata_kind_to_prefix_and_mdo(kind) {
-        if let Some(method) = lookup_prefixed(salsa_db, prefix, method_name.as_str()) {
+        if let Some(method) = lookup_prefixed(prefix, method_name.as_str()) {
             let resolution = build_resolution(kernel_db, method, parent_mdo, mdo_name);
             return Some(ResolvedPlatformMethod {
                 handle: PlatformMethodHandle {
@@ -263,7 +260,7 @@ fn resolve_metadata_ref(
     }
 
     if let Some(scalar_key) = kind.scalar_platform_key() {
-        if let Some(method) = lookup_scalar(salsa_db, scalar_key, method_name.as_str()) {
+        if let Some(method) = lookup_scalar(scalar_key, method_name.as_str()) {
             let info = to_method_info(kernel_db, method);
             return Some(ResolvedPlatformMethod {
                 handle: PlatformMethodHandle {
@@ -280,23 +277,14 @@ fn resolve_metadata_ref(
     None
 }
 
-fn lookup_scalar<'db>(
-    _db: &'db dyn salsa::Database,
-    type_name: &str,
-    method_name: &str,
-) -> Option<&'db PlatformMethod> {
+fn lookup_scalar(type_name: &str, method_name: &str) -> Option<&'static PlatformMethod> {
     // Platform method metadata lives in a static read-only map; direct lookup avoids
     // String allocations, Salsa interning, and LRU lock contention per method call.
     bsl_platform::PlatformDataInner::instance().get_method(type_name, method_name)
 }
 
-fn lookup_prefixed<'db>(
-    db: &'db dyn salsa::Database,
-    prefix: &str,
-    method_name: &str,
-) -> Option<&'db PlatformMethod> {
-    let input = PrefixedMethodLookupInput::new(db, prefix.to_string(), method_name.to_string());
-    prefixed_method_query(db, input)
+fn lookup_prefixed(prefix: &str, method_name: &str) -> Option<&'static PlatformMethod> {
+    bsl_platform::PlatformDataInner::instance().find_prefixed_method(prefix, method_name)
 }
 
 #[cfg(test)]
@@ -317,12 +305,12 @@ mod tests {
     }
 
     fn resolve_for_test(
-        db: &TestDatabase,
+        _db: &TestDatabase,
         kdb: &InMemoryDb,
         receiver: TypeId,
         method_name: &Name,
     ) -> Option<ResolvedPlatformMethod> {
-        resolve_method_inner(db, kdb, receiver, method_name)
+        resolve_method_inner(kdb, receiver, method_name)
     }
 
     #[test]

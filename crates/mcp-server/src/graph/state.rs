@@ -5764,40 +5764,36 @@ mod tests {
 
     /// The mirror image: once the fused build owns the claim, the boot's catch-all start is
     /// inert — it must not spawn a second builder over the one already writing the database.
-    /// A spawned loader would publish and fire the hook, so a hook that never fires (while the
-    /// claim still reads `Loading`) is what rules a second build out; the status alone would
-    /// not, since a second loader leaves it `Loading` too until it publishes.
+    /// A loader is spawned and counted on the calling thread, so the count is final when the
+    /// call returns and how fast the machine builds decides nothing. The free graph beside it
+    /// shows that a loader this call does spawn is counted by then.
     #[test]
     fn starting_a_claimed_graph_spawns_no_second_build() {
         let dir = stdx::test_temp::tempdir().unwrap();
-        let root = dir.path();
-        sample_workspace(root);
+        sample_workspace(dir.path());
+        let builders = |graph: &GraphState| graph.builders_started.load(Ordering::SeqCst);
 
-        let published = Arc::new(AtomicUsize::new(0));
-        let hook = {
-            let published = Arc::clone(&published);
-            Arc::new(move |_signal: GraphPublishSignal| {
-                published.fetch_add(1, Ordering::SeqCst);
-                GraphPublishOutcome::HANDLED
-            }) as Arc<dyn Fn(GraphPublishSignal) -> GraphPublishOutcome + Send + Sync>
-        };
-        let graph = GraphState::for_workspace(root.to_path_buf()).with_publish_hook(hook);
+        let graph = GraphState::for_workspace(dir.path().to_path_buf());
         assert!(graph.try_begin_external_build(), "an idle graph yields the claim");
-
         graph.ensure_loading();
-
-        // Long enough for a loader spawned by that call to build this two-module workspace and
-        // publish: `publish_hook_fires_after_a_build_publishes` waits for the same build. Nothing
-        // marks a builder that was never spawned, so only the timing profile waits the window out.
-        if cfg!(timing_contract) {
-            std::thread::sleep(Duration::from_secs(2));
-        }
-        assert_eq!(published.load(Ordering::SeqCst), 0, "no second builder may publish");
+        assert_eq!(builders(&graph), 0, "no second builder may start");
+        // The call above stops at its own look at the slot. The admission behind it is what a
+        // decision goes through, and it holds the claim by itself.
+        assert!(!graph.ensure_loading_claimed(false), "the claim is taken");
+        assert_eq!(builders(&graph), 0, "no second builder may start");
         assert_eq!(
             graph.status(),
             GraphStatus::Loading,
             "the external build keeps the claim; nothing else may drive it",
         );
+
+        let free_dir = stdx::test_temp::tempdir().unwrap();
+        sample_workspace(free_dir.path());
+        let free = GraphState::for_workspace(free_dir.path().to_path_buf());
+        free.ensure_loading();
+        assert_eq!(builders(&free), 1, "an unclaimed graph starts its builder in this very call");
+        // Let the spawned build settle and release its SQLite handles before the temp workspace drops.
+        wait_settled(&free);
     }
 
     /// A topology refresh the hook cannot run (deferred, engine absent) must be

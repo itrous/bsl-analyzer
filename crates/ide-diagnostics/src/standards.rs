@@ -107,7 +107,10 @@ pub fn standards(code: DiagnosticCode) -> &'static [u16] {
         DiagnosticCode::DocCommentDescriptionEndsOnDot => &[453],
         DiagnosticCode::DocCommentFieldInDescriptionSuggestion => &[453],
         DiagnosticCode::DocCommentFieldName => &[453],
+        DiagnosticCode::DocCommentFieldType => &[453],
         DiagnosticCode::DocCommentParameterInDescriptionSuggestion => &[453],
+        DiagnosticCode::DocCommentRefLink => &[453],
+        DiagnosticCode::DocCommentType => &[453],
         DiagnosticCode::DocCommentUseMinus => &[453],
         DiagnosticCode::LinkPartCommentSpace => &[453],
         // Проверяемое требование — std640 «Параметры процедур и функций»; остальные поясняют контекст.

@@ -707,8 +707,15 @@ pub struct CompilationModes {
 }
 
 impl CompilationModes {
+    pub const EMPTY: Self = Self { desktop: [EnvFlags::EMPTY; 2], mobile: 0 };
+    pub const ALL: Self = Self { desktop: [EnvFlags::ALL; 2], mobile: MOBILE_ALL };
+
     pub const fn is_empty(self) -> bool {
         self.desktop[0].is_empty() && self.desktop[1].is_empty() && self.mobile == 0
+    }
+
+    pub const fn intersects(self, other: Self) -> bool {
+        !self.intersection(other).is_empty()
     }
 
     pub const fn intersection(self, other: Self) -> Self {
@@ -718,6 +725,16 @@ impl CompilationModes {
                 self.desktop[1].intersection(other.desktop[1]),
             ],
             mobile: self.mobile & other.mobile,
+        }
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self {
+            desktop: [
+                self.desktop[0].union(other.desktop[0]),
+                self.desktop[1].union(other.desktop[1]),
+            ],
+            mobile: self.mobile | other.mobile,
         }
     }
 
@@ -748,6 +765,10 @@ impl ModeEnvs {
         definite_mobile: MOBILE_ALL,
         possible_mobile: MOBILE_ALL,
     };
+
+    pub const fn possible_modes(self) -> CompilationModes {
+        CompilationModes { desktop: self.possible, mobile: self.possible_mobile }
+    }
 
     /// Definite and possible compilation modes for a method across all platform
     /// runtimes, narrowed by its module type and compilation directives.

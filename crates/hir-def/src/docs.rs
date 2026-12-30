@@ -19,8 +19,8 @@ pub use reshape::doc_lines_reshaped_by_replacement;
 pub use structure::{
     analyze_method_doc_lines, collect_module_doc_structures, compute_method_doc_structure,
     is_bsl_identifier, is_forbidden_dash, split_leading_param_candidate, DescriptionSpan,
-    DocEntrySpan, DocFieldSpan, DocMapEntrySpan, DocSeeLinkSpan, DocTypeSlot, DocTypeSpan,
-    MethodDocStructure, ModuleDocStructures,
+    DocEntrySpan, DocFieldSpan, DocMapEntrySpan, DocSeeLinkContext, DocSeeLinkSpan, DocTypeSlot,
+    DocTypeSpan, MethodDocStructure, ModuleDocStructures, UntypedDocEntry, UntypedDocEntryKind,
 };
 pub use tokens::{doc_comment_tokens, DocCommentToken, DocCommentTokenKind};
 pub use type_expr::*;
@@ -42,6 +42,10 @@ pub struct MethodDocs {
     pub deprecation: Option<String>,
 
     pub link: Option<String>,
+
+    pub has_parameters_section: bool,
+
+    pub has_returns_section: bool,
 }
 
 impl MethodDocs {
@@ -55,6 +59,8 @@ impl MethodDocs {
             call_options: Vec::new(),
             deprecation: None,
             link: None,
+            has_parameters_section: false,
+            has_returns_section: false,
         }
     }
 
@@ -377,26 +383,32 @@ fn parse_method_docs(comments: &[String]) -> Option<MethodDocs> {
         call_options: Vec::new(),
         deprecation: None,
         link: None,
+        has_parameters_section: false,
+        has_returns_section: false,
     };
-
-    if let Some(first_non_empty) = comments.iter().find(|c| !c.trim().is_empty()) {
-        if is_hyperlink_line(first_non_empty.trim()) {
-            docs.link = Some(first_non_empty.trim().to_string());
-            return Some(docs);
-        }
-    }
-    if let Some(last_non_empty) = comments.iter().rev().find(|c| !c.trim().is_empty()) {
-        if is_hyperlink_line(last_non_empty.trim()) && !has_structural_section(comments) {
-            docs.link = Some(last_non_empty.trim().to_string());
-            return Some(docs);
-        }
-    }
 
     let line_refs: Vec<&str> = comments.iter().map(String::as_str).collect();
     let section_indices = split_section_markers(&line_refs);
 
+    if let Some(first_non_empty) = comments.iter().find(|c| !c.trim().is_empty()) {
+        if is_formal_hyperlink_line(first_non_empty.trim()) {
+            docs.link = Some(first_non_empty.trim().to_string());
+            if section_indices.is_empty() {
+                return Some(docs);
+            }
+        }
+    }
+    if docs.link.is_none() && section_indices.is_empty() {
+        if let Some(last_non_empty) = comments.iter().rev().find(|c| !c.trim().is_empty()) {
+            if is_formal_hyperlink_line(last_non_empty.trim()) {
+                docs.link = Some(last_non_empty.trim().to_string());
+                return Some(docs);
+            }
+        }
+    }
+
     let purpose_end = section_indices.first().map(|marker| marker.index).unwrap_or(comments.len());
-    if purpose_end > 0 {
+    if docs.link.is_none() && purpose_end > 0 {
         let purpose_lines: Vec<_> =
             comments[..purpose_end].iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
 
@@ -421,9 +433,11 @@ fn parse_method_docs(comments: &[String]) -> Option<MethodDocs> {
 
         match marker.section {
             Section::Parameters => {
+                docs.has_parameters_section = true;
                 docs.parameters = parse_parameters(&section_lines);
             }
             Section::Returns => {
+                docs.has_returns_section = true;
                 docs.returned_value = parse_returns(&section_lines);
             }
             Section::Examples => {
@@ -487,8 +501,9 @@ fn section_header(line: &str, current: Option<Section>) -> Option<(Section, Opti
         Some((Section::CallOptions, None))
     } else if if in_code_section {
         is_standalone_deprecated_header(&lower)
-    } else if matches!(current, Some(Section::Parameters | Section::Returns))
-        && lower.trim_start().starts_with('*')
+    } else if (matches!(current, Some(Section::Parameters | Section::Returns))
+        && lower.trim_start().starts_with('*'))
+        || is_deprecation_only_in_hyperlink_target(line)
     {
         false
     } else {
@@ -694,7 +709,10 @@ fn is_deprecated_keyword(lower_line: &str) -> bool {
     lower_line.contains("устарела") || lower_line.contains("deprecated")
 }
 
-use type_expr::{contains_see_reference, is_hyperlink_line, see_reference_ranges};
+use type_expr::{
+    contains_see_reference, is_deprecation_only_in_hyperlink_target, is_formal_hyperlink_line,
+    is_hyperlink_line, is_lowercase_metadata_or_platform_type, see_reference_ranges,
+};
 
 fn parse_parameters(lines: &[String]) -> Vec<ParameterDoc> {
     parse_parameters_with_roles(lines, None)
@@ -841,6 +859,20 @@ pub fn is_dotted_type_reference(name: &str) -> bool {
     name.contains('.') && is_likely_type_name(name)
 }
 
+/// Whether a single-parameter method uses the legacy `QualifiedType - description` format
+/// without writing the parameter's name (e.g. `СправочникСсылка.Организации - организация.`).
+pub fn is_single_parameter_legacy_type_only(
+    sig_param_count: usize,
+    sig_param_name: &str,
+    doc_param_count: usize,
+    doc_name: &str,
+) -> bool {
+    sig_param_count == 1
+        && doc_param_count == 1
+        && !stdx::case::eq_ignore_case(sig_param_name, doc_name)
+        && is_dotted_type_reference(doc_name)
+}
+
 fn parse_returns(lines: &[String]) -> Vec<TypeDoc> {
     let mut types = Vec::new();
     let mut current_type: Option<TypeDoc> = None;
@@ -854,7 +886,7 @@ fn parse_returns(lines: &[String]) -> Vec<TypeDoc> {
         // `см.` is a list of alternatives whose first member is a reference: the union parser
         // must see it, or the slot is lost to the link branch (`см. База.Создать, Неопределено`
         // must stay two alternatives, one of them the target).
-        if is_hyperlink_line(trimmed) && parse_return_type_union(trimmed).is_none() {
+        if is_formal_hyperlink_line(trimmed) && parse_return_type_union(trimmed).is_none() {
             return vec![TypeDoc::hyperlink(trimmed.to_string())];
         }
         break;
@@ -1058,7 +1090,13 @@ fn parse_return_type_name(type_part: &str) -> Option<(String, Option<String>)> {
 /// keeps it (its slot splits by the same comma), and the return side must not lose the whole
 /// slot because of it.
 fn see_member(member: &str) -> Option<(String, Option<String>)> {
-    type_expr::see_reference_of(member).map(|_| (member.to_string(), None))
+    let target = type_expr::parse_hyperlink_target(member)?;
+    // Multi-segment targets (`см. Модуль.Метод`) are always references; a single-segment
+    // target counts as a union member only when capitalised (`See First`), so lowercase prose
+    // like `Строка, см. ниже.` stays prose instead of becoming a union arm.
+    let is_real_member = target.segments().len() >= 2
+        || target.first().as_str().chars().next().is_some_and(char::is_uppercase);
+    is_real_member.then(|| (member.to_string(), None))
 }
 
 fn parse_collection_type(type_part: &str) -> Option<(String, String)> {
@@ -1130,15 +1168,22 @@ fn is_likely_type_name(s: &str) -> bool {
             | "null"
             | "произвольный"
             | "arbitrary"
+            | "any"
             | "структура"
             | "structure"
             | "массив"
             | "array"
             | "соответствие"
             | "map"
+            | "фиксированнаяколлекция"
+            | "fixedcollection"
             | "выборкаизрезультатазапроса"
             | "queryresultselection"
-    )
+    ) || is_collection_type_name(s)
+        || crate::TypeRef::from_bare_name(s).is_some()
+        || bsl_platform::PlatformData::instance().get_type(s).is_some()
+        || is_lowercase_metadata_or_platform_type(&lower)
+        || (s.contains('.') && type_expr::parse_qualified_name(s).is_some())
 }
 
 fn is_type_name_char(c: char) -> bool {
