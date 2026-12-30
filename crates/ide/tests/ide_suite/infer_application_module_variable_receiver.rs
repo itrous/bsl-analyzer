@@ -213,3 +213,21 @@ fn assigned_application_module_export_stays_global_variable_in_completion() {
     assert_eq!(item.kind, ide::CompletionItemKind::Variable);
     assert_eq!(item.detail.as_deref(), Some("Глобальная переменная приложения"));
 }
+
+#[test]
+fn assigned_application_module_export_in_managed_form_stays_global_variable() {
+    let prefix = "&НаКлиенте\nПроцедура Тест()\nглМояПеременная = 1;\nСообщить(глМоя";
+    let (db, id) = setup_at(FORM_MODULE, &format!("{prefix});\nКонецПроцедуры\n"));
+    let items = ide::Analysis::from_database(db).completions(
+        id,
+        prefix.len() as u32,
+        None,
+        ide::Locale::Ru,
+    );
+    let item = items
+        .iter()
+        .find(|i| i.label == "глМояПеременная")
+        .expect("exported application variable must be offered in managed form");
+    assert_eq!(item.kind, ide::CompletionItemKind::Variable);
+    assert_eq!(item.detail.as_deref(), Some("Глобальная переменная приложения"));
+}

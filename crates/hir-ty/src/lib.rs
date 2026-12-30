@@ -99,7 +99,9 @@ pub use method_environment::{
 };
 pub use method_lookup::{lookup_method, MethodInfo};
 pub use method_resolution::{resolve_qualified_call, MethodResolution};
-pub use module_code_locals::{is_implicit_local_write, module_code_locals_at};
+pub use module_code_locals::{
+    is_implicit_local_write, module_code_locals_at, ModuleCodeClause, ModuleCodeCursor,
+};
 pub use module_implicit::module_implicit_fields;
 pub use notify_export_protection::{
     command_module_export_protection, command_module_export_verdict, CommandModuleExportProtection,

@@ -1105,3 +1105,129 @@ fn completion_in_module_body_ranks_by_reaching_assignment_type() {
     );
     assert_eq!(typematch_digit(&future_type, "КандВ"), Some('1'));
 }
+
+#[test]
+fn completion_in_module_body_handles_compound_boundaries_and_continuations() {
+    let between_ifs = complete(
+        r#"//- /test.bsl
+Если Истина Тогда
+    ПервыйИтог = 1;
+КонецЕсли;
+$0
+Если Истина Тогда
+    ВторойИтог = 2;
+КонецЕсли;
+"#,
+    );
+    assert!(has_label(&between_ifs, "ПервыйИтог"));
+    assert!(!has_label(&between_ifs, "ВторойИтог"));
+
+    let tail_in_branch = complete(
+        r#"//- /test.bsl
+Если Истина Тогда
+    ПеременнаяВетки = 1;
+    $0
+КонецЕсли;
+"#,
+    );
+    assert!(has_label(&tail_in_branch, "ПеременнаяВетки"));
+
+    let before_endif = complete(
+        r#"//- /test.bsl
+Если Истина Тогда
+    ПеременнаяВетки = 1;
+$0КонецЕсли;
+"#,
+    );
+    assert!(has_label(&before_endif, "ПеременнаяВетки"));
+
+    let after_endif = complete(
+        r#"//- /test.bsl
+Если Истина Тогда
+    ПеременнаяВетки = 1;
+КонецЕсли;$0
+"#,
+    );
+    assert!(has_label(&after_endif, "ПеременнаяВетки"));
+
+    let after_raising_if = complete(
+        r#"//- /test.bsl
+Если Флаг Тогда
+    ИтогОшибки = 1;
+    ВызватьИсключение "сбой";
+КонецЕсли;
+Ито$0
+"#,
+    );
+    assert!(!has_label(&after_raising_if, "ИтогОшибки"));
+
+    let after_nested_if = complete(
+        r#"//- /test.bsl
+Если Флаг Тогда
+    ИтогВетки = 1;
+    Если Проверка Тогда
+        Сообщить(1);
+    КонецЕсли;
+    Ито$0
+КонецЕсли;
+"#,
+    );
+    assert!(has_label(&after_nested_if, "ИтогВетки"));
+}
+
+#[test]
+fn completion_in_module_body_handles_syntax_recovery_and_comments() {
+    let after_broken_semicolon = complete("//- /test.bsl\nЧерновик = 1 + ;\n$0\n");
+    assert!(has_label(&after_broken_semicolon, "Черновик"));
+
+    let paren_in_comment = complete(
+        r#"//- /test.bsl
+РезультатВызова = Функция(1, // примечание (
+    2);
+$0
+"#,
+    );
+    assert!(has_label(&paren_in_comment, "РезультатВызова"));
+
+    let semicolon_in_comment = complete(
+        r#"//- /test.bsl
+ИтогПоСтрокам = Рассчитать(1, // первый; второй
+    $0
+"#,
+    );
+    assert!(!has_label(&semicolon_in_comment, "ИтогПоСтрокам"));
+}
+
+#[test]
+fn completion_in_module_body_handles_preproc_else_loop_backedge_and_index_write() {
+    let in_preproc_else = complete(
+        r#"//- /Catalogs/Товары/Forms/ФормаЭлемента/Ext/Form/Module.bsl
+#Если Сервер Тогда
+    ИтогСервера = 1;
+#Иначе
+    ИтогКлиента = 2;
+    Сообщить(Ито$0);
+#КонецЕсли
+"#,
+    );
+    assert!(has_label(&in_preproc_else, "ИтогКлиента"));
+    assert!(!has_label(&in_preproc_else, "ИтогСервера"));
+
+    let loop_first_rhs = complete(
+        r#"//- /test.bsl
+Для Индекс = 1 По 1 Цикл
+    ИтогПоСтрокам = Рассчитать(Ито$0);
+КонецЦикла;
+"#,
+    );
+    assert!(!has_label(&loop_first_rhs, "ИтогПоСтрокам"));
+
+    let after_index_write = complete(
+        r#"//- /test.bsl
+МоиДанные = Новый Массив(1);
+МоиДанные[0] = 42;
+Сообщить(Мои$0);
+"#,
+    );
+    assert!(has_label(&after_index_write, "МоиДанные"));
+}
