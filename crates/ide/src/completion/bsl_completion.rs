@@ -10,6 +10,9 @@ use ide_db::{RootDatabase, TextRange};
 use rustc_hash::FxHashMap;
 use syntax::{ast::AstNode, SyntaxKind};
 
+mod module_code;
+
+use self::module_code::{assigned_variable_item, complete_module_code_variables};
 use super::env_filter::EnvFilter;
 use super::fuzzy::{MatchResult, MatchTier, PrefixMatcher};
 use super::{templates, CompletionItem, CompletionItemKind, CompletionPosition};
@@ -211,7 +214,12 @@ fn type_match_digit<DB: RootDatabase>(
     expected: &[hir::TypeId],
 ) -> char {
     match type_id {
-        Some(tid) if expected.iter().any(|&want| hir::type_assignable(db, tid, want)) => '0',
+        Some(tid)
+            if !matches!(db.lookup_type(tid), hir::TypeKind::Unknown)
+                && expected.iter().any(|&want| hir::type_assignable(db, tid, want)) =>
+        {
+            '0'
+        }
         _ => '1',
     }
 }
@@ -346,9 +354,8 @@ fn complete_local_symbols<DB: RootDatabase>(
         None => return completions,
     };
 
-    let (method_def, method_range) = match find_method_for_token(&token) {
-        Some((def, range)) => (def, range),
-        None => return completions,
+    let Some((method_def, method_range)) = find_method_for_token(&token) else {
+        return complete_module_code_variables(db, file_id, offset, matcher);
     };
 
     let scopes = match &method_def {
@@ -368,8 +375,8 @@ fn complete_local_symbols<DB: RootDatabase>(
         }
 
         let (kind, detail) = match scope_def {
-            ScopeDef::Parameter => (CompletionItemKind::Field, "Параметр"),
-            ScopeDef::LocalVariable => (CompletionItemKind::Field, "Локальная переменная"),
+            ScopeDef::Parameter => (CompletionItemKind::Variable, "Параметр"),
+            ScopeDef::LocalVariable => (CompletionItemKind::Variable, "Локальная переменная"),
         };
 
         completions.push((
@@ -395,25 +402,16 @@ fn complete_local_symbols<DB: RootDatabase>(
                 if seen.contains(lower) {
                     continue;
                 }
+                if !info.assignments.iter().any(|a| hir::is_implicit_local_write(&routed, a.target))
+                {
+                    continue;
+                }
                 if !matcher.admits(lower) {
                     seen.insert(lower.clone());
                     continue;
                 }
                 seen.insert(lower.clone());
-                let text = info.name.as_str().to_string();
-                completions.push((
-                    CompletionItem {
-                        label: text.clone(),
-                        detail: Some("Переменная".to_string()),
-                        kind: CompletionItemKind::Field,
-                        insert_text: text,
-                        documentation: None,
-                        sort_text: None,
-                        filter_text: None,
-                        source: None,
-                    },
-                    Some(info.ty),
-                ));
+                completions.push((assigned_variable_item(&info.name), Some(info.ty)));
             }
         }
     }
@@ -695,7 +693,7 @@ fn complete_global_module_exports<DB: RootDatabase>(
                 items.push(CompletionItem {
                     label: entry.name.as_str().to_string(),
                     detail: Some("Глобальная переменная приложения".to_string()),
-                    kind: CompletionItemKind::Field,
+                    kind: CompletionItemKind::Variable,
                     insert_text: entry.name.as_str().to_string(),
                     documentation: None,
                     sort_text: None,
@@ -868,7 +866,7 @@ fn complete_user_defined_symbols<DB: RootDatabase>(
             CompletionItem {
                 label: name_str.to_string(),
                 detail: Some(detail.to_string()),
-                kind: CompletionItemKind::Field,
+                kind: CompletionItemKind::Variable,
                 insert_text: name_str.to_string(),
                 documentation: None,
                 sort_text: None,
