@@ -4,9 +4,8 @@ use stdx::case::fold_lower_per_char;
 
 use crate::define_metadata;
 use crate::metadata::*;
-use crate::{Diagnostic, DiagnosticCode, DiagnosticsContext};
-use hir::{BindingId, IdConversion};
-use ide_db::TextRange;
+use crate::{AnalysisContext, BodyContext, Diagnostic, DiagnosticCode, DiagnosticsContext};
+use hir::{BindingId, IdConversion, LocalRange};
 
 pub const METADATA: DiagnosticMetadata = define_metadata! {
     diagnostic_type: DiagnosticType::CodeSmell,
@@ -33,91 +32,6 @@ pub const METADATA: DiagnosticMetadata = define_metadata! {
     ],
 };
 
-fn build_attribute_names_to_skip(ctx: &DiagnosticsContext) -> FxHashSet<String> {
-    let metadata = ctx.module_metadata();
-
-    match metadata.module_type {
-        bsl_metadata::ModuleType::ObjectModule => {
-            let mdo = match &metadata.mdo {
-                Some(mdo) => mdo,
-                None => return FxHashSet::default(),
-            };
-
-            let mut names = FxHashSet::default();
-
-            for attr in &mdo.attributes {
-                names.insert(fold_lower_per_char(&attr.name));
-                if let Some(ref en) = attr.name_en {
-                    names.insert(fold_lower_per_char(en));
-                }
-            }
-            for common in &mdo.common_attributes {
-                names.insert(fold_lower_per_char(&common.name));
-            }
-
-            for ts in &mdo.tabular_sections {
-                names.insert(fold_lower_per_char(ts.name()));
-                if let Some(en) = ts.name_en() {
-                    names.insert(fold_lower_per_char(en));
-                }
-            }
-
-            names
-        }
-        bsl_metadata::ModuleType::RecordSetModule => {
-            let register = match &metadata.register {
-                Some(register) => register,
-                None => return FxHashSet::default(),
-            };
-
-            let mut names = FxHashSet::default();
-
-            for dim in register.dimensions() {
-                names.insert(fold_lower_per_char(dim.name()));
-            }
-            for res in register.resources() {
-                names.insert(fold_lower_per_char(res.name()));
-                if let Some(en) = res.name_en() {
-                    names.insert(fold_lower_per_char(en));
-                }
-            }
-            for attr in register.attributes() {
-                names.insert(fold_lower_per_char(attr.name()));
-                if let Some(en) = attr.name_en() {
-                    names.insert(fold_lower_per_char(en));
-                }
-            }
-            for common in register.common_attributes() {
-                names.insert(fold_lower_per_char(&common.name));
-            }
-
-            names
-        }
-        bsl_metadata::ModuleType::FormModule => {
-            // A bare name matching a form standard property (ТекущийЭлемент,
-            // КлючУникальности, Доступность, …) refers to the form context, not a
-            // local — assigning one is a side effect on the form, never a dead
-            // store. Enumerate the full platform contract rather than a
-            // hand-maintained subset, picking the contract that matches the form
-            // kind; absent metadata defaults to the managed form (the superset).
-            let managed_form = metadata.form.as_ref().is_none_or(|form| form.is_managed());
-            let mut names: FxHashSet<String> =
-                hir::platform_facts::form_context_property_names(managed_form)
-                    .into_iter()
-                    .collect();
-
-            if let Some(form) = &metadata.form {
-                for attr_name in form.attribute_names() {
-                    names.insert(fold_lower_per_char(attr_name));
-                }
-            }
-
-            names
-        }
-        _ => FxHashSet::default(),
-    }
-}
-
 pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
     let code = DiagnosticCode::UnusedLocalVariable;
 
@@ -125,39 +39,22 @@ pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
         return vec![];
     }
 
-    let mut diagnostics = Vec::new();
-
-    let mut skip_attr_names = build_attribute_names_to_skip(ctx);
-    // Type-aware providers also surface platform context properties
-    // (БлокироватьДляИзменения, ОбменДанными, ДополнительныеСвойства, …):
-    // assigning one is a side effect on the module context, not a local.
-    skip_attr_names.extend(ctx.module_implicit_field_names());
     let module_bodies = ctx.module_bodies();
+    check_module_var_declarations(&module_bodies, code, ctx)
+}
 
-    // Module `Перем` variables are not method locals. Assigning one inside a
-    // procedure or in module-level init code is a write to the module variable,
-    // not a dead store — its unused-ness (and the export exemption) is owned by
-    // check_module_var_declarations, which sees reads across every body.
-    for var in module_bodies.module_vars() {
-        skip_attr_names.insert(fold_lower_per_char(&var.name));
+pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
+    let code = DiagnosticCode::UnusedLocalVariable;
+
+    if ctx.is_disabled_with_metadata(code) {
+        return;
     }
 
-    for (local_id, body) in module_bodies.iter_bodies() {
-        diagnostics.extend(check_method(
-            local_id,
-            body,
-            &module_bodies,
-            code,
-            ctx,
-            &skip_attr_names,
-        ));
+    if ctx.is_module_code() {
+        check_module_level_code(code, ctx, acc);
+    } else {
+        check_method(code, ctx, acc);
     }
-
-    diagnostics.extend(check_module_level_code(code, ctx, &skip_attr_names));
-
-    diagnostics.extend(check_module_var_declarations(&module_bodies, code, ctx));
-
-    diagnostics
 }
 
 /// Collects the lowercased names of every local that appears in a *read*
@@ -199,24 +96,27 @@ fn collect_read_var_names(body: &hir::Body) -> FxHashSet<String> {
 /// Explicit declarations are collected syntactically because their diagnostics
 /// are handled separately; implicit members are supplied by the module context.
 fn declares_a_local(
+    name: &hir::Name,
     name_lower: &str,
-    body: hir::DefWithBodyId,
     declared_vars: &FxHashSet<String>,
     skip_attr_names: &FxHashSet<String>,
     assignment_target_resolution: Option<&hir::BareNameResolution>,
-    ctx: &DiagnosticsContext,
+    inference: &hir::InferOwnerResult,
+    ctx: &BodyContext,
 ) -> bool {
-    if declared_vars.contains(name_lower) || skip_attr_names.contains(name_lower) {
+    // Module `Перем` variables are queried by name (`interface_variable_named`)
+    // rather than iterating `module_interface()` so body memos stay independent
+    // of unrelated method edits.
+    if declared_vars.contains(name_lower)
+        || skip_attr_names.contains(name_lower)
+        || ctx.interface_variable_named(name).is_some()
+    {
         return false;
     }
     if bsl_metadata::MdoType::from_plural(name_lower)
         .is_some_and(|mdo| mdo.manager_type_prefix().is_some())
     {
-        return ctx
-            .infer()
-            .implicit_locals_by_body
-            .get(&body)
-            .is_some_and(|locals| locals.contains_key(name_lower));
+        return inference.implicit_locals().contains_key(name_lower);
     }
     match assignment_target_resolution {
         Some(hir::BareNameResolution::Resolved {
@@ -231,23 +131,10 @@ fn declares_a_local(
     }
 }
 
-fn check_method(
-    local_id: hir::MethodKey,
-    body: &hir::Body,
-    module_bodies: &hir::ModuleBodies,
-    code: DiagnosticCode,
-    ctx: &DiagnosticsContext,
-    skip_attr_names: &FxHashSet<String>,
-) -> Vec<Diagnostic> {
-    let mut diagnostics = Vec::new();
-
-    let source_map = match module_bodies.source_map(local_id) {
-        Some(sm) => sm,
-        None => return diagnostics,
-    };
-
+fn check_method(code: DiagnosticCode, ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
+    let body = ctx.body();
+    let source_map = ctx.source_map();
     let read_vars = collect_read_var_names(body);
-    let inference = ctx.infer_owner(hir::DefWithBodyId::Method(local_id));
 
     // A `Для Сч = … По …` counter is syntactically mandatory and cannot simply
     // be "removed", so a project may opt out of reporting unused numeric loop
@@ -274,12 +161,7 @@ fn check_method(
 
                 if !read_vars.contains(&fold_lower_per_char(binding.name.as_str())) {
                     if let Some(range) = source_map.binding_range(binding_id_opaque) {
-                        diagnostics.extend(create_diagnostic(
-                            binding.name.as_str(),
-                            range,
-                            code,
-                            ctx,
-                        ));
+                        acc.extend(create_diagnostic(binding.name.as_str(), range, code, ctx));
                     }
                 }
             }
@@ -296,7 +178,7 @@ fn check_method(
                 && !read_vars.contains(&fold_lower_per_char(binding.name.as_str()))
             {
                 if let Some(range) = source_map.binding_range(var_opaque) {
-                    diagnostics.extend(create_diagnostic(binding.name.as_str(), range, code, ctx));
+                    acc.extend(create_diagnostic(binding.name.as_str(), range, code, ctx));
                 }
             }
         }
@@ -310,107 +192,110 @@ fn check_method(
 
             if !read_vars.contains(&fold_lower_per_char(binding.name.as_str())) {
                 if let Some(range) = source_map.binding_range(var_opaque) {
-                    diagnostics.extend(create_diagnostic(binding.name.as_str(), range, code, ctx));
+                    acc.extend(create_diagnostic(binding.name.as_str(), range, code, ctx));
                 }
             }
         }
     }
 
-    let mut implicit_vars: rustc_hash::FxHashMap<String, (String, ide_db::TextRange)> =
-        rustc_hash::FxHashMap::default();
-
+    let mut candidate_assigns: Vec<(hir::ExprId, &hir::Name, String)> = Vec::new();
     for (_, stmt) in body.stmts_iter() {
         if let hir::Stmt::Assign { target, .. } = stmt {
             let target_opaque = hir::ExprId::from_idx(*target);
             if let hir::Expr::Path(name) = body.expr(target_opaque) {
                 let lowercase_name = fold_lower_per_char(name.as_str());
+                if !read_vars.contains(&lowercase_name) && !declared_vars.contains(&lowercase_name)
+                {
+                    candidate_assigns.push((target_opaque, name, lowercase_name));
+                }
+            }
+        }
+    }
+    if candidate_assigns.is_empty() {
+        return;
+    }
 
-                if declares_a_local(
-                    &lowercase_name,
-                    hir::DefWithBodyId::Method(local_id),
-                    &declared_vars,
-                    skip_attr_names,
-                    inference.assignment_target_resolution(target_opaque),
-                    ctx,
-                ) {
-                    if let std::collections::hash_map::Entry::Vacant(e) =
-                        implicit_vars.entry(lowercase_name)
-                    {
-                        if let Some(range) = source_map.expr_range(target_opaque) {
-                            e.insert((name.as_str().to_string(), range));
-                        }
-                    }
+    let skip_attr_names = ctx.unused_local_skip_names();
+    let inference = ctx.infer();
+    let mut implicit_vars: rustc_hash::FxHashMap<String, (String, LocalRange)> =
+        rustc_hash::FxHashMap::default();
+    for (target_opaque, name, lowercase_name) in candidate_assigns {
+        if declares_a_local(
+            name,
+            &lowercase_name,
+            &declared_vars,
+            skip_attr_names,
+            inference.assignment_target_resolution(target_opaque),
+            &inference,
+            ctx,
+        ) {
+            if let std::collections::hash_map::Entry::Vacant(e) =
+                implicit_vars.entry(lowercase_name)
+            {
+                if let Some(range) = source_map.expr_range(target_opaque) {
+                    e.insert((name.as_str().to_string(), range));
                 }
             }
         }
     }
 
-    for (lowercase_name, (original_name, range)) in implicit_vars {
-        if !read_vars.contains(&lowercase_name) {
-            diagnostics.extend(create_diagnostic(&original_name, range, code, ctx));
-        }
+    for (_, (original_name, range)) in implicit_vars {
+        acc.extend(create_diagnostic(&original_name, range, code, ctx));
     }
-
-    diagnostics
 }
 
 fn check_module_level_code(
     code: DiagnosticCode,
-    ctx: &DiagnosticsContext,
-    skip_attr_names: &FxHashSet<String>,
-) -> Vec<Diagnostic> {
-    let mut diagnostics = Vec::new();
-
-    let module_bodies = ctx.module_bodies();
-
-    let lower_result = match module_bodies.module_code_result() {
-        Some(result) => result,
-        None => return diagnostics,
-    };
-    let body = lower_result.body();
-    let source_map = lower_result.source_map();
-
+    ctx: &BodyContext,
+    acc: &mut Vec<Diagnostic<LocalRange>>,
+) {
+    let body = ctx.body();
+    let source_map = ctx.source_map();
     let read_vars = collect_read_var_names(body);
-    let inference = ctx.infer_owner(hir::DefWithBodyId::ModuleCode);
 
-    let mut implicit_vars: rustc_hash::FxHashMap<String, (String, ide_db::TextRange)> =
-        rustc_hash::FxHashMap::default();
-
+    let mut candidate_assigns: Vec<(hir::ExprId, &hir::Name, String)> = Vec::new();
     for stmt_id in body.body_stmts() {
         if let hir::Stmt::Assign { target, .. } = body.stmt(stmt_id) {
             let target_opaque = hir::ExprId::from_idx(*target);
             if let hir::Expr::Path(name) = body.expr(target_opaque) {
                 let lowercase_name = fold_lower_per_char(name.as_str());
-
-                if !declares_a_local(
-                    &lowercase_name,
-                    hir::DefWithBodyId::ModuleCode,
-                    &FxHashSet::default(),
-                    skip_attr_names,
-                    inference.assignment_target_resolution(target_opaque),
-                    ctx,
-                ) {
-                    continue;
-                }
-
-                if let std::collections::hash_map::Entry::Vacant(e) =
-                    implicit_vars.entry(lowercase_name)
-                {
-                    if let Some(range) = source_map.expr_range(target_opaque) {
-                        e.insert((name.as_str().to_string(), range));
-                    }
+                if !read_vars.contains(&lowercase_name) {
+                    candidate_assigns.push((target_opaque, name, lowercase_name));
                 }
             }
         }
     }
+    if candidate_assigns.is_empty() {
+        return;
+    }
 
-    for (lowercase_name, (original_name, range)) in implicit_vars {
-        if !read_vars.contains(&lowercase_name) {
-            diagnostics.extend(create_diagnostic(&original_name, range, code, ctx));
+    let skip_attr_names = ctx.unused_local_skip_names();
+    let inference = ctx.infer();
+    let empty_declared = FxHashSet::default();
+    let mut implicit_vars: rustc_hash::FxHashMap<String, (String, LocalRange)> =
+        rustc_hash::FxHashMap::default();
+    for (target_opaque, name, lowercase_name) in candidate_assigns {
+        if !declares_a_local(
+            name,
+            &lowercase_name,
+            &empty_declared,
+            skip_attr_names,
+            inference.assignment_target_resolution(target_opaque),
+            &inference,
+            ctx,
+        ) {
+            continue;
+        }
+        if let std::collections::hash_map::Entry::Vacant(e) = implicit_vars.entry(lowercase_name) {
+            if let Some(range) = source_map.expr_range(target_opaque) {
+                e.insert((name.as_str().to_string(), range));
+            }
         }
     }
 
-    diagnostics
+    for (_, (original_name, range)) in implicit_vars {
+        acc.extend(create_diagnostic(&original_name, range, code, ctx));
+    }
 }
 
 fn check_module_var_declarations(
@@ -449,19 +334,19 @@ fn check_module_var_declarations(
 
 /// Whether the project keeps this name out of the rule. The pattern is held to the whole name
 /// and, like the names of the language, ignores case.
-fn is_excluded_name(name: &str, ctx: &DiagnosticsContext) -> bool {
+fn is_excluded_name(name: &str, ctx: &AnalysisContext) -> bool {
     ctx.config
         .get_pattern(DiagnosticCode::UnusedLocalVariable, "excludeNames")
         .is_some_and(|pattern| pattern.is_match(name))
 }
 
 /// The finding on an unused variable, unless the project excludes its name.
-fn create_diagnostic(
+fn create_diagnostic<R>(
     name: &str,
-    range: TextRange,
+    range: R,
     code: DiagnosticCode,
-    ctx: &DiagnosticsContext,
-) -> Option<Diagnostic> {
+    ctx: &AnalysisContext,
+) -> Option<Diagnostic<R>> {
     if is_excluded_name(name, ctx) {
         return None;
     }
@@ -477,6 +362,11 @@ fn create_diagnostic(
 
 #[cfg(test)]
 mod tests {
+    fn check_all(ctx: &super::DiagnosticsContext) -> Vec<super::Diagnostic> {
+        let mut out = crate::body::for_each_body_context(ctx, super::check_body);
+        out.extend(super::check(ctx));
+        out
+    }
     /// Неизменяемый владелец забирает имя раньше коллекции, поэтому присваивание
     /// поверх него создаёт настоящую локаль. Вердикт даёт инференс — здесь его
     /// не дублируют, иначе копия расходится с ним на каждом виде владельца.
@@ -1492,7 +1382,7 @@ mod tests {
     Автор = ПользователиИнформационнойБазы.ТекущийПользователь();
 КонецПроцедуры"#;
 
-        let diagnostics = check_metadata_diagnostic(metadata, code, |_meta, ctx| super::check(ctx));
+        let diagnostics = check_metadata_diagnostic(metadata, code, |_meta, ctx| check_all(ctx));
         let unused_diags: Vec<_> =
             diagnostics.iter().filter(|d| d.code == DiagnosticCode::UnusedLocalVariable).collect();
 
@@ -1521,7 +1411,7 @@ mod tests {
     Товары = ЭтотОбъект.Товары.Выгрузить();
 КонецПроцедуры"#;
 
-        let diagnostics = check_metadata_diagnostic(metadata, code, |_meta, ctx| super::check(ctx));
+        let diagnostics = check_metadata_diagnostic(metadata, code, |_meta, ctx| check_all(ctx));
         let unused_diags: Vec<_> =
             diagnostics.iter().filter(|d| d.code == DiagnosticCode::UnusedLocalVariable).collect();
 
@@ -1546,7 +1436,7 @@ mod tests {
     НеАтрибутОбъекта = 42;
 КонецПроцедуры"#;
 
-        let diagnostics = check_metadata_diagnostic(metadata, code, |_meta, ctx| super::check(ctx));
+        let diagnostics = check_metadata_diagnostic(metadata, code, |_meta, ctx| check_all(ctx));
         let unused_diags: Vec<_> =
             diagnostics.iter().filter(|d| d.code == DiagnosticCode::UnusedLocalVariable).collect();
 
@@ -1601,7 +1491,7 @@ mod tests {
     ИсправленноеОписание = Параметры.Предложение;
 КонецПроцедуры"#;
 
-        let diagnostics = check_metadata_diagnostic(metadata, code, |_meta, ctx| super::check(ctx));
+        let diagnostics = check_metadata_diagnostic(metadata, code, |_meta, ctx| check_all(ctx));
         let unused_diags: Vec<_> =
             diagnostics.iter().filter(|d| d.code == DiagnosticCode::UnusedLocalVariable).collect();
 
@@ -1625,7 +1515,7 @@ mod tests {
     Заголовок = "Проверка описания — строка " + Параметры.НомерСтроки;
 КонецПроцедуры"#;
 
-        let diagnostics = check_metadata_diagnostic(metadata, code, |_meta, ctx| super::check(ctx));
+        let diagnostics = check_metadata_diagnostic(metadata, code, |_meta, ctx| check_all(ctx));
         let unused_diags: Vec<_> =
             diagnostics.iter().filter(|d| d.code == DiagnosticCode::UnusedLocalVariable).collect();
 
@@ -1653,7 +1543,7 @@ mod tests {
     Доступность = Истина;
 КонецПроцедуры"#;
 
-        let diagnostics = check_metadata_diagnostic(metadata, code, |_meta, ctx| super::check(ctx));
+        let diagnostics = check_metadata_diagnostic(metadata, code, |_meta, ctx| check_all(ctx));
         let unused_diags: Vec<_> =
             diagnostics.iter().filter(|d| d.code == DiagnosticCode::UnusedLocalVariable).collect();
 
@@ -1681,7 +1571,7 @@ mod tests {
     РежимОткрытияОкна = РежимОткрытияОкнаФормы.БлокироватьОкноВладельца;
 КонецПроцедуры"#;
 
-        let diagnostics = check_metadata_diagnostic(metadata, code, |_meta, ctx| super::check(ctx));
+        let diagnostics = check_metadata_diagnostic(metadata, code, |_meta, ctx| check_all(ctx));
         let unused_diags: Vec<_> =
             diagnostics.iter().filter(|d| d.code == DiagnosticCode::UnusedLocalVariable).collect();
 
@@ -1710,7 +1600,7 @@ mod tests {
     ПользовательскиеНастройкиМодифицированы = Параметры.ПользовательскиеНастройкиМодифицированы;
 КонецПроцедуры"#;
 
-        let diagnostics = check_metadata_diagnostic(metadata, code, |_meta, ctx| super::check(ctx));
+        let diagnostics = check_metadata_diagnostic(metadata, code, |_meta, ctx| check_all(ctx));
         let unused_diags: Vec<_> =
             diagnostics.iter().filter(|d| d.code == DiagnosticCode::UnusedLocalVariable).collect();
 
@@ -1736,7 +1626,7 @@ mod tests {
     КлючНазначенияИспользования = "тест";
 КонецПроцедуры"#;
 
-        let diagnostics = check_metadata_diagnostic(metadata, code, |_meta, ctx| super::check(ctx));
+        let diagnostics = check_metadata_diagnostic(metadata, code, |_meta, ctx| check_all(ctx));
         let unused_diags: Vec<_> =
             diagnostics.iter().filter(|d| d.code == DiagnosticCode::UnusedLocalVariable).collect();
 
@@ -1763,7 +1653,7 @@ mod tests {
     Документ = 42;
 КонецПроцедуры"#;
 
-        let diagnostics = check_metadata_diagnostic(metadata, code, |_meta, ctx| super::check(ctx));
+        let diagnostics = check_metadata_diagnostic(metadata, code, |_meta, ctx| check_all(ctx));
         let unused_diags: Vec<_> =
             diagnostics.iter().filter(|d| d.code == DiagnosticCode::UnusedLocalVariable).collect();
 
@@ -1787,7 +1677,7 @@ mod tests {
     НеРеквизитФормы = 42;
 КонецПроцедуры"#;
 
-        let diagnostics = check_metadata_diagnostic(metadata, code, |_meta, ctx| super::check(ctx));
+        let diagnostics = check_metadata_diagnostic(metadata, code, |_meta, ctx| check_all(ctx));
         let unused_diags: Vec<_> =
             diagnostics.iter().filter(|d| d.code == DiagnosticCode::UnusedLocalVariable).collect();
 
@@ -1809,7 +1699,7 @@ mod tests {
     Замечание = "тест";
 КонецПроцедуры"#;
 
-        let diagnostics = check_metadata_diagnostic(metadata, code, |_meta, ctx| super::check(ctx));
+        let diagnostics = check_metadata_diagnostic(metadata, code, |_meta, ctx| check_all(ctx));
         let unused_diags: Vec<_> =
             diagnostics.iter().filter(|d| d.code == DiagnosticCode::UnusedLocalVariable).collect();
 
@@ -1831,7 +1721,7 @@ mod tests {
     Дата = ТекущаяДатаСеанса();
 КонецПроцедуры"#;
 
-        let diagnostics = check_metadata_diagnostic(metadata, code, |_meta, ctx| super::check(ctx));
+        let diagnostics = check_metadata_diagnostic(metadata, code, |_meta, ctx| check_all(ctx));
         let unused_diags: Vec<_> =
             diagnostics.iter().filter(|d| d.code == DiagnosticCode::UnusedLocalVariable).collect();
 
@@ -1877,7 +1767,7 @@ mod tests {
     Количество = 0;
 КонецПроцедуры"#;
 
-        let diagnostics = check_metadata_diagnostic(metadata, code, |_meta, ctx| super::check(ctx));
+        let diagnostics = check_metadata_diagnostic(metadata, code, |_meta, ctx| check_all(ctx));
         let unused_diags: Vec<_> =
             diagnostics.iter().filter(|d| d.code == DiagnosticCode::UnusedLocalVariable).collect();
 
@@ -1899,7 +1789,7 @@ mod tests {
     НеПолеРегистра = 42;
 КонецПроцедуры"#;
 
-        let diagnostics = check_metadata_diagnostic(metadata, code, |_meta, ctx| super::check(ctx));
+        let diagnostics = check_metadata_diagnostic(metadata, code, |_meta, ctx| check_all(ctx));
         let unused_diags: Vec<_> =
             diagnostics.iter().filter(|d| d.code == DiagnosticCode::UnusedLocalVariable).collect();
 
@@ -1954,7 +1844,7 @@ mod tests {
         let config = crate::DiagnosticsConfig::all_enabled();
         let ctx = crate::DiagnosticsContext::new(&config, file_id, &provider);
 
-        let diagnostics = super::check(&ctx);
+        let diagnostics = check_all(&ctx);
         let unused_diags: Vec<_> =
             diagnostics.iter().filter(|d| d.code == DiagnosticCode::UnusedLocalVariable).collect();
 
@@ -1964,6 +1854,22 @@ mod tests {
             "БлокироватьДляИзменения is a platform record-set property, got: {:?}",
             unused_diags.iter().map(|d| &d.message).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn change_and_validate_replaced_query_suppresses_base_parameter_source_diagnostic() {
+        let q = "Q = New Query;\nQ.Text = \"SELECT D.K AS K FROM &Data AS D\";\n";
+        let ds = extension_pair_diagnostics(
+            &format!("Процедура Цель() Экспорт\n{q}Q.Execute();\nКонецПроцедуры\n"),
+            &format!(
+                "&ИзменениеИКонтроль(\"Цель\")\nПроцедура Расш_Цель()\n{q}#Вставка\nQ.Text = \"SELECT 1 AS K\";\n#КонецВставки\nQ.Execute();\nКонецПроцедуры\n"
+            ),
+        );
+        let hits: Vec<_> = ds
+            .iter()
+            .filter(|d| d.code == DiagnosticCode::QueryParameterSourceWithoutInto)
+            .collect();
+        assert_eq!(hits.len(), 0, "replaced base query must not fire in extension: {hits:#?}");
     }
 
     #[test]
