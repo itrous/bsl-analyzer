@@ -39,10 +39,10 @@ impl<'db, DB: HirDatabase + base_db::RootQueryDb> FileSymbolCtx<'db, DB> {
         if !resolver.user_common_module_exists(self.db(), &receiver_name) {
             return None;
         }
-        let platform = bsl_platform::PlatformDataInner::instance();
+        let platform = self.db().platform_data();
         if platform.get_global_function(receiver_text).is_some()
             || platform.get_global_property(receiver_text).is_some()
-            || bsl_platform::PlatformGlobalCatalog::instance().lookup(receiver_text).is_some()
+            || self.db().platform_global_catalog().lookup(receiver_text).is_some()
             || hir_ty::builtin::builtin_functions().get(receiver_text).is_some()
         {
             return None;

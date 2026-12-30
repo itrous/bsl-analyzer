@@ -27,21 +27,31 @@ fn no_duplicate_lookup_keys() {
 fn bilingual_lookup_round_trip() {
     let reg = registry();
     for entry in reg.entries() {
-        let by_ru = lookup_by_kind(reg, entry.ru, entry.kind)
+        let by_ru = lookup_by_kind(reg, entry.ru, entry.kind, false)
             .unwrap_or_else(|| panic!("RU lookup failed for {entry:?}"));
         assert_eq!(by_ru.ru, entry.ru, "RU lookup returned wrong entry");
 
-        let by_ru_upper = lookup_by_kind(reg, &entry.ru.to_uppercase(), entry.kind);
+        let by_ru_upper = lookup_by_kind(reg, &entry.ru.to_uppercase(), entry.kind, false);
         assert!(by_ru_upper.is_some(), "uppercase RU lookup failed for {entry:?}");
 
         if !entry.en.is_empty() {
-            let by_en = lookup_by_kind(reg, entry.en, entry.kind)
+            let by_en = lookup_by_kind(reg, entry.en, entry.kind, true)
                 .unwrap_or_else(|| panic!("EN lookup failed for {entry:?}"));
             assert_eq!(by_en.ru, entry.ru, "EN lookup returned wrong entry");
             assert!(
-                lookup_by_kind(reg, &entry.en.to_lowercase(), entry.kind).is_some(),
+                lookup_by_kind(reg, &entry.en.to_lowercase(), entry.kind, true).is_some(),
                 "lowercase EN lookup failed for {entry:?}",
             );
+            if let EntryKind::ModuleMethod { ru_owners, en_owners } = entry.kind {
+                assert!(
+                    reg.lookup_module_method(ru_owners[0], entry.en).is_none(),
+                    "RU owner must not match EN module method: {entry:?}",
+                );
+                assert!(
+                    reg.lookup_module_method(en_owners[0], entry.ru).is_none(),
+                    "EN owner must not match RU module method: {entry:?}",
+                );
+            }
         }
     }
 }
@@ -180,6 +190,15 @@ fn legacy_recognizer_parity() {
         ("файловаясистемаклиент", "открытьпроводник"),
         ("файловаясистемаклиент", "открытьфайл"),
         ("работасфайламиклиент", "открытьфайл"),
+        ("общегоназначения", "сообщитьпользователю"),
+        ("общегоназначенияклиент", "сообщитьпользователю"),
+        ("общегоназначенияклиентсервер", "сообщитьпользователю"),
+        ("common", "messagetouser"),
+        ("commonclient", "messagetouser"),
+        ("commonclientserver", "messagetouser"),
+        ("commonuse", "messagetouser"),
+        ("commonuseclient", "messagetouser"),
+        ("commonuseclientserver", "messagetouser"),
     ] {
         assert!(
             reg.lookup_module_method_lc(owner, name).is_some(),
@@ -192,6 +211,19 @@ fn legacy_recognizer_parity() {
         assert!(
             reg.lookup_module_method_lc("записьxml", name).is_none(),
             "{name} matched a receiver outside its owners",
+        );
+    }
+
+    for &(owner, name) in &[
+        ("общегоназначения", "messagetouser"),
+        ("общегоназначенияклиент", "messagetouser"),
+        ("common", "сообщитьпользователю"),
+        ("commonuse", "сообщитьпользователю"),
+        ("commonuseclient", "сообщитьпользователю"),
+    ] {
+        assert!(
+            reg.lookup_module_method_lc(owner, name).is_none(),
+            "cross-language module method must not match: {owner}.{name}",
         );
     }
 
@@ -491,6 +523,8 @@ fn legacy_recognizer_category_parity() {
         ("файловаясистемаклиент", "открытьпроводник", Category::ExternalApp),
         ("файловаясистемаклиент", "открытьфайл", Category::ExternalApp),
         ("работасфайламиклиент", "открытьфайл", Category::ExternalApp),
+        ("общегоназначения", "сообщитьпользователю", Category::Logging),
+        ("commonuseclient", "messagetouser", Category::Logging),
     ];
     for (owner, name, expected) in module_method_cases {
         let entry = reg.lookup_module_method_lc(owner, name).unwrap_or_else(|| {
@@ -571,11 +605,13 @@ fn lookup_by_kind(
     reg: &bsl_platform::security::SecurityRegistry,
     name: &str,
     kind: EntryKind,
+    is_en: bool,
 ) -> Option<&'static SecurityEntry> {
     match kind {
         EntryKind::GlobalMethod => reg.lookup_global(name),
         EntryKind::Constructor => reg.lookup_constructor(name),
-        EntryKind::ModuleMethod { owners } => {
+        EntryKind::ModuleMethod { ru_owners, en_owners } => {
+            let owners = if is_en { en_owners } else { ru_owners };
             reg.lookup_module_method(owners.first().expect("module method without an owner"), name)
         }
     }

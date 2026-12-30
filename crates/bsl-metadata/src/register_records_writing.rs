@@ -57,6 +57,16 @@ impl crate::MetadataObject {
         }
         self.register_records_writing
     }
+
+    /// Effective real-time posting mode of a document: `None` when the object is not a
+    /// document, does not allow posting, or does not state real-time posting.
+    pub fn effective_real_time_posting(&self) -> Option<DocumentPosting> {
+        if self.mdo_type != crate::MdoType::Document || self.posting != Some(DocumentPosting::Allow)
+        {
+            return None;
+        }
+        self.real_time_posting
+    }
 }
 
 #[cfg(test)]
@@ -200,5 +210,99 @@ mod tests {
             Some(RegisterRecordsWriting::Modified)
         );
         assert_eq!(base_denied_selected.effective_register_records_writing(), None);
+    }
+
+    #[test]
+    fn real_time_posting_parses_both_layouts_ignores_foreign_ns_and_overlays() {
+        let designer_doc = parse_document_xml(&designer(
+            BASE_UUID,
+            r#"<Posting>Allow</Posting><v:RealTimePosting xmlns:v="urn:vendor">Deny</v:RealTimePosting><RealTimePosting> Allow </RealTimePosting>"#,
+        ))
+        .unwrap();
+        assert_eq!(designer_doc.real_time_posting, Some(DocumentPosting::Allow));
+        assert_eq!(designer_doc.effective_real_time_posting(), Some(DocumentPosting::Allow));
+
+        let designer_foreign_only = parse_document_xml(&designer(
+            BASE_UUID,
+            r#"<Posting>Allow</Posting><v:RealTimePosting xmlns:v="urn:vendor">Allow</v:RealTimePosting>"#,
+        ))
+        .unwrap();
+        assert_eq!(designer_foreign_only.real_time_posting, None);
+        assert_eq!(designer_foreign_only.effective_real_time_posting(), None);
+
+        let designer_denied = parse_document_xml(&designer(
+            BASE_UUID,
+            "<Posting>Deny</Posting><RealTimePosting>Allow</RealTimePosting>",
+        ))
+        .unwrap();
+        assert_eq!(designer_denied.real_time_posting, Some(DocumentPosting::Allow));
+        assert_eq!(designer_denied.effective_real_time_posting(), None);
+
+        let designer_unknown = parse_document_xml(&designer(
+            BASE_UUID,
+            "<Posting>Allow</Posting><RealTimePosting>Later</RealTimePosting>",
+        ))
+        .unwrap();
+        assert_eq!(designer_unknown.real_time_posting, None);
+
+        // Designer XML without `<Posting>` keeps `effective_real_time_posting()` unknown (`None`).
+        let designer_no_posting =
+            parse_document_xml(&designer(BASE_UUID, "<RealTimePosting>Allow</RealTimePosting>"))
+                .unwrap();
+        assert_eq!(designer_no_posting.posting, None);
+        assert_eq!(designer_no_posting.real_time_posting, Some(DocumentPosting::Allow));
+        assert_eq!(designer_no_posting.effective_real_time_posting(), None);
+
+        // Foreign-namespace `<Properties>` container must not shadow the real `<Properties>`.
+        let foreign_props_xml = designer(
+            BASE_UUID,
+            "<Posting>Allow</Posting><RealTimePosting>Deny</RealTimePosting>",
+        )
+        .replacen(
+            "<Properties>",
+            r#"<Properties xmlns="urn:vendor"><Name>Sample</Name><Posting>Allow</Posting><RealTimePosting>Allow</RealTimePosting></Properties><Properties>"#,
+            1,
+        );
+        let foreign_props_doc = parse_document_xml(&foreign_props_xml).unwrap();
+        assert_eq!(foreign_props_doc.effective_real_time_posting(), Some(DocumentPosting::Deny));
+
+        // EDT: omitted `<posting>` defaults to `Allow`; omitted `<realTimePosting>` stays `None`.
+        let edt_omitted = parse_document_xml(&edt(BASE_UUID, "")).unwrap();
+        assert_eq!(edt_omitted.posting, Some(DocumentPosting::Allow));
+        assert_eq!(edt_omitted.real_time_posting, None);
+        assert_eq!(edt_omitted.effective_real_time_posting(), None);
+
+        let edt_stated = parse_document_xml(&edt(
+            BASE_UUID,
+            r#"<v:realTimePosting xmlns:v="urn:vendor">Deny</v:realTimePosting><realTimePosting>Allow</realTimePosting>"#,
+        ))
+        .unwrap();
+        assert_eq!(edt_stated.posting, Some(DocumentPosting::Allow));
+        assert_eq!(edt_stated.real_time_posting, Some(DocumentPosting::Allow));
+        assert_eq!(edt_stated.effective_real_time_posting(), Some(DocumentPosting::Allow));
+
+        // Extension overlay changes only what it states.
+        let mut base = designer_doc;
+        let ext_deny =
+            parse_document_xml(&designer_adopts("<RealTimePosting>Deny</RealTimePosting>"))
+                .unwrap();
+        base.apply_extension_overlay(&ext_deny);
+        assert_eq!(base.posting, Some(DocumentPosting::Allow));
+        assert_eq!(base.real_time_posting, Some(DocumentPosting::Deny));
+        assert_eq!(base.effective_real_time_posting(), Some(DocumentPosting::Deny));
+
+        let ext_empty = parse_document_xml(&edt_adopts("")).unwrap();
+        base.apply_extension_overlay(&ext_empty);
+        assert_eq!(base.real_time_posting, Some(DocumentPosting::Deny));
+
+        // EDT adopted extension marking `<extension><realTimePosting>Extended</realTimePosting>`
+        // with an omitted `<realTimePosting>` resets it to the EMF default `Allow`.
+        let edt_ext_reset = parse_document_xml(&edt_adopts(
+            "<extension><realTimePosting>Extended</realTimePosting></extension>",
+        ))
+        .unwrap();
+        base.apply_extension_overlay(&edt_ext_reset);
+        assert_eq!(base.real_time_posting, Some(DocumentPosting::Allow));
+        assert_eq!(base.effective_real_time_posting(), Some(DocumentPosting::Allow));
     }
 }
