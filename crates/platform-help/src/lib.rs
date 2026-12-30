@@ -4,6 +4,8 @@
 //! configuration and before anything consults `bsl_platform` — metadata parsing,
 //! analysis, MCP indexing. The chosen source is loaded here, at the application
 //! boundary, and published as the process-wide snapshot; lookups never do I/O.
+//! A server that must answer its client first calls [`bootstrap_in_background`]
+//! instead: a lookup made before the load ends waits for it.
 //! A different source configured later is reported by [`source_change_warning`]
 //! and takes effect after a restart.
 
@@ -11,10 +13,10 @@ pub mod external;
 pub mod installed;
 pub mod package;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use bsl_platform::{
-    install_platform_help, InstallOutcome, PlatformData, PlatformHelp, PlatformHelpOrigin,
+    install_platform_help_with, InstallOutcome, PlatformData, PlatformHelp, PlatformHelpOrigin,
     PlatformHelpRequest, PlatformHelpSourceKind, PlatformSnapshot,
 };
 pub use installed::LoadContext;
@@ -331,12 +333,53 @@ pub enum BootstrapOutcome {
 /// Selects, loads and publishes the help corpus for this process, and reports
 /// the result in the log. `config` is `None` when the project has no config file.
 pub fn bootstrap(config: Option<&ProjectConfig>, project_root: &Path) -> BootstrapOutcome {
+    bootstrap_announcing(config, project_root, || {})
+}
+
+/// [`bootstrap`] on a thread of its own, which then calls `finished`, also when the load
+/// panicked. Returns once the load is entered or found unnecessary, so no lookup made
+/// after the return can fix the default source.
+pub fn bootstrap_in_background(
+    config: Option<ProjectConfig>,
+    project_root: PathBuf,
+    finished: impl FnOnce() + Send + 'static,
+) {
+    struct Finished<F: FnOnce()>(Option<F>);
+    impl<F: FnOnce()> Drop for Finished<F> {
+        fn drop(&mut self) {
+            if let Some(finished) = self.0.take() {
+                finished();
+            }
+        }
+    }
+
+    let finished = Finished(Some(finished));
+    let (entering, entered) = std::sync::mpsc::channel::<()>();
+    std::thread::Builder::new()
+        .name("bsl-platform-help".to_owned())
+        .spawn(move || {
+            let _finished = finished;
+            bootstrap_announcing(config.as_ref(), &project_root, move || drop(entering));
+        })
+        .expect("failed to start the platform help loader");
+    // Nothing is ever sent: the wait ends when the sender is dropped, by the load as it
+    // starts or by a bootstrap that ends without one.
+    let _ = entered.recv();
+}
+
+/// [`bootstrap`] that calls `entering` once lookups wait for the load.
+fn bootstrap_announcing(
+    config: Option<&ProjectConfig>,
+    project_root: &Path,
+    entering: impl FnOnce(),
+) -> BootstrapOutcome {
     let _span = tracing::info_span!("platform_help_bootstrap").entered();
     let (request, origin) = match resolve_source(config, project_root) {
         Ok(resolved) => resolved,
         Err(reason) => {
             tracing::warn!(%reason, "invalid platform_help configuration; platform help is unavailable");
-            return publish(PlatformHelp::missing(PlatformHelpRequest::None, reason), config);
+            let request = PlatformHelpRequest::None;
+            return publish(request.clone(), || PlatformHelp::missing(request, reason), config);
         }
     };
     match origin {
@@ -358,11 +401,46 @@ pub fn bootstrap(config: Option<&ProjectConfig>, project_root: &Path) -> Bootstr
     if bsl_platform::active_platform_help_request() == Some(&request) {
         return BootstrapOutcome::AlreadyActive;
     }
-    publish(load(&request), config)
+    let load = || {
+        entering();
+        run_loader_catching_panic(&request, || load(&request))
+    };
+    publish(request.clone(), load, config)
 }
 
-fn publish(help: PlatformHelp, config: Option<&ProjectConfig>) -> BootstrapOutcome {
-    match install_platform_help(help) {
+fn run_loader_catching_panic(
+    request: &PlatformHelpRequest,
+    loader: impl FnOnce() -> PlatformHelp,
+) -> PlatformHelp {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(loader)) {
+        Ok(help) => help,
+        Err(payload) => {
+            let detail = panic_detail(payload.as_ref());
+            tracing::error!(source = %request, detail = %detail, "platform help loader panicked");
+            PlatformHelp::missing(
+                request.clone(),
+                format!("platform help loader panicked: {detail}"),
+            )
+        }
+    }
+}
+
+fn panic_detail(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_owned()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "unknown panic payload".to_owned()
+    }
+}
+
+fn publish(
+    request: PlatformHelpRequest,
+    load: impl FnOnce() -> PlatformHelp,
+    config: Option<&ProjectConfig>,
+) -> BootstrapOutcome {
+    match install_platform_help_with(request, load) {
         Ok(InstallOutcome::Installed) => {
             report_active(config.and_then(|c| c.target_platform_version.as_deref()));
             BootstrapOutcome::Installed
@@ -444,6 +522,16 @@ mod tests {
 
     const FIXTURE: &str =
         concat!(env!("CARGO_MANIFEST_DIR"), "/../bsl-platform/tests/fixtures/help/corpus.json");
+
+    #[test]
+    fn panicking_loader_returns_missing_help_for_the_requested_source() {
+        let request = PlatformHelpRequest::ExternalPath(PathBuf::from("/tmp/panicking.json"));
+        let help = run_loader_catching_panic(&request, || panic!("simulated loader crash"));
+        assert_eq!(help.request, request);
+        assert!(help.origin.is_none());
+        let reason = help.missing_reason.as_deref().expect("missing reason explains panic");
+        assert!(reason.contains("simulated loader crash"), "{reason}");
+    }
 
     #[test]
     fn external_path_loads_package_and_legacy_json() {
