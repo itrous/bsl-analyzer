@@ -530,3 +530,30 @@ fn temp_file_wrapper_call_keeps_method_diagnostics_local() {
         "editing unrelated Третья must re-execute method_diagnostics_query only for Третья, got {execute}"
     );
 }
+
+#[test]
+fn catch_log_wrapper_call_keeps_method_diagnostics_local() {
+    let text = "\
+Процедура Первая() Экспорт
+    Попытка
+        Х = 1 / 0;
+    Исключение
+        Учесть(\"сбой\");
+    КонецПопытки;
+КонецПроцедуры
+Процедура Учесть(Текст)
+    ЗаписьЖурналаРегистрации(\"Проект\", , , , Текст);
+КонецПроцедуры
+Процедура Третья()
+    А = 1;
+КонецПроцедуры
+";
+    let mut stand = Stand::with_module(SyntheticModule { text: text.into(), ..synthetic_module() });
+    stand.warm();
+    stand.edit_and_diagnose(&text.replace("А = 1;", "А = 1 + 1;"));
+    let (execute, _) = stand.churn("method_diagnostics_query");
+    assert_eq!(
+        execute, 1,
+        "editing unrelated Третья must re-execute method_diagnostics_query only for Третья, got {execute}"
+    );
+}

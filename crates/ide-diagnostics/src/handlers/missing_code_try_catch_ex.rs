@@ -4,11 +4,8 @@ use crate::{BodyContext, Diagnostic, DiagnosticCode};
 use hir::catch_class::{classify_catches_in_body, CatchBodyClass, CatchModuleContext};
 use hir::BodySourceMap;
 use hir::LocalRange;
-use hir::{Stmt, StmtId};
+use hir::{ProjectCatchLog, Stmt, StmtId};
 use syntax::{NodeOrToken, SyntaxKind};
-
-mod project_log;
-use project_log::ProjectLog;
 
 pub const METADATA: DiagnosticMetadata = define_metadata! {
     diagnostic_type: DiagnosticType::Error,
@@ -83,10 +80,10 @@ pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
         if !should_emit {
             continue;
         }
-        let unknown = match project_log::project_log(ctx, stmt_id) {
-            ProjectLog::Written => continue,
-            ProjectLog::Unknown(name) => Some(name),
-            ProjectLog::Absent => None,
+        let unknown = match ctx.catch_handler_project_log(stmt_id) {
+            ProjectCatchLog::Written => continue,
+            ProjectCatchLog::Unknown(name) => Some(name),
+            ProjectCatchLog::Absent => None,
         };
         emit_at_except_keyword(stmt_id, source_map, code, ctx, acc, class, unknown);
     }
@@ -137,10 +134,14 @@ fn emit_at_except_keyword(
             "Журналирование ошибки не подтверждено: что делает `{name}`, определить не удалось. \
              Добавьте `ВызватьИсключение` или вызов журналирования"
         ),
+        (CatchBodyClass::RollbackOnly, Some(name)) => format!(
+            "Журналирование ошибки не подтверждено: блок откатывает транзакцию, но что делает `{name}`, определить не удалось. \
+             Добавьте логирование или `ВызватьИсключение`"
+        ),
         (CatchBodyClass::Silent, None) => "Блок исключения молча подавляет ошибку: добавьте \
              `ВызватьИсключение` или вызов журналирования"
             .to_string(),
-        (CatchBodyClass::RollbackOnly, _) => "Блок исключения только откатывает транзакцию, \
+        (CatchBodyClass::RollbackOnly, None) => "Блок исключения только откатывает транзакцию, \
              но не фиксирует ошибку: добавьте логирование или `ВызватьИсключение`"
             .to_string(),
         _ => "Отсутствует код в блоке исключения".to_string(),
@@ -607,6 +608,62 @@ EndFunction"#
     }
 
     #[test]
+    fn dead_rejected_shadowed_and_cross_language_log_writes_do_not_silence() {
+        let dead_preproc = format!(
+            "Процедура Учесть(Текст)\n#Если Сервер И Не Сервер Тогда\n{WRITES};\n#КонецЕсли\nКонецПроцедуры\n"
+        );
+        let msg = message_for("Учесть(\"сбой\")", &dead_preproc, &[]).expect("dead preproc");
+        assert!(msg.contains("молча"), "{msg}");
+
+        let after_return =
+            format!("Процедура Учесть(Текст)\nВозврат;\n{WRITES};\nКонецПроцедуры\n");
+        let msg = message_for("Учесть(\"сбой\")", &after_return, &[]).expect("after return");
+        assert!(msg.contains("молча"), "{msg}");
+
+        let valid_wrapper = format!("Процедура Учесть(Текст)\n{WRITES};\nКонецПроцедуры\n");
+        let msg = message_for("Учесть(\"сбой\", 2)", &valid_wrapper, &[])
+            .expect("rejected arity must not count as logging");
+        assert!(msg.contains("молча"), "{msg}");
+
+        let shadowed_lib = "Перем ЖурналРегистрацииКлиент;\n\
+            Процедура Учесть(Текст)\n\
+            ЖурналРегистрацииКлиент.ДобавитьСообщениеДляЖурналаРегистрации(\"Проект\", \"Ошибка\", Текст);\n\
+            КонецПроцедуры\n";
+        let msg = message_for("Учесть(\"сбой\")", shadowed_lib, &[]).expect("shadowed library");
+        assert!(msg.contains("молча"), "{msg}");
+
+        let cross_lang = "Процедура Учесть(Текст)\n\
+            EventLog.ДобавитьСообщениеДляЖурналаРегистрации(\"Проект\", \"Ошибка\", Текст);\n\
+            КонецПроцедуры\n";
+        let msg = message_for("Учесть(\"сбой\")", cross_lang, &[]).expect("cross-language");
+        assert!(msg.contains("молча"), "{msg}");
+    }
+
+    #[test]
+    fn rollback_handler_and_nested_wrapper_preserve_unknown_procedure_name() {
+        let rollback = message_for("ОтменитьТранзакцию();\nУчесть(\"сбой\")", "", &[])
+            .expect("rollback with unknown call");
+        assert!(rollback.contains("не подтверждено"), "{rollback}");
+        assert!(rollback.contains("`Учесть`"), "{rollback}");
+
+        let chained = "Процедура Учесть(Текст)\nПередатьСбой(Текст);\nКонецПроцедуры\n";
+        let nested = message_for("Учесть(\"сбой\")", chained, &[])
+            .expect("wrapper calling unknown procedure");
+        assert!(nested.contains("не подтверждено"), "{nested}");
+        assert!(nested.contains("`ПередатьСбой`"), "{nested}");
+    }
+
+    #[test]
+    fn mutual_recursion_with_logging_peer_does_not_poison_cache() {
+        let own = format!(
+            "Процедура Альфа(Текст)\nБета(Текст);\n{WRITES};\nКонецПроцедуры\n\
+             Процедура Бета(Текст)\nАльфа(Текст);\nКонецПроцедуры\n"
+        );
+        assert_eq!(message_for("Альфа(\"сбой\");\nБета(\"сбой\")", &own, &[]), None);
+        assert_eq!(message_for("Бета(\"сбой\")", &own, &[]), None);
+    }
+
+    #[test]
     fn raises_only_does_not_emit() {
         let code = r#"Процедура ОтправитьВыгрузку(Файл)
 	Попытка
@@ -968,7 +1025,7 @@ EndFunction"#
             code,
             expect![[r#"
             MissingCodeTryCatchEx @ 20:2..20:12
-              message: Блок исключения молча подавляет ошибку: добавьте `ВызватьИсключение` или вызов журналирования
+              message: Журналирование ошибки не подтверждено: что делает `СообщитьПользователю`, определить не удалось. Добавьте `ВызватьИсключение` или вызов журналирования
               severity: Warning
             MissingCodeTryCatchEx @ 25:2..25:12
               message: Блок исключения молча подавляет ошибку: добавьте `ВызватьИсключение` или вызов журналирования

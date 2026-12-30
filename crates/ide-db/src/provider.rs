@@ -725,6 +725,19 @@ pub trait AnalysisProvider {
         Default::default()
     }
 
+    /// Whether the `Исключение` handler of `try_stmt` writes to the event log through a called
+    /// project procedure (directly or transitively) or calls an unresolved procedure.
+    fn catch_handler_project_log(
+        &self,
+        _file_id: FileId,
+        _owner: DefWithBodyId,
+        _body: &Body,
+        _cfg: &hir::cfg::ControlFlowGraph,
+        _try_stmt: hir::StmtId,
+    ) -> hir::ProjectCatchLog {
+        hir::ProjectCatchLog::Absent
+    }
+
     /// The query literals executed as a whole `Запрос` text in the method.
     fn executed_query_texts(&self, _method_id: MethodId) -> Arc<[hir::ExecutedQueryText]> {
         Arc::from(Vec::new())

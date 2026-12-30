@@ -850,6 +850,18 @@ impl ide_db::provider::AnalysisProvider for MetadataTestProvider {
         )
     }
 
+    fn catch_handler_project_log(
+        &self,
+        file_id: vfs::FileId,
+        owner: hir::DefWithBodyId,
+        body: &hir::Body,
+        cfg: &hir::cfg::ControlFlowGraph,
+        try_stmt: hir::StmtId,
+    ) -> hir::ProjectCatchLog {
+        ide_db::SalsaProvider::new(&self.db, None)
+            .catch_handler_project_log(file_id, owner, body, cfg, try_stmt)
+    }
+
     fn executed_query_texts(
         &self,
         method_id: hir::MethodId,

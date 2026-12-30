@@ -14,7 +14,7 @@ pub use bsl_platform::deprecation::{
 pub use bsl_platform::security::Category as SecurityCategory;
 pub use bsl_platform::PlatformVersion;
 
-use bsl_platform::{PlatformDataInner, PlatformGlobalCatalog, PlatformType};
+use bsl_platform::{PlatformDataInner, PlatformType};
 use hir_ty::form_self::{FORM_TYPE_NAME, ORDINARY_FORM_TYPE_NAME};
 use stdx::case::fold_lower_per_char;
 
@@ -43,11 +43,6 @@ pub fn security_category_of_constructor(type_name: &str) -> Option<SecurityCateg
 pub fn platform_type_english_name(type_name: &str) -> Option<&'static str> {
     let ty = served_type(type_name)?;
     (!ty.english_name.is_empty()).then_some(ty.english_name.as_str())
-}
-
-/// Whether the global context of the platform has `name`: a function, a property or a system enumeration.
-pub fn is_platform_global(name: &str) -> bool {
-    PlatformGlobalCatalog::instance().contains(name)
 }
 
 /// `None` when the platform has no global function `name`; `Some(true)` when it is
@@ -131,13 +126,6 @@ mod tests {
             assert_eq!(global_function_is_thick_client_only("Цел"), Some(false));
         }
         assert_eq!(global_function_is_thick_client_only("НетТакойФункцииXYZ"), None);
-    }
-
-    #[test]
-    fn a_platform_global_is_known_by_either_name() {
-        assert!(is_platform_global("ОчиститьСообщения"));
-        assert!(is_platform_global("clearmessages"));
-        assert!(!is_platform_global("НетТакойФункцииXYZ"));
     }
 
     #[test]

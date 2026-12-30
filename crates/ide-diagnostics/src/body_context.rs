@@ -277,6 +277,19 @@ impl<'a> BodyContext<'a> {
         )
     }
 
+    /// Whether the `Исключение` handler of `try_stmt` writes to the event log through a called
+    /// project procedure (directly or transitively) or calls an unresolved procedure.
+    pub fn catch_handler_project_log(&self, try_stmt: hir::StmtId) -> hir::ProjectCatchLog {
+        let cfg = self.cfg();
+        self.analysis.provider().catch_handler_project_log(
+            self.file_id,
+            self.owner(),
+            self.body(),
+            &cfg,
+            try_stmt,
+        )
+    }
+
     pub fn arg_diagnostics(&self) -> Arc<Vec<hir::InferenceDiagnostic>> {
         self.analysis.arg_diagnostics_of(self.owner)
     }
