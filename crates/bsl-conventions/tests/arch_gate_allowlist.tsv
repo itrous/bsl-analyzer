@@ -5,7 +5,6 @@
 # are locked at 0; every remaining row is an exact-count ratchet that can only move down.
 g1_crate_layer_dag	bsl-analyzer->lexer	1
 g1_crate_layer_dag	bsl-analyzer->parser	1
-g1_crate_layer_dag	bsl-platform->salsa	1
 g1_crate_layer_dag	hir->parser	1
 g1_crate_layer_dag	hir-def->rayon	1
 g1_crate_layer_dag	ide->project-model	1
@@ -44,7 +43,7 @@ g3_no_platform_singleton	crates/ide/src/completion/mdo_completion.rs	1
 g3_no_platform_singleton	crates/ide/src/completion/new_expr_completion.rs	1
 g3_no_platform_singleton	crates/ide/src/completion/platform_completion.rs	5
 g3_no_platform_singleton	crates/ide/src/completion/type_string_completion.rs	1
-g3_no_platform_singleton	crates/ide/src/hover.rs	7
+g3_no_platform_singleton	crates/ide/src/hover.rs	1
 g3_no_platform_singleton	crates/ide/src/symbol_info.rs	1
 g3_no_platform_singleton	crates/ide/src/symbol_info/metadata_cards.rs	1
 g3_no_platform_singleton	crates/mcp-server/src/graph/build.rs	2
