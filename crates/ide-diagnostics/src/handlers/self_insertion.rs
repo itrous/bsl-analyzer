@@ -131,4 +131,21 @@ mod tests {
               severity: Major"#]],
         );
     }
+
+    #[test]
+    fn collections_from_calls_with_different_arguments_are_different() {
+        let code = r#"Процедура Связать(Узлы)
+	Узлы.Получить(1).Вставить("Следующий", Узлы.Получить(2));
+	Узлы.Получить(1).Вставить("Следующий", Узлы.Получить(1));
+КонецПроцедуры
+"#;
+        check_diagnostics_snapshot_for(
+            code,
+            DiagnosticCode::SelfInsertion,
+            expect![[r#"
+            SelfInsertion @ 3:2..3:58
+              message: Удалите вставку коллекции в саму себя
+              severity: Major"#]],
+        );
+    }
 }

@@ -637,4 +637,41 @@ mod tests {
               severity: Major"#]],
         );
     }
+
+    /// Текст под каждой находкой процедуры с телом `body`.
+    fn reported_in(body: &str) -> Vec<String> {
+        let code = format!("Процедура Обновить(Элементы, Цены)\n{body}\nКонецПроцедуры\n");
+        check_diagnostics_for(&code, DiagnosticCode::SelfAssign)
+            .iter()
+            .map(|d| code[d.range].to_string())
+            .collect()
+    }
+
+    #[test]
+    fn calls_with_different_arguments_are_different_targets() {
+        for body in [
+            r#"Элементы.Найти("Склад").Видимость = Элементы.Найти("Касса").Видимость;"#,
+            r#"Элементы.Найти("Склад").Видимость = Элементы.Найти("склад").Видимость;"#,
+            "Цены[Номер(1)] = Цены[Номер(2)];",
+            "Цены[Номер(1)] = Цены[Номер(1, 2)];",
+            "Цены[0] = Цены[1];",
+            "Цены[Н + 1] = Цены[Н - 1];",
+            "Цены[Н] = Цены[-Н];",
+        ] {
+            assert_eq!(reported_in(body), Vec::<String>::new(), "{body}");
+        }
+    }
+
+    #[test]
+    fn the_same_place_named_twice_is_reported() {
+        for body in [
+            r#"Элементы.Найти("Склад").Видимость = элементы.найти("Склад").видимость;"#,
+            "Цены[Номер(1)] = Цены[Номер(1)];",
+            "Цены[0] = Цены[0];",
+            r#"Цены["Опт"] = Цены["Опт"];"#,
+            "Цены[Н + 1] = Цены[Н + 1];",
+        ] {
+            assert_eq!(reported_in(body), [body.trim_end_matches(';')], "{body}");
+        }
+    }
 }
