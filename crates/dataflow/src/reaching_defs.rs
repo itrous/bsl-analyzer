@@ -20,7 +20,7 @@ use crate::{DataflowResult, DataflowSolver, Lattice, Transfer, DEFAULT_MAX_ITERA
 mod transfer;
 #[cfg(test)]
 use transfer::writes_hidden_on_exception_with_work;
-use transfer::{ExecutableDefs, ExecutableReachingDefsTransfer, Reach};
+use transfer::{BlockWriteHistory, ExecutableDefs, ExecutableReachingDefsTransfer, Reach};
 
 #[cfg(test)]
 mod tests;
@@ -1257,7 +1257,7 @@ impl ReachingDefsResult {
 pub struct StatementReadIndex {
     solution: Arc<ReachingDefsResult>,
     positions: FxHashMap<StmtId, usize>,
-    writes: FxHashMap<(petgraph::graph::NodeIndex, SmolStr), Vec<(usize, u32, bool)>>,
+    writes: FxHashMap<(petgraph::graph::NodeIndex, SmolStr), BlockWriteHistory>,
 }
 
 impl StatementReadIndex {

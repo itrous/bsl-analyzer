@@ -16,6 +16,8 @@ use super::{
 };
 use crate::{Lattice, Transfer};
 
+pub(super) type BlockWriteHistory = Vec<(usize, u32, bool)>;
+
 /// Definitions reaching a point along executable paths, or `Unreached` when no
 /// executable path gets there. `Unreached` is the neutral element of the join
 /// and makes no definitions; an entry reached with nothing is `Reached` with an
