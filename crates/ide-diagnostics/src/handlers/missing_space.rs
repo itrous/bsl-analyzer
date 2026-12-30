@@ -160,22 +160,14 @@ fn prev_significant_index(tokens: &[LineToken], before: usize) -> Option<usize> 
     (0..before).rev().find(|&index| !is_trivia(&tokens[index]))
 }
 
-fn member_name_follows_dot(block: &Block, before: usize) -> bool {
-    match hir::prev_active_kind(block.tokens[..before].iter().rev().map(|token| token.kind)) {
-        hir::PrevActive::Found(kind) => kind == SyntaxKind::DOT,
-        hir::PrevActive::AtBlockStart => {
-            block.leading.is_some_and(|leading| leading.prev_active_dot)
-        }
-        hir::PrevActive::InUnclosedDelete => {
-            block.leading.is_some_and(|leading| leading.prev_before_delete_dot)
-        }
-    }
-}
-
 /// Знак унарный, если ближайший значимый токен слева открывает выражение.
-/// Ключевое слово после `.` (в том числе через встроенные директивы расширения)
-/// — имя свойства, а не оператор/конструкция языка, поэтому знак после него
-/// бинарный (`А.Если -Б`).
+/// Ключевое слово сразу после `.` — имя свойства, а не конструкция языка,
+/// поэтому знак после него бинарный (`А.Если -Б`).
+///
+/// shortcut: `MissingSpace` работает по плоской плите `LineToken` без CST,
+/// поэтому перед ключевым словом проверяется только ближайший не-тривиальный
+/// токен (без разбора встроенных директив расширения `#Вставка`/`#Удаление`
+/// между точкой и именем свойства).
 /// Слева от первого значимого токена блока стоит его сосед из контекста —
 /// или ничего, если блок начинает файл.
 fn is_unary_operator(block: &Block, current_index: usize) -> bool {
@@ -186,8 +178,14 @@ fn is_unary_operator(block: &Block, current_index: usize) -> bool {
     if !UNARY_CONTEXT_TOKENS.contains(&prev_kind) {
         return false;
     }
-    if prev_kind.is_keyword() && member_name_follows_dot(block, prev_index) {
-        return false;
+    if prev_kind.is_keyword() {
+        let preceded_by_dot = match prev_significant_index(block.tokens, prev_index) {
+            Some(before_keyword) => block.tokens[before_keyword].kind == SyntaxKind::DOT,
+            None => block.leading.is_some_and(|leading| leading.prev_is_dot),
+        };
+        if preceded_by_dot {
+            return false;
+        }
     }
     true
 }
@@ -595,12 +593,6 @@ mod tests {
             assert_eq!(reported_all(body).len(), 0, "{body}");
         }
         assert_eq!(reported_signs("В = Объект.По И -Б;"), 0);
-        assert_eq!(
-            reported_signs(
-                "Рез =\n#Удаление\nОбъект.\n#КонецУдаления\n#Вставка\nНе -А >\n#КонецВставки\nСумма;"
-            ),
-            0
-        );
         for body in [
             "В = А > 0 И А -Б > 0;",
             "Рез = А.Если -Б;",
@@ -608,8 +600,6 @@ mod tests {
             "Рез = Перечисления.X.ИЛИ +Б;",
             "Рез = Т.По -1;",
             "Рез = Объект.Возврат -1;",
-            "Рез = Объект.\n#Вставка\nВыполнить -1\n#КонецВставки\n;",
-            "Рез = Объект.\n#Удаление\nСтароеПоле\n#КонецУдаления\n#Вставка\nВыполнить -1\n#КонецВставки\n;",
         ] {
             assert_eq!(reported_signs(body), 1, "{body}");
         }

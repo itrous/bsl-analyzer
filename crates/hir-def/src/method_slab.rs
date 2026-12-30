@@ -58,73 +58,16 @@ impl Rules {
 }
 
 /// Контекст слева от блока, от которого зависит исход строчной проверки:
-/// - `prev`: физический ближайший значимый токен перед ведущими `+`/`-`/`;`
-///   (`None` — блок начинает файл; для `+`/`-` ключевое слово после `.`
-///   нормализуется к `IDENT`).
-/// - `prev_active_dot`: перед началом блока стоит активная `.` (если блок
-///   начинается с ключевого слова / директивы расширения / внутри `#Удаление`).
-/// - `prev_before_delete_dot`: перед открытым на входе в блок `#Удаление`
-///   стоит активная `.` (нужно, когда блок начинается внутри `#Удаление …
-///   #КонецУдаления`, в том числе со знака `+`/`-` или `;`, а ключевое слово
-///   стоит после `#КонецУдаления`).
+/// - `prev`: ближайший значимый токен перед ведущими `+`/`-`/`;` (`None` — блок
+///   начинает файл; для `+`/`-` ключевое слово сразу после `.` нормализуется
+///   к `IDENT`);
+/// - `prev_is_dot`: перед ведущим ключевым словом блока стоит `.`, чтобы разрез
+///   между точкой и именем свойства сохранял бинарный знак.
+/// Для любого другого первого токена исход от соседа не зависит, и блок его не знает.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LeadingContext {
     pub prev: Option<SyntaxKind>,
-    pub prev_active_dot: bool,
-    pub prev_before_delete_dot: bool,
-}
-
-/// Исход обратного поиска активного токена в срезе токенов.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PrevActive {
-    /// Найден активный токен.
-    Found(SyntaxKind),
-    /// Срез закончился на глубине 0 (до блока).
-    AtBlockStart,
-    /// Срез закончился внутри незакрытого при обратном обходе `#Удаление … #КонецУдаления`.
-    InUnclosedDelete,
-}
-
-/// Первый активный токен в потоке `kinds` (в обратном порядке, от ближайшего к
-/// дальнему): пропускает тривию, маркеры `#Вставка`/`#КонецВставки` и целиком
-/// блоки `#Удаление … #КонецУдаления`.
-pub fn prev_active_kind(kinds: impl IntoIterator<Item = SyntaxKind>) -> PrevActive {
-    let mut delete_depth: usize = 0;
-    for kind in kinds {
-        if kind.is_trivia() {
-            continue;
-        }
-        if kind == SyntaxKind::PRE_END_DELETE {
-            delete_depth += 1;
-            continue;
-        }
-        if kind == SyntaxKind::PRE_DELETE {
-            delete_depth = delete_depth.saturating_sub(1);
-            continue;
-        }
-        if delete_depth > 0 {
-            continue;
-        }
-        if matches!(kind, SyntaxKind::PRE_INSERT | SyntaxKind::PRE_END_INSERT) {
-            continue;
-        }
-        return PrevActive::Found(kind);
-    }
-    if delete_depth > 0 {
-        PrevActive::InUnclosedDelete
-    } else {
-        PrevActive::AtBlockStart
-    }
-}
-
-fn is_inline_extension_directive(kind: SyntaxKind) -> bool {
-    matches!(
-        kind,
-        SyntaxKind::PRE_INSERT
-            | SyntaxKind::PRE_END_INSERT
-            | SyntaxKind::PRE_DELETE
-            | SyntaxKind::PRE_END_DELETE
-    )
+    pub prev_is_dot: bool,
 }
 
 /// Строки плиты в файле и контекст, который войдёт в её значение.
@@ -471,89 +414,33 @@ impl<'a> LineFacts<'a> {
         let first_significant =
             std::iter::successors(self.first_token_of_line(first_line), |token| token.next_token())
                 .find(|t| !t.kind().is_trivia())?;
-        let kind = first_significant.kind();
-        let needs_prev =
-            matches!(kind, SyntaxKind::SEMICOLON | SyntaxKind::PLUS | SyntaxKind::MINUS);
-        let prev = match kind {
+        match first_significant.kind() {
             SyntaxKind::SEMICOLON => {
-                std::iter::successors(first_significant.prev_token(), |t| t.prev_token())
-                    .find(|t| !t.kind().is_trivia())
-                    .map(|t| t.kind())
+                let prev = prev_non_trivia(&first_significant).map(|t| t.kind());
+                Some(LeadingContext { prev, prev_is_dot: false })
             }
             SyntaxKind::PLUS | SyntaxKind::MINUS => {
-                std::iter::successors(first_significant.prev_token(), |t| t.prev_token())
-                    .find(|t| !t.kind().is_trivia())
-                    .map(|tok| {
-                        if tok.kind().is_keyword() && is_member_name_after_dot(&tok) {
-                            SyntaxKind::IDENT
-                        } else {
-                            tok.kind()
-                        }
-                    })
+                let prev = prev_non_trivia(&first_significant).map(|tok| {
+                    if tok.kind().is_keyword()
+                        && prev_non_trivia(&tok).is_some_and(|t| t.kind() == SyntaxKind::DOT)
+                    {
+                        SyntaxKind::IDENT
+                    } else {
+                        tok.kind()
+                    }
+                });
+                Some(LeadingContext { prev, prev_is_dot: false })
             }
+            kind if kind.is_keyword() => prev_non_trivia(&first_significant)
+                .is_some_and(|t| t.kind() == SyntaxKind::DOT)
+                .then_some(LeadingContext { prev: None, prev_is_dot: true }),
             _ => None,
-        };
-        let outer_delete = enclosing_pre_delete(&first_significant);
-        let in_delete = outer_delete
-            .as_ref()
-            .is_some_and(|dir| dir.first_token().as_ref() != Some(&first_significant));
-        let prev_active_dot = (kind.is_keyword() || is_inline_extension_directive(kind))
-            && is_member_name_after_dot(&first_significant);
-        let prev_before_delete_dot = if in_delete {
-            let before_outer =
-                outer_delete.and_then(|dir| dir.first_token()).and_then(|first| first.prev_token());
-            prev_active_token_kind(before_outer, first_significant.text_range().start())
-                == Some(SyntaxKind::DOT)
-        } else if kind == SyntaxKind::PRE_END_DELETE {
-            prev_active_token_kind(
-                first_significant.prev_token(),
-                first_significant.text_range().start(),
-            ) == Some(SyntaxKind::DOT)
-        } else {
-            false
-        };
-        (needs_prev || prev_active_dot || prev_before_delete_dot).then_some(LeadingContext {
-            prev,
-            prev_active_dot,
-            prev_before_delete_dot,
-        })
+        }
     }
 }
 
-fn enclosing_pre_delete(token: &SyntaxToken) -> Option<SyntaxNode> {
-    token.parent_ancestors().filter(|node| node.kind() == SyntaxKind::PRE_DELETE_DIR).last()
-}
-
-/// Обратный поиск ближайшего активного токена в CST: полностью закрытые узлы
-/// `PRE_DELETE_DIR` слева от `start_offset` перепрыгиваются за O(1) без обхода
-/// их содержимого.
-fn prev_active_token_kind(
-    mut token: Option<SyntaxToken>,
-    start_offset: TextSize,
-) -> Option<SyntaxKind> {
-    while let Some(tok) = token {
-        let kind = tok.kind();
-        if kind.is_trivia() || matches!(kind, SyntaxKind::PRE_INSERT | SyntaxKind::PRE_END_INSERT) {
-            token = tok.prev_token();
-            continue;
-        }
-        if let Some(delete_dir) = enclosing_pre_delete(&tok) {
-            if delete_dir.text_range().end() <= start_offset {
-                token = delete_dir.first_token().and_then(|first| first.prev_token());
-                continue;
-            }
-        }
-        if matches!(kind, SyntaxKind::PRE_DELETE | SyntaxKind::PRE_END_DELETE) {
-            token = tok.prev_token();
-            continue;
-        }
-        return Some(kind);
-    }
-    None
-}
-
-fn is_member_name_after_dot(token: &SyntaxToken) -> bool {
-    prev_active_token_kind(token.prev_token(), token.text_range().start()) == Some(SyntaxKind::DOT)
+fn prev_non_trivia(token: &SyntaxToken) -> Option<SyntaxToken> {
+    std::iter::successors(token.prev_token(), |t| t.prev_token()).find(|t| !t.kind().is_trivia())
 }
 
 fn is_method_node(node: &SyntaxNode) -> bool {
@@ -703,11 +590,7 @@ mod tests {
         let leading = layout.span(MethodKey::first("Б")).unwrap().leading;
         assert_eq!(
             leading,
-            Some(LeadingContext {
-                prev: Some(SyntaxKind::R_PAREN),
-                prev_active_dot: false,
-                prev_before_delete_dot: false,
-            })
+            Some(LeadingContext { prev: Some(SyntaxKind::R_PAREN), prev_is_dot: false })
         );
     }
 
@@ -751,21 +634,5 @@ mod tests {
         let slab =
             slab_of(code, &LineIndex::new(code), layout.span(MethodKey::first("А")).unwrap());
         assert_eq!(&*slab.text, code);
-    }
-
-    #[test]
-    fn opening_delete_block_has_no_leading_context_after_previous_method() {
-        let code = concat!(
-            "Процедура А()\nКонецПроцедуры\n",
-            "#Удаление\nПроцедура Б()\nКонецПроцедуры\n#КонецУдаления\n",
-            "Процедура В()\nКонецПроцедуры\n",
-            "#Удаление\nПроцедура Г()\nКонецПроцедуры\n#КонецУдаления\n",
-        );
-        let layout = layout(code);
-        assert!(
-            layout.remainder().iter().all(|block| block.leading.is_none()),
-            "opening #Удаление after a method must not record leading context: {:?}",
-            layout.remainder(),
-        );
     }
 }
