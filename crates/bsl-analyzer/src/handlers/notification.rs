@@ -556,9 +556,7 @@ pub fn handle_did_open(state: &mut GlobalState, params: DidOpenTextDocumentParam
     // Flush any deferred pre-open exclusion reload before inserting `uri` into `mem_docs`,
     // so `readmit_open_documents` only touches previously open buffers and does not seed
     // the VFS with a brand-new unsaved file before `existed_on_disk` is checked.
-    if state.pending_paused_exclusions_refresh && state.workspace_root.is_none() {
-        crate::help_bootstrap::flush_pending_exclusions(state);
-    }
+    crate::help_bootstrap::flush_pending_exclusions(state);
 
     state.mem_docs.insert_reserved(uri.clone(), text.clone(), version, reservation);
 
@@ -566,7 +564,10 @@ pub fn handle_did_open(state: &mut GlobalState, params: DidOpenTextDocumentParam
     // client opened. Only this one file is admitted: nothing walks its directory.
     // Recorded before the disk gate: a deferred open is replayed later, and the
     // replay must already know the client named this path.
-    if state.pending_paused_exclusions_refresh && state.workspace_root.is_none() {
+    if state.pending_paused_exclusions_refresh
+        == Some(crate::help_bootstrap::PendingPausedRefresh::AfterConfigSave)
+        && state.workspace_root.is_none()
+    {
         state.pending_opened_after_paused_save.insert(uri.clone());
     }
     if path_matches_source_exclusion(state, &uri) {
@@ -1268,12 +1269,15 @@ pub fn handle_did_save(state: &mut GlobalState, params: DidSaveTextDocumentParam
                 .is_none()
                 .then(|| state.pending_help_workspace_root.clone())
                 .flatten();
+            let is_possible_paused_extends = pending_root.is_some()
+                && path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("toml") || ext.eq_ignore_ascii_case("json")
+                })
+                && (state.pending_paused_exclusions_refresh.is_some()
+                    || stdx::read_gate::is_paused_fresh(&path));
             let config_input = project_model::is_project_input_file_name(name)
                 || state.is_config_extends_path(&path)
-                || (pending_root.is_some()
-                    && !project_model::is_bsl_source_path(&path)
-                    && (state.pending_paused_exclusions_refresh
-                        || stdx::read_gate::is_paused_fresh(&path)));
+                || is_possible_paused_extends;
             if config_input {
                 if let Some(root) = pending_root {
                     crate::help_bootstrap::refresh_pending_exclusions(state, &root, Some(&path));

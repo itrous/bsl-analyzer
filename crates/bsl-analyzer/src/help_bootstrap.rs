@@ -22,6 +22,17 @@ pub(crate) struct PendingWorkspaceOpen {
     pub(crate) initial_exclusions: ExcludedPaths,
 }
 
+/// Why a pre-open exclusion/extends refresh is waiting for a source pause to clear.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PendingPausedRefresh {
+    /// Only startup `extends` discovery was paused; no config `didSave` has arrived yet,
+    /// so tabs opened meanwhile were opened before any exclusion change.
+    StartupExtendsOnly,
+    /// At least one config `didSave` arrived while paused; tabs opened after it stay
+    /// client-named if covered once the saved exclusions can be read.
+    AfterConfigSave,
+}
+
 /// Selects the platform help of the project at `root` (or of the explicit config
 /// file). An unreadable config leaves the build default in place; the command
 /// reports the config error itself when it loads the project.
@@ -71,7 +82,9 @@ pub(crate) fn init_pending_workspace(
     state.pending_help_workspace_root = Some(root.to_path_buf());
     match project_model::workspace_config_extends_paths_unless_paused(root) {
         Some(paths) => state.config_extends_paths = paths,
-        None => state.pending_paused_exclusions_refresh = true,
+        None => {
+            state.pending_paused_exclusions_refresh = Some(PendingPausedRefresh::StartupExtendsOnly)
+        }
     }
     initial_exclusions
 }
@@ -113,6 +126,14 @@ fn promote_opened_after_paused_save(state: &mut GlobalState) {
     }
 }
 
+fn mark_paused_exclusions_refresh(state: &mut GlobalState, from_save: bool) {
+    if from_save {
+        state.pending_paused_exclusions_refresh = Some(PendingPausedRefresh::AfterConfigSave);
+    } else if state.pending_paused_exclusions_refresh.is_none() {
+        state.pending_paused_exclusions_refresh = Some(PendingPausedRefresh::StartupExtendsOnly);
+    }
+}
+
 /// Applies a project config saved before the workspace opens so documents opened
 /// before vs. after the save follow the same exclusion asymmetry as a live reload.
 pub(crate) fn refresh_pending_exclusions(
@@ -120,26 +141,27 @@ pub(crate) fn refresh_pending_exclusions(
     root: &Path,
     saved_path: Option<&Path>,
 ) {
+    let from_save = saved_path.is_some();
     let _refuse = stdx::read_gate::refuse_pause_on_this_thread();
     if saved_path.is_some_and(stdx::read_gate::is_paused_fresh)
         || stdx::read_gate::is_paused_fresh(root)
         || stdx::read_gate::is_paused_tree(root)
     {
-        state.pending_paused_exclusions_refresh = true;
+        mark_paused_exclusions_refresh(state, from_save);
         return;
     }
     let Some(extends_paths) = project_model::workspace_config_extends_paths_unless_paused(root)
     else {
-        state.pending_paused_exclusions_refresh = true;
+        mark_paused_exclusions_refresh(state, from_save);
         return;
     };
     let loaded = ProjectConfig::load(root);
     if stdx::read_gate::take_pause_refusal() {
-        state.pending_paused_exclusions_refresh = true;
+        mark_paused_exclusions_refresh(state, from_save);
         return;
     }
     state.config_extends_paths = extends_paths;
-    state.pending_paused_exclusions_refresh = false;
+    state.pending_paused_exclusions_refresh = None;
     let Ok(config) = loaded else { return };
     let new_exclusions = match config {
         Some(cfg) => match cfg.source_exclusions(root) {
@@ -158,11 +180,11 @@ pub(crate) fn refresh_pending_exclusions(
 
 /// Retries a pre-open exclusion refresh that was deferred by a source pause.
 pub(crate) fn flush_pending_exclusions(state: &mut GlobalState) {
-    if !state.pending_paused_exclusions_refresh || state.workspace_root.is_some() {
+    if state.pending_paused_exclusions_refresh.is_none() || state.workspace_root.is_some() {
         return;
     }
     let Some(root) = state.pending_help_workspace_root.clone() else {
-        state.pending_paused_exclusions_refresh = false;
+        state.pending_paused_exclusions_refresh = None;
         state.pending_opened_after_paused_save.clear();
         return;
     };
@@ -184,7 +206,7 @@ fn finish_open_workspace(
         Ok(true) => {}
         Err(e) => {
             state.pending_help_workspace_root = None;
-            state.pending_paused_exclusions_refresh = false;
+            state.pending_paused_exclusions_refresh = None;
             state.pending_opened_after_paused_save.clear();
             state.show_error_message(format!(
                 "bsl-analyzer: invalid project, analysis unavailable: {e}"
@@ -196,7 +218,7 @@ fn finish_open_workspace(
         }
     }
     state.pending_help_workspace_root = None;
-    state.pending_paused_exclusions_refresh = false;
+    state.pending_paused_exclusions_refresh = None;
     promote_opened_after_paused_save(state);
     crate::handlers::notification::forget_lifted_client_named(state);
     crate::handlers::notification::name_documents_excluded_at_startup(state, &initial_exclusions);
@@ -221,13 +243,13 @@ pub(crate) fn open_workspace(
     }
     if state.shutdown_requested {
         state.pending_help_workspace_root = None;
-        state.pending_paused_exclusions_refresh = false;
+        state.pending_paused_exclusions_refresh = None;
         state.pending_opened_after_paused_save.clear();
         return;
     }
     let Some(root) = workspace_root else {
         state.pending_help_workspace_root = None;
-        state.pending_paused_exclusions_refresh = false;
+        state.pending_paused_exclusions_refresh = None;
         state.pending_opened_after_paused_save.clear();
         tracing::warn!("No workspace root provided by client");
         state.update_diagnostics_config();
@@ -248,7 +270,7 @@ pub(crate) fn flush_paused_workspace_open(state: &mut GlobalState) {
     if state.shutdown_requested {
         state.pending_paused_workspace_open = None;
         state.pending_help_workspace_root = None;
-        state.pending_paused_exclusions_refresh = false;
+        state.pending_paused_exclusions_refresh = None;
         state.pending_opened_after_paused_save.clear();
         return;
     }
@@ -892,5 +914,60 @@ mod tests {
         assert!(state.client_named_excluded.contains(&uri));
         let file_id = state.vfs_file_for_url(&uri).unwrap();
         assert!(state.vfs.read().exists(file_id));
+    }
+
+    /// A pause active only during startup `extends` discovery (before any `didSave`) must
+    /// not promote a document opened before the first exclusion-adding `didSave`.
+    #[test]
+    fn paused_startup_extends_does_not_promote_tab_opened_before_first_exclusion_save() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("copy")).unwrap();
+        let module = dir.path().join("copy").join("Module.bsl");
+        std::fs::write(&module, MODULE).unwrap();
+        let config_path = dir.path().join("bsl-analyzer.toml");
+        std::fs::write(&config_path, "[source]\nexclude = []\n").unwrap();
+        let startup_cfg = ProjectConfig::load(dir.path()).unwrap();
+
+        let uri = Url::from_file_path(&module).unwrap();
+        let (mut state, _receiver) = waiting_session(&uri);
+        stdx::read_gate::register(dir.path());
+        stdx::read_gate::pause(dir.path(), std::time::Duration::from_secs(30)).unwrap();
+        init_pending_workspace(&mut state, dir.path(), startup_cfg.as_ref());
+
+        // Document opened while only startup extends discovery was paused, before any save.
+        crate::handlers::handle_did_close(
+            &mut state,
+            DidCloseTextDocumentParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+            },
+        )
+        .unwrap();
+        crate::handlers::handle_did_open(
+            &mut state,
+            DidOpenTextDocumentParams {
+                text_document: TextDocumentItem::new(uri.clone(), "bsl".into(), 2, MODULE.into()),
+            },
+        )
+        .unwrap();
+        let file_id = state.vfs_file_for_url(&uri).unwrap();
+
+        // First config save adding `exclude = ["copy"]` lands under the pause.
+        std::fs::write(&config_path, "[source]\nexclude = [\"copy\"]\n").unwrap();
+        crate::handlers::handle_did_save(
+            &mut state,
+            lsp_types::DidSaveTextDocumentParams {
+                text_document: TextDocumentIdentifier {
+                    uri: Url::from_file_path(&config_path).unwrap(),
+                },
+                text: None,
+            },
+        )
+        .unwrap();
+
+        stdx::read_gate::resume(dir.path()).unwrap();
+        flush_paused_workspace_open(&mut state);
+
+        assert!(!state.client_named_excluded.contains(&uri));
+        assert!(!state.vfs.read().exists(file_id));
     }
 }
