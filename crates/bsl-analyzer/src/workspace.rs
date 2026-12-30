@@ -320,6 +320,25 @@ impl GlobalState {
     }
 
     pub fn set_workspace_root(&mut self, root: PathBuf) -> Result<(), project_model::ProjectError> {
+        self.set_workspace_root_inner(root, false)?;
+        Ok(())
+    }
+
+    /// Like [`Self::set_workspace_root`], but refuses to wait out a source pause on the
+    /// calling thread. Returns `Ok(false)` when a pause is active or begins while reading
+    /// the project, leaving `self` untouched so the event loop can retry once unpaused.
+    pub(crate) fn try_set_workspace_root_unless_paused(
+        &mut self,
+        root: PathBuf,
+    ) -> Result<bool, project_model::ProjectError> {
+        self.set_workspace_root_inner(root, true)
+    }
+
+    fn set_workspace_root_inner(
+        &mut self,
+        root: PathBuf,
+        refuse_pause: bool,
+    ) -> Result<bool, project_model::ProjectError> {
         let start = Instant::now();
         tracing::info!(?root, "setting workspace root");
         // The documented pause signal lives at the workspace root, whatever nested source
@@ -327,11 +346,25 @@ impl GlobalState {
         // pause already in force before snapshotting project topology (existence checks
         // during discovery do not go through a gated file read themselves).
         stdx::read_gate::register(&root);
-        stdx::read_gate::wait_until_open(&root, &|| false);
+        let _refuse = refuse_pause.then(stdx::read_gate::refuse_pause_on_this_thread);
+        if refuse_pause {
+            if stdx::read_gate::is_paused_fresh(&root)
+                || stdx::read_gate::is_paused_tree(&root)
+                || project_model::workspace_config_extends_paused(&root)
+                || stdx::read_gate::take_pause_refusal()
+            {
+                return Ok(false);
+            }
+        } else {
+            stdx::read_gate::wait_until_open(&root, &|| false);
+        }
 
         let project = match project_model::Project::new(&root) {
             Ok(project) => project,
             Err(e) => {
+                if refuse_pause && stdx::read_gate::take_pause_refusal() {
+                    return Ok(false);
+                }
                 tracing::error!(error = %e, "invalid project; workspace root not set");
                 if self.project.is_none() {
                     self.project_rejected = true;
@@ -347,15 +380,39 @@ impl GlobalState {
                 return Err(e);
             }
         };
-        project.warn_about_external_discovery_rejections();
-
-        for notice in [project.standalone_extension_notice(), project.standalone_external_notice()]
-            .into_iter()
-            .flatten()
+        if refuse_pause
+            && (stdx::read_gate::take_pause_refusal() || stdx::read_gate::is_paused_fresh(&root))
         {
+            return Ok(false);
+        }
+
+        let notices: Vec<String> =
+            [project.standalone_extension_notice(), project.standalone_external_notice()]
+                .into_iter()
+                .flatten()
+                .collect();
+        let legacy_scope_warning = project.legacy_extension_scope_warning();
+        let configs_snapshot = ide_db::metadata::WorkspaceConfigsSnapshot::from_project(&project);
+        let diagnostics_baseline =
+            ide_host_core::diagnostics_baseline::DiagnosticsBaselineSnapshot::load(&project);
+        let roots = project.source_roots();
+        let exclusions = Arc::new(project.source_exclusions().respelled_under(&roots));
+        let colliding_edt_filter = Arc::new(
+            project_model::source_set::CollidingEdtFilter::new_in_scope(&roots, &exclusions),
+        );
+        let root_layout_signature = compute_root_layout_signature(Some(&root), &project);
+        if refuse_pause
+            && (stdx::read_gate::take_pause_refusal()
+                || stdx::read_gate::is_paused_fresh(&root)
+                || roots.iter().any(|path| stdx::read_gate::is_paused_fresh(path)))
+        {
+            return Ok(false);
+        }
+
+        project.warn_about_external_discovery_rejections();
+        for notice in notices {
             self.show_warning_message(notice);
         }
-        let legacy_scope_warning = project.legacy_extension_scope_warning();
 
         self.supersede_call_hierarchy_index(base_db::SourceRootId(0));
 
@@ -369,16 +426,9 @@ impl GlobalState {
             "loaded project, scanning source path"
         );
 
-        let configs_snapshot = ide_db::metadata::WorkspaceConfigsSnapshot::from_project(&project);
-        let diagnostics_baseline =
-            ide_host_core::diagnostics_baseline::DiagnosticsBaselineSnapshot::load(&project);
-        let roots = project.source_roots();
-        let exclusions = Arc::new(project.source_exclusions().respelled_under(&roots));
-        self.colliding_edt_filter = Arc::new(
-            project_model::source_set::CollidingEdtFilter::new_in_scope(&roots, &exclusions),
-        );
+        self.colliding_edt_filter = colliding_edt_filter;
         self.source_exclusions = exclusions;
-        self.root_layout_signature = compute_root_layout_signature(Some(&root), &project);
+        self.root_layout_signature = root_layout_signature;
         self.workspace_root = Some(root.clone());
         self.project = Some(project);
         self.install_diagnostics_baseline(diagnostics_baseline);
@@ -400,8 +450,12 @@ impl GlobalState {
             self.show_warning_message(format!("bsl-analyzer: {warning}"));
         }
 
-        self.update_diagnostics_config();
-        self.update_features_config();
+        if refuse_pause {
+            self.apply_view_configs_or_defer();
+        } else {
+            self.update_diagnostics_config();
+            self.update_features_config();
+        }
         // `[analysis].diff_base` may have (dis)appeared with the (re)loaded
         // config: rebuild the vendor-diff scope in the background.
         self.request_scope_rebuild();
@@ -409,12 +463,15 @@ impl GlobalState {
         self.warn_author_filter_unsupported();
 
         self.configure_loader();
+        if refuse_pause && stdx::read_gate::take_pause_refusal() {
+            self.pending_paused_config_reload = true;
+        }
 
         tracing::info!(
             elapsed_ms = start.elapsed().as_millis() as u64,
             "set_workspace_root complete (loader running async)",
         );
-        Ok(())
+        Ok(true)
     }
 
     pub(crate) fn configure_loader(&mut self) {
@@ -1529,7 +1586,7 @@ impl GlobalState {
     /// arrive. A watch-only registration (metadata XML) is dropped without a change
     /// event: a tombstone would route it into the BSL source root, and the metadata
     /// rebuild the reload triggers no longer discovers it.
-    fn evict_excluded_sources(&mut self) {
+    pub(crate) fn evict_excluded_sources(&mut self) {
         let colliding_edt = self.colliding_edt_filter();
         if self.source_exclusions.is_empty() && colliding_edt.is_empty() {
             return;
@@ -1609,7 +1666,7 @@ impl GlobalState {
     /// Put open documents the exclusions no longer cover back into analysis, with
     /// the editor's buffer as their text: an unsaved buffer stays more authoritative
     /// than the disk it was kept out of while excluded.
-    fn readmit_open_documents(&mut self) {
+    pub(crate) fn readmit_open_documents(&mut self) {
         let colliding_edt = self.colliding_edt_filter();
         let mut readmitted = false;
         for uri in self.mem_docs.uris() {

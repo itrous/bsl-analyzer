@@ -329,6 +329,10 @@ impl AnalysisProvider for SalsaProvider<'_> {
         HirDatabase::min_platform_version(self.db)
     }
 
+    fn target_platform_version(&self) -> Option<Arc<str>> {
+        HirDatabase::target_platform_version(self.db)
+    }
+
     fn compatibility_mode(&self) -> Option<Arc<str>> {
         HirDatabase::compatibility_mode(self.db)
     }

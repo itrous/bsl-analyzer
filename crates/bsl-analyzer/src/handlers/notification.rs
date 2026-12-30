@@ -96,6 +96,36 @@ pub(crate) fn name_documents_opened_before_the_first_project(state: &mut GlobalS
     }
 }
 
+/// Documents opened while the initial platform help loaded: only those already covered by
+/// `initial_exclusions` (or colliding EDT layout) stay client-named. Exclusions added to
+/// `bsl-analyzer.toml` during that window must withdraw the open tab instead of keeping it
+/// analysed.
+pub(crate) fn name_documents_excluded_at_startup(
+    state: &mut GlobalState,
+    initial_exclusions: &project_model::ExcludedPaths,
+) {
+    let roots =
+        state.project.as_ref().map(project_model::Project::source_roots).unwrap_or_default();
+    let initial = initial_exclusions.respelled_under(&roots);
+    let covered: Vec<Url> = state
+        .opened_document_uris()
+        .into_iter()
+        .filter(|uri| {
+            is_handled_uri(uri)
+                && crate::lsp::file_id(state, uri).is_ok_and(|id| state.open_files.contains(&id))
+                && path_matches_source_exclusion(state, uri)
+                && uri.to_file_path().is_ok_and(|path| {
+                    initial.is_excluded_resolved(&path)
+                        || state.colliding_edt_filter.is_colliding_resolved(&path)
+                })
+        })
+        .collect();
+    for uri in covered {
+        tracing::info!(%uri, "document opened before the project was known is excluded; analysed as a client-named buffer");
+        state.client_named_excluded.insert(uri);
+    }
+}
+
 /// Cancel whatever diagnostics work is pending for `uri` and clear what was published
 /// for it, from either stream. The generation moves on too: a result already computed
 /// and queued must not be published after the withdrawal, while the buffer stays open.
@@ -523,12 +553,20 @@ pub fn handle_did_open(state: &mut GlobalState, params: DidOpenTextDocumentParam
         }
         None => None,
     };
+    // Flush any deferred pre-open exclusion reload before inserting `uri` into `mem_docs`,
+    // so `readmit_open_documents` only touches previously open buffers and does not seed
+    // the VFS with a brand-new unsaved file before `existed_on_disk` is checked.
+    crate::help_bootstrap::flush_pending_exclusions(state);
+
     state.mem_docs.insert_reserved(uri.clone(), text.clone(), version, reservation);
 
     // `exclude` keeps a directory out of the index; it does not refuse a buffer the
     // client opened. Only this one file is admitted: nothing walks its directory.
     // Recorded before the disk gate: a deferred open is replayed later, and the
     // replay must already know the client named this path.
+    if state.pending_paused_exclusions_refresh && state.workspace_root.is_none() {
+        state.pending_opened_after_paused_save.insert(uri.clone());
+    }
     if path_matches_source_exclusion(state, &uri) {
         tracing::info!(%uri, "didOpen: document is excluded by [source].exclude; analysed as a client-named buffer");
         state.client_named_excluded.insert(uri.clone());
@@ -847,6 +885,7 @@ fn close_client_named_excluded(state: &mut GlobalState, uri: &Url) {
 
 pub fn handle_did_close(state: &mut GlobalState, params: DidCloseTextDocumentParams) -> Result<()> {
     let _p = tracing::info_span!("handle_did_close", uri = %params.text_document.uri).entered();
+    state.pending_opened_after_paused_save.remove(&params.text_document.uri);
 
     let uri = params.text_document.uri;
 
@@ -1222,18 +1261,27 @@ pub fn handle_did_save(state: &mut GlobalState, params: DidSaveTextDocumentParam
     let mut config_reloaded = false;
     if let Ok(path) = uri.to_file_path() {
         if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            let pending_root = state
+                .workspace_root
+                .is_none()
+                .then(|| state.pending_help_workspace_root.clone())
+                .flatten();
             let config_input = project_model::is_project_input_file_name(name)
                 || state.is_config_extends_path(&path);
             if config_input {
-                let paused = stdx::read_gate::is_paused(&path) || state.config_reload_paused();
-                if paused {
-                    // The main loop must not wait out a source pause; retry the reload once
-                    // the pause covering the project config ends.
-                    state.pending_paused_config_reload = true;
-                } else if state.reload_project_config() {
-                    config_reloaded = true;
-                    for uri in state.opened_document_uris() {
-                        schedule_diagnostics(state, &uri);
+                if let Some(root) = pending_root {
+                    crate::help_bootstrap::refresh_pending_exclusions(state, &root, Some(&path));
+                } else {
+                    let paused = stdx::read_gate::is_paused(&path) || state.config_reload_paused();
+                    if paused {
+                        // The main loop must not wait out a source pause; retry the reload once
+                        // the pause covering the project config ends.
+                        state.pending_paused_config_reload = true;
+                    } else if state.reload_project_config() {
+                        config_reloaded = true;
+                        for uri in state.opened_document_uris() {
+                            schedule_diagnostics(state, &uri);
+                        }
                     }
                 }
             }
