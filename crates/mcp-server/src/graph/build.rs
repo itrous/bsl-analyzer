@@ -12596,6 +12596,337 @@ extensions = [
         );
     }
 
+    /// An idle handler resolves to the only global common module that exports its name, so the
+    /// module that attaches it is reprojected whichever global module gains or loses the export.
+    /// The handler declared beside the call is the control: that case never needed a reference.
+    #[test]
+    fn caller_delta_update_matches_full_rebuild_for_an_idle_handler_of_a_global_module() {
+        const WITH: &str =
+            "&НаКлиенте\nПроцедура М() Экспорт КонецПроцедуры\nПроцедура Тик() Экспорт КонецПроцедуры";
+        const WITHOUT: &str = "&НаКлиенте\nПроцедура М() Экспорт КонецПроцедуры";
+        const ATTACH: &str =
+            "&НаКлиенте\nПроцедура Шаг() Экспорт\nПодключитьОбработчикОжидания(\"Тик\", 1);\nКонецПроцедуры";
+        const ATTACH_OWN: &str =
+            "&НаКлиенте\nПроцедура Шаг() Экспорт\nПодключитьОбработчикОжидания(\"Тик\", 1);\nКонецПроцедуры\n\
+             Процедура Тик() Экспорт КонецПроцедуры";
+        // (bodies of the two global modules before, module that changes, its new body, target)
+        type Case =
+            (&'static str, [&'static str; 2], &'static str, &'static str, Option<&'static str>);
+        let cases: [Case; 4] = [
+            ("the first exporter appears", [WITHOUT, WITHOUT], "Первый", WITH, Some("Первый")),
+            ("a second exporter appears", [WITH, WITHOUT], "Второй", WITH, None),
+            ("one of two exporters goes", [WITH, WITH], "Второй", WITHOUT, Some("Первый")),
+            ("the caller gets its own", [WITHOUT, WITHOUT], "Форма", ATTACH_OWN, Some("Форма")),
+        ];
+        for (what, [first, second], edited, body, target) in cases {
+            let dir = stdx::test_temp::tempdir().unwrap();
+            let root = dir.path();
+            std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
+            write_common_module(root, "Форма", false, ATTACH);
+            for (name, body) in [("Первый", first), ("Второй", second)] {
+                write_common_module(root, name, false, body);
+                let descriptor = format!("CommonModules/{name}.xml");
+                let xml = std::fs::read_to_string(root.join(&descriptor)).unwrap();
+                write(root, &descriptor, &xml.replace("<Global>false<", "<Global>true<"));
+            }
+            let meta = crate::graph_db::GraphMeta {
+                revision: 1,
+                fingerprint: crate::graph_db::GraphFp::default(),
+                files: 0,
+                built_at: "t".to_string(),
+                publication_id: "test-1".to_owned(),
+            };
+            let db_pre = root.join(".build/pre.db");
+            fs::create_dir_all(db_pre.parent().unwrap()).unwrap();
+            build_whole_graph(root, &db_pre, 1, &meta).expect("pre build");
+
+            write(root, &format!("CommonModules/{edited}/Ext/Module.bsl"), body);
+            let path =
+                root.join(format!("CommonModules/{edited}/Ext/Module.bsl")).canonicalize().unwrap();
+            let key = path.to_string_lossy().into_owned();
+            let profiles = recompute_profiles_for_test(root, std::slice::from_ref(&path)).unwrap();
+            let project = crate::graph::ProjectSnapshot::load(root);
+            let mut changed = crate::graph_db::caller_delta_plan(
+                &db_pre,
+                &[(key.as_str(), profiles.get(&key).unwrap())],
+                project.search_roots.as_ref(),
+            )
+            .unwrap()
+            .expect("the caller is found by reference, without a full rebuild");
+            changed.push(path);
+
+            let db_inc = root.join(".build/inc.db");
+            update_bodies_for_test(root, &db_pre, &db_inc, &changed, 1, &meta).unwrap();
+            let db_full = root.join(".build/full.db");
+            build_whole_graph(root, &db_full, 1, &meta).expect("full rebuild");
+            let incremental = dump_data(&db_inc);
+            assert_eq!(incremental, dump_data(&db_full), "{what}");
+
+            let handlers: Vec<&String> =
+                incremental.1.iter().filter(|edge| edge.contains("idle_handler")).collect();
+            match target {
+                Some(module) => assert!(
+                    handlers.len() == 1
+                        && handlers[0].contains(&format!("method/common/{module}/Тик")),
+                    "{what}: {handlers:?}"
+                ),
+                None => assert!(handlers.is_empty(), "{what}: {handlers:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn caller_delta_update_handles_idle_handler_extension_shadowing_casing_and_nul() {
+        let meta = crate::graph_db::GraphMeta {
+            revision: 1,
+            fingerprint: crate::graph_db::GraphFp::default(),
+            files: 0,
+            built_at: "t".to_string(),
+            publication_id: "test-1".to_owned(),
+        };
+        let make_global = |base: &Path, name: &str| {
+            let descriptor = format!("CommonModules/{name}.xml");
+            let xml = std::fs::read_to_string(base.join(&descriptor)).unwrap();
+            write(base, &descriptor, &xml.replace("<Global>false<", "<Global>true<"));
+        };
+
+        // 1. Extension overlay priority shadowing: base empty, ext exports Тик -> base adds
+        // non-export Тик (drops edge) -> base adds export Тик (switches to base) -> base removes
+        // Тик (restores ext).
+        {
+            let dir = stdx::test_temp::tempdir().unwrap();
+            let root = dir.path();
+            std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
+            write_common_module(root, "Сервер", false, "");
+            make_global(root, "Сервер");
+
+            let ext = root.join("cfe/Расш");
+            std::fs::create_dir_all(&ext).unwrap();
+            std::fs::write(ext.join("Configuration.xml"), "<Configuration/>").unwrap();
+            declare_scoped_extension(root, "Расш", "cfe/Расш");
+            write_common_module(
+                &ext,
+                "Сервер",
+                false,
+                "&НаКлиенте\nПроцедура Тик() Экспорт КонецПроцедуры",
+            );
+            make_global(&ext, "Сервер");
+            write_common_module(
+                &ext,
+                "Вызов",
+                false,
+                "&НаКлиенте\nПроцедура Т() Экспорт\nПодключитьОбработчикОжидания(\"Тик\", 1);\nКонецПроцедуры",
+            );
+
+            let mut db_prev = root.join(".build/step0.db");
+            fs::create_dir_all(db_prev.parent().unwrap()).unwrap();
+            build_whole_graph(root, &db_prev, 1, &meta).expect("pre build");
+            let (_, edges0, _, _) = dump_data(&db_prev);
+            assert!(
+                edges0.iter().any(|e| e.contains("idle_handler")
+                    && e.contains("method/ext/Расш/common/Сервер/Тик")),
+                "initial edge points to extension body: {edges0:?}"
+            );
+
+            let base_path = root.join("CommonModules/Сервер/Ext/Module.bsl");
+            for (step, body, expected) in [
+                (1, "&НаКлиенте\nПроцедура Тик() КонецПроцедуры", None),
+                (
+                    2,
+                    "&НаКлиенте\nПроцедура Тик() Экспорт КонецПроцедуры",
+                    Some("method/common/Сервер/Тик"),
+                ),
+                (3, "", Some("method/ext/Расш/common/Сервер/Тик")),
+            ] {
+                write(root, "CommonModules/Сервер/Ext/Module.bsl", body);
+                let canonical = base_path.canonicalize().unwrap();
+                let key = canonical.to_string_lossy().into_owned();
+                let profiles =
+                    recompute_profiles_for_test(root, std::slice::from_ref(&canonical)).unwrap();
+                let project = crate::graph::ProjectSnapshot::load(root);
+                let mut changed = crate::graph_db::caller_delta_plan(
+                    &db_prev,
+                    &[(key.as_str(), profiles.get(&key).unwrap())],
+                    project.search_roots.as_ref(),
+                )
+                .unwrap()
+                .expect("shadowing transition must plan incrementally");
+                changed.push(canonical);
+
+                let db_inc = root.join(format!(".build/inc{step}.db"));
+                update_bodies_for_test(root, &db_prev, &db_inc, &changed, 1, &meta).unwrap();
+                let db_full = root.join(format!(".build/full{step}.db"));
+                build_whole_graph(root, &db_full, 1, &meta).expect("full rebuild");
+                let inc = dump_data(&db_inc);
+                assert_eq!(inc, dump_data(&db_full), "shadowing step {step}");
+                let handlers: Vec<&String> =
+                    inc.1.iter().filter(|e| e.contains("idle_handler")).collect();
+                match expected {
+                    Some(target) => assert!(
+                        handlers.len() == 1 && handlers[0].contains(target),
+                        "step {step}: {handlers:?}"
+                    ),
+                    None => assert!(handlers.is_empty(), "step {step}: {handlers:?}"),
+                }
+                db_prev = db_inc;
+            }
+        }
+
+        // 2. Bodiless global module gaining a .bsl without the handler keeps unresolved_calls
+        // identical to a full rebuild; Greek final sigma ΟΣ/οσ resolves incrementally; NUL byte
+        // in handler literal never enters unresolved_calls.
+        {
+            let dir = stdx::test_temp::tempdir().unwrap();
+            let root = dir.path();
+            std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
+            write_common_module(
+                root,
+                "Форма",
+                false,
+                "&НаКлиенте\nПроцедура Шаг() Экспорт\n\
+                 ПодключитьОбработчикОжидания(\"ΟΣ\", 1);\n\
+                 ПодключитьОбработчикОжидания(\"А\0Б\", 1);\n\
+                 Оп = Новый ОписаниеОповещения(\"А\0Б\", Первый);\n\
+                 КонецПроцедуры",
+            );
+            write_common_module(
+                root,
+                "Первый",
+                false,
+                "&НаКлиенте\nПроцедура М() Экспорт КонецПроцедуры",
+            );
+            make_global(root, "Первый");
+            write_common_module(root, "С", false, "");
+            make_global(root, "С");
+            std::fs::remove_file(root.join("CommonModules/С/Ext/Module.bsl")).unwrap();
+
+            let db_pre = root.join(".build/pre.db");
+            fs::create_dir_all(db_pre.parent().unwrap()).unwrap();
+            build_whole_graph(root, &db_pre, 1, &meta).expect("pre build");
+            {
+                let conn = rusqlite::Connection::open(&db_pre).unwrap();
+                let mut stmt = conn.prepare("SELECT method_lower FROM unresolved_calls").unwrap();
+                let methods: Vec<String> = stmt
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .unwrap()
+                    .map(|r| r.unwrap())
+                    .collect();
+                assert!(
+                    methods.iter().all(|m| !m.contains('\0')),
+                    "NUL handler must never enter raw unresolved_calls: {methods:?}"
+                );
+            }
+
+            // Creating body of bodiless global С without ΟΣ matches full rebuild.
+            write(
+                root,
+                "CommonModules/С/Ext/Module.bsl",
+                "&НаКлиенте\nПроцедура Другая() Экспорт КонецПроцедуры",
+            );
+            let c_path = root.join("CommonModules/С/Ext/Module.bsl").canonicalize().unwrap();
+            let c_key = c_path.to_string_lossy().into_owned();
+            let profiles =
+                recompute_profiles_for_test(root, std::slice::from_ref(&c_path)).unwrap();
+            let project = crate::graph::ProjectSnapshot::load(root);
+            let mut changed = crate::graph_db::caller_delta_plan(
+                &db_pre,
+                &[(c_key.as_str(), profiles.get(&c_key).unwrap())],
+                project.search_roots.as_ref(),
+            )
+            .unwrap()
+            .expect("bodiless global body creation plans cleanly");
+            changed.push(c_path);
+            let db_inc1 = root.join(".build/inc1.db");
+            update_bodies_for_test(root, &db_pre, &db_inc1, &changed, 1, &meta).unwrap();
+            let db_full1 = root.join(".build/full1.db");
+            build_whole_graph(root, &db_full1, 1, &meta).expect("full rebuild 1");
+            assert_eq!(dump_data(&db_inc1), dump_data(&db_full1), "bodiless global body added");
+
+            // Case-renaming Первый -> ПЕРВЫЙ and exporting οσ resolves ΟΣ via folded scope +
+            // per-char folding (matching NormName).
+            let old_first =
+                root.join("CommonModules/Первый/Ext/Module.bsl").canonicalize().unwrap();
+            let old_key = old_first.to_string_lossy().into_owned();
+            std::fs::rename(root.join("CommonModules/Первый"), root.join("CommonModules/ПЕРВЫЙ"))
+                .unwrap();
+            write(
+                root,
+                "CommonModules/ПЕРВЫЙ/Ext/Module.bsl",
+                "&НаКлиенте\nПроцедура М() Экспорт КонецПроцедуры\nПроцедура οσ() Экспорт КонецПроцедуры",
+            );
+            let new_first =
+                root.join("CommonModules/ПЕРВЫЙ/Ext/Module.bsl").canonicalize().unwrap();
+            let new_key = new_first.to_string_lossy().into_owned();
+            let profiles =
+                recompute_profiles_for_test(root, std::slice::from_ref(&new_first)).unwrap();
+            let removed = crate::graph_db::ModuleProfile::removed();
+            let project = crate::graph::ProjectSnapshot::load(root);
+            let mut changed = crate::graph_db::caller_delta_plan(
+                &db_inc1,
+                &[
+                    (old_key.as_str(), &removed),
+                    (new_key.as_str(), profiles.get(&new_key).unwrap()),
+                ],
+                project.search_roots.as_ref(),
+            )
+            .unwrap()
+            .expect("case rename + Greek sigma export plans incrementally");
+            assert!(
+                changed.iter().any(|p| p.ends_with("CommonModules/Форма/Ext/Module.bsl")),
+                "Форма must be selected for reprojection: {changed:?}"
+            );
+            changed.push(old_first);
+            changed.push(new_first);
+            let db_inc2 = root.join(".build/inc2.db");
+            update_bodies_for_test(root, &db_inc1, &db_inc2, &changed, 1, &meta).unwrap();
+            let db_full2 = root.join(".build/full2.db");
+            build_whole_graph(root, &db_full2, 1, &meta).expect("full rebuild 2");
+            let inc2 = dump_data(&db_inc2);
+            assert_eq!(inc2, dump_data(&db_full2), "case rename + Greek sigma");
+            assert!(
+                inc2.1
+                    .iter()
+                    .any(|e| e.contains("idle_handler") && e.contains("method/common/ПЕРВЫЙ/οσ")),
+                "Greek sigma idle_handler resolved: {:?}",
+                inc2.1
+            );
+        }
+
+        // 3. Unresolved ScheduledJob handler with final Greek sigma ΟΣ uses the same per-char
+        // normalization as ModuleProfile, so exporting ΟΣ falls back to a full rebuild.
+        {
+            let dir = stdx::test_temp::tempdir().unwrap();
+            let root = dir.path();
+            std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
+            write_common_module(root, "М", true, "Процедура ΟΣ() КонецПроцедуры");
+            write(
+                root,
+                "ScheduledJobs/Регл.xml",
+                r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><ScheduledJob uuid="22222222-2222-4222-8222-222222222209"><Properties><Name>Регл</Name><MethodName>CommonModule.М.ΟΣ</MethodName><Predefined>true</Predefined><Use>true</Use></Properties></ScheduledJob></MetaDataObject>"#,
+            );
+            let db_pre = root.join(".build/pre.db");
+            fs::create_dir_all(db_pre.parent().unwrap()).unwrap();
+            build_whole_graph(root, &db_pre, 1, &meta).expect("pre build");
+
+            write(root, "CommonModules/М/Ext/Module.bsl", "Процедура ΟΣ() Экспорт КонецПроцедуры");
+            let m_path = root.join("CommonModules/М/Ext/Module.bsl").canonicalize().unwrap();
+            let m_key = m_path.to_string_lossy().into_owned();
+            let profiles =
+                recompute_profiles_for_test(root, std::slice::from_ref(&m_path)).unwrap();
+            let project = crate::graph::ProjectSnapshot::load(root);
+            let plan = crate::graph_db::caller_delta_plan(
+                &db_pre,
+                &[(m_key.as_str(), profiles.get(&m_key).unwrap())],
+                project.search_roots.as_ref(),
+            )
+            .unwrap();
+            assert!(
+                plan.is_none(),
+                "unresolved XML ScheduledJob handler with ΟΣ must force full rebuild on export"
+            );
+        }
+    }
+
     /// IB-3b: ADDING an exported method must reproject the callers whose previously-
     /// unresolved `Ядро.Новый()` now resolves — found via the `unresolved_calls`
     /// reverse index, not `edges_to`. Byte-identical to a full rebuild.
