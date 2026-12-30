@@ -27,6 +27,21 @@ fn published_index(session: &SharedState) -> Arc<SessionIndex> {
     index.unwrap()
 }
 
+/// The workspace snapshot the session serves. A background reconcile temporarily sets
+/// `DiagnosticsStatus::Loading` while rebuilding the resident, so only `Loading` is waited out.
+fn published_snapshot(session: &SharedState) -> ide_host_core::WorkspaceSnapshot {
+    let mut snapshot = None;
+    wait(|| {
+        snapshot = match session.diagnostics().workspace_snapshot() {
+            Ok(ready) => Some(ready),
+            Err(crate::diagnostics_state::DiagnosticsStatus::Loading) => None,
+            Err(status) => panic!("the worktree snapshot is gone: {status:?}"),
+        };
+        snapshot.is_some()
+    });
+    snapshot.unwrap()
+}
+
 fn ready(handle: &WorkspaceHandle) -> bool {
     match handle.readiness() {
         WorkspaceReadiness::Ready { .. } => handle.validate_worktree_read().is_ok(),
@@ -453,7 +468,7 @@ fn worktree_reconciles_a_saved_module_changed_between_snapshot_and_index() {
         let view = session.diagnostics().worktree.as_ref().unwrap();
         for delete in [true, false] {
             let index = published_index(&session);
-            let current = session.diagnostics().workspace_snapshot().unwrap();
+            let current = published_snapshot(&session);
             let root = &index.files;
             assert_eq!(root.modules.len(), 1);
             // The real worker saw a readable BSL file. Change the disk before
