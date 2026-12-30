@@ -1,4 +1,4 @@
-use crate::{Diagnostic, DiagnosticCode, DiagnosticsConfig, DiagnosticsContext};
+use crate::{BodyContext, Diagnostic, DiagnosticCode, DiagnosticsConfig, DiagnosticsContext};
 use lexer::sdbl::{tokenize_sdbl, SdblToken, SdblTokenKind};
 use syntax::sdbl_query::LiteralTextMap;
 use syntax::{SyntaxKind, SyntaxNode, TextRange, TextSize};
@@ -833,7 +833,7 @@ impl<'a> SdblPositionMapper<'a> {
             line_starts,
             query_info.quote_corrections.clone(),
         )
-        .with_literal_map(query_info)
+        .with_literal_map(query_info.bsl_literal_range.start(), query_info.literal_map.as_ref())
     }
 
     /// The same as [`Self::from_query_info`] for a caller without a line index
@@ -847,12 +847,27 @@ impl<'a> SdblPositionMapper<'a> {
             bsl_source,
             query_info.quote_corrections.clone(),
         )
-        .with_literal_map(query_info)
+        .with_literal_map(query_info.bsl_literal_range.start(), query_info.literal_map.as_ref())
     }
 
-    fn with_literal_map(mut self, query_info: &syntax::SdblQueryInfo) -> Self {
-        if let (Self::Embedded(this), Some(map)) = (&mut self, &query_info.literal_map) {
-            this.torn_literal = Some((query_info.bsl_literal_range.start(), map.clone()));
+    pub fn from_body_query(
+        literal_range: TextRange,
+        query: &syntax::SdblQuery,
+        body_source: &'a str,
+        line_starts: &'a [usize],
+    ) -> Self {
+        Self::new_from_range_with_line_index(
+            literal_range,
+            body_source,
+            line_starts,
+            query.quote_corrections.clone(),
+        )
+        .with_literal_map(literal_range.start(), query.literal_map.as_ref())
+    }
+
+    fn with_literal_map(mut self, start: TextSize, literal_map: Option<&LiteralTextMap>) -> Self {
+        if let (Self::Embedded(this), Some(map)) = (&mut self, literal_map) {
+            this.torn_literal = Some((start, map.clone()));
         }
         self
     }
@@ -1105,43 +1120,27 @@ pub fn extract_string_content(node: &SyntaxNode) -> Option<String> {
     Some(result)
 }
 
-/// Visits every query literal of the file that its method executes as the whole text of a
-/// `Запрос` object, with that execution's facts and the mapper of the literal. The file's two
-/// query lists are ordered differently, so they are joined by identity, never by position.
-pub(crate) fn for_each_executed_query(
-    ctx: &DiagnosticsContext,
+/// Visits every query literal executed as the whole text of a `Запрос` in this body.
+pub(crate) fn for_each_body_executed_query(
+    ctx: &BodyContext,
     mut f: impl FnMut(&hir::ExecutedQueryText, &sdbl_hir::SdblPackage, &SdblPositionMapper<'_>, &str),
 ) {
-    let sdbl_hirs = ctx.sdbl_hir_in_file();
-    if sdbl_hirs.is_empty() {
+    let body = ctx.body();
+    if body.sdbl_exprs().next().is_none() {
         return;
     }
-    let sdbl_queries = ctx.all_sdbl_in_file();
-    let bsl_source = ctx.file_text();
-    let line_starts = build_line_index_shared(&bsl_source);
-
-    let mut executed: rustc_hash::FxHashMap<
-        hir::MethodKey,
-        std::sync::Arc<[hir::ExecutedQueryText]>,
-    > = Default::default();
-    for (sdbl_id, package) in sdbl_hirs.iter() {
-        let hir::DefWithBodyId::Method(local_id) = sdbl_id.owner else {
+    let Some(sdbl_hirs) = ctx.method_sdbl_hir().filter(|h| !h.is_empty()) else { return };
+    let Some(texts) = ctx.executed_query_texts().filter(|t| !t.is_empty()) else { return };
+    let body_source = ctx.root().text().to_string();
+    let line_starts = build_line_index_shared(&body_source);
+    for (expr_id, package) in sdbl_hirs.iter() {
+        let Some(text) = texts.iter().find(|t| t.literal == *expr_id) else { continue };
+        let Some((_, range, query)) = body.sdbl_exprs().find(|(id, _, _)| id == expr_id) else {
             continue;
         };
-        let texts = executed.entry(local_id).or_insert_with(|| {
-            ctx.executed_query_texts(hir::MethodId {
-                module: hir::ModuleId::new(ctx.file_id),
-                local_id,
-            })
-        });
-        let Some(text) = texts.iter().find(|text| text.literal == sdbl_id.expr_id) else {
-            continue;
-        };
-        let Some((_, query_info)) = sdbl_queries.iter().find(|(id, _)| id == sdbl_id) else {
-            continue;
-        };
-        let mapper = SdblPositionMapper::from_query_info(query_info, &bsl_source, &line_starts);
-        f(text, package, &mapper, &query_info.query_text);
+        let mapper =
+            SdblPositionMapper::from_body_query(range.in_root(), query, &body_source, &line_starts);
+        f(text, package, &mapper, &query.query_text);
     }
 }
 

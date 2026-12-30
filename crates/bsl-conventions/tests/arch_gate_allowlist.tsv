@@ -13,7 +13,6 @@ g1_crate_layer_dag	mcp-server->lexer	1
 g1_crate_layer_dag	mcp-server->notify	1
 g1_crate_layer_dag	mcp-server->parser	1
 g1_crate_layer_dag	mcp-server->sdbl-hir	1
-g1_crate_layer_dag	symbol-info->hir-def	1
 g2_testing_in_prod	crates/bsl-types/src/builders.rs	1
 g2_testing_in_prod	crates/bsl-types/src/testing.rs	3
 g2_testing_in_prod	crates/hir-ty/src/field_enum.rs	4
@@ -79,13 +78,3 @@ g5_line_index_new_in_ide	crates/ide-diagnostics/src/slab.rs	1
 g5_line_index_new_in_ide	crates/ide-diagnostics/src/suppression.rs	2
 g5_line_index_new_in_ide	crates/ide-diagnostics/src/types.rs	1
 g5_per_method_query_in_file_check	crates/ide-diagnostics/src/handlers/create_query_in_cycle.rs	1
-g5_per_method_query_in_file_check	crates/ide-diagnostics/src/handlers/missing_variables_description.rs	1
-g5_per_method_query_in_file_check	crates/ide-diagnostics/src/handlers/privileged_module_method_call.rs	1
-g5_per_method_query_in_file_check	crates/ide-diagnostics/src/handlers/public_methods_description.rs	1
-g5_per_method_query_in_file_check	crates/ide-diagnostics/src/handlers/query_parameter_source_without_into.rs	1
-g5_per_method_query_in_file_check	crates/ide-diagnostics/src/handlers/query_totals_in_value_table_into.rs	1
-g5_per_method_query_in_file_check	crates/ide-diagnostics/src/handlers/unused_local_variable.rs	2
-g6_process_ref_comments	crates/lexer/src/sdbl/mod.rs	10
-g6_process_ref_comments	crates/parser/src/grammar/sdbl.rs	2
-g6_process_ref_comments	crates/parser/src/grammar/sdbl/expressions.rs	1
-g6_process_ref_comments	crates/parser/src/grammar/sdbl/select.rs	5

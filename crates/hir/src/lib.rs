@@ -62,15 +62,17 @@ pub use type_facade::{
 pub use hir_def::compilation_context::{CompilationContextOrigin, FileCompilationContext};
 pub use hir_def::execution_env;
 pub use hir_def::sdbl_cache::DbSdblResolver;
-pub use hir_def::{all_sdbl_in_file_query, sdbl_hir_for_file_query, SdblHirEntries, SdblInFile};
+pub use hir_def::{
+    all_sdbl_in_file_query, method_sdbl_hir_query, sdbl_hir_for_file_query, MethodSdblHir,
+    SdblHirEntries, SdblInFile,
+};
 pub use hir_def::{
     BindingId, DefWithBodyId, ExprId, IdConversion, ModuleMetadata, Name, PathResolution, StmtId,
 };
 pub use hir_def::{
     CallHierarchyReverseIndex, MethodCallPair, MethodId, ModuleData, ModuleId, VariableId,
 };
-pub use hir_def::{ExecutionContext, QualifiedName};
-pub use hir_def::{RedundantAccessKind, SdblExprId};
+pub use hir_def::{ExecutionContext, QualifiedName, RedundantAccessKind, SdblExprId};
 
 pub use hir_def::body::events::{hir_suppressed, BodyEvents};
 pub use hir_def::body::SourceMapAt;
@@ -229,8 +231,8 @@ pub use hir_def::weaving::{
     Interception, InterceptionKind, SignatureMismatch, WeavingModuleId,
 };
 pub use hir_def::{
-    ApplicationModuleKind, BodySearch, CommonModuleBodies, CommonModuleBody, ConfigsDatabase,
-    MdoModuleRole,
+    module_variable_scopes_query, ApplicationModuleKind, BodySearch, CommonModuleBodies,
+    CommonModuleBody, ConfigsDatabase, EnvScope, MdoModuleRole,
 };
 pub use hir_ty::arg_diagnostics::{
     file_arg_diagnostics, method_arg_diagnostics_query, module_code_arg_diagnostics_query,
@@ -241,7 +243,6 @@ pub use hir_ty::call_resolution::{
     CallSignature, CandidateId, CandidateOrigin, CandidateProvenance, PlatformSignatureSlot,
     UserMethodId,
 };
-pub use hir_ty::db::HirDatabase;
 pub use hir_ty::doc_see::*;
 pub use hir_ty::doc_type_validation::*;
 pub use hir_ty::form_self::{
@@ -272,25 +273,24 @@ pub use hir_ty::notify_targets::{
     semantic_notify_facts_with_work_limit, NotifyCallbackSlot, NotifyCandidate,
     NotifyCandidateKind, NotifyCandidateReceiver, NotifySignatureProtection,
 };
-pub use hir_ty::proc_signature;
 pub use hir_ty::query_in_loop::{
     query_in_loop_candidates, BodyQueryFacts, LocalQueryCall, QueryCallKey, QueryExecutionKind,
     QueryExecutionSite, QueryInLoopCandidate,
 };
 pub use hir_ty::query_text_dataflow::{
-    executed_query_texts, query_literal_flow_facts, ExecutedQueryText, QueryLiteralFlowFacts,
-    SpanMatchKind, TrackedQuerySpan,
+    executed_query_texts, executed_query_texts_effective, query_literal_flow_facts,
+    ExecutedQueryText, QueryLiteralFlowFacts, SpanMatchKind, TrackedQuerySpan,
 };
 pub use hir_ty::value_origin::{
     text_comparison_facts, value_origin_of, TextFact, Unproven, ValueOrigin,
 };
 pub use hir_ty::{
-    form_control_platform_type_chain, form_control_platform_type_name, form_element_kind_label,
-    form_element_kind_sort_band, ArgCountVersionLimit, BareNameGap, BareNameOrigin,
-    BareNameResolution, BareNameUse, BodyInferenceResult, CallArgBinding, EnvCalleeKind,
-    EnvMemberKind, FormElementKind, ImplicitDatabaseReadKind, InferOwnerResult, InferenceContext,
-    InferenceDiagnostic, InferenceResult, MetadataKind, ModuleCodeInferenceResult,
-    RefPresentationCause, UninitializedPath, UnresolvedMethodKind,
+    db::HirDatabase, form_control_platform_type_chain, form_control_platform_type_name,
+    form_element_kind_label, form_element_kind_sort_band, proc_signature, ArgCountVersionLimit,
+    BareNameGap, BareNameOrigin, BareNameResolution, BareNameUse, BodyInferenceResult,
+    CallArgBinding, EnvCalleeKind, EnvMemberKind, FormElementKind, ImplicitDatabaseReadKind,
+    InferOwnerResult, InferenceContext, InferenceDiagnostic, InferenceResult, MetadataKind,
+    ModuleCodeInferenceResult, RefPresentationCause, UninitializedPath, UnresolvedMethodKind,
 };
 
 pub use bsl_types::builders::Builders;

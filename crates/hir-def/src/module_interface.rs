@@ -362,6 +362,20 @@ impl ModuleInterface {
         self.find_method_by_id_shared(method_id).map(|m| &**m)
     }
 
+    /// Look up a method declaration by its module-local key regardless of which
+    /// physical `ModuleId` the caller holds (e.g. effective base vs extension).
+    pub fn find_method_by_key(&self, key: crate::MethodKey) -> Option<&MethodDecl> {
+        let idx = *self.methods_by_name.get(&key.name)?.get(key.ordinal as usize)?;
+        Some(&self.methods[idx])
+    }
+
+    /// Look up a module variable declaration by its local slot index regardless
+    /// of which physical `ModuleId` the caller holds.
+    pub fn find_variable_by_local_id(&self, local_id: u32) -> Option<&VariableDecl> {
+        let idx = (*self.variable_slots.get(local_id as usize)?)?;
+        Some(&self.variables[idx])
+    }
+
     /// The declaration under a key, as the interface holds it.
     pub fn find_method_by_id_shared(&self, method_id: MethodId) -> Option<&Arc<MethodDecl>> {
         let key = method_id.local_id;
@@ -440,6 +454,23 @@ impl ModuleInterface {
             variables_by_name: FxHashMap::default(),
             variable_slots: Vec::new(),
         }
+    }
+
+    /// Aggregated `#Если` compilation scopes for every module-level `Перем`
+    /// declared in this module, merging multiple conditional declarations of the
+    /// same name via [`crate::common_module_ref::EnvScope::union`].
+    pub fn variable_env_scopes(&self) -> FxHashMap<NormName, crate::common_module_ref::EnvScope> {
+        let mut scopes: FxHashMap<NormName, crate::common_module_ref::EnvScope> =
+            FxHashMap::default();
+        for var in self.variables() {
+            let key = NormName::intern(var.name.as_str());
+            let scope = crate::common_module_ref::EnvScope::from_mode_envs(var.preproc_modes);
+            scopes
+                .entry(key)
+                .and_modify(|existing| *existing = existing.union(scope))
+                .or_insert(scope);
+        }
+        scopes
     }
 }
 
@@ -568,6 +599,25 @@ pub fn interface_variable_named_query<'db>(
     db.module_interface_ref(ModuleId::new(key.file_id(db)))
         .find_variable_shared(key.name(db))
         .cloned()
+}
+
+fn module_var_scopes_heap(
+    scopes: &Arc<FxHashMap<NormName, crate::common_module_ref::EnvScope>>,
+) -> usize {
+    stdx::heap::map_table_bytes::<NormName, crate::common_module_ref::EnvScope>(scopes.len())
+}
+
+/// Aggregated `#Если` compilation scopes for every module-level `Перем` in the
+/// file. Salsa early-cutoff keeps method-level callers insulated from edits to
+/// method bodies and signatures.
+#[salsa::tracked(heap_size = module_var_scopes_heap, returns(clone))]
+pub fn module_variable_scopes_query<'db>(
+    db: &'db dyn crate::DefDatabase,
+    file_id_input: base_db::FileIdInput<'db>,
+) -> Arc<FxHashMap<NormName, crate::common_module_ref::EnvScope>> {
+    Arc::new(
+        db.module_interface_ref(ModuleId::new(file_id_input.file_id(db))).variable_env_scopes(),
+    )
 }
 
 // A miss is the common case of a by-name lookup: every global function is
