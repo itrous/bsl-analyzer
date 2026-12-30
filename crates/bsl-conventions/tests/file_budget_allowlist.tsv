@@ -35,7 +35,7 @@ crates/bsl-search/src/store.rs	5700
 crates/bsl-search/src/workspace_overlay.rs	3350
 crates/dataflow/src/reaching_defs.rs	1330
 crates/hir-def/src/body.rs	1600
-crates/hir-def/src/body/lower/expr.rs	2150
+crates/hir-def/src/body/lower/expr.rs	2000
 crates/hir-def/src/body/lower/stmt.rs	1250
 crates/hir-def/src/call_graph.rs	3200
 crates/hir-def/src/common_module_ref.rs	1700
