@@ -121,27 +121,21 @@ pub(crate) fn refresh_pending_exclusions(
     saved_path: Option<&Path>,
 ) {
     let _refuse = stdx::read_gate::refuse_pause_on_this_thread();
-    if saved_path.is_some_and(stdx::read_gate::is_paused_fresh) || workspace_open_paused(root) {
+    if saved_path.is_some_and(stdx::read_gate::is_paused_fresh)
+        || stdx::read_gate::is_paused_fresh(root)
+        || stdx::read_gate::is_paused_tree(root)
+    {
         state.pending_paused_exclusions_refresh = true;
-        if saved_path.is_some() {
-            state.pending_opened_after_paused_save.clear();
-        }
         return;
     }
     let Some(extends_paths) = project_model::workspace_config_extends_paths_unless_paused(root)
     else {
         state.pending_paused_exclusions_refresh = true;
-        if saved_path.is_some() {
-            state.pending_opened_after_paused_save.clear();
-        }
         return;
     };
     let loaded = ProjectConfig::load(root);
     if stdx::read_gate::take_pause_refusal() {
         state.pending_paused_exclusions_refresh = true;
-        if saved_path.is_some() {
-            state.pending_opened_after_paused_save.clear();
-        }
         return;
     }
     state.config_extends_paths = extends_paths;
@@ -802,6 +796,93 @@ mod tests {
             },
         )
         .unwrap();
+
+        open_workspace(
+            &mut state,
+            Some(dir.path().to_path_buf()),
+            Some(project_model::ExcludedPaths::default()),
+        );
+        assert!(state.client_named_excluded.contains(&uri));
+        let file_id = state.vfs_file_for_url(&uri).unwrap();
+        assert!(state.vfs.read().exists(file_id));
+    }
+
+    /// Repeated `didSave` events while paused must not erase the fact that a tab was
+    /// opened after the first paused save, and flushing on `didOpen` of a new unsaved
+    /// buffer must not mark that buffer as existing on disk.
+    #[test]
+    fn repeated_paused_did_save_keeps_tab_and_flush_preserves_unsaved_draft() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("copy")).unwrap();
+        let module = dir.path().join("copy").join("Module.bsl");
+        std::fs::write(&module, MODULE).unwrap();
+        let uri = Url::from_file_path(&module).unwrap();
+        let (mut state, _receiver) = waiting_session(&uri);
+        init_pending_workspace(&mut state, dir.path(), None);
+
+        let config_path = dir.path().join("bsl-analyzer.toml");
+        let config_uri = Url::from_file_path(&config_path).unwrap();
+        std::fs::write(&config_path, "[source]\nexclude = [\"copy\"]\n").unwrap();
+        stdx::read_gate::register(dir.path());
+        stdx::read_gate::pause(dir.path(), std::time::Duration::from_secs(30)).unwrap();
+
+        let save_config = |state: &mut GlobalState| {
+            crate::handlers::handle_did_save(
+                state,
+                lsp_types::DidSaveTextDocumentParams {
+                    text_document: TextDocumentIdentifier { uri: config_uri.clone() },
+                    text: None,
+                },
+            )
+            .unwrap();
+        };
+        save_config(&mut state);
+        crate::handlers::handle_did_close(
+            &mut state,
+            DidCloseTextDocumentParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+            },
+        )
+        .unwrap();
+        crate::handlers::handle_did_open(
+            &mut state,
+            DidOpenTextDocumentParams {
+                text_document: TextDocumentItem::new(uri.clone(), "bsl".into(), 2, MODULE.into()),
+            },
+        )
+        .unwrap();
+        save_config(&mut state);
+        stdx::read_gate::resume(dir.path()).unwrap();
+
+        // Opening an unsaved file flushes the deferred config reload without treating
+        // the new buffer itself as already existing on disk.
+        let draft_path = dir.path().join("Draft.bsl");
+        let draft_uri = Url::from_file_path(&draft_path).unwrap();
+        crate::handlers::handle_did_open(
+            &mut state,
+            DidOpenTextDocumentParams {
+                text_document: TextDocumentItem::new(
+                    draft_uri.clone(),
+                    "bsl".into(),
+                    1,
+                    "// draft".into(),
+                ),
+            },
+        )
+        .unwrap();
+        let draft_id = state.vfs_file_for_url(&draft_uri).unwrap();
+        assert!(!state.open_disk_existing.contains(&draft_id));
+        stdx::read_gate::pause(dir.path(), std::time::Duration::from_secs(30)).unwrap();
+        crate::handlers::handle_did_close(
+            &mut state,
+            DidCloseTextDocumentParams { text_document: TextDocumentIdentifier { uri: draft_uri } },
+        )
+        .unwrap();
+        assert!(
+            state.pending_closed_rekeys.iter().any(|(id, _, keep)| *id == draft_id && *keep),
+            "unsaved buffer closed under pause must keep preserve_on_missing=true"
+        );
+        stdx::read_gate::resume(dir.path()).unwrap();
 
         open_workspace(
             &mut state,

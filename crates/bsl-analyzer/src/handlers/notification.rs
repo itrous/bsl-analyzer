@@ -553,6 +553,13 @@ pub fn handle_did_open(state: &mut GlobalState, params: DidOpenTextDocumentParam
         }
         None => None,
     };
+    // Flush any deferred pre-open exclusion reload before inserting `uri` into `mem_docs`,
+    // so `readmit_open_documents` only touches previously open buffers and does not seed
+    // the VFS with a brand-new unsaved file before `existed_on_disk` is checked.
+    if state.pending_paused_exclusions_refresh && state.workspace_root.is_none() {
+        crate::help_bootstrap::flush_pending_exclusions(state);
+    }
+
     state.mem_docs.insert_reserved(uri.clone(), text.clone(), version, reservation);
 
     // `exclude` keeps a directory out of the index; it does not refuse a buffer the
@@ -560,10 +567,7 @@ pub fn handle_did_open(state: &mut GlobalState, params: DidOpenTextDocumentParam
     // Recorded before the disk gate: a deferred open is replayed later, and the
     // replay must already know the client named this path.
     if state.pending_paused_exclusions_refresh && state.workspace_root.is_none() {
-        crate::help_bootstrap::flush_pending_exclusions(state);
-        if state.pending_paused_exclusions_refresh {
-            state.pending_opened_after_paused_save.insert(uri.clone());
-        }
+        state.pending_opened_after_paused_save.insert(uri.clone());
     }
     if path_matches_source_exclusion(state, &uri) {
         tracing::info!(%uri, "didOpen: document is excluded by [source].exclude; analysed as a client-named buffer");
