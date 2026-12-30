@@ -1164,15 +1164,20 @@ mod tests {
     КонецЕсли;
 КонецПроцедуры
 "#;
-        let neg_diags = crate::test_utils::check_diagnostics_for_with_config(
-            negative_promise_guard,
-            crate::DiagnosticsConfig::all_enabled(),
-            DiagnosticCode::TypeMismatch,
-        );
-        assert!(
-            neg_diags.is_empty(),
-            "excluding Тип(\"Обещание\") must narrow union back to ДвоичныеДанные: {neg_diags:?}"
-        );
+        for guard_code in [
+            negative_promise_guard.to_owned(),
+            negative_promise_guard.replace("Обещание", "Promise"),
+        ] {
+            let neg_diags = crate::test_utils::check_diagnostics_for_with_config(
+                &guard_code,
+                crate::DiagnosticsConfig::all_enabled(),
+                DiagnosticCode::TypeMismatch,
+            );
+            assert!(
+                neg_diags.is_empty(),
+                "excluding Тип(\"Обещание\"/\"Promise\") must narrow union back to ДвоичныеДанные: {neg_diags:?}"
+            );
+        }
 
         let awaited_receiver = r#"&НаКлиенте
 Асинх Процедура Тест()
@@ -1182,14 +1187,37 @@ mod tests {
     КонецЕсли;
 КонецПроцедуры
 "#;
-        let recv_diags = crate::test_utils::check_diagnostics_for_with_config(
-            awaited_receiver,
-            crate::DiagnosticsConfig::all_enabled(),
-            DiagnosticCode::TypeMismatch,
+        let receiver_kind = |code: &str| {
+            use hir::IdConversion as _;
+            let (db, file_id) = crate::test_utils::create_test_db(code);
+            let bodies = hir::DefDatabase::module_bodies(&db, hir::ModuleId::new(file_id));
+            let (local_id, body, _) = bodies.method_bodies().next().unwrap();
+            let routed = hir::infer_owner(&db, file_id, hir::DefWithBodyId::Method(local_id));
+            let base = body
+                .exprs_iter()
+                .find_map(|(_, expr)| match expr {
+                    hir::Expr::Field { base, field } if field.as_str() == "Размер" => {
+                        Some(hir::ExprId::from_idx(*base))
+                    }
+                    _ => None,
+                })
+                .expect("call receiver for `.Размер()`");
+            let ty = routed.type_id_of_expr(base).unwrap();
+            match hir::TypeKernelDb::lookup_type(&db, ty) {
+                hir::TypeKind::Unknown => None,
+                hir::TypeKind::PlatformObject(f) => Some(f.name.to_string()),
+                other => Some(format!("{other:?}")),
+            }
+        };
+        assert_eq!(
+            receiver_kind(awaited_receiver),
+            None,
+            "awaited receiver under ТипЗнч(П) = Тип(\"Обещание\") must infer as Unknown"
         );
-        assert!(
-            recv_diags.is_empty(),
-            "awaited promise receiver under ТипЗнч(П) = Тип(\"Обещание\") must stay unwrapped: {recv_diags:?}"
+        assert_eq!(
+            receiver_kind(&awaited_receiver.replace("(Ждать П)", "П")).as_deref(),
+            Some("Обещание"),
+            "unawaited receiver under ТипЗнч(П) = Тип(\"Обещание\") must stay Обещание"
         );
 
         let awaited_guard = r#"&НаКлиенте

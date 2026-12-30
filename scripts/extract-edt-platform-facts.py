@@ -170,25 +170,6 @@ def mandatory_count(params: list[dict[str, Any]]) -> int:
     return max((i + 1 for i, p in enumerate(params) if not p.get("is_optional")), default=0)
 
 
-def merge_ctor_param_types(
-    kept: list[dict[str, Any]], dropped: list[dict[str, Any]]
-) -> None:
-    """Retain parameter types accepted by a dropped constructor overload of the same signature."""
-    for kp, dp in zip(kept, dropped):
-        kt = kp.get("param_type")
-        dt = dp.get("param_type")
-        if kt is None or dt is None:
-            kp["param_type"] = None
-            continue
-        parts = [p.strip() for p in kt.split(",") if p.strip()]
-        seen = {p.lower() for p in parts}
-        for part in (p.strip() for p in dt.split(",") if p.strip()):
-            if part.lower() not in seen:
-                parts.append(part)
-                seen.add(part.lower())
-        kp["param_type"] = ", ".join(parts)
-
-
 def parse_param_list(
     container: ET.Element,
     stem_to_ru: dict[str, str],
@@ -505,16 +486,17 @@ def load_jar_version(
             if en == "CallbackDescription":
                 for p in c_params:
                     p["is_optional"] = True
-            sig_key = tuple(p["name"].lower() for p in c_params)
+            sig_key = tuple(
+                (p["name"].lower(), (p.get("param_type") or "").lower()) for p in c_params
+            )
             ru_clean = ru.replace("&lt;", "<").replace("&gt;", ">")
-            # Two constructors of the same parameter names keep the less demanding
-            # optionality (`CryptoManager`) while preserving parameter types from both.
+            # Two constructors of the same parameter names and types may differ only in
+            # what is mandatory (`CryptoManager`): the less demanding one admits every call.
             known = ctors_out.get((en, sig_key))
-            if known is not None:
-                if mandatory_count(known["parameters"]) < mandatory_count(c_params):
-                    merge_ctor_param_types(known["parameters"], c_params)
-                    continue
-                merge_ctor_param_types(c_params, known["parameters"])
+            if known is not None and mandatory_count(known["parameters"]) < mandatory_count(
+                c_params
+            ):
+                continue
             syntax = f"Новый {ru_clean}({', '.join('<' + p['name'] + '>' for p in c_params)})"
             ctors_out[(en, sig_key)] = {
                 "type_name": en,
@@ -650,13 +632,14 @@ def introduced_versions(
             owner_en = rec.get("type_name", "")
             owner = identity.get(owner_en, owner_en)
             if section == "constructors":
-                current.setdefault(owner, set()).add(key[1])
+                param_names = tuple(p["name"].lower() for p in rec["parameters"])
+                current.setdefault(owner, set()).add(param_names)
                 if owner_en not in FORMER_TYPE_NAMES:
-                    kept.setdefault(owner, set()).add(key[1])
-                names[key] = (owner, key[1])
+                    kept.setdefault(owner, set()).add(param_names)
+                names[key] = (owner, param_names)
                 req = mandatory_count(rec["parameters"])
-                if owner_en not in FORMER_TYPE_NAMES or (key[1], owner) not in mandatory:
-                    mandatory[key[1], owner] = req
+                if owner_en not in FORMER_TYPE_NAMES or (param_names, owner) not in mandatory:
+                    mandatory[param_names, owner] = req
             else:
                 names[key] = (owner, rec["name"].lower())
         for key, name in names.items():
@@ -837,10 +820,18 @@ def carry_newer_records(facts: dict[str, Any], prev: dict[str, Any], latest: str
     shared_ru = shared_russian_type_names(prev, facts)
     prev_type_ru = {t["english_name"].lower(): t["name"] for t in prev["types"]}
 
-    def cross_keys(section: str, rec: dict[str, Any]) -> set[tuple[str, ...]]:
+    def cross_keys(section: str, rec: dict[str, Any]) -> set[tuple[Any, ...]]:
         owner = (rec.get("type_name") or "").lower()
         if section == "constructors":
-            return {(owner, *(p["name"].lower() for p in rec.get("parameters") or []))}
+            return {
+                (
+                    owner,
+                    tuple(
+                        (p["name"].lower(), (p.get("param_type") or "").lower())
+                        for p in (rec.get("parameters") or [])
+                    ),
+                )
+            }
         ru_key = (rec.get("name") or "").lower()
         en_key = (rec.get("english_name") or "").lower()
         if section == "types" and ru_key in shared_ru:
@@ -850,7 +841,17 @@ def carry_newer_records(facts: dict[str, Any], prev: dict[str, Any], latest: str
     def exact_key(section: str, rec: dict[str, Any]) -> tuple[Any, ...]:
         owner = (rec.get("type_name") or "").lower()
         if section == "constructors":
-            return (owner, tuple(p["name"].lower() for p in rec.get("parameters") or []))
+            return (
+                owner,
+                tuple(
+                    (
+                        p["name"].lower(),
+                        (p.get("param_type") or "").lower(),
+                        bool(p.get("is_optional")),
+                    )
+                    for p in (rec.get("parameters") or [])
+                ),
+            )
         return (owner, (rec.get("name") or "").lower(), (rec.get("english_name") or "").lower())
 
     carried = 0
@@ -881,9 +882,7 @@ def carry_newer_records(facts: dict[str, Any], prev: dict[str, Any], latest: str
             if exact_key(section, rec) not in prev_exact
             for key in cross_keys(section, rec)
         }
-        carried_exact: set[tuple[Any, ...]] = set()
-        carried_ctors: dict[tuple[Any, ...], int] = {}
-        carried_ctor_sigs: dict[tuple[Any, ...], int] = {}
+        carried_exact: dict[tuple[Any, ...], int] = {}
         for rec in prev[section]:
             version = rec.get("min_version")
             if not re.fullmatch(r"\d+(\.\d+)*", version or ""):
@@ -901,54 +900,15 @@ def carry_newer_records(facts: dict[str, Any], prev: dict[str, Any], latest: str
             rec_exact = exact_key(section, rec)
             if rec_exact in archive_exact or (cross_keys(section, rec) & archive_renamed_cross):
                 continue
-            if section == "constructors":
-                params = [dict(p) for p in (rec.get("parameters") or [])]
-                if "parameters" in rec:
-                    rec["parameters"] = params
-                full_sig = (
-                    rec_exact,
-                    tuple(
-                        ((p.get("param_type") or "").lower(), bool(p.get("is_optional")))
-                        for p in params
-                    ),
-                )
-                same_sig_idx = carried_ctor_sigs.get(full_sig)
-                if same_sig_idx is not None:
-                    existing = records[same_sig_idx]
-                    existing["min_version"] = min(
-                        existing["min_version"],
-                        version,
-                        key=version_tuple,
-                    )
-                    continue
-                # Deduplicate same-release overloads sharing parameter names by keeping the
-                # less demanding optionality and merging parameter types; keep distinct
-                # releases separate so a lenient later overload never backdates onto an
-                # earlier stricter release.
-                ver_key = (rec_exact, version)
-                existing_idx = carried_ctors.get(ver_key)
-                if existing_idx is not None:
-                    existing = records[existing_idx]
-                    existing_params = existing.get("parameters") or []
-                    if mandatory_count(params) < mandatory_count(existing_params):
-                        merge_ctor_param_types(params, existing_params)
-                        rec["id"] = existing["id"]
-                        records[existing_idx] = rec
-                    else:
-                        merge_ctor_param_types(existing_params, params)
-                    continue
-                rec["id"] = len(records)
-                carried_ctors[ver_key] = len(records)
-                carried_ctor_sigs[full_sig] = len(records)
-                records.append(rec)
-                carried += 1
-                continue
-            if rec_exact in carried_exact:
+            existing_idx = carried_exact.get(rec_exact)
+            if existing_idx is not None:
+                existing = records[existing_idx]
+                existing["min_version"] = min(existing["min_version"], version, key=version_tuple)
                 continue
             if section != "types":
                 rec["id"] = len(records)
+            carried_exact[rec_exact] = len(records)
             records.append(rec)
-            carried_exact.add(rec_exact)
             carried += 1
 
     # Carry types first so newly carried member owners exist in `facts["types"]`.

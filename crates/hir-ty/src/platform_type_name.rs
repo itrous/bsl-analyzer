@@ -242,6 +242,11 @@ pub(crate) fn is_exact_non_corpus_type_name(name: &str) -> bool {
         || NON_CORPUS_SINGLETONS.iter().any(|(ru, en)| name_eq_ci(name, ru, en))
 }
 
+/// Whether `a` and `b` are Russian/English spellings of the same non-corpus singleton type.
+pub(crate) fn is_same_non_corpus_singleton(a: &str, b: &str) -> bool {
+    NON_CORPUS_SINGLETONS.iter().any(|(ru, en)| name_eq_ci(a, ru, en) && name_eq_ci(b, ru, en))
+}
+
 /// Pre-rename type names the platform still compiles in `Новый` although the help
 /// corpus lists only the current name; stock library code still uses the old ones.
 /// Not exhaustive: the corpus cannot enumerate what it omits.

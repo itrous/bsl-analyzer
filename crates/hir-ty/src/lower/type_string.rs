@@ -216,7 +216,7 @@ pub fn lower_constructed_type_name_typeid(db: &dyn TypeKernelDb, raw: &str) -> T
     }
 
     match second {
-        None if names_a_real_type(first) => {
+        None if segment_is_valid_type(first) => {
             TyLoweringContext::new().lower_bare_name_id(db, &Name::new(first))
         }
         None => db.unknown(),
@@ -232,19 +232,6 @@ pub fn lower_constructed_type_name_typeid(db: &dyn TypeKernelDb, raw: &str) -> T
         }
         Some(_) => db.unknown(),
     }
-}
-
-/// Имя, за которым стоит настоящий тип: корпус, встроенные `TypeRef` и точно
-/// поименованные типы, которых в корпусе нет (`УправляемаяФорма`, элементы формы,
-/// строка табличной части). Без последних `Новый("УправляемаяФорма")` давал бы
-/// `Unknown` там, где `Новый УправляемаяФорма` даёт номинальный тип.
-///
-/// Именно точная половина, а не `is_known_non_corpus_type_name` целиком: тот
-/// вдобавок угадывает семейства по префиксу и суффиксу, и `"НесуществующийDOM"`
-/// прошёл бы как настоящий тип — ровно тот фантом, ради отсечения которого гейт
-/// и стоит.
-fn names_a_real_type(name: &str) -> bool {
-    segment_is_valid_type(name)
 }
 
 /// Форма идентификатора BSL — `[_\p{L}][_\p{L}0-9]*`. Цифры именно ASCII:

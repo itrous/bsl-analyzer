@@ -1451,7 +1451,9 @@ pub(crate) fn is_same_runtime_type<DB: TypeKernelDb + ?Sized>(
     ) else {
         return false;
     };
-    if stdx::case::eq_ignore_case(&own, &other) {
+    if stdx::case::eq_ignore_case(&own, &other)
+        || crate::platform_type_name::is_same_non_corpus_singleton(&own, &other)
+    {
         return true;
     }
     let platform = bsl_platform::PlatformData::instance();
@@ -6953,5 +6955,14 @@ mod branch_guard_tests {
         assert!(!check(Some(NarrowValue::Narrowed(arm_set_from_type_id(&db, db.undefined())))));
         assert!(!check(Some(NarrowValue::Unknown)));
         assert!(!check(None));
+    }
+
+    #[test]
+    fn promise_russian_and_english_are_same_runtime_type() {
+        let db = InMemoryDb::new();
+        let ru = checked_type_by_name(&db, "Обещание").expect("Обещание must resolve");
+        let en = checked_type_by_name(&db, "Promise").expect("Promise must resolve");
+        assert!(is_same_runtime_type(&db, ru, en));
+        assert!(is_same_runtime_type(&db, en, ru));
     }
 }

@@ -363,9 +363,13 @@ class DatesOfRenamedElements(unittest.TestCase):
                     ],
                 )
             )
-            param = facts["constructors"][0]["parameters"][0]
-            self.assertTrue(param["is_optional"])
-            self.assertEqual({t.strip() for t in param["param_type"].split(",")}, {"Строка", "Число"})
+            self.assertEqual(
+                sorted(
+                    (c["parameters"][0]["param_type"], c["parameters"][0]["is_optional"])
+                    for c in facts["constructors"]
+                ),
+                [("Строка", True), ("Число", False)],
+            )
 
     def test_the_gate_notices_a_parameter_that_became_mandatory(self):
         def manager(mandatory):
@@ -517,7 +521,8 @@ class DatesOfRenamedElements(unittest.TestCase):
         self.assertEqual(extractor.carry_newer_records(no_doc_now, no_doc_prev, "8.5.1"), 1)
         self.assertEqual(no_doc_now["methods"][0]["english_name"], "Clear")
 
-        # Same-release duplicates keep the lenient overload and merge parameter types.
+        # Correlated multi-parameter overloads stay separate (no cross-product of param types),
+        # and an earlier duplicate of one overload dates only that overload.
         same_rel_now = self.facts(("8.5.1", [platform_type("Manager", "Менеджер")]))
         same_rel_prev = json.loads(json.dumps(same_rel_now))
         same_rel_prev["constructors"] = [
@@ -535,14 +540,65 @@ class DatesOfRenamedElements(unittest.TestCase):
                 "min_version": "8.5.4",
                 "parameters": [{"name": "Режим", "param_type": "Строка", "is_optional": True}],
             },
+            {
+                "id": 2,
+                "type_name": "Manager",
+                "variant_name": "strict_old",
+                "min_version": "8.5.2",
+                "parameters": [{"name": "Режим", "param_type": "Число", "is_optional": False}],
+            },
         ]
         extractor.carry_newer_records(same_rel_now, same_rel_prev, "8.5.1")
-        self.assertEqual(len(same_rel_now["constructors"]), 1)
-        self.assertEqual(extractor.mandatory_count(same_rel_now["constructors"][0]["parameters"]), 0)
         self.assertEqual(
-            {t.strip() for t in same_rel_now["constructors"][0]["parameters"][0]["param_type"].split(",")},
-            {"Строка", "Число"},
+            sorted(
+                (c["min_version"], extractor.mandatory_count(c["parameters"]), c["parameters"][0]["param_type"])
+                for c in same_rel_now["constructors"]
+            ),
+            [("8.5.2", 1, "Число"), ("8.5.4", 0, "Строка")],
         )
+
+        # Two-parameter correlated overloads never merge into independent unions.
+        pair_now = self.facts(("8.5.1", [platform_type("Manager", "Менеджер")]))
+        pair_prev = json.loads(json.dumps(pair_now))
+        pair_prev["constructors"] = [
+            {
+                "id": i,
+                "type_name": "Manager",
+                "variant_name": str(i),
+                "min_version": "8.5.4",
+                "parameters": [
+                    {"name": n, "param_type": t, "is_optional": False}
+                    for n, t in zip("AB", pair)
+                ],
+            }
+            for i, pair in enumerate([("Строка", "Число"), ("Число", "Строка")])
+        ]
+        extractor.carry_newer_records(pair_now, pair_prev, "8.5.1")
+        self.assertEqual(len(pair_now["constructors"]), 2)
+        self.assertFalse(
+            any(
+                all("Число" in p["param_type"].split(", ") for p in c["parameters"])
+                for c in pair_now["constructors"]
+            )
+        )
+
+        # Archive boundary: a newer lenient overload is carried alongside an archive strict one.
+        arch_now = self.facts(
+            ("8.5.1", [platform_type("Manager", "Менеджер", constructors=constructor("Режим", mandatory=1))])
+        )
+        arch_prev = json.loads(json.dumps(arch_now))
+        c0 = arch_prev["constructors"][0]
+        arch_prev["constructors"].append(
+            {
+                **c0,
+                "id": 1,
+                "variant_name": "later",
+                "min_version": "8.5.4",
+                "parameters": [{**c0["parameters"][0], "is_optional": True}],
+            }
+        )
+        self.assertEqual(extractor.carry_newer_records(arch_now, arch_prev, "8.5.1"), 1)
+        self.assertIsNone(self.refusal(arch_now, arch_prev))
 
         # Distinct-release overloads keep their true min_version instead of backdating the lenient one.
         ctor_now = self.facts(("8.5.1", [platform_type("Manager", "Менеджер")]))
