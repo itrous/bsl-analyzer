@@ -195,3 +195,50 @@ fn an_argumentless_call_cancels_narrowing_of_an_application_module_variable() {
         "CFG narrowing must drop Структура on an application-module variable after a call"
     );
 }
+
+#[test]
+fn assigned_application_module_export_stays_global_variable_in_completion() {
+    let prefix = "Процедура Тест()\nглМояПеременная = 1;\nСообщить(глМоя";
+    let (db, id) = setup_at(CLIENT_COMMON_MODULE, &format!("{prefix});\nКонецПроцедуры\n"));
+    let items = ide::Analysis::from_database(db).completions(
+        id,
+        prefix.len() as u32,
+        None,
+        ide::Locale::Ru,
+    );
+    let item = items
+        .iter()
+        .find(|i| i.label == "глМояПеременная")
+        .expect("exported application variable must be offered");
+    assert_eq!(item.kind, ide::CompletionItemKind::Variable);
+    assert_eq!(item.detail.as_deref(), Some("Глобальная переменная приложения"));
+}
+
+#[test]
+fn assigned_application_module_export_in_managed_form_stays_global_variable() {
+    let prefix = "&НаКлиенте\nПроцедура Тест()\nглМояПеременная = 1;\nСообщить(глМоя";
+    let (db, id) = setup_at(FORM_MODULE, &format!("{prefix});\nКонецПроцедуры\n"));
+    let items = ide::Analysis::from_database(db).completions(
+        id,
+        prefix.len() as u32,
+        None,
+        ide::Locale::Ru,
+    );
+    let item = items
+        .iter()
+        .find(|i| i.label == "глМояПеременная")
+        .expect("exported application variable must be offered in managed form");
+    assert_eq!(item.kind, ide::CompletionItemKind::Variable);
+    assert_eq!(item.detail.as_deref(), Some("Глобальная переменная приложения"));
+}
+
+#[test]
+fn application_module_export_stays_non_local_despite_loop_var_in_other_preproc_branch() {
+    let (db, id) = setup_at(
+        "DataProcessors/ТестоваяОбработка/Forms/БезМетаданных/Ext/Form/Module.bsl",
+        "#Если ТонкийКлиент Тогда\nглНастройки = 1;\nСообщить(глНастройки);\n#Иначе\nДля глНастройки = 1 По 2 Цикл\nКонецЦикла;\n#КонецЕсли\n",
+    );
+    let routed = hir::infer_owner(&db, id, hir::DefWithBodyId::ModuleCode);
+    let target = routed.implicit_locals()["глнастройки"].first_assignment;
+    assert!(!hir::is_implicit_local_write(&routed, target));
+}
