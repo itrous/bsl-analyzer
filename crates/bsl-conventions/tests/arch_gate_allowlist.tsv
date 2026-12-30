@@ -6,10 +6,7 @@
 g1_crate_layer_dag	hir-def->rayon	1
 g1_crate_layer_dag	ide->project-model	1
 g1_crate_layer_dag	ide-db->project-model	1
-g1_crate_layer_dag	mcp-server->lexer	1
 g1_crate_layer_dag	mcp-server->notify	1
-g1_crate_layer_dag	mcp-server->parser	1
-g1_crate_layer_dag	mcp-server->sdbl-hir	1
 g2_testing_in_prod	crates/bsl-types/src/builders.rs	1
 g2_testing_in_prod	crates/bsl-types/src/testing.rs	3
 g2_testing_in_prod	crates/hir-ty/src/field_enum.rs	4

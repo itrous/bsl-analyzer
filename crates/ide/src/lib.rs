@@ -25,6 +25,7 @@ mod references;
 mod rename;
 mod selection_range;
 mod signature_help;
+pub mod snippet;
 pub mod symbol_info;
 mod syntax_highlighting;
 mod type_definition;
