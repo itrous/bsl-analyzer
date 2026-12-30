@@ -196,6 +196,12 @@ impl<'a> AnalysisContext<'a> {
         self.provider
     }
 
+    /// The position-free declaration interface of this file's module.
+    pub fn module_interface(&self) -> Arc<hir::ModuleInterface> {
+        let module_id = hir::ModuleId::new(self.file_id);
+        self.query(|p| p.module_interface(module_id))
+    }
+
     /// One declaration of this file's module, by key.
     pub fn interface_method(&self, method_id: hir::MethodId) -> Option<Arc<hir::MethodDecl>> {
         self.query(|p| p.interface_method(method_id))
@@ -598,11 +604,6 @@ impl<'a> AnalysisContext<'a> {
     pub fn module_data(&self) -> Arc<hir::ModuleData> {
         let module_id = hir::ModuleId::new(self.file_id);
         self.query(|p| p.module_data(module_id))
-    }
-
-    pub fn module_interface(&self) -> Arc<hir::ModuleInterface> {
-        let module_id = hir::ModuleId::new(self.file_id);
-        self.query(|p| p.module_interface(module_id))
     }
 
     pub fn method_docs(&self, method_id: hir::MethodId) -> Option<Arc<hir::MethodDocs>> {

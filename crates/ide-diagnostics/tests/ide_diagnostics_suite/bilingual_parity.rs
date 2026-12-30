@@ -326,6 +326,7 @@ const EXCLUSIONS_DOCUMENTED: &[(DiagnosticCode, &str)] = &[
     (DiagnosticCode::CommonModuleNameServerCall, "metadata CommonModule naming policy"),
     (DiagnosticCode::CommonModuleNameWords, "metadata CommonModule naming policy"),
     (DiagnosticCode::DenyIncompleteValues, "metadata register dimension policy"),
+    (DiagnosticCode::DocumentRealTimePostingOfCalculations, "metadata document posting policy"),
     (DiagnosticCode::ForbiddenMetadataName, "metadata object naming policy"),
     (DiagnosticCode::DocumentWritesModifiedRegisterRecords, "metadata document posting policy"),
     (DiagnosticCode::MetadataObjectNameLength, "metadata object length policy"),
@@ -1033,7 +1034,7 @@ EndProcedure"#,
 #[test]
 fn bilingual_inventory_has_expected_size() {
     let all = all_codes();
-    assert_eq!(all.len(), 255, "update the bilingual inventory when DiagnosticCode changes");
+    assert_eq!(all.len(), 256, "update the bilingual inventory when DiagnosticCode changes");
 }
 
 #[test]
