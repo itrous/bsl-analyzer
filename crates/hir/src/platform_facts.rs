@@ -13,11 +13,9 @@ pub use bsl_platform::deprecation::{
 };
 pub use bsl_platform::security::Category as SecurityCategory;
 pub use bsl_platform::PlatformVersion;
+pub use hir_ty::this_object::conflicts_with_own_type_method;
 
 use bsl_platform::{PlatformDataInner, PlatformType};
-use hir_def::compilation_context::FileCompilationContext;
-use hir_def::execution_env::{EnvFlags, EnvOptions};
-use hir_def::{MethodDecl, ModuleMetadata};
 use hir_ty::form_self::{FORM_TYPE_NAME, ORDINARY_FORM_TYPE_NAME};
 use stdx::case::fold_lower_per_char;
 
@@ -55,43 +53,6 @@ pub fn global_function_is_thick_client_only(name: &str) -> Option<bool> {
     Some(function.context.is_some_and(|availability| {
         !availability.thin_client && !availability.web_client && !availability.mobile_client
     }))
-}
-
-/// Execution environments in which the module's own platform type defines `name`.
-pub fn own_type_method_env(
-    metadata: &ModuleMetadata,
-    name: &str,
-    compatibility_mode: Option<PlatformVersion>,
-    target_platform_version: Option<&str>,
-) -> Option<EnvFlags> {
-    hir_ty::this_object::own_type_method_env(
-        metadata,
-        name,
-        compatibility_mode,
-        target_platform_version,
-    )
-}
-
-/// Whether declaring `name` with `decl` in `metadata` conflicts with a method of the
-/// module's own platform type in any environment where `decl` compiles with that context.
-pub fn conflicts_with_own_type_method(
-    metadata: &ModuleMetadata,
-    name: &str,
-    decl: &MethodDecl,
-    compilation_context: Option<&FileCompilationContext>,
-    env_options: &EnvOptions,
-    compatibility_mode: Option<PlatformVersion>,
-    target_platform_version: Option<&str>,
-) -> bool {
-    hir_ty::this_object::conflicts_with_own_type_method(
-        metadata,
-        name,
-        decl,
-        compilation_context,
-        env_options,
-        compatibility_mode,
-        target_platform_version,
-    )
 }
 
 /// Folded (ru and en) names of the platform properties of the form context:
@@ -187,29 +148,5 @@ mod tests {
         for name in managed.iter().chain(&ordinary) {
             assert_eq!(name, &fold_lower_per_char(name));
         }
-    }
-
-    #[test]
-    fn own_type_method_env_delegates_to_semantic_layer() {
-        if !built_in_facts_are_served() {
-            return;
-        }
-        let metadata = ModuleMetadata {
-            module_type: bsl_metadata::ModuleType::ObjectModule,
-            execution_context: None,
-            common_module: None,
-            mdo: Some(std::sync::Arc::new(bsl_metadata::MetadataObject::new(
-                bsl_metadata::MdoType::Catalog,
-                "Проба",
-            ))),
-            register: None,
-            command: None,
-            http_service: None,
-            web_service: None,
-            integration_service: None,
-            form: None,
-        };
-        assert!(own_type_method_env(&metadata, "Записать", None, None).is_some());
-        assert_eq!(own_type_method_env(&metadata, "СоздатьЭлемент", None, None), None);
     }
 }

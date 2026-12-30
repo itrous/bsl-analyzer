@@ -5,7 +5,6 @@ use bsl_types::intern::TypeKernelDb;
 use bsl_types::kind::{ConfigId, TypeId, TypeKind};
 use hir_def::compilation_context::FileCompilationContext;
 use hir_def::execution_env::{self, EnvFlags, EnvOptions};
-use hir_def::item_tree::AnnotationKind;
 use hir_def::resolver::Resolver;
 use hir_def::ty::MetadataKind;
 use hir_def::{DefDatabase, MethodDecl, ModuleMetadata, Name};
@@ -197,41 +196,31 @@ pub fn conflicts_with_own_type_method(
     if decl.preproc_contradiction {
         return false;
     }
-    if metadata.module_type == ModuleType::FormModule {
-        if !method_has_form_context(Some(decl)) {
-            return false;
-        }
-        // A bare extension interceptor (`&Перед("…")`, `&Вместо("…")`, etc. without its own
-        // compilation directive) inherits the intercepted method's directive and form-context
-        // status, which are unknown from this physical declaration alone.
-        let has_compilation_directive =
-            decl.directives.iter().copied().any(is_compilation_directive);
-        if !has_compilation_directive && !decl.directives.is_empty() {
-            return false;
-        }
+    if metadata.module_type == ModuleType::FormModule && !method_has_form_context(Some(decl)) {
+        return false;
+    }
+    // A bare extension interceptor (`&Перед("…")`, `&Вместо("…")`, etc. without its own
+    // compilation directive) inherits the intercepted method's directive (and form-context
+    // status in forms), which is unknown from this physical declaration alone; `body_env`
+    // widens such declarations to the whole module base, so they must not trigger a conflict.
+    let has_compilation_directive =
+        decl.directives.iter().any(execution_env::is_compilation_directive);
+    if !has_compilation_directive && !decl.directives.is_empty() {
+        return false;
     }
     let Some(method_env) =
         own_type_method_env(metadata, name, compatibility_mode, target_platform_version)
     else {
         return false;
     };
-    let base_env = compilation_context.map_or_else(
-        || execution_env::body_env(metadata, &decl.directives, env_options),
-        |context| context.body_environment(metadata, &decl.directives),
-    );
+    // When a file's external owner is unknown, `body_environment` returns EMPTY; fall back to
+    // the module/directive environment under `env_options` so unconditional conflicts stay live.
+    let base_env = compilation_context
+        .map(|context| context.body_environment(metadata, &decl.directives))
+        .filter(|env| !env.is_empty())
+        .unwrap_or_else(|| execution_env::body_env(metadata, &decl.directives, env_options));
     let decl_env = base_env & decl.preproc_env;
     decl_env.intersects(method_env)
-}
-
-fn is_compilation_directive(kind: AnnotationKind) -> bool {
-    matches!(
-        kind,
-        AnnotationKind::AtClient
-            | AnnotationKind::AtServer
-            | AnnotationKind::AtClientAtServer
-            | AnnotationKind::AtClientAtServerNoContext
-            | AnnotationKind::AtServerNoContext
-    )
 }
 
 // shortcut: checks only the base platform type of managed forms (`ФормаКлиентскогоПриложения`),
@@ -575,5 +564,93 @@ mod tests {
         assert_eq!(own_type_method_env(&mgr, "ВыбратьПоСсылкам", None, Some("8.3.20")), None);
         assert!(own_type_method_env(&mgr, "ВыбратьПоСсылкам", None, Some("8.3.26")).is_some());
         assert!(own_type_method_env(&mgr, "ВыбратьПоСсылкам", None, None).is_some());
+    }
+
+    #[test]
+    fn bare_interceptors_outside_forms_and_unknown_compilation_context_are_handled() {
+        if !built_in_facts_are_served() {
+            return;
+        }
+        use hir_def::compilation_context::CompilationContextOrigin;
+        use hir_def::item_tree::AnnotationKind;
+        use hir_def::{MethodId, MethodKey, ModuleId};
+
+        let make_decl = |name: &str, directives: &[AnnotationKind]| MethodDecl {
+            id: MethodId {
+                module: ModuleId::new(vfs::FileId(0)),
+                local_id: MethodKey::first(name),
+            },
+            name: Name::new(name),
+            is_function: false,
+            is_export: false,
+            params: Vec::new(),
+            directives: directives.to_vec().into_boxed_slice(),
+            preproc_env: EnvFlags::ALL,
+            preproc_undecided: EnvFlags::EMPTY,
+            preproc_contradiction: false,
+            preproc_server_true: execution_env::initial_server_mode_envs(EnvFlags::ALL).0,
+            preproc_server_false: execution_env::initial_server_mode_envs(EnvFlags::ALL).1,
+            preproc_modes: execution_env::ModeEnvs::ALL,
+            docs: None,
+            return_type_ref: None,
+        };
+
+        // Bare interceptor in an object module inherits the base method's directive (`&НаСервере`
+        // excludes `THICK_CLIENT_MANAGED`, the only environment of `CatalogObject.GetForm`).
+        let catalog = owned(ModuleType::ObjectModule, MdoType::Catalog);
+        let managed_opts = EnvOptions { managed_run_mode: true, ..EnvOptions::default() };
+        assert!(!conflicts_with_own_type_method(
+            &catalog,
+            "ПолучитьФорму",
+            &make_decl("ПолучитьФорму", &[AnnotationKind::AtServer, AnnotationKind::Before]),
+            None,
+            &managed_opts,
+            None,
+            None,
+        ));
+        assert!(!conflicts_with_own_type_method(
+            &catalog,
+            "ПолучитьФорму",
+            &make_decl("ПолучитьФорму", &[AnnotationKind::Before]),
+            None,
+            &managed_opts,
+            None,
+            None,
+        ));
+
+        // An unknown external compilation context (`module_environment == EMPTY`) falls back
+        // to `body_env` under `env_options` instead of silencing own-type conflicts.
+        let unknown_ctx = FileCompilationContext {
+            origin: CompilationContextOrigin::Unknown,
+            configuration_root: None,
+            compatibility_mode: None,
+            default_run_mode: None,
+            environment: EnvOptions::default(),
+        };
+        let ext_dp = owned(ModuleType::ObjectModule, MdoType::ExternalDataProcessor);
+        assert!(conflicts_with_own_type_method(
+            &ext_dp,
+            "ПолучитьМакет",
+            &make_decl("ПолучитьМакет", &[]),
+            Some(&unknown_ctx),
+            &EnvOptions::default(),
+            None,
+            None,
+        ));
+        let mut form = owned(ModuleType::FormModule, MdoType::ExternalDataProcessor);
+        form.form = Some(std::sync::Arc::new(bsl_metadata::Form::new(
+            "Форма".to_string(),
+            bsl_metadata::FormType::Managed,
+            Default::default(),
+        )));
+        assert!(conflicts_with_own_type_method(
+            &form,
+            "Открыть",
+            &make_decl("Открыть", &[AnnotationKind::AtClient]),
+            Some(&unknown_ctx),
+            &EnvOptions::default(),
+            None,
+            None,
+        ));
     }
 }
