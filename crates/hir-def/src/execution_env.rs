@@ -986,7 +986,7 @@ fn eval_mobile_branch(
     (def, poss)
 }
 
-fn is_compilation_directive(kind: &AnnotationKind) -> bool {
+pub fn is_compilation_directive(kind: &AnnotationKind) -> bool {
     matches!(
         kind,
         AnnotationKind::AtClient

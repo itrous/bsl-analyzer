@@ -468,6 +468,11 @@ pub trait AnalysisProvider {
         None
     }
 
+    /// The project's `target_platform_version`; `None` means the bundled catalog version.
+    fn target_platform_version(&self) -> Option<Arc<str>> {
+        None
+    }
+
     /// The configuration's compatibility mode as written; `None` (the default for
     /// providers without project settings) when unknown.
     fn compatibility_mode(&self) -> Option<Arc<str>> {
