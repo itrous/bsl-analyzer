@@ -16,6 +16,7 @@ pub mod http_service;
 pub mod inspection_sources;
 pub mod integration_service;
 pub mod loader;
+pub mod mdo_collections;
 pub mod metadata_object;
 pub mod metadata_resolver;
 pub mod module_path;

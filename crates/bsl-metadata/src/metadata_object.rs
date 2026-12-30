@@ -142,7 +142,7 @@ impl MdoType {
         )
     }
 
-    pub fn russian_name(&self) -> &'static str {
+    pub const fn russian_name(&self) -> &'static str {
         match self {
             Self::Catalog => "Справочник",
             Self::Document => "Документ",
@@ -173,7 +173,7 @@ impl MdoType {
         }
     }
 
-    pub fn english_name(&self) -> &'static str {
+    pub const fn english_name(&self) -> &'static str {
         match self {
             Self::Catalog => "Catalog",
             Self::Document => "Document",

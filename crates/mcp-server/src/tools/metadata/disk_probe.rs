@@ -427,34 +427,8 @@ pub(crate) fn resolve_metadata_root(
 }
 
 fn mdo_type_disk_dir(mdo_type: MdoType) -> Option<&'static str> {
-    match mdo_type {
-        MdoType::Catalog => Some("Catalogs"),
-        MdoType::Document => Some("Documents"),
-        MdoType::InformationRegister => Some("InformationRegisters"),
-        MdoType::AccumulationRegister => Some("AccumulationRegisters"),
-        MdoType::AccountingRegister => Some("AccountingRegisters"),
-        MdoType::CalculationRegister => Some("CalculationRegisters"),
-        MdoType::ChartOfCharacteristicTypes => Some("ChartsOfCharacteristicTypes"),
-        MdoType::ChartOfAccounts => Some("ChartsOfAccounts"),
-        MdoType::ChartOfCalculationTypes => Some("ChartsOfCalculationTypes"),
-        MdoType::BusinessProcess => Some("BusinessProcesses"),
-        MdoType::Task => Some("Tasks"),
-        MdoType::Enum => Some("Enums"),
-        MdoType::ExchangePlan => Some("ExchangePlans"),
-        MdoType::Constant => Some("Constants"),
-        MdoType::DataProcessor => Some("DataProcessors"),
-        MdoType::Report => Some("Reports"),
-        MdoType::CommonModule => Some("CommonModules"),
-        MdoType::EventSubscription => Some("EventSubscriptions"),
-        MdoType::ScheduledJob => Some("ScheduledJobs"),
-        MdoType::Subsystem => Some("Subsystems"),
-        MdoType::Role => Some("Roles"),
-        MdoType::ExternalDataProcessor => Some("ExternalDataProcessors"),
-        MdoType::ExternalReport => Some("ExternalReports"),
-        MdoType::Queue => Some("Queues"),
-        MdoType::PaletteColor => Some("PaletteColors"),
-        MdoType::ExternalDataSource => None,
-    }
+    (mdo_type != MdoType::ExternalDataSource)
+        .then(|| bsl_metadata::mdo_collections::for_mdo_type(mdo_type).xml_dir)
 }
 
 fn object_type_disk_dirs(object_type: &str) -> Option<(Vec<String>, bool)> {
