@@ -103,14 +103,14 @@
 `list_platform` имеет версию `1`; `status` обоих профилей имеет версию `4` и форму
 `{action:"status",schema_version:"4",profile,state,indexing}` с необязательными
 `semantic_failure` и `embedding_profile`; профиль содержит `wire_model`, `storage_identity`
-и `dimension`. `state` — `ready|loading|busy|failed`. Машинный контракт имеет версию `3.15` (`3.15` добавляет `graph_busy` в словарь причин неполноты и `busy` в словарь состояний провайдеров, чтобы `symbol_info`, `graph(action="resolve")` и `references` при занятых дескрипторах готового графа ждали свободный и не называли граф строящимся, `3.14` заменяет `loading` на ошибку `graph_busy`, когда все дескрипторы готового графа заняты, `3.13` добавляет `data.reasonCode` `native_failure`/`cache_unavailable` для терминальных отказов `search_code` и `unreadable_files` с первого запуска, `3.12` — поле `snippet_truncated` в находку `search_code`, `3.11` — CLI-флаг `analyze --only-externals`, `3.10` — `analyze --target`); профиль `lite` (с `3.8`) добавляет `bsl-analyzer://platform-help` с провенансом активной справки и не строит проектный кеш/граф/индекс кода. `metadata` live object возвращает `schema_version="2"`
+и `dimension`. `state` — `ready|loading|busy|failed`. Машинный контракт имеет версию `3.16` (`3.16` добавляет поле `unresolved` в ответ `not_found` инструмента `syntax_help`, `3.15` добавляет `graph_busy` в словарь причин неполноты и `busy` в словарь состояний провайдеров, чтобы `symbol_info`, `graph(action="resolve")` и `references` при занятых дескрипторах готового графа ждали свободный и не называли граф строящимся, `3.14` заменяет `loading` на ошибку `graph_busy`, когда все дескрипторы готового графа заняты, `3.13` добавляет `data.reasonCode` `native_failure`/`cache_unavailable` для терминальных отказов `search_code` и `unreadable_files` с первого запуска, `3.12` — поле `snippet_truncated` в находку `search_code`, `3.11` — CLI-флаг `analyze --only-externals`, `3.10` — `analyze --target`); профиль `lite` (с `3.8`) добавляет `bsl-analyzer://platform-help` с провенансом активной справки и не строит проектный кеш/граф/индекс кода. `metadata` live object возвращает `schema_version="2"`
 с `completeness` и `truncated`; live `tree` и `object` учитывают общий `max_output_tokens`.
 Оба live-ответа дополнительно возвращают `query_schema_readiness="not_checked"`
 в конверте версии `2`, включая ответы с усечением. Полнота карточки описывает
 только метаданные: SQL и актуальность конкретного HTTP-сеанса не проверялись.
 Поле не означает обнаруженное устаревание и не является командой reset;
 ограничение после apply описано в [HTTP_EXECUTION.md](HTTP_EXECUTION.md).
-`syntax_help` имеет версию `2`, а все успешные варианты
+`syntax_help` имеет версию `3`, а все успешные варианты
 `symbol_info`, включая transient `status="loading"`, — версию `1`.
 
 Справочный индекс проходит состояния `Uninitialized → Loading → Ready` либо `Failed`.
@@ -533,9 +533,11 @@ XML вместе с разрешением исходной цели. Один �
   со статусом и сообщениями; бюджет считается по их сумме, усечение отмечено
   `truncated: true` и текстовой пометкой;
 - `syntax_help` сохраняет такой же ограниченный Markdown для старых клиентов и
-  одновременно возвращает типизированный `structuredContent` версии `2`;
+  одновременно возвращает типизированный `structuredContent` версии `3`;
   `kind` различает тип, метод, свойство, глобальную функцию и ключевое слово,
-  поэтому машинному потребителю не нужно разбирать Markdown. Бюджет, как и у `search`,
+  поэтому машинному потребителю не нужно разбирать Markdown. Если ничего не найдено,
+  `status` равен `not_found`, а `unresolved` называет параметр запроса, который ни к чему
+  не ведёт: `name`, `type_name` или `reference_id`. Бюджет, как и у `search`,
   считается по паре «текст + карточка»: сначала Markdown, затем в остаток
   укладываются перечни карточки — конструкторы прежде методов. Усечение видно по
   двум флагам: `text_truncated` для Markdown и `budget_exhausted` для карточки.
@@ -1613,7 +1615,7 @@ connection URL и учётные данные не записывают.
 
 ### Структурированный прогресс индексации
 
-Machine contract `3.15` публикуется через `bsl-analyzer contract` и ресурс
+Machine contract `3.16` публикуется через `bsl-analyzer contract` и ресурс
 `bsl-analyzer://contract`; схемы доступны в `tools/list`. Версии: search hits/not-ready
 `10` для `search_code` и `6` для docs-действий, search status `4`, graph schema
 descriptor `37`, indexing `1`;

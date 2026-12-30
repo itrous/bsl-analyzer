@@ -36,7 +36,7 @@ use crate::{McpProfile, McpServer};
 /// Consumers should require an exact major and a minimum minor. Bump this by hand in the
 /// same commit that changes the surface; the snapshot test over [`document`] puts the
 /// version field next to the change in the diff.
-pub const CONTRACT_VERSION: &str = "3.15";
+pub const CONTRACT_VERSION: &str = "3.16";
 
 /// URI of the MCP resource carrying [`document`].
 pub const CONTRACT_URI: &str = "bsl-analyzer://contract";
@@ -151,7 +151,7 @@ const SYNTAX_HELP: ToolDecl = ToolDecl {
     name: "syntax_help",
     actions: &[],
     note: Some("exactly one of `name` or `reference_id` is required"),
-    output_schema_version: Some("2"),
+    output_schema_version: Some("3"),
     default_enabled: true,
 };
 
@@ -590,6 +590,37 @@ pub fn register_cli_surface(surface: Value) {
     let _ = CLI_SURFACE.set(surface);
 }
 
+/// The `schema_version` values an output schema admits, each with the `action` of its branch.
+#[cfg(test)]
+pub(crate) fn published_schema_versions(schema: &Value) -> Vec<(Option<String>, String)> {
+    fn resolve<'a>(root: &'a Value, node: &'a Value) -> &'a Value {
+        let target = node["$ref"].as_str().and_then(|path| path.strip_prefix('#'));
+        target.and_then(|path| root.pointer(path)).unwrap_or(node)
+    }
+    fn values(root: &Value, property: &Value) -> Vec<String> {
+        let node = resolve(root, property);
+        let listed = node["enum"].as_array().into_iter().flatten();
+        listed.chain(node.get("const")).filter_map(Value::as_str).map(str::to_owned).collect()
+    }
+    fn collect(root: &Value, node: &Value, found: &mut Vec<(Option<String>, String)>) {
+        let node = resolve(root, node);
+        let action = values(root, &node["properties"]["action"]).into_iter().next();
+        for version in values(root, &node["properties"]["schema_version"]) {
+            found.push((action.clone(), version));
+        }
+        for union in ["oneOf", "anyOf"] {
+            for branch in node[union].as_array().into_iter().flatten() {
+                collect(root, branch, found);
+            }
+        }
+    }
+    let mut found = Vec::new();
+    collect(schema, schema, &mut found);
+    found.sort();
+    found.dedup();
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -599,7 +630,7 @@ mod tests {
     #[test]
     fn indexing_discovery_contract() {
         use crate::indexing::{Indexing, Kind, State, Target};
-        assert_eq!(CONTRACT_VERSION, "3.15");
+        assert_eq!(CONTRACT_VERSION, "3.16");
         let indexing = serde_json::to_value(Indexing::single(Target::new(
             Kind::Reference,
             State::Ready,
@@ -878,15 +909,39 @@ mod tests {
                         profile.as_str(),
                         decl.name
                     );
-                    assert!(
-                        schema.to_string().contains("schema_version"),
-                        "{}/{} outputSchema has no schema_version",
+                    // `search` answers each action by its own version, checked beside them. The
+                    // bodies of `graph` and `diagnostics` are open, and only `schema` names one.
+                    let published = published_schema_versions(&schema);
+                    let served = match decl.name {
+                        "search" => {
+                            assert!(!published.is_empty(), "{}/search", profile.as_str());
+                            continue;
+                        }
+                        "graph" => body_version(crate::tools::graph::schema()),
+                        "diagnostics" => body_version(crate::tools::diagnostics::schema()),
+                        "references" => crate::tools::references::SCHEMA_VERSION.to_owned(),
+                        name => {
+                            let [(_, version)] = published.as_slice() else {
+                                panic!("{name} publishes one version: {published:?}")
+                            };
+                            version.clone()
+                        }
+                    };
+                    assert_eq!(
+                        Some(served.as_str()),
+                        decl.output_schema_version,
+                        "{}/{} answers with another version than it declares",
                         profile.as_str(),
                         decl.name
                     );
                 }
             }
         }
+    }
+
+    fn body_version(answer: rmcp::model::CallToolResult) -> String {
+        let body = answer.structured_content.expect("structuredContent");
+        body["schema_version"].as_str().expect("a versioned body").to_owned()
     }
 
     /// Every served tool's inputSchema says its root is an object.
@@ -1082,7 +1137,7 @@ mod tests {
         doc.insert("mcp".into(), mcp_surface());
         expect![[r#"
             {
-              "contract_version": "3.15",
+              "contract_version": "3.16",
               "mcp": {
                 "profiles": {
                   "lite": {
@@ -1274,8 +1329,8 @@ mod tests {
                         "actions": [],
                         "name": "syntax_help",
                         "note": "exactly one of `name` or `reference_id` is required",
-                        "output_schema_fingerprint": "blake3:219fdb853fb5b1c5a40de0010463c820ba26d85b01d9ee1ad8766ff45b848465",
-                        "output_schema_version": "2",
+                        "output_schema_fingerprint": "blake3:7b1880da8612800414cc0951f22cbbce9bd8cb0bbd713fafce5dc1f01dc4a1f3",
+                        "output_schema_version": "3",
                         "params": [
                           {
                             "name": "max_output_tokens",
@@ -1372,8 +1427,8 @@ mod tests {
                         "actions": [],
                         "name": "syntax_help",
                         "note": "exactly one of `name` or `reference_id` is required",
-                        "output_schema_fingerprint": "blake3:219fdb853fb5b1c5a40de0010463c820ba26d85b01d9ee1ad8766ff45b848465",
-                        "output_schema_version": "2",
+                        "output_schema_fingerprint": "blake3:7b1880da8612800414cc0951f22cbbce9bd8cb0bbd713fafce5dc1f01dc4a1f3",
+                        "output_schema_version": "3",
                         "params": [
                           {
                             "name": "max_output_tokens",
@@ -2452,8 +2507,8 @@ mod tests {
                         "actions": [],
                         "name": "syntax_help",
                         "note": "exactly one of `name` or `reference_id` is required",
-                        "output_schema_fingerprint": "blake3:219fdb853fb5b1c5a40de0010463c820ba26d85b01d9ee1ad8766ff45b848465",
-                        "output_schema_version": "2",
+                        "output_schema_fingerprint": "blake3:7b1880da8612800414cc0951f22cbbce9bd8cb0bbd713fafce5dc1f01dc4a1f3",
+                        "output_schema_version": "3",
                         "params": [
                           {
                             "name": "max_output_tokens",

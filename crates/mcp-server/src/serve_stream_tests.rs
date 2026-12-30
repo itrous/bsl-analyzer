@@ -709,7 +709,7 @@ async fn workspace_catalog_schema_and_platform_calls_do_not_build_resident_or_gr
     .expect("platform syntax card finishes within the shutdown budget")
     .expect("platform syntax card answers over rmcp");
     let platform = platform.structured_content.expect("platform card has structured content");
-    assert_eq!(platform["schema_version"], "2");
+    assert_eq!(platform["schema_version"], "3");
     assert_eq!(platform["kind"], "type");
     assert_eq!(platform["name"], "Массив");
     assert_eq!(platform["english_name"], "Array");
