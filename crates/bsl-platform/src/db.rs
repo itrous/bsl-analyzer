@@ -11,7 +11,6 @@ use crate::{CallValueEffect, CallValueEffectTarget};
 use once_cell::sync::OnceCell;
 use rustc_hash::FxHashMap;
 use smol_str::SmolStr;
-use std::sync::Arc;
 use stdx::case::CaseExt;
 
 static PLATFORM_DATA_SINGLETON: OnceCell<PlatformDataInner> = OnceCell::new();
@@ -1570,6 +1569,36 @@ fn get_keyword_docs_static(keyword: &str) -> Option<crate::types::KeywordDocs> {
     }
 }
 
+impl PlatformDataInner {
+    fn method_matches_folded_name(&self, method: &PlatformMethod, method_lower: &str) -> bool {
+        let docs = self.get_method_docs(method.id);
+        let ru_match = docs
+            .as_ref()
+            .and_then(|d| d.syntax.split('(').next())
+            .is_some_and(|ru| ru.fold_lower() == method_lower);
+        if ru_match {
+            return true;
+        }
+        // A method synthesized by a docs-gap overlay has no docs page and
+        // carries its real Russian name instead of the truncated template.
+        if method.name.fold_lower() == method_lower {
+            return true;
+        }
+        method.english_name.fold_lower() == method_lower
+    }
+
+    /// Resolves the canonical (lowest-id) method whose owner type starts with `prefix`
+    /// (e.g. `InformationRegisterRecordSet`) and whose Russian/English/docs name matches
+    /// `method_name`, without cloning.
+    pub fn find_prefixed_method(&self, prefix: &str, method_name: &str) -> Option<&PlatformMethod> {
+        let method_lower = method_name.fold_lower();
+        self.get_manager_methods(prefix)
+            .into_iter()
+            .filter(|method| self.method_matches_folded_name(method, &method_lower))
+            .min_by_key(|method| method.id)
+    }
+}
+
 pub type PlatformData = PlatformDataInner;
 
 /// Callers spell placeholder types bare (`<Catalog name>`) while the corpus
@@ -1599,138 +1628,8 @@ fn version_at_least(active: &[u32], attested: &[u32]) -> bool {
     true
 }
 
-/// `heap_size` estimators for Salsa's `memory_usage` report on the platform
-/// lookup queries. Each thinly wraps the target type's own `estimated_heap_size`
-/// (defined next to the type in `types.rs`) for the `Option`/`Arc<Vec<_>>`
-/// shape the query actually memoises.
-mod heap_estimate {
-    use std::sync::Arc;
-
-    use super::{
-        GlobalFunction, PlatformConstructor, PlatformMethod, PlatformProperty, PlatformType,
-    };
-
-    pub(super) fn platform_type_heap(v: &Option<PlatformType>) -> usize {
-        v.as_ref().map_or(0, PlatformType::estimated_heap_size)
-    }
-
-    pub(super) fn platform_method_heap(v: &Option<PlatformMethod>) -> usize {
-        v.as_ref().map_or(0, PlatformMethod::estimated_heap_size)
-    }
-
-    pub(super) fn method_vec_heap(v: &Arc<Vec<PlatformMethod>>) -> usize {
-        stdx::heap::vec_bytes::<PlatformMethod>(v.len())
-            + v.iter().map(PlatformMethod::estimated_heap_size).sum::<usize>()
-    }
-
-    pub(super) fn global_function_heap(v: &Option<GlobalFunction>) -> usize {
-        v.as_ref().map_or(0, GlobalFunction::estimated_heap_size)
-    }
-
-    pub(super) fn constructor_vec_heap(v: &Arc<Vec<PlatformConstructor>>) -> usize {
-        stdx::heap::vec_bytes::<PlatformConstructor>(v.len())
-            + v.iter().map(PlatformConstructor::estimated_heap_size).sum::<usize>()
-    }
-
-    pub(super) fn platform_property_heap(v: &Option<PlatformProperty>) -> usize {
-        v.as_ref().map_or(0, PlatformProperty::estimated_heap_size)
-    }
-
-    pub(super) fn property_vec_heap(v: &Arc<Vec<PlatformProperty>>) -> usize {
-        stdx::heap::vec_bytes::<PlatformProperty>(v.len())
-            + v.iter().map(PlatformProperty::estimated_heap_size).sum::<usize>()
-    }
-
-    /// Heap of a [`super::TypeNameInput`]: its `name` string's own bytes. The
-    /// estimator receives the tuple of ALL declared fields in order (a 1-tuple
-    /// here), per the fork's `heap_size = path` convention for interned structs.
-    pub(super) fn type_name_input_heap((name,): &(String,)) -> usize {
-        name.capacity()
-    }
-
-    /// Heap of a [`super::MethodLookupInput`]: both owned strings.
-    pub(super) fn method_lookup_input_heap((type_name, method_name): &(String, String)) -> usize {
-        type_name.capacity() + method_name.capacity()
-    }
-
-    /// Heap of a [`super::PrefixedMethodLookupInput`]: both owned strings.
-    pub(super) fn prefixed_method_lookup_input_heap(
-        (prefix, method_name): &(String, String),
-    ) -> usize {
-        prefix.capacity() + method_name.capacity()
-    }
-}
-
-#[salsa::interned(debug, heap_size = heap_estimate::type_name_input_heap)]
-pub struct TypeNameInput {
-    pub name: String,
-}
-
-#[salsa::interned(debug, heap_size = heap_estimate::method_lookup_input_heap)]
-pub struct MethodLookupInput {
-    pub type_name: String,
-    pub method_name: String,
-}
-
-#[salsa::interned(debug, heap_size = heap_estimate::prefixed_method_lookup_input_heap)]
-pub struct PrefixedMethodLookupInput {
-    pub prefix: String,
-    pub method_name: String,
-}
-
-#[salsa::tracked(eviction(policy = sieve, capacity = 256), heap_size = heap_estimate::platform_type_heap, returns(as_ref))]
-pub fn platform_type_query<'db>(
-    db: &'db dyn salsa::Database,
-    input: TypeNameInput<'db>,
-) -> Option<PlatformType> {
-    let name = input.name(db);
-    let data = PlatformDataInner::instance();
-    data.get_type(name).cloned()
-}
-
-#[salsa::tracked(eviction(policy = sieve, capacity = 256), heap_size = heap_estimate::platform_method_heap, returns(as_ref))]
-pub fn platform_method_query<'db>(
-    db: &'db dyn salsa::Database,
-    input: MethodLookupInput<'db>,
-) -> Option<PlatformMethod> {
-    let type_name = input.type_name(db);
-    let method_name = input.method_name(db);
-    let data = PlatformDataInner::instance();
-    data.get_method(type_name, method_name).cloned()
-}
-
-#[salsa::tracked(eviction(policy = sieve, capacity = 128), heap_size = heap_estimate::method_vec_heap, returns(ref))]
-pub fn type_methods_query<'db>(
-    db: &'db dyn salsa::Database,
-    input: TypeNameInput<'db>,
-) -> Arc<Vec<PlatformMethod>> {
-    let type_name = input.name(db);
-    let data = PlatformDataInner::instance();
-    Arc::new(data.get_type_methods(type_name).into_iter().cloned().collect())
-}
-
-#[salsa::tracked(eviction(policy = sieve, capacity = 128), heap_size = heap_estimate::method_vec_heap, returns(ref))]
-pub fn manager_methods_query<'db>(
-    db: &'db dyn salsa::Database,
-    input: TypeNameInput<'db>,
-) -> Arc<Vec<PlatformMethod>> {
-    let prefix = input.name(db);
-    let data = PlatformDataInner::instance();
-    Arc::new(data.get_manager_methods(prefix).into_iter().cloned().collect())
-}
-
-#[salsa::tracked(eviction(policy = sieve, capacity = 256), heap_size = heap_estimate::platform_method_heap, returns(as_ref))]
-pub fn prefixed_method_query<'db>(
-    db: &'db dyn salsa::Database,
-    input: PrefixedMethodLookupInput<'db>,
-) -> Option<PlatformMethod> {
-    let prefix = input.prefix(db);
-    let method_name = input.method_name(db);
-    find_prefixed_method(prefix, method_name)
-}
-
 pub fn find_prefixed_method(prefix: &str, method_name: &str) -> Option<PlatformMethod> {
-    find_prefixed_methods(prefix, method_name).into_iter().next()
+    PlatformDataInner::instance().find_prefixed_method(prefix, method_name).cloned()
 }
 
 /// Normalizes template-method names from legacy HBK extracts and snapshots:
@@ -1799,22 +1698,7 @@ pub fn find_prefixed_methods(prefix: &str, method_name: &str) -> Vec<PlatformMet
     let methods = data
         .get_manager_methods(prefix)
         .into_iter()
-        .filter(|method| {
-            let docs = data.get_method_docs(method.id);
-            let ru_match = docs
-                .as_ref()
-                .and_then(|d| d.syntax.split('(').next())
-                .is_some_and(|ru| ru.fold_lower() == method_lower);
-            if ru_match {
-                return true;
-            }
-            // A method synthesized by a docs-gap overlay has no docs page and
-            // carries its real Russian name instead of the truncated template.
-            if method.name.fold_lower() == method_lower {
-                return true;
-            }
-            method.english_name.fold_lower() == method_lower
-        })
+        .filter(|method| data.method_matches_folded_name(method, &method_lower))
         .cloned()
         .collect();
     sort_and_deduplicate_methods(methods)
@@ -2102,68 +1986,6 @@ fn sort_and_deduplicate_methods(mut methods: Vec<PlatformMethod>) -> Vec<Platfor
     methods.sort_by_key(|method| method.id);
     methods.dedup_by_key(|method| method.id);
     methods
-}
-
-#[salsa::tracked(eviction(policy = sieve, capacity = 256), heap_size = heap_estimate::global_function_heap, returns(as_ref))]
-pub fn global_function_query<'db>(
-    db: &'db dyn salsa::Database,
-    input: TypeNameInput<'db>,
-) -> Option<GlobalFunction> {
-    let name = input.name(db);
-    let data = PlatformDataInner::instance();
-    data.get_global_function(name).cloned()
-}
-
-#[salsa::tracked(eviction(policy = sieve, capacity = 128), heap_size = heap_estimate::constructor_vec_heap, returns(ref))]
-pub fn platform_constructors_query<'db>(
-    db: &'db dyn salsa::Database,
-    input: TypeNameInput<'db>,
-) -> Arc<Vec<PlatformConstructor>> {
-    let type_name = input.name(db);
-    let data = PlatformDataInner::instance();
-    Arc::new(data.get_constructors(type_name).into_iter().cloned().collect())
-}
-
-#[salsa::tracked(eviction(policy = sieve, capacity = 256), heap_size = heap_estimate::platform_property_heap, returns(as_ref))]
-pub fn platform_property_query<'db>(
-    db: &'db dyn salsa::Database,
-    input: MethodLookupInput<'db>,
-) -> Option<PlatformProperty> {
-    let type_name = input.type_name(db);
-    let prop_name = input.method_name(db);
-    let data = PlatformDataInner::instance();
-    data.get_property(type_name, prop_name).cloned()
-}
-
-#[salsa::tracked(eviction(policy = sieve, capacity = 128), heap_size = heap_estimate::property_vec_heap, returns(ref))]
-pub fn type_properties_query<'db>(
-    db: &'db dyn salsa::Database,
-    input: TypeNameInput<'db>,
-) -> Arc<Vec<PlatformProperty>> {
-    let type_name = input.name(db);
-    let data = PlatformDataInner::instance();
-    Arc::new(data.get_type_properties(type_name).into_iter().cloned().collect())
-}
-
-#[salsa::tracked(eviction(policy = sieve, capacity = 256), heap_size = heap_estimate::platform_property_heap, returns(as_ref))]
-pub fn global_property_query<'db>(
-    db: &'db dyn salsa::Database,
-    input: TypeNameInput<'db>,
-) -> Option<PlatformProperty> {
-    let name = input.name(db);
-    let data = PlatformDataInner::instance();
-    data.get_global_property(name).cloned()
-}
-
-#[salsa::tracked(eviction(policy = sieve, capacity = 256), heap_size = heap_estimate::platform_method_heap, returns(as_ref))]
-pub fn global_member_method_query<'db>(
-    db: &'db dyn salsa::Database,
-    input: MethodLookupInput<'db>,
-) -> Option<PlatformMethod> {
-    let global_name = input.type_name(db);
-    let member_name = input.method_name(db);
-    let data = PlatformDataInner::instance();
-    data.resolve_global_member(global_name, member_name).cloned()
 }
 
 #[cfg(test)]
@@ -2734,31 +2556,17 @@ mod tests {
         }
     }
 
-    #[salsa::db]
-    #[derive(Clone, Default)]
-    struct TestDatabase {
-        storage: salsa::Storage<Self>,
-    }
-
-    impl salsa::Database for TestDatabase {}
-
     #[test]
-    fn test_platform_type_query() {
-        let db = TestDatabase::default();
-
+    fn test_platform_type_lookup_bilingual_and_case_insensitive() {
         let data = PlatformDataInner::instance();
         if data.all_types().is_empty() {
             println!("Skipping test: no platform data available");
             return;
         }
 
-        let input1 = TypeNameInput::new(&db, "Строка".to_string());
-        let input2 = TypeNameInput::new(&db, "СТРОКА".to_string());
-        let input3 = TypeNameInput::new(&db, "String".to_string());
-
-        let ty1 = platform_type_query(&db, input1);
-        let ty2 = platform_type_query(&db, input2);
-        let ty3 = platform_type_query(&db, input3);
+        let ty1 = data.get_type("Строка");
+        let ty2 = data.get_type("СТРОКА");
+        let ty3 = data.get_type("String");
 
         assert_eq!(ty1.is_some(), ty2.is_some());
         assert_eq!(ty1.is_some(), ty3.is_some());
@@ -2770,39 +2578,30 @@ mod tests {
     }
 
     #[test]
-    fn test_platform_method_query() {
-        let db = TestDatabase::default();
-
+    fn test_platform_method_lookup_string_upper() {
         let data = PlatformDataInner::instance();
         if data.all_methods().is_empty() {
             println!("Skipping test: no platform methods available");
             return;
         }
 
-        let input = MethodLookupInput::new(&db, "Строка".to_string(), "ВРег".to_string());
-        let method = platform_method_query(&db, input);
-
-        if let Some(method) = method {
+        if let Some(method) = data.get_method("Строка", "ВРег") {
             assert_eq!(method.name.as_str(), "ВРег");
             assert_eq!(method.english_name.as_str(), "Upper");
         }
     }
 
     #[test]
-    fn test_type_methods_query() {
-        let db = TestDatabase::default();
-
+    fn test_type_methods_lookup_string() {
         let data = PlatformDataInner::instance();
         if data.all_types().is_empty() {
             println!("Skipping test: no platform data available");
             return;
         }
 
-        let input = TypeNameInput::new(&db, "Строка".to_string());
-        let methods = type_methods_query(&db, input);
-
+        let methods = data.get_type_methods("Строка");
         if !methods.is_empty() {
-            for method in methods.iter() {
+            for method in methods {
                 assert_eq!(method.type_name.fold_lower(), "строка");
             }
         }
@@ -2933,16 +2732,15 @@ mod tests {
     }
 
     #[test]
-    fn test_platform_constructors_query_bilingual() {
-        let db = TestDatabase::default();
+    fn test_platform_constructors_bilingual() {
         let data = PlatformDataInner::instance();
         if data.all_constructors().is_empty() {
             println!("Skipping test: no constructor data");
             return;
         }
 
-        let ru = platform_constructors_query(&db, TypeNameInput::new(&db, "Массив".to_string()));
-        let en = platform_constructors_query(&db, TypeNameInput::new(&db, "Array".to_string()));
+        let ru = data.get_constructors("Массив");
+        let en = data.get_constructors("Array");
 
         assert!(!ru.is_empty(), "Массив must have at least one constructor");
         assert_eq!(ru.len(), en.len(), "RU and EN lookups must return the same overload set");
@@ -2952,43 +2750,26 @@ mod tests {
     }
 
     #[test]
-    fn test_platform_constructors_query_unknown() {
-        let db = TestDatabase::default();
-        let result = platform_constructors_query(
-            &db,
-            TypeNameInput::new(&db, "ЗаведомоНесуществующийТип".to_string()),
-        );
+    fn test_platform_constructors_unknown() {
+        let result = PlatformDataInner::instance().get_constructors("ЗаведомоНесуществующийТип");
         assert!(result.is_empty());
     }
 
     #[test]
-    fn test_platform_property_query_bilingual() {
-        let db = TestDatabase::default();
+    fn test_platform_property_bilingual() {
         let data = PlatformDataInner::instance();
         if data.all_properties().is_empty() {
             println!("Skipping test: no property data");
             return;
         }
 
-        let ru_ru = platform_property_query(
-            &db,
-            MethodLookupInput::new(&db, "Запрос".to_string(), "Текст".to_string()),
-        );
-        let en_en = platform_property_query(
-            &db,
-            MethodLookupInput::new(&db, "Query".to_string(), "Text".to_string()),
-        );
-        let en_ru = platform_property_query(
-            &db,
-            MethodLookupInput::new(&db, "Query".to_string(), "Текст".to_string()),
-        );
-        let ru_en = platform_property_query(
-            &db,
-            MethodLookupInput::new(&db, "Запрос".to_string(), "Text".to_string()),
-        );
+        let ru_ru = data.get_property("Запрос", "Текст");
+        let en_en = data.get_property("Query", "Text");
+        let en_ru = data.get_property("Query", "Текст");
+        let ru_en = data.get_property("Запрос", "Text");
 
-        for got in [&ru_ru, &en_en, &en_ru, &ru_en] {
-            let prop = got.as_ref().expect("Query.Text property must exist in platform data");
+        for got in [ru_ru, en_en, en_ru, ru_en] {
+            let prop = got.expect("Query.Text property must exist in platform data");
             assert_eq!(prop.name.as_str(), "Текст");
             assert_eq!(prop.english_name.as_str(), "Text");
             assert_eq!(prop.property_types, vec![smol_str::SmolStr::new("Строка")]);
@@ -2997,45 +2778,33 @@ mod tests {
     }
 
     #[test]
-    fn test_platform_property_query_readonly_union() {
-        let db = TestDatabase::default();
+    fn test_platform_property_readonly_union() {
         let data = PlatformDataInner::instance();
         if data.all_properties().is_empty() {
             println!("Skipping test: no property data");
             return;
         }
 
-        let got = platform_property_query(
-            &db,
-            MethodLookupInput::new(&db, "Запрос".to_string(), "Параметры".to_string()),
-        );
-        let prop = got.expect("Query.Parameters property must exist");
+        let prop = data.get_property("Запрос", "Параметры").expect("Query.Parameters must exist");
         assert!(prop.is_readonly, "Параметры is read-only");
         assert_eq!(prop.property_types, vec![smol_str::SmolStr::new("Структура")]);
 
-        let got = platform_property_query(
-            &db,
-            MethodLookupInput::new(
-                &db,
-                "Запрос".to_string(),
-                "МенеджерВременныхТаблиц".to_string(),
-            ),
-        );
-        let prop = got.expect("Query.TempTablesManager property must exist");
+        let prop = data
+            .get_property("Запрос", "МенеджерВременныхТаблиц")
+            .expect("Query.TempTablesManager property must exist");
         assert!(!prop.is_readonly, "МенеджерВременныхТаблиц is read-write");
         assert_eq!(prop.property_types.len(), 2, "union property_types");
     }
 
     #[test]
-    fn test_type_properties_query_lists_all_members() {
-        let db = TestDatabase::default();
+    fn test_type_properties_lists_all_members() {
         let data = PlatformDataInner::instance();
         if data.all_properties().is_empty() {
             println!("Skipping test: no property data");
             return;
         }
 
-        let props = type_properties_query(&db, TypeNameInput::new(&db, "Запрос".to_string()));
+        let props = data.get_type_properties("Запрос");
         let names: Vec<&str> = props.iter().map(|p| p.name.as_str()).collect();
         assert!(names.contains(&"Текст"));
         assert!(names.contains(&"Параметры"));
@@ -3043,16 +2812,9 @@ mod tests {
     }
 
     #[test]
-    fn test_platform_property_query_unknown_returns_none() {
-        let db = TestDatabase::default();
-        let got = platform_property_query(
-            &db,
-            MethodLookupInput::new(
-                &db,
-                "Запрос".to_string(),
-                "ЗаведомоНесуществующееСвойство".to_string(),
-            ),
-        );
+    fn test_platform_property_unknown_returns_none() {
+        let got =
+            PlatformDataInner::instance().get_property("Запрос", "ЗаведомоНесуществующееСвойство");
         assert!(got.is_none());
     }
 
@@ -3093,32 +2855,6 @@ mod tests {
 
         assert!(data.resolve_global_member("ОбработкаОшибок", "ЗаведомоНеТакогоМетода").is_none());
         assert!(data.resolve_global_member("ЗаведомоНеТакогоГлобала", "X").is_none());
-    }
-
-    #[test]
-    fn test_global_property_query_salsa() {
-        let db = TestDatabase::default();
-        let data = PlatformDataInner::instance();
-        if data.all_global_properties().is_empty() {
-            println!("Skipping test: no global properties available");
-            return;
-        }
-
-        let got =
-            global_property_query(&db, TypeNameInput::new(&db, "ОбработкаОшибок".to_string()))
-                .expect("global must resolve");
-        assert_eq!(got.english_name.as_str(), "ErrorProcessing");
-
-        let got_member = global_member_method_query(
-            &db,
-            MethodLookupInput::new(
-                &db,
-                "ОбработкаОшибок".to_string(),
-                "КраткоеПредставлениеОшибки".to_string(),
-            ),
-        )
-        .expect("member must resolve");
-        assert_eq!(got_member.english_name.as_str(), "BriefErrorDescription");
     }
 
     #[test]
@@ -3211,28 +2947,19 @@ mod tests {
     }
 
     #[test]
-    fn prefixed_method_query_caches_through_salsa() {
-        let db = TestDatabase::default();
+    fn find_prefixed_method_is_consistent_across_calls() {
         let data = PlatformDataInner::instance();
         if data.get_manager_methods("InformationRegisterRecordSet").is_empty() {
             println!("Skipping test: no platform data available");
             return;
         }
 
-        let input1 = PrefixedMethodLookupInput::new(
-            &db,
-            "InformationRegisterRecordSet".to_string(),
-            "Прочитать".to_string(),
-        );
-        let input2 = PrefixedMethodLookupInput::new(
-            &db,
-            "InformationRegisterRecordSet".to_string(),
-            "Прочитать".to_string(),
-        );
-        assert_eq!(input1, input2);
-
-        let m1 = prefixed_method_query(&db, input1).expect("must resolve");
-        let m2 = prefixed_method_query(&db, input2).expect("must resolve");
+        let m1 = data
+            .find_prefixed_method("InformationRegisterRecordSet", "Прочитать")
+            .expect("must resolve");
+        let m2 = data
+            .find_prefixed_method("InformationRegisterRecordSet", "Прочитать")
+            .expect("must resolve");
         assert_eq!(m1.id, m2.id);
     }
 }

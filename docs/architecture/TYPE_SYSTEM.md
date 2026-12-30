@@ -200,7 +200,7 @@ pub trait HirDatabase: DefDatabase {
 
 | Источник | Что даёт | Как подключается |
 |---|---|---|
-| `bsl-platform::manager_methods_query` | Методы менеджеров (`СоздатьДокумент`, `ПустаяСсылка`, …) на все `MdoType` | Salsa-query; `hir::Type::manager()` и `method_lookup` читают результат |
+| `bsl-platform::PlatformDataInner::get_manager_methods` | Методы менеджеров (`СоздатьДокумент`, `ПустаяСсылка`, …) на все `MdoType` | Прямой read-only lookup в `bsl-platform` без Salsa-зависимости |
 | `bsl-platform::PlatformData::get_method` | Методы платформенных объектов (`Запрос`, `ТаблицаЗначений`, …) | `method_lookup::lookup_method` → `bsl-platform` |
 | `bsl-metadata::MdoType::{from_plural, is_plural_form, manager_type_prefix}` | Маппинг `Документы` / `Справочники` / … → `MdoType` (RU/EN, case-insensitive) | Прямой вызов в `infer` |
 | `bsl-metadata::metadata_object::StandardAttributeKind` | Стандартные реквизиты (с учётом Hierarchical / CodeLength / Periodicity) | `field_lookup::lookup_field` при lowering полей `MetadataRef` |
@@ -360,7 +360,7 @@ Feature flag `type_narrowing` в `bsl-analyzer.toml` даёт off-switch
 | 1 | ✅ | `Expr::Path` → `Resolver::resolve_name`; `Expr::New`, `Expr::Call(QualifiedPath)` (2 и 3 сегмента) → `TyLoweringContext` + `Resolver::resolve_qualified_method` / `resolve_three_level_method`. Регрессии: `crates/ide/tests/ide_suite/type_system_invariants.rs::single_resolver_cascade_*`. |
 | 2 | ✅ | `TypeRef` и варианты `Ty` — plain data (`crates/hir-def/src/type_ref.rs`, `crates/hir-def/src/ty.rs`). |
 | 3 | ✅ | Фасад `hir::Type` (`crates/hir/src/type_facade.rs`). `Semantics::type_of_expr(file_id, &SyntaxNode) → Ty` поверх `InferenceResult::expr_types_by_body`. Consumers мигрированы (`platform_completion`, `mdo_completion`). CI-гейт: `scripts/check-invariants.sh`. |
-| 4 | ✅ | `ConfigsDatabase`, bridge `AttributeType → TypeRef`, `hir_ty::method_lookup::lookup_method`, `hir_ty::field_lookup::lookup_field`. `bsl_platform::manager_methods_query` вынесла последний IDE-side `PlatformData::instance()` за Salsa-gate. |
+| 4 | ✅ | `ConfigsDatabase`, bridge `AttributeType → TypeRef`, `hir_ty::method_lookup::lookup_method`, `hir_ty::field_lookup::lookup_field`. `bsl-platform` очищен от `salsa` и обслуживает lookup напрямую по статическим данным. |
 | 5 | ✅ | `db.infer` транзитивно зависит от `db.configurations`; тесты `infer_invalidation::infer_invalidates_when_config_set_changes`, `infer_three_level::three_level_invalidates_on_config_change`. |
 | 6 | ✅ | `InferenceDiagnostic` (`UnresolvedMethodCall`, `MismatchedArgCount`, `TypeMismatch`, `UnresolvedField`, `ReadOnlyPropertyAssignment`, `RedundantAccessToObjectTwoLevel`, `MissedRequiredParameterCommonModule`) форвардятся через `ide-diagnostics/src/hir_inference_dispatch.rs`. `TypeMismatch` эмитится на всех call-path: qualified, 3-level, `Ty::Function`, fluent `Expr::Call { callee: Expr::Field }`. |
 | 7 | ✅ | `ConfigsDatabase::configurations`, visibility-gate в `Resolver`, invalidation-тест. |

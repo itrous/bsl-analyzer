@@ -532,7 +532,6 @@ dependencies = [
  "html-parser",
  "once_cell",
  "rustc-hash 2.1.2",
- "salsa",
  "serde_json",
  "sha2 0.11.0",
  "smol_str",
