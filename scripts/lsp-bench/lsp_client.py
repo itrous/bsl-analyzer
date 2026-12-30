@@ -215,8 +215,12 @@ class LspClient:
     def _handle_notification(self, message: dict) -> None:
         method = message.get("method")
         if method == "$/progress":
-            value = (message.get("params") or {}).get("value") or {}
-            if value.get("kind") == "end":
+            params = message.get("params") or {}
+            token = params.get("token")
+            value = params.get("value") or {}
+            if value.get("kind") == "end" and not (
+                isinstance(token, str) and token.endswith("/Platform help")
+            ):
                 self._ready.set()
         with self._notify_cond:
             self.notifications.append(message)
