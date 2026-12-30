@@ -280,6 +280,8 @@ struct PathWalk {
     reject_shared_vars: bool,
     reject_by_ref_params: bool,
     reject_open_calls: bool,
+    /// Refuse user method/function calls whose sequential return type is not flow-proved.
+    reject_user_calls: bool,
     stmt_reads: Option<Arc<dataflow::reaching_defs::StatementReadIndex>>,
     /// Call bindings by callee expression, also used while proving earlier calls harmless.
     call_bindings: FxHashMap<ExprId, usize>,
@@ -6788,6 +6790,9 @@ impl<'db> InferenceContext<'db> {
         if walk.reject_open_calls && self.is_open_call_expr(expr) {
             return None;
         }
+        if walk.reject_user_calls && self.is_user_call_expr(expr) {
+            return None;
+        }
         // A branch that checked the type fixed it on every path reaching the use inside it.
         if let Some(checked) = self.checked_receivers.get(&expr) {
             return Some(vec![*checked]);
@@ -6941,7 +6946,12 @@ impl<'db> InferenceContext<'db> {
                     return None;
                 }
                 let use_stmt = use_stmt.to_idx();
-                let sources = self.loop_aware_definitions(name.as_str(), use_stmt, reaching)?;
+                let sources = self.loop_aware_definitions(
+                    name.as_str(),
+                    use_stmt,
+                    reaching,
+                    walk.own_defs.is_some(),
+                )?;
                 walk.active.push(expr);
                 let types = self.types_of_definitions(&sources, walk);
                 walk.active.pop();
@@ -7075,6 +7085,7 @@ impl<'db> InferenceContext<'db> {
         var_key: &str,
         use_stmt: StmtIdx,
         reaching: Vec<ReachingDef>,
+        executable: bool,
     ) -> Option<Vec<DefinitionSource>> {
         let innermost = match self.enclosing_loop_rebind(var_key, use_stmt) {
             LoopRebind::NoLoop => {
@@ -7087,13 +7098,24 @@ impl<'db> InferenceContext<'db> {
             crate::narrow::stmt_covers_stmt(&self.body, outer, inner)
         };
 
-        let element = match self.body.stmt_idx(innermost) {
-            Stmt::ForEach { collection, .. } => {
-                DefinitionSource::LoopElement(ExprId::from_idx(*collection))
-            }
-            _ => DefinitionSource::Opaque,
+        let loop_var = match self.body.stmt_idx(innermost) {
+            Stmt::For { var, .. } | Stmt::ForEach { var, .. } => Some(BindingId::from_idx(*var)),
+            _ => None,
         };
-        let mut definitions = vec![element];
+        // Executable reaching definitions already track loop-header bindings and kill them
+        // when the loop variable is unconditionally overwritten before the read.
+        let loop_header_reaches = !executable
+            || loop_var.is_some_and(|var| reaching.iter().any(|def| def.binding == Some(var)));
+        let mut definitions = Vec::new();
+        if loop_header_reaches {
+            let element = match self.body.stmt_idx(innermost) {
+                Stmt::ForEach { collection, .. } => {
+                    DefinitionSource::LoopElement(ExprId::from_idx(*collection))
+                }
+                _ => DefinitionSource::Opaque,
+            };
+            definitions.push(element);
+        }
         definitions.extend(
             reaching
                 .iter()
@@ -7791,7 +7813,12 @@ impl<'db> InferenceContext<'db> {
                                     EnvMemberKind::Property,
                                 );
                             }
-                            if info.is_readonly {
+                            if info.is_readonly
+                                && self.readonly_property_holds_on_reaching_paths(
+                                    ExprId::from_idx(*base),
+                                    field,
+                                )
+                            {
                                 self.push_inference_diagnostic(
                                     InferenceDiagnostic::ReadOnlyPropertyAssignment {
                                         lhs: target_id,
@@ -7843,7 +7870,12 @@ impl<'db> InferenceContext<'db> {
                                 );
                                 self.check_compat_mode_type_member(target_id, base_ty, field);
                             }
-                            if info.is_readonly {
+                            if info.is_readonly
+                                && self.readonly_property_holds_on_reaching_paths(
+                                    ExprId::from_idx(*base),
+                                    field,
+                                )
+                            {
                                 self.push_inference_diagnostic(
                                     InferenceDiagnostic::ReadOnlyPropertyAssignment {
                                         lhs: target_id,

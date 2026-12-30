@@ -225,6 +225,72 @@ impl<'db> InferenceContext<'db> {
         });
         every_path_unprovable && wildcard_reaches
     }
+
+    /// False when `base_id` reads through an assigned local and some reaching path carries a
+    /// value on which `field` is not read-only (e.g. a branch with `Возврат` left a stale type
+    /// in `var_types`).
+    pub(super) fn readonly_property_holds_on_reaching_paths(
+        &mut self,
+        base_id: ExprId,
+        field: &hir_def::Name,
+    ) -> bool {
+        if !self.read_through_assigned_local(base_id) {
+            return true;
+        }
+        let Some(own_defs) = self.executable_reaching_defs() else {
+            return true;
+        };
+        let mut walk =
+            PathWalk { inferred_leaves: true, own_defs: Some(own_defs), ..PathWalk::default() };
+        let Some(reaching) = self.types_on_every_path(base_id, &mut walk) else {
+            return true;
+        };
+        !reaching.is_empty()
+            && reaching.into_iter().all(|ty| self.field_is_readonly_on(base_id, ty, field))
+    }
+
+    fn read_through_assigned_local(&self, mut expr: ExprId) -> bool {
+        loop {
+            match self.body.expr(expr) {
+                Expr::Path(name) => {
+                    return self.assigned_var_names.contains(&NormName::intern(name.as_str()));
+                }
+                Expr::Field { base, .. } | Expr::Index { base, .. } => {
+                    expr = ExprId::from_idx(*base);
+                }
+                Expr::MethodCall { receiver, .. } => expr = ExprId::from_idx(*receiver),
+                Expr::Call { callee, .. } => match self.body.expr_idx(*callee) {
+                    Expr::Field { base, .. } => expr = ExprId::from_idx(*base),
+                    _ => return false,
+                },
+                _ => return false,
+            }
+        }
+    }
+
+    fn field_is_readonly_on(&mut self, base_id: ExprId, ty: TypeId, field: &hir_def::Name) -> bool {
+        match self.db.lookup_type(ty) {
+            TypeKind::Union(arms) => {
+                !arms.is_empty()
+                    && arms.iter().all(|arm| self.field_is_readonly_on(base_id, *arm, field))
+            }
+            _ => {
+                if let Some(info) = self.form_member_field(base_id, ty, field) {
+                    return info.is_readonly;
+                }
+                let obj_resolver =
+                    crate::object_resolver::DbObjectResolver::new(self.db, self.context_file_id);
+                crate::field_lookup::lookup_field(self.db, &obj_resolver, ty, field)
+                    .filter(|info| {
+                        !matches!(
+                            info.origin,
+                            crate::field_enum::FieldOrigin::PlatformProperty { .. }
+                        ) || !self.is_platform_member_removed(ty, field, true)
+                    })
+                    .is_some_and(|info| info.is_readonly)
+            }
+        }
+    }
 }
 
 fn collect_final_writes(entries: &[BranchWriteEntry]) -> Vec<(NormName, BranchFinalWrite)> {

@@ -8,7 +8,7 @@ use crate::register::{
 use super::helpers::{
     child_bool, child_text, child_u32, find_child, find_mdo_element, is_edt_mdclass_root,
     parse_edt_extension_ownership, parse_extension_ownership, parse_uuid, parse_xml,
-    same_ns_child_text,
+    same_ns_find_child,
 };
 use super::standard_attributes::{
     add_accumulation_register_standard_attrs, add_information_register_standard_attrs,
@@ -54,7 +54,7 @@ pub(crate) fn parse_register_xml_with_options(
             edt_child_text(node, tag).is_some_and(|s| s.eq_ignore_ascii_case("true"))
         };
         let edt_optional_bool = |node: roxmltree::Node<'_, '_>, tag: &str| {
-            edt_child_text(node, tag).and_then(parse_strict_bool)
+            edt_find_child(node, tag).and_then(node_strict_bool)
         };
 
         let uuid = parse_uuid(root.attribute("uuid").unwrap_or(""), "register")?;
@@ -384,7 +384,7 @@ pub(crate) fn parse_register_xml_with_options(
         .build();
     if keeps_totals(mdo_type) {
         register.set_enable_totals_splitting(
-            same_ns_child_text(props, "EnableTotalsSplitting").and_then(parse_strict_bool),
+            same_ns_find_child(props, "EnableTotalsSplitting").and_then(node_strict_bool),
         );
     }
     if include_read_properties {
@@ -525,6 +525,23 @@ fn parse_strict_bool(raw: &str) -> Option<bool> {
     } else {
         None
     }
+}
+
+/// Concatenates every text child of `node` (rejecting nested elements) before applying
+/// [`parse_strict_bool`], so XML comments/PIs splitting malformed text cannot hide trailing junk.
+fn node_strict_bool(node: roxmltree::Node<'_, '_>) -> Option<bool> {
+    let mut text = String::new();
+    for child in node.children() {
+        if child.is_element() {
+            return None;
+        }
+        if child.is_text() {
+            if let Some(chunk) = child.text() {
+                text.push_str(chunk);
+            }
+        }
+    }
+    parse_strict_bool(&text)
 }
 
 /// A boolean property that only some register kinds carry: absent stays `None`, so a consumer
@@ -889,6 +906,12 @@ mod tests {
         assert_eq!(accum(""), None);
         assert_eq!(accum("<EnableTotalsSplitting/>"), None);
         assert_eq!(accum("<EnableTotalsSplitting>invalid</EnableTotalsSplitting>"), None);
+        assert_eq!(accum("<EnableTotalsSplitting>false<!--x-->oops</EnableTotalsSplitting>"), None);
+        assert_eq!(
+            accum("<EnableTotalsSplitting>false<!--x--></EnableTotalsSplitting>"),
+            Some(false)
+        );
+        assert_eq!(accum("<EnableTotalsSplitting>false<sub/></EnableTotalsSplitting>"), None);
         assert_eq!(accum("<v:EnableTotalsSplitting>false</v:EnableTotalsSplitting>"), None);
 
         let accounting = r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses">
@@ -956,6 +979,16 @@ mod tests {
             parse_accum("<enableTotalsSplitting>bogus</enableTotalsSplitting>")
                 .enable_totals_splitting(),
             None
+        );
+        assert_eq!(
+            parse_accum("<enableTotalsSplitting>false<!--x-->oops</enableTotalsSplitting>")
+                .enable_totals_splitting(),
+            None
+        );
+        assert_eq!(
+            parse_accum("<enableTotalsSplitting>false<!--x--></enableTotalsSplitting>")
+                .enable_totals_splitting(),
+            Some(false)
         );
         assert_eq!(
             parse_accum("<objectBelonging>Adopted</objectBelonging>").enable_totals_splitting(),

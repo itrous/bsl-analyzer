@@ -284,6 +284,76 @@ mod tests {
             check(COMMON_MODULE, possible_rebind, OFF).is_empty(),
             "by-ref call may rebind the local before the lock"
         );
+
+        let aliased_by_ref_params = "\
+Процедура Подготовить(Первый, Второй)
+    Первый = Движения.Партии;
+    Второй = Новый Структура(\"БлокироватьДляИзменения\");
+    Первый.БлокироватьДляИзменения = Истина;
+КонецПроцедуры
+Процедура П() Экспорт
+    Х = Неопределено;
+    Подготовить(Х, Х);
+КонецПроцедуры
+";
+        assert!(
+            check(DOCUMENT_MODULE, aliased_by_ref_params, OFF).is_empty(),
+            "aliased by-ref parameters may overwrite the receiver through the other parameter"
+        );
+
+        let user_fn_dead_branch_return = "\
+Функция ПолучитьЦель(Знач Флаг)
+    Рез = Новый Структура(\"БлокироватьДляИзменения\");
+    Если Флаг Тогда
+        Рез = Движения.Партии;
+        ВызватьИсключение \"Отказ\";
+    КонецЕсли;
+    Возврат Рез;
+КонецФункции
+Процедура П() Экспорт
+    Цель = ПолучитьЦель(Ложь);
+    Цель.БлокироватьДляИзменения = Истина;
+КонецПроцедуры
+";
+        assert!(
+            check(DOCUMENT_MODULE, user_fn_dead_branch_return, OFF).is_empty(),
+            "user function return type is not flow-proved across throwing branches"
+        );
+    }
+
+    #[test]
+    fn unreachable_register_records_member_does_not_trigger_readonly_assignment() {
+        let header = "<MetaDataObject><Configuration><Properties><Name>Тест</Name></Properties>\
+             <ChildObjects><Document>Поступление</Document>\
+             <AccumulationRegister>Партии</AccumulationRegister></ChildObjects></Configuration></MetaDataObject>";
+        let document = r#"<MetaDataObject xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><Document uuid="10000000-0000-0000-0000-000000000001"><Properties><Name>Поступление</Name><RegisterRecords><xr:Item xsi:type="xr:MDObjectRef">AccumulationRegister.Партии</xr:Item></RegisterRecords></Properties><ChildObjects/></Document></MetaDataObject>"#;
+        let register = r#"<MetaDataObject><AccumulationRegister uuid="10000000-0000-0000-0000-000000000002"><Properties><Name>Партии</Name><RegisterType>Balance</RegisterType><EnableTotalsSplitting>false</EnableTotalsSplitting></Properties><ChildObjects/></AccumulationRegister></MetaDataObject>"#;
+        let code = "\
+Процедура П(Флаг) Экспорт
+    Цель = Новый Структура(\"Отбор\");
+    Если Флаг Тогда
+        Цель = Движения.Партии;
+        Возврат;
+    КонецЕсли;
+    Цель.Отбор = Истина;
+КонецПроцедуры
+";
+        let readonly_diags: Vec<_> = check_config_files(
+            &[
+                ("Configuration.xml", header),
+                ("Documents/Поступление.xml", document),
+                ("AccumulationRegisters/Партии.xml", register),
+                (DOCUMENT_MODULE, code),
+            ],
+            DOCUMENT_MODULE,
+        )
+        .into_iter()
+        .filter(|d| d.code == DiagnosticCode::ReadOnlyPropertyAssignment)
+        .collect();
+        assert!(
+            readonly_diags.is_empty(),
+            "dead branch assigning Движения.Партии must not cause ReadOnlyPropertyAssignment:\n{readonly_diags:#?}"
+        );
     }
 
     #[test]
@@ -329,10 +399,58 @@ mod tests {
             check_two(ON).is_empty(),
             "when one register splits totals, a loop over all record sets must stay silent"
         );
+
+        let check_overwritten = |second_splitting: &str| {
+            let header = "<MetaDataObject><Configuration><Properties><Name>Тест</Name></Properties>\
+                 <ChildObjects><Document>Поступление</Document>\
+                 <AccumulationRegister>Партии</AccumulationRegister>\
+                 <AccumulationRegister>Резервы</AccumulationRegister></ChildObjects></Configuration></MetaDataObject>";
+            let document = r#"<MetaDataObject xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><Document uuid="10000000-0000-0000-0000-000000000021"><Properties><Name>Поступление</Name><RegisterRecords><xr:Item xsi:type="xr:MDObjectRef">AccumulationRegister.Партии</xr:Item><xr:Item xsi:type="xr:MDObjectRef">AccumulationRegister.Резервы</xr:Item></RegisterRecords></Properties><ChildObjects/></Document></MetaDataObject>"#;
+            let reg1 = r#"<MetaDataObject><AccumulationRegister uuid="10000000-0000-0000-0000-000000000022"><Properties><Name>Партии</Name><RegisterType>Balance</RegisterType><EnableTotalsSplitting>false</EnableTotalsSplitting></Properties><ChildObjects/></AccumulationRegister></MetaDataObject>"#;
+            let reg2 = format!(
+                r#"<MetaDataObject><AccumulationRegister uuid="10000000-0000-0000-0000-000000000023"><Properties><Name>Резервы</Name><RegisterType>Balance</RegisterType>{second_splitting}</Properties><ChildObjects/></AccumulationRegister></MetaDataObject>"#
+            );
+            let code = "\
+Процедура Провести() Экспорт
+    Для Каждого Набор Из Движения Цикл
+        Набор = Движения.Партии;
+        Набор.БлокироватьДляИзменения = Истина;
+    КонецЦикла;
+КонецПроцедуры
+";
+            check_config_files(
+                &[
+                    ("Configuration.xml", header),
+                    ("Documents/Поступление.xml", document),
+                    ("AccumulationRegisters/Партии.xml", reg1),
+                    ("AccumulationRegisters/Резервы.xml", &reg2),
+                    (DOCUMENT_MODULE, code),
+                ],
+                DOCUMENT_MODULE,
+            )
+            .into_iter()
+            .filter(|d| d.code == DiagnosticCode::LockForUpdateWithoutTotalsSplitting)
+            .collect::<Vec<_>>()
+        };
+
+        let overwritten_off = check_overwritten(OFF);
+        assert_eq!(overwritten_off.len(), 1, "{overwritten_off:#?}");
+        assert!(overwritten_off[0].message.contains("«Партии»"), "{}", overwritten_off[0].message);
+        assert!(
+            !overwritten_off[0].message.contains("Резервы"),
+            "overwritten loop variable must not include killed loop element: {}",
+            overwritten_off[0].message
+        );
+        let overwritten_on = check_overwritten(ON);
+        assert_eq!(
+            overwritten_on.len(),
+            1,
+            "unconditional overwrite to Партии must still report when Резервы splits totals:\n{overwritten_on:#?}"
+        );
     }
 
     #[test]
-    fn extension_change_and_validate_sees_base_and_inserted_assignments() {
+    fn extension_merge_uses_base_module_declarations_unreachable_standalone() {
         use ide_db::base_db::{SourceDatabase, SourceRoot, SourceRootId};
         use ide_db::RootDatabaseImpl;
         use vfs::{FileId, FileSet, VfsPath};
@@ -341,15 +459,13 @@ mod tests {
             let temp = stdx::test_temp::tempdir().unwrap();
             let main_root = temp.path().join("src/cf");
             let ext_root = temp.path().join("src/cfe/Расш");
-            std::fs::create_dir_all(main_root.join("CommonModules/Учет/Ext")).unwrap();
-            std::fs::create_dir_all(main_root.join("AccumulationRegisters")).unwrap();
-            std::fs::create_dir_all(ext_root.join("CommonModules/Учет/Ext")).unwrap();
+            std::fs::create_dir_all(main_root.join("AccumulationRegisters/Партии/Ext")).unwrap();
+            std::fs::create_dir_all(ext_root.join("AccumulationRegisters/Партии/Ext")).unwrap();
 
             std::fs::write(
                 main_root.join("Configuration.xml"),
                 "<MetaDataObject><Configuration><Properties><Name>База</Name></Properties>\
-                 <ChildObjects><AccumulationRegister>Партии</AccumulationRegister>\
-                 <CommonModule>Учет</CommonModule></ChildObjects></Configuration></MetaDataObject>",
+                 <ChildObjects><AccumulationRegister>Партии</AccumulationRegister></ChildObjects></Configuration></MetaDataObject>",
             )
             .unwrap();
             std::fs::write(
@@ -358,19 +474,14 @@ mod tests {
             )
             .unwrap();
             std::fs::write(
-                main_root.join("CommonModules/Учет.xml"),
-                "<MetaDataObject><CommonModule><Properties><Name>Учет</Name><Server>true</Server></Properties></CommonModule></MetaDataObject>",
-            )
-            .unwrap();
-            std::fs::write(
                 ext_root.join("Configuration.xml"),
                 "<MetaDataObject><Configuration><Properties><Name>Расш</Name></Properties>\
-                 <ChildObjects><CommonModule>Учет</CommonModule></ChildObjects></Configuration></MetaDataObject>",
+                 <ChildObjects><AccumulationRegister>Партии</AccumulationRegister></ChildObjects></Configuration></MetaDataObject>",
             )
             .unwrap();
             std::fs::write(
-                ext_root.join("CommonModules/Учет.xml"),
-                "<MetaDataObject><CommonModule><Properties><Name>Учет</Name><ObjectBelonging>Adopted</ObjectBelonging><Server>true</Server></Properties></CommonModule></MetaDataObject>",
+                ext_root.join("AccumulationRegisters/Партии.xml"),
+                r#"<MetaDataObject><AccumulationRegister uuid="10000000-0000-0000-0000-000000000052"><Properties><Name>Партии</Name><ObjectBelonging>Adopted</ObjectBelonging><ExtendedConfigurationObject>10000000-0000-0000-0000-000000000051</ExtendedConfigurationObject></Properties><ChildObjects/></AccumulationRegister></MetaDataObject>"#,
             )
             .unwrap();
 
@@ -386,13 +497,19 @@ mod tests {
             file_set.insert(
                 main_file,
                 VfsPath::new(
-                    main_root.join("CommonModules/Учет/Ext/Module.bsl").to_string_lossy().as_ref(),
+                    main_root
+                        .join("AccumulationRegisters/Партии/Ext/RecordSetModule.bsl")
+                        .to_string_lossy()
+                        .as_ref(),
                 ),
             );
             file_set.insert(
                 ext_file,
                 VfsPath::new(
-                    ext_root.join("CommonModules/Учет/Ext/Module.bsl").to_string_lossy().as_ref(),
+                    ext_root
+                        .join("AccumulationRegisters/Партии/Ext/RecordSetModule.bsl")
+                        .to_string_lossy()
+                        .as_ref(),
                 ),
             );
             db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
@@ -405,42 +522,85 @@ mod tests {
                 "fixture must pair extension module to base module"
             );
 
-            crate::file_diagnostics(&db, ext_file, &DiagnosticsConfig::all_enabled())
+            let cfg = DiagnosticsConfig::all_enabled();
+            let config_path_input = ide_db::configuration_path_for_file(&db, ext_file);
+            let provider = ide_db::SalsaProvider::new(&db, config_path_input);
+            let standalone_ctx = crate::DiagnosticsContext::new(&cfg, ext_file, &provider);
+            let standalone: Vec<_> = crate::diagnostics(&standalone_ctx)
                 .into_iter()
                 .filter(|d| d.code == DiagnosticCode::LockForUpdateWithoutTotalsSplitting)
-                .collect::<Vec<_>>()
+                .collect();
+            let merged: Vec<_> = crate::file_diagnostics(&db, ext_file, &cfg)
+                .into_iter()
+                .filter(|d| d.code == DiagnosticCode::LockForUpdateWithoutTotalsSplitting)
+                .collect();
+            (standalone, merged)
         };
 
-        // Extension replaces the local with a structure before the lock -> must not report.
-        let overwritten = run_pair(
+        // Effective pass (`&ИзменениеИКонтроль` + `#Вставка`): standalone keeps `#Вставка` raw
+        // (0 findings), while the merged effective pass splices it and reports the lock (1).
+        let (standalone_insert, merged_insert) = run_pair(
             "Процедура Провести() Экспорт\n\
-                 Набор = РегистрыНакопления.Партии.СоздатьНаборЗаписей();\n\
-                 Набор.БлокироватьДляИзменения = Истина;\n\
+                 Сообщить(1);\n\
              КонецПроцедуры\n",
             "&ИзменениеИКонтроль(\"Провести\")\n\
              Процедура Расш_Провести()\n\
-                 Набор = РегистрыНакопления.Партии.СоздатьНаборЗаписей();\n\
                  #Вставка\n\
-                 Набор = Новый Структура(\"БлокироватьДляИзменения\");\n\
+                 БлокироватьДляИзменения = Истина;\n\
                  #КонецВставки\n\
-                 Набор.БлокироватьДляИзменения = Истина;\n\
+                 Сообщить(1);\n\
              КонецПроцедуры\n",
         );
-        assert!(overwritten.is_empty(), "extension #Вставка replaced receiver:\n{overwritten:#?}");
+        assert!(
+            standalone_insert.is_empty(),
+            "standalone does not lower #Вставка:\n{standalone_insert:#?}"
+        );
+        assert_eq!(
+            merged_insert.len(),
+            1,
+            "effective pass must report inserted lock:\n{merged_insert:#?}"
+        );
 
-        // Extension inserts the lock on the base's record set -> must report.
-        let inserted = run_pair(
-            "Процедура Провести() Экспорт\n\
-                 Набор = РегистрыНакопления.Партии.СоздатьНаборЗаписей();\n\
+        // Effective pass with base `Перем БлокироватьДляИзменения;`: base variable shadows the
+        // record-set property inside `#Вставка`, suppressing the finding that fired above.
+        let (_, merged_insert_shadowed) = run_pair(
+            "Перем БлокироватьДляИзменения;\n\
+             Процедура Провести() Экспорт\n\
+                 Сообщить(1);\n\
              КонецПроцедуры\n",
             "&ИзменениеИКонтроль(\"Провести\")\n\
              Процедура Расш_Провести()\n\
-                 Набор = РегистрыНакопления.Партии.СоздатьНаборЗаписей();\n\
                  #Вставка\n\
-                 Набор.БлокироватьДляИзменения = Истина;\n\
+                 БлокироватьДляИзменения = Истина;\n\
                  #КонецВставки\n\
+                 Сообщить(1);\n\
              КонецПроцедуры\n",
         );
-        assert_eq!(inserted.len(), 1, "inserted lock on non-splitting register:\n{inserted:#?}");
+        assert!(
+            merged_insert_shadowed.is_empty(),
+            "effective pass must see base module variable:\n{merged_insert_shadowed:#?}"
+        );
+
+        // Weaving pass (`&Вместо`): standalone does not see base `Перем БлокироватьДляИзменения;`
+        // (reports 1), while extension weaving suppresses it using the base declaration (0).
+        let (standalone_instead, merged_instead) = run_pair(
+            "Перем БлокироватьДляИзменения;\n\
+             Процедура Провести() Экспорт\n\
+                 Сообщить(1);\n\
+             КонецПроцедуры\n",
+            "&Вместо(\"Провести\")\n\
+             Процедура Расш_Провести()\n\
+                 БлокироватьДляИзменения = Истина;\n\
+             КонецПроцедуры\n",
+        );
+        assert_eq!(
+            standalone_instead.len(),
+            1,
+            "standalone &Вместо must report without base var:\n{standalone_instead:#?}"
+        );
+        assert!(
+            merged_instead.is_empty(),
+            "weaving pass must suppress using base module variable:\n{merged_instead:#?}"
+        );
     }
 }

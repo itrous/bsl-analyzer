@@ -12,6 +12,19 @@ fn is_lock_for_update_name(name: &str) -> bool {
 }
 
 impl<'db> InferenceContext<'db> {
+    /// Whether `expr` calls a user method/function whose sequential return type is not
+    /// path-proved (e.g. a branch with `ВызватьИсключение`/`Возврат` can taint `var_types`).
+    pub(super) fn is_user_call_expr(&self, expr: ExprId) -> bool {
+        match self.body.expr(expr) {
+            Expr::Call { callee, .. } => {
+                self.user_call_targets.contains_key(&ExprId::from_idx(*callee))
+                    || self.user_call_targets.contains_key(&expr)
+            }
+            Expr::MethodCall { .. } => self.user_call_targets.contains_key(&expr),
+            _ => false,
+        }
+    }
+
     /// The document whose `RegisterRecords` collection `collection` evaluates to, together with
     /// the configuration that owns the document receiver.
     ///
@@ -187,7 +200,9 @@ impl<'db> InferenceContext<'db> {
                             weigh_possible_writes: true,
                             require_known_on_every_path: true,
                             reject_shared_vars: true,
+                            reject_by_ref_params: true,
                             reject_open_calls: true,
+                            reject_user_calls: true,
                             stmt_reads: Some(read_index),
                             ..PathWalk::default()
                         })
