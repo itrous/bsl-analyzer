@@ -227,6 +227,27 @@ mod tests {
             2
         );
 
+        let torn_client_prefix_and_shared_tail = r#"
+#Если Клиент Тогда
+&НаКлиенте
+Процедура П(Текст)
+	Выполнить(Текст);
+#Иначе
+&НаСервере
+Процедура П(Текст)
+#КонецЕсли
+	А = Вычислить(Текст);
+КонецПроцедуры
+"#;
+        assert_eq!(
+            crate::test_utils::check_diagnostics_for(
+                torn_client_prefix_and_shared_tail,
+                DiagnosticCode::ExecuteExternalCode
+            )
+            .len(),
+            1
+        );
+
         let torn_in_body = r#"
 &НаКлиенте
 &После("Открыть")

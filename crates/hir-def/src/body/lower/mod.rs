@@ -25,7 +25,7 @@ use std::sync::Arc;
 use stdx::case::CaseExt;
 use syntax::ast::{self, AstNode};
 use syntax::{SyntaxKind, SyntaxNode};
-use text_size::TextRange;
+use text_size::{TextRange, TextSize};
 
 use crate::body::{Body, BodyDiagnostic, BodySourceMap, LowerResult};
 use crate::hir::{Binding, BindingIdx, Expr, ExprIdx, Stmt, StmtIdx};
@@ -55,7 +55,7 @@ pub(crate) struct LoweringCtx {
 
     pub(crate) foreach_collections: Vec<(ExprIdx, String)>,
 
-    pub(crate) is_client_only: bool,
+    pub(crate) client_only_until: Option<TextSize>,
 
     pub(crate) has_no_context_annotation: bool,
 
@@ -102,7 +102,7 @@ impl LoweringCtx {
             pending_sdbl: Vec::new(),
             loop_depth: 0,
             foreach_collections: Vec::new(),
-            is_client_only: false,
+            client_only_until: None,
             has_no_context_annotation: false,
             external_refs: Vec::new(),
             line_index: None,
@@ -251,6 +251,10 @@ impl LoweringCtx {
         None
     }
 
+    pub(crate) fn is_client_only_at(&self, range: TextRange) -> bool {
+        self.client_only_until.is_some_and(|end| range.end() <= end)
+    }
+
     pub(crate) fn emit(&mut self, diagnostic: BodyDiagnostic) {
         self.diagnostics.push(diagnostic.map_range(LocalRange::of_detached_node));
     }
@@ -291,52 +295,36 @@ fn collect_child_exprs(expr: &Expr) -> Vec<ExprIdx> {
 }
 
 /// Аннотация расширения (`&После("…")`, `&Вместо("…")`) место выполнения не
-/// меняет: его задаёт директива, поэтому считается только она. Разорванный
-/// `#Если` в заголовке может подставить в другой ветке сборки иную директиву,
-/// поэтому такое общее тело не считается строго клиентским.
-fn is_client_only_method(method_node: &SyntaxNode) -> bool {
-    if has_torn_header_directive(method_node) {
-        return false;
-    }
-
+/// меняет: его задаёт директива, поэтому считается только она. Если заголовок
+/// разорван `#Если`, строго клиентской остаётся лишь выбранная ветка до конца
+/// разорванной группы, а общее тело после неё проверяется как серверное.
+fn client_only_until(method_node: &SyntaxNode, has_torn_conditionals: bool) -> Option<TextSize> {
     let mut directives = method_node
         .children()
         .filter_map(ast::Annotation::cast)
         .filter_map(|ann| ann.kind_token())
-        .map(|token| token.kind())
-        .filter(|kind| kind.is_compilation_directive());
+        .filter(|token| token.kind().is_compilation_directive());
 
-    directives.next() == Some(SyntaxKind::ANN_AT_CLIENT) && directives.next().is_none()
-}
-
-fn has_torn_header_directive(method_node: &SyntaxNode) -> bool {
-    if method_node.children().any(|child| child.kind() == SyntaxKind::PRE_TORN_IF_PART) {
-        return true;
+    let directive = directives.next()?;
+    if directive.kind() != SyntaxKind::ANN_AT_CLIENT || directives.next().is_some() {
+        return None;
     }
 
-    let mut open_depth = 0usize;
-    for part in method_node.descendants().filter(|node| node.kind() == SyntaxKind::PRE_TORN_IF_PART)
-    {
-        let mut tokens = part
-            .descendants_with_tokens()
+    if has_torn_conditionals {
+        let header_end = method_node
+            .children_with_tokens()
             .filter_map(|el| el.into_token())
-            .filter(|tok| !tok.kind().is_trivia());
-        let Some(first) = tokens.next() else {
-            continue;
-        };
-        if first.kind() == SyntaxKind::PRE_IF {
-            let last = tokens.last().unwrap_or(first);
-            if last.kind() != SyntaxKind::PRE_END_IF {
-                open_depth += 1;
-            }
-        } else if open_depth == 0 {
-            return true;
-        } else {
-            open_depth -= 1;
+            .find(|tok| matches!(tok.kind(), SyntaxKind::KW_PROCEDURE | SyntaxKind::KW_FUNCTION))
+            .map_or_else(|| method_node.text_range().end(), |tok| tok.text_range().end());
+        let header_range = TextRange::new(method_node.text_range().start(), header_end);
+        if let Some(torn_end) =
+            crate::conditional_tree::TornGroups::new(method_node).overlap_end(header_range)
+        {
+            return Some(torn_end);
         }
     }
 
-    false
+    Some(method_node.text_range().end())
 }
 
 fn is_global_context_collision_8312(name: &str) -> bool {
@@ -483,7 +471,7 @@ pub fn lower_method_with_externals(
 
     record_omissions(&mut ctx, method_node);
 
-    ctx.is_client_only = is_client_only_method(method_node);
+    ctx.client_only_until = client_only_until(method_node, ctx.has_torn_conditionals);
     ctx.has_no_context_annotation = has_no_context_annotation_method(method_node);
     ctx.is_instead_method = is_around_annotation_method(method_node);
 
