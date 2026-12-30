@@ -358,24 +358,17 @@ pub(super) fn lower_stmt_list_with_unreachable(
 
 /// `НачатьТранзакцию()` that closes a branch of `Если` hands control straight to the
 /// statement after `КонецЕсли`: in `Если СвояТранзакция Тогда НачатьТранзакцию(); КонецЕсли;
-/// Попытка` nothing runs between the begin and its `Попытка`. A nested `Если` whose
-/// `КонецЕсли` also closes the enclosing branch is followed outward.
+/// Попытка` nothing runs between the begin and its `Попытка`. The same holds for a branch of
+/// `#Если`. A nested `Если` whose `КонецЕсли` also closes the enclosing branch is followed
+/// outward.
 fn branch_end_is_followed_by_try(stmt_list: &SyntaxNode) -> bool {
     let mut list = stmt_list.clone();
     loop {
-        let Some(parent) = list.parent() else {
+        let Some(branching) = branching_of(&list) else {
             return false;
         };
-        let if_stmt = match parent.kind() {
-            SyntaxKind::IF_STMT => parent,
-            SyntaxKind::ELSIF_CLAUSE | SyntaxKind::ELSE_CLAUSE => match parent.parent() {
-                Some(grand) if grand.kind() == SyntaxKind::IF_STMT => grand,
-                _ => return false,
-            },
-            _ => return false,
-        };
 
-        let mut next = if_stmt.next_sibling();
+        let mut next = branching.next_sibling();
         while let Some(node) = &next {
             if is_statement_node(node) || node.kind() == SyntaxKind::PRE_IF_DIR {
                 break;
@@ -388,11 +381,33 @@ fn branch_end_is_followed_by_try(stmt_list: &SyntaxNode) -> bool {
                     || (node.kind() == SyntaxKind::PRE_IF_DIR
                         && pre_if_all_branches_open_with_try(&node));
             }
-            None => match if_stmt.parent() {
-                Some(outer) if outer.kind() == SyntaxKind::STMT_LIST => list = outer,
-                _ => return false,
+            None => match branching.parent() {
+                Some(outer) => list = outer,
+                None => return false,
             },
         }
+    }
+}
+
+/// The `Если` or `#Если` whose branch holds the statements of `list`. The branches of `#Если`
+/// have no `STMT_LIST`: the first one is the directive node itself, the others its clauses.
+fn branching_of(list: &SyntaxNode) -> Option<SyntaxNode> {
+    match list.kind() {
+        SyntaxKind::PRE_IF_DIR => Some(list.clone()),
+        SyntaxKind::PRE_ELSIF_CLAUSE | SyntaxKind::PRE_ELSE_CLAUSE => {
+            list.parent().filter(|parent| parent.kind() == SyntaxKind::PRE_IF_DIR)
+        }
+        SyntaxKind::STMT_LIST => {
+            let parent = list.parent()?;
+            match parent.kind() {
+                SyntaxKind::IF_STMT => Some(parent),
+                SyntaxKind::ELSIF_CLAUSE | SyntaxKind::ELSE_CLAUSE => {
+                    parent.parent().filter(|grand| grand.kind() == SyntaxKind::IF_STMT)
+                }
+                _ => None,
+            }
+        }
+        _ => None,
     }
 }
 
