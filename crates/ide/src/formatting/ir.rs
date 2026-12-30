@@ -176,12 +176,19 @@ fn apply_policy_preserve_all(
 pub fn apply_policy(ir: &Ir, cfg: &FormattingConfig, _initial_indent: u32) -> Vec<GapDecision> {
     let mut decisions = Vec::with_capacity(ir.gaps.len());
     let mut prev_was_unary = false;
+    let mut prev_sig: Option<SyntaxKind> = None;
+    let mut prev_prev_sig: Option<SyntaxKind> = None;
 
     for i in 0..ir.gaps.len() {
         let prev_kind = if i == 0 { None } else { Some(ir.atoms[i - 1].kind) };
         let next_kind = if i == ir.atoms.len() { None } else { Some(ir.atoms[i].kind) };
         let next_is_unary = i < ir.atoms.len()
-            && super::whitespace::is_unary_sign(ir.atoms[i].kind, ir.atom_nodes[i].kind());
+            && super::whitespace::is_unary_sign(
+                ir.atoms[i].kind,
+                ir.atom_nodes[i].kind(),
+                prev_sig,
+                prev_prev_sig,
+            );
         let gap_text = ir.gaps[i].text.as_str();
 
         let decision = if gap_text.contains('\n') {
@@ -191,6 +198,12 @@ pub fn apply_policy(ir: &Ir, cfg: &FormattingConfig, _initial_indent: u32) -> Ve
         };
         decisions.push(decision);
         prev_was_unary = next_is_unary;
+        if let Some(kind) = next_kind {
+            if !matches!(kind, SyntaxKind::COMMENT | SyntaxKind::BOM) {
+                prev_prev_sig = prev_sig;
+                prev_sig = Some(kind);
+            }
+        }
     }
     decisions
 }
@@ -247,8 +260,8 @@ fn decide_inline_gap(
     cfg: &FormattingConfig,
 ) -> GapDecision {
     use super::whitespace::{
-        forbids_space_after, forbids_space_before, forbids_space_before_paren, needs_space_after,
-        needs_space_before,
+        forbids_space_after, forbids_space_before, forbids_space_before_paren,
+        is_configurable_space_after, needs_space_after, needs_space_before,
     };
 
     let (Some(prev), Some(next)) = (prev, next) else {
@@ -284,7 +297,19 @@ fn decide_inline_gap(
         return GapDecision::None;
     }
 
-    if (!next_is_unary && needs_space_before(next, cfg)) || needs_space_after(prev, cfg) {
+    if next_is_unary {
+        return if needs_space_after(prev, cfg) {
+            GapDecision::OneSpace
+        } else if is_configurable_space_after(prev) {
+            GapDecision::None
+        } else if prev.is_keyword() || prev == SyntaxKind::SEMICOLON {
+            GapDecision::OneSpace
+        } else {
+            GapDecision::Preserve
+        };
+    }
+
+    if needs_space_before(next, cfg) || needs_space_after(prev, cfg) {
         return GapDecision::OneSpace;
     }
 
@@ -788,6 +813,23 @@ mod tests {
         assert_eq!(format_via_policy("А = Х.И - 1;"), "А = Х.И - 1;");
         let with_comment = "А = Б % - // знак\n2;";
         assert_eq!(format_via_policy(with_comment), with_comment);
+
+        let with_insert =
+            "Функция Ф()\n\t#Вставка\n\tА = -1;\n\tТекст = Префикс +\n\t#КонецВставки\n\tЧасти[0] + Суффикс;\nКонецФункции";
+        assert_eq!(format_via_policy(with_insert), with_insert);
+
+        assert_eq!(format_via_policy("Ждать-А;"), "Ждать -А;");
+        assert_eq!(format_via_policy("Ждать  -А;"), "Ждать -А;");
+        assert_eq!(format_via_policy("А = 1;-Б;"), "А = 1; -Б;");
+        assert_eq!(format_via_policy("ВызватьИсключение-1;"), "ВызватьИсключение -1;");
+
+        let ir = build("Ф(1, -2);");
+        let cfg = FormattingConfig { space_after_comma: false, ..Default::default() };
+        assert_eq!(render(&ir, &apply_policy(&ir, &cfg, 0), &cfg), "Ф(1,-2);");
+
+        let ir = build("А = -1;");
+        let cfg = FormattingConfig { space_around_assignment: false, ..Default::default() };
+        assert_eq!(render(&ir, &apply_policy(&ir, &cfg, 0), &cfg), "А =-1;");
     }
 
     #[test]
