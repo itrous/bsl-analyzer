@@ -2709,40 +2709,7 @@ pub fn owner_possible_env_modes(
     hir_def::execution_env::EnvFlags,
     hir_def::execution_env::EnvFlags,
 ) {
-    use hir_def::execution_env::{initial_server_mode_envs, EnvFlags};
-
-    let possible = owner_possible_env(db, file_id, owner);
-    let base = possible.unwrap_or(EnvFlags::ALL);
-    let (mut st, mut sf) = initial_server_mode_envs(base);
-    if let DefWithBodyId::Method(local_id) = owner {
-        let method = hir_def::MethodId { module: hir_def::ModuleId { file_id }, local_id };
-        if let Some(decl) = db.interface_method(method) {
-            st = st & decl.preproc_server_true;
-            sf = sf & decl.preproc_server_false;
-        }
-    }
-    (possible, st, sf)
-}
-
-/// Possible execution environments of `owner` in `file_id`, or `None` when the module's
-/// environment is unknown (such as a standalone file without configuration metadata).
-pub(crate) fn owner_possible_env(
-    db: &dyn HirDatabase,
-    file_id: FileId,
-    owner: DefWithBodyId,
-) -> Option<hir_def::execution_env::EnvFlags> {
-    let opts = db.env_options_for_file(file_id);
-    match owner {
-        DefWithBodyId::Method(local_id) => crate::method_environment::possible_method_env(
-            db,
-            hir_def::MethodId { module: hir_def::ModuleId { file_id }, local_id },
-            &opts,
-        ),
-        DefWithBodyId::ModuleCode => {
-            let metadata = db.module_metadata(hir_def::ModuleId { file_id });
-            crate::method_environment::possible_declaration_env(db, file_id, &metadata, None, &opts)
-        }
-    }
+    InferenceContext::owner_possible_env_modes_for(db, file_id, None, owner)
 }
 
 /// Canonical folded (`NormName::as_str`) names of module-level `Перем` declarations and
@@ -2950,6 +2917,7 @@ fn routed_inference_context<'db>(
         InferenceContext::new_impl(
             db,
             file_id,
+            None,
             owner,
             InferenceContext::own_flow(owner, &body),
             false,
@@ -3032,7 +3000,7 @@ impl<'db> InferenceContext<'db> {
         owner: DefWithBodyId,
         body: &Arc<Body>,
     ) -> Self {
-        Self::new_impl(db, file_id, owner, Self::own_flow(owner, body), true)
+        Self::new_impl(db, file_id, None, owner, Self::own_flow(owner, body), true)
     }
 
     fn own_flow(owner: DefWithBodyId, body: &Arc<Body>) -> BodyFlow {
@@ -3042,6 +3010,7 @@ impl<'db> InferenceContext<'db> {
     fn new_impl(
         db: &'db dyn HirDatabase,
         file_id: FileId,
+        local_symbols: Option<Arc<ModuleInterface>>,
         owner: DefWithBodyId,
         flow: BodyFlow,
         with_body_env: bool,
@@ -3065,7 +3034,7 @@ impl<'db> InferenceContext<'db> {
             );
             (None, st, sf)
         } else {
-            owner_possible_env_modes(db, file_id, owner)
+            Self::owner_possible_env_modes_for(db, file_id, local_symbols.as_deref(), owner)
         };
         let body_env = if !with_body_env {
             hir_def::execution_env::EnvFlags::EMPTY
@@ -3151,7 +3120,7 @@ impl<'db> InferenceContext<'db> {
         Self {
             db,
             context_file_id: file_id,
-            local_symbols: None,
+            local_symbols,
             effective_extension: None,
             local_effective_returns: None,
             weaving_base: None,
@@ -3248,7 +3217,14 @@ impl<'db> InferenceContext<'db> {
     ) -> Self {
         let mid = method.method_id(db);
         let flow = BodyFlow::for_method(db, method, body);
-        Self::new_impl(db, mid.module.file_id, DefWithBodyId::Method(mid.local_id), flow, true)
+        Self::new_impl(
+            db,
+            mid.module.file_id,
+            None,
+            DefWithBodyId::Method(mid.local_id),
+            flow,
+            true,
+        )
     }
 
     /// Inference over the module-level code of `file_id`; when `body` is its
@@ -3259,7 +3235,7 @@ impl<'db> InferenceContext<'db> {
         body: &Arc<Body>,
     ) -> Self {
         let flow = BodyFlow::for_module_code(db, file_id, body);
-        Self::new_impl(db, file_id, DefWithBodyId::ModuleCode, flow, true)
+        Self::new_impl(db, file_id, None, DefWithBodyId::ModuleCode, flow, true)
     }
 
     /// Inference over an effective `&ИзменениеИКонтроль` module: local bodies/symbols come
@@ -3279,9 +3255,15 @@ impl<'db> InferenceContext<'db> {
         // computed against the base file's item tree may belong to a woven
         // method rather than the one being inferred — disable availability
         // checks rather than misattribute them.
-        let mut ctx = Self::new_impl(db, base_file_id, owner, Self::own_flow(owner, body), false);
-        ctx.context_file_id = ext_file_id.unwrap_or(base_file_id);
-        ctx.local_symbols = Some(local_symbols);
+        let context_file_id = ext_file_id.unwrap_or(base_file_id);
+        let mut ctx = Self::new_impl(
+            db,
+            context_file_id,
+            Some(local_symbols),
+            owner,
+            Self::own_flow(owner, body),
+            false,
+        );
         ctx.effective_extension = ext_file_id.map(hir_def::ModuleId::new);
         ctx
     }
@@ -3302,8 +3284,14 @@ impl<'db> InferenceContext<'db> {
         // inherit their effective environment from the intercepted base method; non-interceptor
         // procedures in an adopted common module keep the module's own flags and `#Если` regions.
         let with_body_env = Self::weaving_keeps_body_env(db, ext_file_id, owner);
-        let mut ctx =
-            Self::new_impl(db, ext_file_id, owner, Self::own_flow(owner, body), with_body_env);
+        let mut ctx = Self::new_impl(
+            db,
+            ext_file_id,
+            None,
+            owner,
+            Self::own_flow(owner, body),
+            with_body_env,
+        );
         ctx.weaving_base = Some(base_module);
         ctx
     }

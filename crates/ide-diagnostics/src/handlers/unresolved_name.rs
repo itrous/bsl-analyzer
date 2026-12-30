@@ -2284,6 +2284,39 @@ mod tests {
             0,
             "dead server #Вставка in pure-client &ИзменениеИКонтроль must stay silent: {d:?}"
         );
+
+        let ext_client_splice_src = "&ИзменениеИКонтроль(\"База\")\nПроцедура Расш_База()\n#Вставка\n#Если Клиент Тогда\n    Контекст = СовершенноНеизвестноеИмя;\n#КонецЕсли\n#КонецВставки\nКонецПроцедуры\n";
+        let mut ext_client_builder = test_fixture::CfeFixtureBuilder::new("");
+        ext_client_builder
+            .add_base_module("Caller", "Процедура База() Экспорт\nКонецПроцедуры\n")
+            .add_extension("Расш", "")
+            .add_extension_module("Расш", "Caller", ext_client_splice_src);
+        let d = crate::test_utils::check_cfe_at_with_db(
+            "CommonModules/Caller/Ext/Module.bsl",
+            ext_client_splice_src,
+            ext_client_builder.build(),
+            &[],
+            crate::DiagnosticsConfig::all_enabled(),
+            |fixture| {
+                let path = fixture.extensions()[0].root().join("CommonModules/Caller.xml");
+                let xml = std::fs::read_to_string(&path).unwrap().replace(
+                    "<ClientManagedApplication>false</ClientManagedApplication>",
+                    "<ClientManagedApplication>true</ClientManagedApplication>",
+                );
+                std::fs::write(path, xml).unwrap();
+            },
+            |db, ctx| crate::file_diagnostics(db, ctx.file_id, ctx.config),
+        );
+        assert_eq!(
+            d.iter()
+                .filter(|x| {
+                    x.code == DiagnosticCode::UnresolvedName
+                        && x.message.contains("СовершенноНеизвестноеИмя")
+                })
+                .count(),
+            1,
+            "extension overlay adding ClientManagedApplication must keep #Если Клиент live in #Вставка: {d:?}"
+        );
     }
 
     #[test]

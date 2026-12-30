@@ -12,6 +12,58 @@ use hir_def::{ExprId, Name};
 use stdx::case::CaseExt;
 
 impl InferenceContext<'_> {
+    /// Possible execution environments and `(Сервер = true, Сервер = false)` mode masks for
+    /// `owner`: module metadata and compilation options come from `file_id`, while method
+    /// declarations come from `local_symbols` (the spliced effective interface in `new_effective`)
+    /// when present and from `db.interface_method` otherwise.
+    pub(super) fn owner_possible_env_modes_for(
+        db: &dyn crate::db::HirDatabase,
+        file_id: vfs::FileId,
+        local_symbols: Option<&hir_def::ModuleInterface>,
+        owner: hir_def::DefWithBodyId,
+    ) -> (Option<EnvFlags>, EnvFlags, EnvFlags) {
+        let opts = db.env_options_for_file(file_id);
+        let metadata = db.module_metadata(hir_def::ModuleId::new(file_id));
+        let (possible, decl_modes) = match owner {
+            hir_def::DefWithBodyId::Method(local_id) => {
+                let db_decl;
+                let decl = match local_symbols {
+                    Some(symbols) => symbols.find_method_by_key(local_id),
+                    None => {
+                        db_decl = db.interface_method(hir_def::MethodId {
+                            module: hir_def::ModuleId::new(file_id),
+                            local_id,
+                        });
+                        db_decl.as_deref()
+                    }
+                };
+                let possible = decl.and_then(|d| {
+                    crate::method_environment::possible_declaration_env(
+                        db,
+                        file_id,
+                        &metadata,
+                        Some(d),
+                        &opts,
+                    )
+                });
+                (possible, decl.map(|d| (d.preproc_server_true, d.preproc_server_false)))
+            }
+            hir_def::DefWithBodyId::ModuleCode => (
+                crate::method_environment::possible_declaration_env(
+                    db, file_id, &metadata, None, &opts,
+                ),
+                None,
+            ),
+        };
+        let base = possible.unwrap_or(EnvFlags::ALL);
+        let (mut st, mut sf) = hir_def::execution_env::initial_server_mode_envs(base);
+        if let Some((decl_st, decl_sf)) = decl_modes {
+            st = st & decl_st;
+            sf = sf & decl_sf;
+        }
+        (possible, st, sf)
+    }
+
     pub(super) fn weaving_keeps_body_env(
         db: &dyn crate::db::HirDatabase,
         ext_file_id: vfs::FileId,
