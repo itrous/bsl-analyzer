@@ -479,7 +479,7 @@ mod tests {
 
     #[test]
     fn test_min_length_filter() {
-        // Literal length is measured in bytes with the quotes: `"ab"` is four.
+        // Literal length is measured in characters with the quotes: `"ab"` is four.
         let code = r#"Процедура Разметить(Ряд)
 	Ряд.Начало = "ab";
 	Ряд.Середина = "ab";
