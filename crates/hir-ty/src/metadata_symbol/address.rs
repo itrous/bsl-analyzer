@@ -1,8 +1,7 @@
 use bsl_metadata::MdoType;
-use bsl_types::builders::Builders;
+use bsl_types::builders::{Builders, FixedConfigCtx};
 use bsl_types::intern::TypeKernelDb;
 use bsl_types::kind::MetadataKind;
-use bsl_types::testing::RootConfigCtx;
 use hir_def::Name;
 
 use super::{metadata_path_for_receiver, MetadataPathResolution, MetadataSymbolPath};
@@ -68,14 +67,14 @@ pub fn metadata_path_for_address(
         return MetadataPathResolution::Resolved(root);
     }
     let mut receiver = if kind == MdoType::Enum {
-        db.object_manager(kind, name, &RootConfigCtx)
+        db.object_manager(kind, name, &FixedConfigCtx::ROOT)
     } else {
         let Some(facet) =
             MetadataKind::object_kind_for(kind).or_else(|| MetadataKind::record_set_kind_for(kind))
         else {
             return MetadataPathResolution::Unresolved;
         };
-        db.metadata_ref(facet, name, &RootConfigCtx)
+        db.metadata_ref(facet, name, &FixedConfigCtx::ROOT)
     };
     let mut result = MetadataPathResolution::Unresolved;
     for (index, part) in parts[2..].iter().enumerate() {
