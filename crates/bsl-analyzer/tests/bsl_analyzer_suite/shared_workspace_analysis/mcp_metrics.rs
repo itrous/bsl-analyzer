@@ -1633,7 +1633,7 @@ async fn measured_launch(
         "diagnostics cold schema control: {diagnostics_schema}"
     );
     assert!(graph_schema["actions"].is_array(), "graph cold schema control: {graph_schema}");
-    assert_eq!(platform["schema_version"], "2", "cold platform-card contract: {platform}");
+    assert_eq!(platform["schema_version"], "3", "cold platform-card contract: {platform}");
     assert_eq!(platform["kind"], "type", "syntax_help resolves an actual type card: {platform}");
     assert_eq!(platform["name"], "Массив", "syntax_help returns the requested type: {platform}");
     assert!(platform["constructors"].is_array(), "type card constructors: {platform}");

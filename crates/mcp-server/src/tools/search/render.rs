@@ -690,7 +690,6 @@ pub(super) fn code_hit_blocks(hits: &[FusedHit], roots: HitRoots<'_>) -> Vec<Hit
                     "part_count": span.part_count,
                 });
             }
-            enrich_platform_reference(&mut json, &hit.kind, &hit.symbol_name);
             if let Some(id) = graph_id_for_hit(hit, roots, graph_root) {
                 let _ = writeln!(text, "  graph_id: {id}");
                 json["graph_id"] = json!(id);
@@ -822,6 +821,7 @@ pub(super) fn format_semantic_doc_hits(
             if !hit.symbol_name.is_empty() {
                 json["symbol"] = json!(hit.symbol_name);
             }
+            enrich_platform_reference(&mut json, &hit.kind, &hit.symbol_name);
             HitBlock { text, json }
         })
         .collect();
@@ -848,16 +848,40 @@ pub(super) fn format_baseline_ref(baseline: &bsl_search::BaselineRef) -> String 
 mod tests {
     use super::super::test_support::code_hit;
     use super::{
-        format_code_hits, format_doc_hits, format_rooted_code_hits, graph_id_for_hit,
-        no_hits_response, Envelope, HitRoots, WorkspaceFacts,
+        format_code_hits, format_doc_hits, format_rooted_code_hits, format_semantic_doc_hits,
+        graph_id_for_hit, no_hits_response, Envelope, HitRoots, WorkspaceFacts,
     };
-    use bsl_search::{FusedHit, Modality, SearchHit};
+    use bsl_search::{FusedHit, Modality, SearchHit, SemanticHit};
     use rmcp::model::CallToolResult;
     use serde_json::json;
     use std::path::Path;
 
     fn fused(symbol: &str, modality: Modality) -> FusedHit {
         FusedHit { hit: code_hit("CommonModules/М/Ext/Module.bsl", symbol, "procedure"), modality }
+    }
+
+    /// Hits a shared baseline ranked by meaning open the same card as the other two listings.
+    #[test]
+    fn a_semantic_doc_hit_carries_its_catalog_reference() {
+        let title = "Массив / Array";
+        let expected =
+            crate::tools::platform::platform_reference_for_document("type", title).unwrap();
+        let hit = SemanticHit {
+            source_span: None,
+            collection: "platform".to_owned(),
+            root_id: String::new(),
+            path: "platform/type".to_owned(),
+            symbol_name: title.to_owned(),
+            kind: "type".to_owned(),
+            line_start: 0,
+            line_end: 1,
+            score: 0.5,
+        };
+        let out = format_semantic_doc_hits(&[hit], usize::MAX);
+        assert_eq!(out.hits[0]["symbol"], title);
+        assert_eq!(out.hits[0]["reference_id"], expected.reference_id);
+        assert_eq!(out.hits[0]["name"], "Массив");
+        assert_eq!(out.hits[0]["english_name"], "Array");
     }
 
     #[test]

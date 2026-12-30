@@ -408,7 +408,7 @@ async fn lite_cli_gates_and_format_startup_and_creates_no_workspace_cache() {
             panic!("expected contract text");
         };
         let doc: Value = serde_json::from_str(text).unwrap();
-        assert_eq!(doc["contract_version"], "3.15");
+        assert_eq!(doc["contract_version"], "3.16");
         assert!(doc["mcp"]["profiles"]["lite"]["tools"].is_array());
 
         let status = wait_diagnostics_status(&mut session).await;
@@ -589,7 +589,7 @@ async fn lite_help_is_isolated_per_snapshot_over_one_shared_user_cache() {
     let card = call(&session_a.client, "syntax_help", json!({"reference_id": reference_id}))
         .await
         .expect("syntax_help by reference_id");
-    assert_eq!(card.structured_content.as_ref().unwrap()["schema_version"], "2");
+    assert_eq!(card.structured_content.as_ref().unwrap()["schema_version"], "3");
     let semantic =
         call(&session_a.client, "search", json!({"action": "search_docs", "query": "Массив"}))
             .await
