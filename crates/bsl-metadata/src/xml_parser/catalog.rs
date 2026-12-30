@@ -252,6 +252,8 @@ pub(crate) fn parse_metadata_object_xml_with_options(
     if mdo_type == MdoType::Document {
         mdo.set_register_records(parse_register_records(props_node));
         mdo.posting = parse_designer_document_posting(props_node);
+        mdo.real_time_posting = same_ns_child_text(props_node, "RealTimePosting")
+            .and_then(crate::DocumentPosting::parse);
         mdo.register_records_writing =
             same_ns_child_text(props_node, "RegisterRecordsWritingOnPost")
                 .and_then(crate::RegisterRecordsWriting::parse);
@@ -658,6 +660,8 @@ fn parse_edt_metadata_object_node(
         let posting_active = properties.object_belonging == crate::ObjectBelonging::Own
             || edt_extension_prop_active(edt_extension_node(root), "posting");
         mdo.posting = parse_edt_document_posting(root, posting_active);
+        mdo.real_time_posting =
+            edt_child_text(root, "realTimePosting").and_then(crate::DocumentPosting::parse);
         mdo.register_records_writing = edt_child_text(root, "registerRecordsWritingOnPost")
             .and_then(crate::RegisterRecordsWriting::parse);
     }
